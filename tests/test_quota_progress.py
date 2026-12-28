@@ -16,9 +16,15 @@ from tests.test_quota_episode_recovery import _notices
 from tests.test_quota_staged import SID, _end, _stage
 
 
+from vibe.authorization import instance_owner_context
+
+
 def _rows(engine, sid):
     with engine.connect() as conn:
-        return messages_service.list_session_messages(conn, session_id=sid, types=messages_service.TRANSCRIPT_TYPES)["messages"]
+        return messages_service.list_session_messages(
+            conn, session_id=sid, types=messages_service.TRANSCRIPT_TYPES,
+            authorization_context=instance_owner_context(),
+        )["messages"]
 
 
 @pytest.mark.asyncio

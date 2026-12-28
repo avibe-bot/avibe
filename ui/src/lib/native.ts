@@ -17,6 +17,8 @@ export type NativeCapability =
   | 'haptics'
   | 'instancePresentation'
   | 'keyboardResizesViewport'
+  | 'localNotificationSettings'
+  | 'localNotifications'
   | 'lockScreenProgress'
   | 'notifications'
   | 'pageDiagnostics'
@@ -38,6 +40,13 @@ export type NativePushSubscription = {
 export type NativePushRevokeState = 'active' | 'absent' | 'pending';
 /** iOS's notification permission for the App. Older shells don't say. */
 export type NativePushPermission = 'granted' | 'notDetermined' | 'denied';
+export type NativeLocalNotificationStatus = {
+  state: 'on' | 'off';
+  permission: NativePushPermission;
+};
+export type NativeLocalNotificationTestResult = NativeLocalNotificationStatus & {
+  posted: boolean;
+};
 export type NativePushStatus =
   | {
       state: 'unavailable' | 'off';
@@ -199,7 +208,7 @@ function bridge(): AvibeNative | null {
 }
 
 export function isAndroidNativeShell(): boolean {
-  return bridge()?.platform === 'android' || androidCompatibilityBridge() !== null;
+  return bridge()?.platform === 'android' || isAndroidCompatibility();
 }
 
 export function isAndroidCompatibility(): boolean {
@@ -652,9 +661,12 @@ export function setNativeBadge(count: number): boolean {
   return true;
 }
 
-function androidLocalNotifications(): AvibeNative | null {
+function androidLocalNotifications(minimumVersion = 1): AvibeNative | null {
   const native = bridge() ?? androidCompatibilityBridge();
-  return native?.platform === 'android' && native.capabilities.localNotifications === 1 ? native : null;
+  return native?.platform === 'android'
+    && (native.capabilities.localNotifications ?? 0) >= minimumVersion
+    ? native
+    : null;
 }
 
 // Base64 expands 9,000 bytes to 12,000 characters, leaving room for the
@@ -717,6 +729,60 @@ export function saveNativeGeneratedDocument(
 
 export function hasAndroidLocalNotifications(): boolean {
   return androidLocalNotifications() !== null;
+}
+
+/** Whether this Android shell owns the device-notification settings row. */
+export function hasAndroidNotificationSettings(): boolean {
+  const native = bridge() ?? androidCompatibilityBridge();
+  return native?.platform === 'android'
+    && (native.capabilities.localNotificationSettings ?? 0) >= 1;
+}
+
+/** The compatibility WebView announces its bridge after the document commits. */
+export function areAndroidNotificationSettingsPending(): boolean {
+  return isAndroidCompatibility() && androidCompatibilityBridge() === null;
+}
+
+async function callAndroidNotificationSettings(
+  method: string,
+  params: Record<string, unknown> = {},
+): Promise<NativeLocalNotificationStatus | null> {
+  const native = bridge() ?? androidCompatibilityBridge();
+  if (
+    native?.platform !== 'android'
+    || (native.capabilities.localNotificationSettings ?? 0) < 1
+  ) return null;
+  const result = await native.call<NativeLocalNotificationStatus>(method, params);
+  if (
+    !result
+    || (result.state !== 'on' && result.state !== 'off')
+    || !['granted', 'notDetermined', 'denied'].includes(result.permission)
+  ) {
+    throw new Error('invalid_local_notification_status');
+  }
+  return result;
+}
+
+export function nativeLocalNotificationStatus(): Promise<NativeLocalNotificationStatus | null> {
+  return callAndroidNotificationSettings('localNotifications.status');
+}
+
+export function enableNativeLocalNotifications(): Promise<NativeLocalNotificationStatus | null> {
+  return callAndroidNotificationSettings('localNotifications.enable');
+}
+
+export function testNativeLocalNotifications(): Promise<NativeLocalNotificationTestResult | null> {
+  return callAndroidNotificationSettings('localNotifications.test')
+    .then((result) => {
+      if (result === null) return null;
+      const posted = (result as NativeLocalNotificationTestResult).posted;
+      if (typeof posted !== 'boolean') throw new Error('invalid_local_notification_test_result');
+      return { ...result, posted };
+    });
+}
+
+export function disableNativeLocalNotifications(): Promise<NativeLocalNotificationStatus | null> {
+  return callAndroidNotificationSettings('localNotifications.disable');
 }
 
 /** The authoritative unread counts for conversations with notifications enabled. */

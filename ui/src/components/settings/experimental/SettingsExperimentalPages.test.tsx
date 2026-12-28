@@ -120,6 +120,8 @@ describe.each([
     expect(within(row).queryByRole('switch')).toBeNull();
     expect(container.querySelector('[data-experiment="bot-replies"]')).toBeNull();
     expect(apiFetch.mock.calls.some(([path]) => path === '/api/settings/experimental/bot-replies')).toBe(false);
+    expect(container.querySelector('[data-experiment="topic-list"]')).toBeNull();
+    expect(apiFetch.mock.calls.some(([path]) => path === '/api/settings/experimental/topic-list')).toBe(false);
 
     // Owner-only Restore points switch: default off, ONE plain scope sentence, persists PUT.
     await screen.findByText(restorePointsTitle);

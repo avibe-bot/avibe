@@ -1,5 +1,7 @@
 <resources>
     <string name="reply_notification_channel">新回复</string>
+    <string name="test_notification_title">Avibe</string>
+    <string name="test_notification_body">通知已经准备好了。</string>
     <plurals name="reply_notification_body">
         <item quantity="other">有 %d 条新回复</item>
     </plurals>

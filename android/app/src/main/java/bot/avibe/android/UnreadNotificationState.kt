@@ -8,14 +8,22 @@ internal class UnreadNotificationState {
 
     enum class Action { NONE, CLEAR, POST }
 
-    fun set(count: Int, foreground: Boolean): Action {
+    fun set(count: Int, foreground: Boolean, notificationsEnabled: Boolean = true): Action {
         val previous = highWater
+        if (!notificationsEnabled) {
+            highWater = count
+            return Action.NONE
+        }
         if (count == 0) {
             highWater = 0
             return Action.CLEAR
         }
         if (foreground || previous == null || count > previous) highWater = count
-        return if (!foreground && previous != null && count > previous) Action.POST else Action.NONE
+        return if (!foreground && previous != null && count > previous) {
+            Action.POST
+        } else {
+            Action.NONE
+        }
     }
 
     fun reset() {
@@ -42,10 +50,10 @@ internal fun parseUnreadSessions(counts: JSONObject): Map<String, Int>? = buildM
 internal class UnreadConversationState {
     private var previous: Map<String, Int>? = null
 
-    fun update(counts: Map<String, Int>): NewReplies? {
+    fun update(counts: Map<String, Int>, notificationsEnabled: Boolean = true): NewReplies? {
         val before = previous
         previous = counts
-        if (before == null) return null
+        if (before == null || !notificationsEnabled) return null
         var total = 0L
         var largest = 0
         var target: String? = null

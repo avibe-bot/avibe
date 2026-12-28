@@ -3,6 +3,8 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from storage.pagination import PageRequest
 from storage.read_only_query import ReadOnlyQueryError, run_read_only_query
 
@@ -33,6 +35,16 @@ def test_read_only_query_pages_select_results(tmp_path: Path) -> None:
     assert result.rows[0]["id"] == "run-24"
     assert result.pagination.has_more is True
     assert result.pagination.next_page == 2
+
+
+@pytest.mark.parametrize("table", ["message_todos", "message_keeps"])
+def test_newer_message_marks_are_private_after_rollback(tmp_path: Path, table: str) -> None:
+    path = tmp_path / "state.sqlite"
+    with sqlite3.connect(path) as conn:
+        conn.execute(f"CREATE TABLE {table} (message_id TEXT)")
+        conn.execute(f"INSERT INTO {table} VALUES ('private')")
+    with pytest.raises(ReadOnlyQueryError, match="prohibited|authorized"):
+        run_read_only_query(f"SELECT message_id FROM {table}", db_path=path, page_request=PageRequest())
 
 
 def test_read_only_query_rejects_writes(tmp_path: Path) -> None:

@@ -118,7 +118,7 @@ def _assert_workbench_turn(sid, hint, surface, expected, resolve, *, here, origi
     assert 'private-id' not in response.text
     heard = inputs[0]['text']
     line = ', '.join(filter(None, (expected, 'voice')))
-    line = f'[Topic {sid} "语音卡片", {line}]' if sid != person else f'[Input: {line}]'
+    line = f'[Topic {sid} "语音卡片", {line}]' if sid != person else f'[Topic cso, {line}]'
     assert heard == f'{line}\n{VOICE_HOW}\n看看发布'
     with create_sqlite_engine().connect() as conn:
         rows = messages_service.list_session_messages(conn, session_id=sid, types=('user',))['messages']

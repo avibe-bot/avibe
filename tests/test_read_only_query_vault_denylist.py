@@ -13,6 +13,7 @@ from vibe.authorization import instance_owner_context
 def _make_db(tmp_path):
     db = tmp_path / "vault_test.sqlite"
     conn = sqlite3.connect(db)
+    conn.execute("create table vault_auth_factors (id text, probe_fp text)")
     conn.execute("create table vault_secrets (id text, name text, ciphertext text)")
     conn.execute("insert into vault_secrets values ('1', 'OPENAI_API_KEY', 'ciphered')")
     conn.execute("create table state_meta (key text primary key, value_json text, updated_at text)")
@@ -45,6 +46,7 @@ def _make_db(tmp_path):
     "select * from auth_codes",
     "select id, command from configured_assistants",
     "select * from vault_secrets",
+    "select probe_fp from vault_auth_factors",
     "select * from state_meta",
     "select key, value_json from main.state_meta where key = 'vault.setup.v1'",
     "select key from STATE_META",

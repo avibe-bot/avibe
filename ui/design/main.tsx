@@ -29,6 +29,14 @@ const params = new URLSearchParams(window.location.search);
 const lang = (params.get('lang') === 'en' ? 'en' : 'zh') as DesignLang;
 void i18n.changeLanguage(lang);
 
+// Linux has no system face like a Mac's or an iPhone's: the hosted renderer installs Inter for it.
+if (/^Linux/.test(navigator.platform)) {
+  for (const font of ['--font-sans', '--font-display']) {
+    const stack = getComputedStyle(document.documentElement).getPropertyValue(font);
+    document.documentElement.style.setProperty(font, `Inter, ${stack}`);
+  }
+}
+
 declare global {
   interface Window {
     __DESIGN__?: {

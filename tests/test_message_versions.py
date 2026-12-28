@@ -122,8 +122,6 @@ def test_no_mark_or_no_access_has_one_response(topic, management_http):
         _edit(conn, MAIN, mid, 2, text='visible')
     denied(owner, MAIN, hidden)
     assert _get(owner, MAIN, mid).status_code == 200
-    topic_list_setting.apply(engine, {'enabled': False})
-    denied(owner, MAIN, mid)
     denied(viewer, topic[0], mid)
 
 

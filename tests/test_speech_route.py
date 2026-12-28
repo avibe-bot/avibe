@@ -72,32 +72,24 @@ async def test_the_internal_switches_are_not_for_a_partner(talk, speaking):
 
 
 def test_topics_switched_under_a_live_turn_change_the_next_one(talk):
-    """It is told once, and again where final messages were shown for a while in between."""
+    """A pre-upgrade unmarked Turn keeps its policy; the next Turn is marked and tells the partner once."""
     from storage import turn_speech
     from tests.test_partner_topic_talk import main_delivery
 
     engine, _, _ = talk
-
-    def topics(on):
-        with engine.begin() as conn:
-            topic_list_setting.update_settings(conn, {'enabled': on})
-
-    topics(False)
     with engine.begin() as conn:
         messages.append(conn, scope_id=None, session_id='ses_main', platform='avibe', author='agent',
                         message_type='result', text='earlier visible answer')
     live = start(engine, [main_delivery(engine)], 'before')
-    topics(True)
     with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE session_turns SET terminal_evidence_json='{}' WHERE id=?", (live,))
         assert accept(conn, live) and not turn_speech.marked(conn, live)
     assert end(engine, live)
-    for tid, marked, news in [('one', True, True), ('two', True, False), ('off', False, False), ('three', True, True), ('four', True, False)]:
-        topics(marked)
+    for tid, news in [('one', True), ('two', False)]:
         delivery = main_delivery(engine)
         start(engine, [delivery], tid)
-        topics(not marked)
         with engine.begin() as conn:
-            assert accept(conn, tid) and turn_speech.marked(conn, tid) is marked
+            assert accept(conn, tid) and turn_speech.marked(conn, tid) is True
             assert turn_speech.first_input(conn, delivery['id']) is news
         assert end(engine, tid)
 
@@ -283,8 +275,7 @@ async def test_later_is_for_letters_only_and_shares_the_same_stamp(talk, monkeyp
         await _tool(tid, call, execute)
 
 
-@pytest.mark.parametrize('marked', [True, False])
-def test_partner_keeps_accepted_watch_words_across_handoffs(talk, marked):
+def test_partner_keeps_accepted_watch_words_across_handoffs(talk):
     from core.session_handoff import build_backend_handoff, build_fork_summary_handoff, recent_session_transcript
 
     engine, _, _ = talk
@@ -294,7 +285,6 @@ def test_partner_keeps_accepted_watch_words_across_handoffs(talk, marked):
             state='queued', snapshot=store.message_snapshot(scope_id=None, session_id=sid, platform='avibe',
                 author='harness', source='harness', message_type='harness', text=needle,
                 native_message_id='watch:def1:run1'), dispatch_text=needle)
-        topic_list_setting.update_settings(conn, {'enabled': marked})
     tid = start(engine, [row])
     with engine.begin() as conn:
         assert accept(conn, tid)
@@ -304,14 +294,13 @@ def test_partner_keeps_accepted_watch_words_across_handoffs(talk, marked):
         assert needle in build_backend_handoff(conn, sid, handoff, to_backend='codex')
         assert needle in build_fork_summary_handoff(conn, sid, backend='codex')
         page = messages.list_session_messages(conn, session_id=sid, tail=True)
-        assert (needle in json.dumps(page)) is not marked
+        assert needle not in json.dumps(page)
     assert needle in recent_session_transcript(sid)
 
 
 @pytest.mark.parametrize('role,source', [('member', 'email'), ('viewer', 'email'),
                                         ('owner', 'organization_group'), ('owner', 'owner')])
-@pytest.mark.parametrize('marked', [True, False])
-def test_trigger_projection_in_history_events_and_both_searches(talk, role, source, marked):
+def test_trigger_projection_in_history_events_and_both_searches(talk, role, source):
     engine, _, _ = talk
     sid, needle = 'ses_main', 'sensitive-trigger-words'
     with engine.begin() as conn:
@@ -319,10 +308,9 @@ def test_trigger_projection_in_history_events_and_both_searches(talk, role, sour
             priority='p3', state='queued', snapshot=store.message_snapshot(scope_id=None, session_id=sid,
             platform='avibe', author='harness', source='harness', message_type='harness', text=needle,
             native_message_id='watch:private-definition:run'), dispatch_text=needle)
-        topic_list_setting.update_settings(conn, {'enabled': marked})
     tid = start(engine, [row])
     context = AuthorizationContext(instance_role=role, is_remote=True, subject=role, instance_access_source=source)
-    visible = not marked or role != 'viewer'
+    visible = role != 'viewer'
     with engine.begin() as conn:
         accept(conn, tid)
         raw = messages.get_message(conn, row['id'])

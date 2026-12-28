@@ -205,7 +205,7 @@ def _rows(conn: Connection, ids: list[str], counts: dict, context: Authorization
 
 def _eligible(conn, context=None):
     c = agent_sessions.c
-    return (c.status == "active", access.history_visibility(context), empty_topic.sql_visible_to(context),
+    return (c.status == "active", access.chat_visibility_sql(context, archived=False),
             c.id != WORKSPACE_NOTICE_SESSION_ID, sessions._not_bot_session(conn))
 
 
@@ -370,10 +370,8 @@ def archived_chats(conn: Connection, context: AuthorizationContext, *, limit="30
     # Archive has no timestamp of its own. updated_at is the archive write's
     # stamp unless a later write has touched the archived row. Break ties by id.
     # Project read access to a live topic does not grant access to its archive.
-    topics = access.can_read_partner_topic(conn, context)
-    visible = c.visibility.in_(("foreground", "topic")) if topics else c.visibility == "foreground"
-    filters = [c.status == "archived", visible, empty_topic.sql_visible_to(context), c.id != WORKSPACE_NOTICE_SESSION_ID,
-               sessions._not_bot_session(conn)]
+    filters = [c.status == "archived", access.chat_visibility_sql(context, archived=True),
+               c.id != WORKSPACE_NOTICE_SESSION_ID, sessions._not_bot_session(conn)]
     if context.can_manage_instance:
         filters.append(or_(c.scope_id.is_(None), c.scope_id.startswith(access.PROJECT_SCOPE_PREFIX)))
     else:
@@ -413,7 +411,7 @@ def _live_placement(context=None, *, include_archived=False):
     query = select(c.id, c.scope_id, scopes.c.native_id).select_from(
         agent_sessions.outerjoin(scopes, scopes.c.id == c.scope_id)
         .outerjoin(scope_settings, scope_settings.c.scope_id == c.scope_id)
-    ).where(access.history_visibility(context), empty_topic.sql_visible_to(context), c.id != WORKSPACE_NOTICE_SESSION_ID, or_(c.scope_id.is_(None),
+    ).where(access.chat_visibility_sql(context, archived=False), c.id != WORKSPACE_NOTICE_SESSION_ID, or_(c.scope_id.is_(None),
         (scopes.c.platform == "avibe") & (scopes.c.scope_type == "project") & (func.coalesce(scope_settings.c.enabled, 1) == 1)
     ))
     return query if include_archived else query.where(c.status == "active")

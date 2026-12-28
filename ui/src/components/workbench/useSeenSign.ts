@@ -6,13 +6,15 @@ import { hasFace } from '../../lib/seenChats';
 import { canAnimate, prefersReducedMotion } from '../../lib/motion';
 import { HEAD_ATTRIBUTE, WORKING_ATTRIBUTE } from '../../lib/transcriptMotion';
 import { timestampOrderTimeMs } from '../../lib/transcriptOrder';
+import { cn } from '../../lib/utils';
 
 const SIZE = 24;
 const SLIDE_MS = 390;
 const LEAVE_MS = 380;
 export const SEEN_EYES = '👀';
-/** What the sign stands in, on its bubble and on its way. */
-export const SEEN_PILL = 'flex h-6 min-w-6 items-center justify-center rounded-full border border-edge bg-surface px-1 shadow-elevation-0';
+/** The room the sign takes, on its bubble and on its way, and what it stands on there. */
+export const SEEN_PLACE = 'flex h-6 min-w-6 items-center justify-center border border-transparent px-1';
+export const SEEN_CAPSULE = 'rounded-full border border-edge bg-surface shadow-elevation-0';
 
 /** The last message that went out, and the first words that came after it did. Words that stand below it but were
  *  written before it went out answer something else: the partner was still at them when it was sent. */
@@ -42,17 +44,17 @@ function placeIn(el: HTMLElement, home: HTMLElement): { x: number; y: number } |
 /** The eyes as they were, on their own inside the column. */
 function ghostOf(sign: HTMLElement, from: { x: number; y: number }): HTMLElement {
   const ghost = document.createElement('span');
-  ghost.className = `pointer-events-none absolute z-20 ${SEEN_PILL}`;
+  ghost.className = cn('pointer-events-none absolute z-20', SEEN_PLACE, SEEN_CAPSULE);
   ghost.setAttribute('aria-hidden', 'true');
   ghost.style.left = `${from.x - SIZE / 2}px`;
   ghost.style.top = `${from.y - SIZE / 2}px`;
-  ghost.append(...Array.from((sign.querySelector('[data-eyes]') ?? sign).childNodes, (node) => node.cloneNode(true)));
+  ghost.append(...Array.from(sign.childNodes, (node) => node.cloneNode(true)));
   return ghost;
 }
 
-/** Nothing came of the message: they blink once and are gone. */
-function leave(column: HTMLElement, from: { x: number; y: number }, sign: HTMLElement): () => void {
-  if (!canAnimate(column) || prefersReducedMotion() || sign.querySelector('[data-reaction]')) return () => undefined;
+/** Nothing came of the message: they blink once and are gone. Beside an emoji of his they just go. */
+function leave(column: HTMLElement, from: { x: number; y: number }, sign: HTMLElement, bubble: HTMLElement): () => void {
+  if (!canAnimate(column) || prefersReducedMotion() || bubble.querySelector('[data-reaction]')) return () => undefined;
   const ghost = ghostOf(sign, from);
   column.appendChild(ghost);
   const eyes = ghost.firstElementChild;
@@ -122,8 +124,10 @@ export function useSeenSign({ sessionId, messages, toTheEnd, working, isLive, co
     const column = columnRef.current;
     const row = (each: string) => column?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(each)}"]`) ?? null;
     const before = shown.current;
-    const sign = id ? row(id)?.querySelector<HTMLElement>('[data-seen-sign]') ?? null : null;
-    shown.current = { session: sessionId, id, sign, bubble: sign?.parentElement ?? null, working };
+    // The eyes themselves: what else stands with them on the corner stays there. Looked for with every change of the
+    // messages, for an emoji of the partner takes their place.
+    const sign = id ? row(id)?.querySelector<HTMLElement>('[data-eyes]') ?? null : null;
+    shown.current = { session: sessionId, id, sign, bubble: sign?.closest<HTMLElement>('[data-message-marks]')?.parentElement ?? null, working };
     if (!column || !before?.id || !before.sign || !before.bubble || before.session !== sessionId || before.id === id) return;
     let goal: Element | null = null;
     if (answer && isLive(answer)) goal = row(answer);
@@ -135,10 +139,10 @@ export function useSeenSign({ sessionId, messages, toTheEnd, working, isLive, co
     const corner = { x: middle.x - before.bubble.offsetWidth / 2 + 14 - SIZE / 2, y: middle.y - before.bubble.offsetHeight / 2 };
     endSlide.current();
     if (!(face instanceof HTMLElement)) {
-      endSlide.current = leave(column, corner, before.sign);
+      endSlide.current = leave(column, corner, before.sign, before.bubble);
       return;
     }
     endSlide.current = slide(column, corner, before.sign, face, answer !== null && before.working);
-  }, [sessionId, id, answer, over, working, bubble.took, isLive, columnRef]);
+  }, [sessionId, id, answer, over, working, bubble.took, messages, isLive, columnRef]);
   return { id, live: id !== null && isLive(id) };
 }
