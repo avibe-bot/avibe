@@ -432,6 +432,15 @@ class AgentService:
         # WeChat, typing-only, avibe Web).
         indicator = getattr(self.controller, "processing_indicator", None)
         queued_reaction_task: Optional[asyncio.Task] = None
+        from modules.agents.model_hub import wait_for_own_sign_in
+
+        try:
+            # Before the gate: a Turn that holds it counts as running, so nobody could sign in again meanwhile and a
+            # restart of the backend would wait for it.
+            await wait_for_own_sign_in(self.controller, agent.name, request)
+        except BaseException:
+            await self._finish_unhanded_indicator(indicator, request, queued_reaction_task)
+            raise
         if indicator is not None and gate.lock.locked():
             # Contended: show the queued 👌. Fire it as a CONCURRENT task instead of
             # awaiting it here — awaiting a network reaction call before acquire()
@@ -526,9 +535,7 @@ class AgentService:
             await self._wait_for_show_checkpoint(request.context)
             from core.agent_model_selection import require_agent_model
             from modules.agents.catalog import AGENT_BACKENDS, is_builtin_backend
-            from modules.agents.model_hub import (
-                ModelSupplyRefusal, hold_refused_input, hub_supply_refusal, wait_for_own_sign_in,
-            )
+            from modules.agents.model_hub import ModelSupplyRefusal, hold_refused_input, hub_supply_refusal
 
             if agent.name in AGENT_BACKENDS:
                 has_subagent_model = request.subagent_model is not None
@@ -559,8 +566,6 @@ class AgentService:
                     request.subagent_model = selected_model
                 else:
                     request.vibe_agent_model = selected_model
-                # Before the adapter takes a lock or a snapshot of the settings: both would be stale after it.
-                await wait_for_own_sign_in(self.controller, agent.name, selected_model, request.context)
             if admitted_adapter is not None:
                 await self.controller.backend_restart_coordinator.admit_configured(agent)
             await agent.handle_message(request)

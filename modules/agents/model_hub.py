@@ -658,7 +658,7 @@ def _hold_unrunnable_input(context: Any, error: ModelHubError) -> None:
         hold_refused_input(context)  # Held in a topic means given back there as not sent, after this one try.
 
 
-async def wait_for_own_sign_in(controller: Any, backend: str, requested_model: str, context: Any) -> None:
+async def wait_for_own_sign_in(controller: Any, backend: str, request: Any) -> None:
     """Hold the Turn while nothing can serve it but a program's own sign-in that cools, for three rounds at most.
 
     A Hub source is waited for by the gateway, inside the model request; the program's own sign-in has none.
@@ -668,24 +668,35 @@ async def wait_for_own_sign_in(controller: Any, backend: str, requested_model: s
     router = getattr(controller, "model_hub_runtime", None)
     if backend not in MODEL_HUB_BACKENDS or backend == "vibey" or not isinstance(router, ModelHubRuntimeRouter):
         return  # Vibey has no sign-in of its own.
+    if request.subagent_model is not None:
+        model, effort = request.subagent_model, request.subagent_reasoning_effort
+    else:
+        model, effort = request.vibe_agent_model, request.vibe_agent_reasoning_effort
+    if not str(model or "").strip():
+        return
     from core.model_hub_progress import publish_recovery_changed
 
+    context = request.context
     turn_id = str((getattr(context, "platform_specific", None) or {}).get("turn_token") or "")
     started, rounds = router.service.now(), []
     try:
-        while (hop := await router.cooling_own_sign_in(cast(BackendName, backend), requested_model)) is not None:
+        while (hop := await router.cooling_own_sign_in(cast(BackendName, backend), model.strip(), effort)) is not None:
             if hop.retry_at not in rounds:
                 rounds.append(hop.retry_at)
                 if len(rounds) > _OWN_SIGN_IN_ROUNDS:
                     # The launch says what is wrong, once, and the message goes back to be sent again.
-                    mark_prewrite_input_retired(context, "own_sign_in_cooling", unsent=True)
+                    if _said_in_a_topic(context):
+                        hold_refused_input(context)
+                    else:
+                        mark_prewrite_input_retired(context, "own_sign_in_cooling", unsent=True)
                     return
-                router.own_sign_in_waits[turn_id] = {
-                    "request_id": "launch", "phase": "waiting", "started_at": started.isoformat(),
-                    "attempt_count": len(rounds), "source_id": hop.source_id, "reason": hop.reason,
-                    "next_eligible_at": hop.retry_at, "window_end": None,
-                }
-                publish_recovery_changed(controller, turn_id)
+                if turn_id:
+                    router.own_sign_in_waits[turn_id] = {
+                        "request_id": "launch", "phase": "waiting", "started_at": started.isoformat(),
+                        "attempt_count": len(rounds), "source_id": hop.source_id, "reason": hop.reason,
+                        "next_eligible_at": hop.retry_at, "window_end": hop.retry_at,
+                    }
+                    publish_recovery_changed(controller, turn_id)
             remaining = (parse_model_hub_timestamp(hop.retry_at) - router.service.now()).total_seconds()
             # Another source may come back, or be added, before the deadline.
             await asyncio.sleep(min(max(remaining, 0.05), _OWN_SIGN_IN_RECHECK_SECONDS))
@@ -1063,11 +1074,14 @@ class ModelHubRuntimeRouter:
             )
         return config, resolution
 
-    async def cooling_own_sign_in(self, backend: BackendName, requested_model: str) -> ExactHopInspection | None:
+    async def cooling_own_sign_in(
+        self, backend: BackendName, requested_model: str, reasoning_effort: str | None = None,
+    ) -> ExactHopInspection | None:
         """The program's own sign-in this model waits for, when nothing serves it now and no Hub source heals."""
 
         try:
-            _, resolution = await self._resolve_turn(self.service.store.load(), backend, requested_model)
+            config = await asyncio.to_thread(self.service.store.load)
+            _, resolution = await self._resolve_turn(config, backend, requested_model, reasoning_effort=reasoning_effort)
         except Exception:
             logger.warning("Own sign-in wait is unavailable for %s", backend, exc_info=True)
             return None  # The launch reads the same settings and says what is wrong with them.

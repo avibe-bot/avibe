@@ -22,6 +22,7 @@ from core.native_dispatch_phase import (
     backend_dispatch_attempted,
     mark_prewrite_input_retired,
     mark_prewrite_recovery_required,
+    prewrite_failure_evidence,
 )
 from storage.agent_session_rows import is_bot_session_id
 from vibe.i18n import t as i18n_t
@@ -533,6 +534,9 @@ async def emit_backend_failure(
     error, visible = _failure_texts(backend_name, diagnostic, display_text)
     hub_failure = None if folder_timeout else _model_hub_failure(controller, context, request, backend_name)
     terminal = _terminal_output(request, output)
+    if prewrite_failure_evidence(context).get("unsent"):
+        # The message goes back as not sent and is sent again from there. A Retry would find nothing to take.
+        terminal = replace(terminal, metadata={**terminal.metadata, "input_unsent": True})
     if (hub_failure is not None and terminal.metadata.get("error_kind") == "stalled"
             and hub_failure[2].source_transition_persisted is False and hub_failure[2].last_upstream_failure is None):
         # The backend measured the silence; the Hub only knows that its answer ended.

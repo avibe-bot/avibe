@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -11,14 +12,15 @@ import pytest
 from sqlalchemy import select, update
 
 from config.v2_config import ModelHubSourceStateConfig
+from core.backend_failure_retry import notice_retryable
 from core.message_output import terminal_turn_output
-from core.native_dispatch_phase import DISPATCH_PHASE_PREWRITE, mark_backend_dispatch_attempted, set_dispatch_phase
-from core.handlers.model_hub.resolver import parse_model_hub_timestamp
+from core.native_dispatch_phase import DISPATCH_PHASE_PREWRITE, mark_backend_dispatch_attempted, prewrite_failure_evidence, set_dispatch_phase
 from modules.agents import model_hub
 from modules.agents.base import AgentRequest
 from modules.agents.model_hub import ModelHubRuntimeRouter
 from core.scheduled_tasks import TaskExecutionStore
 from storage.models import agent_runs, agent_sessions
+from storage.rooms import TOPIC_INPUT
 from tests.codex_generation_support import acquire_returning, codex_agent_shell
 from tests.test_model_hub_l3 import _canonicalize_fixed_test_routes, _service, _source
 from tests.test_model_hub_needs_person_launch import _Chat, _needs
@@ -110,6 +112,11 @@ def test_messages_sent_while_the_own_sign_in_cools_wait_in_order_and_start_by_th
         first = asyncio.create_task(chat.say("first"))
         await _until(lambda: _shown(chat))
         assert _shown(chat) == [("waiting", 1)] and not chat.ran
+        (wait,) = chat.turns.turn_state(SESSION)["model_recovery"]
+        # The page shows a wait only between these two (ui/src/lib/modelHubRecovery.ts).
+        assert datetime.fromisoformat(wait["started_at"]) <= datetime.fromisoformat(wait["window_end"])
+        # It holds no runtime: he can sign in again meanwhile, and a restart of the backend does not wait for it.
+        assert not chat.controller.agent_service.runtime_turn_tokens_for_backend("codex")
         await chat.say("second")
         await first
         assert not _shown(chat) and not chat.controller.model_hub_runtime.own_sign_in_waits
@@ -134,7 +141,7 @@ def test_after_three_rounds_it_is_told_once_and_the_chat_is_free(cooling_chat, m
             for wait in list(waits.values()):
                 if wait["next_eligible_at"] not in rounds:
                     rounds.append(wait["next_eligible_at"])
-                if (parse_model_hub_timestamp(wait["next_eligible_at"]) - chat.service.now()).total_seconds() < 0.1:
+                if (datetime.fromisoformat(wait["next_eligible_at"]) - chat.service.now()).total_seconds() < 0.1:
                     chat.cool()
             await asyncio.sleep(0.01)
         await settled
@@ -144,6 +151,8 @@ def test_after_three_rounds_it_is_told_once_and_the_chat_is_free(cooling_chat, m
     assert len(rounds) == 3 and not chat.ran and not chat.held()
     (notice,) = chat.notices()
     assert "Own sign-in" in notice["content_text"]
+    # The row offers to send it again. A Retry on the notice would have no input to take.
+    assert not notice_retryable({**notice, "metadata": json.loads(notice["metadata_json"])})
     assert [(row["text"], row["unsent"]) for row in page(owner, SESSION, "queue")["queued"]] == [("first", True)]
     chat.cool(0)
     send(owner, SESSION, "second", key="second")
@@ -216,3 +225,23 @@ def test_a_letter_fails_once_for_its_sender_after_the_last_round(cooling_chat, e
     with engine.connect() as conn:
         told = list(conn.execute(select(agent_runs.c.prompt).where(agent_runs.c.session_id == "ses_sender")).scalars())
     assert (chat.starts, chat.held(), requests.get_run(run.id)["status"], len(told)) == (["work"], [], "failed", 1)
+
+
+def test_in_a_topic_it_is_given_back_the_way_a_topic_tells_it(cooling_chat, monkeypatch):
+    """A topic shows no failure of a Turn: the main chat says so, for an input that asks for a person's retry."""
+    chat = cooling_chat
+    monkeypatch.setattr(model_hub, "_OWN_SIGN_IN_ROUNDS", 0)
+    chat.cool(60)
+    context = SimpleNamespace(platform_specific={"delivery_id": f"{TOPIC_INPUT}1", "turn_token": "turn-1"})
+    set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
+    _backend, model = chat.controller.scheduled_task_service._failure_notice_route(SESSION)
+
+    async def scenario():
+        await model_hub.wait_for_own_sign_in(chat.controller, "codex", AgentRequest(
+            context=context, message="", user_message="", working_path="", base_session_id=SESSION,
+            composite_session_id=SESSION, session_key="", vibe_agent_model=model))
+        await chat.gateway.close()
+
+    asyncio.run(scenario())
+    evidence = prewrite_failure_evidence(context)
+    assert evidence["requires_explicit_retry"] is True and "retire_input" not in evidence

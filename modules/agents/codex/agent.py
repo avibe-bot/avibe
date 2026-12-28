@@ -14,7 +14,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Optional, Sequence
 
@@ -914,8 +914,6 @@ class CodexAgent(BaseAgent):
             output = terminal_output_for(request)
             if getattr(transport, "_process", None) is not None and self._process_exited(transport):
                 output = process_ended(output)
-            if isinstance(e, CodexProviderChangeRefusedError):
-                output = replace(output, metadata={**output.metadata, "input_unsent": True})
             await emit_backend_failure(
                 self.controller,
                 request.context,
