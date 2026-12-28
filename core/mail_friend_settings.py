@@ -227,8 +227,8 @@ def read(conn, book: Friends, *, count: bool) -> dict:
     now = mail._now().isoformat()
     if count:
         waiting = select(func.count()).select_from(work).filter_by(**book.scope).where(
-            work.c.kind.in_(("incoming", "proposal")), work.c.due_at > now)
-        return dict(waiting=conn.scalar(waiting) + conn.scalar(mail_own.waiting(book.scope)))
+            work.c.kind.in_(("incoming", "proposal", mail_own.ASK)), (work.c.due_at > now) | mail_own.open_question())
+        return dict(waiting=conn.scalar(waiting))
     result = dict(cannot_check=False, friends=[], requests=[], proposals=[], sent=[], blocked=[])
     names = _partners(conn)
     rows = conn.execute(select(friends).filter_by(**book.scope).where(friends.c.state != "ended")).all()
@@ -236,7 +236,7 @@ def read(conn, book: Friends, *, count: bool) -> dict:
     pending = conn.execute(select(work).filter_by(**book.scope).where(work.c.kind.in_(("incoming", "proposal", "blocked")))).all()
     quiet = mail_quiet.counts(conn, book) if any(r.blocked_at for r in rows) or any(r.kind == "blocked" for r in pending) else {}
     dates = dict(conn.execute(select(pins.c.instance_id, pins.c.key_since).filter_by(**book.scope)).all())
-    result["own"], result["own_asks"] = mail_own.listed(conn, book.scope, history)
+    result.update((key, found) for key, found in zip(("own", "own_asks"), mail_own.listed(conn, book.scope, history)) if found)
     refused = set(conn.scalars(select(work.c.slot).filter_by(**book.scope, kind=mail_own.NO)))
     for row in rows:
         if row.added_by == mail_own.OWN:

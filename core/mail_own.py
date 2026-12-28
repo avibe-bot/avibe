@@ -343,6 +343,6 @@ def listed(conn, scope, history) -> tuple[list[dict], list[dict]]:
     return group, asks
 
 
-def waiting(scope):
-    """How many questions stand open, for the number at Contacts."""
-    return select(func.count()).select_from(work).filter_by(**scope, kind=ASK).where(func.json_extract(work.c.payload_json, "$.yes").is_(None))
+def open_question():
+    """A question he has not answered. It has no end of its own."""
+    return (work.c.kind == ASK) & func.json_extract(work.c.payload_json, "$.yes").is_(None)

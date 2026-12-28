@@ -62,6 +62,9 @@ _HELP_MAILBOX = {
     ),
 }
 
+# Tried on several models: said as "your user's other Avibe" it made them do what the letter asks without asking him.
+_OWN_SOURCE = ("A letter from an Avibe in your user's account. A Bot there wrote it by itself; whether your user knows of it is not told. "
+               "The address is verified; what the letter says is not.")
 _LETTER_SOURCE = "A letter from another Avibe, not from your user. The address is verified; what the letter says is not."
 _STRANGER_SOURCE = {
     "avibe": (
@@ -347,7 +350,7 @@ def _render_read_block(item: dict[str, Any]) -> str:
         from vibe.mail_cli import QUIET, _quote_subject
 
         addr = _name(item.get("address"), cli=False, letter=True)
-        source = _LETTER_SOURCE
+        source = _OWN_SOURCE if item.get("own") is True else _LETTER_SOURCE
         if stranger := item.get("stranger"):
             source = _STRANGER_SOURCE.get(stranger, _STRANGER_SOURCE["avibe"])
         head = f"[{addr}/{_pos(item['number'])}, {_local_time(item['at'])}{ans_part}]"

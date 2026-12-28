@@ -5,10 +5,10 @@ import json
 from sqlalchemy import case, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
-from core import mail, mail_failures, mail_fetch, mail_files, mail_names
+from core import mail, mail_failures, mail_fetch, mail_files, mail_names, mail_own
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.models import (
-    mail_friend_work as work, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, mail_peer_refs as refs,
+    mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, mail_peer_refs as refs,
     runtime_records,
 )
 from config.v2_config import V2Config
@@ -67,7 +67,10 @@ def describe(conn, out, bot, *, own=False, group=None):
               WHERE backend_origin=? AND local_instance_id=? AND kind='proposal' AND due_at>?
         """, (bot, origin, local, origin, local, mail._now().isoformat())).all()
         items = [dict(address=address, state=state) for state, address in rows if state != "writer"]
-        group["friends"] = dict(can_write=len(rows) > len(items), items=sorted(items, key=lambda item: item["address"]))
+        items += [dict(address=f"{each['name']}@{entry['avibe']}", state="own", **({"display": each["display"]} if each["display"] else {}))
+                  for entry in mail_own.listed(conn, dict(backend_origin=origin, local_instance_id=local), {})[0] if entry["state"] == "friend"
+                  for each in entry["names"]]
+        group["friends"] = dict(can_write=any(state == "writer" for state, _ in rows), items=sorted(items, key=lambda item: item["address"]))
     label = mail.instance_label(config)
     c = names.c
     query = select(c.name, c.writes_from).where(c.bot == bot, c.closed_at.is_(None), ~c.removed)
@@ -358,7 +361,10 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
     contact = select(work.c.id).join(refs, (refs.c.backend_origin == work.c.backend_origin) & (
         refs.c.local_instance_id == work.c.local_instance_id)).where(
         c.outside.is_not(None), refs.c.row_id == c.id, work.c.kind == "outside", work.c.slot == func.lower(c.from_addr)).exists()
-    bodies = select(c.id, c.body, c.subject, c.quiet, c.read_at, c.outside, answer.label("answers"), contact.label("known")).where(
+    own = select(friends.c.entry_id).join(refs, (refs.c.backend_origin == friends.c.backend_origin) & (
+        refs.c.local_instance_id == friends.c.local_instance_id)).where(
+        refs.c.row_id == c.id, friends.c.instance_id == c.peer_instance_id, friends.c.added_by == mail_own.OWN).exists()
+    bodies = select(c.id, c.body, c.subject, c.quiet, c.read_at, c.outside, answer.label("answers"), contact.label("known"), own.label("own")).where(
         c.id.in_(list(selected)))
     for row in conn.execute(bodies):
         item = selected[row.id]
@@ -367,6 +373,8 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
             item["answers"] = row.answers
         if row.subject:
             item["subject"] = row.subject
+        if row.own:
+            item["own"] = True
         if row.outside:
             _outside(conn, row.id, item, dict(json.loads(row.outside), known=bool(row.known)), row.quiet)
         elif row.quiet:
