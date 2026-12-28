@@ -108,6 +108,7 @@ from .poll_loop import (
     restored_platform_from_poll_info,
     restored_session_key_from_poll_info,
 )
+from storage.opencode_owner import native_id, poll_owner
 from .restart_resume import persist as persist_resume_checkpoint
 from .server import (
     OpenCodeDirectoryBootstrapTimeoutError,
@@ -120,6 +121,7 @@ from .server import (
     native_message_id_for_attempt,
     native_part_id_for_attempt,
     other_runtimes_live_records,
+    recorded_generation_process_state,
 )
 from .session import (
     OpenCodeResumeUnavailableError,
@@ -327,7 +329,7 @@ class _OpenCodeSteerState:
 
     @property
     def native_turn_id(self) -> str:
-        return f"opencode:{self.native_session_id}:{id(self.task)}"
+        return native_id(self.native_session_id, getattr(self.generation, "generation_id", None))
 
 
 def _steering_read_boundary(
@@ -2608,10 +2610,11 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             or _task_is_stopping(task)
             or state is None
             or state.task is not task
+            or state.logical_turn_id != target.logical_turn_id
             or state.closing
         ):
             return None
-        return state.native_turn_id
+        return state.native_turn_id or None
 
     async def steer_active_turn(
         self,
@@ -2626,9 +2629,11 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         if task is None or _task_is_stopping(task) or request_session is None or state is None:
             return steer_result(SteerOutcome.NOT_ACTIVE, reason="no_active_native_run", backend=self.name)
 
+        if state.logical_turn_id != target.logical_turn_id or state.logical_turn_id != request.expected_logical_turn_id:
+            return steer_result(SteerOutcome.NOT_ACTIVE, reason="stale_logical_turn", backend=self.name)
         native_session_id, directory, _session_key = request_session
         native_turn_id = state.native_turn_id
-        if native_turn_id != request.expected_native_turn_id:
+        if not native_turn_id or native_turn_id != request.expected_native_turn_id or native_session_id != state.native_session_id:
             return steer_result(SteerOutcome.NOT_ACTIVE, reason="stale_native_turn", backend=self.name)
 
         # Status, prompts, and aborts act on one process's in-memory run state,
@@ -3265,6 +3270,44 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             # not hold the restore lock, and each task still finishes its own.
             await asyncio.wait(abandoned, timeout=2.0)
 
+    async def observe_restart_owner(self, owner: dict, *, stop: bool = False) -> bool:
+        """Read an existing owner only. A person's Stop alone may send an abort."""
+        sid, generation = owner["native"], owner["generation"]
+        if not generation or not self._runtime.adopted:
+            return False
+        poll = await asyncio.to_thread(self.sessions.get_active_poll, sid)
+        if not poll or poll_owner(poll.to_dict()) != owner:
+            return False
+        if _poll_runs_in(poll, await asyncio.to_thread(other_runtimes_live_records)):
+            return False
+        task = self._active_requests.get(owner["base"])
+        if task and not task.done():
+            return False
+        server = self._runtime.generation(generation)
+        directory = owner["directory"]
+        if server is None:
+            state = await asyncio.to_thread(recorded_generation_process_state, generation)
+            if state != "gone":
+                return False
+            # V2 inboxes survive process loss. Never start a server to inspect one.
+            if owner["protocol"] == PROTOCOL_V1:
+                return True
+            server = self._runtime.current()
+            if not server or server.protocol != PROTOCOL_V2:
+                return False
+        else:
+            if server.protocol != owner["protocol"]:
+                return False
+            if stop:
+                await server.abort_session(sid, directory)
+        # The replacement may already be running this session from the shared inbox.
+        status = await server.get_session_status(sid, directory)
+        if status is not None and status.get("type") != "idle":
+            return False
+        if server.protocol == PROTOCOL_V2:
+            return await server.list_pending_inbox_items(sid, directory) == []
+        return server.protocol == PROTOCOL_V1
+
     async def _restore_active_polls(
         self,
         platforms: set[str] | None,
@@ -3331,6 +3374,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     if status and status[0] == "terminal":
                         async with self._session_manager.get_session_lock(poll_info.base_session_id):
                             await self._remove_settled_poll(poll_info, retry=True)
+                        continue
+                    gate = getattr(turns, "gate_opencode_restore", None)
+                    if logical_turn_id and callable(gate) and await gate(poll_owner(poll_info.to_dict()), self):
                         continue
                     binding, can_reattach = await self._acquire_restored_poll_binding(poll_info)
                     server = binding.generation.runtime

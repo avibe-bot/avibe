@@ -690,7 +690,7 @@ def test_runtime_gen_021_a_steer_reaches_the_generation_running_the_turn():
                     expected_native_turn_id=state.native_turn_id,
                     text="also this",
                 ),
-                SimpleNamespace(agent_request=None, runtime_key="base-old"),
+                SimpleNamespace(agent_request=None, runtime_key="base-old", logical_turn_id="turn"),
             )
         finally:
             task.cancel()

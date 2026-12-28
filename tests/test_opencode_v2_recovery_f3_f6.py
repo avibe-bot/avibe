@@ -226,6 +226,16 @@ def _build_restore_harness(
         agent_service=SimpleNamespace(agents={"opencode": agent}, _turn_gates={}),
     )
     if session_turns is not None:
+        # The real restore gate checks the persisted poll in the Turn's own transaction.
+        from pathlib import Path
+        from storage.sessions_service import SQLiteSessionsService
+
+        sqlite = SQLiteSessionsService(Path(session_turns._sqlite_engine().url.database))
+        try:
+            for poll in polls.values():
+                sqlite.upsert_active_poll(poll)
+        finally:
+            sqlite.close()
         controller.session_turns = session_turns
         session_turns.controller._session_id_from_context = (
             lambda ctx: str((ctx.platform_specific or {}).get("agent_session_id") or "") or None

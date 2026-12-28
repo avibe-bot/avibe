@@ -32,7 +32,7 @@ from modules.agents.catalog import AGENT_BACKENDS, display_name_for_backend
 from config.v2_config import V2Config
 from config.v2_sessions import ActivePollInfo, SessionState
 from config.v2_settings import _split_scoped_key
-from storage import assistant_history, loop_writers, message_revisions
+from storage import assistant_history, loop_writers, message_revisions, opencode_owner
 from storage import message_deliveries as delivery_store
 from storage.agent_session_rows import (
     SUPERSEDED_ANCHOR_INFIX,
@@ -1111,6 +1111,9 @@ class SQLiteSessionsService:
             else None
         )
         with self.engine.begin() as conn:
+            encoded_session_id = encode_session_value(native_session_id)
+            if agent_name == "opencode" and opencode_owner.abandoned(conn, encoded_session_id):
+                raise ValueError("Abandoned OpenCode session cannot be reused")
             scope_id = resolve_scope_from_legacy_key(conn, str(scope_key), now=now)
             if scope_id is None:
                 return None
@@ -1120,7 +1123,6 @@ class SQLiteSessionsService:
                 agent_name=agent_name,
                 session_anchor=session_anchor,
             )
-            encoded_session_id = encode_session_value(native_session_id)
             requested_workdir = str(workdir) if workdir is not None else None
             if not row_id:
                 # Same reason as ``ensure_agent_session_id``: the finder's key is
@@ -1155,6 +1157,8 @@ class SQLiteSessionsService:
                     # warning naming session ``None``. Decide it here instead.
                     return None
                 if created:
+                    if agent_name == "opencode" and opencode_owner.abandoned(conn, encoded_session_id):
+                        raise ValueError("Abandoned OpenCode session cannot be reused")
                     return row_id
             values = {
                 "status": "active",
@@ -1202,6 +1206,7 @@ class SQLiteSessionsService:
                     .where(agent_sessions.c.id == row_id)
                     .where(agent_sessions.c.status != "archived")
                     .where(func.coalesce(agent_sessions.c.native_session_id, "") == "")
+                    .where(opencode_owner.reusable(encoded_session_id))
                     .values(**values, native_session_id=encoded_session_id)
                 )
                 if first_bind.rowcount:
@@ -1420,6 +1425,8 @@ class SQLiteSessionsService:
             str(vibe_agent_backend or "") if vibe_agent_backend is not None else None
         )
         with self.engine.begin() as conn:
+            if opencode_owner.abandoned(conn, encoded_session_id):
+                raise ValueError("Abandoned OpenCode session cannot be reused")
             # Never resurrect an archived (terminal) session. ``bind_agent_session_by_id``
             # targets an explicit row, bypassing the ``status != 'archived'`` lookup
             # guards — and a turn that was still finishing when the session was
@@ -1550,6 +1557,7 @@ class SQLiteSessionsService:
                     .where(func.coalesce(agent_sessions.c.native_session_id, "") == "")
                     # Still on the backend we decided against.
                     .where(func.coalesce(agent_sessions.c.agent_backend, "") == current_backend)
+                    .where(opencode_owner.reusable(encoded_session_id))
                     .values(**adopt_values)
                 )
                 if adopted.rowcount:
@@ -1604,6 +1612,7 @@ class SQLiteSessionsService:
                     .where(agent_sessions.c.id == str(session_id))
                     .where(agent_sessions.c.status != "archived")
                     .where(func.coalesce(agent_sessions.c.native_session_id, "") == "")
+                    .where(opencode_owner.reusable(encoded_session_id))
                     .values(**values, native_session_id=encoded_session_id)
                 )
                 if first_bind.rowcount:
@@ -2043,6 +2052,10 @@ class SQLiteSessionsService:
             )
             return bool(result.rowcount)
 
+    def is_abandoned_opencode_session(self, native: str) -> bool:
+        with self.engine.connect() as conn:
+            return opencode_owner.abandoned(conn, native)
+
     def upsert_active_poll(self, poll_info: ActivePollInfo | dict[str, Any]) -> None:
         now = _utc_now_iso()
         data = poll_info.to_dict() if isinstance(poll_info, ActivePollInfo) else dict(poll_info)
@@ -2052,6 +2065,9 @@ class SQLiteSessionsService:
         settings_key = str(data.get("settings_key") or "")
         platform = str(data.get("platform") or "")
         with self.engine.begin() as conn:
+            reserve_write_lock(conn)
+            if opencode_owner.abandoned(conn, record_key):
+                raise ValueError("Abandoned OpenCode session cannot be reused")
             scope_id = resolve_scope_from_legacy_key(
                 conn,
                 f"{platform}::{settings_key}" if platform and "::" not in settings_key else settings_key,
@@ -2145,6 +2161,10 @@ class SQLiteSessionsService:
                         if dedup_key in seen_anchor_rows:
                             continue
                         encoded_session_id = encode_session_value(native_session_id)
+                        if imported_backend == "opencode":
+                            reserve_write_lock(conn)
+                            if opencode_owner.abandoned(conn, encoded_session_id):
+                                continue
                         existing_anchor_row = _find_scope_anchor_row(
                             conn,
                             scope_id=scope_id,
@@ -2498,6 +2518,9 @@ class SQLiteSessionsService:
                 if not isinstance(data, dict):
                     continue
                 record_key = str(opencode_session_id)
+                reserve_write_lock(conn)
+                if opencode_owner.abandoned(conn, record_key):
+                    continue
                 settings_key = str(data.get("settings_key") or "")
                 platform = str(data.get("platform") or "")
                 scope_id = resolve_scope_from_legacy_key(

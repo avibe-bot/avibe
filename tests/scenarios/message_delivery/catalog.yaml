@@ -693,5 +693,26 @@ scenarios:
     test:
       - tests/test_turn_resume_checkpoints.py::test_checkpoint_bounds_a_long_tool_history_before_its_sqlite_write
       - tests/test_turn_resume_checkpoints.py::test_restart_budget_has_one_authoritative_record_after_upgrade
+  - id: MESSAGE-DELIVERY-353
+    name: An unrecognised OpenCode owner waits read-only across restarts and releases the queue when the run and inbox are clear
+    status: covered
+    kind: recovery
+    layer: integration
+    test:
+      - tests/test_opencode_owner_wait.py::test_wait_observes_only_and_resumes_on_empty_inbox_after_restart
+      - tests/test_opencode_owner_wait.py::test_stop_wins_over_read_only_observation_without_waiting_for_it
+      - tests/test_opencode_owner_wait.py::test_lost_generation_does_not_prove_a_shared_v2_inbox_empty
+      - tests/test_opencode_owner_wait.py::test_stop_joins_observer_already_committing_and_preserves_successor
+      - tests/test_opencode_owner_wait.py::test_slow_notice_does_not_block_restore_or_stop
+      - tests/test_opencode_owner_wait.py::test_shutdown_proof_is_generation_specific_and_crash_waits_for_stop
+  - id: MESSAGE-DELIVERY-354
+    name: One Stop isolates unconfirmed OpenCode work, including a legacy poll, so the next prompt runs alone
+    status: covered
+    kind: recovery
+    layer: integration
+    test:
+      - tests/test_opencode_owner_wait.py::test_stop_isolates_pending_work_and_next_prompt_runs_alone
+      - tests/test_opencode_owner_wait.py::test_refused_start_cannot_replay_before_stop
+      - tests/test_opencode_owner_wait.py::test_disable_is_explicit_release_while_refresh_keeps_waiting
 next_priority:
   - MESSAGE-DELIVERY-342

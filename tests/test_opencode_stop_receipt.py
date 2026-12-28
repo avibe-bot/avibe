@@ -381,7 +381,7 @@ class OpenCodeProcessMessageStopReceiptTests(unittest.IsolatedAsyncioTestCase):
                 message = asyncio.create_task(agent.handle_message(request))
                 await asyncio.wait_for(agent._poll_loop.entered.wait(), timeout=5)
                 owner = agent._active_requests["base"]
-                target = SimpleNamespace(agent_request=request)
+                target = SimpleNamespace(agent_request=request, logical_turn_id=agent._steering_states["base"].logical_turn_id)
                 identity = agent.steering_native_turn_id(target)
                 self.assertIsNotNone(identity)
                 for _ in range(2):

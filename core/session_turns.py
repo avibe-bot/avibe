@@ -76,6 +76,7 @@ from core.services.agent_steering import (
     steer_active_turn,
 )
 from storage import message_revisions, messages_service
+from storage import opencode_owner
 from storage import message_deliveries as delivery_store
 from storage import quota_continuations as quota
 from storage import quota_notices
@@ -1076,6 +1077,8 @@ class SessionTurnManager:
         # it before its next pass: that Turn settling (a Stop has no runtime to reach then).
         self._restart_recovery_retries: dict[str, asyncio.Task[None]] = {}
         self._restart_recovery_wakes: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
+        self._owner_observers: dict[str, asyncio.Task] = {}
+        self._owner_notices: set[asyncio.Task] = set()
         self._restart_resume_policy: Any = None
         # The live turn sink per TURN SINK KEY. Each is
         # ``{on_chunk, done_event, turn_token}`` — the turn's stream callback +
@@ -1117,6 +1120,8 @@ class SessionTurnManager:
             turn = delivery_store.get_turn(conn, turn_id)
             if turn is None or turn["state"] not in delivery_store.TURN_OWNER_STATES:
                 delete_in_connection(conn, turn_id)
+                return {}
+            if opencode_owner.waiting(turn):
                 return {}
             if (
                 str(checkpoint.get("session_id") or "") != str(turn["session_id"])
@@ -7378,7 +7383,7 @@ class SessionTurnManager:
 
         with self._sqlite_engine().connect() as conn, _sqlite_read_snapshot(conn):
             turn = delivery_store.get_turn(conn, turn_id)
-            if turn is None or turn["state"] != "starting":
+            if turn is None or turn["state"] != "starting" or opencode_owner.waiting(turn):
                 return None
             if (
                 expected_start_attempt_id is not None
@@ -9246,6 +9251,12 @@ class SessionTurnManager:
                     "defer_queue_resume": False,
                 }
             else:
+                waiting_owner = opencode_owner.waiting(turn)
+                if waiting_owner:
+                    if evidence_kind not in {"opencode_owner_ended", "opencode_owner_abandoned"}:
+                        return _TerminalizeTxResult(result={"changed": False, "defer_queue_resume": True})
+                    if not opencode_owner.release(conn, waiting_owner, isolate=evidence_kind == "opencode_owner_abandoned"):
+                        return _TerminalizeTxResult(result={"changed": False, "defer_queue_resume": True})
                 if outcome not in {"completed", "failed", "canceled", "not_written"}:
                     raise ValueError(f"invalid semantic Turn outcome: {outcome}")
                 session_id = str(turn["session_id"])
@@ -11045,6 +11056,8 @@ class SessionTurnManager:
         with self._sqlite_engine().begin() as conn:
             acquired = _try_reserve_write_lock(conn)
             pending = delivery_store.pending_control_for_turn(conn, logical_turn_id)
+            if opencode_owner.waiting(pending):
+                return False
             if pending is None or pending["state"] != "active" or (note and pending["control_state"] != "pending"):
                 return False
             if (
@@ -11187,6 +11200,7 @@ class SessionTurnManager:
                     turn is None
                     or turn["session_id"] != session_id
                     or turn["state"] != "active"
+                    or opencode_owner.waiting(turn)
                     or delivery_store.pending_control_for_turn(conn, logical_turn_id)
                     is not None
                 ):
@@ -11334,7 +11348,7 @@ class SessionTurnManager:
         with self._sqlite_engine().begin() as conn:
             reserve_write_lock(conn)
             turn = delivery_store.get_turn(conn, logical_turn_id)
-            if turn is None or turn["session_id"] != session_id:
+            if turn is None or turn["session_id"] != session_id or opencode_owner.waiting(turn):
                 return None
             bound = delivery_store.bind_native_start(
                 conn,
@@ -12576,6 +12590,8 @@ class SessionTurnManager:
                 expected_head_id=observation.delivery_id,
                 expected_head_version=observation.delivery_version,
             )
+        if opencode_owner.waiting(turn) or opencode_owner.waiting(predecessor):
+            return False
         if turn is not None and turn["state"] == "starting":
             return await self._start_persisted_turn(
                 str(turn["id"]),
@@ -13180,7 +13196,10 @@ class SessionTurnManager:
                 ):
                     continue
                 target_turn = delivery_store.get_turn(conn, attempt_target)
-                if target_turn is None or (terminal_only and target_turn["state"] != "terminal"):
+                if (
+                    target_turn is None or opencode_owner.waiting(target_turn)
+                    or (terminal_only and target_turn["state"] != "terminal")
+                ):
                     continue
                 seen_attempt_ids.add(attempt_id)
                 if (
@@ -13456,6 +13475,115 @@ class SessionTurnManager:
             projected is not None and projected.logical_turn_id == turn_id and not projected.task.done()
         )
 
+    async def gate_opencode_restore(self, owner: dict, adapter: Any) -> bool:
+        """Claim the wait before the adapter can bind, rewrite or settle a poll."""
+        def claim():
+            with self._sqlite_engine().begin() as conn:
+                if not self._has_durable_schema(conn):
+                    return False, False, None
+                reserve_write_lock(conn)
+                blocked, first = opencode_owner.gate(conn, owner)
+                turn = delivery_store.get_turn(conn, owner["turn"])
+                return blocked, first, turn
+
+        blocked, first, turn = await asyncio.to_thread(claim)
+        if blocked and opencode_owner.waiting(turn):
+            self._watch_opencode_owner(turn, adapter)
+            if first:
+                self._owner_wait_notice(turn, "ownerWaiting")
+        return blocked
+
+    def _owner_wait_notice(self, turn: dict, key: str) -> None:
+        # A slow transport must not hold up other restores or a person's Stop.
+        task = asyncio.create_task(self._report_interrupted_turn(
+            turn["session_id"], "", turn["id"], "opencode",
+            message_key=f"turn.interrupted.{key}", notice_id=f"{key}:{turn['id']}",
+        ))
+        self._owner_notices.add(task)
+        task.add_done_callback(self._owner_notices.discard)
+
+    def _watch_opencode_owner(self, turn: dict, adapter: Any = None) -> None:
+        tid = turn["id"]
+        if self._shutting_down or tid in self._owner_observers:
+            return
+        task = asyncio.create_task(self._observe_opencode_owner(turn, adapter), name=f"owner-wait:{tid}")
+        self._owner_observers[tid] = task
+        task.add_done_callback(lambda _: self._owner_observers.pop(tid, None))
+
+    async def _observe_opencode_owner(self, turn: dict, adapter: Any) -> None:
+        owner = opencode_owner.waiting(turn)
+        while not self._shutting_down:
+            try:
+                if adapter is None:
+                    adapter = self.controller.agent_service.get("opencode")
+                if await adapter.observe_restart_owner(owner):
+                    # Stop may cancel a read, but must never cancel a committed release
+                    # between its terminal transaction and dispatching the successor.
+                    async with self._stop_locks.setdefault(turn["id"], asyncio.Lock()):
+                        result = await self._release_opencode_owner(turn, stopped=False, confirmed=True)
+                    if result["ok"]:
+                        return
+                with self._sqlite_engine().connect() as conn:
+                    if not opencode_owner.waiting(delivery_store.get_turn(conn, turn["id"])):
+                        return
+            except Exception:
+                logger.debug("OpenCode owner still unverified: %s", turn["id"], exc_info=True)
+            await asyncio.sleep(5)
+
+    async def _stop_opencode_owner(self, turn: dict, *, disabled: bool = False) -> dict:
+        tid = turn["id"]
+        async with self._stop_locks.setdefault(tid, asyncio.Lock()):
+            with self._sqlite_engine().connect() as conn:
+                current = delivery_store.get_turn(conn, tid)
+            if not opencode_owner.waiting(current):
+                return {"ok": True, "session_id": turn["session_id"], "status": "stale_released"}
+            observer = self._owner_observers.get(tid)
+            if observer:
+                observer.cancel()
+                await asyncio.gather(observer, return_exceptions=True)
+            if disabled:
+                return await self._release_opencode_owner(current, stopped=True, confirmed=False, disabled=True)
+            try:
+                adapter = self.controller.agent_service.get("opencode")
+                async with asyncio.timeout(2):
+                    confirmed = await adapter.observe_restart_owner(opencode_owner.waiting(current), stop=True)
+            except Exception:
+                confirmed = False
+            result = await self._release_opencode_owner(current, stopped=True, confirmed=confirmed)
+            if not result["ok"] and confirmed:
+                # A poll changed between the read and the commit. Stop still releases it.
+                result = await self._release_opencode_owner(current, stopped=True, confirmed=False)
+            return result
+
+    async def _release_opencode_owner(
+        self, turn: dict, *, stopped: bool, confirmed: bool, disabled: bool = False,
+    ) -> dict:
+        tid, session_id = turn["id"], turn["session_id"]
+        result = await self._terminalize_durable_turn_async(
+            tid, "canceled" if stopped and turn["start_receipt_outcome"] == "accepted" else "failed",
+            settled_by=SETTLED_BY_BACKEND_DISABLED if disabled else (
+                SETTLED_BY_STOPPED if stopped else SETTLED_BY_NO_TERMINAL_RESULT
+            ),
+            evidence_kind="opencode_owner_ended" if confirmed else "opencode_owner_abandoned",
+            expected_start_attempt_id=turn["start_attempt_id"], abandon_unaccepted_start=True,
+        )
+        if not result.get("changed"):
+            with self._sqlite_engine().connect() as conn:
+                latest = delivery_store.get_turn(conn, tid)
+            if latest and latest["state"] == "terminal":
+                return {"ok": True, "session_id": session_id, "status": "stale_released"}
+            return {"ok": False, "session_id": session_id, "code": "stop_failed"}
+        if not confirmed:
+            self._owner_wait_notice(turn, "ownerAbandoned")
+        if disabled:
+            # The backend drain owns the next launch, including re-enable.
+            return {"ok": True, "session_id": session_id, "status": "canceled"}
+        if successor := result.get("successor_turn_id"):
+            await self._start_persisted_turn(successor)
+        elif not result.get("defer_queue_resume"):
+            await self._resume_post_terminal(session_id)
+        return {"ok": True, "session_id": session_id, "status": "canceled"}
+
     async def recover_durable_delivery_state(
         self,
         session_id: str | None = None,
@@ -13495,6 +13623,9 @@ class SessionTurnManager:
                     and latest["state"] in delivery_store.TURN_OWNER_STATES
                     and latest.get("control_receipt_outcome") == "not_active"
                 )
+            if opencode_owner.waiting(latest):
+                self._watch_opencode_owner(latest)
+                continue
             from storage.browser_handover_receipts import reconcile
 
             await asyncio.to_thread(reconcile, turn_id, engine=self._sqlite_engine())
@@ -15076,6 +15207,8 @@ class SessionTurnManager:
 
         self._shutting_down = True
         waiting = [note.task for note in self._early_stops.values() if note.task and not note.task.done()]
+        waiting.extend(self._owner_observers.values())
+        waiting.extend(self._owner_notices)
         for task in waiting:
             task.cancel()
         # Don't abandon a signal already sent. Give its recorder one final
@@ -15367,6 +15500,12 @@ class SessionTurnManager:
         released_restored: set[str] = set()
         for owner in restored_owners:
             owner_id = str(owner["id"])
+            if opencode_owner.waiting(owner):
+                if settled_by == SETTLED_BY_BACKEND_DISABLED:
+                    result = await self._stop_opencode_owner(owner, disabled=True)
+                    if result["ok"]:
+                        released_restored.add(str(owner["session_id"]))
+                continue
             # A restored owner has no live context, so read what the notice needs
             # before terminalizing retires the deliveries it is derived from, as
             # the service-restart report does.
@@ -15817,6 +15956,8 @@ class SessionTurnManager:
                     continue
             else:
                 target.wait_unread = True
+        if opencode_owner.waiting(original):
+            return target
         # Serialize only the probe and signal, never the wait for persistence.
         async with self._stop_locks.setdefault(tid, asyncio.Lock()):
             if note := self._early_stops.get(tid):
@@ -16092,6 +16233,8 @@ class SessionTurnManager:
                 ),
             }
         person_stop = person_stop and reset_turn_id is None and normalized_agent_run_id is None
+        if opencode_owner.waiting(owner) and person_stop:
+            return await self._stop_opencode_owner(owner)
         memory_dead = turn is None or turn.task.done()
         if owner is not None and memory_dead and not normalized_agent_run_id:
             owner_id = str(owner["id"])

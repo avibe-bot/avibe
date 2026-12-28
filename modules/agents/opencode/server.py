@@ -895,7 +895,20 @@ def _disown_ended_start(generation: OpenCodeGeneration) -> None:
     _remove_quietly(generation.record_path)
 
 
-def _remove_stopped_generation_files(generation: OpenCodeGeneration) -> None:
+def _record_stopped(path: Path, active_runs: Iterable[str]) -> None:
+    # Only a generation with outstanding work needs a receipt. Keep it outside
+    # the .json process inventory so a later startup cannot adopt it as a live server.
+    if path.parent != generation_records_dir() or not active_runs:
+        return
+    try:
+        write_atomic(path.with_suffix(".stopped"), json.dumps({"generation_id": path.stem, "stopped": True}))
+    except OSError:
+        logger.warning("Could not persist OpenCode stop evidence for %s", path.stem, exc_info=True)
+
+
+def _remove_stopped_generation_files(generation: OpenCodeGeneration, confirmed: bool) -> None:
+    if confirmed:
+        _record_stopped(generation.record_path, generation.active_run_sessions)
     _remove_quietly(generation.record_path)
     _cleanup_generation_artifacts(generation.generation_id)
     if generation._supersedes is not None:
@@ -911,6 +924,7 @@ async def stop_generation(generation: OpenCodeGeneration) -> None:
 
     await generation.close_http_session()
     process = generation._process
+    confirmed = False
     if generation.process_alive():
         logger.info("Stopping OpenCode generation %s pid=%s", generation.generation_id, generation.pid)
         stopped = await asyncio.to_thread(terminate_pid_tree_sync, generation.pid)
@@ -919,20 +933,25 @@ async def stop_generation(generation: OpenCodeGeneration) -> None:
                 await asyncio.wait_for(process.wait(), timeout=5)
             except asyncio.TimeoutError:
                 pass
+        confirmed = stopped or (process is not None and process.returncode is not None)
         if not stopped and generation.process_alive():
             raise RuntimeError(
                 f"OpenCode generation {generation.generation_id} pid={generation.pid} did not exit"
             )
+    elif process is not None:
+        confirmed = process.returncode is not None
+    else:
+        confirmed = await asyncio.to_thread(generation.process_identity().names_live_process) is False
     get_lock = getattr(generation, "_get_lock", None)
     if callable(get_lock):
         async with get_lock():
             generation._record_removed = True
             _disown(generation.generation_id)
-            await finish_native_operation(asyncio.to_thread(_remove_stopped_generation_files, generation))
+            await finish_native_operation(asyncio.to_thread(_remove_stopped_generation_files, generation, confirmed))
     else:
         generation._record_removed = True
         _disown(generation.generation_id)
-        await finish_native_operation(asyncio.to_thread(_remove_stopped_generation_files, generation))
+        await finish_native_operation(asyncio.to_thread(_remove_stopped_generation_files, generation, confirmed))
 
 
 def _read_json_object(path: Path) -> Optional[Dict[str, Any]]:
@@ -1079,6 +1098,35 @@ def _record_proves_process(info: Mapping[str, Any], *, require_port: bool = True
             return _is_opencode_serve_cmd(command, port)
         return "opencode" in command and "serve" in command
     return has_port and _pid_listens_on(pid, port)
+
+
+def recorded_generation_process_state(generation_id: str) -> str:
+    """Return the durable process proof for one exact generation record."""
+
+    path = generation_records_dir() / f"{generation_id}.json"
+    if path.name != f"{generation_id}.json":
+        return "unknown"
+    try:
+        path.stat()
+    except FileNotFoundError:
+        receipt = _read_json_object(path.with_suffix(".stopped"))
+        if receipt and receipt.get("generation_id") == generation_id and receipt.get("stopped") is True:
+            return "gone"
+        return "absent"
+    info = _read_json_object(path)
+    if info is None:
+        return "unknown"
+    if str(info.get("generation_id") or "") != generation_id:
+        return "unknown"
+    pid = _record_pid(info)
+    if pid is None:
+        return "unknown"
+    alive = _ProcessIdentity.from_record(info, pid).names_live_process()
+    if alive is True:
+        return "live"
+    if alive is False:
+        return "gone"
+    return "unknown"
 
 
 def _string_tuple(value: object) -> tuple[str, ...]:
@@ -1264,6 +1312,7 @@ async def adopt_recorded_generations(*, request_timeout_seconds: int = 60) -> li
             # converted record is written.
             continue
         if not await asyncio.to_thread(_record_proves_process, info):
+            await asyncio.to_thread(_preserve_known_exit, path, info)
             await asyncio.to_thread(forget_record, path)
             continue
         if is_legacy and await asyncio.to_thread(_names_one_of, int(info["pid"]), adopted_processes):
@@ -1349,11 +1398,18 @@ def forget_record(path: Path) -> None:
         _cleanup_generation_artifacts(path.name.removesuffix(".json"))
 
 
+def _preserve_known_exit(path: Path, info: Mapping[str, Any]) -> None:
+    pid = _record_pid(info)
+    if pid is not None and _ProcessIdentity.from_record(info, pid).names_live_process() is False:
+        _record_stopped(path, info.get("active_run_sessions") or ())
+
+
 def forget_dead_records(runtime_ids: Optional[frozenset[str]] = None) -> None:
     """Forget every record of this caller no live process backs, with its overlay."""
 
     for path, info in _recorded_processes(runtime_ids):
         if not _record_proves_process(info, require_port=False):
+            _preserve_known_exit(path, info)
             forget_record(path)
 
 
@@ -1375,9 +1431,13 @@ def stop_recorded_server_sync(path: Path, info: Mapping[str, Any]) -> StopOutcom
     adoption retries it.
     """
 
-    if _record_proves_process(info, require_port=False) and not terminate_pid_tree_sync(int(info["pid"])):
-        logger.warning("Recorded OpenCode server pid=%s survived its stop", info["pid"])
-        return StopOutcome.FAILED
+    if _record_proves_process(info, require_port=False):
+        if not terminate_pid_tree_sync(int(info["pid"])):
+            logger.warning("Recorded OpenCode server pid=%s survived its stop", info["pid"])
+            return StopOutcome.FAILED
+        _record_stopped(path, info.get("active_run_sessions") or ())
+    else:
+        _preserve_known_exit(path, info)
     forget_record(path)
     return StopOutcome.STOPPED
 
@@ -1424,6 +1484,7 @@ def stop_owned_generations_sync() -> None:
             stop_recorded_server_sync(path, info)
         elif not running or terminate_pid_tree_sync(_CHILDREN_HERE[generation_id].pid):
             # This controller's own child, stopped or already exited.
+            _record_stopped(path, info.get("active_run_sessions") or ())
             forget_record(path)
             _disown(generation_id)
         else:
