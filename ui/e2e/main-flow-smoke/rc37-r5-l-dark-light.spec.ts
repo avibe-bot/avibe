@@ -64,7 +64,31 @@ const SEND_SEL =
 function parseRgb(str: string | null): [number, number, number] | null {
   if (!str) return null;
   const m = /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/.exec(str);
-  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+  if (m) return [Number(m[1]), Number(m[2]), Number(m[3])];
+  const ok = /oklab\(\s*([\d.eE+-]+)\s+([\d.eE+-]+)\s+([\d.eE+-]+)/.exec(str);
+  if (ok) {
+    const L = Number(ok[1]);
+    const a = Number(ok[2]);
+    const b = Number(ok[3]);
+    const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+    const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+    const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
+    const l3 = l_ * l_ * l_;
+    const m3 = m_ * m_ * m_;
+    const s3 = s_ * s_ * s_;
+    const lin = [
+      +4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3,
+      -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3,
+      -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3,
+    ];
+    const to8 = (c: number) => {
+      const clamped = Math.max(0, Math.min(1, c));
+      const srgb = clamped <= 0.0031308 ? 12.92 * clamped : 1.055 * Math.pow(clamped, 1 / 2.4) - 0.055;
+      return Math.round(srgb * 255);
+    };
+    return [to8(lin[0]), to8(lin[1]), to8(lin[2])];
+  }
+  return null;
 }
 
 function relLum([r, g, b]: [number, number, number]): number {
@@ -127,8 +151,24 @@ async function auditMutedContrast(page: Page, pageLabel: string): Promise<{ chec
   return page.evaluate((lbl) => {
     const parse = (s: string): [number, number, number, number] | null => {
       const m = /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/.exec(s);
-      if (!m) return null;
-      return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] !== undefined ? Number(m[4]) : 1];
+      if (m) return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] !== undefined ? Number(m[4]) : 1];
+      const ok = /oklab\(\s*([\d.eE+-]+)\s+([\d.eE+-]+)\s+([\d.eE+-]+)(?:\s*\/\s*([\d.eE+-]+))?\s*\)/.exec(s);
+      if (!ok) return null;
+      const L = Number(ok[1]), a = Number(ok[2]), b = Number(ok[3]), alpha = ok[4] !== undefined ? Number(ok[4]) : 1;
+      const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+      const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+      const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
+      const l3 = l_ * l_ * l_, m3 = m_ * m_ * m_, s3 = s_ * s_ * s_;
+      const to8 = (c: number) => {
+        const cl = Math.max(0, Math.min(1, c));
+        return Math.round((cl <= 0.0031308 ? 12.92 * cl : 1.055 * Math.pow(cl, 1 / 2.4) - 0.055) * 255);
+      };
+      return [
+        to8(+4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3),
+        to8(-1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3),
+        to8(-0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3),
+        alpha,
+      ];
     };
     const lum = (r: number, g: number, b: number) => {
       const ch = [r, g, b].map((v) => {
@@ -340,6 +380,16 @@ test('Row 5 Point L (#6843): Dark & Light on 10 pages, measured RGB ladder, fram
       await pSeed.keyboard.type('Seed card and todo for L', { delay: 8 });
       await pSeed.locator(SEND_SEL).last().click();
       await expect(pSeed.locator('[data-end-topic-card]').last()).toBeVisible({ timeout: 30_000 });
+      // Also start a real held partner Turn on seed.top_run_id so [data-topic-running] is genuinely LIVE
+      // in BOTH desktop sidebar (#6862 ring = rgb(14,14,24)) AND phone TopicRow (ring = rgb(16,23,30))!
+      await gotoWithRetry(pSeed, `${origin}/chat/${seed.top_run_id}`, 25_000, issues);
+      await harness.controlPost('/__control/standin-script', {
+        steps: [{ cmd: 'true', hold_after: true }],
+      });
+      await pSeed.locator('[contenteditable="true"]').first().click();
+      await pSeed.keyboard.type('Hold running dot for L ring check', { delay: 8 });
+      await pSeed.locator(SEND_SEL).last().click();
+      await expect(pSeed.locator(`aside [data-flip-id="${seed.top_run_id}"] [data-topic-running]`).first()).toBeVisible({ timeout: 20_000 });
       await pSeed.close().catch(() => {});
       await ctxSeed.close().catch(() => {});
     }
@@ -592,6 +642,7 @@ test('Row 5 Point L (#6843): Dark & Light on 10 pages, measured RGB ladder, fram
     expect(issues.httpErrors, `R5 L (${mode}) HTTP errors: ${JSON.stringify(issues.httpErrors)}`).toEqual([]);
     expect(faults, `R5 L (${mode}) faults:\n${faults.join('\n')}`).toEqual([]);
   } finally {
+    await harness.controlPost('/__control/standin-release-gate', { cmd: null, hold_after: false }).catch(() => {});
     if (faults.length || issues.httpErrors.length || issues.consoleErrors.length || issues.pageErrors.length) {
       await saveDiagnosticBundle(harness, outDir);
     }

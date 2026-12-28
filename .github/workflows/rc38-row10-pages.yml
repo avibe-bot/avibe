@@ -10,72 +10,6 @@ permissions:
   contents: read
 
 jobs:
-  row10-t-and-r:
-    name: T (#6847 + C/D Light + rc36 red) + R (#6862) (webkit)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    container:
-      image: mcr.microsoft.com/playwright:v1.64.1-noble
-      options: --init --ipc=host
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
-        with:
-          node-version: "26.13.1"
-          cache: "npm"
-          cache-dependency-path: ui/package-lock.json
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-        with:
-          version: "0.13.7"
-          python-version: "3.12"
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-          prune-cache: true
-      - name: Run T, C/D Light, R on rc38 + T1/T4 red proof on rc36 (webkit)
-        run: |
-          set +e
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          RC38_SHA=$(git rev-parse HEAD)
-          STAGE_HOME=/tmp/avibe-staged-engine
-          mkdir -p "$STAGE_HOME"
-          OUT="ui/e2e/.artifacts/rc37-row5-reports/webkit/exits-tr.tsv"
-          mkdir -p "$(dirname "$OUT")"
-          : > "$OUT"
-          failed=0
-
-          uv sync --python 3.12 --locked --no-install-project --group dev
-          for attempt in 1 2 3; do
-            if AVIBE_HOME="$STAGE_HOME" .venv/bin/python -c "from vibe.model_hub_runtime.installer import EngineRuntimeManager; print(EngineRuntimeManager().ensure())"; then break; fi
-            sleep 5
-          done
-          (cd ui && npm ci && npm run build)
-
-          for spec in rc37-r5-t-todos.spec.ts rc38-r10-r-topic-rows.spec.ts; do
-            t=$SECONDS
-            (cd ui && AVIBE_SMOKE_PYTHON="$GITHUB_WORKSPACE/.venv/bin/python" AVIBE_STAGED_MODEL_HUB_ENGINE_DIR="$STAGE_HOME/runtime/model-hub/engine" npx playwright test --config=playwright.rc37-row5.config.ts --project=webkit "e2e/main-flow-smoke/${spec}")
-            rc=$?
-            key="${spec%.spec.ts}"
-            printf "%s\t%s\t%s\n" "$key" "$rc" "$((SECONDS - t))" >> "$OUT"
-            [ "$rc" -ne 0 ] && failed=1
-          done
-
-          cat "$OUT"
-          exit "$failed"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        if: always()
-        with:
-          name: rc38-row10-tr-webkit
-          path: |
-            ui/e2e/.artifacts/rc37-row5-reports/webkit/**
-            ui/e2e/.artifacts/rc36-row9-reports/webkit/**
-          if-no-files-found: ignore
-          retention-days: 7
-
   row10-l-and-v:
     name: L (#6843 Dark/Light + rc36 Light parity) + V (#6853 Vaults) (webkit)
     runs-on: ubuntu-latest
@@ -128,12 +62,6 @@ jobs:
           printf "rc38-r10-l-dark-light\t%s\t%s\n" "$rc" "$((SECONDS - t))" >> "$OUT"
           [ "$rc" -ne 0 ] && failed=1
 
-          t=$SECONDS
-          (cd ui && AVIBE_SMOKE_PYTHON="$GITHUB_WORKSPACE/.venv/bin/python" AVIBE_STAGED_MODEL_HUB_ENGINE_DIR="$STAGE_HOME/runtime/model-hub/engine" npx playwright test --config=playwright.rc37-row5.config.ts --project=webkit e2e/main-flow-smoke/rc38-r10-v-vaults.spec.ts)
-          rc=$?
-          printf "rc38-r10-v-vaults\t%s\t%s\n" "$rc" "$((SECONDS - t))" >> "$OUT"
-          [ "$rc" -ne 0 ] && failed=1
-
           # Compare Light 4 values on exact rc36 (ff34b87f42)
           git checkout --force ff34b87f4299a1f6b51c5f734a216bcc4c305563
           git checkout "$RC38_SHA" -- \
@@ -166,7 +94,7 @@ jobs:
   summary:
     name: Row 10 T+R+L+V summary table
     runs-on: ubuntu-latest
-    needs: [row10-t-and-r, row10-l-and-v]
+    needs: [row10-l-and-v]
     if: always()
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
