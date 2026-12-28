@@ -106,6 +106,23 @@ def _live(conn, turn_id, call):
     raise RoomRefused('room_no_live_turn', handle=rooms.address_of(call.session_id))
 
 
+def _keep(conn, sid, agent, text, turn, name, platform):
+    """A word of a Session of a chat app, committed before it is sent (``send_out``). Its display is written once it is there.
+    ``platform``: where its Turn came from, which can also be the page."""
+    from core.message_mirror import _session_row
+    from storage import assistant_history, room_numbers
+
+    session = _session_row(conn, sid)
+    author_id, name = assistant_history.mirror_author(conn, agent, name or session['agent_name'], session['agent_backend'])
+    row = messages_service.append(conn, scope_id=session['scope_id'], session_id=sid, platform=platform, author='agent', author_id=author_id,
+        author_name=name, message_type='assistant', source='agent', text=text,
+        metadata={'author_agent_id': agent, 'author_backend': session['agent_backend'], 'turn_id': turn,
+                  'carried': {'ok': False, 'code': 'room_not_confirmed', 'app': platform}})
+    room_numbers.give(conn, sid, row)
+    row[TO_CARRY] = True
+    return row
+
+
 def _say(conn, sid, person, agent, parsed, native, prepared, parent, turn, name=None):
     """The word of a Session, as a row of the room it is said in."""
     from core.message_mirror import _session_row
@@ -134,23 +151,6 @@ def _say(conn, sid, person, agent, parsed, native, prepared, parent, turn, name=
         row.update(Projection(conn).take(display, sid, row['type']))
     conn.exec_driver_sql('UPDATE agent_sessions SET last_active_at=?, updated_at=? WHERE id=?',
                          (row['created_at'], row['created_at'], sid))
-    return row
-
-
-def _keep(conn, sid, agent, text, turn, name, platform):
-    """A word of a Session of a chat app, committed before it is sent (``send_out``). Its display is written once it is there.
-    ``platform``: where its Turn came from, which can also be the page."""
-    from core.message_mirror import _session_row
-    from storage import assistant_history, room_numbers
-
-    session = _session_row(conn, sid)
-    author_id, name = assistant_history.mirror_author(conn, agent, name or session['agent_name'], session['agent_backend'])
-    row = messages_service.append(conn, scope_id=session['scope_id'], session_id=sid, platform=platform, author='agent', author_id=author_id,
-        author_name=name, message_type='assistant', source='agent', text=text,
-        metadata={'author_agent_id': agent, 'author_backend': session['agent_backend'], 'turn_id': turn,
-                  'carried': {'ok': False, 'code': 'room_not_confirmed', 'app': platform}})
-    room_numbers.give(conn, sid, row)
-    row[TO_CARRY] = True
     return row
 
 
