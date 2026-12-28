@@ -629,6 +629,8 @@ class OpenCodeRuntime:
         self,
         generation_id: str,
         native_session_id: str,
+        *,
+        before_force_stop: Callable[[], Awaitable[bool]] | None = None,
     ) -> bool:
         """Stop one Avibe-owned generation only when this Turn is its sole work."""
 
@@ -639,7 +641,7 @@ class OpenCodeRuntime:
             return state == "gone"
         generation = wrapper.runtime
 
-        def claim_if_exclusive() -> bool:
+        def is_exclusive() -> bool:
             runtime_ids = desktop_caller_provenance()
             desktop_runtime_id = str(generation.desktop_runtime_id or "")
             owned = (
@@ -647,7 +649,7 @@ class OpenCodeRuntime:
                 if desktop_runtime_id
                 else not runtime_ids
             )
-            exclusive = bool(
+            return bool(
                 owned
                 and self._wrappers.get(generation_id) is wrapper
                 and not wrapper.stopped
@@ -664,6 +666,14 @@ class OpenCodeRuntime:
                     and self.holds_activities(generation)
                 )
             )
+
+        if not is_exclusive() or before_force_stop is None:
+            return False
+        if not await before_force_stop():
+            return False
+
+        def claim_if_exclusive() -> bool:
+            exclusive = is_exclusive()
             if exclusive:
                 self._retirement_force_stops.add(generation_id)
             return exclusive

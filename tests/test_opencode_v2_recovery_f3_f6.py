@@ -929,7 +929,20 @@ def test_force_stop_claim_waits_until_native_preflight_is_ready(
                 "binding_is_exclusive",
                 lambda *_args, **_kwargs: next(exclusive),
             )
-        h.runtime.force_stop_exclusive = AsyncMock(return_value=True)
+        async def force_stop_exclusive(
+            generation_id: str,
+            native_session_id: str,
+            *,
+            before_force_stop,
+        ) -> bool:
+            assert generation_id == "ocg_dead_original"
+            assert native_session_id == poll.opencode_session_id
+            assert await before_force_stop()
+            return True
+
+        h.runtime.force_stop_exclusive = AsyncMock(
+            side_effect=force_stop_exclusive
+        )
         before_force_stop = AsyncMock(return_value=True)
         checkpoint = _retirement_identity(
             poll,
@@ -956,11 +969,97 @@ def test_force_stop_claim_waits_until_native_preflight_is_ready(
 
         assert getattr(second.outcome, "value", second.outcome) == "retired"
         before_force_stop.assert_awaited_once()
-        h.runtime.force_stop_exclusive.assert_awaited_once_with(
+        h.runtime.force_stop_exclusive.assert_awaited_once()
+        force_stop_call = h.runtime.force_stop_exclusive.await_args
+        assert force_stop_call.args == (
             "ocg_dead_original",
             poll.opencode_session_id,
         )
+        assert callable(force_stop_call.kwargs["before_force_stop"])
         assert h.sessions.get_active_poll(poll.opencode_session_id) is None
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    ("claim_case", "expected_reason"),
+    [
+        pytest.param(
+            "refused",
+            "force_stop_not_claimed",
+            id="durable-claim-refused",
+        ),
+        pytest.param(
+            "error",
+            "force_stop_claim_failed",
+            id="durable-claim-failed",
+        ),
+    ],
+)
+def test_force_stop_claim_failure_stays_unproven(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    claim_case: str,
+    expected_reason: str,
+) -> None:
+    """MESSAGE-DELIVERY-354: a failed durable claim cannot stop or prove."""
+
+    async def _run() -> None:
+        poll = _make_poll()
+        server = _FakeV1Server(
+            "ocg_dead_original",
+            [],
+            {"type": "busy"},
+        )
+        server.caller_context_binding_path = lambda: str(
+            tmp_path / "caller-context.json"
+        )
+        h = _build_restore_harness(
+            {poll.opencode_session_id: poll},
+            server,
+            monkeypatch,
+        )
+        monkeypatch.setattr(agent_mod, "other_runtimes_live_records", lambda: [])
+        monkeypatch.setattr(
+            agent_mod,
+            "binding_is_exclusive",
+            lambda *_args, **_kwargs: True,
+        )
+
+        async def force_stop_exclusive(
+            _generation_id: str,
+            _native_session_id: str,
+            *,
+            before_force_stop,
+        ) -> bool:
+            assert await before_force_stop() is False
+            return False
+
+        h.runtime.force_stop_exclusive = AsyncMock(
+            side_effect=force_stop_exclusive
+        )
+        before_force_stop = (
+            AsyncMock(return_value=False)
+            if claim_case == "refused"
+            else AsyncMock(side_effect=RuntimeError("database is locked"))
+        )
+        checkpoint = _retirement_identity(
+            poll,
+            h.agent,
+            roundtrip_path=tmp_path / f"force-stop-claim-{claim_case}.sqlite",
+        )
+
+        result = await h.agent.confirm_persisted_restart_owner(
+            checkpoint,
+            allow_force_stop=True,
+            before_force_stop=before_force_stop,
+        )
+
+        assert getattr(result.outcome, "value", result.outcome) == "unknown"
+        assert result.reason == expected_reason
+        before_force_stop.assert_awaited_once()
+        h.runtime.force_stop_exclusive.assert_awaited_once()
+        assert h.sessions.get_active_poll(poll.opencode_session_id) is poll
 
     asyncio.run(_run())
 

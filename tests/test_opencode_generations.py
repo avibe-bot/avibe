@@ -519,6 +519,7 @@ def test_retirement_force_stop_rechecks_full_exclusivity_under_the_stop_lock(
 
     async def scenario():
         runtime = _runtime()
+        before_force_stop = AsyncMock(return_value=True)
         binding = await runtime.acquire(
             OpenCodeLaunchSpec(digest="v1", binary="opencode")
         )
@@ -534,6 +535,7 @@ def test_retirement_force_stop_rechecks_full_exclusivity_under_the_stop_lock(
                 runtime.force_stop_exclusive(
                     generation.generation_id,
                     "oc-target",
+                    before_force_stop=before_force_stop,
                 )
             )
             stop_lock.expected_waiter = stopping
@@ -556,6 +558,7 @@ def test_retirement_force_stop_rechecks_full_exclusivity_under_the_stop_lock(
         exclusive_stopped = await runtime.force_stop_exclusive(
             generation.generation_id,
             "oc-target",
+            before_force_stop=before_force_stop,
         )
         return (
             runtime,
@@ -583,6 +586,71 @@ def test_retirement_force_stop_rechecks_full_exclusivity_under_the_stop_lock(
     assert exclusive_stopped is True
     assert generation not in runtime.generations()
     assert generation in fake_processes.started
+    assert generation in fake_processes.stopped
+
+
+@pytest.mark.parametrize(
+    "blocked_by",
+    [
+        pytest.param("ownership", id="foreign-runtime"),
+        pytest.param("active-run", id="shared-active-run"),
+    ],
+)
+def test_force_stop_does_not_claim_before_runtime_preflight_succeeds(
+    fake_processes,
+    monkeypatch,
+    blocked_by: str,
+) -> None:
+    """MESSAGE-DELIVERY-354: runtime ownership and work checks precede claim."""
+
+    monkeypatch.setattr(
+        client_manager,
+        "desktop_caller_provenance",
+        lambda: frozenset({"runtime-owner"}),
+    )
+
+    async def scenario():
+        runtime = _runtime()
+        binding = await runtime.acquire(
+            OpenCodeLaunchSpec(digest="v1", binary="opencode")
+        )
+        generation = binding.generation.runtime
+        generation.desktop_runtime_id = (
+            "runtime-other" if blocked_by == "ownership" else "runtime-owner"
+        )
+        await binding.release()
+        await generation.mark_run_active("oc-target")
+        if blocked_by == "active-run":
+            await generation.mark_run_active("oc-shared")
+        before_force_stop = AsyncMock(return_value=True)
+
+        blocked = await runtime.force_stop_exclusive(
+            generation.generation_id,
+            "oc-target",
+            before_force_stop=before_force_stop,
+        )
+
+        assert blocked is False
+        before_force_stop.assert_not_awaited()
+        assert generation in runtime.generations()
+        assert generation not in fake_processes.stopped
+
+        if blocked_by == "ownership":
+            generation.desktop_runtime_id = "runtime-owner"
+        else:
+            await generation.mark_run_inactive("oc-shared")
+        stopped = await runtime.force_stop_exclusive(
+            generation.generation_id,
+            "oc-target",
+            before_force_stop=before_force_stop,
+        )
+        return generation, stopped, before_force_stop
+
+    generation, stopped, before_force_stop = asyncio.run(scenario())
+
+    assert stopped is True
+    before_force_stop.assert_awaited_once()
+    assert generation not in fake_processes.alive
     assert generation in fake_processes.stopped
 
 
@@ -643,6 +711,7 @@ def test_retirement_stop_claim_prevents_reusing_the_generation(
 
     async def scenario():
         runtime = _runtime()
+        before_force_stop = AsyncMock(return_value=True)
         spec = OpenCodeLaunchSpec(digest="v1", binary="opencode")
         binding = await runtime.acquire(spec)
         original = binding.generation.runtime
@@ -654,6 +723,7 @@ def test_retirement_stop_claim_prevents_reusing_the_generation(
             runtime.force_stop_exclusive(
                 original.generation_id,
                 "oc-target",
+                before_force_stop=before_force_stop,
             )
         )
         await asyncio.wait_for(stop_started.wait(), timeout=1)

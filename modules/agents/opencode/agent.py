@@ -2926,28 +2926,43 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     RestartOwnerRetireOutcome.UNKNOWN,
                     reason="force_stop_claim_missing",
                 )
-            try:
-                force_stop_claimed = await before_force_stop()
-            except Exception as exc:
-                return retire_result(
-                    RestartOwnerRetireOutcome.UNKNOWN,
-                    reason="force_stop_claim_failed",
-                    error_type=type(exc).__name__,
-                )
-            if not force_stop_claimed:
-                return retire_result(
-                    RestartOwnerRetireOutcome.UNKNOWN,
-                    reason="force_stop_not_claimed",
-                )
+            force_stop_claimed = False
+            force_stop_claim_called = False
+            force_stop_claim_error: Exception | None = None
+
+            async def claim_force_stop() -> bool:
+                nonlocal force_stop_claim_called
+                nonlocal force_stop_claim_error
+                nonlocal force_stop_claimed
+                force_stop_claim_called = True
+                try:
+                    force_stop_claimed = bool(await before_force_stop())
+                except Exception as exc:
+                    force_stop_claim_error = exc
+                    return False
+                return force_stop_claimed
+
             stopped = await self._runtime.force_stop_exclusive(
                 generation_id,
                 native_session_id,
+                before_force_stop=claim_force_stop,
             )
             if not stopped:
+                if force_stop_claim_error is not None:
+                    return retire_result(
+                        RestartOwnerRetireOutcome.UNKNOWN,
+                        reason="force_stop_claim_failed",
+                        error_type=type(force_stop_claim_error).__name__,
+                    )
+                if force_stop_claim_called and not force_stop_claimed:
+                    return retire_result(
+                        RestartOwnerRetireOutcome.UNKNOWN,
+                        reason="force_stop_not_claimed",
+                    )
                 return retire_result(
                     RestartOwnerRetireOutcome.UNKNOWN,
                     reason="generation_not_exclusive_or_stop_failed",
-                    force_stop_attempted=True,
+                    force_stop_attempted=force_stop_claimed,
                 )
             server = None
         if server is not None:
