@@ -310,7 +310,7 @@ def test_it_is_quick(door):
 
 
 #: What a partner may ask of the page: it lets nobody write to anybody who could not before, and sends nothing.
-NOT_HIS_ALONE = {"letters/fetch", "friends/block", "friends/withdraw", "friends/remove", "friends/find", "friends/edit", "mailboxes/close"}
+NOT_HIS_ALONE = {"threads/seen", "letters/fetch", "friends/block", "friends/withdraw", "friends/remove", "friends/find", "friends/edit", "mailboxes/close"}
 
 
 def test_every_act_of_the_mail_pages_is_one_or_the_other():
