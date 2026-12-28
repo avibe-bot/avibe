@@ -472,6 +472,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       unread_counts: Record<string, number>;
       unread_by_session?: Record<string, number>;
       category_by_session?: Record<string, 'bot' | 'session'>;
+      marked_unread?: string[];
     }> => {
       const seenRevisions = opts?.seenRevisions?.slice(0, MAX_SEEN_REVISIONS_PER_REQUEST);
       const body: Record<string, unknown> =
@@ -491,6 +492,21 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         opts?.handleError !== undefined ? { handleError: opts.handleError } : undefined,
       );
     },
+    markSessionUnread: (
+      sessionId: string,
+      opts?: { handleError?: boolean },
+    ): Promise<{
+      updated?: number;
+      unread_counts?: Record<string, number>;
+      unread_by_session?: Record<string, number>;
+      category_by_session?: Record<string, 'bot' | 'session'>;
+      marked_unread?: string[];
+    }> =>
+      postJson(
+        `/api/sessions/${encodeURIComponent(sessionId)}/mark-unread`,
+        {},
+        opts?.handleError !== undefined ? { handleError: opts.handleError } : undefined,
+      ),
     cancelSession: async (sessionId: string): Promise<{
       ok: boolean;
       status?: string;

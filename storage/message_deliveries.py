@@ -811,7 +811,8 @@ def _unconfirmed_input_payload(row: dict[str, Any]) -> dict[str, Any] | None:
     events = _history(row["delivery_history_json"])["events"]
     last = events[-1] if events else None
     if isinstance(last, dict) and last.get("web_unsent") is True and is_web_composer_input(row):
-        return {**delivery_payload(row), "unconfirmed": True, "unsent": True}
+        reason = last.get("unsent_reason")
+        return {**delivery_payload(row), "unconfirmed": True, "unsent": True, **({"unsent_reason": reason} if isinstance(reason, str) and reason else {})}
     if not isinstance(last, dict) or (last.get("kind"), last.get("outcome")) not in (
         ("steer", STEER_UNCONFIRMED), ("start", START_UNCONFIRMED),
     ):
@@ -1546,7 +1547,10 @@ def cas_delivery(
             } or history_event.get("outcome") in ("invalid_input", "refused")
             replayed = retryable_composer_rejection(history_event) and last_history_event(current).get("kind") == "web_replay"
             if (unsent or refused or replayed) and is_web_composer_input(current):
-                history_event = {**history_event, "web_unsent": True}
+                receipt = history_event.get("receipt") if isinstance(history_event.get("receipt"), dict) else {}
+                denials = receipt.get("denials") or (receipt.get("details") if isinstance(receipt.get("details"), dict) else {}).get("denials")
+                cause = getattr(history_event.get("reason") or (denials.get(delivery_id) if isinstance(denials, dict) else None), "unsent_reason", None)
+                history_event = {**history_event, "web_unsent": True, **({"unsent_reason": cause} if cause else {})}
         next_values["delivery_history_json"] = _append_history_value(
             current.get("delivery_history_json"),
             history_event,

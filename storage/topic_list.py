@@ -248,7 +248,7 @@ def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), plac
         c.scope_id.is_(None) if place == "root" else c.scope_id == access.project_scope_id(place)
     )
     keys = defaultdict(list)
-    counts = messages_service.unread_counts_by_session(conn, platform="avibe", topics=access.manages(context))
+    counts = messages_service.unread_counts_by_session(conn, platform="avibe", include_marks=True, topics=access.manages(context))
     unread_projects = {}
     totals = defaultdict(int)
     stamps = {}
@@ -417,7 +417,7 @@ def read_row(conn: Connection, context: AuthorizationContext, sid: str) -> dict:
     place = placement(conn, context, sid)
     if place is None:
         raise ListError(404, "not_found")
-    counts = messages_service.unread_counts_by_session(conn, platform="avibe", only_session=sid, topics=access.manages(context))
+    counts = messages_service.unread_counts_by_session(conn, platform="avibe", include_marks=True, only_session=sid, topics=access.manages(context))
     return {"row": _rows(conn, [sid], counts, context, {sid: place.sorted_at})[sid]}
 
 

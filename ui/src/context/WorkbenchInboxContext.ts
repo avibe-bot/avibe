@@ -25,6 +25,9 @@ export interface InboxState {
   /** Server-classified category per Session (permanent Bot Sessions and partner
    *  topics both carry `bot`). Missing entries fall back to the live Bot roster. */
   categoryBySession?: Record<string, InboxCategory>;
+  /** Sessions explicitly marked unread by the reader (only when no real message
+   *  in them is unread). */
+  markedUnread?: ReadonlySet<string>;
   /** A whole-account unread snapshot has applied. Missing means unknown. */
   unreadLoaded?: boolean;
   /** Sum of ``unreadBySession`` — the Inbox nav badge. */
@@ -55,6 +58,9 @@ export interface InboxState {
     untilMessageId?: string,
     seenRevisions?: readonly ShownRevisionEntry[],
   ) => Promise<boolean>;
+  /** Optimistically marks a read conversation unread (count >= 1) and writes to the
+   *  server, or drops it from an active 6 s mark-all-read hold without a write. */
+  markUnread?: (sessionId: string) => Promise<boolean>;
   /** Optimistically marks every unread conversation read, holds the writes for
    *  6 s with an Undo toast, and commits when the toast leaves or on navigation. */
   markAllRead: () => void;
@@ -84,6 +90,7 @@ export interface WorkbenchInboxActions {
     untilMessageId?: string,
     seenRevisions?: readonly ShownRevisionEntry[],
   ) => Promise<boolean>;
+  markUnread?: (sessionId: string) => Promise<boolean>;
   markAllRead: () => void;
   commitMarkAllRead: () => void;
   activateFeed: () => () => void;
@@ -98,9 +105,12 @@ export interface WorkbenchInboxTrackedStore {
   update: (next: InboxState) => void;
 }
 
+const EMPTY_MARKED_UNREAD: ReadonlySet<string> = new Set();
+
 const INITIAL_INBOX_STATE: InboxState = {
   inboxSessions: [],
   unreadBySession: {},
+  markedUnread: EMPTY_MARKED_UNREAD,
   unreadLoaded: false,
   totalUnread: 0,
   unreadSessions: 0,
@@ -112,6 +122,7 @@ const INITIAL_INBOX_STATE: InboxState = {
   refresh: async () => undefined,
   loadMore: async () => undefined,
   markRead: async () => false,
+  markUnread: async () => false,
   markAllRead: () => undefined,
   commitMarkAllRead: () => undefined,
   activateFeed: () => () => undefined,
@@ -143,7 +154,7 @@ export function createWorkbenchInboxTrackedStore(
 
 export const WorkbenchInboxStoreContext = createContext<WorkbenchInboxTrackedStore | null>(null);
 
-const ACTION_KEYS = new Set<PropertyKey>(['refresh', 'loadMore', 'markRead', 'markAllRead', 'commitMarkAllRead', 'activateFeed']);
+const ACTION_KEYS = new Set<PropertyKey>(['refresh', 'loadMore', 'markRead', 'markUnread', 'markAllRead', 'commitMarkAllRead', 'activateFeed']);
 
 interface TrackedInboxRenderPass {
   proxy: InboxState;
@@ -206,6 +217,15 @@ function hasTrackedInboxDiff(
       if (unreadSessionId === null) continue;
       if (unreadSessionId !== undefined) {
         if ((fromSnapshot.unreadBySession[unreadSessionId] ?? 0) !== (toSnapshot.unreadBySession[unreadSessionId] ?? 0)) {
+          return true;
+        }
+        continue;
+      }
+    }
+    if (key === 'markedUnread') {
+      if (unreadSessionId === null) continue;
+      if (unreadSessionId !== undefined) {
+        if (Boolean(fromSnapshot.markedUnread?.has(unreadSessionId)) !== Boolean(toSnapshot.markedUnread?.has(unreadSessionId))) {
           return true;
         }
         continue;

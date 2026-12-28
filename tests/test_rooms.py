@@ -741,7 +741,7 @@ def test_the_partner_is_asked_for_a_title_until_somebody_gave_one(talk):  # noqa
     send(owner, sid, 'Second', 'two')
     # The list shows its first words meanwhile. They are not offered as a title.
     assert owner('GET', f'/api/sessions/{sid}').get_json()['title'] == 'How does it work?'
-    hint = f"[No title yet. Once the subject is clear: vibe topic title {sid} 'short title']"
+    hint = f"[No title yet. Once the subject is clear: vibe topic title {sid} 'short title' --if-untitled]"
     for wake in wakes[:2]:
         assert header(sid, wake) == [f'[Topic {sid}]', hint, 'words']
     chosen = create(owner, 'main')

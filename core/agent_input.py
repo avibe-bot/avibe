@@ -194,6 +194,7 @@ HARNESS_SOURCE_FIELDS = (
     "failed_message_number",
     "failed_message_target",
     "failed_message_words",
+    "old_command",
 )
 #: ``source_actor`` of a failure notice: ``<run>:notice:<status>`` (``core.scheduled_tasks``).
 _NOTICE_ACTOR_MARKER = ":notice:"
@@ -697,7 +698,8 @@ class RoomInputEntry:
 
 
 def topic_title_hint(address: str) -> str:
-    return f"No title yet. Once the subject is clear: vibe topic title {address} 'short title'"
+    # The option keeps a title the user has given since. Who still sees the line without it is told once more.
+    return f"No title yet. Once the subject is clear: vibe topic title {address} 'short title' --if-untitled"
 
 
 def resolve_room_input(

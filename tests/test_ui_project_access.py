@@ -279,6 +279,16 @@ def test_mark_read_badge_change_schedules_best_effort_owner_reconciliation(
     assert calls[0][1] is not None
     assert calls[0][1].subject == "user-viewer-alice@example.com"
 
+    def mark(sid):
+        return client.post(f'/api/sessions/{sid}/mark-unread', base_url=REMOTE_ORIGIN, environ_base=REMOTE_PEER,
+                           headers=csrf_headers(client, REMOTE_ORIGIN))
+
+    assert mark(ids['session_b']).status_code == 404
+    marked = mark(ids['session_a']).get_json()
+    assert marked['marked_unread'] == [ids['session_a']]
+    assert marked['unread_counts'] == {f"avibe::project::{ids['project_a']}": 1}
+    assert _get(client, '/api/inbox').get_json()['marked_unread'] == [ids['session_a']]
+
 
 @pytest.mark.asyncio
 async def test_mark_read_publishes_with_unscoped_unread_session(monkeypatch, tmp_path) -> None:

@@ -121,7 +121,8 @@ def _publish(path: Path, record: dict) -> None:
 
 def current_home_record(home: Path | None = None) -> dict | None:
     """A validated snapshot belonging to this physical home, not its source copy."""
-    physical = _home(home, physical=True)
+    pinned = paths.pinned_service_home() if home is None and os.environ.get(paths.AVIBE_HOME_ENV) else None
+    physical = _home(home, physical=True, resolved=pinned)
     try:
         record = _load(physical / _RECORD)
     except FileNotFoundError:

@@ -954,13 +954,15 @@ def test_managed_watch_service_does_not_enqueue_after_service_lease_loss(tmp_pat
     )
     service._running = True
     service._requires_service_lease = True
-    owner_checks = iter([True, False])
+    owned = True
     monkeypatch.setattr(
         "core.watches.runtime.current_process_owns_service_instance",
-        lambda: next(owner_checks),
+        lambda *, cached=False: owned,
     )
 
     async def fake_run_cycle(*args, **kwargs):
+        nonlocal owned
+        owned = False
         return _CycleResult(exit_code=0, stdout="waiter output", stderr="", timed_out=False)
 
     monkeypatch.setattr(service, "_run_cycle", fake_run_cycle)
@@ -1269,7 +1271,7 @@ def test_managed_watch_service_lease_loss_terminates_running_waiter(tmp_path: Pa
     )
     service._requires_service_lease = True
     owner_state = {"owns": True}
-    monkeypatch.setattr("core.watches.runtime.current_process_owns_service_instance", lambda: owner_state["owns"])
+    monkeypatch.setattr("core.watches.runtime.current_process_owns_service_instance", lambda *, cached=False: owner_state["owns"])
 
     async def _run() -> tuple[int, int | None]:
         await _start_watch_service(service)

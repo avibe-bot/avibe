@@ -596,7 +596,7 @@ export const VaultApprovalCard: React.FC<{
       } else {
         // This click is the approval gesture, so it opens the sandbox authorization window before
         // any await; the sandbox then confirms in that window without a second launcher card.
-        const authorizationWindow = openVaultAuthorizationWindow();
+        const authorizationWindow = openVaultAuthorizationWindow('approve_release');
         try {
           // Protected members — ONE batch of signed, value-free agent-delivery contexts covers the
           // whole selector, issued while the card was open; the sandbox then releases every DEK
@@ -662,7 +662,7 @@ export const VaultApprovalCard: React.FC<{
           throw new Error(t('vaults.approval.errors.failed'));
         }
         // Open the sandbox authorization window from this click, before any await (see approveAccess).
-        const authorizationWindow = openVaultAuthorizationWindow();
+        const authorizationWindow = openVaultAuthorizationWindow('sign');
         let sig: SignatureResult;
         try {
           sig = await vault.signProtectedRequest(material, signingContext, scheme as VaultSandboxSignScheme, operationContext, authorizationWindow?.id);

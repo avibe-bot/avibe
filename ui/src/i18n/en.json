@@ -5270,6 +5270,7 @@
       "markAllRead": "Mark all read",
       "allMarkedRead": "All marked read",
       "markRead": "Mark read",
+      "markUnread": "Mark unread",
       "swipeRead": "Read",
       "viewAll": "Open full inbox",
       "filterLabel": "Show",
@@ -7815,6 +7816,9 @@
         "status": "Delivery not confirmed",
         "unsent": "Not sent",
         "unsentReason": "Not sent: {{reason}}",
+        "reasons": {
+          "sender_access_lost": "its sender may no longer write here."
+        },
         "sendAgain": "Send again",
         "remove": "Remove"
       },

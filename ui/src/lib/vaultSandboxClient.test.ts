@@ -3,7 +3,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { VaultSandboxClient, authorizationWindowFeatures, openVaultAuthorizationWindow, resetVaultSandboxClient } from './vaultSandboxClient';
-import { stubBlankPopup, stubReleaseFetch } from './__fixtures__/vaultSandboxTransport';
+import { sandboxMessage, stubBlankPopup, stubReleaseFetch } from './__fixtures__/vaultSandboxTransport';
+import { VAULT_SANDBOX_EXPECTED_BUILD_HASH, VAULT_SANDBOX_ORIGIN, VAULT_SANDBOX_VERSION } from './vaultSandboxManifest';
 import type { VaultConfirmSurface } from './vaultConfirmSurface';
 import type { PolicyDowngradeContext } from './vaultSigningPolicy';
 import vectors from './__fixtures__/policy-downgrade-wire-vectors.json';
@@ -466,7 +467,11 @@ describe('VaultSandboxClient in a desktop shell that runs passkey steps', () => 
     const unlockDiagCalls = () => page.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/passkey-diagnostics');
     await page.step('seal', failure('passkey_cancelled'), {}, undefined, attempt);
     expect(handoffCalls()).toHaveLength(0);
-    expect(unlockDiagCalls()).toHaveLength(0);
+    expect(unlockDiagCalls()).toHaveLength(1);
+    expect(JSON.parse(String(unlockDiagCalls()[0][1]?.body))).toMatchObject({
+      flow: 'seal',
+      outcome_code: 'passkey_cancelled',
+    });
     await page.step('seal', failure('passkey_cancelled'), {}, undefined, attempt);
     await expect(attempt()).rejects.toMatchObject({ code: 'sandbox_browser_required' });
     expect(handoffCalls()).toHaveLength(1);
@@ -476,29 +481,110 @@ describe('VaultSandboxClient in a desktop shell that runs passkey steps', () => 
         body: JSON.stringify({ operation: 'static_seal', stage: 'reply', code: 'passkey_cancelled' }),
       }),
     ]);
-    expect(unlockDiagCalls()).toHaveLength(0);
+    expect(unlockDiagCalls()).toHaveLength(2);
   });
 
-  it('reports passkey_cancelled only on unlock and reports other unlock failures on all protected ops (not setup)', async () => {
+  it('reports popup and passkey failures with accurate flow on all protected ops (not setup or replacement create)', async () => {
     const webPage = await freshPage('browser');
-    await webPage.step('unlock', failure('passkey_cancelled'));
-    await webPage.step('approveRelease', failure('passkey_cancelled'));
-    await webPage.step('sign', failure('passkey_cancelled'));
-    await webPage.step('approveRelease', failure('passkey_prf_mismatch'));
+    const cases: Array<[string, string, string]> = [
+      ['unlock', 'passkey_cancelled', 'unlock'],
+      ['approveRelease', 'approve_release_failed', 'approve_release'],
+      ['approveRelease', 'passkey_cancelled', 'approve_release'],
+      ['reveal', 'reveal_failed', 'reveal'],
+      ['sign', 'sign_failed', 'sign'],
+      ['sign', 'authorization_failed', 'sign'],
+      ['seal', 'seal_failed', 'seal'],
+      ['sealHdWallet', 'authorization_window_closed', 'hd_wallet'],
+      ['authorizeSigningPolicyDowngrade', 'policy_authorization_failed', 'policy'],
+      ['authorizeStandardReveal', 'standard_reveal_authorization_failed', 'standard_reveal'],
+      ['authorizeStandardUpgrade', 'standard_upgrade_authorization_failed', 'standard_upgrade'],
+      ['authorizeStandardUpgradeKey', 'authorization_cancelled', 'standard_upgrade'],
+      ['verifyStandardUpgradeKey', 'authorization_window_timeout', 'standard_upgrade'],
+      ['authorizePasskeyRotate', 'passkey_rotate_failed', 'passkey_change'],
+      ['verifyReplacementPasskey', 'passkey_prf_mismatch', 'passkey_change'],
+    ];
+    for (const [op, code] of cases) {
+      await webPage.step(op, failure(code));
+    }
     await webPage.step('setup', failure('passkey_cancelled'));
     await webPage.step('setup', failure('passkey_prf_unavailable'));
+    await webPage.step('createReplacementPasskey', failure('passkey_cancelled'));
+    await webPage.step('createReplacementPasskey', failure('passkey_rotate_failed'));
+
     const webDiagCalls = webPage.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/passkey-diagnostics');
-    expect(webDiagCalls).toHaveLength(2);
-    expect(JSON.parse(String(webDiagCalls[0][1]?.body))).toMatchObject({
-      outcome_code: 'passkey_cancelled',
-      source_surface: 'web',
-      os_version: 'unknown',
+    expect(webDiagCalls).toHaveLength(cases.length);
+    for (const [index, [, code, flow]] of cases.entries()) {
+      expect(JSON.parse(String(webDiagCalls[index][1]?.body))).toMatchObject({
+        flow,
+        outcome_code: code,
+        source_surface: 'web',
+      });
+    }
+  });
+
+  it('parses and forwards closed WebAuthn diagnostics from JSON-RPC sandbox errors while stripping unknown keys', async () => {
+    const webPage = await freshPage('browser');
+    stubReleaseFetch();
+    const build = { buildHash: VAULT_SANDBOX_EXPECTED_BUILD_HASH, sandboxVersion: VAULT_SANDBOX_VERSION };
+    const ready = {
+      channel: 'avibe.vault.crypto',
+      version: 2,
+      type: 'ready',
+      build,
+      capabilities: { operations: ['status', 'setup', 'unlock', 'lock', 'seal', 'reveal', 'sign', 'approveRelease'] },
+    };
+    const accepted = { accepted: true, channel: 'avibe.vault.crypto', version: 2, sandboxOrigin: VAULT_SANDBOX_ORIGIN, build };
+    const clientPromise = webPage.client.VaultSandboxClient.create();
+    await vi.waitFor(() => expect(document.querySelectorAll('iframe').length).toBeGreaterThanOrEqual(2));
+    const iframes = document.querySelectorAll('iframe');
+    const iframe = iframes[iframes.length - 1] as HTMLIFrameElement;
+    vi.spyOn(iframe.contentWindow!, 'postMessage').mockImplementation((message) => {
+      if (message.op === 'handshake') {
+        queueMicrotask(() => sandboxMessage(iframe, {
+          channel: 'avibe.vault.crypto', version: 2, id: message.id, ok: true, result: accepted,
+        }));
+      } else if (message.op === 'approveRelease') {
+        queueMicrotask(() => sandboxMessage(iframe, {
+          channel: 'avibe.vault.crypto',
+          version: 2,
+          id: message.id,
+          ok: false,
+          error: {
+            code: 'passkey_prf_mismatch',
+            message: 'PRF output mismatch',
+            diagnostics: {
+              auth_flags: { up: true, uv: true, be: true, bs: true, extra: 'ignored' },
+              factor_match: 'matched',
+              copy_index: 1,
+              prf_output: 'deadbeef',
+            },
+          },
+        }));
+      }
     });
-    expect(JSON.parse(String(webDiagCalls[1][1]?.body))).toMatchObject({
+    sandboxMessage(iframe, ready);
+    const liveClient = await clientPromise;
+    const req = liveClient.approveRelease({ items: [] });
+    await expect(req).rejects.toMatchObject({
+      code: 'passkey_prf_mismatch',
+      diagnostics: {
+        auth_flags: { up: true, uv: true, be: true, bs: true },
+        factor_match: 'matched',
+        copy_index: 1,
+      },
+    });
+    const diagCalls = webPage.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/passkey-diagnostics');
+    expect(diagCalls).toHaveLength(1);
+    const body = JSON.parse(String(diagCalls[0][1]?.body));
+    expect(body).toMatchObject({
+      flow: 'approve_release',
       outcome_code: 'passkey_prf_mismatch',
-      source_surface: 'web',
-      os_version: 'unknown',
+      auth_flags: { up: true, uv: true, be: true, bs: true },
+      factor_match: 'matched',
+      copy_index: 1,
     });
+    expect(body).not.toHaveProperty('prf_output');
+    liveClient.destroy();
   });
 
   it.each(['browser', 'desktop'] as const)('does not report failures from %s', async (shell) => {
@@ -522,18 +608,41 @@ describe('VaultSandboxClient in a desktop shell that runs passkey steps', () => 
     expect(page.diagnostics).toHaveBeenCalledTimes(1);
   });
 
-  it('reports a refused approval window and does not dispatch an approval request', async () => {
+  it('reports a refused approval window to both diagnostics and desktop handoff without dispatching an approval request', async () => {
     const page = await freshPage('in-app');
     stubReleaseFetch();
     vi.spyOn(window, 'open').mockReturnValue(null);
     expect(page.client.openVaultAuthorizationWindow()).toBeNull();
     expect(page.postMessage).not.toHaveBeenCalled();
-    expect(page.diagnostics).toHaveBeenCalledExactlyOnceWith(
+    const handoffCalls = page.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/desktop-passkey-handoff');
+    const diagCalls = page.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/passkey-diagnostics');
+    expect(handoffCalls).toHaveLength(1);
+    expect(handoffCalls[0]).toEqual([
       '/api/vault/desktop-passkey-handoff',
       expect.objectContaining({
         body: JSON.stringify({ operation: 'approval', stage: 'window_open', code: 'authorization_popup_blocked' }),
       }),
-    );
+    ]);
+    expect(diagCalls).toHaveLength(1);
+    expect(JSON.parse(String(diagCalls[0][1]?.body))).toMatchObject({
+      flow: 'approval',
+      outcome_code: 'authorization_popup_blocked',
+    });
+  });
+
+  it('reports a blocked authorization window on web with an explicit flow and no desktop handoff', async () => {
+    const webPage = await freshPage('browser');
+    stubReleaseFetch();
+    vi.spyOn(window, 'open').mockReturnValue(null);
+    expect(webPage.client.openVaultAuthorizationWindow('reveal')).toBeNull();
+    expect(webPage.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/desktop-passkey-handoff')).toHaveLength(0);
+    const webDiagCalls = webPage.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/passkey-diagnostics');
+    expect(webDiagCalls).toHaveLength(1);
+    expect(JSON.parse(String(webDiagCalls[0][1]?.body))).toMatchObject({
+      flow: 'reveal',
+      outcome_code: 'authorization_popup_blocked',
+      source_surface: 'web',
+    });
   });
 
   // The protected seed-phrase window reports a refused passkey as its own cancel, so there that

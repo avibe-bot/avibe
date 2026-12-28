@@ -349,8 +349,7 @@ def test_complete_registered_api_management_inventory():
     # + 1 Owner-only Vault passkey unlock diagnostic ingress (POST /api/vault/passkey-diagnostics).
     # + 1 Member reaction on a message of a chat he may write in.
     # + 1 Scoped empty-topic silent discard (DELETE /api/sessions/{session_id}/empty).
-    # + 1 Topic list search (GET /api/topic-list/search).
-    assert len(endpoints) == 531
+    assert len(endpoints) == 532
     assert ("DELETE", "/api/sessions/{session_id}/empty") in endpoints
     assert http_authorization_policy("DELETE", "/api/sessions/ses_test/empty").minimum_role == "member"
     assert ("GET", "/api/topic-list/search") in endpoints
@@ -516,6 +515,7 @@ def test_complete_registered_api_management_inventory():
     baseline_read_roles.pop("POST /api/vault/authz/factors/webauthn", None)
     baseline_read_roles.pop("POST /api/vault/authz/factors/webauthn/options", None)
     baseline_read_roles.update({
+        "POST /api/sessions/example/mark-unread": "viewer",
         "GET /api/bots": "viewer",
         "GET /api/bots/example/avatar": "viewer",
         "GET /api/bots/example/card": "viewer",

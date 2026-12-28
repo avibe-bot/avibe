@@ -1394,7 +1394,7 @@ export const VaultsPage: React.FC = () => {
     let authorizationWindow: VaultAuthorizationWindow | null = null;
     setStandardUpgrade((prev) => (prev ? { ...prev, busy: true, error: null } : prev));
     try {
-      authorizationWindow = openVaultAuthorizationWindow();
+      authorizationWindow = openVaultAuthorizationWindow('standard_upgrade');
       const messageByReason: Partial<Record<StandardUpgradeFailure, string>> = {
         popup_blocked: t('vaults.standardUpgrade.errors.popupBlocked'),
         browser_fallback: t('vaults.reveal.browserFallback'),
@@ -1563,7 +1563,7 @@ export const VaultsPage: React.FC = () => {
     async (secret: VaultSecret) => {
       let authorizationWindow: VaultAuthorizationWindow | null = null;
       try {
-        authorizationWindow = openVaultAuthorizationWindow();
+        authorizationWindow = openVaultAuthorizationWindow('standard_reveal');
         const outcome = await revealStandardSecret(
           api,
           getVaultSandboxClient,
@@ -1625,7 +1625,7 @@ export const VaultsPage: React.FC = () => {
     async (secret: VaultSecret, targetFields?: string[]) => {
       let authorizationWindow: VaultAuthorizationWindow | null = null;
       try {
-        authorizationWindow = openVaultAuthorizationWindow();
+        authorizationWindow = openVaultAuthorizationWindow('reveal');
         const requestedFields = targetFields && targetFields.length > 0 ? targetFields : vaultFieldNames(secret);
         const defaultField = vaultDefaultField(secret);
         const version = vaultFieldFingerprint(secret);
