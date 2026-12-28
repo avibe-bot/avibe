@@ -42,6 +42,8 @@ def snapshot():
 def records():
     result = {}
     for row in rows(vault_secrets):
+        if row["protection"] != "protected":
+            continue
         for field in [None, *json.loads(row["fields"] or "[]")]:
             record = field or row
             key = row["id"] + ":" + (field["name"] if field else "")
