@@ -8,8 +8,14 @@ import { ChevronLeft, Ellipsis, Mail, MessageSquare, Plus, SlidersHorizontal } f
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import { ConversationRowBody } from '@/components/workbench/ConversationRowContent';
 import { PageSectionTitle } from '@/components/workbench/PageSectionTitle';
+import { RowSign } from '@/components/workbench/topics/RowSign';
 import type { BotCardWait } from '@/lib/apiClient/types';
+import { CONVERSATION_ROW_SURFACE_CLASS, formatRowSummary } from '@/lib/conversationRowSummary';
+import { formatRelativeTime } from '@/lib/relativeTime';
+import { useSeenChat } from '@/lib/seenChats';
+import type { TopicRowData } from '@/lib/topicList/types';
 
 import type { PartnerCardModel, PartnerCardOwnLine } from './contactsModel';
 import {
@@ -49,6 +55,51 @@ export interface PartnerCardViewProps {
   onOpenAllLetters?: () => void;
   /** Where a new topic with this partner begins (`newTopicPath`), where topics are on. */
   newTopicHref?: string | null;
+  /** The open topics with this partner, newest words first. Null where topics are off. Nothing is drawn while
+   *  there is no row, unless the read failed: then the section says so, once, with a way to try again. */
+  topics?: {
+    rows: readonly TopicRowData[];
+    /** Unread messages of one topic, as the list counts them. */
+    unreadOf: (id: string) => number;
+    /** There are older ones: 「加载更多」 stands under the rows and brings them in place. */
+    hasMore: boolean;
+    loadingMore: boolean;
+    /** The read failed. Rows that are known stay as they are. */
+    error: boolean;
+    onLoadMore: () => void;
+    onRetry: () => void;
+  } | null;
+}
+
+/** One topic with this partner: the two lines of the topic list's row, without a face (the card's head has it). */
+function PartnerTopicRow({ topic, unread, onNavigate }: { topic: TopicRowData; unread: number; onNavigate?: (href: string) => void }) {
+  const { t } = useTranslation();
+  const seen = useSeenChat(topic.id);
+  return (
+    <ContactsActionLink
+      href={`/chat/${encodeURIComponent(topic.id)}`}
+      onNavigate={onNavigate}
+      className={`${CONVERSATION_ROW_SURFACE_CLASS} w-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring`}
+    >
+      <span className="contents" data-partner-topic={topic.id}>
+        <ConversationRowBody
+          face={null}
+          title={
+            <span className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground">
+              {topic.title?.trim() || t('workbench.untitledSession')}
+            </span>
+          }
+          line1End={<RowSign count={unread} seen={seen} />}
+          summary={formatRowSummary(topic.sentence, t)}
+          time={
+            <span className="shrink-0 text-scope-meta leading-4 text-muted tabular-nums">
+              {formatRelativeTime(topic.sorted_at, t)}
+            </span>
+          }
+        />
+      </span>
+    </ContactsActionLink>
+  );
 }
 
 /** A partner's own words, plain text only (no Markdown, no links), with optional relative timestamp. */
@@ -81,6 +132,7 @@ export function PartnerCardView({
   onSelectDealingFriend,
   onOpenAllLetters,
   newTopicHref = null,
+  topics = null,
 }: PartnerCardViewProps) {
   const { t } = useTranslation();
   // Whose menu is open: another partner's card begins with its menu closed.
@@ -212,6 +264,44 @@ export function PartnerCardView({
         <section className="flex flex-col gap-1.5">
           <PageSectionTitle title={t('contacts.card.doing')} />
           <OwnBlock own={model.doing} />
+        </section>
+      ) : null}
+
+      {/* What one comes for beside the letters: the topics with it, in the list's own rows. */}
+      {topics && topics.rows.length > 0 ? (
+        <section data-partner-topics="" className="flex flex-col gap-1.5">
+          <PageSectionTitle title={t('topics.title')} />
+          <div className="overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
+            <div className="flex flex-col gap-0.5 px-2 py-2">
+              {topics.rows.map((topic) => (
+                <PartnerTopicRow key={topic.id} topic={topic} unread={topics.unreadOf(topic.id)} onNavigate={onNavigate} />
+              ))}
+              {topics.hasMore ? (
+                <button
+                  type="button"
+                  data-partner-topics-more=""
+                  disabled={topics.loadingMore}
+                  onClick={topics.onLoadMore}
+                  className="press press-surface mt-0.5 rounded-lg px-3 py-2 text-left text-xs font-medium text-muted transition-colors hover:bg-wash hover:text-foreground disabled:opacity-60"
+                >
+                  {topics.loadingMore ? t('common.loading') : t('projects.loadMore')}
+                </button>
+              ) : null}
+            </div>
+          </div>
+        </section>
+      ) : topics?.error ? (
+        <section data-partner-topics="" className="flex flex-col gap-1.5">
+          <PageSectionTitle title={t('topics.title')} />
+          <div
+            role="status"
+            className="flex items-center justify-between gap-3 rounded-xl border border-dashed border-border-strong px-4 py-3 text-sm leading-relaxed text-muted"
+          >
+            {t('bots.settings.readFailed')}
+            <Button type="button" variant="ghost" size="xs" className="shrink-0 text-foreground" onClick={topics.onRetry}>
+              {t('contacts.mailFriends.quiet.retry')}
+            </Button>
+          </div>
         </section>
       ) : null}
 
