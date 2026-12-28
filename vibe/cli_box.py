@@ -192,9 +192,15 @@ def _quote_letter(body: str) -> str:
 
 
 def _size(value: Any) -> str:
+    """As every page says it (``ui/src/lib/formatBytes.ts``), so that the two never tell him different sizes of one file."""
     if type(value) is not int or value < 0:
         return "size unknown"
-    return f"{value} B" if value < 1000 else f"{value / 1000:.0f} KB" if value < 1_000_000 else f"{value / 1_000_000:.1f} MB"
+    shown, unit = value, "B"
+    for larger in ("KB", "MB", "GB"):
+        if shown < 1024:
+            break
+        shown, unit = shown / 1024, larger
+    return f"{int(shown + 0.5) if shown >= 10 or unit == 'B' else format(shown, '.1f')} {unit}"
 
 
 def _outside_source(address: str, facts: dict[str, Any], junk: Any) -> list[str]:

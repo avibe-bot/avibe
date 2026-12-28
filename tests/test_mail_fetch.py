@@ -128,7 +128,11 @@ def test_from_somebody_he_knows_they_come_by_themselves_after_the_letter_has_wok
     row = large(("IMG_1.jpg", photo), ("b.jpg", second))
     assert _wakes(homes, "Two") and _facts(homes, row.id)["files"] == [] and _states(homes, row.id) == ["coming", "coming"]
     assert homes.relay.calls["strangers/piece"] == 0  # The letter was there before anything was asked for.
-    assert lane.run() == 5 and homes.relay.calls["strangers/piece"] == 5
+    for step, here in ((1, 1000), (2, 3000)):  # How far it is, for the page. Of 3500.
+        lane.run(step)
+        with homes.use("Two").engine.connect() as conn:
+            assert [item["here"] for item in mail_fetch.states(conn, row.id, _facts(homes, row.id))] == [here, 0]
+    assert lane.run() == 2 and homes.relay.calls["strangers/piece"] == 5
     facts = _facts(homes, row.id)
     assert "later" not in facts and [(f["name"], f["size"], Path(f["path"]).read_bytes()) for f in facts["files"]] == [
         ("IMG_1.jpg", 3500, photo), ("b.jpg", 1000, second)]
@@ -315,14 +319,14 @@ def test_the_partner_is_told_and_brings_them(homes, shell, post, large, lane, mo
     row = large(("photo 1.jpg", _data(1500)), sender="x@other.example")
     said = shell("Two", "inbox", "read")[1]
     number = said.split("/")[1].split(",")[0]
-    assert 'larger files that are not here:\n  "photo 1.jpg"  2 KB  waits at avibe.bot\n' in said and f"`vibe inbox fetch {number}` brings them here, until " in said
+    assert 'larger files that are not here:\n  "photo 1.jpg"  1.5 KB  waits at avibe.bot\n' in said and f"`vibe inbox fetch {number}` brings them here, until " in said
     monkeypatch.setattr("vibe.cli_box._WAIT_SECONDS", 0)
     code, said = shell("Two", "inbox", "fetch", number)
     assert code == 75 and "on its way" in said and said.endswith("Not all of them yet.\n")
     lane.run()
     code, said = shell("Two", "inbox", "fetch", f"x@other.example/{number}")
     path = _facts(homes, row.id)["files"][0]["path"]
-    assert code == 0 and said == f'files, as the sender named them; nobody has checked what is in them:\n  "photo 1.jpg"  2 KB  {path}\n'
+    assert code == 0 and said == f'files, as the sender named them; nobody has checked what is in them:\n  "photo 1.jpg"  1.5 KB  {path}\n'
     assert "larger files" not in shell("Two", "inbox", "read", number)[1]
     assert shell("Two", "inbox", "fetch", "999")[0] == 1
 

@@ -11204,6 +11204,7 @@
         "reallyOpens": "(really opens {{url}})",
         "fetch": "Fetch",
         "fetching": "Fetching…",
+        "fetchingPart": "Fetching, {{part}}%",
         "fetchGone": "No longer available",
         "fetchFailed": "That did not work. Try again.",
         "fetchUntilToday": "Can be fetched for less than a day.",
