@@ -12,17 +12,13 @@ from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 
 from core import surface_v1 as wire
+from core.surface_http import NO_STORE, error_response, native_headers, refuse
 from storage import device_surface_registry as registry
 
-NO_STORE = {"Cache-Control": "no-store"}
 FENCE_INTERVAL = 5
 ACTIVITY_WRITE_INTERVAL = 60
 SEND_TIMEOUT = 2
 MAX_GATE_OPERATIONS = 8
-
-
-def error_response(error: wire.SurfaceError):
-    return JSONResponse({"code": error.code}, status_code=error.status, headers=NO_STORE)
 
 
 async def request_object(request: Request) -> dict:
@@ -37,18 +33,6 @@ async def request_object(request: Request) -> dict:
     except ClientDisconnect:
         raise wire.SurfaceError("request_closed", 400) from None
     return wire.parse_object(data)
-
-
-async def refuse(websocket: WebSocket, error: wire.SurfaceError) -> None:
-    if "websocket.http.response" in websocket.scope.get("extensions", {}):
-        await websocket.send_denial_response(error_response(error))
-    else:
-        await websocket.close(code=1008)
-
-
-def native_headers(connection) -> bool:
-    # Native transport has no browser authority, and no way to negotiate auth via a subprotocol.
-    return not any(name in connection.headers for name in ("origin", "cookie", "sec-websocket-protocol"))
 
 
 def _digest(data) -> str:

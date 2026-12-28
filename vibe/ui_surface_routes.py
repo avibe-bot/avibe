@@ -10,8 +10,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
 
 from core import surface_v1 as wire
-from core.handlers.surfaces import native_headers, refuse
-from vibe import internal_client
+from core.surface_http import native_headers, refuse
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 
 
@@ -80,6 +79,8 @@ async def _proxy_frames(websocket: WebSocket, control) -> tuple[int, str] | None
 def register_surface_routes(app) -> None:
     @app.websocket(wire.LOOPBACK_CONVERSATIONS)
     async def conversations(websocket: WebSocket):
+        from vibe import internal_client
+
         accepted = False
         try:
             credential = wire.bearer(websocket.headers.getlist("authorization"))
