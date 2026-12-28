@@ -1,5 +1,11 @@
 import type { TopicPlace, TopicSearchParams } from '../../topicList/types';
-import type { TopicListAnswer, TopicPageAnswer, TopicSearchAnswer, TopicWireRow } from '../../topicList/wire';
+import type {
+  PartnerTopicsPageAnswer,
+  TopicListAnswer,
+  TopicPageAnswer,
+  TopicSearchAnswer,
+  TopicWireRow,
+} from '../../topicList/wire';
 import { selectApiErrorFields } from '../../../context/apiErrorParse';
 import { apiFetch } from '../../apiFetch';
 import { ApiError, type ApiTransport } from '../transport';
@@ -37,6 +43,16 @@ export function createTopicListApi(transport: ApiTransport) {
       if (cursor) search.set('cursor', cursor);
       search.set('limit', String(limit));
       return getJson<TopicPageAnswer>(`/api/topic-list/page?${search}`, { expectedCodes: [TOPIC_LIST_DISABLED] });
+    },
+    readPartnerTopicsPage: ({ partner, cursor, limit = 3 }: {
+      partner: string;
+      cursor?: string | null;
+      limit?: number;
+    }): Promise<PartnerTopicsPageAnswer> => {
+      const search = new URLSearchParams({ partner });
+      if (cursor) search.set('cursor', cursor);
+      search.set('limit', String(limit));
+      return getJson<PartnerTopicsPageAnswer>(`/api/topic-list/page?${search}`, { expectedCodes: [TOPIC_LIST_DISABLED] });
     },
     searchTopicList: ({ q, limit, exclude }: TopicSearchParams = {}): Promise<TopicSearchAnswer> => {
       const search = new URLSearchParams();

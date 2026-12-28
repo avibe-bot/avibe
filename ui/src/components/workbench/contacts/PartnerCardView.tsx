@@ -16,6 +16,7 @@ import { CONVERSATION_ROW_SURFACE_CLASS, formatRowSummary } from '@/lib/conversa
 import { formatRelativeTime } from '@/lib/relativeTime';
 import { useSeenChat } from '@/lib/seenChats';
 import type { TopicRowData } from '@/lib/topicList/types';
+import type { PartnerTopicsState } from '@/lib/topicList/usePartnerTopics';
 
 import type { PartnerCardModel, PartnerCardOwnLine } from './contactsModel';
 import {
@@ -57,18 +58,7 @@ export interface PartnerCardViewProps {
   newTopicHref?: string | null;
   /** The open topics with this partner, newest words first. Null where topics are off. Nothing is drawn while
    *  there is no row, unless the read failed: then the section says so, once, with a way to try again. */
-  topics?: {
-    rows: readonly TopicRowData[];
-    /** Unread messages of one topic, as the list counts them. */
-    unreadOf: (id: string) => number;
-    /** There are older ones: 「加载更多」 stands under the rows and brings them in place. */
-    hasMore: boolean;
-    loadingMore: boolean;
-    /** The read failed. Rows that are known stay as they are. */
-    error: boolean;
-    onLoadMore: () => void;
-    onRetry: () => void;
-  } | null;
+  topics?: PartnerTopicsState | null;
 }
 
 /** One topic with this partner: the two lines of the topic list's row, without a face (the card's head has it). */
@@ -297,9 +287,9 @@ export function PartnerCardView({
             role="status"
             className="flex items-center justify-between gap-3 rounded-xl border border-dashed border-border-strong px-4 py-3 text-sm leading-relaxed text-muted"
           >
-            {t('bots.settings.readFailed')}
+            {t('waits.loadErrorInitial')}
             <Button type="button" variant="ghost" size="xs" className="shrink-0 text-foreground" onClick={topics.onRetry}>
-              {t('contacts.mailFriends.quiet.retry')}
+              {t('common.retry')}
             </Button>
           </div>
         </section>

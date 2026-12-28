@@ -18,6 +18,7 @@ import type { HarnessWaitsCounts } from '@/lib/apiClient/types';
 import { nextBotActivityReadOrder } from '@/lib/bots';
 import { APP_SHELL_SCROLL_ID, writeAppShellScrollTop } from '@/lib/mobileProjectsListMemory';
 import { isSettingsEntryPath, settingsOverlayContinuationState } from '@/lib/settingsOverlay';
+import { usePartnerTopics } from '@/lib/topicList/usePartnerTopics';
 import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
 import { useIsDesktop } from '@/lib/useIsDesktop';
 import { useMinute } from '@/lib/useMinute';
@@ -812,6 +813,10 @@ export function ContactsPage({
     now,
   ]);
 
+  const partnerTopics = usePartnerTopics(
+    canReadBots && !activeCardNotFound ? effectiveHandle : null,
+  );
+
   const partnerDealings = useMemo(
     () =>
       lettersEnabled && friendsState.available && activePartner
@@ -920,6 +925,7 @@ export function ContactsPage({
             : undefined
         }
         newTopicHref={topicsEnabled && capabilities.can_chat ? newTopicPath({ partner: effectiveHandle, projectId: null }) : null}
+        topics={partnerTopics}
         onSelectDealingFriend={(friendId) =>
           openMail({ card: friendId, bot: effectiveHandle }, undefined, { fromPartner: true })
         }
