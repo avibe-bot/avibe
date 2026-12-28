@@ -40,7 +40,7 @@ export interface ThreadsPage {
   available: boolean;
   reason?: LettersUnavailableReason;
   threads: MailThreadRow[];
-  more: string | null;
+  more: boolean;
   /** Whether this Avibe takes strangers' letters. */
   strangers: boolean;
   of: string | null;
@@ -66,7 +66,7 @@ function parseParty(raw: unknown): MailParty | null {
   const address = nonEmptyStr(raw.address);
   return !address ? null : {
     kind: raw.kind as MailParty['kind'], id: nonEmptyStr(raw.id), name: nullableStr(raw.name), address,
-    proven: raw.proven === true, known: nullableStr(raw.known), ...(raw.own === true ? { own: true } : {}),
+    proven: raw.proven === true, known: nullableStr(raw.known), ...(raw.own === true ? { own: true } : {}), ...(raw.nobody === true ? { nobody: true as const } : {}),
   };
 }
 
@@ -83,7 +83,7 @@ export function parseThreadRow(raw: unknown): MailThreadRow | null {
     id, subject: strOrEmpty(raw.subject), partner: { bot: bot ?? '', name: nonEmptyStr(raw.partner.name) ?? bot ?? address, address },
     box, reason, unread: raw.unread === true, deleteOn: nullableStr(raw.deleteOn), people, count: wholeNonNegInt(raw.count) ?? 1, files: raw.files === true,
     newest: { id: newest, at: strOrEmpty(raw.newest.at), mine: raw.newest.mine === true, text: strOrEmpty(raw.newest.text), ...sent(raw.newest) },
-    asks: nonEmptyStr(raw.asks),
+    asks: nonEmptyStr(raw.asks), ours: raw.ours === true, about: parseParty(raw.about),
   };
 }
 
@@ -103,9 +103,9 @@ export function parseThread(raw: unknown): MailThread | null {
   if (!row || !isRecord(raw)) return null;
   const letters = parseItems(raw.letters, parseLetter);
   if (!letters.length) return null;
-  const { id, subject, partner, unread, box, reason, deleteOn } = row;
+  const { id, subject, partner, unread, box, reason, deleteOn, ours, about } = row;
   return {
-    id, subject, partner, unread, box, reason, deleteOn, letters, earlier: nonEmptyStr(raw.earlier), last: nonEmptyStr(raw.last), blockable: raw.blockable === true, addable: raw.addable !== false,
+    id, subject, partner, unread, box, reason, deleteOn, ours, about, letters, earlier: nonEmptyStr(raw.earlier), last: nonEmptyStr(raw.last), blockable: raw.blockable === true, addable: raw.addable !== false,
   };
 }
 
@@ -123,12 +123,13 @@ const unavailable = (body: Record<string, unknown>) => {
   return { available: false as const, ...(reason !== undefined ? { reason } : {}) };
 };
 
-export async function getThreads({ tab, card, name, bot, like, q = '' }: ThreadsQuery, before: string | null, signal?: AbortSignal): Promise<ThreadsPage> {
-  const query = new URLSearchParams({ box: tab, ...(card ? { card } : {}), ...(card && name ? { name } : {}), ...(bot ? { bot } : {}), ...(like ? { like } : {}), ...(q.trim() ? { q: q.trim() } : {}), ...(before ? { before } : {}) });
+/** The first `pages` pages in one answer: a letter that comes meanwhile puts no thread between two of them. */
+export async function getThreads({ tab, card, name, bot, like, q = '' }: ThreadsQuery, pages: number, signal?: AbortSignal): Promise<ThreadsPage> {
+  const query = new URLSearchParams({ box: tab, ...(card ? { card } : {}), ...(card && name ? { name } : {}), ...(bot ? { bot } : {}), ...(like ? { like } : {}), ...(q.trim() ? { q: q.trim() } : {}), ...(pages > 1 ? { pages: String(pages) } : {}) });
   const body = await read(`/api/mail/threads?${query}`, signal);
-  if (body.available === false) return { ...unavailable(body), threads: [], more: null, strangers: false, of: null };
+  if (body.available === false) return { ...unavailable(body), threads: [], more: false, strangers: false, of: null };
   if (!Array.isArray(body.threads)) throw makeError(200, { error: 'later' }, 'Invalid response from /api/mail/threads', true);
-  return { available: true, threads: parseItems(body.threads, parseThreadRow), more: nonEmptyStr(body.more), strangers: isRecord(body.tabs) && body.tabs.strangers === true, of: nonEmptyStr(body.of) };
+  return { available: true, threads: parseItems(body.threads, parseThreadRow), more: body.more === true, strangers: isRecord(body.tabs) && body.tabs.strangers === true, of: nonEmptyStr(body.of) };
 }
 
 /** By any of its letters. `before`: the letters that stand above this one. */

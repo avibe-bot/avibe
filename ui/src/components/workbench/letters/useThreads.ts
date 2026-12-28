@@ -1,5 +1,5 @@
 // The list of threads in pages, and one open thread, both on `useLettersResource`: every refresh reads again what is shown,
-// so a letter that came, went or moved to another box stands right at once and no thread is ever shown twice.
+// so a letter that came, went or moved to another box stands right at once.
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type { MailLetter, MailThread, MailThreadRow } from '../contacts/threads/threadsModel';
@@ -25,7 +25,7 @@ function useAgain(refresh: () => Promise<void>, reading: React.RefObject<number>
   }, [on, reading, refresh]);
 }
 
-/** What was read: `pages` of them, unless the list ended before, and for which words. */
+/** What was read: that many pages, and for which words. */
 type Shown = ThreadsPage & { pages: number; words: string; cardGone?: boolean };
 
 /** Mount one per tab and card (`key`), not per search: what one card or tab shows is never drawn under another. */
@@ -38,24 +38,14 @@ export function useThreads({ tab, card, name, bot, like, q = '' }: ThreadsQuery)
   const reading = useRef(0);
   const read = useCallback(
     async (signal?: AbortSignal): Promise<Shown> => {
-      // A thread that got a letter between two pages stands on both. The first one is the newer.
-      const threads = new Map<string, MailThreadRow>();
       const words = searchRef.current;
-      let more: string | null = null;
-      let pages = 0;
+      const pages = wantedRef.current;
       reading.current += 1;
       try {
-        for (;;) {
-          const answer: ThreadsPage = await getThreads({ tab, card, name, bot, like, q: words }, more, signal);
-          if (!answer.available) return { ...answer, pages, words };
-          for (const row of answer.threads) if (!threads.has(row.id)) threads.set(row.id, row);
-          more = answer.more;
-          pages += 1;
-          if (!more || pages >= wantedRef.current) return { ...answer, threads: [...threads.values()], more, pages, words };
-        }
+        return { ...(await getThreads({ tab, card, name, bot, like, q: words }, pages, signal)), pages, words };
       } catch (err) {
         if ((card || like) && err instanceof FriendsApiError && err.refusal.error === 'changed') {
-          return { available: true, threads: [], more: null, strangers: true, of: null, pages, words, cardGone: true };
+          return { available: true, threads: [], more: false, strangers: true, of: null, pages, words, cardGone: true };
         }
         throw err;
       } finally {
@@ -86,7 +76,7 @@ export function useThreads({ tab, card, name, bot, like, q = '' }: ThreadsQuery)
     setWanted(shown + 1);
     void refresh();
   }, [refresh, shown]);
-  const hasMore = Boolean(snapshot?.more);
+  const hasMore = snapshot?.more === true;
   const searched = snapshot?.words ?? '';
 
   return {
@@ -108,6 +98,40 @@ export function useThreads({ tab, card, name, bot, like, q = '' }: ThreadsQuery)
     /** This Avibe has no such box, or no letters at all. */
     reason: resource.reason,
   };
+}
+
+/** What a hand does at a page it looks at. */
+const HAND = ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart', 'scroll', 'focus'] as const;
+
+const inSight = (letterId: string) => {
+  const box = document.querySelector(`[data-letter="${CSS.escape(letterId)}"]`)?.getBoundingClientRect();
+  return box !== undefined && box.top < window.innerHeight && box.bottom >= 0;
+};
+
+/** The newest letter that came is seen when he opens the thread. One that comes while it lies open is not seen by that: only
+ *  once he does something here and has it before his eyes. A window left open on a desk tells his phone nothing. */
+function useSeen(last: string | null, seen: (letterId: string) => Promise<{ ok: boolean }>) {
+  const seenRef = useRef(seen);
+  seenRef.current = seen;
+  const told = useRef<string | null>(null);
+  const opened = useRef(true);
+  useEffect(() => {
+    if (!last) return;
+    const tell = (atOnce: boolean) => {
+      if (told.current === last || document.visibilityState !== 'visible' || !document.hasFocus() || !(atOnce || inSight(last))) return;
+      told.current = last;
+      void seenRef.current(last).then((result) => {
+        if (!result.ok && told.current === last) told.current = null;
+      });
+    };
+    const byHand = () => tell(false);
+    if (opened.current) tell(true);
+    opened.current = false;
+    for (const event of HAND) window.addEventListener(event, byHand, { capture: true, passive: true });
+    return () => {
+      for (const event of HAND) window.removeEventListener(event, byHand, { capture: true });
+    };
+  }, [last]);
 }
 
 type Opened = { available: boolean; thread: MailThread | null; pages: number };
@@ -159,16 +183,7 @@ export function useThread(letterId: string) {
     if (reading.current === 0) void refresh();
   }, [refresh]);
 
-  // It lies open before him: read up to the last one that came. Only while he looks at it, and once for each.
-  const last = thread?.unread ? thread.last ?? null : null;
-  const told = useRef<string | null>(null);
-  useEffect(() => {
-    if (!last || told.current === last || document.visibilityState !== 'visible') return;
-    told.current = last;
-    void act({ dedupeKey: `seen:${last}`, mark: 'seen' }, () => seenThread(last)).then((result) => {
-      if (!result.ok && told.current === last) told.current = null;
-    });
-  }, [act, last, snapshot]);
+  useSeen(thread?.unread ? thread.last ?? null : null, (id) => act({ dedupeKey: `seen:${id}`, mark: 'seen' }, () => seenThread(id)));
 
   return {
     thread,

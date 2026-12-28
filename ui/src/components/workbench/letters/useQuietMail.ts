@@ -33,49 +33,20 @@ export function useQuietMail(box: QuietBoxKind = 'quiet') {
   });
   const { act, enabled, pendingMarks, snapshot } = resource;
 
+  /** 「不是垃圾」, for what of this sender stands in the same thread, or for everything of his that lies there for the same reason. */
   const handOver = useCallback(
-    async (id: string, nextOlderId?: string | null): Promise<QuietActionResult<void>> => {
+    async (id: string, more: 'thread' | 'all'): Promise<QuietActionResult<void>> => {
       let noServerAnswer = false;
-      const res = await act(
-        { dedupeKey: `hand_over:${JSON.stringify({ id })}`, mark: letterMark(id), serialize: true },
-        async () => {
-          try {
-            await defaultQuietMailClient.handOver(id);
-          } catch (err) {
-            if (!(err instanceof LettersApiError) || err.noServerAnswer) noServerAnswer = true;
-            throw err;
-          }
-        },
-        (prev) => {
-          const target = prev.senders.find((s) => s.newest === id);
-          if (!target) return prev;
-          const nextCount = Math.max(0, prev.count - 1);
-          // Never leave `target.newest` pointing at the letter just handed over.
-          const nextSenders =
-            target.letters <= 1 || !nextOlderId
-              ? prev.senders.filter((s) => s.id !== target.id)
-              : prev.senders.map((s) =>
-                  s.id === target.id
-                    ? { ...s, letters: target.letters - 1, newest: nextOlderId }
-                    : s,
-                );
-          return { ...prev, count: nextCount, senders: nextSenders };
-        },
-      );
-      if (!res.ok && noServerAnswer) {
-        return { ok: false, refusal: res.refusal, timedOut: true };
-      }
-      return res as QuietActionResult<void>;
+      const res = await act({ dedupeKey: `hand_over:${more}:${id}`, mark: letterMark(id), serialize: true }, async () => {
+        try {
+          await defaultQuietMailClient.handOver(id, more);
+        } catch (err) {
+          if (!(err instanceof LettersApiError) || err.noServerAnswer) noServerAnswer = true;
+          throw err;
+        }
+      });
+      return !res.ok && noServerAnswer ? { ok: false, refusal: res.refusal, timedOut: true } : (res as QuietActionResult<void>);
     },
-    [act],
-  );
-
-  /** 「不是垃圾」 for a whole sender: everything of his that lies there for the same reason as this letter. */
-  const handOverAll = useCallback(
-    async (id: string): Promise<QuietActionResult<void>> =>
-      (await act({ dedupeKey: `hand_over_all:${id}`, mark: letterMark(id), serialize: true }, () =>
-        defaultQuietMailClient.handOver(id, true),
-      )) as QuietActionResult<void>,
     [act],
   );
 
@@ -95,7 +66,6 @@ export function useQuietMail(box: QuietBoxKind = 'quiet') {
     isHandingOver,
     refresh: resource.refresh,
     handOver,
-    handOverAll,
   };
 }
 

@@ -21,6 +21,7 @@ from vibe.i18n import get_supported_languages, t
 
 PAGE = 30
 WORDS = 8
+STEP, STEPS = 1000, 10
 BOXES = ("all", "strangers", "junk")
 _FIRST = 140
 
@@ -56,13 +57,12 @@ def _sources(scope, box, whose, bot, strangers, name=None):
                     query = query.where((c.from_addr if route == "incoming" else c.to_addr).startswith(name + "@", autoescape=True))
                 yield True, query.where(friends.c.instance_id == who) if who else query
         if kind in (None, mail_people.KIND):
-            query = mail_people.everybody(scope, c.date, c.id)
-            query = query.where(work.c.slot == who) if who else query
+            query = mail_people.everybody(scope, c.date, c.id).where(work.c.slot == who) if who else mail_people.let_in(scope, c.date, c.id)
             yield True, query.where(c.to_bot == bot) if bot else query
         if kind in (None, mail_people.KIND):  # What went out to an ordinary address, whoever stands there. Not to one he has blocked, as with friends.
             shut = work.alias("shut_out").c
             # From the table of what went out, which has at most fifty a day; never through all letters.
-            query = select(c.date, c.id).where(c.id.in_(select(sending.c.row_id).where(*_of(sending, scope))), ~select(shut.id).where(
+            query = select(c.date, c.id).join(sending, sending.c.row_id == c.id).where(*_of(sending, scope), ~select(shut.id).where(
                 *(shut[k] == v for k, v in scope.items()), shut.kind == "blocked", shut.slot == c.peer_instance_id).exists())
             query = query.where(func.lower(c.to_addr) == who) if who else query
             yield False, query.where(c.from_bot == bot) if bot else query
@@ -92,12 +92,12 @@ def _written_with(conn, scope) -> list[str]:
 
 
 def _correspondents(conn, scope, bot, before):
-    """Everybody with a card who had a letter by then, and every Avibe that a partner here writes with though it is no friend,
-    whose last one is newest first. One question for all of them."""
+    """Everybody with a card who had a letter by then, and whoever a partner here writes with though he has none, whose last one is
+    newest first. One question for all of them."""
     people, shut = (set(map(mail_people.person, conn.scalars(select(work.c.slot).filter_by(**scope, kind=kind)))) for kind in (mail_people.KIND, "blocked"))
     ids = {*people - shut, *conn.scalars(select(friends.c.instance_id).where(
         *_of(friends, scope), friends.c.blocked_at.is_(None), _live(friends.c))), *conn.scalars(select(known.c.who).filter_by(**scope).distinct()),
-        *(who.split("#")[0] for who in _written_with(conn, scope) if "#" in who)}
+        *(who.split("#")[0] for who in _written_with(conn, scope) if "#" in who or "@" in who)} - shut
     who, c = func.json_each(json.dumps(sorted(ids))).table_valued("value").c.value, letters.c
     last = select(c.date).where(c.peer_instance_id == who, *([c.date <= before[0]] if before else []), *_with(c, bot)).order_by(
         c.date.desc(), c.id.desc()).limit(1).scalar_subquery()
@@ -105,15 +105,36 @@ def _correspondents(conn, scope, bot, before):
     return sorted((row for row in rows if row.last), key=lambda row: row.last, reverse=True)
 
 
+def _newest(conn, sources, before, saying, size):
+    """What stands there among the newest letters of all. For most that is the page. Also the place it came to, and whether that is
+    enough: a few steps, for behind what others left there may lie nothing at all."""
+    each, c, found = letters.alias("each"), letters.c, []
+    there = case(*((query.where(c.id == each.c.id).exists(), 1) for _, query in sources), else_=0).label("there")  # No further than the first that holds.
+    for _ in range(STEPS):
+        step = select(each.c.date, each.c.id, there).where(*saying(each.c)).order_by(each.c.date.desc(), each.c.id.desc()).limit(STEP)
+        rows = conn.execute(step.where(tuple_(each.c.date, each.c.id) < before) if before else step).all()
+        found += [(row.date, row.id) for row in rows if row.there]
+        if len(rows) < STEP or len(found) >= size:
+            return found[:size], before, True
+        before = rows[-1].date, rows[-1].id
+    return found, before, False
+
+
 def _found(conn, scope, sources, who, bot, before, saying, size=None):
     """The newest of a page, and one more. Nothing is read of what other correspondents, an earlier pairing or a removed
     friend have left behind: this is asked every few seconds while the page is open, and letters are kept for good."""
     each, c, found, size = letters.alias("each"), letters.c, [], size or PAGE + 1
+    if not who and any(carded for carded, _ in sources):
+        found, before, enough = _newest(conn, sources, before, saying, size)
+        if enough:
+            return found
 
     def take(query, at):
         query = query.where(*saying(at))
         if before:
             query = query.where(tuple_(at.date, at.id) < before)
+        if len(found) >= size:
+            query = query.where(tuple_(at.date, at.id) > found[-1])  # Nothing older has a place any more.
         rows = conn.execute(query.order_by(at.date.desc(), at.id.desc()).limit(size)).all()
         found[:] = sorted({*found, *((row.date, row.id) for row in rows)}, reverse=True)[:size]
 
@@ -310,8 +331,10 @@ def _row(row, names, his, first=_FIRST) -> dict:
     elif row.sent:
         data = json.loads(row.contact) if row.contact else {}
         who.update(kind="person" if data else "address", id=row.person_id, name=data.get("nickname") or data.get("name"))
-    elif place == "letters":
-        who["kind"], who["id"] = ("person", row.person_id) if facts else ("friend", row.entry_id)
+    elif place == "letters" and not facts:
+        who["kind"], who["id"] = "friend", row.entry_id
+    elif place == "letters" and row.contact and facts["proof"] in mail_people.SOUND:
+        who["kind"], who["id"] = "person", row.person_id
     else:
         who["kind"] = "address" if facts else "friend" if row.entry_id and not row.stranger else "stranger"
         # As on its page: a blocked friend has his own card, a blocked stranger that of the block.

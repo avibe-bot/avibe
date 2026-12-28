@@ -8,47 +8,57 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import timedelta
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
-from core import mail, mail_files, mail_list, mail_names, mail_people, mail_quiet
+from core import mail, mail_files, mail_list, mail_names, mail_people, mail_quiet, mail_threads
 from core.mail import MailError
 from core.mail_outside import NOBODY
-from storage.models import mail_friend_work as work, mail_letters as letters, mail_sending as sending, state_meta
+from storage.models import mail_friend_work as work, mail_letters as letters, mail_outbox as outbox, mail_sending as sending, state_meta
 
 PAGE = 30
 SHOWN = 60  # Letters of an open thread at once.
 _FIRST = 300
 #: What came before there were threads counts as seen: nobody opens the new page to find all his old mail waiting.
 SINCE = "2026-12-28T13:00:00+00:00"
+#: And whatever is older than this, so that nobody has to remember for ever what he has seen.
+REMEMBERED = timedelta(days=365)
 
 
 def _key(c):
-    """One matter: the thread, the partner, and between Avibes the other one too, for it names its threads itself."""
+    """One matter: the thread, the partner, and between Avibes the other one too, for it names its threads itself. Junk by its reason."""
     ordinary = func.instr(c.peer_instance_id, "@") > 0
     return func.json_array(c.thread_id, case((c.route == "outgoing", c.from_bot), else_=c.to_bot),
-                           case((ordinary, ""), else_=func.coalesce(c.peer_instance_id, "")), c.quiet.is_not(None))
+                           case((ordinary, ""), else_=func.coalesce(c.peer_instance_id, "")), func.coalesce(c.quiet, ""))
+
+
+def _among(column, values):
+    """However many: a list of its own would end at some thousands."""
+    return column.in_(select(func.json_each(json.dumps(sorted(values))).table_valued("value").c.value))
 
 
 def _count(facts, path):
     return func.coalesce(func.json_array_length(facts, path), 0)
 
 
-def _heads(conn, sources, keys, *where) -> dict[str, list]:
-    """The letters of these threads that may be read, oldest first, and no word of what they say."""
-    ours_of = sending.alias("ours")
-    ours = select(func.json_array_length(ours_of.c.files_json))
-    c, threads = letters.c, json.dumps(sorted({json.loads(key)[0] for key in keys}))
-    named = select(func.json_each(threads).table_valued("value").c.value)
-    facts, sent = case((func.json_valid(c.outside), c.outside)), ours.where(ours_of.c.row_id == c.id).scalar_subquery()
-    columns = (_key(c).label("key"), c.route, c.from_addr, c.to_addr, c.stranger, c.quiet, c.peer_instance_id,
-               (_count(facts, "$.files") + _count(facts, "$.later.files") + _count(facts, "$.missing") + func.coalesce(sent, 0)).label("files"))
-    found = {row.id: row for _, query in sources for row in conn.execute(query.add_columns(*columns).where(c.thread_id.in_(named), *where))}
+def _heads(conn, sources, keys) -> dict[str, list]:
+    """The letters of these threads that may be read, oldest first, and no word of what they say. From the letters of these
+    threads alone to the conditions, never the other way: those begin at everything that ever went out or lies with the strangers."""
+    at, ours = letters.alias("at"), sending.alias("ours")
+    c, facts = at.c, case((func.json_valid(at.c.outside), at.c.outside))
+    sent = select(func.json_array_length(ours.c.files_json)).where(ours.c.row_id == c.id).scalar_subquery()
+    stands = select(outbox.c.row_id).where(outbox.c.row_id == c.id, mail_threads.stands(outbox.c)).exists()
+    rows = conn.execute(select(
+        _key(c).label("key"), c.id, c.date, c.route, c.from_addr, c.to_addr, c.stranger, c.quiet, c.peer_instance_id,
+        case((c.route == "outgoing", stands), else_=False).label("ours"),
+        (_count(facts, "$.files") + _count(facts, "$.later.files") + _count(facts, "$.missing") + func.coalesce(sent, 0)).label("files"),
+    ).where(_among(c.thread_id, {json.loads(key)[0] for key in keys}), _among(_key(c), keys),
+            or_(*(query.where(letters.c.id == c.id).exists() for _, query in sources)))).all()
     threads = {}
-    for row in sorted(found.values(), key=lambda row: (row.date, row.id)):
-        if row.key in keys:
-            threads.setdefault(row.key, []).append(row)
+    for row in sorted(rows, key=lambda row: (row.date, row.id)):
+        threads.setdefault(row.key, []).append(row)
     return threads
 
 
@@ -69,20 +79,26 @@ def _mark(key: str) -> str:
     return mail_names.SEEN + hashlib.sha256(key.encode()).hexdigest()[:32]
 
 
-def _seen(conn, keys) -> dict[str, str]:
+def _floor() -> str:
+    return max(SINCE, (mail._now() - REMEMBERED).isoformat())
+
+
+def _seen(conn, keys) -> dict[str, tuple]:
     names = {_mark(key): key for key in keys}
-    marks = {names[name]: json.loads(at) for name, at in conn.execute(select(state_meta.c.key, state_meta.c.value_json).where(state_meta.c.key.in_(names)))}
-    return {key: max(marks.get(key, ""), SINCE) for key in keys}
+    marks = {names[name]: tuple(json.loads(at)) for name, at in conn.execute(select(state_meta.c.key, state_meta.c.value_json).where(_among(state_meta.c.key, names)))}
+    return {key: max(marks.get(key, ()), (_floor(),)) for key in keys}
 
 
-def _ends(conn, ids) -> dict[str, str]:
-    """When a letter is deleted by itself, if it ever is."""
-    return {uid: due for uid, due in conn.execute(select(work.c.slot, work.c.due_at).filter_by(**mail_quiet._LOCAL).where(work.c.slot.in_(ids)))
-            if due != mail_quiet.FOR_GOOD}
+def _ends(conn, rows) -> dict[str, str]:
+    """When each of these letters is deleted by itself, if it ever is."""
+    ids = {row.id for row in rows if row.stranger or row.quiet}
+    return {uid: due for uid, due in conn.execute(select(work.c.slot, work.c.due_at).filter_by(**mail_quiet._LOCAL).where(_among(work.c.slot, ids)))
+            if due != mail_quiet.FOR_GOOD} if ids else {}
 
 
-def page(conn, book, names, *, box="all", card=None, bot=None, before=None, like=None, name=None, q="", strangers=True) -> dict:
-    """`more` is a place in the order of the letters. A thread stands where its newest one does, and only once."""
+def page(conn, book, names, *, box="all", card=None, bot=None, pages=1, like=None, name=None, q="", strangers=True) -> dict:
+    """The first `pages` pages in one look, so that a letter that comes meanwhile puts no thread between two of them. A thread stands
+    where its newest letter does: the newest of those that were looked for."""
     scope = book.scope
     writer = mail_list._like(conn, scope, box, like, strangers) if like else None
     whose = mail_list._whose(conn, scope, card) if card else ("writer", writer.peer_instance_id) if writer else None
@@ -91,31 +107,21 @@ def page(conn, book, names, *, box="all", card=None, bot=None, before=None, like
     shown = mail_list._names_shown(conn, scope, names) if words else None
     sources = list(mail_list._sources(scope, box, whose, bot, strangers, name))
     whole = sources if box == "junk" else list(mail_list._sources(scope, "all", None, None, strangers))
-
-    def saying(at):
-        return [mail_list._saying(at, word, shown) for word in words]
-
-    at, passed, rows = tuple(before.split("|", 1)) if before else None, set(), []
-    while len(rows) <= PAGE:
+    wanted, size, at, passed, threads = int(pages) * PAGE, 4 * (PAGE + 1), None, set(), {}
+    while len(threads) <= wanted:
+        # Each letter is looked at once: on from the last one, past the threads that are here, in ever greater steps.
         found = mail_list._found(conn, scope, sources, who, bot, at, lambda c: [
-            *saying(c), _key(c).not_in(select(func.json_each(json.dumps(sorted(passed))).table_valued("value").c.value))], size=4 * (PAGE + 1))
-        if not found:
+            ~_among(_key(c), passed), *(mail_list._saying(c, word, shown) for word in words)], size=size)
+        keys = dict(conn.execute(select(letters.c.id, _key(letters.c)).where(_among(letters.c.id, {uid for _, uid in found}))).all())
+        new = dict.fromkeys(keys[uid] for _, uid in found)
+        there = _heads(conn, whole, new) if new else {}
+        # Among the strangers only what is between him and strangers alone.
+        threads |= {key: there[key] for key in new if key in there and (box != "strangers" or _box(there[key]) == box)}
+        if len(found) < size:
             break
-        places = {uid: (date, uid) for date, uid in found}
-        c, new = letters.c, {}
-        for key, uid in conn.execute(select(_key(c), c.id).where(c.id.in_(places))):
-            new[key] = max(new.get(key, ("", "")), places[uid])
-        # One that has a newer letter like these stands on an earlier page.
-        earlier = {key: (there[-1].date, there[-1].id) for key, there in _heads(conn, sources, new.keys(), *saying(c)).items()} if before else {}
-        rows += [(place, key) for key, place in new.items() if earlier.get(key, place) <= place]
         passed |= new.keys()
-    rows = sorted(rows, reverse=True)
-    more = "|".join(rows[PAGE - 1][0]) if len(rows) > PAGE else None
-    threads = _heads(conn, whole, {key for _, key in rows[:PAGE]})
-    if box == "strangers":
-        threads = {key: there for key, there in threads.items() if _box(there) == box}
-    order = [key for _, key in rows[:PAGE] if key in threads]
-    return dict(threads=_rows(conn, scope, names, [(key, threads[key]) for key in order]), more=more,
+        at, size = found[-1], min(4 * size, 4000)
+    return dict(threads=_rows(conn, scope, names, list(threads.items())[:wanted]), more=len(threads) > wanted,
                 **(dict(of=writer.from_addr.removesuffix(mail._SUFFIX)) if writer else {}))
 
 
@@ -125,7 +131,7 @@ def _rows(conn, scope, names, threads) -> list[dict]:
     came = {key: [row for row in rows if row.route == "incoming"] for key, rows in threads}
     wanted |= {rows[-1].id for rows in came.values() if rows}
     full = {row["id"]: row for row in mail_list._rows(conn, scope, names, list(wanted), first=_FIRST)}
-    marks, ends = _seen(conn, [key for key, _ in threads]), _ends(conn, [row.id for rows in came.values() for row in rows])
+    marks, ends = _seen(conn, [key for key, _ in threads]), _ends(conn, [row for rows in came.values() for row in rows])
     result = []
     for key, rows in threads:
         if any(uid not in full for uid in (rows[0].id, rows[-1].id)):
@@ -135,9 +141,10 @@ def _rows(conn, scope, names, threads) -> list[dict]:
         result.append(dict(
             id=rows[0].id, subject=full[rows[0].id]["title"], partner=dict(full[rows[0].id]["partner"], address=_ours(rows[-1])), box=box, count=len(rows),
             people=[_party(full[row.id]) for row in people], files=any(row.files for row in rows),
+            about=_party(full[last.id]) if last and last.id in full else None, ours=any(row.ours for row in rows),
             reason=full[last.id]["reason"] if last and last.id in full and box != "all" else None,
-            deleteOn=max((ends[row.id] for row in came[key] if row.id in ends), default=None),
-            unread=bool(last and box != "junk" and last.date > marks[key]),
+            deleteOn=max(ends[row.id] for row in came[key]) if last and box != "all" and all(row.id in ends for row in came[key]) else None,
+            unread=bool(last and box != "junk" and (last.date, last.id) > marks[key]),
             newest=dict(id=newest["id"], at=newest["at"], mine=newest["mine"], text=newest["first"], **_sent(newest)), asks=None))
     return result
 
@@ -146,7 +153,8 @@ def _party(row) -> dict:
     who = row["who"]
     outside = who.get("outside")
     return dict(kind=who.get("kind"), id=who.get("id"), name=who["name"], address=who["address"], known=who.get("known"),
-                proven=outside["proof"] == "domain" if outside else True, **(dict(own=True) if who.get("own") else {}))
+                proven=outside["proof"] == "domain" if outside else True, **(dict(own=True) if who.get("own") else {}),
+                **(dict(nobody=True) if who["address"] == NOBODY else {}))
 
 
 def _sent(row) -> dict:
@@ -163,7 +171,7 @@ def _find(conn, scope, uid, strangers) -> tuple[str, list]:
     key = conn.execute(select(_key(c), c.quiet).where(c.id == uid)).first()
     if key:
         sources = list(mail_list._sources(scope, "junk" if key.quiet else "all", None, None, strangers))
-        rows = _heads(conn, sources, {key[0]}).get(key[0], [])
+        rows = _heads(conn, sources, [key[0]]).get(key[0], [])
         if any(row.id == uid for row in rows):
             return key[0], rows
     raise MailError("changed")
@@ -201,8 +209,13 @@ def thread(conn, book, names, uid, *, before=None, strangers=True) -> dict:
 def look(conn, book, uid, *, strangers=True) -> dict:
     """He has it open and has seen everything up to this letter. What comes after it is new again."""
     key, rows = _find(conn, book.scope, uid, strangers)
-    at = next(row.date for row in rows if row.id == uid)
-    if at > _seen(conn, [key])[key]:
-        values = dict(value_json=json.dumps(at), updated_at=mail._now().isoformat())
+    row = next(row for row in rows if row.id == uid)
+    if row.route != "incoming" or row.quiet:
+        raise MailError("changed")  # Only what came can be new, and junk never is.
+    if (row.date, row.id) > _seen(conn, [key])[key]:
+        c, now = state_meta.c, mail._now()
+        values = dict(value_json=json.dumps([row.date, row.id]), updated_at=now.isoformat())
         conn.execute(insert(state_meta).values(key=_mark(key), **values).on_conflict_do_update(index_elements=["key"], set_=values))
+        conn.execute(state_meta.delete().where(c.key.between(mail_names.SEEN, mail_names.SEEN + "~"), c.updated_at < (now - REMEMBERED).isoformat()))
+        conn.execution_options(mail_friends_changed=True)  # His other devices.
     return dict(ok=True)

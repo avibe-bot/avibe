@@ -170,6 +170,96 @@ def test_where_he_would_like_the_answer_is_kept_and_not_followed(out, come):
     assert json.loads(_last(out.homes).outside)["reply_to"] == "boss@evil.example"
 
 
+def test_a_tag_behind_the_name_is_somebody_else(homes, come):  # noqa: F811
+    """Contacts knows the address as it stands there. Whoever writes under another tag has not been let in, and may be another person."""
+    _contact(homes, LI)
+    first = come(1)
+    evil = "li+evil@acme.example"
+    assert come(2, "<1@m.example>", sender=evil) != first and come(3, sender=evil) != first and _last(homes).stranger == "outside"
+    one = come(4, sender="reply+a@service.example", subject="Ticket")
+    assert come(5, sender="reply+b@service.example", subject="Ticket") != one and come(6, "<4@m.example>", sender="reply+b@service.example", subject="Ticket") != one
+    assert come(7, sender="Reply+A@service.example", subject="Ticket") == one
+
+
+def test_who_is_no_contact_any_more_comes_no_more_into_the_thread_of_others(homes, come):  # noqa: F811
+    _contact(homes, LI), _contact(homes, WU)
+    first = come(1)
+    assert come(2, "<1@m.example>", sender=WU) == first
+    with homes.use("Two").engine.begin() as conn:
+        conn.execute(models.mail_friend_work.delete().filter_by(kind="outside", slot=WU))
+    assert come(3, "<2@m.example>", sender=WU) != first and come(4, "<2@m.example>") == first
+
+
+@pytest.mark.parametrize("proof, comes", [("domain", True), ("no_rule", False)])
+def test_a_newcomer_needs_the_proof_of_his_domain(out, come, proof, comes):
+    _contact(out.homes, WU)
+    out.send()
+    ours, = _rows(out.homes, "Two", "outgoing")
+    assert (come(1, ours.peer_message_id, sender=WU, proof=proof) == ours.thread_id) is comes
+    assert come(2, ours.peer_message_id, proof="no_rule") == ours.thread_id or comes  # He whom ours went to is no newcomer.
+
+
+def _hour(homes):  # noqa: F811
+    homes.store("Two").expire_holds()
+
+
+@pytest.mark.parametrize("reason, stays", [("taken_back", False), ("stopped", False), ("not_confirmed", True)])
+def test_what_did_not_go_after_all_keeps_nothing(out, come, reason, stays):
+    first = _answered(out, come)
+    assert first not in _goes(out.homes)
+    with out.homes.use("Two").engine.begin() as conn:
+        conn.execute(models.mail_outbox.update().values(state="failed", reason=reason))
+    _hour(out.homes)
+    assert (first not in _goes(out.homes)) is stays
+
+
+def _answered(out, come):
+    """A stranger's letter that our partner has answered; he stands in Contacts no more."""
+    come(1, sender=WU)
+    first = _last(out.homes).id
+    _contact(out.homes, WU)
+    out.shell("Two", "inbox", "read")
+    with out.homes.use("Two").engine.connect() as conn:
+        number = conn.scalar(models.mail_numbers.select().with_only_columns(models.mail_numbers.c.number).filter_by(row_id=first))
+    assert out.send(to=f"{WU}/{number}", subject=None)[0] == 0
+    with out.homes.use("Two").engine.begin() as conn:
+        conn.execute(models.mail_friend_work.delete().filter_by(kind="outside", slot=WU))
+    return first
+
+
+def test_whoever_was_answered_once_does_not_fill_the_disk(out, come):
+    _answered(out, come)
+    ours, = _rows(out.homes, "Two", "outgoing")
+    assert come(2, ours.peer_message_id, sender=WU) == ours.thread_id and _last(out.homes).stranger == "outside"
+    c, work, refs = models.mail_letters.c, models.mail_friend_work, models.mail_peer_refs
+    with out.homes.use("Two").engine.begin() as conn:
+        row = conn.execute(models.mail_letters.select().where(c.id == _last(out.homes).id)).one()._asdict()
+        quiet, ref = (conn.execute(table.select().filter_by(**{key: row["id"]})).first()._asdict() for table, key in ((work, "slot"), (refs, "row_id")))
+        assert quiet["due_at"] == mail_quiet.FOR_GOOD
+        ids = [f"X{n:04}" for n in range(300)]
+        conn.execute(models.mail_letters.insert(), [dict(row, id=uid, message_id=uid, peer_message_id=uid, size_bytes=1 << 20) for uid in ids])
+        conn.execute(work.insert(), [dict(quiet, id=uid, slot=uid) for uid in ids])
+        conn.execute(refs.insert(), [dict(ref, row_id=uid, wire_id=uid) for uid in ids])
+    _hour(out.homes)
+    with out.homes.use("Two").engine.connect() as conn:
+        assert 90 < len(set(conn.scalars(models.mail_letters.select().with_only_columns(c.id))) & set(ids)) <= 100
+        assert _rows(out.homes, "Two", "outgoing")
+
+
+def test_what_turns_out_to_be_junk_has_an_end_all_the_same(out, come):
+    from core.mail_junk import JunkJudge
+
+    _answered(out, come)
+    ours, = _rows(out.homes, "Two", "outgoing")
+    come(2, ours.peer_message_id, sender=WU)
+    junk = _last(out.homes).id
+    judge = JunkJudge(None)
+    judge._engine = lambda: out.homes.use("Two").engine
+    assert junk not in _goes(out.homes)
+    judge._lower(junk, "scam")
+    assert _last(out.homes).quiet == "scam" and junk in _goes(out.homes)
+
+
 def test_a_long_history_costs_little(homes, come):  # noqa: F811
     from core import mail_threads
     from tests.test_mail_people import _plans
@@ -180,7 +270,7 @@ def test_a_long_history_costs_little(homes, come):  # noqa: F811
     def look():
         with homes.use("Two").engine.connect() as conn:
             for refs in (("<1@m.example>",), ()):
-                letter = SimpleNamespace(refs=refs, subject="The offer", proof="domain")
+                letter = SimpleNamespace(refs=refs, subject="The offer", proof="domain", sender=LI)
                 assert mail_threads.find(conn, scope, letter, LI, "bob", False, homes.relay.now)
 
     plans = _plans(homes, look)

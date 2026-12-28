@@ -190,9 +190,9 @@ export function createQuietMailClient() {
   return {
     getQuiet: (signal?: AbortSignal) => getParsed('/api/mail/quiet', parseQuietSnapshot, signal),
     getStrangers: (signal?: AbortSignal) => getParsed('/api/mail/strangers', parseQuietSnapshot, signal),
-    /** `all`: every letter of the same sender that lies there for the same reason. */
-    handOver: async (id: string, all = false) => {
-      await postParsed('/api/mail/quiet/hand_over', { id, ...(all ? { all } : {}) }, (raw) => (isRecord(raw) ? true : null));
+    /** `thread`: what of this sender stands in the same thread. `all`: everything of his that lies there for the same reason. */
+    handOver: async (id: string, more?: 'thread' | 'all') => {
+      await postParsed('/api/mail/quiet/hand_over', { id, ...(more ? { [more]: true } : {}) }, (raw) => (isRecord(raw) ? true : null));
     },
   };
 }

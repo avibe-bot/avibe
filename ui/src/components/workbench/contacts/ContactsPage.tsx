@@ -1133,6 +1133,7 @@ export function ContactsPage({
           now={now}
           isDesktop={isDesktop}
           botForHandle={botForHandle}
+          botsListed={botsListed}
           resolveBotName={resolveBotName}
           friends={friendsState}
           junk={quietState}

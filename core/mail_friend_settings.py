@@ -333,16 +333,17 @@ class Target:
 def validate(action, data):
     keys = {"add": {"address", "name", "note", "confirmed"}, "answer": {"id", "answer", "confirmed"},
             "edit": {"id", "name", "remark"}, "find": {"address"}, "again": {"id", "confirmed"},
-            "read": {"id", "bot", "at"}, "hand_over": {"id", "all"}, "fetch": {"id", "n"}, "own": {"id", "answer"}, "letters": {"box", "card", "bot", "before", "like", "name", "q"},
-            "threads": {"box", "card", "bot", "before", "like", "name", "q"}, "thread": {"id", "before"}}.get(action, {"id"})
+            "read": {"id", "bot", "at"}, "hand_over": {"id", "all", "thread"}, "fetch": {"id", "n"}, "own": {"id", "answer"}, "letters": {"box", "card", "bot", "before", "like", "name", "q"},
+            "threads": {"box", "card", "bot", "pages", "like", "name", "q"}, "thread": {"id", "before"}}.get(action, {"id"})
     listing = action in ("letters", "threads")
     if (not isinstance(data, dict) or data.keys() - keys or type(data.get("confirmed", False)) is not bool
-            or type(data.get("all", False)) is not bool
-            or any(not isinstance(data[k], str) or _CONTROL.search(data[k]) for k in data.keys() - {"confirmed", "all"})
+            or type(data.get("all", False)) is not bool or type(data.get("thread", False)) is not bool
+            or any(not isinstance(data[k], str) or _CONTROL.search(data[k]) for k in data.keys() - {"confirmed", "all", "thread"})
             or (action not in ("add", "find") and not listing and not data.get("id"))
             or (listing and (max(map(len, data.values()), default=0) > 256 or data.get("box", "all") not in ("all", "strangers", "junk") or not all(data.values())
                                          or {"card", "like"} <= data.keys()
-                                         or "before" in data and not all(data["before"].partition("|"))))
+                                         or "before" in data and not all(data["before"].partition("|"))
+                                         or "pages" in data and not re.fullmatch("[1-9][0-9]{0,2}", data["pages"])))
             or (action in ("add", "find") and "address" not in data)
             or (action == "edit" and not data.keys() & {"name", "remark"})
             or (action == "read" and not data.get("bot"))
@@ -479,7 +480,7 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
             mail_people.block(conn, book.scope, person.slot, held.get("nickname") or held.get("name"), now)
             mail_quiet._hush(conn, book.scope, mail_people.person(person.slot))
         else:
-            mail_quiet.change(conn, book, action, uid, everything=data.get("all") is True)
+            mail_quiet.change(conn, book, action, uid, everything=data.get("all") is True, thread=data.get("thread") is True)
             if let_go:
                 mail_own.OwnAvibes(book).unblocked(conn, let_go)
     elif action == "remove" and (person := mail_people.find(conn, book.scope, uid)):
