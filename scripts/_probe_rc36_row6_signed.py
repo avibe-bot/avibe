@@ -891,11 +891,17 @@ def verify_station_processes(
     expected_pkg_ver: str,
     tracker: CaseProcessTracker,
     check_clean_env: bool,
+    driver_children: list[subprocess.Popen[Any]] | None = None,
     settle_timeout: float = 35.0,
 ) -> dict[str, Any]:
     api.reset_csrf()
 
+    def _reap_driver_children() -> None:
+        for ch in driver_children or ():
+            ch.poll()
+
     def _ready_version() -> dict[str, Any] | None:
+        _reap_driver_children()
         try:
             st_r, r_body = api.get_raw("/ready", timeout=3.0)
             st_v, v_body = api.get_raw("/api/version", timeout=3.0)
@@ -917,6 +923,7 @@ def verify_station_processes(
     http_info = wait_until(_ready_version, timeout=240.0, interval=0.25, label=f"{stage}:ready")
 
     def _settled() -> tuple[CaseCensus, dict[str, Any], int, int] | None:
+        _reap_driver_children()
         census = inspect_case_processes(case_root, tracker=tracker)
         lock = inspect_service_lock(avibe_home)
         svc_pid = read_pid_file(avibe_home / "runtime" / "vibe.pid")
@@ -1626,6 +1633,7 @@ def main() -> int:
         # ---------------- STATION 1: Signed V1 (rc33) ----------------
         _log(f"Station 1: Launching signed {V1_TAG} ({v1_spec.package_version})...")
         proc = gate._launch_and_hydrate(v1_ref, desktop_env, case_root, owned_pids, "_row6_v1")
+        driver_children: list[subprocess.Popen[Any]] = [proc]
         ps1 = gate.evaluate_single_runtime(gate._ps_case(case_root), v1_ref["slot_prefix"], proc.pid)
         owned_pids.update((ps1["app"], ps1["service"], ps1["ui"]))
         for p in (ps1["app"], ps1["service"], ps1["ui"]):
@@ -1642,6 +1650,7 @@ def main() -> int:
             expected_pkg_ver=v1_spec.package_version,
             tracker=tracker,
             check_clean_env=False,
+            driver_children=driver_children,
         )
         configure_loopback_route(api, upstream_port=upstream_port, dummy_key=dummy_key)
 
@@ -1753,6 +1762,7 @@ def main() -> int:
             expected_pkg_ver=v2_spec.package_version,
             tracker=tracker,
             check_clean_env=False,
+            driver_children=driver_children,
         )
         upd_away = mon_upd.finish()
         upd_wall = round(time.monotonic() - t_upd0, 2)
@@ -1880,6 +1890,7 @@ def main() -> int:
             expected_pkg_ver=v1_spec.package_version,
             tracker=tracker,
             check_clean_env=True,
+            driver_children=driver_children,
         )
         wl2_res = verify_partner_workload_completed_once(
             workload=wl2, api=api, upstream=upstream, avibe_home=avibe_home, home=home
@@ -1948,6 +1959,7 @@ def main() -> int:
             expected_pkg_ver=v2_spec.package_version,
             tracker=tracker,
             check_clean_env=True,
+            driver_children=driver_children,
         )
         wl3_res = verify_partner_workload_completed_once(
             workload=wl3, api=api, upstream=upstream, avibe_home=avibe_home, home=home
