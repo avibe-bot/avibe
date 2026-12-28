@@ -1,7 +1,8 @@
 """Which ordinary mails belong to one matter (agreed with the product side, 2026-12-28).
 
 What a mail says it answers is only what it says. So it finds a thread by that and joins it only if
-- it is not less proven than what stands there: a forger never appears among the letters of the person he plays;
+- it is not less proven than what stands there: among letters that a domain has proven no forger ever appears. Where the domain has no rule
+  nothing can be proven, so one may stand beside the person he plays, and the page marks every such letter as unproven;
 - its very address, tag and all, is in it already, and began it or stands in the user's Contacts;
 - or it is somebody new who stands in Contacts, proven by his domain.
 A mail that names nothing at all joins the newest matter with this person under the same subject, for thirty days.

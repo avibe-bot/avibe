@@ -200,6 +200,8 @@ export function useThread(letterId: string) {
     gone: snapshot !== null && snapshot.available && !thread,
     loading: resource.loading,
     loadError: resource.loadError,
+    /** This Avibe has no letters for him (any more), and why. */
+    reason: resource.reason,
     loadingEarlier: Boolean(thread?.earlier) && wanted > shown && !refreshError,
     earlier: more,
     refresh,
