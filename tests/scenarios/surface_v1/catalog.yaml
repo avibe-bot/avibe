@@ -1,0 +1,52 @@
+version: 1
+capability:
+  id: surface_v1
+  name: Local Surface enrollment and empty v1 transport
+  canonical_tests:
+    - tests/scenarios/surface_v1/test_surface_v1_scenarios.py
+    - tests/test_sqlite_state_migration.py
+status_legend:
+  covered: executable closed-loop scenario or migration evidence
+scenarios:
+  - id: SURFACE-V1-001
+    name: Only the local Owner can issue one-use, digest-bound invitations
+    status: covered
+    kind: authority
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_v1_scenarios.py::test_surface_owner_enrollment_and_empty_transport
+  - id: SURFACE-V1-002
+    name: Rotation and revocation fence only the selected link across both connection paths
+    status: covered
+    kind: lifecycle
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_v1_scenarios.py::test_surface_rotation_and_revocation_share_socket_authority
+  - id: SURFACE-V1-003
+    name: The empty versioned socket rejects frames and ingress outside its contract
+    status: covered
+    kind: negative_path
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_v1_scenarios.py::test_surface_strict_ingress_and_protocol
+  - id: SURFACE-V1-004
+    name: Expiry and binding retirement are terminal for issued admission
+    status: covered
+    kind: lifecycle
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_v1_scenarios.py::test_surface_expired_invitation_and_binding_epoch_are_terminal
+  - id: SURFACE-V1-005
+    name: Request claims are atomic and replay under the same Surface across rotations
+    status: covered
+    kind: concurrency
+    layer: contract
+    test: tests/scenarios/surface_v1/test_surface_v1_scenarios.py::test_surface_request_claim_is_atomic_and_replayable
+  - id: SURFACE-V1-006
+    name: LAN admission requires a declared TLS proxy and a verified private client
+    status: covered
+    kind: authority
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_v1_scenarios.py::test_surface_lan_ingress_requires_declared_tls_and_private_peer
+  - id: SURFACE-V1-007
+    name: Schema expansion and test downgrade preserve pre-existing device registry state
+    status: covered
+    kind: migration
+    layer: contract
+    test: tests/test_sqlite_state_migration.py::test_surface_migration_preserves_the_existing_registry_in_both_directions

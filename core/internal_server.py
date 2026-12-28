@@ -42,7 +42,7 @@ from fastapi.responses import PlainTextResponse, Response, StreamingResponse
 from starlette.datastructures import Headers, MutableHeaders
 
 from config import paths
-from core import control_ipc
+from core import control_ipc, surface_v1
 from config.atomic_io import write_atomic
 from core.json_response import JSONResponse
 from core.delivery_target import normalize_message_kind
@@ -184,11 +184,12 @@ def _control_auth(instance_id: str, bearer_token: str):
 
     def middleware(app):
         async def authenticate(scope, receive, send):
-            if scope["type"] != "http":
+            websocket = scope["type"] == "websocket"
+            if scope["type"] != "http" and not (websocket and scope["path"] == surface_v1.IPC_CONVERSATIONS):
                 return await app(scope, receive, send)
             values = Headers(scope=scope).getlist("authorization")
             earlier = scope.get("state", {}).get("avibe_earlier_caller")
-            if not values and earlier is not None and earlier():
+            if not websocket and not values and earlier is not None and earlier():
                 return await app(scope, receive, send)
             scheme, separator, credential = (values[0] if len(values) == 1 else "").partition(" ")
             if not (
@@ -197,6 +198,9 @@ def _control_auth(instance_id: str, bearer_token: str):
                 and credential.isascii()
                 and hmac.compare_digest(credential, bearer_token)
             ):
+                if websocket:
+                    await send({"type": "websocket.close", "code": 1008})
+                    return
                 refused.note(scope, "a wrong token" if values else "no token")
                 refusal = JSONResponse(
                     status_code=401, content={"detail": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"}
@@ -204,7 +208,7 @@ def _control_auth(instance_id: str, bearer_token: str):
                 return await refusal(scope, receive, send)
 
             async def stamped(message):
-                if message["type"] == "http.response.start":
+                if message["type"] in {"http.response.start", "websocket.accept"}:
                     MutableHeaders(scope=message)[control_ipc.CONTROL_IPC_INSTANCE_HEADER] = instance_id
                 await send(message)
 
@@ -2673,6 +2677,9 @@ def create_app(
 
     # Last registered is outermost, including the browser channel's AccountOutput.
     if instance_id is not None and bearer_token is not None:
+        from core.handlers.surfaces import register_ipc_routes
+
+        register_ipc_routes(app)
         app.add_middleware(_control_auth(instance_id, bearer_token))
     return app
 
@@ -2745,6 +2752,9 @@ async def serve(
             loop="asyncio",
             http=_unix_http_protocol() if isinstance(host, control_ipc.PosixUnixSocketHost) else "auto",
             lifespan="off",
+            ws_max_size=surface_v1.MAX_FRAME_BYTES,
+            ws_max_queue=1,
+            ws_per_message_deflate=False,
         )
         server = _create_controller_loop_server(config)
         server.listening = getattr(controller, "_internal_server_listening", None)

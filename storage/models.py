@@ -2032,6 +2032,56 @@ device_channel_links = Table(
     Index("ix_dcl_proof_witness", "binding", "instance_id", "pairing_epoch", "revoked_at", "last_seen"),
 )
 
+device_surface_links = Table(
+    "device_surface_links", metadata,
+    Column("surface_id", String, primary_key=True),
+    Column("instance_id", String, nullable=False),
+    Column("pairing_epoch", String, nullable=False),
+    Column("owner_subject", String, nullable=False),
+    Column("kind", String, nullable=False),
+    Column("display_name", String, nullable=False),
+    Column("manifest", Text, nullable=False),
+    Column("bot", String, nullable=False),
+    Column("bot_agent_id", String, nullable=False),
+    Column("generation", Integer, nullable=False),
+    Column("created_at", Integer, nullable=False),
+    Column("last_seen", Integer, nullable=False),
+    Column("revoked_at", Integer),
+)
+
+device_surface_credentials = Table(
+    "device_surface_credentials", metadata,
+    Column("digest", String, primary_key=True),
+    Column("surface_id", String, nullable=False),
+    Column("generation", Integer, nullable=False),
+)
+
+device_surface_invitations = Table(
+    "device_surface_invitations", metadata,
+    Column("digest", String, primary_key=True),
+    Column("credential_digest", String, nullable=False, unique=True),
+    Column("instance_id", String, nullable=False),
+    Column("pairing_epoch", String, nullable=False),
+    Column("owner_subject", String, nullable=False),
+    Column("surface_id", String, nullable=False),
+    Column("generation", Integer, nullable=False),
+    Column("kind", String, nullable=False),
+    Column("display_name", String, nullable=False),
+    Column("bot", String, nullable=False),
+    Column("bot_agent_id", String, nullable=False),
+    Column("expires_at", Integer, nullable=False),
+)
+
+device_surface_requests = Table(
+    "device_surface_requests", metadata,
+    Column("surface_id", String, primary_key=True),
+    Column("request_id", String, primary_key=True),
+    Column("payload_digest", String, nullable=False),
+    Column("delivery_id", String),
+    Column("turn_id", String),
+    Column("created_at", Integer, nullable=False),
+)
+
 device_channel_link_kinds = Table(
     "device_channel_link_kinds", metadata,
     Column("binding", String, primary_key=True), Column("subject", String, primary_key=True),

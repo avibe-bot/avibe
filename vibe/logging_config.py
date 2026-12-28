@@ -11,7 +11,7 @@ APPLICATION_LOG_BACKUP_COUNT = 5
 
 def configure_library_logging() -> None:
     """HTTP request lines and WebSocket handshakes/frames can contain credentials and bodies."""
-    for name in ("httpx", "httpx2", "httpcore", "httpcore2", "websockets"):
+    for name in ("httpx", "httpx2", "httpcore", "httpcore2", "websockets", "uvicorn.error"):
         logging.getLogger(name).setLevel(logging.WARNING)
 
 

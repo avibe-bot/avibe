@@ -1,0 +1,17 @@
+version: 1
+capability: surface_v1
+observations:
+  - id: OBS-SURFACE-V1-001
+    source: surface_v1_contract
+    related_scenarios: [SURFACE-V1-001, SURFACE-V1-002, SURFACE-V1-003, SURFACE-V1-004, SURFACE-V1-006]
+    summary: The UI and Controller serve separate listeners. Both transports require a Surface bearer and use the same Controller connection owner.
+    required_updates:
+      - Exercise real private control IPC alongside the native WebSocket, including exact-link invalidation.
+      - Keep proxy, browser, and local credential authority separate.
+  - id: OBS-SURFACE-V1-002
+    source: device_registry_storage_contract
+    related_scenarios: [SURFACE-V1-005, SURFACE-V1-007]
+    summary: Stable link and request identity must survive connection loss and credential rotation without claiming executable work.
+    required_updates:
+      - Preserve existing registry rows and schema across expansion and explicit test downgrade.
+      - Assert concurrent claims, rollback, stable replay, and conflict on changed semantics.

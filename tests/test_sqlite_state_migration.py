@@ -7552,3 +7552,46 @@ def test_state_under_any_directory_name_migrates_in_place(tmp_path: Path) -> Non
     assert sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*.sqlite")) == [
         db_path.relative_to(tmp_path)
     ]
+
+
+def test_surface_migration_preserves_the_existing_registry_in_both_directions(tmp_path: Path) -> None:
+    """SURFACE-V1-007: existing registry objects and stored rows survive the additive migration."""
+    predecessor = "20261228_0154"
+    revision = "20261228_0155"
+    db_path = _seed_revision(tmp_path / "surface.sqlite", predecessor)
+    cfg = migrations.alembic_config(db_path)
+
+    def snapshot(conn, names):
+        return {name: (conn.execute("SELECT sql FROM sqlite_schema WHERE tbl_name = ? ORDER BY name", (name,)).fetchall(),
+                       conn.execute(f'SELECT * FROM "{name}"').fetchall()) for name in names}
+
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        for kind in (None, "iphone_app", "browser_extension"):
+            device = kind or "legacy"
+            conn.execute(
+                "INSERT INTO device_channel_links (binding, subject, device_id, instance_id, pairing_epoch, epoch, "
+                "credential_hash, last_seen, display_name, grant_revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("fixture-bound", "owner", device, "instance", "pairing", "epoch-" + device, "digest-" + device, 1, "设备", 0),
+            )
+            if kind is not None:
+                conn.execute("INSERT INTO device_channel_link_kinds VALUES (?, ?, ?, ?, ?)",
+                             ("fixture-bound", "owner", device, "epoch-" + device, kind))
+        # Include open and past device credential bookkeeping as well as identity rows.
+        for state in ("adoptable", "adoption_spent", "open", "closed", "installed", "retired"):
+            conn.execute("INSERT INTO device_channel_digests (digest, state) VALUES (?, ?)", (state, state))
+        names = [name for (name,) in conn.execute(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'alembic_version'"
+        )]
+        before = snapshot(conn, names)
+
+    command.upgrade(cfg, revision)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        assert snapshot(conn, names) == before
+        added = {name for (name,) in conn.execute("SELECT name FROM sqlite_schema WHERE type = 'table' AND name LIKE 'device_surface_%'")}
+        assert added == {"device_surface_links", "device_surface_credentials", "device_surface_invitations", "device_surface_requests"}
+        conn.execute("INSERT INTO state_meta (key, value_json, updated_at) VALUES ('device_surface.local_epoch.v1', '\"fixture\"', '1')")
+        conn.execute("INSERT INTO device_surface_requests (surface_id, request_id, payload_digest, created_at) VALUES ('sf_fixture', 'r1', 'test', 1)")
+    command.downgrade(cfg, predecessor)
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert snapshot(conn, names) == before
+        assert not conn.execute("SELECT 1 FROM sqlite_schema WHERE name LIKE 'device_surface_%'").fetchall()
