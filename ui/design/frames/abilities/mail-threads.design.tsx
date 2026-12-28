@@ -43,7 +43,7 @@ const desk = (name: string, title: string, scene: ThreadsScene = {}, more: Parti
 });
 
 const designFrames = frames([
-  phone('phone', '邮件 · 手机 · 全部：一行一件事，1 封、3 封、12 封，没读的加粗', {}, { height: 980 }),
+  phone('phone', '邮件 · 手机 · 全部：一行一件事，1 封、3 封、12 封，没读的加粗', {}, { height: 1200 }),
   phone('phone-thread', '邮件 · 手机 · 点开：三封，旧的收成一行，最新的打开', { open: 't_chen' }),
   phone('phone-stranger', '邮件 · 手机 · 陌生人的来信：能做的两件事，和一个说明', { open: 't_notion' }),
   phone('phone-stranger-info', '邮件 · 手机 · 点开说明：每个按钮会做什么', { open: 't_notion' }, { click: ['[aria-label="{t:contacts.mail.thread.whatTheButtonsDo}"]'] }),
@@ -89,7 +89,7 @@ const designFrames = frames([
     name: 'phone-cards',
     title: '邮件 · 手机 · 伙伴聊天里的卡片：回信、很长的一封、没让发的一封',
     width: 390,
-    height: 1500,
+    height: 1720,
     status: 'shipped',
     route: ROUTE,
     fixtures,
