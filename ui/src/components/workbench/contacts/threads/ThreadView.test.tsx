@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
 // One thread, open. What it must hold: a sentence above the letters is true in every state, a long thread is
-// one screen, the answer to a tap stands where the finger is, and nobody proved a name gets nothing of that name.
+// one screen, the answer to a tap stands where the finger is, nobody proved a name gets nothing of that name, and a
+// letter of ours that waits offers each thing once and hands his answer over as he left it.
 import { cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -83,5 +84,27 @@ describe('a mail thread, open', () => {
     expect(document.querySelector('[data-letter-name]')).toBeNull();
     expect(document.querySelector('[data-unproven]')?.textContent).toBe('没验证');
     expect(document.querySelector('[data-thread-act="add"]')).toBeNull();
+  });
+
+  it('offers adding to Contacts once: in the head of a stranger\'s thread, beside Send only where the head has none', () => {
+    render(view(strange([letter(false, zhou), letter(true, zhou, { state: 'asks' })])));
+    expect(document.querySelectorAll('[data-thread-act="add"]')).toHaveLength(1);
+    expect(document.querySelectorAll('[data-send="add"]')).toHaveLength(0);
+    cleanup();
+    render(view(strange([letter(true, zhou, { state: 'asks', first: true })], { box: 'all', reason: null, deleteOn: null })));
+    expect(document.querySelectorAll('[data-thread-act="add"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-send="add"]')).toHaveLength(1);
+  });
+
+  it('hands his answer over with the signature as he left it, and the words above follow', () => {
+    const onDecide = vi.fn();
+    const waiting = letter(true, zhou, { state: 'asks', text: '照片收到了。', signature: 'Vibey, an AI partner' });
+    render(view(strange([letter(false, zhou), waiting]), { onDecide }));
+    const body = () => [...document.querySelectorAll('[data-letter-body]')].pop()?.textContent ?? '';
+    expect(body()).toContain('Vibey, an AI partner');
+    fireEvent.click(document.querySelector<HTMLElement>('[data-send-signature] button')!);
+    expect(body()).toBe('照片收到了。');
+    fireEvent.click(document.querySelector<HTMLElement>('[data-send="send"]')!);
+    expect(onDecide).toHaveBeenCalledWith(waiting.id, 'send', false);
   });
 });
