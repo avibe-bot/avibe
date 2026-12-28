@@ -994,14 +994,14 @@ class ReceiverOpensAgentInitiatedTurnTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_empty_end_of_its_own_turn_says_that_there_were_words(self):
         """They go out by themselves before it. Where nobody is shown them, their Session has to be asked (``ask_again``)."""
-        for text, words in (("The tests are through.", {"last_words": ["run_1"]}), ("", {})):
+        for text, words in (("The tests are through.", {"last_words": ["run_1"], "origin_turn": "turn_1"}), ("", {"origin_turn": "turn_1"})):
             with self.subTest(text=text):
                 agent, service = _build_agent()
                 composite_key = "session-own-turn:/tmp/work"
                 context = SimpleNamespace(user_id="U1", channel_id="C1", platform="avibe", platform_specific={
                     "agent_runtime_turn_key": composite_key, "agent_session_id": "sess-own-turn"})
                 service.activities.start(backend="claude", runtime_key=composite_key, session_id="sess-own-turn",
-                                         activity_id="tests", kind="local_agent", run_id="run_1")
+                                         activity_id="tests", kind="local_agent", run_id="run_1", turn_id="turn_1")
                 service.activities.complete(backend="claude", runtime_key=composite_key, activity_id="tests",
                                             status="completed", metadata={}, expects_output=True)
                 ended = asyncio.Event()

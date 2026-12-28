@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import re
 from typing import Any, Iterable, Mapping
@@ -238,36 +238,65 @@ def bring_back(conn: Connection, session_id: str, turn_id: str) -> tuple[str, st
 LAST_WORDS = "last_words"
 
 
-def said_at_last(text: str | None, activities: Iterable[Any]) -> dict[str, list[str]]:
-    """What a program wrote about something it had in the background, for the empty end of the Turn it began for that: whose
-    Runs it was about, or nothing where it wrote nothing."""
-    if not strip_silent_blocks(text or "").strip():
-        return {}
-    return {LAST_WORDS: sorted({run for activity in activities or () for run in (activity.run_id, *(activity.metadata.get("run_ids") or ())) if run})}
+def said_at_last(text: str | None, activities: Iterable[Any]) -> dict[str, Any]:
+    """For the empty end of a Turn that a program began by itself: in which Turn it had started what this one is about, and,
+    where it wrote something about that, whose Runs it was."""
+    about = list(activities or ())
+    runs = sorted({run for activity in about for run in (activity.run_id, *(activity.metadata.get("run_ids") or ())) if run})
+    began = next((activity.turn_id for activity in reversed(about) if activity.turn_id), None)
+    return {**({"origin_turn": began} if began else {}), **({LAST_WORDS: runs} if strip_silent_blocks(text or "").strip() else {})}
+
+
+def _asked(conn: Connection, turn: Mapping[str, Any]) -> tuple[Mapping[str, Any] | None, Mapping[str, Any] | None]:
+    """The Turn in which a person asked for what this one is about, and what he said last there: this one, or that in which the
+    work was started, over as many as went on from it. A Watch, a letter or an emoji asks for no word."""
+    from storage import message_deliveries as store
+    from storage.session_delegations import turn_took_person_input
+
+    ending, seen = turn["id"], set()
+    while turn and turn["session_id"] and turn["id"] not in seen and len(seen) < 500:
+        seen.add(turn["id"])
+        heard = _heard_last(conn, turn["id"])
+        if heard or turn_took_person_input(conn, turn["id"]):
+            return turn, heard
+        line = str((store.get_delivery(conn, turn["initial_delivery_id"]) or {}).get("dedupe_key") or "")
+        if line.startswith(f"{NET}:"):
+            if turn["id"] == ending:  # Once: what this line alone began is not asked again.
+                break
+            origin = line.partition(":")[2]
+        else:
+            facts = json.loads(turn["terminal_evidence_json"] or "{}").get("output_provenance") or {}
+            origin = facts.get("origin_turn") or facts.get("turn_id")
+        session, turn = turn["session_id"], store.get_turn(conn, origin) if origin else None
+        if turn and turn["session_id"] != session:
+            break
+    return None, None
 
 
 def ask_again(conn: Connection, turn: Mapping[str, Any]) -> None:
     """The same for a program whose Turn ends with its last message: the line is the next input of its Session, read and not
-    shown, ahead of what waits. Such a program writes no slip, so it always has a last word; only where a person asked, or
-    the program went on by itself with what he had asked for, are they his. Once: what this line began is not asked again."""
+    shown. Such a program writes no slip, so it always has a last word; it is his where he has asked for it."""
     from storage import message_deliveries as store
-    from storage.session_delegations import turn_took_person_input
 
-    heard, turn_id, session_id = _heard_last(conn, turn["id"]), turn["id"], turn["session_id"]
-    person = heard is not None or turn_took_person_input(conn, turn_id)
-    from_ = conn.execute(sql(
-        "SELECT m.type, m.author_name, m.scope_id, m.platform, m.metadata_json FROM message_deliveries d JOIN messages m ON m.id = d.message_id "
+    session_id = turn["session_id"]
+    asked, heard = _asked(conn, turn)
+    if asked is None or not reached_nobody(conn, turn["id"], person=True):
+        return
+    his = conn.execute(sql(
+        "SELECT m.scope_id, m.platform, m.metadata_json FROM message_deliveries d JOIN messages m ON m.id = d.message_id "
         "JOIN agent_sessions s ON s.id = d.session_id AND s.status = 'active' WHERE d.id = :id"),
-        {"id": heard["id"] if heard else turn["initial_delivery_id"]}).mappings().first()
-    if not from_ or not (person or from_["type"] == "agent_initiated" and from_["author_name"] != NET):
+        {"id": heard["id"] if heard else asked["initial_delivery_id"]}).mappings().first()
+    if not his:
         return
-    if not reached_nobody(conn, turn_id, person=person):
-        return
-    known = json.loads(from_["metadata_json"] or "{}")
+    known = json.loads(his["metadata_json"] or "{}")
+    # Before everything that waits: behind another Turn it would seem to speak of that one's last message.
+    first = min(filter(None, (turn["started_at"], conn.execute(sql(
+        "SELECT min(submitted_at) FROM message_deliveries WHERE session_id = :sid AND state = 'queued'"), {"sid": session_id}).scalar())))
     store.insert_delivery(
-        conn, delivery_id=store.new_delivery_id(), session_id=session_id, priority="p3", state="queued", dedupe_key=f"{NET}:{turn_id}",
-        now=turn["started_at"], dispatch_text=_line(conn, session_id, heard), snapshot=store.message_snapshot(
-            scope_id=from_["scope_id"], session_id=session_id, platform=from_["platform"], author="harness", author_name=NET, source="harness",
+        conn, delivery_id=store.new_delivery_id(), session_id=session_id, priority="p1", state="queued", dedupe_key=f"{NET}:{turn['id']}",
+        now=(datetime.fromisoformat(first.replace("Z", "+00:00")) - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        dispatch_text=_line(conn, session_id, heard), snapshot=store.message_snapshot(
+            scope_id=his["scope_id"], session_id=session_id, platform=his["platform"], author="harness", author_name=NET, source="harness",
             message_type="agent_initiated", metadata={key: known[key] for key in ("resource_user_context", "delegated_memory_owner") if key in known}))
 
 

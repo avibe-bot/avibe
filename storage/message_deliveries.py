@@ -862,13 +862,18 @@ def is_quota_row(row: Mapping[str, Any]) -> bool:
     return isinstance(key, str) and (key == f"quota:{row.get('session_id')}" or key.startswith("quota-member:"))
 
 
+def for_the_agent_alone(row: Mapping[str, Any]) -> bool:
+    """A line of the system's (``core.closing_slip.ask_again``): it waits with the inputs of its Session, and nobody is shown it."""
+    return str(row["dedupe_key"] or "").startswith("closing_net:")
+
+
 def count_queued(conn: Connection, session_id: str) -> int:
     """Count the operational queue without sorting or loading Delivery snapshots."""
     # delivery_payload always returns a dict, even for missing or invalid JSON.
     # Only retired (unconfirmed) inputs can be omitted for lack of a payload.
     c = message_deliveries.c
     query = select(c.session_id, c.dedupe_key).where(c.session_id == session_id, c.state == "queued")
-    return sum(1 for row in conn.execute(query).mappings() if not is_quota_row(row))
+    return sum(1 for row in conn.execute(query).mappings() if not is_quota_row(row) and not for_the_agent_alone(row))
 
 
 def is_web_composer_input(row: Mapping[str, Any]) -> bool:
@@ -909,15 +914,13 @@ def list_queued(
     # priority slot to a queued P1, keeping other projections chronological.
     first = and_(c.state == "queued", c.priority == "p1").desc()
     for row in conn.execute(query.order_by(first, c.submitted_at, c.id)).mappings():
-        if is_quota_row(row):
+        if is_quota_row(row) or include_steering and for_the_agent_alone(row):
             continue  # A wait has its own Stop, not a queue item to edit or send.
         if row["state"] == "reserved" and not is_web_composer_input(row):
             continue
         payload = _unconfirmed_input_payload(dict(row)) if row["state"] == "retired" else delivery_payload(dict(row))
         if include_steering and payload is not None and (payload.get("metadata") or {}).get("reaction") is True:
             continue  # An emoji a person put on a message. It stands there, and waits nowhere else.
-        if include_steering and str(row["dedupe_key"] or "").startswith("closing_net:"):
-            continue  # A line for the Agent alone (``core.closing_slip.ask_again``).
         if payload is not None:
             result.append({**payload, "state": _shown_state(row)} if include_steering and row["state"] != "retired" else payload)
     return result
@@ -1205,6 +1208,7 @@ def list_queued_page(conn: Connection, session_id: str, *, page_request: Any) ->
         .where(message_deliveries.c.state == "queued")
         .where(message_deliveries.c.dedupe_key.is_distinct_from(f"quota:{session_id}"))
         .where(func.coalesce(message_deliveries.c.dedupe_key, "").not_like("quota-member:%"))
+        .where(func.coalesce(message_deliveries.c.dedupe_key, "").not_like("closing_net:%"))
         .order_by(message_deliveries.c.priority != "p1", message_deliveries.c.submitted_at, message_deliveries.c.id)
         .limit(page_request.limit + 1)
         .offset(page_request.offset)

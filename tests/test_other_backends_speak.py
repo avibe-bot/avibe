@@ -14,6 +14,7 @@ from core.speech import spoken
 from core.speech_route import TURN, send_room
 from storage import message_deliveries as store, projects_service, turn_speech
 from storage.background import run_update_event_transaction
+from storage.pagination import PageRequest
 from tests.test_partner_topic_talk import accept, end, send, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_vibey_agent import published  # noqa: F401
@@ -204,12 +205,13 @@ def test_a_letter_of_its_turn_counts_as_said_in_it(chat):
         speech_call.reset(token)
 
 
-def ends_with_words(chat, tid, outcome='completed'):
+def ends_with_words(chat, tid, outcome='completed', **about):
     """Its program ends the Turn with a last message. What waits for the Session after that, first one first."""
     from core.closing_slip import LAST_WORDS
 
     with run_update_event_transaction(chat.engine) as conn:
-        assert store.terminalize_turn(conn, tid, outcome=outcome, settled_by='done', evidence_kind='result', evidence={'result_text': '', LAST_WORDS: True})['changed']
+        assert store.terminalize_turn(conn, tid, outcome=outcome, settled_by='done', evidence_kind='result', evidence={
+            'result_text': '', LAST_WORDS: True, 'output_provenance': {'turn_id': tid, **about}})['changed']
         return [store.get_delivery(conn, row['id']) for row in store.list_queued(conn, chat.sid)]
 
 
@@ -220,11 +222,16 @@ def test_an_answer_that_was_only_written_comes_back_once(chat, monkeypatch):
     send(chat.owner, chat.sid, 'And then?', key='later')
     with chat.engine.begin() as conn:
         waits = chat.wakes[-1]['id']
-        store.cas_delivery(conn, waits, expected_version=store.get_delivery(conn, waits)['version'], expected_states=('reserved',), values={'state': 'queued'})
+        # Long before this Turn began, and he has pressed for it.
+        store.cas_delivery(conn, waits, expected_version=store.get_delivery(conn, waits)['version'], expected_states=('reserved',),
+                           values={'state': 'queued', 'priority': 'p1', 'submitted_at': '2026-01-01T00:00:00Z'})
     before = said(chat)
     number = next(row['number'] for row in chat.owner('GET', f'/api/sessions/{chat.sid}/messages').get_json()['messages'] if row['text'] == 'What is left?')
     line, his = ends_with_words(chat, tid)
     assert his['id'] == waits  # The line is about the Turn before, so it comes first.
+    with chat.engine.connect() as conn:
+        assert store.claimable_fifo_head(conn, chat.sid)['id'] == line['id'] and store.count_queued(conn, chat.sid) == 1
+        assert [row['id'] for row in store.list_queued_page(conn, chat.sid, page_request=PageRequest(page=1, limit=9)).items] == [waits]
     monkeypatch.setattr('tests.test_quotes_both_ways.QUIET', SimpleNamespace(include_time_info=True, include_user_info=True))
     above, words = _read(chat.engine, [line], 'turn_back')
     assert words == f'[Nobody reads the final message. To say this to the user: vibe send {chat.sid}/{number}]'
@@ -294,14 +301,46 @@ async def test_words_given_before_an_empty_end_are_words_too(chat, tmp_path, abo
     assert h.controller.terminal_evidence[-1].get('last_words') is (True if asked else None)
 
 
-def test_what_its_program_found_by_itself_is_his_too(chat):
+def by_itself(chat, tid, author='harness'):
+    """A Turn nobody asked for: its program goes on with something it had in the background, or he put an emoji somewhere."""
     with chat.engine.begin() as conn:
-        row = store.insert_delivery(conn, delivery_id='dlv_own', session_id=chat.sid, priority='p3', state='queued', dispatch_text='The tests are through', snapshot=store.message_snapshot(
-            scope_id=None, session_id=chat.sid, platform='avibe', author='harness', source='agent_initiated', message_type='agent_initiated', text='The tests are through'))
-        store.claim_start_batch(conn, turn_id='turn_own', session_id=chat.sid, backend=chat.backend, deliveries=[row], dispatch_text='')
-        assert accept(conn, 'turn_own')
-    line, = ends_with_words(chat, 'turn_own')
-    assert line['dispatch_text'] == f'[Nobody reads the final message. To say this to the user: vibe send {chat.sid}]'
+        row = store.insert_delivery(conn, delivery_id='dlv_' + tid, session_id=chat.sid, priority='p3', state='queued', dispatch_text='', snapshot=store.message_snapshot(
+            scope_id=None, session_id=chat.sid, platform='avibe', author=author, source='agent_initiated' if author == 'harness' else 'user',
+            message_type='agent_initiated', text='It goes on', metadata={'reaction': True} if author == 'user' else {}))
+        store.claim_start_batch(conn, turn_id=tid, session_id=chat.sid, backend=chat.backend, deliveries=[row], dispatch_text='')
+        assert accept(conn, tid)
+    return tid
+
+
+def test_what_its_program_found_by_itself_is_his_where_he_had_asked_for_it(chat):
+    """Over as many Turns as it goes on by itself, and with the place and the authority of his question."""
+    first = begin(chat, 'Tell me when the tests are through', 'turn_first')
+    with chat.engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE messages SET platform='telegram', metadata_json=json_set(metadata_json,'$.resource_user_context',json(?)) WHERE session_id=? AND author='user'",
+                             (json.dumps({'user_key': 'u7'}), chat.sid))
+    assert end(chat.engine, first)
+    with run_update_event_transaction(chat.engine) as conn:  # It looks, and has nothing to say yet.
+        store.terminalize_turn(conn, by_itself(chat, 'turn_looks'), outcome='completed', settled_by='done', evidence_kind='result',
+                               evidence={'result_text': '', 'output_provenance': {'turn_id': 'turn_looks', 'origin_turn': first}})
+        assert not store.list_queued(conn, chat.sid)
+    line, = ends_with_words(chat, by_itself(chat, 'turn_own'), origin_turn='turn_looks')
+    heard = store.delivery_payload(line)
+    assert re.fullmatch(rf'\[Nobody reads the final message\. To say this to the user: vibe send {chat.sid}(/\d+)?\]', line['dispatch_text'])
+    assert heard['metadata']['resource_user_context'] == {'user_key': 'u7'} and heard['platform'] == 'telegram'
+
+
+@pytest.mark.parametrize('about', ['a watch', 'nobody knows what', 'an emoji'])
+def test_what_nobody_asked_for_does_not_come_back(chat, about):
+    asked = {}
+    if about == 'a watch':
+        with chat.engine.begin() as conn:
+            row = store.insert_delivery(conn, delivery_id='dlv_watch', session_id=chat.sid, priority='p3', state='queued', dispatch_text='Look again', snapshot=store.message_snapshot(
+                scope_id=None, session_id=chat.sid, platform='avibe', author='harness', source='harness', message_type='harness', text='Look again'))
+            store.claim_start_batch(conn, turn_id='turn_watch', session_id=chat.sid, backend=chat.backend, deliveries=[row], dispatch_text='Look again')
+            assert accept(conn, 'turn_watch')
+        assert end(chat.engine, 'turn_watch')
+        asked = {'origin_turn': 'turn_watch'}
+    assert ends_with_words(chat, by_itself(chat, 'turn_own', 'user' if about == 'an emoji' else 'harness'), **asked) == []
 
 
 def test_the_way_of_the_turn_before_is_one_step(chat):
