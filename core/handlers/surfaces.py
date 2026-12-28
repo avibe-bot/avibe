@@ -60,7 +60,8 @@ class Connection:
 
 
 class SurfaceService:
-    def __init__(self) -> None:
+    def __init__(self, dispatch=None) -> None:
+        self._dispatch = dispatch
         self._gate = asyncio.Lock()
         self._gate_operations = 0
         self._connections: dict[str, Connection] = {}
@@ -151,6 +152,7 @@ class SurfaceService:
         deadline = loop.time() + wire.OPEN_TIMEOUT
         last_heartbeat = None
         last_touch = None
+        text = None
         ended = asyncio.create_task(connection.ended.wait())
         incoming = asyncio.create_task(websocket.receive())
         try:
@@ -169,6 +171,12 @@ class SurfaceService:
                     _open_frame(frame, connection.link.bot)
                     display_name = await asyncio.to_thread(registry.record_open, connection.link)
                     answer = connection.ready(display_name)
+                    if self._dispatch is not None:
+                        from core.handlers.surface_text import TextConversation
+                        text = TextConversation(connection, self._dispatch, display_name)
+                        answer["manifest"] = {**answer["manifest"], "capabilities": [
+                            "heartbeat", "close", "input.text", "request.status", "committed_sentences",
+                        ]}
                     last_touch = loop.time()
                 elif frame == {"type": "close"}:
                     return
@@ -183,7 +191,26 @@ class SurfaceService:
                         last_touch = received
                     answer = frame
                 else:
-                    raise wire.SurfaceError("invalid_frame")
+                    rid = frame.get("request_id")
+                    if text is None or (frame.get("type") not in {"input.text", "request.status"}
+                                        and not (isinstance(rid, str) and wire.REQUEST_ID.fullmatch(rid))):
+                        raise wire.SurfaceError("invalid_frame")
+                    try:
+                        answer = await text.frame(frame)
+                    except wire.SurfaceError as error:
+                        policy = wire.request_error_policy(error)
+                        if policy == "close":
+                            raise
+                        answer = {"type": "request.error", "code": error.code, "retryable": policy == "retry"}
+                        rid = frame.get("request_id")
+                        if isinstance(rid, str) and wire.REQUEST_ID.fullmatch(rid):
+                            answer["request_id"] = rid
+                    except Exception:
+                        # A frame is the request boundary: fixed service failure,
+                        # with correlation retained, not a silent socket timeout.
+                        answer = {"type": "request.error", "code": "request_unavailable", "retryable": True}
+                        if isinstance(rid, str) and wire.REQUEST_ID.fullmatch(rid):
+                            answer["request_id"] = rid
                 await asyncio.wait_for(_send_current(websocket, connection, answer), SEND_TIMEOUT)
                 deadline = loop.time() + wire.HEARTBEAT_TIMEOUT
                 incoming = asyncio.create_task(websocket.receive())
@@ -221,8 +248,8 @@ def _open_frame(frame: dict, bot: str) -> None:
         raise wire.SurfaceError("target_mismatch")
 
 
-def register_ipc_routes(app) -> None:
-    service = SurfaceService()
+def register_ipc_routes(app, *, dispatch=None) -> None:
+    service = SurfaceService(dispatch)
     routes = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
 
     async def require_ready() -> None:

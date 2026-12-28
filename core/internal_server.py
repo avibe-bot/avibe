@@ -1820,10 +1820,13 @@ def create_app(
             raise
 
     async def _dispatch_persisted(request: Request) -> Any:
+        return await _dispatch_persisted_payload(await _safe_json(request))
+
+    async def _dispatch_persisted_payload(payload: dict) -> Any:
+        """Shared wake-up owner for Web and authenticated Surface reservations."""
         from storage import message_deliveries
         from storage import workbench_sessions_service
 
-        payload = await _safe_json(request)
         session_id = str(payload.get("session_id") or "").strip()
         delivery_id = str(payload.get("user_message_id") or "").strip()
         if not delivery_id:
@@ -2681,7 +2684,7 @@ def create_app(
     if instance_id is not None and bearer_token is not None:
         from core.handlers.surfaces import register_ipc_routes
 
-        register_ipc_routes(app)
+        register_ipc_routes(app, dispatch=_dispatch_persisted_payload)
         app.add_middleware(_control_auth(instance_id, bearer_token))
     return app
 

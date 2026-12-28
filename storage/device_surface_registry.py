@@ -270,17 +270,23 @@ def check(link: Link, *, touch: bool = False) -> None:
 
 def record_open(link: Link) -> str:
     """Record activity and load the current presentation name of the bound Bot."""
+    with _write() as (conn, owner, now):
+        _check(conn, owner, link, now)
+        display_name = current_display_name(conn, link)
+        _touch(conn, link, now)
+        return display_name
+
+
+def current_display_name(conn, link: Link) -> str:
+    """Resolve presentation without changing the stable routing identity."""
     from core.bots import bot_display_name
     from core.vibe_agents import VibeAgentStore
 
-    with _write() as (conn, owner, now):
-        _check(conn, owner, link, now)
-        agent = conn.execute(select(agents).where(agents.c.id == link.bot_agent_id)).mappings().one()
-        display_name = bot_display_name(VibeAgentStore._from_row(agent), "en")
-        if not display_name:
-            raise wire.SurfaceError("bot_unavailable", 409)
-        _touch(conn, link, now)
-        return display_name
+    agent = conn.execute(select(agents).where(agents.c.id == link.bot_agent_id)).mappings().one()
+    display_name = bot_display_name(VibeAgentStore._from_row(agent), "en")
+    if not display_name:
+        raise wire.SurfaceError("bot_unavailable", 409)
+    return display_name
 
 
 def _touch(conn, link: Link, now: int) -> None:
@@ -298,6 +304,16 @@ class RequestClaim:
     created: bool
     delivery_id: str | None = None
     turn_id: str | None = None
+
+
+@contextmanager
+def request_reader(link: Link):
+    """Validate a link in a consistent read snapshot without taking the writer."""
+    with _storage_errors(), get_cached_sqlite_engine(read_only=True).connect() as conn:
+        conn.exec_driver_sql("BEGIN")
+        now = int(time.time())
+        _check(conn, _owner(conn, now, create=False), link, now)
+        yield conn
 
 
 @contextmanager

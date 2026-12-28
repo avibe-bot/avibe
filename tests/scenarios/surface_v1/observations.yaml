@@ -31,3 +31,11 @@ observations:
       - Enroll and rotate in one CLI action. An interruption between the two private calls must leave the existing credential unchanged.
       - Keep exact-link revocation available when ordinary verified work queues.
       - Preserve startup diagnostics.
+  - id: OBS-SURFACE-PULL-001
+    source: pull_protocol_reduction
+    related_scenarios: [SURFACE-PULL-001, SURFACE-PULL-002, SURFACE-PULL-003, SURFACE-PULL-004, SURFACE-PULL-005, SURFACE-PULL-006]
+    summary: The adapter alone owns text observation and recovery; every server response follows an explicit frame.
+    required_updates:
+      - Keep lifecycle readable independently of output projection.
+      - Preserve pure reads, authorized pagination and reconnect without automatic speech.
+      - Exercise multiple live STT submissions while TTS runs on the same socket.

@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Loopback Surface adapter: caller-owned STT text in, committed TTS sentences out."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from contextlib import asynccontextmanager
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import secrets
+import sys
+import time
+from urllib.parse import urlsplit
+
+from websockets.asyncio.client import connect
+
+# Keep the directly runnable repository example on the same protocol policy
+# as its server, even when Python places only examples/ on the import path.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from core.surface_v1 import REQUEST_ID, request_retry_delay  # noqa: E402
+
+
+def save(path: Path, value) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as file:
+        json.dump(value, file, ensure_ascii=False)
+        file.flush()
+        os.fsync(file.fileno())
+    temporary.replace(path)
+
+
+class TextClient:
+    """One socket; caller-owned polling and recovery, independent sequential TTS."""
+
+    def __init__(self, uri: str, bearer: str, *, seen_path: Path):
+        address = urlsplit(uri)
+        if (address.scheme != "ws" or not address.hostname or address.username or address.password
+                or address.query or address.fragment or not ipaddress.ip_address(address.hostname).is_loopback):
+            raise ValueError("Use a numeric loopback ws:// URL without credentials or query parameters")
+        self.uri, self.bearer, self.seen_path = uri, bearer, seen_path
+        self.seen = set(json.loads(seen_path.read_text()) if seen_path.exists() else [])
+        self.pending = {}
+        self.timings = {}
+        self.interval = .225
+
+    async def submit(self, request_id: str, text: str | None = None):
+        """Submit live STT, or recover by status when text is None; never blocks reads."""
+        if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
+            raise ValueError("Invalid request ID")
+        if not getattr(self, "socket", None):
+            raise RuntimeError("Open the client before submitting")
+        frame = {"type": "request.status" if text is None else "input.text", "request_id": request_id}
+        if text is not None:
+            frame["text"] = text
+        if request_id in self.pending and not self.pending[request_id].done():
+            if self.submissions[request_id] != frame:
+                raise ValueError("Request is already active with another payload")
+            return
+        self.submissions[request_id] = frame
+        self.pending[request_id] = asyncio.get_running_loop().create_future()
+        if text is not None:
+            self.live.add(request_id)
+            self.timings["transcript_final"] = time.monotonic()
+        self.drivers[request_id] = asyncio.create_task(self._follow(frame))
+
+    async def _exchange(self, frame):
+        rid = frame["request_id"]
+        future = asyncio.get_running_loop().create_future()
+        self.receipts[rid] = future
+        try:
+            await self.socket.send(json.dumps(frame))
+            return await future
+        finally:
+            self.receipts.pop(rid, None)
+
+    async def _follow(self, frame):
+        rid = frame["request_id"]
+        attempt = 0
+        try:
+            while True:
+                event = await self._exchange(frame)
+                if self.observe:
+                    await self.observe(event)
+                if event["type"] == "request.error":
+                    if not event.get("retryable"):
+                        raise RuntimeError(event["code"])
+                    await asyncio.sleep(request_retry_delay(attempt))
+                    attempt += 1
+                    continue  # Exact original frame, including cursor and input text.
+                if event.get("stream_request_id"):
+                    self.anchors[rid] = event["stream_request_id"]
+                if event["type"] == "input.accepted":
+                    self.timings["accepted"] = time.monotonic()
+                for row in event["outputs"]:
+                    self.revisions[row["output_id"]] = row["revision"]
+                    if rid in self.live and row["request_id"] == rid:
+                        for sentence in row["sentences"]:
+                            key = json.dumps([row["output_id"], row["revision"], sentence["sentence_index"]])
+                            if key not in self.seen and key not in self.queued:
+                                self.queued.add(key)
+                                await self.speech.put({**sentence, "output_id": row["output_id"],
+                                                       "revision": row["revision"], "speech_key": key})
+                if event.get("outputs_error"):
+                    if event["completed"]:
+                        self.pending[rid].set_result(event)
+                        return
+                    if not event.get("retryable"):
+                        raise RuntimeError(event["outputs_error"])
+                    await asyncio.sleep(request_retry_delay(attempt))
+                    attempt += 1
+                    continue
+                if event.get("dispatch_pending") and frame["type"] == "input.text":
+                    await asyncio.sleep(request_retry_delay(attempt))
+                    attempt += 1
+                    continue
+                attempt = 0
+                if event["completed"] and event["outputs_complete"]:
+                    self.timings["completed"] = time.monotonic()
+                    self.pending[rid].set_result(event)
+                    return
+                frame = {"type": "request.status", "request_id": rid}
+                if event.get("outputs_cursor"):
+                    frame["outputs_cursor"] = event["outputs_cursor"]
+                else:
+                    await asyncio.sleep(self.interval)
+        except Exception as error:
+            if not self.pending[rid].done():
+                self.pending[rid].set_exception(error)
+
+    async def wait(self, request_id: str):
+        result = await self.pending[request_id]
+        anchor = self.anchors.get(request_id)
+        if anchor and anchor != request_id and anchor in self.pending:
+            anchored = await self.pending[anchor]
+            if not anchored["outputs_complete"]:
+                result = {**result, "outputs_complete": False, "outputs_error": anchored.get("outputs_error")}
+        await self.speech.join()
+        if self.failure:
+            raise self.failure
+        return result
+
+    @asynccontextmanager
+    async def open(self, say, *, bot: str = "main", observe=None):
+        self.pending, self.receipts, self.drivers, self.submissions = {}, {}, {}, {}
+        self.anchors, self.revisions, self.live, self.queued = {}, {}, set(), set()
+        self.failure, self.observe = None, observe
+        self.speech = asyncio.Queue()
+        async with connect(self.uri, additional_headers={"Authorization": "Bearer " + self.bearer},
+                           proxy=None, compression=None, ping_interval=None, max_size=None) as socket:
+            self.socket = socket
+            await socket.send(json.dumps({"type": "surface.open", "protocol": "avibe-surface-v1",
+                                          "target": {"bot": bot, "conversation": {"kind": "main"}}}))
+            ready = json.loads(await socket.recv())
+            if ready.get("type") != "surface.ready" or "request.status" not in ready["manifest"]["capabilities"]:
+                raise RuntimeError("Surface text capability is unavailable")
+            if observe:
+                await observe(ready)
+
+            async def heartbeat():
+                while True:
+                    await asyncio.sleep(15)
+                    await socket.send('{"type":"heartbeat"}')
+
+            async def receive():
+                async for raw in socket:
+                    event = json.loads(raw)
+                    future = self.receipts.get(event.get("request_id"))
+                    if future is not None and not future.done():
+                        future.set_result(event)
+                raise ConnectionError("Surface disconnected; recover by request status")
+
+            async def speak():
+                while True:
+                    event = await self.speech.get()
+                    try:
+                        key = event["speech_key"]
+                        if key in self.seen or self.revisions.get(event["output_id"]) != event["revision"]:
+                            continue
+                        # At-most-once TTS initiation, including across process restarts.
+                        self.seen.add(key)
+                        await asyncio.to_thread(save, self.seen_path, sorted(self.seen))
+                        self.timings.setdefault("first_sentence", time.monotonic())
+                        await say(event["text"])
+                    finally:
+                        self.queued.discard(event["speech_key"])
+                        self.speech.task_done()
+
+            def failed(task):
+                if not task.cancelled() and (error := task.exception()):
+                    self.failure = error
+                    for driver in self.drivers.values():
+                        driver.cancel()
+                    for future in [*self.receipts.values(), *self.pending.values()]:
+                        if not future.done():
+                            future.set_exception(error)
+                    while not self.speech.empty():
+                        self.speech.get_nowait()
+                        self.speech.task_done()
+
+            tasks = [asyncio.create_task(run()) for run in (heartbeat, receive, speak)]
+            for task in tasks:
+                task.add_done_callback(failed)
+            try:
+                yield self
+                await socket.send('{"type":"close"}')
+            finally:
+                for task in [*tasks, *self.drivers.values()]:
+                    task.cancel()
+                await asyncio.gather(*tasks, *self.drivers.values(), return_exceptions=True)
+                for future in [*self.receipts.values(), *self.pending.values()]:
+                    if future.done() and not future.cancelled():
+                        future.exception()
+                    else:
+                        future.cancel()
+                self.socket = None
+
+    async def run(self, request_id: str, text: str | None, say, *, bot: str = "main", observe=None):
+        async with self.open(say, bot=bot, observe=observe):
+            await self.submit(request_id, text)
+            return await self.wait(request_id)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--credential", type=Path, default=Path("surface-credential.json"))
+    parser.add_argument("--init", action="store_true", help="Generate a bearer; print only its digest for the Owner")
+    parser.add_argument("--uri", default="ws://127.0.0.1:5123/api/surfaces/v1/conversations")
+    parser.add_argument("--request-id")
+    parser.add_argument("--text", help="Final STT transcript; omit to query an existing request")
+    parser.add_argument("--bot", default="main", help="Protocol binding from the Owner invitation")
+    parser.add_argument("--seen", type=Path, default=Path("surface-spoken.json"))
+    args = parser.parse_args()
+    if args.init:
+        if args.credential.exists():
+            parser.error("Credential file already exists")
+        bearer = secrets.token_urlsafe(32)
+        save(args.credential, {"bearer": bearer})
+        print(hashlib.sha256(bearer.encode("ascii")).hexdigest())
+        return
+    if not args.request_id:
+        parser.error("--request-id is required; preserve it for retries")
+    credential = json.loads(args.credential.read_text())
+    client = TextClient(args.uri, credential["bearer"], seen_path=args.seen)
+
+    async def say(text):
+        print(text, flush=True)
+
+    async def observe(event):
+        if event["type"] == "surface.ready":
+            print(event["target"]["display_name"], flush=True)
+        elif args.text is None and event["type"] == "request.status":
+            print(json.dumps(event, ensure_ascii=False), flush=True)
+
+    result = asyncio.run(client.run(args.request_id, args.text, say, bot=args.bot, observe=observe))
+    print(json.dumps({"completed": result["completed"], "outputs_complete": result["outputs_complete"],
+                      "outputs_error": result.get("outputs_error"), "timings": client.timings}))
+
+
+if __name__ == "__main__":
+    main()

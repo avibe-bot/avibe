@@ -209,7 +209,7 @@ async def test_surface_owner_enrollment_and_empty_transport(surface_runtime):
         ready = await _open(websocket)
         assert ready == {"type": "surface.ready", "surface_id": link["surface_id"],
                          "connection_id": ready["connection_id"], "target": {**OPEN["target"], "display_name": "Vibey"},
-                         "manifest": {"protocol": "avibe-surface-v1", "capabilities": ["heartbeat", "close"]},
+                         "manifest": {"protocol": "avibe-surface-v1", "capabilities": ["heartbeat", "close", "input.text", "request.status", "committed_sentences"]},
                          "context_policy": "full_partner_context_v1", "limits": {
                              "max_frame_bytes": 4096, "heartbeat_timeout_seconds": 45,
                              "heartbeat_min_interval_ms": 250, "max_connections_per_surface": 1,
@@ -268,7 +268,7 @@ async def test_surface_rotation_and_revocation_share_socket_authority(surface_ru
 
 
 async def test_surface_strict_ingress_and_protocol(surface_runtime):
-    """SURFACE-V1-003: strict native headers and the three bounded client frame types."""
+    """SURFACE-V1-003: strict native headers and bounded native transport and rejected non-text frames."""
     runtime = surface_runtime
     bearer, _ = await _register(runtime)
     for suffix, headers in (("?credential=ignored", {}), ("/", {}), ("", {"Origin": runtime.base}),
@@ -294,8 +294,7 @@ async def test_surface_strict_ingress_and_protocol(surface_runtime):
         async with _socket(runtime, bearer) as websocket:
             await websocket.send(frame)
             await _close_code(websocket, code, reason)
-    for frame in ({"type": "input.text", "request_id": "fixture", "text": "no work"},
-                  {"type": "output.completed"}, {"type": "turn.interrupt"}, {"type": "heartbeat", "extra": True}):
+    for frame in ({"type": "audio.input"}, {"type": "output.completed"}, {"type": "turn.interrupt"}, {"type": "heartbeat", "extra": True}):
         async with _socket(runtime, bearer) as websocket:
             await _open(websocket)
             await _send(websocket, frame)
