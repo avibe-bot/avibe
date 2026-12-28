@@ -203,19 +203,22 @@ export function TodosProvider({ children }: { children: ReactNode }) {
   const answerEnding = useCallback(async (input: AnswerEndingInput & { onEnded?: () => void }) => {
     const result = await store.answerEnding(input);
     if (input.answer === 'end' && result?.outcome === 'accepted') {
+      const undoToken = typeof result.undo_token === 'string' && result.undo_token ? result.undo_token : undefined;
       showToastRef.current(tRef.current('topics.ended'), 'success', {
         label: tRef.current('common.undo'),
         onClick: () =>
-          void api.restoreSession(input.sessionId).catch((err: { code?: string }) =>
-            showToastRef.current(
-              tRef.current(
-                err?.code === 'project_archived'
-                  ? 'chat.archived.projectArchivedUnnamed'
-                  : 'chat.archived.restoreFailed',
+          void api
+            .restoreSession(input.sessionId, undoToken ? { undo: true, undoToken } : { undo: true })
+            .catch((err: { code?: string }) =>
+              showToastRef.current(
+                tRef.current(
+                  err?.code === 'project_archived'
+                    ? 'chat.archived.projectArchivedUnnamed'
+                    : 'chat.archived.restoreFailed',
+                ),
+                'error',
               ),
-              'error',
             ),
-          ),
       });
       input.onEnded?.();
     }

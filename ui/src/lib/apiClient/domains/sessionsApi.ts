@@ -710,7 +710,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       return { kept: Boolean(payloadJson?.kept) };
     },
     /** Answer a partner's proposal to end a topic (`content.end_topic`).
-     *  200 returns `{ answer: { outcome: "accepted", choice } }` with no user bubble;
+     *  200 returns `{ answer: { outcome: "accepted", choice, undo_token? } }` with no user bubble;
      *  409 `already_handled` settles quietly without a failure toast. */
     answerEndTopic: async (
       sessionId: string,
@@ -719,7 +719,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     ): Promise<AnswerEndTopicResult> => {
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/messages`;
       const { res, payloadJson } = await requestJson<{
-        answer?: { outcome?: string; choice?: string | null };
+        answer?: { outcome?: string; choice?: string | null; undo_token?: string | null };
         error?: { code?: string; message?: string } | string;
         code?: string;
       }>(
@@ -734,8 +734,16 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       );
       const outcome = payloadJson?.answer?.outcome;
       const returnedChoice = typeof payloadJson?.answer?.choice === 'string' ? payloadJson.answer.choice : null;
+      const undoToken =
+        typeof payloadJson?.answer?.undo_token === 'string' && payloadJson.answer.undo_token
+          ? payloadJson.answer.undo_token
+          : undefined;
       if (res.ok && (outcome === 'accepted' || outcome === 'already_handled')) {
-        return { outcome, choice: returnedChoice ?? (outcome === 'accepted' ? choice : null) };
+        return {
+          outcome,
+          choice: returnedChoice ?? (outcome === 'accepted' ? choice : null),
+          ...(outcome === 'accepted' && undoToken ? { undo_token: undoToken } : {}),
+        };
       }
       if (res.status === 409 && (outcome === 'already_handled' || outcome === 'stale')) {
         return { outcome, choice: returnedChoice };

@@ -52,6 +52,8 @@ export type EndTopicContent = {
 export type AnswerEndTopicResult = {
   outcome: 'accepted' | 'already_handled' | 'stale';
   choice: string | null;
+  /** Per-archive undo token returned on an accepted End answer, passed to `restoreSession`. */
+  undo_token?: string | null;
 };
 
 export type StruckTodoItem = TodoItem & {

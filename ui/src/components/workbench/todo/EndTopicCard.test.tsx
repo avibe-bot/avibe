@@ -67,8 +67,8 @@ describe('EndTopicCard and endTopic helpers', () => {
     expect(parseEndTopicContent({ end_topic: true })).toBeNull();
   });
 
-  it('renders why from content.end_topic, answers End via answerEndTopic (no bubble), and offers Undo calling restoreSession', async () => {
-    const answerEndTopic = vi.fn(async () => ({ outcome: 'accepted' as const, choice: '结束' }));
+  it('renders why from content.end_topic, answers End via answerEndTopic (no bubble), and offers Undo handing over undo_token to restoreSession', async () => {
+    const answerEndTopic = vi.fn(async () => ({ outcome: 'accepted' as const, choice: '结束', undo_token: 'tok_end_42' }));
     const restoreSession = vi.fn(async () => ({ session: { id: 'top_1', status: 'active' } }));
     const mockApi = {
       getTodos: vi.fn(async () => ({ todos: [], struck_today: [], server_time: '2026-12-28T12:00:00.000Z' })),
@@ -84,7 +84,7 @@ describe('EndTopicCard and endTopic helpers', () => {
     const msg = makeEndMessage();
     const endTopic = parseEndTopicContent(msg.content)!;
 
-    render(
+    const first = render(
       <I18nextProvider i18n={makeI18n('zh')}>
         <MemoryRouter initialEntries={['/chat/top_1']}>
           <ToastProvider>
@@ -109,10 +109,41 @@ describe('EndTopicCard and endTopic helpers', () => {
     await waitFor(() => expect(answerEndTopic).toHaveBeenCalledWith('top_1', 'm_end_1', '结束'));
     await waitFor(() => expect(document.querySelector('[data-end-topic-answer="end"]')).toBeTruthy());
 
-    // Undo toast appears and restores the ended topic via restoreSession.
+    // Undo toast appears and hands over { undo: true, undoToken } to restoreSession.
     const undoBtn = await screen.findByRole('button', { name: '撤销' });
     fireEvent.click(undoBtn);
-    await waitFor(() => expect(restoreSession).toHaveBeenCalledWith('top_1'));
+    await waitFor(() => expect(restoreSession).toHaveBeenCalledWith('top_1', { undo: true, undoToken: 'tok_end_42' }));
+    first.unmount();
+
+    // Without undo_token, Undo falls back to { undo: true }.
+    const answerNoToken = vi.fn(async () => ({ outcome: 'accepted' as const, choice: '结束' }));
+    const restoreNoToken = vi.fn(async () => ({ session: { id: 'top_2', status: 'active' } }));
+    const mockApiNoToken = {
+      ...mockApi,
+      answerEndTopic: answerNoToken,
+      restoreSession: restoreNoToken,
+    } as unknown as ApiContextType;
+    render(
+      <I18nextProvider i18n={makeI18n('zh')}>
+        <MemoryRouter initialEntries={['/chat/top_2']}>
+          <ToastProvider>
+            <ApiContext.Provider value={mockApiNoToken}>
+              <InstanceAuthorizationContext.Provider
+                value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+              >
+                <TodosProvider>
+                  <EndTopicCard message={makeEndMessage({ session_id: 'top_2' })} endTopic={endTopic} readOnly={false} />
+                </TodosProvider>
+              </InstanceAuthorizationContext.Provider>
+            </ApiContext.Provider>
+          </ToastProvider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+    fireEvent.click(document.querySelector('[data-end-topic="end"]')!);
+    const undoBtn2 = await screen.findByRole('button', { name: '撤销' });
+    fireEvent.click(undoBtn2);
+    await waitFor(() => expect(restoreNoToken).toHaveBeenCalledWith('top_2', { undo: true }));
   });
 
   it('settles quietly on 409 already_handled without showing an error toast', async () => {
@@ -316,11 +347,17 @@ describe('EndTopicCard and endTopic helpers', () => {
     expect(document.querySelectorAll('button')).toHaveLength(0);
     decided.unmount();
 
-    // 2. sessionsApi.answerEndTopic accepts HTTP 200 already_handled receipts.
-    const requestJson = vi.fn(async () => ({
-      res: { ok: true, status: 200 } as Response,
-      payloadJson: { answer: { outcome: 'already_handled', choice: '还要聊' } },
-    }));
+    // 2. sessionsApi.answerEndTopic preserves undo_token on accepted answers and accepts HTTP 200 already_handled.
+    const requestJson = vi
+      .fn()
+      .mockResolvedValueOnce({
+        res: { ok: true, status: 200 } as Response,
+        payloadJson: { answer: { outcome: 'accepted', choice: '结束', undo_token: 'tok_srv_1' } },
+      })
+      .mockResolvedValueOnce({
+        res: { ok: true, status: 200 } as Response,
+        payloadJson: { answer: { outcome: 'already_handled', choice: '还要聊' } },
+      });
     const sessionsApi = createSessionsApi({
       transport: {
         requestJson,
@@ -335,6 +372,11 @@ describe('EndTopicCard and endTopic helpers', () => {
       },
       drafts: { persistence: { peek: vi.fn() } },
     } as never);
+    await expect(sessionsApi.api.answerEndTopic('top_1', 'm_end_1', '结束')).resolves.toEqual({
+      outcome: 'accepted',
+      choice: '结束',
+      undo_token: 'tok_srv_1',
+    });
     await expect(sessionsApi.api.answerEndTopic('top_1', 'm_end_1', '结束')).resolves.toEqual({
       outcome: 'already_handled',
       choice: '还要聊',
