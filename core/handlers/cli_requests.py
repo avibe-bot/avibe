@@ -14,6 +14,7 @@ import math
 import os
 import threading
 from argparse import Namespace
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable
 
@@ -444,7 +445,12 @@ async def handle_control_request(
         path = OPERATIONS.get(request.operation)
         if path is None:
             return failure("unsupported_operation", "This service does not support the requested operation")
-        args = None
+        args = old_command = None
+        if request.operation == "agent.run":
+            from vibe.cli_agent import old_send
+
+            if sent := old_send(request.arguments, request.caller_env):  # From here on it is a ``vibe send``, by its one road.
+                request, old_command = replace(request, operation="message.send", arguments=sent), f"vibe send {sent['address']}"
         if request.operation == "message.send":
             from core.send_address import send_arguments
 
@@ -452,6 +458,7 @@ async def handle_control_request(
             args = _agent_run_arguments(arguments)
             args.send_address = address
             args.later = request.arguments.get('later', False)
+            args.old_command = old_command
         elif request.operation == "agent.run":
             arguments = dict(request.arguments)
             if 'speech_call' in arguments:

@@ -62,8 +62,11 @@ const mocks = vi.hoisted(() => ({
   inbox: { unreadBySession: {} as Record<string, number>, markRead: vi.fn() },
 }));
 
+import enCatalog from '../../i18n/en.json';
+import zhCatalog from '../../i18n/zh.json';
+
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({ t: (key: string, vars?: Record<string, string>) => (vars?.reason ? `${key}:${vars.reason}` : key) }),
 }));
 
 vi.mock('../../lib/apiFetch', () => ({
@@ -312,13 +315,35 @@ describeInRooms('a message the server refused for certain', ['ordinary', 'main',
   SESSION = entered.id;
 }, () => {
   it('says that it was not sent, with the reason if there is one, and offers the same two actions', async () => {
-    mount([unconfirmed({ unsent: true }), unconfirmed({ id: 'u2', text: 'and the prices', unsent: true, error: { message: 'Sign in again.' } })]);
+    mount([
+      unconfirmed({ unsent: true }),
+      unconfirmed({ id: 'u2', text: 'and the prices', unsent: true, error: { message: 'Sign in again.' } }),
+      unconfirmed({ id: 'u3', text: 'after access ended', unsent: true, unsent_reason: 'sender_access_lost', content: { attachments: files } }),
+      unconfirmed({ id: 'u4', text: 'future unknown code', unsent: true, unsent_reason: 'some_future_code' }),
+    ]);
 
-    await screen.findByText('and the prices');
-    expect(screen.getByText('chat.queue.unconfirmed.unsent')).toBeTruthy();
-    expect(screen.getByText(/chat\.queue\.unconfirmed\.unsentReason/)).toBeTruthy();
+    await screen.findByText('after access ended');
+    expect(screen.getAllByText('chat.queue.unconfirmed.unsent')).toHaveLength(2);
+    expect(screen.getByText('chat.queue.unconfirmed.unsentReason:Sign in again.')).toBeTruthy();
+    expect(screen.getByText('chat.queue.unconfirmed.unsentReason:chat.queue.unconfirmed.reasons.sender_access_lost')).toBeTruthy();
+    expect(screen.queryByText(/some_future_code/)).toBeNull();
     expect(screen.queryByText('chat.queue.unconfirmed.status')).toBeNull();
-    expect(screen.getAllByRole('button', { name: /chat\.queue\.unconfirmed\.sendAgain/ })).toHaveLength(2);
+    expect(screen.getAllByRole('button', { name: /chat\.queue\.unconfirmed\.sendAgain/ })).toHaveLength(4);
+    expect(enCatalog.chat.queue.unconfirmed.unsentReason.replace('{{reason}}', enCatalog.chat.queue.unconfirmed.reasons.sender_access_lost))
+      .toBe('Not sent: its sender may no longer write here.');
+    expect(zhCatalog.chat.queue.unconfirmed.unsentReason.replace('{{reason}}', zhCatalog.chat.queue.unconfirmed.reasons.sender_access_lost))
+      .toBe('没有发出：发的人已经没有权限。');
+  });
+
+  it('refreshes an open page when queue.updated carries the room id itself and shows the lost-access reason', async () => {
+    mount([row('q1', { text: 'waiting before loss' })]);
+    await screen.findByText('waiting before loss');
+
+    mocks.api.listSessionQueue.mockResolvedValue({
+      queued: [unconfirmed({ id: 'q1', text: 'waiting before loss', unsent: true, unsent_reason: 'sender_access_lost' })],
+    });
+    await act(async () => mocks.events?.onQueueUpdated({ session_id: SESSION }));
+    await screen.findByText('chat.queue.unconfirmed.unsentReason:chat.queue.unconfirmed.reasons.sender_access_lost');
   });
 });
 

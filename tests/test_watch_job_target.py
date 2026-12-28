@@ -1192,7 +1192,9 @@ def test_a_job_watch_polls_and_a_hand_over_do_their_file_and_database_work_off_t
     threads: dict[str, set[int]] = {"lease": set(), "host": set(), "load": set()}
     original_host, original_load = watches_module._job_host, ManagedWatchStore.load
 
-    def lease() -> bool:
+    def lease(*, cached=False) -> bool:
+        if cached:
+            return True
         threads["lease"].add(threading.get_ident())
         return True
 

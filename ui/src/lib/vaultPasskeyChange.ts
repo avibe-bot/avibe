@@ -41,6 +41,7 @@ import {
   resetVaultSandboxClient,
   type VaultAuthorizationWindow,
 } from './vaultSandboxClient';
+import type { VaultPasskeyDiagnosticFlow } from './vaultPasskeyDiagnostics';
 
 export type StagedPasskeyChange = {
   rotationId: string;
@@ -154,7 +155,7 @@ export type PasskeyChangeDeps = {
   api: PasskeyChangeApi;
   getSandbox?: () => Promise<PasskeyChangeSandbox>;
   resetSandbox?: () => void;
-  openAuthWindow?: () => VaultAuthorizationWindow | null;
+  openAuthWindow?: (flow?: VaultPasskeyDiagnosticFlow) => VaultAuthorizationWindow | null;
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -262,7 +263,7 @@ export async function runPasskeyChangeStep1(deps: PasskeyChangeDeps): Promise<Pa
   // Synchronous preopen before ANY await so user activation is preserved for Tap 1.
   let authWindow: VaultAuthorizationWindow | null;
   try {
-    authWindow = openAuthWindow();
+    authWindow = openAuthWindow('passkey_change');
   } catch (error) {
     const info = classifySandboxError(error);
     return { ok: false, stage: 'before-create', ...info };
@@ -467,7 +468,7 @@ export async function runPasskeyChangeStep2(
   // Synchronous preopen before ANY await so user activation is preserved for Tap 3.
   let authWindow: VaultAuthorizationWindow | null;
   try {
-    authWindow = openAuthWindow();
+    authWindow = openAuthWindow('passkey_change');
   } catch (error) {
     return { ok: false, ...classifySandboxError(error) };
   }

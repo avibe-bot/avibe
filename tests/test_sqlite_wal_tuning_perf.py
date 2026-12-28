@@ -492,7 +492,7 @@ def test_scheduled_vault_sweeps_use_synchronous_full(tmp_path: Path, monkeypatch
     try:
         svc = object.__new__(scheduled_tasks.ScheduledTaskService)
         svc._schedule_runtime_work_wake = lambda *_a, **_kw: None
-        svc._owns_service_instance = lambda: True
+        svc._requires_service_lease = False
 
         async def _run_sync(fn, *args):
             return fn(*args)

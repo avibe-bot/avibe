@@ -7252,6 +7252,9 @@ async def vault_desktop_passkey_handoff(starlette_request: FastAPIRequest):
             return FastAPIResponse(status_code=400)
         # Validate again at the log boundary. Never interpolate unrecognized input.
         if not isinstance(code, str) or code not in {
+            "authorization_failed", "approve_release_failed", "reveal_failed", "sign_failed",
+            "policy_authorization_failed", "standard_reveal_authorization_failed",
+            "standard_upgrade_authorization_failed", "passkey_rotate_failed",
             "authorization_cancelled", "authorization_popup_blocked", "authorization_window_closed",
             "authorization_window_timeout", "passkey_cancelled", "passkey_prf_mismatch",
             "passkey_prf_unavailable", "passkey_uv_missing", "passkey_wrong_credential",
