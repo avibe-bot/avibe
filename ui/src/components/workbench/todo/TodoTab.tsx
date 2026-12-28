@@ -706,11 +706,13 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
 function KeptRow({
   keep,
   finePointer,
+  selected = false,
   onOpen,
   onUnkeep,
 }: {
   keep: KeepItem;
   finePointer: boolean;
+  selected?: boolean;
   onOpen: (keep: KeepItem) => void;
   onUnkeep: (keep: KeepItem, keyboard: boolean) => void;
 }) {
@@ -757,10 +759,12 @@ function KeptRow({
         <article
           data-kept={keep.id}
           data-kept-message={keep.message_id}
+          aria-current={selected ? 'true' : undefined}
           {...opens.card}
           className={clsx(
             'group/entry cursor-pointer select-none [-webkit-touch-callout:none]',
             CONVERSATION_ROW_SURFACE_CLASS,
+            selected && 'bg-wash',
             '[&:has(button:active)]:[--press-scale:1] has-[a:focus-visible]:ring-2 has-[a:focus-visible]:ring-ring',
           )}
         >
@@ -821,10 +825,12 @@ function KeptRow({
  *  Swipe left on touch or click Unsave on desktop to take one back (with Undo toast). */
 export function KeptList({
   finePointer: finePointerProp,
+  selectedId,
   onOpen,
   onFocusSearch,
 }: {
   finePointer?: boolean;
+  selectedId?: string;
   onOpen?: () => void;
   onFocusSearch?: () => void;
 } = {}) {
@@ -918,7 +924,7 @@ export function KeptList({
         <div className={PANEL_CLASS}>
           <FlipList ids={keeps.map((each) => each.id)} group="kept" className="flex flex-col gap-0.5 px-2 py-2">
             {keeps.map((each) => (
-              <KeptRow key={each.id} keep={each} finePointer={finePointer} onOpen={open} onUnkeep={handleUnkeep} />
+              <KeptRow key={each.id} keep={each} finePointer={finePointer} selected={selectedId === each.id} onOpen={open} onUnkeep={handleUnkeep} />
             ))}
           </FlipList>
         </div>

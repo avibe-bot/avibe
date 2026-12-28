@@ -2,7 +2,7 @@
 import { createInstance } from 'i18next';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import en from '../../../i18n/en.json';
 import { BotsContext, type BotsState } from '../../../context/BotsContext';
@@ -231,5 +231,81 @@ describe('SearchPalette owner and presentation lifetime', () => {
 
     await screen.findByText('Important saved note');
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('navigates saved items with ArrowDown/ArrowUp and opens the highlighted one on Enter', async () => {
+    const store = new TodoStore();
+    store.seed({
+      keeps: [
+        {
+          id: 'k_1',
+          message_id: 'm_1',
+          session_id: 'ses_1',
+          partner: null,
+          topic: null,
+          title: 'First chat',
+          line: 'First saved item',
+          words: null,
+          at: new Date().toISOString(),
+        },
+        {
+          id: 'k_2',
+          message_id: 'm_2',
+          session_id: 'ses_2',
+          partner: null,
+          topic: null,
+          title: 'Second chat',
+          line: 'Second saved passage',
+          words: { text: 'important phrase', nth: 0, of: 1, stands: true },
+          at: new Date().toISOString(),
+        },
+      ],
+      keepsStatus: 'loaded',
+      keepsLoadedOnce: true,
+    });
+    const onClose = vi.fn();
+
+    function LocationProbe() {
+      const loc = useLocation();
+      return <span data-loc="">{`${loc.pathname}${loc.search}`}</span>;
+    }
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter initialEntries={['/inbox']}>
+          <LocationProbe />
+          <RouteSurfaceActivityBoundary active>
+            <TodosContext.Provider
+              value={{
+                store,
+                canManageTodos: true,
+                addTodo: () => {},
+                strikeTodo: () => {},
+                putBackTodo: () => {},
+                setTodoHurry: () => {},
+                setKeep: () => {},
+                unkeepWithUndo: () => {},
+                refreshTodos: () => {},
+                refreshKeeps: () => {},
+              }}
+            >
+              <SearchPalette open onClose={onClose} />
+            </TodosContext.Provider>
+          </RouteSurfaceActivityBoundary>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    await screen.findByText('First saved item');
+    const input = queryInput();
+    input.focus();
+    expect(document.querySelector('[data-kept="k_1"]')?.getAttribute('aria-current')).toBe('true');
+
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect(document.querySelector('[data-kept="k_2"]')?.getAttribute('aria-current')).toBe('true');
+
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('[data-loc]')?.textContent).toBe('/chat/ses_2?msg=m_2');
   });
 });
