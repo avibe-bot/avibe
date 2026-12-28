@@ -160,7 +160,7 @@ def _aged(conn, row):
     if not row.n or not row.answered_delivery_id:
         return False
     at, _ = _answer(conn, row, {}, None)
-    return at and datetime.fromisoformat(at.replace('Z', '+00:00')) <= _now() - timedelta(days=3)
+    return at and deliveries._utc_instant(at) <= _now() - timedelta(days=3)
 
 
 def _answer(conn, row, body, source):
@@ -255,11 +255,11 @@ def listed(conn, context) -> dict:
     speakers = _speakers(conn, rows, context)
     for row in rows:
         if row['state'] in ('struck', 'gone'):
-            if row['struck_by'] != 'moved' and row['struck_at'] and datetime.fromisoformat(row['struck_at']).astimezone().date() == today:
+            if row['struck_by'] != 'moved' and row['struck_at'] and deliveries._utc_instant(row['struck_at']).astimezone().date() == today:
                 struck.append(_public(conn, row, context, speakers))
         elif not row['answered_at']:
             waiting.append(_public(conn, row, context, speakers))
-        elif datetime.fromisoformat(row['answered_at']) > now - timedelta(days=3):
+        elif deliveries._utc_instant(row['answered_at']) > now - timedelta(days=3):
             pale.append(_public(conn, row, context, speakers))
     waiting.sort(key=lambda r: (('urgent', None, 'later').index(r['hurry']), r['at'], r['id']))
     pale.sort(key=lambda r: r['answered_at'], reverse=True)
