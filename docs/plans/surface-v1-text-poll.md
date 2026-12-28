@@ -39,3 +39,10 @@ suites: 928 passed, 43 existing environment skips, 37 subtests passed. Changed
 Python Ruff and diff whitespace checks passed. Exact logs and the error table
 are retained with the scratch contract. Fresh independent review is the next
 gate; GitHub CI/Codex review and all security/live gates remain outstanding.
+
+Fresh Claude review of `5495b1c717` found no blocking or model-breaker defect.
+Three P3 findings were addressed: correlate unhashable frame types, preflight
+Unicode wire bytes in the client, and remove the unused internal withheld flag.
+Their new regressions failed before the fix; the final Surface suite passed
+45 cases. All three dispositions and residual limitations are in ERRORS.md;
+exact-head follow-up review is pending.

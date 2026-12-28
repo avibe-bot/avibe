@@ -152,7 +152,7 @@ def output_page(link: registry.Link, request_id: str, turn_id: str | None, after
 def _output_page(conn, link, status, after):
     tid = status.get("turn_id")
     if not tid:
-        return {"outputs": [], "outputs_complete": True, "withheld": False, "after": 0}
+        return {"outputs": [], "outputs_complete": True, "after": 0}
     rows = deliveries.deliveries_for_turn(conn, tid)
     members = [row for row in rows if row["state"] == "accepted"
                or row["state"] in ("steering", "reconciling_steer")]
@@ -194,7 +194,6 @@ def _output_page(conn, link, status, after):
     }).mappings().all()
     output = []
     total = 0
-    withheld = not sole or not status.get("stream_request_id")
     for row in committed[:OUTPUT_PAGE_ROWS]:
         content = json.loads(row["content_json"] or "{}")
         text = "" if content.get("withdrawn") else row["content_text"] or ""
@@ -207,4 +206,4 @@ def _output_page(conn, link, status, after):
         output.append({"output_id": row["id"], "request_id": status["request_id"], "text": text,
                        "created_at": row["created_at"]})
     return {"outputs": output, "outputs_complete": len(output) == len(committed),
-            "withheld": withheld, "after": after}
+            "after": after}

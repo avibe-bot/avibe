@@ -22,7 +22,7 @@ from websockets.asyncio.client import connect
 # as its server, even when Python places only examples/ on the import path.
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from core.surface_v1 import REQUEST_ID, request_retry_delay  # noqa: E402
+from core.surface_v1 import MAX_FRAME_BYTES, REQUEST_ID, request_retry_delay  # noqa: E402
 
 
 def save(path: Path, value) -> None:
@@ -33,6 +33,14 @@ def save(path: Path, value) -> None:
         file.flush()
         os.fsync(file.fileno())
     temporary.replace(path)
+
+
+def encode_frame(frame: dict) -> str:
+    """Check the actual UTF-8 wire bytes before allocating pending work."""
+    encoded = json.dumps(frame, ensure_ascii=False)
+    if len(encoded.encode("utf-8")) > MAX_FRAME_BYTES:
+        raise ValueError("Surface frame exceeds the 4096-byte limit")
+    return encoded
 
 
 class TextClient:
@@ -53,11 +61,12 @@ class TextClient:
         """Submit live STT, or recover by status when text is None; never blocks reads."""
         if not isinstance(request_id, str) or not REQUEST_ID.fullmatch(request_id):
             raise ValueError("Invalid request ID")
-        if not getattr(self, "socket", None):
-            raise RuntimeError("Open the client before submitting")
         frame = {"type": "request.status" if text is None else "input.text", "request_id": request_id}
         if text is not None:
             frame["text"] = text
+        encode_frame(frame)
+        if not getattr(self, "socket", None):
+            raise RuntimeError("Open the client before submitting")
         if request_id in self.pending and not self.pending[request_id].done():
             if self.submissions[request_id] != frame:
                 raise ValueError("Request is already active with another payload")
@@ -70,11 +79,12 @@ class TextClient:
         self.drivers[request_id] = asyncio.create_task(self._follow(frame))
 
     async def _exchange(self, frame):
+        encoded = encode_frame(frame)
         rid = frame["request_id"]
         future = asyncio.get_running_loop().create_future()
         self.receipts[rid] = future
         try:
-            await self.socket.send(json.dumps(frame))
+            await self.socket.send(encoded)
             return await future
         finally:
             self.receipts.pop(rid, None)

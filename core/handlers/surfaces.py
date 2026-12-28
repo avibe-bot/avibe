@@ -192,7 +192,7 @@ class SurfaceService:
                     answer = frame
                 else:
                     rid = frame.get("request_id")
-                    if text is None or (frame.get("type") not in {"input.text", "request.status"}
+                    if text is None or (frame.get("type") not in ("input.text", "request.status")
                                         and not (isinstance(rid, str) and wire.REQUEST_ID.fullmatch(rid))):
                         raise wire.SurfaceError("invalid_frame")
                     try:

@@ -71,7 +71,9 @@ After the existing authenticated `surface.open` handshake, send either:
 
 IDs match `[A-Za-z0-9_.:-]{1,128}`. Text is nonblank, at most 2,000 characters,
 with no control characters except tab/newline/carriage return; frames are at most
-4,096 UTF-8 bytes. Text is trimmed before admission and idempotency comparison.
+4,096 UTF-8 bytes. The example encodes Unicode directly and rejects an
+oversized frame locally before allocating pending work, preserving other requests
+on the socket. Text is trimmed before admission and idempotency comparison.
 An exact retry under the same Surface returns the same durable request with
 `duplicate:true`; conflicting content is permanent. Failed dispatch can re-wake
 that same reserved Delivery. Status never submits work or acquires a writer.

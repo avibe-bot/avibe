@@ -52,7 +52,7 @@ def conversation(monkeypatch, *, terminal=False):
     connection = SimpleNamespace(link=SimpleNamespace(bot="main"))
     monkeypatch.setattr(store, "lifecycle", lambda *_: state(completed=terminal))
     monkeypatch.setattr(store, "output_page", lambda *_: {
-        "outputs": [], "outputs_complete": True, "after": 0, "withheld": False, "lifecycle": state(completed=terminal),
+        "outputs": [], "outputs_complete": True, "after": 0, "lifecycle": state(completed=terminal),
     })
     monkeypatch.setattr(store, "presentation", lambda *_: "Partner")
     return TextConversation(connection, AsyncMock(), "Partner")
@@ -103,7 +103,7 @@ async def test_context_race(monkeypatch, persistent):
         calls.append(1)
         if persistent or len(calls) == 1:
             raise wire.SurfaceError("output_context_changed", 409)
-        return {"outputs": [], "outputs_complete": True, "after": 0, "withheld": False, "lifecycle": state()}
+        return {"outputs": [], "outputs_complete": True, "after": 0, "lifecycle": state()}
     monkeypatch.setattr(store, "output_page", page)
     receipt = await handler.frame({"type": "request.status", "request_id": "r1"})
     assert "outputs_error" not in receipt and "outputs_cursor" not in receipt
@@ -136,7 +136,7 @@ async def test_sentences_and_presentation(monkeypatch):
     handler = conversation(monkeypatch)
     monkeypatch.setattr(store, "output_page", lambda *_: {
         "outputs": [{"output_id": "m1", "request_id": "r1", "text": "@<bot:main> 🎧! Hello。 Tail"}],
-        "outputs_complete": True, "after": 1, "withheld": False, "lifecycle": state(),
+        "outputs_complete": True, "after": 1, "lifecycle": state(),
     })
     first = (await handler.frame({"type": "request.status", "request_id": "r1"}))["outputs"][0]
     assert first["text"] == "Partner 🎧! Hello。 Tail"
@@ -360,7 +360,7 @@ async def test_client_retry(surface_runtime, monkeypatch, tmp_path):
             raise wire.SurfaceError("surface_registry_unavailable", 503)
         return state(completed=len(attempts) >= 5)
     monkeypatch.setattr(store, "lifecycle", lifecycle)
-    monkeypatch.setattr(store, "output_page", lambda *_: {"outputs": [], "outputs_complete": True, "after": 0, "withheld": False, "lifecycle": state(completed=len(attempts) >= 5)})
+    monkeypatch.setattr(store, "output_page", lambda *_: {"outputs": [], "outputs_complete": True, "after": 0, "lifecycle": state(completed=len(attempts) >= 5)})
     bearer, _ = await _register(surface_runtime)
     client = TextClient(surface_runtime.base.replace("http:", "ws:")+"/api/surfaces/v1/conversations", bearer, seen_path=tmp_path/"seen")
     result = await asyncio.wait_for(client.run("r1", None, AsyncMock()), 4)
@@ -497,7 +497,7 @@ async def test_current_turn_steer_has_one_private_stream(launch_turns, surface_r
                 second = _snapshot(authenticate(bearer), "second")
                 assert second["stream_request_id"] == "first"
             else:
-                assert view["withheld"] and visible == []
+                assert visible == []
                 with engine.connect() as conn:
                     initial = deliveries.get_delivery(conn, view["delivery_id"])
                     own = room_numbers.number_for(conn, "ses_main", initial["message_id"])
@@ -753,7 +753,7 @@ async def test_projection_exception_preserves_lifecycle(monkeypatch):
     handler = conversation(monkeypatch, terminal=True)
     monkeypatch.setattr(store, "output_page", lambda *_: {
         "outputs": [{"output_id": "m1", "request_id": "r1", "text": "Hello"}],
-        "outputs_complete": True, "after": 1, "withheld": False, "lifecycle": state(completed=True),
+        "outputs_complete": True, "after": 1, "lifecycle": state(completed=True),
     })
     def broken(*_):
         raise ValueError("private projection detail")
@@ -780,3 +780,54 @@ def test_example_init_keeps_bearer_private(tmp_path, monkeypatch, capsys):
     with pytest.raises(SystemExit):
         example.main()
     assert json.loads(path.read_text()) == {"bearer": fixture_bearer}
+
+
+@pytest.mark.parametrize("kind", [["input.text"], {"type": "input.text"}])
+async def test_malformed_type_keeps_valid_id_correlated(surface_runtime, kind):
+    """An unhashable type is a permanent request error, not a socket crash."""
+    bearer, _ = await _register(surface_runtime)
+    async with _socket(surface_runtime, bearer) as socket:
+        await _open(socket)
+        await _send(socket, {"type": kind, "request_id": "valid-id"})
+        assert await _recv(socket) == {"type": "request.error", "request_id": "valid-id",
+                                       "code": "invalid_frame", "retryable": False}
+        await _send(socket, {"type": "heartbeat"})
+        assert await _recv(socket) == {"type": "heartbeat"}
+
+
+async def test_client_unicode_frame_budget_preserves_other_requests(launch_turns, surface_runtime, tmp_path):
+    """Reject an oversized STT locally; an in-budget Unicode steer still works."""
+    from examples.surface_text import TextClient
+    runtime = surface_runtime
+    bearer, _ = await _register(runtime)
+    engine = get_cached_sqlite_engine()
+    began, finish = asyncio.Event(), asyncio.Event()
+    manager = runtime.controller.session_turns
+    manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
+    async def run(_sid, context, text, **_):
+        _bind_test_native_start(engine, context)
+        began.set()
+        await finish.wait()
+        manager._terminalize_durable_turn(context.platform_specific["turn_token"], "completed",
+                                         settled_by="terminal_result", evidence_kind="test_terminal")
+    launch_turns(runtime, run)
+    client = TextClient(runtime.base.replace("http:", "ws:")+"/api/surfaces/v1/conversations", bearer,
+                        seen_path=tmp_path/"seen")
+    try:
+        async with client.open(AsyncMock()):
+            await client.submit("first", "Keep working")
+            await asyncio.wait_for(began.wait(), 5)
+            with pytest.raises(ValueError):
+                await client.submit("oversized", "\u4f60"*1500)
+            assert "oversized" not in client.pending and "oversized" not in client.drivers
+            await client.submit("unicode", "\u4f60"*700)
+            async with asyncio.timeout(5):
+                while manager._steer.await_count < 1:
+                    await asyncio.sleep(.01)
+            with engine.connect() as conn:
+                assert conn.scalar(select(messages.c.id).where(messages.c.content_text == "\u4f60"*700))
+            finish.set()
+            receipts = await asyncio.wait_for(asyncio.gather(client.wait("first"), client.wait("unicode")), 5)
+            assert all(receipt["completed"] for receipt in receipts)
+    finally:
+        finish.set()
