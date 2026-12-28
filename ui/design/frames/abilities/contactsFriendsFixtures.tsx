@@ -2,6 +2,8 @@
 // Kept separate from `contacts-friends.design.tsx` so react-refresh stays clean.
 import { useTranslation } from 'react-i18next';
 import { AddFriendDialog } from '@/components/workbench/contacts/AddFriendDialog';
+import { EditFriendDialog } from '@/components/workbench/contacts/EditFriendDialog';
+import { parseFriendFindResult } from '@/components/workbench/letters/friendsApi';
 import { useFriends } from '@/components/workbench/letters/useFriends';
 import { Plus } from 'lucide-react';
 
@@ -550,6 +552,26 @@ export function AddOutsideScene() {
       onAddPerson={addPerson}
     />
   );
+}
+
+/** 添加 with an Avibe's address typed in: the place is there, or it is another place that has an old friend's name now. */
+export function AddAvibeScene({ former = false }: { former?: boolean }) {
+  const found = parseFriendFindResult({ result: 'found', avibe: 'harbor', same_owner: false, former })!;
+  return (
+    <AddFriendDialog
+      open
+      initialAddress="qa@harbor"
+      onOpenChange={() => {}}
+      onFindFriend={async () => ({ ok: true as const, data: found })}
+      onAddFriend={noopAsync}
+    />
+  );
+}
+
+export function EditFriendScene() {
+  const { i18n } = useTranslation();
+  const friend = buildFriends(i18n.language.startsWith('en'))[0];
+  return <EditFriendDialog open onOpenChange={() => {}} friend={friend} onSave={noopAsync} />;
 }
 
 export function ExchangedLetterScene({ at }: { at?: string }) {
