@@ -3,6 +3,7 @@
 import { DESIGN_NOW } from '../../shell/clock';
 import { useTranslation } from 'react-i18next';
 import { AddFriendDialog } from '@/components/workbench/contacts/AddFriendDialog';
+import { EditFriendDialog } from '@/components/workbench/contacts/EditFriendDialog';
 import { useFriends } from '@/components/workbench/letters/useFriends';
 import { Plus } from 'lucide-react';
 
@@ -558,6 +559,26 @@ export function AddOutsideScene() {
       onAddPerson={addPerson}
     />
   );
+}
+
+/** 添加 with an Avibe's address typed in. What the look-up says comes from `fixtures.api`, as for an ordinary one. */
+export function AddAvibeScene() {
+  const { findFriend, addFriend } = useFriends();
+  return (
+    <AddFriendDialog
+      open
+      initialAddress="qa@harbor"
+      onOpenChange={() => {}}
+      onFindFriend={findFriend}
+      onAddFriend={addFriend}
+    />
+  );
+}
+
+export function EditFriendScene() {
+  const { i18n } = useTranslation();
+  const friend = buildFriends(i18n.language.startsWith('en'))[0];
+  return <EditFriendDialog open onOpenChange={() => {}} friend={friend} onSave={noopAsync} />;
 }
 
 export function ExchangedLetterScene({ at }: { at?: string }) {

@@ -255,6 +255,19 @@ async def test_claude_custom_agent_prompt_preserves_claude_code_preset(
     assert "Focus on security boundaries." in result["append"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("speaks", [True, False])
+async def test_claude_is_told_that_what_it_writes_is_not_displayed(tmp_path: Path, speaks: bool) -> None:
+    """Its own prompt says the opposite. Asked of the call that builds what the real program is given."""
+    handler = SessionHandler(_Controller(tmp_path))
+    context = MessageContext(user_id="U123", channel_id="C123", platform_specific={"speaks_by_send": True} if speaks else {})
+    result = await handler._build_claude_system_prompt(
+        context=context, session_key="test::C123", agent_name="claude", session_anchor="slack_C123", agent_system_prompt=None, model="claude-opus-5-6")
+    assert isinstance(result, dict)
+    assert ("text you output is displayed to the user. In Avibe it is not" in result["append"]) is speaks
+    assert ("## Silent replies" in result["append"]) is not speaks
+
+
 @pytest.mark.parametrize("allowed_tools", [["Read", "Bash"], None])
 def test_selected_agent_launch_uses_cli_skill_path_without_computer_use_mcp(
     monkeypatch: pytest.MonkeyPatch,

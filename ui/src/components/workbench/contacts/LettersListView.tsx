@@ -88,7 +88,10 @@ export interface LettersListViewProps {
   backTo?: string | null;
   backLabel?: string | null;
   onBack?: () => void;
-  /** What he looks for, over title, words, name and address. The field stands only when `onSearch` is given. */
+  /** What he looks for, over title, words, name and address. The field stands only when `onSearch` is given.
+   *  Whoever gives it keeps `loading` true from a keystroke until the answer for these words is in (the rows
+   *  read for the words before may stay meanwhile): the empty line is drawn only when nothing loads, and goes
+   *  by `search` alone, so it cannot know which words `rows` were read for. */
   search?: string;
   onSearch?: (value: string) => void;
 }
@@ -392,7 +395,7 @@ export function LettersListView({
             </div>
           ) : error ? null : (
             <div className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted">
-              {t('contacts.mailFriends.strangers.empty')}
+              {t(search.trim() ? 'contacts.mail.searchEmpty' : 'contacts.mailFriends.strangers.empty')}
             </div>
           )}
         </div>

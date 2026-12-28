@@ -10872,7 +10872,8 @@
   },
   "contacts": {
     "title": "Contacts",
-    "friends": "Friends",
+    "partnersHere": "Bots on this Avibe",
+    "myFriends": "My friends",
     "none": "None",
     "list": {
       "loadFailed": "Cannot read the list right now; trying again soon."
@@ -10919,7 +10920,8 @@
       "files_other": "{{count}} files",
       "more": "Load more",
       "notJunkAll": "None from this address is junk",
-      "talk": "Talk to {{partner}} about it"
+      "talk": "Talk to {{partner}} about it",
+      "searchEmpty": "No matching letters."
     },
     "mailFriends": {
       "addButton": "Add",

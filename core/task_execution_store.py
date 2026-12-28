@@ -48,6 +48,7 @@ from storage.background import (
     snapshot_task_failure_owner,
 )
 from storage.pagination import PageRequest, PageResult, page_sequence
+from storage.task_recovery import CronFire, run_id as cron_run_id
 from vibe.i18n import t as i18n_t
 
 logger = logging.getLogger(__name__)
@@ -261,7 +262,7 @@ class TaskExecutionStore:
             interrupt_reason=interrupt_reason,
         )
 
-    def mark_execution_started(self, request_id: str) -> bool:
+    def mark_execution_started(self, request_id: str, *, awaiting_delivery: bool = False) -> bool:
         """Persist the boundary between a bare claim and executing its coroutine."""
 
         now = _utc_now_iso()
@@ -270,6 +271,7 @@ class TaskExecutionStore:
                 request_id,
                 pid=os.getpid(),
                 updated_at=now,
+                awaiting_delivery=awaiting_delivery,
             )
         processing_path = self._request_path(request_id, state="processing")
         if not processing_path.exists():
@@ -298,7 +300,9 @@ class TaskExecutionStore:
             request_id, COMMAND_WORKER_METADATA_KEY, identity
         )
 
-    def record_task_execution_snapshot(self, request: TaskExecutionRequest, task: ScheduledTask) -> bool:
+    def record_task_execution_snapshot(
+        self, request: TaskExecutionRequest, task: ScheduledTask, *, delivery_gate: bool = False,
+    ) -> bool:
         """Pin the owner, authority and command policy of the definition actually dispatched.
 
         Task execution reloads the definition; enqueue may have seen an older version
@@ -316,6 +320,11 @@ class TaskExecutionStore:
         }
         prior = request.metadata or {}
         changes = {key: value for key, value in facts.items() if prior.get(key) != value}
+        # A legacy direct call has no durable Delivery. Revoke the proof before dispatch.
+        if request.source_kind == 'scheduler' and not task.has_command and (
+            not delivery_gate or not (task.session_id or task.session_policy == 'create_per_run')
+        ):
+            changes['task_delivery_claim'] = None
         if prior.get(TASK_FAILURE_OWNER_KEY) == owner and not changes:
             return True
         return self._merge_inflight_metadata(request.id, TASK_FAILURE_OWNER_KEY, owner, also_set=changes)
@@ -490,6 +499,9 @@ class TaskExecutionStore:
         source_kind: str = "cli",
         task: Optional[ScheduledTask] = None,
         cron_due_at: Optional[str] = None,
+        cron_fire: CronFire | None = None,
+        paced: bool = False,
+        command_miss: dict[str, Any] | None = None,
         suppress_scheduler_successor: bool = False,
         expected_run_at: Optional[str] = None,
         expected_timezone: Optional[str] = None,
@@ -528,6 +540,8 @@ class TaskExecutionStore:
             # Record the hold in the enqueue transaction, including one-shot
             # consumption. The old controller may never scan this Run again.
             if scheduled_restart_pending():
+                if paced:
+                    return None
                 metadata["held_for_restart"] = True
         snapshot = command_snapshot(task)
         if snapshot is not None:
@@ -549,6 +563,9 @@ class TaskExecutionStore:
             metadata=metadata,
             drop_definition_resource_context=True,
             cron_due_at=cron_due_at,
+            cron_fire=cron_fire,
+            paced=paced,
+            command_miss=command_miss,
             suppress_scheduler_successor=suppress_scheduler_successor,
             expected_run_at=expected_run_at,
             expected_timezone=expected_timezone,
@@ -580,6 +597,9 @@ class TaskExecutionStore:
         metadata: Optional[dict[str, Any]] = None,
         drop_definition_resource_context: bool = False,
         cron_due_at: Optional[str] = None,
+        cron_fire: CronFire | None = None,
+        paced: bool = False,
+        command_miss: dict[str, Any] | None = None,
         suppress_scheduler_successor: bool = False,
         expected_run_at: Optional[str] = None,
         expected_timezone: Optional[str] = None,
@@ -589,7 +609,10 @@ class TaskExecutionStore:
         schedule_missed: bool = False,
     ) -> Optional[TaskExecutionRequest]:
         run_metadata = dict(metadata or {})
-        request_id = uuid4().hex[:12]
+        if (cron_due_at and suppress_scheduler_successor and source_kind == 'scheduler' and run_type == 'scheduled'):
+            request_id = cron_run_id(definition_id, cron_due_at)
+        else:
+            request_id = uuid4().hex[:12]
         if drop_definition_resource_context:
             from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 
@@ -625,6 +648,9 @@ class TaskExecutionStore:
         snapshot = self._sqlite.enqueue_definition_run(
             self.queued_run_payload(request),
             cron_due_at=cron_due_at,
+            cron_fire=cron_fire,
+            paced=paced,
+            command_miss=command_miss,
             suppress_scheduler_successor=suppress_scheduler_successor,
             expected_run_at=expected_run_at,
             expected_timezone=expected_timezone,

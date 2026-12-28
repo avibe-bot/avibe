@@ -14,6 +14,7 @@ from core.audio_asr import (
 )
 from core.agent_input import AgentInputMetadata, OwnerReply, harness_hints, harness_label, harness_members, is_voice_input, is_workbench_owner
 from core.input_source import IM_PLATFORMS, source_label
+from core.closing_slip import NET
 from core.backend_failure import (
     CONTINUE_ON_VIBEY_NEXT_STEP,
     emit_backend_failure,
@@ -1754,6 +1755,7 @@ class MessageHandler(BaseHandler):
             # Every input no person typed names its sender, from its dispatch provenance.
             spec = context.platform_specific or {}
             return AgentInputMetadata(harness_source=harness_label(spec), harness_hints=harness_hints(spec), harness_members=harness_members(spec),
+                                      harness_late_warning=spec.get('harness_late_warning') is True,
                                       speaks_by_send=spec.get('speaks_by_send') is True,
                                       plans=tuple(spec.get('plan_lines') or ()), place=spec.get('topic_place'),
                                       system_authored=spec.get('system_authored_input') is True)
@@ -1763,7 +1765,8 @@ class MessageHandler(BaseHandler):
         origin = admission.get("im_origin") if context.platform in IM_PLATFORMS else None
         return AgentInputMetadata(
             im_origin=origin,
-            user_id=context.user_id,
+            # The line for words that are lost is from nobody. A comment on a page names its kind here (``show_annotation``).
+            user_id=None if spec.get("delivery_source") == "harness" and spec.get("author_name") == NET else context.user_id,
             user_name=await self._input_user_name(context),
             workbench_owner=is_workbench_owner(context.platform, context.user_id, metadata),
             voice=is_voice_input(metadata),

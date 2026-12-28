@@ -2001,7 +2001,7 @@ final class WebViewController: UIViewController {
     }
 
     private func observePrimaryNavigationState(_ webView: WKWebView) {
-        webView.allowsBackForwardNavigationGestures = false
+        setBackNavigationGestureEnabled(false, in: webView)
         primaryURLObservation = webView.observe(
             \.url,
             options: [.initial, .new]
@@ -2031,6 +2031,31 @@ final class WebViewController: UIViewController {
         }
     }
 
+    /// Sets WebKit's back/forward navigation gesture property on `webView` and
+    /// disables every right-edge `UIScreenEdgePanGestureRecognizer` attached to
+    /// `webView`, leaving only the left-edge Back gesture active.
+    ///
+    /// WebKit may recreate its navigation gesture recognizers each time
+    /// `allowsBackForwardNavigationGestures` transitions from `false` to `true`,
+    /// so every assignment goes through this helper. If WebKit no longer attaches
+    /// a right-edge recognizer directly on `webView`, Back continues to work
+    /// without crashing.
+    private func setBackNavigationGestureEnabled(
+        _ enabled: Bool,
+        in webView: WKWebView
+    ) {
+        webView.allowsBackForwardNavigationGestures = enabled
+        for recognizer in webView.gestureRecognizers ?? [] {
+            guard
+                let edgePan = recognizer as? UIScreenEdgePanGestureRecognizer,
+                edgePan.edges == .right
+            else {
+                continue
+            }
+            edgePan.isEnabled = false
+        }
+    }
+
     private func updateBackNavigationGesture(in webView: WKWebView) {
         guard isPrimaryWebView(webView) else {
             return
@@ -2052,13 +2077,15 @@ final class WebViewController: UIViewController {
                 currentItemOrigin == instanceOrigin,
                 backOrigin == instanceOrigin
             else {
-                webView.allowsBackForwardNavigationGestures = false
+                setBackNavigationGestureEnabled(false, in: webView)
                 return
             }
             self.blockedBackForwardNavigation = false
         }
-        webView.allowsBackForwardNavigationGestures =
-            backOrigin == instanceOrigin
+        setBackNavigationGestureEnabled(
+            backOrigin == instanceOrigin,
+            in: webView
+        )
     }
 
     private func historyDidChange(in webView: WKWebView) -> Bool {
@@ -3090,7 +3117,7 @@ extension WebViewController: WKNavigationDelegate {
             )
         {
             blockedBackForwardNavigation = true
-            webView.allowsBackForwardNavigationGestures = false
+            setBackNavigationGestureEnabled(false, in: webView)
             reportPrimaryNavigationSettlement(
                 RuntimeNavigationEvent(
                     stage: .cancelled,
@@ -3561,6 +3588,7 @@ extension WebViewController: WKNavigationDelegate {
             )
             navigationLoadReasons.removeAll()
             nextLoadReason = nil
+            updateBackNavigationGesture(in: webView)
             loadConfiguredInstance(reason: .processEnded)
         } else {
             closePopup(webView)

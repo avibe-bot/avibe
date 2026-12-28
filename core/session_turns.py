@@ -258,7 +258,7 @@ _TERMINAL_RESULT_LATCH_KEY = "_avibe_terminal_result_latch"
 # silently omitted (Codex P1 #3338692433).
 _FLUSH_REBUILT_KEYS = frozenset(
     {"platform", "is_dm", "workbench_session_id", "agent_session_id", "agent_session_target", "turn_token",
-     "delivery_source", "harness_members"}
+     "delivery_source", "harness_members", "harness_late_warning"}
 )
 _EXECUTION_ROUTING_KEYS = _FLUSH_REBUILT_KEYS | frozenset(
     {
@@ -4221,18 +4221,20 @@ class SessionTurnManager:
                 harness_hints.append(harness_hint({**spec, "settles": author in waited_for}, receiver=receiver_session_id))
                 waited_for.discard(author)  # One word settles it. The next one of the same author can open something.
             late, whose = {}, {}
+            warn_for: set[str] = set()
             if run_ids and harness_sources:
                 from storage.harness_delivery import late_facts, whose_note
 
                 # A batch read again after a restart has one Delivery here; its Message kept the Run of each letter.
                 run_ids = list(dict.fromkeys([*run_ids, *(str(spec.get("task_execution_id") or "") for spec in harness_sources)]))
                 if any(spec.get("task_trigger_kind") == "scheduled" for spec in harness_sources):
-                    late, whose = late_facts(conn, run_ids), whose_note(conn, run_ids, receiver_session_id)
+                    late = late_facts(conn, run_ids, warn_for=warn_for)
+                    whose = whose_note(conn, run_ids, receiver_session_id)
                 else:
                     # Quota re-entry owns Runs too, but is not a fresh dispatch.
                     trigger = harness_sources[0].get("task_trigger_kind")
                     if trigger in ("watch", "agent_run"):
-                        late = late_facts(conn, run_ids, trigger=trigger)
+                        late = late_facts(conn, run_ids, trigger=trigger, warn_for=warn_for)
             old = {str(spec.get("task_execution_id")): old_send_fact(command) for spec in harness_sources if (command := spec.get("old_command"))}
             harness_members = [(harness_source(spec, speaks_by_send=speaks_by_send), hint,
                                 ", ".join(facts[run_id] for facts in (old, whose, late) if (run_id := str(spec.get("task_execution_id"))) in facts))
@@ -4315,6 +4317,7 @@ class SessionTurnManager:
                 "harness_hints": harness_hints,
                 # All of one letter together, so that a merged batch says of each what is so for it.
                 "harness_members": harness_members,
+                "harness_late_warning": any(str(spec.get("task_execution_id")) in warn_for for spec in harness_sources),
                 "message_content": {
                     "text": "\n".join(
                         str(payload.get("text") or "")
@@ -9418,8 +9421,9 @@ class SessionTurnManager:
                                 and delivery_store.person_input(conn, initial)
                             )
                             unsent = person_stop and stopped_person and session_status == "active"
+                            unseen = delivery_store.for_the_agent_alone(initial)  # Nobody could try it again or take it away.
                             retire_unwritten = unsent or (str(initial["id"]) in forced_retire_ids and not stopped_person) or (
-                                settled_by == SETTLED_BY_STOPPED and delivery_store.is_quota_row(initial)
+                                settled_by == SETTLED_BY_STOPPED and (unseen or delivery_store.is_quota_row(initial))
                             )
                             if retire_unwritten and settled_by == "remote_authorization_denied":
                                 reason = receipt["denials"].get(str(initial["id"]), settled_by)
@@ -9451,7 +9455,7 @@ class SessionTurnManager:
                                     )
                                 )
                             # An automatic report has no person to press Retry.
-                            report_exhausted = bool(
+                            report_exhausted = unseen and receipt.get("requires_explicit_retry") is True or bool(
                                 run_ids and receipt.get("requires_explicit_retry")
                                 and any(_is_watch_report_row(row) for row in run_rows)
                             )

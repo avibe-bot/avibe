@@ -538,6 +538,8 @@ def prepare_schedule_proof() -> bool | None:
         if witness is None:
             return True
         if not witness:
+            from vibe.health_refusal_log import log_device_cause
+            log_device_cause('schedule_proof', 'no_witness')
             return None
     elif local_result(_ready_hint):
         return True
