@@ -159,8 +159,15 @@ def _step_name(item) -> str:
     if name != "exec_command":
         return name if re.fullmatch(r"[a-zA-Z_][\w.-]{0,63}", name) else "tool"
     words = []
-    for word in json.loads(item["arguments"])["cmd"].split()[:3]:
-        if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,23}", word):
+    command = json.loads(item["arguments"])["cmd"].split()
+    if command[:1] == ["cd"] and command[2:3] in (["&&"], [";"]):
+        command = command[3:]
+    for word in command:
+        if not words and re.match(r"[a-zA-Z_]\w*=", word):
+            continue
+        if not words:
+            word = word.rsplit("/", 1)[-1]
+        if len(words) == 3 or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,23}", word):
             break
         words.append(word)
     return " ".join(words) or name
@@ -217,11 +224,16 @@ def interrupted_steps(thread_id: str, turn_id: str) -> tuple[str, ...] | None:
                 if key in paired or key not in calls or not isinstance(result, str):
                     return None
                 paired.add(key)
-                if re.search(r"(?im)^(?:aborted(?: by user)?|interrupted|cancelled|canceled)\b", result):
-                    continue
-                if calls[key][1] == "exec_command" and not re.search(r"(?m)^Process exited with code -?\d+\b", result):
+                # Program output is not a Codex interruption receipt.
+                header = result.partition("Output:")[0]
+                if re.search(r"(?m)^Process exited with code -?\d+\b", header) or header.strip() == "aborted before dispatch":
+                    del calls[key]
+                elif re.search(r"(?m)^Process running with session ID\b", header):
                     return None
-                del calls[key]
+                elif not re.search(r"(?im)^(?:aborted|interrupted|cancelled|canceled)\b", header):
+                    if calls[key][1] == "exec_command":
+                        return None
+                    del calls[key]
         return tuple(label for label, _ in calls.values()) if received and aborted and not assistant_tail else None
     except (OSError, ValueError, KeyError, AttributeError, TypeError):
         return None

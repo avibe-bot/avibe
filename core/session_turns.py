@@ -7793,7 +7793,7 @@ class SessionTurnManager:
             self._restore_scheduled_dispatch_context(resolved, delivery)
         return source, text
 
-    async def _rerun_turn(self, turn_id: str, *, restart_input: str = "") -> bool:
+    async def _rerun_turn(self, turn_id: str, *, steps: tuple[str, ...] | None = None) -> bool:
         """Rerun an accepted Turn in place. Only an external conversation needs a cut fact.
 
         The ordinary runner holds it, so Stop, steers, and its terminal result address
@@ -7830,7 +7830,10 @@ class SessionTurnManager:
         )
         execution = delivery_store.recorded_execution(turn)
         known, agent = self._turn_vibe_agent(session_id, turn_id, execution, turn["backend"])
-        if restart_input:
+        restart_input = ""
+        if steps is not None:
+            from core.restart_resume import restart_line
+
             resolved.platform_specific.pop("vibey_resume")
             resolved.platform_specific.pop("vibey_source_turn_id")
             resolved.platform_specific["native_restart"] = {
@@ -7838,8 +7841,14 @@ class SessionTurnManager:
             }
             with self._sqlite_engine().connect() as conn:
                 word = delivery_store.restart_word(conn, turn)
+            restart_input = restart_line(steps, self._restart_ready_at, with_word=bool(word))
             if word:
-                restart_input += "\n" + _segment_dispatch_text([word])
+                metadata = await self._steer_input_metadata([word])
+                if not metadata:
+                    return False
+                restart_input = replace(metadata, stop_fact=restart_input).render(
+                    _segment_dispatch_text([word]), self.controller.config,
+                )
                 resolved.platform_specific["native_restart"]["word"] = word["id"]
         if known is not None and agent is None:
             # The original Agent is gone, disabled or on another backend.
@@ -11280,7 +11289,6 @@ class SessionTurnManager:
                 exc_info=True,
             )
 
-    @track_read_op("delivery_tx")
     async def fence_native_restart(self, context: MessageContext) -> None:
         """Recheck Stop and ownership just before the one native write."""
         from core.restart_resume import stop_requested
@@ -11306,6 +11314,7 @@ class SessionTurnManager:
 
         await self._run_off_loop(fence)
 
+    @track_read_op("delivery_tx")
     def _commit_native_start_db(
         self,
         *,
@@ -13413,9 +13422,8 @@ class SessionTurnManager:
             if (session_id, turn_id) not in held:
                 held.append((session_id, turn_id))
             return "held"
-        restart_input = ""
+        steps = None
         if turn["backend"] == "codex":
-            from core.restart_resume import restart_line
             from modules.agents.codex.search_history import interrupted_steps
 
             route = delivery_store.recorded_execution(turn)
@@ -13427,15 +13435,14 @@ class SessionTurnManager:
             steps = await asyncio.to_thread(interrupted_steps, thread, turn["native_turn_id"])
             if steps is None:
                 return "unavailable"
-            restart_input = restart_line(steps)
         if not await asyncio.to_thread(self._rotate_for_rerun, turn_id, attempt_id, int(turn["version"])):
             return "wait"  # it changed meanwhile: the retry decides again
         try:
-            started = await self._rerun_turn(turn_id, restart_input=restart_input)
+            started = await self._rerun_turn(turn_id, steps=steps)
         except Exception:
             # No native generation remains to identify a second reopen. Only Vibey retries setup.
             logger.exception("restart rerun could not start Turn=%s", turn_id)
-            return "unavailable" if restart_input else "wait"
+            return "unavailable" if steps is not None else "wait"
         return "rerun" if started else "unavailable"
 
     def _rotate_for_rerun(self, turn_id: str, attempt_id: str, decided_version: int) -> bool:
@@ -13487,6 +13494,8 @@ class SessionTurnManager:
         cannot still be executing in another live controller recovery pass.
         """
 
+        if service_restart and not hasattr(self, "_restart_ready_at"):
+            self._restart_ready_at = datetime.now().astimezone()
         if session_id is not None:
             await self._join_session_delivery_admission(session_id)
             await self._join_session_native_start(session_id)

@@ -49,8 +49,11 @@ existing failure path. A live owner, Stop, replacement or cancellation wins.
 * Record the stable Agent, model selection and effective model/effort, working
   folder and thread at native start. Older records without that proof retain
   the existing interruption behavior. No new conversation or fallback write.
-* The recovered input is a local-time Harness fact. Never include the original
-  prompt. Claim the first eligible plain immediate Web reservation in the same
+* Record readiness when startup can first recover work, not at module import.
+  A standalone cut fact belongs to Harness. With a new word it instead goes
+  before that person's usual time, source and input-mode header, like the
+  existing Stop fact. Never include the original prompt. Claim the first eligible
+  plain immediate Web reservation in the same
   transaction as generation rotation. Only combine compatible message identities;
   keep explicit next, quotes, attachments and other rooms separate. A definitive
   pre-write failure releases the pending word. At the native write fence it

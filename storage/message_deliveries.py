@@ -1133,7 +1133,7 @@ def _delegated_authority_merge_identity(metadata: Mapping[str, Any]) -> str:
     ])
 
 
-def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
+def message_merge_identity(value: dict[str, Any], *, separate_word: bool = False) -> tuple[Any, ...]:
     """Return the Message fields that must stay singular after batching."""
 
     metadata = value.get("metadata")
@@ -1161,7 +1161,7 @@ def message_merge_identity(value: dict[str, Any]) -> tuple[Any, ...]:
         str(value.get("id") or "").startswith(TOPIC_INPUT),
         # Dictated and typed inputs never share a batch: the merged Message keeps the first
         # one's metadata, and the Agent reads one input mode per input (``is_voice_input``).
-        is_voice_input(metadata),
+        False if separate_word else is_voice_input(metadata),
         # One materialized Message has room for exactly one quote.
         _canonical_json(content.get(message_quotes.KEY)),
         # Passages stand at a place in their own text, so a message with some is taken by itself.
@@ -1966,7 +1966,7 @@ def _claim_restart_word(conn, turn, process):
     if (word["source"] != "user" or word["author"] != "user" or word["platform"] != "avibe"
             or not word["text"].strip() or word["dispatch_text"] != word["text"]
             or set(word["content"]) - {"text"} or delivery_has_remote_resource_context(row)
-            or message_merge_identity(first) != message_merge_identity(word)):
+            or message_merge_identity(first, separate_word=True) != message_merge_identity(word, separate_word=True)):
         return
     open_pending_steer_batch(conn, deliveries=[row], turn_id=turn["id"], attempt_id=f"restart:{process}:{turn['id']}")
 
@@ -3655,7 +3655,17 @@ def _carry_context(conn, turn, row, prior, snapshot, metadata):
     return [mid, seq] if seq else None
 
 
-def last_turn_response_seq(conn: Connection, turn: dict[str, Any]) -> int:
+def native_response_count(conn: Connection, turn: dict[str, Any]) -> int:
+    # Native answers have no transcript sequence. Count only committed, attached replies of this Turn.
+    return conn.scalar(text(
+        'SELECT count(*) FROM messages INDEXED BY ix_messages_turn_id '
+        f'WHERE ({MESSAGE_TURN_ID_SQL}) = :turn AND session_id = :session '
+        "AND author = 'agent' AND type IN ('assistant','output','result') AND length(content_text) > 0 "
+        "AND json_extract(metadata_json, '$.detached') IS NOT 1"
+    ), {'turn': turn['id'], 'session': turn['session_id']})
+
+
+def _last_carry_response(conn: Connection, turn: dict[str, Any]) -> int:
     # A tool call is part of its assistant response. Its result alone may
     # follow a later steer that the model never saw. Seek the Turn once;
     # unary + keeps Session-wide indexes out of the max() query.
@@ -3673,7 +3683,7 @@ def _unread(conn: Connection, turn: dict[str, Any], row: Mapping[str, Any], prov
     the last response decides. In doubt it is unread: an answer too many costs less than none.
     """
     seq = conn.scalar(select(messages.c.context_seq).where(messages.c.id == row["message_id"]))
-    return seq is None or seq > max(provenance.get(READ_THROUGH_KEY) or 0, last_turn_response_seq(conn, turn))
+    return seq is None or seq > max(provenance.get(READ_THROUGH_KEY) or 0, _last_carry_response(conn, turn))
 
 
 def carry_accepted_inputs(
@@ -3827,7 +3837,7 @@ def carry_accepted_inputs(
             if (reason in ('failed', 'failed_user') and turn['backend'] == 'vibey'
                     and row['message_id'] and not continues_context(row)):
                 if last_response is None:
-                    last_response = last_turn_response_seq(conn, turn)
+                    last_response = _last_carry_response(conn, turn)
                 if last_response:
                     seq = retained[1] if retained else conn.scalar(select(messages.c.context_seq).where(
                         messages.c.id == row['message_id'], messages.c.session_id == turn['session_id'],

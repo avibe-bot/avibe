@@ -27,28 +27,28 @@ PROCESS_TOKEN = secrets.token_hex(8)
 _PENDING_CONTROL_STATES = frozenset({"pending", "interrupting", "waiting_terminal", "reconciling"})
 
 Plan = Literal["wait", "rerun", "unavailable"]
-RESTARTED_AT = datetime.now().astimezone()
 
 
-def restart_line(steps: tuple[str, ...], at: datetime = RESTARTED_AT) -> str:
-    """The only new input to a native conversation. Never replay the request."""
+def restart_line(steps: tuple[str, ...], at: datetime, *, with_word: bool = False) -> str:
+    """The Stop-fact slot precedes the person's input; a standalone fact belongs to Harness."""
     from core.agent_input import format_harness_time
 
-    start = f"[Harness: Avibe restarted at {format_harness_time(at)} and cut this work off"
-    if not steps:
-        fact = " between two steps."
-    elif len(steps) == 1:
-        fact = f". {steps[0]} was running then; it may have taken effect even if it is marked as aborted."
-    else:
+    fact = "Avibe stopped and cut this work off" + ("" if steps else " between two steps")
+    fact += f"; it is back since {format_harness_time(at)}."
+    if len(steps) == 1:
+        fact += f" {steps[0]} was running then; it may have taken effect even if it is marked as aborted."
+    elif steps:
         names = ", ".join(steps[:-1]) + " and " + steps[-1]
-        fact = f". {names} were running then; they may have taken effect even if they are marked as aborted."
-    return start + fact + " This is not a new request: the work goes on from here]"
+        fact += f" {names} were running then; they may have taken effect even if they are marked as aborted."
+    if with_word:
+        return f"[{fact}]"
+    return f"[Harness: {fact} This is not a new request: the work goes on from here]"
 
 
 def restart_streak(conn: Connection, turn: dict[str, Any]) -> tuple[int, int | None]:
     """The restarts in a row that have cut ``turn``, this one included, and the response mark.
 
-    The mark is the context sequence of the Session's last committed model response.
+    The mark is the latest Vibey response sequence or the count of this Turn's native replies.
     A response committed since the previous restart resets the streak to this one.
     """
     previous = deliveries.restart_receipt(turn)
@@ -60,7 +60,7 @@ def restart_streak(conn: Connection, turn: dict[str, Any]) -> tuple[int, int | N
         responded = agent_transcript.last_response(conn, str(turn["session_id"]))
         response_seq = responded.context_seq if responded is not None else None
     else:
-        response_seq = deliveries.last_turn_response_seq(conn, turn)
+        response_seq = deliveries.native_response_count(conn, turn)
     if streak and previous.get("restart_response_seq") != response_seq:
         streak = 0
     return streak + 1, response_seq

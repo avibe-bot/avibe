@@ -68,6 +68,10 @@ def _cut(monkeypatch, tmp_path, original, *, steps=(), ending="turn_aborted"):
     [
         "before",
         "returned",
+        "printed_cancel",
+        "not_dispatched",
+        "paths",
+        "yield_then_text",
         "aborted",
         "two",
         "yielded",
@@ -96,6 +100,10 @@ def test_interruption_needs_exact_native_evidence(isolated_state, tmp_path, monk
         "returned": [("python3 sink.py first", "Process exited with code 0\nOutput:\nFIRST_OK")],
         "aborted": [("python3 sink.py send", aborted)],
         "two": [("python3 sink.py work", None), ("python3 sink.py send", aborted)],
+        "printed_cancel": [("python send.py", "Process exited with code 0\nOutput:\nCancelled 3 orders")],
+        "not_dispatched": [("./send.sh prod", "aborted before dispatch")],
+        "paths": [("cd /srv/app && ENV=test /usr/bin/python3 x.py", aborted), ("./send.sh prod", None)],
+        "yield_then_text": [("./send.sh prod", "Process running with session ID 42\nOutput:\nInterrupted")],
         "yielded": [("python3 sink.py send", "Process running with session ID 42")],
         "commentary": [("python3 sink.py send", aborted)],
         "untrusted": [("curl https://example.test/private?secret=token ]", aborted)],
@@ -137,6 +145,9 @@ def test_interruption_needs_exact_native_evidence(isolated_state, tmp_path, monk
     expected = {
         "before": (),
         "returned": (),
+        "printed_cancel": (),
+        "not_dispatched": (),
+        "paths": ("python3 x.py", "send.sh prod"),
         "aborted": ("python3 sink.py send",),
         "two": ("python3 sink.py work", "python3 sink.py send"),
         "commentary": ("python3 sink.py send",),
@@ -152,17 +163,19 @@ def test_restart_line_is_one_local_fact():
 
     now = datetime(2026, 12, 28, 3, 0, 1, tzinfo=timezone.utc).astimezone()
     stamp = now.isoformat(sep=" ")[:19] + " UTC" + now.isoformat()[-6:]
-    start = f"[Harness: Avibe restarted at {stamp} and cut this work off"
+    start = "Avibe stopped and cut this work off"
     end = " This is not a new request: the work goes on from here]"
     for names, middle in [
-        ((), " between two steps."),
-        (("build",), ". build was running then; it may have taken effect even if it is marked as aborted."),
+        ((), " between two steps"),
+        (("build",), " build was running then; it may have taken effect even if it is marked as aborted."),
         (
             ("build", "send"),
-            ". build and send were running then; they may have taken effect even if they are marked as aborted.",
+            " build and send were running then; they may have taken effect even if they are marked as aborted.",
         ),
     ]:
-        assert restart_line(names, now) == start + middle + end
+        fact = start + (middle if not names else "") + f"; it is back since {stamp}." + (middle if names else "")
+        assert restart_line(names, now) == "[Harness: " + fact + end
+        assert restart_line(names, now, with_word=True) == "[" + fact + "]"
 
 
 def _immediate(cut, *, next_turn=False, content=None, text="instead, inspect only"):
@@ -175,6 +188,13 @@ def _immediate(cut, *, next_turn=False, content=None, text="instead, inspect onl
     )
     from storage import message_deliveries as store
 
+    from core.agent_input import AgentInputMetadata
+
+    async def prepare(context, *, human):
+        assert human
+        return AgentInputMetadata(voice=getattr(cut, "voice", False))
+
+    cut.manager.controller.message_handler = SimpleNamespace(prepare_input_metadata=prepare)
     with cut.engine.begin() as conn:
         first = store.execution_delivery_payload(conn, store.initial_deliveries_for_turn(conn, cut.turn_id)[0])
         envelope = InputEnvelope(
@@ -187,19 +207,23 @@ def _immediate(cut, *, next_turn=False, content=None, text="instead, inspect onl
             next_turn=next_turn,
             text=text,
             dispatch_text=text,
+            metadata={"input": "voice"} if getattr(cut, "voice", False) else {},
             content=content,
             room_id=first.get("room_id"),
         )
         return reserve_input(conn, envelope, DEFAULT_ADMISSION_POLICY.decide(envelope), delivery_id="word")
 
 
-@pytest.mark.parametrize("boundary", ["claim", "write", "accepted"])
+@pytest.mark.parametrize("boundary", ["claim", "write", "accepted", "voice"])
 def test_a_new_word_has_one_owner_across_each_restart_commit(isolated_state, tmp_path, monkeypatch, boundary):
     """The queued-word tests never lose a process between reserving a steer and accepting its native input."""
     from storage import message_deliveries as store
 
     cut = _accepted_turn(tmp_path, backend="codex")
     _cut(monkeypatch, tmp_path, cut)
+    cut.voice = boundary == "voice"
+    if cut.voice:
+        boundary = "accepted"
     _immediate(cut)
     inputs = []
     capture = cut.manager._run
@@ -222,7 +246,11 @@ def test_a_new_word_has_one_owner_across_each_restart_commit(isolated_state, tmp
 
     cut.manager._run = open_conversation
     _restart(cut)
-    assert len(inputs) == 1 and inputs[0].endswith("from here]\ninstead, inspect only")
+    assert len(inputs) == 1
+    assert inputs[0].startswith("[Avibe stopped and cut this work off between two steps; it is back since ")
+    assert "[Harness:" not in inputs[0] and "new request" not in inputs[0]
+    assert ("voice" in inputs[0]) == cut.voice
+    assert "]\n[Now: " in inputs[0] and inputs[0].endswith("\ninstead, inspect only")
     with cut.engine.connect() as conn:
         word = store.get_delivery(conn, "word")
         if boundary == "accepted":
@@ -263,7 +291,7 @@ def test_separate_delivery_never_precedes_the_cut(isolated_state, tmp_path, monk
 
     cut.manager.deliver = admit
     _restart(cut)
-    assert cut.starts[0][1].startswith("[Harness: Avibe restarted at ")
+    assert cut.starts[0][1].startswith("[Harness: Avibe stopped and cut this work off")
     assert "inspect only" not in cut.starts[0][1]
     assert seen == [(1, "instead, inspect only")]
     with cut.engine.connect() as conn:
@@ -295,7 +323,7 @@ def test_restart_runs_the_original_turn_without_its_initial_prompt(isolated_stat
     _restart(cut)
     assert len(cut.starts) == 1
     assert cut.contexts[0].platform_specific["turn_token"] == cut.turn_id
-    assert cut.starts[0][1].startswith("[Harness: Avibe restarted at ")
+    assert cut.starts[0][1].startswith("[Harness: Avibe stopped and cut this work off")
     assert "python3 sink.py send was running then" in cut.starts[0][1]
     assert "完成剩余工作" not in cut.starts[0][1]
     assert not _notices(cut.engine, cut.session_id)
@@ -330,9 +358,7 @@ def test_reopen_owns_the_original_run_and_its_stops(isolated_state, tmp_path, mo
         if case in {"third", "after_response"}:
             turn = store.get_turn(conn, tid)
             receipt = json.loads(turn["start_receipt_json"])
-            receipt.update(
-                restart_streak=2, restart_process="another", restart_response_seq=0 if case == "third" else -1
-            )
+            receipt.update(restart_streak=2, restart_process="another", restart_response_seq=0)
             assert store.cas_turn(
                 conn,
                 tid,
@@ -344,6 +370,11 @@ def test_reopen_owns_the_original_run_and_its_stops(isolated_state, tmp_path, mo
         _request_stop(cut.engine, sid, tid)
 
     async def restart():
+        if case == "after_response":
+            from core.agent_output import Reply
+            context = cut.context(sid)
+            context.platform_specific["turn_token"] = tid
+            await emit_output(manager.controller, context, Reply(text="first answer"))
         if case == "continued":
             task = asyncio.create_task(asyncio.Event().wait())
             manager.in_flight[sid] = Turn(task=task, context=cut.context(sid), logical_turn_id=tid)
@@ -356,7 +387,7 @@ def test_reopen_owns_the_original_run_and_its_stops(isolated_state, tmp_path, mo
         manager._active_identity = lambda *_: None
         await manager.recover_durable_delivery_state(service_restart=True)
         if case in {"continued", "after_response"}:
-            assert len(cut.starts) == 1 and cut.starts[0][1].startswith("[Harness: Avibe restarted at ")
+            assert len(cut.starts) == 1 and cut.starts[0][1].startswith("[Harness: Avibe stopped and cut this work off")
             context = cut.contexts[0]
             await manager.fence_native_restart(context)
             assert manager._commit_native_start_db(
@@ -487,7 +518,7 @@ def test_stop_or_failed_reopen_releases_fifo(isolated_state, tmp_path, monkeypat
         await asyncio.Event().wait()
 
     async def dispatch(controller, context, text, **kwargs):
-        assert text.endswith("from here]\nnext") == (mode in {"refusal", "hang"})
+        assert text.endswith("\nnext") == (mode in {"refusal", "hang"})
         set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
         manager._run = capture
         service = SimpleNamespace(REOPEN_SECONDS=0.03 if mode != "stop" else 5)
