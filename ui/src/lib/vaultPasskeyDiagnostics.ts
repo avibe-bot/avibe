@@ -273,11 +273,24 @@ function sanitizeWebOsVersion(raw: unknown): string {
   return normalized;
 }
 
+function parseIosUaOsVersion(ua: string): string {
+  const iosUa = /(?:iPhone |CPU )OS ([0-9]{1,3}(?:_[0-9]{1,3}){0,2})/i.exec(ua);
+  if (!iosUa) return 'unknown';
+  const parsed = sanitizeWebOsVersion(iosUa[1].replace(/_/g, '.'));
+  if (parsed === 'unknown') return 'unknown';
+  const [majorStr, minorStr] = parsed.split('.');
+  const major = Number(majorStr);
+  const minor = minorStr !== undefined ? Number(minorStr) : 0;
+  if (major === 18 && minor >= 6 && !/\bVersion\/18(?:\.[0-9]+)*\b/i.test(ua)) {
+    return 'unknown';
+  }
+  return parsed;
+}
+
 function detectWebIosOsVersion(deviceClass: VaultPasskeyDeviceClass): string {
   if (deviceClass !== 'ios' && deviceClass !== 'ipados') return 'unknown';
   const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '') : '';
-  const iosUa = /(?:iPhone |CPU )OS ([0-9]{1,3}(?:_[0-9]{1,3}){0,2})/i.exec(ua);
-  return iosUa ? sanitizeWebOsVersion(iosUa[1].replace(/_/g, '.')) : 'unknown';
+  return parseIosUaOsVersion(ua);
 }
 
 function getWebUserAgentData(): NavigatorUAData | undefined {
@@ -293,8 +306,7 @@ function detectOsVersionSync(surface: VaultPasskeySourceSurface, deviceClass: Va
     return normalizeDiagnosticVersion(readDeviceStringField(desktopDeviceDescription(), 'system_version'));
   }
   const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '') : '';
-  const iosUa = /(?:iPhone |CPU )OS ([0-9]{1,3}(?:_[0-9]{1,3}){0,2})/i.exec(ua);
-  return iosUa ? normalizeDiagnosticVersion(iosUa[1].replace(/_/g, '.')) : 'unknown';
+  return parseIosUaOsVersion(ua);
 }
 
 function sendUnlockDiagnostic(payload: VaultPasskeyUnlockDiagnosticPayload): void {

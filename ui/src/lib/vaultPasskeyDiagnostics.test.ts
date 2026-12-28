@@ -219,6 +219,78 @@ describe('reportVaultPasskeyUnlockFailure', () => {
     expect(JSON.parse(String(apiFetchSpy.mock.calls[0][1]?.body)).os_version).toBe('unknown');
   });
 
+  it('rejects frozen Safari 26+/iOS App 18_6 and 18_7 UA tokens while accepting genuine Safari 18.6', () => {
+    stubNavigator({
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1',
+      platform: 'iPhone',
+      maxTouchPoints: 5,
+    });
+    reportVaultPasskeyUnlockFailure('reveal_failed', { flow: 'reveal' });
+    expect(JSON.parse(String(apiFetchSpy.mock.calls[0][1]?.body))).toMatchObject({
+      source_surface: 'web',
+      device_class: 'ios',
+      browser_family: 'safari',
+      os_version: 'unknown',
+      browser_version: '26.0',
+    });
+
+    apiFetchSpy.mockClear();
+    stubNavigator({
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/27.3.1 Mobile/15E148 Safari/604.1',
+      platform: 'iPhone',
+      maxTouchPoints: 5,
+    });
+    reportVaultPasskeyUnlockFailure('sign_failed', { flow: 'sign' });
+    expect(JSON.parse(String(apiFetchSpy.mock.calls[0][1]?.body))).toMatchObject({
+      source_surface: 'web',
+      device_class: 'ios',
+      browser_family: 'safari',
+      os_version: 'unknown',
+      browser_version: '27.3.1',
+    });
+
+    apiFetchSpy.mockClear();
+    stubNavigator({
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Mobile/15E148 Safari/604.1',
+      platform: 'iPhone',
+      maxTouchPoints: 5,
+    });
+    reportVaultPasskeyUnlockFailure('approve_release_failed', { flow: 'approve_release' });
+    expect(JSON.parse(String(apiFetchSpy.mock.calls[0][1]?.body))).toMatchObject({
+      source_surface: 'web',
+      device_class: 'ios',
+      browser_family: 'safari',
+      os_version: '18.6',
+      browser_version: '18.6',
+    });
+
+    apiFetchSpy.mockClear();
+    Object.defineProperty(window, 'avibeNative', {
+      configurable: true,
+      value: {
+        contract: 1,
+        platform: 'ios',
+        shellVersion: '2.1 (120)',
+        capabilities: {},
+        call: vi.fn(),
+        on: vi.fn(() => () => undefined),
+      },
+    });
+    stubNavigator({
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
+      platform: 'iPhone',
+      maxTouchPoints: 5,
+    });
+    reportVaultPasskeyUnlockFailure('passkey_uv_missing', { flow: 'unlock' });
+    expect(JSON.parse(String(apiFetchSpy.mock.calls[0][1]?.body))).toMatchObject({
+      source_surface: 'ios_app',
+      device_class: 'ios',
+      browser_family: 'ios_app',
+      os_version: 'unknown',
+      browser_version: '2.1',
+    });
+  });
+
   it('resolves Chromium platformVersion via userAgentData.getHighEntropyValues and filters frozen/zero versions', async () => {
     const getHighEntropyValues = vi.fn().mockResolvedValue({ platformVersion: '15.3.1.99' });
     stubNavigator({
