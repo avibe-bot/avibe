@@ -228,3 +228,14 @@ async def test_http_recovery_reaches_live_turn_state_and_clears_without_chat(tmp
                 request_task.cancel()
             await asyncio.gather(request_task, return_exceptions=True)
         await gateway.close()
+
+
+def test_the_page_is_given_the_wait_and_a_guest_not_the_provider_behind_it():
+    from vibe.ui_server import _session_runtime_projection
+
+    body = {"foreground": "running", "in_flight": True, "model_recovery": [snapshot()]}
+    assert _session_runtime_projection(body)["model_recovery"] == [snapshot()]
+    guest = SimpleNamespace(has_role=lambda _role: False)
+    assert _session_runtime_projection(body, authorization_context=guest)["model_recovery"] == [
+        snapshot(source_id=None, reason=None)]
+    assert "model_recovery" not in _session_runtime_projection({**body, "foreground": "idle"})

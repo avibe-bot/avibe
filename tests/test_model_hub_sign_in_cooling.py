@@ -103,16 +103,17 @@ async def _until(ready):
     pytest.fail("it never came")
 
 
-def test_messages_sent_while_the_own_sign_in_cools_wait_in_order_and_start_by_themselves(cooling_chat):
+def test_messages_sent_while_the_own_sign_in_cools_wait_in_order_and_start_by_themselves(cooling_chat, monkeypatch):
     """MH-OWN-SIGN-IN-COOLING-001."""
-    chat = cooling_chat
+    chat, state = cooling_chat, {}
     chat.cool()
 
     async def scenario():
         first = asyncio.create_task(chat.say("first"))
         await _until(lambda: _shown(chat))
         assert _shown(chat) == [("waiting", 1)] and not chat.ran
-        (wait,) = chat.turns.turn_state(SESSION)["model_recovery"]
+        state.update(chat.turns.turn_state(SESSION))
+        (wait,) = state["model_recovery"]
         # The page shows a wait only between these two (ui/src/lib/modelHubRecovery.ts).
         assert datetime.fromisoformat(wait["started_at"]) <= datetime.fromisoformat(wait["window_end"])
         # It holds no runtime: he can sign in again meanwhile, and a restart of the backend does not wait for it.
@@ -125,6 +126,12 @@ def test_messages_sent_while_the_own_sign_in_cools_wait_in_order_and_start_by_th
     asyncio.run(scenario())
     # Shown while it lasts, and nothing stays behind in the chat.
     assert (chat.ran, chat.answers(), chat.notices(), chat.held()) == (["first", "second"], ["answer"] * 2, [], [])
+    # What the running service said then reaches the page, by both ways it asks.
+    monkeypatch.setattr(internal_client, "turn_state", AsyncMock(return_value={"status_code": 200, "body": state}))
+    owner = local_owner()
+    drawn = [{**state["model_recovery"][0], "source_id": None, "reason": None}]
+    assert page(owner, SESSION, "turn-state")["model_recovery"] == drawn
+    assert page(owner, SESSION, "bootstrap")["turn_state"]["model_recovery"] == drawn
 
 
 def test_after_three_rounds_it_is_told_once_and_the_chat_is_free(cooling_chat, monkeypatch):
