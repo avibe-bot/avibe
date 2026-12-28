@@ -110,7 +110,7 @@ internal class UnreadNotifications(private val activity: Activity) {
         }
         if (manager.getNotificationChannel(CHANNEL_ID)?.importance == NotificationManager.IMPORTANCE_NONE) return false
         val chat = sessionId?.let { OpenChat(UUID.randomUUID().toString(), it) }
-        val intent = Intent(activity, if (chat == null) MainActivity::class.java else activity.javaClass)
+        val intent = Intent(activity, activity.javaClass)
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         if (chat != null) {
             intent.action = OPEN_REPLY
