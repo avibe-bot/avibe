@@ -123,6 +123,7 @@ capability:
     - tests/e2e/test_model_hub_migration_persisted.py
     - tests/e2e/test_model_hub_mock_upstream.py
     - tests/e2e/test_model_hub_routing.py
+    - tests/e2e/test_model_hub_refused_key.py
     - tests/e2e/test_model_hub_backend_settings.py
     - tests/e2e/test_model_hub_catalog_consumer.py
     - tests/e2e/test_codex_request_metadata.py
@@ -725,6 +726,12 @@ scenarios:
     test: tests/test_model_hub_failure_presentation.py::test_the_name_of_an_account_never_offers_the_sign_in_of_a_program
     related_tests:
       - tests/test_opencode_model_hub_retry.py::test_a_refusal_of_the_gateway_is_its_sentence_alone_with_the_step_to_models
+  - id: MH-REFUSED-KEY-002
+    name: With one Source whose key is refused each real program says it once and soon, and answers once the key is right
+    status: covered
+    kind: recovery
+    layer: e2e
+    test: tests/e2e/test_model_hub_refused_key.py::test_a_refused_key_is_said_once_and_soon_and_the_chat_goes_on
   - id: MH-VIBEY-013
     name: A chat whose only providers need the person hears it once per message and stays free for the next one
     status: covered

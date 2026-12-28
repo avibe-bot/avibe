@@ -35,6 +35,7 @@ capabilities:
       - tests/e2e/test_model_hub_migration_persisted.py
       - tests/e2e/test_model_hub_mock_upstream.py
       - tests/e2e/test_model_hub_routing.py
+      - tests/e2e/test_model_hub_refused_key.py
       - tests/e2e/test_model_hub_backend_settings.py
       - tests/e2e/test_model_hub_catalog_consumer.py
       - tests/e2e/test_codex_request_metadata.py
