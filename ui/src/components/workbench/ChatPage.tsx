@@ -122,6 +122,7 @@ import {
   updatePendingTopicStagedFiles,
 } from '../../lib/pendingTopicCreate';
 import { useLatestRef } from '../../lib/useLatestRef';
+import { readVoiceTakes } from '../../lib/voiceTakeStore';
 import type { MentionSearchResult } from './MentionEditor';
 import { archiveSessionShortcutLabel, isArchiveSessionChord, isArchiveSessionKeydown } from './chatShortcuts';
 import { ChatFindBar, ChatFindLoadingPill } from './ChatFindBar';
@@ -3159,7 +3160,7 @@ export const ChatPage: React.FC = () => {
     }
     markPendingTopicAdopted(sessionId);
     if (mountedRef.current && sessionIdRef.current === sessionId) {
-      navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true });
+      navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true, viewTransition: false });
     }
   }, [
     api,
@@ -5580,7 +5581,7 @@ export const ChatPage: React.FC = () => {
           markPendingTopicAdopted(pendingId, created);
           setPendingTopicSending(pendingId, false);
           if (stillHere()) {
-            navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true });
+            navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true, viewTransition: false });
           }
           return false;
         }
@@ -5610,7 +5611,7 @@ export const ChatPage: React.FC = () => {
             markPendingTopicAdopted(pendingId, created);
             setPendingTopicSending(pendingId, false);
             if (stillHere()) {
-              navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true });
+              navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true, viewTransition: false });
             }
             return false;
           }
@@ -5730,7 +5731,7 @@ export const ChatPage: React.FC = () => {
             resolve,
           };
         });
-        navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true });
+        navigate(`/chat/${encodeURIComponent(created.id)}`, { replace: true, viewTransition: false });
         return await sendOutcome;
       }
       const inFlightPatch = inFlightAdoptedPatchRef.current;
@@ -5952,7 +5953,19 @@ export const ChatPage: React.FC = () => {
           && !hasPendingVoiceForSession(leavingId)
           && !(api.getCachedSessionDraft(leavingId) ?? '').trim()
         ) {
-          void api.discardEmptySession(leavingId, { keepalive: true, token: snapshot.token });
+          const leavingEpoch = pendingTopicReaderEpoch();
+          void readVoiceTakes(leavingId)
+            .then((keptTakes) => {
+              if (keptTakes.length > 0) return;
+              if (pendingTopicReaderEpoch() !== leavingEpoch) return;
+              if (mountedRef.current && sessionIdRef.current === leavingId) return;
+              void api.discardEmptySession(leavingId, { keepalive: true, token: snapshot.token });
+            })
+            .catch(() => {
+              if (pendingTopicReaderEpoch() !== leavingEpoch) return;
+              if (mountedRef.current && sessionIdRef.current === leavingId) return;
+              void api.discardEmptySession(leavingId, { keepalive: true, token: snapshot.token });
+            });
         }
       }, 0);
       scheduledEmptyTopicDiscards.set(leavingId, timer);

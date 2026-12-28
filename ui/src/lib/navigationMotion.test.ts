@@ -250,6 +250,41 @@ describe('navigation motion', () => {
     expect(document.documentElement.dataset.navMotion).toBeUndefined();
   });
 
+  it('cuts without cross-fading when a pending topic adopts its real session id', async () => {
+    const { router, motions } = setup('/inbox');
+    await router.navigate('/chat/__new_1');
+    await router.navigate('/chat/top_real', { replace: true });
+    expect(motions).toEqual(['push', undefined]);
+  });
+
+  it('absorbs AbortError when a running view transition is skipped so chained finally never rejects', async () => {
+    const { router } = setup('/inbox');
+    await router.navigate('/chat/ses_a');
+    let rejectFinished!: (err: unknown) => void;
+    let rejectReady!: (err: unknown) => void;
+    const finished = new Promise<void>((_, reject) => { rejectFinished = reject; });
+    const ready = new Promise<void>((_, reject) => { rejectReady = reject; });
+    const skipErr = new DOMException('Transition was skipped. skipTransition() called', 'AbortError');
+    const customStart = () => ({
+      finished,
+      ready,
+      updateCallbackDone: Promise.resolve(),
+      skipTransition: vi.fn(() => {
+        rejectReady(skipErr);
+        rejectFinished(skipErr);
+      }),
+    });
+    // Reinstall wrapper over a startViewTransition whose skipTransition rejects finished & ready.
+    cleanup?.();
+    Object.defineProperty(document, 'startViewTransition', { configurable: true, writable: true, value: customStart });
+    cleanup = installNavigationMotion(router, window);
+
+    const wrapped = document.startViewTransition(() => {});
+    const routerStyleChain = wrapped.finished.finally(() => {});
+    wrapped.skipTransition();
+    await expect(routerStyleChain).resolves.toBeUndefined();
+  });
+
   it('leaves the router alone where there are no View Transitions', () => {
     Reflect.deleteProperty(document, 'startViewTransition');
     const router = createMemoryRouter(routes, { initialEntries: ['/inbox'] });
