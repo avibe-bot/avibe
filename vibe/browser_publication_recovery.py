@@ -2,84 +2,30 @@
 
 from __future__ import annotations
 
-import http.client
-import json
-import re
 import secrets
 from dataclasses import asdict, replace
-from urllib.parse import quote, urlsplit
 
 from core.browser_publication_contract import Attempt, Claim, Registration, observation, registration_binding, sequence
 from core.mobile_health_contract import MobileError
 from storage.browser_publication import PAIRING_REQUIRED, VERIFICATION_PENDING, Journal
-from vibe import browser_channel_custody as custody
+from vibe import browser_account_transport
 from vibe import remote_access
-
-_MAX_REPLY = 4096
-
-
-def _read_reply(response):
-    lengths = response.headers.get_all("Content-Length", [])
-    encodings = response.headers.get_all("Transfer-Encoding", [])
-    length = None
-    if encodings:
-        if lengths or len(encodings) != 1 or encodings[0].strip().lower() != "chunked" or not response.chunked:
-            raise ValueError("Invalid browser publication transfer encoding")
-    elif lengths:
-        if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,10}", lengths[0].strip()):
-            raise ValueError("Invalid browser publication content length")
-        length = int(lengths[0])
-        if length > _MAX_REPLY:
-            raise ValueError("Browser publication reply exceeds its size limit")
-    else:
-        raise ValueError("Missing browser publication response framing")
-    raw = response.read(_MAX_REPLY + 1)
-    if len(raw) > _MAX_REPLY or (length is not None and len(raw) != length):
-        raise ValueError("Incomplete or oversized browser publication reply")
-    return custody.parse_document(raw)
 
 
 def request(config, method, payload=None):
     """Use the verified paired-device transport, with exact, bounded response framing."""
-    creds = config.remote_access.vibe_cloud.runtime_credentials()
-    if not creds:
-        raise ValueError("Missing browser device credentials")
-    base, instance, secret = creds
-    target, _ = remote_access._normalize_pairing_backend_url(base)
-    if target is None or instance in {".", ".."}:
-        raise ValueError("Invalid browser account issuer")
-    proxy = remote_access._validated_backend_proxy_url(target.base_url)
-    if target.requires_proxy and not proxy:
-        raise ValueError("Browser account issuer unavailable")
-    path = urlsplit(target.base_url).path.rstrip("/") + "/api/v1/instances/" + quote(instance, safe="") + "/browser-channel-key"
-    headers = {"Host": target.host_header, "Accept": "application/json", "Cache-Control": "no-cache, no-store",
-               "X-Vibe-Device-Secret": secret}
-    body = None
-    if payload is not None:
-        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("ascii")
-        headers["Content-Type"] = "application/json"
-    for connection in remote_access._validated_backend_connections(target, 5, proxy):
-        try:
-            try:
-                connection.connect()
-            except (OSError, http.client.HTTPException):
-                continue
-            connection.request(method, path, body=body, headers=headers)
-            response = connection.getresponse()
-            if response.status not in (200, 409):
-                break
-            if (response.getheader("Content-Type") or "").split(";", 1)[0].strip().lower() != "application/json":
-                break
-            if (response.getheader("Age") or "0").strip() != "0":
-                break
-            data = _read_reply(response)
-            if response.status == 409 and isinstance(data, dict) and data.keys() == {"error"}:
-                raise remote_access.BackendRequestError(409, data)
-            if response.status == 200:
-                return data
-            break
-        finally:
-            connection.close()
+    response = browser_account_transport.request(
+        config,
+        method,
+        "browser-channel-key",
+        payload,
+        timeout=5.0,
+    )
+    data = response.payload
+    if response.status == 409 and isinstance(data, dict) and data.keys() == {"error"}:
+        raise remote_access.BackendRequestError(409, data)
+    if response.status == 200:
+        return data
     raise ValueError("Browser publication could not be verified")
 
 

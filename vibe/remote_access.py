@@ -2485,6 +2485,49 @@ def _device_json_request(
     secret only travels in the required request header.
     """
 
+    from vibe import browser_account_transport
+
+    parsed_backend = urllib.parse.urlsplit(
+        config.remote_access.vibe_cloud.backend_url
+    )
+    local_loopback_backend = False
+    if parsed_backend.scheme.lower() == "http" and parsed_backend.hostname:
+        try:
+            local_loopback_backend = ipaddress.ip_address(
+                parsed_backend.hostname
+            ).is_loopback
+        except ValueError:
+            local_loopback_backend = parsed_backend.hostname.lower() == "localhost"
+    # Preserve the existing hermetic loopback backend used by local behavior
+    # probes. Validated browser-account endpoints remain HTTPS-only.
+    if browser_account_transport.handles(suffix) and not local_loopback_backend:
+        try:
+            response = browser_account_transport.request(
+                config,
+                method,
+                suffix,
+                payload,
+                timeout=timeout,
+            )
+        except (OSError, ValueError, TimeoutError, http.client.HTTPException) as exc:
+            raise RuntimeError("resource_acl_device_unavailable") from exc
+        if 300 <= response.status < 400:
+            raise BackendRequestError(
+                response.status,
+                {"error": "backend_http_redirect_blocked"},
+            )
+        if response.status >= 400:
+            error_payload = (
+                response.payload
+                if isinstance(response.payload, dict)
+                else {}
+            )
+            error_payload.setdefault("error", "resource_acl_device_rejected")
+            raise BackendRequestError(response.status, error_payload)
+        if not isinstance(response.payload, dict):
+            raise RuntimeError("resource_acl_device_invalid_response")
+        return response.payload
+
     cloud = config.remote_access.vibe_cloud
     headers = {
         "Accept": "application/json",
@@ -5731,9 +5774,14 @@ def _validated_backend_connection(
         proxy_scheme = proxy.scheme.lower()
         if proxy_scheme not in {"http", "https"} or not proxy.hostname:
             raise RuntimeError("unsupported_https_proxy_scheme")
+        if proxy_scheme == "https":
+            # Re-wrapping the detached descriptor of a verified proxy TLS
+            # socket does not establish independently verified TLS-in-TLS.
+            # Refuse before connecting; callers must never fall back direct.
+            raise RuntimeError("unsupported_https_proxy_transport")
         return _PinnedHTTPSProxyConnection(
             proxy.hostname,
-            proxy.port or (443 if proxy_scheme == "https" else 80),
+            proxy.port or 80,
             proxy_scheme=proxy_scheme,
             connect_host=connect_host,
             connect_port=connection_target.port,
@@ -5741,7 +5789,6 @@ def _validated_backend_connection(
             proxy_headers=_proxy_tunnel_headers(proxy),
             timeout=timeout,
             context=context,
-            proxy_context=_validated_backend_ssl_context(),
         )
     return _PinnedHTTPSConnection(
         connect_host,
@@ -5785,10 +5832,8 @@ class _PinnedHTTPSProxyConnection(http.client.HTTPConnection):
         **kwargs: Any,
     ) -> None:
         context = kwargs.pop("context")
-        proxy_context = kwargs.pop("proxy_context", None)
         super().__init__(proxy_host, port=proxy_port, **kwargs)
         self._context = context
-        self._proxy_context = proxy_context or ssl.create_default_context()
         self._proxy_scheme = proxy_scheme
         self._validated_server_hostname = server_hostname
         self.set_tunnel(connect_host, connect_port, headers=proxy_headers)
@@ -5799,8 +5844,6 @@ class _PinnedHTTPSProxyConnection(http.client.HTTPConnection):
             self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
             pass
-        if self._proxy_scheme == "https":
-            self.sock = self._proxy_context.wrap_socket(self.sock, server_hostname=self.host)
         if self._tunnel_host:
             self._tunnel()
         self.sock = self._context.wrap_socket(self.sock, server_hostname=self._validated_server_hostname)
