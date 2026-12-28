@@ -275,6 +275,133 @@ async def test_reset_never_treats_uncertainty_as_empty_history(engine, session, 
         ).first()
 
 
+@pytest.mark.parametrize('damaged', ['step', 'result', 'second_result', 'older_step', 'older_result', 'version_step', 'version_result'])
+async def test_reset_crosses_a_settled_tool_batch_without_replaying_it(engine, session, tmp_path, damaged):
+    from storage.agent_transcript import TranscriptError
+
+    sid = 'ses_main'
+    with engine.begin() as conn:
+        _insert_session(conn, sid, _SCOPES['avibe'])
+    call = ToolCallBlock('reused', 'read', {})
+    calls = (call, ToolCallBlock('sibling', 'read', {})) if damaged == 'second_result' else (call,)
+    scripts = [[Done(assistant('old step', calls=calls))], [Done(assistant('old answer'))]]
+    if damaged.startswith('older'):
+        scripts.append([Done(assistant('later answer'))])
+    scripts.extend([[Done(assistant('new step', calls=(call,)))], [Done(assistant('new answer'))]])
+    bot = _Harness(engine, tmp_path, 'avibe', scripts, session_id=sid)
+    first = bot.request('old question')
+    await bot.agent.handle_message(first)
+    assert not bot.controller.terminals[-1]['is_error'] and len(bot.provider.requests) == 2
+    last = first
+    if damaged.startswith('older'):
+        last = bot.request('later question')
+        await bot.agent.handle_message(last)
+    table = 'messages' if damaged.endswith('step') else 'agent_events'
+    seq = 2 if damaged.endswith('step') else 4 if damaged == 'second_result' else 3
+    with engine.begin() as conn:
+        assert message_deliveries.terminalize_turn(
+            conn, _turn(last.context), outcome='completed', settled_by='adapter', evidence_kind='test',
+        )['changed']
+        if damaged.startswith('version'):
+            path = '$.model.version' if table == 'messages' else '$.version'
+            change = 'json_set(content_json, ?, 999)'
+            args = (path, sid, seq)
+        else:
+            change = "'{'"
+            args = (sid, seq)
+        assert conn.exec_driver_sql(
+            f'UPDATE {table} SET content_json={change} WHERE session_id=? AND context_seq=?', args,
+        ).rowcount == 1
+
+    def history():
+        with engine.connect() as conn:
+            return {tuple(row) for name in ('messages', 'agent_events') for row in conn.exec_driver_sql(
+                f'SELECT id,context_seq,content_json,metadata_json FROM {name} WHERE session_id=? AND context_seq IS NOT NULL',
+                (sid,),
+            )}
+
+    before = history()
+    bot.new_agent()
+    with pytest.raises(TranscriptError):
+        await bot.agent.store.load_for_run(sid)
+    sent = len(bot.provider.requests)
+    assert (await bot.agent.reset_conversation(sid, notice='reset'))['ok']
+    assert len(bot.provider.requests) == sent
+    engine.dispose()
+    bot.new_agent()
+    await bot.agent.handle_message(bot.request('new question'))
+    assert not bot.controller.terminals[-1]['is_error'] and len(bot.provider.requests) == sent + 2
+    assert before <= history()
+    for request in bot.provider.requests[-2:]:
+        body = _wire_bytes(request)
+        assert b'new question' in body and b'old question' not in body and b'old step' not in body
+        assert b'old answer' not in body and b'later answer' not in body
+    assert b'new step' in _wire_bytes(bot.provider.requests[-1])
+
+
+@pytest.mark.parametrize('risk', [
+    'failed', 'no_successor', 'wrong_turn', 'unrecorded', 'other_open', 'changed_answer', 'wrong_id', 'extra_call',
+])
+async def test_tool_damage_requires_independent_settlement(engine, session, tmp_path, monkeypatch, risk):
+    from storage import unreadable_reset
+
+    sid = 'ses_main'
+    with engine.begin() as conn:
+        _insert_session(conn, sid, _SCOPES['avibe'])
+    call = ToolCallBlock('read_1', 'read', {})
+    bot = _Harness(engine, tmp_path, 'avibe', [
+        [Done(assistant('', calls=(call,)))], [Done(assistant('answer'))],
+    ], session_id=sid)
+    first = bot.request('before')
+    await bot.agent.handle_message(first)
+    with engine.begin() as conn:
+        assert message_deliveries.terminalize_turn(
+            conn, _turn(first.context), outcome='failed' if risk == 'failed' else 'completed',
+            settled_by='adapter', evidence_kind='test',
+        )['changed']
+        if risk == 'extra_call':
+            conn.exec_driver_sql(
+                "UPDATE messages SET content_json=json_set(content_json, '$.model.version', 999, "
+                "'$.model.message.content[#]', json_object('type','tool_call','id','missing','name','read','arguments',json('{}'))) "
+                'WHERE session_id=? AND context_seq=2', (sid,),
+            )
+        elif risk == 'wrong_id':
+            conn.exec_driver_sql(
+                "UPDATE agent_events SET content_json=json_set(content_json, '$.version', 999, '$.message.tool_call_id', 'other') "
+                'WHERE session_id=? AND context_seq=3', (sid,),
+            )
+        else:
+            assert conn.exec_driver_sql(
+                "UPDATE agent_events SET content_json='{' WHERE session_id=? AND context_seq=3", (sid,),
+            ).rowcount == 1
+        if risk == 'no_successor':
+            conn.exec_driver_sql('UPDATE messages SET context_seq=NULL WHERE session_id=? AND context_seq=4', (sid,))
+        if risk == 'wrong_turn':
+            conn.exec_driver_sql("UPDATE agent_events SET turn_id='other' WHERE session_id=? AND context_seq=3", (sid,))
+        if risk == 'unrecorded':
+            conn.exec_driver_sql(
+                "UPDATE messages SET metadata_json=json_remove(metadata_json, '$.tool_projection.calls') "
+                'WHERE session_id=? AND context_seq=2', (sid,),
+            )
+    if risk == 'other_open':
+        await bot.agent.store.append_response(sid, assistant('', calls=(call,)), final=False)
+    if risk == 'changed_answer':
+        reserve = unreadable_reset.try_reserve_write_lock
+        raced = []
+
+        def change_before_reservation(conn):
+            with engine.begin() as other:
+                other.exec_driver_sql("UPDATE messages SET content_json='{}' WHERE session_id=? AND context_seq=4", (sid,))
+            raced.append(True)
+            return reserve(conn)
+
+        monkeypatch.setattr(unreadable_reset, 'try_reserve_write_lock', change_before_reservation)
+    assert await bot.agent.reset_conversation(sid, notice='reset') == {'ok': False, 'code': 'session_reset_busy'}
+    assert not bot.rows('notify')
+    if risk == 'changed_answer':
+        assert raced == [True]
+
+
 @pytest.mark.parametrize('change', ['elsewhere', 'same_row', 'turn'])
 async def test_reset_checks_local_evidence_not_database_wide_quiescence(engine, session, tmp_path, monkeypatch, change):
     from storage import unreadable_reset

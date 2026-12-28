@@ -238,19 +238,22 @@ def render_text(
 
 
 @dataclass(frozen=True)
-class UnreadableModelRow:
+class ModelRowIdentity:
     session_id: str
     seq: int
     row_id: str
     digest: bytes
+    event: bool
 
     @classmethod
-    def identify(cls, row: Mapping[str, Any]) -> UnreadableModelRow:
-        facts = [row.get(k) for k in ('type', 'author', 'source', 'content_json', 'metadata_json')]
+    def identify(cls, row: Mapping[str, Any]) -> ModelRowIdentity:
+        event = 'event_type' in row
+        identity = ('event_type', 'visibility', 'backend', 'turn_id') if event else ('type', 'author')
+        facts = [row.get(k) for k in (*identity, 'source', 'content_json', 'metadata_json')]
         digest = hashlib.sha256()
         for value in facts:
             digest.update(repr(value).encode())
-        return cls(row['session_id'], row['context_seq'], row['id'], digest.digest())
+        return cls(row['session_id'], row['context_seq'], row['id'], digest.digest(), event)
 
 
 class TranscriptError(RuntimeError):
@@ -258,7 +261,7 @@ class TranscriptError(RuntimeError):
 
     # Only a model decode failure can qualify for an explicit recovery cut.
     # Keep the public error kind (historyUnreadable) unchanged.
-    model_row: UnreadableModelRow | None = None
+    model_row: ModelRowIdentity | None = None
     model_end: int | None = None
 
 
@@ -1879,7 +1882,7 @@ def _message_entry(session_id: str, row: Mapping[str, Any]) -> ContextEntry:
         message = _message(payload.get("message"), expected, row_id)
     except TranscriptError as exc:
         if 'session_id' in row and row['session_id'] == session_id:
-            exc.model_row = UnreadableModelRow.identify(row)
+            exc.model_row = ModelRowIdentity.identify(row)
         raise
     try:
         metadata = _json_object(row.get("metadata_json"), row_id)
@@ -1900,14 +1903,19 @@ def _event_entry(session_id: str, row: Mapping[str, Any]) -> ContextEntry:
     kind = _KIND_BY_EVENT_TYPE.get(row["event_type"])
     if kind is None or row["visibility"] != CONTEXT_VISIBILITY:
         raise TranscriptError(f"context row {row_id} is a {row['visibility']} {row['event_type']!r} event")
-    payload = _versioned(_json_object(row["content_json"], row_id), row_id)
+    try:
+        payload = _versioned(_json_object(row["content_json"], row_id), row_id)
+        message = _message(payload.get("message"), ToolResultMessage, row_id) if kind == "tool_result" else None
+    except TranscriptError as exc:
+        if kind == 'tool_result' and row.get('session_id') == session_id:
+            exc.model_row = ModelRowIdentity.identify(row)
+        raise
     if kind == "compaction":
         try:
             metadata = _json_object(row.get("metadata_json"), row_id)
         except TranscriptError:
             metadata = {}
         payload = _with_carry_facts(kind, payload, metadata)
-    message = _message(payload.get("message"), ToolResultMessage, row_id) if kind == "tool_result" else None
     return ContextEntry(
         session_id, row["context_seq"], kind, row_id, message=message, payload=payload, created_at=_epoch(row["created_at"])
     )
