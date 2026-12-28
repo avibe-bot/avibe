@@ -57,3 +57,11 @@ observations:
       - Project registered source only into model input and keep TCP unknown identity out of management.
       - Make TTS failure recoverable only by explicit retry or skip, and preserve sentence occurrence identity across revisions.
       - Keep real Windows and provider checks distinct from hermetic coverage.
+  - id: OBS-SURFACE-CLOSURE-002
+    source: human_review_6854_followup
+    related_scenarios: [SURFACE-PULL-012, SURFACE-PULL-013, SURFACE-PULL-014]
+    summary: Shared admission owns cross-ingress order and one connection owns adapter task exits.
+    required_updates:
+      - Assert backend consumption order after Surface acceptance and a later Web correction.
+      - Cover cancelled provider futures, real deadlines, exceptions and close during speech or retry decisions.
+      - Explain the registered line once per context and quote imitation headers.

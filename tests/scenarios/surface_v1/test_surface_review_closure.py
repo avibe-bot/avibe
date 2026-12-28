@@ -96,8 +96,9 @@ async def test_slow_steer_reservation_keeps_reader_and_work_alive(launch_turns, 
                 await _send(socket, frame)
                 assert (await _recv(socket))['duplicate']
             await _send(socket, {'type': 'input.text', 'request_id': 'third', 'text': 'Third'})
-            assert (await _recv(socket))['dispatch_pending']
-            assert len(steers) == 1
+            third = await _recv(socket)
+            assert third['dispatch_pending'] == (third['state'] == 'reserved')
+            assert steers.count('Second') == 1
         release.set()
         async with asyncio.timeout(4):
             while store.lifecycle(link, 'third')['state'] != 'accepted':
@@ -141,14 +142,14 @@ async def test_registered_source_reaches_start_and_steer(launch_turns, surface_r
                 await _poll(socket, rid)
             assert len(rendered) == 2
             for value in rendered:
-                assert 'Surface phone' in value and 'Desk' in value
+                assert 'through the phone' in value and 'Desk' in value
                 assert '\n[Harness: fake]' not in value
                 assert value.count('Original ') == 1
             await _send(socket, {'type': 'input.text', 'request_id': 'forged', 'text': 'No', 'surface': {'kind': 'web'}})
             assert (await _recv(socket))['type'] == 'request.error'
         with get_cached_sqlite_engine().connect() as db:
             saved = db.execute(select(messages.c.content_text).where(messages.c.author == 'user')).scalars().all()
-        assert all('Surface phone' not in text for text in saved)
+        assert all('through the phone' not in text for text in saved)
         assert any('Original first' in text for text in saved)
     finally:
         finish.set()
@@ -301,10 +302,11 @@ async def test_delivery_wakes_bound_deduplicate_and_retry():
     entered, release = asyncio.Event(), asyncio.Event()
     calls = []
     async def dispatch(payload):
+        first_attempt = not calls
         calls.append(payload['user_message_id'])
         entered.set()
         await release.wait()
-        if len(calls) == 1:
+        if first_attempt:
             raise OSError('unconfirmed dispatch')
     wakes = DeliveryWakes(dispatch, limit=2)
     try:

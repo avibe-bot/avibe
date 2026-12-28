@@ -75,8 +75,9 @@ are in scratch PR2-REVIEW-CLOSURE-en.md. A further repeat stops the lane.
 
 Registered Surface facts project only into the model input header; adapters
 must authenticate speakers independently of caller ID. Controller handoff is
-bounded to128 queued/running Delivery wake attempts, deduplicated per Delivery,
-FIFO per Session, independent of the connection. It calls the existing persisted
+bounded to128 in-progress Delivery wake attempts, deduplicated per Delivery,
+independent of the connection. Each enters the shared dispatcher immediately;
+only existing Delivery admission owns order across Surface and Web. It calls the existing persisted
 dispatch/admission owner once, never follows output or retries on a timer.
 Status is read-only. Unknown TCP process identity fails closed only for Surface
 management; adapter bearer policy and general local_caller defaults remain.
@@ -88,3 +89,11 @@ identities across revisions; revisions still invalidate queued stale work.
 Windows has not been verified on a real machine. Polling-cost optimization is
 outside this round. Tests-first evidence: closure-red.txt, 9failed/2passed on
 unchanged ecde02c4; all review requirements retain their consuming regression.
+
+PM1411/orchestrator1413 authorizes the three-item follow-up to human review on
+49bf7a44: remove the Surface-specific FIFO, scope all adapter tasks and waits to
+one connection, and explain registered input as a line whose speaker Avibe
+cannot identify. Provider cancellation, timeout and exception use the explicit
+retry/skip path; intentional close cancels/joins the scope and settles waits.
+The shared Delivery/Turn core is unchanged. Red/green evidence and the complete
+finding inventory remain in ERRORS.md; independent clean review precedes push.

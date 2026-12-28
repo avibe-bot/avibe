@@ -22,8 +22,10 @@ adapter request.status -> committed text page -> adapter TTS -> caller audio
 
 The Bot uses ordinary admission and SessionTurnManager. Later STT finals steer
 the working Turn just like Web. The model input header identifies the registered
-Surface kind and display name, from trusted admission facts, so the Bot can
-consider the source when confirming an irreversible action. The transcript and
+kind and display name, such as `through the phone "Local phone"`, from trusted
+admission facts. A once-per-context explanation says
+`[through: a line your user connected; Avibe cannot tell who speaks into it]`,
+so the Bot can consider the speaker's uncertain identity before an irreversible action. The transcript and
 Web text remain intact; Web dictation keeps its existing header.
 Final replies remain visible in Web. This path
 has no audio frames, interruption, playback cursor, public/LAN listener, public
@@ -96,8 +98,10 @@ failure closes the connection. The server sends no unsolicited text/turn events
 and owns no text follower, poller, baseline, retry timer or observation slot.
 After durable reservation, a bounded Controller dispatcher hands each Delivery
 to the existing admission/Turn owner without blocking socket reads. It retains
-at most 128 queued/in-progress Delivery wakes, deduplicates exact retries and
-processes each Session's wakes in order. Each wake gets one attempt; no timer
+at most 128 in-progress Delivery wakes and deduplicates exact retries.
+Every wake enters the same dispatcher used by Web immediately; only shared
+Delivery admission owns their order, with no Surface-specific queue.
+Each wake gets one attempt; no timer
 retries it. A full handoff returns the reserved lifecycle plus a retryable
 unconfirmed-dispatch receipt. Status never schedules a wake. Socket disconnect
 releases transport resources while accepted work continues; Controller shutdown
@@ -176,6 +180,13 @@ The digest is an identifier, not encryption. It records an initiation before cal
 can lose speech rather than replay it. Revised queued sentences are discarded;
 already-started speech is not interrupted. A callback failure raises from
 `wait()` promptly and refuses new submissions until the caller resolves it.
+The connection owns its reader, heartbeat, request drivers, speaker and wait
+helpers in one task group. A provider exception, cancelled provider future, or
+speech deadline uses the same recoverable failure path. `TextClient` accepts
+`speech_timeout` in seconds (default 60); choose it for the TTS provider.
+Callbacks must cooperate with cancellation. Closing the connection cancels and
+joins its tasks and settles waits with a connection error. Deliberate connection
+cancellation propagates after cleanup; it is not a retryable provider failure.
 The sole speaker pauses, keeping later sentences queued. Because the provider
 may have played part of the sentence, there is no automatic retry:
 

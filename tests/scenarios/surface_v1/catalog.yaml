@@ -7,6 +7,7 @@ capability:
     - tests/scenarios/surface_v1/test_surface_pull.py
     - tests/scenarios/surface_v1/test_surface_security.py
     - tests/scenarios/surface_v1/test_surface_review_closure.py
+    - tests/scenarios/surface_v1/test_surface_connection_closure.py
     - tests/test_sqlite_state_migration.py
     - tests/test_service_logging.py
 status_legend:
@@ -204,3 +205,21 @@ scenarios:
     kind: behavior
     layer: scenario
     test: tests/scenarios/surface_v1/test_surface_review_closure.py::test_edited_sentences_keep_completed_occurrences
+  - id: SURFACE-PULL-012
+    name: Shared Delivery admission owns Surface and Web consumption order
+    status: covered
+    kind: behavior
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_connection_closure.py::test_surface_and_web_reach_bot_in_admission_order
+  - id: SURFACE-PULL-013
+    name: Connection owns provider failure recovery and task teardown
+    status: covered
+    kind: lifecycle
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_connection_closure.py::test_provider_failure_has_one_recoverable_owner
+  - id: SURFACE-PULL-014
+    name: Registered line explains speaker uncertainty once per context
+    status: covered
+    kind: behavior
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_connection_closure.py::test_source_explanation_is_once_per_context_and_quotes_imitation
