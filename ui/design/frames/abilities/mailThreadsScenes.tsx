@@ -98,7 +98,7 @@ const THREADS: MailThread[] = [
   ], { box: 'strangers', reason: 'outside', deleteOn: ahead(30 * DAY) }),
   thread('t_island', '', WAIBI, [
     came(ISLAND, 8 * HOUR, '周五的演示我这边准备好了。你们那台要不要提前连一下？我下午三点以后都在。'),
-    ours(ISLAND, 7 * HOUR + 20 * MIN, '好，周五两点先连一次。我把议程发你，一共三项。'),
+    ours(ISLAND, 7 * HOUR + 20 * MIN, '好，周五两点先连一次。我把议程发你，一共三项。', { delivery: 'taken' }),
   ]),
   thread('t_lin', '下季度合作范围', COO, [
     came(LIN, 9 * DAY, '先说结论：范围不变，排期顺延两周。细节我分几封说。'),
@@ -117,7 +117,7 @@ const THREADS: MailThread[] = [
     }),
   ]),
   thread('t_wang', '关于下个季度合作范围、排期、验收标准以及付款节点的几点想法（请在周三例会前看完，并把你们的意见逐条回在这封信里）', WAIBI, [
-    came(WANG, 2 * DAY, '你好，我是做外贸的王芳，朋友介绍来的。\n\n想问问你们接不接定制，大概是给我们的客服做一个能自己查订单的 Agent。'),
+    came(WANG, 2 * DAY, '你好，我是做外贸的王芳，朋友介绍来的。\n\n想问问你们接不接定制，大概是给我们的客服做一个能自己查订单的 Agent。', { cut: true }),
   ], { box: 'strangers', reason: 'outside', deleteOn: ahead(28 * DAY) }),
   thread('t_tang', '报价单', WAIBI, [
     ours(TANG, 3 * DAY, '老唐，报价单整理好了，一共三档，在附件里。', {
@@ -151,7 +151,7 @@ const rowOf = (each: MailThread): MailThreadRow => {
     people: threadPeople(each),
     count: letters.length,
     files: letters.some((one) => one.files.length > 0 || (one.left?.length ?? 0) > 0),
-    newest: { id: last.id, at: last.at, mine: last.mine, text: firstWords(last).slice(0, 300), state: last.state },
+    newest: { id: last.id, at: last.at, mine: last.mine, text: firstWords(last).slice(0, 300), state: last.state, delivery: last.delivery },
     asks: letters.find((one) => one.mine && one.state === 'asks')?.id ?? null,
   };
 };

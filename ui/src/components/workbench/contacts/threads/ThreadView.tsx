@@ -1,6 +1,7 @@
 // One thread, open (props only; ui/design: abilities/mail-threads): the subject on top, what can be done in ONE row under
-// it, then the letters one below the other on hairlines, the older folded to a line and the newest open.
-// Every letter shows its own name and address. What a letter says is plain text, never Markdown, never a link.
+// it, then the letters one below the other on hairlines, the older folded to a line and the newest open. A letter of
+// ours that waits for his Send is the last of them and stands where it belongs; `SendLetterCard` is the same letter
+// in the partner's chat. Every letter shows its own name and address. What a letter says is plain text, never Markdown, never a link.
 import { useEffect, useRef, useState, type ReactElement, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Ban, Check, ChevronLeft, Copy, FileX, Forward, MailCheck, TriangleAlert, UserPlus } from 'lucide-react';
@@ -10,10 +11,12 @@ import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
 import { InfoHint } from '@/components/ui/info-hint';
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover';
+import { Switch } from '@/components/ui/switch';
 import { formatBytes } from '@/lib/formatBytes';
 import { copyTextToClipboard } from '@/lib/utils';
 
 import { CARD_BUTTON } from '../contactsPrimitives';
+import { EXCHANGED_STATE_KEYS, NOT_DELIVERED } from '../lettersListModel';
 import { sanitizeDisplayText, senderReasonKey } from '../friendsModel';
 import { LetterFiles } from '../LetterFiles';
 import { TalkButton } from '../TalkButton';
@@ -58,7 +61,18 @@ export interface ThreadViewProps {
   loadingEarlier?: boolean;
   /** A large file was asked for: the thread is read again. */
   onFilesChanged?: () => void;
+  /** Whether an address stands in Contacts now. */
+  inContacts?: (address: string) => boolean;
+  /** His answer to a letter of ours that waits, with the signature left in or out. */
+  onDecide?: SendAnswer;
+  /** The answer that is on its way. */
+  deciding?: { letterId: string; answer: 'send' | 'decline' } | null;
+  /** The letter was not what stood there any more when he answered: nothing was sent, and it was read anew. */
+  changedLetterId?: string | null;
 }
+
+export type SendAnswer = (letterId: string, answer: 'send' | 'decline', signed: boolean) => void;
+type Partner = MailThread['partner'];
 
 /** What a button does, said when the pointer rests on it. Nothing for a finger: it has the ⓘ. */
 function Explained({ hint, on, children }: { hint: string; on: boolean; children: ReactElement }) {
@@ -138,24 +152,24 @@ const stateTone = (letter: MailLetter) => {
 /** Who wrote it, to whom, when: the head of one letter. */
 function LetterHead({
   letter,
-  thread,
+  partner,
   now,
   onOpenPerson,
   onFold,
 }: {
   letter: MailLetter;
-  thread: MailThread;
+  partner: Partner;
   now: number;
   onOpenPerson?: (who: MailParty) => void;
   onFold?: () => void;
 }) {
   const { t } = useTranslation();
-  const name = letter.mine ? thread.partner.name : partyName(letter.who);
+  const name = letter.mine ? partner.name : partyName(letter.who);
   const posing = !letter.mine && Boolean(letter.who.known) && !letter.who.proven;
   const domain = letter.who.address.split('@').pop() ?? '';
   return (
     <div className="flex items-start gap-3">
-      {letter.mine ? <BotAvatar avatar={thread.partner.avatar ?? null} name={thread.partner.name} size={32} /> : <PartyFace who={letter.who} size={32} />}
+      {letter.mine ? <BotAvatar avatar={partner.avatar ?? null} name={partner.name} size={32} /> : <PartyFace who={letter.who} size={32} />}
       <div className="flex min-w-0 flex-1 flex-col gap-0.5">
         <div className="flex items-baseline gap-2">
           {!letter.mine && onOpenPerson && !posing ? (
@@ -190,7 +204,7 @@ function LetterHead({
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted">
           {letter.mine ? (
             <>
-              <bdi className="break-all font-mono">{thread.partner.address}</bdi>
+              <bdi className="break-all font-mono">{partner.address}</bdi>
               {/* To whom, whole and never a name alone: while it waits, that is what he checks, so it is ink. */}
               <span className={clsx('inline-flex min-w-0 max-w-full items-center gap-1.5', letter.state === 'asks' && '[&_bdi]:text-foreground')}>
                 <span className="shrink-0">{t('contacts.mail.to')}</span>
@@ -200,7 +214,7 @@ function LetterHead({
           ) : (
             <>
               {posing ? null : <Address address={letter.who.address} />}
-              <span>{t('contacts.mail.thread.toPartner', { partner: thread.partner.name })}</span>
+              <span>{t('contacts.mail.thread.toPartner', { partner: partner.name })}</span>
             </>
           )}
         </div>
@@ -212,17 +226,39 @@ function LetterHead({
   );
 }
 
-/** The words and the files of one letter. */
-function LetterBody({ letter, veiled = false, onFilesChanged }: { letter: MailLetter; veiled?: boolean; onFilesChanged?: () => void }) {
+/** The words and the files of one letter. `clamp`: in a card, a long one says how much follows. */
+function LetterBody({ letter, clamp = false, veiled = false, onFilesChanged }: { letter: MailLetter; clamp?: boolean; veiled?: boolean; onFilesChanged?: () => void }) {
   const { t } = useTranslation();
+  const [whole, setWhole] = useState(!clamp);
+  const text = sanitizeDisplayText(wholeText(letter));
+  const lines = text.split('\n');
+  const SHOWN = 10;
+  const cut = !whole && lines.length > SHOWN + 2;
   const left = letter.left ?? [];
   const moreLeft = letter.moreLeft ?? 0;
   const filesShown = letter.files.length > 0 || (letter.later?.length ?? 0) > 0;
+  // Longer than what is taken in: said under the text, in the words a single letter has for it today.
+  const unreadable = letter.cut === true && !text.trim() && !filesShown && left.length === 0;
   return (
     <>
       <div data-letter-body="" className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
-        <bdi>{sanitizeDisplayText(wholeText(letter))}</bdi>
+        <bdi>{cut ? lines.slice(0, SHOWN).join('\n') : text}</bdi>
       </div>
+      {letter.cut ? (
+        <p data-letter-cut="" className="text-xs leading-relaxed text-muted">
+          {t(unreadable ? 'contacts.mailFriends.paper.unreadable' : 'contacts.mailFriends.paper.cut')}
+        </p>
+      ) : null}
+      {cut ? (
+        <button
+          type="button"
+          data-letter-whole=""
+          onClick={() => setWhole(true)}
+          className="self-start text-xs font-medium text-mint-ink underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          {t('contacts.mail.send.wholeText', { count: lines.length - SHOWN })}
+        </button>
+      ) : null}
       <LetterFiles files={letter.files} veiled={veiled} later={letter.later} until={letter.laterUntil} letterId={letter.id} onChanged={onFilesChanged} />
       {/* What stayed behind stands with the files, in their form, and says so itself. */}
       {left.length > 0 || moreLeft > 0 ? (
@@ -248,26 +284,162 @@ function LetterBody({ letter, veiled = false, onFilesChanged }: { letter: MailLe
   );
 }
 
-function OpenLetter({
+/** Why this letter asks him first, under the address it goes to: the most important lines on it. That it looks
+ *  like somebody he knows is the one warning. */
+function AsksWhy({ letter, partner, inContacts }: { letter: MailLetter; partner: string; inContacts: boolean }) {
+  const { t } = useTranslation();
+  const why = letter.asksWhy ?? 'stranger';
+  // True in every state that shows it: once he has added the address, the line about Contacts is gone.
+  const words =
+    why === 'stranger'
+      ? inContacts ? null : t(letter.first ? 'contacts.mail.send.why.strangerFirst' : 'contacts.mail.send.why.stranger')
+      : why === 'automatic' ? t('contacts.mail.send.why.automatic') : t('contacts.mail.send.why.complained', { partner });
+  if (!words && !letter.lookalike) return null;
+  return (
+    <div data-asks-why={why} className="flex flex-col gap-1.5 text-xs leading-relaxed">
+      {words ? <p className="text-foreground">{words}</p> : null}
+      {letter.lookalike ? (
+        <p data-send-warning="lookalike" className="flex items-start gap-2 font-medium text-gold-ink">
+          <TriangleAlert aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
+          <bdi className="break-all">{t('contacts.mail.send.lookalike', { name: letter.lookalike.name, address: letter.lookalike.address })}</bdi>
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/** What he can do about a letter of ours that waits, and how it ended. One tap decides one thing. */
+function SendDecision({
   letter,
+  partner,
+  now,
+  inContacts,
+  addsHere,
+  deciding,
+  changed,
+  onAddPerson,
+  onDecide,
+  onSign,
+}: {
+  letter: MailLetter;
+  partner: string;
+  now: number;
+  inContacts: boolean;
+  /** Adding to Contacts stands once: beside Send only where the thread's head does not offer it (the card in a
+   *  chat, a thread we began). */
+  addsHere: boolean;
+  deciding: 'send' | 'decline' | null;
+  changed: boolean;
+  onAddPerson?: (address: string) => void;
+  onDecide?: SendAnswer;
+  onSign: (on: boolean) => void;
+}) {
+  const { t } = useTranslation();
+  const state = letter.state ?? 'asks';
+  const warning = letter.lookalike ?? null;
+  const stranger = addsHere && (letter.asksWhy ?? 'stranger') === 'stranger';
+  const signed = letter.signed !== false;
+  if (state !== 'asks') {
+    const tone = stateTone(letter);
+    return (
+      <p data-send-state={state} role="status" className={clsx('flex h-8 items-center gap-1.5 text-xs font-medium', tone ?? 'text-muted')}>
+        {t(SEND_STATE_KEYS[state], { partner })}
+        {letter.stateAt && state !== 'sending' ? <span className="font-normal tabular-nums text-muted">{letterTime(letter.stateAt, now, t)}</span> : null}
+      </p>
+    );
+  }
+  return (
+    <div data-send-decision="" className="flex flex-col gap-2.5">
+      {changed ? (
+        <p data-send-changed="" role="alert" className="flex items-start gap-2 text-xs font-medium leading-relaxed text-gold-ink">
+          <TriangleAlert aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
+          {t('contacts.mail.send.changed')}
+        </p>
+      ) : null}
+      {letter.signature ? (
+        // The signature is part of the text above; here he leaves it in or out.
+        <label data-send-signature="" className="flex min-w-0 items-center gap-2.5 text-xs text-muted">
+          <Switch size="sm" checked={signed} disabled={deciding !== null} onCheckedChange={onSign} label={t('contacts.mail.send.signature')} />
+          <span className="shrink-0 font-medium text-foreground">{t('contacts.mail.send.signature')}</span>
+        </label>
+      ) : null}
+      <div className="flex flex-wrap items-center gap-2">
+        {/* A page that warns pushes no answer: under a warning both answers are plain. */}
+        <Button
+          type="button"
+          variant={warning ? 'secondary' : 'default'}
+          size="sm"
+          className={CARD_BUTTON}
+          data-send="send"
+          disabled={deciding !== null}
+          onClick={() => onDecide?.(letter.id, 'send', signed)}
+        >
+          {t('contacts.mail.send.send')}
+        </Button>
+        <Button type="button" variant="secondary" size="sm" className={CARD_BUTTON} data-send="decline" disabled={deciding !== null} onClick={() => onDecide?.(letter.id, 'decline', signed)}>
+          {t('contacts.mail.send.dontSend')}
+        </Button>
+        {stranger ? <span aria-hidden="true" className="mx-1 h-5 w-px bg-border" /> : null}
+        {!stranger ? null : inContacts ? (
+          <span data-send-added="" className="inline-flex h-8 items-center gap-1.5 px-1 text-xs font-medium text-muted">
+            <Check aria-hidden="true" className="size-3.5 text-mint-ink" />
+            {t('contacts.mail.thread.added')}
+          </span>
+        ) : (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className={clsx('text-muted', CARD_BUTTON)}
+            data-send="add"
+            title={t('contacts.mail.send.addHint')}
+            onClick={() => onAddPerson?.(letter.who.address)}
+          >
+            <UserPlus aria-hidden="true" />
+            {t('contacts.mailFriends.strangers.addOutside')}
+          </Button>
+        )}
+      </div>
+      <p className="text-xs leading-relaxed text-muted">{t('contacts.mail.send.cannotEdit', { partner })}</p>
+    </div>
+  );
+}
+
+function OpenLetter({
+  letter: read,
   thread,
   now,
   finePointer,
+  inContacts,
+  addsHere,
+  deciding,
+  changed,
   onTalk,
   onOpenPerson,
   onFold,
   onFilesChanged,
+  onAddPerson,
+  onDecide,
 }: {
   letter: MailLetter;
   thread: MailThread;
   now: number;
   finePointer: boolean;
+  inContacts: boolean;
+  addsHere: boolean;
+  deciding: 'send' | 'decline' | null;
+  changed: boolean;
   onTalk?: (letterId: string) => void;
   onOpenPerson?: (who: MailParty) => void;
   onFold?: () => void;
   onFilesChanged?: () => void;
+  onAddPerson?: (address: string) => void;
+  onDecide?: SendAnswer;
 }) {
   const { t } = useTranslation();
+  // The signature lies on the page until he answers: left in or out, the words above follow, and it goes with his answer.
+  const [signed, setSigned] = useState(read.signed !== false);
+  const letter = read.signature ? { ...read, signed } : read;
   const state = letter.mine ? letter.state ?? null : null;
   const waits = state === 'asks' || state === 'sending';
   const tone = stateTone(letter);
@@ -279,7 +451,7 @@ function OpenLetter({
       // What has not gone out yet stands on a soft tint, so nobody takes it for a letter that was sent.
       className={clsx('flex flex-col gap-3 px-4 py-4 md:px-5', waits && 'bg-mint-soft/40')}
     >
-      {waits ? <p data-letter-asks="" className="text-xs font-semibold text-mint-ink">{t(SEND_STATE_KEYS[state === 'sending' ? 'sending' : 'asks'])}</p> : null}
+      {waits ? <p data-letter-asks="" className="text-xs font-semibold text-mint-ink">{t(SEND_STATE_KEYS.asks)}</p> : null}
       {/* A tap on an open letter's head folds it again; a tap on something in the head does that thing. */}
       <div
         onClick={(event) => {
@@ -288,14 +460,35 @@ function OpenLetter({
         }}
         className={onFold ? 'cursor-pointer' : undefined}
       >
-        <LetterHead letter={letter} thread={thread} now={now} onOpenPerson={onOpenPerson} onFold={onFold} />
+        <LetterHead letter={letter} partner={thread.partner} now={now} onOpenPerson={onOpenPerson} onFold={onFold} />
       </div>
+      {state === 'asks' ? <AsksWhy letter={letter} partner={thread.partner.name} inContacts={inContacts} /> : null}
       {state && !waits && state !== 'sent' ? (
         <p data-letter-state={state} role="status" className={clsx('text-xs font-medium', tone)}>
-          {t(SEND_STATE_KEYS[state])}
+          {t(SEND_STATE_KEYS[state], { partner: thread.partner.name })}
+        </p>
+      ) : null}
+      {/* To another Avibe: how far it got, as a single letter says it today. */}
+      {letter.mine && letter.delivery ? (
+        <p data-letter-delivery={letter.delivery} role="status" className={clsx('text-xs font-medium', NOT_DELIVERED.has(letter.delivery) ? 'text-destructive-ink' : 'text-muted')}>
+          {t(EXCHANGED_STATE_KEYS[letter.delivery]).replace(/[。.]\s*$/, '')}
         </p>
       ) : null}
       <LetterBody letter={letter} veiled={thread.box === 'junk' || (Boolean(letter.who.known) && !letter.who.proven)} onFilesChanged={onFilesChanged} />
+      {waits ? (
+        <SendDecision
+          letter={letter}
+          partner={thread.partner.name}
+          now={now}
+          inContacts={inContacts}
+          addsHere={addsHere}
+          deciding={deciding}
+          changed={changed}
+          onAddPerson={onAddPerson}
+          onDecide={onDecide}
+          onSign={setSigned}
+        />
+      ) : null}
       {/* What one does after reading a letter stands under it, and is about this one. */}
       {!letter.mine && onTalk ? (
         <div data-letter-talk="" className="flex">
@@ -346,6 +539,10 @@ export function ThreadView({
   onEarlier,
   loadingEarlier = false,
   onFilesChanged,
+  inContacts,
+  onDecide,
+  deciding = null,
+  changedLetterId = null,
 }: ThreadViewProps) {
   const { t } = useTranslation();
   const people = threadPeople(thread);
@@ -407,7 +604,7 @@ export function ThreadView({
       </span>,
     );
   }
-  if (strange && onBlock) {
+  if (strange && onBlock && thread.blockable !== false) {
     hints.push(blockHint);
     // Alone in the row it has no ground of its own: its sign stands on the sheet's left edge, not a padding inside it.
     const alone = acts.length === 0;
@@ -537,10 +734,16 @@ export function ThreadView({
               thread={thread}
               now={now}
               finePointer={finePointer}
+              inContacts={inContacts?.(letter.who.address) ?? false}
+              addsHere={!headAdds && !headAdded}
+              deciding={deciding?.letterId === letter.id ? deciding.answer : null}
+              changed={changedLetterId === letter.id}
               onTalk={talk}
               onOpenPerson={onOpenPerson}
               onFold={index === last ? undefined : () => onToggle(letter.id)}
               onFilesChanged={onFilesChanged}
+              onAddPerson={onAddPerson}
+              onDecide={onDecide}
             />
           ) : (
             <FoldedLetter key={letter.id} letter={letter} thread={thread} now={now} onOpen={() => onToggle(letter.id)} />
@@ -548,6 +751,69 @@ export function ThreadView({
         })}
       </ol>
     </div>
+    </div>
+  );
+}
+
+export interface SendLetterCardProps {
+  /** A letter of ours to an ordinary address, as its thread holds it. */
+  letter: MailLetter;
+  partner: Partner;
+  subject: string;
+  /** The letter it answers: who wrote that one, and when. */
+  answers?: { name: string; at: string } | null;
+  now: number;
+  inContacts: boolean;
+  deciding?: 'send' | 'decline' | null;
+  changed?: boolean;
+  onAddPerson?: (address: string) => void;
+  onDecide?: SendAnswer;
+  onOpenThread?: () => void;
+}
+
+/** The same letter as a card in the partner's chat, where approvals stand: there the thread is not around it, so
+ *  the card names the subject and which letter it answers. */
+export function SendLetterCard({ letter: read, partner, subject: rawSubject, answers = null, now, inContacts, deciding = null, changed = false, onAddPerson, onDecide, onOpenThread }: SendLetterCardProps) {
+  const { t } = useTranslation();
+  const [signed, setSigned] = useState(read.signed !== false);
+  const letter = read.signature ? { ...read, signed } : read;
+  const state = letter.state ?? 'asks';
+  const subject = sanitizeDisplayText(rawSubject).trim();
+  return (
+    <div data-send-card={letter.id} className="flex w-full max-w-xl flex-col gap-3 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0">
+      {state === 'asks' || state === 'sending' ? <p data-letter-asks="" className="text-xs font-semibold text-mint-ink">{t(SEND_STATE_KEYS.asks)}</p> : null}
+      <LetterHead letter={letter} partner={partner} now={now} />
+      {state === 'asks' ? <AsksWhy letter={letter} partner={partner.name} inContacts={inContacts} /> : null}
+      {subject ? (
+        <h3 className="break-words text-base font-semibold leading-snug text-foreground">
+          <bdi>{subject}</bdi>
+        </h3>
+      ) : null}
+      <LetterBody letter={letter} clamp />
+      {answers && onOpenThread ? (
+        <button
+          type="button"
+          data-send-answers=""
+          onClick={onOpenThread}
+          className="self-start text-xs text-muted underline-offset-4 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          {t('contacts.mail.send.answersTo', { name: answers.name, day: dayOf(answers.at, now, t) })} ›
+        </button>
+      ) : null}
+      <div className="border-t border-border pt-3">
+        <SendDecision
+          letter={letter}
+          partner={partner.name}
+          now={now}
+          inContacts={inContacts}
+          addsHere
+          deciding={deciding}
+          changed={changed}
+          onAddPerson={onAddPerson}
+          onDecide={onDecide}
+          onSign={setSigned}
+        />
+      </div>
     </div>
   );
 }
