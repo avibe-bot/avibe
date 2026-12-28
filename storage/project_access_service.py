@@ -398,12 +398,17 @@ def can_read_partner_topic(conn: Connection, context: AuthorizationContext) -> b
 
 
 def can_read_partner_history(conn: Connection, context: AuthorizationContext, sid: str) -> bool:
-    from storage import topic_list_setting
+    from storage import empty_topic, topic_list_setting
 
     if not is_partner_topic(sid) or not context or not context.can_read_instance or not topic_list_setting.enabled(conn):
         return False
+    raw_meta = conn.scalar(select(agent_sessions.c.metadata_json).where(agent_sessions.c.id == sid))
+    if raw_meta is None and not session_exists(conn, sid):
+        return False
+    if not empty_topic.visible_to_context(raw_meta, context):
+        return False
     if manages(context):
-        return session_exists(conn, sid)
+        return True
     pid = get_session_project_id(conn, sid)
     return bool(pid and is_active_project(conn, pid) and can_read_project(conn, context, pid))
 

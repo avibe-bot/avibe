@@ -30,6 +30,9 @@ def events_enabled(engine: Engine) -> bool:
 
 
 def subscribe(engine: Engine) -> None:
+    from storage import empty_topic
+
+    empty_topic.subscribe(engine)
     if engine in _event_flags:
         return
     with engine.connect() as conn:

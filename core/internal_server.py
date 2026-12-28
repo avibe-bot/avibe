@@ -2289,11 +2289,45 @@ def create_app(
     async def _archive_session(request: Request) -> Any:
         body = await _safe_json(request)
         session_id = body.get("session_id") if isinstance(body, dict) else None
-        if (not isinstance(body, dict) or set(body) != {"session_id"} or
+        if (not isinstance(body, dict) or not set(body) <= {"session_id", "authorization_context"} or
+                "session_id" not in body or
                 not isinstance(session_id, str) or not session_id or session_id != session_id.strip()):
             return JSONResponse(status_code=400, content={"ok": False, "error": "invalid_session_id"})
+        auth_ctx = None
+        raw_auth = body.get("authorization_context")
+        if raw_auth is not None:
+            if not isinstance(raw_auth, dict):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "invalid_session_id"})
+            from vibe.authorization import AuthorizationContext
+
+            group_ids = raw_auth.get("group_ids")
+            auth_ctx = AuthorizationContext(
+                instance_role=raw_auth.get("instance_role") if isinstance(raw_auth.get("instance_role"), str) else None,
+                subject=raw_auth.get("subject") if isinstance(raw_auth.get("subject"), str) else None,
+                email=raw_auth.get("email") if isinstance(raw_auth.get("email"), str) else None,
+                instance_id=raw_auth.get("instance_id") if isinstance(raw_auth.get("instance_id"), str) else None,
+                instance_access_source=(
+                    raw_auth.get("instance_access_source")
+                    if isinstance(raw_auth.get("instance_access_source"), str)
+                    else None
+                ),
+                organization_id=(
+                    raw_auth.get("organization_id") if isinstance(raw_auth.get("organization_id"), str) else None
+                ),
+                organization_member_id=(
+                    raw_auth.get("organization_member_id")
+                    if isinstance(raw_auth.get("organization_member_id"), str)
+                    else None
+                ),
+                organization_role=(
+                    raw_auth.get("organization_role") if isinstance(raw_auth.get("organization_role"), str) else None
+                ),
+                group_ids=frozenset(g for g in group_ids if isinstance(g, str)) if isinstance(group_ids, list) else frozenset(),
+                is_remote=bool(raw_auth.get("is_remote")),
+                instance_kind=raw_auth.get("instance_kind") if isinstance(raw_auth.get("instance_kind"), str) else None,
+            )
         try:
-            session = await controller.archive_session(session_id)
+            session = await controller.archive_session(session_id, authorization_context=auth_ctx)
         except LookupError:
             return JSONResponse(status_code=404, content={"ok": False, "error": "session_not_found"})
         except PermissionError as exc:

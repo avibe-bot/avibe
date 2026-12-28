@@ -506,7 +506,7 @@ def resolve_mentions_in_conn(
 
     resolved_sessions: dict[str, ResolvedSession] = {}
     if unique_sessions:
-        from storage import project_access_service
+        from storage import empty_topic, project_access_service
 
         can_manage = ctx is None or _has_runtime_management_access(ctx)
         project_read_cache: dict[str, bool] = {}
@@ -518,6 +518,7 @@ def resolve_mentions_in_conn(
                     agent_sessions.c.id,
                     agent_sessions.c.title,
                     agent_sessions.c.scope_id,
+                    agent_sessions.c.metadata_json,
                     scopes.c.native_type.label("scope_native_type"),
                 )
                 .select_from(
@@ -528,6 +529,10 @@ def resolve_mentions_in_conn(
 
             for row in rows:
                 sid = str(row["id"])
+                if empty_topic.opened_empty_by(row["metadata_json"]) is not None and (
+                    ctx is None or not empty_topic.visible_to_context(row["metadata_json"], ctx)
+                ):
+                    continue
                 if not session_openable_in_chat(
                     session_id=sid,
                     scope_native_type=row["scope_native_type"],
