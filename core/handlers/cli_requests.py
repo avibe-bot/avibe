@@ -167,7 +167,7 @@ def _command_arguments(operation: str, path: tuple[str, ...], arguments: dict[st
     if path[0] == 'room':
         # The caller already read the file. A controller never receives a path.
         required = {'command', 'room_command', 'ref'}
-        required |= {'room.rewrite': {'text'}, 'room.react': {'emoji'}}.get(operation, set())
+        required |= {'room.rewrite': {'text'}, 'room.react': {'emoji'}, 'room.strike': {'text'}, 'room.line': {'line'}}.get(operation, set())
         if (arguments.keys() != required or not all(isinstance(v, str) for v in arguments.values())
                 or (arguments['command'], arguments['room_command']) != path):
             raise ValueError('invalid_request')
@@ -641,6 +641,8 @@ async def _agent_run(controller, request: ControlRequest, args, run_sync) -> dic
                     except Exception:
                         # A commit may already have landed. Never serialize SQL parameters or tool text.
                         return failure('execution_unknown', 'execution_unknown', execution='execution_unknown')
+                    if room is None and request.arguments.get('todo'):
+                        room = {'ok': False, 'code': 'todo_elsewhere'}  # A letter is on nobody's list.
                     if room is not None:
                         return room if OUTWARD in room else result(room)
                 elif line := old_form(args, request.caller_env):

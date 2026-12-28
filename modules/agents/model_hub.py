@@ -374,12 +374,15 @@ async def resolve_model_hub_launch(
     turn_id: Optional[str] = None,
     speed: Any = _CONTEXT_SPEED,
     reasoning_effort: str | None = None,
+    prefer_hub: bool = False,
 ) -> ModelHubLaunch:
     """``speed`` is the processing tier this resolution asks for (``"fast"``, or None for standard).
 
     Left out, it is the tier of the Session row dispatch copied onto ``context``.
     A backend that follows its Session during a turn passes the tier the
     Session names now.
+
+    ``prefer_hub`` passes over the program's own sign-in while a Hub source on the route can serve.
     """
 
     if backend not in MODEL_HUB_BACKENDS:
@@ -413,6 +416,7 @@ async def resolve_model_hub_launch(
                 **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}),
                 **({"speed": speed} if speed is not None else {}),
                 **({"in_topic": True} if _said_in_a_topic(context) else {}),
+                **({"prefer_hub": True} if prefer_hub else {}),
             )
             # Only live dispatch has the typed initiator and claimed Delivery. Generic hop resolution
             # (previews, catalogs, hooks) cannot mint a native grant from a Session/turn string.
@@ -1566,6 +1570,7 @@ class ModelHubRuntimeRouter:
         speed: Optional[str] = None,
         reasoning_effort: str | None = None,
         in_topic: bool = False,
+        prefer_hub: bool = False,
     ) -> ModelHubLaunch:
         """``speed`` is the processing tier this resolution asks for (``"fast"`` or None).
 
@@ -1590,6 +1595,12 @@ class ModelHubRuntimeRouter:
             # A topic shows no failure of a Turn, so there the message comes back as not sent instead.
             launch_needs_person=not in_topic,
         )
+        if prefer_hub and resolution.channel == "native_cli":
+            _, on_hub = await self._resolve_turn(
+                config, backend, requested_model, reasoning_effort=reasoning_effort,
+                supply_channel="hub", launch_needs_person=False,
+            )
+            resolution = on_hub if on_hub.source is not None else resolution
         if resolution.channel == "direct":
             launch = self._direct_launch(backend, requested_model)
             self._emit_transition(launch, config)

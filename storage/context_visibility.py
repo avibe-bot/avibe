@@ -115,6 +115,8 @@ class Membership:
         cut = self.cut(sid)
         if not cut or (seq or 0) > cut.seq:
             return True
+        if not context and isinstance(mid, str) and mid.startswith('bot-profile:'):
+            return True
         display, units = self.saved(cut.version_id)
         if mid in display or (context and mid in units):
             return True

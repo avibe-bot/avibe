@@ -19,6 +19,8 @@ ASKS = {
     "core/web_push_notifications.py",
     "storage/agent_session_rows.py", "storage/context_rewrite.py", "storage/message_revisions.py",
     "storage/messages_service.py", "storage/project_access_service.py", "storage/restore_points.py",
+    # Resolve rooms and their readers in a batch rather than calling rooms.place once per room.
+    "storage/message_todos.py",
     "storage/room_numbers.py", "storage/rooms.py",
     "storage/sessions_service.py", "storage/topic_list.py", "storage/turn_speech.py", "storage/workbench_sessions_service.py",
     "vibe/cli_send.py", "vibe/cli_session.py", "vibe/ui_server.py",

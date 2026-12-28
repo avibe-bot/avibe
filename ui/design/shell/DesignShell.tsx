@@ -18,6 +18,8 @@ import { NotificationPreferencesContext } from '@/context/NotificationPreference
 import { UnsavedChangesContext } from '@/context/unsavedChangesContext';
 import { WindowManagerContext, type WindowManagerValue } from '@/context/WindowManagerContext';
 import { WorkbenchInboxContext, type InboxState } from '@/context/WorkbenchInboxContext';
+import { TodosContext, type TodosContextValue } from '@/components/workbench/todo/TodosContext';
+import { TodoStore } from '@/components/workbench/todo/todoStore';
 import {
   projectDisplayedUnread,
   startOrJoinMarkAllHold,
@@ -451,6 +453,54 @@ export function DesignShell({
     }),
     [fixtures],
   );
+  const todosValue = useMemo<TodosContextValue>(() => {
+    const store = new TodoStore();
+    const spec = fixtures.todos;
+    const canManage = Boolean(authorization.capabilities.can_manage_instance);
+    if (spec) {
+      store.seed({
+        todos: spec.todos ?? [],
+        struckToday: spec.struckToday ?? [],
+        todosStatus: spec.todosStatus ?? (canManage ? 'loaded' : 'forbidden'),
+        todosLoadedOnce: spec.todosLoadedOnce ?? ((spec.todosStatus ?? 'loaded') === 'loaded'),
+        todosRefreshFailed: spec.todosRefreshFailed ?? false,
+        keeps: spec.keeps ?? [],
+        keepsStatus: spec.keepsStatus ?? 'loaded',
+        keepsLoadedOnce: spec.keepsLoadedOnce ?? ((spec.keepsStatus ?? 'loaded') === 'loaded'),
+        keepsRefreshFailed: spec.keepsRefreshFailed ?? false,
+      });
+    } else {
+      store.seed({
+        todos: [],
+        struckToday: [],
+        todosStatus: canManage ? 'loaded' : 'forbidden',
+        todosLoadedOnce: canManage,
+        keeps: [],
+        keepsStatus: 'loaded',
+        keepsLoadedOnce: true,
+      });
+    }
+    return {
+      store,
+      canManageTodos: canManage,
+      addTodo: (input) => store.addTodo(input),
+      strikeTodo: (todo) => store.strikeTodo(todo),
+      putBackTodo: (crossed) => store.putBackTodo(crossed),
+      setTodoHurry: (todo, hurry) => store.setTodoHurry(todo, hurry),
+      answerEnding: (input) => store.answerEnding(input),
+      setKeep: (input) => store.setKeep(input),
+      unkeepWithUndo: (keep) => {
+        store.setKeep({
+          sessionId: keep.session_id,
+          messageId: keep.message_id,
+          words: keep.words ? { text: keep.words.text, nth: keep.words.nth } : null,
+          kept: false,
+        });
+      },
+      refreshTodos: () => {},
+      refreshKeeps: () => {},
+    };
+  }, [authorization.capabilities.can_manage_instance, fixtures.todos]);
   return (
     <MemoryRouter initialEntries={[route]}>
       <FixturesContext.Provider value={fixtures}>
@@ -473,11 +523,13 @@ export function DesignShell({
                       <ShowPageDragContext.Provider value={showPageDrag}>
                         <BotRosterProvider>
                           <BotsProvider>
-                            <StatusContext.Provider value={status}>
-                              <ServiceReadinessContext.Provider value={status.readiness}>
-                                <ThemeContext.Provider value={themeValue}>{children}</ThemeContext.Provider>
-                              </ServiceReadinessContext.Provider>
-                            </StatusContext.Provider>
+                            <TodosContext.Provider value={todosValue}>
+                              <StatusContext.Provider value={status}>
+                                <ServiceReadinessContext.Provider value={status.readiness}>
+                                  <ThemeContext.Provider value={themeValue}>{children}</ThemeContext.Provider>
+                                </ServiceReadinessContext.Provider>
+                              </StatusContext.Provider>
+                            </TodosContext.Provider>
                           </BotsProvider>
                         </BotRosterProvider>
                       </ShowPageDragContext.Provider>
