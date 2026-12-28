@@ -404,7 +404,7 @@ def test_open_budget_outbox_and_arrival_queries_seek_their_private_indexes(clien
             if sql.startswith("SELECT") and any(t.name in sql for t in PRIVATE):
                 plans.extend(r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params))
     for name in ("ix_mail_decisions_sender", "ix_mail_decisions_letter", "ix_mail_open_limits_expiry", "ix_mail_outbox_state",
-                 "ix_mail_peer_refs_wire", "ix_mail_held_ready", "ix_mail_outbox_accepted"):
+                 "ix_mail_peer_refs_wire", "ix_mail_held_ready", "ix_mail_outbox_accepted", "ix_mail_decisions_clock"):
         assert any(name in step for step in plans), plans
     assert not any("SCAN mail_" in step or "TEMP B-TREE" in step for step in plans), plans
 
@@ -503,6 +503,20 @@ def test_peer_day_limit_does_not_limit_unread_from_another_friend(client, monkey
     assert _receive(client, to_bot="bob") == Wait(NOW + timedelta(days=1))
     assert _receive(client, OTHER).action == "stored"
     assert _unread(client.store, "alice") == 201
+
+
+def test_a_full_day_of_all_friends_together_stops_the_loud_ones_only(client, monkeypatch):
+    monkeypatch.setattr(mail_peer, "WHOLE_DAILY", 6)
+    monkeypatch.setattr(mail_peer, "THEN_DAILY", 2)
+    for n in range(6):  # Refusals leave the same row, so they count.
+        assert _receive(client, to_bot="alice" if n % 2 else "missing").action == ("stored" if n % 2 else "refused")
+    assert _receive(client) == Wait(NOW + timedelta(hours=1))  # Asked again soon: the day may be less full by then.
+    assert [_receive(client, OTHER).action for _ in range(2)] == ["stored"] * 2
+    assert _receive(client, OTHER) == Wait(NOW + timedelta(hours=1))
+    _at(monkeypatch, hours=23)
+    assert _receive(client, OTHER) == Wait(NOW + timedelta(hours=24))
+    _at(monkeypatch, hours=24, seconds=1)
+    assert _receive(client).action == "stored" and _receive(client, OTHER).action == "stored"
 
 
 def test_first_contact_rename_changed_keys_and_reassigned_address(client):

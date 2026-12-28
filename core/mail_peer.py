@@ -32,6 +32,7 @@ from storage.models import (
 
 PEER_HOURLY = 30
 PEER_DAILY = 200
+WHOLE_DAILY, THEN_DAILY = 2000, 20  # Of all friends together, and from then on of each.
 OPENS_PER_MINUTE = 60
 _RETRY_WINDOW = timedelta(days=1)
 _SEND_WINDOW = timedelta(days=14)
@@ -123,13 +124,19 @@ def _arrival_limit(conn: Connection, binding: Binding, peer: Peer, now: datetime
     # senders (NULL), regardless of how often a peer's identity was claimed.
     date = decisions.c.charged_at
     sent = select(date).filter_by(**asdict(binding), sender_id=peer.instance_id)
-    retry = now
-    for window, cap in ((timedelta(hours=1), PEER_HOURLY), (timedelta(days=1), PEER_DAILY)):
+    hour, day, clock = timedelta(hours=1), timedelta(days=1), decisions.c.head_time
+    retry, caps = now, [(hour, PEER_HOURLY), (day, PEER_DAILY)]
+    # Every decision leaves a row for good, a refusal too. The loud ones pay for a full day, not whoever writes once.
+    if conn.scalar(select(clock).filter_by(**asdict(binding)).where(clock > (now - day).timestamp(), clock <= now.timestamp())
+                   .order_by(clock.desc()).limit(1).offset(WHOLE_DAILY - 1)):
+        caps.append((day, THEN_DAILY))
+    for window, cap in caps:
         oldest = conn.scalar(sent.where(date > (now - window).isoformat(), date <= now.isoformat())
                              .order_by(date.desc()).limit(1).offset(cap - 1))
         if oldest:
             retry = max(retry, datetime.fromisoformat(oldest) + window)
-    return Wait(retry) if retry > now else None
+    # The day may stop being a full one sooner than this friend's own count says.
+    return Wait(min(retry, now + hour) if len(caps) > 2 else retry) if retry > now else None
 
 
 @dataclass(frozen=True)
@@ -224,7 +231,7 @@ class PeerMailStore:
             result = self._admit(conn, opened, peer, friend, content, now)
             conn.execute(decisions.insert().values(**identity, recipient_key_id=opened.recipient_key_id,
                          sender_key_id=opened.sender_key_id, action=result.action, reason=result.reason,
-                         row_id=result.row_id, receipt=result.receipt, charged_at=now.isoformat(),
+                         row_id=result.row_id, receipt=result.receipt, charged_at=now.isoformat(), head_time=int(now.timestamp()),
                          rejected_at=now.isoformat() if result.action == "refused" else None))
             return result
 
