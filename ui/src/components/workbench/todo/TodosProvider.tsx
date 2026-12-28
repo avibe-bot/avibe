@@ -55,6 +55,20 @@ export function TodosProvider({ children }: { children: ReactNode }) {
         }
         showToastRef.current(tRef.current('todo.saveFailed'), 'error');
       },
+      onEndingError: (error) => {
+        if (error instanceof ApiError && error.code === 'message_changed') {
+          showToastRef.current(tRef.current('chat.react.changed'));
+          return;
+        }
+        if (error instanceof ApiError && error.status === 409 && error.code === 'already_handled') {
+          return;
+        }
+        if (error instanceof ApiError && error.status === 409) {
+          showToastRef.current(tRef.current('todo.topicEnded'));
+          return;
+        }
+        showToastRef.current(tRef.current('todo.answerFailed'), 'error');
+      },
       onKeepError: (error, keepId) => {
         if (error instanceof ApiError && error.code === 'message_changed') {
           showToastRef.current(tRef.current('chat.react.changed'));

@@ -3,7 +3,7 @@
 // question title, partner's one-sentence summary (`why`), and two buttons (`quick_replies[0|1]`).
 // Neither button starts a Turn or draws a user bubble; decided, the card stays as what happened.
 // ui/design: todo/ending/*
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { CircleCheck } from 'lucide-react';
@@ -40,6 +40,11 @@ export function EndTopicCard({
   const mountedRef = useRef(true);
   const leaveTimerRef = useRef<number | null>(null);
   const pathnameRef = useLatestRef(location.pathname);
+  const statusRef = useRef<HTMLSpanElement | null>(null);
+  const endBtnRef = useRef<HTMLButtonElement | null>(null);
+  const stayBtnRef = useRef<HTMLButtonElement | null>(null);
+  const keyboardAnswerRef = useRef<'end' | 'stay' | null>(null);
+  const prevDecidedRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -62,11 +67,25 @@ export function EndTopicCard({
   const timeStamp =
     decidedAt && !Number.isNaN(Date.parse(decidedAt)) ? formatLocalDayOrClockTime(decidedAt) : '';
 
-  const decide = async (answer: 'end' | 'stay') => {
+  useLayoutEffect(() => {
+    const wasDecided = prevDecidedRef.current;
+    prevDecidedRef.current = isDecided;
+    const keyboardAnswer = keyboardAnswerRef.current;
+    if (!keyboardAnswer) return;
+    if (!wasDecided && isDecided) {
+      statusRef.current?.focus();
+    } else if (wasDecided && !isDecided) {
+      keyboardAnswerRef.current = null;
+      (keyboardAnswer === 'end' ? endBtnRef.current : stayBtnRef.current)?.focus();
+    }
+  }, [isDecided]);
+
+  const decide = async (answer: 'end' | 'stay', keyboard: boolean) => {
     if (submitting || readOnly || !message.session_id) return;
     const sessionId = message.session_id;
     const expectedPath = `/chat/${encodeURIComponent(sessionId)}`;
     const choice = answer === 'end' ? yesLabel : noLabel;
+    keyboardAnswerRef.current = keyboard ? answer : null;
     setSubmitting(true);
     setLocalDecision({ ended: answer === 'end', at: new Date().toISOString() });
     const result = await answerEnding({
@@ -90,11 +109,12 @@ export function EndTopicCard({
     if (!result || result.outcome === 'stale') {
       setLocalDecision(null);
       if (result?.outcome === 'stale') {
-        onRefreshMessages?.();
+        void onRefreshMessages?.();
         refreshTodos();
       }
       return;
     }
+    keyboardAnswerRef.current = null;
     if (result.outcome === 'already_handled' && result.choice) {
       setLocalDecision({ ended: result.choice === yesLabel, at: new Date().toISOString() });
     }
@@ -131,9 +151,11 @@ export function EndTopicCard({
               <span className={clsx(buttonVariants({ variant: 'ghost', size: 'sm' }))}>{noLabel}</span>
             </div>
             <span
+              ref={statusRef}
               role="status"
+              tabIndex={-1}
               data-end-topic-answer={decidedEnded ? 'end' : 'stay'}
-              className="col-start-1 row-start-1 inline-flex h-9 items-center justify-end gap-1 whitespace-nowrap text-xs text-muted"
+              className="col-start-1 row-start-1 inline-flex h-9 items-center justify-end gap-1 whitespace-nowrap rounded text-xs text-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <span>{decidedEnded ? t('todo.ended') : t('todo.stays')}</span>
               {timeStamp ? <span className="tabular-nums">{timeStamp}</span> : null}
@@ -142,22 +164,24 @@ export function EndTopicCard({
         ) : (
           <div className="col-start-1 row-start-1 flex h-9 items-center gap-1.5">
             <Button
+              ref={endBtnRef}
               type="button"
               size="sm"
               disabled={submitting || readOnly}
               data-end-topic="end"
-              onClick={() => void decide('end')}
+              onClick={(event) => void decide('end', event.detail === 0)}
             >
               {yesLabel}
             </Button>
             <Button
+              ref={stayBtnRef}
               type="button"
               variant="ghost"
               size="sm"
               disabled={submitting || readOnly}
               className="text-muted"
               data-end-topic="stay"
-              onClick={() => void decide('stay')}
+              onClick={(event) => void decide('stay', event.detail === 0)}
             >
               {noLabel}
             </Button>

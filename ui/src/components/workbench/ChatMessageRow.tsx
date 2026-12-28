@@ -244,6 +244,8 @@ export type MessageRowProps = {
   // group and which option was chosen, which is part of the transcript — but the
   // group is frozen, so an old quick reply can no longer POST a doomed message.
   readOnly?: boolean;
+  /** True when the room itself is archived/system (even if composer stays open to restore an ended topic). */
+  endTopicReadOnly?: boolean;
   // When true, this row was the deep-link jump target — wrap it in a brief mint
   // fade (``msg-highlight``). Drives the only visual difference for the matched
   // message; included in the memo's shallow compare so the highlight on/off
@@ -418,6 +420,7 @@ const MessageRowInner = memo(function MessageRowInner({
   onRefreshMessages,
   onOpenLocalFile,
   readOnly,
+  endTopicReadOnly,
   highlighted,
   findQuery,
   findActiveOccurrence = null,
@@ -1134,7 +1137,7 @@ const MessageRowInner = memo(function MessageRowInner({
         <EndTopicCard
           message={message}
           endTopic={endTopic}
-          readOnly={Boolean(readOnly)}
+          readOnly={Boolean(endTopicReadOnly ?? readOnly)}
           onRefreshMessages={onRefreshMessages}
         />
       ) : !isWithdrawn && (bodyNode || attachmentsNode) ? (

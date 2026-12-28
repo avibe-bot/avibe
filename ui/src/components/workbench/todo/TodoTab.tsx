@@ -122,15 +122,17 @@ function TodoChoices({
   todo,
   sheet,
   onStrike,
+  onAnswerEnding,
   onDone,
 }: {
   todo: TodoItem;
   sheet: boolean;
   onStrike: (todo: TodoItem, keyboard: boolean) => void;
+  onAnswerEnding: (todo: TodoItem, answer: 'end' | 'stay', keyboard: boolean) => void;
   onDone: (keyboard: boolean) => void;
 }) {
   const { t } = useTranslation();
-  const { setTodoHurry, answerEnding } = useTodosContext();
+  const { setTodoHurry } = useTodosContext();
   const row = sheet ? SHEET_ROW : POPOVER_ROW;
   if (todo.kind === 'ending') {
     return (
@@ -141,8 +143,8 @@ function TodoChoices({
             type="button"
             data-todo-ending-choice={answer}
             className={row}
-            onClick={() => {
-              void answerEnding({ sessionId: todo.session_id, messageId: todo.message_id, answer });
+            onClick={(event) => {
+              onAnswerEnding(todo, answer, event.detail === 0);
               onDone(false);
             }}
           >
@@ -204,12 +206,14 @@ function TodoRow({
   folded = false,
   onOpen,
   onStrike,
+  onAnswerEnding,
 }: {
   todo: TodoItem;
   finePointer: boolean;
   folded?: boolean;
   onOpen: (todo: TodoItem) => void;
   onStrike: (todo: TodoItem, keyboard: boolean) => void;
+  onAnswerEnding: (todo: TodoItem, answer: 'end' | 'stay', keyboard: boolean) => void;
 }) {
   const { t } = useTranslation();
   const { bot, name, place } = useTodoWho(todo);
@@ -253,7 +257,7 @@ function TodoRow({
           <BotAvatar avatar={bot?.avatar ?? null} name={name} size={24} />
           <span className="min-w-0 truncate">{ending ? t('todo.endOne', { topic: place }) : todo.line}</span>
         </DialogTitle>
-        <TodoChoices todo={todo} sheet onStrike={onStrike} onDone={() => setMenu(null)} />
+        <TodoChoices todo={todo} sheet onStrike={onStrike} onAnswerEnding={onAnswerEnding} onDone={() => setMenu(null)} />
       </DialogContent>
     </Dialog>
   );
@@ -433,6 +437,7 @@ function TodoRow({
               todo={todo}
               sheet={false}
               onStrike={onStrike}
+              onAnswerEnding={onAnswerEnding}
               onDone={(keyboard) => {
                 restoreFocusOnCloseRef.current = keyboard;
                 setMenu(null);
@@ -665,22 +670,43 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
     () => [...rows.map((each) => each.id), ...(single ? [single.id] : []), ...pale.map((each) => each.id)],
     [rows, single, pale],
   );
+  // Full drawn order including folded ending proposals, so keyboard removal from either the main
+  // list or the endings fold moves focus to the nearest surviving row (even if 2 -> 1 promotes the
+  // remaining proposal into the main list).
+  const allTodoIds = useMemo(
+    () => [
+      ...rows.map((each) => each.id),
+      ...(single ? [single.id] : []),
+      ...pale.map((each) => each.id),
+      ...(proposals.length > 1 ? proposals.map((each) => each.id) : []),
+    ],
+    [rows, single, pale, proposals],
+  );
 
-  const handleStrike = (todo: TodoItem, keyboard: boolean) => {
+  const recordLeavingTodo = (todo: TodoItem, keyboard: boolean) => {
     if (keyboard) {
-      const idx = flipIds.indexOf(todo.id);
+      const idx = allTodoIds.indexOf(todo.id);
       leavingTodoRef.current = {
         id: todo.id,
-        next: idx >= 0 ? [...flipIds.slice(idx + 1), ...flipIds.slice(0, idx).reverse()] : [],
+        next: idx >= 0 ? [...allTodoIds.slice(idx + 1), ...allTodoIds.slice(0, idx).reverse()] : [],
       };
     } else {
       leavingTodoRef.current = null;
     }
+  };
+
+  const handleStrike = (todo: TodoItem, keyboard: boolean) => {
+    recordLeavingTodo(todo, keyboard);
     if (todo.kind === 'ending') {
       void answerEnding({ sessionId: todo.session_id, messageId: todo.message_id, answer: 'stay' });
     } else {
       strikeTodo(todo);
     }
+  };
+
+  const handleAnswerEnding = (todo: TodoItem, answer: 'end' | 'stay', keyboard: boolean) => {
+    recordLeavingTodo(todo, keyboard);
+    void answerEnding({ sessionId: todo.session_id, messageId: todo.message_id, answer });
   };
 
   const handlePutBack = (item: StruckTodoItem, keyboard: boolean) => {
@@ -699,7 +725,7 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
 
   useLayoutEffect(() => {
     const leaving = leavingTodoRef.current;
-    if (!leaving || flipIds.includes(leaving.id)) return;
+    if (!leaving || allTodoIds.includes(leaving.id)) return;
     leavingTodoRef.current = null;
     const root = rootRef.current;
     if (!root) return;
@@ -709,10 +735,11 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
     );
     const nextId = leaving.next.find((id) => byId.has(id));
     const target = (nextId ? byId.get(nextId)?.querySelector<HTMLElement>('a[href]') : null)
+      ?? root.querySelector<HTMLElement>('[data-folded="endings"] > button')
       ?? root.querySelector<HTMLElement>('[data-folded="crossed"] > button')
       ?? document.querySelector<HTMLElement>('[data-inbox-filter="todo"]');
     target?.focus();
-  }, [flipIds]);
+  }, [allTodoIds]);
 
   useLayoutEffect(() => {
     const leaving = leavingCrossedRef.current;
@@ -773,11 +800,11 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
         <div className={PANEL_CLASS}>
           <FlipList ids={flipIds} group="todo" className="flex flex-col gap-0.5 px-2 py-2">
             {rows.map((todo) => (
-              <TodoRow key={todo.id} todo={todo} finePointer={finePointer} onOpen={open} onStrike={handleStrike} />
+              <TodoRow key={todo.id} todo={todo} finePointer={finePointer} onOpen={open} onStrike={handleStrike} onAnswerEnding={handleAnswerEnding} />
             ))}
-            {single ? <TodoRow key={single.id} todo={single} finePointer={finePointer} onOpen={open} onStrike={handleStrike} /> : null}
+            {single ? <TodoRow key={single.id} todo={single} finePointer={finePointer} onOpen={open} onStrike={handleStrike} onAnswerEnding={handleAnswerEnding} /> : null}
             {pale.map((todo) => (
-              <TodoRow key={todo.id} todo={todo} finePointer={finePointer} onOpen={open} onStrike={handleStrike} />
+              <TodoRow key={todo.id} todo={todo} finePointer={finePointer} onOpen={open} onStrike={handleStrike} onAnswerEnding={handleAnswerEnding} />
             ))}
           </FlipList>
         </div>
@@ -785,7 +812,7 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
       {proposals.length > 1 ? (
         <Folded name="endings" label={t('todo.endings', { count: proposals.length })}>
           {proposals.map((todo) => (
-            <TodoRow key={todo.id} todo={todo} finePointer={finePointer} folded onOpen={open} onStrike={handleStrike} />
+            <TodoRow key={todo.id} todo={todo} finePointer={finePointer} folded onOpen={open} onStrike={handleStrike} onAnswerEnding={handleAnswerEnding} />
           ))}
         </Folded>
       ) : null}
