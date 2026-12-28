@@ -4,7 +4,7 @@
 // in the partner's chat. Every letter shows its own name and address. What a letter says is plain text, never Markdown, never a link.
 import { useEffect, useRef, useState, type ReactElement, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Ban, Check, ChevronLeft, Copy, FileX, Forward, MailCheck, TriangleAlert, UserPlus } from 'lucide-react';
+import { Ban, Check, ChevronLeft, ChevronRight, Copy, Ellipsis, FileX, Forward, MailCheck, TriangleAlert, UserPlus } from 'lucide-react';
 import clsx from 'clsx';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
@@ -12,7 +12,6 @@ import { Button } from '@/components/ui/button';
 import { InfoHint } from '@/components/ui/info-hint';
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover';
 import { Switch } from '@/components/ui/switch';
-import { formatBytes } from '@/lib/formatBytes';
 import { copyTextToClipboard } from '@/lib/utils';
 
 import { CARD_BUTTON } from '../contactsPrimitives';
@@ -26,8 +25,11 @@ import {
   NOT_GONE,
   SEND_STATE_KEYS,
   dayOf,
+  fileMeta,
+  firstLines,
   firstWords,
   letterTime,
+  nameList,
   partyName,
   threadPeople,
   wholeText,
@@ -245,7 +247,7 @@ function LetterBody({ letter, clamp = false, veiled = false, onFilesChanged }: {
   return (
     <>
       <div data-letter-body="" className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
-        <bdi>{cut ? lines.slice(0, SHOWN).join('\n') : text}</bdi>
+        <bdi>{cut ? firstLines(text, SHOWN) : text}</bdi>
       </div>
       {letter.cut ? (
         <p data-letter-cut="" className="text-xs leading-relaxed text-muted">
@@ -274,7 +276,7 @@ function LetterBody({ letter, clamp = false, veiled = false, onFilesChanged }: {
               <span className="flex min-w-0 flex-1 flex-col">
                 <bdi className="truncate text-[13px] font-semibold text-muted">{sanitizeDisplayText(file.name)}</bdi>
                 <span data-not-words="" className="font-mono text-[10px] text-muted">
-                  {[/\.([a-z0-9]{1,8})$/i.exec(file.name)?.[1].toUpperCase(), file.size === null ? null : formatBytes(file.size)].filter(Boolean).join(' · ')}
+                  {fileMeta(file)}
                 </span>
               </span>
               <span className="shrink-0 text-xs text-muted">{t('contacts.mail.thread.left')}</span>
@@ -548,7 +550,8 @@ export function ThreadView({
   deciding = null,
   changedLetterId = null,
 }: ThreadViewProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const language = i18n.resolvedLanguage ?? i18n.language;
   const people = threadPeople(thread);
   const first = people[0];
   const partner = thread.partner.name;
@@ -574,6 +577,8 @@ export function ThreadView({
   if (strange && !posing) status.push(oursIn ? t('contacts.mail.thread.notInContacts') : t('contacts.mail.thread.notWoken', { partner }));
   if (junk && thread.reason) status.push(t(senderReasonKey(thread.reason), { name: first.address, domain: first.address.split('@').pop() ?? '' }));
   if (thread.deleteOn && !(strange && oursIn)) status.push(t('contacts.mail.thread.deletedOn', { day: dayOf(thread.deleteOn, now, t) }));
+  // The parts of the line under the subject, joined as the language joins them.
+  const statusLine = status.reduce((all, each) => (all ? t('contacts.mail.thread.statusJoin', { first: all, second: each }) : each), '');
   const talk = junk ? undefined : onTalk;
 
   const addHint = t(outside ? 'contacts.mailFriends.strangers.addOutsideHint' : 'contacts.mailFriends.strangers.addHint', { partner });
@@ -654,7 +659,7 @@ export function ThreadView({
       <header className="flex flex-col gap-3 px-4 pb-4 pt-4 md:px-5 md:pt-5">
         <div className="flex flex-col gap-1">
           <h2 data-thread-subject="" className="break-words text-xl font-semibold leading-snug text-foreground">
-            <bdi>{subject || `${people.map(partyName).join('、')} · ${partner}`}</bdi>
+            <bdi>{subject || t('contacts.mail.thread.between', { people: nameList(people.map(partyName), language), partner })}</bdi>
           </h2>
           {posing ? (
             <p data-thread-status="posing" className="flex items-start gap-2 text-xs leading-relaxed text-gold-ink">
@@ -670,13 +675,13 @@ export function ThreadView({
           ) : null}
           {status.length > 0 ? (
             <p data-thread-status="" className="text-xs leading-relaxed text-muted">
-              {status.join(' · ')}
+              {statusLine}
             </p>
           ) : headAdded ? (
             // The line above the button he has just tapped is no longer true; its room stays, so that the button's
             // answer stands exactly where the finger is.
-            <p aria-hidden="true" className="text-xs leading-relaxed">
-              {'\u00a0'}
+            <p aria-hidden="true" className="invisible text-xs leading-relaxed">
+              {t('contacts.mail.thread.notInContacts')}
             </p>
           ) : null}
         </div>
@@ -726,7 +731,9 @@ export function ThreadView({
                   onClick={onUnfold}
                   className="press-surface flex h-10 w-full items-center gap-2.5 px-4 text-left text-xs font-medium text-muted transition-colors hover:bg-wash hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:px-5"
                 >
-                  <span aria-hidden="true" className="grid w-5 place-items-center tracking-widest">···</span>
+                  <span aria-hidden="true" className="grid w-5 place-items-center">
+                    <Ellipsis className="size-4" />
+                  </span>
                   {t('contacts.mail.thread.earlier', { count: folded })}
                 </button>
               </li>
@@ -801,9 +808,10 @@ export function SendLetterCard({ letter: read, partner, subject: rawSubject, ans
           type="button"
           data-send-answers=""
           onClick={onOpenThread}
-          className="self-start text-xs text-muted underline-offset-4 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="inline-flex items-center gap-0.5 self-start text-xs text-muted underline-offset-4 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
-          {t('contacts.mail.send.answersTo', { name: answers.name, day: dayOf(answers.at, now, t) })} ›
+          {t('contacts.mail.send.answersTo', { name: answers.name, day: dayOf(answers.at, now, t) })}
+          <ChevronRight aria-hidden="true" className="size-3 shrink-0" />
         </button>
       ) : null}
       <div className="border-t border-border pt-3">

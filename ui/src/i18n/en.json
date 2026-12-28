@@ -10968,6 +10968,7 @@
       "searchEmpty": "No matching letters.",
       "hasFiles": "Has files",
       "says": "{{name}}: ",
+      "ofPartner": "· {{partner}}",
       "nothingOpen": "Pick one to read it here.",
       "date": {
         "yesterday": "Yesterday",
@@ -10997,6 +10998,8 @@
       "thread": {
         "notWoken": "Not in Contacts, so {{partner}} was not woken",
         "notInContacts": "Not in Contacts",
+        "statusJoin": "{{first}} · {{second}}",
+        "between": "{{people}} · {{partner}}",
         "deletedOn": "Deleted by itself on {{day}}",
         "added": "In Contacts",
         "whatTheButtonsDo": "What these buttons do",

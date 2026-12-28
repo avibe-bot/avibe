@@ -6,6 +6,7 @@ import type { ExchangedLetterState } from '@/components/workbench/letters/friend
 import type { LargeFile, LetterFile } from '@/components/workbench/letters/lettersWire';
 import type { QuietSenderReason } from '@/components/workbench/letters/quietMailApi';
 import type { BotAvatar as BotAvatarSpec } from '@/lib/bots';
+import { formatBytes } from '@/lib/formatBytes';
 
 import { sanitizeDisplayText, sanitizeStrangerName } from '../friendsModel';
 
@@ -190,6 +191,16 @@ export function threadPeople(thread: MailThread): MailParty[] {
 }
 
 export const firstWords = (letter: { text: string }) => oneLine(letter.text);
+
+/** Names one after another, joined as the reader's language joins them. */
+export const nameList = (names: readonly string[], language: string) => new Intl.ListFormat(language, { style: 'narrow', type: 'conjunction' }).format(names);
+
+/** The first lines of a text, as they stand in it. */
+export const firstLines = (text: string, count: number) => text.split('\n').slice(0, count).join('\n');
+
+/** A file's kind and size, as a file card says them. */
+export const fileMeta = (file: { name: string; size: number | null }) =>
+  [/\.([a-z0-9]{1,8})$/i.exec(file.name)?.[1].toUpperCase(), file.size === null ? null : formatBytes(file.size)].filter(Boolean).join(' · ');
 
 /** What stands where a title stands in a row, and what follows it. A thread without a subject shows the first
  *  sentence of its newest letter there. */
