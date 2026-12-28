@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from contextlib import contextmanager
+import errno
 import json
 import os
 from pathlib import Path
@@ -440,7 +441,16 @@ class _CancelledBySignal(BaseException):
         super().__init__(f'Interrupted by signal {signum}')
 
 
-def _drain_child_output_bounded(output, saved, scanner: _LineProgressScanner, deadline: float) -> None:
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError(errno.EIO, 'short write to log file')
+        view = view[written:]
+
+
+def _drain_child_output_bounded(output, log_fd: int, scanner: _LineProgressScanner, deadline: float) -> None:
     """Drain remaining child stdout bytes up to deadline without blocking past it."""
     if output is None or output.closed:
         return
@@ -475,8 +485,7 @@ def _drain_child_output_bounded(output, saved, scanner: _LineProgressScanner, de
         if not chunk:
             break
         try:
-            saved.write(chunk)
-            saved.flush()
+            _write_all(log_fd, chunk)
         except OSError:
             break
         scanner.feed(chunk)
@@ -485,14 +494,15 @@ def _drain_child_output_bounded(output, saved, scanner: _LineProgressScanner, de
 def run_logged(command, env, log):
     """Persist the entire stream promptly and emit safe live XCTest progress.
 
-    Reads unbuffered pipe chunks and flushes each chunk to ``log`` immediately so
-    partial logs survive cancellation (including abrupt ``SIGKILL``, for bytes
-    already flushed by the child and read before termination). On graceful
-    cancellation (``SIGINT``/``SIGTERM``), terminates the child, drains output
-    within a short bound, flushes/fsyncs ``log``, and preserves signal exit
-    semantics. Hard kills (``SIGKILL`` or abrupt runner death) bypass Python
-    cleanup, cannot recover bytes still buffered inside the child or unread in
-    the pipe, cannot run ``fsync``, and may leave ``.xcresult`` incomplete.
+    Reads unbuffered pipe chunks and writes each chunk directly to ``log``
+    (``buffering=0``) so partial logs survive cancellation (including abrupt
+    ``SIGKILL``, for bytes already flushed by the child and read before
+    termination). On graceful cancellation (``SIGINT``/``SIGTERM``), terminates
+    the child, drains output within a short bound, fsyncs ``log``, and
+    preserves signal exit semantics. Hard kills (``SIGKILL`` or abrupt runner
+    death) bypass Python cleanup, cannot recover bytes still buffered inside
+    the child or unread in the pipe, cannot run ``fsync``, and may leave
+    ``.xcresult`` incomplete.
     """
     console = _LiveConsoleWriter()
     scanner = _LineProgressScanner(console)
@@ -503,7 +513,8 @@ def run_logged(command, env, log):
     def _on_sigterm(signum, _frame):
         raise _CancelledBySignal(signum)
 
-    saved = log.open('wb')
+    saved = log.open('wb', buffering=0)
+    log_fd = saved.fileno()
     child = None
     try:
         if (
@@ -528,14 +539,12 @@ def run_logged(command, env, log):
             chunk = output.read(16384)
             if not chunk:
                 break
-            saved.write(chunk)
-            saved.flush()
+            _write_all(log_fd, chunk)
             scanner.feed(chunk)
         scanner.finish()
         output.close()
         code = child.wait()
-        saved.flush()
-        os.fsync(saved.fileno())
+        os.fsync(log_fd)
     except BaseException as exc:
         if installed_sigterm:
             signal.signal(signal.SIGTERM, prev_sigterm)
@@ -552,7 +561,7 @@ def run_logged(command, env, log):
                     pass
             if is_cancel and output is not None and not output.closed:
                 _drain_child_output_bounded(
-                    output, saved, scanner, time.monotonic() + _CANCEL_DRAIN_TIMEOUT_S,
+                    output, log_fd, scanner, time.monotonic() + _CANCEL_DRAIN_TIMEOUT_S,
                 )
             if child.poll() is None:
                 try:
@@ -572,13 +581,7 @@ def run_logged(command, env, log):
             scanner.finish()
             console.write_line('[xctest] interrupted before exit; partial log preserved')
             try:
-                saved.flush()
-                os.fsync(saved.fileno())
-            except OSError:
-                pass
-        else:
-            try:
-                saved.flush()
+                os.fsync(log_fd)
             except OSError:
                 pass
         saved.close()

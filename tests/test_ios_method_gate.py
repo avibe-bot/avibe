@@ -5026,14 +5026,12 @@ def test_method_gate_collect_streams_live_progress_and_preserves_gate_xcresults_
 
     # Run real method_gate.collect in a subprocess with a synthetic xcodebuild stub invoked via real run_logged.
     stub_xcodebuild = """
-import pathlib, sys, time
+import os, pathlib, sys, time
 res_path = pathlib.Path(sys.argv[1])
 cls_name, meth_name, target = sys.argv[2], sys.argv[3], sys.argv[4]
 res_path.mkdir(parents=True, exist_ok=True)
 (res_path / 'Info.plist').write_text('<plist/>', encoding='utf-8')
-sys.stdout.buffer.write(b"Testing started\\n")
-sys.stdout.buffer.write(f"Test Case '-[{target}.{cls_name} {meth_name}]' started.\\n".encode('utf-8'))
-sys.stdout.buffer.flush()
+os.write(1, f"Testing started\\nTest Case '-[{target}.{cls_name} {meth_name}]' started.\\n".encode('utf-8'))
 time.sleep(30)
 """
     driver = """

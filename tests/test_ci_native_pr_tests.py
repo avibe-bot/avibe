@@ -510,15 +510,12 @@ pid_file = pathlib.Path(sys.argv[2])
 pid_file.write_text(str(os.getpid()), encoding='utf-8')
 if mode == 'sigterm_cooperative':
     def on_term(_sig, _frame):
-        sys.stdout.buffer.write(b"Test Case '-[AvibeTests.HangTests testStuck]' failed (0.500 seconds).\\n")
-        sys.stdout.buffer.flush()
-        sys.exit(65)
+        os.write(1, b"Test Case '-[AvibeTests.HangTests testStuck]' failed (0.500 seconds).\\n")
+        os._exit(65)
     signal.signal(signal.SIGTERM, on_term)
 elif mode == 'sigterm_stubborn':
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-sys.stdout.buffer.write(b"Testing started\\n")
-sys.stdout.buffer.write(b"Test Case '-[AvibeTests.HangTests testStuck]' started.\\n")
-sys.stdout.buffer.flush()
+os.write(1, b"Testing started\\nTest Case '-[AvibeTests.HangTests testStuck]' started.\\n")
 time.sleep(30)
 """
     driver = (
