@@ -28,7 +28,7 @@ SPOKEN = 'spoken_words'
 TO_CARRY = 'to_carry'
 
 
-#: On its row: the room of a chat app a partner has said it in. The page shows the command, not a second copy of the words.
+#: On its row: the room of a chat app a partner has said it in.
 APP_ROOM = 'app_room'
 #: What the app never had, by its own word or because nothing was sent.
 _NOT_THERE = frozenset({'room_refused', 'room_not_bound', 'room_unready', 'room_stopped'})
@@ -124,7 +124,8 @@ def _keep(conn, sid, agent, text, turn, name, platform, app_room=None):
 
     session = _session_row(conn, sid)
     author_id, name = assistant_history.mirror_author(conn, agent, name or session['agent_name'], session['agent_backend'])
-    room = {APP_ROOM: app_room.to_key()} if app_room else {}
+    # The page has the command among its steps, and shows no second copy of the words (``activity_message_filter``).
+    room = {APP_ROOM: app_room.to_key(), 'reply_tool_envelope': True} if app_room else {}
     row = messages_service.append(conn, scope_id=session['scope_id'], session_id=sid, platform='avibe' if app_room else platform, author='agent',
         author_id=author_id, author_name=name, message_type='assistant', source='agent', text=text, private_topic=bool(app_room),
         metadata={'author_agent_id': agent, 'author_backend': session['agent_backend'], 'turn_id': turn, **room,

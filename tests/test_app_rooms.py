@@ -307,6 +307,8 @@ async def test_a_word_is_said_there_once_and_stands_in_no_chat(send, engine):
         assert row.id.startswith("topic:") and row.type == "assistant" and "kind" not in json.loads(row.content_json)
         from storage import messages_service
         assert row.id not in [r["id"] for r in messages_service.list_session_messages(conn, session_id=invoke.sid)["messages"]]
+        steps = messages_service.activity_rows(conn, invoke.sid, ("assistant", "tool_call", "result"), 50, None, topics=True)
+        assert row.id not in [step["id"] for step in steps]
     assert controller.im_client.sent == []
 
 
