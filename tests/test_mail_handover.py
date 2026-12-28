@@ -1,4 +1,5 @@
 """A new key pair after a change of owner: made by the Avibe itself, once, and only where the new owner paired it on this computer."""
+from dataclasses import replace
 import json
 from datetime import timedelta
 
@@ -9,6 +10,7 @@ from config.v2_config import V2Config
 from core import mail_handover, mail_names
 from core.mail import Address
 from core.mail_exchange import State
+from core.mail_relay import Failure, Relay, RelayError
 from storage import models
 from storage.mobile_store import owner_unavailable
 from tests.mail_relay_double import uid
@@ -570,6 +572,66 @@ def test_a_pair_left_over_from_another_time_does_not_spoil_his_word(two):
     assert _open(two, action="close")[1] == _open(two)[1] == 200
     _until(two)
     assert identity.read_snapshot().current.key_id == two.relay.keys["Two"].key_id not in (left.key_id, two.first.key_id)
+
+
+def test_a_pair_that_was_refused_for_good_before_anybody_had_one_does_not_spoil_it_either(two):
+    """The first registration went out, its answer was lost, the Avibe was handed over: avibe.bot names no key and refuses that pair."""
+    _new_computer(two, keep=True)
+    two.use("Two")
+    left = identity.create_candidate().candidate
+    two.relay.retired.setdefault("Two", set()).update((left.seal_key, left.sign_key))
+    two.relay.keys.pop("Two"), two.relay.registered.pop("Two", None)
+    _until(two, State.OWNER)
+    assert _open(two, action="close")[1] == _open(two)[1] == 200
+    _until(two)
+    assert identity.read_snapshot().current.key_id == two.relay.keys["Two"].key_id != left.key_id
+    assert "mail.notice.startedAnew" not in _notices(two)  # Nobody had one before.
+
+
+@pytest.mark.parametrize("first", ["none", "another"])
+def test_one_word_makes_one_pair_whatever_avibe_bot_names_next(two, monkeypatch, first):
+    made = two.made()
+    _new_computer(two)
+    assert _open(two)[1] == 200
+    held, real = two.relay.keys["Two"], Relay.get
+    names = {"none": [None, held.key_id, None, "x" * 43, held.key_id], "another": [held.key_id, None, "y" * 43, held.key_id, None]}[first]
+
+    def get(self):
+        record = real(self)
+        return replace(record, key_id=names.pop(0), on=False) if names and self.instance_id == "Two" else record
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Relay, "get", get)
+        patch.setattr(Relay, "put", lambda *args: (_ for _ in ()).throw(RelayError(Failure.UNAVAILABLE)))
+        while names:
+            two.relay.advance(1000)
+            two.tick("Two", restart=True)
+    _until(two)
+    assert two.made() == made + 1 and identity.read_snapshot().current.key_id == two.relay.keys["Two"].key_id
+
+
+def test_who_puts_the_old_key_back_is_told_nothing(two, monkeypatch):
+    two.use("Two")
+    file = identity.mail_key_path()
+    kept = file.read_bytes()
+    with monkeypatch.context() as patch:
+        file.unlink()
+        assert _open(two, action="close")[1] == _open(two)[1] == 200
+
+        class Cut(BaseException):
+            pass
+
+        def cutting(*args, **kwargs):
+            raise Cut
+
+        patch.setattr(identity, "create_candidate", cutting)
+        two.relay.advance(1000)
+        with pytest.raises(Cut):
+            two.tick("Two", restart=True)
+    file.write_bytes(kept)
+    file.chmod(0o600)
+    _until(two)
+    assert identity.read_snapshot().current.key_id == two.first.key_id and "mail.notice.startedAnew" not in _notices(two)
 
 
 def test_opening_another_one_in_the_middle_does_not_silence_what_was_replaced(two, monkeypatch):

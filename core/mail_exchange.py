@@ -392,6 +392,7 @@ class _Round:
         self.check()
         if record.on:
             self._remember(withdraw=True)
+        wanted = self.snapshot.current is None and mail_handover.his_word(self, record.key_id)
         current, candidate = self.snapshot.current, self.snapshot.candidate
         # A registration refused as retired must not be tried again until
         # either side changes, including across a service update.
@@ -425,8 +426,8 @@ class _Round:
             target, slot = "candidate", candidate
         elif candidate and candidate.key_id == record.key_id and not current:
             target, slot = "candidate", candidate
-        elif not current and mail_handover.his_word(self, record.key_id):
-            if (candidate := self.snapshot.candidate) is None:
+        elif wanted:
+            if candidate is None:
                 self.check()
                 self.snapshot = identity.create_candidate(config=self.config)
                 candidate = self.snapshot.candidate

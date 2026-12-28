@@ -56,27 +56,31 @@ def opened(conn, config) -> None:
         raise Refused("not_paired")
     scope, epoch = dict(backend_origin=credentials[0], local_instance_id=credentials[1]), pairing_epoch_for_identity(*credentials)
     row = grants._entry(conn, scope, KIND, _WORD)
-    if not row or json.loads(row.payload_json).get("epoch") != epoch:  # Else it may be on its way, and says already what it replaces.
-        grants._put(conn, scope, KIND, _WORD, dict(epoch=epoch), mail._now())
+    said = json.loads(row.payload_json) if row else {}
+    # Every opening begins anew. What an earlier one of this pairing was about to replace is not forgotten: he may still have to be told.
+    grants._put(conn, scope, KIND, _WORD, dict(epoch=epoch, old=said.get("old") if said.get("epoch") == epoch else None), mail._now())
 
 
-def his_word(round_, old: str) -> bool:
-    """No key is here, and avibe.bot has one from before. ``old`` is written down first, so that he can be told what became of it."""
-    said = _read(round_, _WORD)
+def his_word(round_, named: str | None) -> bool:
+    """No key is here. Has he said that this computer is to have one? ``named``: the pair that avibe.bot holds for this Avibe.
+
+    One word makes one pair, whatever avibe.bot answers from one time to the next: what is begun is written down, with the pair it
+    replaces, before the new one is made."""
+    said, candidate = _read(round_, _WORD), round_.snapshot.candidate
     if said.get("epoch") != round_.scope.pairing_epoch:
         return False
-    if said.get("old"):
-        return True
-    if round_.snapshot.candidate:
-        # Left over from another time, and never taken: avibe.bot would name it. Perhaps it is refused for good, and then nothing would come of his word.
+    taken = candidate is not None and candidate.key_id == named
+    if not said.get("begun") and candidate and not taken:
+        # From another time, and never taken. Perhaps it is refused for good, and then nothing would come of his word.
         round_.check()
         round_.snapshot = identity.drop_candidate(round_.snapshot, config=round_.config)
+    begun = dict(said, begun=True, old=said.get("old") or (None if taken else named))
+    if begun != said:
+        def write():
+            with round_.store.store._connection(write=True) as conn:
+                grants._put(conn, asdict(round_.binding), KIND, _WORD, begun, mail._now())
 
-    def write():
-        with round_.store.store._connection(write=True) as conn:
-            grants._put(conn, asdict(round_.binding), KIND, _WORD, dict(said, old=old), mail._now())
-
-    round_.commit(write)
+        round_.commit(write)
     return True
 
 
@@ -89,7 +93,7 @@ def spent(round_, new) -> None:
 
     def write():
         with round_.store.store._connection(write=True) as conn:
-            if said.get("old") and said.get("epoch") == round_.scope.pairing_epoch:
+            if said.get("old") not in (None, new.key_id) and said.get("epoch") == round_.scope.pairing_epoch:
                 mail_key_notices.tell(conn, asdict(round_.binding), "by_hand:" + new.key_id, "mail.notice.startedAnew", round_.label, mail._now())
             conn.execute(work.delete().filter_by(**asdict(round_.binding), kind=KIND, slot=_WORD))
 
