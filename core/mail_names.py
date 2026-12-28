@@ -77,10 +77,20 @@ def outside_released(conn: Connection) -> bool:
 SENDING_RELEASED = False
 
 
-def sending_released(conn: Connection) -> bool:
-    """Ordinary mail out of here. Only ever together with the mail that comes in, which it answers."""
-    return outside_released(conn) and (SENDING_RELEASED or bool(conn.scalar(select(
-        select(state_meta.c.key).filter_by(key="letters.sending", value_json="true").exists()))))
+def sending_released(conn: Connection, to: str | None = None) -> bool:
+    """Ordinary mail out of here. Only ever together with the mail that comes in, which it answers. While it is being tried, the row
+    names the only addresses that get one: nobody has to remember not to write to others."""
+    if not outside_released(conn):
+        return False
+    row = True if SENDING_RELEASED else _json(conn.scalar(select(state_meta.c.value_json).filter_by(key="letters.sending")))
+    return row is True or isinstance(row, list) and bool(row) and (to is None or to.lower() in row)
+
+
+def _json(raw: str | None):
+    try:
+        return json.loads(raw or "null")
+    except ValueError:
+        return None
 
 
 OUTSIDE_WORD = "letters.outside_word"

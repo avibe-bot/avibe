@@ -530,6 +530,8 @@ mail_sending = Table(
     Column("letter_id", String, nullable=False, unique=True),
     Column("backend_origin", String, nullable=False),
     Column("local_instance_id", String, nullable=False),
+    # Paired again, also under the same number, somebody else may be its owner. Nothing goes out in another one's name.
+    Column("pairing_epoch", String, nullable=False),
     # As they were when it was written, and as his user would see them.
     Column("name", String, nullable=False),
     Column("label", String, nullable=False),
@@ -539,6 +541,7 @@ mail_sending = Table(
     Column("digest", String, nullable=False),
     # Who writes, in one line, where his user wants that said. Apart from the text, for he can leave it out.
     Column("signature", Text),
+    Column("signed", Boolean),
     Column("state", String, nullable=False),
     Column("reason", String),
     # The number of avibe.bot's last word about it.
@@ -548,7 +551,7 @@ mail_sending = Table(
     Column("until", String, nullable=False),
     # When his user said yes to this very mail. Null where nobody had to be asked.
     Column("approved_at", String),
-    Index("ix_mail_sending_due", "backend_origin", "local_instance_id", "state", "due_at"),
+    Index("ix_mail_sending_until", "until"),
 )
 
 # Whom a Bot has written to without being friends. Outlives the letters, so that an answer is an answer.

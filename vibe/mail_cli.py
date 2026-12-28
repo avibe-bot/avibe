@@ -178,7 +178,7 @@ _ORDINARY_OUTCOME_SENTENCES: dict[str, str] = {
     "accepted": "It is out to {to_addr}. If it comes back, you are told; that it was read is never told.",
     "waiting": "Not sent yet. Avibe keeps trying by itself for up to 24 hours.",
     "not_out": "Not sent: it could not go out within 24 hours. It is not sent again by itself.",
-    "not_confirmed": "Not confirmed: the mail to {to_addr} may have gone out; nobody could say in 14 days.",
+    "not_confirmed": "Not confirmed: the mail to {to_addr} may have gone out, and nobody can say more.",
     "withdrawn": "Not sent: the name it was written from is closed. It is not sent again by itself.",
     "not_offered": "Not sent: ordinary mail cannot go out from this Avibe.",
     "not_in_contacts": "Not sent: {to_addr} is not among your user's contacts. Only they can add an address, on the page Contacts.",

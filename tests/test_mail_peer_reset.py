@@ -123,8 +123,8 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
         assert row.receipt and row.request
         conn.execute(state_meta.insert().values(key="mail.exchange", value_json='{"withdraw":true}', updated_at="t"))
         conn.execute(state_meta.insert().values(key="letters.outside_word", value_json='"open"', updated_at="t"))
-        conn.execute(state_meta.insert().values(key="letters.sending_word", value_json='{"ask_until":null}', updated_at="t"))
-        conn.execute(mail_sending.insert().values(row_id=stored.row_id, letter_id="ordinary", **asdict(BINDING), name="desk", label="home", display="", refs_json="[]",
+        conn.execute(state_meta.insert().values(key="letters.sending_word", value_json='{"ask_until":null,"after":3}', updated_at="t"))
+        conn.execute(mail_sending.insert().values(row_id=stored.row_id, letter_id="ordinary", **asdict(BINDING), pairing_epoch="epoch", name="desk", label="home", display="", refs_json="[]",
                                                   files_json="[]", digest="", state="ready", tries=0, due_at="t", until="t"))
         # A quiet letter is local history, but its pairing reference is not.
         then = mail._now()

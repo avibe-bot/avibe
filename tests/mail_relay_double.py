@@ -182,6 +182,7 @@ class RelayDouble:
         self.outgoing = None  # Ordinary mail that went out: {letter_id: [whose, call, state, reason, number, change]}. None: not for them.
         self.amazon = []  # What was handed over. Each once.
         self.said = []  # Its next answers instead of taking it: (status, body), or a state.
+        self.early = []  # Its next answers before it looks whether it knows the mail.
         self.changes = 0
         self.ask_until = None
         self.calls = Counter()
@@ -306,6 +307,8 @@ class RelayDouble:
             return 200, dict(outcomes=[dict(letter_id=row[1]["letter_id"], state=row[2], reason=row[3], message_id=row[4], change=row[5]) for row in rows],
                              last=self.changes, more=len(rows) == 100, stopped=None, ask_until=self.ask_until)
         assert body.keys() == {"letter_id", "key_id", "name", "label", "display", "to", "subject", "text", "files", "in_reply_to", "references"}
+        if self.early:
+            return self.early.pop(0)
         if body["key_id"] != self.keys[name].key_id or not self.live(name):
             return 409, {"error": "state_changed"}
         if row := self.outgoing.get(body["letter_id"]):

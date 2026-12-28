@@ -116,8 +116,8 @@ def _send_ordinary(exchange, store, config, sid, address, answer, args, *, queue
     try:
         while True:
             with store._connection(history=True) as conn:
-                number, state, reason, attempted, bot = conn.execute(mail_sending.standing(uid)).one()
-            if state != "waiting" or _monotonic() >= until or exchange.stop.wait(.25):
+                number, state, reason, attempted, bot, known = conn.execute(mail_sending.standing(uid)).one()
+            if state != "waiting" or known == "uncertain" or _monotonic() >= until or exchange.stop.wait(.25):
                 break
     finally:
         if slot:

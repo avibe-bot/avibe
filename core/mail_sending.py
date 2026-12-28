@@ -11,8 +11,10 @@ import hashlib
 import json
 import logging
 import mimetypes
+import os
 import re
 import shutil
+import stat
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -30,11 +32,13 @@ from core.ulid import ulid
 from storage.agent_messages import reserve_number
 from storage.agent_session_rows import reserve_write_lock
 from storage.models import mail_letters as letters, mail_numbers, mail_outbox as outbox, mail_sending as sending, state_meta
+from vibe.account_session_revoke import pairing_epoch
 
 logger = logging.getLogger(__name__)
 FILES, FILES_BYTES = 10, 3_000_000
 TRIED_FOR = timedelta(hours=24)  # As a letter to a friend: whatever has not gone by then does not go by itself.
 SETTLED_IN = timedelta(days=14)
+IN_HAND = timedelta(seconds=180)
 # Amazon takes none of these, by the end of the name. The same list as avibe.bot's.
 KINDS = frozenset(("ade adp app asp bas bat cer chm cmd com cpl crt csh der exe fxp gadget hlp hta inf ins isp its js jse ksh lib lnk mad maf mag mam maq mar mas mat "
                    "mau mav maw mda mdb mde mdt mdw mdz msc msh msh1 msh2 mshxml msh1xml msh2xml msi msp mst ops pcd pif plg prf prg reg scf scr sct shb shs sys ps1 ps1xml ps2 ps2xml "
@@ -72,20 +76,21 @@ def bound(config) -> tuple[Binding, str]:
     return Binding(origin, instance), mail.instance_label(config)
 
 
-def ask_until(conn) -> str | None:
-    """Somebody has complained: until then his user decides about each mail."""
+def word(conn) -> dict:
+    """What avibe.bot said last: `ask_until`, since somebody has complained his user decides about each mail until then; `after`, the number
+    up to which its outcomes are read."""
     raw = conn.scalar(select(state_meta.c.value_json).filter_by(key=mail_names.SENDING_WORD))
-    return json.loads(raw)["ask_until"] if raw else None
+    return json.loads(raw) if raw else {}
 
 
-def remember(conn, until: str | None) -> None:
-    values = dict(value_json=json.dumps(dict(ask_until=until)), updated_at=mail._now().isoformat())
+def remember(conn, until: str | None, after: int) -> None:
+    values = dict(value_json=json.dumps(dict(ask_until=until, after=after)), updated_at=mail._now().isoformat())
     conn.execute(insert(state_meta).values(key=mail_names.SENDING_WORD, **values).on_conflict_do_update(index_elements=["key"], set_=values))
 
 
 def allowed(conn, scope: dict, bot: str, name: str, to: str) -> str | None:
     """Why this mail may not go now, or None. Nothing here depends on when it was written."""
-    if not mail_names.sending_released(conn):
+    if not mail_names.sending_released(conn, to):
         return "not_offered"
     if mail_names.recipient(conn, name) != bot or not mail._recipient_enabled(conn, bot):
         return "withdrawn"
@@ -94,7 +99,7 @@ def allowed(conn, scope: dict, bot: str, name: str, to: str) -> str | None:
     if not contact(conn, scope, to):
         return "not_in_contacts"
     # Until somebody has decided this one, his user is to see each mail. There is no card for that yet.
-    return "complained_lately" if (ask_until(conn) or "") > mail._now().isoformat() else None
+    return "complained_lately" if (word(conn).get("ask_until") or "") > mail._now().isoformat() else None
 
 
 def _clean(text: str, limit: int, without: str = "") -> str:
@@ -127,7 +132,7 @@ def draft(conn, binding: Binding, label: str, session_id: str, address: str, bod
         raise MailError("too_large")
     subject = _clean(subject or "", mail.MAX_SUBJECT_CHARS)
     if not subject and parent is not None:
-        subject = parent.subject if _ANSWER.match(parent.subject) else f"Re: {parent.subject}"[:mail.MAX_SUBJECT_CHARS]
+        subject = _clean(parent.subject if _ANSWER.match(parent.subject) else f"Re: {parent.subject}", mail.MAX_SUBJECT_CHARS)
     if not subject:
         raise MailError("no_subject")
     mail._check_rates(conn, bot, "", mail._now(), peer_match=false())
@@ -144,6 +149,18 @@ def draft(conn, binding: Binding, label: str, session_id: str, address: str, bod
     return Draft(bot, name, label, "" if "=?" in display else display, f"{local}@{domain.lower()}", subject, body.encode(errors="replace").decode(), parent, tuple(refs))
 
 
+def _plain(path, limit: int) -> bytes:
+    """At most so much of an ordinary file. Of a pipe or a device nobody knows when it ends, so it is asked what was opened, not what stood there."""
+    opened = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(opened).st_mode):
+            raise OSError
+        with open(opened, "rb", closefd=False) as file:
+            return file.read(limit)
+    finally:
+        os.close(opened)
+
+
 def read_files(paths) -> list[File]:
     """Copied now: whatever becomes of the file later, this is what goes out."""
     if len(paths) > FILES:
@@ -154,11 +171,8 @@ def read_files(paths) -> list[File]:
         if name.rpartition(".")[2].lower() in KINDS and "." in name:
             raise MailError("kind_refused", name=name)
         try:
-            if not path.is_file():  # Of a pipe or a device nobody knows when it ends.
-                raise OSError
-            with open(path, "rb") as file:
-                data = file.read(room + 1)
-        except OSError:
+            data = _plain(path, room + 1)
+        except (OSError, ValueError):
             raise MailError("no_such_file", name=path.name) from None
         room -= len(data)
         if room < 0:
@@ -192,14 +206,14 @@ def write(store: mail.MailStore, config, session_id: str, address: str, body: st
         kept, _ = mail_files.save(uid, found, "")
         with store._connection(write=True, history=True, durable=True) as conn:
             one = draft(conn, *args)
-            _keep(conn, binding, uid, letter_id, one, kept, digest(letter_id, one, found), now)
+            _keep(conn, binding, pairing_epoch(config), uid, letter_id, one, kept, digest(letter_id, one, found), now)
     except BaseException:
         shutil.rmtree(mail_files.root() / uid, ignore_errors=True)
         raise
     return uid
 
 
-def _keep(conn, binding: Binding, uid: str, letter_id: str, one: Draft, files: list[dict], whole: str, now: datetime) -> None:
+def _keep(conn, binding: Binding, epoch: str, uid: str, letter_id: str, one: Draft, files: list[dict], whole: str, now: datetime) -> None:
     message_id, stamp = f"{uid}@{one.label}{mail._SUFFIX}", now.isoformat()
     envelope = Envelope(
         id=uid, message_id=message_id, in_reply_to=one.parent.message_id if one.parent else None, thread_id=one.parent.thread_id if one.parent else message_id,
@@ -210,7 +224,7 @@ def _keep(conn, binding: Binding, uid: str, letter_id: str, one: Draft, files: l
     # `stranger`: once it is out, nothing is told of its arrival. No pairing: see above.
     conn.execute(outbox.insert().values(letter_id=letter_id, row_id=uid, state="waiting", queued_at=stamp, waiting_since=stamp, stranger=True))
     conn.execute(sending.insert().values(
-        row_id=uid, letter_id=letter_id, **asdict(binding), name=one.name, label=one.label, display=one.display, refs_json=json.dumps(one.refs),
+        row_id=uid, letter_id=letter_id, **asdict(binding), pairing_epoch=epoch, name=one.name, label=one.label, display=one.display, refs_json=json.dumps(one.refs),
         files_json=json.dumps(files, ensure_ascii=False), digest=whole, state="ready", tries=0, due_at=stamp, until=(now + TRIED_FOR).isoformat()))
     conn.execution_options(mail_friends_changed=True)
 
@@ -240,8 +254,10 @@ def settle(conn, uid: str, state: str, reason: str | None = None, message_id: st
 
 
 def standing(uid: str):
-    return select(mail_numbers.c.number, outbox.c.state, outbox.c.reason, outbox.c.attempted_at, letters.c.from_bot).join(
-        outbox, outbox.c.row_id == mail_numbers.c.row_id).join(letters, letters.c.id == mail_numbers.c.row_id).where(mail_numbers.c.row_id == uid)
+    """What the command waits for. `uncertain` is an answer too: it is not tried again."""
+    row = outbox.c.row_id
+    return select(mail_numbers.c.number, outbox.c.state, outbox.c.reason, outbox.c.attempted_at, letters.c.from_bot, sending.c.state).join(
+        outbox, row == mail_numbers.c.row_id).join(letters, letters.c.id == row).join(sending, sending.c.row_id == row).where(row == uid)
 
 
 def of_another(binding: Binding):
@@ -250,9 +266,22 @@ def of_another(binding: Binding):
     return select(c.row_id).where((c.backend_origin != binding.backend_origin) | (c.local_instance_id != binding.local_instance_id))
 
 
+class NoLonger(Exception):
+    """While the way to avibe.bot was being opened it was taken back, or somebody forbade it."""
+
+
+def _open(scope: dict, *states: str):
+    """What has not ended. Sought from the few receipts that still wait, never through all that ever went out."""
+    return select(sending.c.row_id).select_from(outbox.join(sending, sending.c.row_id == outbox.c.row_id)).where(
+        outbox.c.state == "waiting", outbox.c.backend_origin.is_(None), sending.c.state.in_(states), *(sending.c[key] == value for key, value in scope.items()))
+
+
 def _waiting(scope: dict):
-    return select(sending.c.row_id).join(outbox, outbox.c.row_id == sending.c.row_id).where(
-        *(sending.c[key] == value for key, value in scope.items()), sending.c.state.in_(("ready", "sending")), outbox.c.state == "waiting")
+    return _open(scope, "ready", "sending")
+
+
+def next_at(conn, scope: dict) -> str | None:
+    return conn.scalar(_waiting(scope).with_only_columns(func.min(sending.c.due_at)))
 
 
 def due(conn, scope: dict, now: datetime) -> str | None:
@@ -261,23 +290,37 @@ def due(conn, scope: dict, now: datetime) -> str | None:
     return conn.scalar(_waiting(scope).where((c.due_at <= stamp) | (c.due_at > (now + timedelta(hours=2)).isoformat())).order_by(c.due_at, c.row_id).limit(1))
 
 
-def newest_open(conn, scope: dict, now: datetime) -> str | None:
-    """When the last mail was written of which avibe.bot may still have something to tell."""
-    c = letters.c
-    return conn.scalar(select(func.max(c.date)).join(sending, sending.c.row_id == c.id).where(
-        *(sending.c[key] == value for key, value in scope.items()), sending.c.state != "ready", c.date > (now - SETTLED_IN).isoformat()))
+def told_until(conn, scope: dict, now: datetime) -> float | None:
+    """How many days ago the last mail left of which avibe.bot may still have something to tell."""
+    c = sending.c
+    until = conn.scalar(select(c.until).where(*(c[key] == value for key, value in scope.items()), c.state != "ready", c.until > _long_ago(now)).order_by(
+        c.until.desc()).limit(1))
+    return (now + TRIED_FOR - datetime.fromisoformat(until)) / timedelta(days=1) if until else None
 
 
-def leaving(store: mail.MailStore, binding: Binding, label: str, uid: str) -> tuple[dict, int] | None:
-    """The call for one mail and which try it is, or None if it has ended. In this transaction everything that allowed it is asked again."""
+def _long_ago(now: datetime) -> str:
+    return (now + TRIED_FOR - SETTLED_IN).isoformat()
+
+
+def _asked(conn, scope: dict, epoch: str, label: str, uid: str):
+    """The mail, if it still waits, and what forbids it now."""
+    row = conn.execute(select(sending, letters.c.to_addr, letters.c.subject, letters.c.body, letters.c.from_bot, outbox.c.attempted_at).join(
+        letters, letters.c.id == sending.c.row_id).join(outbox, outbox.c.row_id == sending.c.row_id).where(
+        sending.c.row_id.in_(_waiting(scope).where(sending.c.row_id == uid)))).first()
+    if not row:
+        return None, None
+    return row, ("pairing_reset" if row.pairing_epoch != epoch else allowed(conn, scope, row.from_bot, row.name, row.to_addr)
+                 or ("label_changed" if row.label != label else None))
+
+
+def leaving(store: mail.MailStore, binding: Binding, epoch: str, label: str, uid: str) -> tuple[dict, int, bool] | None:
+    """The call for one mail, which try it is, and whether an earlier one may have arrived. None: it has ended. In this transaction everything
+    that allowed it is asked again."""
     scope, now = asdict(binding), mail._now()
     with store._connection(write=True, history=True) as conn:
-        row = conn.execute(select(sending, letters.c.to_addr, letters.c.subject, letters.c.body, letters.c.from_bot, outbox.c.attempted_at).join(
-            letters, letters.c.id == sending.c.row_id).join(outbox, outbox.c.row_id == sending.c.row_id).where(
-            sending.c.row_id.in_(_waiting(scope).where(sending.c.row_id == uid)))).first()
+        row, refused = _asked(conn, scope, epoch, label, uid)
         if not row:
             return None
-        refused = allowed(conn, scope, row.from_bot, row.name, row.to_addr) or ("label_changed" if row.label != label else None)
         if not refused and row.until <= now.isoformat():
             if row.attempted_at:  # It may lie at Amazon. avibe.bot will say.
                 conn.execute(sending.update().filter_by(row_id=uid).values(state="uncertain"))
@@ -287,11 +330,12 @@ def leaving(store: mail.MailStore, binding: Binding, label: str, uid: str) -> tu
             end(conn, uid, refused)
             return None
         tries = min(row.tries + 1, 20)
-        conn.execute(sending.update().filter_by(row_id=uid).values(tries=tries, due_at=(now + timedelta(seconds=min(3600, 15 * 2 ** (tries - 1)))).isoformat()))
+        # In hand: longer than the call can take. No other service takes it up meanwhile, and if this one dies it is soon tried again.
+        conn.execute(sending.update().filter_by(row_id=uid).values(tries=tries, due_at=(now + IN_HAND).isoformat()))
     files = []
     try:
         for file in json.loads(row.files_json):
-            files.append(File(file["name"], file["type"], mail_files.place(uid, file).read_bytes()))
+            files.append(File(file["name"], file["type"], _plain(mail_files.place(uid, file), FILES_BYTES + 1)))
     except OSError:
         files = None
     one = Draft(row.from_bot, row.name, row.label, row.display, row.to_addr, row.subject, row.body, None, tuple(json.loads(row.refs_json)))
@@ -301,32 +345,51 @@ def leaving(store: mail.MailStore, binding: Binding, label: str, uid: str) -> tu
         return None
     return dict(letter_id=row.letter_id, name=one.name, label=one.label, display=one.display, to=one.to, subject=one.subject, text=one.body,
                 files=[dict(name=f.name, type=f.type, data=base64.b64encode(f.data).decode()) for f in files],
-                in_reply_to=one.refs[-1] if one.refs else None, references=list(one.refs)), tries
+                in_reply_to=one.refs[-1] if one.refs else None, references=list(one.refs)), tries, bool(row.attempted_at)
 
 
-def parted(store: mail.MailStore, uid: str) -> None:
-    """From here on it may be at Amazon, whatever comes back. Written before the first byte goes."""
+def parted(store: mail.MailStore, binding: Binding, epoch: str, label: str, uid: str) -> None:
+    """From here on it may be at Amazon, whatever comes back. Written before the first byte goes, and asked once more: opening the way takes
+    seconds, and what he took back or forbade meanwhile stays here."""
     with store._connection(write=True, history=True, durable=True) as conn:
-        conn.execute(sending.update().filter_by(row_id=uid, state="ready").values(state="sending"))
-        conn.execute(outbox.update().where(outbox.c.row_id == uid, outbox.c.state == "waiting", outbox.c.attempted_at.is_(None)).values(attempted_at=mail._now().isoformat()))
+        row, refused = _asked(conn, asdict(binding), epoch, label, uid)
+        if row and not refused:
+            conn.execute(sending.update().filter_by(row_id=uid, state="ready").values(state="sending"))
+            conn.execute(outbox.update().where(outbox.c.row_id == uid, outbox.c.attempted_at.is_(None)).values(attempted_at=mail._now().isoformat()))
+            return
+        if refused:
+            end(conn, uid, refused)
+    raise NoLonger
 
 
-def not_out(store: mail.MailStore, uid: str, *, reason: str | None = None, why: str | None = None, wait: float | None = None) -> None:
-    """A clear no: it is not at Amazon, and no earlier try has brought it there. avibe.bot looks at its own note before it says that."""
+def after_no(store: mail.MailStore, uid: str, *, never: bool, reason: str | None = None, why: str | None = None, wait: float = 0) -> None:
+    """This try has not brought it to Amazon. `never`: and no earlier one has either, so nobody may say that it could have gone."""
     with store._connection(write=True, history=True) as conn:
-        conn.execute(outbox.update().where(outbox.c.row_id == uid, outbox.c.state == "waiting").values(attempted_at=None))
-        conn.execute(sending.update().filter_by(row_id=uid, state="sending").values(state="ready"))
+        if never:
+            conn.execute(outbox.update().where(outbox.c.row_id == uid, outbox.c.state == "waiting").values(attempted_at=None))
+            conn.execute(sending.update().filter_by(row_id=uid, state="sending").values(state="ready"))
         if reason:
             conn.execute(sending.update().filter_by(row_id=uid).values(reason=why))
             end(conn, uid, reason)
-        elif wait is not None:
-            conn.execute(sending.update().filter_by(row_id=uid).values(due_at=(mail._now() + timedelta(seconds=wait)).isoformat()))
+        else:
+            _rest(conn, uid, wait)
 
 
-def give_up(conn, scope: dict, now: datetime) -> None:
+def later(store: mail.MailStore, uid: str, wait: float) -> None:
+    with store._connection(write=True, history=True) as conn:
+        _rest(conn, uid, wait)
+
+
+def _rest(conn, uid: str, wait: float) -> None:
+    """Counted from now, after the call, however long that took."""
+    conn.execute(sending.update().filter_by(row_id=uid).values(due_at=(mail._now() + timedelta(seconds=wait)).isoformat()))
+
+
+def unsettled(conn, scope: dict, now: datetime) -> list[str]:
     """After a fortnight nobody says anything more."""
-    c = letters.c
-    old = select(sending.c.row_id).join(letters, c.id == sending.c.row_id).join(outbox, outbox.c.row_id == sending.c.row_id).where(
-        *(sending.c[key] == value for key, value in scope.items()), sending.c.state == "uncertain", outbox.c.state == "waiting", c.date <= (now - SETTLED_IN).isoformat())
-    if ids := conn.scalars(old).all():
-        mail.outbox_end(conn, outbox.c.row_id.in_(ids), "not_confirmed")
+    return conn.scalars(_open(scope, "uncertain").where(sending.c.until <= _long_ago(now)).limit(100)).all()
+
+
+def give_up(store: mail.MailStore, scope: dict) -> None:
+    with store._connection(write=True, history=True) as conn:
+        mail.outbox_end(conn, outbox.c.row_id.in_(unsettled(conn, scope, mail._now())), "not_confirmed")

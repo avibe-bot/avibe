@@ -11,6 +11,7 @@ import threading
 import time
 from concurrent.futures import CancelledError, Future, InvalidStateError, TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from enum import Enum
 from typing import Callable, Literal
 
@@ -705,9 +706,14 @@ class Relay:
             _require(type(item["change"]) is int and after < item["change"] <= obj["last"])
             found.append(_said(item, _uuid(item["letter_id"]), item["change"]))
         until = obj["ask_until"]
-        _require(until is None or isinstance(until, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT[\d:.]{8,15}Z", until))
+        _require(until is None or isinstance(until, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z", until))
+        if until:
+            try:  # Never longer than it can be: a word that is wrong must not close the way for good.
+                until = min(datetime.fromisoformat(until[:19] + "+00:00"), mail._now() + timedelta(days=31)).isoformat()
+            except ValueError:
+                raise RelayError(Failure.PROTOCOL) from None
         _why(obj["stopped"])  # Each mail hears of a stop itself.
-        return found, obj["last"], obj["more"], until and until[:19] + "+00:00"
+        return found, obj["last"], obj["more"], until
 
     def ack_strangers(self, key_id: str, rows: list[Stranger]) -> None:
         """A row handed out again in the meantime comes back, and its decision is on record."""

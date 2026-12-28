@@ -8,9 +8,9 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import asdict
-from datetime import datetime, timedelta
+from datetime import datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from core import mail, mail_names, mail_sending as store
 from core.mail_fetch import Beside
@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 _OFTEN, _SELDOM, _REST = 300, 3600, 30
 #: avibe.bot's word, and the reason that is written down for the partner. The mail does not go any more.
 _ENDS = {word: word for word in ("day_full", "address_full", "stopped", "label_changed", "not_yours", "kind_refused", "too_many_avibes")} | {"different_letter": "failed"}
+#: Said before avibe.bot has looked whether it knows the mail already. An earlier try may have arrived all the same.
+_UNLOOKED = frozenset({"rate_limited", "different_letter"})
 
 
 class OutgoingMail(Beside):
@@ -43,15 +45,13 @@ class OutgoingMail(Beside):
             if not mail_names.sending_released(conn):
                 return [], False
             now, scope = mail._now(), asdict(here[0])
-            if not store.due(conn, scope, now) and not self._outcomes_due(conn, scope, now):
+            if not (store.due(conn, scope, now) or self._outcomes_due(conn, scope, now) or store.unsettled(conn, scope, now)):
                 return [], False
         return [RuntimeWorkItem("mail_sending", "mail_sending")], False
 
     def _outcomes_due(self, conn, scope: dict, now: datetime) -> bool:
-        newest, since = store.newest_open(conn, scope, now), now.timestamp() - self.asked_at
-        if not newest:
-            return False
-        return not 0 <= since < (_OFTEN if newest > (now - timedelta(days=3)).isoformat() else _SELDOM)
+        days = store.told_until(conn, scope, now)
+        return days is not None and not 0 <= now.timestamp() - self.asked_at < (_OFTEN if days < 3 else _SELDOM)
 
     async def process(self, item: RuntimeWorkItem) -> None:
         delay = await self.exchange.supervisor.run_sync(self.step)
@@ -65,6 +65,10 @@ class OutgoingMail(Beside):
         scope = asdict(here[0])
         try:
             with self.engine.connect() as conn:
+                old = store.unsettled(conn, scope, mail._now())
+            if old:  # Needs nobody else's word.
+                store.give_up(mail.MailStore(self.exchange.service.engine), scope)
+            with self.engine.connect() as conn:
                 uid = store.due(conn, scope, mail._now())
                 asks = not uid and self._outcomes_due(conn, scope, mail._now())
             if uid:
@@ -76,7 +80,7 @@ class OutgoingMail(Beside):
             self.rest_until = time.monotonic() + _REST
             return _REST
         with self.engine.connect() as conn:
-            next_at = conn.scalar(store._waiting(scope).with_only_columns(func.min(sending.c.due_at)))
+            next_at = store.next_at(conn, scope)
         return None if not next_at else min(3600.0, max(0.0, (datetime.fromisoformat(next_at) - mail._now()).total_seconds()))
 
     def _send(self, binding: Binding, label: str, uid: str) -> None:
@@ -84,25 +88,32 @@ class OutgoingMail(Beside):
 
         letters = mail.MailStore(self.exchange.service.engine)
         relay, turn = self._relay()
-        leaves = turn.commit(store.leaving, letters, binding, label, uid)
+        mine = (binding, turn.scope.pairing_epoch, label, uid)
+        leaves = turn.commit(store.leaving, letters, *mine)
         if not leaves:
             return
-        call, tries = leaves
+        call, tries, earlier = leaves
+        wait = min(3600, 15 * 2 ** (tries - 1))
         try:
-            said = relay.send_outside(turn.snapshot.current.key_id, call, before_write=lambda deadline: turn.commit(store.parted, letters, uid))
+            said = relay.send_outside(turn.snapshot.current.key_id, call, before_write=lambda deadline: turn.commit(store.parted, letters, *mine))
+        except store.NoLonger:
+            return
         except Unsent as no:
+            never = not earlier or no.word not in _UNLOOKED
             if no.word in _ENDS:
-                store.not_out(letters, uid, reason=_ENDS[no.word], why=no.why)
+                store.after_no(letters, uid, never=never, reason=_ENDS[no.word], why=no.why)
             elif no.word == "again" and tries <= 3:  # Its place at Amazon is made with the first mail.
-                store.not_out(letters, uid, wait=1)
+                store.after_no(letters, uid, never=never, wait=1)
             else:
-                store.not_out(letters, uid, wait=max(no.retry_after, 3600 if no.word == "not_offered" else 60))
+                store.after_no(letters, uid, never=never, wait=max(no.retry_after, 3600 if no.word == "not_offered" else 60))
         except RelayError as exc:
             if exc.code == Failure.INVALID:
                 logger.warning("avibe.bot does not take an ordinary mail as it is written")
-                store.not_out(letters, uid, reason="failed")
-            elif not exc.code.uncertain_after_write:
-                store.not_out(letters, uid, wait=3600 if exc.code == Failure.ABSENT else None)
+                store.after_no(letters, uid, never=not earlier, reason="failed")
+            elif exc.code.uncertain_after_write:
+                store.later(letters, uid, wait)
+            else:
+                store.after_no(letters, uid, never=not earlier, wait=3600 if exc.code == Failure.ABSENT else max(wait, exc.retry_after))
         else:
             with letters._connection(write=True, history=True, durable=True) as conn:
                 store.settle(conn, uid, said.state, said.reason, said.message_id)
@@ -111,7 +122,7 @@ class OutgoingMail(Beside):
         self.asked_at = mail._now().timestamp()  # Also when it fails: the next time is soon enough.
         letters, scope = mail.MailStore(self.exchange.service.engine), asdict(binding)
         with self.engine.connect() as conn:
-            after = conn.scalar(select(func.max(sending.c.change)).filter_by(**scope)) or 0
+            after = store.word(conn).get("after") or 0
         relay, turn = self._relay()
         for _ in range(20):
             found, last, more, until = relay.outside_outcomes(after)
@@ -122,8 +133,7 @@ class OutgoingMail(Beside):
                 for one in found:
                     if uid := conn.scalar(select(sending.c.row_id).filter_by(**scope, letter_id=one.letter_id)):
                         store.settle(conn, uid, one.state, one.reason, one.message_id, one.change)
-                store.remember(conn, until)
-                store.give_up(conn, scope, mail._now())
+                after = found[-1].change if more and found else last
+                store.remember(conn, until, after)
             if not more or not found:
                 return
-            after = found[-1].change
