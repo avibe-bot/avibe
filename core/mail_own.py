@@ -271,6 +271,8 @@ class OwnAvibes:
             raise MailError("changed")
         data = _data(held)
         friend = grants._friend(conn, self.scope, held.slot)
+        if friend and friend.blocked_at:
+            raise MailError("changed")  # Blocked since the page was read. He takes the block away first, on its card.
         if held.kind == ASK and friend and friend.state in ("friend", "stopped"):
             if not mine:
                 return self._still_a_friend(conn, friend, now)

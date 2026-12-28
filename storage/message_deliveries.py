@@ -2913,7 +2913,7 @@ def terminalize_turn(
         if outcome == "completed" and evidence.get(closing_slip.LAST_WORDS):
             try:
                 with optional_step(conn):
-                    closing_slip.ask_again(conn, settled)
+                    closing_slip.ask_again(conn, settled, evidence[closing_slip.LAST_WORDS])
             except StepFailed:
                 logging.getLogger(__name__).warning("Could not bring back the last words of Turn=%s", turn_id, exc_info=True)
     return {"changed": settled is not None, "turn": settled or turn, "browser_parked": browser_parked, **carried}
@@ -4646,7 +4646,7 @@ def retire_for_archive(conn: Connection, session_id: str) -> dict[str, Any]:
     }
 
 
-def set_draft(conn: Connection, session_id: str, text: str | None, *, quote=None, previous=None, passages=None) -> bool:
+def set_draft(conn: Connection, session_id: str, text: str | None, *, quote=None, previous=None, passages=None, letter=None) -> bool:
     # A clear is a real draft revision too: retaining its timestamp prevents an
     # offline client based on the previous revision from recreating text that a
     # successful send already cleared. Microseconds keep rapid edits distinct.
@@ -4661,7 +4661,7 @@ def set_draft(conn: Connection, session_id: str, text: str | None, *, quote=None
         )
     )
     if result.rowcount == 1:
-        message_quotes.save_draft(conn, session_id, now, quote, previous, passages)
+        message_quotes.save_draft(conn, session_id, now, quote, previous, passages, letter)
     return result.rowcount == 1
 
 

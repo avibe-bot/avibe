@@ -9,9 +9,11 @@ import json
 
 from sqlalchemy import func, or_, select, tuple_
 
+from config.v2_config import V2Config
 from core import mail, mail_fetch, mail_files, mail_friend_settings as settings, mail_names, mail_own, mail_people, mail_quiet
 from core.mail import MailError
 from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_outbox as outbox
+from vibe.authorization import InstanceAuthorizationError, instance_owner_context
 
 PAGE = 30
 BOXES = ("all", "strangers", "junk")
@@ -109,14 +111,45 @@ def _like(conn, scope, box, uid, strangers):
 
 def page(conn, book, names, *, box="all", card=None, bot=None, before=None, like=None, name=None, strangers=True) -> dict:
     """`next` is where the following page begins. It names a place in the order, so a letter that is gone does no harm."""
-    c, o, f, p, b = letters.c, outbox.c, friends.c, work.alias("person").c, work.alias("blocked").c
     scope = book.scope
     writer = _like(conn, scope, box, like, strangers) if like else None
     whose = _whose(conn, scope, card) if card else ("writer", writer.peer_instance_id) if writer else None
     who = whose and (mail_people.person(whose[1]) if whose[0] == mail_people.KIND else whose[1])
     found = _found(conn, scope, list(_sources(scope, box, whose, bot, strangers, name)), who, bot, tuple(before.split("|", 1)) if before else None)
-    shown = [uid for _, uid in found[:PAGE]]
-    # Whole letters are read for one page only. The names stand beside them as in the two boxes.
+    return dict(letters=_rows(conn, scope, names, [uid for _, uid in found[:PAGE]]), next="|".join(found[PAGE - 1]) if len(found) > PAGE else None,
+                **(dict(of=writer.from_addr.removesuffix(mail._SUFFIX)) if writer else {}))
+
+
+def quotable(conn, book, uid, bot, *, strangers) -> dict | None:
+    """One letter to or from this partner that he may talk about with it. None of junk: it told nobody, and goes on doing so."""
+    row = next(filter(None, (conn.execute(query.where(letters.c.id == uid)).first() for _, query in _sources(book.scope, "all", None, bot, strangers))), None)
+    return dict(id=row.id, at=row.date, **book.scope) if row else None
+
+
+def quoted(conn, refs, reader=None) -> dict:
+    """The rows of letters that messages point at, by id, as they stand in the list today: for the page and for the partner alike.
+    Junk by now, of another pairing than today's, or on an Avibe that has no letters: not among them, whatever a message remembers."""
+    from vibe.mailboxes import availability
+
+    if not mail_names.letters_released(conn):
+        return {}
+    try:
+        config = V2Config.load(recover=False, persist_migrations=False)
+        if availability(reader or instance_owner_context(), config):
+            return {}
+    except (OSError, ValueError, InstanceAuthorizationError):
+        return {}
+    cloud = config.remote_access.vibe_cloud  # The name of the pairing is no secret. Its credentials stay sealed.
+    scope = dict(backend_origin=cloud.backend_url.rstrip("/"), local_instance_id=cloud.instance_id)
+    ids = [ref["id"] for ref in refs if scope.items() <= ref.items()]
+    there = {row.id for _, query in _sources(scope, "all", None, None, mail_names.strangers_released(conn))
+             for row in conn.execute(query.where(letters.c.id.in_(ids)))}
+    return {row["id"]: row for row in _rows(conn, scope, settings._partners(conn), there)}
+
+
+def _rows(conn, scope, names, ids) -> list[dict]:
+    """Whole letters are read for one page only. The names stand beside them as in the two boxes."""
+    c, o, f, p, b = letters.c, outbox.c, friends.c, work.alias("person").c, work.alias("blocked").c
     query = select(c.id, c.date, c.route, c.from_addr, c.to_addr, c.from_bot, c.to_bot, c.subject, func.substr(c.body, 1, 600).label("body"),
                    c.read_at, c.quiet, c.stranger, c.outside, o.state, o.reason, o.attempted_at, o.accepted_at, f.nickname, f.display_name,
                    f.entry_id, f.blocked_at, p.id.label("person_id"), p.payload_json.label("contact"), b.id.label("block_id")).select_from(letters).outerjoin(
@@ -128,9 +161,7 @@ def page(conn, book, names, *, box="all", card=None, bot=None, before=None, like
         b.id.table, (b.kind == "blocked") & (b.slot == c.peer_instance_id)
         & (b.backend_origin == scope["backend_origin"]) & (b.local_instance_id == scope["local_instance_id"]))
     his = mail_own.called(conn, scope)
-    rows = [_row(row, names, his) for row in conn.execute(query.where(c.id.in_(shown)).order_by(c.date.desc(), c.id.desc())).all()]
-    return dict(letters=rows, next="|".join(found[PAGE - 1]) if len(found) > PAGE else None,
-                **(dict(of=writer.from_addr.removesuffix(mail._SUFFIX)) if writer else {}))
+    return [_row(row, names, his) for row in conn.execute(query.where(c.id.in_(ids)).order_by(c.date.desc(), c.id.desc())).all()]
 
 
 def _whole(conn, book, uid, strangers) -> dict:
