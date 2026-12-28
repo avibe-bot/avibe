@@ -26,6 +26,7 @@ import {
   Rc34Row7ManagedHarness,
   saveShot,
   signInPage,
+  waitVisible,
   writePointReport,
   type PageIssueLog,
 } from './rc34Row7Client';
@@ -68,7 +69,7 @@ test('Row 7 Point 6: Chat file cards (txt preview, png thumb+lightbox, wav audio
   const checkCardDownload = async (page: Page, cardName: string, expectedSha: string, label: string) => {
     const card = cardByName(page, cardName);
     const dlLink = card.locator('a[aria-label="Download"], a[download]').first();
-    if (!(await dlLink.isVisible({ timeout: 8_000 }).catch(() => false))) {
+    if (!(await waitVisible(dlLink, 8_000))) {
       faults.push(`P6 [${label}]: Download link not visible for ${cardName}`);
       return;
     }
@@ -139,7 +140,7 @@ test('Row 7 Point 6: Chat file cards (txt preview, png thumb+lightbox, wav audio
       // 1. Text file: Eye (Preview) opens text in viewer
       const txtCard = cardByName(page, files.txt.name);
       const txtEye = txtCard.locator('button[aria-label="Preview"], a[aria-label="Preview"]').first();
-      if (!(await txtEye.isVisible({ timeout: 5_000 }).catch(() => false))) {
+      if (!(await waitVisible(txtEye, 5_000))) {
         faults.push(`P6 [${widthLabel}]: text file card missing Preview (eye) button`);
       } else {
         await txtEye.click();
@@ -156,7 +157,7 @@ test('Row 7 Point 6: Chat file cards (txt preview, png thumb+lightbox, wav audio
       // 2. Image: small thumbnail comes via /thumb (200 OK), click opens large lightbox
       observations[`${widthLabel}-thumbResponses`] = thumbResponses;
       const img = page.locator('main img[src*="/api/media/"]').first();
-      if (!(await img.isVisible({ timeout: 8_000 }).catch(() => false))) {
+      if (!(await waitVisible(img, 8_000))) {
         faults.push(`P6 [${widthLabel}]: inline image thumbnail not visible`);
       } else {
         const naturalWidth = await img.evaluate((el) => (el as HTMLImageElement).naturalWidth);
@@ -178,7 +179,7 @@ test('Row 7 Point 6: Chat file cards (txt preview, png thumb+lightbox, wav audio
 
       // 3. Audio: <audio controls> player present
       const audioEl = page.locator('main audio[controls]').first();
-      if (!(await audioEl.isVisible({ timeout: 5_000 }).catch(() => false))) {
+      if (!(await waitVisible(audioEl, 5_000))) {
         faults.push(`P6 [${widthLabel}]: inline <audio controls> player missing for sample-tone.wav`);
       }
 

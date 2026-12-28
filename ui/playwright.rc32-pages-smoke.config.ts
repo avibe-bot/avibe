@@ -3,11 +3,13 @@ import { defineConfig, devices } from '@playwright/test';
 export default defineConfig({
   testDir: './e2e/main-flow-smoke',
   outputDir: process.env.AVIBE_TEST_ARTIFACT_DIR ?? './e2e/.artifacts/rc32-pages',
-  timeout: 300_000,
+  timeout: 240000,
   workers: 1,
   retries: 0,
   use: {
     ignoreHTTPSErrors: true,
+    actionTimeout: 15_000,
+    navigationTimeout: 25_000,
     locale: 'en-US',
     trace: 'off',
   },

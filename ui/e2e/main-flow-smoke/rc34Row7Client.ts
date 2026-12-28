@@ -142,11 +142,7 @@ export function attachIssueTracker(page: Page, log: PageIssueLog): void {
       log.proxyDrops.push(`pageerror: ${text}`);
       return;
     }
-    if (text.includes('Skipping view transition because skipTransition() was called')) {
-      if (!log.knownViewTransitionAborts) log.knownViewTransitionAborts = [];
-      log.knownViewTransitionAborts.push(text);
-      return;
-    }
+    // On rc35, navigationMotion.ts absorbs skipped ViewTransition AbortErrors; any remaining one is a real pageError.
     log.pageErrors.push(text);
   });
   page.on('response', (res) => {
@@ -189,7 +185,7 @@ export async function signInPage(page: Page, origin: string): Promise<void> {
   await page.waitForTimeout(300);
 }
 
-export async function gotoWithRetry(page: Page, url: string, timeoutMs = 15_000): Promise<void> {
+export async function gotoWithRetry(page: Page, url: string, timeoutMs = 25_000): Promise<void> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
@@ -201,11 +197,13 @@ export async function gotoWithRetry(page: Page, url: string, timeoutMs = 15_000)
   }
 }
 
-export async function setUiLanguage(page: Page, lang: 'en' | 'zh', origin?: string): Promise<void> {
-  // Never run fetch() inside page.evaluate (WebKit can stall on page.evaluate during reloads).
-  // Set localStorage via addInitScript (applied before page scripts on next navigation) AND update
-  // the service's own language config via context.request.
-  const baseOrigin = origin ?? new URL(page.url()).origin;
+export async function setUiLanguage(
+  page: Page,
+  lang: 'en' | 'zh',
+  harnessOrOrigin?: Rc34Row7ManagedHarness<unknown> | string,
+): Promise<void> {
+  // Never run fetch() inside page.evaluate (WebKit can stall) and never call inst-a.localhost from Node
+  // (Linux container Node DNS has no *.localhost wildcard). Use control server on 127.0.0.1 + addInitScript.
   await page.addInitScript((code) => {
     try {
       window.localStorage.setItem('i18nextLng', code);
@@ -213,19 +211,8 @@ export async function setUiLanguage(page: Page, lang: 'en' | 'zh', origin?: stri
       // ignore
     }
   }, lang);
-  const cookies = await page.context().cookies(baseOrigin).catch(() => []);
-  const csrf = cookies.find((c) => c.name === 'vibe_csrf_token')?.value ?? '';
-  try {
-    await page.context().request.post(`${baseOrigin}/api/config`, {
-      data: { language: lang },
-      headers: {
-        'Content-Type': 'application/json',
-        ...(csrf ? { 'X-Vibe-CSRF-Token': decodeURIComponent(csrf) } : {}),
-      },
-      timeout: 10_000,
-    });
-  } catch {
-    // ignore
+  if (harnessOrOrigin && typeof harnessOrOrigin !== 'string') {
+    await harnessOrOrigin.controlPost('/__control/set-language', { language: lang });
   }
 }
 

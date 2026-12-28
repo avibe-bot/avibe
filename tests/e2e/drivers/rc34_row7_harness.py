@@ -12,15 +12,21 @@ Supports three clean seeding profiles via --profile:
 from __future__ import annotations
 
 import argparse
+import http.cookiejar
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
+import shutil
 import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
@@ -566,13 +572,303 @@ print(json.dumps({{
     return json.loads(out.splitlines()[-1])
 
 
+
+
+_PARTNER_TOPIC_ADDR_RE = re.compile(r"^\[Topic ([A-Za-z0-9_-]+)/\d+", re.MULTILINE)
+_PARTNER_STANDIN_MODEL = "claude-smoke-partner"
+_PARTNER_STANDIN_KEY = "sk-smoke-partner-loopback-only"
+
+
+def _extract_anth_user_texts(body: dict[str, Any]) -> list[str]:
+    texts: list[str] = []
+    for m in body.get("messages") or []:
+        if not isinstance(m, dict) or m.get("role") != "user":
+            continue
+        c = m.get("content")
+        if isinstance(c, str):
+            texts.append(c)
+        elif isinstance(c, list):
+            for b in c:
+                if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
+                    texts.append(b["text"])
+    return texts
+
+
+class PartnerAnthropicStandin:
+    """Loopback Anthropic /v1/messages stand-in so partner `main` speaks live offline with 0 egress.
+
+    When Vibey sends a partner-room turn (`[Topic <addr>/<N>...]`) with the `bash` tool, emits one
+    real `tool_use` (`printf ... | vibe send <addr>`) so `main` speaks during its real Turn under
+    `speaks_by_send`, then ends the Turn cleanly on `tool_result`.
+    """
+
+    def __init__(self, *, model_id: str = _PARTNER_STANDIN_MODEL, api_key: str = _PARTNER_STANDIN_KEY) -> None:
+        self.model_id = model_id
+        self.api_key = api_key
+        self._lock = threading.Lock()
+        self._seq = 0
+        self.requests: list[dict[str, Any]] = []
+        standin = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args: object) -> None:
+                pass
+
+            def _authed(self) -> bool:
+                xk = self.headers.get("x-api-key") or ""
+                auth = self.headers.get("Authorization") or ""
+                return xk == standin.api_key or auth == f"Bearer {standin.api_key}"
+
+            def _send_json(self, status: int, obj: dict[str, Any]) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _send_sse(self, events: list[tuple[str, dict[str, Any]]]) -> None:
+                chunks = "".join(
+                    f"event: {ev}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+                    for ev, data in events
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Content-Length", str(len(chunks)))
+                self.end_headers()
+                self.wfile.write(chunks)
+
+            def do_GET(self) -> None:  # noqa: N802
+                path = self.path.split("?", 1)[0]
+                if path in ("/v1/models", "/models"):
+                    if not self._authed():
+                        self._send_json(401, {"type": "error", "error": {"type": "authentication_error", "message": "bad key"}})
+                        return
+                    self._send_json(200, {"data": [{"id": standin.model_id, "type": "model"}]})
+                    return
+                self._send_json(404, {"error": "not_found"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                path = self.path.split("?", 1)[0]
+                length = int(self.headers.get("Content-Length") or "0")
+                raw_bytes = self.rfile.read(length)
+                body = json.loads(raw_bytes.decode("utf-8")) if raw_bytes else {}
+                if not self._authed():
+                    self._send_json(401, {"type": "error", "error": {"type": "authentication_error", "message": "bad key"}})
+                    return
+                if path.endswith("/count_tokens"):
+                    self._send_json(200, {"input_tokens": 16})
+                    return
+                if not path.endswith("/messages"):
+                    self._send_json(404, {"error": "not_found"})
+                    return
+
+                with standin._lock:
+                    standin._seq += 1
+                    seq = standin._seq
+                    standin.requests.append({"path": path, "model": body.get("model")})
+
+                req_model = str(body.get("model") or standin.model_id)
+                msgs = body.get("messages") or []
+                tools = body.get("tools") or []
+                has_bash = any(isinstance(t, dict) and t.get("name") == "bash" for t in tools)
+                last_msg = msgs[-1] if msgs and isinstance(msgs[-1], dict) else {}
+                last_content = last_msg.get("content")
+                is_tool_result = isinstance(last_content, list) and any(
+                    isinstance(b, dict) and b.get("type") == "tool_result" for b in last_content
+                )
+
+                topic_addr: str | None = None
+                if has_bash and not is_tool_result:
+                    for txt in reversed(_extract_anth_user_texts(body)):
+                        m = _PARTNER_TOPIC_ADDR_RE.search(txt)
+                        if m:
+                            topic_addr = m.group(1)
+                            break
+
+                msg_id = f"msg_standin_{seq}"
+                stream = bool(body.get("stream", False))
+                if topic_addr is not None:
+                    tool_id = f"toolu_standin_{seq}"
+                    cmd = f"printf 'Partner spoke live in {topic_addr}' | vibe send {topic_addr}"
+                    if not stream:
+                        self._send_json(200, {
+                            "id": msg_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "model": req_model,
+                            "content": [{"type": "tool_use", "id": tool_id, "name": "bash", "input": {"command": cmd}}],
+                            "stop_reason": "tool_use",
+                            "stop_sequence": None,
+                            "usage": {"input_tokens": 12, "output_tokens": 8},
+                        })
+                        return
+                    input_json = json.dumps({"command": cmd}, ensure_ascii=False)
+                    self._send_sse([
+                        ("message_start", {"type": "message_start", "message": {"id": msg_id, "type": "message", "role": "assistant", "model": req_model, "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 12, "output_tokens": 1}}}),
+                        ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": tool_id, "name": "bash", "input": {}}}),
+                        ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": input_json}}),
+                        ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None}, "usage": {"output_tokens": 8}}),
+                        ("message_stop", {"type": "message_stop"}),
+                    ])
+                    return
+
+                reply_text = "done" if is_tool_result else "mock partner reply"
+                if not stream:
+                    self._send_json(200, {
+                        "id": msg_id,
+                        "type": "message",
+                        "role": "assistant",
+                        "model": req_model,
+                        "content": [{"type": "text", "text": reply_text}],
+                        "stop_reason": "end_turn",
+                        "stop_sequence": None,
+                        "usage": {"input_tokens": 12, "output_tokens": 6},
+                    })
+                    return
+                self._send_sse([
+                    ("message_start", {"type": "message_start", "message": {"id": msg_id, "type": "message", "role": "assistant", "model": req_model, "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 12, "output_tokens": 1}}}),
+                    ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                    ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": reply_text}}),
+                    ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                    ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 6}}),
+                    ("message_stop", {"type": "message_stop"}),
+                ])
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = int(self._server.server_address[1])
+        self.url = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+def _wire_partner_standin_via_local_api(ui_port: int, standin: PartnerAnthropicStandin) -> None:
+    """Wire Model Hub + vibey to the local loopback PartnerAnthropicStandin using the pre-staged engine."""
+    base = f"http://127.0.0.1:{ui_port}"
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+    def _csrf() -> str:
+        for c in jar:
+            if c.name == "vibe_csrf_token":
+                return c.value
+        return ""
+
+    def _req(method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        if method != "GET":
+            headers["Origin"] = base
+            tok = _csrf()
+            if tok:
+                headers["X-Vibe-CSRF-Token"] = tok
+        req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+        with opener.open(req, timeout=20.0) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw.strip() else {}
+
+    # Seed cookies (vibe_csrf_token) on loopback
+    _req("GET", "/api/session")
+    # Start pre-staged offline Model Hub engine
+    _req("POST", "/api/models/runtime/install", {})
+    deadline = time.monotonic() + 45.0
+    while time.monotonic() < deadline:
+        st = _req("GET", "/api/models/runtime/status")
+        if st.get("runtime", {}).get("status", {}).get("health") == "ok":
+            break
+        time.sleep(0.5)
+    else:
+        raise RuntimeError(f"Pre-staged Model Hub engine did not reach health=ok: {st}")
+
+    src_anth = _req("POST", "/api/models/sources", {
+        "kind": "api_key",
+        "vendor": "custom",
+        "display_name": "Smoke Partner Standin",
+        "base_url": standin.url,
+        "key": standin.api_key,
+        "protocol": "anthropic",
+    })["source"]
+
+    vibey_models = _req("GET", "/api/models/agents/vibey/models")["agent"].get("catalog_models") or []
+    vibey_ids = {m["id"] for m in vibey_models if isinstance(m, dict) and "id" in m}
+    if standin.model_id not in vibey_ids:
+        _req("PUT", "/api/models/agents/vibey/models", {
+            "baseline": vibey_models,
+            "models": [*vibey_models, {"id": standin.model_id, "origin": "manual"}],
+        })
+    _req("PUT", f"/api/models/agents/vibey/chain?model={standin.model_id}", {
+        "hops": [{"source_id": src_anth["id"], "model_id": standin.model_id}],
+    })
+
+
 class Rc34Row7Instance(IsolatedAvibeInstance):
     profile: str = "general"
     seed_meta: dict[str, Any] = {}
+    _partner_standin: PartnerAnthropicStandin | None = None
+
+    def _staged_engine_dir(self) -> Path | None:
+        raw = os.environ.get("AVIBE_STAGED_MODEL_HUB_ENGINE_DIR", "").strip()
+        if not raw:
+            return None
+        p = Path(raw)
+        return p if p.is_dir() else None
+
+    def _want_partner_standin(self) -> bool:
+        return self.profile == "partner_topics" and self._staged_engine_dir() is not None
+
+    def _child_env(self, role_tag: str) -> dict[str, str]:
+        env = super()._child_env(role_tag)
+        bin_dir = self.root_dir / "bin"
+        env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '/usr/bin:/bin')}"
+        if self._want_partner_standin():
+            env["VIBE_MODEL_HUB_ENABLED"] = "1"
+        return env
+
+    def _install_vibe_shim(self) -> None:
+        bin_dir = self.root_dir / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        shim = bin_dir / "vibe"
+        body = (
+            "#!/bin/sh\n"
+            f'exec "{sys.executable}" -c '
+            "\"import sys; from vibe.cli import main; sys.argv = ['vibe', *sys.argv[1:]]; raise SystemExit(main() or 0)\" \"$@\"\n"
+        )
+        shim.write_text(body, encoding="utf-8")
+        os.chmod(shim, 0o755)
 
     def _seed_config_and_state(self) -> None:
         super()._seed_config_and_state()
-        _disable_model_hub(self.avibe_home)
+        self._install_vibe_shim()
+        staged = self._staged_engine_dir() if self._want_partner_standin() else None
+        if staged is not None:
+            dst = self.avibe_home / "runtime" / "model-hub" / "engine"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(staged, dst)
+            # Rewrite absolute staging path -> instance path inside engine journal/state JSONs
+            old_prefix = str(staged.resolve())
+            new_prefix = str(dst.resolve())
+            for jf in dst.rglob("*.json"):
+                try:
+                    raw_j = jf.read_text(encoding="utf-8")
+                except OSError:
+                    continue
+                if old_prefix in raw_j or str(staged) in raw_j:
+                    jf.write_text(
+                        raw_j.replace(old_prefix, new_prefix).replace(str(staged), new_prefix),
+                        encoding="utf-8",
+                    )
+        else:
+            _disable_model_hub(self.avibe_home)
         # Record every literal prompt received by fake-claude into prompts.jsonl (zero product files touched)
         fc_text = self.fake_claude_path.read_text(encoding="utf-8")
         needle = 'user_text = _extract_user_text(message)'
@@ -597,6 +893,36 @@ class Rc34Row7Instance(IsolatedAvibeInstance):
             self.seed_meta = _seed_quoting(self)
         else:
             raise ValueError(f"unknown profile: {self.profile!r}")
+        if self._want_partner_standin():
+            # Point main bot at the loopback stand-in model id so its live Turn uses PartnerAnthropicStandin
+            py_model = "\n".join([
+                "from storage.db import get_cached_sqlite_engine",
+                "eng = get_cached_sqlite_engine()",
+                "with eng.begin() as c:",
+                f"    c.exec_driver_sql('UPDATE agents SET model=? WHERE id=(SELECT agent_id FROM agent_sessions WHERE id=?)', ({_PARTNER_STANDIN_MODEL!r}, 'ses_main'))",
+                f"    c.exec_driver_sql('UPDATE agent_sessions SET model=? WHERE id=?', ({_PARTNER_STANDIN_MODEL!r}, 'ses_main'))",
+            ])
+            code, out, err = _run_in_instance(self, [sys.executable, "-c", py_model], tag="set_partner_model")
+            if code != 0:
+                raise RuntimeError(f"set_partner_model failed: {err}")
+
+    def start(self) -> None:
+        super().start()
+        if self._want_partner_standin():
+            standin = PartnerAnthropicStandin()
+            standin.start()
+            self._partner_standin = standin
+            _wire_partner_standin_via_local_api(self.ui_port, standin)
+            self.seed_meta["partner_live_ready"] = True
+
+    def stop(self) -> None:
+        if self._partner_standin is not None:
+            try:
+                self._partner_standin.stop()
+            except Exception:
+                pass
+            self._partner_standin = None
+        super().stop()
 
 
 class Rc34Row7Harness(BrowserMainFlowHarness):
@@ -710,6 +1036,57 @@ class Rc34Row7Harness(BrowserMainFlowHarness):
                     )
                     resp_obj = json.loads(out.splitlines()[-1]) if code == 0 and out.strip() else {"ok": False, "stdout": out, "stderr": err}
                     self._send_json(200 if code == 0 else 500, resp_obj)
+                    return
+                if parsed.path == "/__control/set-language":
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                    raw = self.rfile.read(length) if length > 0 else b"{}"
+                    body = json.loads(raw.decode("utf-8") or "{}")
+                    inst = harness.instances["a"]
+                    lang = str(body.get("language", "en"))
+                    base = f"http://127.0.0.1:{inst.ui_port}"
+                    jar = http.cookiejar.CookieJar()
+                    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+                    with opener.open(urllib.request.Request(f"{base}/api/session", method="GET"), timeout=10.0) as r:
+                        r.read()
+                    csrf = next((c.value for c in jar if c.name == "vibe_csrf_token"), "")
+                    headers = {"Content-Type": "application/json", "Origin": base}
+                    if csrf:
+                        headers["X-Vibe-CSRF-Token"] = csrf
+                    req = urllib.request.Request(
+                        f"{base}/api/config",
+                        data=json.dumps({"language": lang}).encode("utf-8"),
+                        headers=headers,
+                        method="POST",
+                    )
+                    with opener.open(req, timeout=10.0) as r:
+                        self._send_json(r.status, {"ok": 200 <= r.status < 300, "language": lang})
+                    return
+
+                if parsed.path == "/__control/post-message":
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                    raw = self.rfile.read(length) if length > 0 else b"{}"
+                    body = json.loads(raw.decode("utf-8") or "{}")
+                    inst = harness.instances["a"]
+                    sid = str(body["session_id"])
+                    text = str(body["text"])
+                    base = f"http://127.0.0.1:{inst.ui_port}"
+                    jar = http.cookiejar.CookieJar()
+                    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+                    with opener.open(urllib.request.Request(f"{base}/api/session", method="GET"), timeout=10.0) as r:
+                        r.read()
+                    csrf = next((c.value for c in jar if c.name == "vibe_csrf_token"), "")
+                    headers = {"Content-Type": "application/json", "Origin": base}
+                    if csrf:
+                        headers["X-Vibe-CSRF-Token"] = csrf
+                    req = urllib.request.Request(
+                        f"{base}/api/sessions/{sid}/messages",
+                        data=json.dumps({"text": text}).encode("utf-8"),
+                        headers=headers,
+                        method="POST",
+                    )
+                    with opener.open(req, timeout=15.0) as r:
+                        resp_raw = r.read().decode("utf-8")
+                        self._send_json(200, {"ok": True, "status": r.status, "body": json.loads(resp_raw) if resp_raw.strip() else {}})
                     return
                 super().do_POST()
 

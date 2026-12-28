@@ -130,12 +130,40 @@ test('Row 7 Point 7 (#6741): Partner card topics pagination, no face, unread par
       faults.push(`P7 [${widthLabel}]: Back from opened topic did not return to partner card`);
     });
 
-    // Desktop-only: verify partner card topic order agrees with sidebar topic list order;
-    // note live partner speak via `vibe send <topic>` is honestly skipped because partner `main` has no
-    // live Turn/LLM key in the offline rig (`room_no_live_turn`). Then check empty partner & 500 + Retry.
+    // Desktop-only: live partner speak in oldest t1 via loopback PartnerAnthropicStandin ->
+    // real Turn of main -> real `vibe send <t1.id>` -> t1 moves to #1 on BOTH partner card & sidebar WITHOUT reload!
     if (widthLabel === 'desktop') {
-      observations['desktop-live-reorder-skipped'] =
-        'vibe send <topic> enforces room_no_live_turn (main can speak only while a Turn of main is running); main has no offline model key in rig.';
+      console.log(`[P7 ${engine}] desktop live-move start (partner_live_ready=${Boolean(seed.partner_live_ready)})`);
+      if (seed.partner_live_ready) {
+        const postRes = await harness.controlPost<{ ok?: boolean; status?: number }>('/__control/post-message', {
+          session_id: t1.id,
+          text: `SMOKE_PROBE_P7_LIVE_PARTNER_${engine}`,
+        });
+        observations['desktop-live-post-status'] = postRes.status;
+        if (!postRes.ok || (postRes.status ?? 500) >= 400) {
+          faults.push(`P7 [desktop]: POST /api/sessions/${t1.id}/messages failed (${JSON.stringify(postRes)})`);
+        }
+        await expect
+          .poll(
+            async () => {
+              const firstHref = await page.locator('[data-partner-topics] a[href*="/chat/"]').first().getAttribute('href').catch(() => '');
+              return firstHref?.includes(`/chat/${t1.id}`) ?? false;
+            },
+            { timeout: 30_000 },
+          )
+          .toBe(true)
+          .catch(() => {
+            faults.push(`P7 [desktop]: real live partner reply in ${t1.title} did not move its row to #1 without reload`);
+          });
+        // Verify unread badge on newly-moved t1 row (partner spoke while we are on /contacts!)
+        const t1Row = page.locator(`[data-partner-topics] a[href*="/chat/${t1.id}"]`).first();
+        await expect(t1Row).toContainText('1', { timeout: 10_000 }).catch(() => {
+          faults.push(`P7 [desktop]: moved ${t1.title} row did not show unread badge 1 after live partner reply`);
+        });
+        shots.push(await saveShot(page, outDir, 'desktop-vibey-topics-after-live-reply.png'));
+      } else {
+        observations['desktop-live-reorder-skipped'] = 'AVIBE_STAGED_MODEL_HUB_ENGINE_DIR not set; partner standin inactive';
+      }
       const cardOrder = await page.locator('[data-partner-topics] a[href*="/chat/"]').evaluateAll((els) =>
         els.map((el) => (el.getAttribute('href') ?? '').replace(/^.*\/chat\//, '').split('?')[0]),
       );
@@ -184,13 +212,14 @@ test('Row 7 Point 7 (#6741): Partner card topics pagination, no face, unread par
         faults.push('P7 [desktop/500]: Retry button not visible in [data-partner-topics]');
       });
       shots.push(await saveShot(page, outDir, 'desktop-vibey-topics-500.png'));
-      await page.unroute('**/api/topic-list/page**');
+      console.log(`[P7 ${engine}] desktop 500 captured; clicking Retry (failOnce=${failOnce}, no page.unroute)`);
       if (await waitVisible(retryBtn, 5_000)) {
-        await retryBtn.click();
-        await expect(errSec.locator('a[href*="/chat/"]').first()).toBeVisible({ timeout: 10_000 }).catch(() => {
+        await retryBtn.click({ timeout: 10_000 });
+        await expect(errSec.locator('a[href*="/chat/"]').first()).toBeVisible({ timeout: 12_000 }).catch(() => {
           faults.push('P7 [desktop/500]: Retry did not restore partner topic rows');
         });
         shots.push(await saveShot(page, outDir, 'desktop-vibey-topics-recovered.png'));
+        console.log(`[P7 ${engine}] desktop Retry recovered cleanly`);
       }
       // Drop the intentional 500 from httpErrors & consoleErrors
       issues.httpErrors = issues.httpErrors.filter((e) => !(e.status === 500 && e.url.includes('/api/topic-list/page')));

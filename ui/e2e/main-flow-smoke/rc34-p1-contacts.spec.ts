@@ -73,7 +73,7 @@ test('Row 7 Point 1: Contacts without letters (EN + ZH, desktop + phone)', async
           loading: 'Loading',
         };
 
-    await setUiLanguage(page, lang, origin);
+    await setUiLanguage(page, lang, harness);
     await gotoWithRetry(page, `${origin}/contacts`);
     await expect(page.locator('body')).toContainText(seed.helper_name, { timeout: 15_000 });
     await page.waitForTimeout(400);
@@ -138,8 +138,12 @@ test('Row 7 Point 1: Contacts without letters (EN + ZH, desktop + phone)', async
       await page.waitForURL((u) => u.pathname !== '/contacts', { timeout: 10_000 }).catch(() => {});
       const afterNewTopicUrl = page.url();
       viewNotes[`${widthLabel}-${lang}-new-topic-url`] = afterNewTopicUrl;
-      if (!afterNewTopicUrl.includes('topic') && !afterNewTopicUrl.includes('/new') && !afterNewTopicUrl.includes('/chat/')) {
-        faults.push(`P1 [${widthLabel}/${lang}]: clicking "${copy.newTopic}" did not navigate to new topic (${afterNewTopicUrl})`);
+      if (!afterNewTopicUrl.includes('/chat/') && !afterNewTopicUrl.includes('topic') && !afterNewTopicUrl.includes('/new')) {
+        faults.push(`P1 [${widthLabel}/${lang}]: clicking "${copy.newTopic}" did not navigate to chat (${afterNewTopicUrl})`);
+      }
+      // #6659: NewTopicPage is gone; clicking New topic opens ChatPage directly with composer ready
+      if (!(await waitVisible(page.locator('[contenteditable="true"]').first(), 10_000))) {
+        faults.push(`P1 [${widthLabel}/${lang}] [#6659]: clicking "${copy.newTopic}" did not open chat composer directly (${afterNewTopicUrl})`);
       }
       shots.push(await saveShot(page, outDir, `${widthLabel}-${lang}-new-topic.png`));
     }

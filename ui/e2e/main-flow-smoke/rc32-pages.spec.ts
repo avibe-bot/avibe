@@ -221,6 +221,7 @@ function attachDiagnostics(page: Page): {
       proxyDrops.push(`pageerror: ${text}`);
       return;
     }
+
     pageErrors.push(text);
   });
   page.on('response', (res: Response) => {

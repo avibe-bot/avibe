@@ -329,7 +329,7 @@ test('Row 7 Point 8: Quoting in a chat (whole, picked sentence, image, file, rel
     if (!wdRes.ok || wdRes.rowcount !== 1) {
       faults.push(`P8 [desktop-withdrawn]: control withdraw-message did not update 1 row: ${JSON.stringify(wdRes)}`);
     }
-    await setUiLanguage(page, 'zh', origin);
+    await setUiLanguage(page, 'zh', harness);
     await gotoWithRetry(page, `${origin}/chat/${seed.chat_id}`, 15_000);
     const withdrawnQuote = page.locator('[data-message-quote]').last();
     await expect(withdrawnQuote).toBeVisible({ timeout: 12_000 });
@@ -344,7 +344,7 @@ test('Row 7 Point 8: Quoting in a chat (whole, picked sentence, image, file, rel
     }
     shots.push(await saveShot(page, outDir, 'desktop-withdrawn-quote-zh.png'));
 
-    await setUiLanguage(page, 'en', origin);
+    await setUiLanguage(page, 'en', harness);
     await page.close().catch(() => {});
     await ctxDesk.close().catch(() => {});
 

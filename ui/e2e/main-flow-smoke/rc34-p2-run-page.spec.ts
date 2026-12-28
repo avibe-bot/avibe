@@ -51,7 +51,7 @@ test('Row 7 Point 2: Run page Result states (EN + ZH, desktop + phone)', async (
   const checkRuns = async (page: Page, widthLabel: 'desktop' | 'phone', lang: 'en' | 'zh') => {
     const inChatLabel = lang === 'zh' ? '在对话里' : 'In its chat';
     const saidNothingLabel = lang === 'zh' ? '没有说话' : 'It said nothing';
-    await setUiLanguage(page, lang);
+    await setUiLanguage(page, lang, harness);
 
     // (a) Said a word -> "In its chat" / 「在对话里」, click opens chat at ?msg=<id>
     await gotoWithRetry(page, `${origin}/harness?tab=runs&run=${seed.runs.word}`);
