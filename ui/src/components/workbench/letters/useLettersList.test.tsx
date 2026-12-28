@@ -56,9 +56,13 @@ it('asks once per pause in typing, keeps what is shown until the answer, and beg
   await settle(250);
   expect(asked()).toEqual(['zhang']);
   expect(result.current.rows.map((row) => row.id)).toEqual(['found']);
+  await settle(60_000);
+  expect(asked()).toEqual(['zhang']); // The open list asks again by itself, a search does not.
   rerender({ q: '' });
   await settle(250);
   expect(asked()).toEqual(['zhang', null]);
+  await settle(15_000);
+  expect(asked()).toEqual(['zhang', null, null]);
 });
 
 it('never lets the answer to an older search stand over a newer one', async () => {

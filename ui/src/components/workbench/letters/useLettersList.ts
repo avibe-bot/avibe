@@ -56,7 +56,8 @@ export function useLettersList({ tab, card, name, bot, like, q = '' }: LettersQu
   useEffect(() => {
     const timer = window.setInterval(() => {
       // Never into a read that is under way: a long list on a slow line would begin again and again.
-      if (document.visibilityState === 'visible' && reading.current === 0) void refresh();
+      // And no search by itself: one that finds nothing reads every letter there is.
+      if (document.visibilityState === 'visible' && reading.current === 0 && !searchRef.current) void refresh();
     }, AGAIN_MS);
     return () => window.clearInterval(timer);
   }, [refresh]);
