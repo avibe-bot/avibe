@@ -7,7 +7,7 @@ observations:
     summary: The UI and Controller serve separate listeners. Both transports require a Surface bearer and use the same Controller connection owner.
     required_updates:
       - Exercise real private control IPC alongside the native WebSocket, including exact-link invalidation.
-      - Keep proxy, browser, and local credential authority separate.
+      - Reject LAN, proxies, and browsers before an upgrade, including on a host configured for a declared proxy.
   - id: OBS-SURFACE-V1-002
     source: device_registry_storage_contract
     related_scenarios: [SURFACE-V1-005, SURFACE-V1-007]
@@ -23,10 +23,11 @@ observations:
       - Resolve the current profile at open and keep presentation outside the authorization binding.
   - id: OBS-SURFACE-V1-004
     source: runtime_boundary_review
-    related_scenarios: [SURFACE-V1-009, SURFACE-V1-010, SURFACE-V1-011, SURFACE-V1-012]
-    summary: Origin and CSRF alone cannot prove Owner consent for durable device authority, and unverified traffic must stay outside the shared mutation gate.
+    related_scenarios: [SURFACE-V1-001, SURFACE-V1-009, SURFACE-V1-010, SURFACE-V1-011]
+    summary: The loopback adapter needs only its Surface bearer. No public HTTP body can issue or activate an invitation.
     required_updates:
       - Admit management only through authenticated Owner control IPC.
       - Check all CLI leaves before dispatch and refuse remote Owner invocations.
-      - Bound unverified work at each listener and keep exact-link revocation available when ordinary verified work queues.
+      - Enroll and rotate in one CLI action. An interruption between the two private calls must leave the existing credential unchanged.
+      - Keep exact-link revocation available when ordinary verified work queues.
       - Preserve startup diagnostics.

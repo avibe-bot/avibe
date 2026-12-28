@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from uuid import uuid4
 
@@ -19,24 +19,6 @@ FENCE_INTERVAL = 5
 ACTIVITY_WRITE_INTERVAL = 60
 SEND_TIMEOUT = 2
 MAX_GATE_OPERATIONS = 8
-MAX_PREAUTH_ATTEMPTS = 4
-
-
-class PreAuthBudget:
-    """Fail fast before unverified work can queue on shared resources."""
-
-    def __init__(self) -> None:
-        self._pending = 0
-
-    @contextmanager
-    def claim(self):
-        if self._pending >= MAX_PREAUTH_ATTEMPTS:
-            raise wire.SurfaceError("surface_busy", 429)
-        self._pending += 1
-        try:
-            yield
-        finally:
-            self._pending -= 1
 
 
 def error_response(error: wire.SurfaceError):
@@ -257,7 +239,6 @@ def _open_frame(frame: dict, bot: str) -> None:
 
 def register_ipc_routes(app) -> None:
     service = SurfaceService()
-    preauth = PreAuthBudget()
     routes = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
 
     async def require_ready() -> None:
@@ -271,14 +252,13 @@ def register_ipc_routes(app) -> None:
         try:
             if not wire.canonical(request.scope, wire.IPC_PREFIX + wire.VERSION + "/redeem") or not native_headers(request):
                 raise wire.SurfaceError("surface_unauthorized", 403)
-            with preauth.claim():
-                await require_ready()
-                data = await request_object(request)
-                wire.fields(data, {"code", "credential_digest"})
-                code, digest = data["code"], _digest(data)
-                if not isinstance(code, str) or not wire.TOKEN.fullmatch(code):
-                    raise wire.SurfaceError("invalid_invitation", 401)
-                code_digest = await asyncio.to_thread(registry.precheck_redeem, code, digest)
+            await require_ready()
+            data = await request_object(request)
+            wire.fields(data, {"code", "credential_digest"})
+            code, digest = data["code"], _digest(data)
+            if not isinstance(code, str) or not wire.TOKEN.fullmatch(code):
+                raise wire.SurfaceError("invalid_invitation", 401)
+            code_digest = await asyncio.to_thread(registry.precheck_redeem, code, digest)
             return JSONResponse(await service.redeem(code_digest, digest), headers=NO_STORE)
         except wire.SurfaceError as error:
             return error_response(error)
@@ -311,9 +291,8 @@ def register_ipc_routes(app) -> None:
             if not wire.canonical(websocket.scope, wire.IPC_CONVERSATIONS) or not native_headers(websocket):
                 raise wire.SurfaceError("surface_unauthorized", 403)
             credential = wire.bearer(websocket.headers.getlist(wire.IPC_SURFACE_AUTH))
-            with preauth.claim():
-                await require_ready()
-                link = await asyncio.to_thread(registry.authenticate, credential)
+            await require_ready()
+            link = await asyncio.to_thread(registry.authenticate, credential)
         except wire.SurfaceError as error:
             return await refuse(websocket, error)
         await service.serve(websocket, link)

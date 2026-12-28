@@ -99,7 +99,7 @@ from modules.agents.catalog import (
 )
 from vibe import direct_path_use
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
-from vibe.ui_surface_routes import SurfacePreAuthMiddleware, register_surface_routes
+from vibe.ui_surface_routes import is_surface_websocket, refuse_nonlocal_surface, register_surface_routes
 from vibe import declared_proxy, ui_network_access
 from vibe.network_position import BindingState, binding_state, position_snapshot
 from vibe.setup_network_stream import serve_setup_connection
@@ -372,6 +372,8 @@ class _UIApp(CompatApp):
         if scope["type"] == "websocket":
             from vibe.ui_browser_channel_routes import refuse_upgrade
 
+            if await refuse_nonlocal_surface(scope, receive, send):
+                return
             if refuse_upgrade(scope):
                 await send({"type": "websocket.close", "code": 1008})
                 return
@@ -4344,7 +4346,9 @@ class _MigrationWebSocketGuard:
         self.app = asgi_app
 
     async def __call__(self, scope, receive, send):
-        if scope['type'] == 'websocket' and scope['path'].startswith(('/show/', '/p/', '/api/')):
+        # Surface admission gets the Controller's storage decision before any upgrade.
+        if (scope['type'] == 'websocket' and scope['path'].startswith(('/show/', '/p/', '/api/'))
+                and not is_surface_websocket(scope)):
             from vibe import runtime
 
             if await asyncio.to_thread(runtime.database_migration_in_progress):
@@ -16661,10 +16665,6 @@ app.add_middleware(browser_channel_runtime.AccountOutput, path="/api/sessions/",
                    path_filter=_is_browser_handover_response, refusal_code=_browser_handover_refusal_code)
 app.add_middleware(browser_channel_runtime.AccountOutput, path=browser_channel_runtime.RELAY_CONNECTION_PATH,
                    path_filter=lambda path: path == browser_channel_runtime.RELAY_CONNECTION_PATH, relay=True)
-
-# Outermost so native attempts are counted before the shared network and migration checks.
-app.add_middleware(SurfacePreAuthMiddleware)
-
 
 @app.route("/api/sessions/<session_id>/browser-handovers", methods=["GET"])
 @app.route("/api/sessions/<session_id>/browser-handovers/<hold_id>/take-back", methods=["POST"])
