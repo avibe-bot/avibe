@@ -60,6 +60,15 @@ async def _start(task, ready):
 
 @pytest.fixture
 async def surface_runtime(tmp_path, monkeypatch):
+    from core import surface_peer_policy
+    from vibe import local_caller
+
+    real_classifier = local_caller.caller_for_pid
+    # Explicit isolated approval only. Production peer policy remains denied.
+    monkeypatch.setattr(surface_peer_policy, "POLICY", SimpleNamespace(
+        admit_loopback=lambda *args: None, admit_controller=lambda *args: None))
+    monkeypatch.setattr(local_caller, "caller_for_pid", lambda pid: local_caller.Caller("Fixture Owner"))
+    monkeypatch.setattr(local_caller, "local_caller", lambda *ends: local_caller.Caller("Fixture adapter"))
     # Conftest redirected the whole process and credential resolution before collection.
     assert paths.get_vibe_remote_dir().is_relative_to(tmp_path)
     V2Config.default().save()
@@ -93,7 +102,8 @@ async def surface_runtime(tmp_path, monkeypatch):
             base_url=endpoint.base_url, transport=httpx.AsyncHTTPTransport(uds=str(control_socket)),
             headers=endpoint.headers, trust_env=False,
         ) as owner, httpx.AsyncClient(base_url=base, trust_env=False) as native:
-            yield SimpleNamespace(base=base, owner=owner, native=native, controller=controller)
+            yield SimpleNamespace(base=base, owner=owner, native=native, controller=controller,
+                                  real_classifier=real_classifier)
     finally:
         ui.should_exit = True
         try:
@@ -125,10 +135,7 @@ async def _register(runtime, **overrides):
     bearer, digest = _new_bearer()
     invitation = await runtime.owner.post(IPC_PREFIX + "/invitations", json=_invite(digest, **overrides))
     assert invitation.status_code == 200, invitation.text
-    code = invitation.json()["code"]
-    redemption = await runtime.owner.post(IPC_PREFIX + "/redeem", json={"code": code, "credential_digest": digest})
-    assert redemption.status_code == 200, redemption.text
-    return bearer, redemption.json()
+    return bearer, invitation.json()
 
 
 def _socket(runtime, bearer, *, suffix="", headers=None):
@@ -172,27 +179,14 @@ async def test_surface_owner_enrollment_and_empty_transport(surface_runtime):
     issued = await asyncio.gather(*[runtime.owner.post(IPC_PREFIX + "/invitations", json=invite) for _ in range(2)])
     assert sorted(r.status_code for r in issued) == [200, 409]
     assert next(r for r in issued if r.status_code == 409).json() == {"code": "credential_already_used"}
-    invitation = next(r for r in issued if r.status_code == 200)
-    assert invitation.headers["cache-control"] == "no-store"
-    code = invitation.json()["code"]
-    with get_cached_sqlite_engine().connect() as conn:
-        pending = conn.execute(select(device_surface_invitations)).mappings().one()
-        assert pending["digest"] == hashlib.sha256(code.encode("ascii")).hexdigest()
-        assert pending["credential_digest"] == digest
-        assert not conn.execute(select(device_surface_links)).first()
-    redeem = {"code": code, "credential_digest": digest}
-    with pytest.raises(InvalidStatus) as pending:
-        async with _socket(runtime, bearer):
-            pytest.fail("issuing an invitation alone must not activate the candidate")
-    assert pending.value.response.status_code == 401
-    wrong = await runtime.owner.post(IPC_PREFIX + "/redeem", json={**redeem, "credential_digest": "a" * 64})
-    assert wrong.status_code == 401
+    enrolled = next(r for r in issued if r.status_code == 200)
+    assert enrolled.headers["cache-control"] == "no-store"
+    link = enrolled.json()
+    assert "code" not in link
     for headers in ({}, {"Origin": runtime.base}):
-        unavailable = await runtime.native.post(PREFIX + "/redeem", headers=headers, json=redeem)
+        unavailable = await runtime.native.post(PREFIX + "/redeem", headers=headers, json={})
         assert unavailable.status_code in {404, 405}
-    redeemed = await asyncio.gather(*[runtime.owner.post(IPC_PREFIX + "/redeem", json=redeem) for _ in range(2)])
-    assert sorted(r.status_code for r in redeemed) == [200, 401]
-    link = next(r for r in redeemed if r.status_code == 200).json()
+    assert (await runtime.owner.post(IPC_PREFIX + "/redeem", json={})).status_code == 404
     assert link["display_name"] == DISPLAY_NAME and link["target"] == OPEN["target"]
     assert (await runtime.owner.post(IPC_PREFIX + "/invitations", json=invite)).status_code == 409
     with get_cached_sqlite_engine().connect() as conn:
@@ -223,7 +217,7 @@ async def test_surface_owner_enrollment_and_empty_transport(surface_runtime):
     runtime.controller.message_handler.handle_user_message.assert_not_awaited()
     # Assert raw storage too, including stale invitation values in the WAL.
     for path in paths.get_state_dir().glob("*.sqlite*"):
-        assert bearer.encode() not in path.read_bytes() and code.encode() not in path.read_bytes()
+        assert bearer.encode() not in path.read_bytes()
 
 
 async def test_surface_rotation_and_revocation_share_socket_authority(surface_runtime):
@@ -234,9 +228,7 @@ async def test_surface_rotation_and_revocation_share_socket_authority(surface_ru
     next_a, digest = _new_bearer()
     _, superseded = _new_bearer()
     path = IPC_PREFIX + "/links/" + link_a["surface_id"]
-    rotating = await runtime.owner.post(path + "/rotation", json={"credential_digest": digest})
-    stale = await runtime.owner.post(path + "/rotation", json={"credential_digest": superseded})
-    assert rotating.status_code == stale.status_code == 200
+    stale = await asyncio.to_thread(device_surface_registry.issue_rotation, link_a["surface_id"], superseded)
     async with internal_client.surface_socket(a) as old, _socket(runtime, b) as other:
         old_ready = await _open(old, bot="partner")
         assert (await _open(other))["surface_id"] == link_b["surface_id"]
@@ -244,11 +236,12 @@ async def test_surface_rotation_and_revocation_share_socket_authority(surface_ru
             async with _socket(runtime, a):
                 pytest.fail("the same Surface has one slot across both transports")
         assert duplicate.value.response.status_code == 409
-        changed = await runtime.owner.post(IPC_PREFIX + "/redeem", json={"code": rotating.json()["code"], "credential_digest": digest})
+        changed = await runtime.owner.post(path + "/rotation", json={"credential_digest": digest})
         assert changed.status_code == 200 and changed.json() == link_a
         await _close_code(old, 1008, "surface_unauthorized")
-        retired = await runtime.owner.post(IPC_PREFIX + "/redeem", json={"code": stale.json()["code"], "credential_digest": superseded})
-        assert retired.status_code == 401
+        from core.surface_v1 import SurfaceError
+        with pytest.raises(SurfaceError, match="invalid_invitation"):
+            await asyncio.to_thread(device_surface_registry.precheck_redeem, stale["code"], superseded)
         with pytest.raises(InvalidStatus):
             async with _socket(runtime, a):
                 pytest.fail("rotated credential admitted")
@@ -311,12 +304,13 @@ async def test_surface_expired_invitation_and_binding_epoch_are_terminal(surface
     runtime = surface_runtime
     bearer, _ = await _register(runtime)
     _, digest = _new_bearer()
-    issued = await runtime.owner.post(IPC_PREFIX + "/invitations", json=_invite(digest))
-    code = issued.json()["code"]
+    issued = await asyncio.to_thread(device_surface_registry.issue, "phone", DISPLAY_NAME, "main", digest)
+    code = issued["code"]
     with get_cached_sqlite_engine().begin() as conn:
         conn.execute(device_surface_invitations.update().values(expires_at=1))
-    denied = await runtime.owner.post(IPC_PREFIX + "/redeem", json={"code": code, "credential_digest": digest})
-    assert denied.status_code == 401
+    from core.surface_v1 import SurfaceError
+    with pytest.raises(SurfaceError, match="invalid_invitation"):
+        await asyncio.to_thread(device_surface_registry.precheck_redeem, code, digest)
     assert (await runtime.owner.post(IPC_PREFIX + "/invitations", json=_invite(digest))).status_code == 200
     async with _socket(runtime, bearer) as websocket:
         await _open(websocket)
@@ -358,8 +352,7 @@ async def test_surface_request_claim_is_atomic_and_replayable(surface_runtime):
     assert claim(device_surface_registry.authenticate(other)).created
     new, digest = _new_bearer()
     rotating = await runtime.owner.post(IPC_PREFIX + "/links/" + link.surface_id + "/rotation", json={"credential_digest": digest})
-    response = await runtime.owner.post(IPC_PREFIX + "/redeem", json={"code": rotating.json()["code"], "credential_digest": digest})
-    assert response.status_code == 200
+    assert rotating.status_code == 200
     with pytest.raises(SurfaceError, match="surface_unauthorized"):
         claim(link)
     async with _socket(runtime, new) as websocket:
@@ -488,15 +481,12 @@ async def test_surface_management_requires_the_local_cli_and_current_control_bea
         for args in (invite_args, rotate_args, revoke_args):
             status, output, _ = await run_cli(args, AuthorizationContext(is_remote=True))
             assert status == 1 and not output
-    request_surface = internal_client.surface_request
-
-    async def interrupt_before_redeem(path, data):
-        if path == "/v1/redeem":
-            raise internal_client.InternalServerUnavailable("interrupted between issue and redeem")
-        return await request_surface(path, data)
+    def interrupt_before_redeem(*args):
+        from core.surface_v1 import SurfaceError
+        raise SurfaceError("surface_registry_unavailable", 503)
 
     with monkeypatch.context() as patch:
-        patch.setattr(internal_client, "surface_request", interrupt_before_redeem)
+        patch.setattr(device_surface_registry, "redeem", interrupt_before_redeem)
         status, output, _ = await run_cli(invite_args)
     assert status == 1 and not output
     with get_cached_sqlite_engine().connect() as conn:
@@ -515,7 +505,7 @@ async def test_surface_management_requires_the_local_cli_and_current_control_bea
         assert (await _open(first))["surface_id"] == link_id
         _, pending_rotation = _new_bearer()
         with monkeypatch.context() as patch:
-            patch.setattr(internal_client, "surface_request", interrupt_before_redeem)
+            patch.setattr(device_surface_registry, "redeem", interrupt_before_redeem)
             status, output, _ = await run_cli(["rotate", link_id, "--credential-digest", pending_rotation])
         assert status == 1 and not output
         await _send(first, {"type": "heartbeat"})
@@ -538,17 +528,17 @@ async def test_surface_preflight_and_gate_protect_verified_work(surface_runtime,
     runtime = surface_runtime
     bearer, link = await _register(runtime)
     _, digest = _new_bearer()
-    invite = await runtime.owner.post(IPC_PREFIX + "/invitations", json=_invite(digest))
-    assert invite.status_code == 200
+    invite = await asyncio.to_thread(device_surface_registry.issue, "phone", DISPLAY_NAME, "main", digest)
 
     def refuse_writer(*_args, **_kwargs):
         pytest.fail("invalid invitation attempted to take the writer")
 
+    from core.surface_v1 import SurfaceError
     with monkeypatch.context() as patch:
         patch.setattr(device_surface_registry, "_write", refuse_writer)
-        for data in ({"code": _new_bearer()[0], "credential_digest": digest},
-                     {"code": invite.json()["code"], "credential_digest": "b" * 64}):
-            assert (await runtime.owner.post(IPC_PREFIX + "/redeem", json=data)).status_code == 401
+        for code, candidate in ((_new_bearer()[0], digest), (invite["code"], "b" * 64)):
+            with pytest.raises(SurfaceError, match="invalid_invitation"):
+                await asyncio.to_thread(device_surface_registry.precheck_redeem, code, candidate)
 
     with pytest.raises(InvalidStatus) as denial:
         async with _socket(runtime, _new_bearer()[0]):
@@ -566,14 +556,12 @@ async def test_surface_preflight_and_gate_protect_verified_work(surface_runtime,
     credentials = []
     for _ in range(MAX_GATE_OPERATIONS + 1):
         _, digest = _new_bearer()
-        invitation = await runtime.owner.post(IPC_PREFIX + "/invitations", json=_invite(digest))
-        assert invitation.status_code == 200
-        credentials.append({"code": invitation.json()["code"], "credential_digest": digest})
+        credentials.append(_invite(digest))
     monkeypatch.setattr(device_surface_registry, "redeem", held_redeem)
     path = IPC_PREFIX + "/links/" + link["surface_id"] + "/revoke"
     async with _socket(runtime, bearer) as websocket:
         assert (await _open(websocket))["surface_id"] == link["surface_id"]
-        requests = [asyncio.create_task(runtime.owner.post(IPC_PREFIX + "/redeem", json=data)) for data in credentials]
+        requests = [asyncio.create_task(runtime.owner.post(IPC_PREFIX + "/invitations", json=data)) for data in credentials]
         revoking = None
         try:
             assert await asyncio.to_thread(entered.wait, 3)

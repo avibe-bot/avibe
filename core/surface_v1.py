@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 PROTOCOL = "avibe-surface-v1"
+CREDENTIAL_POLICY = "owner_process_v1"
 CONTEXT_POLICY = "full_partner_context_v1"
 PUBLIC_PREFIX = "/api/surfaces"
 IPC_PREFIX = "/internal/surfaces"

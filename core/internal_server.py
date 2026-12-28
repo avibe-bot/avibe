@@ -110,7 +110,14 @@ def _unix_http_protocol():
             def earlier_caller():
                 return control_ipc.earlier_unix_caller(sock)
 
-            self.app_state = {**self.app_state, "avibe_earlier_caller": earlier_caller}
+            def local_caller():
+                from vibe.local_caller import caller_for_pid
+
+                peer = control_ipc.unix_peer_identity(sock)
+                return caller_for_pid(peer.pid)
+
+            self.app_state = {**self.app_state, "avibe_earlier_caller": earlier_caller,
+                              "avibe_local_caller": local_caller}
 
     return UnixHTTPProtocol
 
@@ -2755,6 +2762,7 @@ async def serve(
             log_config=None,
             access_log=False,
             loop="asyncio",
+            proxy_headers=False,
             http=_unix_http_protocol() if isinstance(host, control_ipc.PosixUnixSocketHost) else "auto",
             lifespan="off",
             ws_max_size=surface_v1.MAX_FRAME_BYTES,

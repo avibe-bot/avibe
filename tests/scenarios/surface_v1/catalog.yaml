@@ -5,6 +5,7 @@ capability:
   canonical_tests:
     - tests/scenarios/surface_v1/test_surface_v1_scenarios.py
     - tests/scenarios/surface_v1/test_surface_pull.py
+    - tests/scenarios/surface_v1/test_surface_security.py
     - tests/test_sqlite_state_migration.py
     - tests/test_service_logging.py
 status_legend:
@@ -130,3 +131,33 @@ scenarios:
     kind: behavior
     layer: scenario
     test: tests/scenarios/surface_v1/test_surface_pull.py::test_distinct_surfaces_materialize_distinct_answer_numbers
+  - id: SURFACE-SEC-001
+    name: Controller process authority precedes management body and mutation
+    status: covered
+    kind: authority
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_security.py::test_controller_management_refuses_before_body
+  - id: SURFACE-SEC-002
+    name: Missing and incompatible credential policy is fixed unauthorized
+    status: covered
+    kind: authority
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_security.py::test_incompatible_credentials_are_fixed_401
+  - id: SURFACE-SEC-003
+    name: Runtime capabilities do not change credential compatibility
+    status: covered
+    kind: authority
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_security.py::test_capability_evolution_preserves_compatible_credentials
+  - id: SURFACE-SEC-004
+    name: Rollback reset and upgrade cannot revive old credential authority
+    status: covered
+    kind: authority
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_security.py::test_rollback_reset_upgrade_never_revives_credentials
+  - id: SURFACE-SEC-005
+    name: Undecided adapter policy refuses both native and direct admission
+    status: covered
+    kind: authority
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_security.py::test_default_peer_policy_refuses_before_authentication

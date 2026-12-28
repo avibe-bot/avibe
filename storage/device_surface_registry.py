@@ -31,6 +31,7 @@ from storage.models import (
 )
 from storage.registry_binding import IncompatibleDatabaseRevisionError
 from vibe.account_session_revoke import pairing_epoch
+from vibe import desktop_local_instance
 from vibe.network_position import BindingState, binding_state
 from vibe.system_secrets import remote_config_lock
 
@@ -54,7 +55,7 @@ class Link:
 
     def public(self) -> dict:
         return {"surface_id": self.surface_id, "kind": self.kind, "display_name": self.display_name,
-                "target": wire.target(self.bot), "manifest": self.manifest}
+                "target": wire.target(self.bot), "manifest": wire.manifest()}
 
 
 @contextmanager
@@ -65,7 +66,7 @@ def _storage_errors():
         yield
     except (OSError, ValueError, SQLAlchemyError, sqlite3.Error, ChannelRegistryUnavailable,
             IncompatibleDatabaseRevisionError, UnsafeDefaultStateMigrationError,
-            DatabaseDiskFullError):
+            DatabaseDiskFullError, desktop_local_instance.LocalInstanceError):
         # DB exceptions may contain SQL parameters. The caller only receives a fixed code.
         raise wire.SurfaceError("surface_registry_unavailable", 503) from None
 
@@ -98,9 +99,15 @@ def _owner(conn, now: int, *, create: bool) -> registry.Owner | None:
     if state is BindingState.UNAVAILABLE:
         raise wire.SurfaceError("surface_registry_unavailable", 503)
     if state is BindingState.BOUND:
+        from vibe.remote_access import device_binding
+
         epoch = pairing_epoch(config)
-        if not epoch or device_registry.pairing_retired(conn, epoch=epoch):
+        if not epoch:
             raise wire.SurfaceError("surface_registry_unavailable", 503)
+        # Older reset writers persisted only the registry-binding tombstone.
+        # Both exact keys must fence a restored config after an upgrade.
+        if device_registry.pairing_retired(conn, binding=device_binding(config), epoch=epoch):
+            raise wire.SurfaceError("surface_unauthorized", 401)
     else:
         epoch = _meta(conn, _LOCAL_EPOCH, create=create, now=now)
     instance = _meta(conn, _INSTANCE, create=create, now=now)
@@ -172,11 +179,28 @@ def issue_rotation(surface_id: str, digest: str) -> dict:
 
 
 def _link(row) -> Link:
-    manifest = json.loads(row["manifest"])
-    if manifest != wire.manifest():
-        raise wire.SurfaceError("surface_registry_unavailable", 503)
+    try:
+        manifest = json.loads(row["manifest"])
+        compatible = (isinstance(manifest, dict) and manifest.get("protocol") == wire.PROTOCOL
+                      and manifest.get("credential_policy") == wire.CREDENTIAL_POLICY
+                      and type(manifest.get("credential_generation")) is int
+                      and manifest["credential_generation"] == row["generation"])
+    except (TypeError, ValueError, RecursionError):
+        compatible = False
+    if not compatible:
+        raise wire.SurfaceError("surface_unauthorized", 401)
+    installation = desktop_local_instance._installation_id()
+    if not installation or manifest.get("installation_id") != installation:
+        raise wire.SurfaceError("surface_unauthorized", 401)
     return Link(row["surface_id"], row["owner_subject"], row["instance_id"], row["pairing_epoch"],
                 row["kind"], row["display_name"], row["bot"], row["bot_agent_id"], row["generation"], manifest)
+
+
+def _credential_manifest(generation: int) -> str:
+    # Old writers can rotate a link but cannot inherit this policy generation.
+    return json.dumps({"protocol": wire.PROTOCOL, "credential_policy": wire.CREDENTIAL_POLICY,
+                       "credential_generation": generation,
+                       "installation_id": desktop_local_instance.ensure_installation_id()})
 
 
 def _pending_invitation(conn, code_digest: str, digest: str, now: int):
@@ -212,13 +236,14 @@ def redeem(code_digest: str, digest: str) -> Link:
             if row is None or row["revoked_at"] is not None or row["generation"] != generation:
                 raise wire.SurfaceError("invalid_invitation", 401)
             conn.execute(links.update().where(links.c.surface_id == surface_id)
-                         .values(generation=generation + 1, last_seen=now))
+                         .values(generation=generation + 1, last_seen=now,
+                                 manifest=_credential_manifest(generation + 1)))
         else:
             conn.execute(links.insert().values(
                 surface_id=surface_id, **_scope(owner), kind=invitation["kind"],
                 display_name=invitation["display_name"], bot=invitation["bot"],
                 bot_agent_id=invitation["bot_agent_id"], generation=1, created_at=now,
-                last_seen=now, manifest=json.dumps(wire.manifest()),
+                last_seen=now, manifest=_credential_manifest(1),
             ))
         conn.execute(credentials.insert().values(digest=digest, surface_id=surface_id, generation=generation + 1))
         conn.execute(invitations.delete().where(invitations.c.surface_id == surface_id))
@@ -297,6 +322,7 @@ def _check(conn, owner, link, now) -> None:
     row = _get_link(conn, owner, link.surface_id)
     if not _usable(conn, row, link.generation, now):
         raise wire.SurfaceError("surface_unauthorized", 401)
+    _link(row)
 
 
 @dataclass(frozen=True)

@@ -1,7 +1,7 @@
 # Local Surface text adapter
 
-This local implementation is not cleared for push or live activation. The five
-security gates below must close first. The commands describe the eventual local
+This local implementation is not cleared for push or live activation. Adapter
+process permission is undecided and production peer admission defaults to refusal. The commands describe the eventual local
 contract and are exercised only with isolated test state in this change.
 
 An adapter (for example a Twilio application using its own STT and TTS) runs on
@@ -148,16 +148,49 @@ can lose speech rather than replay it. Revised queued sentences are discarded;
 already-started speech is not interrupted. This is not an audio delivery or
 playback acknowledgment protocol.
 
-## Security gates before push/live text
+## Security state before push/live text
 
-1. Controller-side Agent-process prohibition for invite/rotate/revoke through
-   the #6810 local-caller seam.
-2. Invalidate credentials issued before that boundary.
-3. Prove rollback -> pairing reset -> upgrade cannot revive old credentials.
-4. Capability evolution must negotiate compatibility or explicitly return 401,
-   never generic 503 for every existing link.
-5. Verify loopback peer executable identity. The Owner-approved Python adapter
-   policy remains undecided; this change does not choose it.
+Controller management classifies the real calling process before reading the
+request body. POSIX uses kernel UDS peer UID/PID/executable identity from the
+Controller transport; Windows uses the actual loopback TCP endpoints. Both use
+one process ancestry classifier. Agent callers, absent identity and failed
+identity resolution receive fixed `surface_unauthorized` (403). Headers and body
+fields cannot supply this authority. The existing #6810 classifier is a process
+fence, not an operating-system sandbox.
+
+Owner terminal invite/rotate completes private redemption inside that same
+admitted Controller call. No redeem HTTP route remains. Failure before redemption commits
+leaves the previous credential unchanged; unused invitations expire normally.
+Revocation still uses the ordinary serialized registry fence.
+
+Credentials are stamped with `credential_policy: owner_process_v1` and the
+credential generation and existing installation identity in the persisted manifest. Pre-policy credentials
+are invalid. Protocol/policy mismatch, malformed manifests and an old writer's
+rotation without a matching policy generation return fixed
+`surface_unauthorized` (401). Actual storage failures remain fixed
+`surface_registry_unavailable` (503). Runtime capabilities are independent of
+credential policy: capability additions/removals do not invalidate compatible
+credentials, and `surface.ready` advertises the current runtime manifest.
+
+Reset/upgrade tests cover PR1a local epoch retirement, no-policy issuance and
+old reset writers that only record binding retirement. Restoring an old paired
+configuration cannot revive credentials: both binding and epoch tombstones are
+checked. Standalone credentials also pin the existing installation identity,
+which old reset versions delete; authentication never recreates it. New Owner
+enrollment under current policy is required.
+
+Adapter process permission (A: executable/script identity; B: caller
+classification) remains the Owner's decision. A single peer-policy owner receives
+the real loopback client/server endpoints and resolved caller classification
+before authentication. Its production implementation refuses every adapter.
+Controller relay/direct ingress also refuses by default; the relay's process
+identity is never substituted for the adapter's identity. Future relay admission
+requires a trusted Controller-issued decision. Tests alone install an explicit
+fake policy. No production flag enables this unfinished policy.
+
+The first four prerequisites have local behavior coverage; independent review
+and all authorized delivery gates still apply. The fifth prerequisite remains
+open. No push, PR, installation or live activation is authorized.
 
 Credential revocation fences access but does not automatically retire already
 accepted durable work; changing that policy requires the security owner.

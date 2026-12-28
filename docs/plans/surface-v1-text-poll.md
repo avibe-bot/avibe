@@ -46,3 +46,44 @@ Unicode wire bytes in the client, and remove the unused internal withheld flag.
 Their new regressions failed before the fix; the final Surface suite passed
 45 cases. All three dispositions and residual limitations are in ERRORS.md;
 exact-head follow-up review is pending.
+
+
+## Security prerequisites (local follow-up)
+
+Continue from reviewed pull head `349a751e96edba6eb39fd1802bfaf7bab3d03156`.
+The orchestrator approved the existing Controller UDS kernel peer seam, not a
+new listener. Extract strict UID/PID/executable identity while preserving the
+legacy caller compatibility gate; share the #6810 PID classifier with TCP.
+Controller management checks it before body/mutation and performs redemption
+inside the admitted call. Client provenance never conveys process authority.
+
+Persist credential policy/generation in the existing manifest without migration
+changes. Capabilities remain runtime facts. Reject legacy/malformed credentials
+with 401; preserve actual storage failure as 503. Check existing binding and
+epoch retirement ledgers to survive old reset writers and restored config.
+
+The adapter A/B choice stays open. The common policy seam receives original
+loopback endpoints plus caller classification. Production adapter and Controller
+relay/direct admission both remain refused; test policies alone allow sockets.
+
+Security matrix first ran on unchanged production head: 42 failed, 1 passed.
+The passing case covered the existing fixed storage failure. Two additional
+old-reset regressions failed before adding the binding tombstone check (one
+revival, one incorrect 503). Exact evidence and review inventory remain in the
+scratch ERRORS.md. No push/PR/live action, PR1a migration edit or change to the
+reserved-Delivery revocation policy is authorized.
+
+The reset matrix also binds credentials to the existing installation identity:
+old reset versions delete it even when they know no Surface epoch. An isolated
+regression failed before this change, and the real hermetic reset pipeline now
+covers registration both before and after pairing with the Surface hook disabled.
+A real-socket capability regression also failed before preserving the runtime
+manifest's additional capabilities in text-ready receipts.
+
+Verification before fresh security review: relevant broad suites 490 passed,
+8 platform skips; after the installation-identity change, Surface/IPC/process/
+reset suites 240 passed, 8 platform skips. The final ready-capability change is
+covered by a subsequent complete Surface run. No remote CI or push was run.
+
+Final complete Surface suite: **95 passed in 26.28s** (`security-surface-final.txt`).
+Changed-Python Ruff and diff whitespace checks passed. Fresh security review pending.

@@ -38,6 +38,16 @@ def local_caller(client: tuple, server: tuple) -> Caller:
             if _hides(client, server):
                 return Caller("a program that hides", "hides from us")
             return Caller("another user's program")  # Our Agents run as we do.
+    except psutil.Error as exc:
+        raise CallerGone from exc
+    return caller_for_pid(pid)
+
+
+def caller_for_pid(pid: int) -> Caller:
+    """Classify a kernel-resolved peer through the same process ancestry policy."""
+    if not isinstance(pid, int) or pid <= 0:
+        raise CallerGone
+    try:
         process = psutil.Process(pid)
         name, line = process.name(), [process, *process.parents()]
     except psutil.Error as exc:

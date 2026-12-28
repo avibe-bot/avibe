@@ -28,7 +28,7 @@ observations:
     required_updates:
       - Admit management only through authenticated Owner control IPC.
       - Check all CLI leaves before dispatch and refuse remote Owner invocations.
-      - Enroll and rotate in one CLI action. An interruption between the two private calls must leave the existing credential unchanged.
+      - Enroll and rotate within one process-admitted Controller call. Interrupted private redemption leaves the existing credential unchanged.
       - Keep exact-link revocation available when ordinary verified work queues.
       - Preserve startup diagnostics.
   - id: OBS-SURFACE-PULL-001
@@ -39,3 +39,11 @@ observations:
       - Keep lifecycle readable independently of output projection.
       - Preserve pure reads, authorized pagination and reconnect without automatic speech.
       - Exercise multiple live STT submissions while TTS runs on the same socket.
+  - id: OBS-SURFACE-SEC-001
+    source: controller_process_and_credential_policy
+    related_scenarios: [SURFACE-SEC-001, SURFACE-SEC-002, SURFACE-SEC-003, SURFACE-SEC-004, SURFACE-SEC-005]
+    summary: Process identity comes from the transport and credential policy survives older writers without trusting runtime capabilities.
+    required_updates:
+      - Preserve legacy IPC compatibility independently of strict new process gates.
+      - Reject pre-policy credentials and consult old binding retirement tombstones.
+      - Keep adapter admission denied until the Owner selects a process policy.
