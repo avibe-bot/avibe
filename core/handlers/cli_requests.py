@@ -466,6 +466,7 @@ async def handle_control_request(
                 if not isinstance(token, str) or not 0 < len(token) <= 8192:
                     raise ValueError('Invalid Agent Run arguments')
             args = _agent_run_arguments(arguments)
+            args.no_reply = False  # Whoever is brought in answers with a letter: the option does nothing here, and its note says so.
     except ValueError as exc:
         return failure("invalid_control_request", str(exc))
     if request.expired:

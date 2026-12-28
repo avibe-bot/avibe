@@ -1346,3 +1346,23 @@ def test_an_old_form_that_still_does_its_work_says_what_to_use(monkeypatch, caps
     said = capsys.readouterr()
     assert json.loads(said.out)["run"] == {"id": "r1", "number": 7} and said.err == (note and note + "\n")
     assert [each["operation"] for each in asked] == ["agent.run"]
+
+
+@pytest.mark.parametrize(("argv", "quiet"), [(["--agent", "worker"], False), (["--agent", "worker", "--no-reply"], False), (["--bot", "reviewer", "--no-reply"], True)])
+def test_whoever_is_brought_in_is_asked_for_a_letter_also_with_no_reply(monkeypatch, argv, quiet):
+    """The note says that this option does nothing for a new Session. It did: the new one was told not to write back."""
+    import asyncio
+
+    from core.control_requests import new_request, result
+    from core.handlers import cli_requests
+
+    taken = []
+
+    async def run(_controller, _request, args, _run_sync):
+        taken.append(args)
+        return result({"ok": True})
+
+    monkeypatch.setattr(cli_requests, "_agent_run", run)
+    arguments = {key: value for key, value in vars(_parse_agent_run([*argv, "--message", "x"])).items() if value is not None}
+    asyncio.run(cli_requests.handle_control_request(object(), new_request("agent.run", arguments).to_payload()))
+    assert [bool(args.no_reply) for args in taken] == [quiet]
