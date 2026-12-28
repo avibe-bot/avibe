@@ -52,8 +52,10 @@ from core.handlers.model_hub.resolver import (
     OPENROUTER_MAX_OUTPUT_TOKENS,
     BackendName,
     CacheTtl,
+    ExactHopInspection,
     ModelHubTurnResolution,
     is_openrouter_source,
+    parse_model_hub_timestamp,
     resolve_model_hub_turn,
     source_after_cooldown_recovery,
     source_eligible_for_backend,
@@ -70,7 +72,7 @@ from core.handlers.model_hub.service import (
 )
 from core.services.settings import load_config_or_default
 from core.handlers.model_hub.turn_gateway import VIBEY_TURN_HEADER, ModelHubTurnGateway
-from core.native_dispatch_phase import mark_prewrite_recovery_required
+from core.native_dispatch_phase import mark_prewrite_input_retired, mark_prewrite_recovery_required
 from storage.rooms import TOPIC_INPUT
 from modules.agents.catalog import display_name_for_backend
 from vibe.codex_config import format_toml_basic_string
@@ -118,6 +120,8 @@ _NATIVE_TERMINALS = {
     "503 server error": "server_error",
 }
 _NATIVE_DELAYS = {"quota_exhausted": 300, "rate_limited": 60, "server_error": 30, "network": 30}
+_OWN_SIGN_IN_ROUNDS = 3
+_OWN_SIGN_IN_RECHECK_SECONDS = 5.0
 
 # Legacy gateway-less Hub launches only. Never search native diagnostics.
 _NATIVE_QUOTA_RE = re.compile(
@@ -654,6 +658,42 @@ def _hold_unrunnable_input(context: Any, error: ModelHubError) -> None:
         hold_refused_input(context)  # Held in a topic means given back there as not sent, after this one try.
 
 
+async def wait_for_own_sign_in(controller: Any, backend: str, requested_model: str, context: Any) -> None:
+    """Hold the Turn while nothing can serve it but a program's own sign-in that cools, for three rounds at most.
+
+    A Hub source is waited for by the gateway, inside the model request; the program's own sign-in has none.
+    As a running Turn it keeps its place, shows the wait, and ends with a Stop, like that one.
+    """
+
+    router = getattr(controller, "model_hub_runtime", None)
+    if backend not in MODEL_HUB_BACKENDS or backend == "vibey" or not isinstance(router, ModelHubRuntimeRouter):
+        return  # Vibey has no sign-in of its own.
+    from core.model_hub_progress import publish_recovery_changed
+
+    turn_id = str((getattr(context, "platform_specific", None) or {}).get("turn_token") or "")
+    started, rounds = router.service.now(), []
+    try:
+        while (hop := await router.cooling_own_sign_in(cast(BackendName, backend), requested_model)) is not None:
+            if hop.retry_at not in rounds:
+                rounds.append(hop.retry_at)
+                if len(rounds) > _OWN_SIGN_IN_ROUNDS:
+                    # The launch says what is wrong, once, and the message goes back to be sent again.
+                    mark_prewrite_input_retired(context, "own_sign_in_cooling", unsent=True)
+                    return
+                router.own_sign_in_waits[turn_id] = {
+                    "request_id": "launch", "phase": "waiting", "started_at": started.isoformat(),
+                    "attempt_count": len(rounds), "source_id": hop.source_id, "reason": hop.reason,
+                    "next_eligible_at": hop.retry_at, "window_end": None,
+                }
+                publish_recovery_changed(controller, turn_id)
+            remaining = (parse_model_hub_timestamp(hop.retry_at) - router.service.now()).total_seconds()
+            # Another source may come back, or be added, before the deadline.
+            await asyncio.sleep(min(max(remaining, 0.05), _OWN_SIGN_IN_RECHECK_SECONDS))
+    finally:
+        if router.own_sign_in_waits.pop(turn_id, None) is not None:
+            publish_recovery_changed(controller, turn_id)
+
+
 def _said_in_a_topic(context: Any) -> bool:
     payload = getattr(context, "platform_specific", None) or {}
     return str(payload.get("delivery_id") or "").startswith(TOPIC_INPUT)
@@ -890,6 +930,8 @@ class ModelHubRuntimeRouter:
                 pass
         self.overlay_path = overlay_path or paths.get_runtime_dir() / "model-hub" / "opencode-overlay.json"
         self._uses_default_native_cli_ready = native_cli_ready is None
+        # Turn id -> the wait it shows (``core.model_hub_progress``).
+        self.own_sign_in_waits: dict[str, dict[str, Any]] = {}
         self.native_cli_ready = native_cli_ready or self._default_native_cli_ready
         self.service.native_source_ready = self._native_source_ready
         self._last_launch: dict[tuple[BackendName, str], ModelHubLaunch] = {}
@@ -1020,6 +1062,19 @@ class ModelHubRuntimeRouter:
                 target_model=first.model_id or requested_model,
             )
         return config, resolution
+
+    async def cooling_own_sign_in(self, backend: BackendName, requested_model: str) -> ExactHopInspection | None:
+        """The program's own sign-in this model waits for, when nothing serves it now and no Hub source heals."""
+
+        try:
+            _, resolution = await self._resolve_turn(self.service.store.load(), backend, requested_model)
+        except Exception:
+            logger.warning("Own sign-in wait is unavailable for %s", backend, exc_info=True)
+            return None  # The launch reads the same settings and says what is wrong with them.
+        cooling = [hop for hop in resolution.self_healing_hops("native_cli") if hop.retry_at]
+        if resolution.channel == "direct" or resolution.source is not None or not cooling:
+            return None
+        return min(cooling, key=lambda hop: parse_model_hub_timestamp(hop.retry_at))
 
     @staticmethod
     def _route_key(launch: ModelHubLaunch) -> tuple[BackendName, str]:

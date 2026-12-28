@@ -526,7 +526,9 @@ class AgentService:
             await self._wait_for_show_checkpoint(request.context)
             from core.agent_model_selection import require_agent_model
             from modules.agents.catalog import AGENT_BACKENDS, is_builtin_backend
-            from modules.agents.model_hub import ModelSupplyRefusal, hold_refused_input, hub_supply_refusal
+            from modules.agents.model_hub import (
+                ModelSupplyRefusal, hold_refused_input, hub_supply_refusal, wait_for_own_sign_in,
+            )
 
             if agent.name in AGENT_BACKENDS:
                 has_subagent_model = request.subagent_model is not None
@@ -557,6 +559,8 @@ class AgentService:
                     request.subagent_model = selected_model
                 else:
                     request.vibe_agent_model = selected_model
+                # Before the adapter takes a lock or a snapshot of the settings: both would be stale after it.
+                await wait_for_own_sign_in(self.controller, agent.name, selected_model, request.context)
             if admitted_adapter is not None:
                 await self.controller.backend_restart_coordinator.admit_configured(agent)
             await agent.handle_message(request)

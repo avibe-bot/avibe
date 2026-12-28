@@ -13,6 +13,9 @@ from vibe.i18n import t
 def recovery_snapshot(controller: Any, turn_id: str | None) -> list[dict]:
     if not isinstance(turn_id, str) or not turn_id.strip():
         return []
+    waits = getattr(getattr(controller, "model_hub_runtime", None), "own_sign_in_waits", None)
+    if isinstance(waits, dict) and (wait := waits.get(turn_id.strip())) is not None:
+        return [dict(wait)]
     gateway = getattr(controller, "model_hub_turn_gateway", None)
     read = getattr(getattr(gateway, "correlation", None), "recovery_snapshot", None)
     if not callable(read):
