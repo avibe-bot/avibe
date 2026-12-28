@@ -225,6 +225,14 @@ describe('「邮件」 in 通讯录', () => {
     expect(document.querySelector('[data-thread-earlier]')).toBeTruthy();
   });
 
+  it('says why there are no letters here, also where a thread was open', async () => {
+    apiFetchMock.mockImplementation(async (path, init) => (path.startsWith('/api/mail/threads') ? answer({ available: false, reason: 'not_paired' }) : serve(path, init)));
+    open('/contacts?view=mail&open=a');
+    const pane = await element('[data-mail-thread-pane]');
+    await waitFor(() => expect(pane.textContent).toContain(i18n.t('letters.mailbox.open.unpaired')));
+    expect(pane.querySelector('[aria-busy="true"]')).toBeNull();
+  });
+
   it('goes on with what he reads when the list finds another row for it', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     desktop.is = true;

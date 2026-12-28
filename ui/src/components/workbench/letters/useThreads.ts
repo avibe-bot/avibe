@@ -202,6 +202,8 @@ export function useThread(letterId: string, { card = false }: { card?: boolean }
     loading: resource.loading,
     loadError: resource.loadError,
     refreshError,
+    /** This Avibe has no letters for him (any more), and why. */
+    reason: resource.reason,
     loadingEarlier: Boolean(thread?.earlier) && wanted > shown && !refreshError,
     earlier: more,
     refresh,

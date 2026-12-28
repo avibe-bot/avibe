@@ -20,7 +20,7 @@ import { sanitizeDisplayText, sanitizeStrangerName, senderReasonKey } from '../f
 import { LetterFiles } from '../LetterFiles';
 import { LetterText } from '../LetterText';
 import { TalkButton } from '../TalkButton';
-import { PartyFace } from './ThreadsPageView';
+import { PartyFace } from './PartyFace';
 import {
   CAME_BACK,
   NOT_GONE,

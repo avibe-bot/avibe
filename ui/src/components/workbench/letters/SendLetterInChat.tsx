@@ -16,7 +16,7 @@ import { useThread } from './useThreads';
 
 const nothing = () => undefined;
 
-export function SendLetterInChat({ letterId, line, readOnly = false }: { letterId: string; line: string; readOnly?: boolean }) {
+export default function SendLetterInChat({ letterId, line, readOnly = false }: { letterId: string; line: string; readOnly?: boolean }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const now = useMinute() * 60_000;

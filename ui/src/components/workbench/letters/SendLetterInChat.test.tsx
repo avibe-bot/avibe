@@ -22,7 +22,7 @@ import type { WorkbenchMessage } from '@/context/ApiContext';
 import { ToastProvider } from '@/context/ToastProvider';
 import { MessageRow } from '@/components/workbench/ChatPage';
 
-import { SendLetterInChat } from './SendLetterInChat';
+import SendLetterInChat from './SendLetterInChat';
 
 const WU = { kind: 'address', id: null, name: null, address: 'wu@other.example', proven: true, known: null };
 const LINE = '歪比想给 wu@other.example 发一封信：照片。等你决定。';

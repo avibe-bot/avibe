@@ -123,7 +123,7 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsLis
   ContactsMailProps & { letterId: string }) {
   const { t } = useTranslation();
   const finePointer = useFinePointer();
-  const { thread: read, gone, loadError, refreshError, loadingEarlier, earlier, look, refresh } = useThread(letterId);
+  const { thread: read, gone, loadError, refreshError, reason, loadingEarlier, earlier, look, refresh } = useThread(letterId);
   const send = useSendDecision(refresh);
   const partner = usePartner(botForHandle, resolveBotName);
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set([letterId]));
@@ -142,10 +142,10 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsLis
             <span>{title}</span>
           </button>
         ) : null}
-        {gone || loadError ? (
+        {gone || loadError || reason ? (
           <div className="flex flex-col gap-3 rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted">
-            <span>{t(gone ? 'contacts.mailFriends.quiet.letter.notFound' : 'contacts.mailFriends.quiet.letter.loadFailed')}</span>
-            {gone ? null : (
+            <span>{t(reason ? UNAVAILABLE[reason] : gone ? 'contacts.mailFriends.quiet.letter.notFound' : 'contacts.mailFriends.quiet.letter.loadFailed')}</span>
+            {gone || reason ? null : (
               <Button type="button" variant="secondary" size="xs" className="self-start" onClick={() => void refresh()}>
                 {t('contacts.mailFriends.quiet.retry')}
               </Button>
