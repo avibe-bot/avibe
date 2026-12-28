@@ -2556,7 +2556,7 @@ def _render_oauth_error_html(
     <style>
       :root {{
         color-scheme: light;
-        font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         background: #f6f7f9;
         color: #172033;
       }}
@@ -2608,7 +2608,7 @@ def _render_oauth_error_html(
            page (vibe/bound_address_notice.py): one look for these static pages. */
         background: #10b981;
         color: #fff;
-        font: 700 15px/44px Inter, ui-sans-serif, system-ui;
+        font: 700 15px/44px ui-sans-serif, system-ui;
         text-decoration: none;
         box-shadow: 0 0 20px -4px rgba(91, 255, 160, 0.6);
       }}
