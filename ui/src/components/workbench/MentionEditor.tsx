@@ -63,6 +63,7 @@ import type { BotAvatar as BotAvatarSpec } from '../../lib/bots';
 import { useBots } from '../../context/BotsContext';
 import { BotAvatar } from '../ui/bot-avatar';
 import { BackendAvatar } from '../visual';
+import { TopicFace } from './topics/TopicFace';
 import type { BackendId } from '../../lib/agentBackends';
 import {
   applyVoiceInsertionWithSnapshot,
@@ -88,7 +89,12 @@ export type BotSearchResult = {
   avatar: BotAvatarSpec | null;
 };
 export type MentionSearchResult = AgentSearchResult | BotSearchResult;
-export type SessionSearchResult = { session_id: string; title?: string | null };
+export type SessionSearchResult = {
+  session_id: string;
+  title?: string | null;
+  partner?: string | null;
+  agent_backend?: string | null;
+};
 
 export interface MentionEditorHandle {
   focus: () => void;
@@ -969,7 +975,7 @@ const MentionMenu = forwardRef<HTMLUListElement, BeautifulMentionsMenuProps>(
       }}
       data-mention-picker
       // Never wider than the screen less its gaps, so the shift above can always fit it.
-      className="absolute left-0 z-50 mb-4 !bottom-full !top-auto max-h-64 min-w-[min(15rem,calc(100vw-1rem))] max-w-[calc(100vw-1rem)] list-none overflow-y-auto overflow-x-hidden rounded-md border border-edge bg-popover p-1 text-text shadow-elevation-2"
+      className="absolute left-0 z-50 mb-4 !bottom-full !top-auto max-h-64 min-w-[min(15rem,calc(100vw-1rem))] max-w-[min(24rem,calc(100vw-1rem))] list-none overflow-y-auto overflow-x-hidden rounded-md border border-edge bg-popover p-1 text-text shadow-elevation-2"
       {...props}
     >
       {children}
@@ -988,6 +994,8 @@ const MentionMenuItem = forwardRef<HTMLLIElement, BeautifulMentionsMenuItemProps
       label: _label,
       sessionId: _sessionId,
       untitled: _untitled,
+      partner: _partner,
+      agentBackend: _agentBackend,
       kind: _kind,
       handle: _handle,
       agentId: _agentId,
@@ -998,6 +1006,7 @@ const MentionMenuItem = forwardRef<HTMLLIElement, BeautifulMentionsMenuItemProps
     ref,
   ) => {
     const { t } = useTranslation();
+    const topicListEnabled = useTopicListEnabled();
     const data = (item.data ?? {}) as Record<string, string | number | boolean | null>;
     const isBot = item.trigger === '@' && data.kind === 'bot';
     // Agents show their backend as a secondary hint; sessions show only the title.
@@ -1017,10 +1026,18 @@ const MentionMenuItem = forwardRef<HTMLLIElement, BeautifulMentionsMenuItemProps
           <MentionBotAvatar handle={String(data.handle ?? '')} name={item.value} inList />
         ) : item.trigger === '@' && data.backend != null ? (
           <BackendAvatar backend={String(data.backend) as BackendId} size={16} className="size-4 shrink-0 text-muted" />
+        ) : item.trigger === '#' && topicListEnabled ? (
+          <TopicFace
+            topic={{
+              partner: typeof data.partner === 'string' && data.partner ? data.partner : null,
+              agent_backend: typeof data.agentBackend === 'string' && data.agentBackend ? data.agentBackend : null,
+            }}
+            size={18}
+          />
         ) : (
           <span className="shrink-0 text-muted">{item.trigger}</span>
         )}
-        <span className="truncate">{item.value}</span>
+        <span className="min-w-0 truncate">{item.value}</span>
         {isBot ? (
           <span className="ml-auto shrink-0 font-mono text-xs text-muted">{t('bots.handle', { handle: String(data.handle ?? '') })}</span>
         ) : secondary ? (
@@ -1156,11 +1173,15 @@ export const MentionEditor = memo(forwardRef<MentionEditorHandle, MentionEditorP
           const sessions = await onSearchSessionsRef.current(query);
           return sessions.map((s): BeautifulMentionsItem => {
             const title = s.title?.trim() ?? '';
-            if (title) return { value: title, sessionId: s.session_id };
+            const face = {
+              partner: s.partner ?? null,
+              agentBackend: s.agent_backend ?? null,
+            };
+            if (title) return { value: title, sessionId: s.session_id, ...face };
             if (topicListEnabledRef.current) {
-              return { value: tRef.current('workbench.untitledSession'), sessionId: s.session_id, untitled: true };
+              return { value: tRef.current('workbench.untitledSession'), sessionId: s.session_id, untitled: true, ...face };
             }
-            return { value: s.session_id, sessionId: s.session_id };
+            return { value: s.session_id, sessionId: s.session_id, ...face };
           });
         }
         return [];
