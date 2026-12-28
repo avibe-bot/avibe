@@ -117,6 +117,7 @@ class _Chat:
         over = time.time()
         time.sleep(QUIET_SECONDS)  # A second sentence or a late repeat still counts.
         requests = [row for row in self.requests()[asked:] if not row["title"]]
+        assert {row["backend"] for row in requests} <= {self.program.backend}, requests
         rows = self._new_rows(seen)
         return {
             "rows": [(row["type"], row["text"]) for row in rows],
@@ -164,6 +165,8 @@ def test_a_refused_key_is_said_once_and_soon_and_the_chat_goes_on(
 
         _ok(app.client.put(f"/api/models/sources/{chat.source['id']}/credential", {"key": RIGHT_KEY}))
         put_right = say("put_right")
+        if program.backend == "opencode":  # Its title request must be told apart, or it would count as a repeat.
+            assert any(row["title"] for row in chat.requests()), chat.requests()
 
         for act in (found_out, known):
             assert act["rows"] == [("notify", (
