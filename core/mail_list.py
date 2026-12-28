@@ -11,7 +11,9 @@ from sqlalchemy import and_, func, or_, select, tuple_
 
 from core import mail, mail_fetch, mail_files, mail_friend_settings as settings, mail_names, mail_own, mail_people, mail_quiet
 from core.mail import MailError
-from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_outbox as outbox
+from storage.models import (
+    mail_friend_work as work, mail_friends as friends, mail_known as known, mail_letters as letters, mail_outbox as outbox, mail_peer_refs as refs,
+)
 
 PAGE = 30
 WORDS = 8
@@ -53,6 +55,9 @@ def _sources(scope, box, whose, bot, strangers, name=None):
             query = mail_people.everybody(scope, c.date, c.id)
             query = query.where(work.c.slot == who) if who else query
             yield True, query.where(c.to_bot == bot) if bot else query
+        if not whose and strangers:
+            for route, side in (("incoming", c.to_bot), ("outgoing", c.from_bot)):
+                yield True, settings._abroad(scope, route, c.date, c.id).where(side == bot if bot else side != "")
     if box != "all" or not whose and strangers:
         query = mail_quiet._current(scope, c.date, c.id, box=mail_quiet._JUNK if box == "junk" else mail_quiet._STRANGERS)
         if whose:
@@ -66,10 +71,13 @@ def _with(at, bot):
 
 
 def _correspondents(conn, scope, bot, before):
-    """Everybody with a card who had a letter by then, whose last one is newest first. One question for all of them."""
+    """Everybody with a card who had a letter by then, and every Avibe that a partner here writes with though it is no friend,
+    whose last one is newest first. One question for all of them."""
     people, shut = (set(map(mail_people.person, conn.scalars(select(work.c.slot).filter_by(**scope, kind=kind)))) for kind in (mail_people.KIND, "blocked"))
     ids = {*people - shut, *conn.scalars(select(friends.c.instance_id).where(
-        *_of(friends, scope), friends.c.blocked_at.is_(None), _live(friends.c)))}
+        *_of(friends, scope), friends.c.blocked_at.is_(None), _live(friends.c))), *conn.scalars(select(known.c.who).filter_by(**scope).distinct()),
+        *(who.split("#")[0] for who in conn.scalars(select(refs.c.peer_instance_id).filter_by(**scope).where(
+            refs.c.peer_instance_id.contains("#")).distinct()))}
     who, c = func.json_each(json.dumps(sorted(ids))).table_valued("value").c.value, letters.c
     last = select(c.date).where(c.peer_instance_id == who, *([c.date <= before[0]] if before else []), *_with(c, bot)).order_by(
         c.date.desc(), c.id.desc()).limit(1).scalar_subquery()
@@ -144,6 +152,7 @@ def page(conn, book, names, *, box="all", card=None, bot=None, before=None, like
     # Whole letters are read for one page only. The names stand beside them as in the two boxes.
     query = select(c.id, c.date, c.route, c.from_addr, c.to_addr, c.from_bot, c.to_bot, c.subject, func.substr(c.body, 1, 600).label("body"),
                    c.read_at, c.quiet, c.stranger, c.outside, o.state, o.reason, o.attempted_at, o.accepted_at, f.nickname, f.display_name,
+                   select(refs.c.row_id).where(refs.c.row_id == c.id, refs.c.peer_instance_id.contains("#")).exists().label("abroad"), o.stranger.label("to_stranger"),
                    f.entry_id, f.blocked_at, p.id.label("person_id"), p.payload_json.label("contact"), b.id.label("block_id")).select_from(letters).outerjoin(
         outbox, o.row_id == c.id).outerjoin(
         friends, (f.instance_id == c.peer_instance_id) & (f.backend_origin == scope["backend_origin"])
@@ -192,10 +201,13 @@ def _row(row, names, his) -> dict:
         partner = settings._bot(names, row.from_bot)
     else:
         who, partner = mail_quiet._sender(row), mail_quiet._receiver(row, names)
-    if row.entry_id in his and not row.stranger:
+    abroad = place == "letters" and not facts and (row.to_stranger if mine else row.abroad)
+    if row.entry_id in his and not row.stranger and not abroad:
         who["name"], who["own"] = his[row.entry_id].get(who["address"].split("@")[0]), True
     # Only a letter that counts as his is shown under his card. Whoever merely uses the address of somebody known is an address.
-    if place == "letters":
+    if abroad:  # Its address alone: whatever name it had, nobody here has agreed to it.
+        who.update(kind="stranger", id=None, name=None)
+    elif place == "letters":
         who["kind"], who["id"] = ("person", row.person_id) if facts else ("friend", row.entry_id)
     else:
         who["kind"] = "address" if facts else "friend" if row.entry_id and not row.stranger else "stranger"
@@ -207,4 +219,4 @@ def _row(row, names, his) -> dict:
             who["known"], who["name"] = who["name"], None
     return dict(id=row.id, at=row.date, mine=mine, box=place, who=who, partner=partner, title=row.subject,
                 first=" ".join(row.body.split())[:_FIRST], files=len(facts["files"]) + len(facts.get("later", {}).get("files", ())) if facts else 0, read=bool(row.read_at),
-                **(settings.sent_state(row) if mine else dict(state=None, reason=row.quiet or row.stranger, uncertain=False)))
+                **(settings.sent_state(row, stranger=abroad) if mine else dict(state=None, reason=row.quiet or row.stranger, uncertain=False)))

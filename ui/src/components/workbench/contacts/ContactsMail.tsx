@@ -48,7 +48,8 @@ const UNAVAILABLE = {
 
 const opened = (row: ListedLetter): OpenLetter | null => {
   if (row.box !== 'letters') return { box: row.box, id: row.id };
-  return row.who.id && row.partner.bot ? { box: 'letters', id: row.id, card: row.who.id, bot: row.partner.bot } : null;
+  // An Avibe that is no friend has no card: there the letter itself names its correspondence.
+  return row.partner.bot ? { box: 'letters', id: row.id, card: row.who.id ?? row.id, bot: row.partner.bot } : null;
 };
 
 /** Mount one per tab and narrowing (`key`). */

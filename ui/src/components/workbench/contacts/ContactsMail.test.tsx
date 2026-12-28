@@ -207,6 +207,16 @@ describe('「邮件」 in 通讯录', () => {
     expect(document.querySelectorAll('[data-letter]')).toHaveLength(1);
   });
 
+  it('opens a letter to an Avibe that is no friend by the letter itself, for there is no card', async () => {
+    state.pages['box=all'] = { letters: [row('w', { mine: true, state: 'left', who: { kind: 'stranger', id: null, name: null, address: 'qa@harbor' } })], next: null };
+    open('/contacts?view=mail');
+    const line = await letterRow('w');
+    expect(line.textContent).toContain('qa@harbor');
+    expect(line.querySelector('[data-letter-state]')).toBeNull();
+    fireEvent.click(line);
+    expect(where()).toBe('/contacts?view=mail&of=w&by=release&read=w');
+  });
+
   it('never begins again while a page is on its way, and says that it is', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const second = `box=all&before=${encodeURIComponent('2026|a')}`;

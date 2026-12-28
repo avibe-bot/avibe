@@ -11136,6 +11136,8 @@
       },
       "listLoadFailed": "暂时读不到好友名单，稍后再试。",
       "exchanged": {
+        "fromStranger": "不是好友。确实是 {{avibe}} 这台 Avibe 发出的；是谁写的，没有人担保。",
+        "left": "放在 avibe.bot 了。对方不是好友，收没收到不会告诉你。",
         "fromFriend": "你的好友 · 地址经过验证。",
         "waiting": "还没寄出。",
         "uncertain": "还不知道有没有寄到。",

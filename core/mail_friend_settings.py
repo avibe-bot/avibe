@@ -108,11 +108,22 @@ def _between(scope, route, *columns):
     """Letters of this pairing in one direction. A reset takes the binding off
     the rows and keeps the history, so no later pairing or owner calls it a
     friend's, even when the same number returns. Quiet ones have their own page, and
-    so has what it wrote as a stranger, under a key that is not the friend's."""
+    so has what it wrote as a stranger, under a key that is not the friend's, also after it was let through (`_abroad`)."""
     c = mail_letters.c
     seal = mail_peer_refs if route == "incoming" else mail_outbox
+    where = (c.stranger.is_(None), ~seal.c.peer_instance_id.contains("#")) if route == "incoming" else (seal.c.stranger.is_(None),)
     return select(*columns).join(seal, seal.c.row_id == c.id).where(
-        c.route == route, c.quiet.is_(None), (c if route == "incoming" else mail_outbox.c).stranger.is_(None), *(seal.c[k] == v for k, v in scope.items()))
+        c.route == route, c.quiet.is_(None), *where, *(seal.c[k] == v for k, v in scope.items()))
+
+
+def _abroad(scope, route, *columns):
+    """What a partner wrote to an Avibe that is no friend, and what came back or was let through by him. It is in no box, for
+    whoever was written to is known; and it is under no card, for nobody made a friend of it."""
+    c = mail_letters.c
+    seal = mail_peer_refs if route == "incoming" else mail_outbox
+    where = (c.stranger.is_(None), c.outside.is_(None), seal.c.peer_instance_id.contains("#")) if route == "incoming" else (seal.c.stranger.is_(True),)
+    return select(*columns).join(seal, seal.c.row_id == c.id).where(
+        c.route == route, c.quiet.is_(None), *where, *(seal.c[k] == v for k, v in scope.items()))
 
 
 def _history(conn, book, names):
@@ -150,9 +161,11 @@ def _dealings(conn, book, names, instances) -> dict:
     return result
 
 
-def sent_state(row) -> dict:
+def sent_state(row, *, stranger=False) -> dict:
     """What is known about a letter of ours, as its page and its row in the list say it."""
     state, reason = row.state or "unknown", row.reason
+    if stranger and state == "accepted":
+        return dict(state="left", reason=None, uncertain=False)  # Whether it came is never told, so no day ends the waiting.
     if state == "accepted" and row.accepted_at and row.accepted_at <= (mail._now() - timedelta(days=14)).isoformat():
         state, reason = "failed", "expired"  # Gone from avibe.bot, also before the exchange has swept it.
     return dict(state=state, reason=reason, uncertain=bool(state == "waiting" and row.attempted_at))
@@ -163,11 +176,17 @@ def letter(conn, book: Friends, uid: str, bot: str, at: str | None) -> dict:
 
     For the owner, read only: the partner's own read state never changes, and
     the letters are the ones that ``_history`` counts on the friend's card.
+    With an Avibe that is no friend there is no card: ``uid`` is the letter's own.
     """
     c, o = mail_letters.c, mail_outbox.c
     friend = conn.execute(select(friends).filter_by(**book.scope, entry_id=uid)).first()
     contact = None if friend else mail_people.find(conn, book.scope, uid)
-    if not contact and (not friend or friend.blocked_at or friend.state not in ("friend", "stopped")):
+    abroad = None if friend or contact or not mail_names.strangers_released(conn) else next(filter(None, (
+        conn.scalar(_abroad(book.scope, route, c.peer_instance_id).where(c.id == uid, side == bot))
+        for route, side in (("incoming", c.to_bot), ("outgoing", c.from_bot)))), None)
+    if abroad:
+        at = at or uid
+    elif not contact and (not friend or friend.blocked_at or friend.state not in ("friend", "stopped")):
         raise MailError("changed")
     data = json.loads(contact.payload_json) if contact else {}
 
@@ -177,7 +196,7 @@ def letter(conn, book: Friends, uid: str, bot: str, at: str | None) -> dict:
             return
         # One index per direction. A single OR over both would sort the whole box.
         for route, side in (("incoming", c.to_bot), ("outgoing", c.from_bot)):
-            yield _between(book.scope, route, *columns).where(side == bot, c.peer_instance_id == friend.instance_id)
+            yield (_abroad if abroad else _between)(book.scope, route, *columns).where(side == bot, c.peer_instance_id == (abroad or friend.instance_id))
 
     def newest(*where):
         rows = [conn.execute(query.where(*where).order_by(c.date.desc(), c.id.desc()).limit(1)).first()
@@ -198,7 +217,9 @@ def letter(conn, book: Friends, uid: str, bot: str, at: str | None) -> dict:
                                o.accepted_at).outerjoin(mail_outbox, o.row_id == c.id).where(c.id == row.id)).one()
     mine = full.route == "outgoing"
     address = (full.to_addr if mine else full.from_addr).removesuffix(mail._SUFFIX)
-    if contact:
+    if abroad:
+        name = None
+    elif contact:
         name = data.get("nickname") or data.get("name")
     elif friend.added_by == mail_own.OWN:
         name = mail_own.called(conn, book.scope)[friend.entry_id].get(address.split("@")[0])
@@ -206,8 +227,8 @@ def letter(conn, book: Friends, uid: str, bot: str, at: str | None) -> dict:
         name = friend.nickname or friend.display_name
     return dict(id=row.id, mine=mine, partner=_bot(_partners(conn), bot), friend=dict(address=address, name=name),
                 address=full.from_addr.removesuffix(mail._SUFFIX), at=row.date, subject=full.subject, text=full.body,
-                **(sent_state(full) if mine else dict(state=None, reason=None, uncertain=False)),
-                older=older.id if older else None, more=more,
+                **(sent_state(full, stranger=bool(abroad)) if mine else dict(state=None, reason=None, uncertain=False)),
+                older=older.id if older else None, more=more, **(dict(stranger=True) if abroad else {}),
                 **(dict(proof=json.loads(full.outside)["proof"], **mail_quiet._facts(conn, full)) if full.outside else {}))
 
 
