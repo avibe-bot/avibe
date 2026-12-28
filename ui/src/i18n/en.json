@@ -11297,6 +11297,7 @@
     "loadError": "Couldn't load to-dos.",
     "keepLoadError": "Couldn't load saved items.",
     "saveFailed": "Couldn't update the to-do.",
+    "answerFailed": "Couldn't save your answer.",
     "keepSaveFailed": "Couldn't update Saved.",
     "topicEnded": "This topic has ended.",
     "endTopic": "End this topic?",
@@ -11304,8 +11305,8 @@
     "end": "End it",
     "stay": "Not yet",
     "ended": "Ended",
-    "stays": "Not yet",
-    "endings_one": "{{count}} topic can end",
-    "endings_other": "{{count}} topics can end"
+    "stays": "Kept open",
+    "endings_one": "{{count}} topic ready to end",
+    "endings_other": "{{count}} topics ready to end"
   }
 }

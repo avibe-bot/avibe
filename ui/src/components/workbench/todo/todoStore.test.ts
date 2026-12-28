@@ -560,4 +560,36 @@ describe('TodoStore', () => {
     expect(answerEndTopic).toHaveBeenCalledWith('top_end', 'm_end_1', 'Not yet');
     expect(store.getSnapshot().todos).toHaveLength(0);
   });
+
+  it('retries discarded initial GET after a failed answerEnding so loading never stalls', async () => {
+    const firstGet = deferred<TodosResult>();
+    const retryGet = deferred<TodosResult>();
+    const failAnswer = deferred<{ outcome: 'accepted'; choice: string }>();
+    const getTodos = vi
+      .fn<() => Promise<TodosResult>>()
+      .mockReturnValueOnce(firstGet.promise)
+      .mockReturnValueOnce(retryGet.promise);
+    const answerEndTopic = vi.fn(() => failAnswer.promise);
+    const onEndingError = vi.fn();
+    const store = new TodoStore(createMockApi({ getTodos, answerEndTopic }), { onEndingError });
+
+    const pGet = store.refreshTodos();
+    const pAns = store.answerEnding({ sessionId: 'top_end', messageId: 'm_end_1', answer: 'stay', choice: 'Not yet' });
+    await vi.waitFor(() => expect(answerEndTopic).toHaveBeenCalledTimes(1));
+
+    // Initial GET resolves while answerEnding is in flight -> discarded.
+    firstGet.resolve({ todos: [makeTodo({ id: 'm_srv:0', line: 'Waiting' })], struck_today: [], server_time: '' });
+    await pGet;
+    expect(store.getSnapshot().todosLoadedOnce).toBe(false);
+
+    // answerEnding fails -> store notifies onEndingError AND schedules retry GET.
+    failAnswer.reject(new Error('network_error'));
+    expect(await pAns).toBeNull();
+    expect(onEndingError).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(getTodos).toHaveBeenCalledTimes(2));
+
+    retryGet.resolve({ todos: [makeTodo({ id: 'm_srv:0', line: 'Waiting' })], struck_today: [], server_time: '' });
+    await vi.waitFor(() => expect(store.getSnapshot().todosLoadedOnce).toBe(true));
+    expect(store.getSnapshot().todos.map((t) => t.id)).toEqual(['m_srv:0']);
+  });
 });

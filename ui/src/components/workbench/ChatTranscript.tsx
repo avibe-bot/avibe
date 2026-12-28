@@ -1065,6 +1065,7 @@ export const Transcript = memo(function Transcript({
           onRefreshMessages={onRefreshMessages}
           onOpenLocalFile={openLocalFile}
           readOnly={readOnly}
+          endTopicReadOnly={Boolean(readOnly || sessionReadOnlyReason(session) !== null)}
           highlighted={message.id === highlightedId}
           findQuery={
             find?.query?.trim() && find.matchedMessageIds.has(message.id) ? find.query : undefined

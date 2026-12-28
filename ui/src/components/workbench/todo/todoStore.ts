@@ -59,6 +59,7 @@ export interface AnswerEndingInput {
 
 export interface TodoStoreHooks {
   onTodoError?: (error: unknown) => void;
+  onEndingError?: (error: unknown) => void;
   onKeepError?: (error: unknown, keepId?: string) => void;
   now?: () => string;
 }
@@ -731,8 +732,15 @@ export class TodoStore {
       this.todoQueues.delete(queueKey);
       this.recompute();
       if (failedError) {
-        this.hooks.onTodoError?.(failedError);
+        if (this.hooks.onEndingError) this.hooks.onEndingError(failedError);
+        else this.hooks.onTodoError?.(failedError);
         resolved = null;
+        const shouldReconcile =
+          (failedError instanceof ApiError && failedError.status === 409)
+          || (this.todoQueues.size === 0 && (this.todosReadDiscarded || (!this.todosLoadedOnce && this.todosStatus === 'loading')));
+        if (shouldReconcile) {
+          this.scheduleTodosRefresh(0);
+        }
       } else if (this.todoQueues.size === 0) {
         this.scheduleTodosRefresh(0);
       }

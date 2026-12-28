@@ -1133,4 +1133,85 @@ describe('TodosProvider live SSE and Undo toast', () => {
     fireEvent.click(document.querySelector('[data-kept-unkeep]')!);
     await screen.findByText(en.chat.react.changed);
   });
+
+  it('moves keyboard focus cleanly when answering a topic ending from the row menu or the endings fold (2 -> 1 promotion)', async () => {
+    const p1 = sampleTodo({
+      id: 'e1:0',
+      message_id: 'e1',
+      session_id: 'top_e1',
+      kind: 'ending',
+      topic: 'First ending',
+      line: 'End this topic?',
+      note: 'All merged.',
+    });
+    const p2 = sampleTodo({
+      id: 'e2:0',
+      message_id: 'e2',
+      session_id: 'top_e2',
+      kind: 'ending',
+      topic: 'Second ending',
+      line: 'End this topic?',
+      note: 'Docs updated.',
+    });
+    const waiting = sampleTodo({ id: 'w1:0', line: 'Still waiting' });
+    let serverTodos = [waiting, p1, p2];
+    const store = new TodoStore({
+      getTodos: async () => ({ todos: serverTodos, struck_today: [], server_time: '' }),
+      putMessageTodo: async () => ({ todo: null, changed: true }),
+      getKeeps: async () => ({ keeps: [] }),
+      putMessageKeep: async () => ({ kept: false }),
+      answerEndTopic: async (sid, _mid, choice) => {
+        serverTodos = serverTodos.filter((each) => each.session_id !== sid);
+        return { outcome: 'accepted', choice };
+      },
+      getSessionMessages: async (_sid, _p) => ({
+        messages: [
+          {
+            id: 'e1',
+            content: { quick_replies: ['End it', 'Not yet'], end_topic: { why: 'All merged.' } },
+          } as never,
+          {
+            id: 'e2',
+            content: { quick_replies: ['End it', 'Not yet'], end_topic: { why: 'Docs updated.' } },
+          } as never,
+        ],
+      }),
+    });
+    store.seed({ todos: serverTodos, todosStatus: 'loaded', todosLoadedOnce: true });
+
+    render(
+      <I18nextProvider i18n={makeI18n('en')}>
+        <MemoryRouter initialEntries={['/inbox']}>
+          <BotsContext.Provider value={botsState}>
+            <TodosContext.Provider value={contextFor(store)}>
+              <TodoTab finePointer />
+            </TodosContext.Provider>
+          </BotsContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    // 1. Expand the "2 topics ready to end" fold and answer e1 via keyboard ("Not yet" in row menu).
+    const foldBtn = screen.getByRole('button', { name: /2 topics ready to end/ });
+    fireEvent.click(foldBtn);
+    const e1Menu = document.querySelector<HTMLButtonElement>('[data-todo="e1:0"] [data-todo-menu]')!;
+    fireEvent.click(e1Menu, { detail: 0 });
+    await waitFor(() => expect(document.querySelector('[data-todo-ending-choice="stay"]')).toBeTruthy());
+    fireEvent.click(document.querySelector('[data-todo-ending-choice="stay"]')!, { detail: 0 });
+
+    // Going from 2 proposals to 1 promotes e2 into the main list; focus must land on e2's link.
+    await waitFor(() => {
+      expect(document.activeElement).toBe(document.querySelector('[data-todo="e2:0"] a[href]'));
+    });
+
+    // 2. Answer the single remaining ending row e2 from its menu ("End it") via keyboard -> focus moves to w1.
+    const e2Menu = document.querySelector<HTMLButtonElement>('[data-todo="e2:0"] [data-todo-menu]')!;
+    fireEvent.click(e2Menu, { detail: 0 });
+    const endChoice = await screen.findByRole('button', { name: 'End it' });
+    fireEvent.click(endChoice, { detail: 0 });
+
+    await waitFor(() => {
+      expect(document.activeElement).toBe(document.querySelector('[data-todo="w1:0"] a[href]'));
+    });
+  });
 });

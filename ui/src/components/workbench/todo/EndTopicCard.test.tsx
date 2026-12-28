@@ -393,4 +393,80 @@ describe('EndTopicCard and endTopic helpers', () => {
     expect(screen.queryByText('待办没有保存。')).toBeNull();
     expect(screen.queryByText('话题已经结束了。')).toBeNull();
   });
+
+  it('focuses the decided status after keyboard stay, restores button focus with answerFailed toast on error, and disables buttons when readOnly', async () => {
+    // 1. readOnly (e.g. topic ended from menu): open card disables both buttons.
+    const msg = makeEndMessage({
+      content: { quick_replies: ['End it', 'Not yet'], end_topic: { why: 'All checks passed.' } },
+    });
+    const endTopic = parseEndTopicContent(msg.content)!;
+    const ro = render(
+      <I18nextProvider i18n={makeI18n('en')}>
+        <MemoryRouter initialEntries={['/chat/top_1']}>
+          <EndTopicCard message={msg} endTopic={endTopic} readOnly />
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+    expect(document.querySelector<HTMLButtonElement>('[data-end-topic="end"]')?.disabled).toBe(true);
+    expect(document.querySelector<HTMLButtonElement>('[data-end-topic="stay"]')?.disabled).toBe(true);
+    ro.unmount();
+
+    // 2. Keyboard press on Not yet -> focuses status ("Kept open"); if request fails, shows "Couldn't save your answer."
+    // and returns focus to the Not yet button.
+    let rejectAnswer!: (err: Error) => void;
+    const answerEndTopic = vi
+      .fn<() => Promise<{ outcome: 'accepted'; choice: string }>>()
+      .mockImplementationOnce(() => new Promise((_res, rej) => { rejectAnswer = rej; }))
+      .mockResolvedValueOnce({ outcome: 'accepted', choice: 'Not yet' });
+    const mockApi = {
+      getTodos: vi.fn(async () => ({ todos: [], struck_today: [], server_time: '2026-12-28T12:00:00.000Z' })),
+      putMessageTodo: vi.fn(async () => ({ todo: null, changed: false })),
+      getKeeps: vi.fn(async () => ({ keeps: [] })),
+      putMessageKeep: vi.fn(async () => ({ kept: false })),
+      answerEndTopic,
+      restoreSession: vi.fn(),
+      getSessionMessages: vi.fn(async () => ({ messages: [] })),
+      connectWorkbenchEvents: vi.fn(() => () => {}),
+    } as unknown as ApiContextType;
+
+    render(
+      <I18nextProvider i18n={makeI18n('en')}>
+        <MemoryRouter initialEntries={['/chat/top_1']}>
+          <ToastProvider>
+            <ApiContext.Provider value={mockApi}>
+              <InstanceAuthorizationContext.Provider
+                value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+              >
+                <TodosProvider>
+                  <EndTopicCard message={msg} endTopic={endTopic} readOnly={false} />
+                </TodosProvider>
+              </InstanceAuthorizationContext.Provider>
+            </ApiContext.Provider>
+          </ToastProvider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    const stayBtn = document.querySelector<HTMLButtonElement>('[data-end-topic="stay"]')!;
+    stayBtn.focus();
+    fireEvent.click(stayBtn, { detail: 0 });
+    await waitFor(() => {
+      const status = document.querySelector('[data-end-topic-answer="stay"]');
+      expect(status?.textContent).toContain('Kept open');
+      expect(document.activeElement).toBe(status);
+    });
+
+    // Request rejects -> shows answerFailed copy (NOT todo.saveFailed) and restores focus to stay button.
+    rejectAnswer(new Error('500'));
+    await screen.findByText("Couldn't save your answer.");
+    expect(screen.queryByText("Couldn't update the to-do.")).toBeNull();
+    await waitFor(() => {
+      expect(document.activeElement).toBe(document.querySelector('[data-end-topic="stay"]'));
+    });
+
+    // Retry with keyboard -> settles on status and keeps focus there.
+    fireEvent.click(document.querySelector('[data-end-topic="stay"]')!, { detail: 0 });
+    await waitFor(() => expect(answerEndTopic).toHaveBeenCalledTimes(2));
+    expect(document.activeElement).toBe(document.querySelector('[data-end-topic-answer="stay"]'));
+  });
 });
