@@ -138,6 +138,12 @@ export function TodosProvider({ children }: { children: ReactNode }) {
         // Project archive/restore hides or brings back its topics' to-dos.
         if (canManageRef.current) store.scheduleTodosRefresh(COALESCED_REFRESH_MS);
       },
+      onBotsChanged: ({ order_only }) => {
+        // Bot removal/re-addition hides or restores its rooms in both lists.
+        if (order_only) return;
+        if (canManageRef.current) store.scheduleTodosRefresh(COALESCED_REFRESH_MS);
+        if (canReadRef.current) store.scheduleKeepsRefresh(COALESCED_REFRESH_MS);
+      },
       onAuthorizationChanged: () => {
         store.resetForAuthorizationChange();
         if (canManageRef.current) void store.refreshTodos();
