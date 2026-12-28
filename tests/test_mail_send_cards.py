@@ -487,3 +487,27 @@ def test_the_service_knows_with_which_message_the_turn_began(monkeypatch):
     cli._mail_operation(Namespace(), SimpleNamespace(caller_env=CallerContext(session_id="ses_bob", message_id="M1").to_env(), stores=stores))
     cli._mail_operation(Namespace(), SimpleNamespace(caller_env=CallerContext(session_id="ses_bob").to_env(), stores=stores))
     assert heard == [("ses_bob", "M1", {}), ("ses_bob", None, {})]  # Beside the arguments: some commands take exactly theirs.
+
+
+@pytest.mark.parametrize("days", [0, 20])
+def test_a_report_that_avibe_bot_knows_already_holds_the_next_mail(out, cards, days):
+    """This Avibe asks for what became of its mails only now and then, and after a fortnight not at all. So it asks before each mail
+    that nobody has pressed Send for, however shortly after the last look: else this one would leave for his Contacts unseen."""
+    out.send("The first."), out.later(days * 86400)
+    out.relay.becomes(out.relay.amazon[0]["letter_id"], "complained")
+    out.relay.ask_until = (out.relay.now + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    out.send("The second.")
+    assert len(out.relay.amazon) == 1 and out.standing()[:2] == ("waiting", "asks_complained") and len(cards) == 1
+    asked = out.relay.calls["outside/outcomes"]
+    _ask(out, cards[0][1])
+    assert [call["text"] for call in out.relay.amazon] == ["The first.", "The second."] and out.relay.calls["outside/outcomes"] <= asked + 1  # He has seen it.
+
+
+def test_without_that_answer_a_mail_nobody_has_seen_waits(out, cards):
+    out.send("The first."), out.relay.advance(600)
+    out.relay.losses["outside/outcomes"] = "before"
+    out.send("The second.")
+    assert len(out.relay.amazon) == 1 and out.standing()[:3] == ("waiting", None, False)
+    out.relay.losses.pop("outside/outcomes", None)
+    out.later(3600)
+    assert [call["text"] for call in out.relay.amazon] == ["The first.", "The second."] and not cards
