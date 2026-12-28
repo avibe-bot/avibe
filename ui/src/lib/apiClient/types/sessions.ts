@@ -251,6 +251,8 @@ export type WorkbenchEventHandlers = {
     unread_by_session?: Record<string, number>;
     /** Server-classified category for every unread Session (including partner topics). */
     category_by_session?: Record<string, InboxCategory>;
+    /** Sessions explicitly marked unread by the reader. */
+    marked_unread?: string[];
     /** With the topic list on: the place of every unread chat of that list. */
     unread_projects?: Record<string, string | null>;
   }) => void;
@@ -400,6 +402,7 @@ export type WorkbenchMessage = {
   /** On an `unconfirmed` row: the server refused it for certain, so it did not go out. In a partner's topic,
    *  on his own message: he stopped before the partner had it, and it never goes by itself. */
   unsent?: boolean;
+  unsent_reason?: string | null;
   /** Why, on an `unsent` row, in the reader's language, where a person can do something about it. */
   error?: { message?: string } | null;
   text: string;
@@ -597,6 +600,8 @@ export type InboxFeedResult = {
   unread_by_session: Record<string, number>;
   /** Server-classified category for every unread Session (including partner topics). */
   category_by_session?: Record<string, InboxCategory>;
+  /** Sessions explicitly marked unread by the reader. */
+  marked_unread?: string[];
   /** The chats whose eyes stand, and since when (`lib/seenChats`). */
   seen_by_session?: Record<string, string>;
   /** The emojis in this person's menu (`lib/atHand`). */

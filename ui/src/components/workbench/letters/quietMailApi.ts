@@ -131,7 +131,7 @@ export function parseQuietPartnerRef(raw: unknown): QuietPartnerRef | null {
   return bot ? { bot, name: name ?? bot } : null;
 }
 
-function parseReason(raw: unknown): QuietSenderReason | null {
+export function parseQuietReason(raw: unknown): QuietSenderReason | null {
   return [...QUIET_REASONS.quiet, ...QUIET_REASONS.strangers].find((reason) => reason === raw) ?? null;
 }
 
@@ -146,7 +146,7 @@ export function parseQuietSender(raw: unknown): QuietSender | null {
   const address = nonEmptyStr(raw.address);
   const newest = nonEmptyStr(raw.newest);
   const letters = wholeNonNegInt(raw.letters);
-  const reason = parseReason(raw.reason);
+  const reason = parseQuietReason(raw.reason);
   // Unknown reason is drawn as nothing (`pages-api.md` top rule).
   if (!id || !avibe || !address || !newest || letters === null || letters <= 0 || !reason) {
     return null;
@@ -196,7 +196,7 @@ export function parseQuietLetter(raw: unknown): QuietLetter | null {
   const to = parseQuietPartnerRef(raw.to);
   const more = wholeNonNegInt(raw.more);
   const goneOn = nonEmptyStr(raw.gone_on);
-  const reason = parseReason(raw.reason);
+  const reason = parseQuietReason(raw.reason);
   if (!id || !address || !to || more === null || !goneOn || !reason) return null;
   const outside = parseOutside(raw.outside);
   return {

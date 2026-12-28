@@ -17,7 +17,10 @@ from collections import defaultdict, deque
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
+
+if TYPE_CHECKING:
+    from modules.im import MessageContext
 
 from core.inbox_events import publish_runtime_activity
 from core.message_output import MessageOutput
@@ -55,6 +58,8 @@ class SessionActivity:
     started_at: str = field(default_factory=_now_iso)
     updated_at: str = field(default_factory=_now_iso)
     completed_at: str | None = None
+    # Live delivery only. Restart recovery resolves the persisted delivery key.
+    delivery_origin: MessageContext | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1193,6 +1198,7 @@ class SessionActivityRegistry:
         turn_id: str | None = None,
         run_ids: list[str] | tuple[str, ...] = (),
         delivery_key_external: str | None = None,
+        delivery_origin: MessageContext | None = None,
         phase_id: str | None = None,
         detached: bool,
         began_in: str | None = None,
@@ -1266,6 +1272,7 @@ class SessionActivityRegistry:
             return replace(
                 activity,
                 detached_from_run=False,
+                delivery_origin=delivery_origin,
                 turn_id=normalized_turn_id,
                 run_id=normalized_run_ids[0] if normalized_run_ids else None,
                 metadata=metadata,

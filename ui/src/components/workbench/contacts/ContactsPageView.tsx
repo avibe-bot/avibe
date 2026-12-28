@@ -4,7 +4,7 @@
 // ui/design: abilities/contacts/book
 import { useEffect, useRef, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Ban, BookUser } from 'lucide-react';
+import { Ban, BookUser, Mail, UserPlus } from 'lucide-react';
 import clsx from 'clsx';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
@@ -53,6 +53,10 @@ export interface ContactsPageViewProps {
   listError?: string | null;
   /** Bottom "定时和等待" row, or `null` when the reader may not read waits. */
   waitsRow: WaitsRowModel | null;
+  /** 「邮件」, the one door to every letter, on top of the page before the people (under 好友申请 when there is
+   *  one). Given, the two rows at the bottom are not drawn.
+   *  It shows no number: a count beside 「邮件」 would read as new letters, and nothing here knows what is new. */
+  mailRow?: ContactsPageViewProps['quietRow'];
   /** Bottom 「陌生人的来信」 row, where this Avibe takes strangers' letters. */
   strangersRow?: ContactsPageViewProps['quietRow'];
   /** Bottom 「垃圾箱」 row (owner with `letters` on and open mailbox or letters in it). */
@@ -91,6 +95,7 @@ export function ContactsPageView({
   partnersLoading = false,
   listError = null,
   waitsRow,
+  mailRow = null,
   strangersRow = null,
   quietRow = null,
   selectedHandle,
@@ -166,15 +171,29 @@ export function ContactsPageView({
       <div className="flex flex-col gap-5 md:grid md:grid-cols-2 md:items-start md:gap-10">
         <div className={clsx('flex min-w-0 flex-col gap-5', detailOpen && 'max-md:hidden')}>
 
-          {requestsRow && requestsRow.count > 0 ? (
+          {/* The doors stand before the people, where one sees them on opening the page: 好友申请 when
+              somebody waits, then 邮件. */}
+          {(requestsRow && requestsRow.count > 0) || mailRow ? (
             <ContactsGroup>
-              <ContactsValueRow
-                dataDoor="requests"
-                label={t('contacts.mailFriends.requestsRow')}
-                value={String(requestsRow.count)}
-                selected={requestsRow.selected}
-                onClick={requestsRow.onOpen}
-              />
+              {requestsRow && requestsRow.count > 0 ? (
+                <ContactsValueRow
+                  dataDoor="requests"
+                  icon={UserPlus}
+                  label={t('contacts.mailFriends.requestsRow')}
+                  value={String(requestsRow.count)}
+                  selected={requestsRow.selected}
+                  onClick={requestsRow.onOpen}
+                />
+              ) : null}
+              {mailRow ? (
+                <ContactsValueRow
+                  dataDoor="mail"
+                  icon={Mail}
+                  label={t('contacts.mail.title')}
+                  selected={mailRow.selected}
+                  onClick={mailRow.onOpen}
+                />
+              ) : null}
             </ContactsGroup>
           ) : null}
 
@@ -302,7 +321,7 @@ export function ContactsPageView({
             </section>
           ) : null}
 
-          {waitsRow || strangersRow || quietRow ? (
+          {waitsRow || (!mailRow && (strangersRow || quietRow)) ? (
             <ContactsGroup>
               {waitsRow ? (
                 <ContactsValueRow
@@ -313,7 +332,7 @@ export function ContactsPageView({
                   onNavigate={onNavigate}
                 />
               ) : null}
-              {strangersRow ? (
+              {!mailRow && strangersRow ? (
                 <ContactsValueRow
                   dataDoor="strangers"
                   label={t('contacts.mailFriends.strangers.title')}
@@ -323,7 +342,7 @@ export function ContactsPageView({
                   onClick={strangersRow.onOpen}
                 />
               ) : null}
-              {quietRow ? (
+              {!mailRow && quietRow ? (
                 <ContactsValueRow
                   dataDoor="quiet"
                   label={t('contacts.mailFriends.quiet.rowLabel')}

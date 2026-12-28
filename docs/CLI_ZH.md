@@ -1000,10 +1000,16 @@ Session 或 fork）设置模型，该 Session 之后的轮次会沿用它。
 才建的后台工作、Watch 或一次性 Task，就不算闲着。周期性的 Task 和更早的 Watch 不算。三个或更多 Session
 围成一圈、只在等下一个时，每一个都算闲着。本身就是回答的消息不开新事。
 
-下面这些写法已经去掉。每一个都会输出一行现在该用的命令，退出码为 2，什么都不启动：
-`--bot`、`--session-id` 和 `--queue`（现在是 `vibe send`，`--queue` 对应 `--when next`）、
-`--sync` 和 `--wait-timeout`、`--callback`、`--callback-session-id` 和 `--no-callback`。
-`vibe vault` 的 `--no-callback` 是另一个参数，保持不变。
+下面这些是旧写法：
+
+- `--bot` 和 `--session-id`，带不带 `--queue`、`--no-reply` 都一样：现在是 `vibe send`
+  （`--queue` 对应 `--when next`）。到 3.2.16 为止话仍然会送到，走的是同一条路；标准错误里会
+  写出现在该用的命令，收到的一方也会看到这是用旧命令发来的。从 3.2.17 起会被拒绝。
+- `--sync` 和 `--wait-timeout`：什么都没发出之前就拒绝，输出现在该用的命令，退出码为 2，
+  因为回答会以消息的形式送来。
+- `--callback`、`--callback-session-id` 和 `--no-callback`，以及新 Session 上的 `--queue`、
+  `--no-reply`：已经不起作用，标准错误里会有一行说明。`vibe vault` 的 `--no-callback` 是
+  另一个参数，保持不变。
 
 如果希望 Run 结束后释放新 Session 的 Agent runtime，同时保留 Session、transcript 和 Run
 记录，可以使用 `--close-after`。

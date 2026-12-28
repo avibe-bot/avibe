@@ -3525,7 +3525,7 @@ def _project_access_resource(path: str) -> tuple[str, str] | None:
 
 # How one message read before it was rewritten is a read of the conversation too; who gets it, its route decides.
 _BOT_CONVERSATION_READS = re.compile(r"(?:/bootstrap|/messages(?:/find|/[^/]+/versions)?|/activity|/turn-state)?")
-_BOT_CONVERSATION = frozenset({"bootstrap", "messages", "activity", "turn-state", "mark-read", "attachments", "queue", "draft"})
+_BOT_CONVERSATION = frozenset({"bootstrap", "messages", "activity", "turn-state", "mark-read", "mark-unread", "attachments", "queue", "draft"})
 
 
 @app.before_request
@@ -3564,7 +3564,7 @@ def enforce_project_role_capabilities():
                 if manages(context):
                     return None
                 if not (request.method in {"GET", "HEAD"} and _BOT_CONVERSATION_READS.fullmatch(suffix)
-                        or (request.method, suffix) == ("POST", "/mark-read")):
+                        or request.method == "POST" and suffix in {"/mark-read", "/mark-unread"}):
                     return jsonify({"ok": False, "error": "instance_access_forbidden", "required_role": "member"}), 403
                 return None
     if context is None or manages(context):
@@ -6818,6 +6818,7 @@ def _mail_owner(context) -> None:
     authorize(context, _is_direct_loopback_connection() or _is_trusted_docker_loopback_request(), request.headers)
 
 
+@app.get("/api/mail/letters", include_in_schema=False)
 @app.get("/api/mail/quiet", include_in_schema=False)
 @app.get("/api/mail/quiet/letter", include_in_schema=False)
 @app.post("/api/mail/quiet/hand_over", include_in_schema=False)
@@ -6852,9 +6853,11 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
             path = starlette_request.url.path
             action = path.rsplit("/", 1)[-1]
             query = starlette_request.query_params
-            if fields := {"suggest": {"bot"}, "letter": {"id"}, "stranger": {"id"}, "read": {"id", "bot", "at"}}.get(action):
-                # `at` is the one optional field. Never let a repeated one hide another.
-                if len(query.multi_items()) != len(query) or not fields - {"at"} <= query.keys() <= fields:
+            if fields := {"suggest": {"bot"}, "letter": {"id"}, "stranger": {"id"}, "read": {"id", "bot", "at"},
+                          "letters": {"box", "card", "bot", "before", "like"}}.get(action):
+                # `at`, and all of the list's, are optional. Never let a repeated one hide another.
+                needed = set() if action == "letters" else fields - {"at"}
+                if len(query.multi_items()) != len(query) or not needed <= query.keys() <= fields:
                     raise InstanceAuthorizationError("owner")
             elif query:
                 raise InstanceAuthorizationError("owner")
@@ -6862,13 +6865,13 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                 if await starlette_request.body():
                     raise InstanceAuthorizationError("owner")
                 data = dict(query)
-                if action not in ("suggest", "count", "quiet", "letter", "read", "strangers", "stranger"):
+                if action not in ("suggest", "count", "quiet", "letter", "read", "strangers", "stranger", "letters"):
                     action = "list"
             else:
                 data = await request.load_json()
                 if isinstance(data, dict) and any("session" in k.lower() for k in data):
                     raise InstanceAuthorizationError("owner")
-            if path.startswith(("/api/mail/friends", "/api/mail/quiet", "/api/mail/strangers")):
+            if path.startswith(("/api/mail/friends", "/api/mail/quiet", "/api/mail/strangers", "/api/mail/letters")):
                 from vibe.mail_friends import request_friends
                 result, status = await asyncio.to_thread(request_friends, _projects_engine, context, action, data)
             else:
@@ -7248,6 +7251,9 @@ async def vault_desktop_passkey_handoff(starlette_request: FastAPIRequest):
             return FastAPIResponse(status_code=400)
         # Validate again at the log boundary. Never interpolate unrecognized input.
         if not isinstance(code, str) or code not in {
+            "authorization_failed", "approve_release_failed", "reveal_failed", "sign_failed",
+            "policy_authorization_failed", "standard_reveal_authorization_failed",
+            "standard_upgrade_authorization_failed", "passkey_rotate_failed",
             "authorization_cancelled", "authorization_popup_blocked", "authorization_window_closed",
             "authorization_window_timeout", "passkey_cancelled", "passkey_prf_mismatch",
             "passkey_prf_unavailable", "passkey_uv_missing", "passkey_wrong_credential",
@@ -16528,6 +16534,7 @@ async def sessions_cancel(session_id: str):
     return jsonify(body), status
 
 
+@app.route("/api/sessions/<session_id>/mark-unread", methods=["POST"])
 @app.route("/api/sessions/<session_id>/mark-read", methods=["POST"])
 def sessions_mark_read(session_id: str):
     from core.notification_categories import (
@@ -16544,7 +16551,9 @@ def sessions_mark_read(session_id: str):
     from storage import messages_service, revision_display
     from vibe.sse_broker import broker
 
-    payload = request.json or {}
+    marking = request.path.endswith("/mark-unread")
+    marked_unread = []
+    payload = {} if marking else request.json or {}
     until_message_id = payload.get("until_message_id")
     authorization_context = getattr(g, "authorization_context", None)
     seen = revision_display.seen_candidates(authorization_context, session_id, payload.get('seen_revisions'))
@@ -16576,16 +16585,16 @@ def sessions_mark_read(session_id: str):
                     except Exception:
                         logger.warning('web push: could not record displayed messages')
                 return jsonify({'updated': 0})
-            has_unread = payload.get('mark_read') is not False and messages_service.has_unread_for_mark_read(
+            should_write = marking or payload.get('mark_read') is not False and messages_service.has_unread_for_mark_read(
                 conn, session_id, until_message_id=until_message_id
             )
             accessible_scope_ids = _request_accessible_project_scope_ids(conn)
             hidden_session_ids = _hidden_bot_session_ids(conn, authorization_context)
             if seen and not revision_display.Projection(conn, authorization_context).enabled:
                 seen = []
-            if not has_unread:
+            if not should_write:
                 unread_counts, unread_by_session = messages_service.unread_summary(
-                    conn,
+                    conn, marked_unread=marked_unread,
                     topics=can_read_partner_topic(conn, authorization_context),
                     platform="avibe",
                     scope_ids=accessible_scope_ids,
@@ -16598,23 +16607,23 @@ def sessions_mark_read(session_id: str):
 
     updated = 0
     before_target: dict[str, int] = {}
-    if has_unread:
+    if should_write:
         with engine.begin() as conn:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            topics = can_read_partner_topic(conn, authorization_context)
             # Only this Session's badge can change. Count it on the same
             # reader/platform projection, not from UPDATE rowcount (which
             # includes other platforms and non-badge agent messages).
             before_target = messages_service.unread_counts_by_session(
                 conn, platform="avibe", scope_ids=accessible_scope_ids,
-                topics=can_read_partner_topic(conn, authorization_context),
+                topics=topics, include_marks=True,
                 hidden_session_ids=hidden_session_ids, only_session=session_id,
                 include_visible_bots=authorization_context.can_read_instance,
             )
-            # sqlite3's legacy SELECT mode does not start a transaction.
-            # Prevent promotion from moving an ID between selection and UPDATE.
-            conn.exec_driver_sql("BEGIN IMMEDIATE")
-            updated = messages_service.mark_session_read(
-                conn, session_id, until_message_id=until_message_id
-            )
+            if marking and not before_target:
+                updated = messages_service.mark_session_unread(conn, session_id, topics=topics)
+            elif not marking:
+                updated = messages_service.mark_session_read(conn, session_id, until_message_id=until_message_id)
             if seen:
                 revision_display.mark_seen(conn, session_id, seen)
 
@@ -16626,7 +16635,7 @@ def sessions_mark_read(session_id: str):
             # consistent SQLite read snapshot without acquiring a write lock.
             conn.exec_driver_sql("BEGIN")
             unread_counts, unread_by_session = messages_service.unread_summary(
-                conn,
+                conn, marked_unread=marked_unread,
                 topics=can_read_partner_topic(conn, authorization_context),
                 platform="avibe",
                 scope_ids=accessible_scope_ids,
@@ -16649,6 +16658,8 @@ def sessions_mark_read(session_id: str):
         unread_by_category,
         preferences,
     )
+    counts = dict(marked_unread=marked_unread, unread_counts=unread_counts, unread_by_session=unread_by_session,
+                  category_by_session=category_by_session, unread_by_category=unread_by_category, badge_total=current_badge_total)
     if updated:
         previous = dict(unread_by_session)
         previous[session_id] = before_target.get(session_id, 0)
@@ -16660,12 +16671,8 @@ def sessions_mark_read(session_id: str):
             {
                 "session_id": session_id,
                 "scope_id": session["scope_id"],
-                "delta": -updated,
-                "unread_counts": unread_counts,
-                "unread_by_session": unread_by_session,
-                "category_by_session": category_by_session,
-                "unread_by_category": unread_by_category,
-                "badge_total": current_badge_total,
+                "delta": updated if marking else -updated,
+                **counts,
             },
         )
         if previous_badge_total != current_badge_total:
@@ -16679,16 +16686,7 @@ def sessions_mark_read(session_id: str):
                     "web push badge: could not schedule post-read reconciliation",
                     exc_info=True,
                 )
-    return jsonify(
-        {
-            "updated": updated,
-            "unread_counts": unread_counts,
-            "unread_by_session": unread_by_session,
-            "category_by_session": category_by_session,
-            "unread_by_category": unread_by_category,
-            "badge_total": current_badge_total,
-        }
-    )
+    return jsonify({"updated": updated, **counts})
 
 
 @app.route("/api/sessions/<session_id>/turn-state", methods=["GET"])
@@ -17295,8 +17293,9 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
         conn.exec_driver_sql("BEGIN")
         scope_ids = _accessible_project_scope_ids_for_context(conn, context)
         hidden_session_ids = _hidden_bot_session_ids(conn, context)
+        marked_unread = []
         unread_counts, unread_by_session = messages_service.unread_summary(
-            conn,
+            conn, marked_unread=marked_unread,
             topics=can_read_partner_topic(conn, context),
             platform="avibe",
             scope_ids=scope_ids,
@@ -17328,6 +17327,7 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
             **envelope,
             "data": {
                 **data,
+                "marked_unread": marked_unread,
                 "unread_counts": unread_counts,
                 "unread_by_session": unread_by_session,
                 "category_by_session": category_by_session,
@@ -17699,8 +17699,10 @@ def inbox_list():
         include_visible_bots = context is None or context.can_read_instance
         from storage.project_access_service import can_read_partner_topic
         topics = can_read_partner_topic(conn, context)
+        marked_unread = []
         per_session = messages_service.unread_counts_by_session(
             conn, topics=topics, platform=scope_filter, scope_ids=accessible_scope_ids,
+            include_marks=True, marked_unread=marked_unread,
             include_visible_bots=include_visible_bots, hidden_session_ids=hidden_session_ids,
         )
         result = messages_service.list_inbox_sessions(
@@ -17719,6 +17721,7 @@ def inbox_list():
             resolve_mentions=True,
         )
         span.rows = len(result.get("sessions") or ())
+        result["marked_unread"] = marked_unread
         result["unread_by_session"] = per_session
         result["seen_by_session"] = messages_service.seen_by_session(
             conn, topics=topics, scope_ids=accessible_scope_ids,

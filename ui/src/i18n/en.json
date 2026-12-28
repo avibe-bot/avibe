@@ -5270,6 +5270,7 @@
       "markAllRead": "Mark all read",
       "allMarkedRead": "All marked read",
       "markRead": "Mark read",
+      "markUnread": "Mark unread",
       "swipeRead": "Read",
       "viewAll": "Open full inbox",
       "filterLabel": "Show",
@@ -7815,6 +7816,9 @@
         "status": "Delivery not confirmed",
         "unsent": "Not sent",
         "unsentReason": "Not sent: {{reason}}",
+        "reasons": {
+          "sender_access_lost": "its sender may no longer write here."
+        },
         "sendAgain": "Send again",
         "remove": "Remove"
       },
@@ -10899,6 +10903,19 @@
       "dealingLine_one": "{{address}} · {{count}} letter",
       "dealingLine_other": "{{address}} · {{count}} letters"
     },
+    "mail": {
+      "title": "Mail",
+      "tabs": {
+        "all": "All",
+        "strangers": "Strangers",
+        "junk": "Junk"
+      },
+      "to": "to",
+      "files_one": "{{count}} file",
+      "files_other": "{{count}} files",
+      "more": "Load more",
+      "notJunkAll": "None from this address is junk"
+    },
     "mailFriends": {
       "addButton": "Add",
       "requestsRow": "Friend requests",
@@ -10917,6 +10934,7 @@
         "justBecameFriends": "Became friends · {{time}}"
       },
       "card": {
+        "moreActions": "More actions",
         "kindOther": "Someone else's Bot · on {{avibe}}",
         "kindOwn": "Bot on another Avibe of yours · My other Avibe",
         "kindUnknown": "On {{avibe}}",

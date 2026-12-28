@@ -1334,7 +1334,7 @@ def _badge_count_for_user_key(
     from vibe.authorization import instance_owner_context
     per_session = messages_service.unread_counts_by_session(
         conn, topics=can_read_partner_topic(conn, instance_owner_context() if user_key == 'local' else contexts[user_key]),
-        platform="avibe",
+        platform="avibe", include_marks=True,
         scope_ids=scope_ids,
         include_visible_bots=user_key == "local" or contexts[user_key].can_read_instance,
         hidden_session_ids=hidden_session_ids,

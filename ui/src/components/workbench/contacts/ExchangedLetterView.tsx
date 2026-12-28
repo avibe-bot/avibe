@@ -5,34 +5,20 @@ import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronLeft } from 'lucide-react';
 
+import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
 import {
   defaultFriendsClient,
   FriendsApiError,
   type ExchangedLetter,
-  type ExchangedLetterState,
 } from '@/components/workbench/letters/friendsApi';
+import type { BotAvatar as BotAvatarSpec } from '@/lib/bots';
 
 import { formatRelativeTimestamp } from './contactsModel';
 import { PartnerCardBodySkeleton } from './contactsPrimitives';
 import { resolvePartnerDisplayName, sanitizeStrangerName } from './friendsModel';
 import { LetterPaper } from './LetterPaper';
-
-const STATE_KEYS = {
-  waiting: 'contacts.mailFriends.exchanged.waiting',
-  uncertain: 'contacts.mailFriends.exchanged.uncertain',
-  accepted: 'contacts.mailFriends.exchanged.accepted',
-  taken: 'contacts.mailFriends.exchanged.taken',
-  noMailbox: 'contacts.mailFriends.exchanged.noMailbox',
-  full: 'contacts.mailFriends.exchanged.full',
-  refused: 'contacts.mailFriends.exchanged.refused',
-  unreadable: 'contacts.mailFriends.exchanged.unreadable',
-  keyReplaced: 'contacts.mailFriends.exchanged.keyReplaced',
-  keyChanged: 'contacts.mailFriends.exchanged.keyChanged',
-  expired: 'contacts.mailFriends.exchanged.expired',
-  notSent: 'contacts.mailFriends.exchanged.notSent',
-  unknown: 'contacts.mailFriends.exchanged.unknown',
-} as const satisfies Record<ExchangedLetterState, string>;
+import { EXCHANGED_STATE_KEYS } from './lettersListModel';
 
 export interface ExchangedLetterViewProps {
   friendId: string;
@@ -41,6 +27,10 @@ export interface ExchangedLetterViewProps {
   at?: string | null;
   now: number;
   resolveBotName: (handle: string) => string;
+  /** The partner's avatar, for a letter it wrote. Without it, the default face drawn from its name. */
+  resolveBotAvatar?: (handle: string) => BotAvatarSpec | null;
+  /** Where Back leads, by name (the list 「邮件」, a card). Without it, the plain word. */
+  backLabel?: string | null;
   onOpenFriend?: () => void;
   onOpenPartner?: () => void;
   onOpenOlder?: (id: string) => void;
@@ -54,6 +44,8 @@ export function ExchangedLetterView({
   at = null,
   now,
   resolveBotName,
+  resolveBotAvatar,
+  backLabel = null,
   onOpenFriend,
   onOpenPartner,
   onOpenOlder,
@@ -87,7 +79,7 @@ export function ExchangedLetterView({
       className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground"
     >
       <ChevronLeft aria-hidden="true" className="size-4 shrink-0" />
-      <span>{t('common.back')}</span>
+      <span>{backLabel ?? t('common.back')}</span>
     </button>
   ) : null;
 
@@ -133,12 +125,14 @@ export function ExchangedLetterView({
       {backButton}
       <LetterPaper
         address={letter.address}
+        name={letter.mine ? partner : friend}
+        face={letter.mine ? <BotAvatar avatar={resolveBotAvatar?.(letter.partner.bot) ?? null} name={partner} size={40} /> : undefined}
         onOpenAddress={letter.mine ? onOpenPartner : onOpenFriend}
         time={formatRelativeTimestamp(letter.at, t, now)}
         to={letter.mine ? friend : partner}
         facts={
           letter.state
-            ? t(STATE_KEYS[letter.state])
+            ? t(EXCHANGED_STATE_KEYS[letter.state])
             : letter.outside
               ? t(
                   letter.outside.proof === 'domain'
