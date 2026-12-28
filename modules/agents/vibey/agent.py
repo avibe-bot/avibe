@@ -1497,6 +1497,20 @@ class VibeyAgent(BaseAgent):
         except Exception:
             logger.warning("The closing slip of Turn=%s was left out", run.turn_id, exc_info=True)
 
+    async def _for_people(self, session_id: str, body: str, *, final: bool) -> str:
+        """``core.closing_slip``: what is shown never ends with a slip. The row was written by the same rule."""
+        from core.closing_slip import for_people
+
+        def look() -> str:
+            with self._engine.connect() as conn:
+                return for_people(conn, session_id, body, final=final)
+
+        try:
+            return await asyncio.to_thread(look) if "{" in body else body
+        except Exception:
+            logger.warning("Could not look for an old slip of Session=%s", session_id, exc_info=True)
+            return body
+
     def _bring_back(self, session_id: str, turn_id: str, message: AssistantMessage) -> tuple[str, str] | None:
         """``core.closing_slip``: the line for words that reached nobody. A fault here never costs the Turn its end."""
         from core import closing_slip
@@ -1876,6 +1890,7 @@ class VibeyAgent(BaseAgent):
             body, citations = self._display_with_citations(final, final=True, replied=bool(replied))
             if run.committed_display is not None and citations is None:
                 body = run.committed_display
+            body = await self._for_people(run.session_id, body, final=True)
             if failed and not body.strip():
                 # A silent final whose run failed after the commit: like a final without text
                 # of its own (``_display_source``), its row carries the explanation.
@@ -2841,6 +2856,8 @@ class VibeyAgent(BaseAgent):
             from core.closing_slip import read
 
             body = read(body).prose
+        elif body:
+            body = await self._for_people(run.session_id, body, final=reply)
         if not body.strip():
             return
         event: Reply | Narration

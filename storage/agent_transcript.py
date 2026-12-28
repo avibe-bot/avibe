@@ -612,11 +612,12 @@ class SQLiteTranscriptStore:
             spoken = turn_speech.facts(conn, origin.turn_id)
             hidden = (final or superseded) and spoken.get("speaks_by_send") is True
             shown = display_text
-            if spoken.get("slip") is True and shown and not hidden:
-                from core.closing_slip import read
+            if shown and not hidden:
+                from core.closing_slip import for_people, read
 
-                shown = read(shown).prose  # A slip beside a command is for the system too, not a step.
-            kind = 'assistant' if private or hidden else resolved_type
+                # A slip beside a command is for the system too, not a step.
+                shown = read(shown).prose if spoken.get("slip") is True else for_people(conn, session_id, shown, final=final or superseded)
+            kind = 'assistant' if private or hidden or resolved_type == 'result' and not shown.strip() else resolved_type
             row = messages_service.append(
                 conn,
                 scope_id=origin.scope_id,

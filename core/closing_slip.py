@@ -27,6 +27,9 @@ NET = "closing_net"
 #: the empty one. Anything else is words with all that stands in it: ``{"answer": {"next": 1}}`` is an answer.
 _OPENS = re.compile(r'\{(?=\s*["\[{}])|\[(?=\s*(?:["\[\]{}\d-]|true\b|false\b|null\b))')
 _SLIP = re.compile(r'\{\s*"(?:doing|did|next)"\s*:|(?:(?<=\n)|(?<!.))\{\s*\}(?=[ \t]*(?:\n|\Z))', re.DOTALL)
+#: One on lines of its own, as a text ends with it.
+_LAST = re.compile(r'^[ \t]*(?=\{\s*(?:"(?:doing|did|next)"\s*:|\}))', re.MULTILINE)
+_EMPTY = re.compile(r'\{\s*\}\s*(?:```\s*)?\Z')
 _FENCED_END = re.compile(r"\s*```[ \t]*(?=\n|\Z)")
 #: Never fails on what it starts, so that a text without an end is walked once: an open string ends with the text.
 _BRACKETS = re.compile(r'"(?:[^"\\]+|\\.?)*(?:"|\Z)|[\[\]{}]', re.DOTALL)
@@ -127,6 +130,43 @@ def joined(slips: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     if plans:
         facts["next"] = plans
     return facts
+
+
+def by_habit(said: str) -> tuple[str, dict[str, Any]]:
+    """A text without the slips it ends with, and what they said. One inside an explanation, or in a fence behind words, stays."""
+    words, facts = said, {}
+    if not _SLIP.search(said):
+        return words, facts
+    for line in (0, *reversed([sign.start() for sign in _LAST.finditer(said)])):  # First whether it is nothing else.
+        slip = read(words[line:])
+        if not slip.prose and (slip.facts or slip.broken or _EMPTY.search(words)):
+            words, facts = words[:line].rstrip(), joined((slip.facts, facts))
+        elif line:
+            break  # Words, or an object that says nothing of ours: ``{"next": "/page/2"}`` is an answer.
+    return words, facts
+
+
+def for_people(conn: Connection, session_id: str, said: str, *, final: bool) -> str:
+    """What a person sees of a text in a Turn that was asked for no slip.
+
+    A Session writes one there out of habit: the switch is off again, or a script's letter began the Turn and its final
+    message is read (test machine, 2026-12-29). Only one that was ever asked for slips does; elsewhere such an object is
+    the answer. Of a final message that is nothing else its ``did`` is left, which says in words what the Turn did.
+    """
+    words, facts = by_habit(said)
+    if words == said or not _writes_slips(conn, session_id):
+        return said
+    return words or (facts.get("did", "") if final else "")
+
+
+def _writes_slips(conn: Connection, session_id: str) -> bool:
+    """Whether this Session is asked for slips or once was, also as the one it was forked from: they stand in its memory."""
+    from storage.agent_transcript import _ancestry
+    from storage.turn_speech import slip_enabled
+
+    return slip_enabled(conn) or any(conn.execute(sql(
+        f"SELECT 1 FROM messages WHERE session_id = :sid AND json_extract(metadata_json, '$.{TAKEN}') IS NOT NULL LIMIT 1"),
+        {"sid": member}).first() for member, _ in _ancestry(conn, session_id))
 
 
 def of_turn(conn: Connection, session_id: str, turn_id: str) -> tuple[dict[str, Any], bool]:
