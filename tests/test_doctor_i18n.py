@@ -11,8 +11,10 @@ import vibe.runtime
 import ast
 import json
 import re
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -634,6 +636,50 @@ def passive_doctor(doctor_config, monkeypatch, tmp_path):
         return result
 
     return run
+
+
+@pytest.mark.parametrize("opencode_enabled", [False, True])
+@pytest.mark.parametrize("install_kind", ["pip", "uv", "desktop"])
+def test_doctor_checks_only_dependencies_owned_by_the_backend_or_install(
+    monkeypatch, tmp_path, capsys, opencode_enabled, install_kind
+):
+    from tests.ui_server_test_helpers import csrf_headers
+    from vibe.ui_server import app
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.delenv("AVIBE_DESKTOP_MANAGED_RUNTIME", raising=False)
+    if install_kind == "uv":
+        monkeypatch.setattr(sys, "executable", str(tmp_path / "uv/tools/avibe-os/bin/python"))
+    elif install_kind == "desktop":
+        monkeypatch.setattr(sys, "executable", str(tmp_path / "desktop/runtime/python/bin/python3"))
+
+    config = v2_config.V2Config.default()
+    config.language = "zh"
+    config.runtime.default_cwd = str(tmp_path)
+    config.agents.opencode.enabled = opencode_enabled
+    config.agents.opencode.cli_path = str(bin_dir / "opencode")
+    config.save()
+
+    cli.cmd_doctor(SimpleNamespace(json=True))
+    terminal_report = json.loads(capsys.readouterr().out)
+    if install_kind == "desktop":
+        monkeypatch.setenv("AVIBE_DESKTOP_MANAGED_RUNTIME", "1")
+    client = app.test_client()
+    response = client.post("/api/doctor", json={}, headers=csrf_headers(client))
+    assert response.status_code == 200
+
+    opencode_key = "agentCliMissing" if opencode_enabled else "agentDisabled"
+    for language, report in (("en", terminal_report), ("zh", response.json())):
+        items = [item for group in report["groups"] for item in group["items"]]
+        opencode_message = t(
+            f"doctor.item.{opencode_key}", language, agent="OpenCode", path=config.agents.opencode.cli_path,
+        )
+        [opencode] = [item for item in items if item["message"] == opencode_message]
+        assert opencode["status"] == ("warn" if opencode_enabled else "pass")
+        uv_warnings = [item["status"] for item in items if item["message"] == t("doctor.item.uvMissing", language)]
+        assert uv_warnings == (["warn"] if install_kind == "uv" else [])
 
 
 @pytest.mark.parametrize("language", ["en", "zh"])
