@@ -125,23 +125,29 @@ test('Row 10 Point V (#6853): Vault page in Dark & Light (list, search, entry sh
       await searchBox.fill('');
       await expect(page.locator('main')).toContainText('DEMO_PROTECTED_TOKEN', { timeout: 6_000 });
 
-      // 3. Open an entry's sheet/dialog (click DEMO_STANDARD_KEY row or edit action)
-      const entryBtn = page.locator('main').getByText('DEMO_STANDARD_KEY').first();
-      await entryBtn.click();
-      await page.waitForTimeout(400);
+      // 3. Open an entry's edit sheet via its ⋯ menu -> 编辑 (Edit) and verify dialog content visibly renders!
+      const stdCard = page.locator('main').locator('div, article, li').filter({ hasText: 'DEMO_STANDARD_KEY' }).filter({ has: page.locator('button[aria-haspopup], button[aria-label*="操作"], button[aria-label*="更多"], button[aria-label*="actions" i]') }).last();
+      await stdCard.locator('button[aria-haspopup], button[aria-label*="操作"], button[aria-label*="更多"], button[aria-label*="actions" i]').last().click();
+      const editItem = page.getByRole('menuitem', { name: /编辑|Edit/i }).first();
+      await expect(editItem).toBeVisible({ timeout: 8_000 });
+      await editItem.click();
+      const entryDialog = page.getByRole('dialog').last();
+      await expect(entryDialog).toBeVisible({ timeout: 10_000 });
+      await expect(entryDialog).toContainText(/DEMO_STANDARD_KEY|编辑|Edit/i, { timeout: 10_000 });
+      await page.waitForTimeout(250);
       await assertNoSecondPasskeyCopy(page, `${theme}-entry-sheet`, faults);
       shots.push(await saveShot(page, outDir, `${theme}-desk-vault-entry.png`));
-      if ((await page.getByRole('dialog').count()) > 0) {
-        await page.keyboard.press('Escape');
-        await page.waitForTimeout(250);
-      }
+      await page.keyboard.press('Escape');
+      await expect(page.getByRole('dialog')).toHaveCount(0, { timeout: 8_000 });
 
-      // 4. Open Vault Settings dialog -> verify zero second-passkey offer/copy!
-      const settingsBtn = page.locator('main').getByRole('button', { name: /设置|Settings/i }).first();
+      // 4. Open Vault Settings dialog (LazyDialogSlot) -> wait for actual settings copy to paint -> verify zero second-passkey copy!
+      const settingsBtn = page.locator('main').getByRole('button', { name: /保险库设置|Vault settings|设置|Settings/i }).first();
       await expect(settingsBtn).toBeVisible({ timeout: 8_000 });
       await settingsBtn.click();
       const settingsDialog = page.getByRole('dialog').last();
-      await expect(settingsDialog).toBeVisible({ timeout: 8_000 });
+      await expect(settingsDialog).toBeVisible({ timeout: 12_000 });
+      await expect(settingsDialog).toContainText(/保险库设置|通行密钥|保护档|Vault settings|Passkey/i, { timeout: 12_000 });
+      await page.waitForTimeout(300);
       await assertNoSecondPasskeyCopy(page, `${theme}-settings-dialog`, faults);
       await waitAllVisibleImagesLoaded(page);
       shots.push(await saveShot(page, outDir, `${theme}-desk-vault-settings.png`));

@@ -128,6 +128,12 @@ jobs:
           printf "rc38-r10-l-dark-light\t%s\t%s\n" "$rc" "$((SECONDS - t))" >> "$OUT"
           [ "$rc" -ne 0 ] && failed=1
 
+          t=$SECONDS
+          (cd ui && AVIBE_SMOKE_PYTHON="$GITHUB_WORKSPACE/.venv/bin/python" AVIBE_STAGED_MODEL_HUB_ENGINE_DIR="$STAGE_HOME/runtime/model-hub/engine" npx playwright test --config=playwright.rc37-row5.config.ts --project=webkit e2e/main-flow-smoke/rc38-r10-v-vaults.spec.ts)
+          rc=$?
+          printf "rc38-r10-v-vaults\t%s\t%s\n" "$rc" "$((SECONDS - t))" >> "$OUT"
+          [ "$rc" -ne 0 ] && failed=1
+
           # Compare Light 4 values on exact rc36 (ff34b87f42)
           git checkout --force ff34b87f4299a1f6b51c5f734a216bcc4c305563
           git checkout "$RC38_SHA" -- \
