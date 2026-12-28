@@ -116,8 +116,8 @@ test('Row 9 Point E (#6834): Quiet opened/ended lines in main chat (+, empty dis
     const ellipsisBtn = sideRow.locator('[data-topic-ellipsis-slot] button, button[aria-haspopup]').first();
     await expect(ellipsisBtn).toBeVisible({ timeout: 8_000 });
     await ellipsisBtn.click();
-    await expect(page.locator('[data-topic-action="archive"]').first()).toBeVisible({ timeout: 8_000 });
-    await page.locator('[data-topic-action="archive"]').first().click();
+    await expect(page.locator('[data-topic-action="end"]').first()).toBeVisible({ timeout: 8_000 });
+    await page.locator('[data-topic-action="end"]').first().click();
     await expect(page.locator('[data-topic-ended]').first()).toBeVisible({ timeout: 10_000 });
     shots.push(await saveShot(page, outDir, 'desktop-e-ended-line.png'));
     const undoBtn = page.getByRole('button', { name: /撤销|Undo/i }).first();
