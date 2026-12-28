@@ -14415,7 +14415,16 @@ def _print_remote_status(result: dict) -> None:
     if result.get("enabled") is not None:
         print(f"  Enabled: {'yes' if result.get('enabled') else 'no'}")
     if result.get("running") is not None:
-        print(f"  Tunnel: {'running' if result.get('running') else 'stopped'}")
+        if result.get("running"):
+            print("  Tunnel: running")
+        elif download := result.get("cloudflared_download"):
+            total = f" of {download['total_bytes']:,}" if "total_bytes" in download else ""
+            print(f"  Tunnel: downloading cloudflared ({download['downloaded_bytes']:,}{total} bytes)")
+        elif result.get("connector_requested") and result.get("enabled") and result.get("paired"):
+            stage = "waiting to start" if result.get("binary_found") else "waiting for cloudflared"
+            print(f"  Tunnel: {stage}")
+        else:
+            print("  Tunnel: stopped")
     if result.get("binary_found") is not None:
         print(f"  cloudflared: {'found' if result.get('binary_found') else 'not found'}")
     direct = result.get("direct")
@@ -14652,10 +14661,17 @@ def _print_remote_start_failure(start_result: dict) -> None:
     print("  vibe remote start", file=sys.stderr)
 
 
-def _print_remote_pair_success(result: dict, start_result: dict) -> None:
+def _print_remote_pair_success(result: dict, start_result: dict, *, binding_reported: bool) -> None:
     print("")
+    if start_result.get("pending"):
+        if public_url := result.get("public_url"):
+            print(f"Remote URL: {public_url}")
+        print("Avibe will prepare and start the tunnel in the background.")
+        print("  vibe remote status   Check preparation and tunnel status")
+        return
     if not start_result.get("ok"):
-        print("Step 3: Binding saved")
+        if not binding_reported:
+            print("Step 3: Binding saved")
         _print_remote_start_failure(start_result)
         return
     print("Step 3: Remote access is ready")
@@ -14746,12 +14762,22 @@ def _run_remote_pair(args, *, guided: bool) -> int:
             print("Run 'vibe remote' to restart setup.", file=sys.stderr)
         return 1
 
-    if not getattr(args, "json", False):
+    json_output = getattr(args, "json", False)
+    if not json_output:
         print("Pairing this device with Avibe Cloud remote access...", flush=True)
-    result = remote_access.pair(
+    binding_reported = False
+
+    def report_binding():
+        nonlocal binding_reported
+        binding_reported = True
+        print("Binding saved. Preparing the remote access tunnel...",
+              file=sys.stderr if json_output else sys.stdout, flush=True)
+
+    result = remote_access.pair_for_cli(
         pairing_key,
         getattr(args, "backend_url", "https://avibe.bot"),
         getattr(args, "device_name", "avibe"),
+        on_bound=report_binding,
     )
     start_result = result.get("start") if isinstance(result.get("start"), dict) else {}
     # Pairing over a computer whose remote access was off keeps it off and starts
@@ -14761,8 +14787,10 @@ def _run_remote_pair(args, *, guided: bool) -> int:
     # at all, or with a start that the setting refused.
     settings_disabled = bool(result.get("ok")) and result.get("enabled") is False and (
         kept_off or start_result.get("error") == "remote_access_disabled")
-    command_ok = bool(result.get("ok") and (kept_off or settings_disabled or start_result.get("ok")))
-    if getattr(args, "json", False):
+    command_ok = bool(result.get("ok") and (
+        kept_off or settings_disabled or start_result.get("ok") or start_result.get("pending")
+    ))
+    if json_output:
         payload = {**result, "ok": command_ok}
         if result.get("ok") and not command_ok:
             payload.setdefault("pairing", {"ok": True})
@@ -14787,7 +14815,7 @@ def _run_remote_pair(args, *, guided: bool) -> int:
         print("Turn it on with:")
         print("  vibe remote start")
         return 0
-    _print_remote_pair_success(result, start_result)
+    _print_remote_pair_success(result, start_result, binding_reported=binding_reported)
     return 0 if command_ok else 1
 
 
@@ -14821,6 +14849,12 @@ def cmd_remote_status(args):
     except Exception:
         config = None  # status() reports its defaults for a config that does not load.
     result = remote_access.status(config)
+    result["connector_requested"] = remote_access.connector_requested()
+    if result.get("paired") and result.get("enabled") and not result.get("running"):
+        from core.cloudflared_runtime import CloudflaredRuntimeManager
+
+        if download := CloudflaredRuntimeManager().download_progress():
+            result["cloudflared_download"] = download
     if config is not None:
         # The direct lifecycle lives in the UI process. This one only knows
         # the setting, so ask the owner as `remote direct status` does: one

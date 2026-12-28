@@ -2,7 +2,10 @@
 
 When an Avibe is handed to another owner, avibe.bot retires its pair for good. Paired again on the same computer it would stand
 still for ever, so it makes a new pair by itself: once, and only where local facts say that the new pairing was a new owner's act.
-Every other loss of a pair still stands still and waits for a person.
+
+Every other loss of a pair stands still and waits for a person: a new computer, a reset, a copy without the key. Where no key is
+here at all, he has spoken when he opens a mailbox on this computer after this pairing: then a new pair is made, once. A key that is
+here and cannot be read is no such case.
 """
 from __future__ import annotations
 
@@ -16,11 +19,13 @@ from sqlalchemy import select
 from core import mail, mail_friends as grants, mail_key_notices, mail_own
 from core.mail_relay import Failure, RelayError
 from storage.models import mail_friend_work as work, mail_friends as friends, mail_outbox
+from vibe import mail_identity as identity
 
 logger = logging.getLogger(__name__)
 #: In ``mail_friend_work``: which pair avibe.bot took, under which pairing, for whom. Written only once it has taken it.
 #: Beside it, while a new pair is made: from which one, and under which pairing.
-KIND, _MARK = "key_pair", "handover"
+#: And his own word: that he has opened a mailbox here, and under which pairing.
+KIND, _MARK, _WORD = "key_pair", "handover", "by_hand"
 
 
 def _owner(config) -> str:
@@ -37,6 +42,64 @@ def _owner(config) -> str:
     return hashlib.sha256(subject.encode()).hexdigest()
 
 
+def opened(conn, config) -> None:
+    """The owner has opened a mailbox by hand. Nobody else comes here. Where it cannot be written down, the mailbox is not opened either:
+    open and without his word it could stay dead for good."""
+    from core.mail_names import Refused
+    from vibe.account_session_revoke import pairing_epoch_for_identity
+    from vibe.system_secrets import resolve_remote_access
+
+    cloud, status = resolve_remote_access(config)
+    if status.error:
+        raise Refused("later", 503)
+    if not (credentials := cloud.runtime_credentials()):
+        raise Refused("not_paired")
+    scope, epoch = dict(backend_origin=credentials[0], local_instance_id=credentials[1]), pairing_epoch_for_identity(*credentials)
+    row = grants._entry(conn, scope, KIND, _WORD)
+    said = json.loads(row.payload_json) if row else {}
+    # Every opening begins anew. What an earlier one of this pairing was about to replace is not forgotten: he may still have to be told.
+    grants._put(conn, scope, KIND, _WORD, dict(epoch=epoch, old=said.get("old") if said.get("epoch") == epoch else None), mail._now())
+
+
+def his_word(round_, named: str | None) -> bool:
+    """No key is here. Has he said that this computer is to have one? ``named``: the pair that avibe.bot holds for this Avibe.
+
+    One word makes one pair, whatever avibe.bot answers from one time to the next: what is begun is written down, with the pair it
+    replaces, before the new one is made."""
+    said, candidate = _read(round_, _WORD), round_.snapshot.candidate
+    if said.get("epoch") != round_.scope.pairing_epoch:
+        return False
+    taken = candidate is not None and candidate.key_id == named
+    if not said.get("begun") and candidate and not taken:
+        # From another time, and never taken. Perhaps it is refused for good, and then nothing would come of his word.
+        round_.check()
+        round_.snapshot = identity.drop_candidate(round_.snapshot, config=round_.config)
+    begun = dict(said, begun=True, old=said.get("old") or (None if taken else named))
+    if begun != said:
+        def write():
+            with round_.store.store._connection(write=True) as conn:
+                grants._put(conn, asdict(round_.binding), KIND, _WORD, begun, mail._now())
+
+        round_.commit(write)
+    return True
+
+
+def spent(round_, new) -> None:
+    """avibe.bot has the pair of this computer. His word was for this one, and whoever loses it speaks again. A word that lay here for
+    months would let a copy of this home make a pair by itself, and end the one that runs."""
+    said = _read(round_, _WORD)
+    if not said:
+        return
+
+    def write():
+        with round_.store.store._connection(write=True) as conn:
+            if said.get("old") not in (None, new.key_id) and said.get("epoch") == round_.scope.pairing_epoch:
+                mail_key_notices.tell(conn, asdict(round_.binding), "by_hand:" + new.key_id, "mail.notice.startedAnew", round_.label, mail._now())
+            conn.execute(work.delete().filter_by(**asdict(round_.binding), kind=KIND, slot=_WORD))
+
+    round_.commit(write)
+
+
 def _read(round_, slot="") -> dict:
     with round_.engine.connect() as conn:
         row = grants._entry(conn, asdict(round_.binding), KIND, slot)
@@ -48,6 +111,7 @@ def remember(round_) -> None:
     from core.mail_exchange import _future
 
     key_id, epoch, service = round_.snapshot.current.key_id, round_.scope.pairing_epoch, round_.exchange
+    spent(round_, round_.snapshot.current)  # He opened another one while all was well.
     fact = _read(round_)
     if fact.get("owner") and (fact.get("key_id"), fact.get("epoch")) == (key_id, epoch) or _future(service.owner_at):
         return
