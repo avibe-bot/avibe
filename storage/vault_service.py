@@ -4482,8 +4482,18 @@ def _prune_revoke_headers(conn: Connection, secret_id: str, fields: list[str] | 
     raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == rotation.REVOKE_ROLLBACK))
     if raw is None:
         return
-    backup = json.loads(raw)
-    headers = backup["old_dek_headers"]
+    try:
+        if not isinstance(raw, str):
+            raise ValueError("invalid rollback encoding")
+        backup = _parse_json_no_duplicate_keys(raw, max_bytes=rotation.MAX_ROLLBACK_BYTES)
+        headers = backup["old_dek_headers"]
+        if not isinstance(headers, dict):
+            raise ValueError("invalid rollback headers")
+    except (KeyError, TypeError, ValueError, RecursionError):
+        # Preserve the slot and custody guard. Damage to recovery metadata must
+        # not block a live record edit or put any of the damaged bytes in audit.
+        audit(conn, "vault-passkey-revoke-rollback-unreadable", delivery={})
+        return
     prefix = secret_id + ":"
     keys = [prefix + field for field in fields] if fields is not None else [k for k in headers if k.startswith(prefix)]
     previous = len(headers)
