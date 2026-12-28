@@ -3573,12 +3573,21 @@ def enforce_project_role_capabilities():
         from storage import empty_topic as _empty_topic
         from storage.models import agent_sessions as _agent_sessions
 
-        with _projects_engine().connect() as conn:
-            meta_json = conn.scalar(
-                _select(_agent_sessions.c.metadata_json).where(_agent_sessions.c.id == resource[1])
-            )
-        if meta_json is not None and not _empty_topic.visible_to_context(meta_json, context):
-            return jsonify({"ok": False, "error": "not_found"}), 404
+        engine = _projects_engine()
+        try:
+            _empty_topic.subscribe(engine)
+        except Exception:
+            pass
+        if _empty_topic.may_be_private(engine, resource[1]):
+            with engine.connect() as conn:
+                meta_json = conn.scalar(
+                    _select(_agent_sessions.c.metadata_json).where(_agent_sessions.c.id == resource[1])
+                )
+            if meta_json is not None:
+                if _empty_topic.opened_empty_by(meta_json) is None:
+                    _empty_topic.note_public_committed(engine, resource[1])
+                elif not _empty_topic.visible_to_context(meta_json, context):
+                    return jsonify({"ok": False, "error": "not_found"}), 404
     if context is None or manages(context):
         return None
 

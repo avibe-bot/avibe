@@ -1324,12 +1324,22 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       const projectLabel = sidebar.getByText('Smoke Workspace', { exact: true });
       await expect(projectLabel).toBeVisible({ timeout: 20_000 });
       await projectLabel.hover();
-      const addSessionButton = sidebar.getByRole('button', { name: en.workbench.addSession, exact: true }).first();
+      const newTopicLabel = en.topics.new.inProject.replace('{{name}}', 'Smoke Workspace');
+      const addSessionButton = sidebar.getByRole('button', { name: newTopicLabel, exact: true }).first();
       await expect(addSessionButton).toBeVisible({ timeout: 10_000 });
-      await Promise.all([
-        page.waitForURL((url) => url.origin === origin && /^\/chat\/[^/]+$/.test(url.pathname), { timeout: 20_000 }),
-        addSessionButton.click(),
+      await addSessionButton.click();
+      const temporaryAgentOption = page.locator('[data-new-topic-with=""]').first();
+      const pickerOrChat = await Promise.race([
+        temporaryAgentOption.waitFor({ state: 'visible', timeout: 5_000 }).then(() => 'picker' as const),
+        page.waitForURL((url) => url.origin === origin && /^\/chat\/[^/]+$/.test(url.pathname), { timeout: 5_000 }).then(() => 'direct' as const),
       ]);
+      if (pickerOrChat === 'picker') {
+        await temporaryAgentOption.click();
+      }
+      await page.waitForURL(
+        (url) => url.origin === origin && /^\/chat\/(?!__new_)[^/]+$/.test(url.pathname),
+        { timeout: 20_000 },
+      );
       const sessionId = new URL(page.url()).pathname.replace('/chat/', '');
       expect(sessionId.length).toBeGreaterThan(0);
 

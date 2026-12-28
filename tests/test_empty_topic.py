@@ -858,3 +858,54 @@ def test_local_owner_sse_passthrough_blocks_remote_manager_private_chat(manageme
         ]
     assert plan_lines and all("SCAN" not in line and "agent_sessions" not in line for line in plan_lines), plan_lines
     assert any("COVERING INDEX" in line for line in plan_lines), plan_lines
+
+
+def test_before_request_uses_memory_fast_path_for_ordinary_sessions(management_http, tmp_path):
+    """before_request must consult empty_topic.may_be_private before querying agent_sessions.metadata_json."""
+    from sqlalchemy import event
+
+    from storage import empty_topic, projects_service
+    from storage.db import get_cached_sqlite_engine
+
+    owner = management_http("owner")
+    member = management_http("member")
+    engine = get_cached_sqlite_engine()
+    folder = tmp_path / "fastpath"
+    folder.mkdir()
+    with engine.begin() as conn:
+        pid = projects_service.create_project(conn, str(folder), display_name="FastPath")["id"]
+
+    ordinary = owner("POST", "/api/sessions", payload={"project_id": pid, "title": "Ordinary"}).get_json()["id"]
+    private = owner("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True}).get_json()["id"]
+
+    # Prime the engine once via an ordinary request.
+    assert owner("GET", f"/api/sessions/{ordinary}/turn-state").status_code == 200
+    assert empty_topic.may_be_private(engine, ordinary) is False
+    assert empty_topic.may_be_private(engine, private) is True
+
+    metadata_reads: list[str] = []
+
+    def _on_sql(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if "agent_sessions.metadata_json" in statement and "FROM agent_sessions" in statement:
+            metadata_reads.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _on_sql)
+    try:
+        # Ordinary session skips the before_request metadata SQL read completely.
+        assert owner("GET", f"/api/sessions/{ordinary}/turn-state").status_code == 200
+        assert metadata_reads == []
+
+        # Private empty session still checks SQL and hides 404 from another manager.
+        assert member("GET", f"/api/sessions/{private}/turn-state").status_code == 404
+        assert len(metadata_reads) == 1
+
+        # Once promoted (PATCH title), one post-commit check drops it from the in-memory private set.
+        assert owner("PATCH", f"/api/sessions/{private}", payload={"title": "Now public"}).status_code == 200
+        assert member("GET", f"/api/sessions/{private}/turn-state").status_code == 200
+        assert empty_topic.may_be_private(engine, private) is False
+        metadata_reads.clear()
+        assert member("GET", f"/api/sessions/{private}/turn-state").status_code == 200
+        assert metadata_reads == []
+    finally:
+        event.remove(engine, "before_cursor_execute", _on_sql)
+
