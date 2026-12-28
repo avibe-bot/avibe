@@ -532,6 +532,49 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
 
     await vi.waitFor(() => expect(recordVaultPasskeyDrifted).toHaveBeenCalledWith({ factor_id: 'vaf_key_0' }));
 
+    // If the live server root rotated before getVaultSettings resolved, MUST discard the stale drift report!
+    recordVaultPasskeyDrifted.mockClear();
+    api.getVaultVmk.mockResolvedValueOnce({ ok: true, exists: true, wrap_meta: NEW_WRAP_META });
+    sandbox.approveRelease.mockRejectedValueOnce(
+      Object.assign(new Error('prf mismatch stale'), {
+        code: 'passkey_prf_mismatch',
+        diagnostics: { factor_match: 'matched', copy_index: 0 },
+      }),
+    );
+    await expect(
+      result.current.approveProtectedRelease([
+        {
+          material: {
+            name: 'STRIPE_LIVE_KEY',
+            envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: WRAP_META },
+          },
+          context: {} as never,
+        },
+      ]),
+    ).rejects.toMatchObject({ code: 'passkey_prf_mismatch' });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(recordVaultPasskeyDrifted).not.toHaveBeenCalled();
+
+    // When in-window failover succeeds and returns `driftedCopyIndices: [0]` on the same root,
+    // Avibe reports drift for copy 0 and notifies the top notice banner even though the RPC succeeded.
+    api.getVaultVmk.mockResolvedValueOnce({ ok: true, exists: true, wrap_meta: WRAP_META });
+    sandbox.approveRelease.mockResolvedValueOnce({
+      blindBoxes: [{ ciphertext: 'bb', nonce: 'n', ephemeralPublicKey: 'pk' } as never],
+      driftedCopyIndices: [0],
+    });
+    await expect(
+      result.current.approveProtectedRelease([
+        {
+          material: {
+            name: 'STRIPE_LIVE_KEY',
+            envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: WRAP_META },
+          },
+          context: {} as never,
+        },
+      ]),
+    ).resolves.toHaveLength(1);
+    await vi.waitFor(() => expect(recordVaultPasskeyDrifted).toHaveBeenCalledWith({ factor_id: 'vaf_key_0' }));
+
     delete (api as Record<string, unknown>).getVaultSettings;
     delete (api as Record<string, unknown>).recordVaultPasskeyDrifted;
   });

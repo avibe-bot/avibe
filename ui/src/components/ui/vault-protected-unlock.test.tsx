@@ -31,6 +31,7 @@ const mockReportDrifted = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/useProtectedVault', async (original) => ({
   ...await original<typeof import('@/lib/useProtectedVault')>(),
   getProtectedVaultCopies: () => mockProtectedCopies.current,
+  getProtectedVaultWrapMeta: () => '{"v":1,"copies":[{"kind":"passkey","credential_id":"cred-0"},{"kind":"passkey","credential_id":"cred-1"}]}',
   reportProtectedPasskeyDrifted: mockReportDrifted,
 }));
 
@@ -495,14 +496,41 @@ describe('Two Independent Passkeys unlock failover & none-open screens', () => {
 
     fireEvent.click(screen.getByRole('button', { name: zh.vaults.protectedUnlock.unlockWithPasskey }));
 
-    // Drift reported for copy 0, and failover CTA names 1Password.
-    await waitFor(() => expect(mockReportDrifted).toHaveBeenCalledWith(optionalApiState.current, 0));
+    // Drift reported for copy 0 bound to the attempted root, and failover CTA names 1Password.
+    await waitFor(() =>
+      expect(mockReportDrifted).toHaveBeenCalledWith(
+        optionalApiState.current,
+        0,
+        '{"v":1,"copies":[{"kind":"passkey","credential_id":"cred-0"},{"kind":"passkey","credential_id":"cred-1"}]}',
+      ),
+    );
     const failoverBtn = await screen.findByRole('button', { name: /改用 1Password 继续/ });
     expect(screen.getByText('12 月 27 日建的通行密钥打不开保护档了')).toBeTruthy();
 
     // Clicking failover passes preferredCredentialId of the OTHER copy (`cred-1`).
+    // First simulate cancelling Face ID once on Key B: MUST stay on prf-mismatch-other pointing
+    // to Key B (`cred-1`), NEVER forgetting Key A failed and NEVER offering Key A (`cred-0`)!
+    unlockPasskey.mockReset();
+    unlockPasskey
+      .mockRejectedValueOnce(Object.assign(new Error('cancelled'), { code: 'passkey_cancelled' }))
+      .mockRejectedValueOnce(
+        Object.assign(new Error('second key drifted'), {
+          code: 'passkey_prf_mismatch',
+          diagnostics: { factor_match: 'matched', copy_index: 1 },
+        }),
+      );
+
     fireEvent.click(failoverBtn);
+    await waitFor(() => expect(unlockPasskey).toHaveBeenNthCalledWith(1, { preferredCredentialId: 'cred-1' }));
+    const stillOtherBtn = await screen.findByRole('button', { name: /改用 1Password 继续/ });
+    expect(screen.getByText('12 月 27 日建的通行密钥打不开保护档了')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: zh.vaults.protectedUnlock.unlockWithPasskey })).toBeNull();
+
+    // Pressing it again STILL targets Key B (`cred-1`), NEVER Key A (`cred-0`), and when Key B
+    // also fails with `passkey_prf_mismatch`, transitions to "两把通行密钥都打不开保护档".
+    fireEvent.click(stillOtherBtn);
     await waitFor(() => expect(unlockPasskey).toHaveBeenNthCalledWith(2, { preferredCredentialId: 'cred-1' }));
+    expect(unlockPasskey).not.toHaveBeenCalledWith({ preferredCredentialId: 'cred-0' });
 
     // When the second key also fails, shows exact both-fail screen (no delete advice!)
     // AND keeps the lost-passkey dialog mounted so clicking 通行密钥丢了？ opens it.
@@ -567,5 +595,32 @@ describe('Two Independent Passkeys unlock failover & none-open screens', () => {
     fireEvent.click(screen.getByRole('button', { name: zh.vaults.protectedUnlock.unlockWithPasskey }));
     expect(await screen.findByText('这把通行密钥打不开保护档了')).toBeTruthy();
     expect(screen.getByText('先别删任何一把通行密钥。')).toBeTruthy();
+  });
+
+  it('gates the setup panel second-passkey promise behind VITE_VAULT_TWO_PASSKEYS_MANAGE', async () => {
+    vi.stubGlobal('location', new URL('http://127.0.0.1:5123'));
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('crypto', webcrypto);
+    const i18n = createInstance();
+    await i18n.use(initReactI18next).init({ lng: 'zh', resources: { zh: { translation: zh } } });
+
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'false');
+    const stage1 = render(
+      <I18nextProvider i18n={i18n}>
+        <VaultProtectedUnlock vault={lockedVault('needs-setup')} />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText(zh.vaults.protectedUnlock.passkeyUnrecoverableWarning)).toBeTruthy();
+    expect(screen.queryByText(zh.vaults.protectedUnlock.passkeyUnrecoverableWarningTwoKeys)).toBeNull();
+    stage1.unmount();
+
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultProtectedUnlock vault={lockedVault('needs-setup')} />
+      </I18nextProvider>,
+    );
+    expect(screen.getByText(zh.vaults.protectedUnlock.passkeyUnrecoverableWarningTwoKeys)).toBeTruthy();
+    vi.unstubAllEnvs();
   });
 });

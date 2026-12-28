@@ -48,12 +48,15 @@ import { VaultGeneratedOriginBadge } from '../ui/vault-generated-origin';
 import { VaultEnvImportDialog } from '../ui/vault-env-import-dialog';
 import { VaultKeyNoticeBanner } from '../ui/vault-key-notice';
 import { VaultSecretDialog } from '../ui/vault-secret-dialog';
-import { VaultSettingsDialog, type VaultSettingsInitialIntent } from '../ui/vault-settings-dialog';
+import { VaultSettingsDialog } from '../ui/vault-settings-dialog';
 import { VaultTotpRevealDialog } from '../ui/vault-totp-reveal-dialog';
 import { VaultStandardRevealDialog, VaultStandardRevealSetupDialog } from '../ui/vault-standard-reveal-dialog';
 import { VaultStandardUpgradeDialog } from '../ui/vault-standard-upgrade-dialog';
 import { applyPasskeyChangedState, useProtectedVault, useVaultSandboxWarm } from '../../lib/useProtectedVault';
-import { passkeyChangeFailureMessage, runTwoPasskeysSingleWindowFlow } from '../../lib/vaultPasskeyChange';
+import {
+  runTwoPasskeysSingleWindowFlow,
+  type VaultSettingsInitialFlowOutcome,
+} from '../../lib/vaultPasskeyChange';
 import {
   revealStandardSecret,
   type RevealedStandardField,
@@ -792,7 +795,8 @@ export const VaultsPage: React.FC = () => {
   const [importing, setImporting] = useState<{ startProtected?: boolean; desktopHandoff?: boolean } | null>(null);
   const [totpTarget, setTotpTarget] = useState<{ secretName: string; field: string } | null>(null);
   const [showSettings, setShowSettings] = useState(false);
-  const [settingsIntent, setSettingsIntent] = useState<VaultSettingsInitialIntent | null>(null);
+  const [settingsFlowOutcome, setSettingsFlowOutcome] = useState<VaultSettingsInitialFlowOutcome | null>(null);
+  const flowOutcomeSeqRef = useRef(0);
   const [passkeyStatusOverride, setPasskeyStatusOverride] = useState<VaultPasskeyStatus | null | undefined>(undefined);
   const [bannerFlowBusy, setBannerFlowBusy] = useState(false);
   const [showAudit, setShowAudit] = useState(false);
@@ -907,19 +911,19 @@ export const VaultsPage: React.FC = () => {
 
   useEffect(() => {
     if (!canManageVaultSecrets || (step?.kind !== 'passkey-change' && step?.kind !== 'passkey-add')) return;
-    setSettingsIntent(step.kind === 'passkey-add' ? { kind: 'add' } : null);
+    setSettingsFlowOutcome(null);
     setShowSettings(true);
     clearStep();
   }, [canManageVaultSecrets, step, clearStep]);
 
-  const openSettingsDialog = useCallback((intent: VaultSettingsInitialIntent | null = null) => {
-    setSettingsIntent(intent);
+  const openSettingsDialog = useCallback((flowOutcome: VaultSettingsInitialFlowOutcome | null = null) => {
+    setSettingsFlowOutcome(flowOutcome);
     setShowSettings(true);
   }, []);
 
   const handleSettingsOpenChange = useCallback((open: boolean) => {
     setShowSettings(open);
-    if (!open) setSettingsIntent(null);
+    if (!open) setSettingsFlowOutcome(null);
   }, []);
 
   const runBannerPasskeyFlow = useCallback(
@@ -940,6 +944,7 @@ export const VaultsPage: React.FC = () => {
       }
       setBannerFlowBusy(true);
       setError(null);
+      const beforeKeyIds = [targetKey?.id, otherKey?.id].filter((id): id is string => Boolean(id));
       try {
         const uiContext =
           mode === 'add'
@@ -963,23 +968,37 @@ export const VaultsPage: React.FC = () => {
         if (outcome.ok) {
           applyPasskeyChangedState(outcome.wrapMeta);
           if (outcome.passkey) setPasskeyStatusOverride(outcome.passkey);
-          showToast(
-            outcome.action === 'added'
-              ? t('vaults.settings.passkey.noteAdded')
-              : outcome.action === 'revoked'
-                ? t('vaults.settings.passkey.noteRevoked')
-                : t('vaults.settings.passkey.noteReplaced'),
-            'success',
-          );
+          flowOutcomeSeqRef.current += 1;
+          openSettingsDialog({
+            id: flowOutcomeSeqRef.current,
+            mode,
+            beforeKeyIds,
+            outcome,
+          });
           return;
         }
-        if (outcome.reason === 'cancelled' || outcome.reason === 'browser_fallback') return;
-        setError(passkeyChangeFailureMessage(t, outcome));
+        if (outcome.reason === 'browser_fallback') return;
+        // Leaving before a passkey was made stays silent, as approved.
+        if (
+          (outcome.reason === 'cancelled' || outcome.code === 'passkey_rotate_expired')
+          && outcome.stage === 'before-create'
+        ) {
+          return;
+        }
+        // Step-3 leave after a passkey was made, unknown commit outcome, or failure all open
+        // VaultSettingsDialog through the same finish handler as Settings-initiated flows.
+        flowOutcomeSeqRef.current += 1;
+        openSettingsDialog({
+          id: flowOutcomeSeqRef.current,
+          mode,
+          beforeKeyIds,
+          outcome,
+        });
       } finally {
         setBannerFlowBusy(false);
       }
     },
-    [api, bannerFlowBusy, openSettingsDialog, showToast, t],
+    [api, bannerFlowBusy, openSettingsDialog],
   );
 
   const onBannerAddSecond = useCallback(
@@ -2042,7 +2061,7 @@ export const VaultsPage: React.FC = () => {
             <VaultSettingsDialog
               open={showSettings}
               onOpenChange={handleSettingsOpenChange}
-              initialIntent={settingsIntent}
+              initialFlowOutcome={settingsFlowOutcome}
               onPasskeyStatusChange={setPasskeyStatusOverride}
             />
           )}

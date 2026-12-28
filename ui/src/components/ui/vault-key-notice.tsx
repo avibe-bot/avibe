@@ -11,6 +11,7 @@ import {
   deriveVaultKeyNoticeState,
   formatVaultPasskeyInText,
   formatVaultPasskeyQuoted,
+  setCachedProtectedPasskeyKeys,
   subscribeVaultPasskeyStatusChanged,
   type VaultKeyNoticeState,
 } from '@/lib/vaultPasskeys';
@@ -137,6 +138,7 @@ export const VaultKeyNoticeBanner = memo(function VaultKeyNoticeBanner({
           if (!alive) return;
           if (res?.ok && res.passkey) {
             setLoadedStatus(res.passkey);
+            setCachedProtectedPasskeyKeys(res.passkey.keys);
             if (res.passkey.single_key_notice_dismissed) setDismissedLocally(true);
           }
         })

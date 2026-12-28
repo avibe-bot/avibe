@@ -25,8 +25,11 @@ import {
   shouldRefreshPasskeyAfterChangeError,
   type PendingPasskeyReconcile,
   type StagedPasskeyChange,
+  type TwoPasskeysSingleWindowOutcome,
+  type VaultSettingsInitialFlowOutcome,
 } from '@/lib/vaultPasskeyChange';
 import type { PasskeyRotateUiContext, PasskeyRotateUiKeyInfo } from '@/lib/vaultPasskeyChangeWire';
+import { setCachedProtectedPasskeyKeys } from '@/lib/vaultPasskeys';
 import { passkeyResetFailureMessage, shouldRefreshPasskeyAfterResetError } from '@/lib/vaultPasskeyReset';
 import { isValidVaultSessionPolicyShape, setVaultSandboxPolicy } from '@/lib/vaultSandboxPolicy';
 import { isTwoPasskeysManagementEnabled } from '@/lib/vaultTwoPasskeysGate';
@@ -41,10 +44,6 @@ import {
   type VaultPasskeyRowNote,
   type VaultUnlockWindowChoice,
 } from './vault-passkey-views';
-
-export type VaultSettingsInitialIntent =
-  | { kind: 'add' }
-  | { kind: 'replace'; targetFactorId?: string };
 
 type DialogView =
   | 'settings'
@@ -80,12 +79,12 @@ const RESET_DONE_FALLBACK: VaultPasskeyStatus = {
   legacy: false,
 };
 
-function findNewKeyId(
-  beforeKeys: readonly VaultPasskeyKeySummary[] | undefined,
+function findNewKeyIdByIds(
+  beforeKeyIds: readonly string[],
   afterKeys: readonly VaultPasskeyKeySummary[] | undefined,
 ): string | null {
   if (!afterKeys || afterKeys.length === 0) return null;
-  const priorIds = new Set((beforeKeys ?? []).map((key) => key.id));
+  const priorIds = new Set(beforeKeyIds);
   const added = afterKeys.find((key) => !priorIds.has(key.id));
   return added?.id ?? afterKeys[afterKeys.length - 1]?.id ?? null;
 }
@@ -110,11 +109,12 @@ function toUiKeyInfo(key: VaultPasskeyKeySummary): PasskeyRotateUiKeyInfo {
 export const VaultSettingsDialog: React.FC<{
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  initialIntent?: VaultSettingsInitialIntent | null;
+  initialFlowOutcome?: VaultSettingsInitialFlowOutcome | null;
   onPasskeyStatusChange?: (passkey: VaultPasskeyStatus | null) => void;
 }> = ({
   open,
   onOpenChange,
+  initialFlowOutcome,
   onPasskeyStatusChange,
 }) => {
   const { t } = useTranslation();
@@ -129,6 +129,7 @@ export const VaultSettingsDialog: React.FC<{
   const [changing, setChanging] = useState(false);
   const [reconciling, setReconciling] = useState(false);
   const [confirmUncertain, setConfirmUncertain] = useState(false);
+  const [confirmMode, setConfirmMode] = useState<'add' | 'replace'>('replace');
   const [error, setError] = useState<string | null>(null);
   const [resetError, setResetError] = useState<string | null>(null);
   const [changeError, setChangeError] = useState<string | null>(null);
@@ -143,7 +144,10 @@ export const VaultSettingsDialog: React.FC<{
 
   const saveInFlightRef = useRef(false);
   const verifyStagedIdRef = useRef<string | null>(null);
+  const pendingHighlightBeforeIdsRef = useRef<string[] | null>(null);
+  const lastConsumedOutcomeIdRef = useRef<number | null>(null);
   const openRef = useLatestRef(open);
+  const initialFlowOutcomeRef = useLatestRef(initialFlowOutcome);
   const onPasskeyStatusChangeRef = useLatestRef(onPasskeyStatusChange);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -156,6 +160,7 @@ export const VaultSettingsDialog: React.FC<{
   const updatePasskeyState = useCallback(
     (next: VaultPasskeyStatus | null) => {
       setPasskey(next);
+      setCachedProtectedPasskeyKeys(next?.keys);
       onPasskeyStatusChangeRef.current?.(next);
     },
     [onPasskeyStatusChangeRef],
@@ -184,6 +189,10 @@ export const VaultSettingsDialog: React.FC<{
         setUnlockWindow(unlockWindowChoice(res.policy.windowSeconds));
         setStrict(res.policy.strictApprovals);
         setVaultSandboxPolicy(res.policy);
+        if (pendingHighlightBeforeIdsRef.current && res.passkey?.keys) {
+          setHighlightedKeyId(findNewKeyIdByIds(pendingHighlightBeforeIdsRef.current, res.passkey.keys));
+          pendingHighlightBeforeIdsRef.current = null;
+        }
         updatePasskeyState(res.passkey ?? null);
         return res.passkey ?? null;
       }
@@ -204,32 +213,130 @@ export const VaultSettingsDialog: React.FC<{
     }
   }, [api, applyLoadedSettings, openRef]);
 
+  /**
+   * Shared finish handler for Stage-2 single-window flows (add, replace, halfway revoke),
+   * used identically whether the flow started inside Settings or from the VaultsPage top notice.
+   */
+  const applyTwoPasskeysOutcome = useCallback(
+    (
+      outcome: TwoPasskeysSingleWindowOutcome,
+      opts: {
+        mode: 'add' | 'replace';
+        beforeKeyIds: readonly string[];
+        skipOpenCheck?: boolean;
+        skipRefresh?: boolean;
+      },
+    ) => {
+      if (outcome.ok) {
+        // Always adopt & broadcast the committed root across all tabs even if Settings closed while in flight.
+        applyPasskeyChangedState(outcome.wrapMeta);
+        if (!opts.skipOpenCheck && !openRef.current) return;
+        setPendingReconcile(null);
+        setConfirmUncertain(false);
+        if (outcome.passkey) {
+          pendingHighlightBeforeIdsRef.current = null;
+          setHighlightedKeyId(
+            outcome.action === 'revoked' ? null : findNewKeyIdByIds(opts.beforeKeyIds, outcome.passkey.keys),
+          );
+          updatePasskeyState(outcome.passkey);
+        } else {
+          pendingHighlightBeforeIdsRef.current = outcome.action === 'revoked' ? null : [...opts.beforeKeyIds];
+          if (!opts.skipRefresh) void refreshSettingsSilently();
+        }
+        setRowNote(outcome.action === 'added' ? 'added' : outcome.action === 'revoked' ? 'revoked' : 'changed');
+        setView('settings');
+        return;
+      }
+      if (!opts.skipOpenCheck && !openRef.current) return;
+      if (outcome.reason === 'browser_fallback') return;
+      if (outcome.reason === 'commit_uncertain' && outcome.reconcile) {
+        setConfirmMode(opts.mode);
+        setPendingReconcile(outcome.reconcile);
+        setConfirmUncertain(true);
+        setView('change-confirming');
+        return;
+      }
+      if (outcome.reason === 'commit_uncertain_unchanged') {
+        if (outcome.passkey) updatePasskeyState(outcome.passkey);
+        else if (!opts.skipRefresh) void refreshSettingsSilently();
+        setRowNote(
+          opts.mode === 'add'
+            ? (outcome.stage === 'after-create' ? 'add-interrupted-created' : 'add-interrupted')
+            : (outcome.stage === 'after-create' ? 'interrupted-created' : 'interrupted'),
+        );
+        setView('settings');
+        return;
+      }
+      // The sandbox window already showed the time-over card for `passkey_rotate_expired`, so
+      // Settings treats it like a cancel: silent before a key was created, and shows the
+      // "留着不碍事，先别去删" note when a passkey had already been created.
+      if (outcome.reason === 'cancelled' || outcome.code === 'passkey_rotate_expired') {
+        setRowNote(
+          opts.mode === 'add'
+            ? (outcome.stage === 'after-create' ? 'add-interrupted-created' : 'add-interrupted')
+            : (outcome.stage === 'after-create' ? 'interrupted-created' : 'interrupted'),
+        );
+        setView('settings');
+        if (!opts.skipRefresh) void refreshSettingsSilently();
+        return;
+      }
+      if (outcome.stage === 'after-create') {
+        setRowNote(opts.mode === 'add' ? 'add-interrupted-created' : 'interrupted-created');
+      }
+      setError(passkeyChangeFailureMessage(t, outcome));
+      setView('settings');
+      if (!opts.skipRefresh && (shouldRefreshPasskeyAfterChangeError(outcome.code) || outcome.stage === 'after-create')) {
+        void refreshSettingsSilently();
+      }
+    },
+    [openRef, refreshSettingsSilently, t, updatePasskeyState],
+  );
+  const applyTwoPasskeysOutcomeRef = useLatestRef(applyTwoPasskeysOutcome);
+
   useEffect(() => {
     if (!open) {
       const pendingVerifyId = verifyStagedIdRef.current;
       verifyStagedIdRef.current = null;
       if (pendingVerifyId) void cancelStagedRotation(pendingVerifyId);
+      pendingHighlightBeforeIdsRef.current = null;
       setView('settings');
       setRowNote(null);
       setHighlightedKeyId(null);
       setResetError(null);
       setChangeError(null);
       setConfirmUncertain(false);
+      setConfirmMode('replace');
       setStagedChange(null);
       setPendingReconcile(null);
       return;
     }
     let alive = true;
+    pendingHighlightBeforeIdsRef.current = null;
     setLoading(true);
     setError(null);
     setResetError(null);
     setChangeError(null);
     setConfirmUncertain(false);
+    setConfirmMode('replace');
     setView('settings');
     setRowNote(null);
     setHighlightedKeyId(null);
     setStagedChange(null);
     setPendingReconcile(null);
+
+    // Apply any handoff outcome from the VaultsPage top notice AFTER the open resets above so they
+    // never wipe the badge, post-create guidance, or uncertain-confirm view.
+    const handoff = initialFlowOutcomeRef.current;
+    if (handoff && lastConsumedOutcomeIdRef.current !== handoff.id) {
+      lastConsumedOutcomeIdRef.current = handoff.id;
+      applyTwoPasskeysOutcomeRef.current(handoff.outcome, {
+        mode: handoff.mode,
+        beforeKeyIds: handoff.beforeKeyIds,
+        skipOpenCheck: true,
+        skipRefresh: true,
+      });
+    }
+
     api
       .getVaultSettings()
       .then((res) => {
@@ -340,7 +447,7 @@ export const VaultSettingsDialog: React.FC<{
       openVaultsInBrowser({ kind: mode === 'add' ? 'passkey-add' : 'passkey-change' });
       return;
     }
-    const beforeKeys = passkey?.keys;
+    const beforeKeyIds = (passkey?.keys ?? []).map((key) => key.id);
     let uiContext: PasskeyRotateUiContext | undefined;
     if (mode === 'add') {
       const firstKey = ownerKeys[0];
@@ -370,67 +477,14 @@ export const VaultSettingsDialog: React.FC<{
           ...(uiContext ? { uiContext } : {}),
           onConfirming: () => {
             if (openRef.current) {
+              setConfirmMode(mode);
               setConfirmUncertain(false);
               setView('change-confirming');
             }
           },
         },
       );
-      if (outcome.ok) {
-        // Always adopt & broadcast the committed root across all tabs even if Settings closed while in flight.
-        applyPasskeyChangedState(outcome.wrapMeta);
-        if (!openRef.current) return;
-        setPendingReconcile(null);
-        setConfirmUncertain(false);
-        if (outcome.passkey) {
-          setHighlightedKeyId(
-            outcome.action === 'revoked' ? null : findNewKeyId(beforeKeys, outcome.passkey.keys),
-          );
-          updatePasskeyState(outcome.passkey);
-        } else {
-          void refreshSettingsSilently();
-        }
-        setRowNote(outcome.action === 'added' ? 'added' : outcome.action === 'revoked' ? 'revoked' : 'changed');
-        setView('settings');
-        return;
-      }
-      if (!openRef.current) return;
-      if (outcome.reason === 'browser_fallback') return;
-      if (outcome.reason === 'commit_uncertain' && outcome.reconcile) {
-        setPendingReconcile(outcome.reconcile);
-        setConfirmUncertain(true);
-        setView('change-confirming');
-        return;
-      }
-      if (outcome.reason === 'commit_uncertain_unchanged') {
-        if (outcome.passkey) updatePasskeyState(outcome.passkey);
-        else void refreshSettingsSilently();
-        setRowNote(
-          mode === 'add'
-            ? (outcome.stage === 'after-create' ? 'add-interrupted-created' : 'add-interrupted')
-            : (outcome.stage === 'after-create' ? 'interrupted-created' : 'interrupted'),
-        );
-        setView('settings');
-        return;
-      }
-      if (outcome.reason === 'cancelled') {
-        setRowNote(
-          mode === 'add'
-            ? (outcome.stage === 'after-create' ? 'add-interrupted-created' : 'add-interrupted')
-            : (outcome.stage === 'after-create' ? 'interrupted-created' : 'interrupted'),
-        );
-        setView('settings');
-        void refreshSettingsSilently();
-        return;
-      }
-      if (outcome.stage === 'after-create') {
-        setRowNote(mode === 'add' ? 'add-interrupted-created' : 'interrupted-created');
-      }
-      setError(passkeyChangeFailureMessage(t, outcome));
-      setView('settings');
-      if (shouldRefreshPasskeyAfterChangeError(outcome.code) || outcome.stage === 'after-create') {
-        void refreshSettingsSilently();
-      }
+      applyTwoPasskeysOutcome(outcome, { mode, beforeKeyIds });
     } finally {
       if (mountedRef.current) setChanging(false);
     }
@@ -622,7 +676,7 @@ export const VaultSettingsDialog: React.FC<{
         }
       : null);
     if (reconciling || !active) return;
-    const beforeKeys = passkey?.keys;
+    const beforeKeyIds = (passkey?.keys ?? []).map((key) => key.id);
     setReconciling(true);
     try {
       const reconciled = await reconcilePasskeyChangeCommit({
@@ -640,7 +694,7 @@ export const VaultSettingsDialog: React.FC<{
         setChangeError(null);
         if (reconciled.passkey) {
           setHighlightedKeyId(
-            active.kind === 'revoke' ? null : findNewKeyId(beforeKeys, reconciled.passkey.keys),
+            active.kind === 'revoke' ? null : findNewKeyIdByIds(beforeKeyIds, reconciled.passkey.keys),
           );
           updatePasskeyState(reconciled.passkey);
         } else {
@@ -734,6 +788,7 @@ export const VaultSettingsDialog: React.FC<{
           />
         ) : view === 'change-confirming' ? (
           <VaultPasskeyChangeConfirmingView
+            mode={confirmMode}
             uncertain={confirmUncertain}
             checking={reconciling}
             onClose={() => handleDialogOpenChange(false)}

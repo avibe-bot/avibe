@@ -1378,4 +1378,66 @@ describe('Two Independent Passkeys wire & orchestrator (add, confirmLegacyNotApp
     expect(revokeVaultPasskeyChange).toHaveBeenCalledWith(revokePayload);
     expect(resetSandbox).toHaveBeenCalledTimes(1);
   });
+
+  it('reports stage after-create when Step 2 expires with madePasskey=true and before-create when false', async () => {
+    for (const madePasskey of [true, false] as const) {
+      const resolvePasskeyRotateExpired = vi.fn().mockResolvedValue(undefined);
+      const api: PasskeyChangeApi = {
+        beginVaultPasskeyChange: vi.fn().mockResolvedValue({
+          ok: true,
+          rotation_id: 'rot_exp',
+          mode: 'add',
+          context: AUTHZ_CONTEXT,
+          wrap_meta: OLD_WRAP_META,
+        }),
+        authorizeVaultPasskeyChange: vi.fn().mockResolvedValue({
+          ok: true,
+          rotation_id: 'rot_exp',
+          server_nonce: 'nonce_exp',
+          vault_user_handle: 'h_exp',
+          authz_registration_options: { challenge: 'reg' },
+          records: [],
+        }),
+        stageVaultPasskeyChange: vi.fn(),
+        commitVaultPasskeyChange: vi.fn(),
+        cancelVaultPasskeyChange: vi.fn().mockResolvedValue({ ok: true }),
+        getVaultVmk: vi.fn(),
+        getVaultSettings: vi.fn(),
+      };
+      const sandbox: PasskeyChangeSandbox = {
+        authorizePasskeyRotate: vi.fn().mockResolvedValue({
+          rotationId: 'rot_exp',
+          challengeId: AUTHZ_CONTEXT.challengeId,
+          assertion: ASSERTION,
+        }),
+        createReplacementPasskey: vi.fn().mockRejectedValue(
+          Object.assign(new Error('expired'), { code: 'passkey_rotate_expired', madePasskey }),
+        ),
+        verifyReplacementPasskey: vi.fn(),
+        resolvePasskeyRotateExpired,
+        cancelPasskeyRotate: vi.fn().mockResolvedValue(undefined),
+      };
+
+      const close = vi.fn();
+      const outcome = await runTwoPasskeysSingleWindowFlow(
+        {
+          api,
+          getSandbox: async () => sandbox,
+          openAuthWindow: () => ({ id: 'win_exp', close }),
+        },
+        { mode: 'add' },
+      );
+
+      expect(outcome).toMatchObject({
+        ok: false,
+        stage: madePasskey ? 'after-create' : 'before-create',
+        code: 'passkey_rotate_expired',
+      });
+      expect(resolvePasskeyRotateExpired).toHaveBeenCalledWith({
+        outcome: madePasskey ? 'unchanged-made' : 'unchanged',
+        flow: 'add',
+      });
+      expect(close).not.toHaveBeenCalled();
+    }
+  });
 });

@@ -322,6 +322,12 @@ export type VaultSandboxSetupResult = {
   policy?: VaultSessionPolicy;
 };
 
+export type VaultSandboxFailoverKeyInfo = {
+  providerId?: string;
+  createdAt?: string | null;
+  label?: string;
+};
+
 export type VaultSandboxUnlockResult = {
   state: 'unlocked';
   expiresAt?: number;
@@ -333,6 +339,7 @@ export type VaultSandboxUnlockResult = {
   probeFp?: string;
   rootUnlockProof?: string;
   rootSha256?: string;
+  driftedCopyIndices?: number[];
 };
 
 export type VaultSandboxSealResult = {
@@ -1198,7 +1205,11 @@ export class VaultSandboxClient {
     );
   }
 
-  async unlock(payload: { wrapMeta: string; preferredCredentialId?: string }): Promise<VaultSandboxUnlockResult> {
+  async unlock(payload: {
+    wrapMeta: string;
+    preferredCredentialId?: string;
+    passkeyKeys?: VaultSandboxFailoverKeyInfo[];
+  }): Promise<VaultSandboxUnlockResult> {
     // Pull the freshest daemon policy and pass it (protocol v2 §6.5): a settings change made in
     // another tab only broadcasts a lock, not the new policy, and the handshake fetch is
     // best-effort, so the cached mirror alone can carry stale settings. The sandbox applies the
@@ -1213,6 +1224,7 @@ export class VaultSandboxClient {
         wrapMeta: payload.wrapMeta,
         policy: getVaultSandboxPolicy(),
         ...(payload.preferredCredentialId ? { preferredCredentialId: payload.preferredCredentialId } : {}),
+        ...(payload.passkeyKeys?.length ? { passkeyKeys: payload.passkeyKeys } : {}),
       },
       { timeoutMs: INTERACTIVE_TIMEOUT_MS },
     );
@@ -1245,11 +1257,20 @@ export class VaultSandboxClient {
    *  as display text, since the default record name is the secret's own name. */
   reveal(
     payload:
-      | { material: ProtectedUnlockMaterialLike; context: VaultSignedOperationContext; fieldType?: 'secret' | 'totp' }
-      | { items: Array<{ material: ProtectedUnlockMaterialLike; context: VaultSignedOperationContext; fieldType?: 'secret' | 'totp' }>; defaultFieldLabel: string },
+      | {
+          material: ProtectedUnlockMaterialLike;
+          context: VaultSignedOperationContext;
+          fieldType?: 'secret' | 'totp';
+          passkeyKeys?: VaultSandboxFailoverKeyInfo[];
+        }
+      | {
+          items: Array<{ material: ProtectedUnlockMaterialLike; context: VaultSignedOperationContext; fieldType?: 'secret' | 'totp' }>;
+          defaultFieldLabel: string;
+          passkeyKeys?: VaultSandboxFailoverKeyInfo[];
+        },
     authorizationWindow?: string,
-  ): Promise<{ completed: boolean }> {
-    return this.request<{ completed: boolean }>('reveal', payload, {
+  ): Promise<{ completed: boolean; driftedCopyIndices?: number[] }> {
+    return this.request<{ completed: boolean; driftedCopyIndices?: number[] }>('reveal', payload, {
       timeoutMs: INTERACTIVE_TIMEOUT_MS,
       interactive: true,
       authorizationWindow,
@@ -1261,16 +1282,24 @@ export class VaultSandboxClient {
     scheme: VaultSandboxSignScheme;
     signingContext: VaultSandboxSigningContext;
     context: VaultSignedOperationContext;
-  }, authorizationWindow?: string): Promise<SignatureResult> {
-    return this.request<SignatureResult>('sign', payload, { timeoutMs: INTERACTIVE_TIMEOUT_MS, interactive: true, authorizationWindow });
+    passkeyKeys?: VaultSandboxFailoverKeyInfo[];
+  }, authorizationWindow?: string): Promise<SignatureResult & { driftedCopyIndices?: number[] }> {
+    return this.request<SignatureResult & { driftedCopyIndices?: number[] }>('sign', payload, {
+      timeoutMs: INTERACTIVE_TIMEOUT_MS,
+      interactive: true,
+      authorizationWindow,
+    });
   }
 
   /**
    * Batch DEK release: one confirm card lists every member, then the sandbox emits one HPKE blind
    * box per item (order matches `items`). Replaces v1 `releaseDEK`'s per-secret ceremony.
    */
-  approveRelease(payload: { items: ApproveReleaseItem[] }, authorizationWindow?: string): Promise<{ blindBoxes: BlindBox[] }> {
-    return this.request<{ blindBoxes: BlindBox[] }>('approveRelease', payload, {
+  approveRelease(
+    payload: { items: ApproveReleaseItem[]; passkeyKeys?: VaultSandboxFailoverKeyInfo[] },
+    authorizationWindow?: string,
+  ): Promise<{ blindBoxes: BlindBox[]; driftedCopyIndices?: number[] }> {
+    return this.request<{ blindBoxes: BlindBox[]; driftedCopyIndices?: number[] }>('approveRelease', payload, {
       timeoutMs: INTERACTIVE_TIMEOUT_MS,
       interactive: true,
       authorizationWindow,

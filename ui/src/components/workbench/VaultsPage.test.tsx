@@ -2022,4 +2022,64 @@ describe('VaultsPage single-key backup banner (Stage-1 gate vs Stage-2 Owner-onl
     expect(getVaultSettings).not.toHaveBeenCalled();
     expect(screen.queryByText(en.vaults.settings.passkey.notice.oneText)).toBeNull();
   });
+
+  it('routes banner Step-3 leave and unknown outcomes into VaultSettingsDialog while keeping before-create leave silent', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('location', new URL('https://app.avibe.bot/vaults'));
+    const getVaultSettings = vi.fn().mockResolvedValue(singleKeySettings);
+    apiRecord.getVaultSettings = getVaultSettings;
+    api.listVaultSecrets.mockResolvedValue({ secrets: [] });
+
+    const passkeyChange = await import('../../lib/vaultPasskeyChange');
+    const flowSpy = vi.spyOn(passkeyChange, 'runTwoPasskeysSingleWindowFlow');
+
+    try {
+      // 1. Leave before a passkey was made -> stays silent (Settings dialog does NOT open).
+      flowSpy.mockResolvedValueOnce({
+        ok: false,
+        stage: 'before-create',
+        reason: 'cancelled',
+        code: 'passkey_cancelled',
+      });
+      renderPage(remoteOwner);
+      const addBtn = await screen.findByRole('button', { name: en.vaults.settings.passkey.notice.oneAction });
+      fireEvent.click(addBtn);
+      await waitFor(() => expect(flowSpy).toHaveBeenCalledTimes(1));
+      expect(screen.queryByRole('dialog')).toBeNull();
+
+      // 2. Leave at Step 3 after a passkey was made -> opens Settings with post-create guidance.
+      flowSpy.mockResolvedValueOnce({
+        ok: false,
+        stage: 'after-create',
+        reason: 'cancelled',
+        code: 'passkey_cancelled',
+      });
+      fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.notice.oneAction }));
+      expect(await screen.findByText(en.vaults.settings.passkey.noteAddInterruptedCreated)).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: en.common.close }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+      // 3. Unknown commit outcome -> opens Settings directly on confirming view with Check again button.
+      flowSpy.mockResolvedValueOnce({
+        ok: false,
+        stage: 'after-create',
+        reason: 'commit_uncertain',
+        code: 'commit_uncertain',
+        reconcile: {
+          kind: 'commit',
+          mode: 'add',
+          rotationId: 'rot_banner_unc',
+          oldWrapMeta: '{"v":1,"copies":[1]}',
+          stagedNewWrapMeta: '{"v":1,"copies":[1,2]}',
+        },
+      });
+      fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.notice.oneAction }));
+      expect(await screen.findByText(en.vaults.settings.passkey.changeDialog.confirmingUncertainAdd)).toBeTruthy();
+      expect(screen.getByRole('button', { name: en.vaults.settings.passkey.changeDialog.checkAgain })).toBeTruthy();
+    } finally {
+      flowSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
 });

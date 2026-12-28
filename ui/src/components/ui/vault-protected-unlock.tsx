@@ -18,9 +18,11 @@ import {
 import { passkeyResetFailureMessage, shouldRefreshPasskeyAfterResetError } from '@/lib/vaultPasskeyReset';
 import {
   getProtectedVaultCopies,
+  getProtectedVaultWrapMeta,
   reportProtectedPasskeyDrifted,
   type useProtectedVault,
 } from '@/lib/useProtectedVault';
+import { isTwoPasskeysManagementEnabled } from '@/lib/vaultTwoPasskeysGate';
 import { Badge } from './badge';
 import { Button } from './button';
 import { Dialog, DialogContent, DialogTitle } from './dialog';
@@ -244,6 +246,7 @@ export const VaultProtectedUnlock: React.FC<{
     setBusy(true);
     vault.setError(null);
     const copies: ParsedWrapMetaCopy[] = getProtectedVaultCopies();
+    const attemptedWrapMeta = getProtectedVaultWrapMeta();
     try {
       if (options?.preferredCredentialId) {
         await vault.unlockPasskey({ preferredCredentialId: options.preferredCredentialId });
@@ -257,7 +260,7 @@ export const VaultProtectedUnlock: React.FC<{
       const code = extractErrorCode(err);
       const matchedIndex = extractMatchedCopyIndex(err);
       if (code === 'passkey_prf_mismatch' && matchedIndex !== undefined && api) {
-        void reportProtectedPasskeyDrifted(api, matchedIndex);
+        void reportProtectedPasskeyDrifted(api, matchedIndex, attemptedWrapMeta);
       }
 
       if (copies.length >= 2) {
@@ -291,6 +294,28 @@ export const VaultProtectedUnlock: React.FC<{
             return;
           }
           setFailover({ kind: 'none-open', only: false });
+          return;
+        }
+
+        // If an earlier attempt already proved one passkey drifted (`passkey_prf_mismatch`),
+        // cancelling or failing a retry on the remaining key MUST keep the `prf-mismatch-other`
+        // card (pointing to the remaining working key) instead of forgetting the failure and
+        // offering the drifted passkey back.
+        if (failedCopyIndicesRef.current.size > 0) {
+          const failedIndex = Array.from(failedCopyIndicesRef.current)[0];
+          const remainingCopy = copies.find(
+            (copy) => !failedCopyIndicesRef.current.has(copy.index) && copy.credentialId,
+          );
+          if (remainingCopy?.credentialId) {
+            setFailover({
+              kind: 'prf-mismatch-other',
+              failedIndex,
+              otherIndex: remainingCopy.index,
+              otherCredentialId: remainingCopy.credentialId,
+            });
+          } else {
+            setFailover({ kind: 'none-open', only: false });
+          }
           return;
         }
 
@@ -410,7 +435,13 @@ export const VaultProtectedUnlock: React.FC<{
             (now-enabled) Add-Passkey button right below it. The button gates on `ackLoss`. */}
         {!inBrowser && (
           <div className="flex flex-col gap-2 rounded-xl border border-gold/40 bg-gold/10 p-3">
-            <span className="text-[11.5px] leading-snug text-gold-ink">{t('vaults.protectedUnlock.passkeyUnrecoverableWarning')}</span>
+            <span className="text-[11.5px] leading-snug text-gold-ink">
+              {t(
+                isTwoPasskeysManagementEnabled()
+                  ? 'vaults.protectedUnlock.passkeyUnrecoverableWarningTwoKeys'
+                  : 'vaults.protectedUnlock.passkeyUnrecoverableWarning',
+              )}
+            </span>
             <label className="flex items-start gap-2 text-[11.5px] leading-snug text-muted-foreground">
               <input type="checkbox" checked={ackLoss} onChange={(e) => setAckLoss(e.target.checked)} className="mt-0.5 shrink-0" />
               <span>{t('vaults.protectedUnlock.passkeyAck')}</span>

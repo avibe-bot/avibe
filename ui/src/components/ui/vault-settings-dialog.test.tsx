@@ -967,6 +967,118 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
     expect(await screen.findByText('两把通行密钥都已可用，平时用哪一把都可以打开保险库。')).toBeTruthy();
     expect(screen.getByText('已添加')).toBeTruthy();
   });
+
+  it('applies banner handoff outcomes (success, Step-3 leave after-create, add uncertain) without open resets wiping them', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    const i18n = createInstance();
+    await i18n.use(initReactI18next).init({
+      lng: 'zh',
+      fallbackLng: false,
+      resources: { en: { translation: en }, zh: { translation: zh } },
+      interpolation: { escapeValue: false },
+    });
+    const oneKeyStatus: VaultPasskeyStatus = {
+      configured: true,
+      protected_count: 2,
+      key_count: 1,
+      keys: [KEY_LEGACY],
+      can_reset: false,
+      reset_blocked_reason: 'has_protected_items',
+      can_change: true,
+      change_blocked_reason: null,
+      can_add: true,
+      add_blocked_reason: null,
+      staged_change_state: null,
+      is_owner: true,
+      legacy: true,
+    };
+    const addedPasskey: VaultPasskeyStatus = {
+      ...oneKeyStatus,
+      key_count: 2,
+      can_add: false,
+      add_blocked_reason: 'max_keys_reached',
+      keys: [KEY_LEGACY, KEY_ONEPW],
+    };
+
+    // 1. Success from banner -> opens Settings with 已添加 badge + green line.
+    api.getVaultSettings.mockResolvedValue(settingsResponse(addedPasskey));
+    const first = render(
+      <I18nextProvider i18n={i18n}>
+        <VaultSettingsDialog
+          open
+          onOpenChange={vi.fn()}
+          initialFlowOutcome={{
+            id: 1,
+            mode: 'add',
+            beforeKeyIds: [KEY_LEGACY.id],
+            outcome: { ok: true, action: 'added', wrapMeta: '{"v":1,"copies":[1,2]}', passkey: addedPasskey },
+          }}
+        />
+      </I18nextProvider>,
+    );
+    expect(await screen.findByText('两把通行密钥都已可用，平时用哪一把都可以打开保险库。')).toBeTruthy();
+    expect(screen.getByText('已添加')).toBeTruthy();
+    first.unmount();
+
+    // 2. Step-3 leave after passkey made (or Step-2 time-over with madePasskey) -> shows post-create note, no red alert.
+    api.getVaultSettings.mockResolvedValue(settingsResponse(oneKeyStatus));
+    const second = render(
+      <I18nextProvider i18n={i18n}>
+        <VaultSettingsDialog
+          open
+          onOpenChange={vi.fn()}
+          initialFlowOutcome={{
+            id: 2,
+            mode: 'add',
+            beforeKeyIds: [KEY_LEGACY.id],
+            outcome: {
+              ok: false,
+              stage: 'after-create',
+              reason: 'expired',
+              code: 'passkey_rotate_expired',
+            },
+          }}
+        />
+      </I18nextProvider>,
+    );
+    expect(await screen.findByText('上次添加没有完成，原来的通行密钥照常能用。')).toBeTruthy();
+    expect(
+      screen.getByText('那次新建的那把没有用上，留着不碍事。先别去删，免得删错原来那把。'),
+    ).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    second.unmount();
+
+    // 3. Unknown outcome when adding -> opens directly on Confirming view with add title, add sentence, and 重新确认 button.
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultSettingsDialog
+          open
+          onOpenChange={vi.fn()}
+          initialFlowOutcome={{
+            id: 3,
+            mode: 'add',
+            beforeKeyIds: [KEY_LEGACY.id],
+            outcome: {
+              ok: false,
+              stage: 'after-create',
+              reason: 'commit_uncertain',
+              code: 'commit_uncertain',
+              reconcile: {
+                kind: 'commit',
+                mode: 'add',
+                rotationId: 'rot_unc',
+                oldWrapMeta: '{"v":1,"copies":[1]}',
+                stagedNewWrapMeta: '{"v":1,"copies":[1,2]}',
+              },
+            },
+          }}
+        />
+      </I18nextProvider>,
+    );
+    expect(await screen.findByRole('heading', { name: '添加第二把' })).toBeTruthy();
+    expect(screen.getByText('暂时无法确认添加结果。请先保留两把通行密钥，稍后重新确认。')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '重新确认' })).toBeTruthy();
+  });
 });
 
 // Passkeys of every Avibe lie together in a password manager under names nobody can tell apart,

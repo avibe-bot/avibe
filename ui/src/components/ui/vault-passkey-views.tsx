@@ -744,18 +744,23 @@ export function VaultPasskeyChangeVerifyView({
  * outcome, stays neutral (keep both passkeys) with Close and Check again actions.
  */
 export function VaultPasskeyChangeConfirmingView({
+  mode = 'replace',
   uncertain = false,
   checking = false,
   onClose,
   onRetry,
 }: {
+  mode?: 'add' | 'replace';
   uncertain?: boolean;
   checking?: boolean;
   onClose?: () => void;
   onRetry?: () => void;
 } = {}) {
   const { t } = useTranslation();
-  const title = t('vaults.settings.passkey.changeDialog.title');
+  const title =
+    mode === 'add'
+      ? t('vaults.settings.passkey.addSecond')
+      : t('vaults.settings.passkey.changeDialog.title');
   const showChecking = !uncertain || checking;
   return (
     <>
@@ -772,7 +777,9 @@ export function VaultPasskeyChangeConfirmingView({
           </div>
         ) : (
           <div role="status" className="text-passkey-body leading-relaxed text-foreground">
-            {t('vaults.settings.passkey.changeDialog.confirmingUncertain')}
+            {mode === 'add'
+              ? t('vaults.settings.passkey.changeDialog.confirmingUncertainAdd')
+              : t('vaults.settings.passkey.changeDialog.confirmingUncertain')}
           </div>
         )}
       </VaultPasskeySection>

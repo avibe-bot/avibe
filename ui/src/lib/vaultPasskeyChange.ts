@@ -1298,6 +1298,14 @@ export type TwoPasskeysSingleWindowOutcome =
       reconcile?: PendingPasskeyReconcile;
     };
 
+/** Outcome handed from the VaultsPage top banner into `VaultSettingsDialog` so both entrances share one finish path. */
+export interface VaultSettingsInitialFlowOutcome {
+  id: number;
+  mode: PasskeyRotateMode;
+  beforeKeyIds: string[];
+  outcome: TwoPasskeysSingleWindowOutcome;
+}
+
 /**
  * Approved single-window 4-click flow for Two Independent Passkeys (`mode: "add" | "replace"`):
  * clicking `[添加第二把]` or `[更换]` synchronously opens ONE top-level sandbox window that carries
@@ -1427,6 +1435,7 @@ export async function runTwoPasskeysSingleWindowFlow(
         ...(options.uiContext ? { uiContext: options.uiContext } : {}),
       });
     } catch (error) {
+      const madePasskey = extractMadePasskeyFlag(error);
       if (errorCode(error) === 'passkey_rotate_expired') {
         keepWindowOpenOnExpired = true;
         skipFinallyCancel = true;
@@ -1435,10 +1444,14 @@ export async function runTwoPasskeysSingleWindowFlow(
           sandbox: sandbox1,
           rotationId,
           flow: options.mode,
-          madePasskey: extractMadePasskeyFlag(error),
+          madePasskey,
         });
       }
-      return { ok: false, stage: 'before-create', ...classifySandboxError(error) };
+      return {
+        ok: false,
+        stage: madePasskey ? 'after-create' : 'before-create',
+        ...classifySandboxError(error),
+      };
     }
 
     // Outcome A: Halfway revoke chosen inside the sandbox window (zero extra WebAuthn tap).

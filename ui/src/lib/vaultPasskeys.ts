@@ -314,6 +314,37 @@ export function notifyVaultPasskeyStatusChanged(): void {
   for (const listener of [...vaultPasskeyStatusListeners]) listener();
 }
 
+export interface CachedFailoverPasskeyInfo {
+  providerId?: string;
+  createdAt?: string | null;
+  label?: string;
+}
+
+let cachedFailoverKeys: CachedFailoverPasskeyInfo[] | null = null;
+
+/** Cache ordered passkey display metadata so sandbox approval/reveal/sign popups can name the other key on in-window failover. */
+export function setCachedProtectedPasskeyKeys(keys: VaultPasskeyKeySummary[] | null | undefined): void {
+  if (!Array.isArray(keys) || keys.length < 2) {
+    cachedFailoverKeys = null;
+    return;
+  }
+  cachedFailoverKeys = keys.map((key) => ({
+    providerId: key.is_legacy ? undefined : (key.provider_id ?? undefined),
+    createdAt: key.created_at,
+  }));
+}
+
+export function getCachedProtectedPasskeyKeys(expectedCopyCount: number): CachedFailoverPasskeyInfo[] | undefined {
+  if (!cachedFailoverKeys || expectedCopyCount < 2 || cachedFailoverKeys.length !== expectedCopyCount) {
+    return undefined;
+  }
+  return cachedFailoverKeys;
+}
+
+export function clearCachedProtectedPasskeyKeys(): void {
+  cachedFailoverKeys = null;
+}
+
 /**
  * Compute canonical `root_sha256` (64 lowercase hex) matching backend `vault_policy.identity_hash(base)`
  * for `POST /api/vault/passkey/verified` when clearing a pending revoke-rollback record.

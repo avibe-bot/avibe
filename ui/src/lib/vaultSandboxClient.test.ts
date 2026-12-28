@@ -587,6 +587,52 @@ describe('VaultSandboxClient in a desktop shell that runs passkey steps', () => 
     liveClient.destroy();
   });
 
+  it('preserves boolean madePasskey across postMessage RPC error serialization', async () => {
+    const webPage = await freshPage('browser');
+    stubReleaseFetch();
+    const build = { buildHash: VAULT_SANDBOX_EXPECTED_BUILD_HASH, sandboxVersion: VAULT_SANDBOX_VERSION };
+    const ready = {
+      channel: 'avibe.vault.crypto',
+      version: 2,
+      type: 'ready',
+      build,
+      capabilities: { operations: ['status', 'setup', 'unlock', 'lock', 'seal', 'reveal', 'sign', 'approveRelease'] },
+    };
+    const accepted = { accepted: true, channel: 'avibe.vault.crypto', version: 2, sandboxOrigin: VAULT_SANDBOX_ORIGIN, build };
+    const clientPromise = webPage.client.VaultSandboxClient.create();
+    await vi.waitFor(() => expect(document.querySelectorAll('iframe').length).toBeGreaterThanOrEqual(2));
+    const iframes = document.querySelectorAll('iframe');
+    const iframe = iframes[iframes.length - 1] as HTMLIFrameElement;
+    vi.spyOn(iframe.contentWindow!, 'postMessage').mockImplementation((message) => {
+      if (message.op === 'handshake') {
+        queueMicrotask(() => sandboxMessage(iframe, {
+          channel: 'avibe.vault.crypto', version: 2, id: message.id, ok: true, result: accepted,
+        }));
+      } else if (message.op === 'unlock') {
+        queueMicrotask(() => sandboxMessage(iframe, {
+          channel: 'avibe.vault.crypto',
+          version: 2,
+          id: message.id,
+          ok: false,
+          error: {
+            code: 'passkey_rotate_expired',
+            message: 'passkey rotation expired',
+            retryable: true,
+            madePasskey: true,
+          },
+        }));
+      }
+    });
+    sandboxMessage(iframe, ready);
+    const liveClient = await clientPromise;
+    await expect(liveClient.unlock({ wrapMeta: '{"v":1,"copies":[]}' })).rejects.toMatchObject({
+      code: 'passkey_rotate_expired',
+      retryable: true,
+      madePasskey: true,
+    });
+    liveClient.destroy();
+  });
+
   it.each(['browser', 'desktop'] as const)('does not report failures from %s', async (shell) => {
     const page = await freshPage(shell);
     await page.step('setup', failure('setup_failed'));
