@@ -12,6 +12,7 @@ import re
 import pytest
 
 from core import closing_slip, speaking_texts
+from core.show_session_events import SHOW_TRIGGER_KIND
 from core.agent_core.ai.provider import Done, ProviderError
 from core.speaking_texts import unheard_line
 from storage import message_deliveries, turn_speech
@@ -120,6 +121,7 @@ def _inputs(harness):
 
 
 ASKED = dict(message_kind='original')
+ON_HIS_PAGE = dict(author='harness', author_name=next(iter(SHOW_TRIGGER_KIND.values())))
 FROM_A_TASK = dict(author='harness', author_name='scheduled', metadata={'scheduled_provenance': {'platform_specific': {'task_trigger_kind': 'scheduled'}}})
 
 
@@ -136,6 +138,8 @@ FROM_A_TASK = dict(author='harness', author_name='scheduled', metadata={'schedul
     # A comment on a Show Page is answered on the page. An answer from before he asked is none, nor is a note beside the work.
     (ASKED, 'page', 'Answered on the page.', False),
     (ASKED, 'older page', 'It is 42.', True),
+    (ON_HIS_PAGE, None, 'It is 42.', True),
+    (ON_HIS_PAGE, 'page', 'Answered on the page.', False),
     (ASKED, 'note on a page', 'It is 42.', True),
     # Nobody asked: there a silent end is the rule (Product, 2026-12-29).
     (FROM_A_TASK, 'letter', 'Handed on.', False),
