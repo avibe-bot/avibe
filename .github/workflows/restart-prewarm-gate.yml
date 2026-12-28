@@ -117,12 +117,47 @@ jobs:
               fh.write(f"AVAULT_VERIFIED_BIN={avault_path}\n")
           EOF
 
+      - name: Prepare non-systemd loopback-only wrapper for hosted Linux
+        run: |
+          cat <<'WRAP' > "$RUNNER_TEMP/ci_loopback_nosystemd.sh"
+          #!/usr/bin/env bash
+          set -euo pipefail
+          if [ "${1:-}" = "--inside" ]; then
+            uid="$2"
+            gid="$3"
+            shift 3
+            if [ "$HOME" != "${CI_LOOPBACK_ONLY_HOME:-}" ]; then
+              echo "sudo did not keep the caller's environment (HOME is $HOME)." >&2
+              exit 1
+            fi
+            unset CI_LOOPBACK_ONLY_HOME
+            mount --make-rprivate /
+            if [ -d "/run/user/$uid/systemd" ]; then
+              mount -t tmpfs -o size=1m,mode=0700 tmpfs "/run/user/$uid/systemd"
+            fi
+            ip link set lo up
+            if probe=$(curl -sS --max-time 5 -o /dev/null https://1.1.1.1 2>&1); then
+              echo "This network namespace reaches past loopback; refusing to run." >&2
+              exit 1
+            fi
+            echo "Loopback-only non-systemd namespace: external probe failed with: $probe"
+            exec setpriv --reuid="$uid" --regid="$gid" --init-groups -- "$@"
+          fi
+          export CI_LOOPBACK_ONLY_HOME="$HOME"
+          exec sudo --preserve-env="$(compgen -e | paste -sd, -)" env "PATH=$PATH" \
+            unshare --net --mount -- bash "$0" --inside "$(id -u)" "$(id -g)" "$@"
+          WRAP
+          chmod 0755 "$RUNNER_TEMP/ci_loopback_nosystemd.sh"
+          bash "$RUNNER_TEMP/ci_loopback_nosystemd.sh" \
+            env PYTHONPATH="$PWD/candidate" candidate/.venv/bin/python -c \
+            'from vibe import runtime; val = runtime.systemd_scope_possible(); print("systemd_scope_possible=", val); assert val is False, val'
+
       - name: Run baseline restart gate (master f6a84f60eb5c)
         env:
           VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH: ${{ runner.temp }}/model-hub-engine/offline-manifest-baseline.json
         run: |
           mkdir -p "$RUNNER_TEMP/restart-prewarm-evidence"
-          bash harness/scripts/ci_loopback_only.sh \
+          bash "$RUNNER_TEMP/ci_loopback_nosystemd.sh" \
             candidate/.venv/bin/python harness/scripts/smoke_restart_prewarm_gate.py \
             --repo-root "$PWD/baseline" \
             --python "$PWD/baseline/.venv/bin/python" \
@@ -140,7 +175,7 @@ jobs:
         env:
           VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH: ${{ runner.temp }}/model-hub-engine/offline-manifest-candidate.json
         run: |
-          bash harness/scripts/ci_loopback_only.sh \
+          bash "$RUNNER_TEMP/ci_loopback_nosystemd.sh" \
             candidate/.venv/bin/python harness/scripts/smoke_restart_prewarm_gate.py \
             --repo-root "$PWD/candidate" \
             --python "$PWD/candidate/.venv/bin/python" \
