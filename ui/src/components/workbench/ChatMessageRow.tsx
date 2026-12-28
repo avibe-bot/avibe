@@ -238,6 +238,7 @@ export type MessageRowProps = {
   retryDisabled?: boolean;
   vaultRequests?: VaultRequest[];
   onVaultRequestResolved?: () => void;
+  onRefreshMessages?: () => void | Promise<void>;
   onOpenLocalFile?: (target: LocalFileLinkTarget) => void | Promise<void>;
   // Archived session: the row still renders in full — including the quick-reply
   // group and which option was chosen, which is part of the transcript — but the
@@ -414,6 +415,7 @@ const MessageRowInner = memo(function MessageRowInner({
   retryDisabled,
   vaultRequests,
   onVaultRequestResolved,
+  onRefreshMessages,
   onOpenLocalFile,
   readOnly,
   highlighted,
@@ -1101,7 +1103,10 @@ const MessageRowInner = memo(function MessageRowInner({
   const agentInner = (
     <div
       data-message-withdrawn={isWithdrawn ? '' : undefined}
-      className="group/message relative flex max-w-[min(92%,860px)] flex-col items-start gap-1"
+      className={clsx(
+        'group/message relative flex max-w-[min(92%,860px)] flex-col items-start gap-1',
+        endTopic && 'w-full',
+      )}
     >
       {/* The working bubble draws the same head: a reply that takes its place keeps it still. */}
       <div
@@ -1126,7 +1131,12 @@ const MessageRowInner = memo(function MessageRowInner({
         {headStamp ? <HeadStamp title={changedAt}>{headStamp}</HeadStamp> : null}
       </div>
       {endTopic ? (
-        <EndTopicCard message={message} endTopic={endTopic} readOnly={Boolean(readOnly)} />
+        <EndTopicCard
+          message={message}
+          endTopic={endTopic}
+          readOnly={Boolean(readOnly)}
+          onRefreshMessages={onRefreshMessages}
+        />
       ) : !isWithdrawn && (bodyNode || attachmentsNode) ? (
         <div
           data-message-bubble=""

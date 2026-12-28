@@ -2,19 +2,21 @@
 import { createInstance } from 'i18next';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import en from '../../../i18n/en.json';
 import zh from '../../../i18n/zh.json';
 import { ApiContext } from '../../../context/apiContextInstance';
-import type { ApiContextType, WorkbenchMessage } from '../../../context/ApiContext';
+import { ApiError, type ApiContextType, type WorkbenchMessage } from '../../../context/ApiContext';
 import { InstanceAuthorizationContext } from '../../../context/InstanceAuthorizationContext';
 import { ToastProvider } from '../../../context/ToastProvider';
+import { createSessionsApi } from '../../../lib/apiClient/domains/sessionsApi';
 import { OWNER_INSTANCE_CAPABILITIES } from '../../../lib/sessionInfo';
 import { EndTopicCard } from './EndTopicCard';
 import { endTopicChoices, parseEndTopicContent } from './endTopic';
 import { TodosProvider } from './TodosProvider';
+import { useTodosContext } from './TodosContext';
 
 function makeI18n(lng: 'en' | 'zh' = 'zh') {
   const inst = createInstance();
@@ -150,5 +152,245 @@ describe('EndTopicCard and endTopic helpers', () => {
     fireEvent.click(document.querySelector('[data-end-topic="end"]')!);
     await waitFor(() => expect(document.querySelector('[data-end-topic-answer="stay"]')).toBeTruthy());
     expect(screen.queryByText('待办没有保存。')).toBeNull();
+  });
+
+  it('clears optimistic decision and refreshes messages + todos when answer is stale', async () => {
+    const answerEndTopic = vi.fn(async () => ({ outcome: 'stale' as const, choice: null }));
+    const getTodos = vi.fn(async () => ({ todos: [], struck_today: [], server_time: '2026-12-28T12:00:00.000Z' }));
+    const onRefreshMessages = vi.fn();
+    const mockApi = {
+      getTodos,
+      putMessageTodo: vi.fn(async () => ({ todo: null, changed: false })),
+      getKeeps: vi.fn(async () => ({ keeps: [] })),
+      putMessageKeep: vi.fn(async () => ({ kept: false })),
+      answerEndTopic,
+      restoreSession: vi.fn(),
+      getSessionMessages: vi.fn(async () => ({ messages: [] })),
+      connectWorkbenchEvents: vi.fn(() => () => {}),
+    } as unknown as ApiContextType;
+
+    const msg = makeEndMessage();
+    const endTopic = parseEndTopicContent(msg.content)!;
+
+    render(
+      <I18nextProvider i18n={makeI18n('zh')}>
+        <MemoryRouter initialEntries={['/chat/top_1']}>
+          <ToastProvider>
+            <ApiContext.Provider value={mockApi}>
+              <InstanceAuthorizationContext.Provider
+                value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+              >
+                <TodosProvider>
+                  <EndTopicCard message={msg} endTopic={endTopic} readOnly={false} onRefreshMessages={onRefreshMessages} />
+                </TodosProvider>
+              </InstanceAuthorizationContext.Provider>
+            </ApiContext.Provider>
+          </ToastProvider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    fireEvent.click(document.querySelector('[data-end-topic="end"]')!);
+    await waitFor(() => expect(onRefreshMessages).toHaveBeenCalledTimes(1));
+    // Optimistic decision cleared so both buttons return cleanly rather than sticking as Ended.
+    expect(document.querySelector('[data-end-topic-answer]')).toBeNull();
+    expect(document.querySelector('[data-end-topic="end"]')).toBeTruthy();
+    expect(document.querySelector('[data-end-topic="stay"]')).toBeTruthy();
+    await waitFor(() => expect(getTodos.mock.calls.length).toBeGreaterThanOrEqual(2));
+  });
+
+  it('does not pull the reader away if they leave for another chat before End resolves, and falls back to /inbox when history idx is 0', async () => {
+    let resolveAnswer!: (value: { outcome: 'accepted'; choice: string }) => void;
+    const answerEndTopic = vi.fn(
+      () => new Promise<{ outcome: 'accepted'; choice: string }>((resolve) => { resolveAnswer = resolve; }),
+    );
+    const mockApi = {
+      getTodos: vi.fn(async () => ({ todos: [], struck_today: [], server_time: '2026-12-28T12:00:00.000Z' })),
+      putMessageTodo: vi.fn(async () => ({ todo: null, changed: false })),
+      getKeeps: vi.fn(async () => ({ keeps: [] })),
+      putMessageKeep: vi.fn(async () => ({ kept: false })),
+      answerEndTopic,
+      restoreSession: vi.fn(),
+      getSessionMessages: vi.fn(async () => ({ messages: [] })),
+      connectWorkbenchEvents: vi.fn(() => () => {}),
+    } as unknown as ApiContextType;
+
+    const msg = makeEndMessage();
+    const endTopic = parseEndTopicContent(msg.content)!;
+
+    function Harness() {
+      const navigate = useNavigate();
+      const loc = useLocation();
+      return (
+        <>
+          <span data-path="">{loc.pathname}</span>
+          <button type="button" data-go-other="" onClick={() => navigate('/chat/other')}>Go other</button>
+          <Routes>
+            <Route path="/chat/top_1" element={<EndTopicCard message={msg} endTopic={endTopic} readOnly={false} />} />
+            <Route path="/chat/other" element={<div>Other chat</div>} />
+            <Route path="/inbox" element={<div>Inbox</div>} />
+          </Routes>
+        </>
+      );
+    }
+
+    // 1. Press End, then leave for /chat/other while the request is in flight -> stays on /chat/other.
+    const first = render(
+      <I18nextProvider i18n={makeI18n('zh')}>
+        <MemoryRouter initialEntries={['/inbox', '/chat/top_1']} initialIndex={1}>
+          <ToastProvider>
+            <ApiContext.Provider value={mockApi}>
+              <InstanceAuthorizationContext.Provider
+                value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+              >
+                <TodosProvider>
+                  <Harness />
+                </TodosProvider>
+              </InstanceAuthorizationContext.Provider>
+            </ApiContext.Provider>
+          </ToastProvider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    fireEvent.click(document.querySelector('[data-end-topic="end"]')!);
+    await waitFor(() => expect(answerEndTopic).toHaveBeenCalledTimes(1));
+    fireEvent.click(document.querySelector('[data-go-other]')!);
+    expect(document.querySelector('[data-path]')?.textContent).toBe('/chat/other');
+
+    resolveAnswer({ outcome: 'accepted', choice: '结束' });
+    await new Promise((r) => setTimeout(r, 450));
+    expect(document.querySelector('[data-path]')?.textContent).toBe('/chat/other');
+    first.unmount();
+
+    // 2. Stay on /chat/top_1 with window.history.state = { idx: 0 } (even with non-default location.key) -> goes to /inbox.
+    const origHistoryState = window.history.state;
+    window.history.replaceState({ idx: 0 }, '');
+    try {
+      const fastApi = {
+        ...mockApi,
+        answerEndTopic: vi.fn(async () => ({ outcome: 'accepted' as const, choice: '结束' })),
+      } as unknown as ApiContextType;
+      render(
+        <I18nextProvider i18n={makeI18n('zh')}>
+          <MemoryRouter initialEntries={[{ pathname: '/chat/top_1', key: 'replaced-entry' }]}>
+            <ToastProvider>
+              <ApiContext.Provider value={fastApi}>
+                <InstanceAuthorizationContext.Provider
+                  value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+                >
+                  <TodosProvider>
+                    <Harness />
+                  </TodosProvider>
+                </InstanceAuthorizationContext.Provider>
+              </ApiContext.Provider>
+            </ToastProvider>
+          </MemoryRouter>
+        </I18nextProvider>,
+      );
+
+      fireEvent.click(document.querySelector('[data-end-topic="end"]')!);
+      await waitFor(() => expect(document.querySelector('[data-path]')?.textContent).toBe('/inbox'), { timeout: 1500 });
+    } finally {
+      window.history.replaceState(origHistoryState, '');
+    }
+  });
+
+  it('formats decided timestamp with month-day on another day, accepts HTTP 200 already_handled, and silences 409 already_handled on PUT todo', async () => {
+    // 1. Another-day timestamp shows MM-DD HH:MM and renders zero interactive buttons when decided.
+    const oldIso = '2025-10-15T09:05:00';
+    const msg = makeEndMessage({
+      content: {
+        quick_replies: ['结束', '还要聊'],
+        end_topic: { why: '两处都合并好了。', ended: true, at: oldIso },
+      },
+    });
+    const decided = render(
+      <I18nextProvider i18n={makeI18n('zh')}>
+        <MemoryRouter initialEntries={['/chat/top_1']}>
+          <EndTopicCard message={msg} endTopic={parseEndTopicContent(msg.content)!} readOnly={false} />
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+    expect(document.querySelector('[data-end-topic-answer="end"]')?.textContent).toContain('10-15 09:05');
+    expect(document.querySelectorAll('button')).toHaveLength(0);
+    decided.unmount();
+
+    // 2. sessionsApi.answerEndTopic accepts HTTP 200 already_handled receipts.
+    const requestJson = vi.fn(async () => ({
+      res: { ok: true, status: 200 } as Response,
+      payloadJson: { answer: { outcome: 'already_handled', choice: '还要聊' } },
+    }));
+    const sessionsApi = createSessionsApi({
+      transport: {
+        requestJson,
+        getJson: vi.fn(),
+        getCachedJson: vi.fn(),
+        postJson: vi.fn(),
+        patchJson: vi.fn(),
+        putJson: vi.fn(),
+        deleteJson: vi.fn(),
+        apiFetch: vi.fn(),
+        clearReadCacheMatching: vi.fn(),
+      },
+      drafts: { persistence: { peek: vi.fn() } },
+    } as never);
+    await expect(sessionsApi.api.answerEndTopic('top_1', 'm_end_1', '结束')).resolves.toEqual({
+      outcome: 'already_handled',
+      choice: '还要聊',
+    });
+
+    // 3. PUT .../todo returning 409 already_handled reloads list silently with NO error toast.
+    const getTodos = vi.fn(async () => ({ todos: [], struck_today: [], server_time: '2026-12-28T12:00:00.000Z' }));
+    const putMessageTodo = vi.fn(async () => {
+      throw new ApiError('Already handled', 409, 'already_handled');
+    });
+    const mockApi = {
+      getTodos,
+      putMessageTodo,
+      getKeeps: vi.fn(async () => ({ keeps: [] })),
+      putMessageKeep: vi.fn(async () => ({ kept: false })),
+      answerEndTopic: vi.fn(),
+      restoreSession: vi.fn(),
+      getSessionMessages: vi.fn(async () => ({ messages: [] })),
+      connectWorkbenchEvents: vi.fn(() => () => {}),
+    } as unknown as ApiContextType;
+
+    function TriggerPut() {
+      const { addTodo } = useTodosContext();
+      return (
+        <button
+          type="button"
+          data-trigger-put=""
+          onClick={() => addTodo({ sessionId: 'top_1', messageId: 'm_end_1', partner: 'main', topic: 'T', line: 'L' })}
+        >
+          Put
+        </button>
+      );
+    }
+
+    render(
+      <I18nextProvider i18n={makeI18n('zh')}>
+        <MemoryRouter>
+          <ToastProvider>
+            <ApiContext.Provider value={mockApi}>
+              <InstanceAuthorizationContext.Provider
+                value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+              >
+                <TodosProvider>
+                  <TriggerPut />
+                </TodosProvider>
+              </InstanceAuthorizationContext.Provider>
+            </ApiContext.Provider>
+          </ToastProvider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    fireEvent.click(document.querySelector('[data-trigger-put]')!);
+    await waitFor(() => expect(putMessageTodo).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(getTodos.mock.calls.length).toBeGreaterThanOrEqual(2));
+    expect(screen.queryByText('待办没有保存。')).toBeNull();
+    expect(screen.queryByText('话题已经结束了。')).toBeNull();
   });
 });
