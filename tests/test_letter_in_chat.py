@@ -4,7 +4,7 @@ from datetime import timedelta
 
 import pytest
 
-from core import mail, mail_names
+from core import mail, mail_list, mail_names
 from config.v2_config import V2Config
 from storage import models
 from storage.db import get_cached_sqlite_engine
@@ -136,7 +136,44 @@ async def test_a_letter_that_is_gone_says_so(talk, letters):  # noqa: F811
     await begin(engine, wakes[-1])
     with engine.begin() as conn:
         conn.execute(refs.delete())  # As a reset leaves it: the letter stays on this computer, and is nobody's of today.
-    assert {k: _last(owner)["quote"].get(k) for k in ("kind", "state", "letter")} == dict(kind="letter", state="withdrawn", letter=None)
-    with engine.begin() as conn:
-        conn.execute(L.delete())
-    assert (await asyncio.to_thread(_read, engine, wakes[-1:]))[0].endswith("quotes a letter that is no longer there]")
+    assert await _gone(engine, owner, wakes)
+
+
+async def _gone(engine, owner, wakes):
+    """For both alike: he sees no letter, and the partner is not sent to read one."""
+    seen = {k: _last(owner)["quote"].get(k) for k in ("kind", "state", "letter")}
+    line = (await asyncio.to_thread(_read, engine, wakes[-1:]))[0]
+    return seen == dict(kind="letter", state="withdrawn", letter=None) and line.endswith("quotes a letter that is no longer there]")
+
+
+@pytest.mark.parametrize("sent", [False, True])
+@pytest.mark.parametrize("change", ["junk", "strangers off", "letters off", "another pairing", "an organization's", "unpaired"])
+async def test_what_changed_after_he_hung_it_there_holds_for_him_and_for_the_partner(talk, letters, monkeypatch, change, sent):  # noqa: F811
+    if sent and change in ("junk", "strangers off"):
+        pytest.skip("Only of one that came in.")
+    engine, owner, wakes = talk[0], letters.people("owner"), talk[2]
+    quote = letters("L1", 57, sent=sent) if sent else letters("L1", 57, address="li@acme.example", stranger="outside", outside=OUTSIDE % "domain")
+    _say(owner, "ses_main", "Look", "k", quote)
+    await begin(engine, wakes[-1])
+    assert _last(owner)["quote"]["letter"]["id"] == "L1" and not await _gone(engine, owner, wakes)
+    if change == "junk":
+        with engine.begin() as conn:
+            conn.execute(L.update().values(quiet="scam"))
+    elif change in ("strangers off", "letters off"):
+        monkeypatch.setattr(mail_names, "LETTERS_RELEASED" if change == "letters off" else "STRANGERS_RELEASED", False)
+    else:
+        config = V2Config.load()
+        cloud = config.remote_access.vibe_cloud
+        if change == "another pairing":
+            cloud.instance_id = "another"
+        elif change == "unpaired":
+            cloud.instance_id = ""
+        else:
+            cloud.instance_kind = "organization"
+        config.save()  # His sign-in went with the pairing, so this is asked below the web.
+        with engine.connect() as conn:
+            assert mail_list.quoted(conn, [dict(id="L1", **letters.scope)]) == {}
+        line = (await asyncio.to_thread(_read, engine, wakes[-1:]))[0]
+        assert line.endswith("quotes a letter that is no longer there]")
+        return
+    assert await _gone(engine, owner, wakes)

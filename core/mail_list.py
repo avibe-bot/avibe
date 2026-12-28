@@ -9,9 +9,11 @@ import json
 
 from sqlalchemy import func, or_, select, tuple_
 
+from config.v2_config import V2Config
 from core import mail, mail_fetch, mail_files, mail_friend_settings as settings, mail_names, mail_people, mail_quiet
 from core.mail import MailError
 from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_outbox as outbox
+from vibe.authorization import InstanceAuthorizationError, instance_owner_context
 
 PAGE = 30
 BOXES = ("all", "strangers", "junk")
@@ -122,15 +124,25 @@ def quotable(conn, book, uid, bot, *, strangers) -> dict | None:
     return dict(id=row.id, at=row.date, **book.scope) if row else None
 
 
-def quoted(conn, names, refs, *, strangers) -> dict:
-    """The rows of letters that messages point at, by id. A letter that is junk by now, or of an earlier pairing, is not among them."""
-    rows = {}
-    for scope in {tuple(ref[k] for k in ("backend_origin", "local_instance_id")) for ref in refs}:
-        scope = dict(zip(("backend_origin", "local_instance_id"), scope))
-        ids = [ref["id"] for ref in refs if scope.items() <= ref.items()]
-        there = {row.id for _, query in _sources(scope, "all", None, None, strangers) for row in conn.execute(query.where(letters.c.id.in_(ids)))}
-        rows.update({row["id"]: row for row in _rows(conn, scope, names, there)})
-    return rows
+def quoted(conn, refs, reader=None) -> dict:
+    """The rows of letters that messages point at, by id, as they stand in the list today: for the page and for the partner alike.
+    Junk by now, of another pairing than today's, or on an Avibe that has no letters: not among them, whatever a message remembers."""
+    from vibe.mailboxes import availability
+
+    if not mail_names.letters_released(conn):
+        return {}
+    try:
+        config = V2Config.load(recover=False, persist_migrations=False)
+        if availability(reader or instance_owner_context(), config):
+            return {}
+    except (OSError, ValueError, InstanceAuthorizationError):
+        return {}
+    cloud = config.remote_access.vibe_cloud  # The name of the pairing is no secret. Its credentials stay sealed.
+    scope = dict(backend_origin=cloud.backend_url.rstrip("/"), local_instance_id=cloud.instance_id)
+    ids = [ref["id"] for ref in refs if scope.items() <= ref.items()]
+    there = {row.id for _, query in _sources(scope, "all", None, None, mail_names.strangers_released(conn))
+             for row in conn.execute(query.where(letters.c.id.in_(ids)))}
+    return {row["id"]: row for row in _rows(conn, scope, settings._partners(conn), there)}
 
 
 def _rows(conn, scope, names, ids) -> list[dict]:

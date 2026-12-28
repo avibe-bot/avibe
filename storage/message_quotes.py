@@ -568,14 +568,10 @@ def _letters_shown(conn, quotes, context):
         row['quote'] = dict(message_id=ref['message_id'], number=None, author='letter', at=ref['at'], author_name=None, kind='letter',
                             state='withdrawn')
     with _optional(conn):
-        from core.mail_friend_settings import _partners
         from core.mail_list import quoted
-        from core.mail_names import letters_released, strangers_released
         from vibe.authorization import InstanceAuthorizationError, require_room_owner
 
-        if not letters_released(conn):
-            return
-        there = quoted(conn, _partners(conn), [ref['letter'] for _, ref in quotes], strangers=strangers_released(conn))
+        there = quoted(conn, [ref['letter'] for _, ref in quotes], context)
         try:
             require_room_owner(context)
             may = True
@@ -591,14 +587,15 @@ def _letter_told(conn, ref):
     in the letter. An address stands here only where it is proven; what a mail merely calls itself is said when it is read."""
     from core.first_prompt import first_words
     from core.mail import _SUFFIX
+    from core.mail_list import quoted
     from storage.models import mail_letters as letters, mail_numbers
 
+    if ref['letter']['id'] not in quoted(conn, [ref['letter']]):
+        return 'a letter that is no longer there'
     c = letters.c
     row = conn.execute(select(c.route, c.from_addr, c.to_addr, c.subject, func.substr(c.body, 1, 600).label('body'), mail_numbers.c.number,
                               func.json_extract(c.outside, '$.proof').label('proof'), c.outside.is_not(None).label('ordinary')).select_from(letters).outerjoin(
-        mail_numbers, mail_numbers.c.row_id == c.id).where(c.id == ref['letter']['id'])).first()
-    if not row:
-        return 'a letter that is no longer there'
+        mail_numbers, mail_numbers.c.row_id == c.id).where(c.id == ref['letter']['id'])).one()
     mine, number = row.route == 'outgoing', row.number
     address = (row.to_addr if mine else row.from_addr).removesuffix(_SUFFIX)
     if row.ordinary and row.proof != 'domain' or len(address) > 80 or not re.fullmatch(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+", address):
