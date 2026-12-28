@@ -306,6 +306,7 @@ describe('createApiTransport', () => {
 const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'addMcp',
   'addSkill',
+  'answerEndTopic',
   'antigravityModels',
   'applyShowAccess',
   'approveMcp',
