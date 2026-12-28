@@ -416,4 +416,117 @@ describe('TodoStore', () => {
     await vi.waitFor(() => expect(onKeepError).toHaveBeenCalledTimes(1));
     expect(keepStore.getSnapshot().keeps).toHaveLength(0);
   });
+
+  it('retries discarded initial GET after a failed mutation so loading never stalls', async () => {
+    const firstGet = deferred<TodosResult>();
+    const failPut = deferred<PutTodoResult>();
+    const retryGet = deferred<TodosResult>();
+    const getTodos = vi
+      .fn<() => Promise<TodosResult>>()
+      .mockReturnValueOnce(firstGet.promise)
+      .mockReturnValueOnce(retryGet.promise);
+    const putMessageTodo = vi.fn(async () => failPut.promise);
+    const onTodoError = vi.fn();
+    const store = new TodoStore(createMockApi({ getTodos, putMessageTodo }), { onTodoError });
+
+    const pGet = store.refreshTodos();
+    expect(store.getSnapshot().todosStatus).toBe('loading');
+    store.addTodo({ sessionId: 'top_1', messageId: 'm1', partner: 'planner', topic: 'Topic A', line: 'New' });
+    await vi.waitFor(() => expect(putMessageTodo).toHaveBeenCalledTimes(1));
+
+    // Initial GET returns while PUT is in flight -> discarded.
+    firstGet.resolve({ todos: [makeTodo({ id: 'm_srv:0', line: 'Existing' })], struck_today: [], server_time: '2026-12-28T12:00:00.000Z' });
+    await pGet;
+    expect(store.getSnapshot().todosLoadedOnce).toBe(false);
+
+    // PUT fails with non-409 -> store MUST retry GET so initial load recovers.
+    failPut.reject(new Error('500'));
+    await vi.waitFor(() => expect(getTodos).toHaveBeenCalledTimes(2));
+    retryGet.resolve({ todos: [makeTodo({ id: 'm_srv:0', line: 'Existing' })], struck_today: [], server_time: '2026-12-28T12:01:00.000Z' });
+    await vi.waitFor(() => expect(store.getSnapshot().todosLoadedOnce).toBe(true));
+    expect(store.getSnapshot().todos.map((t) => t.id)).toEqual(['m_srv:0']);
+  });
+
+  it('retries discarded initial keeps GET after a failed keep mutation', async () => {
+    const firstGet = deferred<{ keeps: KeepItem[] }>();
+    const failPut = deferred<{ kept: boolean }>();
+    const retryGet = deferred<{ keeps: KeepItem[] }>();
+    const getKeeps = vi
+      .fn<() => Promise<{ keeps: KeepItem[] }>>()
+      .mockReturnValueOnce(firstGet.promise)
+      .mockReturnValueOnce(retryGet.promise);
+    const putMessageKeep = vi.fn(async () => failPut.promise);
+    const onKeepError = vi.fn();
+    const store = new TodoStore(createMockApi({ getKeeps, putMessageKeep }), { onKeepError });
+
+    const pGet = store.refreshKeeps();
+    store.setKeep({ sessionId: 'top_1', messageId: 'm1', kept: true });
+    await vi.waitFor(() => expect(putMessageKeep).toHaveBeenCalledTimes(1));
+
+    firstGet.resolve({ keeps: [makeKeep({ id: 'k_srv', message_id: 'm_srv' })] });
+    await pGet;
+    expect(store.getSnapshot().keepsLoadedOnce).toBe(false);
+
+    failPut.reject(new Error('500'));
+    await vi.waitFor(() => expect(getKeeps).toHaveBeenCalledTimes(2));
+    retryGet.resolve({ keeps: [makeKeep({ id: 'k_srv', message_id: 'm_srv' })] });
+    await vi.waitFor(() => expect(store.getSnapshot().keepsLoadedOnce).toBe(true));
+    expect(store.getSnapshot().keeps.map((k) => k.id)).toEqual(['k_srv']);
+  });
+
+  it('preserves queued putBack and optimistic visibility when a hurry change follows it before strike resolves', async () => {
+    const strikePut = deferred<PutTodoResult>();
+    const putBackPut = deferred<PutTodoResult>();
+    const hurryPut = deferred<PutTodoResult>();
+    const putMessageTodo = vi
+      .fn<(s: string, m: string, b: PutTodoRequest) => Promise<PutTodoResult>>()
+      .mockReturnValueOnce(strikePut.promise)
+      .mockReturnValueOnce(putBackPut.promise)
+      .mockReturnValueOnce(hurryPut.promise);
+    const item = makeTodo({ id: 'm1:1', n: 1, hurry: null });
+    const store = new TodoStore(createMockApi({ putMessageTodo }));
+    store.seed({ todos: [item], todosStatus: 'loaded', todosLoadedOnce: true });
+
+    // 1. Strike enters flight.
+    store.strikeTodo(item);
+    await vi.waitFor(() => expect(putMessageTodo).toHaveBeenCalledTimes(1));
+    // 2. Put back queued, then hurry changed on restored item before strike resolves.
+    store.putBackTodo(store.getSnapshot().struckToday[0]);
+    store.setTodoHurry(store.getSnapshot().todos[0], 'urgent');
+    expect(store.getSnapshot().todos[0]?.hurry).toBe('urgent');
+
+    strikePut.resolve({ todo: makeStruck({ id: 'm1:1', n: 1 }), changed: true });
+    await vi.waitFor(() => expect(putMessageTodo).toHaveBeenCalledTimes(2));
+    expect(putMessageTodo).toHaveBeenNthCalledWith(2, 'top_1', 'm1', { n: 1, waits: true });
+    // Even after strike confirmed on the server, the queued putBack+hurry overlay keeps the row open & urgent.
+    expect(store.getSnapshot().todos.map((t) => `${t.id}:${t.hurry}`)).toEqual(['m1:1:urgent']);
+    expect(store.getSnapshot().struckToday).toHaveLength(0);
+
+    putBackPut.resolve({ todo: makeTodo({ id: 'm1:1', n: 1, hurry: null }), changed: true });
+    await vi.waitFor(() => expect(putMessageTodo).toHaveBeenCalledTimes(3));
+    expect(putMessageTodo).toHaveBeenNthCalledWith(3, 'top_1', 'm1', { n: 1, hurry: 'urgent' });
+    hurryPut.resolve({ todo: makeTodo({ id: 'm1:1', n: 1, hurry: 'urgent' }), changed: true });
+  });
+
+  it('keeps an optimistic add visible and resolves server n when hurry is tapped before add finishes', async () => {
+    const addPut = deferred<PutTodoResult>();
+    const hurryPut = deferred<PutTodoResult>();
+    const putMessageTodo = vi
+      .fn<(s: string, m: string, b: PutTodoRequest) => Promise<PutTodoResult>>()
+      .mockReturnValueOnce(addPut.promise)
+      .mockReturnValueOnce(hurryPut.promise);
+    const store = new TodoStore(createMockApi({ putMessageTodo }));
+    store.seed({ todos: [], todosStatus: 'loaded', todosLoadedOnce: true });
+
+    store.addTodo({ sessionId: 'top_1', messageId: 'm1', partner: 'planner', topic: 'Topic A', line: 'New' });
+    await vi.waitFor(() => expect(putMessageTodo).toHaveBeenCalledTimes(1));
+    store.setTodoHurry(store.getSnapshot().todos[0], 'urgent');
+    expect(store.getSnapshot().todos).toHaveLength(1);
+    expect(store.getSnapshot().todos[0]?.hurry).toBe('urgent');
+
+    addPut.resolve({ todo: makeTodo({ id: 'm1:3', n: 3, hurry: null }), changed: true });
+    await vi.waitFor(() => expect(putMessageTodo).toHaveBeenCalledTimes(2));
+    expect(putMessageTodo).toHaveBeenNthCalledWith(2, 'top_1', 'm1', { n: 3, hurry: 'urgent' });
+    hurryPut.resolve({ todo: makeTodo({ id: 'm1:3', n: 3, hurry: 'urgent' }), changed: true });
+  });
 });
