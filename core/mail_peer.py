@@ -242,8 +242,10 @@ class PeerMailStore:
                          sender_key_id=opened.sender_key_id, action=result.action, reason=result.reason,
                          row_id=result.row_id, receipt=result.receipt, charged_at=now.isoformat(),
                          rejected_at=now.isoformat() if result.action == "refused" else None))
-            conn.execute(limits.delete().filter_by(**asdict(self.binding), kind="day").where(limits.c.expires_at <= now.isoformat()))
-            conn.execute(limits.insert().values(**asdict(self.binding), kind="day", entry_id=str(uuid4()), expires_at=(now + timedelta(days=1)).isoformat()))
+            tomorrow = (now + timedelta(days=1)).isoformat()  # A clock that was set back leaves rows beyond that: of a day that has not been.
+            conn.execute(limits.delete().filter_by(**asdict(self.binding), kind="day").where(
+                (limits.c.expires_at <= now.isoformat()) | (limits.c.expires_at > tomorrow)))
+            conn.execute(limits.insert().values(**asdict(self.binding), kind="day", entry_id=str(uuid4()), expires_at=tomorrow))
             return result
 
     def _follow(self, conn: Connection, peer: Peer) -> bool:

@@ -522,6 +522,22 @@ def test_a_full_day_of_all_friends_together_stops_the_loud_ones_only(client, mon
     assert _receive(client).action == "stored" and _receive(client, OTHER).action == "stored"
 
 
+def test_a_clock_set_back_neither_fills_the_day_twice_nor_shuts_a_day_that_is_still_to_come(client, monkeypatch):
+    monkeypatch.setattr(mail_peer, "LAST_DAILY", 3)
+    monkeypatch.setattr(mail_peer, "WHOLE_DAILY", 2)
+
+    def rows():
+        with client.store.engine.connect() as conn:
+            return len(conn.execute(select(models.mail_open_limits).filter_by(kind="day")).all())
+
+    _at(monkeypatch, days=2)
+    assert [_receive(client, peer).action for peer in (BOB, OTHER, BOB)] == ["stored"] * 3 and _receive(client) == Wait(NOW + timedelta(days=2, hours=1))
+    _at(monkeypatch, days=0)
+    assert [_receive(client).action for _ in range(2)] == ["stored"] * 2 and rows() == 2
+    _at(monkeypatch, days=2)
+    assert _receive(client).action == "stored" and rows() == 1
+
+
 def test_first_contact_rename_changed_keys_and_reassigned_address(client):
     assert _from_friend(client).action == "stored"
     assert _from_friend(client, replace(BOB, label="renamed")).action == "stored"
