@@ -46,6 +46,24 @@ if (args.some((arg) => arg.startsWith('--'))) throw new Error('Unknown design-sh
 const prefixes = args;
 const started = Date.now();
 
+// SCRATCH (never merged): this branch's checks on a hosted runner, their output beside the pictures.
+if (lang === 'zh') {
+  const { spawnSync } = await import('node:child_process');
+  const { mkdirSync, writeFileSync } = await import('node:fs');
+  const dir = join(out, '_checks');
+  mkdirSync(dir, { recursive: true });
+  const run = (name, command, argv) => {
+    const done = spawnSync(command, argv, { cwd: uiRoot, encoding: 'utf8', timeout: 900_000, maxBuffer: 64 * 1024 * 1024 });
+    writeFileSync(join(dir, `${name}.log`), `exit ${done.status}\n${done.stdout ?? ''}\n${done.stderr ?? ''}`);
+    console.log(`CHECK ${name}: exit ${done.status}`);
+  };
+  run('tsc', 'npx', ['tsc', '-b']);
+  run('tsc-design', 'npx', ['tsc', '-p', 'design/tsconfig.json', '--noEmit']);
+  run('tsc-tests', 'npx', ['tsc', '-p', 'tsconfig.threads-check.json', '--noEmit']);
+  run('vitest', 'npx', ['vitest', 'run', 'src/components/workbench/contacts/threads', 'src/i18n']);
+  run('lint', 'npm', ['run', 'lint']);
+}
+
 const server = await createServer({ root: uiRoot, logLevel: 'error', server: { port: 0, strictPort: false } });
 await server.listen();
 const base = server.resolvedUrls.local[0];

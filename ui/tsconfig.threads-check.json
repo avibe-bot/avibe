@@ -1,0 +1,6 @@
+{
+  "extends": "./tsconfig.app.json",
+  "compilerOptions": { "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.threads-check.tsbuildinfo" },
+  "include": ["agentation.d.ts", "src/**/*.d.ts", "src/components/workbench/contacts/threads"],
+  "exclude": []
+}
