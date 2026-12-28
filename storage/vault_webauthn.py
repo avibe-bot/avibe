@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import json
 import re
+import uuid
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -52,11 +53,41 @@ class WebAuthnRpContext:
 
 
 @dataclass(frozen=True)
-class WebAuthnRegistration:
+class VerifiedRegistration:
     credential_id: str
     public_key: str
     alg: int
     sign_count: int
+    aaguid: str
+    backup_eligible: bool
+
+
+# Attestation with fmt=none is a provider hint, not authenticated provenance.
+_PROVIDERS = {
+    "fbfc3007-154e-4ecc-8c0b-6e020557d7bd": "apple_passwords",
+    "dd4ec289-e01d-41c9-bb89-70fa845d4bf2": "apple_passwords",
+    "bada5566-a7aa-401f-bd96-45619a55120d": "1password",
+    "d548826e-79b4-db40-a3d8-11116f7e8349": "bitwarden",
+    "531126d6-e717-415c-9320-3d9aa6981239": "dashlane",
+    "50726f74-6f6e-5061-7373-50726f746f6e": "proton_pass",
+    "fdb141b2-5d84-443e-8a35-4698c205a502": "keepassxc",
+    "ea9b8d66-4d01-1d21-3ce4-b6b48cb575d4": "google_password_manager",
+    "adce0002-35bc-c60a-648b-0b25f1f05503": "chrome_mac",
+}
+_SYNCED = {"apple_passwords", "1password", "bitwarden", "dashlane", "proton_pass", "google_password_manager"}
+
+
+def passkey_provider(registration: VerifiedRegistration, transports: list[str]) -> str:
+    if registration.aaguid in _PROVIDERS:
+        return _PROVIDERS[registration.aaguid]
+    if not registration.backup_eligible and "internal" not in transports and {"usb", "nfc", "ble"}.intersection(transports):
+        return "security_key"
+    return "unknown"
+
+
+def assert_independent_passkey_provider(existing: str | None, new: str) -> None:
+    if existing == new and new in _SYNCED:
+        raise ValueError("passkey_same_store_apple" if new == "apple_passwords" else "passkey_same_store")
 
 
 @dataclass(frozen=True)
@@ -353,7 +384,7 @@ def verify_registration(
     expected_challenge_hash: str,
     expected_origin: str,
     rp_id: str,
-) -> WebAuthnRegistration:
+) -> VerifiedRegistration:
     if not isinstance(credential, dict):
         raise WebAuthnVerificationError("WebAuthn credential must be an object")
     response = credential.get("response")
@@ -378,7 +409,9 @@ def verify_registration(
     if raw_id != credential_id:
         raise WebAuthnVerificationError("WebAuthn credential id mismatch")
     _public_key, alg = _public_key_from_cose(public_key)
-    return WebAuthnRegistration(
+    return VerifiedRegistration(
+        aaguid=str(uuid.UUID(bytes=attestation_object["authData"][37:53])),
+        backup_eligible=bool(_flags & 0x08),
         credential_id=b64encode(credential_id),
         public_key=b64encode(public_key),
         alg=alg,

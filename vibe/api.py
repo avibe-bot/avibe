@@ -4157,6 +4157,8 @@ def generate_vault_totp_code(
 def get_vault_settings(*, user_context: Any = None, owner_session_ok: bool | None = None) -> dict:
     from storage import vault_service
 
+    if not vault_service.resolve_resource_access_context(user_context).can_manage_instance:
+        raise VaultApiError("Vault settings access is not permitted.", code="resource_access_forbidden", status=403)
     engine = _vault_engine()
     with engine.begin() as conn:
         settings = vault_service.get_vault_settings(conn)
@@ -4169,7 +4171,7 @@ def save_vault_settings(payload: dict, *, user_context: Any = None) -> dict:
 
     if not isinstance(payload, dict):
         raise VaultApiError("payload must be an object", code="invalid_payload")
-    allowed = {"unlock_window_seconds", "strict_approvals", "last_grant_ttl"}
+    allowed = {"unlock_window_seconds", "strict_approvals", "last_grant_ttl", "single_key_notice_dismissed"}
     extra = set(payload) - allowed
     if extra:
         raise VaultApiError(f"unsupported vault settings fields: {', '.join(sorted(extra))}", code="invalid_request", status=409)
@@ -5094,6 +5096,19 @@ def complete_vault_setup(payload: dict, *, origin: str | None = None, user_conte
     return result
 
 
+def record_vault_passkey_status(action: str, payload: Any, *, user_context: Any = None) -> dict:
+    from storage import vault_service
+
+    try:
+        vault_service.require_instance_owner_access(user_context=user_context)
+        with _vault_engine().begin() as conn:
+            return vault_service.record_passkey_status(conn, action, payload, user_context=user_context)
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+    except vault_service.VaultPasskeyChangeError as exc:
+        raise VaultApiError(str(exc), code=exc.reason, status=exc.status) from exc
+
+
 def change_vault_passkey(
     action: str, payload: Any, *, origin: str, vault_host: str, user_context: Any = None,
 ) -> dict:
@@ -5115,7 +5130,7 @@ def change_vault_passkey(
             vault_service.purge_expired_passkey_change(conn)
         key = "vault.standard_reveal.authz_invalid" if exc.status == 403 else "vault.policy.factor_unavailable"
         raise VaultApiError(str(exc), code=exc.reason, status=exc.status, message_key=key) from exc
-    if action == "commit":
+    if action in ("commit", "revoke"):
         _publish_vaults_updated(scope="setup")
     return result
 

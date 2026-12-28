@@ -1,6 +1,7 @@
 """Opaque shared-root projection; no VMK, PRF output or private key handling."""
 from __future__ import annotations
 
+import base64
 import json
 from typing import Any
 
@@ -14,6 +15,30 @@ class SetupMetadataError(ValueError):
     pass
 
 
+def validate_copies(copies: Any) -> None:
+    if not isinstance(copies, list) or not 1 <= len(copies) <= 2:
+        raise SetupMetadataError("shared Vault root requires one or two Passkey copies")
+    for item in copies:
+        if (not isinstance(item, dict) or item.get("kind") != "passkey"
+                or item.get("kdf") != "webauthn-prf-hkdf-sha256"):
+            raise SetupMetadataError("unsupported shared Vault root copy")
+        if len(copies) == 2 and set(item) != {"kind", "kdf", "credential_id", "prf_salt", "nonce", "wrapped"}:
+            raise SetupMetadataError("invalid shared Vault root copy fields")
+        for key, size in (("prf_salt", 32), ("nonce", 12), ("wrapped", 48)):
+            value = item.get(key)
+            raw = base64.b64decode(value, validate=True) if isinstance(value, str) else b""
+            if len(raw) != size or vault_webauthn.b64encode(raw) != value:
+                raise SetupMetadataError("invalid shared Vault root copy encoding")
+        # Only historical single-copy roots may omit the credential id.
+        if "credential_id" in item or len(copies) == 2:
+            vault_policy.credential_bytes(item.get("credential_id"))
+    if len(copies) == 2:
+        first, second = copies
+        if (first["prf_salt"] != second["prf_salt"] or first["nonce"] == second["nonce"]
+                or first["credential_id"] == second["credential_id"]):
+            raise SetupMetadataError("invalid shared Vault root copy pair")
+
+
 def base_wrap_meta(value: Any) -> dict[str, Any]:
     """Remove only record-specific fields; preserve base/AAD metadata exactly.
 
@@ -24,18 +49,7 @@ def base_wrap_meta(value: Any) -> dict[str, Any]:
         meta = json.loads(value) if isinstance(value, str) else value
         if not isinstance(meta, dict) or type(meta.get("v")) is not int or meta["v"] != 1:
             raise SetupMetadataError("invalid shared Vault root version")
-        copies = meta.get("copies")
-        if not isinstance(copies, list) or not copies:
-            raise SetupMetadataError("shared Vault root requires a Passkey copy")
-        for item in copies:
-            if (not isinstance(item, dict) or item.get("kind") != "passkey"
-                    or item.get("kdf") != "webauthn-prf-hkdf-sha256"):
-                raise SetupMetadataError("unsupported shared Vault root copy")
-            for key, size in (("prf_salt", 32), ("nonce", 12), ("wrapped", 48)):
-                if not isinstance(item.get(key), str) or len(vault_webauthn.b64decode(item[key])) != size:
-                    raise SetupMetadataError("invalid shared Vault root copy encoding")
-            if "credential_id" in item:
-                vault_policy.credential_bytes(item["credential_id"])
+        validate_copies(meta.get("copies"))
         base = {key: child for key, child in meta.items() if key not in RECORD_FIELDS}
         if len(vault_policy.canonical_json(base).encode()) > vault_policy.MAX_CONTEXT_BYTES:
             raise SetupMetadataError("shared Vault root metadata is too large")
