@@ -327,3 +327,39 @@ async def test_a_chat_that_is_only_called_like_a_partner_has_no_list(talk, vibe,
     call = CallInstance(PERSON, entry.row_id, entry.context_seq, block.id)
     with shell_call({}, tid, call), run_update_event_transaction(engine) as conn, pytest.raises(RoomRefused, match="todo_elsewhere"):
         speak(conn, call, "main", None, "A or B?", "k" * 32, todo={"line": "choose", "hurry": None})
+
+
+async def test_what_another_person_undoes_leaves_its_neighbour_to_who_did_it(talk, turn, clock, teller):  # noqa: F811
+    """Two strikes of one person wait in one input. Another one undoes the first: the second is still told, in the name and with the rights of who did it."""
+    from core import todos
+    from storage.background import run_update_event_transaction
+    from storage.rooms import place
+
+    engine, owner, wakes = talk
+    first, _ = await _one(talk, PERSON, turn)
+    second, ref = await _one(talk, PERSON, turn)
+    for row in (first, second):
+        change(owner, PERSON, row, n=0, waits=False)
+    clock(6)
+    await teller()
+    assert len(await lines(engine, wakes[-1])) == 2
+    with run_update_event_transaction(engine) as conn:
+        before = todos.state(message_todos.of(conn, first["id"], 0), 0)
+        mine = todo_telling.held(conn, second["id"], "todo:0")["speaker"]
+        assert message_todos.put(conn, PERSON, first["id"], 0, by="remote:mara")
+        todos.changed(conn, place(conn, PERSON), PERSON, first["id"], 0, before, "remote:mara", {**mine, "author_id": "mara"})
+        [(*_, left)] = todo_telling.owed(conn)
+        assert left["owed"]["speaker"] == mine and mine["author_id"] != "mara"
+    clock(12)
+    await teller()
+    assert await lines(engine, wakes[-1]) == [f'The user struck your to-do {ref}: "choose A or B".']
+
+
+async def test_a_session_whose_words_are_not_its_own_strikes_nothing(talk, turn, monkeypatch):  # noqa: F811
+    engine, owner, _ = talk
+    row, ref = await _one(talk, PERSON, turn)
+    async with turn(PERSON) as vibe:  # noqa: F811
+        with monkeypatch.context() as other:
+            other.setattr("core.handlers.room_revisions.revisions.author_session", lambda *_: None)
+            assert (await vibe("send", "--done", ref, words="Settled.")).startswith("Not struck: ")
+    assert todo(engine, row)["state"] == "waits"
