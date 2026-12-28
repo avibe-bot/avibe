@@ -914,7 +914,8 @@ def test_a_request_that_has_run_out_is_no_friendship_by_a_list_of_names(his):
     assert not _api(his, "One")["friends"]
 
 
-def test_what_one_that_is_missing_leaves_as_a_stranger_wakes_nobody_until_it_is_back(his):
+@pytest.mark.parametrize("then", ["back", "blocked"])
+def test_what_one_that_is_missing_leaves_as_a_stranger_wakes_nobody_until_it_is_back(his, then):
     """Two has taken One in, and One has not been told yet whether Two is his: so it writes on the strangers' road."""
     _open(his)
     his.open = {"Two"}
@@ -923,6 +924,8 @@ def test_what_one_that_is_missing_leaves_as_a_stranger_wakes_nobody_until_it_is_
     his.relay.owned["One"] = "nobody"
     his.rounds(1, "Two")
     assert _group(his, "Two") == ([], [])
+    with his.use("Two").engine.begin() as conn:  # bob wrote to it once, when it was a stranger.
+        conn.execute(models.mail_known.insert().values(**grants.Friends(his.store("Two")).scope, bot="bob", who="One", key_id=his.relay.keys["One"].key_id, since="now"))
     assert his.use("One").send("ses_alice", Address("bob", "two"), "subject", "while it is missing").outcome == Outcome.ACCEPTED
     looked = his.relay.calls["strangers/lookup"]
     his.rounds(1, "Two")
@@ -930,10 +933,24 @@ def test_what_one_that_is_missing_leaves_as_a_stranger_wakes_nobody_until_it_is_
         letter, = conn.execute(select(L).filter_by(route="incoming")).all()
     assert (letter.body, letter.stranger, letter.quiet) == ("while it is missing", "avibe", None) and not _wakes(his, "Two")
     assert his.relay.calls["strangers/lookup"] == looked  # We know its pair.
-    his.relay.owned["One"] = "he"
-    his.rounds(2, "Two")
+    if then == "back":
+        his.relay.owned["One"] = "he"
+        his.rounds(2, "Two")
+        with his.use("Two").engine.connect() as conn:
+            assert conn.execute(select(L.c.stranger, L.c.quiet).filter_by(route="incoming")).all() == [(None, None)]
+        return
+    # Its card is hidden, so the letter is the only place where he can shut it out. Nobody hears of a "not mine": he has not said that.
+    _api(his, "Two", "block", id=letter.id)
     with his.use("Two").engine.connect() as conn:
-        assert conn.execute(select(L.c.stranger, L.c.quiet).filter_by(route="incoming")).all() == [(None, None)]
+        assert conn.scalars(select(L.c.quiet).filter_by(route="incoming")).all() == ["blocked"]
+        assert not {"own_no", "own_owed", "own_away"} & set(conn.scalars(select(W.c.kind)))
+    his.relay.owned["One"] = "he"
+    his.rounds(3, "Two")
+    page = _api(his, "Two")
+    assert [(each["avibe"], each["was"]) for each in page["blocked"]] == [("one", "request")] and not page.keys() & {"own", "own_asks"}
+    _api(his, "Two", "unblock", id=page["blocked"][0]["id"])
+    his.rounds(3, "Two")
+    assert [each["avibe"] for each in _api(his, "Two")["own"]] == ["one"]  # As it was before.
 
 
 @pytest.mark.parametrize("box, change", [("strangers", dict(stranger="new_key")), ("junk", dict(stranger="new_key", quiet="blocked"))])

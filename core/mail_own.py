@@ -109,7 +109,7 @@ class OwnAvibes:
                 elif what == "away":
                     grants._put(conn, self.scope, AWAY, row.instance_id, {}, now, due=now + MISSING)
                 elif what == "leave":
-                    self._leave(conn, row, now)
+                    self.leave(conn, row, now)
                 elif what == "friend":
                     self._friend_again(conn, row)
                 elif what == "asked":  # Named again, or not any more: then the question ends after a day, like an entry.
@@ -165,7 +165,7 @@ class OwnAvibes:
         with self.store._connection() as conn:
             return _agreed(conn, self.scope)
 
-    def _leave(self, conn, row, now) -> None:
+    def leave(self, conn, row, now) -> None:
         grants._put(conn, self.scope, LEFT, row.instance_id, dict(key_id=row.key_id), now)
         self._forget(conn, row)
 
