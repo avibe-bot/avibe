@@ -153,3 +153,71 @@ test('non-owner standard signing remains on the ordinary API path', async ({ con
   await expect.poll(() => observed.writes).toEqual(['POST /api/vault/sign']);
   await expectSingleDocumentJourney(page, observed, url, ['POST /api/vault/sign']);
 });
+
+// A secret's name and its field names are as long as their writer made them: on the approval they
+// break onto more lines, and never run under a neighbour or past the dialog's edge.
+const longName = 'ANALYTICS_PRODUCTION_REPORTING_DATABASE_CONNECTION_FOR_THE_NIGHTLY_WAREHOUSE_EXPORT_JOB';
+const longField = 'read_only_replica_connection_url_for_the_nightly_warehouse_export';
+const shortName = 'DEPLOY_LOGIN';
+const fieldsRequest = (members: { name: string; default_field: string; fields: string[] }[], selector: 'env' | 'env_from' = 'env') => {
+  const names = members.map((member) => member.name);
+  return {
+    ...access, secret_name: names.length === 1 ? names[0] : null,
+    card: {
+      request_type: 'access', protection: 'protected', secret_names: names, protected_secret_names: names, source_selector: { [selector]: names },
+      grant_options: [{
+        grant_id: 'fixture-grant', member_snapshot: names, member_fields: members,
+        unlock_material: names.map((name) => ({ name, envelope: { ciphertext: 'invalid', nonce: 'invalid', wrap_meta: '{}' } })),
+      }],
+    },
+  };
+};
+const longMember = { name: longName, default_field: 'migrate_url', fields: ['migrate_url', longField] };
+for (const [label, current, shown] of [
+  ['one secret', fieldsRequest([longMember]), [longName, longField]],
+  ['several secrets', fieldsRequest([longMember, { name: shortName, default_field: 'password', fields: ['password', 'username'] }]), [longName, longField, shortName, 'username']],
+  ['every field of one secret', fieldsRequest([longMember], 'env_from'), [longName, `All fields · ${longName}`]],
+  ['a key pair', { ...sign, card: { ...sign.card, secret_name: longName } }, [longName]],
+  ['a TOTP field', {
+    ...access, secret_name: longName, delivery: { field: 'totp' },
+    card: { request_type: 'access', purpose: 'totp', protection: 'standard', secret_names: [longName], protected_secret_names: [], source_selector: { env: [`${longName}.totp`] } },
+  }, [longName, `${longName}.totp`]],
+] as const) for (const [device, viewport] of [
+  ['phone', { width: 390, height: 844 }],
+  ['desktop', { width: 1280, height: 900 }],
+] as const) test(`approval of ${label} shows long names in full without overlap on ${device}`, async ({ context, page }) => {
+  const origin = 'http://192.0.2.1:5123';
+  await harness(context, page, origin, current);
+  await page.setViewportSize(viewport);
+  await page.goto(`${origin}${fixturePath}?request_id=${current.id}`);
+  const dialog = page.getByRole('dialog');
+  for (const text of shown) await expect(dialog.getByText(text, { exact: true }).first()).toBeVisible();
+  await dialog.evaluate(async (element) => { await Promise.all(element.getAnimations().map((animation) => animation.finished.catch(() => undefined))); });
+  await page.screenshot({ path: test.info().outputPath('approval.png') });
+  // The painted boxes of every piece of text, so a label that leaves its own column is caught.
+  const faults = await dialog.evaluate((element) => {
+    const edge = element.getBoundingClientRect();
+    const boxes: { node: Node; text: string; rect: DOMRect }[] = [];
+    const found: string[] = [];
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const text = node.textContent?.trim();
+      const parent = node.parentElement!;
+      if (!text || parent.closest('.sr-only')) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      for (const rect of range.getClientRects()) {
+        if (rect.left < edge.left || rect.right > edge.right) found.push(`outside: ${text}`);
+        for (const other of boxes) {
+          const width = Math.min(rect.right, other.rect.right) - Math.max(rect.left, other.rect.left);
+          const height = Math.min(rect.bottom, other.rect.bottom) - Math.max(rect.top, other.rect.top);
+          if (other.node !== node && width > 1 && height > 4) found.push(`overlap: ${other.text} / ${text}`);
+        }
+        boxes.push({ node, text, rect });
+      }
+      if (getComputedStyle(parent).overflowX === 'hidden' && parent.scrollWidth > parent.clientWidth) found.push(`cut: ${text}`);
+    }
+    return [...new Set(found)];
+  });
+  expect(faults).toEqual([]);
+});
