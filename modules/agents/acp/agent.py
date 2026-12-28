@@ -11,6 +11,7 @@ from typing import Any
 
 from core.agent_output import Narration, TurnEnd, TurnOutcome, emit_output
 from core.agent_path import prepend_managed_tools_to_path
+from core.folder_health import read_folder
 from core.backend_failure import emit_backend_failure
 from core.caller_context import (
     AVIBE_CALLER_BACKEND_ENV,
@@ -18,15 +19,21 @@ from core.caller_context import (
     environment_without_caller_context,
 )
 from core.managed_skills import managed_skill_environment, managed_skill_project_base
-from core.message_output import terminal_output_for
+from core.message_output import process_ended, terminal_output_for
 from core.native_dispatch_phase import (
     mark_backend_dispatch_attempted,
     mark_prewrite_recovery_required,
     prewrite_user_stop_requested,
 )
 from core.processing_indicator import STOPPED_REACTION_EMOJI
+from core.reply_enhancer import strip_cut_controls
 from core.runtime_activation import RuntimeActivationIdentity
-from core.system_prompt_injection import build_system_prompt_injection, get_enabled_agents_for_prompt
+from core.system_prompt_injection import (
+    build_system_prompt_injection,
+    get_enabled_agents_for_prompt,
+    native_prompt_folder,
+    topics_have_names,
+)
 from modules.agents.base import AgentRequest
 from vibe.i18n import t
 
@@ -129,9 +136,13 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
         native = await asyncio.to_thread(
             self._resolve_stored_native_session_id, request, previous_native_session_id=previous
         )
-        env = await asyncio.to_thread(self._launch_env, request, caller)
         from .child_owner import for_controller
 
+        from config.workdirs import ensure_workdir
+
+        if request.working_path:
+            await read_folder(request.working_path, lambda: ensure_workdir(request.working_path, refuse_former=True))
+        env = await read_folder(request.working_path, lambda: self._launch_env(request, caller))
         client = AcpClient(self._argv, cwd=request.working_path, env=env,
                            prepare_launch=partial(for_controller(self.controller).prepare, self.name))
         s = _Session(
@@ -199,7 +210,7 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
         if turn and turn.written and not turn.settled and not turn.interrupted:
             await self._emit_turn_update(s, turn, update)
 
-    def _blocks(self, request, session, model):
+    def _blocks(self, request, session, model, folder):
         blocks = self._build_prompt_blocks_sync(
             request, request.input_metadata, supports_images=session.client.supports_images
         )
@@ -217,8 +228,8 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
             context=request.context,
             fallback_platform=getattr(self.controller, "primary_platform", None),
             enabled_agents=get_enabled_agents_for_prompt(self.controller),
-            skills_cwd=request.working_path,
-            skills_project_base=managed_skill_project_base(request.context),
+            names_topics=topics_have_names(),
+            **folder,
             model=model or "",
         )
         prefix = [{"type": "text", "text": instructions}]
@@ -249,7 +260,10 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
                 s.active_turn = turn
                 model, effort = resolve_requested_model_and_effort(request)
                 await apply_selection(s.client, s.native_session_id, s.payload, model=model, effort=effort)
-                blocks = await asyncio.to_thread(self._blocks, request, s, model)
+                folder = await native_prompt_folder(
+                    request.working_path, managed_skill_project_base(request.context),
+                ) if s.fresh else {}
+                blocks = await asyncio.to_thread(self._blocks, request, s, model, folder)
 
             def write():
                 if prewrite_user_stop_requested(request.context):
@@ -261,6 +275,7 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
                 mark_backend_dispatch_attempted(request.context)
                 turn.written = True
                 s.fresh = s.summary_needed = False
+                self.record_run_route(request.context, model, effort)
                 self.mark_runtime_turn_started(request.context, activation_identity=s.activation)
 
             response = await s.client.session_prompt(
@@ -299,8 +314,8 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
                         request, terminal_emoji=STOPPED_REACTION_EMOJI if outcome == TurnOutcome.STOPPED else None
                     )
                 elif failure:
-                    if turn.reply_chunks:
-                        await emit_output(self.controller, request.context, Narration(text="".join(turn.reply_chunks)))
+                    if half := strip_cut_controls("".join(turn.reply_chunks)).strip():
+                        await emit_output(self.controller, request.context, Narration(text=half, unfinished=True))
                     # Peer-supplied RPC messages and transport exceptions can contain argv or credentials.
                     detail = (
                         "needs_sign_in"
@@ -320,10 +335,13 @@ class ConfiguredAcpAgent(AcpRuntimeBase):
                         display = t("errors.assistantRecoveryPending", language)
                     elif isinstance(failure, SelectionError) and str(failure) == "model_selection_missing":
                         display = t("errors.agentModelRequired", language, backend=self.name)
+                    output = terminal_output_for(request)
                     if s and not s.client.is_alive:
                         s.exit_failure = (detail, display)
+                        output = process_ended(output) if s.client.exited else output
                     await emit_backend_failure(
-                        self.controller, request.context, self.name, detail, display_text=display, request=request
+                        self.controller, request.context, self.name, detail, display_text=display, request=request,
+                        output=output, cause=failure,
                     )
                     await self._remove_ack_reaction(request)
                 elif reason == "end_turn":

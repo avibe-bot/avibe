@@ -201,6 +201,17 @@ def visible_builtin_ids(*, user_context: Any = None) -> tuple[str, ...]:
     return _visible_builtin_ids(_resource_context(user_context))
 
 
+def _closed_to(session_ids: list[str], user_context: Any, db_path: Path | None) -> set[str]:
+    """Pinned pages of topics this reader may not read: not the Owner, or topics are off."""
+    if not session_ids:
+        return set()
+    store = ShowPageStore(db_path)
+    try:
+        return store.closed_to(session_ids, user_context)
+    finally:
+        store.close()
+
+
 def _filter_dock_for_access(
     doc: dict[str, Any],
     *,
@@ -208,8 +219,11 @@ def _filter_dock_for_access(
     db_path: Path | None,
 ) -> dict[str, Any]:
     visible_builtins = _visible_builtin_ids(user_context)
+    closed = _closed_to([pin["session_id"] for pin in doc["pins"]], user_context, db_path)
+    if closed:
+        doc = {**doc, "pins": [pin for pin in doc["pins"] if pin["session_id"] not in closed]}
     if user_context.is_instance_owner:
-        if len(visible_builtins) == len(BUILTIN_DOCK_IDS):
+        if not closed and len(visible_builtins) == len(BUILTIN_DOCK_IDS):
             return doc
         return _reconcile(doc["order"], doc["pins"], builtin_ids=visible_builtins)
     store = ShowPageStore(db_path)
@@ -234,7 +248,7 @@ def _require_show_page_management(
 ) -> None:
     # Dock pin/unpin/reorder require the Instance Owner or the Show Page
     # management capability represented by its ACL.
-    if user_context.is_instance_owner or not session_ids:
+    if not session_ids or (user_context.is_instance_owner and not _closed_to(sorted(session_ids), user_context, db_path)):
         return
     store = ShowPageStore(db_path)
     try:
@@ -340,7 +354,8 @@ def unpin_show_page(
     with _DOCK_MUTATION_LOCK:
         doc = _load(db_path)
         pinned = any(pin["session_id"] == sid for pin in doc["pins"])
-        if not pinned and show_id not in doc["order"]:
+        # A pin this reader is not shown is answered like one that is not there.
+        if (not pinned and show_id not in doc["order"]) or _closed_to([sid], context, db_path):
             return _filter_dock_for_access(
                 doc,
                 user_context=context,
@@ -389,12 +404,13 @@ def set_dock_order(
 
     context = _resource_context(user_context)
     visible_builtins = _visible_builtin_ids(context)
-    has_full_dock_view = context.is_instance_owner and len(visible_builtins) == len(BUILTIN_DOCK_IDS)
     with _DOCK_MUTATION_LOCK:
         doc = _load(db_path)
         visible_doc = _filter_dock_for_access(doc, user_context=context, db_path=db_path)
-        known_doc = doc if context.is_instance_owner else visible_doc
-        server_known = set(visible_builtins) | {_show_id(pin["session_id"]) for pin in known_doc["pins"]}
+        # What he does not see keeps its place, and he is not told that there is something.
+        has_full_dock_view = (context.is_instance_owner and len(visible_builtins) == len(BUILTIN_DOCK_IDS)
+                              and len(visible_doc["pins"]) == len(doc["pins"]))
+        server_known = set(visible_builtins) | {_show_id(pin["session_id"]) for pin in visible_doc["pins"]}
         if known is not None:
             if not isinstance(known, list) or not all(isinstance(item, str) for item in known):
                 raise DockError("Dock known-set must be a list of ids.", code="invalid_order")

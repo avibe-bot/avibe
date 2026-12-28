@@ -17,6 +17,8 @@ from core.agent_output import Narration, Notice, Reply, ToolActivity, TurnEnd, T
 from core.message_output import MessageOutput, terminal_output_for, terminal_turn_output
 from core.processing_indicator import STOPPED_REACTION_EMOJI
 from core.reply_enhancer import process_reply
+from storage import turn_speech
+from storage.db import get_cached_sqlite_engine
 from modules.agents.base import AgentRequest
 from modules.agents.model_hub import bind_persisted_launch, launch_for_context
 from modules.im import MessageContext
@@ -187,6 +189,15 @@ def restored_platform_from_poll_info(poll_info) -> str:
     return session_key.split("::", 1)[0] if "::" in session_key else ""
 
 
+def _speaks(turn_id: str) -> bool:
+    try:
+        return turn_speech.read(get_cached_sqlite_engine(), turn_id, "speaks_by_send")
+    except Exception:
+        # Without the record its texts are shown, as they always were: twice is better than not at all.
+        logger.warning("The way of Turn=%s could not be read", turn_id, exc_info=True)
+        return False
+
+
 def _attach_restored_session_identity(
     platform_specific: dict[str, Any],
     poll_info,
@@ -205,6 +216,10 @@ def _attach_restored_session_identity(
     )
     if logical_turn_id:
         platform_specific.setdefault("turn_token", logical_turn_id)
+        if _speaks(logical_turn_id):
+            # The Turn goes on as it began, whatever the switch says by now: its texts are steps, and its shell speaks.
+            platform_specific["speaks_by_send"] = True
+            platform_specific.setdefault("vibe_agent_backend", "opencode")
 
 
 def restored_context_from_poll_info(poll_info) -> MessageContext:
@@ -456,11 +471,8 @@ class OpenCodePollLoop:
         A steer injected while the model is finishing a text reply moves the
         settlement to the reply that answers the steer. Every completed reply
         that is not a tool-calls step is a reply all the same
-        (docs/plans/reply-and-turn-end.md). A plain silent settlement can
-        take the last emittable reply only if it is visible. Deferring an
-        earlier reply past a later envelope can reverse an open and close.
-        A visible reply needs delivery evidence before a restored poll can
-        skip it. Envelope-only replies have no visible receipt.
+        (docs/plans/reply-and-turn-end.md). A silent settlement takes the last
+        visible reply. A restored poll skips only delivered replies.
         """
 
         settlement_id = _message_info(settlement_message).get("id")
@@ -484,21 +496,16 @@ class OpenCodePollLoop:
             text = self._agent._extract_response_text(message)
             if text:
                 parsed = process_reply(text, include_quick_replies=False, keep_file_links=True)
-                if parsed.visible_text.strip() or parsed.envelope is not None:
-                    emittable.append((message_id, text, parsed))
+                if parsed.visible_text.strip():
+                    emittable.append((message_id, text))
 
         final_text = self._agent._extract_response_text(settlement_message)
         parsed_final = process_reply(
             final_text or "", include_quick_replies=False, keep_file_links=True,
         )
-        if (
-            not parsed_final.visible_text.strip()
-            and parsed_final.envelope is None
-            and emittable
-            and emittable[-1][2].visible_text.strip()
-        ):
-            _, final_text, _ = emittable.pop()
-        for message_id, text, parsed in emittable:
+        if not parsed_final.visible_text.strip() and emittable:
+            _, final_text = emittable.pop()
+        for message_id, text in emittable:
             logger.info(
                 "Emitting superseded OpenCode reply %s before settling on %s",
                 message_id,
@@ -516,7 +523,7 @@ class OpenCodePollLoop:
                     ),
                 ),
             )
-            if not receipt.delivered and parsed.visible_text.strip():
+            if not receipt.delivered:
                 logger.warning(
                     "OpenCode reply %s was not delivered; it stays unrecorded as emitted",
                     message_id,

@@ -69,7 +69,6 @@ function routeApi(handlers: Record<string, (init?: RequestInit) => Response>) {
     if (path === '/api/settings/experimental/source-filter') return answer({ ok: true, enabled: false, dir: '', hooks: {} });
     if (path === '/api/settings/experimental/restore-points') return answer({ enabled: false });
     if (path === '/api/settings/experimental/context-rewrite') return answer({ enabled: false });
-    if (path === '/api/settings/experimental/revise-latest') return answer({ enabled: false });
     return answer({ ok: false, error: 'unexpected' }, 500);
   });
 }
@@ -90,10 +89,10 @@ describe('voice hardware settings', () => {
     await renderPage('member', 'en', '/settings/experimental');
     await screen.findByText('Information cocoon');
     expect(screen.queryByText('Voice hardware')).toBeNull();
-    expect(screen.queryByText('Restore points')).toBeNull();
+    expect(screen.getByText('Restore points')).toBeTruthy();
     cleanup();
     await renderPage('member');
-    await screen.findByTestId('general-settings');  // Redirected out of Owner-only Experimental.
+    await screen.findByTestId('general-settings');  // Redirected out of Owner-only Voice hardware.
     expect(calls()).not.toContain(`GET ${BASE}`);
     cleanup();
     await renderPage('owner', 'en', '/settings/experimental');
@@ -138,7 +137,6 @@ describe('voice hardware settings', () => {
       if (path === '/api/settings/experimental/source-filter') return answer({ ok: true, enabled: false, dir: '', hooks: {} });
       if (path === '/api/settings/experimental/restore-points') return answer({ enabled: false });
       if (path === '/api/settings/experimental/context-rewrite') return answer({ enabled: false });
-    if (path === '/api/settings/experimental/revise-latest') return answer({ enabled: false });
       return answer({ ok: false, error: 'unexpected' }, 500);
     });
     await renderPage('owner', 'en', '/settings/experimental');

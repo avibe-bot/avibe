@@ -119,6 +119,7 @@ async def test_windows_find_inbox_and_disabled_stream_share_public_fields(displa
         with engine.connect() as conn:
             card = messages.get_inbox_session(conn, SID)
             row = messages.get_message(conn, mid)
+        assert card['preview_message_id'] == mid
         held = held or json.dumps({'type': 'message.updated', 'data': row})
         frame = json.loads(_workbench_payload_for_delivery(instance_owner_context(), 'message.updated', held))['data']
         for value in [*rows, card, hit, row, frame]:
@@ -144,6 +145,7 @@ async def test_preview_skips_only_twenty_predecessors_without_reranking(display)
         _change(conn, mid, text='')
         card = messages.get_inbox_session(conn, SID)
         assert card['preview_text'] == 'previous' and card['message_id'] == first
+        assert card['summary'] == {'text': 'previous'} and card['preview_message_id'] == first
         assert card['last_activity_at'] == before['last_activity_at'] and card['preview_at'] != before['preview_at']
         assert card['unread_count'] == before['unread_count'] - 1
         for i in range(20):
@@ -154,6 +156,7 @@ async def test_preview_skips_only_twenty_predecessors_without_reranking(display)
                 assert messages.get_inbox_session(conn, SID)['preview_text'] == 'previous'
         card = messages.get_inbox_session(conn, SID)
         assert card['preview_text'] == '' and card['preview_at'] is None and 'message_id' not in card
+        assert card['summary'] is None and card['preview_message_id'] is None
         assert messages.get_message(conn, mid)['withdrawn']
 
 
@@ -266,18 +269,20 @@ async def test_projection_query_budget_and_preview_index(display):
     with engine.begin() as conn:
         event.listen(conn, 'before_cursor_execute', capture)
         messages.list_session_messages(conn, session_id=SID, around_id=mid)
-        assert sum('experimental.revise-latest' in args for _, args in trace) == 1
+        assert sum('experimental.topic-list' in args for _, args in trace) == 1
         conn.exec_driver_sql("UPDATE messages SET content_json=json_remove(content_json, '$.revision') WHERE session_id=?", (SID,))
         trace.clear()
         messages.list_session_messages(conn, session_id=SID, around_id=mid)
-        assert not any('experimental.revise-latest' in args or 'message_revisions' in sql for sql, args in trace)
+        assert not any('experimental.topic-list' in args or 'message_revisions' in sql for sql, args in trace)
         _change(conn, mid, text='')
         trace.clear()
         messages.get_inbox_session(conn, SID)
         event.remove(conn, 'before_cursor_execute', capture)
         sql, args = next((sql, args) for sql, args in trace if 'previous_preview' in sql)
         steps = [row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + sql, args)]
-        assert sum('SEARCH' in s and 'ix_messages_inbox_agent_reply' in s for s in steps) >= 3, steps
+        # Admission stamp, preview id and independent bounded withdrawal
+        # windows for full preview and visible words (different detail filters).
+        assert sum('SEARCH' in s and 'ix_messages_inbox_agent_reply' in s for s in steps) == 4, steps
         assert not any('SCAN messages' in s for s in steps)
 
 
@@ -411,7 +416,7 @@ async def test_web_restore_then_one_committed_split_event(question, queue, monke
             hits = messages.find_in_session(conn, session_id=SID, query='newer', authorization_context=context)['matches']
         frame = json.loads(_workbench_payload_for_delivery(context, 'message.new', held))['data']
         assert [hit for hit in hits if 'revision_successor' in hit] == [
-            {'message_id': output['id'], 'count': 1, 'revision_successor': True}]
+            {'message_id': output['id'], 'count': 1, 'revision_successor': True, 'number': single['number']}]
         assert [row['id'] for row in page if 'revision_successor' in row] == [output['id']]
         assert any(row['id'] == ordinary['id'] for row in page)
         for item in (single, frame, next(row for row in page if row['id'] == output['id'])):

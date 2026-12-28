@@ -36,13 +36,17 @@ from _github_wait_common import (  # noqa: E402
     github_get,
     github_graphql,
     github_request,
+    GitHubRateLimit,
     InitialRequestRetriesExhausted,
     LAST_DELIVERY_ENV,
     later_since,
     list_paginated,
     list_paginated_with_count,
+    MAX_QUOTA_WAIT,
     max_id,
     min_interval_for_unauthenticated,
+    POLL_WAIT_ENV,
+    POLL_WAIT_PREFIX,
     REQUEST_TIMEOUT_SECONDS,
     RETRY_EXIT_CODE,
     retry_initial_request,
@@ -1601,6 +1605,23 @@ def _startup_failure_exit_code(error: Any) -> int:
     return RETRY_EXIT_CODE if isinstance(error, InitialRequestRetriesExhausted) else error.exit_code
 
 
+def _stateless_retry_delay(error: Any, effective_interval: float) -> float | None:
+    """Return poll-wait sleep seconds for a retryable GitHub outage/rate-limit in stateless mode.
+
+    Matches the resident polling loop's silent retry contract so a GitHub outage or
+    rate-limit exhaustion does not trigger prolonged-retrying Agent notices across
+    all quiet PR watches, and never holds a waiter process resident while waiting
+    for a rate-limit reset. Terminal failures (401/404/protocol) return None.
+    """
+
+    if isinstance(error, GitHubRateLimit):
+        quota_wait = max(float(error.primary), float(error.secondary))
+        return max(effective_interval, min(float(MAX_QUOTA_WAIT), quota_wait))
+    if isinstance(error, InitialRequestRetriesExhausted) or getattr(error, "retryable", False):
+        return effective_interval
+    return None
+
+
 def _watch_identity(
     args: argparse.Namespace,
     *,
@@ -2753,6 +2774,38 @@ def main() -> int:
     watch_id = _managed_watch_id()
     delivery_stamp = _last_delivery()
     two_phase = watch_id is not None
+    http_cache_path = Path(f"{args.state_file}.http-cache.json.gz") if args.state_file else None
+    has_explicit_since = (
+        (
+            args.pr is not None
+            and any(
+                value is not None
+                for value in (
+                    args.since_review_id,
+                    args.since_review_comment_id,
+                    args.since_issue_comment_id,
+                    args.since_reaction_id,
+                    args.since_pr_status,
+                )
+            )
+        )
+        or (args.pr is None and args.since_pr_id is not None)
+    )
+    # Release worker+waiter memory between polls when running under a supervisor
+    # that supports poll-wait delays, with durable on-disk cursors and no finite
+    # in-process timeout, pinned --sha, or one-off catch-up/replay flags.
+    # Pinned --sha watches reject head mismatches at startup, so keeping them in
+    # process preserves pr_head reporting when a push lands mid-wait.
+    stateless_poll = (
+        two_phase
+        and args.state_file is not None
+        and args.timeout == 0
+        and not args.sha
+        and not args.catch_up
+        and not args.seed_state
+        and not has_explicit_since
+        and os.getenv(POLL_WAIT_ENV) == "1"
+    )
 
     can_retire = (
         two_phase and args.coalesce_success and args.actionable_only
@@ -2793,7 +2846,10 @@ def main() -> int:
             file=sys.stderr,
         )
         _deliver(replay_output)
-        return finish(saved[STAGED_KEY]["cursors"].get("pr_status"), reported=True)
+        code = finish(saved[STAGED_KEY]["cursors"].get("pr_status"), reported=True)
+        if code == 65:
+            ResponseCache.remove_file(http_cache_path)
+        return code
     token = get_token()
     if token is None and not args.allow_unauthenticated:
         print(
@@ -2809,6 +2865,20 @@ def main() -> int:
     start = time.monotonic()
     quota_deadline = start + args.timeout if args.timeout > 0 else float("inf")
     token_fingerprint = _token_fingerprint(token)
+    if stateless_poll:
+        cache.load_file(http_cache_path, owner=watch_id, token_fingerprint=token_fingerprint)
+
+    def _finish_http_cache(exit_code: int) -> None:
+        if not stateless_poll:
+            return
+        if exit_code == 65:
+            ResponseCache.remove_file(http_cache_path)
+        else:
+            cache.save_file(http_cache_path, owner=watch_id, token_fingerprint=token_fingerprint)
+    base_interval = max(args.interval, 1.0)
+    effective_interval = base_interval
+    settle_seconds = max(args.settle, 0.0)
+
     viewer_login = None
     if args.pr is not None and not args.include_self_comments:
         # The stored login spares a /user request on every cycle of a forever watch,
@@ -2818,14 +2888,25 @@ def main() -> int:
         if token_fingerprint is not None and _saved_str(saved, "token_fingerprint") == token_fingerprint:
             viewer_login = _saved_str(saved, "viewer_login")
         if viewer_login is None:
-            viewer_result = retry_initial_request(
-                lambda: get_authenticated_login(token, raise_on_error=True),
-                description="GitHub viewer lookup",
-                quota_deadline=quota_deadline,
-                unauthenticated=token is None,
-            )
+            if stateless_poll:
+                viewer_result = github_request(
+                    lambda: get_authenticated_login(token, raise_on_error=True),
+                    unauthenticated=token is None,
+                    quota_deadline=None,
+                )
+            else:
+                viewer_result = retry_initial_request(
+                    lambda: get_authenticated_login(token, raise_on_error=True),
+                    description="GitHub viewer lookup",
+                    quota_deadline=quota_deadline,
+                    unauthenticated=token is None,
+                )
             if viewer_result.error is not None:
                 print(f"GitHub viewer lookup failed: {viewer_result.error}", file=sys.stderr)
+                if stateless_poll and (retry_delay := _stateless_retry_delay(viewer_result.error, effective_interval)) is not None:
+                    print("Retryable GitHub viewer lookup failure; continuing via stateless poll-wait", file=sys.stderr)
+                    print(f"{POLL_WAIT_PREFIX}{retry_delay:.3f}", file=sys.stderr)
+                    return RETRY_EXIT_CODE
                 return _startup_failure_exit_code(viewer_result.error)
             viewer_login = viewer_result.value
         if token is not None and not viewer_login:
@@ -2834,10 +2915,6 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
-
-    base_interval = max(args.interval, 1.0)
-    effective_interval = base_interval
-    settle_seconds = max(args.settle, 0.0)
 
     saved_pr_cursor = None if args.catch_up else _saved_int(saved, "pr_cursor")
     since_pr_id = args.since_pr_id if args.since_pr_id is not None else saved_pr_cursor
@@ -2881,14 +2958,25 @@ def main() -> int:
             cache=cache,
         )
 
-    initial_request = retry_initial_request(
-        _fetch_initial_state,
-        description="initial GitHub PR state request",
-        quota_deadline=quota_deadline,
-        unauthenticated=token is None,
-    )
+    if stateless_poll:
+        initial_request = github_request(
+            _fetch_initial_state,
+            unauthenticated=token is None,
+            quota_deadline=None,
+        )
+    else:
+        initial_request = retry_initial_request(
+            _fetch_initial_state,
+            description="initial GitHub PR state request",
+            quota_deadline=quota_deadline,
+            unauthenticated=token is None,
+        )
     if initial_request.error is not None:
         print(f"Failed to fetch initial PR state: {initial_request.error}", file=sys.stderr)
+        if stateless_poll and (retry_delay := _stateless_retry_delay(initial_request.error, effective_interval)) is not None:
+            print("Retryable GitHub request failure; continuing via stateless poll-wait", file=sys.stderr)
+            print(f"{POLL_WAIT_PREFIX}{retry_delay:.3f}", file=sys.stderr)
+            return RETRY_EXIT_CODE
         return _startup_failure_exit_code(initial_request.error)
     if initial_request.value is None:
         print("Initial GitHub PR state request completed without a result", file=sys.stderr)
@@ -2946,7 +3034,9 @@ def main() -> int:
     )
     if replay_output is not None:
         _deliver(replay_output)
-        return finish(saved[STAGED_KEY]["cursors"].get("pr_status"), reported=True)
+        code = finish(saved[STAGED_KEY]["cursors"].get("pr_status"), reported=True)
+        _finish_http_cache(code)
+        return code
 
     resume_cursors = {key: _saved_int(saved, key) for key in STATE_CURSOR_KEYS}
     resumed = not args.catch_up and all(value is not None for value in resume_cursors.values())
@@ -3719,7 +3809,13 @@ def main() -> int:
                 print(f"Seeded GitHub PR baseline in {args.state_file}", file=sys.stderr)
                 return 0
             if done := finish(pr_status):
+                _finish_http_cache(done)
                 return done
+            if stateless_poll:
+                _finish_http_cache(RETRY_EXIT_CODE)
+                print(cache.summary(), file=sys.stderr)
+                print(f"{POLL_WAIT_PREFIX}{effective_interval:.3f}", file=sys.stderr)
+                return RETRY_EXIT_CODE
         else:
             _write_cursor_output(
                 args.cursor_output,
@@ -3730,7 +3826,9 @@ def main() -> int:
                 pr_status=pr_status,
             )
             _report_pr(initial_output, pre_event_fields)
-            return finish(pr_status, reported=True)
+            code = finish(pr_status, reported=True)
+            _finish_http_cache(code)
+            return code
     else:
         pr_cursor = since_pr_id if since_pr_id is not None else (0 if args.catch_up else max_id(state["pull_requests"]))
         print(
@@ -3783,9 +3881,15 @@ def main() -> int:
             if args.seed_state:
                 print(f"Seeded GitHub repository PR baseline in {args.state_file}", file=sys.stderr)
                 return 0
+            if stateless_poll:
+                _finish_http_cache(RETRY_EXIT_CODE)
+                print(cache.summary(), file=sys.stderr)
+                print(f"{POLL_WAIT_PREFIX}{effective_interval:.3f}", file=sys.stderr)
+                return RETRY_EXIT_CODE
         else:
             _write_new_pr_cursor_output(args.cursor_output, pr_cursor=pr_cursor)
             _report_new_pr(initial_output, pre_event_pr_cursor)
+            _finish_http_cache(0)
             return 0
 
     while True:

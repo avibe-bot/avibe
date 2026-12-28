@@ -6,7 +6,9 @@ import { Input } from '@/components/ui/input';
 import { Skeleton, SkeletonShimmer } from '@/components/ui/skeleton';
 import { useWorkbenchProjectsActions } from '@/context/WorkbenchProjectsContext';
 import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
+import { selectNothingWhileHeld } from '@/lib/fingerHold';
 import { useHoldTopicList } from '@/lib/topicList/heldOrder';
+import { useSeenChat } from '@/lib/seenChats';
 import type { TopicRowData } from '@/lib/topicList/types';
 import { useLatestRef } from '@/lib/useLatestRef';
 
@@ -14,8 +16,11 @@ import { TextLine } from '../mobileProjectCardsSkeleton';
 import { SessionActionsTrigger } from '../sessionActions';
 import { SessionPinIndicator } from '../SessionPinIndicator';
 import { SESSION_ROW_INDENT_CLASS } from '../sessionRowLayout';
-import { TopicCount } from './TopicCount';
+import { closeActiveSwipe, useCardSwipe, wasSwipeDismissedPointer } from '../useCardSwipe';
+import { topicRowLeaveAction } from '../useEndTopic';
+import { RowSign } from './RowSign';
 import { TopicFace } from './TopicFace';
+import { SIDEBAR_TOPIC_ROW_SWIPE_WIDTH, TopicSwipeAction } from './TopicSwipeAction';
 import { swallowClickAfterLongPress } from './longPressGuard';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import { TOPIC_LONG_PRESS_MS, type TopicMenuHandler } from './topicMenuTypes';
@@ -101,7 +106,7 @@ function SidebarTopicRenameEditor({
  * A topic row in the desktop sidebar (ui/design: topics/one-list/desktop-main):
  * one line (18px face with running/failed dot, title, passive pin mark, unread count —
  * no time, no sentence). All numbers share one 8px right column (`pr-2`) with closed
- * Projects and 「全部 N 个 ›」. On fine-pointer hover, keyboard focus, or open menu,
+ * Projects. On fine-pointer hover, keyboard focus, or open menu,
  * `⋯` (20×20, 6px from right edge) replaces the right-edge marks in place without
  * shifting layout or hiding the count from screen readers; coarse-pointer/no-hover
  * devices (iPad) omit `⋯` and open the sheet via long press.
@@ -115,6 +120,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
   menuOpen = false,
   onNavigate,
   onMenu,
+  onLeave,
   renaming = false,
   onRenameDone,
 }: {
@@ -126,18 +132,34 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
   menuOpen?: boolean;
   onNavigate: (path: string) => void;
   onMenu?: TopicMenuHandler;
+  onLeave?: (topic: TopicRowData) => void;
   renaming?: boolean;
   onRenameDone?: () => void;
 }) {
   const { t } = useTranslation();
+  const seen = useSeenChat(topic.id);
 
-  const rowRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const startRef = useRef<{ x: number; y: number } | null>(null);
   const longPressFiredRef = useRef(false);
   const scrollCleanupRef = useRef<(() => void) | null>(null);
   const clickSwallowCleanupRef = useRef<(() => void) | null>(null);
+
+  const leaveAction = !renaming && onLeave ? topicRowLeaveAction(topic, { canManageMetadata }) : null;
+  const {
+    sliderRef,
+    actionRef,
+    open: swipeOpen,
+    dragging: swipeDragging,
+    close: closeSwipe,
+    cancel: cancelSwipe,
+    isOpenNow: isSwipeOpenNow,
+    row: swipeRow,
+  } = useCardSwipe({
+    end: leaveAction ? { mode: 'open', width: SIDEBAR_TOPIC_ROW_SWIPE_WIDTH } : null,
+  });
+  useHoldTopicList(swipeOpen || swipeDragging);
 
   const cancelLongPress = useCallback(() => {
     if (timerRef.current !== null) {
@@ -148,6 +170,12 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
     scrollCleanupRef.current?.();
     scrollCleanupRef.current = null;
   }, []);
+
+  useEffect(() => {
+    if (swipeDragging || swipeOpen) {
+      cancelLongPress();
+    }
+  }, [cancelLongPress, swipeDragging, swipeOpen]);
 
   useEffect(
     () => () => {
@@ -176,12 +204,14 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
     // so a subsequent mouse click or right click never gets blocked by an earlier touch hold.
     longPressFiredRef.current = false;
     if (!onMenu || !canManageMetadata) return;
+    if (isSwipeOpenNow() || wasSwipeDismissedPointer(event.pointerId)) return;
     const isTouch =
       event.pointerType === 'touch' ||
       (event.pointerType !== 'mouse' && coarseDevice);
     if (!isTouch) return;
     cancelLongPress();
     startRef.current = { x: event.clientX, y: event.clientY };
+    selectNothingWhileHeld(event);
 
     const onAnyScroll = () => cancelLongPress();
     window.addEventListener('scroll', onAnyScroll, { capture: true, passive: true });
@@ -195,6 +225,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
       scrollCleanupRef.current?.();
       scrollCleanupRef.current = null;
       longPressFiredRef.current = true;
+      cancelSwipe();
       clickSwallowCleanupRef.current?.();
       clickSwallowCleanupRef.current = swallowClickAfterLongPress();
       try {
@@ -202,7 +233,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
       } catch {
         // Ignore selection clearing errors.
       }
-      onMenu(topic, rowRef.current, 'sheet');
+      onMenu(topic, sliderRef.current, 'sheet');
     }, TOPIC_LONG_PRESS_MS);
   };
 
@@ -224,9 +255,9 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
     onNavigate(`/chat/${encodeURIComponent(topic.id)}`);
   };
 
-  const hasPinOrUnread = topic.pinned || unread > 0;
-  const contextEditedSolo = topic.context_edited === true && !hasPinOrUnread;
-  const hasRestEndSlot = hasPinOrUnread || contextEditedSolo;
+  const hasMark = topic.pinned || unread > 0 || seen;
+  const contextEditedSolo = topic.context_edited === true && !hasMark;
+  const hasRestEndSlot = hasMark || contextEditedSolo;
   const fadeTitleUnderEllipsis = showEllipsis && !hasRestEndSlot;
 
   const contextEditedBadge = topic.context_edited === true ? (
@@ -238,87 +269,110 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
     </span>
   ) : null;
 
+  const handleLeaveClick = () => {
+    if (!isSwipeOpenNow()) return;
+    closeSwipe();
+    onLeave?.(topic);
+  };
+
   return (
     <div
-      ref={rowRef}
-      data-settings-interaction-owner="true"
       data-flip-id={topic.id}
-      data-topic={topic.id}
-      onContextMenu={(event) => {
-        if (!showMenuControls || !onMenu) return;
-        event.preventDefault();
-        // A touch long press that also synthesizes `contextmenu` already opens the sheet;
-        // do not open a second popover on top of it.
-        if (longPressFiredRef.current || timerRef.current !== null) return;
-        onMenu(topic, triggerRef.current ?? rowRef.current, 'popover');
-      }}
-      className={clsx(
-        'group/sess relative flex items-center gap-2 rounded-md py-1.5 pr-2 text-left transition-colors duration-150 ease-out motion-reduce:transition-none has-[:focus-visible]:outline-2 has-[:focus-visible]:-outline-offset-2 has-[:focus-visible]:outline-ring',
-        inGroup ? SESSION_ROW_INDENT_CLASS : 'pl-2.5',
-        active ? 'session-row-selected font-semibold text-foreground' : 'hover:bg-wash',
-      )}
+      {...swipeRow}
+      className={clsx('relative', leaveAction && 'touch-pan-y touch-pinch-zoom')}
     >
-      <button
-        type="button"
+      {leaveAction && (
+        <TopicSwipeAction
+          ref={actionRef}
+          variant="sidebar"
+          action={leaveAction}
+          open={swipeOpen}
+          onTrigger={handleLeaveClick}
+        />
+      )}
+      <div
+        ref={sliderRef}
+        data-swipe-slider=""
         data-settings-interaction-owner="true"
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={cancelLongPress}
-        onPointerCancel={cancelLongPress}
-        onClick={handleOpenClick}
-        className="flex min-w-0 flex-1 select-none items-center gap-2 text-left [-webkit-touch-callout:none] focus-visible:outline-none"
+        data-topic={topic.id}
+        onContextMenu={(event) => {
+          if (!showMenuControls || !onMenu) return;
+          event.preventDefault();
+          // A touch long press that also synthesizes `contextmenu` already opens the sheet;
+          // do not open a second popover on top of it.
+          if (longPressFiredRef.current || timerRef.current !== null) return;
+          closeActiveSwipe();
+          onMenu(topic, triggerRef.current ?? sliderRef.current, 'popover');
+        }}
+        className={clsx(
+          'group/sess relative flex items-center gap-2 rounded-md py-1.5 pr-2 text-left transition-colors duration-150 ease-out motion-reduce:transition-none has-[:focus-visible]:outline-2 has-[:focus-visible]:-outline-offset-2 has-[:focus-visible]:outline-ring',
+          inGroup ? SESSION_ROW_INDENT_CLASS : 'pl-2.5',
+          active ? 'session-row-selected font-semibold text-foreground' : 'hover:bg-wash',
+        )}
       >
-        <TopicFace topic={topic} size={18} dotWell="bg-sidebar" className="pointer-events-none" />
-        <span
-          data-menu-open={fadeTitleUnderEllipsis && menuOpen ? 'true' : undefined}
-          className={clsx(
-            'pointer-events-none min-w-0 flex-1 truncate text-scope-body',
-            active ? 'font-semibold text-foreground' : 'font-medium text-foreground',
-            fadeTitleUnderEllipsis && 'topic-row-title-hover-fade',
-          )}
+        <button
+          type="button"
+          data-settings-interaction-owner="true"
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={cancelLongPress}
+          onPointerCancel={cancelLongPress}
+          onClick={handleOpenClick}
+          className="flex min-w-0 flex-1 select-none items-center gap-2 text-left [-webkit-touch-callout:none] focus-visible:outline-none"
         >
-          {displayName}
-        </span>
-        {statusLabel && <span className="sr-only">{statusLabel}</span>}
-        {!contextEditedSolo && contextEditedBadge}
-        {hasRestEndSlot && (
+          <TopicFace topic={topic} size={18} dotWell="bg-sidebar" className="pointer-events-none" />
           <span
-            data-topic-rest-end=""
+            data-menu-open={fadeTitleUnderEllipsis && menuOpen ? 'true' : undefined}
             className={clsx(
-              'pointer-events-none flex shrink-0 items-center gap-1.5 transition-opacity duration-150',
-              // Keep layout width fixed and keep text in the accessibility tree while ⋯ overlays
-              // the same slot on fine-pointer hover, keyboard focus, or an open menu.
-              showEllipsis && 'group-hover/sess:opacity-0 group-focus-within/sess:opacity-0 pointer-coarse:group-hover/sess:opacity-100 pointer-coarse:group-focus-within/sess:opacity-100',
-              showEllipsis && menuOpen && 'opacity-0 pointer-coarse:opacity-100',
+              'pointer-events-none min-w-0 flex-1 truncate text-scope-body',
+              active ? 'font-semibold text-foreground' : 'font-medium text-foreground',
+              fadeTitleUnderEllipsis && 'topic-row-title-hover-fade',
             )}
           >
-            {contextEditedSolo && contextEditedBadge}
-            <SessionPinIndicator pinned={topic.pinned} label={t('workbench.sessionPinned')} />
-            <TopicCount count={unread} />
+            {displayName}
+          </span>
+          {statusLabel && <span className="sr-only">{statusLabel}</span>}
+          {!contextEditedSolo && contextEditedBadge}
+          {hasRestEndSlot && (
+            <span
+              data-topic-rest-end=""
+              className={clsx(
+                'pointer-events-none flex shrink-0 items-center gap-1.5 transition-opacity duration-150',
+                // Keep layout width fixed and keep text in the accessibility tree while ⋯ overlays
+                // the same slot on fine-pointer hover, keyboard focus, or an open menu.
+                showEllipsis && 'group-hover/sess:opacity-0 group-focus-within/sess:opacity-0 pointer-coarse:group-hover/sess:opacity-100 pointer-coarse:group-focus-within/sess:opacity-100',
+                showEllipsis && menuOpen && 'opacity-0 pointer-coarse:opacity-100',
+              )}
+            >
+              {contextEditedSolo && contextEditedBadge}
+              <SessionPinIndicator pinned={topic.pinned} label={t('workbench.sessionPinned')} />
+              <RowSign count={unread} seen={seen} size={14} />
+            </span>
+          )}
+        </button>
+
+        {showEllipsis && onMenu && (
+          <span
+            data-topic-ellipsis-slot=""
+            className={clsx(
+              'pointer-coarse:hidden absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center',
+              !menuOpen && 'pointer-events-none group-hover/sess:pointer-events-auto group-focus-within/sess:pointer-events-auto',
+            )}
+          >
+            <SessionActionsTrigger
+              ref={triggerRef}
+              label={t('workbench.sessionActions')}
+              open={menuOpen}
+              className="pointer-coarse:opacity-0"
+              onClick={(event) => {
+                event.stopPropagation();
+                closeActiveSwipe();
+                onMenu(topic, triggerRef.current ?? sliderRef.current, 'popover');
+              }}
+            />
           </span>
         )}
-      </button>
-
-      {showEllipsis && onMenu && (
-        <span
-          data-topic-ellipsis-slot=""
-          className={clsx(
-            'pointer-coarse:hidden absolute right-1.5 top-1/2 flex -translate-y-1/2 items-center',
-            !menuOpen && 'pointer-events-none group-hover/sess:pointer-events-auto group-focus-within/sess:pointer-events-auto',
-          )}
-        >
-          <SessionActionsTrigger
-            ref={triggerRef}
-            label={t('workbench.sessionActions')}
-            open={menuOpen}
-            className="pointer-coarse:opacity-0"
-            onClick={(event) => {
-              event.stopPropagation();
-              onMenu(topic, triggerRef.current ?? rowRef.current, 'popover');
-            }}
-          />
-        </span>
-      )}
+      </div>
     </div>
   );
 });

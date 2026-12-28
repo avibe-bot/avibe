@@ -127,6 +127,23 @@ def test_failed_owner_lookup_cannot_reserve_a_second_wait(managers, monkeypatch,
     assert "unknown wait" not in caplog.text
 
 
+def test_archive_ends_the_quota_wait_before_a_late_stop(managers):
+    from storage.workbench_sessions_service import archive_session, restore_session
+
+    manager, _, engine, _, _ = managers
+    turn, _ = asyncio.run(_activate(manager))
+    _cut(manager, turn)
+    with engine.begin() as conn:
+        assert SID in quota_waits.pending_heads(conn, [SID])
+        waiting = quota.pending(conn, SID)['id']
+        archived = archive_session(conn, SID)
+        assert archived['archive_turn_id'] is None
+        assert deliveries.get_delivery(conn, waiting)['state'] == 'retired'
+    with engine.begin() as conn:
+        assert restore_session(conn, SID)['status'] == 'active'
+        assert SID not in quota_waits.pending_heads(conn, [SID])
+
+
 def test_wait_resets_idle_until_stop(managers, monkeypatch):
     gate, _, engine, other, _ = managers
     turn, _ = asyncio.run(_activate(gate))
@@ -368,6 +385,17 @@ def test_one_shot_does_not_share_the_cron_slot_with_an_older_generation(store):
 def test_registered_cron_records_submitted_time_not_callback_wall_clock(tmp_path, monkeypatch):
     """HFR-161: the enqueue fence alone cannot see the scheduler's intended time."""
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    # The blocker must belong to this schedule and the callback must follow
+    # its creation, not precede the generation by several months.
+    due = datetime(2026, 10, 4, 11, tzinfo=timezone.utc)
+    monkeypatch.setattr('storage.task_clock.utc_now_iso', lambda: (due - timedelta(days=2)).isoformat())
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return (due + timedelta(seconds=45)).astimezone(tz)
+
+    monkeypatch.setattr('core.scheduled_tasks.datetime', Clock)
     tasks = ScheduledTaskStore()
     task = tasks.add_task(session_key="", prompt="digest", schedule_type="cron", cron="0 11 * * *",
                           timezone_name="UTC", session_policy="create_per_run")
@@ -375,9 +403,9 @@ def test_registered_cron_records_submitted_time_not_callback_wall_clock(tmp_path
     service = ScheduledTaskService(SimpleNamespace(platform_settings_managers={}), store=tasks, request_store=requests)
     service.reconcile_jobs()
     job = service.scheduler.get_job(task.id)
-    first = requests.enqueue_task_run(task.id, task=task, source_kind="scheduler", suppress_scheduler_successor=True)
+    first = requests.enqueue_task_run(task.id, task=task, source_kind="scheduler", suppress_scheduler_successor=True,
+                                      cron_due_at=(due - timedelta(days=1)).isoformat())
     assert requests.claim(first.id) and requests.mark_execution_started(first.id)
-    due = datetime(2026, 10, 4, 11, tzinfo=timezone.utc)
     service.scheduler._dispatch_event(JobSubmissionEvent(EVENT_JOB_SUBMITTED, job.id, "default", [due]))
     asyncio.run(job.func(*job.args))
     assert not requests.list_pending()

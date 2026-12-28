@@ -38,7 +38,8 @@ class CallInstance:
 
     session_id: str
     response_id: str
-    response_seq: int
+    #: None: a command of another backend than Vibey. It has no response here, and ``response_id`` is its Turn.
+    response_seq: int | None
     tool_call_id: str
 
 
@@ -53,6 +54,8 @@ class ToolContext:
     env: Mapping[str, str]
     cancel: CancelToken
     on_progress: Optional[Callable[[str], None]] = None
+    person_waiting_since: Optional[Callable[[], Optional[float]]] = None
+    defer_command_path: bool = False
 
 
 @dataclass(frozen=True)
@@ -86,6 +89,7 @@ class JobStatus:
 
     state: JobState
     exit_code: Optional[int] = None
+    moved_aside: bool = False
 
 
 class JobHost(Protocol):

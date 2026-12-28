@@ -3,7 +3,7 @@ import 'fake-indexeddb/auto';
 import './ChatPage.duplicateKeyGuard';
 
 import { act, cleanup, render, screen } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
 import type { SessionRuntimeState, VibeAgentBrief, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
@@ -105,6 +105,7 @@ vi.mock('../../context/BotsContext', async (importOriginal) => {
       listed: true,
       bots: mocks.bot ? [mocks.bot] : [],
       botForSession: (id: string | null | undefined) => (mocks.bot && id === mocks.bot.session_id ? mocks.bot : undefined),
+      botForHandle: (handle: string | null | undefined) => (mocks.bot && handle === mocks.bot.handle ? mocks.bot : undefined),
     }),
   };
 });
@@ -199,10 +200,17 @@ vi.mock('./Composer', async () => {
 });
 
 import { ChatPage } from './ChatPage';
+import { describeInRooms, testRoom } from './rooms.testkit';
 
-const SESSION = 'ses_cso';
+const BOT = 'ses_cso';
+let room = testRoom('main', BOT);
+let SESSION = room.id;
+const enter = (next: typeof room) => {
+  room = next;
+  SESSION = room.id;
+};
 const bot = (hideDetails: boolean): Bot => ({
-  handle: 'cso', display_name: 'CSO', avatar: null, role: '', agent_name: 'cso', session_id: SESSION,
+  handle: 'cso', display_name: 'CSO', avatar: null, role: '', agent_name: 'cso', session_id: BOT,
   builtin: false, hide_details: hideDetails,
 } as Bot);
 const running: SessionRuntimeState = {
@@ -220,12 +228,13 @@ const queued = (id: string, source: 'user' | 'harness', text: string) => ({
   text, content: {}, metadata: {}, created_at: '2026-11-01T08:00:01Z', updated_at: '2026-11-01T08:00:01Z',
   delivered_at: null, read_at: null,
 } as WorkbenchMessage);
-const mine = queued('q1', 'user', 'my next step');
-const watchResult = queued('q2', 'harness', '[Harness: watch result]');
+let mine: WorkbenchMessage;
+let watchResult: WorkbenchMessage;
+let heldInput: WorkbenchMessage;
 
 const mount = (queue: WorkbenchMessage[]) => {
   mocks.api.getSessionBootstrap.mockResolvedValue({
-    session: { id: SESSION, title: 'CSO', status: 'active', agent_name: 'cso', agent_backend: 'vibey' } as WorkbenchSession,
+    session: { id: SESSION, title: 'CSO', status: 'active', agent_name: 'cso', agent_backend: 'vibey', ...room.fields } as WorkbenchSession,
     capabilities: { can_chat: true },
     agents: [{ id: 'agent-cso', name: 'cso', backend: 'vibey', model: 'm' } as VibeAgentBrief],
     default_agent_name: 'vibey',
@@ -283,7 +292,14 @@ afterEach(async () => {
   await clearLocalSnapshots();
 });
 
-describe("a Bot's queue strip", () => {
+const inBothRooms = (name: string, suite: () => void) => describeInRooms(name, ['main', 'topic'], BOT, (next) => {
+  enter(next);
+  mine = queued('q1', 'user', 'my next step');
+  watchResult = queued('q2', 'harness', '[Harness: watch result]');
+  heldInput = { ...watchResult, requires_explicit_retry: true, retry_reason: 'model_supply_refusal' } as WorkbenchMessage;
+}, suite);
+
+inBothRooms("a Bot's queue strip", () => {
   it('shows only what the user sent while Hide details is on', async () => {
     mocks.bot = bot(true);
     mount([mine, watchResult]);
@@ -334,9 +350,7 @@ describe("a Bot's queue strip", () => {
 
 // Hide details hides what the Bot was sent, never that it is stuck: a held input waits for a person,
 // and a person's own message sent after it can wait behind it (both are P1, first in, first out).
-describe('a held Harness input a Bot conversation hides', () => {
-  const heldInput = { ...watchResult, requires_explicit_retry: true, retry_reason: 'model_supply_refusal' } as WorkbenchMessage;
-
+inBothRooms('a held Harness input a Bot conversation hides', () => {
   beforeEach(() => {
     mocks.bot = bot(true);
   });
@@ -385,7 +399,7 @@ describe('a held Harness input a Bot conversation hides', () => {
 // A Retry press's input draws no row: the notice's button says "Retried". In the strip it is drawn
 // only while held, when it is what carries the hold's reason and the way out. Hide details is off,
 // so every other Harness input is drawn here.
-describe('a Retry input in the queue strip', () => {
+inBothRooms('a Retry input in the queue strip', () => {
   beforeEach(() => {
     mocks.bot = bot(false);
   });

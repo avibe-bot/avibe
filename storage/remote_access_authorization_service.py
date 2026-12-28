@@ -398,7 +398,8 @@ def mark_matching_revision_checked(
     return retry_sqlite_write(_write)
 
 
-def revoke_browser_session(session_id: str, *, expires_at: int, now: int) -> bool:
+def revoke_browser_session(session_id: str, *, expires_at: int, now: int, logout: bool = False,
+                           proof: tuple[str, str] | None = None) -> bool:
     """Commit the session tombstone first; return whether scoped Health cleanup is deferred."""
     from storage import device_registry, device_health_registry
 
@@ -407,7 +408,7 @@ def revoke_browser_session(session_id: str, *, expires_at: int, now: int) -> boo
 
     def _write():
         with _begin_immediate_transaction(engine) as conn:
-            pending = device_registry.revoke_sid(conn, session_id, expires_at, now)
+            pending = device_registry.revoke_sid(conn, session_id, expires_at, now, logout=logout, proof=proof)
             device_registry.prune(conn, now)
             return pending
 
@@ -868,7 +869,7 @@ def reconcile_instance_binding(
 
     if not hold_config_lock:
         return run()
-    from config.v2_config import config_file_lock
+    from vibe.system_secrets import remote_config_lock as config_file_lock
 
     with config_file_lock():
         return run()

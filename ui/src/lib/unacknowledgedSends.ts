@@ -4,6 +4,8 @@ import {
   subscribeLocalSnapshotPrincipal,
 } from './localSnapshots';
 import { getSafeLocalStorage } from './safeStorage';
+import type { MessageQuote } from '../context/ApiContext';
+import type { QuotedPassage } from './passages';
 import type { SessionDraftAttachment } from './sessionDraftAttachmentsCache';
 
 // A message the reader sent from a chat's composer, kept on the device until the
@@ -41,6 +43,8 @@ export type UnacknowledgedSend = {
   principal: string;
   text: string;
   attachments: SessionDraftAttachment[];
+  quote?: MessageQuote;
+  passages?: QuotedPassage[];
   sentAt: number;
 };
 
@@ -93,6 +97,8 @@ function parse(raw: string | null): UnacknowledgedSend | null {
       principal: value.principal,
       text: value.text,
       attachments: value.attachments,
+      ...(value.quote && typeof value.quote.message_id === 'string' ? { quote: value.quote } : {}),
+      ...(Array.isArray(value.passages) ? { passages: value.passages } : {}),
       sentAt: value.sentAt,
     };
   } catch {
@@ -116,6 +122,7 @@ export function rememberSend(send: Omit<UnacknowledgedSend, 'version' | 'princip
       principal,
       text: send.text,
       attachments: send.attachments,
+      ...(send.quote ? { quote: send.quote } : {}),
       sentAt: Date.now(),
     } satisfies UnacknowledgedSend));
   } catch {
@@ -155,20 +162,45 @@ export async function unacknowledgedSends(sessionId: string): Promise<Unacknowle
 }
 
 const CLAIM_PREFIX = 'avibe.unacknowledged-send-claim:';
+const TAKEN_PREFIX = 'avibe.unacknowledged-send-taken:';
+/** Longer than another page can still read a record this one has deleted. Not for good: a page
+ *  that holds a lock cannot be kept for Back. */
+const TAKEN_MS = 10_000;
+
+/** Take one record for this page: what lets it go again, or null when another page has it. */
+function take(manager: Locks, clientId: string): Promise<(() => void) | null> {
+  return new Promise((resolve) => {
+    manager.request(`${TAKEN_PREFIX}${clientId}`, { ifAvailable: true }, (lock) => {
+      if (!lock) return resolve(null);
+      return new Promise<void>((release) => resolve(release));
+    }).catch(() => resolve(() => {}));
+  });
+}
 
 /** Decide on this chat's records under a lock every tab takes for the chat, so a
  *  record is given back by one page only: ``decide`` sees each record still
- *  stored, read again under the lock, and a record it returns true for is deleted. */
+ *  stored, read again under the lock, and a record it returns true for is deleted.
+ *  The deletion reaches a page in another process a moment later, after the lock
+ *  has already passed to it, so a decided record also stays taken for a while. */
 export async function claimUnacknowledgedSends(
   sessionId: string,
   decide: (send: UnacknowledgedSend) => boolean,
 ): Promise<void> {
+  const manager = locks();
   const run = async () => {
     for (const send of storedSends(sessionId)) {
-      if (decide(send)) forgetUnacknowledgedSend(sessionId, send.clientId);
+      const release = manager ? await take(manager, send.clientId) : () => {};
+      if (!release) continue;
+      let decided = false;
+      try {
+        decided = decide(send);
+        if (decided) forgetUnacknowledgedSend(sessionId, send.clientId);
+      } finally {
+        if (decided) setTimeout(release, TAKEN_MS);
+        else release();
+      }
     }
   };
-  const manager = locks();
   if (!manager) return run();
   await manager.request(`${CLAIM_PREFIX}${sessionId}`, run);
 }

@@ -287,6 +287,23 @@ const designFrames = frames([
     fixtures: hubFixtures(),
     render: skillsPage,
   },
+  {
+    name: 'read-failed',
+    title: 'MCP · 读取失败不说「暂无 MCP 服务器」',
+    width: 1192,
+    height: 900,
+    status: 'shipped',
+    route: '/skills?tab=mcp',
+    fixtures: skillsFixtures({
+      ...skillsApi(globalSkills, globalChecks),
+      'GET /api/mcp': () =>
+        new Response(JSON.stringify({ ok: false, error: 'mcp unavailable' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        }),
+    }),
+    render: skillsPage,
+  },
 ]);
 
 export default designFrames;

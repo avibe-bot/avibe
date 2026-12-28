@@ -69,6 +69,9 @@ def _consume_local_event(event_id: str) -> bool:
         return True
 
 
+silent_folders: list[dict] = []
+
+
 def is_bridge_connected() -> bool:
     return _bridge_connected
 
@@ -79,6 +82,29 @@ def _set_bridge_connected(connected: bool) -> None:
         return
     _bridge_connected = connected
     broker.publish(WORKBENCH_EVENTS_BRIDGE_STATUS_EVENT, {"connected": connected})
+
+
+def publish_bot_update(handle, *, from_chat=False) -> bool:
+    """Only a handle crosses processes. Derive the chat invalidation from the current visible row."""
+    from core.bots import bot_session_id, is_valid_handle
+    from storage.agent_session_rows import bot_route_row
+    from storage.db import get_cached_sqlite_engine
+
+    if not is_valid_handle(handle):
+        return False
+    row = None
+    try:
+        with get_cached_sqlite_engine(read_only=True).connect() as conn:
+            row = bot_route_row(conn, bot_session_id(handle))
+    except Exception:
+        logger.debug("Bot session invalidation unavailable", exc_info=True)
+    if from_chat and not row:
+        return False
+    broker.publish("bots.changed", {"handle": handle})
+    if row:
+        broker.publish("session.activity", dict(event="updated", session_id=row.id, scope_id=None,
+                                                title=row.title, visibility=row.visibility, pinned=bool(row.pinned)))
+    return True
 
 
 async def run_inbox_bridge() -> None:
@@ -107,6 +133,10 @@ async def run_inbox_bridge() -> None:
                     # is established", carrying a sub_id and a heartbeat
                     # cadence this frame has never had. One fact, one owner,
                     # and the leg's owner is the side that tracks the leg.
+                    snapshot = data.get('silent_folders', []) if isinstance(data, dict) else []
+                    if silent_folders != snapshot:
+                        silent_folders[:] = snapshot
+                        broker.publish('folders.changed', {'silent_folders': snapshot})
                     _set_bridge_connected(True)
                     continue
                 event_id = (
@@ -120,6 +150,18 @@ async def run_inbox_bridge() -> None:
                         and data == {"definition_type": "device-channel"}):
                     from core import device_poll_wake
                     device_poll_wake.changed()
+                if event_type == 'folders.changed':
+                    silent_folders[:] = data['silent_folders']
+                if event_type == "bots.changed":
+                    if isinstance(data, dict) and data.get("order_only") is True:
+                        from core.bots import is_valid_handle
+
+                        handle = data.get("handle")
+                        if is_valid_handle(handle):
+                            broker.publish("bots.changed", {"handle": handle, "order_only": True})
+                    else:
+                        await asyncio.to_thread(publish_bot_update, data.get("handle") if isinstance(data, dict) else None)
+                    continue
                 broker.publish(event_type, data)
         except asyncio.CancelledError:
             _set_bridge_connected(False)

@@ -27,7 +27,10 @@ LIMIT = 65_536
 #: Of ``LIMIT``, the bytes kept for the notice naming the files left out.
 OMITTED_ROOM = 1_024
 HEADER = "Project-specific instructions and guidelines:"
-PRECEDENCE = "More general files come first; where two conflict, the later, more specific one wins."
+PRECEDENCE = (
+    "More general files come first; where two conflict, the later, more specific one wins. "
+    "These are copies: a file changed on disk since then replaces its copy here, in what it forbids and in what it allows."
+)
 #: Files below the cwd are never loaded; as Codex does, the section tells the Agent to look for them. It states the
 #: loader's rule for each directory above, built from ``CANDIDATES`` so the two cannot drift. Constant, and present
 #: even when no file loaded, since a subtree may still hold one.
@@ -66,6 +69,13 @@ _GIT_LINE = 8192
 
 
 def _read(path: str) -> Optional[tuple[str, int, Optional[str]]]:
+    from core.folder_health import shared_root
+
+    with shared_root(path):
+        return _read_file(path)
+
+
+def _read_file(path: str) -> Optional[tuple[str, int, Optional[str]]]:
     """A candidate's text and size, or None when it is not a readable file. Symlinks are followed.
 
     Reads no more than the section can hold (plus a character's worth, so a cut still falls on a whole one): every

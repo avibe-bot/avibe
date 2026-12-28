@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -66,7 +67,7 @@ AGENT_RUN_CLOSE_AFTER_METADATA_KEY = "close_after"
 #: failure-only route, so a run that fails, is canceled, or is interrupted still tells its sender.
 AGENT_RUN_CALLBACK_MODE_METADATA_KEY = "callback_mode"
 AGENT_RUN_CALLBACK_FAILURE_ONLY = "failure"
-#: A new Agent Run may suppress the accepted delegation projection and its read receipt.
+#: Nobody owes an answer to such a message.
 AGENT_RUN_NO_REPLY_METADATA_KEY = "no_reply"
 FAILURE_CODE_SESSION_TURN_GATE_UNAVAILABLE = "session_turn_gate_unavailable"
 SESSION_TURN_GATE_UNAVAILABLE_I18N_KEY = "harness.run.sessionTurnGateUnavailable"
@@ -497,19 +498,22 @@ class TurnInputsPending(RuntimeError):
 
 
 class TurnResultPrivacy(Enum):
+    QUIET = "quiet"
     SHAREABLE = "shareable"
     PERSON_INPUT = "person_input"
     UNKNOWN = "unknown"
 
 
-def private_turn_result_message(status: str) -> str:
-    outcome = status if status in {"failed", "canceled"} else "ended"
-    return i18n_t(f"harness.run.privateCallback.{outcome}", "en")
+def private_turn_result_message(status: str, privacy: TurnResultPrivacy = TurnResultPrivacy.PERSON_INPUT) -> str:
+    """The outcome without the text, and why: a person's message is claimed only where one is on record."""
+    outcome = i18n_t(f"harness.run.privateCallback.{status if status in {'failed', 'canceled'} else 'ended'}", "en")
+    reason = "personInput" if privacy is TurnResultPrivacy.PERSON_INPUT else "unknown"
+    return f"{outcome} {i18n_t(f'harness.run.privateCallback.{reason}', 'en')}"
 
 
 def classify_turn_result(
     request_store: TaskExecutionStore | SQLiteBackgroundTaskStore, run: dict[str, Any], *,
-    recipient_session_id: str | None = None, require_settled: bool = True, wait_for_inputs: bool = True,
+    recipient_session_id: str | None = None, require_settled: bool = True,
 ) -> TurnResultPrivacy:
     """Classify once at egress; snapshot CLI reads need not wait for future input."""
     run_metadata = run.get("metadata")
@@ -522,6 +526,7 @@ def classify_turn_result(
     if store is None:
         # Without the store, a referenced Delivery cannot be classified as queued or accepted.
         return TurnResultPrivacy.UNKNOWN
+    from storage import turn_speech
     from storage.message_deliveries import get_delivery, get_turn, turn_has_unresolved_steer
 
     with store.engine.connect() as conn:
@@ -539,18 +544,23 @@ def classify_turn_result(
                     return TurnResultPrivacy.UNKNOWN
                 return TurnResultPrivacy.SHAREABLE
         turn_id = str(turn["id"])
+        if (run.get('status') == 'succeeded' and json.loads(turn['terminal_evidence_json']).get('speaks_by_send')
+                and not turn_speech.reads_the_final_message(conn, [str(run.get('id') or '')])):
+            return TurnResultPrivacy.QUIET
         # Check unresolved steers before accepted inputs, so a late acceptance
         # cannot slip between those reads. A snapshot does not wait, but it
         # cannot quote text while a native steer might already have been written.
         if not require_settled or turn["state"] == "terminal":
             unresolved_steer = turn_has_unresolved_steer(conn, turn_id)
             if not require_settled or not unresolved_steer:
-                if turn_took_person_input(conn, turn_id):
+                if turn_took_person_input(conn, turn_id, own=True):
                     return TurnResultPrivacy.PERSON_INPUT
-                return TurnResultPrivacy.UNKNOWN if unresolved_steer else TurnResultPrivacy.SHAREABLE
-        if wait_for_inputs and _within_turn_input_wait(run.get("completed_at")):
+                if unresolved_steer or turn_took_person_input(conn, turn_id):
+                    return TurnResultPrivacy.UNKNOWN
+                return TurnResultPrivacy.SHAREABLE
+        if _within_turn_input_wait(run.get("completed_at")):
             raise TurnInputsPending(turn_id)
-        return TurnResultPrivacy.PERSON_INPUT if turn_took_person_input(conn, turn_id) else TurnResultPrivacy.UNKNOWN
+        return TurnResultPrivacy.PERSON_INPUT if turn_took_person_input(conn, turn_id, own=True) else TurnResultPrivacy.UNKNOWN
 
 
 def _within_turn_input_wait(completed_at: object) -> bool:
@@ -850,7 +860,7 @@ def resolve_session_id_target(
     # THE ROUTE-LOCAL GUARD WAS NOT ENOUGH (review thread 3678900318). Refusing the
     # send in ``POST /api/sessions/<id>/messages`` closed the composer, which is the
     # door a human finds; it left every OTHER turn entry point open, because they all
-    # come through HERE instead. ``vibe agent run --session-id ses-workspace-notices``
+    # come through HERE instead. ``vibe send ses-workspace-notices``
     # (``cmd_agent_run`` resolves the pin at ``vibe/cli.py``'s ``session_policy in
     # {"existing", "fork"}`` branch), a task or watch pinned with ``--session-id``, and
     # ``enqueue_session_callback`` all resolve first and enqueue a real turn second. So
@@ -1204,8 +1214,12 @@ class TaskExecutionRequest:
         compare=False,
     )
 
+    # Admission response only; never serialize the recipient's current card with the Run.
+    message_when: str | None = field(default=None, repr=False, compare=False)
+
     def to_dict(self) -> Dict[str, Any]:
         payload = asdict(replace(self, observed_activation_identity=None))
+        payload.pop('message_when', None)
         payload.pop("observed_activation_identity", None)
         return payload
 

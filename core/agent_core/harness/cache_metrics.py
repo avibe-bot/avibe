@@ -16,6 +16,7 @@ from typing import Any, Mapping, Sequence
 
 from core.agent_core.ai._common import native_hosted_tools
 from core.agent_core.ai.provider import ModelRequest
+from core.agent_core.ai.wire_json import utf8
 from core.agent_core.harness.cache_detail import MAX_TOOLS, ROUTE_DIMENSIONS, safe_tool_name
 from core.agent_core.harness.context import cache_ttl_s, message_tokens, request_tokens
 from core.agent_core.harness.store import ContextEntry
@@ -27,7 +28,8 @@ MAX_PREFIX_BOUNDARIES = 32
 
 def _digest(value: Any) -> str:
     # 128-bit digests are sufficient for non-adversarial diagnostic comparisons.
-    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()[:32]
+    body = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(utf8(body)).hexdigest()[:32]
 
 
 def _prefix_and_tools(request: ModelRequest) -> tuple[list[list[Any]], list[list[str]] | None]:

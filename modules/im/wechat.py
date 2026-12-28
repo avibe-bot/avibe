@@ -1197,6 +1197,10 @@ class WeChatBot(BaseIMClient):
                 self._draining_poll = True
                 task.cancel()
             await asyncio.wait({task}, timeout=_RECEIVE_DRAIN_SECONDS + 0.1)
+        if stop_tasks := tuple(getattr(self, "_stop_tasks", ())):
+            for stop_task in stop_tasks:
+                stop_task.cancel()
+            await asyncio.wait(stop_tasks, timeout=_RECEIVE_DRAIN_SECONDS)
 
     async def shutdown(self) -> None:
         """Best-effort async shutdown for platform resources."""
@@ -1556,6 +1560,12 @@ class WeChatBot(BaseIMClient):
             is_dm=True,
             settings_manager=self.settings_manager,
         )
+        parsed = self.parse_text_command(text, allow_plain_bind=allow_plain_bind)
+        if parsed and parsed[0] == "stop" and (handler := self.on_command_callbacks.get("stop")):
+            if self.sessions and not self.sessions.try_record_processed_message(*disposition):
+                return
+            self._spawn_scoped_stop(from_user, context, handler, parsed[1], notice=self._t("error.stopFailedShort", context.channel_id))
+            return
         if await self.dispatch_text_command(
             context,
             text,
@@ -1565,6 +1575,7 @@ class WeChatBot(BaseIMClient):
                 self.sessions.try_record_processed_message(*disposition)
             return
 
+        await self._wait_scoped_stops(from_user)
         await self._receive_callback(context, text)
         if context.on_inbound_result is not None and self.sessions:
             # A policy disposition (e.g. disabled Agent) has no Delivery to

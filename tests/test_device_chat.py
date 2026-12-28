@@ -356,6 +356,10 @@ async def test_bot_handle_resolves_existing_agent_without_shared_session_reads(c
     with BotService(controller.vibe_agent_store) as bots:
         bot = bots.set_bot("writer_1", display_name="Writer")
     assert bot.handle == "writer-1" and bot.agent.name == "writer_1"
+    from storage.workbench_sessions_service import update_session
+
+    with controller.vibe_agent_store.engine.begin() as conn:
+        update_session(conn, bot.session_id, model="chat-choice")
 
     def refuse_history(*_args, **_kwargs):
         raise AssertionError("voice target lookup read shared session activity")
@@ -373,5 +377,6 @@ async def test_bot_handle_resolves_existing_agent_without_shared_session_reads(c
         else:
             chat = controller.device_chat
             assert chat.active.bot_id == bot.agent.id
+            assert chat.active.model == "chat-choice"
             assert chat.history(response["payload"]["conversation_id"])["bot"] == "writer-1"
             await chat.close_device("board")

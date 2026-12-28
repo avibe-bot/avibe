@@ -1,10 +1,8 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
   Archive,
-  ChevronDown,
-  ChevronRight,
   CodeXml,
   Ellipsis,
   FileText,
@@ -25,12 +23,11 @@ import { FlipList } from '@/components/ui/flip-list';
 import { Input } from '@/components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { useSkeletonHandover } from '@/components/ui/skeleton-handover';
+import { DRAG_HANDLE_HOLD } from '@/lib/dragCursor';
 import type { WorkbenchProject } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
-import { useUnsavedChangesActionGuard } from '@/context/useUnsavedChangesActionGuard';
 import { useWorkbenchProjectsActions } from '@/context/WorkbenchProjectsContext';
 import { useRouteSurfaceActive } from '@/lib/routeSurfaceActivity';
-import { useSidebarSectionOpen } from '@/lib/sidebarSectionsMemory';
 import {
   TopicListHoldProvider,
   useCommitOwnTopicAction,
@@ -43,32 +40,33 @@ import { useTopicList } from '@/lib/topicList/useTopicList';
 import { useTopicUnread } from '@/lib/topicList/useTopicUnread';
 import { useLatestRef } from '@/lib/useLatestRef';
 
+import { ArchivedChatsRow } from '../ArchivedChatsRow';
 import { ProjectAgentsMdDialog } from '../ProjectAgentsMdDialog';
 import { ProjectSettingsDialog } from '../ProjectSettingsDialog';
 import { SortableProjectList, type ProjectDragHandle } from '../SortableProjectList';
 import { SidebarProjectRowsSkeleton, SkeletonHandoverRows } from '../listSkeletons';
+import { closeActiveSwipe } from '../useCardSwipe';
 import { SidebarTopicRow, SidebarTopicRowsSkeleton } from './SidebarTopicRow';
 import { TopicCount } from './TopicCount';
+import { TopicMoreRow } from './TopicMoreRow';
+import { NewTopicPicker, type NewTopicPickerHandle } from './NewTopicPicker';
 import { TopicPlusMenu } from './TopicPlusMenu';
+import { TopicRowLeaveHost } from './TopicRowLeaveHost';
 import { TopicRowMenu } from './TopicRowMenu';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
 import { topicsTreeMotion } from './topicsTreeMotion';
+import { useTopicPaging } from './useTopicPaging';
 
-const SIDEBAR_ROOT_PREVIEW_LIMIT = 5;
-const SIDEBAR_PROJECT_PREVIEW_LIMIT = 8;
-
-const SIDEBAR_ALL_ROW_CLASS =
-  'flex items-center gap-1 rounded-md py-1.5 pr-2 text-scope-meta font-medium text-muted transition-colors hover:bg-wash hover:text-foreground';
 
 const SidebarTopicGroup = memo(function SidebarTopicGroup({
   project,
   open,
   rows,
-  total,
   loading,
+  loadingMore,
   error,
-  showAll,
+  showMore,
   activeSessionId,
   canChat,
   canManageMetadata,
@@ -76,9 +74,12 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
   canOpenInEditor,
   onToggle,
   onReload,
+  onLoadMore,
   onNewTopic,
+  newTopicOpen,
   onNavigate,
   onTopicMenu,
+  onTopicLeave,
   activeMenuSessionId,
   renamingSessionId,
   onRenameDone,
@@ -88,10 +89,11 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
   project: WorkbenchProject;
   open: boolean;
   rows: TopicRowData[] | null;
-  total: number;
   loading: boolean;
+  loadingMore: boolean;
   error: boolean;
-  showAll: boolean;
+  /** 「加载更多」 stands at the end. */
+  showMore: boolean;
   activeSessionId: string | null;
   canChat: boolean;
   canManageMetadata: boolean;
@@ -99,9 +101,13 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
   canOpenInEditor: boolean;
   onToggle: (projectId: string) => void;
   onReload: (projectId: string) => void;
-  onNewTopic: (projectId: string) => void;
+  onLoadMore: (projectId: string) => void;
+  onNewTopic: (projectId: string, anchor: HTMLElement) => void;
+  /** Its ＋ is open, so it stays in sight without the pointer. */
+  newTopicOpen: boolean;
   onNavigate: (path: string) => void;
   onTopicMenu?: TopicMenuHandler;
+  onTopicLeave?: (topic: TopicRowData) => void;
   activeMenuSessionId?: string | null;
   renamingSessionId?: string | null;
   onRenameDone?: () => void;
@@ -149,11 +155,9 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
     setRenaming(false);
   };
 
-  const shownRows = open ? (rows ?? []).slice(0, SIDEBAR_PROJECT_PREVIEW_LIMIT) : [];
-  const shownIds = shownRows.map((row) => row.id);
+  const shownRows = open ? (rows ?? []) : [];
   // Keep total unread visible on the header whenever closed OR open without loaded rows (loading/error).
   const headerUnread = !open || rows === null || (error && shownRows.length === 0) ? unread.total(project.id) : 0;
-  const beyondUnread = open && showAll ? unread.beyond(project.id, shownIds) : 0;
   const rowsLoading = (loading || rows === null) && shownRows.length === 0 && !error;
 
   return (
@@ -201,9 +205,9 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
             className="project-drag-header flex min-w-0 flex-1 items-center gap-1.5 text-left"
           >
             {open ? (
-              <FolderOpen className="project-drag-icon size-3.5 shrink-0 text-cyan-ink" />
+              <FolderOpen data-drag-handle={dragHandle?.['aria-describedby'] ? DRAG_HANDLE_HOLD : undefined} className="project-drag-icon size-3.5 shrink-0 text-cyan-ink" />
             ) : (
-              <Folder className="project-drag-icon size-3.5 shrink-0 text-muted" />
+              <Folder data-drag-handle={dragHandle?.['aria-describedby'] ? DRAG_HANDLE_HOLD : undefined} className="project-drag-icon size-3.5 shrink-0 text-muted" />
             )}
             <span className="pointer-events-none flex-1 truncate text-scope-body font-medium text-foreground">
               {project.display_name}
@@ -310,9 +314,14 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
               <button
                 type="button"
                 data-settings-interaction-owner="true"
-                aria-label={t('workbench.addSession')}
-                onClick={() => onNewTopic(project.id)}
-                className="flex size-5 shrink-0 items-center justify-center rounded-md text-muted opacity-0 transition hover:bg-wash hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100"
+                aria-label={t('topics.new.inProject', { name: project.display_name })}
+                aria-haspopup="dialog"
+                aria-expanded={newTopicOpen}
+                onClick={(event) => onNewTopic(project.id, event.currentTarget)}
+                className={clsx(
+                  'flex size-5 shrink-0 items-center justify-center rounded-md text-muted opacity-0 transition hover:bg-wash hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100',
+                  newTopicOpen && 'opacity-100',
+                )}
               >
                 <Plus className="size-3" />
               </button>
@@ -352,25 +361,15 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
                 menuOpen={activeMenuSessionId === topic.id}
                 onNavigate={onNavigate}
                 onMenu={onTopicMenu}
+                onLeave={onTopicLeave}
                 renaming={renamingSessionId === topic.id}
                 onRenameDone={onRenameDone}
               />
             ))}
           </SkeletonHandoverRows>
-          {showAll && (
-            <Link
-              to={`/topics/${encodeURIComponent(project.id)}`}
-              data-topics-all=""
-              data-flip-id={`more:${project.id}`}
-              className={clsx(SIDEBAR_ALL_ROW_CLASS, 'pl-[52px]')}
-            >
-              <span className="pointer-events-none">{t('topics.all', { count: Math.max(total, shownRows.length) })}</span>
-              <ChevronRight className="pointer-events-none size-3 shrink-0" aria-hidden="true" />
-              <span className="pointer-events-none ml-auto flex items-center">
-                <TopicCount count={beyondUnread} />
-              </span>
-            </Link>
-          )}
+          {showMore && (loadingMore
+            ? <SidebarTopicRowsSkeleton rows={2} />
+            : <TopicMoreRow label={t('workbench.sessionsLoadMore')} sidebar flipId={`more:${project.id}`} onMore={() => onLoadMore(project.id)} />)}
         </div>
       )}
 
@@ -434,7 +433,6 @@ export function SidebarTopics({
     ? decodeURIComponent(location.pathname.slice('/chat/'.length))
     : null;
   const surfaceActive = useRouteSurfaceActive();
-  const authorizeRouteAction = useUnsavedChangesActionGuard();
   const { capabilities } = useInstanceAuthorization();
   const canChat = capabilities.can_chat;
   const canUseApps = capabilities.can_chat;
@@ -443,22 +441,34 @@ export function SidebarTopics({
   const topicList = useTopicList({ active: surfaceActive });
   const unread = useTopicUnread();
   const { reorderProjects, isReorderingProjects } = useWorkbenchProjectsActions();
-  const [topicsOpen, setTopicsOpen] = useSidebarSectionOpen('projects');
   const [menuState, setMenuState] = useState<{
     topic: TopicRowData;
     anchorEl: HTMLElement | null;
     mode: TopicMenuMode;
   } | null>(null);
+  const [leaveTopic, setLeaveTopic] = useState<TopicRowData | null>(null);
   const [localRenamingId, setLocalRenamingId] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+
+  const handleLeaveTopic = useCallback((topic: TopicRowData) => {
+    setLeaveTopic(topic);
+  }, []);
+  const handleLeaveDone = useCallback((topicId: string) => {
+    setLeaveTopic((current) => (current?.id === topicId ? null : current));
+  }, []);
 
   const hold = useTopicListHoldController({
     externalHold: menuOpen,
     scrollElementRef: listRef,
   });
 
+  // Unlike the phone's, the sidebar keeps what he brought in when he folds a Project, as it always did.
+  const paging = useTopicPaging(topicList, hold, undefined, activeSessionId);
+  const { loadMore } = paging;
+
   const effectiveOnTopicMenu = useCallback<TopicMenuHandler>(
     (topic, anchorEl, mode) => {
+      closeActiveSwipe();
       if (onTopicMenu) {
         onTopicMenu(topic, anchorEl, mode);
         return;
@@ -497,19 +507,19 @@ export function SidebarTopics({
     [hold, reorderProjects],
   );
 
+  const pickerRef = useRef<NewTopicPickerHandle>(null);
+  const [newTopicPlace, setNewTopicPlace] = useState<string | null | undefined>(undefined);
+  const projectsRef = useLatestRef(topicList.projects);
   const handleNewTopicInProject = useCallback(
-    (projectId: string) => {
+    (projectId: string, anchor: HTMLElement) => {
       if (onNewTopicInProject) {
         onNewTopicInProject(projectId);
         return;
       }
-      const authorization = authorizeRouteAction();
-      if (!authorization) return;
-      authorization.runNavigation(() =>
-        navigateRef.current(`/topics/new?project=${encodeURIComponent(projectId)}`),
-      );
+      const project = projectsRef.current?.find((entry) => entry.id === projectId);
+      if (project) pickerRef.current?.open({ project, anchor });
     },
-    [authorizeRouteAction, navigateRef, onNewTopicInProject],
+    [onNewTopicInProject, projectsRef],
   );
 
   const handleOpenSession = useCallback(
@@ -528,48 +538,19 @@ export function SidebarTopics({
     [activeSessionId, stableNavigate],
   );
 
-  const handleCreatedProject = useCallback(() => {
-    setTopicsOpen(true);
-  }, [setTopicsOpen]);
-
   const liveRoot = topicList.group(null);
-  const liveRootShownCount = liveRoot.rows ? Math.min(liveRoot.rows.length, SIDEBAR_ROOT_PREVIEW_LIMIT) : 0;
-
   const held = useHeldTopicTree(hold, {
-    root: {
-      rows: liveRoot.rows,
-      limit: SIDEBAR_ROOT_PREVIEW_LIMIT,
-      total: liveRoot.total,
-      hasMore: liveRoot.hasMore,
-      showAll: liveRootShownCount > 0 && (liveRoot.total > liveRootShownCount || liveRoot.hasMore),
-    },
+    root: paging.slice(null),
     projects: topicList.projects
       ? topicList.projects.map((project) => {
           const open = topicList.isOpen(project.id);
-          const group = topicList.group(project.id);
-          const rows = open ? group.rows : [];
-          const shownCount = rows ? Math.min(rows.length, SIDEBAR_PROJECT_PREVIEW_LIMIT) : 0;
-          return {
-            project,
-            open,
-            slice: {
-              rows,
-              limit: SIDEBAR_PROJECT_PREVIEW_LIMIT,
-              total: group.total,
-              hasMore: group.hasMore,
-              showAll: open && shownCount > 0 && (group.total > shownCount || group.hasMore),
-            },
-          };
+          return { project, open, slice: paging.slice(project.id, open) };
         })
       : null,
   });
 
   const heldProjects = useMemo(() => held.projects ?? [], [held.projects]);
   const rootRows = held.root.rows ?? [];
-  const rootShownIds = rootRows.map((row) => row.id);
-  const rootBeyondUnread = held.root.showAll ? unread.beyond(null, rootShownIds) : 0;
-  // Folded section carries the total unread on its heading; unfolded carries none (unread rule 4).
-  const foldedUnread = topicsOpen ? 0 : unread.all();
 
   const rootPending = liveRoot.rows === null && !liveRoot.error;
   const projectsSkeleton =
@@ -603,7 +584,7 @@ export function SidebarTopics({
     [held.projects, held.root.showAll, heldByProjectId, heldProjects, rootRows, topicList],
   );
 
-  const defaultPlus = <TopicPlusMenu variant="sidebar" onProjectCreated={handleCreatedProject} />;
+  const defaultPlus = <TopicPlusMenu variant="sidebar" />;
 
   const showEmpty =
     topicList.projects !== null &&
@@ -622,16 +603,10 @@ export function SidebarTopics({
     <TopicListHoldProvider controller={hold}>
       <div data-sidebar-topics="" className="flex min-h-0 flex-1 flex-col gap-1.5">
         <div data-topics-heading="" className="flex items-center px-1">
-          <button
-            type="button"
-            className="flex h-7 min-w-0 flex-1 items-center gap-2 text-left font-mono text-[10px] font-bold uppercase tracking-[0.18em] text-muted transition-colors hover:text-foreground"
-            aria-expanded={topicsOpen}
-            aria-controls="workbench-topic-list"
-            onClick={() => setTopicsOpen(!topicsOpen)}
-          >
-            <span className="pointer-events-none truncate">{t('topics.title')}</span>
-            <TopicCount count={foldedUnread} className="pointer-events-none" />
-          </button>
+          {/* Always open: a title, not a control. What a browser once recorded as folded is not read here. */}
+          <span className="flex h-7 min-w-0 flex-1 items-center font-mono text-[10px] font-bold uppercase tracking-[0.18em] text-muted">
+            <span className="truncate">{t('topics.title')}</span>
+          </span>
           <div className="flex items-center gap-0.5">
             <Button
               type="button"
@@ -645,149 +620,129 @@ export function SidebarTopics({
             </Button>
             {plus ?? defaultPlus}
           </div>
-          <button
-            type="button"
-            tabIndex={-1}
-            aria-hidden="true"
-            className="ml-0.5 flex h-7 w-3.5 shrink-0 items-center justify-center text-muted transition-colors hover:text-foreground"
-            onClick={() => setTopicsOpen(!topicsOpen)}
-          >
-            <ChevronDown className={clsx('size-3.5 shrink-0 transition-transform', !topicsOpen && '-rotate-90')} />
-          </button>
         </div>
 
         <div
           ref={listRef}
           id="workbench-topic-list"
-          aria-hidden={!topicsOpen || undefined}
-          className={clsx(
-            'flex min-h-0 flex-1 flex-col gap-0.5 overflow-y-auto pr-0.5',
-            !topicsOpen && 'hidden',
-          )}
+          className="flex min-h-0 flex-1 flex-col gap-0.5 overflow-x-hidden overflow-y-auto pr-0.5"
           {...hold.bind}
         >
-          {topicsOpen && (
-            <>
-              {projectsSkeleton && <SidebarProjectRowsSkeleton rows={4} />}
-              {/* Over a loaded list, render retry below the rows so a failed re-read never shifts rows under the pointer. */}
-              {showProjectsError && !hasVisibleList && (
-                <button
-                  type="button"
-                  onClick={() => topicList.reload(null)}
-                  className="flex items-center gap-1.5 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-left text-[11px] text-destructive-ink transition hover:bg-destructive/[0.1]"
-                >
-                  <RotateCw className="size-3 shrink-0" />
-                  {t('workbench.projectsLoadError')}
-                </button>
-              )}
-              {showRootError && !hasVisibleList && (
-                <button
-                  type="button"
-                  onClick={() => topicList.reload(null)}
-                  className="flex items-center gap-1.5 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-left text-[11px] text-destructive-ink transition hover:bg-destructive/[0.1]"
-                >
-                  <RotateCw className="size-3 shrink-0" />
-                  {t('projects.loadFailed')}
-                </button>
-              )}
-              {showEmpty && (
-                <div className="flex items-center gap-[7px] rounded-md px-1.5 py-[7px]">
-                  <FolderPlus className="size-[14px] shrink-0 text-muted" />
-                  <span className="min-w-0 truncate text-[11px] text-muted">{t('workbench.projectsEmpty')}</span>
+          {projectsSkeleton && <SidebarProjectRowsSkeleton rows={4} />}
+          {/* Over a loaded list, render retry below the rows so a failed re-read never shifts rows under the pointer. */}
+          {showProjectsError && !hasVisibleList && (
+            <button
+              type="button"
+              onClick={() => topicList.reload(null)}
+              className="flex items-center gap-1.5 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-left text-[11px] text-destructive-ink transition hover:bg-destructive/[0.1]"
+            >
+              <RotateCw className="size-3 shrink-0" />
+              {t('workbench.projectsLoadError')}
+            </button>
+          )}
+          {showRootError && !hasVisibleList && (
+            <button
+              type="button"
+              onClick={() => topicList.reload(null)}
+              className="flex items-center gap-1.5 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-left text-[11px] text-destructive-ink transition hover:bg-destructive/[0.1]"
+            >
+              <RotateCw className="size-3 shrink-0" />
+              {t('projects.loadFailed')}
+            </button>
+          )}
+          {showEmpty && (
+            <div className="flex items-center gap-[7px] rounded-md px-1.5 py-[7px]">
+              <FolderPlus className="size-[14px] shrink-0 text-muted" />
+              <span className="min-w-0 truncate text-[11px] text-muted">{t('workbench.projectsEmpty')}</span>
+            </div>
+          )}
+
+          {hasVisibleList && (
+            <FlipList ids={motion.ids} group={motion.group} className="flex flex-col gap-0.5">
+              {rootRows.length > 0 && (
+                <div data-topic-root="" className="flex flex-col gap-0.5">
+                  {rootRows.map((topic) => (
+                    <SidebarTopicRow
+                      key={topic.id}
+                      topic={topic}
+                      inGroup={false}
+                      active={activeSessionId === topic.id}
+                      unread={unread.of(topic.id)}
+                      canManageMetadata={canManageProjects || topic.capabilities.can_edit || topic.capabilities.can_move}
+                      menuOpen={effectiveActiveMenuSessionId === topic.id}
+                      onNavigate={stableNavigate}
+                      onMenu={effectiveOnTopicMenu}
+                      onLeave={handleLeaveTopic}
+                      renaming={effectiveRenamingId === topic.id}
+                      onRenameDone={effectiveOnRenameDone}
+                    />
+                  ))}
+                  {held.root.showAll && (liveRoot.loadingMore
+                    ? <SidebarTopicRowsSkeleton rows={2} inGroup={false} />
+                    : <TopicMoreRow label={t('workbench.sessionsLoadMore')} sidebar inGroup={false} flipId="more:root" onMore={() => loadMore(null)} />)}
                 </div>
               )}
 
-              {hasVisibleList && (
-                <FlipList ids={motion.ids} group={motion.group} className="flex flex-col gap-0.5">
-                  {rootRows.length > 0 && (
-                    <div data-topic-root="" className="flex flex-col gap-0.5">
-                      {rootRows.map((topic) => (
-                        <SidebarTopicRow
-                          key={topic.id}
-                          topic={topic}
-                          inGroup={false}
-                          active={activeSessionId === topic.id}
-                          unread={unread.of(topic.id)}
-                          canManageMetadata={canManageProjects || topic.capabilities.can_edit || topic.capabilities.can_move}
-                          menuOpen={effectiveActiveMenuSessionId === topic.id}
-                          onNavigate={stableNavigate}
-                          onMenu={effectiveOnTopicMenu}
-                          renaming={effectiveRenamingId === topic.id}
-                          onRenameDone={effectiveOnRenameDone}
-                        />
-                      ))}
-                      {held.root.showAll && (
-                        <Link
-                          to="/topics/root"
-                          data-topics-all=""
-                          data-flip-id="more:root"
-                          className={clsx(SIDEBAR_ALL_ROW_CLASS, 'pl-9')}
-                        >
-                          <span className="pointer-events-none">{t('topics.all', { count: Math.max(held.root.total, rootRows.length) })}</span>
-                          <ChevronRight className="pointer-events-none size-3 shrink-0" aria-hidden="true" />
-                          <span className="pointer-events-none ml-auto flex items-center">
-                            <TopicCount count={rootBeyondUnread} />
-                          </span>
-                        </Link>
-                      )}
-                    </div>
-                  )}
-
-                  {heldProjects.length > 0 && (
-                    <SortableProjectList
-                      projects={heldProjects.map((entry) => entry.project)}
-                      disabled={!canManageProjects || isReorderingProjects}
-                      onReorder={handleReorderProjects}
-                    >
-                      {(project, dragHandle) => {
-                        const entry = heldByProjectId.get(project.id);
-                        const liveGroup = topicList.group(project.id);
-                        return (
-                          <SidebarTopicGroup
-                            key={project.id}
-                            className={projectsHandover}
-                            dragHandle={dragHandle}
-                            project={project}
-                            open={entry?.open ?? false}
-                            rows={entry?.slice.rows ?? null}
-                            total={entry?.slice.total ?? liveGroup.total}
-                            loading={liveGroup.loading}
-                            error={liveGroup.error}
-                            showAll={entry?.slice.showAll ?? false}
-                            activeSessionId={activeSessionId}
-                            canChat={canChat && project.capabilities.can_chat}
-                            canManageMetadata={canManageProjects || project.capabilities.can_chat}
-                            canManageProjects={canManageProjects}
-                            canOpenInEditor={canUseApps}
-                            onToggle={handleToggleProject}
-                            onReload={topicList.reload}
-                            onNewTopic={handleNewTopicInProject}
-                            onNavigate={stableNavigate}
-                            onTopicMenu={effectiveOnTopicMenu}
-                            activeMenuSessionId={effectiveActiveMenuSessionId}
-                            renamingSessionId={effectiveRenamingId}
-                            onRenameDone={effectiveOnRenameDone}
-                          />
-                        );
-                      }}
-                    </SortableProjectList>
-                  )}
-                </FlipList>
-              )}
-
-              {hasVisibleList && (showProjectsError || showRootError) && (
-                <button
-                  type="button"
-                  onClick={() => topicList.reload(null)}
-                  className="flex items-center gap-1.5 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-left text-[11px] text-destructive-ink transition hover:bg-destructive/[0.1]"
+              {heldProjects.length > 0 && (
+                <SortableProjectList
+                  projects={heldProjects.map((entry) => entry.project)}
+                  disabled={!canManageProjects || isReorderingProjects}
+                  onReorder={handleReorderProjects}
                 >
-                  <RotateCw className="size-3 shrink-0" />
-                  {showProjectsError ? t('workbench.projectsLoadError') : t('projects.loadFailed')}
-                </button>
+                  {(project, dragHandle) => {
+                    const entry = heldByProjectId.get(project.id);
+                    const liveGroup = topicList.group(project.id);
+                    return (
+                      <SidebarTopicGroup
+                        key={project.id}
+                        className={projectsHandover}
+                        dragHandle={dragHandle}
+                        project={project}
+                        open={entry?.open ?? false}
+                        rows={entry?.slice.rows ?? null}
+                        loading={liveGroup.loading}
+                        loadingMore={liveGroup.loadingMore}
+                        error={liveGroup.error}
+                        showMore={entry?.slice.showAll ?? false}
+                        activeSessionId={activeSessionId}
+                        canChat={canChat && project.capabilities.can_chat}
+                        canManageMetadata={canManageProjects || project.capabilities.can_chat}
+                        canManageProjects={canManageProjects}
+                        canOpenInEditor={canUseApps}
+                        onToggle={handleToggleProject}
+                        onReload={topicList.reload}
+                        onLoadMore={loadMore}
+                        onNewTopic={handleNewTopicInProject}
+                        newTopicOpen={newTopicPlace === project.id}
+                        onNavigate={stableNavigate}
+                        onTopicMenu={effectiveOnTopicMenu}
+                        onTopicLeave={handleLeaveTopic}
+                        activeMenuSessionId={effectiveActiveMenuSessionId}
+                        renamingSessionId={effectiveRenamingId}
+                        onRenameDone={effectiveOnRenameDone}
+                      />
+                    );
+                  }}
+                </SortableProjectList>
               )}
-            </>
+            </FlipList>
           )}
+
+          {hasVisibleList && (showProjectsError || showRootError) && (
+            <button
+              type="button"
+              onClick={() => topicList.reload(null)}
+              className="flex items-center gap-1.5 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-left text-[11px] text-destructive-ink transition hover:bg-destructive/[0.1]"
+            >
+              <RotateCw className="size-3 shrink-0" />
+              {showProjectsError ? t('workbench.projectsLoadError') : t('projects.loadFailed')}
+            </button>
+          )}
+
+          <ArchivedChatsRow variant="sidebar" />
         </div>
+
+        <NewTopicPicker ref={pickerRef} presentation="popover" onOpenChange={setNewTopicPlace} />
 
         <TopicRowMenu
           topic={menuState?.topic ?? null}
@@ -798,6 +753,12 @@ export function SidebarTopics({
           onClose={() => setMenuState(null)}
           onRenameStart={(topic) => setLocalRenamingId(topic.id)}
           onOpenSession={handleOpenSession}
+          onArchived={handleArchivedTopic}
+        />
+
+        <TopicRowLeaveHost
+          topic={leaveTopic}
+          onDone={handleLeaveDone}
           onArchived={handleArchivedTopic}
         />
       </div>

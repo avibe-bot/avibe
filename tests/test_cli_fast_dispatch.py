@@ -22,7 +22,12 @@ import uvicorn
 
 from core import control_ipc, internal_server
 from core.caller_context import CALLER_CONTEXT_ENV_NAMES, CallerContext
-from core.handlers.cli_requests import FAST_CLI_VERSION, WarmCliStores, handle_fast_cli_dispatch
+from core.handlers.cli_requests import (
+    FAST_CLI_VERSION,
+    WarmCliStores,
+    handle_fast_cli_dispatch,
+    is_allowed_fast_cli_argv,
+)
 from storage.importer import ensure_sqlite_state
 from storage.resource_access_service import (
     RESOURCE_USER_CONTEXT_METADATA_KEY,
@@ -209,7 +214,7 @@ def _seed_state(home: Path) -> dict[str, str]:
 class _LiveUdsServer:
     """Real local uvicorn internal_server on an owner-only POSIX Unix domain socket."""
 
-    def __init__(self, socket_path: Path):
+    def __init__(self, socket_path: Path, *, earlier: bool = False, bridge: bool = False):
         self.socket_path = socket_path
         self.controller = MagicMock()
         self.controller.config = SimpleNamespace()
@@ -219,10 +224,23 @@ class _LiveUdsServer:
         self.controller.computer_js_kernels = None
         self.controller.runtime_work_supervisor = None
         self.controller.cli_control_stores = WarmCliStores(self.controller)
-        self.app = internal_server.create_app(self.controller)
-        self._bound = control_ipc.PosixUnixSocketHost(socket_path).bind()
+        self._host = control_ipc.PosixUnixSocketHost(socket_path)
+        self._bound = self._host.bind()
+        if earlier:
+            self.app = internal_server.create_app(self.controller)
+        else:
+            self.app = internal_server.create_app(
+                self.controller, instance_id=self._host.instance_id, bearer_token=self._host.bearer_token
+            )
+            self._host.publish(self._bound)
         self._server = uvicorn.Server(
-            uvicorn.Config(self.app, log_level="critical", lifespan="off", access_log=False)
+            uvicorn.Config(
+                self.app,
+                log_level="critical",
+                lifespan="off",
+                access_log=False,
+                http=internal_server._unix_http_protocol() if bridge else "auto",
+            )
         )
         self._thread: threading.Thread | None = None
 
@@ -256,7 +274,7 @@ class _LiveUdsServer:
         if self._thread is not None:
             self._thread.join(timeout=5.0)
         self.controller.cli_control_stores.close()
-        control_ipc.PosixUnixSocketHost(self.socket_path).cleanup(self._bound)
+        self._host.cleanup(self._bound)
 
 
 @pytest.fixture
@@ -364,7 +382,6 @@ def test_fast_cli_import_is_stdlib_only():
         (["who", "--session-id", "ses_fast_a", "--json"], True),
         (["who", "--session-id", "missing_session"], True),
         (["who", "--all", "--session-id", "ses_fast_a"], True),
-        (["who", "--bad-flag"], False),
         (["watch", "list", "--global"], False),
         (["watch", "list"], True),
         (["watch", "list"], False),
@@ -407,6 +424,18 @@ def test_fast_dispatch_matches_direct_cli_parity(live_fast_daemon, monkeypatch, 
     actual_code, actual_out, actual_err = _invoke_entry(monkeypatch, capsys, _fast_cli.main, argv, env)
 
     assert actual_code == expected_code
+    assert actual_out == expected_out
+    assert actual_err == expected_err
+
+
+def test_who_bad_flag_falls_back_with_identical_output(live_fast_daemon, monkeypatch, capsys):
+    """`vibe who` exit code 2 falls back to the local parser for older-service compatibility, with identical output."""
+    monkeypatch.setenv("COLUMNS", "80")
+    monkeypatch.delenv("TZ", raising=False)
+    argv = ["who", "--bad-flag"]
+    expected_code, expected_out, expected_err = _invoke_entry(monkeypatch, capsys, cli.main, argv, {})
+    actual_code, actual_out, actual_err = _invoke_entry(monkeypatch, capsys, _fast_cli.main, argv, {})
+    assert actual_code == expected_code == 2
     assert actual_out == expected_out
     assert actual_err == expected_err
 
@@ -699,6 +728,71 @@ def test_install_sh_recognizes_fast_cli_and_legacy_launchers(tmp_path):
         assert proc.returncode == 0, f"is_avibe_launcher rejected {name}: {proc.stderr}"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="Unix socket")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("earlier_client", [False, True])
+async def test_turn_calls_cli_across_listener_renewal(tmp_path, monkeypatch, earlier_client):
+    from tests.test_internal_server import MessageContext, _build_controller_double, dispatch_turn
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    seeded = _seed_state(tmp_path)
+    sid = seeded["session_a"]
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "dispatch.sock"
+        monkeypatch.setenv("VIBE_INTERNAL_DISPATCH_SOCKET", str(path))
+        monkeypatch.setenv("AVIBE_SESSION_ID", sid)
+        server = _LiveUdsServer(path, earlier=True)
+        server.start()
+        seen = []
+
+        async def handler(ctx, text):
+            nonlocal server
+            # Hold the same client process between calls to the two listeners.
+            child = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-u",
+                "-c",
+                "import contextlib, io, json, sys\n"
+                "from core import unix_control\n"
+                "from vibe._fast_cli import _try_fast_dispatch as run\n"
+                "if sys.argv[1] == 'earlier': unix_control.credentials = lambda path: None\n"
+                "for _ in range(2):\n"
+                "    with contextlib.redirect_stdout(io.StringIO()) as out:\n"
+                "        code = run(['watch', 'list'])\n"
+                "    assert code == 0\n"
+                "    print(json.loads(out.getvalue())['definitions'][0]['id'])\n"
+                "    input()\n",
+                "earlier" if earlier_client else "current",
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+            )
+            try:
+                for index in range(2):
+                    response = await asyncio.wait_for(child.stdout.readline(), 10)
+                    seen.append(response.decode().strip())
+                    if index == 0:
+                        await asyncio.to_thread(server.stop)
+                        server = _LiveUdsServer(path, bridge=earlier_client)
+                        await asyncio.to_thread(server.start)
+                    child.stdin.write(b"\n")
+                    await child.stdin.drain()
+                assert await asyncio.wait_for(child.wait(), 5) == 0
+            finally:
+                if child.returncode is None:
+                    child.kill()
+                    await child.wait()
+                controller.mark_turn_complete(ctx)
+
+        controller = _build_controller_double(handler=handler)
+        try:
+            await dispatch_turn(
+                controller, MessageContext(user_id="U", channel_id=sid, platform="avibe"), "watch list", on_chunk=None
+            )
+            assert seen == [seeded["watch_a"]] * 2
+        finally:
+            await asyncio.to_thread(server.stop)
+
+
 def test_fast_dispatch_subprocess_end_to_end(live_fast_daemon):
     """Real cold Python subprocess invoking vibe._fast_cli:main matches vibe.cli:main and runs fast."""
     env = {
@@ -739,4 +833,28 @@ def test_vibe_argument_parser_get_formatter_accepts_python315_file_kwarg():
     # and calling with zero args must always work across all Python versions.
     plain = parser._get_formatter()
     assert plain._prog == "vibe"
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_fields", "expected_fast"),
+    [
+        (["who", "add", "qa@harbor", "--say", "why"], {"who_command": "add", "address": "qa@harbor", "say": "why"}, False),
+        (["who", "remove", "qa@harbor"], {"who_command": "remove", "address": "qa@harbor"}, False),
+        (["who", "set", "busy"], {"who_command": "set", "line": "busy"}, False),
+        (["who", "product"], {"who_command": None, "address": "product"}, True),
+    ],
+)
+def test_who_subcommands_and_address_parsing_and_fast_path_selectors(
+    monkeypatch, argv, expected_fields, expected_fast,
+):
+    monkeypatch.delenv("TZ", raising=False)
+    parsed = cli.build_parser().parse_args(argv)
+    got = {
+        key: value
+        for key, value in vars(parsed).items()
+        if key in ("who_command", "address", "say", "line")
+    }
+    assert got == expected_fields
+    assert _fast_cli._is_fast_path_argv(argv) is expected_fast
+    assert is_allowed_fast_cli_argv(argv) is expected_fast
 

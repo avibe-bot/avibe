@@ -212,7 +212,7 @@ internal class InstanceWebView(
     }
 
     private companion object {
-        val brandHeaderPaths = setOf("/", "/inbox", "/projects", "/agents", "/skills", "/harness", "/vaults")
+        val brandHeaderPaths = setOf("/", "/inbox", "/projects", "/agents", "/contacts", "/skills", "/harness", "/vaults")
     }
 
     private fun finishInitialLoadIfReady() {

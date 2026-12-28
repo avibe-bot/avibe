@@ -46,6 +46,7 @@ replaces a few times a second, would otherwise make the replace fail.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import Future
 import contextlib
 import hashlib
 import io
@@ -74,6 +75,7 @@ from core.read_attribution import track_read_op
 from core.agent_core.tools import windows_files, windows_job
 from core.agent_core.tools.base import CallInstance, JobStatus
 from core.agent_core.tools.paths import os_reason, read_in_worker, run_to_end
+from core.folder_health import read_folder
 from core.agent_core.tools.shell import Shell, default_shell
 from core.frozen_script import FrozenScript
 from core.process_isolation import (
@@ -544,15 +546,21 @@ class LocalJobHost:
             raise JobStartError("No Python interpreter is available to run the command.")
         # A queued launch can be skipped. Once it starts, join the worker on cancellation so we
         # know which undecided wrapper to abandon, even if cancellation raced its return.
+        claim = Future()
         spawned: list[str] = []
 
         def spawn(host, command, cwd, env, timeout_s, call):
+            if not claim.set_running_or_notify_cancel():
+                raise asyncio.CancelledError
             result = host._spawn(command, cwd, env, timeout_s, call)
             spawned.append(result[0])
             return result
 
         try:
-            job_id, proc, marker, meta = await read_in_worker(spawn, self, command, cwd, env, timeout_s, call)
+            job_id, proc, marker, meta = await run_to_end(read_folder(
+                cwd, lambda: spawn(self, command, cwd, env, timeout_s, call),
+                abandon=lambda late: self._create_decision(late[0], _ABANDON),
+            ), claim=claim)
             identity = await self._await_pid(job_id, proc, marker)
         except asyncio.CancelledError:
             if spawned:
@@ -587,7 +595,8 @@ class LocalJobHost:
             "response_seq": call.response_seq,
             "tool_call_id": call.tool_call_id,
             "backend": "pipe",
-            "command": command,
+            "command": "" if "AVIBE_SPEECH_CALL" in env else command,
+            **({"speaks_by_send": True} if "AVIBE_SPEECH_CALL" in env else {}),
             "cwd": cwd,
             "timeout_s": timeout_s,
             "created_at": _iso(created),
@@ -622,6 +631,8 @@ class LocalJobHost:
         if not _WINDOWS:
             marker += ":" + os.fsencode(job_dir).hex()
         child_env = dict(env)
+        if not child_env.get('AVIBE_SPEECH_CALL'):
+            child_env.pop('AVIBE_SPEECH_CALL', None)
         child_env[PROCESS_IDENTITY_ENV] = marker
         if self._shell.powershell:
             # Python writes a pipe in the ANSI code page otherwise; the bootstrap makes everything else UTF-8. Only

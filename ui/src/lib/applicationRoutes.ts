@@ -11,10 +11,12 @@ export const APPLICATION_ROUTE_PATHS = [
   '/inbox',
   '/search',
   '/agents',
+  '/contacts',
   '/skills',
   '/harness',
   '/vaults',
   '/projects',
+  '/archived',
   '/topics/new',
   '/more',
   '/pet',
@@ -93,7 +95,9 @@ export const APPLICATION_ROUTE_PATHS = [
 
 export const APPLICATION_DYNAMIC_ROUTE_PATHS = [
   '/apps/show/:sessionId',
+  '/balance/:id',
   '/chat/:sessionId',
+  '/contacts/:handle',
   '/mobile/health/:requestId',
   '/settings/experimental/source-filter/log/:entryId',
   '/settings/experimental/source-filter/context/:sessionId',

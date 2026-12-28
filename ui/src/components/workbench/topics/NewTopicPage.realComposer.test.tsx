@@ -17,9 +17,11 @@ vi.hoisted(() => {
 import '@/i18n';
 import i18n from '@/i18n';
 import type { VibeAgentBrief, WorkbenchProject, WorkbenchSession } from '@/context/ApiContext';
+import { ApiError } from '@/lib/apiClient/transport';
 import { ToastProvider } from '@/context/ToastProvider';
 import { setLocalSnapshotPrincipal } from '@/lib/localSnapshots';
 import { clearNewTopicDraft, readNewTopicDraft } from './newTopicDraft';
+import { COMPOSER_COLUMN } from '../composerColumn';
 import { NewTopicPage } from './NewTopicPage';
 
 const mocks = vi.hoisted(() => ({
@@ -51,6 +53,7 @@ vi.mock('@/context/useUnsavedChangesActionGuard', () => ({
 }));
 
 const stableApi = {
+  getSession: vi.fn(async (id: string) => ({ id, agent_name: id.slice(4), agent_backend: 'vibey', model: 'm', speed: null })),
   listVibeAgents: vi.fn(async () => ({
     agents: mocks.agents,
     default_agent_name: 'vibey',
@@ -107,7 +110,7 @@ describe('NewTopicPage with real Composer', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     setLocalSnapshotPrincipal('reader-real');
-    clearNewTopicDraft();
+    clearNewTopicDraft(null);
     mocks.projects = [
       {
         id: 'proj_real',
@@ -142,7 +145,7 @@ describe('NewTopicPage with real Composer', () => {
 
   afterEach(() => {
     cleanup();
-    clearNewTopicDraft();
+    clearNewTopicDraft(null);
   });
 
   it('clears the real Composer on a reopened visit once an earlier background send succeeds so Send sends nothing', async () => {
@@ -202,12 +205,75 @@ describe('NewTopicPage with real Composer', () => {
       expect(box.disabled).toBe(false);
       expect(box.value).toBe('');
     });
-    expect(readNewTopicDraft()).toBe('');
+    expect(readNewTopicDraft(null)).toBe('');
     expect(document.querySelector('[data-new-topic-sending]')).toBeNull();
 
     // Clicking Send on the now-empty real Composer sends nothing.
     fireEvent.click(screen.getByRole('button', { name: 'Send' }));
     expect(mocks.createSessionForProject).toHaveBeenCalledTimes(1);
     expect(messagePosts()).toHaveLength(1);
+  });
+
+  it('has the box of a chat, so it does not jump at his first word', async () => {
+    renderRealComposerPage();
+    let node: HTMLElement | null = await screen.findByRole('textbox');
+    const limits = new Set<string>();
+    for (; node; node = node.parentElement) for (const name of node.classList) if (/^max-w-/.test(name)) limits.add(name);
+    expect([...limits]).toEqual([COMPOSER_COLUMN.split(' ').find((name) => name.startsWith('max-w-'))]);
+  });
+
+  it('keeps typed words and staged files and shows the server sentence on root_chat_workdir_unavailable', async () => {
+    const serverSentence =
+      "The default work folder can't be used, so the chat did not start. Check its permissions and disk space, or start inside a Project.";
+    mocks.createSessionForProject.mockRejectedValueOnce(
+      new ApiError(serverSentence, 403, 'root_chat_workdir_unavailable'),
+    );
+
+    renderRealComposerPage();
+    const box = (await screen.findByRole('textbox')) as HTMLTextAreaElement;
+    await waitFor(() => expect(box.disabled).toBe(false));
+
+    fireEvent.change(box, { target: { value: 'Draft with attachment' } });
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(fileInput).not.toBeNull();
+    const noteFile = new File(['hello world'], 'notes.txt', { type: 'text/plain' });
+    fireEvent.change(fileInput, { target: { files: [noteFile] } });
+    await screen.findByText('notes.txt');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+    await screen.findByText(serverSentence);
+    expect(screen.queryByTestId('chat-page')).toBeNull();
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('Draft with attachment');
+    expect(screen.getByText('notes.txt')).toBeTruthy();
+    expect(readNewTopicDraft(null)).toBe('Draft with attachment');
+  });
+
+  it('keeps typed words and staged files and shows the server sentence on root_chat_default_agent_missing', async () => {
+    const serverSentence =
+      'There is no default Agent, so the chat did not start. Set one on the Agents page.';
+    mocks.agents = [];
+    mocks.createSessionForProject.mockRejectedValueOnce(
+      new ApiError(serverSentence, 404, 'root_chat_default_agent_missing'),
+    );
+
+    renderRealComposerPage();
+    const box = (await screen.findByRole('textbox')) as HTMLTextAreaElement;
+    await waitFor(() => expect(box.disabled).toBe(false));
+
+    fireEvent.change(box, { target: { value: 'Needs a default agent' } });
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(fileInput).not.toBeNull();
+    const specFile = new File(['spec body'], 'spec.md', { type: 'text/markdown' });
+    fireEvent.change(fileInput, { target: { files: [specFile] } });
+    await screen.findByText('spec.md');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+    await screen.findByText(serverSentence);
+    expect(screen.queryByTestId('chat-page')).toBeNull();
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('Needs a default agent');
+    expect(screen.getByText('spec.md')).toBeTruthy();
+    expect(readNewTopicDraft(null)).toBe('Needs a default agent');
   });
 });

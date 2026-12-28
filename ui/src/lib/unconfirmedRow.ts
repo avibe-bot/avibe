@@ -1,4 +1,5 @@
-import type { WorkbenchMessage } from '../context/ApiContext';
+import { passagesOf, type QuotedPassage } from './passages';
+import type { MessageQuote, WorkbenchMessage } from '../context/ApiContext';
 import type { ComposerAttachment } from '../components/workbench/Composer';
 import type { MentionReference } from './mentions';
 
@@ -11,10 +12,16 @@ export const isSendingRow = (row: WorkbenchMessage) => (
   row.state === 'reconciling_steer' && (row.source ?? row.author) === 'user'
 );
 
+/** The person's own message that the server holds and has not handed over yet (the part that runs the
+ *  Agents is away). It is sent, and goes on by itself: it stands in the chat, not in the queue. */
+export const isWaitingRow = (row: WorkbenchMessage) => (
+  row.state === 'reserved' && (row.source ?? row.author) === 'user'
+);
+
 const text = (value: unknown) => (typeof value === 'string' ? value : '');
 
 /** What Send again sends: the row's words, files and mentions, as the composer would send them. */
-export function resendParts(item: WorkbenchMessage): { text: string; attachments: ComposerAttachment[]; references: MentionReference[] } {
+export function resendParts(item: WorkbenchMessage): { text: string; attachments: ComposerAttachment[]; references: MentionReference[]; quote: MessageQuote | null; passages: QuotedPassage[] } {
   const content = item.content ?? {};
   const files = Array.isArray(content.attachments) ? content.attachments : [];
   return {
@@ -38,5 +45,7 @@ export function resendParts(item: WorkbenchMessage): { text: string; attachments
       }];
     }),
     references: Array.isArray(content.references) ? (content.references as MentionReference[]) : [],
+    quote: item.quote?.state === 'ok' ? item.quote : null,
+    passages: passagesOf(item),
   };
 }

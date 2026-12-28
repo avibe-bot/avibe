@@ -58,8 +58,8 @@ sits below the product boundary Avibe must own: loop semantics, persistence, and
 1. Python `>=3.10` (Avibe's floor), asyncio host, no threads for the loop, no subprocess boundary for the loop.
 2. No third-party agent framework at runtime. New dependencies only by recorded decision, recorded in
    `pyproject.toml` in the same PR. Internal types are dataclasses.
-3. Native protocols: Anthropic Messages, OpenAI Chat Completions, OpenAI Responses, Google Gemini. The agent speaks
-   the protocol of the route's primary hop and never flattens everything to one wire protocol.
+3. Speak the upstream's native protocol. When the vendor offers both Chat Completions and Responses for the route,
+   use Responses. Never put a Responses front on Chat.
 4. **One persistence model, one copy.** The model-facing transcript is Avibe's own `messages` and `agent_events` rows
    (§5.1). There is no backend-native store, JSONL log, native session index, or native fork.
 5. Hermetic tests: every engine test runs against a local stub model server; nothing reaches a vendor, the live

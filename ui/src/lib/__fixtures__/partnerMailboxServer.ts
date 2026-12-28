@@ -14,7 +14,7 @@ import {
 import { createLettersFakeRuntime, parseRequestJsonBody } from './lettersFakeServer';
 
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
-const SERVER_RESERVED = new Set(['postmaster', 'abuse', 'mailer-daemon', 'noreply']);
+const SERVER_RESERVED = new Set(['abuse', 'donotreply', 'hostmaster', 'mailer', 'mailerdaemon', 'noreply', 'postmaster', 'root', 'webmaster']);
 
 export type FakeMailboxAction = 'list' | 'suggest' | 'open' | 'add' | 'change' | 'close';
 
@@ -22,6 +22,8 @@ export interface FakePartnerMailboxServerOptions {
   available?: boolean;
   reason?: LettersUnavailableReason;
   avibe?: string | null;
+  strangers?: boolean;
+  outside?: 'open' | 'taken';
   registering?: boolean;
   bots?: PartnerMailboxBot[];
   suggestions?: Record<string, string>;
@@ -35,6 +37,8 @@ const cloneSnapshot = (s: PartnerMailboxesSnapshot): PartnerMailboxesSnapshot =>
   available: s.available,
   ...(s.reason !== undefined ? { reason: s.reason } : {}),
   avibe: s.avibe,
+  ...(s.strangers ? { strangers: true } : {}),
+  ...(s.outside ? { outside: s.outside } : {}),
   ...(s.registering ? { registering: true } : {}),
   bots: s.bots.map((b) => ({ ...b, names: b.names.map((n) => ({ ...n })) })),
 });
@@ -58,7 +62,8 @@ function checkServerName(
   if (/[^a-z0-9-]/.test(name)) return { status: 422, refusal: { error: 'name_invalid', rule: 'chars' } };
   if (name.startsWith('-') || name.endsWith('-')) return { status: 422, refusal: { error: 'name_invalid', rule: 'hyphen' } };
   if (name.length < 2 || name.length > 32) return { status: 422, refusal: { error: 'name_invalid', rule: 'length' } };
-  if (SERVER_RESERVED.has(name)) return { status: 422, refusal: { error: 'name_reserved' } };
+  const bare = name.replaceAll('-', '');
+  if (SERVER_RESERVED.has(bare) || bare.includes('avibe')) return { status: 422, refusal: { error: 'name_reserved' } };
   for (const other of state.bots) {
     for (const item of other.names) {
       if (item.name !== name) continue;
@@ -83,6 +88,8 @@ export function createFakePartnerMailboxServer(options: FakePartnerMailboxServer
     available,
     ...(options.reason !== undefined ? { reason: options.reason } : {}),
     avibe: !available ? null : (options.avibe === undefined ? 'studio' : options.avibe),
+    ...(options.strangers ? { strangers: true } : {}),
+    ...(options.outside ? { outside: options.outside } : {}),
     ...(options.registering ? { registering: true } : {}),
     bots: !available ? [] : (options.bots ?? []),
   });
@@ -127,6 +134,7 @@ export function createFakePartnerMailboxServer(options: FakePartnerMailboxServer
       if (!state.avibe) throw makeError(409, { error: 'not_paired' });
       const nowIso = new Date(nowFn()).toISOString();
       const entry = findOrCreateBot(bot);
+      if (entry.open) throw makeError(409, { error: 'changed' });
 
       if (name === undefined) {
         const returning = entry.names.filter((item) => item.returns === true);

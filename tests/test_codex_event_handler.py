@@ -170,6 +170,71 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
         agent.bind_agent_session_id.assert_not_called()
         self.assertNotIn("agent_session_id", request.context.platform_specific)
 
+    async def test_native_error_info_belongs_to_the_failed_turn(self):
+        from modules.agents.model_hub import ModelHubLaunch, bind_launch
+        from modules.agents.native_failure import native_failure_for_context
+
+        for info, reason in (
+            ("usageLimitExceeded", "quota_exhausted"), ("rateLimitExceeded", "rate_limited"),
+            ("serverOverloaded", "server_error"), ("internalServerError", "server_error"),
+            ({"httpConnectionFailed": {"httpStatusCode": 429}}, "rate_limited"),
+            ({"responseStreamConnectionFailed": {"httpStatusCode": 503}}, "server_error"),
+            ({"responseStreamDisconnected": {}}, "network"), ({"responseTooManyFailedAttempts": {}}, "network"),
+            ({"httpConnectionFailed": {"httpStatusCode": 401}}, "unclassified_error"),
+            ("contextWindowExceeded", "unclassified_error"), (None, None),
+        ):
+            for notification in (True, False):
+                with self.subTest(info=info, notification=notification):
+                    agent = _StubAgent()
+                    handler = CodexEventHandler(agent)
+                    context = SimpleNamespace(platform_specific={"turn_token": "logical"})
+                    channel = "native_cli" if notification else "direct"
+                    bind_launch(context, ModelHubLaunch("codex", channel, "m", "m", "m"))
+                    request = SimpleNamespace(base_session_id="session", context=context, started_at=0)
+                    agent._turn_registry.register_turn("turn", request)
+                    recorded = []
+
+                    async def record(ctx, diagnostic, *, error_kind=None):
+                        recorded.append((error_kind, native_failure_for_context(ctx)))
+
+                    agent._record_model_hub_native_failure = record
+                    error = {"message": "quota exhausted", "codexErrorInfo": info}
+                    if notification:
+                        await handler._on_error({"turnId": "turn", "error": error}, request)
+                    await handler._on_turn_completed({"turn": {
+                        "id": "turn", "status": "failed", "error": {} if notification else error,
+                    }}, request)
+                    [(kind, fact)] = recorded
+                    self.assertEqual(kind, reason)
+                    if reason:
+                        self.assertEqual((fact.backend, fact.turn_id, fact.reason, fact.reset_at),
+                                         ("codex", "logical", reason, None))
+                    else:
+                        self.assertIsNone(fact)
+                    context.platform_specific["turn_token"] = "successor"
+                    self.assertIsNone(native_failure_for_context(context))
+
+    async def test_thread_only_error_cannot_charge_latest_turn_and_hub_keeps_its_own_evidence(self):
+        from modules.agents.model_hub import ModelHubLaunch, bind_launch
+        from modules.agents.native_failure import native_failure_for_context
+
+        for channel, turn_id in (("native_cli", ""), ("direct", ""), ("hub", ""), ("hub", "turn")):
+            with self.subTest(channel=channel, turn=turn_id):
+                agent = _StubAgent()
+                agent._record_model_hub_native_failure = AsyncMock()
+                context = SimpleNamespace(platform_specific={"turn_token": "latest", "native_failure": "quota_exhausted"})
+                bind_launch(context, ModelHubLaunch("codex", channel, "m", "m", "m"))
+                request = SimpleNamespace(base_session_id="session", context=context, started_at=0)
+                agent._turn_registry.register_turn("turn", request)
+                await CodexEventHandler(agent)._on_error({
+                    "turnId": turn_id, "error": {"message": "quota exhausted", "codexErrorInfo": "usageLimitExceeded"},
+                }, request)
+                self.assertIsNone(native_failure_for_context(context))
+                if channel == "hub":
+                    agent._record_model_hub_native_failure.assert_awaited_once_with(context, "quota exhausted", error_kind=None)
+                else:
+                    agent._record_model_hub_native_failure.assert_not_awaited()
+
     async def test_retrying_error_is_suppressed(self):
         agent = _StubAgent()
         handler = CodexEventHandler(agent)
@@ -359,6 +424,7 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_interrupted_completion_releases_runtime_gate_without_result(self):
         agent = _StubAgent()
+        agent.controller.mark_turn_complete = Mock()
         release_runtime_turn = Mock()
         agent.controller.agent_service = SimpleNamespace(release_runtime_turn=release_runtime_turn)
         handler = CodexEventHandler(agent)
@@ -384,6 +450,7 @@ class CodexEventHandlerTests(unittest.IsolatedAsyncioTestCase):
         agent.emit_result_message.assert_not_awaited()
         release_runtime_turn.assert_called_once_with(context)
         # Superseded by a newer turn, not stopped by the user: no receipt.
+        agent.controller.mark_turn_complete.assert_called_once_with(context)
         agent._remove_ack_reaction.assert_awaited_once_with(request, terminal_emoji=None)
 
     async def test_user_stopped_completion_stamps_the_receipt(self):

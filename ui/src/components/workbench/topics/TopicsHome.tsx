@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { RotateCw } from 'lucide-react';
@@ -16,6 +16,7 @@ import {
   markMobileProjectsListRestored,
   readAppShellScrollTop,
   readMobileProjectsListSnapshot,
+  rememberMobileProjectsListCounts,
   rememberMobileProjectsListOnPageLeave,
   rememberMobileProjectsListScroll,
   writeAppShellScrollTop,
@@ -28,22 +29,26 @@ import {
 import type { TopicRowData } from '@/lib/topicList/types';
 import { useTopicList } from '@/lib/topicList/useTopicList';
 import { useTopicUnread } from '@/lib/topicList/useTopicUnread';
+import { useLatestRef } from '@/lib/useLatestRef';
 
+import { ArchivedChatsRow } from '../ArchivedChatsRow';
 import { BotStrip } from '../bots/BotStrip';
 import { PageSectionTitle } from '../PageSectionTitle';
 import { SortableProjectList } from '../SortableProjectList';
 import { MobileProjectCardsSkeleton } from '../listSkeletons';
-import { TopicAllRow } from './TopicAllRow';
-import { PHONE_PROJECT_PREVIEW_LIMIT, TopicGroup } from './TopicGroup';
+import { closeActiveSwipe } from '../useCardSwipe';
+import { NewTopicPicker, type NewTopicPickerHandle } from './NewTopicPicker';
+import { TopicGroup } from './TopicGroup';
+import { TopicMoreRow } from './TopicMoreRow';
 import { TopicPlusMenu } from './TopicPlusMenu';
 import { TopicRow } from './TopicRow';
+import { TopicRowLeaveHost } from './TopicRowLeaveHost';
+import { TopicRowsSkeleton } from './TopicRowsSkeleton';
 import { TopicRowMenu } from './TopicRowMenu';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
 import { topicsTreeMotion } from './topicsTreeMotion';
-
-/** How many root topics stand on the phone before 「全部 N 个 ›」. */
-export const PHONE_ROOT_PREVIEW_LIMIT = 5;
+import { useTopicPaging } from './useTopicPaging';
 
 export interface TopicsHomeProps {
   /** The section's one plus (provided by C1's PlusMenu; falls back to today's New Project button). */
@@ -83,10 +88,19 @@ export function TopicsHome({
     anchorEl: HTMLElement | null;
     mode: TopicMenuMode;
   } | null>(null);
+  const [leaveTopic, setLeaveTopic] = useState<TopicRowData | null>(null);
   const [localRenamingId, setLocalRenamingId] = useState<string | null>(null);
+
+  const handleLeaveTopic = useCallback((topic: TopicRowData) => {
+    setLeaveTopic(topic);
+  }, []);
+  const handleLeaveDone = useCallback((topicId: string) => {
+    setLeaveTopic((current) => (current?.id === topicId ? null : current));
+  }, []);
 
   const effectiveOnTopicMenu = useCallback<TopicMenuHandler>(
     (topic, anchorEl, mode) => {
+      closeActiveSwipe();
       if (onTopicMenu) {
         onTopicMenu(topic, anchorEl, mode);
         return;
@@ -107,8 +121,12 @@ export function TopicsHome({
     getScrollElement: appShellScrollElement,
   });
 
-  // Scroll restore: same contract as ProjectsPage so Back from a chat or 「全部」
-  // returns to the exact scroll position and open Projects.
+  const [countsOnMount] = useState(() => readMobileProjectsListSnapshot().visibleCounts);
+  const paging = useTopicPaging(topicList, hold, countsOnMount);
+  const { counts, forget: forgetPaging, loadMore } = paging;
+
+  // Scroll restore: same contract as ProjectsPage so Back from a chat returns to
+  // the exact scroll position, open Projects and rows.
   const [inheritedOnMount] = useState(() => inheritedProjectsListScroll() !== null);
   useEffect(() => {
     const inherited = inheritedOnMount;
@@ -154,13 +172,14 @@ export function TopicsHome({
   });
 
   useEffect(() => {
+    rememberMobileProjectsListCounts(counts);
     return () => {
       rememberMobileProjectsListOnPageLeave({
-        visibleCounts: readMobileProjectsListSnapshot().visibleCounts,
+        visibleCounts: counts,
         scrollTop: readMobileProjectsListSnapshot().scrollTop,
       });
     };
-  }, []);
+  }, [counts]);
 
   const captureListForReturn = useCallback(() => {
     holdMobileProjectsListForChatReturn({
@@ -173,9 +192,10 @@ export function TopicsHome({
     (projectId: string) => {
       // Opening/closing a Project is adopted per-group by `useHeldTopicTree`
       // without disturbing waiting rows in the root or other Projects.
+      if (topicList.isOpen(projectId)) forgetPaging(projectId);
       topicList.toggle(projectId);
     },
-    [topicList],
+    [forgetPaging, topicList],
   );
 
   const handleReorderProjects = useCallback(
@@ -191,41 +211,18 @@ export function TopicsHome({
   );
 
   const liveRoot = topicList.group(null);
-  const liveRootShownCount = liveRoot.rows ? Math.min(liveRoot.rows.length, PHONE_ROOT_PREVIEW_LIMIT) : 0;
-
   const held = useHeldTopicTree(hold, {
-    root: {
-      rows: liveRoot.rows,
-      limit: PHONE_ROOT_PREVIEW_LIMIT,
-      total: liveRoot.total,
-      hasMore: liveRoot.hasMore,
-      showAll: liveRootShownCount > 0 && (liveRoot.total > liveRootShownCount || liveRoot.hasMore),
-    },
+    root: paging.slice(null),
     projects: topicList.projects
       ? topicList.projects.map((project) => {
           const open = topicList.isOpen(project.id);
-          const group = topicList.group(project.id);
-          const rows = open ? group.rows : [];
-          const shownCount = rows ? Math.min(rows.length, PHONE_PROJECT_PREVIEW_LIMIT) : 0;
-          return {
-            project,
-            open,
-            slice: {
-              rows,
-              limit: PHONE_PROJECT_PREVIEW_LIMIT,
-              total: group.total,
-              hasMore: group.hasMore,
-              showAll: open && shownCount > 0 && (group.total > shownCount || group.hasMore),
-            },
-          };
+          return { project, open, slice: paging.slice(project.id, open) };
         })
       : null,
   });
 
   const heldProjects = held.projects ?? [];
   const rootRows = held.root.rows ?? [];
-  const rootShownIds = rootRows.map((row) => row.id);
-  const rootBeyondUnread = held.root.showAll ? unread.beyond(null, rootShownIds) : 0;
 
   const rootPending = liveRoot.rows === null && !liveRoot.error;
   const projectsSkeleton =
@@ -251,7 +248,7 @@ export function TopicsHome({
     },
   );
 
-  const defaultPlus = <TopicPlusMenu variant="phone" />;
+  const defaultPlus = <TopicPlusMenu variant="phone" onLeave={captureListForReturn} />;
 
   const handleOpenSession = useCallback(
     (sessionId: string) => {
@@ -260,16 +257,18 @@ export function TopicsHome({
     },
     [captureListForReturn, navigate],
   );
+  const pickerRef = useRef<NewTopicPickerHandle>(null);
+  const projectsRef = useLatestRef(topicList.projects);
   const effectiveOnNewTopicInProject = useCallback(
     (projectId: string) => {
       if (onNewTopicInProject) {
         onNewTopicInProject(projectId);
         return;
       }
-      captureListForReturn();
-      navigate(`/topics/new?project=${encodeURIComponent(projectId)}`);
+      const project = projectsRef.current?.find((entry) => entry.id === projectId);
+      if (project) pickerRef.current?.open({ project });
     },
-    [captureListForReturn, navigate, onNewTopicInProject],
+    [onNewTopicInProject, projectsRef],
   );
 
   const showEmpty =
@@ -337,20 +336,15 @@ export function TopicsHome({
                       topic={topic}
                       unread={unread.of(topic.id)}
                       onMenu={effectiveOnTopicMenu}
+                      onLeave={handleLeaveTopic}
                       onOpen={captureListForReturn}
                       renaming={effectiveRenamingId === topic.id}
                       onRenameDone={effectiveOnRenameDone}
                     />
                   ))}
-                  {held.root.showAll && (
-                    <TopicAllRow
-                      to="/topics/root"
-                      flipId="more:root"
-                      total={Math.max(held.root.total, rootRows.length)}
-                      unread={rootBeyondUnread}
-                      onOpen={captureListForReturn}
-                    />
-                  )}
+                  {held.root.showAll && (liveRoot.loadingMore
+                    ? <TopicRowsSkeleton rows={2} />
+                    : <TopicMoreRow label={t('projects.loadMore')} flipId="more:root" onMore={() => loadMore(null)} />)}
                 </div>
               </div>
             )}
@@ -373,15 +367,16 @@ export function TopicsHome({
                       project={project}
                       open={entry?.open ?? false}
                       rows={entry?.slice.rows ?? null}
-                      total={entry?.slice.total ?? liveGroup.total}
                       loading={liveGroup.loading}
+                      loadingMore={liveGroup.loadingMore}
                       error={liveGroup.error}
-                      showAll={entry?.slice.showAll ?? false}
+                      showMore={entry?.slice.showAll ?? false}
                       onToggle={handleToggleProject}
                       onReload={topicList.reload}
                       onLeaveToChat={captureListForReturn}
-                      onOpenAll={captureListForReturn}
+                      onLoadMore={loadMore}
                       onTopicMenu={effectiveOnTopicMenu}
+                      onTopicLeave={handleLeaveTopic}
                       renamingSessionId={effectiveRenamingId}
                       onRenameDone={effectiveOnRenameDone}
                       onNewTopicInProject={effectiveOnNewTopicInProject}
@@ -404,6 +399,10 @@ export function TopicsHome({
           </button>
         )}
 
+        <ArchivedChatsRow variant="phone" onOpen={captureListForReturn} />
+
+        <NewTopicPicker ref={pickerRef} presentation="sheet" onLeave={captureListForReturn} />
+
         <TopicRowMenu
           topic={menuState?.topic ?? null}
           anchorEl={menuState?.anchorEl ?? null}
@@ -414,6 +413,8 @@ export function TopicsHome({
           onRenameStart={(topic) => setLocalRenamingId(topic.id)}
           onOpenSession={handleOpenSession}
         />
+
+        <TopicRowLeaveHost topic={leaveTopic} onDone={handleLeaveDone} />
       </div>
     </TopicListHoldProvider>
   );

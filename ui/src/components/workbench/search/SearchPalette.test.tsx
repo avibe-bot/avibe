@@ -5,6 +5,8 @@ import { I18nextProvider, initReactI18next } from 'react-i18next';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import en from '../../../i18n/en.json';
+import { BotsContext, type BotsState } from '../../../context/BotsContext';
+import type { Bot } from '../../../lib/bots';
 import { RouteSurfaceActivityBoundary } from '../../RouteSurfaceActivityBoundary';
 import { SearchPalette } from './SearchPalette';
 
@@ -75,6 +77,16 @@ describe('SearchPalette owner and presentation lifetime', () => {
     expect(screen.getByRole('switch').getAttribute('aria-checked')).toBe('false');
   });
 
+  it('calls a topic ended, and only a Session archived', async () => {
+    i18n.addResource('en', 'translation', 'archived.title', 'Ended'); // Its word while topics are on.
+    const [session] = results.sessions;
+    api.searchMessages.mockResolvedValue({ sessions: [{ ...session, session_id: 'topk7m2x9qf4c' }, session] });
+    render(view(true, true, vi.fn()));
+    fireEvent.change(queryInput(), { target: { value: '星河' } });
+    await screen.findByText('Ended');
+    expect(screen.getAllByText('Archived')).toHaveLength(1);
+  });
+
   it('retires a pending fetch with the presentation and ignores its late result', async () => {
     let release!: (value: typeof results) => void;
     api.searchMessages.mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
@@ -97,5 +109,57 @@ describe('SearchPalette owner and presentation lifetime', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(api.connectWorkbenchEvents).not.toHaveBeenCalled();
     expect(inventory.demand).not.toHaveBeenCalled();
+  });
+
+  it('draws a partner topic group with the partner face and name, and drops them once removed', async () => {
+    const productBot: Bot = {
+      handle: 'product',
+      display_name: '产品伙伴',
+      role: 'Product',
+      avatar: { kind: 'preset', value: 'bot-a' },
+      is_main: false,
+      session_id: 'ses_product',
+      agent_name: 'vibey',
+      hide_details: false,
+    };
+    const botsState: BotsState = {
+      enabled: true,
+      canManage: true,
+      bots: [productBot],
+      loaded: true,
+      listed: true,
+      mainBot: null,
+      limit: null,
+      atLimit: false,
+      statusBySession: {},
+      botForSession: () => undefined,
+      botForAgent: () => undefined,
+      botForHandle: (h) => (h === 'product' ? productBot : undefined),
+      displayName: (b) => b.display_name || b.handle,
+      afterWrite: async () => undefined,
+      holdOrder: () => () => undefined,
+      setHideDetails: async () => false,
+      openProfile: () => undefined,
+      profileRequest: null,
+      closeProfile: () => undefined,
+    };
+    const [base] = results.sessions;
+    api.searchMessages.mockResolvedValue({
+      sessions: [
+        { ...base, session_id: 'top_with_proj', title: '产品评审', project_name: '项目', partner: 'product', archived: false },
+        { ...base, session_id: 'top_no_proj', title: '临时沟通', project_name: null, partner: 'product', archived: false },
+        { ...base, session_id: 'top_removed', title: '旧伙伴话题', project_name: '项目', partner: 'gone_bot', archived: false },
+      ],
+    });
+
+    render(<BotsContext.Provider value={botsState}>{view(true, true, vi.fn())}</BotsContext.Provider>);
+    fireEvent.change(queryInput(), { target: { value: '星河' } });
+    await screen.findByText(/产品评审/);
+
+    expect(screen.getByText('产品伙伴 · 项目 · 产品评审')).toBeTruthy();
+    expect(screen.getByText('产品伙伴 · 临时沟通')).toBeTruthy();
+    expect(screen.getByText('旧伙伴话题')).toBeTruthy();
+    expect(document.querySelectorAll('.bot-avatar')).toHaveLength(2);
+    expect(document.body.textContent).not.toContain('gone_bot');
   });
 });

@@ -84,7 +84,7 @@ _ADDITIVE_INDEX_DROPS = REDUNDANT_BACKGROUND_INDEXES | REDUNDANT_MESSAGE_INDEXES
 _STARTUP_FTS_TABLES = frozenset({"message_search_fts", "messages_fts"})
 _STARTUP_FTS_PREFIXES = tuple(name + "_" for name in _STARTUP_FTS_TABLES)
 STARTUP_MIGRATION_HEAVY_TABLES = frozenset({
-    "message_revisions", "messages", "agent_events", "message_deliveries", "agent_runs", "message_search_documents", "payload_blobs",
+    "message_revisions", "messages", "agent_events", "message_deliveries", "agent_runs", "message_search_documents", "message_search_words", "payload_blobs",
     *_STARTUP_FTS_TABLES,
 })
 # Shallow shards see only selected old tags. Freeze the exact gh-v3.2.15rc7
@@ -113,7 +113,7 @@ _PRE_GUARD_BODIES = frozenset({
 _OPERATION_KWARGS = {
     "create_index": {"schema", "unique", "if_not_exists", "sqlite_where"},
     "drop_index": {"table_name", "schema", "if_exists"},
-    "create_table": {"schema", "if_not_exists"},
+    "create_table": {"schema", "if_not_exists", "sqlite_autoincrement"},
     "add_column": {"schema"},
     "execute": set(),
 }
@@ -404,11 +404,20 @@ def _emitted_operations(tree: ast.Module, *, startup: bool = False) -> list[ops.
                 if ast.dump(guard) != ast.dump(expected):
                     raise UnprovenMigration("add_column guard must inspect the exact target column")
         else:
+            if "sqlite_autoincrement" in kwargs and not (
+                args[0] == "agent_messages" and kwargs["sqlite_autoincrement"] is True
+                and isinstance(args[1], sa.Column) and args[1].name == "number"
+                and args[1].primary_key and type(args[1].type) is sa.Integer
+            ):
+                raise UnprovenMigration("unclassified SQLite autoincrement table")
             operation = ops.CreateTableOp(args[0], args[1:], **kwargs)
         emitted.append(operation)
     if not emitted:
         raise UnprovenMigration("no proven additive operations")
-    _validate_search_journal_operations(emitted)
+    if any(isinstance(item, ops.CreateTableOp) and item.table_name == "message_search_words" for item in emitted):
+        _validate_words_copy_operations(emitted)
+    else:
+        _validate_search_journal_operations(emitted)
     return emitted
 
 
@@ -474,6 +483,46 @@ def _validate_search_journal_operations(operations: list[ops.MigrateOperation]) 
         raise UnprovenMigration("journal target cannot have additional operations")
 
 
+_WORDS_TRIGGERS = {
+    "CREATE TRIGGER IF NOT EXISTS message_search_words_insert AFTER INSERT ON messages BEGIN "
+    "DELETE FROM message_search_words WHERE message_id = new.id; "
+    "INSERT INTO message_search_words (message_id, text) SELECT new.id, new.content_text WHERE new.content_text != ''; END",
+    "CREATE TRIGGER IF NOT EXISTS message_search_words_update AFTER UPDATE OF id, content_text ON messages "
+    "WHEN old.id IS NOT new.id OR old.content_text IS NOT new.content_text BEGIN "
+    "DELETE FROM message_search_words WHERE message_id IN (old.id, new.id); "
+    "INSERT INTO message_search_words (message_id, text) SELECT new.id, new.content_text WHERE new.content_text != ''; END",
+    "CREATE TRIGGER IF NOT EXISTS message_search_words_delete AFTER DELETE ON messages BEGIN "
+    "DELETE FROM message_search_words WHERE message_id = old.id; END",
+}
+
+
+def _validate_words_copy_operations(operations: list[ops.MigrateOperation]) -> None:
+    """Prove the second permitted trigger bundle: a new copy of the words that no write of an old binary can break.
+
+    Each body first deletes the id it writes, so its insert meets no conflict, and the target takes every non-empty
+    text. No user-defined function and no module takes part.
+    """
+    statements = [" ".join(item.sqltext.split()) for item in operations if isinstance(item, ops.ExecuteSQLOp)]
+    if len(statements) != len(_WORDS_TRIGGERS) or set(statements) != _WORDS_TRIGGERS:
+        raise UnprovenMigration("only the complete message-words trigger bundle is additive")
+    touching = [item for item in operations if getattr(item, "table_name", None) == "message_search_words"]
+    if len(touching) != 1 or not isinstance(touching[0], ops.CreateTableOp):
+        raise UnprovenMigration("the copy requires its new independent table and nothing else on it")
+    columns = {column.name: column for column in touching[0].columns if isinstance(column, sa.Column)}
+    # The id numbers itself only as the one integer key.
+    if len(touching[0].columns) != 3 or set(columns) != {"id", "message_id", "text"} or not (
+        type(columns["id"].type) is sa.Integer and [name for name, column in columns.items() if column.primary_key] == ["id"]
+        and all(type(columns[name].type) is sa.Text and columns[name].server_default is None for name in ("message_id", "text"))
+        and columns["message_id"].unique and not columns["text"].unique
+        and all(_column_safe(column, independent=True) for column in columns.values())
+    ):
+        raise UnprovenMigration("the copy must accept the id and the words of every message")
+    tables = [item for item in operations if not isinstance(item, ops.ExecuteSQLOp)]
+    if not all(isinstance(item, ops.CreateTableOp) for item in tables) or sorted(item.table_name for item in tables) != [
+            "message_search_words", "message_search_words_state"]:
+        raise UnprovenMigration("the copy comes with its own state table and nothing else")
+
+
 def _column_safe(column: object, *, independent: bool) -> bool:
     if (
         not isinstance(column, sa.Column)
@@ -521,7 +570,15 @@ def _operation_safe(operation: ops.MigrateOperation) -> bool:
         )
     if isinstance(operation, ops.CreateIndexOp):
         # Predicates and expression keys run on old writers' INSERT/UPDATE.
-        # Only the frozen job Watch and envelope shapes are proven safe.
+        # Only the exact, literal predicates below are proven safe.
+        # The predecessor cannot populate the new room id; its writes are outside
+        # this exact partial constraint. No other unique index is admitted.
+        if operation.unique is True:
+            predicate = operation.kw.get('sqlite_where')
+            return (operation.table_name == 'agent_messages' and operation.index_name == 'ix_agent_messages_room'
+                    and isinstance(predicate, sa.sql.elements.TextClause) and predicate.text == 'room_message_id IS NOT NULL'
+                    and all(type(key) is str for key in operation.columns)
+                    and operation.columns == ['room_message_id', 'receiver_session_id'])
         if operation.unique is not False or type(operation.index_name) is not str:
             return False
         columns = operation.columns
@@ -542,6 +599,17 @@ def _operation_safe(operation: ops.MigrateOperation) -> bool:
             return False
         if "sqlite_where" in operation.kw:
             predicate = operation.kw["sqlite_where"]
+            if operation.table_name == 'agent_sessions':
+                return (operation.index_name == 'ix_agent_sessions_marked' and isinstance(predicate, sa.sql.elements.TextClause)
+                        and columns == ['marked_unread_at', 'id', 'scope_id', 'status', 'visibility']
+                        and predicate.text == 'marked_unread_at IS NOT NULL')
+            if operation.table_name == 'agent_messages':
+                return isinstance(predicate, sa.sql.elements.TextClause) and {
+                    'ix_agent_messages_turn': (['sender_turn_id', 'number'], 'sender_turn_id IS NOT NULL'),
+                    'ix_agent_messages_operation': (['operation_key', 'sender_session_id'], 'operation_key IS NOT NULL'),
+                    'ix_agent_messages_answer': (['answers'], 'answers IS NOT NULL'),
+                    'ix_agent_messages_expire': (['body_until'], 'body_until IS NOT NULL'),
+                }.get(operation.index_name) == (columns, predicate.text)
             if operation.table_name == 'session_envelopes':
                 return (isinstance(predicate, sa.sql.elements.TextClause) and
                         _ENVELOPE_INDEXES.get(operation.index_name) == (columns, predicate.text))

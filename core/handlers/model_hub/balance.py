@@ -53,7 +53,10 @@ BALANCE_FORCED_REFRESH_INTERVAL: Final = timedelta(seconds=30)
 BALANCE_SAMPLE_INTERVAL: Final = timedelta(hours=1)
 BALANCE_READ_DEADLINE_SECONDS: Final = 12.0
 BALANCE_STALE_WAIT_SECONDS: Final = 0.15
-BALANCE_FETCH_TIMEOUT_SECONDS: Final = 10.0
+# Without a key a host only says what it is. With one, sub2api first adds up everything
+# the key ever did, which takes a much-used key far longer.
+BALANCE_PROBE_TIMEOUT_SECONDS: Final = 10.0
+BALANCE_FETCH_TIMEOUT_SECONDS: Final = 60.0
 BALANCE_MAX_CONCURRENT_ACCOUNTS: Final = 4
 
 _PACE_WINDOW: Final = timedelta(days=7)
@@ -1144,6 +1147,7 @@ class BalanceBook:
             "granted": balance.granted,
             "daily_fall": daily_fall,
             "days_left": days_left,
+            "pace_days": round((samples[-1][0] - samples[0][0]) / timedelta(days=1), 1) if daily_fall is not None else None,
             "state": "stale" if all(sid in account.failures for sid in balance.source_ids) else "ok",
             "fetched_at": _iso(balance.fetched_at),
             "source_ids": balance.source_ids,

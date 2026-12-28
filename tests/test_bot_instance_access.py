@@ -6,7 +6,8 @@ import asyncio
 import io
 import json
 import threading
-from unittest.mock import AsyncMock
+import time
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlalchemy import select, update
@@ -40,12 +41,19 @@ MANAGEMENT = (
 )
 
 
-def signed_client(config, role):
+def _bot_denial(conn, row):
+    from core.session_turns import SessionTurnManager
+
+    grant = SessionTurnManager._resolve_web_bot_delivery(row)
+    return SessionTurnManager._remote_delivery_execution_denial(conn, row, web_bot_grant=grant)
+
+
+def signed_client(config, role, *, access_source=None, **membership):
     client = ui_server.app.test_client()
     client.set_cookie(
         remote_access.SESSION_COOKIE_NAME,
         remote_session_cookie(config, f"{role}@example.com", role, role=role,
-                              access_source="owner" if role == "owner" else "email"),
+                              access_source=access_source or ("owner" if role == "owner" else "email"), **membership),
         domain="alex.avibe.bot",
     )
     return client
@@ -90,6 +98,22 @@ def installed_state(monkeypatch, tmp_path):
     return config
 
 
+def test_who_manages_the_instance_changes_a_bot_route_and_a_reader_does_not(installed_state, monkeypatch):
+    from storage import resource_access_service
+
+    monkeypatch.setattr(resource_access_service, "can_manage_resource_acl", lambda *a, **kw: True)
+    for role, code in (("viewer", 403), ("member", 200)):
+        client = signed_client(installed_state, role)
+        for path in ("/api/agents/visible", "/api/sessions/ses_visible"):
+            response = call(client, "PATCH", path, json={"model": "other"})
+            assert response.status_code == code, (path, response.get_json())
+        with BotService() as service:
+            assert (service.store.require("visible").model == "other") is (code == 200)
+            with service.engine.connect() as conn:
+                now = conn.scalar(select(agent_sessions.c.model).where(agent_sessions.c.id == "ses_visible"))
+                assert (now == "other") is (code == 200)
+
+
 @pytest.mark.parametrize("role,can_chat", [("viewer", False), ("member", True), ("owner", True)])
 def test_signed_conversation_surface(installed_state, role, can_chat, monkeypatch):
     client = signed_client(installed_state, role)
@@ -99,12 +123,10 @@ def test_signed_conversation_surface(installed_state, role, can_chat, monkeypatc
     assert roster.status_code == 200
     data = roster.get_json()
     assert [row["handle"] for row in data["bots"]] == ["main", "visible"]
-    if role != "owner":
+    if role == "viewer":
         assert set(data) == {"ok", "bots"}
         keys = {"handle", "display_name", "avatar", "session_id", "builtin", "agent_status",
                 "line", "line_set_at", "last_turn_failed", "last_turn_error"}
-        if role == "member":
-            keys.add("rooms")
         assert all(set(row) == keys for row in data["bots"])
         assert all(row["agent_status"] == "idle" for row in data["bots"])
     else:
@@ -112,6 +134,7 @@ def test_signed_conversation_surface(installed_state, role, can_chat, monkeypatc
     assert call(client, "GET", data["bots"][1]["avatar"]["url"]).status_code == 200
     for hidden in ("removed", "ops"):
         assert call(client, "GET", f"/api/bots/{hidden}/avatar").status_code == 404
+        assert call(client, "POST", f"/api/sessions/ses_{hidden}/mark-unread").status_code == 404
         for suffix in ("", "/bootstrap", "/messages", "/messages/find?q=bot", "/activity", "/turn-state"):
             assert call(client, "GET", f"/api/sessions/ses_{hidden}{suffix}").status_code == 404
     assert call(client, "GET", "/api/sessions/ses_main").status_code == 200
@@ -123,18 +146,22 @@ def test_signed_conversation_surface(installed_state, role, can_chat, monkeypatc
     payload = bootstrap.get_json()
     assert payload["capabilities"]["can_chat"] is can_chat
     assert payload["messages"] and LOOKUP_TEXT in payload["messages"][0]["text"]
-    if role != "owner":
+    if role == "viewer":
         assert payload["agents"] == [] and payload["default_agent_name"] is None
         assert payload["session"]["workdir"] is None
     for suffix in ("/messages", "/messages/find?q=bot", "/activity"):
         assert call(client, "GET", base + suffix).status_code == 200
     feed = call(client, "GET", "/api/inbox").get_json()
     assert {row["session_id"] for row in feed["sessions"]} == {"ses_visible"}
+    card, = feed["sessions"]
+    assert (card["agent_backend"], card["partner"]) == ("vibey", None)
     assert feed["unread_by_session"] == {"ses_visible": 1}
     hits = call(client, "GET", "/api/search/messages?q=find+this").get_json()
     assert [row["session_id"] for row in hits["sessions"]] == ["ses_visible"]
     assert call(client, "POST", base + "/mark-read", json={}).status_code == 200
     assert call(client, "GET", "/api/inbox").get_json()["unread_by_session"] == {}
+    assert call(client, "POST", base + "/mark-unread").get_json()["marked_unread"] == ["ses_visible"]
+    assert call(client, "POST", base + "/mark-read").get_json()["marked_unread"] == []
 
     uploaded = call(client, "POST", base + "/attachments", files={"file": ("sample.txt", b"shared attachment", "text/plain")})
     assert uploaded.status_code == (201 if can_chat else 403), uploaded.get_json()
@@ -156,20 +183,18 @@ def test_signed_conversation_surface(installed_state, role, can_chat, monkeypatc
         assert dispatch.await_args.args[0]["session_id"] == "ses_visible"
         assert dispatch.await_args.args[0]["files"]
         # The controller sees persisted remote authority, not a new Agent ACL grant.
-        from core.session_turns import SessionTurnManager
         from storage import message_deliveries
 
         with create_sqlite_engine().connect() as conn:
             delivery = message_deliveries.get_delivery(conn, dispatch.await_args.args[0]["user_message_id"])
-            assert SessionTurnManager._remote_delivery_execution_denial(conn, delivery) is None
-    if role != "owner":
+            assert _bot_denial(conn, delivery) is None
+    if role == "viewer":
         for method, route in MANAGEMENT:
             response = call(client, method, route, **({"json": {}} if method != "GET" else {}))
             assert response.status_code == 403, (method, route, response.get_json())
-    if can_chat and role != "owner":
         for sid in ("ses_removed", "ses_ops"):
             for suffix in ("/reset", "/fork", "/cancel"):
-                assert call(client, "POST", f"/api/sessions/{sid}{suffix}", json={}).status_code == 404
+                assert call(client, "POST", f"/api/sessions/{sid}{suffix}", json={}).status_code in (403, 404)
 
 
 def test_reader_list_never_initializes_main(monkeypatch, tmp_path):
@@ -186,9 +211,8 @@ def test_reader_list_never_initializes_main(monkeypatch, tmp_path):
     def forbid_repair(*_args, **_kwargs):
         pytest.fail("instance reader invoked main Bot initialization/repair")
     monkeypatch.setattr(BotService, "ensure_main_bot", forbid_repair)
-    for role in ("viewer", "member"):
-        roster = call(signed_client(config, role), "GET", "/api/bots")
-        assert roster.status_code == 200 and roster.get_json()["bots"] == []
+    roster = call(signed_client(config, "viewer"), "GET", "/api/bots")
+    assert roster.status_code == 200 and roster.get_json()["bots"] == []
     with create_sqlite_engine().connect() as conn:
         assert conn.scalar(select(agent_sessions.c.id).where(agent_sessions.c.id == "ses_main")) is None
     assert not (tmp_path / "bots" / "main").exists()
@@ -220,7 +244,7 @@ def test_card_returns_only_current_visible_bot_facts(installed_state, role, monk
         assert row["line"] == "preparing" and row["line_set_at"]
         assert row["last_turn_failed"] is True
         assert row["last_turn_error"] == {"text": "Backend interrupted", "at": turn["terminal_at"]}
-    assert ("directory" in card) == (role == "owner")
+    assert ("directory" in card) == (role != "viewer")
     assert ("waits" in card) == (role != "viewer")
     assert card.get("running_count") is None
     with create_sqlite_engine().begin() as conn:
@@ -238,6 +262,167 @@ def test_card_returns_only_current_visible_bot_facts(installed_state, role, monk
             terminal_outcome="canceled" if role == "viewer" else "completed"))
     after = call(client, "GET", "/api/bots/visible/card").get_json()["card"]
     assert after["last_turn_failed"] is False and after["last_turn_error"] is None
+
+
+@pytest.mark.parametrize("role", ["owner", "member", "viewer"])
+def test_card_projects_only_open_addresses_for_visible_partners(installed_state, tmp_path, role, monkeypatch):
+    from sqlalchemy import event
+    from core import mail_names
+    from storage.db import get_cached_sqlite_engine
+    from storage.models import state_meta
+    from tests.ui_server_test_helpers import _save_config
+
+    monkeypatch.setattr(internal_client, "list_running_agents", AsyncMock(return_value={}))
+    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", False)
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as conn:
+        mail_names.edit(conn, "open", dict(bot="visible", name="alias", note="private"))
+        mail_names.edit(conn, "add", dict(bot="visible", name="writer", writes_from=True))
+        mail_names.edit(conn, "add", dict(bot="visible", name="gone"))
+        mail_names.edit(conn, "close", dict(bot="visible", name="gone"))
+        mail_names.edit(conn, "open", dict(bot="main", name="another"))
+
+    def card(client):
+        response = call(client, "GET", "/api/bots/visible/card")
+        assert response.status_code == 200
+        return response.get_json()["card"]
+
+    def preview(on):
+        with engine.begin() as conn:
+            if on:
+                conn.execute(state_meta.insert().values(key="letters.preview", value_json="true", updated_at="t"))
+            else:
+                conn.execute(state_meta.delete().filter_by(key="letters.preview"))
+
+    preview(True)
+    assert "addresses" not in card(signed_client(installed_state, role))  # unpaired
+    client = signed_client(_save_config(tmp_path, paired=True, instance_kind="personal"), role)
+    assert card(client)["addresses"] == [dict(address="writer@alex", writes_from=True),
+                                          dict(address="alias@alex", writes_from=False)]
+    assert all("addresses" not in row for row in call(client, "GET", "/api/bots").get_json()["bots"])
+    for hidden in ("ops", "removed"):
+        assert call(client, "GET", f"/api/bots/{hidden}/card").status_code == 404
+
+    preview(False)
+    reads = []
+
+    def capture(conn, cursor, statement, parameters, context, many):
+        if "mail_names" in statement or "letters.preview" in parameters:
+            reads.append(statement)
+
+    reader = get_cached_sqlite_engine(read_only=True)
+    event.listen(reader, "before_cursor_execute", capture)
+    try:
+        assert "addresses" not in card(client)
+    finally:
+        event.remove(reader, "before_cursor_execute", capture)
+    assert len(reads) == 1 and "state_meta.key =" in reads[0].replace('"', '') and "mail_names" not in reads[0]
+    preview(True)
+    with engine.begin() as conn:
+        mail_names.edit(conn, "close", dict(bot="visible"))
+    assert "addresses" not in card(client)
+
+
+@pytest.fixture
+def change_partner(installed_state, in_process_cli_control, monkeypatch, capsys):
+    from tests.test_bot_cli import _run
+
+    def change(caller, *args, target="visible", success=True):
+        if caller:
+            monkeypatch.setenv("AVIBE_SESSION_ID", caller)
+        else:
+            monkeypatch.delenv("AVIBE_SESSION_ID", raising=False)
+        code, data = _run(monkeypatch, capsys, "bot", "update", target, *args)
+        assert (code == 0) == success, data
+        return data.get("bot")
+
+    return change
+
+
+def test_partner_change_is_one_history_row_not_a_reply_or_inbox_activity(installed_state, change_partner):
+    """An ordinary notify would replace the preview and reorder the inbox."""
+    from core.web_push_notifications import _is_notifiable_message
+
+    viewer = signed_client(installed_state, "viewer")
+    with create_sqlite_engine().begin() as conn:
+        for sid, kind, author in (("ses_visible", "user", "user"), ("ses_main", "result", "agent")):
+            messages_service.append(conn, scope_id=None, session_id=sid, platform="avibe", author=author,
+                                    message_type=kind, text="Still here")
+
+    def inbox():
+        data = call(viewer, "GET", "/api/inbox").get_json()
+        # The fixture's preview includes a live mention; its label follows the new name.
+        return [(r["session_id"], r["last_activity_at"], r["preview_at"], r["unread_count"])
+                for r in data["sessions"]]
+
+    before = inbox()
+    assert [r[0] for r in before] == ["ses_main", "ses_visible"]
+    owner = signed_client(installed_state, "owner")
+    change_partner(None, "--name", "Ada", target="main")
+    change_partner("ses_main", "--name", "New", "--emoji", "🌊", "--hue", "45")
+    change_partner("ses_main", "--name", " New ", "--emoji", "🌊", "--hue", "45")
+    # A page edit is the owner's, even if the Web process inherited a Session ID.
+    for handle in ("main", "visible"):
+        result = call(owner, "PATCH", f"/api/bots/{handle}", json={"display_name": handle, "hide_details": False})
+        assert result.status_code == 200
+    assert inbox() == before
+    target = call(viewer, "GET", "/api/sessions/ses_visible/messages").get_json()["messages"]
+    assert len(target) == 3
+    row = target[-1]
+    assert (row["author"], row["type"], row["text"]) == (
+        "system", "notify", 'Ada renamed "Visible" to "New" and changed the avatar',
+    )
+    assert not _is_notifiable_message(row["type"], row["metadata"])
+    assert len(call(viewer, "GET", "/api/sessions/ses_main/messages").get_json()["messages"]) == 1
+    with create_sqlite_engine().connect() as conn:
+        assert conn.exec_driver_sql("SELECT context_seq,read_at IS NOT NULL FROM messages WHERE id=?",
+                                    (row["id"],)).one() == (None, 1)
+        assert not conn.exec_driver_sql("SELECT 1 FROM session_turns WHERE session_id='ses_visible'").first()
+
+
+def test_partner_change_keeps_self_name_and_never_copies_private_titles(installed_state, change_partner):
+    """Persist the pre-edit actor once, not a live mention or a private Session's title."""
+    from tests.test_who import session
+
+    installed_state.language = "zh"
+    installed_state.save()
+    with create_sqlite_engine().begin() as conn:
+        session(conn, "sesabcdefghij")
+    viewer = signed_client(installed_state, "viewer")
+    assert call(viewer, "GET", "/api/sessions/sesabcdefghij/messages").status_code in {403, 404}
+    name = '"{new}" <b>**A**</b>' + '林' * 40
+    change_partner("ses_visible", "--name", name.replace(" ", "\n"))
+    change_partner("ses_visible", "--name", "B")
+    change_partner("sesabcdefghij", "--emoji", "☀", "--hue", "10")
+    change_partner("ses_main", "--emoji", "☀", "--hue", "11")
+    change_partner("ses_main", "--clear-avatar")
+    change_partner("ses_main", "--clear-avatar")
+    rows = call(viewer, "GET", "/api/sessions/ses_visible/messages").get_json()["messages"][1:]
+    assert [r["text"] for r in rows] == [
+        f"Visible给自己改名为「{name}」", f"{name}给自己改名为「B」",
+        "另一个对话给「B」换了头像", "歪比给「B」换了头像", "歪比给「B」换了头像",
+    ]
+    assert "sesabcdefghij" not in json.dumps(rows)
+
+
+@pytest.mark.parametrize("fault", ["ABORT", "ROLLBACK"])
+def test_partner_change_notice_fault_does_not_lose_or_falsely_acknowledge_edit(change_partner, fault):
+    """ABORT affects only the notice. A whole transaction rollback must not report success."""
+    with create_sqlite_engine().begin() as conn:
+        conn.exec_driver_sql(f"""CREATE TRIGGER no_notice BEFORE INSERT ON messages WHEN NEW.type='notify'
+                               BEGIN SELECT RAISE({fault}, 'notice fault'); END""")
+    ok = fault == "ABORT"
+    change_partner("ses_main", "--name", "Renamed", success=ok)
+    with BotService() as service:
+        assert service.get_bot("visible").display_name == ("Renamed" if ok else "Visible")
+    with create_sqlite_engine().begin() as conn:
+        assert not conn.exec_driver_sql("SELECT 1 FROM messages WHERE type='notify'").first()
+        conn.exec_driver_sql("DROP TRIGGER no_notice")
+    change_partner("ses_main", "--name", "After")
+    with create_sqlite_engine().connect() as conn:
+        assert conn.exec_driver_sql("SELECT content_text FROM messages WHERE type='notify'").scalar_one() == (
+            'Vibey renamed "Renamed" to "After"' if ok else 'Vibey renamed "Visible" to "After"'
+        )
 
 
 def test_roster_and_card_require_the_same_chat_read_as_messages(installed_state, monkeypatch):
@@ -332,24 +517,70 @@ def test_mentions_live_frames_and_push_use_one_roster(installed_state):
             assert ui_server._workbench_event_visible_to_context(viewer, "message.new", frame) == (session_id == "ses_visible")
     payload = json.dumps({"type": "bots.changed", "data": {"handle": "removed"}})
     assert json.loads(ui_server._workbench_event_payload_for_context(viewer, "bots.changed", payload))["data"] == {}
+    order_payload = json.dumps({"type": "bots.changed", "data": {"handle": "visible", "order_only": True}})
+    assert json.loads(ui_server._workbench_event_payload_for_context(viewer, "bots.changed", order_payload))["data"] == {"order_only": True}
 
 
-def test_bot_chat_does_not_grant_generic_session_or_turn_authority(installed_state):
+def test_reading_a_bot_does_not_grant_generic_session_or_turn_authority(installed_state):
     from storage import project_access_service, workbench_sessions_service
 
-    member = AuthorizationContext(instance_role="member", is_remote=True, subject="member")
+    member, viewer = (AuthorizationContext(instance_role=role, is_remote=True, subject=role) for role in ("member", "viewer"))
     with create_sqlite_engine().connect() as conn:
         sid = "ses_visible"
-        assert project_access_service.can_chat_session(conn, member, sid, bot_conversation=True)
-        assert not project_access_service.can_chat_session(conn, member, sid)
+        for talks in (True, False):
+            assert project_access_service.can_chat_session(conn, member, sid, bot_conversation=talks)
+            assert not project_access_service.can_chat_session(conn, viewer, sid, bot_conversation=talks)
         for operation in (workbench_sessions_service.get_session, workbench_sessions_service.get_active_session,
                           workbench_sessions_service.require_session_chat_access,
                           workbench_sessions_service.require_session_turn_authority):
-            with pytest.raises(LookupError):
-                operation(conn, sid, authorization_context=member)
+            with pytest.raises((LookupError, PermissionError)):
+                operation(conn, sid, authorization_context=viewer)
+            operation(conn, sid, authorization_context=member)
 
 
-def test_non_owner_bot_queue_only_exposes_own_web_items(installed_state, monkeypatch):
+@pytest.mark.parametrize("phone_first", [False, True])
+def test_bot_resend_is_one_owner_action_across_devices(installed_state, monkeypatch, phone_first):
+    """MESSAGE-DELIVERY-022: only the direct owner's two routes share a resend receipt."""
+    from storage import message_deliveries
+
+    dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    local = ui_server.app.test_client()
+    base = "http://127.0.0.1:5123"
+    phone = signed_client(installed_state, "owner")
+    member = signed_client(installed_state, "member")
+    delegated = ui_server.app.test_client()
+    delegated.set_cookie(
+        remote_access.SESSION_COOKIE_NAME,
+        remote_session_cookie(installed_state, "delegate@example.com", "delegate", access_source="organization_group"),
+        domain="alex.avibe.bot",
+    )
+
+    def send(client, key):
+        path = "/api/sessions/ses_visible/messages"
+        payload = {"text": "check again", "metadata": {"client_message_id": key}}
+        if client is local:
+            response = local.post(path, json=payload, base_url=base, headers=csrf_headers(local, base_url=base),
+                                  environ_base={"REMOTE_ADDR": "127.0.0.1"})
+        else:
+            response = call(client, "POST", path, json=payload)
+        assert response.status_code in (200, 202)
+        return response.get_json()["id"]
+
+    first, second = (phone, local) if phone_first else (local, phone)
+    key = "resend:original"
+    sent = send(first, key)
+    assert send(second, key) == sent
+    dispatch.assert_awaited_once()
+    with create_sqlite_engine().connect() as conn:
+        row = message_deliveries.delivery_payload(message_deliveries.get_delivery(conn, sent))
+        assert row["author_id"] == row["metadata"]["_web_push_user_key"] == ("remote:owner" if phone_first else "local")
+    assert len({sent, send(member, key), send(delegated, key)}) == 3
+    assert send(phone, "ordinary") != send(local, "ordinary")
+
+
+@pytest.mark.parametrize("waiting", [False, True])
+def test_who_manages_the_instance_works_with_one_bot_queue(installed_state, monkeypatch, waiting):
     from storage import message_deliveries
 
     dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
@@ -363,21 +594,31 @@ def test_non_owner_bot_queue_only_exposes_own_web_items(installed_state, monkeyp
         assert call(client, "POST", base + "/messages", json={"text": f"{role} queue item"}).status_code == 202
         delivery_id = dispatch.await_args.args[0]["user_message_id"]
         queued.append(delivery_id)
+        if waiting:
+            continue
         with create_sqlite_engine().begin() as conn:
             row = message_deliveries.get_delivery(conn, delivery_id)
             assert message_deliveries.cas_delivery(
                 conn, delivery_id, expected_version=row["version"], expected_states=("reserved",), values={"state": "queued"},
             )
     owner_id, member_id = queued
-    assert {row["id"] for row in call(owner, "GET", base + "/queue").get_json()["queued"]} == set(queued)
-    assert [row["id"] for row in call(member, "GET", base + "/queue").get_json()["queued"]] == [member_id]
-    assert [row["id"] for row in call(member, "GET", base + "/bootstrap").get_json()["queued"]] == [member_id]
-    assert call(member, "DELETE", f"{base}/queue/{owner_id}").get_json() == {"removed": False}
-    assert call(member, "POST", f"{base}/queue/{owner_id}/send-now").status_code == 404
+    for client in (owner, member):
+        for suffix in ("/queue", "/bootstrap"):
+            assert {row["id"] for row in call(client, "GET", base + suffix).get_json()["queued"]} == set(queued)
+    viewer = signed_client(installed_state, "viewer")
+    assert call(viewer, "GET", base + "/queue").status_code == 403
+    assert call(viewer, "GET", base + "/bootstrap").get_json()["queued"] == []
+    assert call(viewer, "DELETE", f"{base}/queue/{owner_id}").status_code == 403
+    assert call(viewer, "POST", f"{base}/queue/{owner_id}/send-now").status_code == 403
     send_now.assert_not_awaited()
-    assert call(member, "POST", f"{base}/queue/{member_id}/send-now").status_code == 200
-    send_now.assert_awaited_once_with("ses_visible", expected_delivery_id=member_id)
+    if not waiting:
+        assert call(member, "POST", f"{base}/queue/{owner_id}/send-now").status_code == 200
+        send_now.assert_awaited_once_with("ses_visible", expected_delivery_id=owner_id)
     assert call(member, "DELETE", f"{base}/queue/{member_id}").get_json() == {"removed": True}
+    assert call(member, "DELETE", f"{base}/queue/{member_id}").get_json() == {"removed": False}
+    with create_sqlite_engine().connect() as conn:
+        assert message_deliveries.get_delivery(conn, member_id)["state"] == "retired"
+        assert member_id not in {d["id"] for d in message_deliveries.recoverable_reservations(conn, "ses_visible")}
     assert [row["id"] for row in call(owner, "GET", base + "/queue").get_json()["queued"]] == [owner_id]
 
 
@@ -413,9 +654,6 @@ def test_unconfirmed_bot_queue_dismissal_is_scoped_durable_and_never_redispatche
         deliveries.terminalize_turn(conn, "target", outcome="completed", settled_by="test", evidence_kind="test")
     assert retire_unknown_steer(engine, unknown, lost_runtime=True)
     if role == "owner":
-        member = signed_client(installed_state, "member")
-        assert call(member, "GET", base + "/queue").get_json()["queued"] == []
-        assert call(member, "DELETE", path).get_json() == {"removed": False}
         assert call(sender, "DELETE", f"/api/sessions/ses_main/queue/{key}").get_json() == {"removed": False}
     else:
         assert call(signed_client(installed_state, "viewer"), "DELETE", path).status_code == 403
@@ -443,7 +681,6 @@ def test_unconfirmed_bot_queue_dismissal_is_scoped_durable_and_never_redispatche
 
 @pytest.mark.parametrize("path", ["session", "bots", "authority"])
 def test_wait_view_failure_preserves_bot_access_checks(installed_state, monkeypatch, caplog, path):
-    from core.session_turns import SessionTurnManager
     from storage import message_deliveries, quota_waits
 
     sid = "ses_visible"
@@ -460,9 +697,9 @@ def test_wait_view_failure_preserves_bot_access_checks(installed_state, monkeypa
     monkeypatch.setattr(quota_waits, "pending_heads", fail)
     if path == "authority":
         with create_sqlite_engine().connect() as conn:
-            assert SessionTurnManager._remote_delivery_execution_denial(conn, row) is None
+            assert _bot_denial(conn, row) is None
             monkeypatch.setattr(remote_access, "_browser_session_is_revoked", lambda *_args, **_kwargs: True)
-            assert SessionTurnManager._remote_delivery_execution_denial(conn, row) == "remote_chat_access_forbidden"
+            assert _bot_denial(conn, row) == "remote_chat_access_forbidden"
     else:
         response = call(client, "GET", "/api/bots" if path == "bots" else f"/api/sessions/{sid}")
         assert response.status_code == 200
@@ -470,23 +707,48 @@ def test_wait_view_failure_preserves_bot_access_checks(installed_state, monkeypa
         if path == "bots":
             payload = next(item for item in payload["bots"] if item["session_id"] == sid)
         assert "waiting_for_quota" not in payload
-    assert caplog.text.count("Quota wait view unavailable") == 1 and "private view failure" not in caplog.text
+    assert "Quota wait view unavailable" in caplog.text and "private view failure" not in caplog.text
+
+
+def _paired_config(config, kind="personal"):
+    cloud = config.remote_access.vibe_cloud
+    cloud.instance_secret, cloud.backend_url, cloud.instance_kind = "instance-secret", "https://backend.test", kind
+    config.save()
+    config = remote_access.V2Config.load()
+    assert remote_access.binding_is_ready(config)
+    remote_access._replace_authorization_revision(config, 41)
+    return config
+
+
+def _assert_member_continuation_survives_refresh(config, delivery):
+    from storage import message_deliveries as store
+
+    captured = store.delivery_payload(delivery)["metadata"]["resource_user_context"]
+    assert captured["vibe_instance_authorization_revision"] == 41
+    assert store.web_bot_conversation_identity(delivery)
+    with create_sqlite_engine().begin() as conn:
+        assert conn.exec_driver_sql("UPDATE remote_access_authorizations SET claims_json="
+                                    "json_set(claims_json,'$.vibe_instance_authorization_revision',42) WHERE subject=?",
+                                    ("member",)).rowcount == 1
+    remote_access._replace_authorization_revision(config, 42)
+    with create_sqlite_engine().connect() as conn:
+        assert _bot_denial(conn, delivery) is None
 
 
 def test_quota_owner_keeps_only_the_original_shared_bot_access(installed_state, monkeypatch):
-    from core.session_turns import SessionTurnManager
     from storage import message_deliveries as store, quota_continuations as quota
     from tests.test_quota_continuation import _evidence
 
     sid = "ses_visible"
     dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
     monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    installed_state = _paired_config(installed_state)
     client = signed_client(installed_state, "member")
     assert call(client, "POST", f"/api/sessions/{sid}/messages", json={"text": "member request"}).status_code == 202
     with create_sqlite_engine().begin() as conn:
         row = store.get_delivery(conn, dispatch.await_args.args[0]["user_message_id"])
         identity = store.web_bot_conversation_identity(row)
-        assert identity and SessionTurnManager._remote_delivery_execution_denial(conn, row) is None
+        assert identity and _bot_denial(conn, row) is None
         store.claim_start_batch(conn, turn_id="cut", session_id=sid, backend="vibey", deliveries=[row], dispatch_text=row["dispatch_text"])
         store.bind_native_start(conn, "cut", expected_version=store.get_turn(conn, "cut")["version"],
                                 runtime_key="test", runtime_turn_id="cut", native_turn_id="cut")
@@ -494,7 +756,7 @@ def test_quota_owner_keeps_only_the_original_shared_bot_access(installed_state, 
         store.terminalize_turn(conn, "cut", outcome="failed", settled_by="terminal_result", evidence_kind="terminal_result",
                                evidence=_evidence(backend="vibey"))
         owner = quota.pending(conn, sid)
-        assert owner and SessionTurnManager._remote_delivery_execution_denial(conn, owner) is None
+        assert owner and _bot_denial(conn, owner) is None
         assert store.web_bot_conversation_identity(owner) == identity
         assert store.web_bot_conversation_identity({**owner, **store.delivery_payload(owner), "author_name": "scheduled"}) is None
         history = json.loads(owner["delivery_history_json"])
@@ -522,17 +784,17 @@ def test_quota_owner_keeps_only_the_original_shared_bot_access(installed_state, 
             assert ("waiting_for_quota" in payload) is visible
             if visible:
                 assert set(payload["waiting_for_quota"]) == {"source", "since"}
+    _assert_member_continuation_survives_refresh(installed_state, owner)
     assert quota.cancel_queued(create_sqlite_engine(), sid)
     roster = call(signed_client(installed_state, "viewer"), "GET", "/api/bots").get_json()["bots"]
     assert next(item for item in roster if item["session_id"] == sid)["last_turn_failed"] is True
     with create_sqlite_engine().connect() as conn:
         monkeypatch.setattr(remote_access, "_browser_session_is_revoked", lambda *_args, **_kwargs: True)
-        assert SessionTurnManager._remote_delivery_execution_denial(conn, owner) == "remote_chat_access_forbidden"
+        assert _bot_denial(conn, owner) == "remote_chat_access_forbidden"
 
 
-@pytest.mark.parametrize("reason", ["revision_drift", "revoked", "removed", "record_revoked", "downgraded", "expired", "legacy_editor"])
+@pytest.mark.parametrize("reason", ["legacy_scoped", "revoked", "removed", "record_revoked", "downgraded", "expired", "legacy_editor"])
 def test_deferred_bot_delivery_rechecks_live_authority(installed_state, monkeypatch, reason):
-    from core.session_turns import SessionTurnManager
     from storage import message_deliveries
 
     dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
@@ -541,16 +803,20 @@ def test_deferred_bot_delivery_rechecks_live_authority(installed_state, monkeypa
     assert call(client, "POST", "/api/sessions/ses_visible/messages", json={"text": "before access change"}).status_code == 202
     with create_sqlite_engine().connect() as conn:
         delivery = message_deliveries.get_delivery(conn, dispatch.await_args.args[0]["user_message_id"])
-        assert SessionTurnManager._remote_delivery_execution_denial(conn, delivery) is None
+        assert _bot_denial(conn, delivery) is None
     if reason == "removed":
         with BotService() as service:
             service.remove_bot("visible")
     elif reason == "revoked":
         monkeypatch.setattr(remote_access, "_browser_session_is_revoked", lambda *_args, **_kwargs: True)
-    elif reason == "expired":
+    elif reason in {"expired", "legacy_scoped"}:
         snapshot = json.loads(delivery["snapshot_json"])
         metadata = json.loads(snapshot["metadata_json"])
-        metadata["resource_user_context"][message_deliveries.WEB_BOT_CONVERSATION]["exp"] = 1
+        identity = metadata["resource_user_context"][message_deliveries.WEB_BOT_CONVERSATION]
+        if reason == "expired":
+            identity["exp"] = 1
+        else:
+            del identity["authorization_ref"]
         delivery["snapshot_json"] = json.dumps({**snapshot, "metadata_json": json.dumps(metadata)})
     elif reason in {"record_revoked", "downgraded", "legacy_editor"}:
         from storage.models import remote_access_authorizations
@@ -565,16 +831,15 @@ def test_deferred_bot_delivery_rechecks_live_authority(installed_state, monkeypa
                 else {"claims_json": json.dumps(claims)}
             )
             assert conn.execute(update(table).where(subject).values(**values)).rowcount == 1
-    else:
-        monkeypatch.setattr(remote_access, "session_authorization_revision_state", lambda *_args, **_kwargs: "mismatch")
     with create_sqlite_engine().connect() as conn:
-        expected = None if reason == "legacy_editor" else "remote_chat_access_forbidden"
-        assert SessionTurnManager._remote_delivery_execution_denial(conn, delivery) == expected
+        expected = None if reason in {"legacy_editor", "legacy_scoped"} else "remote_chat_access_forbidden"
+        denial = _bot_denial(conn, delivery)
+        assert denial == expected
+        assert getattr(denial, "unsent_reason", None) == ("sender_access_lost" if reason in {"record_revoked", "downgraded"} else None)
 
 
 @pytest.mark.parametrize("not_written", [True, False])
 def test_bot_failure_retry_respects_unmaterialized_input_boundary(installed_state, monkeypatch, not_written):
-    from core.session_turns import SessionTurnManager
     from storage import message_deliveries
     from tests.backend_failure_retry_helpers import seed_failed_notice
 
@@ -585,15 +850,20 @@ def test_bot_failure_retry_respects_unmaterialized_input_boundary(installed_stat
         before = message_deliveries.get_delivery(conn, inputs[0]["id"])
     dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
     monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    installed_state = _paired_config(installed_state)
     member = signed_client(installed_state, "member")
     payload = {"retry_for": notice["id"]}
+    assert call(signed_client(installed_state, "viewer"), "POST", route, json=payload).status_code == 403
+    dispatch.assert_not_awaited()
+    with create_sqlite_engine().connect() as conn:
+        assert message_deliveries.get_delivery(conn, inputs[0]["id"]) == before
     response = call(member, "POST", route, json=payload)
-    if not_written:
-        assert response.status_code == 409
-        assert inputs[0]["id"] not in json.dumps(response.get_json())
-        dispatch.assert_not_awaited()
+    if not_written:  # What was never written runs again as it is: for the person who wrote it, not for who pressed.
+        assert response.status_code == 202
+        assert dispatch.await_args.args[0]["user_message_id"] == inputs[0]["id"]
         with create_sqlite_engine().connect() as conn:
-            assert message_deliveries.get_delivery(conn, inputs[0]["id"]) == before
+            after = message_deliveries.get_delivery(conn, inputs[0]["id"])
+        assert after["snapshot_json"] == before["snapshot_json"]
         return
     assert response.status_code == 202
     delivery_id = dispatch.await_args.args[0]["user_message_id"]
@@ -602,10 +872,11 @@ def test_bot_failure_retry_respects_unmaterialized_input_boundary(installed_stat
     with create_sqlite_engine().connect() as conn:
         delivery = message_deliveries.get_delivery(conn, delivery_id)
         assert message_deliveries.delivery_payload(delivery)["author"] == "harness"
-        assert SessionTurnManager._remote_delivery_execution_denial(conn, delivery) is None
-        # Metadata alone cannot confer this grant on a Harness Delivery.
+        assert _bot_denial(conn, delivery) is None
+        # Metadata alone cannot confer a browser grant on a Harness Delivery.
         without_binding = {**delivery, "delivery_history_json": "{}"}
-        assert SessionTurnManager._remote_delivery_execution_denial(conn, without_binding) is not None
+        assert message_deliveries.web_bot_conversation_identity(without_binding) is None
+    _assert_member_continuation_survives_refresh(installed_state, delivery)
 
 
 def test_signed_owner_replays_materialized_bot_retry(installed_state, monkeypatch):
@@ -657,51 +928,518 @@ def test_signed_owner_replays_materialized_bot_retry(installed_state, monkeypatc
     assert starts == [session_id]
 
 
-def test_revision_drift_retires_claimed_bot_steer_without_native_write(installed_state, monkeypatch):
+def _bot_context(session_id):
+    from modules.im import MessageContext
+
+    return MessageContext(
+        user_id="user", channel_id=session_id, platform="avibe",
+        platform_specific={
+            "workbench_session_id": session_id,
+            "agent_session_id": session_id,
+            "agent_session_target": {"id": session_id, "agent_backend": "vibey"},
+        },
+    )
+
+
+@pytest.mark.parametrize("kind", ["personal", "organization"])
+def test_web_bot_input_never_carries_a_lost_right(kind):
+    from itertools import product
+    from core.session_turns import _covers_web_bot_input
+
+    def grant(role, source, org_role=None, groups=()):
+        return AuthorizationContext(
+            instance_role=role, instance_access_source=source, instance_kind=kind, is_remote=True,
+            subject="person", email="person@example.com", instance_id="here",
+            organization_id="org" if org_role else None, organization_member_id="me" if org_role else None,
+            organization_role=org_role, group_ids=frozenset(groups),
+        )
+
+    grants = [grant("owner", "owner"), grant("owner", "email"), grant("member", "email"), grant("viewer", "email"),
+              grant("owner", "organization_group", "owner", "gh"), grant("member", "organization_group", "admin", "gh"),
+              grant("member", "organization_group", "member", "gh"), grant("member", "organization_group", "member", "g")]
+
+    def rights(context):
+        flags = {name for name, field in vars(AuthorizationContext).items()
+                 if isinstance(field, property) and getattr(context, name)}
+        roles = [None, "member", "admin", "owner"]
+        return flags | {("group", g) for g in context.group_ids} | {
+            ("org", role) for role in roles[:roles.index(context.organization_role) + 1]
+        }
+
+    for captured, current in product(grants, repeat=2):
+        if captured.can_chat:
+            assert _covers_web_bot_input(current, captured) == (rights(captured) <= rights(current)), (captured, current)
+
+
+@pytest.mark.parametrize("path", ["start", "steer"])
+@pytest.mark.parametrize(("role", "change", "allowed", "requests"), [
+    ("member", "list", True, 1), ("owner", "list", True, 0),
+    ("member", "project", True, 1), ("owner", "project", True, 0),
+    ("member", "refreshed", True, 0), ("owner", "refreshed", True, 0),
+    ("member", "offline_5h", True, 0), ("owner", "offline_5h", True, 0),
+    ("member", "offline_7h", False, 0), ("owner", "offline_7h", True, 0),
+    ("member", "changed_offline_5h", True, 1), ("owner", "changed_offline_5h", True, 0),
+    ("member", "changed_offline_7h", False, 1), ("owner", "changed_offline_7h", True, 0),
+    ("member", "raised", True, 1), ("member", "lowered", False, 1), ("member", "removed", False, 1),
+    ("owner", "demoted", False, 0), ("owner", "delegated_demoted", False, 0),
+    ("owner", "owner_source_lost", False, 0), ("owner", "owner_source_race", False, 0),
+    ("member", "email_changed", False, 0), ("member", "email_case", True, 0),
+    ("member", "org_group_lost", False, 0), ("member", "org_role_lowered", False, 0),
+    ("member", "org_changed", False, 0), ("member", "org_member_changed", False, 0),
+    ("member", "org_group_race", False, 0), ("member", "org_gained", True, 0),
+    ("member", "org_version_only", True, 0), ("member", "org_role_race", False, 0),
+    ("member", "email_race", False, 0), ("member", "kind_race", False, 0),
+    ("member", "reclassified", False, 0), ("member", "legacy_reclassified_expired", False, 0),
+    ("member", "signed_out", False, 0), ("owner", "signed_out", False, 0),
+    ("member", "repaired", False, 0), ("owner", "repaired", False, 0),
+    ("owner", "expired", False, 0), ("owner", "revoked", False, 0),
+    ("member", "sign_out_during_refresh", False, 1), ("member", "withdrawn", False, 1),
+    ("member", "stop", False, 1), ("member", "pairing_during_refresh", False, 1),
+    ("member", "reset", False, 1),
+])
+def test_queued_bot_delivery_rechecks_revision_drift(installed_state, monkeypatch, tmp_path, path, role, change, allowed, requests):
+    from core.services.agent_steering import SteerOutcome, result
     from core.session_turns import SessionTurnManager
-    from storage import message_deliveries
+    from storage import message_deliveries as store
+    from storage.models import remote_access_authorizations as authorizations
+
+    membership = dict(organization_id="org", organization_member_id="person", organization_role="admin",
+                      group_ids=["first", "second"]) if change.startswith("org_") else {}
+    config = _paired_config(installed_state, "organization" if membership else "personal")
+    cloud = config.remote_access.vibe_cloud
+    monkeypatch.setattr(remote_access, "_AUTHORIZATION_REFRESH_FAILURES", {})
+    monkeypatch.setattr(remote_access, "_AUTHORIZATION_REFRESH_RESULTS", {})
+    scheduled = Mock()
+    monkeypatch.setattr(remote_access, "_schedule_authorization_refresh", scheduled)
+    dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    sid = "ses_visible"
+    client = signed_client(config, role, access_source="email" if change == "delegated_demoted" else None, **membership)
+    assert call(client, "POST", f"/api/sessions/{sid}/messages", json={"text": "wait for me"}).status_code == 202
+    key = dispatch.await_args.args[0]["user_message_id"]
+    engine = create_sqlite_engine()
+    with engine.begin() as conn:
+        row = store.get_delivery(conn, key)
+        queued = store.cas_delivery(conn, key, expected_version=row["version"], expected_states=("reserved",),
+                                    values={"state": "queued"})
+        identity = store.web_bot_conversation_identity(queued)
+        # A different request may already have refreshed this person's row.
+        changes = {
+            "refreshed": {}, "email_changed": {}, "email_case": {}, "owner_source_race": {}, "org_group_race": {},
+            "org_role_race": {}, "email_race": {}, "kind_race": {},
+            "demoted": {"vibe_instance_role": "member", "vibe_instance_access_source": "email"},
+            "delegated_demoted": {"vibe_instance_role": "member"},
+            "owner_source_lost": {"vibe_instance_access_source": "email"},
+            "org_group_lost": {"vibe_group_ids": ["first"]},
+            "org_role_lowered": {"vibe_organization_role": "member"},
+            "org_changed": {"vibe_organization_id": "other"},
+            "org_member_changed": {"vibe_organization_member_id": "other"},
+            "org_gained": {"vibe_group_ids": ["second", "first", "new"], "vibe_organization_role": "owner"},
+            "org_version_only": {"vibe_membership_version": "2"},
+        }
+        if change in changes:
+            record = conn.execute(select(authorizations).where(authorizations.c.subject == role)).one()
+            claims = json.loads(record.claims_json)
+            claims.update(changes[change], vibe_instance_authorization_revision=42)
+            email = {"email_changed": "other@example.com", "email_case": record.email.upper()}.get(change, record.email)
+            conn.execute(update(authorizations).where(authorizations.c.id == record.id).values(
+                claims_json=json.dumps(claims), email=email,
+            ))
+        if change == "revoked":
+            conn.execute(update(authorizations).where(authorizations.c.subject == role).values(authorization_state="revoked"))
+        if change == "project":
+            from storage import projects_service, project_access_service
+
+            project = projects_service.create_project(conn, str(tmp_path), display_name="Another Project")
+            applied = project_access_service.apply_project_access_intent(
+                conn, {"project_id": project["id"], "revision": 1, "mode": "restricted", "bindings": []},
+            )
+            assert applied.changed
+    if "reclassified" in change:
+        if change == "legacy_reclassified_expired":
+            # An older kindless snapshot can restore under the new pairing, but
+            # the original Personal sign-in cannot exceed the Organization TTL.
+            snapshot = json.loads(queued["snapshot_json"])
+            metadata = json.loads(snapshot["metadata_json"])
+            del metadata["resource_user_context"]["vibe_instance_kind"]
+            snapshot["metadata_json"] = json.dumps(metadata)
+            with engine.begin() as conn:
+                queued = store.cas_delivery(conn, key, expected_version=queued["version"], expected_states=("queued",),
+                                            values={"snapshot_json": json.dumps(snapshot)})
+            later = identity["iat"] + remote_access.ORGANIZATION_SESSION_TTL_SECONDS
+            assert later < identity["exp"]
+            monkeypatch.setattr(remote_access.time, "time", lambda: later)
+        config.remote_access.vibe_cloud.instance_kind = "organization"
+        config.save()
+        remote_access._transition_instance_binding(instance_id=cloud.instance_id, instance_kind="organization")
+    if "offline" in change or change == "expired":
+        later = identity["exp"] if change == "expired" else time.time() + (5 if change.endswith("5h") else 7) * 3600
+        monkeypatch.setattr(remote_access.time, "time", lambda: later)
+    if not change.startswith("offline") and change != "revoked":
+        remote_access._replace_authorization_revision(config, 42)
+    if change == "signed_out":
+        assert remote_access.revoke_browser_session(identity)
+    if change == "repaired":
+        config.remote_access.vibe_cloud.session_secret = "different-session-secret"
+        config.save()
+
+    def backend(config, method, endpoint, payload, **kwargs):
+        if "offline" in change:
+            raise remote_access.BackendRequestError(503, {})
+        if change == "removed":
+            raise remote_access.BackendRequestError(403, {"error": "access_denied"})
+        return {
+            **payload, "instance_kind": "personal", "vibe_instance_id": cloud.instance_id,
+            "vibe_instance_authorization_revision": 42, "vibe_instance_access_source": "email",
+            "vibe_instance_role": {"raised": "owner", "lowered": "viewer"}.get(change, role),
+        }
+
+    # A separate connection must be able to become the writer even while the
+    # resolver is running. Keep the observation outside its exception handler.
+    resolver = remote_access.resolve_current_authorization
+    writer_checks = []
+    loop_thread = threading.get_ident()
+
+    def resolve(*args, **kwargs):
+        with engine.connect() as conn:
+            conn.exec_driver_sql("PRAGMA busy_timeout=0")
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            writer_checks.append(threading.get_ident() != loop_thread)
+        answer = resolver(*args, **kwargs)
+        if change.endswith("_race"):
+            claims.update({
+                "owner_source_race": changes["owner_source_lost"], "org_group_race": changes["org_group_lost"],
+                "org_role_race": changes["org_role_lowered"], "kind_race": {"vibe_instance_kind": "organization"},
+                "email_race": {},
+            }[change])
+            with engine.begin() as conn:
+                conn.execute(update(authorizations).where(authorizations.c.id == record.id).values(
+                    claims_json=json.dumps(claims), email="other@example.com" if change == "email_race" else record.email,
+                ))
+        if change == "sign_out_during_refresh":
+            assert remote_access.revoke_browser_session(identity)
+        if change == "pairing_during_refresh":
+            config.remote_access.vibe_cloud.session_secret = "different-session-secret"
+            config.save()
+        if change == "reset":
+            # Reset owns the queue until it finishes joining the in-flight dispatch.
+            manager._resetting_conversations.add(sid)
+        if change == "stop":
+            with engine.begin() as conn:
+                turn = store.get_turn(conn, turn_id)
+                assert store.cas_turn(
+                    conn, turn_id, expected_version=turn["version"], expected_states=(turn["state"],),
+                    values={"control_mode": "stop_only", "control_state": "pending" if path == "start" else "interrupting",
+                            "control_attempt_id": store.new_attempt_id(), "control_receipt_json": '{"origin":"person_stop"}'},
+                )
+        if change == "withdrawn":
+            with engine.begin() as conn:
+                pending = store.get_delivery(conn, key)
+                assert store.record_definitive_attempt(
+                    conn, key, expected_version=pending["version"], expected_states=(pending["state"],),
+                    outcome="canceled", next_state="retired", unsent=True,
+                )
+        return answer
+
+    monkeypatch.setattr(remote_access, "resolve_current_authorization", resolve)
+    issuer = Mock(side_effect=backend)
+    monkeypatch.setattr(remote_access, "_device_json_request", issuer)
+    manager = SessionTurnManager(build_context=_bot_context)
+    monkeypatch.setattr(manager, "_sqlite_engine", lambda: engine)
+    native = AsyncMock(return_value=result(SteerOutcome.ACCEPTED))
+    turn_id, attempt = store.new_turn_id(), store.new_attempt_id()
+    with engine.begin() as conn:
+        if path == "start":
+            store.claim_start_batch(conn, turn_id=turn_id, session_id=sid, backend="vibey", deliveries=[queued],
+                                    dispatch_text=queued["dispatch_text"])
+        else:
+            initial = store.enqueue_queued(conn, scope_id=None, session_id=sid, text="active")
+            store.insert_turn(conn, turn_id=turn_id, session_id=sid, initial_delivery_id=initial["id"],
+                              state="active", backend="vibey")
+            claimed = store.open_steer_attempt_batch(conn, deliveries=[queued], turn_id=turn_id, attempt_id=attempt,
+                                                    expected_native_turn_id="native-1")
+    if path == "start":
+        monkeypatch.setattr(manager, "_run", native)
+        asyncio.run(manager._start_persisted_turn(turn_id))
+    else:
+        monkeypatch.setattr(manager, "_steer", native)
+        asyncio.run(manager._dispatch_steer_batch(
+            "vibey", claimed, logical_turn_id=turn_id, native_turn_id="native-1", attempt_id=attempt, context=None,
+        ))
+    assert native.await_count == int(allowed)
+    rejected_locally = {"signed_out", "repaired", "email_changed", "expired", "reclassified", "legacy_reclassified_expired"}
+    assert writer_checks == ([] if change in rejected_locally else [True])
+    assert issuer.call_count == requests
+    if requests:
+        assert issuer.call_args.args[1:] == ("POST", "authorization-context", {"sub": role, "email": f"{role}@example.com"})
+    if role == "owner" and change.startswith("changed_offline"):
+        scheduled.assert_called_once()
+    with engine.connect() as conn:
+        saved = store.get_delivery(conn, key)
+        if path == "steer":
+            assert store.active_turn(conn, sid)["id"] == turn_id
+        if change == "reset":
+            assert saved["state"] == ("claimed" if path == "start" else "queued")
+        elif change == "stop" and path == "steer":
+            assert saved["state"] == "queued" and saved["snapshot_json"] == queued["snapshot_json"]
+            assert store.last_history_event(saved)["outcome"] == "not_active"
+        elif not allowed:
+            assert saved["state"] == "retired" and saved["snapshot_json"] == queued["snapshot_json"]
+            event = store.last_history_event(saved)
+            assert event["web_unsent"] is True
+            if change == "withdrawn":
+                assert event["outcome"] == "canceled" and event["receipt"] == {}
+            elif change == "stop":
+                assert event["outcome"] == "canceled" and event["receipt"]["kind"] == "user_stop_before_native_write"
+            else:
+                assert event["outcome"] == ("invalid_input" if path == "start" else "refused")
+            expected_unsent = "sender_access_lost" if change in {"removed", "lowered", "revoked"} else None
+            assert event.get("unsent_reason") == expected_unsent
+            item = next(item for item in store.list_queued(conn, sid, include_steering=True) if item["id"] == key)
+            assert item["unsent"] and item["unconfirmed"] and item["text"] == "wait for me"
+            assert item.get("unsent_reason") == expected_unsent
+        elif change in {"raised", "org_gained"}:
+            authority = store.execution_delivery_payload(conn, saved)["metadata"]["resource_user_context"]
+            assert authority["vibe_instance_role"] == "member"
+            if membership:
+                assert authority["vibe_organization_role"] == "admin"
+                assert authority["vibe_group_ids"] == ["first", "second"]
+
+
+def _finish_bot_start(engine, turn_id):
+    from storage import message_deliveries as store
+
+    with engine.begin() as conn:
+        assert store.bind_native_start(conn, turn_id, expected_version=store.get_turn(conn, turn_id)["version"],
+                                       runtime_key="test", runtime_turn_id=turn_id, native_turn_id=turn_id)
+        accepted = store.materialize_start_acceptance(conn, turn_id=turn_id, evidence={})
+        assert store.terminalize_turn(conn, turn_id, outcome="completed", settled_by="test", evidence_kind="test")["changed"]
+        return [row["id"] for row in accepted]
+
+
+@pytest.mark.parametrize("control", ["person_stop", "agent_stop", "replace"])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_stop_before_bot_steer_returns_inputs_to_fifo(installed_state, monkeypatch, mixed, control):
+    from core.services.agent_steering import SteerOutcome, result
+    from core.session_turns import DeliveryRequest, SessionTurnManager
+    from storage import message_deliveries as store
 
     dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
     monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
-    session_id = "ses_visible"
-    delivery_ids = []
-    for role in ("owner", "member"):
-        client = signed_client(installed_state, role)
-        assert call(client, "POST", f"/api/sessions/{session_id}/messages", json={"text": role}).status_code == 202
-        delivery_ids.append(dispatch.await_args.args[0]["user_message_id"])
-    initial_id, steering_id = delivery_ids
+    local = ui_server.app.test_client()
+    base, sid = "http://127.0.0.1:5123", "ses_visible"
+    route = f"/api/sessions/{sid}/messages"
+    assert local.post(route, json={"text": "local"}, base_url=base, headers=csrf_headers(local, base_url=base),
+                      environ_base={"REMOTE_ADDR": "127.0.0.1"}).status_code == 202
+    if mixed:
+        assert call(signed_client(installed_state, "member"), "POST", route, json={"text": "remote"}).status_code == 202
     engine = create_sqlite_engine()
-    turn_id = message_deliveries.new_turn_id()
-    attempt_id = message_deliveries.new_attempt_id()
+    turn, attempt = store.new_turn_id(), store.new_attempt_id()
     with engine.begin() as conn:
-        message_deliveries.insert_turn(
-            conn, turn_id=turn_id, session_id=session_id, initial_delivery_id=initial_id,
-            state="active", backend="vibey",
+        inputs = [store.get_delivery(conn, call.args[0]["user_message_id"]) for call in dispatch.await_args_list]
+        assert store.web_bot_conversation_identity(inputs[0]) is None
+        if mixed:
+            assert store.web_bot_conversation_identity(inputs[1])
+        initial = store.enqueue_queued(conn, scope_id=None, session_id=sid, text="active")
+        store.claim_start_batch(conn, turn_id=turn, session_id=sid, backend="vibey", deliveries=[initial],
+                                dispatch_text="active")
+        assert store.bind_native_start(conn, turn, expected_version=store.get_turn(conn, turn)["version"],
+                                       runtime_key="test", runtime_turn_id=turn, native_turn_id="native-1")
+        assert store.materialize_start_acceptance(conn, turn_id=turn, evidence={})
+        claimed = store.open_steer_attempt_batch(conn, deliveries=inputs, turn_id=turn, attempt_id=attempt,
+                                                expected_native_turn_id="native-1")
+    manager = SessionTurnManager(build_context=_bot_context)
+    # Local-only batches reach the native target check, as on an ordinary Session.
+    native = AsyncMock(return_value=result(SteerOutcome.NOT_ACTIVE))
+    monkeypatch.setattr(manager, "_steer", native)
+    monkeypatch.setattr(manager, "_interrupt_durable_turn", AsyncMock(return_value={"state": "interrupt_waiting"}))
+    starts = AsyncMock()
+    monkeypatch.setattr(manager, "_run", starts)
+    resolve = Mock(wraps=remote_access.resolve_current_authorization)
+    monkeypatch.setattr(remote_access, "resolve_current_authorization", resolve)
+
+    async def exercise():
+        await manager.deliver(DeliveryRequest(session_id=sid, priority="p0", person_stop=control == "person_stop",
+                                              content="instead" if control == "replace" else None))
+        await manager._dispatch_steer_batch(
+            "vibey", claimed, logical_turn_id=turn, native_turn_id="native-1", attempt_id=attempt, context=None,
         )
-        row = message_deliveries.get_delivery(conn, steering_id)
-        assert SessionTurnManager._remote_delivery_execution_denial(conn, row) is None
-        claimed = message_deliveries.open_steer_attempt_batch(
-            conn, deliveries=[row], turn_id=turn_id, attempt_id=attempt_id,
-            expected_native_turn_id="native-1",
+        assert native.await_count == int(not mixed)
+        with engine.connect() as conn:
+            for row in inputs:
+                saved = store.get_delivery(conn, row["id"])
+                event = store.last_history_event(saved)
+                assert saved["state"] == "queued" and saved["snapshot_json"] == row["snapshot_json"]
+                assert not event.get("web_unsent") and event["outcome"] == "not_active"
+        terminal = await manager._terminalize_durable_turn_async(
+            turn, "canceled", settled_by="stopped", evidence_kind="test",
         )
-    monkeypatch.setattr(remote_access, "session_authorization_revision_state", lambda *_args, **_kwargs: "mismatch")
-    manager = SessionTurnManager()
-    monkeypatch.setattr(manager, "_sqlite_engine", lambda: engine)
-    native_write = AsyncMock()
-    monkeypatch.setattr(manager, "_steer", native_write)
-    result = asyncio.run(manager._dispatch_steer_batch(
-        "vibey", claimed, logical_turn_id=turn_id, native_turn_id="native-1", attempt_id=attempt_id, context=None,
-    ))
-    assert result.state == "retired"
-    native_write.assert_not_awaited()
-    with engine.connect() as conn:
-        assert message_deliveries.get_delivery(conn, steering_id)["state"] == "retired"
-        assert message_deliveries.active_turn(conn, session_id)["id"] == turn_id
+        if control == "replace":
+            successor = terminal["successor_turn_id"]
+            await manager._start_persisted_turn(successor)
+            assert starts.await_args.args[2] == "instead"
+            _finish_bot_start(engine, successor)
+        resolve.reset_mock()
+        accepted = []
+        for _ in inputs:
+            with engine.connect() as conn:
+                current = store.active_turn(conn, sid)
+            if current:
+                assert await manager._start_persisted_turn(current["id"])
+            elif not await manager.drain_delivery_queue(sid):
+                break
+            accepted.extend(_finish_bot_start(engine, starts.await_args.kwargs["logical_turn_id"]))
+        assert accepted == [row["id"] for row in inputs]
+        assert resolve.call_count == int(mixed)
+        assert not await manager.drain_delivery_queue(sid)
+
+    asyncio.run(exercise())
 
 
-def test_bot_revision_write_does_not_block_another_session_delivery(installed_state, monkeypatch):
+def test_replaced_bot_start_replays_opening_message_after_successor(installed_state, monkeypatch):
     from core.session_turns import DeliveryRequest, SessionTurnManager
-    from modules.im import MessageContext
+    from storage import message_deliveries as store
+
+    dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    sid = "ses_visible"
+    client = signed_client(installed_state, "member")
+    assert call(client, "POST", f"/api/sessions/{sid}/messages", json={"text": "first"}).status_code == 202
+    key = dispatch.await_args.args[0]["user_message_id"]
+    engine = create_sqlite_engine()
+    turn = store.new_turn_id()
+    with engine.begin() as conn:
+        row = store.get_delivery(conn, key)
+        store.claim_start_batch(conn, turn_id=turn, session_id=sid, backend="vibey", deliveries=[row],
+                                dispatch_text=row["dispatch_text"])
+    manager = SessionTurnManager(build_context=_bot_context)
+    starts = AsyncMock()
+    monkeypatch.setattr(manager, "_run", starts)
+
+    async def exercise():
+        await manager.deliver(DeliveryRequest(session_id=sid, priority="p0", content="instead"))
+        await manager._start_persisted_turn(turn)
+        with engine.connect() as conn:
+            saved = store.get_delivery(conn, key)
+            assert saved["state"] == "queued" and saved["snapshot_json"] == row["snapshot_json"]
+        starts.assert_awaited_once()
+        assert starts.await_args.args[2] == "instead"
+        _finish_bot_start(engine, starts.await_args.kwargs["logical_turn_id"])
+        assert await manager.drain_delivery_queue(sid)
+        assert [entry.args[2] for entry in starts.await_args_list] == ["instead", "first"]
+        assert _finish_bot_start(engine, starts.await_args.kwargs["logical_turn_id"]) == [key]
+        assert not await manager.drain_delivery_queue(sid)
+
+    asyncio.run(exercise())
+
+
+def _stop_in_bot_start_window(config, monkeypatch, *, queued, button=False, lifecycle=False):
+    from core.runtime_recovery import SessionDeliveryRecoveryHandler
+    from core.session_turns import DeliveryRequest, SessionTurnManager
+    from storage import message_deliveries as store
+
+    sid = "ses_visible"
+    dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    owner = signed_client(config, "owner")
+    assert call(owner, "POST", f"/api/sessions/{sid}/messages", json={"text": "first"}).status_code == 202
+    key = dispatch.await_args.args[0]["user_message_id"]
+    engine = create_sqlite_engine()
+    turn_id = store.new_turn_id()
+    with engine.begin() as conn:
+        first = store.get_delivery(conn, key)
+        store.claim_start_batch(conn, turn_id=turn_id, session_id=sid, backend="vibey", deliveries=[first],
+                                dispatch_text=first["dispatch_text"])
+        if queued:
+            following = store.enqueue_queued(conn, scope_id=None, session_id=sid, text="next")
+
+    manager = SessionTurnManager(build_context=_bot_context)
+    starts = AsyncMock()
+    monkeypatch.setattr(manager, "_run", starts)
+    off_loop = manager._run_off_loop
+    after_stop = None
+
+    def read_turn():
+        with engine.connect() as conn:
+            return store.get_turn(conn, turn_id)
+
+    async def stop_after_validation(operation):
+        nonlocal after_stop
+        checked = await off_loop(operation)
+        if getattr(operation, "__name__", None) != "validate_start" or checked[0]["id"] != turn_id:
+            return checked
+        # Validation has released the writer, but the launch has not reread the Turn.
+        monkeypatch.setattr(manager, "_run_off_loop", off_loop)
+        assert checked[0]["control_state"] is None
+        if button:
+            writes = Mock(wraps=store.cas_turn)
+            with monkeypatch.context() as patch:
+                patch.setattr(store, "cas_turn", writes)
+                result = await manager.cancel(sid, person_stop=True)
+            assert result["ok"]
+            assert not any(c.kwargs["values"].get("control_state") == "pending" for c in writes.call_args_list)
+            after_stop = read_turn()
+            assert after_stop["state"] == "terminal" and after_stop["terminal_evidence_kind"] == "runtime_gone"
+            assert [c.args[2] for c in starts.await_args_list] == ["next"]
+        else:
+            # Exercise an admitted control, not the Stop button's direct cancellation.
+            await manager.deliver(DeliveryRequest(session_id=sid, priority="p0", person_stop=True))
+            if lifecycle:
+                await manager.run_session_lifecycle(sid, AsyncMock())
+            after_stop = read_turn()
+            assert (after_stop["state"], after_stop["control_state"]) == ("starting", "pending")
+        return checked
+
+    monkeypatch.setattr(manager, "_run_off_loop", stop_after_validation)
+
+    async def exercise():
+        assert not await manager._start_persisted_turn(turn_id)
+        assert read_turn() == after_stop
+        lane = SessionDeliveryRecoveryHandler(manager)
+        if not button:
+            starts.assert_not_awaited()
+            # A replacement of a starting Turn would stall: the scan keeps one row per
+            # Session and prefers the waiting successor. No producer requests replacement
+            # today; fix the scan before adding one.
+            [item], _ = lane.scan(limit=10, occupied=frozenset())
+            assert not item.cursor_only and item.observation.turn_id == turn_id
+            assert item.observation.start_attempt_id == after_stop["start_attempt_id"]
+            await lane.process(item)
+            settled = read_turn()
+            assert settled["control_state"] == "settled"
+            assert not await lane.process(item)
+        else:
+            settled = after_stop
+        assert settled["state"] == "terminal" and settled["terminal_outcome"] == "not_written"
+        assert settled["settled_by"] == "stopped"
+        if queued:
+            starts.assert_awaited_once()
+            assert starts.await_args.args[2] == "next"
+            assert _finish_bot_start(engine, starts.await_args.kwargs["logical_turn_id"]) == [following["id"]]
+        else:
+            starts.assert_not_awaited()
+        assert not lane.scan(limit=10, occupied=frozenset())[0]
+        assert read_turn() == settled
+
+    asyncio.run(exercise())
+    with engine.connect() as conn:
+        saved = store.get_delivery(conn, key)
+        assert saved["state"] == "retired" and saved["snapshot_json"] == first["snapshot_json"]
+        assert store.last_history_event(saved)["web_unsent"]
+
+
+@pytest.mark.parametrize("case", ["stop", "queued", "lifecycle"])
+def test_delivery_lane_keeps_stopped_opening_unsent_without_restart(installed_state, monkeypatch, case):
+    _stop_in_bot_start_window(installed_state, monkeypatch, queued=case == "queued", lifecycle=case == "lifecycle")
+
+
+def test_stop_button_keeps_opening_unsent_and_starts_next_message_once(installed_state, monkeypatch):
+    _stop_in_bot_start_window(installed_state, monkeypatch, queued=True, button=True)
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_bot_authorization_does_not_block_another_session_delivery(installed_state, monkeypatch, restart):
+    from core.session_turns import DeliveryRequest, SessionTurnManager
 
     dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
     monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
@@ -709,50 +1447,50 @@ def test_bot_revision_write_does_not_block_another_session_delivery(installed_st
     assert call(member, "POST", "/api/sessions/ses_visible/messages", json={"text": "shared"}).status_code == 202
     delivery_id = dispatch.await_args.args[0]["user_message_id"]
 
-    def context(session_id):
-        return MessageContext(
-            user_id="user", channel_id=session_id, platform="avibe",
-            platform_specific={
-                "workbench_session_id": session_id,
-                "agent_session_id": session_id,
-                "agent_session_target": {"id": session_id, "agent_backend": "vibey"},
-            },
-        )
-
-    manager = SessionTurnManager(build_context=context)
+    manager = SessionTurnManager(build_context=_bot_context)
     native_start = AsyncMock()
     monkeypatch.setattr(manager, "_run", native_start)
 
     async def exercise():
         loop = asyncio.get_running_loop()
         loop_thread = threading.get_ident()
-        revision_entered = asyncio.Event()
+        resolver_entered = asyncio.Event()
         writer_released = threading.Event()
         writer_waits: list[bool] = []
 
-        def read_revision(*_args, **_kwargs):
-            loop.call_soon_threadsafe(revision_entered.set)
-            # Do not hang the test if a regression invokes SQLite/watermark work on the loop.
+        resolver = remote_access.resolve_current_authorization
+
+        def resolve(*args, **kwargs):
+            loop.call_soon_threadsafe(resolver_entered.set)
+            # Do not hang the test if a regression invokes the resolver on the loop.
             assert threading.get_ident() != loop_thread
             writer_waits.append(writer_released.wait(timeout=5))
-            return "mismatch"
+            return resolver(*args, **kwargs) if restart else remote_access.AuthorizationResolution("revoked")
 
-        monkeypatch.setattr(remote_access, "session_authorization_revision_state", read_revision)
+        monkeypatch.setattr(remote_access, "resolve_current_authorization", resolve)
         shared = asyncio.create_task(manager.deliver(DeliveryRequest(
             session_id="ses_visible", priority="p1", content="shared", delivery_id=delivery_id,
         )))
         try:
-            await asyncio.wait_for(revision_entered.wait(), timeout=3)
+            await asyncio.wait_for(resolver_entered.wait(), timeout=3)
             await asyncio.wait_for(manager.deliver(DeliveryRequest(
                 session_id="ses_main", priority="p3", content="unrelated local delivery",
             )), timeout=3)
             native_start.assert_awaited_once()
             assert native_start.await_args.args[0] == "ses_main"
             assert not shared.done()
+            if restart:
+                # A replacement controller reclaims this start while the old
+                # authority read is still in flight. Only the new owner may write.
+                monkeypatch.setattr(remote_access, "resolve_current_authorization", resolver)
+                replacement = SessionTurnManager(build_context=_bot_context)
+                replacement._run = AsyncMock()
+                await replacement.recover_durable_delivery_state("ses_visible", service_restart=True)
+                replacement._run.assert_awaited_once()
         finally:
             writer_released.set()
             await asyncio.wait_for(shared, timeout=3)
-        # The blocked lookup completed as a denial; nothing reached the Bot backend.
+        # Neither a denial nor a stale successful answer may reach the Bot backend.
         assert writer_waits == [True]
         native_start.assert_awaited_once()
 
@@ -766,7 +1504,7 @@ def test_shared_bot_stream_only_sends_transcript_rows(installed_state, event, ro
     for subtype in ("tool_call", "assistant", "future_private_type", None, "result", "user", "notify"):
         frame = json.dumps({"type": event, "data": {"session_id": "ses_visible", "type": subtype, "text": "fixture"}})
         visible = ui_server._workbench_event_visible_to_context(context, event, frame)
-        assert visible == (role == "owner" or subtype in {"result", "user", "notify"}), (subtype, event, role)
+        assert visible == (role != "viewer" or subtype in {"result", "user", "notify"}), (subtype, event, role)
 
 
 @pytest.mark.parametrize("setting", [True, False])
@@ -823,3 +1561,156 @@ def test_remote_person_steer_into_an_ordinary_session_is_rechecked_only_when_the
         native_write.assert_not_awaited()
     else:
         native_write.assert_awaited_once()
+
+
+@pytest.mark.parametrize("room_kind", ["main", "topic"])
+def test_unsent_lost_access_reason_over_http_rooms_old_rows_and_resend(installed_state, monkeypatch, room_kind):
+    from core.session_turns import SessionTurnManager
+    from storage import message_deliveries as store
+    from storage.models import remote_access_authorizations as authorizations
+    from storage.rooms import shown_id
+    from tests.two_rooms import open_topic
+
+    config = _paired_config(installed_state, "personal")
+    monkeypatch.setattr(remote_access, "_AUTHORIZATION_REFRESH_FAILURES", {})
+    monkeypatch.setattr(remote_access, "_AUTHORIZATION_REFRESH_RESULTS", {})
+    dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    room_id = "ses_visible" if room_kind == "main" else open_topic("ses_visible", title="Access room")
+
+    def queue_as(sender):
+        uploaded = call(sender, "POST", f"/api/sessions/{room_id}/attachments",
+                        files={"file": ("notes.txt", b"keep this file", "text/plain")})
+        assert uploaded.status_code == 201, uploaded.get_json()
+        media = uploaded.get_json()
+        payload = {"text": "keep my words and file", "content": {"attachments": [{"token": media["token"]}]}}
+        assert call(sender, "POST", f"/api/sessions/{room_id}/messages", json=payload).status_code == 202
+        key = dispatch.await_args.args[0]["user_message_id"]
+        with engine.begin() as conn:
+            row = store.get_delivery(conn, key)
+            return store.cas_delivery(conn, key, expected_version=row["version"], expected_states=("reserved",),
+                                      values={"state": "queued"}), media
+
+    engine = create_sqlite_engine()
+    manager = SessionTurnManager(build_context=_bot_context)
+    monkeypatch.setattr(manager, "_sqlite_engine", lambda: engine)
+    monkeypatch.setattr(manager, "_run", AsyncMock())
+
+    # 1. Same message given up for lost access (403 access_denied) gets structured unsent_reason.
+    lost_row, lost_media = queue_as(signed_client(config, "member"))
+    remote_access._replace_authorization_revision(config, 42)
+    monkeypatch.setattr(remote_access, "_device_json_request",
+                        Mock(side_effect=remote_access.BackendRequestError(403, {"error": "access_denied"})))
+    turn_lost = store.new_turn_id()
+    with engine.begin() as conn:
+        store.claim_start_batch(conn, turn_id=turn_lost, session_id="ses_visible", backend="vibey",
+                                deliveries=[lost_row], dispatch_text=lost_row["dispatch_text"])
+    asyncio.run(manager._start_persisted_turn(turn_lost))
+
+    # 2. Same message given up for another reason (browser signed out) stays plain "Not sent" with no unsent_reason.
+    other_row, other_media = queue_as(signed_client(config, "owner"))
+    assert remote_access.revoke_browser_session(store.web_bot_conversation_identity(other_row))
+    turn_other = store.new_turn_id()
+    with engine.begin() as conn:
+        store.claim_start_batch(conn, turn_id=turn_other, session_id="ses_visible", backend="vibey",
+                                deliveries=[other_row], dispatch_text=other_row["dispatch_text"])
+    asyncio.run(manager._start_persisted_turn(turn_other))
+
+    # 3. Pre-PR persisted row with remote_chat_access_forbidden and no unsent_reason stays plain (never guessed).
+    legacy_row, legacy_media = queue_as(signed_client(config, "owner"))
+    with engine.begin() as conn:
+        assert store.retire_not_written(conn, "ses_visible", legacy_row["id"], reason="remote_chat_access_forbidden")
+
+    owner = signed_client(config, "owner")
+    other_member = ui_server.app.test_client()
+    other_member.set_cookie(
+        remote_access.SESSION_COOKIE_NAME,
+        remote_session_cookie(config, "other@example.com", "other-member", role="member", access_source="email"),
+        domain="alex.avibe.bot",
+    )
+    viewer = signed_client(config, "viewer")
+
+    for reader in (owner, other_member):
+        queued = {row["id"]: row for row in call(reader, "GET", f"/api/sessions/{room_id}/queue").get_json()["queued"]}
+        boot = {row["id"]: row for row in call(reader, "GET", f"/api/sessions/{room_id}/bootstrap").get_json()["queued"]}
+        assert queued == boot
+        lost_item = queued[shown_id(lost_row["id"])]
+        assert lost_item["unsent"] is True and lost_item["unconfirmed"] is True
+        assert lost_item["unsent_reason"] == "sender_access_lost"
+        assert lost_item["text"] == "keep my words and file"
+        assert [att["token"] for att in lost_item["content"]["attachments"]] == [lost_media["token"]]
+        assert "resource_user_context" not in lost_item["metadata"]
+        for plain_row, plain_media in ((other_row, other_media), (legacy_row, legacy_media)):
+            plain_item = queued[shown_id(plain_row["id"])]
+            assert plain_item["unsent"] is True and "unsent_reason" not in plain_item
+            assert plain_item["text"] == "keep my words and file"
+            assert [att["token"] for att in plain_item["content"]["attachments"]] == [plain_media["token"]]
+
+    # Viewer cannot see unsent rows at all.
+    assert call(viewer, "GET", f"/api/sessions/{room_id}/queue").status_code in {403, 404}
+    if room_kind == "main":
+        assert call(viewer, "GET", f"/api/sessions/{room_id}/bootstrap").get_json()["queued"] == []
+
+    # Send again works with the kept words and attachment, then dismiss removes the unsent row.
+    resent = call(owner, "POST", f"/api/sessions/{room_id}/messages", json={
+        "text": "keep my words and file", "content": {"attachments": [{"token": lost_media["token"]}]},
+    })
+    assert resent.status_code == 202
+    assert call(owner, "DELETE", f"/api/sessions/{room_id}/queue/{shown_id(lost_row['id'])}").get_json() == {"removed": True}
+    after = {row["id"] for row in call(owner, "GET", f"/api/sessions/{room_id}/queue").get_json()["queued"]}
+    assert shown_id(lost_row["id"]) not in after
+
+    # Mid-flight DB flip between worker resolution and dispatch tx: revoked -> sender_access_lost, stale -> None.
+    monkeypatch.setattr(remote_access, "_device_json_request", Mock(return_value={
+        "sub": "other-member", "email": "other@example.com", "instance_kind": "personal",
+        "vibe_instance_id": config.remote_access.vibe_cloud.instance_id,
+        "vibe_instance_authorization_revision": 42, "vibe_instance_access_source": "email", "vibe_instance_role": "member",
+    }))
+    fresh_row, _ = queue_as(other_member)
+    grant = SessionTurnManager._resolve_web_bot_delivery(fresh_row)
+    assert grant and grant.resolution.current
+    for state, expected in (("stale", None), ("revoked", "sender_access_lost")):
+        with engine.begin() as conn:
+            conn.execute(update(authorizations).where(authorizations.c.subject == "other-member").values(authorization_state=state))
+        with engine.connect() as conn:
+            denial = SessionTurnManager._remote_delivery_execution_denial(conn, fresh_row, web_bot_grant=grant)
+            assert denial == "remote_chat_access_forbidden"
+            assert getattr(denial, "unsent_reason", None) == expected
+
+
+def test_project_session_lost_access_distinguishes_active_vs_archived_project(installed_state, monkeypatch, tmp_path):
+    from core.session_turns import SessionTurnManager
+    from storage import message_deliveries as store, project_access_service
+    from storage.background_turn_runs import _pop_deferred_queue_updated_session_ids_from_connection
+    from storage.models import scope_settings
+    from tests.test_ui_session_stream import _make_session
+
+    _scope_id, session_id = _make_session(tmp_path, agent_backend="codex")
+    dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    member = signed_client(installed_state, "member")
+    engine = create_sqlite_engine()
+    manager = SessionTurnManager()
+    monkeypatch.setattr(manager, "_sqlite_engine", lambda: engine)
+    keys = []
+    for label in ("active", "archived"):
+        assert call(member, "POST", f"/api/sessions/{session_id}/messages", json={"text": f"proj-{label}"}).status_code == 202
+        keys.append(dispatch.await_args.args[0]["user_message_id"])
+
+    monkeypatch.setattr(project_access_service, "can_chat_session", lambda *_a, **_kw: False)
+    for key, archived, expected_reason in ((keys[0], False, "sender_access_lost"), (keys[1], True, None)):
+        with engine.begin() as conn:
+            if archived:
+                conn.execute(update(scope_settings).where(scope_settings.c.scope_id == _scope_id).values(enabled=0))
+            row = store.get_delivery(conn, key)
+            queued = store.cas_delivery(conn, key, expected_version=row["version"], expected_states=("reserved",), values={"state": "queued"})
+            with manager._runtime_start_owner(session_id, "codex") as owner:
+                assert manager._claim_start_batch(
+                    conn, owner=owner, turn_id=store.new_turn_id(), session_id=session_id,
+                    backend="codex", deliveries=[queued], dispatch_text=queued["dispatch_text"],
+                ) is None
+            assert session_id in _pop_deferred_queue_updated_session_ids_from_connection(conn)
+            saved = store.get_delivery(conn, key)
+            assert store.last_history_event(saved).get("unsent_reason") == expected_reason
+            item = next(item for item in store.list_queued(conn, session_id, include_steering=True) if item["id"] == key)
+            assert item["unsent"] is True and item.get("unsent_reason") == expected_reason

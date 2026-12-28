@@ -51,6 +51,14 @@ consumer's requirements, and the Model Hub lane lands the change in both places.
    `TurnProvenance.served`, beside its `source_id`. An `api` different from the frontend protocol means the gateway
    converted. The agent records `provider`, `api`, `model` as the message `origin` (C-1); `source` is not part of it. The header value is at most 4096 bytes; a hop whose origin cannot be represented within that limit is
    refused before invocation with a controlled local error (no model call, no header). Identifiers are never truncated.
+   For an official Responses endpoint with a declared reasoning shape, the gateway separately sends
+   `x-avibe-responses-reasoning: part` or `parts`. The decoder follows this verified serving hop, not the
+   launch hop; the launch declaration controls only the outgoing request. Absence means no plaintext replay.
+   Undeclared Sources (including relays under vendor names) may return `reasoning_text` as an object or
+   an array. On HTTP and native continuation, keep those thoughts distinct from the assistant's answer
+   and omit them from subsequent inputs, including full retries. Summaries and encrypted items retain
+   their own handling. A relay that requires exact thought replay can still refuse a tool continuation;
+   this does not change protocol selection.
 5. **Conversion stays a fallback.** The agent speaks the primary hop's protocol. When failover reaches a hop with
    another protocol, the gateway converts (degraded, not broken) and the served-hop report says so.
 6. **No opaque payload crosses origins at failover.** The agent builds the request for the primary hop's origin, so it
@@ -64,6 +72,12 @@ consumer's requirements, and the Model Hub lane lands the change in both places.
    for the fresh hop, whose identity drops the old payloads. A Gemini `functionCall` part whose signature is removed
    gets Google's documented stand-in `skip_thought_signature_validator` instead, since Gemini 3+ refuses a
    current-turn call without one (`../vibey-gemini-native.md`).
+   For Vibey Chat → Chat on official DeepSeek and Kimi keys, finalize history per admitted attempt, not at launch.
+   Replace another account's nonempty `reasoning_content` with one space, even on plain rows or with no effort
+   selected, so a retry does not open a new gap. Strip other foreign Chat reasoning fields. Both vendors think
+   by default: unless explicitly disabled, fill missing or blank `reasoning_content` on assistant tool-call rows
+   with the same space, even without `reasoning_effort`.
+   Keep genuine same-origin reasoning. Never write the stand-in to the transcript or to a later retry's input.
    The identity stays in memory: it is never in the served-hop report or persisted provenance. Known limit:
    the next request targets the primary origin again, so payloads returned by a fallback origin are not replayed if a
    later request fails over to that same fallback; a provider that then rejects the call surfaces as a provider error.

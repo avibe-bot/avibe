@@ -47,6 +47,9 @@ ReclaimMode = Literal["delete", "pause"]
 #: workdir / agent / model forward instead of resetting to scope defaults.
 SESSION_SETTINGS_SNAPSHOT_KEY = "session_settings_snapshot"
 
+#: The one Bot removal allowed to resume a paused definition.
+BOT_PAUSE = "_avibe_bot_pause"
+
 #: Compare-and-set marker stamped when Agent rename/archive rewrites a
 #: definition's direct or snapshotted Agent reference.
 DEFINITION_AGENT_BINDING_REVISION_KEY = "_avibe_agent_binding_revision"
@@ -134,6 +137,10 @@ def retire_session_delivery_owners(
         cancel_agent_runs_for_retired_deliveries_in_connection,
     )
 
+    from config.json_time import utc_now
+    from storage.agent_mailbox import archive_mailbox
+
+    archive_mailbox(conn, session_id, utc_now())
     retired = delivery_store.retire_for_archive(conn, session_id)
     canceled_run_ids = cancel_agent_runs_for_retired_deliveries_in_connection(
         conn,
@@ -370,7 +377,7 @@ def reclaim_bound_definitions(
         values: dict[str, Any] = {"updated_at": now}
         counters: list[str] = []
         metadata = _json_object(row["metadata_json"])
-        metadata_changed = False
+        metadata_changed = metadata.pop(BOT_PAUSE, None) is not None
         if snapshot is not None:
             metadata[SESSION_SETTINGS_SNAPSHOT_KEY] = snapshot
             metadata_changed = True

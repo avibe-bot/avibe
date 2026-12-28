@@ -119,6 +119,12 @@ def _style(value):
             id="short-narration-is-activity-only",
         ),
         pytest.param(
+            _input("assistant", platform="avibe", level="unfinished", narration_body="short", hidden=lambda: False,
+                   progress_style=_style("verbose")),
+            _decision(transcript=True, muted=True, im=ImDelivery.LOG),
+            id="a-short-answer-that-broke-off-keeps-a-copy",
+        ),
+        pytest.param(
             _input("assistant", platform="avibe", level="process", hidden=lambda: False,
                    progress_style=_style("verbose")),
             _decision(im=ImDelivery.LOG),

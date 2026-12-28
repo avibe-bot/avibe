@@ -116,7 +116,7 @@ async def test_switched_session_turn_releases_stale_runtime_and_carries_the_hand
     assert "Rewriting the flag parser now" in handoff
     rendered = request.input_metadata.render("next step", SimpleNamespace(include_time_info=False))
     assert rendered.startswith("[Avibe handoff]")
-    assert rendered.endswith("[Alex<U1>]\nnext step")
+    assert rendered.endswith("from \"Alex\" <U1>]\nnext step")
 
 
 @pytest.mark.anyio

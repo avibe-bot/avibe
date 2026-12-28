@@ -80,14 +80,14 @@
         },
         {
           "file": "patches/0007-windows-desktop-control.patch",
-          "sha256": "ffb70c3420affaf4779f7fb9191836d9de066b274d9a07ed03fc97040397280d"
+          "sha256": "2bc7299fc1c90ba8d8fe2eda405e9dbc1fbd29fc64cefa11805b3ed5c63c2b46"
         }
       ],
       "desktop_control_profile": {
         "policy": "desktop-control/policy-windows.yaml",
         "policy_sha256": "113a1996592166b82a0a99c7fde5a38d8373784a5a4e81fec8beea828ad51fb6",
         "tool_snapshot": "desktop-control/tools-windows-v0.31.0.json",
-        "tool_snapshot_sha256": "7cf9ea69d36b3a84bac83d903e0451e87076bcf9f99c7b3b53fcf0073f5b521f"
+        "tool_snapshot_sha256": "692c31dc71f6763b88085f4f7ffbc94d10f729ce21874536732f455d8bbb53de"
       }
     },
     "source": {

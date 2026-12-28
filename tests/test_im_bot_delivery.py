@@ -118,6 +118,21 @@ def accept_start(manager):
 
 
 @pytest.mark.asyncio
+async def test_telegram_cut_emoji_reaches_the_turn_and_steer_once(app):
+    """MESSAGE-DELIVERY-341: a retry with the same Telegram id cannot repeat the words."""
+    manager = app.session_turns
+    await send(app, text="one\ud83d\ude00 two\ud83d")
+    _, _, text = accept_start(manager)
+    assert text.endswith("one😀 two�")
+    await send(app, text="one😀 two�")
+    assert manager._run.await_count == 1
+    manager._steer.assert_not_called()
+    await send(app, number=8, text="three\ude00 four")
+    manager._steer.assert_awaited_once()
+    assert manager._steer.await_args.args[1].text.endswith("three� four")
+
+
+@pytest.mark.asyncio
 async def test_forum_and_dm_join_one_home_then_refusal_queues_with_native_receipts(app, store):
     """TELEGRAM-TOPIC-001: no automatic topic, and a DM's chat id isn't its user id."""
     patch(DM, routing={"bot_handle": "main"})
@@ -126,7 +141,7 @@ async def test_forum_and_dm_join_one_home_then_refusal_queues_with_native_receip
     turn, execution, text = accept_start(manager)
     meta = await app.message_handler.prepare_input_metadata(execution, human=False)
     assert meta.render(text, app.config).startswith(
-        '[Harness: IM telegram room=telegram::channel::chat::thread::1 channel="Forum" message=7 sender="Pat"<pat> role=member]'
+        '[Harness: IM telegram room=telegram::channel::chat::thread::1 channel="Forum" message=7 sender="Pat"<pat> role=member, 20'
     )
     async with bot_im_indicators(app, execution):
         await send(app)  # duplicate after acceptance

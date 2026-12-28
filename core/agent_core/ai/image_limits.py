@@ -13,6 +13,7 @@ animation is fitted as its first frame, which is what the providers read of it, 
 
 Downscaled non-JPEG/non-WebP images and static within-limit PNGs at or above ``LOSSLESS_WEBP_MIN_BYTES`` are encoded
 as lossless WebP when that meaningfully shrinks the payload, keeping pixel output identical while cutting request size.
+Static RGB JPEGs can use WebP quality 80 at the same displayed size when it saves at least 10% over the JPEG.
 Results are kept in memory, keyed by the original bytes, so a Session does not pay for encoding on every request.
 Encoding runs one at a time, so memory peaks do not multiply across concurrent Sessions.
 """
@@ -23,6 +24,7 @@ import base64
 import hashlib
 import io
 import threading
+import time
 from collections import OrderedDict
 from typing import NamedTuple, Optional
 
@@ -57,7 +59,7 @@ class LoadedImage(NamedTuple):
     note: Optional[str] = None
 
 
-def fit_image(raw: bytes, mime_type: str) -> LoadedImage:
+def fit_image(raw: bytes, mime_type: str, jpeg_deadline: float | None = None) -> LoadedImage:
     """``raw`` as a request sends it. Blocking: call it off the event loop."""
 
     try:
@@ -69,6 +71,8 @@ def fit_image(raw: bytes, mime_type: str) -> LoadedImage:
     with image:
         width, height = image.size
         if width <= MAX_IMAGE_SIDE and height <= MAX_IMAGE_SIDE:
+            if mime_type == "image/jpeg" and len(raw) >= 32 * 1024 and _rgb_jpeg(image):
+                return _fit_jpeg(image, raw, jpeg_deadline)
             if not _can_optimize_png(image, raw, mime_type):
                 return LoadedImage(_base64(raw), mime_type)
             key = hashlib.sha256(raw).digest()
@@ -92,7 +96,7 @@ def fit_image(raw: bytes, mime_type: str) -> LoadedImage:
             if fitted is not None:
                 return fitted
             try:
-                fitted = _downscale(image)
+                fitted = _downscale(image, jpeg_deadline)
             except _IMAGE_DECODE_ERRORS:
                 fitted = None  # an image that does not decode cannot be sent at its size either: it is left out
             if fitted is None:
@@ -101,19 +105,53 @@ def fit_image(raw: bytes, mime_type: str) -> LoadedImage:
     return fitted
 
 
-def _can_optimize_png(image: Image.Image, raw: bytes, mime_type: str) -> bool:
+def png_upload(raw: bytes) -> tuple[bytes, str | None] | None:
+    """Optional model-only rendition before the first send. Never replace fit_image's replay result."""
+    if len(raw) < LOSSLESS_WEBP_MIN_BYTES:
+        return None
+    try:
+        # Reading EXIF can decode the PNG. Keep that within the same peak-memory bound as fit_image.
+        with _DOWNSCALE_LOCK, Image.open(io.BytesIO(raw)) as source:
+            if not _can_optimize_png(source, raw, "image/png", model_copy=True):
+                return None
+            if source.getexif().get(ExifTags.Base.Orientation) not in (None, 1):
+                return None
+        baseline = fit_image(raw, "image/png")
+        if baseline.data is None:
+            return None
+        # Use exactly the pixels the existing provider fit chose, including its resize and alpha handling.
+        with _DOWNSCALE_LOCK:
+            fitted = base64.b64decode(baseline.data)
+            with Image.open(io.BytesIO(fitted)) as image:
+                mode = "RGBA" if image.has_transparency_data else "RGB"
+                with image.convert(mode) as pixels:
+                    out = io.BytesIO()
+                    pixels.save(out, "WEBP", quality=90, method=4, exact=True, icc_profile=_icc_profile(image) or b"")
+        data = out.getvalue()
+        if len(data) <= len(fitted) * 9 // 10:
+            return data, baseline.note
+    except (*_IMAGE_DECODE_ERRORS, KeyError):
+        pass
+    return None
+
+
+def _can_optimize_png(image: Image.Image, raw: bytes, mime_type: str, *, model_copy: bool = False) -> bool:
     if mime_type != "image/png" or image.format != "PNG":
         return False
     if len(raw) < LOSSLESS_WEBP_MIN_BYTES:
-        return False
-    if _png_bit_depth(raw) == 16:
         return False
     if getattr(image, "n_frames", 1) > 1:
         return False
     if image.mode not in _LOSSLESS_WEBP_MODES:
         return False
     width, height = image.size
-    return width * height <= MAX_DECODE_PIXELS
+    if width * height > MAX_DECODE_PIXELS:
+        return False
+    if _png_bit_depth(raw) == 16:
+        # Some desktop screenshots are opaque RGBA16. Only a new lossy model copy may use
+        # their 8-bit display pixels. Never claim a lossless fit for them or change old replay.
+        return model_copy and image.mode == "RGBA" and image.getextrema()[3] == (255, 255)
+    return True
 
 
 def _png_bit_depth(raw: bytes) -> Optional[int]:
@@ -141,6 +179,43 @@ def _optimize_png(image: Image.Image, raw: bytes) -> tuple[bool, Optional[Loaded
     if len(webp_bytes) <= int(len(raw) * _LOSSLESS_WEBP_MAX_RATIO):
         return True, LoadedImage(_base64(webp_bytes), "image/webp")
     return True, None
+
+
+def _rgb_jpeg(image: Image.Image) -> bool:
+    return image.format == "JPEG" and image.mode == "RGB" and getattr(image, "n_frames", 1) == 1
+
+
+def _fit_jpeg(image: Image.Image, raw: bytes, deadline: float | None) -> LoadedImage:
+    key = hashlib.sha256(raw).digest()
+    hit, fitted = _DOWNSCALES.lookup(key)
+    if not hit:
+        wait = max(0.0, deadline - time.monotonic()) if deadline is not None else -1
+        if not _DOWNSCALE_LOCK.acquire(timeout=wait):
+            # A waiting request can commit passthrough even while the encoder is running.
+            fitted = _DOWNSCALES.put(key, None)
+        else:
+            try:
+                hit, fitted = _DOWNSCALES.lookup(key)
+                if not hit:
+                    data = _jpeg_webp(image, raw, deadline)
+                    fitted = _DOWNSCALES.put(key, LoadedImage(_base64(data), "image/webp") if data else None)
+            finally:
+                _DOWNSCALE_LOCK.release()
+    return fitted or LoadedImage(_base64(raw), "image/jpeg")
+
+
+def _jpeg_webp(image: Image.Image, baseline: bytes, deadline: float | None) -> Optional[bytes]:
+    if deadline is not None and time.monotonic() >= deadline:
+        return None
+    try:
+        if image.getexif().get(ExifTags.Base.Orientation) not in (None, 1):
+            return None
+        out = io.BytesIO()
+        image.save(out, "WEBP", quality=80, method=0, icc_profile=_icc_profile(image) or b"")
+        data = out.getvalue()
+        return data if len(data) <= len(baseline) * 9 // 10 else None
+    except (*_IMAGE_DECODE_ERRORS, KeyError):
+        return None
 
 
 def _icc_profile(image: Image.Image) -> Optional[bytes]:
@@ -176,14 +251,14 @@ def _encode_lossless_webp(image: Image.Image, *, icc_profile: Optional[bytes] = 
             converted.close()
 
 
-def _downscale(image: Image.Image) -> Optional[LoadedImage]:
-    """``image`` upright and within ``MAX_IMAGE_SIDE``, or ``None`` when it is over ``MAX_DECODE_PIXELS``. A JPEG (a
-    camera's MPO is one too) or WebP stays one; anything else becomes lossless WebP when smaller than PNG, else PNG.
+def _downscale(image: Image.Image, jpeg_deadline: float | None = None) -> Optional[LoadedImage]:
+    """Fit upright within ``MAX_IMAGE_SIDE``; return ``None`` above the safe decode limit.
 
     The image is reduced before anything else holds a full-size copy: a JPEG decodes at a reduced scale (``draft``),
     and orientation is applied to the reduced image in place."""
 
     source_format, frames = image.format, getattr(image, "n_frames", 1)
+    try_webp = _rgb_jpeg(image)
     icc_profile = _icc_profile(image)
     width, height = image.size
     image.draft(None, (MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
@@ -201,6 +276,8 @@ def _downscale(image: Image.Image) -> Optional[LoadedImage]:
         out = io.BytesIO()
         image.save(out, "JPEG", quality=_LOSSY_QUALITY)
         encoded, mime_type = out.getvalue(), "image/jpeg"
+        if try_webp and (candidate := _jpeg_webp(image, encoded, jpeg_deadline)):
+            encoded, mime_type = candidate, "image/webp"
     elif source_format == "WEBP":
         out = io.BytesIO()
         image.save(out, "WEBP", quality=_LOSSY_QUALITY)
@@ -259,18 +336,19 @@ class _Downscales:
         _, value = self.lookup(key)
         return value
 
-    def put(self, key: bytes, value: Optional[LoadedImage]) -> None:
+    def put(self, key: bytes, value: Optional[LoadedImage]) -> Optional[LoadedImage]:
         size = _entry_size(value)
-        if size > self._budget:
-            return
         with self._lock:
             if key in self._items:
-                return
+                return self._items[key]
+            if size > self._budget:
+                return value
             self._items[key] = value
             self._size += size
             while self._size > self._budget:
                 _, evicted = self._items.popitem(last=False)
                 self._size -= _entry_size(evicted)
+            return value
 
 
 def _entry_size(value: Optional[LoadedImage]) -> int:

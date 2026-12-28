@@ -43,6 +43,11 @@ CALLER_CONTEXT_ENV_NAMES = frozenset(
     }
 )
 
+#: Per-call speaking token injected into a live marked partner shell; stripped on
+#: independent spawns / service restart, but intentionally excluded from
+#: ``CALLER_CONTEXT_ENV_NAMES`` so older services never reject unknown caller_env keys.
+AVIBE_SPEECH_CALL_ENV = "AVIBE_SPEECH_CALL"
+
 _RESOURCE_USER_CONTEXT_METADATA_KEY = "resource_user_context"
 
 
@@ -128,6 +133,12 @@ class CallerContext:
             return self
         return replace(self, run_id=None, source=None, turn_id=None, user_id=None, message_id=None)
 
+    @property
+    def is_a_definitions_command(self) -> bool:
+        """The own command of a Watch or a Task (``background_command_env``), never the shell of a Turn that one of them woke:
+        that one names its platform, and its backend where the Session has one."""
+        return self.source in ("watch", "scheduled_task") and not self.platform and not self.backend
+
     def to_env(self) -> dict[str, str]:
         env = {AVIBE_SESSION_ID_ENV: self.session_id}
         if self.run_id:
@@ -161,13 +172,7 @@ class CallerContext:
         return env
 
     def to_metadata(self) -> dict[str, str]:
-        """The ``created_by.caller`` shape persisted with a definition.
-
-        The origin key NAMES are load-bearing: ``core/scheduled_tasks.py``'s failure
-        ladder has always read ``caller["session_key"]`` / ``caller["scope_id"]``
-        (rung 3) and ``caller["platform"]`` / ``caller["user_id"]`` (rung 4, the owner
-        DM) — fields nothing had ever written, so both rungs were dormant. Writing
-        them under any other name would leave them dormant.
+        """Shared caller metadata. Definitions omit the Turn starter's identity and message.
         """
 
         metadata = {"session_id": self.session_id}
@@ -279,7 +284,7 @@ def environment_without_caller_context(env: Optional[Mapping[str, str]] = None) 
     source = os.environ if env is None else env
     return {
         key: value for key, value in source.items()
-        if key not in CALLER_CONTEXT_ENV_NAMES and key != "AVIBE_DESKTOP_SHELL"
+        if key not in CALLER_CONTEXT_ENV_NAMES and key not in {"AVIBE_DESKTOP_SHELL", AVIBE_SPEECH_CALL_ENV}
     }
 
 
@@ -330,25 +335,20 @@ def _scope_id_from_session_key(session_key: str) -> Optional[str]:
     return "::".join(parts[:3])
 
 
-def _harness_resource_context(
-    source: str, platform: str, user_id: str, message_metadata: object,
-) -> Optional[dict[str, Any]]:
+def _harness_resource_context(message_metadata: object) -> Optional[dict[str, Any]]:
     """Recover durable remote authority for synthetic Harness turns.
 
-    Avibe Harness authors are synthetic (normally ``scheduled``), so matching
-    ``message.user_id`` cannot identify the Workbench editor who created the
-    definition.  Only the persisted resource snapshot is an authority source;
+    Harness authors are synthetic (``scheduled``, a definition, a mark on a
+    Show Page, a retry), so matching ``message.user_id`` cannot identify the
+    Workbench editor behind them.  Only the persisted resource snapshot is an
+    authority source, whichever chat the work goes to, and only who came from
+    afar has one (a person writing in a chat app has none): every entry drops the
+    key from what it is given (``metadata_with_resource_user_context``);
     malformed snapshots become an anonymous remote caller and are rejected by
     the existing ACL checks rather than falling back to local Owner authority.
     """
 
-    if (
-        platform != "avibe"
-        or user_id != "scheduled"
-        or not isinstance(message_metadata, Mapping)
-    ):
-        return None
-    if _RESOURCE_USER_CONTEXT_METADATA_KEY not in message_metadata:
+    if not isinstance(message_metadata, Mapping) or _RESOURCE_USER_CONTEXT_METADATA_KEY not in message_metadata:
         return None
     snapshot = message_metadata.get(_RESOURCE_USER_CONTEXT_METADATA_KEY)
     if not isinstance(snapshot, Mapping):
@@ -538,9 +538,8 @@ def caller_context_from_platform_payload(
             if subject and authorization_user_id == f"remote:{subject}":
                 resource_user_context = dict(raw_resource_context)
 
-    harness_resource_context = _harness_resource_context(
-        source, platform, user_id, message_metadata
-    )
+    # A person of the page is named, and his snapshot had to name him too.
+    harness_resource_context = None if is_remote else _harness_resource_context(message_metadata)
     if harness_resource_context is not None:
         # Keep ``is_remote`` true even for an invalid snapshot.  An empty remote
         # context fails closed in resource ACLs; treating it as local would grant
@@ -589,4 +588,10 @@ def caller_env_for_platform_payload(
         return {}
     if session_stable_only:
         context = context.session_stable()
-    return context.to_env()
+    env = context.to_env()
+    if (payload or {}).get("speaks_by_send") is True and context.backend != "vibey":
+        # Vibey gives each command its own. Elsewhere a command speaks in the Turn its Session has running.
+        from core.speech_route import TURN
+
+        env[AVIBE_SPEECH_CALL_ENV] = TURN
+    return env

@@ -898,7 +898,7 @@ vibe agent models --backend opencode --provider deepseek
 ### `vibe agent run`
 
 ```bash
-vibe agent run (--session-id <session_id> | --fork-session <session_id> | --fork-self)? (--message <文本> | --message-file <文件>) [options]
+vibe agent run (--fork-session <session_id> | --fork-self)? (--message <文本> | --message-file <文件>) [options]
 ```
 
 由正在运行的服务执行，见[由服务执行的变更](CLI_ZH.md#由服务执行的变更)。
@@ -906,8 +906,6 @@ vibe agent run (--session-id <session_id> | --fork-session <session_id> | --fork
 重要参数：
 
 - `--agent`
-- `--session-id`
-- `--queue`
 - `--fork-session`
 - `--fork-self`
 - `--same-scope`
@@ -917,47 +915,33 @@ vibe agent run (--session-id <session_id> | --fork-session <session_id> | --fork
 - `--reasoning-effort`
 - `--title`
 - `--close-after`
-- `--no-reply`
-- `--callback`、`--callback-session-id`、`--no-callback`（已弃用，不改变行为）
-- `--sync`
 - `--message`
 - `--message-file <文件|->`（`-` 读取 stdin）
 
-不传 `--session-id` 也不 fork 时，run 会为 `--agent` 新建一个 Session。它默认在
+不 fork 时，run 会为 `--agent` 新建一个 Session。它默认在
 后台运行，适合 sub-agent 调用；`--visible` 让它面向用户，`--same-scope` 或
 `--scope-id` 决定它的位置。
 
-Run 默认异步：命令会队列化 Run，立即输出一个带 `id` 和 `session_id` 的 `run`
-对象。输入会告诉接收方如何主动汇报；如果它处理消息后没有写回，且已空闲、没有待办工作，
-Avibe 会向发送方发一条带最后回复的已读回执。失败、取消或中断仍会立即通知调用方。
-只有终端需要等待完成时才使用 `--sync`。
+命令把 Run 放进队列，输出一个带 `id` 和 `session_id` 的 `run` 对象后立即返回。结果是新
+Session 写给发送方的一条消息；没能启动、失败、取消或中断的 Run 会立即通知调用方。欠着
+回答、又什么都不再做的 Session 会向发送方点名一次，怎样才算见
+[`vibe agent run`](CLI_ZH.md#vibe-agent-run)。
 
-信息告知可在已有 `--session-id` 或 `--bot` 消息上加 `--no-reply`：它不创建委派或回执，
-不会重新激活已有委派，但会关闭已有的反向委派，并告诉接收方无需回复。它不能与 `--sync` 或
-新建/fork Session 一起使用。
-三个 callback 参数仍然接受，但不改变行为，stderr 输出一行弃用说明；旧的待发送
-callback 兑现一次。
+`--bot` 和 `--session-id` 是旧写法，现在是 `vibe send`。到 3.2.16 为止话仍然会这样送到，
+两边都会看到现在该用的命令。`--sync` 和 `--wait-timeout` 会被拒绝；`--callback`、
+`--callback-session-id` 和 `--no-callback` 不起作用。见
+[`vibe agent run`](CLI_ZH.md#vibe-agent-run)。
 
-`--close-after` 适用于新建或 fork 的 Session。Run 结束后它会释放该 Agent
-runtime，同时保留 Session、transcript 和 Run 记录；不能和现有的
-`--session-id` 一起使用。
-
-对于现有 `--session-id`，默认投递是 P1：新消息会 steering 进活动 native Turn，
-Session 空闲时立即启动；明确拒绝后，同一个 Delivery 才回退到 P3。它只针对这条新消息，
-不会提升更早的排队工作。`--queue` 会直接选择 P3。
-`vibe session send-now --session-id <id>` 是无内容 P1 操作，只提升现有的精确 FIFO
-队头，不新增消息。Controller 消费请求后，`vibe runs show <run-id>` 会显示持久化的
-`metadata.delivery_outcome`。
+`--close-after` 会在 Run 结束后释放新 Session 的 Agent runtime，同时保留 Session、
+transcript 和 Run 记录。
 
 `--fork-session <session_id>` 会基于源 Session 的 native backend 上下文创建一个新的
 Agent Session，适合在保留上下文的同时做分支调查或委派工作，而不修改源 Session。
 fork 会保持源 Session 的 backend；只有 backend 不变时，`--agent`、`--model`
 和 `--reasoning-effort` 才能覆盖 fork 后 Session 的 Agent、模型或推理强度。
-不要把 `--fork-session` 和 `--session-id` 混用。
 
 `--model` 和 `--reasoning-effort` 可以为这次运行创建的任何新 Session（空白新
-Session 或 fork）设置模型，该 Session 会沿用它。与
-`--session-id` 一起使用会被拒绝（`model_override_with_existing_session`）。新 Session
+Session 或 fork）设置模型，该 Session 会沿用它。新 Session
 实际运行的组合（覆盖值加上它原本沿用的默认值）会被检查：Vibey 的 Model Hub 菜单不提供
 的模型或推理强度，或菜单无法加载时，会被拒绝（`session_model_unavailable`）；claude
 和 codex 的未知值只给出警告。`vibe agent models <agent>` 会列出可用的值。
@@ -1008,7 +992,7 @@ vibe
 vibe status
 vibe doctor
 vibe task list --global
-vibe agent run --session-id sesk8m4q2p7x --message-file - <<'MSG_END'
+vibe send sesk8m4q2p7x <<'MSG_END'
 Share the latest build summary.
 MSG_END
 ```

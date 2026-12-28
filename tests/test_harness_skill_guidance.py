@@ -87,8 +87,13 @@ def test_harness_guidance_examples_parse_against_the_real_cli() -> None:
 
     dispatches = re.findall(r"`(vibe agent run [^`\n]+)`", harness_skill)
     assert any("--title" in example for example in dispatches)
+    roster = _read("core/prompts/harness-agents.md")
+    taught = "\n".join([roster, harness_skill, *(path.read_text() for path in _use_avibe_references())])
+    messages = re.findall(r"`(vibe (?:send|inbox|outbox)\b[^`\n]*)`", taught)
+    assert "vibe send sesabc1234567 <<'MSG_END'" in messages
+    messages = [re.sub(r"<[^<>]+>", "1", re.sub(r"\s*<<'MSG_END'$", "", example)) for example in messages if example != "vibe send"]
     parser = cli.build_parser()
-    for example in examples + dispatches:
+    for example in examples + dispatches + messages:
         argv = shlex.split(re.sub(r"\s*<<'MSG_END'$", "", example))[1:]  # the heredoc text is not an argument
         try:
             parser.parse_args(argv)
@@ -127,7 +132,7 @@ def test_avibe_skills_do_not_reintroduce_legacy_harness_guidance() -> None:
     for path in (
         "skills/use-avibe/SKILL.md",
         "skills/use-avibe-harness/SKILL.md",
-        "skills/choose-model/SKILL.md",
+        "skills/delegate-work/SKILL.md",
         "skills/background-watch-hook/SKILL.md",
         *(path.relative_to(ROOT).as_posix() for path in _use_avibe_references()),
     ):
@@ -168,8 +173,8 @@ def test_use_avibe_harness_owns_the_extracted_harness_protocol() -> None:
     assert "### Mental model" in body
     assert "### Choosing the shape" in body
     assert "Watch waiter contract" in body
-    assert "`--queue` waits for the running Turn instead" in body
-    assert "`vibe agent run --bot <bot> --message-file - <<'MSG_END'`" in body
+    assert "`--when next` lets that Turn finish first" in body
+    assert "`vibe send sesabc1234567 <<'MSG_END'`" in body
     assert "`vibe who set - <<'MSG_END'`" in body
     assert "Use `--at` only for real clock constraints" in body
     assert "hand off on completion, or use a `Watch`" in body
@@ -294,8 +299,8 @@ def test_agent_prompt_audit_examples_parse_against_the_real_cli() -> None:
             raise AssertionError(f"agent-prompt-audit teaches an unparseable command: {example!r}") from exc
 
 
-def test_guidance_teaches_receipts_and_no_reply_not_successful_callbacks() -> None:
-    """bots.md D4 (2026-11-09): explicit reports and receipts replace successful callbacks."""
+def test_guidance_teaches_letters_and_no_reply_not_results_carried_back() -> None:
+    """bots.md D4, changed 2026-12-28: a result is a letter; no callback, no receipt with the last reply, no waiting inline."""
     stale = (
         "return through callbacks",
         "callbacks return to this conversation by default",
@@ -303,6 +308,8 @@ def test_guidance_teaches_receipts_and_no_reply_not_successful_callbacks() -> No
         "is sent back to this conversation",
         "only with `--callback`",
         "callback policy",
+        "read receipt",
+        "已读回执",
         "callback 策略",
     )
     paths = [
@@ -320,7 +327,7 @@ def test_guidance_teaches_receipts_and_no_reply_not_successful_callbacks() -> No
     assert "--callback" not in roster and "--no-callback" not in roster
     for path in ("core/prompts/harness-agents.md", "skills/use-avibe-harness/SKILL.md"):
         body = _read(path)
-        assert "read receipt" in body and "--no-reply" in body
+        assert "--no-reply" in body
 
 
 def test_built_in_shell_examples_single_quote_free_text() -> None:

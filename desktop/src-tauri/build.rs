@@ -132,6 +132,7 @@ fn main() {
         "desktop_update_skip",
         "desktop_update_prereleases_set",
         "desktop_update_auto_update_set",
+        "desktop_update_rollback_dismiss",
         "pet_settings",
         "pet_set_enabled",
         "pet_set_shortcut",

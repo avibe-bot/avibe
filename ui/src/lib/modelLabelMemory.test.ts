@@ -6,7 +6,7 @@
 // list — which may start OpenCode — is never read for a label.
 
 import { createElement, type ReactNode } from 'react';
-import { renderHook, waitFor } from '@testing-library/react';
+import { act, renderHook, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const api = {
@@ -49,6 +49,21 @@ describe('remembered model labels', () => {
     expect(result.current).toBe('Opus 5.5');
     expect(api.readModelHubAgentCatalogForModelPicker).not.toHaveBeenCalled();
     expect(api.claudeModels).not.toHaveBeenCalled();
+  });
+
+  it('wakes no reader when the same names are answered again', async () => {
+    const { rememberModelLabels, useRememberedModelLabels } = await freshMemory();
+    rememberModelLabels('vibey', { m1: 'One', m2: 'Two' });
+    let draws = 0;
+    const { result } = renderHook(() => { draws += 1; return useRememberedModelLabels('vibey', ['m1']); });
+    const before = draws;
+    act(() => rememberModelLabels('vibey', { m2: 'Two', m1: 'One' }));
+    expect(draws).toBe(before);
+    // Fewer names, or another one, is news.
+    act(() => rememberModelLabels('vibey', { m1: 'One' }));
+    expect(result.current).toEqual({ m1: 'One' });
+    act(() => rememberModelLabels('vibey', { m1: 'First' }));
+    expect(result.current).toEqual({ m1: 'First' });
   });
 
   it('reads a backend once per load on a miss, then names every model of it', async () => {
@@ -289,5 +304,22 @@ describe('remembered effort menus', () => {
     await Promise.resolve();
     expect(passive.result.current).toBeUndefined();
     expect(api.readModelHubAgentCatalogForModelPicker).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps a remembered fast-tier answer intact when Model Hub returns null', async () => {
+    const { rememberFastModels, refreshFastModels, useRememberedFastModel, useFastModelsKnown } = await freshMemory();
+    rememberFastModels('vibey', { offered: ['claude-opus-5-5'], unconfirmed: [] });
+    api.readModelHubAgentCatalogForModelPicker.mockResolvedValueOnce(null);
+
+    const state = renderHook(() => useRememberedFastModel('vibey', 'claude-opus-5-5', false));
+    const known = renderHook(() => useFastModelsKnown('vibey'));
+    expect(state.result.current).toBe('offered');
+    expect(known.result.current).toBe(true);
+
+    refreshFastModels(api as never, 'vibey');
+    await waitFor(() => expect(api.readModelHubAgentCatalogForModelPicker).toHaveBeenCalledWith('vibey'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(state.result.current).toBe('offered');
+    expect(known.result.current).toBe(true);
   });
 });

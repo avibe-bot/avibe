@@ -487,7 +487,7 @@ def test_permissions_026_every_cli_command_declares_a_role_floor():
     assert set(cli._CLI_COMMAND_FLOORS) - reachable == set()
     # These namespaces are themselves runnable without selecting a leaf. `device` is one: its own words are the
     # phone-device leaves, and the Owner floor on the bare path is the optional LAN voice device's.
-    assert set(cli._CLI_COMMAND_FLOORS) & (reachable - commands) == {(), ("device",), ("remote",), ("who",)}
+    assert set(cli._CLI_COMMAND_FLOORS) & (reachable - commands) == {(), ("device",), ("remote",), ("topic",), ("who",)}
 
 
 @pytest.mark.parametrize("role", ["member", "viewer"])
@@ -727,7 +727,7 @@ def test_permissions_026_a_stale_snapshot_cannot_reach_a_command_that_forwards_i
 
     try:
         before = counts()
-        argv = ["agent", "run", "--message", "hi", "--no-callback"]
+        argv = ["agent", "run", "--message", "hi"]
         assert invoke(argv, caller=caller) == 1
         payload = _refusal(capsys)
         assert payload["code"] == "instance_access_forbidden"
@@ -778,15 +778,18 @@ _CREATE_AGENT = ["agent", "create", "probe", "--backend", "codex"]
         ("owner", ["vault", "key", "export"], ("vault", "key", "export"), True),
         ("viewer", ["remote", "direct", "status"], ("remote", "direct", "status"), False),
         ("member", ["remote", "direct", "status"], ("remote", "direct", "status"), True),
-        ("member", ["remote", "direct", "on"], ("remote", "direct", "on"), False),
-        ("member", ["remote", "direct", "off"], ("remote", "direct", "off"), False),
+        ("viewer", ["remote", "direct", "on"], ("remote", "direct", "on"), False),
+        ("viewer", ["remote", "direct", "off"], ("remote", "direct", "off"), False),
+        ("member", ["remote", "direct", "on"], ("remote", "direct", "on"), True),
+        ("member", ["remote", "direct", "off"], ("remote", "direct", "off"), True),
         ("owner", ["remote", "direct", "on"], ("remote", "direct", "on"), True),
         ("owner", ["remote", "direct", "off"], ("remote", "direct", "off"), True),
         ("viewer", ["computer", "observe", "session"], ("computer", "observe", "session"), False),
         ("member", ["computer", "observe", "session"], ("computer", "observe", "session"), True),
         ("viewer", ["computer", "cursor", "theme"], ("computer", "cursor", "theme"), False),
         ("member", ["computer", "cursor", "theme"], ("computer", "cursor", "theme"), True),
-        ("member", ["remote", "direct", "install"], ("remote", "direct", "install"), False),
+        ("viewer", ["remote", "direct", "install"], ("remote", "direct", "install"), False),
+        ("member", ["remote", "direct", "install"], ("remote", "direct", "install"), True),
         ("owner", ["remote", "direct", "install", "--offline"], ("remote", "direct", "install"), True),
     ],
 )
@@ -1000,7 +1003,7 @@ def test_permissions_026_internal_activation_entry_points_stay_owner_work(
     [
         ("viewer", ["mcp", "--help"], "member"),
         ("viewer", ["mcp", "--unknown-option"], "member"),
-        ("member", ["mcp", "server", "--remove", "extra"], "owner"),
+        ("viewer", ["mcp", "server", "--remove", "extra"], "member"),
     ],
 )
 def test_permissions_026_raw_mcp_admission_precedes_help_and_usage(invoke, capsys, role, argv, floor):

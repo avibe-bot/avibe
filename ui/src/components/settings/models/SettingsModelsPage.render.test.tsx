@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { I18nextProvider } from 'react-i18next';
 import { Link, MemoryRouter, useLocation } from 'react-router-dom';
@@ -531,12 +531,11 @@ describe('SettingsModelsPage surface branches', () => {
     }
   });
 
-  // The three addresses a row of 智能 opens.
+  // The addresses 智能 and a balance page open here.
   it.each([
-    ['balance=bal_1', 'dialog', /^中转站$|^Relay$/],
-    ['balance=bal_gone', null, null],
-    ['tab=quota&account=src_retained', 'tab', /^Subscription quota$|^订阅额度$/],
-  ] as const)('MH-BALANCE-009: ?%s opens what it names once that is known, and leaves the address', async (query, role, name) => {
+    ['tab=quota&account=src_retained', /^Subscription quota$|^订阅额度$/],
+    ['tab=usage', /^Usage$|^用量$/],
+  ] as const)('MH-BALANCE-009: ?%s opens what it names, and leaves the address', async (query, name) => {
     vi.spyOn(modelsApi, 'listSources').mockResolvedValue([retainedSource]);
     vi.spyOn(modelsApi, 'listAgents').mockResolvedValue([takeoverAgent]);
     vi.spyOn(modelsApi, 'getRuntimeStatus').mockResolvedValue(runtime);
@@ -551,18 +550,7 @@ describe('SettingsModelsPage surface branches', () => {
     });
     const scrolled = vi.fn();
     Element.prototype.scrollIntoView = function scrollIntoView(this: Element) { scrolled(this.getAttribute('data-quota-source')); };
-    const balance = vi.spyOn(modelsApi, 'getBalance').mockResolvedValue({
-      refresh_interval_seconds: 300, unsupported: [],
-      accounts: [{
-        id: 'bal_1', kind: 'relay', host: 'relay.example.com', display_name: null, state: 'ok', error_key: null,
-        fetched_at: '2026-12-24T12:00:00Z', balances: [],
-        sources: [{
-          source_id: 'src_retained', display_name: 'Retained source', vendor: 'openai', state: 'ok', error_key: null,
-          fetched_at: '2026-12-24T12:00:00Z', basis: 'plan', limits: [], expires_at: null, expiry_known: false,
-          currency: 'USD', today_spend: 1, month_spend: 2,
-        }],
-      }],
-    });
+    const balance = vi.spyOn(modelsApi, 'getBalance');
     const LocationProbe = () => {
       const location = useLocation();
       return <output data-testid="location">{`${location.pathname}${location.search}`}</output>;
@@ -578,45 +566,10 @@ describe('SettingsModelsPage surface branches', () => {
       </ToastProvider>,
     );
     await waitFor(() => expect(screen.getByTestId('location').textContent).toBe('/settings/models'));
-    if (role === 'tab') {
-      expect((await screen.findByRole('tab', { name })).getAttribute('aria-selected')).toBe('true');
-      await waitFor(() => expect(scrolled).toHaveBeenCalledWith('src_retained'));
-      expect(balance).not.toHaveBeenCalled();
-    } else if (role === 'dialog') {
-      const dialog = await screen.findByRole('dialog', { name });
-      // A source on the relay opens its own detail in the relay's place.
-      await userEvent.click(within(dialog).getByRole('button', { name: /Retained source/ }));
-      expect(await screen.findByRole('dialog', { name: retainedSource.display_name })).toBeTruthy();
-      expect(screen.queryByRole('dialog', { name })).toBeNull();
-    } else {
-      expect(screen.queryByRole('dialog')).toBeNull();
-    }
-  });
-
-  it('a key\'s detail that takes the place of another one is read for at once', async () => {
-    const other: Source = { ...retainedSource, id: 'src_other', display_name: 'Other source' };
-    vi.spyOn(modelsApi, 'listSources').mockResolvedValue([retainedSource, other]);
-    vi.spyOn(modelsApi, 'listAgents').mockResolvedValue([takeoverAgent]);
-    vi.spyOn(modelsApi, 'getRuntimeStatus').mockResolvedValue(runtime);
-    vi.spyOn(modelsApi, 'listEvents').mockResolvedValue([]);
-    vi.spyOn(modelsApi, 'getAgentSources').mockResolvedValue(takeoverAgent);
-    const balance = vi.spyOn(modelsApi, 'getBalance').mockResolvedValue({ refresh_interval_seconds: 300, accounts: [], unsupported: [] });
-    render(
-      <ToastProvider>
-        <I18nextProvider i18n={i18n}>
-          <MemoryRouter initialEntries={['/settings/models?source=src_retained']}>
-            <SettingsModelsRoute />
-            <Link to="/settings/models?source=src_other">to the other</Link>
-          </MemoryRouter>
-        </I18nextProvider>
-      </ToastProvider>,
-    );
-    await screen.findByRole('dialog', { name: retainedSource.display_name });
-    await waitFor(() => expect(balance).toHaveBeenCalledTimes(1));
-    // The open dialog takes the pointer away from the page, not the address.
-    fireEvent.click(screen.getByText('to the other'));
-    await screen.findByRole('dialog', { name: 'Other source' });
-    await waitFor(() => expect(balance).toHaveBeenCalledTimes(2));
+    expect((await screen.findByRole('tab', { name })).getAttribute('aria-selected')).toBe('true');
+    if (query.includes('account=')) await waitFor(() => expect(scrolled).toHaveBeenCalledWith('src_retained'));
+    // This page shows no balance, so it asks no provider for one.
+    expect(balance).not.toHaveBeenCalled();
   });
 
   it.each([['from another tab', true], ['on the open tab', false]])('an account address %s waits for a quota read newer than itself', async (_where, leaves) => {

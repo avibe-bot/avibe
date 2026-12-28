@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 
 import type { WorkbenchProject } from '@/context/ApiContext';
 import { InstanceAuthorizationContext } from '@/context/InstanceAuthorizationContext';
@@ -25,6 +25,9 @@ import type { TopicGroup, TopicPlace, TopicRowData, TopicUnread } from '@/lib/to
 import { ProjectsPage } from '../ProjectsPage';
 import { TopicsPlacePage } from './TopicsPlacePage';
 
+vi.mock('@/context/useUnsavedChangesActionGuard', () => ({
+  useUnsavedChangesActionGuard: () => () => ({ runNavigation: (go: () => void) => go() }),
+}));
 vi.mock('@/context/WorkbenchInboxContext', () => ({
   useWorkbenchInbox: () => ({ unreadBySession: {} }),
 }));
@@ -37,7 +40,6 @@ vi.mock('../useSessionActions', () => ({ useSessionActions: () => ({ actions: []
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, opts?: Record<string, unknown>) => {
-      if (key === 'topics.all') return `All ${opts?.count}`;
       if (key === 'topics.unreadCount') return `${opts?.count} unread`;
       return key;
     },
@@ -256,7 +258,7 @@ describe('TopicsHome, TopicGroup, and TopicsPlacePage', () => {
               <TopicUnreadContext.Provider value={unread}>
                 <MemoryRouter initialEntries={['/projects']}>
                   <Routes>
-                    <Route path="/projects" element={<ProjectsPage />} />
+                    <Route path="/projects" element={<><ProjectsPage /><Link to={`/topics/${PROJ_A.id}`}>kept address</Link></>} />
                     <Route path="/topics/:place" element={<TopicsPlacePage />} />
                     <Route path="/chat/:sessionId" element={<div data-testid="chat-view" />} />
                   </Routes>
@@ -271,16 +273,14 @@ describe('TopicsHome, TopicGroup, and TopicsPlacePage', () => {
       expect(document.querySelector('[data-topic-root]')).toBeNull();
       expect(screen.getByText('topics.title')).toBeTruthy();
 
-      // Open Project Cedar: NO unread number on header; 8 rows shown; All 14 carries beyond(5).
+      // Open Project Cedar: NO unread number on header; 8 rows shown; no number at their end.
       const cedarCard = document.querySelector(`[data-topic-group="${PROJ_A.id}"]`) as HTMLElement;
       const cedarHeader = within(cedarCard).getByRole('button', { expanded: true });
       expect(cedarHeader.querySelector('[data-unread-count]')).toBeNull();
       // Folder drag icon keeps pointer events so `.project-drag-icon` grab cursor stays active.
       expect(cedarHeader.querySelector('.project-drag-icon')?.getAttribute('class')).not.toContain('pointer-events-none');
       expect(cedarCard.querySelectorAll('[data-topic]').length).toBe(8);
-      const cedarAllLink = cedarCard.querySelector('[data-topics-all]') as HTMLAnchorElement;
-      expect(cedarAllLink.textContent).toContain('All 14');
-      expect(cedarAllLink.querySelector('[data-unread-count]')?.textContent).toBe('5');
+      expect(within(cedarCard).getByRole('button', { name: 'projects.loadMore' }).textContent).toBe('projects.loadMore');
 
       // Closed Project Birch: carries total(5) on header; NOTHING stands below it (even though cached rows exist).
       const birchCard = document.querySelector(`[data-topic-group="${PROJ_B.id}"]`) as HTMLElement;
@@ -288,10 +288,10 @@ describe('TopicsHome, TopicGroup, and TopicsPlacePage', () => {
       expect(birchHeader.querySelector('[data-unread-count]')?.textContent).toBe('5');
       expect(birchCard.querySelectorAll('[data-topic]').length).toBe(0);
 
-      // User scrolls down, then taps 「All 14」 -> navigates to /topics/proj_cedar and preserves scroll memory.
+      // Nothing in the list leads to a place's own page any more; its address still opens it.
       scroller.scrollTop = 240;
       fireEvent.scroll(scroller);
-      fireEvent.click(cedarAllLink);
+      fireEvent.click(screen.getByText('kept address'));
       forgetMobileProjectsListUnlessPreserved(`/topics/${PROJ_A.id}`);
       expect(readMobileProjectsListSnapshot().scrollTop).toBe(240);
 
@@ -710,5 +710,81 @@ describe('TopicsHome, TopicGroup, and TopicsPlacePage', () => {
       </InstanceAuthorizationContext.Provider>,
     );
     expect(screen.queryByText('projects.empty')).toBeNull();
+  });
+
+  it('passes #app-shell-scroll as TopicsPlacePage IntersectionObserver root only while the shell scrolls, else null', () => {
+    const actions = makeActions();
+    const observedOptions: IntersectionObserverInit[] = [];
+    const OrigIO = window.IntersectionObserver;
+    class FakeIO {
+      constructor(_cb: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        observedOptions.push(options ?? {});
+      }
+      observe() {}
+      disconnect() {}
+    }
+    window.IntersectionObserver = FakeIO as unknown as typeof IntersectionObserver;
+
+    const shell = document.createElement('main');
+    shell.id = 'app-shell-scroll';
+    document.body.appendChild(shell);
+
+    const mountPlace = () =>
+      render(
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            topicList: true,
+          }}
+        >
+          <WorkbenchProjectsActionsContext.Provider value={actions}>
+            <TopicListContext.Provider
+              value={{
+                projects: [PROJ_A],
+                projectsLoaded: true,
+                projectsError: null,
+                group: () => ({
+                  rows: [makeTopic('c1', PROJ_A.id, 1)],
+                  total: 40,
+                  hasMore: true,
+                  loading: false,
+                  loadingMore: false,
+                  error: false,
+                }),
+                isOpen: () => false,
+                toggle: vi.fn(),
+                loadMore: vi.fn(),
+                reload: vi.fn(),
+                move: vi.fn().mockResolvedValue('moved'),
+              }}
+            >
+              <MemoryRouter initialEntries={[`/topics/${PROJ_A.id}`]}>
+                <Routes>
+                  <Route path="/topics/:place" element={<TopicsPlacePage />} />
+                </Routes>
+              </MemoryRouter>
+            </TopicListContext.Provider>
+          </WorkbenchProjectsActionsContext.Provider>
+        </InstanceAuthorizationContext.Provider>,
+      );
+
+    try {
+      shell.style.overflowY = 'visible';
+      const desktop = mountPlace();
+      expect(observedOptions.at(-1)).toEqual({ root: null, rootMargin: '200px 0px' });
+      desktop.unmount();
+
+      observedOptions.length = 0;
+      shell.style.overflowY = 'auto';
+      const phone = mountPlace();
+      expect(observedOptions.at(-1)).toEqual({ root: shell, rootMargin: '200px 0px' });
+      phone.unmount();
+    } finally {
+      shell.remove();
+      window.IntersectionObserver = OrigIO;
+    }
   });
 });

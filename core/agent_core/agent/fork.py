@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Awaitable, Callable, Literal, Mapping, Optional, Sequence
 
+from core.agent_core.agent.checkpoint_work import Freeze, Step
 from core.agent_core.agent.scratch import ScratchRoot, valid_name
 from core.agent_core.ai.provider import ModelCapabilities
 from core.agent_core.harness.context import MEMO_FILE, MIND_FILE
@@ -116,6 +117,7 @@ class PolicyGate:
             else set()
         )
         self.open = True
+        self.written: set[str] = set()
 
     def decide(self, call: ToolCallBlock) -> Decision:
         """The table on ``call``'s arguments (the budget is the pipeline's first check, not this)."""
@@ -161,7 +163,27 @@ class PolicyGate:
     def run(self, call: ToolCallBlock, name: str) -> ToolResult:
         """An authorized scratch ``write`` or ``edit``, relative to the root's descriptor."""
         assert self._root is not None
-        return self._root.write(name, call.arguments) if call.name == "write" else self._root.edit(name, call.arguments)
+        result = self._root.write(name, call.arguments) if call.name == "write" else self._root.edit(name, call.arguments)
+        if not result.is_error:
+            self.written.add(name)
+        return result
+
+    def stage_writes(self) -> None:
+        if self._root is not None:
+            self._root.staging = True
+
+    def publish_step(self) -> None:
+        if self._root is not None:
+            self._root.publish_step()
+
+    def read_own_write(self, call: ToolCallBlock) -> None:
+        # The caller passes a private copy for execution. The transcript keeps the real name.
+        if call.name != "read" or self._root is None or not self._root.staged:
+            return
+        name = self._scratch_name(call)
+        if name and name in self._root.staged:
+            path = resolve_to_cwd(call.arguments["path"], self._cwd)
+            call.arguments["path"] = os.path.join(os.path.dirname(path), self._root.staged[name])
 
     def close(self) -> None:
         if self._root is not None:
@@ -247,6 +269,8 @@ class SideTurn:
     skip_units: int = 0
     #: Conversation route and window to which a length retry or cooldown applies.
     length_key: Optional[str] = None
+    freeze: Freeze | None = None
+    resume: Step | None = None
 
     def __post_init__(self) -> None:
         expected = _DETAILS.get(self.purpose)

@@ -152,9 +152,14 @@ def check_browser_writer(db, decision, *, scope, live=True):
 @contextmanager
 def browser_operation_writer(*, decision, scope, account=True):
     """The one writer entry for browser operations, apart from offline settlement."""
+    from contextlib import nullcontext
+    from config.v2_config import config_file_locked
     from storage.device_channel_registry import settings_writer
+    from vibe.system_secrets import remote_config_lock
 
-    with settings_writer() as db:
+    with (
+        remote_config_lock(release_config=True) if account and not config_file_locked() else nullcontext()
+    ), settings_writer() as db:
         if account:
             check_browser_writer(db, decision, scope=scope)
         yield db
@@ -165,13 +170,17 @@ def start_browser_controller() -> ControllerLifetime | None:
     generation = browser_account_loaded_generation()
     if not isinstance(generation, str):
         return None
-    from config.v2_config import config_file_lock
-    from storage import browser_channel_lifecycle as lifecycle
+    from storage import browser_channel_lifecycle as lifecycle, browser_publication
+    from vibe.system_secrets import remote_config_lock as config_file_lock
     from storage.device_channel_registry import settings_writer
 
-    with config_file_lock(), settings_writer() as db:
-        decision = capture_browser_decision(generation=generation, db=db)
-        return lifecycle.start_controller(db, decision)
+    with browser_publication.registration_lock(), config_file_lock():
+        with settings_writer() as db:
+            decision = capture_browser_decision(generation=generation, db=db)
+            lifetime, reservation = lifecycle.start_controller(db, decision)
+        if reservation is not None:
+            browser_publication.finalize(reservation)
+        return lifetime
 
 
 def stop_browser_controller(lifetime: ControllerLifetime) -> None:

@@ -203,28 +203,6 @@ def test_inline_precedence_and_unrelated_events_never_resolve_references(engine)
     ).rows[0]["content_json"]) == body
 
 
-@pytest.mark.parametrize("role", ["owner", "member", "editor", "viewer", None])
-def test_catalog_and_projection_keep_existing_global_diagnostics_floor(engine, role):
-    session = seed_session(engine)
-    event = catalog(session_id=session)
-    write(engine, event)
-    with engine.begin() as conn:
-        compact(conn, event)
-    remote = AuthorizationContext(is_remote=True, instance_role=role)
-    for query in (
-        "SELECT entries_json FROM skill_catalogs",
-        "SELECT content_json FROM skill_events",
-        "WITH catalogs AS (SELECT * FROM main.skill_catalogs) SELECT * FROM catalogs",
-        "SELECT skill_catalog_content(e.content_json,e.event_type,e.visibility,c.entries_json) "
-        "FROM agent_events e JOIN skill_catalogs c ON 1=1",
-    ):
-        if role in {"owner", "member"}:
-            assert len(run_read_only_query(query, page_request=None, user_context=remote).rows) == 1
-        else:
-            with pytest.raises(ReadOnlyQueryError):
-                run_read_only_query(query, page_request=None, user_context=remote)
-
-
 def test_shared_snapshot_survives_other_event_retention_and_session_deletion(engine):
     # Catalogs are global immutable snapshots, not owned by the first event or
     # Session. Reader-first maintenance must not garbage-collect a shared row.

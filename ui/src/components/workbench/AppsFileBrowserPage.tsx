@@ -1,3 +1,4 @@
+import { isAuthorizationRefusal } from '../../lib/apiClient/authRefusal';
 import { isNativeAppWindow } from '../../lib/desktopShell';
 import { useAppLaunch } from '../../apps/useAppLaunch';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -25,6 +26,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { selectNothingWhileHeld } from '../../lib/fingerHold';
 import { isDesktopViewport, useIsDesktop } from '../../lib/useIsDesktop';
 import { useMountOnOpen } from '../../lib/useMountOnOpen';
 import { useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
@@ -142,7 +144,23 @@ const LONG_PRESS_MOVE_PX = 8;
 // /api/files/*. ui/design: apps/file-browser/*.
 export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: string; params?: Record<string, unknown> }> = ({ windowed = false, params: launchParams }) => {
   const location = useLocation();
-  const params = useMemo(() => launchParams ?? (!windowed && location.state && typeof location.state === 'object' ? { ...location.state, launchRequestId: location.key } : undefined), [launchParams, location.key, location.state, windowed]);
+  const queryPath = useMemo(() => {
+    if (windowed) return null;
+    const raw = new URLSearchParams(location.search).get('path');
+    return raw && raw.trim() ? raw : null;
+  }, [location.search, windowed]);
+  const params = useMemo(
+    () =>
+      launchParams ??
+      (!windowed
+        ? location.state && typeof location.state === 'object'
+          ? { ...location.state, ...(queryPath ? { path: queryPath } : {}), launchRequestId: queryPath ? `${location.key}:${queryPath}` : location.key }
+          : queryPath
+            ? { path: queryPath, launchRequestId: `${location.key}:${queryPath}` }
+            : undefined
+        : undefined),
+    [launchParams, location.key, location.state, queryPath, windowed],
+  );
   const { t } = useTranslation();
   const launchApp = useAppLaunch('file-browser');
   const routerNavigate = useNavigate();
@@ -203,8 +221,9 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
 
   const navSeq = useRef(0);
   const navigate = useCallback(
-    (path: string) => {
+    (path: string, { clearSearch = false }: { clearSearch?: boolean } = {}) => {
       const seq = ++navSeq.current;
+      if (clearSearch) setQuery('');
       setLoading(true);
       setError(null);
       clearSelection();
@@ -215,7 +234,11 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
           setListing(r);
         })
         .catch((e: unknown) => {
-          if (seq === navSeq.current) setError(fileBrowserErrorMessage(e, t, t('apps.fileBrowser.errors.listFailed')));
+          if (seq === navSeq.current) {
+            const refused = isAuthorizationRefusal(e);
+            if (refused) setListing(null);
+            setError((cur) => cur ?? fileBrowserErrorMessage(e, t, t('apps.fileBrowser.errors.listFailed')));
+          }
         })
         .finally(() => {
           if (seq === navSeq.current) setLoading(false);
@@ -230,7 +253,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
     const path = typeof params?.path === 'string' ? params.path : params?.rootDir;
     if (!key || key === handledLaunch.current || typeof path !== 'string') return;
     handledLaunch.current = key;
-    navigate(path);
+    navigate(path, { clearSearch: true });
   }, [navigate, params]);
 
   useEffect(() => {
@@ -257,12 +280,21 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
   // typing doesn't pile up stale requests, and both normalize to RowItem so the listing renders them
   // identically; content hits carry a `matchCount` chip.
   const [searchMode, setSearchMode] = useState<'name' | 'content'>('name');
-  const [searchRows, setSearchRows] = useState<RowItem[] | null>(null);
-  const [searchTruncated, setSearchTruncated] = useState(false);
+  const [searchState, setSearchState] = useState<{
+    key: string;
+    rows: RowItem[] | null;
+    truncated: boolean;
+    failed: boolean;
+  } | null>(null);
   const [searchBusy, setSearchBusy] = useState(false);
   const searchSeq = useRef(0);
   const searchAbort = useRef<AbortController | null>(null);
   const inSearch = query.trim().length > 0;
+  const searchKey = JSON.stringify([cwd, searchMode, showHidden, query.trim()]);
+  const currentSearch = inSearch && searchState?.key === searchKey ? searchState : null;
+  const searchRows = currentSearch?.rows ?? null;
+  const searchTruncated = currentSearch?.truncated ?? false;
+  const searchFailed = currentSearch?.failed === true;
 
   // Search results are a different row model from the current-folder listing. Clear selection when
   // the query or Name/Content mode changes so invisible/stale paths can never be batch-mutated.
@@ -271,14 +303,15 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
   }, [query, searchMode, clearSelection]);
 
   const runSearch = useCallback(
-    (raw: string) => {
+    (raw: string, preserveError = false) => {
       const q = raw.trim();
       searchAbort.current?.abort();
       if (!q || !cwd) {
-        setSearchRows(null);
+        setSearchState(null);
         setSearchBusy(false);
         return;
       }
+      const key = JSON.stringify([cwd, searchMode, showHidden, q]);
       const ac = new AbortController();
       searchAbort.current = ac;
       const seq = ++searchSeq.current;
@@ -293,19 +326,27 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
       search
         .then(({ rows: hitRows, truncated }) => {
           if (seq !== searchSeq.current) return;
-          setSearchRows(hitRows);
-          setSearchTruncated(truncated);
+          setSearchState({ key, rows: hitRows, truncated, failed: false });
+          if (!preserveError) setError(null);
         })
         .catch((e: unknown) => {
           if (seq !== searchSeq.current || (e as { name?: string })?.name === 'AbortError') return;
-          setSearchRows([]);
-          setError(fileBrowserErrorMessage(e, t, t('apps.fileBrowser.errors.searchFailed')));
+          const refused = isAuthorizationRefusal(e);
+          setSearchState((prev) => {
+            const retain = !refused && prev !== null && prev.key === key && prev.rows !== null;
+            return {
+              key,
+              rows: retain ? prev.rows : null,
+              truncated: retain ? prev.truncated : false,
+              failed: true,
+            };
+          });
         })
         .finally(() => {
           if (seq === searchSeq.current) setSearchBusy(false);
         });
     },
-    [cwd, showHidden, searchMode, t],
+    [cwd, showHidden, searchMode],
   );
 
   // Debounce the search as the user types; also re-fires when cwd/showHidden change (runSearch
@@ -314,7 +355,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
     const q = query.trim();
     if (!q) {
       searchAbort.current?.abort();
-      setSearchRows(null);
+      setSearchState(null);
       setSearchBusy(false);
       return;
     }
@@ -327,7 +368,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
   // After a mutation: re-list the current folder, and re-run the search if one is active.
   const refreshAll = useCallback(() => {
     if (cwd) navigate(cwd);
-    if (query.trim()) runSearch(query);
+    if (query.trim()) runSearch(query, true);
   }, [cwd, navigate, query, runSearch]);
 
   // Open an editable text/code file in the Editor: desktop opens a resizable Editor window; phone —
@@ -560,9 +601,9 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
                 .join(' · '),
         );
         // Restored tokens are consumed. Keep only retryable failures; exists/expired can never
-        // succeed later and must not leave a dead Undo button behind.
+        // succeed later and outcome_unknown may still go through, so don't invite a blind retry.
         const retryable = failures
-          .filter(({ error }) => !(error instanceof FilesApiError && (error.code === 'exists' || error.code === 'expired')))
+          .filter(({ error }) => !(error instanceof FilesApiError && (error.code === 'exists' || error.code === 'expired' || error.code === 'outcome_unknown')))
           .map(({ item }) => item);
         setUndoEntry((cur) => {
           if (cur !== entry) return cur;
@@ -601,7 +642,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
               .join(' · '),
       );
       const retryable = failures
-        .filter(({ error }) => !(error instanceof FilesApiError && (error.code === 'exists' || error.code === 'expired')))
+        .filter(({ error }) => !(error instanceof FilesApiError && (error.code === 'exists' || error.code === 'expired' || error.code === 'outcome_unknown')))
         .map(({ item }) => item);
       setUndoEntry((cur) => {
         if (cur !== entry) return cur;
@@ -1123,6 +1164,7 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
   const startLongPress = useCallback((event: React.PointerEvent, item: RowItem) => {
     if (event.pointerType !== 'touch' && !window.matchMedia('(pointer: coarse)').matches) return;
     cancelLongPress();
+    selectNothingWhileHeld(event);
     const timer = window.setTimeout(() => {
       suppressTouchClickRef.current = item.full;
       setTouchSelectionMode(true);
@@ -1381,8 +1423,13 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
     [t],
   );
 
-  const showInitialSpinner = inSearch ? searchBusy && searchRows === null : loading && !listing;
-  const showEmpty = inSearch ? !searchBusy && (searchRows?.length ?? 0) === 0 : !!listing && rows.length === 0 && newEntry === null;
+  const showInitialSpinner = inSearch ? (searchBusy || (!currentSearch && Boolean(cwd))) && searchRows === null : loading && !listing;
+  const showSearchFailedInitial = inSearch && !searchBusy && searchFailed && searchRows === null;
+  const showSearchFailedInline = inSearch && !searchBusy && searchFailed && searchRows !== null;
+  const showCount = inSearch ? searchRows !== null : listing !== null;
+  const showEmpty = inSearch
+    ? !searchBusy && !searchFailed && searchRows !== null && searchRows.length === 0
+    : !!listing && rows.length === 0 && newEntry === null;
   const menuEntry = menu?.item && menu.meta ? { ...menu.item.entry, size: menu.meta.size, mtime: menu.meta.mtime } : menu?.item?.entry;
   const menuPreviewable = menuEntry ? previewWindowKind(menuEntry) != null : false;
   const menuEditable = menu?.item
@@ -1540,6 +1587,28 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
                   </span>
                 </div>
               )}
+              {showSearchFailedInitial && (
+                <div
+                  role="alert"
+                  className="flex flex-col items-center gap-2 px-3 py-8 text-center text-[12px] text-destructive-ink"
+                >
+                  <span>{t('waits.loadErrorInitial')}</span>
+                  <Button type="button" size="xs" variant="outline" onClick={() => runSearch(query)}>
+                    {t('common.retry')}
+                  </Button>
+                </div>
+              )}
+              {showSearchFailedInline && (
+                <div
+                  role="alert"
+                  className="mx-3 my-2 flex items-center justify-between gap-2 rounded-md border border-destructive/35 bg-destructive/[0.06] px-3 py-1.5 text-[12px] text-destructive-ink"
+                >
+                  <span>{t('waits.loadError')}</span>
+                  <Button type="button" size="xs" variant="outline" onClick={() => runSearch(query)}>
+                    {t('common.retry')}
+                  </Button>
+                </div>
+              )}
               {showEmpty && (
                 <div className="px-3 py-8 text-center text-[12px] text-muted">{inSearch ? t('apps.fileBrowser.noMatches') : t('apps.fileBrowser.empty')}</div>
               )}
@@ -1632,9 +1701,11 @@ export const AppsFileBrowserPage: React.FC<{ windowed?: boolean; windowId?: stri
                   {selectedEntry.kind !== 'dir' && selectedEntry.size != null ? ` · ${formatSize(selectedEntry.size)}` : ''}
                 </span>
               )}
-              <span className="shrink-0">
-                {inSearch ? t('apps.fileBrowser.searchCount', { count: rows.length }) : t('apps.fileBrowser.itemCount', { count: rows.length })}
-              </span>
+              {showCount && (
+                <span className="shrink-0">
+                  {inSearch ? t('apps.fileBrowser.searchCount', { count: rows.length }) : t('apps.fileBrowser.itemCount', { count: rows.length })}
+                </span>
+              )}
               {!inSearch && listing?.truncated && <span className="shrink-0">· {t('apps.fileBrowser.listTruncated', { count: listing.limit ?? rows.length })}</span>}
               {inSearch && searchTruncated && <span className="shrink-0">· {t('apps.fileBrowser.searchTruncated')}</span>}
             </span>

@@ -63,6 +63,7 @@ import type { BotAvatar as BotAvatarSpec } from '../../lib/bots';
 import { useBots } from '../../context/BotsContext';
 import { BotAvatar } from '../ui/bot-avatar';
 import { BackendAvatar } from '../visual';
+import { TopicFace } from './topics/TopicFace';
 import type { BackendId } from '../../lib/agentBackends';
 import {
   applyVoiceInsertionWithSnapshot,
@@ -70,6 +71,7 @@ import {
   type VoiceInsertionSnapshot,
 } from '../../lib/voiceCleanup';
 import { isComposingKey } from '@/lib/imeComposition';
+import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
 import { useLatestRef } from '@/lib/useLatestRef';
 
 export type AgentSearchResult = {
@@ -87,7 +89,12 @@ export type BotSearchResult = {
   avatar: BotAvatarSpec | null;
 };
 export type MentionSearchResult = AgentSearchResult | BotSearchResult;
-export type SessionSearchResult = { session_id: string; title?: string | null };
+export type SessionSearchResult = {
+  session_id: string;
+  title?: string | null;
+  partner?: string | null;
+  agent_backend?: string | null;
+};
 
 export interface MentionEditorHandle {
   focus: () => void;
@@ -202,7 +209,11 @@ function nodeToMarkerText(node: LexicalNode, refs: MentionReference[]): string {
     }
     if (trigger === '#') {
       const sessionId = data.sessionId != null ? String(data.sessionId) : value;
-      refs.push({ kind: 'session', session_id: sessionId, title: value });
+      refs.push({
+        kind: 'session',
+        session_id: sessionId,
+        title: data.untitled === true ? null : value,
+      });
       return `#<${sessionId}>`;
     }
     return `${trigger}${value}`;
@@ -975,8 +986,27 @@ const MentionMenu = forwardRef<HTMLUListElement, BeautifulMentionsMenuProps>(
 MentionMenu.displayName = 'MentionMenu';
 
 const MentionMenuItem = forwardRef<HTMLLIElement, BeautifulMentionsMenuItemProps>(
-  ({ selected, item, itemValue: _itemValue, label: _label, ...props }, ref) => {
+  (
+    {
+      selected,
+      item,
+      itemValue: _itemValue,
+      label: _label,
+      sessionId: _sessionId,
+      untitled: _untitled,
+      partner: _partner,
+      agentBackend: _agentBackend,
+      kind: _kind,
+      handle: _handle,
+      agentId: _agentId,
+      backend: _backend,
+      groupStart: _groupStart,
+      ...props
+    },
+    ref,
+  ) => {
     const { t } = useTranslation();
+    const topicListEnabled = useTopicListEnabled();
     const data = (item.data ?? {}) as Record<string, string | number | boolean | null>;
     const isBot = item.trigger === '@' && data.kind === 'bot';
     // Agents show their backend as a secondary hint; sessions show only the title.
@@ -996,10 +1026,21 @@ const MentionMenuItem = forwardRef<HTMLLIElement, BeautifulMentionsMenuItemProps
           <MentionBotAvatar handle={String(data.handle ?? '')} name={item.value} inList />
         ) : item.trigger === '@' && data.backend != null ? (
           <BackendAvatar backend={String(data.backend) as BackendId} size={16} className="size-4 shrink-0 text-muted" />
+        ) : item.trigger === '#' && topicListEnabled ? (
+          // ui/design: chat/topic-mention-picker/desktop
+          <TopicFace
+            topic={{
+              partner: typeof data.partner === 'string' && data.partner ? data.partner : null,
+              agent_backend: typeof data.agentBackend === 'string' && data.agentBackend ? data.agentBackend : null,
+            }}
+            size={18}
+          />
         ) : (
           <span className="shrink-0 text-muted">{item.trigger}</span>
         )}
-        <span className="truncate">{item.value}</span>
+        <span className={cn('min-w-0 truncate', item.trigger === '#' && topicListEnabled && 'max-w-80')}>
+          {item.value}
+        </span>
         {isBot ? (
           <span className="ml-auto shrink-0 font-mono text-xs text-muted">{t('bots.handle', { handle: String(data.handle ?? '') })}</span>
         ) : secondary ? (
@@ -1062,7 +1103,12 @@ export const MentionEditor = memo(forwardRef<MentionEditorHandle, MentionEditorP
   },
   ref,
 ) {
+  const { t } = useTranslation();
+  const tRef = useLatestRef(t);
+  const topicListEnabledRef = useLatestRef(useTopicListEnabled());
   const menuOpenRef = useRef(false);
+  const searchSeqRef = useRef(0);
+  const latestSearchPromiseRef = useRef<Promise<BeautifulMentionsItem[]>>(Promise.resolve([]));
   const onChangeRef = useLatestRef(onChange);
   const onSubmitRef = useLatestRef(onSubmit);
   const onSearchAgentsRef = useLatestRef(onSearchAgents);
@@ -1104,36 +1150,72 @@ export const MentionEditor = memo(forwardRef<MentionEditorHandle, MentionEditorP
 
   const onSearch = useCallback(
     async (trigger: string, queryString?: string | null): Promise<BeautifulMentionsItem[]> => {
-      const query = (queryString ?? '').trim();
-      if (trigger === '@') {
-        const results = await onSearchAgentsRef.current(query);
-        const hasBots = results.some((result) => result.kind === 'bot');
-        let firstAgent = true;
-        return results.map((result): BeautifulMentionsItem => {
-          if (result.kind === 'bot') {
-            return { value: result.display_name, kind: 'bot', handle: result.handle };
+      const seq = ++searchSeqRef.current;
+      const run = async (): Promise<BeautifulMentionsItem[]> => {
+        const query = (queryString ?? '').trim();
+        if (trigger === '@') {
+          const results = await onSearchAgentsRef.current(query);
+          const hasBots = results.some((result) => result.kind === 'bot');
+          let firstAgent = true;
+          return results.map((result): BeautifulMentionsItem => {
+            if (result.kind === 'bot') {
+              return { value: result.display_name, kind: 'bot', handle: result.handle };
+            }
+            const groupStart = hasBots && firstAgent;
+            firstAgent = false;
+            return {
+              value: result.name,
+              kind: 'agent',
+              agentId: result.agent_id ?? null,
+              backend: result.backend ?? null,
+              groupStart,
+            };
+          });
+        }
+        if (trigger === '#') {
+          const sessions = await onSearchSessionsRef.current(query);
+          return sessions.map((s): BeautifulMentionsItem => {
+            const title = s.title?.trim() ?? '';
+            const face = {
+              partner: s.partner ?? null,
+              agentBackend: s.agent_backend ?? null,
+            };
+            if (title) return { value: title, sessionId: s.session_id, ...face };
+            if (topicListEnabledRef.current) {
+              return { value: tRef.current('workbench.untitledSession'), sessionId: s.session_id, untitled: true, ...face };
+            }
+            return { value: s.session_id, sessionId: s.session_id, ...face };
+          });
+        }
+        return [];
+      };
+
+      const own = run();
+      latestSearchPromiseRef.current = own;
+      const settleLatest = async (): Promise<BeautifulMentionsItem[]> => {
+        let latestSeq = searchSeqRef.current;
+        let latest = latestSearchPromiseRef.current;
+        for (;;) {
+          try {
+            const settled = await latest;
+            if (latestSeq === searchSeqRef.current) return settled;
+          } catch (err) {
+            if (latestSeq === searchSeqRef.current) throw err;
           }
-          const groupStart = hasBots && firstAgent;
-          firstAgent = false;
-          return {
-            value: result.name,
-            kind: 'agent',
-            agentId: result.agent_id ?? null,
-            backend: result.backend ?? null,
-            groupStart,
-          };
-        });
+          latestSeq = searchSeqRef.current;
+          latest = latestSearchPromiseRef.current;
+        }
+      };
+      try {
+        const result = await own;
+        if (seq !== searchSeqRef.current) return await settleLatest();
+        return result;
+      } catch (error) {
+        if (seq !== searchSeqRef.current) return await settleLatest();
+        throw error;
       }
-      if (trigger === '#') {
-        const sessions = await onSearchSessionsRef.current(query);
-        return sessions.map((s) => ({
-          value: s.title && s.title.trim() ? s.title : s.session_id,
-          sessionId: s.session_id,
-        }));
-      }
-      return [];
     },
-    [onSearchAgentsRef, onSearchSessionsRef],
+    [onSearchAgentsRef, onSearchSessionsRef, tRef, topicListEnabledRef],
   );
 
   // Lexical reads `initialConfig` once, at mount; a fresh object on later
@@ -1186,6 +1268,7 @@ export const MentionEditor = memo(forwardRef<MentionEditorHandle, MentionEditorP
           // user-created (unresolved) mentions (the picker-selected-only contract).
           creatable={false}
           insertOnBlur={false}
+          showCurrentMentionsAsSuggestions={false}
           menuComponent={MentionMenu}
           menuItemComponent={MentionMenuItem}
           menuAnchorClassName="z-50"

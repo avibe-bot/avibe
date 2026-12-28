@@ -66,7 +66,16 @@ type FilePreviewProps = {
   className?: string;
   onText?: (text: string) => void;
   onDownload?: () => void;
+  /** Report content load outcome so a retained preview tab stays retryable until content loads. */
+  onLoadState?: (loaded: boolean) => void;
 };
+
+function useReportLoadState(onLoadState: ((loaded: boolean) => void) | undefined, state: boolean | null) {
+  const ref = useLatestRef(onLoadState);
+  React.useEffect(() => {
+    if (state !== null) ref.current?.(state);
+  }, [ref, state]);
+}
 
 function areFilePreviewPropsEqual(prev: FilePreviewProps, next: FilePreviewProps): boolean {
   return (
@@ -87,6 +96,7 @@ export const FilePreview: React.FC<FilePreviewProps> = React.memo(({
   className,
   onText,
   onDownload,
+  onLoadState,
 }) => {
   const { t } = useTranslation();
   const kind = React.useMemo(
@@ -96,9 +106,9 @@ export const FilePreview: React.FC<FilePreviewProps> = React.memo(({
 
   if (!kind) return <Centered className={className}>{t('preview.unsupported')}</Centered>;
   if (kind === 'image')
-    return source.url ? <ImageBody src={source.url} name={source.name} className={className} onDownload={onDownload} /> : <Centered className={className}>{t('preview.failed')}</Centered>;
+    return source.url ? <ImageBody src={source.url} name={source.name} className={className} onDownload={onDownload} onLoadState={onLoadState} /> : <Centered className={className}>{t('preview.failed')}</Centered>;
   if (kind === 'audio' || kind === 'video')
-    return source.url ? <MediaView key={source.url} kind={kind} src={source.url} className={className} /> : <Centered className={className}>{t('preview.failed')}</Centered>;
+    return source.url ? <MediaView key={source.url} kind={kind} src={source.url} className={className} onLoadState={onLoadState} /> : <Centered className={className}>{t('preview.failed')}</Centered>;
   if (kind === 'pdf')
     return source.url ? <PdfView url={source.url} className={className} /> : <Centered className={className}>{t('preview.failed')}</Centered>;
   if (kind === 'docx' || kind === 'xlsx' || kind === 'pptx') {
@@ -107,9 +117,9 @@ export const FilePreview: React.FC<FilePreviewProps> = React.memo(({
     // 25 MB cap, but the chat media proxy enforces no such limit — so refuse an oversized doc here
     // (when /meta gave a size) before fetching, rather than freezing the tab.
     if (source.size != null && source.size > DOC_PREVIEW_MAX_BYTES) return <Centered className={className}>{t('preview.tooLarge')}</Centered>;
-    if (kind === 'docx') return <DocxView url={source.url} className={className} />;
-    if (kind === 'xlsx') return <XlsxView url={source.url} className={className} />;
-    return <PptxView url={source.url} className={className} />;
+    if (kind === 'docx') return <DocxView url={source.url} className={className} onLoadState={onLoadState} />;
+    if (kind === 'xlsx') return <XlsxView url={source.url} className={className} onLoadState={onLoadState} />;
+    return <PptxView url={source.url} className={className} onLoadState={onLoadState} />;
   }
   // svg / html / markdown / json / csv / code — all derived from the file's text.
   return (
@@ -121,6 +131,7 @@ export const FilePreview: React.FC<FilePreviewProps> = React.memo(({
       size={source.size}
       kind={kind}
       onText={onText}
+      onLoadState={onLoadState}
       className={className}
     />
   );
@@ -196,9 +207,10 @@ const ImageZoomToolbar: React.FC<{
 });
 ImageZoomToolbar.displayName = 'ImageZoomToolbar';
 
-const ImageBody: React.FC<{ src: string; name?: string; className?: string; onDownload?: () => void }> = React.memo(({ src, name, className, onDownload }) => {
+const ImageBody: React.FC<{ src: string; name?: string; className?: string; onDownload?: () => void; onLoadState?: (loaded: boolean) => void }> = React.memo(({ src, name, className, onDownload, onLoadState }) => {
   const { t } = useTranslation();
   const [status, setStatus] = React.useState<'loading' | 'ready' | 'error'>('loading');
+  useReportLoadState(onLoadState, status === 'ready' ? true : status === 'error' ? false : null);
   const [view, setView] = React.useState<ImageView>(FIT_VIEW);
   // The 1:1 scale (natural ÷ fit): drives the percent readout, the double-click 100% target and the
   // max zoom. Measured on load and re-measured on resize, because the fit size tracks the container.
@@ -415,7 +427,7 @@ PdfView.displayName = 'PdfView';
 // the whole file into a blob. Chat-media videos try the faststart lightweight ``/preview`` endpoint
 // first and automatically fall back once to the original ``src`` on error before showing the shared
 // failure message (keyed by ``src`` at the call site, so a new file starts unfailed).
-const MediaView: React.FC<{ kind: 'audio' | 'video'; src: string; className?: string }> = React.memo(({ kind, src, className }) => {
+const MediaView: React.FC<{ kind: 'audio' | 'video'; src: string; className?: string; onLoadState?: (loaded: boolean) => void }> = React.memo(({ kind, src, className, onLoadState }) => {
   const { t } = useTranslation();
   const previewSrc = React.useMemo(
     () => (kind === 'video' ? toMediaPreviewUrl(src) : src),
@@ -424,9 +436,12 @@ const MediaView: React.FC<{ kind: 'audio' | 'video'; src: string; className?: st
   const mediaKey = `${kind}:${src}`;
   const [failedPreviewKey, setFailedPreviewKey] = React.useState<string | null>(null);
   const [failedOriginalKey, setFailedOriginalKey] = React.useState<string | null>(null);
+  const [loadedKey, setLoadedKey] = React.useState<string | null>(null);
   const useOriginal = failedPreviewKey === mediaKey;
   const failed = failedOriginalKey === mediaKey;
   const activeSrc = useOriginal ? src : previewSrc;
+  useReportLoadState(onLoadState, failed ? false : loadedKey === mediaKey ? true : null);
+  const handleLoaded = React.useCallback(() => setLoadedKey(mediaKey), [mediaKey]);
   const handleError = React.useCallback(() => {
     if (!useOriginal && previewSrc !== src) {
       setFailedPreviewKey(mediaKey);
@@ -438,12 +453,12 @@ const MediaView: React.FC<{ kind: 'audio' | 'video'; src: string; className?: st
   if (kind === 'audio')
     return (
       <Centered className={className}>
-        <audio controls preload="metadata" src={src} onError={handleError} className="w-full max-w-md" />
+        <audio controls preload="metadata" src={src} onLoadedMetadata={handleLoaded} onError={handleError} className="w-full max-w-md" />
       </Centered>
     );
   return (
     <div className={clsx('grid h-full min-h-0 place-items-center bg-black', className)}>
-      <video controls playsInline preload="metadata" src={activeSrc} onError={handleError} className="max-h-full max-w-full" />
+      <video controls playsInline preload="metadata" src={activeSrc} onLoadedMetadata={handleLoaded} onError={handleError} className="max-h-full max-w-full" />
     </div>
   );
 });
@@ -543,11 +558,12 @@ function useFileBytes(url: string) {
 }
 
 // DOCX → docx-preview renders the document into a scrollable container (white pages on a neutral mat).
-const DocxView: React.FC<{ url: string; className?: string }> = React.memo(({ url, className }) => {
+const DocxView: React.FC<{ url: string; className?: string; onLoadState?: (loaded: boolean) => void }> = React.memo(({ url, className, onLoadState }) => {
   const { t } = useTranslation();
   const ref = React.useRef<HTMLDivElement>(null);
   const { status, bytes } = useFileBytes(url);
   const [render, setRender] = React.useState<'idle' | 'done' | 'error'>('idle');
+  useReportLoadState(onLoadState, status === 'error' || render === 'error' ? false : render === 'done' ? true : null);
 
   React.useEffect(() => {
     if (status !== 'ready' || !bytes || !ref.current) return;
@@ -642,12 +658,13 @@ const XlsxSheetTabs: React.FC<{
 ));
 XlsxSheetTabs.displayName = 'XlsxSheetTabs';
 
-const XlsxView: React.FC<{ url: string; className?: string }> = React.memo(({ url, className }) => {
+const XlsxView: React.FC<{ url: string; className?: string; onLoadState?: (loaded: boolean) => void }> = React.memo(({ url, className, onLoadState }) => {
   const { t } = useTranslation();
   const { status, bytes } = useFileBytes(url);
   const [sheets, setSheets] = React.useState<XlsxSheet[] | null>(null);
   const [active, setActive] = React.useState(0);
   const [failed, setFailed] = React.useState(false);
+  useReportLoadState(onLoadState, status === 'error' || failed ? false : status === 'ready' && sheets !== null ? true : null);
 
   React.useEffect(() => {
     if (status !== 'ready' || !bytes) return;
@@ -737,7 +754,7 @@ PptxSlideControls.displayName = 'PptxSlideControls';
 
 // PPTX → PptxViewJS renders one slide to a canvas; a control bar pages through. Canvas (not HTML), so
 // text isn't selectable, but it's read-only browsing.
-const PptxView: React.FC<{ url: string; className?: string }> = React.memo(({ url, className }) => {
+const PptxView: React.FC<{ url: string; className?: string; onLoadState?: (loaded: boolean) => void }> = React.memo(({ url, className, onLoadState }) => {
   const { t } = useTranslation();
   const canvasRef = React.useRef<HTMLCanvasElement>(null);
   const viewerRef = React.useRef<{ goToSlide: (i: number, c?: HTMLCanvasElement | null) => Promise<unknown>; destroy: () => void } | null>(null);
@@ -745,6 +762,7 @@ const PptxView: React.FC<{ url: string; className?: string }> = React.memo(({ ur
   const [count, setCount] = React.useState(0);
   const [index, setIndex] = React.useState(0);
   const [failed, setFailed] = React.useState(false);
+  useReportLoadState(onLoadState, status === 'error' || failed ? false : status === 'ready' && count > 0 ? true : null);
 
   React.useEffect(() => {
     if (status !== 'ready' || !bytes || !canvasRef.current) return;
@@ -830,8 +848,9 @@ const TextPreview: React.FC<{
   size?: number | null;
   kind: TextKind;
   onText?: (text: string) => void;
+  onLoadState?: (loaded: boolean) => void;
   className?: string;
-}> = React.memo(({ name, ext, url, text: initialText, size, kind, onText, className }) => {
+}> = React.memo(({ name, ext, url, text: initialText, size, kind, onText, onLoadState, className }) => {
   const { t } = useTranslation();
   const onTextRef = useLatestRef(onText);
   const fontSize = React.useSyncExternalStore(
@@ -842,6 +861,7 @@ const TextPreview: React.FC<{
   const [state, setState] = React.useState<{ phase: 'loading' | 'ready' | 'error' | 'toolarge'; text: string }>(() =>
     initialText != null ? { phase: 'ready', text: initialText } : { phase: 'loading', text: '' },
   );
+  useReportLoadState(onLoadState, state.phase === 'ready' ? true : state.phase === 'error' ? false : null);
 
   React.useEffect(() => {
     if (initialText != null) {

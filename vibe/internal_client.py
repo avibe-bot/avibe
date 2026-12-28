@@ -23,14 +23,16 @@ import logging
 import os
 import stat
 import weakref
+from contextlib import asynccontextmanager
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
 from typing import Any, AsyncIterator, Optional
 
 import httpx
 
-from core import control_ipc
+from core import control_ipc, unix_control
 from core.mobile_health_contract import MobileError
+from vibe.health_refusal_log import log_device_cause
 
 logger = logging.getLogger(__name__)
 
@@ -80,20 +82,7 @@ def _platform_name() -> str:
 
 
 def _resolve_endpoint(socket_path: Optional[Path]) -> control_ipc.ControlIpcClientEndpoint:
-    platform_name = _platform_name()
-    if socket_path is not None or platform_name != "nt":
-        return control_ipc.ControlIpcClientEndpoint(
-            transport="unix",
-            socket_path=_verified_socket_path(socket_path),
-        )
-    try:
-        endpoint = control_ipc.resolve_client_endpoint(
-            platform_name=platform_name,
-            socket_path=socket_path,
-        )
-    except control_ipc.ControlIpcDescriptorError as exc:
-        raise InternalServerUnavailable(str(exc)) from exc
-    return endpoint
+    return _resolve_generation(socket_path)[0]
 
 
 async def _resolve_endpoint_async(
@@ -121,10 +110,12 @@ def _validate_response(
     endpoint: control_ipc.ControlIpcClientEndpoint,
 ) -> None:
     descriptor = endpoint.descriptor
+    # A route may itself return a typed 401. Only the IPC challenge is a
+    # transport failure; preserve handler responses on earlier listeners too.
+    if response.status_code == 401 and response.headers.get("WWW-Authenticate", "").lower() == "bearer":
+        raise InternalServerUnavailable("The controller is unreachable.")
     if descriptor is None:
         return
-    if response.status_code == 401:
-        raise InternalServerUnavailable("control IPC authentication was rejected")
     response_instance = response.headers.get(control_ipc.CONTROL_IPC_INSTANCE_HEADER)
     if not control_ipc.response_instance_matches(descriptor, response_instance):
         raise InternalServerUnavailable("control IPC response came from a stale instance")
@@ -162,14 +153,15 @@ _UnaryKey = tuple[control_ipc.ControlIpcClientEndpoint, tuple[int, int, int] | N
 
 
 def _resolve_generation(socket_path: Optional[Path]) -> _UnaryKey:
-    if socket_path is None and _platform_name() == "nt":
-        # Frozen endpoint equality includes host, port, instance ID and bearer token.
-        return _resolve_endpoint(None), None
-    # Use the same lstat as the owner and mode checks, not a second lookup.
-    target, info = _verified_socket(socket_path)
-    return control_ipc.ControlIpcClientEndpoint(transport="unix", socket_path=target), (
-        info.st_dev, info.st_ino, info.st_ctime_ns,
-    )
+    platform_name = _platform_name()
+    generation = None
+    if socket_path is not None or platform_name != "nt":
+        socket_path, info = _verified_socket(socket_path)
+        generation = unix_control.generation(info)
+    try:
+        return control_ipc.resolve_client_endpoint(platform_name=platform_name, socket_path=socket_path), generation
+    except control_ipc.ControlIpcDescriptorError as exc:
+        raise InternalServerUnavailable(str(exc)) from exc
 
 
 class DiscardCookies(DefaultCookiePolicy):
@@ -612,6 +604,62 @@ async def mcp_request(
     return body
 
 
+@asynccontextmanager
+async def device_voice_stream(action: str, arguments: dict[str, Any]):
+    """Expose only the named voice operation and its response stream to the plugin."""
+    import aiohttp
+    from core.control_requests import new_request
+
+    if os.name == "nt":
+        raise ValueError("unix_host_required")
+    request = new_request("device.voice", {"action": action, **arguments})
+    writers = set()
+
+    class OwnedRequest(aiohttp.ClientRequest):
+        def write_bytes(self, *args, **kwargs):
+            # aiohttp creates its own writer task (also on Python 3.10/3.11).
+            # Register the actual I/O before handing its awaitable to aiohttp,
+            # so cancellation of the caller joins all request publication.
+            task = asyncio.create_task(super().write_bytes(*args, **kwargs))
+            writers.add(task)
+
+            async def wait():
+                return await task
+            return wait()
+
+    try:
+        endpoint = await _resolve_endpoint_async(None)
+        async with aiohttp.ClientSession(
+            connector=aiohttp.UnixConnector(path=str(endpoint.socket_path)),
+            request_class=OwnedRequest,
+            timeout=aiohttp.ClientTimeout(total=65),
+            read_bufsize=3_000_000,
+        ) as client:
+            async with client.post("http://localhost/internal/control", json=request.to_payload(),
+                                   headers=endpoint.headers, allow_redirects=False) as response:
+                instance = response.headers.get(control_ipc.CONTROL_IPC_INSTANCE_HEADER)
+                if response.status != 200 or (endpoint.descriptor is not None and not
+                        control_ipc.response_instance_matches(endpoint.descriptor, instance)):
+                    raise ValueError("host_voice_unavailable")
+                yield response.content_type, response.content
+    except (InternalServerUnavailable, aiohttp.ClientError, asyncio.TimeoutError):
+        raise ValueError("host_voice_unavailable") from None
+    finally:
+        for writer in writers:
+            if not writer.done():
+                writer.cancel()
+        joined = asyncio.gather(*writers, return_exceptions=True)
+        cancelled = False
+        while not joined.done():
+            try:
+                await asyncio.shield(joined)
+            except asyncio.CancelledError:
+                cancelled = True
+        joined.result()
+        if cancelled:
+            raise asyncio.CancelledError
+
+
 def resolve_control_endpoint(
     socket_path: Optional[Path] = None,
 ) -> control_ipc.ControlIpcClientEndpoint:
@@ -638,19 +686,17 @@ def control_endpoint_payload(
     if endpoint.transport == "unix":
         if endpoint.socket_path is None:
             raise InternalServerUnavailable("control IPC Unix endpoint has no socket")
-        return {
-            "transport": "unix",
-            "socket_path": str(endpoint.socket_path),
-        }
-    descriptor = endpoint.descriptor
-    if descriptor is None:
+        address = {"transport": "unix", "socket_path": str(endpoint.socket_path)}
+        if endpoint.descriptor is None:
+            return address
+    elif isinstance(endpoint.descriptor, control_ipc.ControlIpcDescriptor):
+        address = {"transport": "tcp", "host": endpoint.descriptor.host, "port": endpoint.descriptor.port}
+    else:
         raise InternalServerUnavailable("control IPC TCP endpoint has no descriptor")
     return {
-        "transport": "tcp",
-        "host": descriptor.host,
-        "port": descriptor.port,
+        **address,
         "headers": endpoint.headers,
-        "instance_id": descriptor.instance_id,
+        "instance_id": endpoint.descriptor.instance_id,
         "instance_header": control_ipc.CONTROL_IPC_INSTANCE_HEADER,
     }
 
@@ -1203,10 +1249,6 @@ def wake_mail_exchange() -> None:
         pass  # Normal polling is independent of the hint.
 
 
-async def revise_latest_settings(data: dict[str, Any], *, socket_path: Optional[Path] = None) -> dict[str, Any]:
-    return await _context_request('/internal/revise-latest/settings', data, socket_path)
-
-
 async def session_digest(data: dict[str, Any], *, socket_path: Optional[Path] = None) -> dict[str, Any]:
     return await _context_request("/internal/session-digest", data, socket_path, timeout=30)
 
@@ -1257,6 +1299,7 @@ async def cancel_dispatch(
     *,
     run_id: str | None = None,
     person_stop: bool = False,
+    archive_turn_id: str | None = None,
     socket_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Ask the controller to cancel a running ``dispatch_turn`` for
@@ -1280,9 +1323,10 @@ async def cancel_dispatch(
             # room so a slow-but-successful stop isn't read-timed-out into a 500.
             timeout=httpx.Timeout(30.0, connect=1.0),
         ) as client:
+            params = {"run_id": run_id} if run_id is not None else ({"person_stop": True} if person_stop else None)
             resp = await client.post(
                 f"/internal/cancel/{session_id}",
-                params={"run_id": run_id} if run_id is not None else ({"person_stop": True} if person_stop else None),
+                params={"archive_turn_id": archive_turn_id} if archive_turn_id is not None else params,
             )
             _validate_response(resp, endpoint)
     except _SOCKET_ERRORS as exc:
@@ -1623,12 +1667,15 @@ async def desktop_capabilities(
             }
             # Absence (including an older Controller) or an unknown profile
             # preserves the legacy pair; never pass through filesystem selectors.
-            from core.computer_use import COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_TOOL_PROFILE
+            from core.computer_use import (
+                COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_TOOL_PROFILE, COMPUTER_USE_WINDOWS_DESKTOP_PROFILE,
+            )
 
             if payload.get("computer_use_tool_profile") == COMPUTER_USE_TOOL_PROFILE:
                 result["computer_use_tool_profile"] = COMPUTER_USE_TOOL_PROFILE
-                if payload.get("computer_use_desktop_profile") == COMPUTER_USE_DESKTOP_PROFILE:
-                    result["computer_use_desktop_profile"] = COMPUTER_USE_DESKTOP_PROFILE
+                desktop = payload.get("computer_use_desktop_profile")
+                if desktop in (COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_WINDOWS_DESKTOP_PROFILE):
+                    result["computer_use_desktop_profile"] = desktop
             if "computer_use_windows_schema" in payload:
                 windows_schema = payload["computer_use_windows_schema"]
                 if isinstance(windows_schema, bool) or not isinstance(windows_schema, int) or windows_schema < 0:
@@ -1651,8 +1698,18 @@ def prepare_schedule_proof_sync(socket_path: Optional[Path] = None) -> bool:
                           headers=endpoint.headers, timeout=httpx.Timeout(20.0, connect=1.0)) as client:
             response = client.post('/internal/device-owner-proof/refresh')
             _validate_response(response, endpoint)
-            return response.status_code == 200 and response.json() == {'ready': True}
-    except (httpx.TransportError, OSError, ValueError, InternalServerUnavailable):
+            if response.status_code != 200:
+                log_device_cause('schedule_proof', 'ipc_http_error')
+                return False
+            data = response.json()
+            if data not in ({'ready': True}, {'ready': False}):
+                log_device_cause('schedule_proof', 'ipc_invalid_response')
+            return data == {'ready': True}
+    except (httpx.TransportError, OSError, ValueError, InternalServerUnavailable) as exc:
+        log_device_cause('schedule_proof', 'ipc_invalid_response', error=exc, kinds={
+            httpx.TimeoutException: 'ipc_timeout', httpx.TransportError: 'ipc_transport_error',
+            OSError: 'ipc_os_error', InternalServerUnavailable: 'ipc_unavailable',
+        })
         return False
 
 
@@ -1673,6 +1730,19 @@ def health_identity_sync(socket_path: Optional[Path] = None) -> dict[str, Any] |
             return _parse_health_response(response)
     except Exception:
         return None
+
+
+def restart_ready_sync(generation: str) -> bool:
+    """Require a live proof, not just a health capability bit, before upgrading."""
+    try:
+        endpoint = _resolve_endpoint(None)
+        with httpx.Client(transport=_sync_transport(endpoint), base_url=endpoint.base_url,
+                          headers=endpoint.headers, timeout=httpx.Timeout(7.0, connect=2.0)) as client:
+            response = client.post('/internal/restart/readiness', json={'generation': generation})
+            _validate_response(response, endpoint)
+            return response.status_code == 200 and response.json().get('ready') is True
+    except Exception:
+        return False
 
 
 def schedule_restart_sync(
@@ -1705,6 +1775,10 @@ def schedule_restart_sync(
             payload = response.json()
     except Exception:
         return None
+    if (isinstance(payload, dict) and payload.get('ok') is False and
+            payload.get('code') in ('remote_access_credentials_locked', 'remote_access_outside_gui_session',
+                                    'remote_access_credentials_corrupt')):
+        return payload  # Explicit successor veto, never a signal to retry in this session.
     if not isinstance(payload, dict) or not isinstance(payload.get("job_id"), str):
         return None
     return payload

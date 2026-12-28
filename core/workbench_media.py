@@ -22,6 +22,7 @@ import io
 import logging
 import mimetypes
 import os
+import asyncio
 import re
 import threading
 import uuid
@@ -35,6 +36,7 @@ from sqlalchemy.exc import DBAPIError
 
 from config import paths
 from config.atomic_io import replace_snapshot
+from core.folder_health import FolderTimeout, read_folder, read_folder_sync
 from core.media_derivatives import schedule_media_derivative_warmup
 from core.media_types import resolve_media_row_type
 from core.reply_enhancer import _file_uri_to_local_path, _parse_file_uri, _replace_file_links
@@ -291,6 +293,7 @@ def register_agent_reply_media(
     local_path: str,
     file_name: str,
     content_type: str | None = None,
+    prepared=None,
 ) -> str:
     """Register a local agent-reply file under the shared media proxy. ``content_type`` is a type the producer
     knows; without one, the path's suffix decides."""
@@ -303,7 +306,10 @@ def register_agent_reply_media(
         local_path=local_path,
         file_name=file_name,
         content_type=content_type,
+        prepared=prepared,
     )
+    if prepared:
+        return token
     resolved_mime = resolve_media_row_type(
         content_type or mimetypes.guess_type(str(local_path))[0],
         str(local_path),
@@ -391,7 +397,62 @@ def materialize_show_screenshot(
     )
 
 
-def rewrite_agent_media(conn: Connection, *, scope_id: str | None, session_id: str, text: str) -> str:
+def _reply_files(text, hosted):
+    from core.reply_enhancer import process_reply
+
+    files = {}
+    if text and 'file:' in text.casefold():
+        for link in process_reply(text, keep_file_links=True).files:
+            files[link.path] = 'image' if link.is_image else 'file'
+    for image in (hosted or {}).get('images') or ():
+        path = image.get('path') if isinstance(image, dict) else None
+        if isinstance(path, str) and os.path.isabs(path):
+            files[path] = 'image'
+    return files
+
+
+def _probe(path, kind, *, keep_unread):
+    info = media_service.prepare_reply_file(path, kind, keep_unread=keep_unread)
+    if info[1] is not None:
+        _schedule_warmup_best_effort(info[0], mimetypes.guess_type(info[0])[0])
+    return info
+
+
+def _unread(path):
+    # No resolution after a timeout. The proxy must revalidate this exact path
+    # and refuse it if it turns out not to be canonical or safe to serve.
+    return [path, None, None, None, None]
+
+
+def prepare_reply_media(text, hosted=None, *, keep_unread=False):
+    """Synchronous speech and mirror workers. No transaction or token in the folder slot."""
+    result = {}
+    for path, kind in _reply_files(text, hosted).items():
+        try:
+            result[path] = read_folder_sync(Path(path).parent, lambda p=path, k=kind: _probe(p, k, keep_unread=keep_unread))
+        except FolderTimeout:
+            if keep_unread:
+                result[path] = _unread(path)
+        except Exception:
+            logger.debug('Unhostable media link', exc_info=True)
+    return result
+
+
+async def prepare_reply_media_async(text, hosted=None):
+    """Never occupy a shared writer or executor while a folder is silent."""
+    result = {}
+    files = await asyncio.to_thread(_reply_files, text, hosted)
+    for path, kind in files.items():
+        try:
+            result[path] = await read_folder(Path(path).parent, lambda p=path, k=kind: _probe(p, k, keep_unread=True))
+        except FolderTimeout:
+            result[path] = _unread(path)
+        except Exception:
+            logger.debug('Unhostable media link', exc_info=True)
+    return result
+
+
+def rewrite_agent_media(conn: Connection, *, scope_id: str | None, session_id: str, text: str, prepared=None) -> str:
     """Return *text* with ``file://`` links rewritten to media-proxy URLs.
 
     Registers each referenced file in ``media_objects`` (same transaction as the
@@ -419,12 +480,11 @@ def rewrite_agent_media(conn: Connection, *, scope_id: str | None, session_id: s
         if not os.path.isabs(path):
             logger.warning("workbench_media: skipping non-absolute file link: %s", url)
             return source_url
-        try:
-            safe_path = str(Path(path).resolve())
-        except Exception:
-            logger.warning("workbench_media: could not resolve file link: %s", url)
+        info = prepared.get(path) if prepared is not None else None
+        if prepared is not None and not info:
             return source_url
         try:
+            safe_path = info[0] if info else str(Path(path).resolve())
             token = register_agent_reply_media(
                 conn,
                 scope_id=scope_id,
@@ -432,12 +492,13 @@ def rewrite_agent_media(conn: Connection, *, scope_id: str | None, session_id: s
                 kind="image" if bang == "!" else "file",
                 local_path=safe_path,
                 file_name=os.path.basename(safe_path),
+                prepared=info,
             )
         except DBAPIError:
             # The caller owns the entire media + message transaction's retry.
             raise
         except Exception:
-            logger.exception("workbench_media: failed to register media for %s", safe_path)
+            logger.exception("workbench_media: failed to register media for %s", path)
             return source_url
         url = f"/api/media/{token}"
         # For an image, carry its pixel dimensions on the URL (``?w=&h=``) so the
@@ -458,7 +519,18 @@ def rewrite_agent_media(conn: Connection, *, scope_id: str | None, session_id: s
     return _replace_file_links(text, _replace)
 
 
-def resolve_attachment_specs(conn: Connection, *, session_id: str, attachments) -> list[dict]:
+def upload_card(token, name, mime, size, kind, width, height):
+    return dict(token=token, name=name, mime=mime, size=size, kind=kind,
+                url=f'/api/media/{token}', width=width, height=height)
+
+
+def upload_cards(conn, sid, attachments):
+    return [upload_card(row['token'], row['file_name'], row['content_type'], row['size_bytes'],
+                        row['kind'], row['width_px'], row['height_px'])
+            for row in _attachment_rows(conn, {sid}, attachments) if row['source'] == 'user_upload']
+
+
+def resolve_attachment_specs(conn: Connection, *, session_id: str, attachments, topic: str | None = None) -> list[dict]:
     """Resolve UI-sent attachment refs (media tokens) to agent-turn file specs.
 
     The browser only ever holds opaque tokens (never local paths); this maps each
@@ -467,7 +539,31 @@ def resolve_attachment_specs(conn: Connection, *, session_id: str, attachments) 
     the send path (→ dispatch payload) and the queue-flush path (→ rebuilt turn)
     so both carry the same uploaded files into the agent turn.
     """
-    specs: list[dict] = []
+    return [
+        {
+            "name": row.get("file_name"),
+            "token": row["token"],
+            # What the partner makes of a private file stays with the topic it was given in.
+            **({"topic_id": topic} if topic else {}),
+            "mimetype": row.get("content_type"),
+            "path": row.get("local_path"),
+            "size": row.get("size_bytes"),
+        }
+        for row in _attachment_rows(conn, {session_id}, attachments)
+    ]
+
+
+def resolve_delivery_attachments(conn: Connection, delivery, attachments) -> list[dict]:
+    """The executor reads the files; only their originating history owns them."""
+    if not attachments:
+        return []
+    from storage.rooms import topic_of
+
+    topic = topic_of(delivery)
+    return resolve_attachment_specs(conn, session_id=topic or delivery["session_id"], attachments=attachments, topic=topic)
+
+
+def _attachment_rows(conn, owners, attachments):
     for attachment in attachments or []:
         if not isinstance(attachment, dict):
             continue
@@ -475,18 +571,9 @@ def resolve_attachment_specs(conn: Connection, *, session_id: str, attachments) 
         if not token:
             continue
         row = media_service.get_by_token(conn, token)
-        if not row or row.get("session_id") != session_id or row.get("revoked_at"):
+        if not row or row.get("session_id") not in owners or row.get("revoked_at"):
             continue
-        specs.append(
-            {
-                "name": row.get("file_name"),
-                "token": token,
-                "mimetype": row.get("content_type"),
-                "path": row.get("local_path"),
-                "size": row.get("size_bytes"),
-            }
-        )
-    return specs
+        yield row
 
 
 def file_attachments_from_specs(specs) -> list | None:
@@ -511,6 +598,7 @@ def file_attachments_from_specs(specs) -> list | None:
                 local_path=path,
                 size=spec.get("size"),
                 media_token=spec.get("token"),
+                media_topic_id=spec.get("topic_id"),
             )
         )
     return files or None

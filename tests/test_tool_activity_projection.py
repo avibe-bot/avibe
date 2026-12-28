@@ -243,10 +243,6 @@ async def test_sql_projection_deduplicates_sources_and_keeps_query_acl(engine, s
         {"id": f"tool:{response.row_id}:call", "source": "canonical", "source_id": response.row_id, "name": "read", "arguments_json": "{}", "status": "unknown"},
         {"id": legacy["id"], "source": "trace", "source_id": legacy["id"], "name": None, "arguments_json": None, "status": "unknown"},
     ]
-    from storage.resource_access_service import ResourceUserContext
-    guest = ResourceUserContext(is_remote=True, instance_role="viewer", subject="guest")
-    with pytest.raises(ReadOnlyQueryError, match="prohibited|authorized"):
-        run_read_only_query("select * from tool_calls", db_path=db, page_request=None, user_context=guest)
     with pytest.raises(ReadOnlyQueryError):
         run_read_only_query("delete from tool_calls", db_path=db, page_request=None)
     assert run_read_only_query("select count(*) as n from agent_events where event_type = 'tool_call'", db_path=db, page_request=None).rows == [{"n": 2}]

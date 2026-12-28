@@ -125,19 +125,18 @@ def _argv(example: str) -> list[str]:
 
 def test_prompt_cli_examples_parse_against_the_real_cli(capsys):
     """Every `vibe` command the roster, mention, and Bot sections teach is a live caller: an example parses, a bare
-    command name is a real command, a flag "Handing out work" names on its own is a `vibe agent run` flag, and a
-    `--bot` example carries no flag `--bot` refuses."""
+    command name is a real command, a flag "Handing out work" names on its own is a `vibe agent run` flag, and
+    messages to a Bot or an existing Session go through `vibe send`."""
     blocks = _blocks(enabled_agents=_ROSTER, bot=_MAIN)
     text = blocks["harness-agents-prompt"] + "".join(t for module, t in blocks.items() if module.startswith("bot-"))
     fragments = re.findall(r"`(--[a-z][^`]*)`", blocks["bot-harness-prompt"])
     examples = re.findall(r"`(vibe [^`]+)`", text) + [f"vibe agent run {f}" for f in fragments if " " in f]
-    assert any("--bot" in example for example in examples)
+    assert "vibe send sesabc1234567 <<'MSG_END'" in examples and not any("--bot" in example for example in examples)
     # Fresh-Session dispatches name `--title` (the roster's example, the Bot block's flag list): both must parse.
     assert sum("--title" in example for example in examples) >= 2
     # Message text is taught as a quoted heredoc on `--message-file -`, so a quoted command in it is never run.
-    assert sum("--message-file - <<'MSG_END'" in example for example in examples) >= 2
+    assert sum("--message-file - <<'MSG_END'" in example for example in examples) >= 1
     assert "vibe who --all" in examples and "vibe who set '<line>'" in examples
-    refused = {attr for attr, _flag in cli._BOT_RUN_CONFLICTS}
     parser = cli.build_parser()
     for example in examples:
         argv = _argv(example)[1:]
@@ -148,14 +147,13 @@ def test_prompt_cli_examples_parse_against_the_real_cli(capsys):
             continue
         if argv[:2] == ["agent", "run"] and not {"--message", "--message-file"} & set(argv):
             argv += ["--message", "x"]
-        args = parser.parse_args(argv)
-        if getattr(args, "bot", None):
-            assert not [attr for attr in refused if getattr(args, attr, None) not in (None, False, "")], example
+        assert not getattr(parser.parse_args(argv), "bot", None), example
     capsys.readouterr()
     with pytest.raises(SystemExit):
         parser.parse_args(["agent", "run", "--help"])
     run_flags = set(re.findall(r"(?<![\w-])--[a-z][a-z-]*", capsys.readouterr().out))
-    assert {"--queue", "--visible", "--model"} <= run_flags
+    assert {"--title", "--visible", "--model"} <= run_flags
+    assert not {"--bot", "--session-id", "--queue", "--sync", "--callback", "--no-callback", "--no-reply"} & run_flags
     for fragment in fragments:
         assert set(re.findall(r"--[a-z][a-z-]*", fragment)) <= run_flags, fragment
 
@@ -170,7 +168,7 @@ def test_roster_prompt_matches_plan_drafts_and_teaches_one_reporting_mechanism()
     prompt = (root / "core/prompts/harness-agents.md").read_text()
     assert prompt == roster + "\n\n" + mentions + "\n"
     assert "--callback" not in prompt and "--no-callback" not in prompt
-    assert "read receipt" in prompt and "--no-reply" in prompt
+    assert "read receipt" not in prompt and "--no-reply" in prompt
 
 
 @pytest.mark.parametrize("source,heading", [
@@ -257,15 +255,13 @@ def test_every_bot_always_passes_a_model_and_effort(bot):
     """A run that starts a Session names its title, model, and effort whenever supported."""
     shared = _blocks(enabled_agents=_ROSTER, bot=bot)["bot-harness-prompt"]
     assert "pass `--title '<job>'`, `--model`, and `--reasoning-effort` when supported" in shared
-    assert "`choose-model` helps; user preference comes first" in shared
+    assert "`delegate-work` helps; user preference comes first" in shared
 
 
-def test_a_bot_learns_read_receipts_from_the_roster_once():
-    """The Bot section does not repeat the roster pointer to read receipt and `--no-reply` semantics."""
-    blocks = _blocks(enabled_agents=_ROSTER, bot=_CSO)
-    text = "".join(blocks.values())
-    assert text.count("read receipt") == 1 and "read receipt" not in blocks["bot-harness-prompt"]
-    assert text.count("`--no-reply`") == 1
+def test_a_bot_reads_of_no_reply_once():
+    """The Bot section does not repeat what the roster says of it."""
+    text = "".join(_blocks(enabled_agents=_ROSTER, bot=_CSO).values())
+    assert text.count("`--no-reply`") == 1 and "read receipt" not in text
 
 
 def test_bots_get_no_messaging_guidance_in_their_system_prompt():

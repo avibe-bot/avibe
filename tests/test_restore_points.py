@@ -359,8 +359,10 @@ async def test_healthy_point_stays_visible_if_live_media_is_missing(engine, sess
         session, _input(engine, session, "image"), UserMessage((ImageBlock("image/png", "missing"),)),
     )
     request = {"session_id": session, "action": "list", "payload": {}, "language": "en",
-               "caller": {"kind": "remote", "resource_user_context": _snapshot("member")}}
+               "caller": {"kind": "remote", "resource_user_context": _snapshot("viewer")}}
     assert (await service.handle(manager, request))["code"] == "not_owner"
+    request["caller"]["resource_user_context"] = _snapshot("member")
+    assert (await service.handle(manager, request))["points"][0]["id"] == pid
     request["caller"]["resource_user_context"] = _snapshot("owner")
     result = await service.handle(manager, request)
     assert not result["present_is_point"] and result["points"][0]["id"] == pid
@@ -400,7 +402,7 @@ def test_auto_eviction_skips_incoming_point_and_rolls_back_at_batch_limit(engine
 SETTING = "/api/settings/experimental/restore-points"
 
 
-@pytest.mark.parametrize("role", ["owner", "member"])
+@pytest.mark.parametrize("role", ["owner", "member", "viewer"])
 def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_path, manager, monkeypatch, role):
     from vibe import internal_client
 
@@ -408,11 +410,11 @@ def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_p
     path = f"/api/sessions/{session}/restore-points"
     routes = [(client.get, path), (client.post, path), (client.post, path + "/preview-return"),
               (client.post, path + "/return"), (client.patch, path + "/p"), (client.delete, path + "/p")]
-    if role != "owner":
+    if role == "viewer":
         for method, url in [*routes, (client.put, SETTING), (client.get, SETTING)]:
             response = method(url, **options)
             assert response.status_code == 403 and response.get_json() == {
-                "ok": False, "error": "instance_access_forbidden", "required_role": "owner",
+                "ok": False, "error": "instance_access_forbidden", "required_role": "member",
                 "code": "not_owner", "message": "Only the instance owner can do this.",
             }
         boot = client.get(f"/api/sessions/{session}/bootstrap", **options).get_json()
@@ -521,3 +523,98 @@ def test_owner_api_no_bodies_flag_busy_and_missing_tables(engine, session, tmp_p
     app = create_app(manager.controller)
     assert client.get(path, **options).get_json()["code"] == "unavailable"
     assert client.get(SETTING, **options).status_code == 200
+
+
+async def test_remote_manager_ipc_guard_stays_off_controller_event_loop(engine, session, manager, monkeypatch):
+    import asyncio
+    import threading
+    import time
+
+    import storage.resource_access_service as ras
+    from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
+
+    _pair_instance()
+    with engine.begin() as conn:
+        store.set_enabled(conn, True)
+    _save(engine, session)
+
+    real_state = ras._configured_resource_state
+    lookup_lock = threading.Lock()
+    held = threading.Event()
+    entered = threading.Event()
+
+    def hold_credential_lookup():
+        with lookup_lock:
+            held.set()
+            time.sleep(2.0)
+
+    def slow_state(*args, **kwargs):
+        entered.set()
+        with lookup_lock:
+            return real_state(*args, **kwargs)
+
+    monkeypatch.setattr(ras, "_configured_resource_state", slow_state)
+
+    holder = threading.Thread(target=hold_credential_lookup, daemon=True)
+    holder.start()
+    assert held.wait(timeout=2.0)
+
+    max_gap = 0.0
+    ticks = 0
+    started = asyncio.Event()
+    stop = asyncio.Event()
+
+    async def measure_loop_standstill():
+        nonlocal max_gap, ticks
+        last = time.monotonic()
+        started.set()
+        while not stop.is_set():
+            await asyncio.sleep(0.02)
+            now = time.monotonic()
+            max_gap = max(max_gap, now - last)
+            ticks += 1
+            last = now
+
+    caller = {"kind": "remote", "resource_user_context": _snapshot("member")}
+    ticker = asyncio.create_task(measure_loop_standstill())
+    await started.wait()
+    try:
+        result = await service.handle(
+            manager,
+            {"session_id": session, "action": "list", "payload": {}, "language": "en", "caller": caller},
+        )
+    finally:
+        stop.set()
+        await ticker
+        holder.join(timeout=5.0)
+
+    assert entered.is_set()
+    assert result["ok"] is True, result
+    assert max_gap < 0.25, f"controller event loop stalled for {max_gap:.3f}s during credential lookup (ticks={ticks})"
+    assert ticks >= 20, f"expected event loop to keep ticking during 2s lookup, saw {ticks} ticks"
+
+
+async def test_what_a_return_to_a_save_point_left_behind_does_not_count(engine, session, manager):
+    from core.agent_input import NO_REPLY_HOW, VOICE_HOW
+    from storage import in_sight
+    from storage.carry_members import RenderedInput
+
+    with engine.begin() as conn:
+        store.set_enabled(conn, True)
+    transcript = SQLiteTranscriptStore(engine)
+
+    async def turn(body, said=()):
+        await transcript.consume_input(session, _input(engine, session, body), RenderedInput((text(body),), header=body, said=said))
+        await transcript.append_response(session, assistant("ok"), final=True)
+
+    await turn("one")
+    point = _save(engine, session)
+    await turn("two", (VOICE_HOW,))
+    with engine.connect() as conn:
+        assert in_sight.said(conn, session) == (VOICE_HOW,)
+    await service._return_to_point(manager, session, point, save_present=True)
+    with engine.connect() as conn:
+        assert in_sight.said(conn, session) == ()
+    await turn("three", (NO_REPLY_HOW,))
+    with engine.connect() as conn:
+        assert in_sight.said(conn, session) == (NO_REPLY_HOW,)

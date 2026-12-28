@@ -23,10 +23,10 @@
 //  * Best effort. A missing, blocked, full, or corrupt database means the client
 //    behaves as it did without this store; nothing here throws to a caller.
 
-import type { WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
+import type { SessionSpeed, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { revisionOf, shouldAcceptIncomingRevision } from '../messageRevision';
-import { MAIN_BOT_SESSION_ID } from '../bots';
-import { isTranscriptMessage } from '../chatMessageTypes';
+import { BOT_SESSION_ID_PREFIX, isBotSessionId, MAIN_BOT_SESSION_ID } from '../bots';
+import { isDetailMessage, isTranscriptMessage } from '../chatMessageTypes';
 import { createIndexedDbOpener } from '../idbOpen';
 import {
   getLocalSnapshotPrincipal,
@@ -100,6 +100,8 @@ type StoredSession = {
    *  chrome, so one that answered first does not void a bootstrap's. */
   chrome?: LocalStoreChatChrome;
   chromeObservedAt?: number;
+  /** When the newest answer that says ``chrome.details_hidden`` went out: every page of history says it, not the bootstrap alone. */
+  detailsObservedAt?: number;
 };
 type StoredMessage = {
   id: string;
@@ -597,6 +599,8 @@ export type LocalStorePageAnswer = {
   next_before_id?: string | null;
   next_after_id?: string | null;
   anchor_id?: string | null;
+  /** ``messages`` leaves out what this chat does not draw. */
+  details_hidden?: boolean;
 };
 
 /** What ``answer`` proves, or null when it proves nothing it may be applied
@@ -622,7 +626,7 @@ export async function recordLocalStorePage(
   chrome?: LocalStoreChatChrome,
 ): Promise<void> {
   if (session?.status === 'archived') {
-    await forgetLocalStoreSession(ticket.sessionId);
+    await forgetLocalStoreSession(ticket.sessionId, { ifNotNewerThan: ticket.observedAt });
     return;
   }
   // Only rows the server stored decide the reach. A claimed-input projection is
@@ -643,7 +647,25 @@ export async function recordLocalStorePage(
     const current = await settle(rangesStore.get(sessionId) as IDBRequest<StoredRanges | undefined>);
     // Forgotten, in this tab or another, after this answer was read.
     if (current?.forgottenAt != null && current.forgottenAt >= observedAt) return;
+    const sessions = tx.objectStore(SESSIONS);
+    const held = await settle(sessions.get(sessionId) as IDBRequest<StoredSession | undefined>);
     if (session && session.id === sessionId) await putSession(tx, session, observedAt, now, chrome);
+    // "Hide details" was turned between this answer and the last one kept: the newer of the two says how the chat is
+    // drawn, and what the older one covered was counted the other way.
+    const heldHidden = held?.chrome && Boolean(held.chrome.details_hidden);
+    const heldAt = held?.detailsObservedAt ?? held?.chromeObservedAt ?? Number.NEGATIVE_INFINITY;
+    const late = heldHidden !== undefined && heldAt > observedAt;
+    const turned = heldHidden !== undefined && answer.details_hidden !== undefined && heldHidden !== answer.details_hidden;
+    if (answer.details_hidden !== undefined) {
+      const kept = await settle(sessions.get(sessionId) as IDBRequest<StoredSession | undefined>);
+      if (kept?.chrome) {
+        sessions.put({
+          ...kept, chrome: { ...kept.chrome, details_hidden: late ? heldHidden : answer.details_hidden },
+          detailsObservedAt: late ? heldAt : observedAt,
+        } satisfies StoredSession);
+      }
+    }
+    if (turned && late) return;
     if (!reach) return;
     const write: RowWrite = { tx, sessionDelta: new Map(), activeAt: new Map() };
     const uniqueStored = new Map<string, WorkbenchMessage>();
@@ -696,7 +718,8 @@ export async function recordLocalStorePage(
     const streamToken = currentStreamToken();
     const tailClaim = streamLive && ticket.streamToken === streamToken;
     // A forget emptied the ranges, so what is here was written since.
-    let ranges = mergePageCoverage(current?.ranges ?? [], reach, { streamToken, now, tailClaim });
+    // Where details show again, no stretch read without them is held in full.
+    let ranges = mergePageCoverage(turned && !answer.details_hidden ? [] : current?.ranges ?? [], reach, { streamToken, now, tailClaim });
     if (streamedAbove && tailClaim) ranges = extendTailCoverage(ranges, streamedAbove, streamToken);
     rangesStore.put({
       sessionId,
@@ -734,6 +757,7 @@ async function putSession(
       lastActiveAt: laterTime(existing?.lastActiveAt ?? '', session.last_active_at || session.updated_at),
       bytes: existing?.bytes ?? 0,
       ...(existing?.media ? { media: existing.media } : {}),
+      ...(existing?.detailsObservedAt !== undefined ? { detailsObservedAt: existing.detailsObservedAt } : {}),
     }
     : { ...existing!, chrome: undefined, chromeObservedAt: undefined };
   sessions.put({
@@ -749,7 +773,7 @@ async function putSession(
 export async function recordLocalStoreSession(ticket: LocalStoreTicket, session: WorkbenchSession | null | undefined): Promise<void> {
   if (!session || session.id !== ticket.sessionId) return;
   if (session.status === 'archived') {
-    await forgetLocalStoreSession(session.id);
+    await forgetLocalStoreSession(session.id, { ifNotNewerThan: ticket.observedAt });
     return;
   }
   const writer = await writerFor(ticket);
@@ -921,7 +945,8 @@ async function flushStreamRows(): Promise<void> {
  *  range when the stream that carried it has been continuous since that range
  *  was verified. Rapid arrivals are coalesced into one transaction. */
 export function recordLocalStoreStreamRow(row: WorkbenchMessage | null | undefined): Promise<void> {
-  if (!row || !isRow(row) || !row.session_id || !isStoredTranscriptRow(row)) return Promise.resolve();
+  if (!row?.session_id || typeof row.id !== 'string') return Promise.resolve();
+  if (!row.removed && (!isRow(row) || !isStoredTranscriptRow(row))) return Promise.resolve();
   const sessionId = row.session_id;
   // Not a read: an arriving row does not make its own session one worth keeping.
   const ticket = ticketFor(sessionId, Date.now());
@@ -932,7 +957,8 @@ export function recordLocalStoreStreamRow(row: WorkbenchMessage | null | undefin
     const existing = pendingStreamRows.get(row.id);
     if (existing) {
       if (
-        shouldAcceptIncomingRevision(existing.row, row) &&
+        !existing.row.removed &&
+        (row.removed || shouldAcceptIncomingRevision(existing.row, row)) &&
         ticket.observedAt >= existing.ticket.observedAt
       ) {
         existing.row = row;
@@ -990,6 +1016,7 @@ async function commitStreamBatch(batch: readonly PendingStreamRow[]): Promise<vo
       const write: RowWrite = { tx, sessionDelta: new Map(), activeAt: new Map() };
       const writtenBySession = new Map<string, WorkbenchMessage[]>();
       const movedOutSessions = new Set<string>();
+      const removedBySession = new Map<string, string[]>();
 
       for (let i = 0; i < items.length; i += 1) {
         const item = items[i]!;
@@ -1005,6 +1032,16 @@ async function commitStreamBatch(batch: readonly PendingStreamRow[]): Promise<vo
         const admitted = readPending(sessionId)
           && (forgottenAt == null || (pendingReads.get(sessionId) ?? 0) > forgottenAt);
         const existing = existingRows[i];
+        // Taken away for good, whatever copy is held; an older answer cannot bring it back.
+        if (row.removed) {
+          messages.delete(row.id);
+          tombstones.put({ id: row.id, sessionId, observedAt: ticket.observedAt } satisfies Tombstone);
+          if (existing) {
+            write.sessionDelta.set(existing.sessionId, (write.sessionDelta.get(existing.sessionId) ?? 0) - existing.bytes);
+            removedBySession.set(existing.sessionId, [...(removedBySession.get(existing.sessionId) ?? []), row.id]);
+          }
+          continue;
+        }
         if (!current && !admitted) {
           // A session the store does not keep. The row may still have moved here
           // from one it keeps (``promote_suppressed_native_message`` rebinds rows):
@@ -1043,12 +1080,20 @@ async function commitStreamBatch(batch: readonly PendingStreamRow[]): Promise<vo
       for (const sessionId of writtenBySession.keys()) {
         finalRangesBySession.set(sessionId, rangesBySession.get(sessionId)?.ranges ?? []);
       }
-      return { writtenBySession, finalRangesBySession, movedOutSessions, sessionHasChrome };
+      return { writtenBySession, finalRangesBySession, movedOutSessions, removedBySession, sessionHasChrome };
     });
 
     if (!committed) continue;
-    if (committed.writtenBySession.size > 0 || committed.movedOutSessions.size > 0) wroteAny = true;
+    if (committed.writtenBySession.size > 0 || committed.movedOutSessions.size > 0 || committed.removedBySession.size > 0) wroteAny = true;
     if (generation === hotGeneration && getLocalSnapshotPrincipal() === reader) {
+      for (const [removedFrom, gone] of committed.removedBySession) {
+        // Out of memory at once, and out of a read that began before this: it finds a newer patch.
+        hotPatches.set(removedFrom, (hotPatches.get(removedFrom) ?? 0) + 1);
+        const held = hot.get(removedFrom);
+        if (!held) continue;
+        hot.set(removedFrom, { ...held, messages: held.messages.filter((message) => !gone.includes(message.id)) });
+        refreshHot(removedFrom);
+      }
       for (const movedSessionId of committed.movedOutSessions) {
         if (hot.has(movedSessionId)) refreshHot(movedSessionId);
       }
@@ -1113,18 +1158,30 @@ export function noteLocalStoreStreamState(live: boolean): void {
 // Forgetting one session
 
 /** Delete everything stored for ``sessionId`` and void every read of it still
- *  in flight: it was archived, left the reader's Inbox, or the server refused it. */
-export async function forgetLocalStoreSession(sessionId: string): Promise<void> {
-  dropHot(sessionId);
+ *  in flight: it was archived, left the reader's Inbox, or the server refused it.
+ *  When ``ifNotNewerThan`` is given (a read that observed ``archived``), skip the
+ *  forget if a newer active session row has already landed (e.g. restored). */
+export async function forgetLocalStoreSession(
+  sessionId: string,
+  options?: { ifNotNewerThan?: number },
+): Promise<void> {
+  const ifNotNewerThan = options?.ifNotNewerThan;
+  if (ifNotNewerThan === undefined) dropHot(sessionId);
   if (pendingStreamRows.size > 0 || inFlightStreamFlush) {
     await flushStreamRows();
     // Re-drop in case the flushed batch scheduled a hot refresh for this session
     // before the forget transaction below removes it from disk.
-    dropHot(sessionId);
+    if (ifNotNewerThan === undefined) dropHot(sessionId);
   }
   // The marker this leaves also stops reads started before it, here or in any
   // tab, from admitting the session's streamed rows.
+  let forgot = false;
   await transact('readwrite', [SESSIONS, MESSAGES, RANGES, TOMBSTONES], async (tx) => {
+    const sessions = tx.objectStore(SESSIONS);
+    if (ifNotNewerThan !== undefined) {
+      const existing = await settle(sessions.get(sessionId) as IDBRequest<StoredSession | undefined>);
+      if (existing && existing.observedAt > ifNotNewerThan) return;
+    }
     const messages = tx.objectStore(MESSAGES);
     const keys = await settle(messages.index(BY_SESSION).getAllKeys(sessionKeyRange(sessionId, null, null)));
     for (const key of keys) messages.delete(key);
@@ -1133,31 +1190,165 @@ export async function forgetLocalStoreSession(sessionId: string): Promise<void> 
     for (const key of tombstoneKeys) tombstones.delete(key);
     // The marker other tabs' reads of it are checked against.
     tx.objectStore(RANGES).put({ sessionId, ranges: [], forgottenAt: Date.now() } satisfies StoredRanges);
-    tx.objectStore(SESSIONS).delete(sessionId);
+    sessions.delete(sessionId);
+    forgot = true;
   }, { onQuota: 'wipe' });
+  if (forgot && ifNotNewerThan !== undefined) dropHot(sessionId);
 }
 
-type SessionActivity = { session_id?: string | null; event?: string; visibility?: string; title?: string | null; pinned?: boolean };
+/** Clear an empty forget tombstone when an archived session is brought back so
+ *  immediate post-restore reads and streamed rows are admitted even within the
+ *  same millisecond as the prior forget. */
+export async function reopenLocalStoreSession(sessionId: string): Promise<void> {
+  await transact('readwrite', [RANGES], async (tx) => {
+    const rangesStore = tx.objectStore(RANGES);
+    const current = await settle(rangesStore.get(sessionId) as IDBRequest<StoredRanges | undefined>);
+    if (!current || current.forgottenAt == null) return;
+    if (current.ranges.length === 0) {
+      rangesStore.delete(sessionId);
+    } else {
+      const { forgottenAt: _cleared, ...rest } = current;
+      rangesStore.put(rest satisfies StoredRanges);
+    }
+  });
+}
+
+type SessionActivity = {
+  session_id?: string | null;
+  event?: string;
+  visibility?: string;
+  title?: string | null;
+  pinned?: boolean;
+  model?: string | null;
+  reasoning_effort?: string | null;
+  speed?: SessionSpeed;
+};
 
 /** A ``session.activity`` event. One that takes the Session out of the
  *  reader's Inbox (archived, or moved to the background) deletes it from the
- *  store. An update patches the stored row's title and pin, which decide how it
- *  is shown and whether eviction spares it. */
+ *  store. A restore clears its empty forget tombstone so fresh reads can land.
+ *  An update patches the stored row's title, pin, and route fields; if a
+ *  Bot update omits route fields, clear stale cached route fields so opening
+ *  the chat never paints the old model first. */
 export function applyLocalStoreSessionActivity(data: SessionActivity): void {
   if (!data.session_id) return;
   if (data.event === 'archived' || data.visibility === 'background') {
     void forgetLocalStoreSession(data.session_id);
     return;
   }
+  if (data.event === 'restored') {
+    void reopenLocalStoreSession(data.session_id);
+    return;
+  }
   if (data.event === 'updated') void patchStoredSession(data.session_id, data);
+}
+
+/** Patch a cached session's route fields immediately (e.g. after saving partner
+ *  settings on this device) so "Open conversation" and every cached topic of
+ *  that partner paint the new route at 0ms. */
+export function patchLocalStoreSessionRoute(
+  sessionId: string,
+  route: { agent_name?: string | null; model?: string | null; reasoning_effort?: string | null; speed?: SessionSpeed },
+): void {
+  if (isBotSessionId(sessionId)) {
+    void writePartnerRoutePatch(sessionId.slice(BOT_SESSION_ID_PREFIX.length), route);
+    return;
+  }
+  void writeStoredSessionPatch(sessionId, route);
+}
+
+/** Clear stale cached route fields for a partner (or every partner when no
+ *  handle is named) after ``bots.changed`` so neither its main chat nor any of
+ *  its cached topics paints an old model first. */
+export function applyLocalStoreBotsChanged(handle?: string): void {
+  const normalized = typeof handle === 'string' && handle.trim() ? handle.trim() : undefined;
+  void writePartnerRoutePatch(normalized, {
+    agent_name: null,
+    model: null,
+    reasoning_effort: null,
+    speed: null,
+  });
+}
+
+function matchesPartnerSession(
+  sessionId: string,
+  row: WorkbenchSession | null | undefined,
+  handle?: string,
+): boolean {
+  if (!handle) {
+    return isBotSessionId(sessionId) || row?.visibility === 'topic' || Boolean(row?.partner);
+  }
+  const partnerSessionId = `${BOT_SESSION_ID_PREFIX}${handle}`;
+  return sessionId === partnerSessionId || row?.partner === handle || row?.person_id === partnerSessionId;
+}
+
+function applyHotSessionPatch(sessionId: string, patch: Partial<WorkbenchSession>): void {
+  const entry = hot.get(sessionId);
+  if (!entry) return;
+  hotPatches.set(sessionId, (hotPatches.get(sessionId) ?? 0) + 1);
+  hot.set(sessionId, { ...entry, session: { ...entry.session, ...patch } });
 }
 
 async function patchStoredSession(sessionId: string, data: SessionActivity): Promise<void> {
   const patch: Partial<WorkbenchSession> = {};
   if (typeof data.pinned === 'boolean') patch.pinned = data.pinned;
   if (Object.prototype.hasOwnProperty.call(data, 'title')) patch.title = data.title ?? null;
-  if (data.visibility === 'foreground' || data.visibility === 'system') patch.visibility = data.visibility;
-  if (Object.keys(patch).length === 0) return;
+  if (data.visibility === 'foreground' || data.visibility === 'system' || data.visibility === 'topic') {
+    patch.visibility = data.visibility;
+  }
+  const hasModel = Object.prototype.hasOwnProperty.call(data, 'model');
+  const hasEffort = Object.prototype.hasOwnProperty.call(data, 'reasoning_effort');
+  const hasSpeed = Object.prototype.hasOwnProperty.call(data, 'speed');
+  const routePatch: Partial<WorkbenchSession> = {};
+  if (hasModel) routePatch.model = data.model ?? null;
+  if (hasEffort) routePatch.reasoning_effort = data.reasoning_effort ?? null;
+  if (hasSpeed) routePatch.speed = data.speed ?? null;
+  if (!hasModel && !hasEffort && !hasSpeed && isBotSessionId(sessionId)) {
+    routePatch.agent_name = null;
+    routePatch.model = null;
+    routePatch.reasoning_effort = null;
+    routePatch.speed = null;
+  }
+  if (isBotSessionId(sessionId) && Object.keys(routePatch).length > 0) {
+    const handle = sessionId.slice(BOT_SESSION_ID_PREFIX.length);
+    if (Object.keys(patch).length > 0) await writeStoredSessionPatch(sessionId, patch);
+    await writePartnerRoutePatch(handle, routePatch);
+    return;
+  }
+  const combined = { ...patch, ...routePatch };
+  if (Object.keys(combined).length === 0) return;
+  await writeStoredSessionPatch(sessionId, combined);
+}
+
+async function writePartnerRoutePatch(
+  handle: string | undefined,
+  patch: Partial<WorkbenchSession>,
+): Promise<void> {
+  for (const [id, entry] of hot) {
+    if (matchesPartnerSession(id, entry.session, handle)) applyHotSessionPatch(id, patch);
+  }
+  const anchorId = handle ? `${BOT_SESSION_ID_PREFIX}${handle}` : MAIN_BOT_SESSION_ID;
+  const ticket = ticketFor(anchorId, Date.now());
+  const writer = await writerFor(ticket);
+  if (!writer) return;
+  if (pendingStreamRows.size > 0 || inFlightStreamFlush) await flushStreamRows();
+  const updatedIds: string[] = [];
+  await transact('readwrite', [META, SESSIONS], async (tx) => {
+    if (!(await metaAdmits(tx, writer.reader, writer.epoch))) return;
+    const sessions = tx.objectStore(SESSIONS);
+    const all = await settle(sessions.getAll() as IDBRequest<StoredSession[]>);
+    for (const stored of all) {
+      if (!stored?.row || stored.observedAt > ticket.observedAt) continue;
+      if (!matchesPartnerSession(stored.id, stored.row, handle)) continue;
+      sessions.put({ ...stored, row: { ...stored.row, ...patch }, observedAt: ticket.observedAt } satisfies StoredSession);
+      updatedIds.push(stored.id);
+    }
+  });
+  for (const id of updatedIds) refreshHot(id);
+}
+
+async function writeStoredSessionPatch(sessionId: string, patch: Partial<WorkbenchSession>): Promise<void> {
+  applyHotSessionPatch(sessionId, patch);
   const ticket = ticketFor(sessionId, Date.now());
   const writer = await writerFor(ticket);
   if (!writer) return;
@@ -1333,6 +1524,14 @@ export function readLocalStoreWindow(
   });
 }
 
+const drawnIn = (chrome: LocalStoreChatChrome | undefined) => (row: WorkbenchMessage): boolean => (
+  !(chrome?.details_hidden && isDetailMessage(row))
+);
+
+async function drawnInSession(tx: IDBTransaction, sessionId: string) {
+  return drawnIn((await settle(tx.objectStore(SESSIONS).get(sessionId) as IDBRequest<StoredSession | undefined>))?.chrome);
+}
+
 async function windowIn(
   tx: IDBTransaction,
   sessionId: string,
@@ -1341,6 +1540,7 @@ async function windowIn(
 ): Promise<Omit<LocalStoreWindow, 'session'> & { session: StoredSession | undefined; ranges: StoredRanges['ranges'] }> {
   const session = await settle(tx.objectStore(SESSIONS).get(sessionId) as IDBRequest<StoredSession | undefined>);
   const ranges = (await settle(tx.objectStore(RANGES).get(sessionId) as IDBRequest<StoredRanges | undefined>))?.ranges ?? [];
+  const drawn = drawnIn(session?.chrome);
   const rows: StoredMessage[] = [];
   const upper = before ? IDBKeyRange.bound([sessionId], [sessionId, before.at, before.id], false, true) : sessionKeyRange(sessionId, null, null);
   await new Promise<void>((resolve, reject) => {
@@ -1352,7 +1552,7 @@ async function windowIn(
         resolve();
         return;
       }
-      rows.push(current.value as StoredMessage);
+      if (drawn((current.value as StoredMessage).row)) rows.push(current.value as StoredMessage);
       current.continue();
     };
     cursor.onerror = () => reject(cursor.error);
@@ -1379,6 +1579,8 @@ export type LocalStoreChatChrome = {
   default_agent_name: string | null;
   can_chat: boolean;
   chat_message_font_size: number | null;
+  /** This chat does not draw what woke the partner, so it is painted and counted without it. */
+  details_hidden?: boolean;
 };
 
 /** A conversation as its chat paints it: its row, its bootstrap's chrome, its
@@ -1479,7 +1681,7 @@ function patchHotWithRows(
   }
   const nextMessages = [...entry.messages];
   let hadOlder = entry.messages.length > 0 && entry.next_before_id !== null;
-  for (const row of rows) {
+  for (const row of rows.filter(drawnIn(entry.chrome))) {
     const newKey = orderKeyOf(row);
     const existingIndex = nextMessages.findIndex((item) => item.id === row.id);
     if (existingIndex !== -1) {
@@ -1699,12 +1901,13 @@ function rangeAt(ranges: readonly CoverageRange[], key: OrderKey): CoverageRange
 function rowsBetween(
   tx: IDBTransaction,
   sessionId: string,
-  { low, high, highExclusive = false, newestFirst, limit }: {
+  { low, high, highExclusive = false, newestFirst, limit, drawn }: {
     low: OrderKey | null;
     high: OrderKey | null;
     highExclusive?: boolean;
     newestFirst: boolean;
     limit: number;
+    drawn: (row: WorkbenchMessage) => boolean;
   },
 ): Promise<{ rows: WorkbenchMessage[]; more: boolean }> {
   // An empty stretch (the row is the first one the stretch holds) has no keys,
@@ -1726,7 +1929,8 @@ function rowsBetween(
         resolve({ rows: newestFirst ? rows.reverse() : rows, more });
         return;
       }
-      rows.push((current.value as StoredMessage).row);
+      const { row } = current.value as StoredMessage;
+      if (drawn(row)) rows.push(row);
       current.continue();
     };
     cursor.onerror = () => reject(cursor.error);
@@ -1737,12 +1941,13 @@ function rowsBetween(
  *  chat can show at once when the reader scrolls past ``row``, before the
  *  server's page for the same stretch answers. */
 export function readLocalStoreOlder(sessionId: string, row: WorkbenchMessage, limit = 50): Promise<LocalStoreHistory | null> {
-  return readAsReader([MESSAGES, RANGES], async (tx) => {
+  return readAsReader([SESSIONS, MESSAGES, RANGES], async (tx) => {
+    const drawn = await drawnInSession(tx, sessionId);
     const ranges = (await settle(tx.objectStore(RANGES).get(sessionId) as IDBRequest<StoredRanges | undefined>))?.ranges ?? [];
     const range = rangeAt(ranges, orderKeyOf(row));
     if (!range) return { messages: [], moreStored: false, startReached: false };
     const { rows, more } = await rowsBetween(tx, sessionId, {
-      low: range.from, high: orderKeyOf(row), highExclusive: true, newestFirst: true, limit,
+      low: range.from, high: orderKeyOf(row), highExclusive: true, newestFirst: true, limit, drawn,
     });
     return { messages: rows, moreStored: more, startReached: !more && range.from === null };
   });
@@ -1757,17 +1962,18 @@ export function readLocalStoreAround(
   anchorId: string,
   limit = 50,
 ): Promise<(LocalStoreHistory & { reachesTail: boolean }) | null> {
-  return readAsReader([MESSAGES, RANGES], async (tx) => {
+  return readAsReader([SESSIONS, MESSAGES, RANGES], async (tx) => {
+    const drawn = await drawnInSession(tx, sessionId);
     const anchor = await settle(tx.objectStore(MESSAGES).get(anchorId) as IDBRequest<StoredMessage | undefined>);
     if (!anchor || anchor.sessionId !== sessionId) return null;
     const ranges = (await settle(tx.objectStore(RANGES).get(sessionId) as IDBRequest<StoredRanges | undefined>))?.ranges ?? [];
     const key = orderKeyOf(anchor.row);
     const range = rangeAt(ranges, key);
     if (!range) return null;
-    const older = await rowsBetween(tx, sessionId, { low: range.from, high: key, highExclusive: true, newestFirst: true, limit });
+    const older = await rowsBetween(tx, sessionId, { low: range.from, high: key, highExclusive: true, newestFirst: true, limit, drawn });
     const toTail = tailHolds(range, currentStreamToken());
     // From the anchor itself (``low`` is inclusive), so one more than ``limit``.
-    const newer = await rowsBetween(tx, sessionId, { low: key, high: toTail ? null : range.to, newestFirst: false, limit: limit + 1 });
+    const newer = await rowsBetween(tx, sessionId, { low: key, high: toTail ? null : range.to, newestFirst: false, limit: limit + 1, drawn });
     return {
       messages: [...older.rows, ...newer.rows],
       moreStored: older.more,

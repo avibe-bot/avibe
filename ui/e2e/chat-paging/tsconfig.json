@@ -3,6 +3,6 @@
   "compilerOptions": {
     "types": ["vite/client", "node"]
   },
-  "include": ["*.ts", "*.tsx", "../../playwright.chat-paging.config.ts", "../../agentation.d.ts"],
+  "include": ["*.ts", "*.tsx", "../../playwright.chat-paging.config.ts", "../../agentation.d.ts", "../../src/lib/emojiCatalog.d.ts"],
   "exclude": []
 }

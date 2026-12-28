@@ -36,7 +36,7 @@ _DOCKER_ENTRYPOINT = Path(__file__).resolve().parents[1] / 'scripts' / 'docker-e
 _DOCKER_SHIM_PYTHON = """#!/bin/bash
 echo "$*" >> "$CALLS_LOG"
 case "$*" in
-    *get_runtime_dir*) echo "$AVIBE_HOME/runtime" ;;
+    *get_runtime_dir*) echo "$AVIBE_HOME/docker-runtime" ;;
     *vibe.docker_start*) exit 0 ;;
     "main.py") exec sleep 60 ;;
     *run_ui_server*)
@@ -141,6 +141,8 @@ def test_page_starts_without_waiting_for_service_on_quiet_home(tmp_path, monkeyp
         assert not any('docker_start' in call for call in calls)
         assert any(call == 'main.py' for call in calls)
         assert any('run_ui_server' in call for call in calls)
+        # The reaped ordering shims must not become candidates for the real storage census.
+        assert not handoff.processes.recorded_pids()
 
         try:
             def _run_docker_prep(attempt: int):

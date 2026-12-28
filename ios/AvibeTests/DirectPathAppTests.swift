@@ -7537,6 +7537,92 @@ final class DirectPathAppTests: XCTestCase {
         XCTAssertEqual(store.preference(accountID: "account-1", origin: instance.serialized), reverted)
     }
 
+    /// An HTTP error response (status >= 400) reached the server, so it must
+    /// not revert a user's saved tunnel-only or direct-only choice to
+    /// automatic; a real transport failure still reverts as before.
+    @MainActor
+    func testHTTPErrorResponseKeepsConnectionChoiceWhileNetworkFailureReverts() async throws {
+        let network = StandInNetworkPath()
+        network.isSatisfied = true
+        let timing = RuntimeOpenManualTiming()
+        let transport = StandInDirectTransport()
+        let app = try await makeApp(
+            directTransport: transport,
+            runtimeOpenTiming: timing,
+            networkPath: network
+        )
+        let store = DirectPathPreferenceStore(defaults: try XCTUnwrap(appDefaults))
+
+        // Tunnel-only with an HTTP error response: phase failed, choice kept, no reopening.
+        store.set(
+            DirectPathPreference(mode: .tunnel),
+            accountID: "account-1",
+            origin: instance.serialized
+        )
+        let tunnelRuntime = try await select("instance-1", in: app)
+        let tunnelAttempt = try XCTUnwrap(app.runtimeOpenAttempt)
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(
+                stage: .failed,
+                destination: .instance,
+                receivedHTTPResponse: true
+            ),
+            attemptID: tunnelAttempt.id,
+            runtime: tunnelRuntime
+        )
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(app.runtimeOpenAttempt?.id, tunnelAttempt.id)
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .failed)
+        XCTAssertEqual(
+            store.preference(accountID: "account-1", origin: instance.serialized).mode,
+            .tunnel
+        )
+
+        // Direct-only with an HTTP error response: phase failed, choice kept, no reopening.
+        let two = try XCTUnwrap(WebOrigin.parseConfigured("https://instance-two.example"))
+        store.set(
+            DirectPathPreference(mode: .direct),
+            accountID: "account-1",
+            origin: two.serialized
+        )
+        let directRuntime = try await select("instance-2", in: app)
+        let directAttempt = try XCTUnwrap(app.runtimeOpenAttempt)
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(
+                stage: .failed,
+                destination: .instance,
+                receivedHTTPResponse: true
+            ),
+            attemptID: directAttempt.id,
+            runtime: directRuntime
+        )
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(app.runtimeOpenAttempt?.id, directAttempt.id)
+        XCTAssertEqual(app.runtimeOpenAttempt?.phase, .failed)
+        XCTAssertEqual(
+            store.preference(accountID: "account-1", origin: two.serialized).mode,
+            .direct
+        )
+
+        // Real network failure (receivedHTTPResponse == false): reverts tunnel-only to automatic and reopens.
+        let networkRuntime = try await select("instance-1", in: app)
+        let networkAttempt = try XCTUnwrap(app.runtimeOpenAttempt)
+        app.handleRuntimeNavigation(
+            RuntimeNavigationEvent(
+                stage: .failed,
+                destination: .instance,
+                receivedHTTPResponse: false
+            ),
+            attemptID: networkAttempt.id,
+            runtime: networkRuntime
+        )
+        XCTAssertEqual(
+            store.preference(accountID: "account-1", origin: instance.serialized).mode,
+            .automatic
+        )
+        try await eventually { (app.runtimeOpenAttempt?.id ?? 0) > networkAttempt.id }
+    }
+
     /// 「仅直连和中继」 and the open runs out of time before its first load
     /// while the device has a network: back to automatic, dated
     /// (`reverted.from` direct), and opened again, automatic (never locked
@@ -10629,7 +10715,7 @@ final class DirectPathAppTests: XCTestCase {
 
 /// Turns on the simulator's accessibility automation, as XCUITest does, and
 /// returns what restores its previous value.
-private func enableAccessibilityAutomation() throws -> () -> Void {
+func enableAccessibilityAutomation() throws -> () -> Void {
     let root = ProcessInfo.processInfo.environment["IPHONE_SIMULATOR_ROOT"] ?? ""
     guard
         let handle = dlopen(root + "/usr/lib/libAccessibility.dylib", RTLD_NOW)

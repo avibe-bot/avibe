@@ -1443,6 +1443,8 @@ def test_activity_restart_recovers_connection_and_interrupts_live_work(tmp_path:
 
     assert recovered.active_for_runtime("claude", "runtime-1") == []
     assert recovered.session_state("ses-1")["connection"] == "disconnected"
+    # The record waits for its Run to be settled, and nobody takes it for work that still runs (``turn_speech._runs_on``).
+    assert [record["phase"] for record in store.list_activities()] == ["terminal"]
     terminals = recovered.drain_recovered_terminals()
     assert [(item.id, item.status, item.run_id) for item in terminals] == [
         ("task-live", "disconnected", "run-1"),

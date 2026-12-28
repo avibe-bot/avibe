@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 RUNTIME_ACTIVITY_EVENT = "runtime.activity"
 BOTS_CHANGED_EVENT = "bots.changed"
 MAILBOXES_UPDATED_EVENT = "mail.mailboxes.updated"
+MAIL_FRIENDS_UPDATED_EVENT = "mail.friends.updated"
 RUNS_UPDATED_EVENT = "runs.updated"
 VAULTS_UPDATED_EVENT = "vaults.updated"
 DEVICE_REQUESTS_UPDATED_EVENT = "device_requests.updated"
@@ -226,14 +227,23 @@ def publish_run_updated(**kwargs: Any) -> None:
     bus.publish(RUNS_UPDATED_EVENT, run_updated_payload(**kwargs))
 
 
-def publish_bots_changed(handle: str) -> None:
+def publish_bots_changed(handle: str, *, order_only: bool = False) -> None:
     """Refetch the Owner's Bot list after commit, regardless of the writer's process.
 
     Controller writes use its bus. Other writers reuse the internal events bridge,
     with immediate local delivery (also when the controller is down) and the same
     echo suppression as Vault updates. No route or CLI command publishes again.
+    ``order_only=True`` marks a recency or status-line update where the partner's
+    route and profile did not change, so cached routes stay warm.
     """
-    _publish_change(BOTS_CHANGED_EVENT, {"handle": handle})
+    payload: dict[str, Any] = {"handle": handle}
+    if order_only:
+        payload["order_only"] = True
+    _publish_change(BOTS_CHANGED_EVENT, payload)
+
+
+def publish_mail_friends_updated() -> None:
+    _publish_change(MAIL_FRIENDS_UPDATED_EVENT, {})
 
 
 def publish_mailboxes_updated() -> None:
@@ -247,12 +257,22 @@ def _publish_change(topic: str, payload: dict) -> None:
 
     from uuid import uuid4
 
-    from vibe.inbox_bridge import remember_local_event
+    from vibe.inbox_bridge import publish_bot_update, remember_local_event
     from vibe.sse_broker import broker
 
     event_id = uuid4().hex
     remember_local_event(event_id)
-    broker.publish(topic, payload)
+    if topic == BOTS_CHANGED_EVENT:
+        if payload.get("order_only") is True:
+            from core.bots import is_valid_handle
+
+            handle = payload.get("handle")
+            if is_valid_handle(handle):
+                broker.publish(BOTS_CHANGED_EVENT, {"handle": handle, "order_only": True})
+        else:
+            publish_bot_update(payload.get("handle"))
+    else:
+        broker.publish(topic, payload)
     try:
         from vibe import internal_client
 

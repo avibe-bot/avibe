@@ -35,6 +35,10 @@ export const isAgentRenderedNotice = (message: {
 // becomes transcript-visible exactly once: when the flush mints it ``annotation``.
 export const isTranscriptMessage = (message: { type: string }): boolean => specFor(message.type).transcript;
 
+/** What woke an Agent, drawn as its trigger. A partner's main chat leaves it out with "Hide details" on; the server
+ *  counts its pages by the same line of the catalog (``storage/messages_service.py``: ``shown_types``). */
+export const isDetailMessage = (message: { type: string }): boolean => specFor(message.type).render === 'harness';
+
 type TerminalMessageCandidate = {
   type: string;
   metadata?: Record<string, unknown> | null;
@@ -81,6 +85,39 @@ export function isConversationResetNotice(message: {
   return isNotifyMessageType(message.type) && message.metadata?.event === 'conversation_reset';
 }
 
+/** In a partner's topic: it went back to a restore point and no longer remembers what was said here after it. */
+export function isContextReturnedNotice(message: {
+  type: string;
+  metadata?: Record<string, unknown> | null;
+}): boolean {
+  return isNotifyMessageType(message.type) && message.metadata?.event === 'context_returned';
+}
+
+export function isBotProfileChangedNotice(message: {
+  type: string;
+  author?: string | null;
+  metadata?: Record<string, unknown> | null;
+}): boolean {
+  return (
+    isNotifyMessageType(message.type)
+    && message.author === 'system'
+    && message.metadata?.event === 'bot_profile_changed'
+  );
+}
+
+/** In a partner's main chat: it opened a topic. The row names it in ``content.references``. */
+export function isTopicOpenedNotice(message: {
+  type: string;
+  author?: string | null;
+  metadata?: Record<string, unknown> | null;
+}): boolean {
+  return (
+    isNotifyMessageType(message.type)
+    && message.author === 'system'
+    && message.metadata?.event === 'topic_opened'
+  );
+}
+
 export function isBackendFailureNotice(
   message: TerminalAgentMessageCandidate & { source?: string | null },
 ): boolean {
@@ -91,6 +128,15 @@ export function isBackendFailureNotice(
     && metadata?.event === 'backend_failure'
     && typeof metadata.failure_id === 'string'
     && !!metadata.failure_id;
+}
+
+export function isModelAuthExpiredNotice(
+  message: TerminalAgentMessageCandidate & { source?: string | null },
+): boolean {
+  return message.type === 'notify'
+    && message.author === 'agent'
+    && message.source === 'agent'
+    && message.metadata?.event === 'model_auth_expired';
 }
 
 // This is action eligibility, not transcript visibility. The server additionally
@@ -129,12 +175,18 @@ type FailureNoticeContent = {
   failure_retry?: { state?: unknown };
 };
 
-// The quota continuation a failure notice is waiting on (``content.quota_continuation``,
+// The rows that may say a quota ran out: an ordinary chat's failure notice, and the partner's
+// own `error` row in a topic, which has no Turn of its own and so nothing to retry.
+export function canCarryQuotaNotice(message: TerminalAgentMessageCandidate & { source?: string | null }): boolean {
+  return isBackendFailureNotice(message) || (message.type === 'error' && message.author === 'agent');
+}
+
+// The quota continuation such a row is waiting on (``content.quota_continuation``,
 // derived on the server): the Session continues by itself once the quota is back, so
 // the notice offers to cancel that instead of Retry. Absent, or in any state but
 // ``pending``, once there is none to cancel.
 export function pendingQuotaContinuationId(message: FailureNoticeContentCandidate): string | null {
-  if (!isBackendFailureNotice(message)) return null;
+  if (!canCarryQuotaNotice(message)) return null;
   const content = message.content;
   const continuation = content && typeof content === 'object'
     ? (content as FailureNoticeContent).quota_continuation

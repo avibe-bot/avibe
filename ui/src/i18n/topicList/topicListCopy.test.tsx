@@ -443,6 +443,16 @@ const OUT_OF_SCOPE_PREFIXES: Record<string, string> = {
 };
 
 const ALLOWED_SESSION_WORDING: Record<string, string> = {
+  // Archiving is for Sessions. A topic with a partner is ended instead (owner, 2026-12-26), and the two are not one word.
+  'workbench.sessionArchive': 'an ordinary Session',
+  'workbench.archiveSession.permanent.title': 'an ordinary Session',
+  'workbench.archiveSession.permanent.body': 'an ordinary Session',
+  'workbench.archiveSession.permanent.noReclaim': 'an ordinary Session',
+  'errors.session_archived': 'an ordinary Session',
+  'chat.archived.sendBlocked': 'an ordinary Session',
+  'chat.archived.editBlockedReversible': 'an ordinary Session',
+  'workbench.search.includeArchived': 'archived Sessions; ended topics are always found',
+  'settings.shortcuts.builtIn.archiveConversation': 'one chord for both',
   // macOS / Windows OS login & desktop GUI sessions (not Avibe chats)
   'errors.stale_login_session': 'macOS login session',
   'errors.outside_gui_session': 'macOS desktop GUI session',
@@ -473,11 +483,15 @@ const ALLOWED_SESSION_WORDING: Record<string, string> = {
   'channelList.telegramDiscoveryEmptyTitle': 'Telegram empty discovery state',
   'channelList.newSessionHint': 'IM /new command session hint',
   'summary.tipStartCommandDesc': 'IM /start command tip',
+  // Partner card row linking to running Agent sessions (/agents?tab=running; texts-1942.md #3)
+  'contacts.card.runningSessions': 'partner card running Agent sessions row',
   'summary.tipThread': 'IM Thread = session tip',
   'summary.tipThreadDesc': 'IM Thread = session description',
   // Technical Session ID (explicitly kept unchanged per rule)
   'showPages.detail.session': 'technical Session ID label',
   'chat.missingSessionId': 'URL session id parameter error',
+  // Legacy Projects-list group shown only while the topic-list switch is off
+  'workbench.unscopedSessions.title': 'legacy Not in a Project group title (switch off only)',
 };
 
 const flattenLeaves = (node: Record<string, unknown>, prefix = ''): [string, string][] =>

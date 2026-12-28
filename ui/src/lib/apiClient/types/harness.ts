@@ -55,6 +55,8 @@ export type HarnessDefinitionState = {
 export type HarnessTask = HarnessSessionSummary & HarnessDefinitionState & {
   id: string;
   name: string | null;
+  owner?: HarnessWaitOwner | null;
+  wait_group?: HarnessWaitGroup | null;
   agent_name: string | null;
   agent_display_name?: string | null;
   backend_display_name?: string | null;
@@ -113,6 +115,8 @@ export type HarnessWatchRuntime = {
 export type HarnessWatch = HarnessSessionSummary & HarnessDefinitionState & {
   id: string;
   name: string | null;
+  owner?: HarnessWaitOwner | null;
+  wait_group?: HarnessWaitGroup | null;
   agent_name: string | null;
   agent_display_name?: string | null;
   backend_display_name?: string | null;
@@ -189,6 +193,14 @@ export type HarnessRunCounts = {
   [key: string]: number;
 };
 
+// Present on GET /api/harness/runs/{id} when a succeeded run of a Session that
+// speaks via `vibe send` has no result_text: names the chat where its words
+// stand and the first visible message there (null if it only spoke elsewhere).
+export type HarnessRunSaid = {
+  session_id: string;
+  message_id: string | null;
+};
+
 // A run carries the same resolved session summary as a task/watch, so the same
 // DetailSession component renders all three. ``callback_session`` is nested
 // rather than prefix-flattened for exactly that reason.
@@ -241,6 +253,9 @@ export type HarnessRun = HarnessSessionSummary & {
   message_payload: Record<string, unknown> | null;
   result_text: string | null;
   result_payload: Record<string, unknown> | null;
+  // Detail-only (`GET /api/harness/runs/{id}`): object when it spoke, null when
+  // it ended without a word, absent when not such a run.
+  said?: HarnessRunSaid | null;
   message_ids: string[];
   cancel_requested: boolean;
   cancel_requested_at: string | null;
@@ -307,6 +322,18 @@ export type HarnessCountsResult = {
   runs: HarnessRunCounts;
 };
 
+/** Compact waits summary from `GET /api/harness/waits/counts`.
+ *  `null` means the field was absent or invalid (not known, never "none"). */
+export type HarnessWaitsCounts = {
+  waiting: number | null;
+  problem: number | null;
+};
+
+export type HarnessWaitsCountsResult = {
+  ok: boolean;
+  counts: HarnessWaitsCounts;
+};
+
 export type HarnessBootstrapParams = {
   tab?: 'tasks' | 'watches' | 'runs';
   status?: HarnessDefinitionStatus | HarnessRunStatus;
@@ -320,12 +347,70 @@ export type HarnessBootstrapParams = {
   session_id?: string;
   page?: number;
   limit?: number;
+  quiet?: boolean;
 };
 
 export type HarnessBootstrapResult = {
   counts: HarnessCountsResult;
   tab: 'tasks' | 'watches' | 'runs';
   page: HarnessTasksResult | HarnessWatchesResult | HarnessRunsResult;
+};
+
+export type HarnessWaitGroup = 'waiting' | 'problem' | 'paused' | 'finished';
+
+export type HarnessWaitOwner = {
+  session_id: string | null;
+  title: string | null;
+  handle: string | null;
+  deleted: boolean;
+};
+
+export type HarnessWaitRow = {
+  kind: 'task' | 'watch';
+  id: string;
+  name: string | null;
+  owner: HarnessWaitOwner;
+  lifecycle_state: HarnessLifecycleState | null;
+  lifecycle_detail?: HarnessLifecycleDetail | null;
+  health: HarnessDefinitionHealth | null;
+  consecutive_failures: number;
+  problem: boolean;
+  next_run_at: string | null;
+  waiting_since: string | null;
+  finished_at: string | null;
+  runtime: { running: boolean | null } | null;
+  is_command?: boolean;
+};
+
+export type HarnessWaitCounts = {
+  waiting: number;
+  problem: number;
+  paused: number;
+  finished: number;
+};
+
+export type HarnessWaitsParams = {
+  group?: HarnessWaitGroup;
+  owner?: string;
+  q?: string;
+  page?: number;
+  limit?: number;
+};
+
+export type HarnessWaitsResult = {
+  ok: boolean;
+  waits: HarnessWaitRow[];
+  counts: HarnessWaitCounts;
+  page: number;
+  limit: number;
+  total: number;
+  has_more?: boolean;
+};
+
+export type HarnessTaskRunNowResult = {
+  ok: boolean;
+  run?: { id: string } & Partial<HarnessRun>;
+  queued: boolean;
 };
 
 // =============================================================================

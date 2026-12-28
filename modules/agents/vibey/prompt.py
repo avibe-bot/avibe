@@ -37,8 +37,8 @@ TOOL_GUIDELINES: dict[str, tuple[str, ...]] = {
 TOOL_ORDER = ("read", "bash", "powershell", "edit", "write")
 SESSION_ID_RULE = "The environment's session field is this Session's authoritative id."
 INSTRUCTIONS_RELOAD_HINT = (
-    "Cached instructions changed (listed as name@revision above). Before relying on a listed part, read its "
-    "current state: the file for a path, `vibe skill list` for skills, `vibe mcp --list` for mcp, "
+    "Cached instructions changed (listed as name@revision above). The current state replaces the cached copy; "
+    "read it before relying on that part: the file for a path, `vibe skill list` for skills, `vibe mcp --list` for mcp, "
     "`vibe agent list` and `vibe bot list` for agents, or `vibe project list` for projects; "
     "tools and settings need no reading and update when the instructions reload."
 )
@@ -86,7 +86,9 @@ def split_avibe_blocks(
     return leading, trailing
 
 
-def coding_parts(tool_names: Iterable[str], *, builtin_agent: bool, rg: bool) -> tuple[str, str]:
+def coding_parts(
+    tool_names: Iterable[str], *, builtin_agent: bool, rg: bool, speaks_by_send: bool = False,
+) -> tuple[str, str]:
     """The Agent's preamble and concise runtime guidelines for the tools actually offered.
 
     Tool schemas are declared structurally on the request, so no redundant tool bullet list is repeated here.
@@ -105,16 +107,25 @@ def coding_parts(tool_names: Iterable[str], *, builtin_agent: bool, rg: bool) ->
         rules.extend(TOOL_GUIDELINES.get(name, ()))
     if names:
         rules.append(CONCURRENT_CALLS_RULE)
-    final_rule = BOT_REPLY_RULE if "reply" in offered else FINAL_REPLY_RULE
-    rules += [SESSION_ID_RULE, final_rule]
+    if speaks_by_send:
+        rules.append(SESSION_ID_RULE)
+        if "reply" in offered:
+            from core.speaking_texts import T02_IM_REPLY_RULE
+
+            rules.append(T02_IM_REPLY_RULE)
+    else:
+        final_rule = BOT_REPLY_RULE if "reply" in offered else FINAL_REPLY_RULE
+        rules += [SESSION_ID_RULE, final_rule]
     return (
         preamble(builtin_agent),
         "Guidelines:\n" + "\n".join(f"- {rule}" for rule in rules),
     )
 
 
-def coding_prompt(tool_names: Iterable[str], *, builtin_agent: bool, rg: bool) -> str:
-    return "\n\n".join(coding_parts(tool_names, builtin_agent=builtin_agent, rg=rg))
+def coding_prompt(
+    tool_names: Iterable[str], *, builtin_agent: bool, rg: bool, speaks_by_send: bool = False,
+) -> str:
+    return "\n\n".join(coding_parts(tool_names, builtin_agent=builtin_agent, rg=rg, speaks_by_send=speaks_by_send))
 
 
 def system_prompt(
@@ -125,8 +136,9 @@ def system_prompt(
     rg: bool,
     project_context: str = "",
     leading_sections: str = "",
+    speaks_by_send: bool = False,
 ) -> str:
-    head = coding_prompt(tool_names, builtin_agent=builtin_agent, rg=rg)
+    head = coding_prompt(tool_names, builtin_agent=builtin_agent, rg=rg, speaks_by_send=speaks_by_send)
     return "\n\n".join(
         part for part in (head, leading_sections.strip(), project_context, avibe_sections.strip()) if part
     )
@@ -134,7 +146,9 @@ def system_prompt(
 
 # --- environment block ---------------------------------------------------------
 
-ENVIRONMENT_FIELDS = ("session", "model", "cwd", "os", "shell", "watches", "instructions")
+ENVIRONMENT_FIELDS = ("session", "model", "cwd", "os", "shell", "watches", "plans", "instructions")
+#: Fields of several lines. ``plans`` is told only to a Session whose final message is a slip (``core.closing_slip``).
+ENVIRONMENT_LISTS = ("watches", "plans")
 _BLOCK = re.compile(r"\A<environment>\n(?P<body>(?:[a-z]+: [^\n]*\n)*)</environment>\Z")
 
 
@@ -161,7 +175,7 @@ def current_environment(cwd: str, watches: Sequence[str], *, shell: str) -> dict
     exact display of one can prove it unchanged (``environment_delta``).
     """
     return {
-        "cwd": str(Path(cwd).resolve()) if cwd else "",
+        "cwd": str(Path(cwd).absolute()) if cwd else "",
         "os": operating_system(),
         # The shell the commands run in (``Shell.describe``), not the user's login shell.
         "shell": shell,
@@ -183,7 +197,7 @@ def displayed_environment(fields: Mapping[str, EnvironmentValue]) -> dict[str, s
 
 
 def _shown(name: str, value: EnvironmentValue) -> str:
-    if name != "watches":
+    if name not in ENVIRONMENT_LISTS:
         return escape(str(value)) if name in ("cwd", "instructions") else display(str(value))
     # Bounded on every input, and so in every checkpoint: the first ones, then how many more (tools.md section 8).
     listed = [display(line) for line in value[:_WATCHES_LISTED]]
@@ -194,7 +208,7 @@ def _shown(name: str, value: EnvironmentValue) -> str:
 
 def _whole(name: str, value: EnvironmentValue) -> bool:
     """Whether the model reads all of the value: escaping is injective, so only a cut can hide a change."""
-    if name != "watches":
+    if name not in ENVIRONMENT_LISTS:
         return _shown(name, value) == escape(str(value))
     return all(display(line) == escape(line) for line in value[:_WATCHES_LISTED])
 

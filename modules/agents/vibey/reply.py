@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping
-from dataclasses import replace
 import json
-import logging
 import re
 from typing import Any
 
@@ -16,12 +14,9 @@ from core.agent_core.messages import text
 from core.agent_core.tools.base import ToolContext, ToolResult, ToolSpec
 from core.im_input import _NATIVE_ID
 from core.im_reply import Refused, claim, destination, parse_room
-from core.message_mirror import persist_agent_message
-from core.message_output import DEFAULT_RESULT_MAX_CHARS
 from core.reply_enhancer import process_reply, strip_silent_blocks
-from modules.im.base import MessageContext, RoomNotBound, SendRejected
-
-logger = logging.getLogger(__name__)
+from modules.im.base import RoomNotBound
+from modules.im.one_try import refusal
 
 
 def _failure(exc: Exception) -> dict:
@@ -29,18 +24,8 @@ def _failure(exc: Exception) -> dict:
     # Never echo SDK exceptions containing request URLs or headers.
     if isinstance(exc, RoomNotBound):
         return {"ok": False, "code": "not_bound"}
-    response = getattr(exc, "response", None)
-    status = getattr(exc, "status", None) or getattr(response, "status_code", None)
-    if isinstance(exc, SendRejected):
-        reason = str(exc)
-    elif isinstance(status, int) and 400 <= status < 500:
-        detail = response.get("error") if hasattr(response, "get") else None
-        reason = detail or getattr(exc, "text", None) or getattr(exc, "message", None) or f"HTTP {status}"
-    elif status == 200 and hasattr(response, "get") and response.get("error"):
-        reason = response.get("error")  # Slack API rejection in a successful HTTP envelope.
-    else:
-        return {"ok": False, "code": "uncertain"}
-    return {"ok": False, "code": "failed", "reason": str(reason)[:300]}
+    reason = refusal(exc)
+    return {"ok": False, "code": "uncertain"} if reason is None else {"ok": False, "code": "failed", "reason": reason}
 
 
 def _without_broadcast(platform: str, body: str) -> str:
@@ -56,10 +41,10 @@ def receipt_result(receipt: dict) -> ToolResult:
 class ReplyTool:
     spec = ToolSpec(
         "reply",
-        "Send plain text into a room bound to you: `room` is an IM line's `room=` verbatim (thread included), "
-        "`reply_to` its `message=` id; never invent either. Not for acknowledging. After `uncertain`, or `failed` with "
-        "`parts_sent`, some text may have arrived: do not resend. After `not_bound`, `unknown_thread`, "
-        "`unknown_reply_to` or `invalid_room`, do not guess another address.",
+        "Send into a room bound to you, plain text. `room` is an IM line's `room=` verbatim (thread included), `reply_to` its `message=` id; "
+        "never invent either. Not for acknowledging. After `uncertain`, or `failed` with `parts_sent`, some text may "
+        "have arrived: do not resend. After `not_bound`, `unknown_thread`, `unknown_reply_to` or `invalid_room`, do "
+        "not guess another address.",
         {"type": "object", "properties": {key: {"type": "string"} for key in ("room", "text", "reply_to")},
          "required": ["room", "text"], "additionalProperties": False},
     )
@@ -80,15 +65,6 @@ class ReplyTool:
         sent = []
         try:
             receipt = await self._send(arguments, ctx, sent)
-            if receipt["room"].startswith("avibe::channel::") or '_envelope' in receipt:
-                envelope = receipt.pop('_envelope', None)
-                failure = await asyncio.to_thread(
-                    claim, self.engine, call, receipt, reply_to=arguments.get('reply_to'), room_envelope=envelope,
-                    room_text=arguments['text'].strip(),
-                )
-                if failure:
-                    return receipt_result(failure)
-                return receipt_result(receipt)
         except Refused as exc:
             receipt = {"ok": False, "code": str(exc)}
             if str(exc) in {"unknown_thread", "unknown_reply_to"}:
@@ -99,25 +75,6 @@ class ReplyTool:
             receipt.update(message_id=sent[0], parts_sent=len(sent))
         await asyncio.to_thread(claim, self.engine, call, receipt)
         return receipt_result(receipt)
-
-    async def _persist_envelope(self, context: MessageContext, body: str, envelope: dict[str, str],
-                                native_message_id: str | None = None) -> None:
-        spec = {**(context.platform_specific or {}), "agent_session_id": self.session_id, "suppress_delivery": True}
-        context = replace(context, platform_specific=spec)
-        try:
-            await asyncio.to_thread(
-                persist_agent_message,
-                context,
-                "assistant",
-                body,
-                envelope=envelope,
-                metadata={'reply_tool_envelope': True},
-                native_message_id=native_message_id,
-            )
-        except Exception:
-            # The native send is already committed at this point. Keep its receipt
-            # truthful and leave the normal mirror retry/repair path to reconcile it.
-            logger.warning("reply-tool envelope mirror failed", exc_info=True)
 
     async def _send(self, arguments: Mapping[str, Any], ctx: ToolContext, sent: list[str]) -> dict:
         room = parse_room(arguments.get("room", ""))
@@ -130,24 +87,10 @@ class ReplyTool:
         parsed = process_reply("\n" + body)
         if parsed.files or parsed.buttons or parsed.secret_requests:
             raise Refused("unsupported")
-        if parsed.envelope:
-            body = parsed.text.strip()
-            if not body and (parsed.envelope.get('subject') or not parsed.envelope.get('closes')):
-                raise Refused("unsupported")
-        elif parsed.visible_text.strip() != body:
+        body = parsed.visible_text.strip()
+        if not body:
             raise Refused("unsupported")
         platform = room.platform
-        # A silent close has no native I/O. Authorize and apply it in the same
-        # transaction as its call receipt, just like an Avibe room send.
-        if platform == "avibe" or (parsed.envelope and not body):
-            if len(body) > DEFAULT_RESULT_MAX_CHARS:
-                raise Refused("failed")
-            if ctx.cancel.cancelled or not self.live():
-                raise Refused("bot_unavailable")
-            receipt = {"ok": True, "room": room.to_key(), "reply_to_applied": bool(reply_to and body)}
-            if parsed.envelope:
-                receipt['_envelope'] = (body, parsed.envelope)
-            return receipt
         body = _without_broadcast(platform, body)
         target = await asyncio.to_thread(destination, self.engine, self.session_id, room, reply_to)
         # Validate the requested message above, but send and report the same native
@@ -179,8 +122,6 @@ class ReplyTool:
                 raise Refused("uncertain")
             sent.append(str(mid))
         receipt = {"ok": True, "room": room.to_key(), "message_id": sent[0]}
-        if parsed.envelope:
-            await self._persist_envelope(target, body, parsed.envelope, sent[0])
         if len(sent) > 1:
             receipt["parts"] = len(sent)
         if reply_to:

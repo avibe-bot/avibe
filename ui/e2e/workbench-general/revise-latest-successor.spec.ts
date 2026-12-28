@@ -329,9 +329,9 @@ test('phone zh: r3 on page -> late reply -> restore -> successor clears since-li
   await page.setViewportSize(NARROW);
   await open(page, `/chat/${BOT_SESSION_ID}`, { lang: 'zh', theme: 'light' });
 
-  // 1. Initially on page at r3: head stamp and latched since-line are visible.
+  // 1. Initially on page at r3: the mark stands, and says that it is news.
   const m1Row = page.locator('[data-message-id="m1"]');
-  await expect(m1Row.locator('[data-head-stamp]')).toHaveText('03:58 改写');
+  await expect(m1Row.locator('[data-message-rewritten]')).toContainText('改过');
   await expect(m1Row.locator('[data-since-line]')).toHaveText('你上次看过之后改写过');
 
   // 2. Owner taps 「先上一半」 (late reply carrying held_revision: m1@3).
@@ -373,7 +373,7 @@ test('phone zh: r3 on page -> late reply -> restore -> successor clears since-li
   await expect(succRow).toContainText('复验提前做完了，通过');
   const succBubble = succRow.locator('[data-message-bubble]');
   await expect(succBubble).toHaveClass(/bg-mint/);
-  await expect(succRow.locator('[data-head-stamp]')).toHaveCount(0);
+  await expect(succRow.locator('[data-head-stamp], [data-message-rewritten]')).toHaveCount(0);
   await expect(succRow.getByRole('button', { name: '可以，周一十点' })).toBeEnabled();
   await expect(succRow.getByRole('button', { name: '还是周三' })).toBeEnabled();
 

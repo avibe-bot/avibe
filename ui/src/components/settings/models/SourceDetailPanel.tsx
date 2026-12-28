@@ -73,8 +73,6 @@ import { REPAIR_DESTINATION, REPAIR_LABEL_KEY, canReauth, reauthBodyKey, reauthC
 import { QUOTA_EXHAUSTED, RATE_LIMITED } from './supply';
 import { activeSourceAdoption, sourceStatePresentation } from './sourceStatePresentation';
 import { useDeadlineClock } from './useDeadlineClock';
-import { SourceBalance } from './Balance';
-import type { BalanceRead } from './useBalance';
 import { SourceTestDialog } from './SourceTestDialog';
 import { ACCENT_ICON, ACCENT_TILE, sourceVisual } from './vendorMeta';
 import type {
@@ -90,7 +88,6 @@ import type {
 } from './types';
 
 const EMPTY_ADDED_IDS: ReadonlySet<string> = new Set();
-const readUsageMonth = () => modelsApi.getUsageSummary('30d');
 const EMPTY_CAPABILITIES: ModelCapability[] = [];
 
 const SourceManageMenu = React.memo(function SourceManageMenu({
@@ -225,9 +222,7 @@ export const SourceDetailPanel: React.FC<{
    * page read behind it lands the new state here.
    */
   onRefreshQuota?: () => Promise<void>;
-  /** The balance read, for an API-key Source: what is left, or that its vendor does not say. */
-  balance?: BalanceRead;
-}> = React.memo(function SourceDetailPanel({ source, trackMutation, onReauth, onMutationCommitted, headingRef, activeBackends, hostedTools, onRetryHostedTools, hostedPending, onClearHostedRefusal, onSaveSearch, onSaveFetch, onRetryFetch, onRetryService, serviceView, onManageSource, onOpenUsage, onRefreshQuota, balance }) {
+}> = React.memo(function SourceDetailPanel({ source, trackMutation, onReauth, onMutationCommitted, headingRef, activeBackends, hostedTools, onRetryHostedTools, hostedPending, onClearHostedRefusal, onSaveSearch, onSaveFetch, onRetryFetch, onRetryService, serviceView, onManageSource, onOpenUsage, onRefreshQuota }) {
   const { t, i18n } = useTranslation();
   const [refreshingQuota, setRefreshingQuota] = React.useState(false);
   const refreshingQuotaAlive = React.useRef(true);
@@ -892,6 +887,7 @@ export const SourceDetailPanel: React.FC<{
   // control. `retest` points at model refetch; `reenable` points at the search
   // Source's dedicated free-check/trial route.
   const repair = repairAction(source);
+  const credentialUnreadable = source.state.detail_key === 'models.source.needs_action.credential_unreadable';
   const repairDestination = repair ? REPAIR_DESTINATION[repair] : null;
   const reauthRepair = repairDestination === 'reauth_dialog';
   // Hub subscriptions always offer elective re-sign (ui/design: models/source-detail/hub-subscription);
@@ -1056,11 +1052,11 @@ export const SourceDetailPanel: React.FC<{
         <div className="min-w-0"><dt>{t('settings.models.sourceDetail.metadata.type')}</dt><dd className="truncate" title={interfaceLabel}>{interfaceLabel}</dd></div>
         <div className="min-w-0"><dt>{t('settings.models.sourceDetail.metadata.lastFetched')}</dt><dd className="truncate">{lastFetched}</dd></div>
       </dl>
-      {balance && <SourceBalance sourceId={source.id} balance={balance} readMonth={readUsageMonth} onOpenUsage={onOpenUsage} />}
       {searchSettings}
       {fetchSettings}
       </>}
-      {(result || refetchFailed || reenableFailed || manageStage.kind === 'delete_failed') && <div className="model-hub-source-notices shrink-0 space-y-2 px-5 pt-3">
+      {(credentialUnreadable || result || refetchFailed || reenableFailed || manageStage.kind === 'delete_failed') && <div className="model-hub-source-notices shrink-0 space-y-2 px-5 pt-3">
+        {credentialUnreadable && <p className="model-hub-status-gold rounded-lg border px-3 py-2 text-[11.5px]" role="status">{t('modelHub.errors.credential_storage_unreadable')}</p>}
         {result && result.removed.length > 0 && <p className="model-hub-status-gold rounded-lg border px-3 py-2 text-[11.5px]">{t('settings.models.sourceDetail.refetch.removed', { count: result.removed.length, models: result.removed.join(', ') })}</p>}
         {result && result.added.length === 0 && result.removed.length === 0 && <p className="model-hub-status-mint rounded-lg border px-3 py-2 text-[11.5px]">{t('settings.models.sourceDetail.refetch.unchangedOnly')}</p>}
         {refetchFailed && <p className="rounded-lg border border-destructive/25 bg-destructive/[0.08] px-3 py-2 text-[11.5px] text-destructive-ink">
@@ -1089,7 +1085,7 @@ export const SourceDetailPanel: React.FC<{
           {canOfferReauth && <Button variant={reauthRepair ? 'default' : 'outline'} size="xs" className="model-hub-source-action" data-repair-kind={reauthRepair ? repair : undefined} data-repair-destination={reauthRepair ? repairDestination : undefined} disabled={busy} onClick={() => setConfirmingReauth(true)}><LogIn />{t(REPAIR_LABEL_KEY.reauth)}</Button>}
           {repairDestination === 'replace_key_dialog' && <Button size="xs" className="model-hub-source-action" data-repair-kind={repair} data-repair-destination={repairDestination} disabled={busy} onClick={() => setReplacingKey(true)}>{t(REPAIR_LABEL_KEY.replace_key)}</Button>}
           {repairDestination === 'reenable_button' && <Button size="xs" className="model-hub-source-action" data-repair-kind={repair} data-repair-destination={repairDestination} disabled={busy || source.trial_pending} onClick={() => void reenable()} aria-busy={reenabling}>{reenabling ? <Loader2 className="animate-spin" /> : <RefreshCw />}{t(REPAIR_LABEL_KEY.reenable)}</Button>}
-          {source.supply_channel === 'hub' && source.protocol !== 'search' && <Button variant="outline" size="xs" className="model-hub-source-action" data-repair-kind={repairDestination === 'refetch_button' ? repair : undefined} data-repair-destination={repairDestination === 'refetch_button' ? repairDestination : undefined} disabled={busy} onClick={() => void refetch()} aria-busy={refetching}>{refetching ? <Loader2 className="animate-spin" /> : <RefreshCw />}{t('settings.models.sourceDetail.action.refetch')}</Button>}
+          {source.protocol !== 'search' && <Button variant="outline" size="xs" className="model-hub-source-action" data-repair-kind={repairDestination === 'refetch_button' ? repair : undefined} data-repair-destination={repairDestination === 'refetch_button' ? repairDestination : undefined} disabled={busy} onClick={() => void refetch()} aria-busy={refetching}>{refetching ? <Loader2 className="animate-spin" /> : <RefreshCw />}{t('settings.models.sourceDetail.action.refetch')}</Button>}
           {testable && <Button variant="outline" size="xs" className="model-hub-source-action" disabled={busy} onClick={() => setTesting(true)}><FlaskConical />{t('settings.models.sourceTest.open')}</Button>}
           {source.kind === 'api_key' && source.protocol !== 'search' && <Button size="xs" className="model-hub-source-action" disabled={busy || manualDraft !== null} onClick={() => setManualDraft({ modelId: '', failed: false, retryRead: false })}><Plus />{t('settings.models.sourceDetail.action.addModel')}</Button>}
           <SourceManageMenu source={source} busy={busy || manageStage.kind !== 'idle'} onEdit={beginEdit} onDelete={beginDelete} />

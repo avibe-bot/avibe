@@ -23,18 +23,149 @@ def test_only_owner_changes_the_instance_flag(management_http, monkeypatch):
     path = "/api/settings/experimental/topic-list"
     changes = []
     monkeypatch.setattr(broker, "publish", lambda kind, data: changes.append((kind, data)))
-    for role in ("viewer", "member"):
+    for role in ("viewer",):
         client = management_http(role)
         for verb in ("GET", "PUT"):
             assert client(verb, path, payload={"enabled": True}).status_code == 403
+    member = management_http("member")
+    assert member("GET", path).get_json() == {"enabled": False}
     owner = management_http("owner")
     assert "topic_list" not in owner("GET", "/api/session").get_json()
     assert owner("GET", path).get_json() == {"enabled": False}
-    assert owner("PUT", path, payload={"enabled": 1}).status_code == 400
+    assert member("PUT", path, payload={"enabled": 1}).status_code == 400
     assert not changes
-    assert owner("PUT", path, payload={"enabled": True}).get_json() == {"enabled": True}
+    assert member("PUT", path, payload={"enabled": True}).get_json() == {"enabled": True}
     assert changes == [("experiments.changed", {"topic_list": True})]
     assert management_http("viewer")("GET", "/api/session").get_json()["topic_list"] is True
+
+
+def test_root_chat_requires_explicit_null_and_root_access(management_http, tmp_path):
+    owner = management_http('owner')
+    url = '/api/sessions'
+    missing = owner('POST', url, payload={})
+    assert missing.status_code == 400 and missing.get_json() == {'error': 'project_id is required'}
+    assert owner('POST', url, payload={'project_id': None}).content == missing.content
+    with get_cached_sqlite_engine().begin() as conn:
+        topic_list_setting.update_settings(conn, {'enabled': True})
+        project = _create(conn, tmp_path / 'restricted')
+    for payload in ({}, {'project_id': ''}, {'project_id': ' '}):
+        response = owner('POST', url, payload=payload)
+        assert response.status_code == 400 and response.content == missing.content
+    viewer = management_http('viewer')
+    assert viewer('POST', url, payload={'project_id': None}).status_code == 403
+    with get_cached_sqlite_engine().begin() as conn:
+        access.apply_project_access_intent(conn, {
+            'project_id': project['id'], 'mode': 'restricted', 'revision': 1,
+            'bindings': [{'principal_kind': 'email', 'principal_value': 'viewer@example.com', 'access_role': 'editor'}],
+        })
+    assert viewer('POST', url, payload={'project_id': None}).status_code == 403
+    assert not owner('GET', '/api/topic-list').get_json()['root']['rows']
+
+
+@pytest.mark.parametrize('role', ['member', 'owner'])
+def test_root_chat_create_and_dispatch_without_project(management_http, tmp_path, monkeypatch, role):
+    """Creation, unlike a move, must supply a durable workdir even without a scope."""
+    from core.vibe_agents import VibeAgentStore
+    from storage import sessions_service
+    from tests.test_topic_moves import _request
+    from vibe import internal_client
+    from vibe.sse_broker import broker
+
+    store = VibeAgentStore()
+    try:
+        store.ensure_builtin_default_agents(['codex', 'claude'])
+        store.set_default_agent_name('codex')
+    finally:
+        store.close()
+    engine = get_cached_sqlite_engine()
+    topic_list_setting.apply(engine, {'enabled': True})
+    client = management_http(role)
+    from pathlib import Path
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(sessions_service, '_runtime_default_workdir', lambda: '/tmp/short-lived')
+    events = []
+    monkeypatch.setattr(broker, 'publish', lambda kind, data: events.append((kind, data)))
+    payload = {'project_id': None, 'title': 'Standalone'}
+    if role == 'member':
+        payload['agent_name'] = 'claude'
+    response = client('POST', '/api/sessions', payload=payload)
+    assert response.status_code == 201, response.get_json()
+    chat = response.get_json()
+    sid = chat['id']
+    assert chat['project_id'] is chat['scope_id'] is None and chat['title'] == 'Standalone'
+    assert chat['agent_name'] == payload.get('agent_name', 'codex')
+    folder = tmp_path / 'work'
+    assert folder.is_dir()
+    created, = [data for kind, data in events if kind == 'session.activity' and data['event'] == 'created']
+    assert created['session_id'] == sid and _event('session.activity', created)['project_id'] is None
+    row, = client('GET', '/api/topic-list').get_json()['root']['rows']
+    assert row['id'] == sid and row['project_id'] is None
+    calls = []
+
+    async def dispatch(data):
+        calls.append(_request(data['session_id'], chat['agent_backend']))
+        return {'status_code': 202, 'body': {'delivery_state': 'queued'}}
+
+    monkeypatch.setattr(internal_client, 'dispatch_async', dispatch)
+    sent = client('POST', f'/api/sessions/{sid}/messages', payload={'text': 'start'})
+    assert sent.status_code == 202, sent.get_json()
+    first, = calls
+    assert str(first.working_path) == str(folder)
+    assert first.context.platform_specific['agent_run_target']['project_base'] is None
+    with engine.begin() as conn:
+        _answer(conn, sid, 'uniquereply')
+    for enabled in (False, True):
+        topic_list_setting.apply(engine, {'enabled': enabled})
+        assert client('GET', f'/api/sessions/{sid}').get_json()['project_id'] is None
+        assert sid in {r['session_id'] for r in client('GET', '/api/inbox').get_json()['sessions']}
+        assert sid in {r['session_id'] for r in client('GET', '/api/search/messages?q=uniquereply').get_json()['sessions']}
+
+
+def test_unscoped_page_keeps_root_access_pins_and_inbox_counts_when_disabled(management_http, tmp_path):
+    owner, member, viewer = (management_http(role) for role in ("owner", "member", "viewer"))
+    url = "/api/sessions?unscoped=1"
+    empty = {"sessions": [], "next_before_id": None}
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as conn:
+        project = _create(conn, tmp_path / "placed")
+        placed = _chat(conn, project)
+        pinned, latest, lower_id, higher_id = sorted(_chat(conn) for _ in range(4))
+        _answer(conn, pinned, "one")
+        _answer(conn, pinned, "two")
+        _answer(conn, latest, "already read", read_at="2026-03-02")
+        c = agent_sessions.c
+        conn.execute(agent_sessions.update().where(c.id == pinned).values(pinned=1, last_active_at="2026-01-01"))
+        conn.execute(agent_sessions.update().where(c.id == latest).values(last_active_at="2026-03-01"))
+        conn.execute(agent_sessions.update().where(c.id.in_([lower_id, higher_id])).values(
+            last_active_at=None, created_at="2026-02-01"))
+        topic_list_setting.update_settings(conn, {"enabled": True})
+    assert member("GET", url).get_json() == empty
+    frame = member("GET", "/api/topic-list").get_json()
+    expected = [pinned, latest, higher_id, lower_id]
+    assert {row["id"] for row in frame["root"]["rows"]} == set(expected)
+    with engine.begin() as conn:
+        topic_list_setting.update_settings(conn, {"enabled": False})
+    assert viewer("GET", url).get_json() == empty
+    assert owner("GET", f"{url}&project_id={project['id']}").get_json() == empty
+    assert placed in {s["id"] for s in owner("GET", "/api/sessions").get_json()["sessions"]}
+    inbox = member("GET", "/api/inbox").get_json()["unread_by_session"]
+    assert inbox[pinned] == 2 and inbox.get(latest, 0) == 0
+    cursor = ""
+    for sid in expected:
+        page = member("GET", f"{url}&limit=1&before_id={cursor}").get_json()
+        row, = page["sessions"]
+        assert row["id"] == sid and row["unread"] == inbox.get(sid, 0)
+        cursor = page["next_before_id"]
+        assert cursor == sid
+    assert member("GET", f"{url}&before_id={cursor}").get_json() == empty
+    assert [s["id"] for s in owner("GET", url).get_json()["sessions"]] == expected
+
+
+def test_root_chat_uses_non_temp_default(monkeypatch):
+    from storage import sessions_service
+
+    monkeypatch.setattr(sessions_service, '_runtime_default_workdir', lambda: '/tmp-sibling/work')
+    assert sessions_service.root_chat_workdir() == '/tmp-sibling/work'
 
 
 def test_first_frame_and_its_continuations(management_http, tmp_path):
@@ -185,8 +316,14 @@ def test_omitted_chats_are_not_addressable_or_movable(isolated_state):
                 topic_list.move(conn, owner, sid, {"project_id": None}, None)
         frame = topic_list.snapshot(conn, owner)
         assert not frame["unread_projects"] and not frame["root"]["rows"]
+        standalone = _chat(conn)
         with pytest.raises(topic_list.ListError, match="project_archived"):
-            topic_list.move(conn, owner, _chat(conn), {"project_id": project["id"]}, None)
+            topic_list.move(conn, owner, standalone, {"project_id": project["id"]}, None)
+        topic_list_setting.update_settings(conn, {"enabled": False})
+        topic = _chat(conn)
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == topic).values(visibility="topic"))
+        page = sessions.list_sessions(conn, unscoped=True, status="all", authorization_context=owner)
+        assert [row["id"] for row in page["sessions"]] == [standalone]
 
 
 def _create(conn, folder):
@@ -210,6 +347,30 @@ def _event(kind, data, context=None):
     return json.loads(projected)["data"] if projected else None
 
 
+def test_visible_clock_across_turn_styles_and_live_reads(isolated_state):
+    db, owner = get_cached_sqlite_engine(), instance_owner_context()
+    with db.begin() as conn:
+        topic_list_setting.update_settings(conn, {"enabled": True})
+        sid, empty = _chat(conn), _chat(conn)
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id.in_([sid, empty])).values(
+            created_at='2026-01-01', last_active_at='2026-06-30'))
+        _answer(conn, empty, 'only work', kind='assistant')
+        for kind, text, at in [('result', 'ordinary final', '2026-02-01'), ('result', 'sent explicitly', '2026-03-01'),
+                               ('assistant', 'hidden final', '2026-04-01'), ('assistant', 'silent turn', '2026-05-01')]:
+            mid = _answer(conn, sid, text, kind=kind)
+            conn.execute(messages.update().where(messages.c.id == mid).values(created_at=at))
+        conn.execute(messages.update().where(messages.c.content_text == 'sent explicitly').values(
+            updated_at='2026-06-01', content_text='edited'))
+        card = messages_service.get_inbox_session(conn, sid)
+        assert card['last_activity_at'] == card['preview_at'] == '2026-03-01'
+        assert card['preview_text'] == 'edited'
+        rows = topic_list.snapshot(conn, owner)['root']['rows']
+        assert [(row['id'], row['sorted_at']) for row in rows] == [(sid, '2026-03-01'), (empty, '2026-01-01')]
+        assert topic_list.read_row(conn, owner, sid)['row']['sorted_at'] == '2026-03-01'
+    assert _event('inbox.session.updated', card)['sorted_at'] == '2026-03-01'
+    assert _event('session.activity', {'session_id': sid, 'event': 'updated'})['sorted_at'] == '2026-03-01'
+
+
 def test_page_key_survives_moves_and_the_last_page_does_not_recount_earlier_unread(isolated_state):
     db, owner = get_cached_sqlite_engine(), instance_owner_context()
     with db.begin() as conn:
@@ -225,6 +386,7 @@ def test_page_key_survives_moves_and_the_last_page_does_not_recount_earlier_unre
             _chat(conn)
         conn.execute(agent_sessions.update().where(agent_sessions.c.id.in_(ids)).values(
             last_active_at="2026-03-01", created_at="2026-03-01"))
+        conn.execute(messages.update().where(messages.c.session_id.in_(ids)).values(created_at="2026-03-01"))
         conn.execute(agent_sessions.update().where(agent_sessions.c.id.in_(ids[:3])).values(pinned=1))
         conn.execute(agent_sessions.update().where(agent_sessions.c.id == ids[0]).values(
             metadata_json="not json", last_active_at=None))
@@ -309,7 +471,7 @@ def test_only_current_result_and_only_list_chats_gain_live_fields(isolated_state
         _answer(conn, chat, "internal note", kind="assistant")
         _answer(conn, hidden, "secret")
         conn.execute(messages.update().where(messages.c.id == withdrawn).values(delivered_at="2099-01-01"))
-    data = {"session_id": chat, "preview_text": "old"}
+    data = {"session_id": chat, "preview_text": "old", "summary": {"text": "old"}}
     topic_list_setting.subscribe(db)
     with event_counter(db) as reads:
         assert _event("inbox.session.updated", data) == data
@@ -542,3 +704,102 @@ def test_page_cost_does_not_follow_history_or_open_rows(isolated_state):
         assert any("ix_messages_inbox_agent_reply" in line and "session_id=?" in line for line in plans)
         assert any("ix_messages_unread_session" in line for line in plans)
         assert not any("SCAN messages" in line or "TEMP B-TREE FOR ORDER BY" in line for line in plans)
+
+
+def test_inbox_summary_uses_the_notice_and_the_current_reader(management_http, tmp_path):
+    db = get_cached_sqlite_engine()
+    with db.begin() as conn:
+        public = _create(conn, tmp_path / 'public')
+        private = _create(conn, tmp_path / 'private')
+        _restrict(conn, private, [])
+        sid = _chat(conn, public)
+        other = _chat(conn, private, title='Private room', session_id='seslongprivatereferencewithmorethanthirtytwoletters')
+        _answer(conn, sid, 'Older answer')
+        text = f'**#<{other}>**\nNotice here. More details.'
+        notice = _answer(conn, sid, text, kind='notify', content={'references': [{'kind': 'session', 'title': 'stale'}]})
+        footer_sid = _chat(conn, public)
+        _answer(conn, footer_sid, f'#<{other}>\nFooter', content={'result_footer': 'Footer'})
+        raw = [messages_service.get_inbox_session(conn, key) for key in (sid, footer_sid)]
+    assert 'Private room' not in str(raw)
+    for role, context, expected in [
+        ('owner', instance_owner_context(), [{'text': 'Private room'}] * 2),
+        ('viewer', AuthorizationContext(instance_role='viewer', is_remote=True, subject='viewer'),
+         [{'text': 'Notice here'}, None]),
+    ]:
+        feed = management_http(role)('GET', '/api/inbox').get_json()['sessions']
+        cards = {row['session_id']: row for row in feed}
+        for item, summary in zip(raw, expected):
+            card = cards[item['session_id']]
+            event = _event('inbox.session.updated', dict(item, summary={'text': 'stale'}), context)
+            assert event['summary'] == card['summary'] == summary
+            assert event['preview_text'] == card['preview_text']
+            assert event['preview_message_id'] == card['preview_message_id'] == item['preview_message_id']
+            assert '_summary_end' not in card and '_summary_end' not in event
+        assert cards[sid]['preview_message_id'] == notice
+        assert cards[sid]['preview_text'].endswith('Notice here. More details.')
+
+
+def test_inbox_preview_is_a_read_boundary_even_without_revision_coordinates(management_http, tmp_path):
+    db = get_cached_sqlite_engine()
+    with db.begin() as conn:
+        sid = _chat(conn, _create(conn, tmp_path / 'chat'))
+        _answer(conn, sid, 'First')
+        _answer(conn, sid, 'Second')
+        anchor = _answer(conn, sid, 'Output', kind='output')
+        raw = messages_service.get_inbox_session(conn, sid)
+    viewer = management_http('viewer')
+    card, = viewer('GET', f'/api/inbox?session={sid}').get_json()['sessions']
+    event = _event('inbox.session.updated', raw, AuthorizationContext(instance_role='viewer'))
+    for row in (event, card):
+        assert row['unread_count'] == 2 and row['preview_message_id'] == anchor
+        assert 'message_id' not in row and 'revision' not in row
+    with db.begin() as conn:
+        later = _answer(conn, sid, 'New reply')
+    response = viewer('POST', f'/api/sessions/{sid}/mark-read', payload={'until_message_id': card['preview_message_id']})
+    assert response.status_code == 200
+    with db.connect() as conn:
+        unread = select(messages.c.id).where(messages.c.session_id == sid, messages.c.read_at.is_(None))
+        assert conn.execute(unread).scalars().all() == [later]
+
+
+def test_list_read_and_live_event_return_same_summarized_sentence(isolated_state):
+    """Both ways a sentence reaches the page — list snapshot/row read and live activity_fields event —
+    run the exact same summary rule, including standalone pictures and private mention omission."""
+    db, owner = get_cached_sqlite_engine(), instance_owner_context()
+    topic_list_setting.apply(db, {"enabled": True})
+    cases = [
+        ("好，记下了。三版明早给你，都用真实的套餐数据。", {"text": "好，记下了"}),
+        ("按周汇总好了，一共十三周、五个渠道；退款最多的是应用商店，占了四成。", {"text": "按周汇总好了，一共十三周…"}),
+        ("https://docs.example.com/team/weekly/2026-w51/draft?view=full", {"text": "docs.example.com/…"}),
+        ("![新手引导第二步](/api/media/step-2.png)", {"text": "新手引导第二步", "kind": "image"}),
+        ("![](/api/media/step-2.png)", {"text": "", "kind": "image"}),
+        ("![12345678901234567890123456](https://files.example.com/wide.png)", {"text": "", "kind": "image"}),
+        ("![#<sesprivate>](/api/media/private.png)", {"text": "", "kind": "image"}),
+    ]
+    sids: list[tuple[str, dict]] = []
+    with db.begin() as conn:
+        project = _create(conn, isolated_state / "summary_parity")
+        for raw, expected in cases:
+            sid = _chat(conn, project)
+            _answer(conn, sid, raw)
+            sids.append((sid, expected))
+
+    with db.connect() as conn:
+        snap = topic_list.snapshot(conn, owner, opened=[f"{project['id']}:20"])
+        by_id = {row["id"]: row["sentence"] for row in snap["open"][project["id"]]["rows"]}
+        cards = {row['session_id']: row for row in messages_service.list_inbox_sessions(
+            conn, authorization_context=owner)['sessions']}
+        for sid, expected in sids:
+            assert cards[sid]['summary'] == expected
+            card = messages_service.get_inbox_session(conn, sid)
+            assert _event('inbox.session.updated', card)['summary'] == expected
+            from_snap = by_id[sid]
+            from_row = topic_list.read_row(conn, owner, sid)["row"]["sentence"]
+            from_live = topic_list.activity_fields(conn, owner, sid, answer=True)["sentence"]
+            from_event = _event("inbox.session.updated", {"session_id": sid})["sentence"]
+            assert from_snap == from_row == from_live == from_event
+            assert from_snap["text"] == expected["text"]
+            assert from_snap.get("kind") == expected.get("kind")
+            if "kind" not in expected:
+                assert "kind" not in from_snap
+

@@ -3,10 +3,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DevicesApiError, LostAnswer, devicesApi } from './api';
 
 const fetched = vi.hoisted(() => vi.fn());
-vi.mock('@/lib/apiFetch', () => ({ apiFetch: fetched }));
+vi.mock('@/lib/apiFetch', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/apiFetch')>();
+  return { ...actual, apiFetch: fetched };
+});
 
 const answer = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body }) as unknown as Response;
-afterEach(() => fetched.mockReset());
+afterEach(() => {
+  vi.useRealTimers();
+  fetched.mockReset();
+});
 
 describe('devicesApi', () => {
   it('reads a refused route optimization as an answer with its reason, not as a failure', async () => {
@@ -118,5 +124,42 @@ describe('devicesApi', () => {
     await devicesApi.devices();
     expect(fetched.mock.calls[1][0]).toBe('/api/devices');
     expect(fetched.mock.calls[1][1].headers).toBeUndefined();
+  });
+
+  it('bounds unbindPreview and previewReset by a 10s deadline across both fetch and response body reads', async () => {
+    vi.useFakeTimers();
+
+    // 1. Hanging fetch stays pending at 9,999ms and rejects as LostAnswer at 10,000ms.
+    fetched.mockImplementationOnce(() => new Promise<Response>(() => {}));
+    const hangingFetch = devicesApi.unbindPreview().catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(9_999);
+    let settled = false;
+    void hangingFetch.then(() => { settled = true; });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await hangingFetch).toBeInstanceOf(LostAnswer);
+
+    // 2. Hanging response.json() also rejects as LostAnswer at 10,000ms.
+    fetched.mockResolvedValueOnce({ ok: true, status: 200, json: () => new Promise(() => {}) } as unknown as Response);
+    const hangingBody = devicesApi.unbindPreview().catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(9_999);
+    let bodySettled = false;
+    void hangingBody.then(() => { bodySettled = true; });
+    await Promise.resolve();
+    expect(bodySettled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await hangingBody).toBeInstanceOf(LostAnswer);
+
+    // 3. previewReset shares the same 10s deadline.
+    fetched.mockImplementationOnce(() => new Promise<Response>(() => {}));
+    const hangingResetPreview = devicesApi.previewReset('c1', 'unbind').catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(9_999);
+    let resetSettled = false;
+    void hangingResetPreview.then(() => { resetSettled = true; });
+    await Promise.resolve();
+    expect(resetSettled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await hangingResetPreview).toBeInstanceOf(LostAnswer);
   });
 });

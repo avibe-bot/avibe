@@ -99,6 +99,7 @@ function mountAgentsPage(agent: VibeAgentBrief, updateVibeAgent = vi.fn().mockRe
     connectWorkbenchEvents: vi.fn(() => vi.fn()),
     readModelHubAgentCatalogForModelPicker: vi.fn().mockResolvedValue(null),
     removeBot: vi.fn().mockResolvedValue(undefined),
+    getBotRemovalCounts: vi.fn().mockResolvedValue({ waits: 0, stoppedCommands: 0, groups: 0, direct: 0 }),
   };
 
   render(

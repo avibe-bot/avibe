@@ -12,18 +12,18 @@ The reasons behind these rules, with the failures that produced them, are in `re
 ## Keep moving
 
 - **Fix problems.** Investigate findings, CI failures, and conflicts to their root cause; make the smallest complete fix, verify it, and push.
-- **Wait for a named signal.** Waiting is real only when you can say which signal you need, who produces it, and how you will know it arrived. Let the Watch monitor it. Use the time to add tests, check consumers, and prepare the close-out report; continue as soon as the signal arrives. If you cannot say what you are waiting for, you are not waiting—you are stopped.
+- **Wait for a named signal.** Waiting is real only when you can say which signal you need, who produces it, and how you will know it arrived. Let the Watch monitor it. Use the time to add tests, check consumers, and prepare the close-out report; continue as soon as the signal arrives. If you cannot say what you are waiting for, you are not waiting—you are stopped. Another PR's merge is not such a signal for writing, review or trying out. What the user asked to see goes to the test environment as soon as its own tests are green, with review and merge beside it; data, sign-in and money are the exceptions.
 - **A blocker is a problem to solve, not a reason to stop.** Diagnose it yourself, break it down, try another path, and gather evidence. Stop only when a major trade-off, an authorization outside your scope, or an irreversible risk requires the user's decision; state exactly what decision is needed.
 - **Trust live state only.** Each round, fetch the current head, all reviews, comments, and threads (including outdated ones), and CI for the current head. Old snapshots, previous green results, and lane conclusions are clues only.
 - **Dig deeper when a pattern repeats.** If the same root cause appears on two reviewed heads, or three consecutive heads still have findings after an architectural rewrite, you are treating symptoms. Stop patching, build a complete inventory, find the real cause, define the smallest complete scope, and continue. This changes the method; it does not stop the work.
 
 ## Start and implement
 
-- Read the repository's `AGENTS.md` first. When taking over an existing branch, verify its head and author; unexplained new commits may belong to someone still working. For a new task, create an independent worktree from the latest default branch (`.worktrees/<repo>/<branch>` in the multi-repo workspace). One branch has one writer. Do not use stacked PRs: declare unmerged dependencies in the PR body and make the code depend only on contracts already on the default branch.
+- Read the repository's `AGENTS.md` first. When taking over an existing branch, verify its head and author; unexplained new commits may belong to someone still working. For a new task, create an independent worktree from the latest default branch (`.worktrees/<repo>/<branch>` in the multi-repo workspace). One branch has one writer. A PR that needs an unmerged one is stacked on its branch: say so in the body, let review and CI begin on the difference, and move the base when the first is merged. Where CI runs only against the default branch, keep that base and name the commits that belong to the other PR. Migrations take their final number when the first is merged.
 - Before editing, understand who this diff affects: callers, data, migrations, and other lanes. State acceptance as invariants that cover the class of behavior, not only the immediate example; verify both upgrade and downgrade paths for migrations.
 - Run focused tests, changed-file lint, and required repository checks locally (`npm run build` for UI changes). Leave the full suite to CI instead of making it a local push gate; separately verify flows CI does not cover, such as E2E or manual checks.
 - Before pushing, review `git diff origin/<default>...HEAD`: scope drift, omissions, secrets, and temporary files. Compare allocated IDs such as migration revisions with the latest default branch; Git can miss semantic collisions. Unless the branch requires an up-to-date head, do not rebase or rerun CI merely because the base advanced; resolve real conflicts and findings normally.
-- Open a non-draft PR with a `type(scope): summary` title and explicit `--base <default branch>`. Use `--body-file` for multiline text. State the scope, validation, remaining manual/E2E checks, dependencies, and intentional non-changes (Known-by-design), so later findings can refer to them. Read back the title, body, and base after creation.
+- Open a non-draft PR with a `type(scope): summary` title and an explicit `--base` (the default branch, or the branch it is stacked on). Use `--body-file` for multiline text. State the scope, validation, remaining manual/E2E checks, dependencies, and intentional non-changes (Known-by-design), so later findings can refer to them. Read back the title, body, and base after creation.
 
 ## Keep one Watch on the PR
 
@@ -70,7 +70,7 @@ Merge follows intent, not a fixed authorization phrase:
 - If the user said to wait or to confirm personally, follow the user's latest instruction.
 - If uncertain, keep verifying and offer the Merge button to the user. Do not race ahead, and do not wait passively for a magic authorization phrase.
 
-Before merging, recheck the Merge-ready conditions live and make sure no delegated lane is still writing this PR. Land dependency contracts before creating consuming PRs; independent Merge-ready PRs may merge without serially waiting for each other. Then:
+Before merging, recheck the Merge-ready conditions live and make sure no delegated lane is still writing this PR. Merge a stack from the bottom up; independent Merge-ready PRs may merge without serially waiting for each other. Then:
 
 ```bash
 gh pr merge <PR-URL> --squash --match-head-commit <verified-head-SHA>
@@ -103,9 +103,9 @@ Buttons belong only in user-facing replies, not lane reports or GitHub comments.
 ## Delegation and lanes
 
 - The user-started session is the orchestrator and owns final judgments, merging, and user communication. A delegated lane belongs to the session that dispatched it. Authority is user > orchestrator > this skill. Do not delegate final review or merge decisions to a new agent.
-- The orchestrator may make clear, reversible, contract-preserving scope changes. A lane reports work outside its scope instead of editing another lane's area. Merge shared interface contracts into the base before forking parallel lanes.
+- The orchestrator may make clear, reversible, contract-preserving scope changes. A lane reports work outside its scope instead of editing another lane's area. Parallel lanes that share an interface stack on the branch that defines it.
 - Each round, the orchestrator fetches its own inventory and spot-checks the claimed root-cause fix and a consuming test; a lane report and green tests are not a substitute.
-- When a lane finishes or needs a decision, send its report to the orchestrator with `vibe agent run --session-id <orchestrator> --message-file <report>` and verify delivery. A Watch-triggered lane reports explicitly; a read receipt is not its report. Send orchestrator decisions back to the lane explicitly; GitHub Watch cannot observe session decisions. Keep the lane's Watch until the report is delivered; if the PR is awaiting the orchestrator's merge action, keep it through `MERGED` close-out.
+- When a lane finishes or needs a decision, send its report to the orchestrator with `vibe send <orchestrator> --text-file <report>`; the number it prints is the delivery. A Watch-triggered lane reports explicitly. Send orchestrator decisions back to the lane explicitly; GitHub Watch cannot observe session decisions. Keep the lane's Watch until the report is delivered; if the PR is awaiting the orchestrator's merge action, keep it through `MERGED` close-out.
 - Cancellation is asynchronous. Before handing work to someone else, confirm the original lane stopped or explicitly notify both sides of the handoff; do not create two writers.
 - In a user-started session, verify gates, remove the Watch, and send the final report in the same round; do not open a follow-up task only to sequence close-out.
 

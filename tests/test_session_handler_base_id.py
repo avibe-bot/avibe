@@ -494,6 +494,7 @@ def test_claude_sdk_buffer_error_cleans_up_broken_session(trigger) -> None:
         composite_key: str,
         *,
         current_receiver_task=None,
+        expected_client=None,
         reason=None,
     ) -> None:
         cleanup_calls.append((composite_key, current_receiver_task, reason))

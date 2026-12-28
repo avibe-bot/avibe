@@ -643,6 +643,40 @@ final class DirectRendezvousTests: XCTestCase {
         XCTAssertEqual(sent.first?["app"] as? String, "92.2")
     }
 
+    func testTheRequestCarriesTurnCardBesidePathUseAndCapsToEight() throws {
+        let head = "{\"version\":1,\"client_endpoint_id\":\"\(client.hex)\""
+        XCTAssertEqual(
+            DirectRendezvous.requestBody(clientEndpointID: client, listenerFaults: []),
+            head + "}"
+        )
+        XCTAssertFalse(
+            DirectRendezvous.requestBody(clientEndpointID: client, listenerFaults: []).contains("turn_card")
+        )
+
+        let rows = (1...10).map { idx in
+            TurnCardRecord(
+                outcome: .noTurn,
+                lookup: .noActiveTurn,
+                lookupMs: idx * 10,
+                runningMs: idx * 100
+            ).json(ageSeconds: idx, app: "92.2")
+        }
+        let body = DirectRendezvous.requestBody(
+            clientEndpointID: client,
+            listenerFaults: [],
+            turnCard: rows
+        )
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(body.utf8)) as? [String: Any])
+        XCTAssertNil(decoded["path_use"])
+        let sent = try XCTUnwrap(decoded["turn_card"] as? [[String: Any]])
+        XCTAssertEqual(sent.count, DirectPathUse.turnCardLimit)
+        XCTAssertEqual(sent.compactMap { $0["age_s"] as? Int }, Array(3...10))
+        XCTAssertEqual(sent.first?["client"] as? String, "ios")
+        XCTAssertEqual(sent.first?["outcome"] as? String, "no_turn")
+        XCTAssertEqual(sent.first?["lookup"] as? String, "no_active_turn")
+        XCTAssertEqual(sent.first?["app"] as? String, "92.2")
+    }
+
     /// `listener_faults` is what the instance accepts and nothing more: at
     /// most five entries, the newest, each with exactly a step (one it
     /// knows), a code and the seconds away, all within its bounds; no time,

@@ -31,6 +31,7 @@ vi.mock('../../ui/bot-avatar', async (importOriginal) => {
 
 const api = vi.hoisted(() => ({
   removeBot: vi.fn(),
+  getBotRemovalCounts: vi.fn(async () => ({ waits: 0, stoppedCommands: 0, groups: 0, direct: 0 })),
   listInbox: vi.fn(),
   listSessionMessages: vi.fn(),
   sendSessionMessage: vi.fn(),
@@ -246,7 +247,9 @@ describe('BotStrip', () => {
     expect(within(dialog).getByText('bots.removeConfirm.title:{"name":"Security lead"}')).toBeTruthy();
     expect(api.removeBot).not.toHaveBeenCalled();
 
-    fireEvent.click(within(dialog).getByRole('button', { name: 'bots.menu.remove' }));
+    const confirm = within(dialog).getByRole<HTMLButtonElement>('button', { name: 'bots.menu.remove' });
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    fireEvent.click(confirm);
     await waitFor(() => expect(api.removeBot).toHaveBeenCalledWith('cso'));
     expect(showToast).toHaveBeenCalledWith('bots.removed:{"name":"Security lead"}', 'success');
     expect(value.afterWrite).toHaveBeenCalled();
@@ -275,19 +278,20 @@ describe('BotStrip', () => {
     expect(screen.getByRole('button', { name: 'Security lead' })).toBeTruthy();
   });
 
-  // A Bot's latest message in its hover card is a short plain-text excerpt (the card clamps it to
-  // two lines), never the message rendered whole: a Markdown reply would run the window's height.
-  it('shows the latest message in the hover card as a plain-text excerpt', async () => {
+  // The hover card says what the lists say: the words of the message its time is of, also when the
+  // reader wrote it, and not the Bot's older reply.
+  it('shows the last message of the chat in the hover card, whoever wrote it', async () => {
     api.listInbox.mockResolvedValue({ sessions: [{
       session_id: 'ses_cso',
-      preview_text: '## Found 2 issues\n\n- **avault** pins an old `ring`\n- see [the advisory](https://example.com)\n\n```sh\ncargo update\n```',
+      preview_text: 'Found 2 issues',
+      summary: { text: 'Fix both today', speaker: { kind: 'you' } },
       last_activity_at: new Date().toISOString(),
     }] });
     renderStrip(state());
     fireEvent.mouseEnter(document.querySelector('[data-bot-handle="cso"]')!);
 
-    const excerpt = await screen.findByText('Found 2 issues avault pins an old ring see the advisory cargo update', undefined, { timeout: 2_000 });
-    expect(excerpt.closest('button')!.querySelector('h2, ul, li, pre, code, strong, a')).toBeNull();
+    expect(await screen.findByText(/^topics\.summary\.you.*Fix both today/, undefined, { timeout: 2_000 })).toBeTruthy();
+    expect(screen.queryByText(/Found 2 issues/)).toBeNull();
     expect(api.listInbox).toHaveBeenCalledWith(expect.objectContaining({ onlySession: 'ses_cso', limit: 1 }));
   });
 

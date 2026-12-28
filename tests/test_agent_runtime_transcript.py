@@ -497,9 +497,13 @@ async def test_checkpoint_and_tail_reads_use_bounded_searches_without_temp_sort(
     assert statements
     assert any("context_seq <" in sql for sql, _ in statements)  # predecessor seek as well as latest
     with engine.connect() as conn:
-        plans = [(sql, " ".join(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)))
+        plans = [(sql, [row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)])
                  for sql, params in statements]
-    for sql, plan in plans:
+    for sql, steps in plans:
+        # Only the recursive queue is in memory. Its child lookup must still seek by primary key.
+        if "copies(id,state)" in sql:
+            steps = [s for s in steps if s not in {"SCAN CONSTANT ROW", "SCAN p", "SCAN copies"}]
+        plan = " ".join(steps)
         assert "SEARCH" in plan, (sql, plan)
         if "json_each(c.delivery_history_json" in sql:
             # The carry/continuation union now also seeks a checkpoint by Turn.
@@ -507,6 +511,9 @@ async def test_checkpoint_and_tail_reads_use_bounded_searches_without_temp_sort(
             assert "ix_agent_events_turn_sequence_id (turn_id=?)" in plan, plan
             assert "ix_session_turns_session_outcome (session_id=? AND terminal_outcome=?)" in plan, plan
             plan = plan.replace("SCAN e VIRTUAL TABLE", "", 1)
+            # A retained original seeks its four possible children by key, and reads only their own event lists.
+            assert "SEARCH r USING INDEX sqlite_autoindex_message_deliveries_1 (id=?)" in plan, plan
+            plan = plan.replace("SCAN a VIRTUAL TABLE", "")
             assert "SCAN" not in plan and "TEMP B-TREE" not in plan, (sql, plan)
             continue
         assert "SCAN" not in plan and "TEMP B-TREE" not in plan, (sql, plan)

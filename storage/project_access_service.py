@@ -21,7 +21,7 @@ from storage.models import (
     scope_settings,
     scopes,
 )
-from vibe.authorization import AuthorizationContext
+from vibe.authorization import AuthorizationContext, manages
 
 PROJECT_SCOPE_PREFIX = "avibe::project::"
 PROJECT_ACCESS_MODES = frozenset({"inherit", "restricted"})
@@ -390,20 +390,31 @@ def bot_conversation_roles(conn: Connection, context: AuthorizationContext, ids:
     return {sid: context.instance_role for sid in ids if sid in visible}
 
 
-def partner_topic_owner(context: AuthorizationContext) -> bool:
-    from vibe.authorization import InstanceAuthorizationError, require_room_owner
-
-    try:
-        require_room_owner(context)
-    except InstanceAuthorizationError:
-        return False
-    return True
-
-
 def can_read_partner_topic(conn: Connection, context: AuthorizationContext) -> bool:
+    """Working in a topic: its writes, its cards and page, its notifications. Never granted from Project access."""
     from storage import topic_list_setting
 
-    return partner_topic_owner(context) and topic_list_setting.enabled(conn)
+    return manages(context) and topic_list_setting.enabled(conn)
+
+
+def can_read_partner_history(conn: Connection, context: AuthorizationContext, sid: str) -> bool:
+    from storage import topic_list_setting
+
+    if not is_partner_topic(sid) or not context or not context.can_read_instance or not topic_list_setting.enabled(conn):
+        return False
+    if manages(context):
+        return session_exists(conn, sid)
+    pid = get_session_project_id(conn, sid)
+    return bool(pid and is_active_project(conn, pid) and can_read_project(conn, context, pid))
+
+
+def history_visibility(context):
+    """Batch form inside a switched-on query already restricted to readable active Projects."""
+    c = agent_sessions.c
+    if context is None:
+        return c.visibility == 'foreground'
+    topic = c.visibility == 'topic'
+    return (c.visibility == 'foreground') | (topic if manages(context) else topic & c.scope_id.is_not(None))
 
 
 def get_effective_session_role(
@@ -413,19 +424,15 @@ def get_effective_session_role(
     *,
     bot_conversation: bool = False,
 ) -> str | None:
-    if is_partner_topic(session_id):
-        return "viewer" if can_read_partner_topic(conn, context) and session_exists(conn, session_id) else None
+    if is_partner_topic(session_id):  # Read access to its Project shows a topic, and never lets anybody write in it.
+        if not can_read_partner_history(conn, context, session_id):
+            return None
+        return context.instance_role if manages(context) else "viewer"
     if bot_conversation and is_bot_session_id(session_id) and is_bot_session(conn, session_id):
         return bot_conversation_roles(conn, context, [session_id]).get(session_id)
     project_id = get_session_project_id(conn, session_id)
     if project_id is None:
-        if context.is_instance_owner:
-            return "owner"
-        if is_bot_session(conn, session_id):
-            return None
-        if context.can_manage_instance and session_exists(conn, session_id):
-            return context.instance_role
-        return None
+        return context.instance_role if manages(context) and session_exists(conn, session_id) else None
     return get_effective_project_role(conn, context, project_id)
 
 
@@ -434,10 +441,7 @@ def can_chat_session(
 ) -> bool:
     if not context.can_chat:
         return False
-    role = get_effective_session_role(conn, context, session_id, bot_conversation=bot_conversation)
-    if bot_conversation and is_bot_session_id(session_id) and is_bot_session(conn, session_id):
-        return role is not None
-    return role_allows(role, "editor")
+    return role_allows(get_effective_session_role(conn, context, session_id, bot_conversation=bot_conversation), "editor")
 
 
 def get_session_project_id(conn: Connection, session_id: str) -> str | None:

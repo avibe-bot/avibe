@@ -16,6 +16,7 @@ import {
   rememberMobileProjectsListScroll,
   revealMoreVisibleCount,
   visibleSessionCountFor,
+  appShellIntersectionRoot,
   appShellScrollElement,
   readAppShellScrollTop,
   writeAppShellScrollTop,
@@ -59,6 +60,13 @@ describe('mobile projects list memory', () => {
     expect(isMobileProjectsListHeldForChatReturn()).toBe(false);
     forgetMobileProjectsListUnlessPreserved('/inbox');
     expect(readMobileProjectsListSnapshot()).toEqual({ visibleCounts: {}, scrollTop: 0 });
+  });
+
+  it('holds a snapshot on the way through a topic not yet begun, to its chat and back', () => {
+    holdMobileProjectsListForChatReturn({ visibleCounts: { proj_a: 24 }, scrollTop: 320 });
+    forgetMobileProjectsListUnlessPreserved('/topics/new');
+    forgetMobileProjectsListUnlessPreserved('/chat/ses_12');
+    expect(readMobileProjectsListSnapshot().scrollTop).toBe(320);
   });
 
   it('forgets a held snapshot once the user leaves chat for a non-projects page', () => {
@@ -129,5 +137,10 @@ describe('mobile projects list memory', () => {
     expect(isWorkbenchTabPath('/topics/root', true)).toBe(true);
     expect(isWorkbenchTabPath('/topics/new', true)).toBe(false);
     expect(isWorkbenchTabPath('/inbox', true)).toBe(false);
+  });
+
+  it('returns null from appShellIntersectionRoot when no scrolling Element exists', () => {
+    expect(appShellIntersectionRoot(null)).toBeNull();
+    expect(appShellIntersectionRoot({ getElementById: () => ({ scrollTop: 0 }) })).toBeNull();
   });
 });

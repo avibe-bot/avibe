@@ -166,7 +166,11 @@ LINK_REFUSALS = [
     ("expired", "expired before it was approved", "vibe remote rebind"),
     ("fresh_claim_required", "lost after you accepted", "approve once more"),
     ("claim_in_progress", "already open", "Finish or cancel that one first."),
-    ("name_taken", "became unavailable before the binding finished", "choose another"),
+    (
+        "name_taken",
+        "This name is already registered. Nothing was bound.\nRun this and choose another:\n  vibe remote rebind",
+        "vibe remote rebind",
+    ),
     ("binding_unavailable", "gave no reason", "vibe remote rebind"),
     ("some_new_code", "did not complete this request", "(code: some_new_code)"),
     ("Not A Code!", "did not complete this request", "(code: unknown)"),
@@ -182,6 +186,8 @@ def test_each_link_refusal_says_what_is_true_and_the_way_out(terminal, monkeypat
 
     out = capsys.readouterr().out
     assert truth in out and way_out in out
+    if code == "name_taken":
+        assert remote_rebind.TEXT["name_taken"] == truth
     # A computer with nothing left on it has nothing to reset, so nothing is asked.
     assert not terminal.prompts and "reset" not in out.lower()
 
@@ -714,3 +720,33 @@ def test_rebind_help_says_binding_as_new_deletes_first(monkeypatch):
 
     assert "Deletes this computer's Avibe on avibe.bot first" in shown
     assert "is not deleted" not in shown and "delete the old Avibe on avibe.bot first" not in shown
+
+
+@pytest.mark.parametrize("open_mailbox", [True, False])
+@pytest.mark.parametrize("ending", ["reset", "unbind", "local"])
+def test_open_mailboxes_are_among_what_is_lost_before_the_question(bound_terminal, monkeypatch, capsys, ending, open_mailbox):
+    from core import mail_names
+
+    monkeypatch.setattr(mail_names, "has_open_mailbox", lambda: open_mailbox, raising=False)
+    question = remote_rebind.TEXT["local_reset_question"]
+    if ending == "local":
+        bound_terminal.answers = [""]
+        assert remote_rebind.run_reset() == 0
+    else:
+        ctx = remote_rebind._context()
+        if ending == "reset":
+            remote_rebind._print_reset_disclosure(ctx, None, bound=True)
+        else:
+            remote_rebind._print_unbind_disclosure(ctx)
+
+    out = capsys.readouterr().out
+    closes = "Every mailbox on this Avibe closes, and friends have to be added again."
+    stays = "Letters already here stay; those still on their way to it are lost."
+    assert (closes in out, stays in out) == (open_mailbox, open_mailbox)
+    lost, kept = out.index(remote_rebind.TEXT["reset_lose_heading"]), out.index("You keep:")
+    if open_mailbox:
+        assert lost < out.index(closes) < out.index(stays) < kept
+    if ending == "local":
+        # The way out is still offered, once, and Enter changes nothing.
+        assert bound_terminal.prompts == [question] and kept < out.index(question)
+        assert _instance() == "inst_A" and not gate.reset_in_progress()

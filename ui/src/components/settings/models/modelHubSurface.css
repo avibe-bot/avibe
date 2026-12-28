@@ -1193,9 +1193,25 @@
   font-weight: 500;
   line-height: 15px;
 }
-.model-hub-route-grip { width: 14px; height: 14px; color: var(--model-hub-ink-4d); }
-.model-hub-route-grip > svg { width: 14px; height: 14px; }
+.model-hub-route-grip {
+  display: inline-flex;
+  align-items: center;
+  align-self: stretch;
+  flex-shrink: 0;
+  gap: var(--model-hub-route-hop-gap);
+  margin-block: -6px;
+  margin-inline-start: -8px;
+  margin-inline-end: calc(-1 * var(--model-hub-route-hop-gap));
+  padding-block: 6px;
+  padding-inline-start: 8px;
+  padding-inline-end: var(--model-hub-route-hop-gap);
+  border-radius: var(--model-hub-route-hop-radius) 0 0 var(--model-hub-route-hop-radius);
+  color: var(--model-hub-ink-4d);
+  touch-action: manipulation;
+}
+.model-hub-route-grip > svg { width: 14px; height: 14px; flex-shrink: 0; }
 .model-hub-route-grip[aria-grabbed="true"] { color: var(--mint-ink); }
+.model-hub-route-grip[aria-disabled="true"] { color: var(--model-hub-wash-33); }
 .model-hub-route-invalid,
 .model-hub-route-invalid-summary { color: var(--destructive-ink); font-size: 10px; line-height: 14px; }
 /* The picker opens from a button that sits near the bottom of an anchored
@@ -1472,13 +1488,6 @@
   height: 100%;
   flex-direction: column;
   gap: var(--model-hub-source-gap);
-}
-
-/* On a phone what stands above the models can fill the sheet, so all of it scrolls, not the table alone. */
-@media (max-width: 767px) {
-  .model-hub-source-detail { overflow-y: auto; overscroll-behavior: contain; }
-  .model-hub-source-detail > .model-hub-source-table { flex: none; overflow: visible; }
-  .model-hub-source-detail > .model-hub-source-table > .model-hub-source-table-scroll { flex: none; overflow: visible; }
 }
 
 .model-hub-source-dialog { display: flex; }
@@ -2032,6 +2041,30 @@
 .model-hub-order-grip svg { width: 100%; height: 100%; }
 .model-hub-order-grip:disabled { color: var(--model-hub-order-grip-dim); }
 .model-hub-order-grip.is-grabbed { color: var(--mint-ink); }
+.model-hub-order-handle {
+  --model-hub-order-grip-ink: var(--model-hub-ink-4d);
+  display: inline-flex;
+  align-items: center;
+  align-self: stretch;
+  flex: none;
+  gap: var(--model-hub-order-row-gap);
+  margin-block: calc(-1 * var(--model-hub-order-row-padding-y));
+  margin-inline-start: calc(-1 * var(--model-hub-order-row-padding-x));
+  margin-inline-end: calc(-1 * var(--model-hub-order-row-gap));
+  padding-block: var(--model-hub-order-row-padding-y);
+  padding-inline-start: var(--model-hub-order-row-padding-x);
+  padding-inline-end: var(--model-hub-order-row-gap);
+  border-radius: calc(var(--model-hub-order-row-radius) - 1px) 0 0 calc(var(--model-hub-order-row-radius) - 1px);
+  color: var(--model-hub-order-grip-ink);
+  touch-action: manipulation;
+}
+.model-hub-order-handle > svg {
+  width: var(--model-hub-order-grip-size);
+  height: var(--model-hub-order-grip-size);
+  flex: none;
+}
+.model-hub-order-handle:disabled { color: var(--model-hub-order-grip-dim); }
+.model-hub-order-handle.is-grabbed { color: var(--mint-ink); }
 .model-hub-order-ordinal {
   --model-hub-order-ordinal-fill: var(--model-hub-wash-0a);
   --model-hub-order-ordinal-radius: 6px;
@@ -2053,11 +2086,9 @@
 /* A row that can move is dragged by its ordinal: it reads as the position, and invites a grab on hover. */
 .model-hub-order-ordinal.is-handle {
   border: 0;
-  cursor: grab;
   touch-action: manipulation;
   transition: background-color 120ms ease, color 120ms ease;
 }
-.model-hub-order-ordinal.is-handle[aria-disabled='true'] { cursor: default; }
 .model-hub-order-ordinal.is-handle:not([aria-disabled='true']):hover { background: var(--model-hub-wash-14); color: var(--foreground); }
 .model-hub-order-ordinal.is-handle.is-first:not([aria-disabled='true']):hover { background: var(--mint-soft); color: var(--mint-ink); box-shadow: inset 0 0 0 1px var(--mint-ink); }
 .model-hub-order-ordinal.is-handle:focus-visible { outline: 2px solid var(--mint); outline-offset: 1px; }
@@ -2066,7 +2097,6 @@
   z-index: 10;
   box-shadow: var(--model-hub-menu-shadow);
 }
-.model-hub-tool-executor-row.is-dragging .model-hub-order-ordinal.is-handle { cursor: grabbing; }
 .model-hub-order-name {
   --model-hub-order-name-size: 12.5px;
   font-size: var(--model-hub-order-name-size);
@@ -3594,10 +3624,19 @@ a.model-hub-order-price:hover { text-decoration: underline; }
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  align-self: stretch;
   flex: none;
-  width: var(--model-hub-catalog-grip-size);
+  margin-block: calc(-1 * var(--model-hub-catalog-row-pad-y));
+  margin-inline-start: calc(-1 * var(--model-hub-catalog-row-pad-x));
+  margin-inline-end: -12px;
+  padding-block: var(--model-hub-catalog-row-pad-y);
+  padding-inline-start: var(--model-hub-catalog-row-pad-x);
+  padding-inline-end: 12px;
+  border-radius: calc(var(--model-hub-catalog-row-radius) - 1px) 0 0 calc(var(--model-hub-catalog-row-radius) - 1px);
   color: var(--model-hub-ink-4d);
+  touch-action: manipulation;
 }
+.model-hub-catalog-grip > .model-hub-catalog-grip-icon { color: currentColor; }
 .model-hub-catalog-grip.is-grabbed { color: var(--mint-ink); }
 .model-hub-catalog-grip:disabled { color: var(--model-hub-wash-33); }
 .model-hub-catalog-grip-icon {
@@ -4185,4 +4224,11 @@ a.model-hub-order-price:hover { text-decoration: underline; }
   width: 100%;
   flex-direction: column;
   gap: var(--model-hub-add-key-field-gap);
+}
+
+/* Lifted drag overlay across all three Model Hub lists: opaque ground and elevation shadow
+   (which carries its own hairline) so underlying rows never bleed through and nothing shifts. */
+.model-hub-drag-overlay {
+  background: var(--popover);
+  box-shadow: var(--model-hub-menu-shadow);
 }

@@ -324,7 +324,7 @@ async def test_idle_disconnect_when_wait_read_raises_omits_field_logs_once_and_k
 
 @pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("intervening_outcome", ["completed", "failed"], ids=["answered", "failed"])
-async def test_idle_disconnect_after_intervening_turn_omits_field(
+async def test_idle_disconnect_after_intervening_turn_reports_remaining_wait(
     managers, tmp_path, monkeypatch, backend, intervening_outcome
 ):
     gate, _, engine, _, _ = managers
@@ -345,7 +345,7 @@ async def test_idle_disconnect_after_intervening_turn_omits_field(
 
     assert result["ok"] is True
     assert result["action"] == "ended"
-    assert "quota_wait_remains" not in result
+    assert result["quota_wait_remains"] is True
     assert _full_wait_row(engine, wait["id"]) == before
 
 

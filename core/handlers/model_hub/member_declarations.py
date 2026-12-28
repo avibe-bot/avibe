@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import json
 import logging
@@ -26,7 +27,10 @@ def _path(source: ModelHubSourceConfig) -> Path | None:
         and source.credential_ref
     ):
         return None
-    digest = identity_digest(source).split(":")[1]
+    # This is the account's inventory, not wire evidence. Keep its released key across the
+    # Google cutover (and downgrade), still scoped to the same credential and generation.
+    binding = replace(source, protocol="openai_chat") if source.protocol == "google" else source
+    digest = identity_digest(binding).split(":")[1]
     return get_state_dir() / "model-hub" / "member-declarations" / source.id / (digest + ".json")
 
 
@@ -91,6 +95,50 @@ def _document(source: ModelHubSourceConfig) -> dict:
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             pass
     return {}
+
+
+def _context_path(source: ModelHubSourceConfig) -> Path:
+    return get_state_dir() / "model-hub" / "listed-context" / (source.id + ".json")
+
+
+@lru_cache(maxsize=128)
+def _load_context(path, signature):
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    return doc["source"], {mid: size for mid, size in doc["models"].items() if type(size) is int and size > 0}
+
+
+def _kept_context(source: ModelHubSourceConfig) -> dict[str, int]:
+    path = _context_path(source)
+    try:
+        stat = path.stat()
+        identity, lengths = _load_context(path, (stat.st_ino, stat.st_size, stat.st_mtime_ns))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return {}
+    return lengths if identity == identity_digest(source) else {}
+
+
+def listed_context(source: ModelHubSourceConfig, model_id: str) -> int | None:
+    """The context length this exact credential's last listing stated for ``model_id``.
+
+    Beside the config, not in it: earlier releases refuse a stored Source model with a field they do not know.
+    """
+    return _kept_context(source).get(model_id)
+
+
+def record_context(source: ModelHubSourceConfig, listing) -> None:
+    """Replace what is kept for ``source`` with the lengths ``listing``, already admitted, states; none leaves none."""
+    lengths = {canonical_model_id(row.id): row.context_window for row in listing if row.context_window}
+    path = _context_path(source)
+    if lengths and lengths == _kept_context(source):
+        return  # Callers hold the Hub's lock, and most listings say nothing new.
+    try:
+        if lengths:
+            write_state_document(path, {"source": identity_digest(source), "models": lengths})
+            return
+    except OSError:
+        logging.getLogger(__name__).warning("Could not retain listed context lengths for %s", source.id)
+    with suppress(OSError):  # An older listing's lengths are no answer.
+        path.unlink(missing_ok=True)
 
 
 def evidence(source):

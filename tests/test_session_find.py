@@ -271,6 +271,36 @@ def test_a_retry_press_input_is_never_a_find_or_search_hit(isolated_state):
         assert found["total"] == 2
 
 
+def test_the_line_a_session_goes_on_with_is_never_a_find_or_search_hit(isolated_state):
+    """The chat shows a sentence of its own there, not the stored text for the Agent. The answer beside
+    it matches, and so does whatever a person of that name wrote."""
+    engine = create_sqlite_engine()
+    with engine.begin() as conn:
+        scope_id = _seed_scope(conn, native_id="proj_goes_on_find")
+        _seed_session(conn, scope_id, "ses_goes_on")
+        _insert_msg(
+            conn, scope_id, "ses_goes_on", "harness", "Go on with whatever is still open", "2026-12-25T10:00:00Z",
+            message_type="harness", source="harness", author_name="failure_continuation",
+        )
+        answer = _insert_msg(
+            conn, scope_id, "ses_goes_on", "agent", "Two reviews are still open", "2026-12-25T10:01:00Z",
+            message_type="result", source="agent",
+        )
+        person = _insert_msg(
+            conn, scope_id, "ses_goes_on", "user", "Is the shop still open?", "2026-12-25T10:02:00Z",
+            message_type="user", source="user", author_name="failure_continuation",
+        )
+
+    with engine.connect() as conn:
+        assert messages_service.find_in_session(conn, session_id="ses_goes_on", query="still open") == {
+            "matches": [{"message_id": answer, "count": 1}, {"message_id": person, "count": 1}],
+            "total": 2,
+        }
+        found = messages_service.search_messages(conn, query="still open")
+        assert sorted(m["id"] for s in found["sessions"] for m in s["matches"]) == sorted([answer, person])
+        assert found["total"] == 2
+
+
 def test_find_mentions_are_caller_scoped_and_http_auth_matches_messages(isolated_state, monkeypatch):
     """Mention resolution uses caller AuthorizationContext (never leaking restricted session
     titles), and GET /api/sessions/<id>/messages/find enforces the same RBAC/Bot rules as /messages."""

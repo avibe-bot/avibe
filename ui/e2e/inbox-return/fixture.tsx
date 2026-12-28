@@ -20,7 +20,9 @@ const activateFeed = () => noop;
 const makeRow = (id: number): InboxSession => ({
   session_id: `session-${id}`, title: `Conversation ${id}`, scope_id: null,
   project_id: 'fixture', project_name: 'Regression', last_activity_at: '2026-09-06T00:00:00Z',
-  last_message_author: 'agent', replied: false,
+  last_message_author: 'agent',
+  summary: { text: `Completed review ${id}` },
+  preview_message_id: `msg_${id}`,
   preview_text: `Completed review ${id}.\nThe conversation is ready to read.`,
   preview_at: null, unread_count: 1, unread: true,
 });
@@ -48,6 +50,7 @@ export function Fixture() {
   const chat = location.pathname.startsWith('/chat/');
   const [sessions, setSessions] = useState(history.slice(0, 60));
   const [unread, setUnread] = useState(Object.fromEntries(history.map((row) => [row.session_id, 1])));
+  const [markedUnread, setMarkedUnread] = useState<ReadonlySet<string>>(() => new Set());
   const markRead = useCallback(async (id: string) => {
     if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
     setUnread((prev) => {
@@ -56,6 +59,18 @@ export function Fixture() {
       delete next[id];
       return next;
     });
+    setMarkedUnread((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+    return true;
+  }, []);
+  const markUnread = useCallback(async (id: string) => {
+    if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+    setUnread((prev) => ({ ...prev, [id]: Math.max(prev[id] ?? 0, 1) }));
+    setMarkedUnread((prev) => new Set(prev).add(id));
     return true;
   }, []);
   const addActivity = () => {
@@ -70,20 +85,20 @@ export function Fixture() {
         setSessions((prev) => {
           const row = prev.find((item) => item.session_id === `session-${id}`) ?? makeRow(id);
           // The row carries its new count, as the server's ``inbox.session.updated`` does.
-          return [{ ...row, preview_text: `A new reply in ${id}.`, unread_count: row.unread_count + 1 }, ...prev.filter((item) => item !== row)];
+          return [{ ...row, summary: { text: `A new reply in ${id}` }, preview_text: `A new reply in ${id}.`, unread_count: row.unread_count + 1 }, ...prev.filter((item) => item !== row)];
         });
         setUnread((prev) => ({ ...prev, [`session-${id}`]: (prev[`session-${id}`] ?? 0) + 1 }));
       },
     };
   }, []);
   return <WorkbenchInboxContext.Provider value={{
-    inboxSessions: sessions, unreadBySession: unread, totalUnread: Object.keys(unread).length,
+    inboxSessions: sessions, unreadBySession: unread, markedUnread, totalUnread: Object.keys(unread).length,
     unreadSessions: Object.keys(unread).length,
-    unreadByCategory: { bot: 0, session: Object.keys(unread).length }, badgeTotal: Object.keys(unread).length,
+    badgeTotal: Object.keys(unread).length,
     nextCursor: sessions.length < 90 ? 'next' : null,
     feedStatus: 'loaded',
     loading: false, loadingMore: false, refresh: async () => {},
-    loadMore: async () => { setSessions(history); }, markRead, activateFeed,
+    loadMore: async () => { setSessions(history); }, markRead, markUnread, markAllRead: () => { setUnread({}); setMarkedUnread(new Set()); }, commitMarkAllRead: () => {}, activateFeed,
   }}>
     <div className="flex h-dvh flex-col overflow-hidden bg-background text-foreground md:block md:h-auto md:overflow-visible">
       {!chat && <header className="h-16 shrink-0 border-b border-border px-4 py-5 md:hidden">Inbox</header>}

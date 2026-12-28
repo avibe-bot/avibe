@@ -3,25 +3,27 @@ from functools import cached_property
 import logging
 
 from storage import message_revisions
-from storage.agent_session_rows import is_bot_session_id
-from vibe.authorization import InstanceAuthorizationError, require_room_owner
+from vibe.authorization import manages
 
 
-FIELDS = ('revision', 'revised_at', 'withdrawn', 'seen_revision')
-PRIVATE = ('revising', 'revising_until', 'frozen_from', 'attempt_fence', '_revision_replies', 'held_revision')
+FIELDS = ('revision', 'revised_at', 'withdrawn', 'seen_revision', 'revision_restored')
+PRIVATE = ('revising', 'revising_until', 'frozen_from', 'attempt_fence', '_revision_replies', '_ticked', 'held_revision')
 
 
 class Projection:
     """One lazy setting read per page, including when a window has three slices."""
 
-    def __init__(self, conn, context=None):
+    def __init__(self, conn, context=None, *, on=False):
         self.conn = conn
         self.context = context
+        self.on = on  # The caller has found topics switched on: only the reader's role is asked.
 
     @cached_property
     def enabled(self):
         if self.conn is None:
             return False
+        if self.on:
+            return self.context is None or self.context.has_role('member')
         lost_write = message_revisions.rollback_guard(self.conn)
         try:
             return (self.context is None or self.context.has_role('member')) and message_revisions.enabled(self.conn)
@@ -41,8 +43,6 @@ class Projection:
         values = {key: content.pop(key, None) for key in FIELDS}
         for key in PRIVATE:
             content.pop(key, None)
-        if not is_bot_session_id(sid):
-            return {}
         if kind == 'output':
             # Row identity survives switch and role changes; only the display
             # coordinates belong in FIELDS, which streams may strip at delivery.
@@ -52,16 +52,16 @@ class Projection:
             return output
         if kind != 'result' or type(number) is not int or number < 1 or not self.enabled:
             return {}
+        if values['revision_restored'] is not True:
+            values.pop('revision_restored')
         values['withdrawn'] = withdrawn
         return values
 
 
 def seen_candidates(context, sid, items):
-    if not isinstance(items, list) or not 0 < len(items) <= 20 or not is_bot_session_id(sid):
+    if not isinstance(items, list) or not 0 < len(items) <= 20:
         return []
-    try:
-        require_room_owner(context)
-    except InstanceAuthorizationError:
+    if not manages(context):
         return []
     return [(item['message_id'], item['revision']) for item in items if isinstance(item, dict)
             and isinstance(item.get('message_id'), str) and 0 < len(item['message_id']) <= 256
@@ -73,7 +73,7 @@ def mark_seen(conn, sid, items):
     from storage import context_visibility
 
     with message_revisions.optional(conn):
-        if not message_revisions.enabled(conn) or not message_revisions.revision_author(conn, sid):
+        if not message_revisions.enabled(conn) or not message_revisions.author_session(conn, sid):
             return
         with context_visibility.scope(conn, sid) as mask:
             visible = ' AND visible_message(session_id,id,context_seq)' if mask else ''

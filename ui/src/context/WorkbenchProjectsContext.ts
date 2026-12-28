@@ -7,6 +7,8 @@ import { useLatestRef } from '../lib/useLatestRef';
 // reads. `WorkbenchProjectsProvider.tsx` owns the cache, the SSE subscription
 // and the writes; keeping the handle in its own component-free module lets the
 // provider hot-reload on its own.
+export { UNSCOPED_SESSIONS_KEY } from '../lib/unscopedSessionsKey';
+
 export interface ProjectSessionsState {
   /** null = not loaded yet. [] = loaded-but-empty (or a first-page failure, with `error`). */
   sessions: WorkbenchSession[] | null;
@@ -43,7 +45,8 @@ export interface WorkbenchProjectsActions {
   /** Creates a session under a project (optimistic prepend + expand) and RETURNS it;
    *  the caller navigates (this provider is mounted outside the router). null on failure.
    *  `overrides` lets the create surfaces pin an agent/backend; omit for the server default. */
-  createSessionForProject: (projectId: string, overrides?: Partial<WorkbenchSessionCreate>) => Promise<WorkbenchSession | null>;
+  /** `null` creates a chat in no Project (a topic at the root of the one list). */
+  createSessionForProject: (projectId: string | null, overrides?: Partial<WorkbenchSessionCreate>) => Promise<WorkbenchSession | null>;
   /** Fork an existing session, prepend the new row to the source project, and return it for navigation.
    *  `projectId` is a CACHE address, not a permission: a standalone session (`project_id: null`,
    *  i.e. no project-bound scope) forks with `null` and simply has no row to place. */
@@ -106,6 +109,12 @@ export interface WorkbenchProjectsTree extends WorkbenchProjectsActions {
    *  that renders it is mounted — an admin route mounts none. Consumers get
    *  this for free from ``useWorkbenchProjectsTree``. */
   activate: () => () => void;
+  /** Refcounted activation for the legacy "Not in a Project" group (owners and
+   *  members only, while the topic-list switch is off). Callers pass
+   *  ``{ unscoped: !topicListEnabled && capabilities.can_manage_instance }`` to
+   *  ``useWorkbenchProjectsTree`` so viewers and topic-list-ON views issue zero
+   *  ``unscoped=1`` reads. */
+  activateUnscoped?: () => () => void;
 
   sessionsOf: (projectId: string) => ProjectSessionsState;
   expanded: ReadonlySet<string>;

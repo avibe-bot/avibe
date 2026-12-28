@@ -354,7 +354,7 @@ instructions: current
 </environment>
 ```
 
-The date and time are not fields: every input's `[Now: ...]` line (`core/agent_input.py`) already carries the date,
+The date and time are not fields: the line above every input (`core/agent_input.py`) already carries the date,
 time, and UTC offset. Blocks stored while the block still had `date` and `timezone` keep replaying; those two lines
 are ignored when the loop reads back what the model was last told.
 
@@ -427,7 +427,7 @@ guidelines) and product-static Avibe working principles (`base-capabilities-intr
 ```text
 <project_context>
 Project-specific instructions and guidelines:
-More general files come first; where two conflict, the later, more specific one wins.
+More general files come first; where two conflict, the later, more specific one wins. These are copies: a file changed on disk since then replaces its copy here, in what it forbids and in what it allows.
 A directory below the working directory may hold its own instruction file with more specific rules for that subtree: the first readable one of AGENTS.override.md, AGENTS.md, AGENTS.MD, CLAUDE.md, CLAUDE.MD in that directory, and only that one. Read it before working with files there.
 
 <project_instructions path="/Users/me/.avibe/AGENTS.md">

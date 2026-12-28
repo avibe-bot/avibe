@@ -1,5 +1,6 @@
 """Base classes and data structures for IM platform abstraction"""
 
+import asyncio
 import logging
 from abc import ABC, abstractmethod
 from typing import Optional, Callable, Dict, Any, List, Tuple, Literal, cast
@@ -33,6 +34,7 @@ class FileAttachment:
     local_path: Optional[str] = None  # Local path after download
     size: Optional[int] = None  # File size in bytes
     media_token: Optional[str] = None  # Session-scoped upload identity, before model snapshotting
+    media_topic_id: Optional[str] = None  # A private upload keeps its owner through model snapshotting
 
 
 @dataclass
@@ -66,8 +68,6 @@ class MessageContext:
     # Never put it in platform_specific (which can be persisted or replayed).
     on_inbound_result: Optional[Callable[[bool], None]] = field(default=None, repr=False, compare=False)
     inbound_retry_available: bool = field(default=False, repr=False, compare=False)
-    # Computed from the durable dispatch batch, never from sender metadata.
-    room_ref: str | None = field(default=None, repr=False, compare=False)
 
     def resolve_inbound(self, *, received: bool) -> None:
         callback, self.on_inbound_result = self.on_inbound_result, None
@@ -159,6 +159,8 @@ class BaseIMClient(ABC):
         self.on_callback_query_callback: Optional[Callable] = None
         # Platform-specific formatter will be set by subclasses
         self.formatter: Optional[Any] = None
+        self._stop_tasks: set[Any] = set()
+        self._scoped_stop_tasks: Dict[str, set[Any]] = {}
 
     @property
     def connected_account(self) -> dict[str, str] | None:
@@ -293,6 +295,29 @@ class BaseIMClient(ABC):
         except Exception:
             logger.debug("Falling back to disabled plain bind alias", exc_info=True)
             return False
+
+    def _spawn_scoped_stop(
+        self, scope_key: str, context: MessageContext, handler: Callable[..., Any], args: str, *, notice: str
+    ) -> None:
+        async def _run() -> None:
+            try:
+                await handler(context, args)
+            except Exception:
+                logger.exception("%s stop command failed", type(self).__name__)
+                try:
+                    await self.send_message(context, notice)
+                except Exception:
+                    logger.warning("Failed to send stop error notice", exc_info=True)
+
+        task = asyncio.create_task(_run())
+        self._stop_tasks.add(task)
+        scoped = self._scoped_stop_tasks.setdefault(scope_key, set())
+        scoped.add(task)
+        task.add_done_callback(lambda t: (self._stop_tasks.discard(t), scoped.discard(t), None if scoped else self._scoped_stop_tasks.pop(scope_key, None)))
+
+    async def _wait_scoped_stops(self, scope_key: str) -> None:
+        if pending := tuple(self._scoped_stop_tasks.get(scope_key, ())):
+            await asyncio.wait(pending)
 
     async def dispatch_text_command(self, context: MessageContext, text: str, allow_plain_bind: bool = False) -> bool:
         """Dispatch slash-style text command if registered.

@@ -5,10 +5,30 @@ import type { BotRuntimeStatus } from '@/context/BotsContext';
 import type { RuntimeStatus } from '@/context/StatusContext';
 import type { ServiceReadiness } from '@/lib/useServiceReadiness';
 import type { Bot, BotAvatar, BotLimit, MainBotUnavailableCode } from '@/lib/bots';
+import type { NotificationPreferences } from '@/lib/notificationPreferences';
+import type { TopicPlace, TopicRowData } from '@/lib/topicList/types';
 import { DENIED_INSTANCE_CAPABILITIES, OWNER_INSTANCE_CAPABILITIES, type InstanceKind, type InstanceRole } from '@/lib/sessionInfo';
 
 import { DESIGN_NOW } from './clock';
 import type { DesignSocketMessage, DesignStreamEvent } from './network';
+
+/** Fixture data for `TopicListContext` and `TopicUnreadContext` in `DesignShell`. */
+export interface TopicListFixture {
+  /** Topics at the root (in no Project), in display order. */
+  root?: TopicRowData[];
+  /** Total open topics at the root (defaults to `root.length`; > `root.length` sets `hasMore: true`). */
+  rootTotal?: number;
+  /** Topics per Project id, in display order. */
+  byProject?: Record<string, TopicRowData[]>;
+  /** Total open topics per Project id (defaults to `byProject[id].length`; > loaded sets `hasMore: true`). */
+  totalByProject?: Record<string, number>;
+  /** Expanded Project ids (defaults to `fixtures.expandedProjects ?? []`). */
+  open?: string[];
+  /** Unloaded unread sessions mapped to their place (`null` = root, or Project id). */
+  unreadPlaces?: Record<string, TopicPlace>;
+  /** Project ids where moving a topic returns `'ask-shared'` until confirmed. */
+  sharedProjects?: string[];
+}
 
 /** What a frame can set. Everything is optional; omitted parts are empty, not loading. */
 export interface WorkbenchFixtures {
@@ -28,10 +48,14 @@ export interface WorkbenchFixtures {
   instanceRole?: InstanceRole | null;
   /** The principal the viewer's own Chat rows are written as (`local`, `remote:<sub>`). */
   readerPrincipal?: string;
-  /** `/api/session` says the one list of topics is on (`topic_list`); off when omitted. */
-  topicList?: boolean;
+  /** `/api/session` says the one list of topics is on (`topic_list`); off when omitted.
+   *  Pass `true` for the switch with empty groups on `fixtures.projects`, or a `TopicListFixture`
+   *  to populate `TopicListContext` and `TopicUnreadContext` in `DesignShell`. */
+  topicList?: boolean | TopicListFixture;
   /** `/api/session` says letters between friends are on (`letters`); off when omitted. */
   letters?: boolean;
+  /** `/api/session` says a partner may rewrite its latest message (`revise_latest`); off when omitted. */
+  reviseLatest?: boolean;
   /** The reader the local snapshot store (and its in-memory view) is kept for, as the app names it once
    *  `/api/session` answers. Unnamed unless a frame draws what that store decides: a chat opened on what
    *  its lists already know (`chat/skeleton/*`). */
@@ -45,7 +69,10 @@ export interface WorkbenchFixtures {
   projects?: WorkbenchProject[];
   /** The project list has not arrived yet (the tree's `projects` is null). */
   projectsLoading?: boolean;
+  /** Sessions under each project id (keyed by projectId). */
   sessionsByProject?: Record<string, WorkbenchSession[]>;
+  /** Standalone active sessions for the legacy "Not in a Project" group. */
+  unscopedSessions?: WorkbenchSession[];
   expandedProjects?: string[];
   /** Expanded projects whose first page of Sessions is still being read. */
   sessionsLoading?: string[];
@@ -59,9 +86,13 @@ export interface WorkbenchFixtures {
   /** The Inbox's first read failed and nothing is cached. */
   inboxFailed?: boolean;
   unreadBySession?: Record<string, number>;
+  /** The chats whose eyes stand: his last message was read and is not answered yet. */
+  seenChats?: string[];
   /** Inbox states a frame stacks, by name (a moment drawn as the Inbox before and after a change);
    *  `InboxStateProvider` serves one in place of `inboxSessions` and `unreadBySession`. */
   inboxStates?: Record<string, { inboxSessions: InboxSession[]; unreadBySession: Record<string, number> }>;
+  /** Notification switches for the frame (merged over `DEFAULT_NOTIFICATION_PREFERENCES`). */
+  notificationPreferences?: Partial<NotificationPreferences>;
   /** The Owner's Bots, served as `GET /api/bots` to the real Bots provider. */
   bots?: Bot[];
   /** The places for custom Bots served beside them; by default the custom Bots in `bots` of eight (`botLimitOf`). */
@@ -156,10 +187,23 @@ export function apiResponses(fixtures: WorkbenchFixtures = {}): Record<string, u
     responses['/api/bots'] = { ok: true, bots: [] };
   }
   // Every Bot Session is read for its status dot; idle unless the frame says otherwise.
-  for (const { session_id: sessionId, builtin } of fixtures.bots ?? []) {
+  for (const bot of fixtures.bots ?? []) {
+    const { session_id: sessionId, builtin, handle } = bot;
     const status = fixtures.botStatus?.[sessionId] ?? 'idle';
     const row = session(sessionId, '', '', { scope_id: null, project_id: null, agent_status: status });
     responses[`/api/sessions/${sessionId}`] = row;
+    responses[`/api/bots/${handle}/card`] = {
+      ok: true,
+      card: {
+        handle,
+        session_id: sessionId,
+        ...(isOwner ? { directory: `/Users/lin/.avibe/bots/${handle}` } : {}),
+        rooms: bot.rooms ?? { groups: 0, direct: 0 },
+        running_count: 0,
+        wait_count: 0,
+        waits: [],
+      },
+    };
     // The main Bot's conversation is also read through `/api/sessions/main`, which is owner-only.
     if (builtin && isOwner && !fixtures.mainBotUnavailable) responses['/api/sessions/main'] = { session: row };
   }
@@ -237,6 +281,7 @@ export const inboxRow = (
   preview: string,
   minutesAgo: number,
   unread = 0,
+  who: Pick<InboxSession, 'partner' | 'agent_backend' | 'summary' | 'preview_message_id'> = {},
 ): InboxSession => ({
   session_id: sessionId,
   scope_id: null,
@@ -245,7 +290,9 @@ export const inboxRow = (
   title,
   last_activity_at: at(minutesAgo),
   last_message_author: 'agent',
-  replied: false,
+  summary: preview ? { text: preview } : null,
+  preview_message_id: `msg_${sessionId}`,
+  ...who,
   preview_text: preview,
   preview_at: at(minutesAgo),
   unread_count: unread,

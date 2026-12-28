@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 import json
 import time
 
-from config.v2_config import V2Config, config_file_lock
+from config.v2_config import V2Config
+from vibe.system_secrets import remote_config_lock as config_file_lock
 from core import device_channel_release
 from core import device_channel_contract as wire
 from core.handlers.mobile_health import live_owner

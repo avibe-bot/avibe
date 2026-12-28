@@ -37,6 +37,7 @@ from sqlalchemy import select, update
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core import internal_server, session_turns
+from core.agent_input import NO_REPLY_HOW, WRITE_BACK_HOW
 from core.controller import Controller
 from core.message_context import build_context_turn_sink_key, resolve_turn_sink_key
 from core.vibe_agents import VibeAgentStore
@@ -1154,6 +1155,23 @@ async def _dispatch_round_trip(body: dict) -> httpx.Response:
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         return await client.post("/internal/dispatch_async", json=body)
+
+
+@pytest.mark.asyncio
+async def test_busy_dispatch_wakes_durable_recovery_early(monkeypatch):
+    """A failed wake must not leave committed input waiting for the periodic sweep."""
+    import sqlite3
+    from core.runtime_work import RuntimeWorkLane
+
+    controller = _build_controller_double()
+    app = internal_server.create_app(controller)
+    busy = sqlite3.OperationalError('database is locked')
+    monkeypatch.setattr(internal_server, 'get_cached_sqlite_engine', Mock(side_effect=busy))
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url='http://testserver') as client:
+        response = await client.post('/internal/dispatch_async', json={'session_id': 's1', 'user_message_id': 'd1'})
+    assert response.status_code == 500
+    controller.runtime_work_supervisor.notify_lane_after.assert_called_once_with(RuntimeWorkLane.SESSION_DELIVERIES, 1.0)
 
 
 def test_dispatch_rejects_missing_text():
@@ -3405,7 +3423,11 @@ def test_cancel_releases_stale_turn_when_backend_not_active(tmp_path, monkeypatc
 
         controller.command_handler.handle_stop = AsyncMock(side_effect=_not_active)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            resp = await client.post(f"/internal/cancel/{session_id}")
+            path = f"/internal/cancel/{session_id}"
+            stale = await client.post(path, params={"archive_turn_id": "previous"})
+            assert stale.status_code == 404 and stale.json()["code"] == "not_in_flight"
+            controller.command_handler.handle_stop.assert_not_awaited()
+            resp = await client.post(path, params={"archive_turn_id": turn_id})
         for _ in range(200):
             if session_id not in app.state.in_flight_dispatches:
                 break
@@ -3430,9 +3452,11 @@ def test_cancel_releases_stale_turn_when_backend_not_active(tmp_path, monkeypatc
     assert notices == [True]
 
 
+@pytest.mark.parametrize('archiving', [False, True])
 def test_cancel_accepts_terminal_settlement_that_races_the_stop_receipt(
     tmp_path,
     monkeypatch,
+    archiving,
 ):
     """HFR-431: a successful Stop may emit terminal proof before its receipt lands."""
 
@@ -3477,7 +3501,10 @@ def test_cancel_accepts_terminal_settlement_that_races_the_stop_receipt(
             transport=transport,
             base_url="http://testserver",
         ) as client:
-            response = await client.post(f"/internal/cancel/{session_id}")
+            if archiving:
+                response = await client.post(f"/internal/cancel/{session_id}", params={"archive_turn_id": turn_id})
+            else:
+                response = await client.post(f"/internal/cancel/{session_id}")
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         return response
@@ -5888,6 +5915,37 @@ def test_scheduled_gate_busy_duplicate_native_id_is_skipped(monkeypatch, tmp_pat
     with engine.connect() as conn:
         queued = message_deliveries.list_queued(conn, session_id)
     assert [row["text"] for row in queued] == ["first"]
+
+
+def test_scheduled_gate_withdrawal_fences_a_claimants_stale_copy(monkeypatch, tmp_path):
+    """A scheduler can retain a Run's input in memory after its unbound withdrawal."""
+    from config.json_time import utc_now
+    from core.scheduled_tasks import TaskExecutionStore
+    from storage.agent_mailbox import withdraw
+    from storage.agent_session_rows import reserve_write_lock
+    from storage.background_turn_runs import run_update_event_transaction
+
+    monkeypatch.setenv('AVIBE_HOME', str(tmp_path))
+    engine, session = _create_test_session(tmp_path, native_id='proj_withdraw_race')
+    sid = session['id']
+    requests = TaskExecutionStore()
+    run = requests.enqueue_agent_run(session_id=sid, message='unpublished', agent_name='worker',
+                                     source_kind='agent', source_actor=sid)
+    assert requests.claim(run.id) is not None
+    with run_update_event_transaction(engine) as conn:
+        reserve_write_lock(conn)
+        assert withdraw(conn, sid, number=run.metadata['message_number'], now=utc_now())['ok']
+    controller = _build_controller_double()
+    internal_server.create_app(controller)
+    ctx = MessageContext(user_id='workbench', channel_id=sid, platform='avibe', message_id=f'agent_run:{run.id}',
+                         platform_specific={'agent_session_id': sid, 'agent_session_target': {'agent_backend': 'claude'},
+                                            'task_execution_id': run.id, 'task_trigger_kind': 'agent_run'})
+    result = asyncio.run(controller.session_turn_gate.submit_scheduled(sid, ctx, run.prompt))
+    assert result.delivery_status == 'canceled'
+    with engine.connect() as conn:
+        assert not conn.exec_driver_sql('SELECT id FROM session_turns').first()
+        assert conn.exec_driver_sql('SELECT state,snapshot_json,dispatch_text FROM message_deliveries').one() == (
+            'retired', None, None)
 
 
 def test_scheduled_gate_retry_resumes_matching_reserved_delivery(monkeypatch, tmp_path):
@@ -8544,17 +8602,15 @@ def test_flush_suppressed_segment_claims_each_delivery_id_in_one_turn(tmp_path, 
     [
         pytest.param(
             "agent_run", {"source_kind": "agent", "source_actor": "sescaller01"},
-            "[Harness: agent run run-1 from #<sescaller01>; agent run run-2 from #<sescaller01>]",
-            # Where the result goes, once per distinct target (docs/plans/bots.md D4).
-            ["[Write back when the work is done, when you need a decision, or when a problem changes the plan; "
-             "not for progress. Report to #<sescaller01> with "
-             "`vibe agent run --session-id sescaller01 --message-file - <<'MSG_END'`.]"],
+            "[Harness: agent run run-1 from #<sescaller01>, write back when done; agent run run-2 from #<sescaller01>, write back when done]",
+            # How to write back, once for all of them (docs/plans/bots.md D4).
+            [WRITE_BACK_HOW],
             id="agent-runs-from-one-caller",
         ),
         pytest.param(
             "agent_run", {"source_kind": "agent", "source_actor": "sescaller01", "no_reply": True},
-            "[Harness: agent run run-1 from #<sescaller01>; agent run run-2 from #<sescaller01>]",
-            ["[No reply needed.]"],
+            "[Harness: agent run run-1 from #<sescaller01>, no reply needed; agent run run-2 from #<sescaller01>, no reply needed]",
+            [NO_REPLY_HOW],
             id="informational-runs-from-one-caller",
         ),
         pytest.param(
@@ -8598,7 +8654,10 @@ def test_flush_merged_batch_names_each_bodys_sender(tmp_path, monkeypatch, trigg
     assert text == "first body\n\n---\n\nsecond body"
     prepared = asyncio.run(MessageHandler.prepare_input_metadata(object(), context, human=False))
     rendered = prepared.render(text, types.SimpleNamespace(include_time_info=False, include_user_info=True))
-    assert rendered.splitlines()[0] == expected
+    # The first input of a chat in a Project says so, once for all of them.
+    place = context.platform_specific["topic_place"]
+    assert place.startswith('in Project "proj_')
+    assert rendered.splitlines()[0] == f"{expected[:-1]}, {place}]"
     assert rendered.splitlines()[1 : 1 + len(hints) + 1] == [*hints, "first body"]
 
 

@@ -75,7 +75,12 @@ for (const { lang, viewport, missing } of [
     if (viewport.width === NARROW.width) await page.getByRole('button', { name: copy.apps.editor.explorer, exact: true }).click();
     await expect.poll(() => reads).toContain(`/api/files/list:${DIR}`);
     expect(reads).toContain(`/api/files/meta:${path}`);
-    expect(reads).toContain(`/api/files/content:${path}`);
+    if (missing) {
+      // FileEditorPane stats unknown-mtime paths before reading bytes (#6558), so a 404 meta stops before content.
+      expect(reads).not.toContain(`/api/files/content:${path}`);
+    } else {
+      expect(reads).toContain(`/api/files/content:${path}`);
+    }
     expect(denied).toEqual([]);
     // Both clipboard paths are isolated. The synthetic fixture contains no mnemonic, passphrase,
     // quiz or suggestion content; mask password fields before saving any image.

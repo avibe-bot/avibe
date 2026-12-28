@@ -207,7 +207,8 @@ explicit true-Owner guard. No schema, dependencies or cloud aggregation changed.
 - PERMISSIONS-018: RemoteAccess rendered with the actual authorization provider;
   paired/unpaired Member pairing cannot submit, transport works and Owner pairs.
 - PERMISSIONS-019: real skill diagnostics/clear storage and read-only SQL including
-  CTEs; Member admitted, lower roles denied, SQL writes/raw Vault secrets denied.
+  CTEs; a Member reads what the Owner reads, lower roles are refused, SQL
+  writes/raw Vault secrets denied.
 
 Known by design: Show publication policy is unchanged; inbox read markers and
 Workbench toggles retain their existing shared semantics. Memory principal,

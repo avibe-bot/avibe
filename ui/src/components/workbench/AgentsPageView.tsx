@@ -1,9 +1,6 @@
-// The Agents page's view (props only): the place where every Bot and Agent is configured.
-// ui/design: agents/bots-redesign/bot. A Bots section first, by face and name, with Add; then the
-// Agents, one list with backend icons in the composer's @ menu order (docs/plans/bots.md D3). Bots
-// and Agents are two concepts: a Bot's Agent is never listed as an Agent (the container leaves it
-// out), and returns to the Agents when its Bot is removed. `AgentsPage` owns the data and passes
-// the selected Bot's or Agent's panel in as `detail`.
+// The Agents page's view (props only): Agent templates and Running Agents.
+// Bots/partners live on 智能 (`IntelligencePage`); a partner's Agent is excluded from
+// the templates list and returns to it only when removed from Bots.
 import { useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
@@ -22,20 +19,18 @@ import {
 import clsx from 'clsx';
 
 import type { VibeAgentBrief } from '../../context/ApiContext';
-import type { AgentsTabKey } from '../../lib/agentsViewMemory';
+import type { AgentsTabKey } from '../../lib/agentsTabs';
 import { BACKEND_LABEL, BACKEND_ORDER, BACKEND_TEXT as BACKEND_ICON_CLASS, NATIVE_BACKEND_ORDER, isBackend, type Backend } from '../../lib/backendAccent';
 import { agentDisplayLabel, type NativeCliBackend } from '../../lib/agentBackends';
-import { botDisplayName, botLimitReached, botRole, type Bot, type BotLimit } from '../../lib/bots';
 import { displayEffortForMenu } from '../../lib/effortOptions';
 import { useKnownEffortMenus } from '../../lib/modelLabelMemory';
 import { Badge } from '../ui/badge';
-import { BotAvatar } from '../ui/bot-avatar';
 import { Button } from '../ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { SearchBox } from '../ui/search-box';
 import { BackendAvatar } from '../visual';
-import { BotLimitReason } from './bots/BotLimitReason';
 import { CapabilityTabs } from './CapabilityTabs';
+import { PageBackLink } from './PageBackLink';
 import { WorkbenchPageHeader } from './WorkbenchPageHeader';
 
 export interface AgentsPageViewProps {
@@ -44,11 +39,17 @@ export interface AgentsPageViewProps {
   /** Live Agents for the Running tab's count; `null` until the first count arrives. */
   runningCount: number | null;
   onSelectTab: (key: AgentsTabKey) => void;
+  /** Where the way back leads, when not to 智能: the partner whose card this was opened from. */
+  back?: { to: string; label: string } | null;
   /** The Running tab's content. */
   running?: ReactNode;
   /** The organization-access summary, when the instance has one. */
   onboarding?: ReactNode;
   loading: boolean;
+  /** Whether the Agent list has answered at least once (false before first answer or after refusal). */
+  loaded?: boolean;
+  /** Whether the latest Agent list read failed. */
+  loadFailed?: boolean;
   onRefresh: () => void;
   /** Agent management: new, import, global prompts. Without it the page reads "read only". */
   canEdit: boolean;
@@ -57,29 +58,21 @@ export interface AgentsPageViewProps {
   onSearchChange: (value: string) => void;
   backendFilter: Backend | 'all';
   onBackendFilterChange: (value: Backend | 'all') => void;
-  /** The Bots the search and filter keep, main Bot first; `null` when the reader has no Bots (not the Owner). */
-  bots: Bot[] | null;
-  /** All Bots and all listed Agents, for the subtitle. */
-  botCount: number;
-  agentCount: number;
-  /** The places for custom Bots: once all are taken, Add stays in place, disabled, and says why (D12). */
-  botLimit: BotLimit | null;
-  /** The main Bot, whatever the search keeps: the limit names it, since it does not count. */
-  mainBot: Bot | null;
-  onAddBot: () => void;
+  /** All listed Agents, for the subtitle; `null` until the first answer arrives (never 0 on failure). */
+  agentCount: number | null;
   /** The Agents the search and filter keep, without any Bot's Agent; the view orders them. */
   agents: VibeAgentBrief[];
   defaultAgentName: string | null;
   /** Agents the gateway cannot run for want of a model. */
   withoutModel: ReadonlySet<string>;
-  /** The selected Agent's name; a Bot is selected by its Agent's name. */
+  /** The selected Agent's name. */
   selectedName: string | null;
   onSelect: (agentName: string) => void;
   importing: NativeCliBackend | null;
   onImport: (from: NativeCliBackend) => void;
   onNewAgent: () => void;
   error?: string | null;
-  /** The selected Bot's or Agent's panel. */
+  /** The selected Agent's panel. */
   detail?: ReactNode;
   /** Below lg the panel replaces the list (the mobile drill-down). */
   detailOpen: boolean;
@@ -111,9 +104,12 @@ export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
   activeTab,
   runningCount,
   onSelectTab,
+  back = null,
   running,
   onboarding,
   loading,
+  loaded = true,
+  loadFailed = false,
   onRefresh,
   canEdit,
   onGlobalPrompts,
@@ -121,12 +117,7 @@ export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
   onSearchChange,
   backendFilter,
   onBackendFilterChange,
-  bots,
-  botCount,
   agentCount,
-  botLimit,
-  mainBot,
-  onAddBot,
   agents,
   defaultAgentName,
   withoutModel,
@@ -141,37 +132,37 @@ export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
 }) => {
   const { t } = useTranslation();
   const searching = search.trim() !== '' || backendFilter !== 'all';
-  const showBots = bots !== null && (bots.length > 0 || !searching);
   const listed = agentsListOrder(agents, t('common.removedAssistant'));
-  const showAgents = listed.length > 0 || !searching;
+  const initialLoading = !loaded && loading;
+  const initialFailed = !loaded && loadFailed && !loading;
+  const showAgents = !loaded || listed.length > 0 || !searching;
   const definitions = activeTab === 'definitions';
   return (
     <div className="mx-auto flex w-full max-w-7xl flex-col gap-5 py-2">
       <CapabilityTabs />
-      <WorkbenchPageHeader
-        icon={<BotIcon className="size-5" />}
-        title={t('agents.title')}
-        subtitle={
-          bots !== null
-            ? t('agents.subtitleWithBots', { bots: botCount, agents: agentCount })
-            : t('agents.subtitle', { count: agentCount })
-        }
-        actions={
-          <>
-            {canEdit && (
-              // On a phone it keeps its place as an icon: it is the only way to the global prompts.
-              <Button type="button" variant="outline" size="xs" onClick={onGlobalPrompts} aria-label={t('globalPrompts.button')}>
-                <FileText className="size-3.5" />
-                <span className="max-sm:hidden">{t('globalPrompts.button')}</span>
+      <div className="flex flex-col gap-4">
+        <PageBackLink to={back?.to ?? '/agents'}>{back?.label ?? t('intelligence.title')}</PageBackLink>
+        <WorkbenchPageHeader
+          icon={<BotIcon className="size-5" />}
+          title={t(definitions ? 'intelligence.doors.templates' : 'intelligence.doors.running')}
+          subtitle={agentCount === null ? undefined : t('agents.subtitle', { count: agentCount })}
+          actions={
+            <>
+              {canEdit && definitions && (
+                // On a phone it keeps its place as an icon: it is the only way to the global prompts.
+                <Button type="button" variant="outline" size="xs" onClick={onGlobalPrompts} aria-label={t('globalPrompts.button')}>
+                  <FileText className="size-3.5" />
+                  <span className="max-sm:hidden">{t('globalPrompts.button')}</span>
+                </Button>
+              )}
+              <Button type="button" variant="outline" size="xs" onClick={onRefresh}>
+                <RefreshCw className={clsx('size-3.5', loading && 'animate-spin')} />
+                {t('common.refresh')}
               </Button>
-            )}
-            <Button type="button" variant="outline" size="xs" onClick={onRefresh}>
-              <RefreshCw className={clsx('size-3.5', loading && 'animate-spin')} />
-              {t('common.refresh')}
-            </Button>
-          </>
-        }
-      />
+            </>
+          }
+        />
+      </div>
 
       {/* Local runtime diagnostics are intentionally unavailable remotely. */}
       <AgentsTabStrip tabs={tabs} active={activeTab} runningCount={runningCount} onSelect={onSelectTab} />
@@ -186,7 +177,7 @@ export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
           <SearchBox
             value={search}
             onValueChange={onSearchChange}
-            placeholder={bots !== null ? t('agents.searchPlaceholderWithBots') : t('agents.searchPlaceholder')}
+            placeholder={t('agents.searchPlaceholder')}
             className="w-full sm:w-80"
           />
           <BackendFilter value={backendFilter} onChange={onBackendFilterChange} />
@@ -198,24 +189,25 @@ export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
           </div>
         )}
 
+        {loaded && loadFailed && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/6 px-3 py-2 text-xs text-destructive-ink"
+          >
+            <span>{t('waits.loadError')}</span>
+            <Button type="button" variant="outline" size="xs" onClick={onRefresh} disabled={loading}>
+              {t('common.retry')}
+            </Button>
+          </div>
+        )}
+
         <div className="flex items-start gap-5">
           <div className={clsx('flex min-w-0 flex-1 flex-col gap-7', detailOpen && 'max-lg:hidden')}>
-            {showBots && (
-              <BotsSection
-                bots={bots ?? []}
-                withoutModel={withoutModel}
-                selectedName={selectedName}
-                onSelect={onSelect}
-                onAdd={canEdit ? onAddBot : undefined}
-                limit={botLimit}
-                mainBotName={mainBot ? botDisplayName(mainBot, t('bots.mainDefaultName')) : t('bots.mainDefaultName')}
-              />
-            )}
-            {showAgents && (
+            {showAgents ? (
               <section className="flex flex-col gap-2.5">
                 <SectionHeading
                   title={t('agents.title')}
-                  count={listed.length}
+                  count={loaded ? listed.length : null}
                   actions={
                     canEdit ? (
                       <>
@@ -233,29 +225,47 @@ export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
                     )
                   }
                 />
-                <div className="flex flex-col gap-1.5">
-                  {listed.map((agent) => (
-                    <AgentListRow
-                      key={agent.id}
-                      agent={agent}
-                      isDefault={agent.name === defaultAgentName}
-                      modelMissing={agent.enabled && withoutModel.has(agent.name)}
-                      selected={selectedName === agent.name}
-                      onSelect={() => onSelect(agent.name)}
-                    />
-                  ))}
-                </div>
-                {agentCount === 0 && !loading && !searching && (
-                  <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-center">
-                    <BotIcon className="size-8 text-muted" />
-                    <div className="text-sm font-semibold text-foreground">{t('agents.empty')}</div>
+                {initialLoading ? (
+                  <div className="flex items-center justify-center gap-2 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-xs text-muted">
+                    <Loader2 className="size-4 animate-spin" />
+                    <span>{t('common.loading')}</span>
                   </div>
+                ) : initialFailed ? (
+                  <div
+                    role="alert"
+                    className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-center"
+                  >
+                    <div className="text-sm text-muted">{t('waits.loadErrorInitial')}</div>
+                    <Button type="button" variant="outline" size="xs" onClick={onRefresh}>
+                      {t('common.retry')}
+                    </Button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex flex-col gap-1.5">
+                      {listed.map((agent) => (
+                        <AgentListRow
+                          key={agent.id}
+                          agent={agent}
+                          isDefault={agent.name === defaultAgentName}
+                          modelMissing={agent.enabled && withoutModel.has(agent.name)}
+                          selected={selectedName === agent.name}
+                          onSelect={() => onSelect(agent.name)}
+                        />
+                      ))}
+                    </div>
+                    {agentCount === 0 && !loading && !searching && (
+                      <div className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-surface px-6 py-12 text-center">
+                        <BotIcon className="size-8 text-muted" />
+                        <div className="text-sm font-semibold text-foreground">{t('agents.empty')}</div>
+                      </div>
+                    )}
+                  </>
                 )}
               </section>
-            )}
-            {!showBots && !showAgents && (
+            ) : (
               <div className="rounded-xl border border-dashed border-border bg-surface px-6 py-10 text-center text-xs text-muted">
-                {bots !== null ? t('agents.noSearchMatchWithBots') : t('agents.noSearchMatch')}
+                {t('agents.noSearchMatch')}
               </div>
             )}
           </div>
@@ -275,84 +285,14 @@ export const AgentsPageView: React.FC<AgentsPageViewProps> = ({
   );
 };
 
-function SectionHeading({ title, count, actions }: { title: string; count: number; actions?: ReactNode }) {
+function SectionHeading({ title, count, actions }: { title: string; count: number | null; actions?: ReactNode }) {
   return (
     <div className="flex min-h-8 items-center gap-2 px-1">
       <h2 className="text-sm font-bold text-foreground">{title}</h2>
-      <span className="font-mono text-xs text-muted">{count}</span>
+      {count !== null && <span className="font-mono text-xs text-muted">{count}</span>}
       <div className="flex-1" />
       {actions}
     </div>
-  );
-}
-
-/** The main Bot first, then the user's Bots in their strip order, then Add. Once every place
- *  for a custom Bot is taken, Add stays where it was, disabled, with the reason and the count
- *  (D12; ui/design: agents/bots-redesign/at-limit). */
-function BotsSection({
-  bots,
-  withoutModel,
-  selectedName,
-  onSelect,
-  onAdd,
-  limit,
-  mainBotName,
-}: {
-  bots: Bot[];
-  /** Agents the gateway cannot run for want of a model: a Bot whose Agent is one says so. */
-  withoutModel: ReadonlySet<string>;
-  selectedName: string | null;
-  onSelect: (agentName: string) => void;
-  /** Absent without the right to add one. */
-  onAdd?: () => void;
-  limit: BotLimit | null;
-  mainBotName: string;
-}) {
-  const { t } = useTranslation();
-  const full = limit !== null && botLimitReached(limit);
-  return (
-    <section className="flex flex-col gap-2.5">
-      <SectionHeading title={t('bots.sectionLabel')} count={bots.length} />
-      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
-        {bots.map((bot) => (
-          <BotCard
-            key={bot.handle}
-            bot={bot}
-            modelMissing={withoutModel.has(bot.agent_name)}
-            selected={selectedName === bot.agent_name}
-            onSelect={() => onSelect(bot.agent_name)}
-          />
-        ))}
-        {onAdd && (full ? (
-          <button
-            type="button"
-            disabled
-            className="flex cursor-not-allowed items-center gap-3 rounded-xl border border-dashed border-border px-3.5 py-3 text-left text-muted"
-          >
-            <span className="grid size-10 shrink-0 place-items-center rounded-full border border-dashed border-current opacity-50">
-              <Plus className="size-4" />
-            </span>
-            <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-              <span className="text-sm font-semibold opacity-70">{t('bots.addLabel')}</span>
-              <span className="text-xs leading-snug">
-                <BotLimitReason limit={limit} mainName={mainBotName} />
-              </span>
-            </span>
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={onAdd}
-            className="flex items-center gap-3 rounded-xl border border-dashed border-border-strong px-3.5 py-3 text-left text-muted transition hover:border-mint/50 hover:text-mint-ink"
-          >
-            <span className="grid size-10 shrink-0 place-items-center rounded-full border border-dashed border-current">
-              <Plus className="size-4" />
-            </span>
-            <span className="text-sm font-semibold">{t('bots.addLabel')}</span>
-          </button>
-        ))}
-      </div>
-    </section>
   );
 }
 
@@ -363,55 +303,6 @@ const rowClass = (selected: boolean) =>
       ? 'border-mint/40 bg-mint-soft'
       : 'border-edge bg-surface hover:bg-surface-wash shadow-elevation-0',
   );
-
-function BotCard({
-  bot,
-  modelMissing,
-  selected,
-  onSelect,
-}: {
-  bot: Bot;
-  /** Its next turn fails: the gateway has no model selected for its Agent. */
-  modelMissing: boolean;
-  selected: boolean;
-  onSelect: () => void;
-}) {
-  const { t } = useTranslation();
-  const name = botDisplayName(bot, t('bots.mainDefaultName'));
-  const role = botRole(bot, t('bots.mainRole'));
-  return (
-    <button
-      type="button"
-      aria-current={selected ? 'true' : undefined}
-      onClick={onSelect}
-      className={clsx(rowClass(selected), 'min-w-0 flex-wrap content-center gap-y-2 py-3')}
-    >
-      <span className="flex min-w-0 flex-1 basis-40 items-center gap-3">
-        <BotAvatar avatar={bot.avatar} name={name} size={40} inList />
-        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
-            <span title={name} className="min-w-0 truncate text-sm font-semibold text-foreground">{name}</span>
-            {bot.builtin && (
-              <Badge variant="success" title={t('bots.mainBadge')} className="max-w-full shrink-0 px-1.5 py-0">
-                <span className="truncate">{t('bots.mainBadge')}</span>
-              </Badge>
-            )}
-          </span>
-          {role && <span title={role} className="truncate text-xs text-muted">{role}</span>}
-        </span>
-      </span>
-      {modelMissing && (
-        <Badge
-          variant="warning"
-          title={t('settings.models.gateway.agentIssues.modelMissing')}
-          className="max-w-full shrink-0 whitespace-normal break-words text-left leading-snug"
-        >
-          {t('settings.models.gateway.agentIssues.modelMissing')}
-        </Badge>
-      )}
-    </button>
-  );
-}
 
 const modelSummary = (agent: VibeAgentBrief, displayedEffort: string | null) =>
   [agent.model, displayedEffort].filter(Boolean).join(' · ');

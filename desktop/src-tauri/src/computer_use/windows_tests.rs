@@ -97,6 +97,10 @@ fn windows_profile_marker_selects_the_packaged_pair_without_probe_paths() {
             selected.asset_path(&paths.policy).into_os_string(),
         )));
         assert!(paths.assets_valid(selected));
+        assert!(!paths
+            .driver_environment(selected)
+            .iter()
+            .any(|(key, _)| key == "AVIBE_WINDOWS_DESKTOP_CONTROL_POLICY"));
         payload["computer_use_windows_schema"] = json!(0);
         assert_eq!(
             cache.observe(classify_capabilities(&payload)),
@@ -104,6 +108,46 @@ fn windows_profile_marker_selects_the_packaged_pair_without_probe_paths() {
         );
         assert_eq!(cache.profile(), None);
     }
+}
+
+#[test]
+fn desktop_pair_requires_both_exact_markers_and_reverts_on_controller_rollback() {
+    let root = std::path::Path::new(r"C:\fixture");
+    let paths = Paths {
+        state_dir: root.join("state"),
+        driver: root.join("cua-driver.exe"),
+        policy: root.join("policy.yaml"),
+        snapshot: root.join("tools-windows-v0.31.0.json"),
+    };
+    let mut cache = CapabilityCache::default();
+    let mut payload = json!({
+        "controller_id": "same", "computer_use_windows_schema": 1,
+        "computer_use_desktop_profile": "win-desktop-control-v1"
+    });
+    cache.observe(classify_capabilities(&payload));
+    assert_eq!(cache.profile(), Some(ToolProfile::Legacy));
+    payload["computer_use_tool_profile"] = json!("session-display-v1");
+    cache.observe(classify_capabilities(&payload));
+    let profile = cache.profile().unwrap();
+    assert_eq!(profile, ToolProfile::WindowsDesktopControlV1);
+    let snapshot = paths.tool_snapshot(profile);
+    assert_eq!(snapshot.path, root.join("desktop-control/tools-windows-v0.31.0.json"));
+    let desktop = include_bytes!("../../../cua-driver/desktop-control/tools-windows-v0.31.0.json");
+    assert_eq!(snapshot.sha256, lower_hex(&Sha256::digest(desktop)));
+    let environment = paths.driver_environment(profile);
+    assert!(environment.contains(&(
+        "CUA_DRIVER_MANAGED_POLICY_FILE".into(),
+        root.join(r"desktop-control\policy.yaml").into_os_string(),
+    )));
+    assert!(environment.contains(&(
+        "AVIBE_WINDOWS_DESKTOP_CONTROL_POLICY".into(),
+        root.join(r"state\desktop-control-policy.json").into_os_string(),
+    )));
+    let previous = cache.clone();
+    payload["computer_use_desktop_profile"] = json!("mac-desktop-control-v1");
+    cache.observe(classify_capabilities(&payload));
+    assert!(cohort_changed(&previous, &cache));
+    assert_eq!(cache.profile(), Some(ToolProfile::SessionDisplayV1));
 }
 
 #[test]
@@ -205,7 +249,7 @@ fn windows_unavailable_activation_controls_preserve_the_off_route() {
 
 #[test]
 fn windows_driver_environment_does_not_inherit_arbitrary_parent_values() {
-    let values = driver_environment(std::path::Path::new(r"C:\fixture\policy.yaml"));
+    let values = driver_environment(std::path::Path::new(r"C:\fixture\policy.yaml"), None);
     let allowed = [
         "SystemRoot",
         "WINDIR",

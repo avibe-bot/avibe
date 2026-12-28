@@ -10,6 +10,7 @@ import { BotsContext } from '../../../context/BotsContext';
 import { InstanceAuthorizationContext } from '../../../context/InstanceAuthorizationContext';
 import en from '../../../i18n/en.json';
 import { type Bot } from '@/lib/bots';
+import { FINGER_HELD_ATTRIBUTE } from '@/lib/fingerHold';
 import { loadVoiceRuntime } from '@/lib/voiceRuntimeLoader';
 import { VoiceTranscriptionError } from '@/lib/voiceTranscription';
 import { BotHoldProvider } from './BotHold';
@@ -40,6 +41,7 @@ type FakeTake = {
 
 const state = vi.hoisted(() => ({
   takes: [] as FakeTake[],
+  startingCard: true,
   impact: vi.fn(async () => true),
   notify: vi.fn(async () => true),
   sendSessionMessage: vi.fn(async () => ({ id: 'msg_1' })),
@@ -96,9 +98,10 @@ vi.mock('../../../context/ApiContext', () => ({
 
 vi.mock('@/lib/native', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/native')>()),
+  get VOICE_HOLD_STARTING_CARD() { return state.startingCard; },
   hasNativeVoiceCapture: () => true,
   hasNativeVoiceHold: () => true,
-  hasNativeVoiceHoldLive: () => true,
+  hasNativeVoiceHoldLive: () => state.startingCard,
   nativeVoicePermission: async () => 'granted',
   nativeVoiceCapturePrepare: async () => true,
   nativeVoiceCaptureKeepAwake: async () => true,
@@ -152,6 +155,7 @@ beforeAll(async () => {
 beforeEach(() => {
   vi.useFakeTimers();
   state.takes = [];
+  state.startingCard = true;
   state.impact.mockClear();
   state.notify.mockClear();
   state.sendSessionMessage.mockClear();
@@ -191,6 +195,7 @@ describe('Bot strip hold on iOS voiceHold 4+ (real useHoldToTalk, no mocked phas
 
     const button = screen.getByRole('button', { name: 'PM' });
     fireEvent.pointerDown(button, { button: 0, pointerId: 1, pointerType: 'touch', clientX: 60, clientY: 120 });
+    expect(document.documentElement.hasAttribute(FINGER_HELD_ATTRIBUTE)).toBe(true);
     await act(async () => {
       vi.advanceTimersByTime(200);
       await Promise.resolve();
@@ -235,5 +240,241 @@ describe('Bot strip hold on iOS voiceHold 4+ (real useHoldToTalk, no mocked phas
       text: 'Hey PM',
       metadata: { input: 'voice' },
     });
+  });
+
+  it('switches a page-started Bot strip hold to drawing 4e at 5 s without ending, then recovers at 7 s with one vibration and no clock jump', async () => {
+    render(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter>
+          <InstanceAuthorizationContext.Provider value={{
+            loaded: true,
+            capabilities: { can_chat: true, can_admin: true, can_manage_bots: true, can_view: true },
+          } as never}>
+            <BotsContext.Provider value={{
+              enabled: true,
+              bots: [pm],
+              botForHandle: (handle) => (handle === 'pm' ? pm : undefined),
+              displayName: (bot) => bot.display_name,
+              holdOrder: () => () => {},
+            } as never}>
+              <BotHoldProvider>
+                <StripAvatar />
+              </BotHoldProvider>
+            </BotsContext.Provider>
+          </InstanceAuthorizationContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+    await act(async () => undefined);
+
+    const button = screen.getByRole('button', { name: 'PM' });
+    fireEvent.pointerDown(button, { button: 0, pointerId: 1, pointerType: 'touch', clientX: 60, clientY: 120 });
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(state.takes).toHaveLength(1);
+    expect(state.impact).not.toHaveBeenCalledWith('medium');
+
+    // At 4.9 s still showing Starting the microphone….
+    await act(async () => {
+      vi.advanceTimersByTime(4_900);
+    });
+    expect(screen.getByText('Starting the microphone…')).toBeTruthy();
+    expect(document.querySelector('[data-voice-meter="starting"]')).toBeTruthy();
+
+    // At 5.0 s switches to drawing 4e: Listening…, No sound from the microphone, flat meter, 0:05.
+    await act(async () => {
+      vi.advanceTimersByTime(100);
+    });
+    expect(screen.queryByText('Starting the microphone…')).toBeNull();
+    expect(screen.getByText(en.pet.voice.listening)).toBeTruthy();
+    expect(screen.getByText(en.voice.noSoundNow)).toBeTruthy();
+    expect(screen.getByText('0:05')).toBeTruthy();
+    expect(screen.getByText(en.voice.hintHome)).toBeTruthy();
+    expect(document.querySelector('[data-voice-meter="live"]')).toBeTruthy();
+    expect(state.takes[0].abort).not.toHaveBeenCalled();
+    expect(state.impact).not.toHaveBeenCalledWith('medium');
+
+    // First non-zero audio at 7.0 s: one vibration, ordinary listening card, clock stays 0:07.
+    await act(async () => {
+      vi.advanceTimersByTime(2_000);
+    });
+    expect(screen.getByText('0:07')).toBeTruthy();
+    await act(async () => {
+      state.takes[0].input.onAudio?.();
+    });
+    expect(screen.queryByText(en.voice.noSoundNow)).toBeNull();
+    expect(screen.getByText(en.pet.voice.listening)).toBeTruthy();
+    expect(screen.getByText('0:07')).toBeTruthy();
+    expect(state.impact).toHaveBeenCalledTimes(1);
+    expect(state.impact).toHaveBeenCalledWith('medium');
+  });
+
+  it('hides the locked send hint on a page-started Bot strip hold past 5 s and at 4:30 until sound arrives, then ends at 5:00 (Rule 14)', async () => {
+    const prevWidth = window.innerWidth;
+    const prevHeight = window.innerHeight;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 844 });
+    try {
+      const mountStrip = () => {
+        render(
+          <I18nextProvider i18n={i18n}>
+            <MemoryRouter>
+              <InstanceAuthorizationContext.Provider value={{
+                loaded: true,
+                capabilities: { can_chat: true, can_admin: true, can_manage_bots: true, can_view: true },
+              } as never}>
+                <BotsContext.Provider value={{
+                  enabled: true,
+                  bots: [pm],
+                  botForHandle: (handle) => (handle === 'pm' ? pm : undefined),
+                  displayName: (bot) => bot.display_name,
+                  holdOrder: () => () => {},
+                } as never}>
+                  <BotHoldProvider>
+                    <StripAvatar />
+                  </BotHoldProvider>
+                </BotsContext.Provider>
+              </InstanceAuthorizationContext.Provider>
+            </MemoryRouter>
+          </I18nextProvider>,
+        );
+      };
+      const lockStripHold = async () => {
+        const button = screen.getByRole('button', { name: 'PM' });
+        const rect = { left: 40, top: 740, right: 96, bottom: 796, width: 56, height: 56, x: 40, y: 740, toJSON: () => ({}) } as DOMRect;
+        button.getBoundingClientRect = () => rect;
+        button.getClientRects = () => [rect] as unknown as DOMRectList;
+        fireEvent.pointerDown(button, { button: 0, pointerId: 1, pointerType: 'touch', clientX: 68, clientY: 768 });
+        await act(async () => {
+          vi.advanceTimersByTime(200);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        const lockEl = document.querySelector<HTMLElement>('[data-voice-target="lock"]');
+        expect(lockEl).toBeTruthy();
+        const lockX = parseFloat(lockEl!.style.left);
+        const lockY = 844 - parseFloat(lockEl!.style.bottom);
+        fireEvent.pointerMove(button, { pointerId: 1, pointerType: 'touch', clientX: lockX, clientY: lockY });
+        fireEvent.pointerUp(button, { pointerId: 1, pointerType: 'touch', clientX: lockX, clientY: lockY });
+        expect(document.querySelector('[data-voice-target="send"]')).toBeTruthy();
+      };
+
+      // 1) Locked without sound: no send hint at 5 s beside "No sound from the microphone"; appears when sound arrives at 7 s, and 4:30 warning shows as always.
+      mountStrip();
+      await act(async () => undefined);
+      await lockStripHold();
+      expect(document.querySelector('[data-voice-hint]')).toBeNull();
+
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+      });
+      expect(screen.getByText(en.pet.voice.listening)).toBeTruthy();
+      expect(screen.getByText(en.voice.noSoundNow)).toBeTruthy();
+      expect(screen.getByText('0:05')).toBeTruthy();
+      expect(document.querySelector('[data-voice-hint]')).toBeNull();
+      expect(screen.queryByText(en.voice.hintLocked)).toBeNull();
+
+      await act(async () => {
+        vi.advanceTimersByTime(2_000);
+      });
+      expect(screen.getByText('0:07')).toBeTruthy();
+      await act(async () => {
+        state.takes[0].input.onAudio?.();
+      });
+      expect(screen.queryByText(en.voice.noSoundNow)).toBeNull();
+      expect(screen.getByText(en.voice.hintLocked)).toBeTruthy();
+      expect(state.impact).toHaveBeenCalledTimes(1);
+      expect(state.impact).toHaveBeenCalledWith('medium');
+
+      await act(async () => {
+        vi.advanceTimersByTime(263_000);
+      });
+      expect(screen.getByText('4:30')).toBeTruthy();
+      expect(screen.getByText(en.voice.hintLockedNearCap)).toBeTruthy();
+
+      // 2) Locked, never any sound: no hint line at 5 s or at 4:30; ends at 5:00 with mic closed and noSound note.
+      cleanup();
+      await vi.advanceTimersByTimeAsync(20);
+      state.takes = [];
+      mountStrip();
+      await act(async () => undefined);
+      await lockStripHold();
+
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+      });
+      expect(screen.getByText(en.voice.noSoundNow)).toBeTruthy();
+      expect(document.querySelector('[data-voice-hint]')).toBeNull();
+
+      await act(async () => {
+        vi.advanceTimersByTime(265_000);
+      });
+      expect(screen.getByText('4:30')).toBeTruthy();
+      expect(screen.getByText(en.voice.noSoundNow)).toBeTruthy();
+      expect(document.querySelector('[data-voice-hint]')).toBeNull();
+
+      await act(async () => {
+        vi.advanceTimersByTime(30_000);
+      });
+      expect(state.takes[0].abort).toHaveBeenCalled();
+      expect(screen.queryByText(en.voice.noSoundNow)).toBeNull();
+      expect(screen.getByText(en.voice.noSound)).toBeTruthy();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: prevWidth });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: prevHeight });
+    }
+  });
+
+  it('matches rc16 when VOICE_HOLD_STARTING_CARD is off: vibrates at start(), never shows Starting the microphone, no 10s end', async () => {
+    state.startingCard = false;
+    render(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter>
+          <InstanceAuthorizationContext.Provider value={{
+            loaded: true,
+            capabilities: { can_chat: true, can_admin: true, can_manage_bots: true, can_view: true },
+          } as never}>
+            <BotsContext.Provider value={{
+              enabled: true,
+              bots: [pm],
+              botForHandle: (handle) => (handle === 'pm' ? pm : undefined),
+              displayName: (bot) => bot.display_name,
+              holdOrder: () => () => {},
+            } as never}>
+              <BotHoldProvider>
+                <StripAvatar />
+              </BotHoldProvider>
+            </BotsContext.Provider>
+          </InstanceAuthorizationContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+    await act(async () => undefined);
+
+    const button = screen.getByRole('button', { name: 'PM' });
+    fireEvent.pointerDown(button, { button: 0, pointerId: 1, pointerType: 'touch', clientX: 60, clientY: 120 });
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(state.takes).toHaveLength(1);
+    expect(screen.getByText(en.pet.voice.listening)).toBeTruthy();
+    expect(state.impact).toHaveBeenCalledTimes(1);
+    expect(state.impact).toHaveBeenCalledWith('medium');
+
+    // Past 300 ms and past 10 s: never shows "Starting the microphone…", never times out.
+    await act(async () => {
+      vi.advanceTimersByTime(11_000);
+    });
+    expect(screen.queryByText('Starting the microphone…')).toBeNull();
+    expect(screen.getByText(en.pet.voice.listening)).toBeTruthy();
+    expect(document.querySelector('[data-voice-meter="live"]')).toBeTruthy();
+    expect(screen.getByText(en.voice.hintHome)).toBeTruthy();
+    expect(state.takes[0].abort).not.toHaveBeenCalled();
   });
 });

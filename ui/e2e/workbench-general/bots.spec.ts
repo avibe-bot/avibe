@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '../support/browserTest';
 
 import { DESKTOP, NARROW, open, serveProduct, type Lang } from './support';
+import { CONTRACT_VERSION } from '../../src/components/settings/models/types';
 
 // The Bots surfaces (docs/plans/bots.md D3, D5) against a hermetic fixture: the
 // strip in the Inbox's old place with the Inbox as the brand row's icon, the
@@ -52,9 +53,9 @@ const ago = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
 
 const INBOX = {
   sessions: [
-    { session_id: 'ses_cso', scope_id: null, project_id: null, project_name: null, title: CSO.display_name, last_activity_at: ago(12), last_message_author: 'agent', replied: false, preview_text: 'avault 依赖里发现 2 个高危漏洞，已整理修复建议和影响范围。', preview_at: ago(12), unread_count: 2, unread: true },
-    { session_id: 'ses4project1', scope_id: 'scope-1', project_id: 'proj-1', project_name: '中文项目', title: 'Fix the cache break', last_activity_at: ago(21), last_message_author: 'agent', replied: false, preview_text: 'The prefix broke when old tool results were cleared; the PR is open.', preview_at: ago(21), unread_count: 3, unread: true },
-    { session_id: 'ses_main', scope_id: null, project_id: null, project_name: null, title: 'Vibey', last_activity_at: ago(110), last_message_author: 'agent', replied: false, preview_text: 'The weekly report draft is in Feishu, waiting for your go-ahead.', preview_at: ago(110), unread_count: 0, unread: false },
+    { session_id: 'ses_cso', scope_id: null, project_id: null, project_name: null, title: CSO.display_name, last_activity_at: ago(12), last_message_author: 'agent', summary: { text: 'avault 依赖里发现 2 个高危漏洞，已整理修复建议和影响范围。' }, preview_text: 'avault 依赖里发现 2 个高危漏洞，已整理修复建议和影响范围。', preview_at: ago(12), unread_count: 2, unread: true },
+    { session_id: 'ses4project1', scope_id: 'scope-1', project_id: 'proj-1', project_name: '中文项目', title: 'Fix the cache break', last_activity_at: ago(21), last_message_author: 'agent', summary: { text: 'The prefix broke when old tool results were cleared; the PR is open.' }, preview_text: 'The prefix broke when old tool results were cleared; the PR is open.', preview_at: ago(21), unread_count: 3, unread: true },
+    { session_id: 'ses_main', scope_id: null, project_id: null, project_name: null, title: 'Vibey', last_activity_at: ago(110), last_message_author: 'agent', summary: { text: 'The weekly report draft is in Feishu, waiting for your go-ahead.' }, preview_text: 'The weekly report draft is in Feishu, waiting for your go-ahead.', preview_at: ago(110), unread_count: 0, unread: false },
   ],
   next_cursor: null,
   unread_by_session: { ses_cso: 2, ses4project1: 3 },
@@ -211,19 +212,17 @@ for (const theme of ['light'] as const) {
     await expect(page.getByRole('menu').getByRole('menuitem', { name: '移出伙伴' })).toHaveCount(0);
     await page.keyboard.press('Escape');
 
-    // The Inbox popover: Bots above Sessions, and a Bot row is the Bot
-    // (docs/plans/workbench-refinements.md §1).
+    // The Inbox popover: one list, the newest first, and a Bot row is the Bot.
     await inbox.hover();
     const popover = page.getByRole('dialog', { name: '收件箱' });
     await expect(popover).toBeVisible();
-    const botsHeader = popover.getByText('伙伴', { exact: true });
-    const sessionsHeader = popover.getByText('会话', { exact: true });
-    await expect(botsHeader).toBeVisible();
-    await expect(sessionsHeader).toBeVisible();
-    expect((await botsHeader.boundingBox())!.y).toBeLessThan((await sessionsHeader.boundingBox())!.y);
     // Each conversation is a row the reader presses (its title is the link).
     const peekRows = popover.locator('[data-inbox-peek-id]');
-    await expect(peekRows.filter({ hasText: '首席安全官' })).toContainText('avault');
+    await expect(peekRows).toHaveCount(3);
+    await expect(peekRows.nth(0)).toContainText('首席安全官');
+    await expect(peekRows.nth(0)).toContainText('avault');
+    await expect(peekRows.nth(1)).toContainText('Fix the cache break');
+    await expect(popover.getByText('伙伴', { exact: true })).toHaveCount(0);
     await expect(peekRows.filter({ hasText: '中文项目' })).toContainText('Fix the cache break');
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/bots-inbox-${theme}.png`, clip: { x: 0, y: 0, width: 680, height: 560 } });
     expect(denied).toEqual([]);
@@ -250,7 +249,9 @@ for (const theme of ['light'] as const) {
     await expect(inbox).toHaveText('2');
     await inbox.hover();
     const popover = page.getByRole('dialog', { name: '收件箱' });
-    await expect(popover.getByText('免打扰')).toHaveCount(1);
+    // The muted kind is grey on its own count pill, the other keeps the mint that asks for attention.
+    await expect(popover.locator('[data-inbox-peek-id="ses4project1"] [data-unread-count]')).not.toHaveClass(/bg-mint/);
+    await expect(popover.locator('[data-inbox-peek-id="ses_cso"] [data-unread-count]')).toHaveClass(/bg-mint/);
     const bell = popover.getByRole('button', { name: '通知设置' });
     await expect(bell).toContainText('仅伙伴');
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/notifications-inbox-${theme}.png`, clip: { x: 0, y: 0, width: 680, height: 560 } });
@@ -272,12 +273,12 @@ for (const theme of ['light'] as const) {
     await expect(page.getByRole('switch', { name: '会话消息' })).toHaveAttribute('aria-checked', 'true');
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/notifications-settings-${theme}.png` });
 
-    // The full Inbox: the same two sections, and the switches behind one button.
+    // The full Inbox: the same one list, and the switches behind one button.
     await open(page, '/inbox', { lang: 'zh', theme });
     const main = page.getByRole('main');
-    await expect(main.getByRole('button', { name: /^通知：全部/ })).toBeVisible();
-    await expect(main.locator('section').first()).toContainText('首席安全官');
-    await expect(main.locator('section').nth(1)).toContainText('Fix the cache break');
+    await expect(main.getByRole('button', { name: '通知设置' })).toBeVisible();
+    await expect(main.locator('[data-inbox-session-id]').first()).toContainText('首席安全官');
+    await expect(main.locator('[data-inbox-session-id]').nth(1)).toContainText('Fix the cache break');
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/notifications-inbox-page-${theme}.png` });
     // That one switch was the only write.
     expect(saved).toEqual([{ sessions: true }]);
@@ -479,7 +480,7 @@ for (const theme of ['light'] as const) {
 
     await composer.click();
     await page.keyboard.type('先看 avault-core，别的放一放。');
-    // With a draft, the send button beside Stop sends it into the Turn: it says Send.
+    // With a draft, the send button sends it into the Turn: it says Send.
     const send = main.getByRole('button', { name: '发送', exact: true });
     await expect(send).toHaveAttribute('title', '发送');
     expect(await queueWords(page)).toEqual([]);
@@ -808,9 +809,9 @@ test('scrolling the strip closes the hover card until the pointer moves onto an 
   expect(denied).toEqual([]);
 });
 
-// #5057: non-owners who can read the instance see the Bots strip and open Bot conversations via
-// roster session_id, while every management surface and owner-only endpoint remains Owner-only.
-test('a member who can read sees the Bots strip and opens a Bot without owner controls or owner-only requests', async ({ page }) => {
+// #5057: who only reads the instance sees the Bots strip and opens Bot conversations via roster
+// session_id, while every management surface and endpoint is for its owner and Members.
+test('a viewer sees the Bots strip and opens a Bot without management controls or requests', async ({ page }) => {
   const { denied } = await serveBots(page, 'en', [MAIN, CSO]);
   const botRequests: string[] = [];
   const sessionRequests: string[] = [];
@@ -822,7 +823,7 @@ test('a member who can read sees the Bots strip and opens a Bot without owner co
       sessionRequests.push(`${request.method()} ${pathname}`);
     }
   });
-  // Non-owner GET /api/bots rows carry inline agent_status and omit agent_name and owner limit.
+  // A viewer's GET /api/bots rows carry inline agent_status and omit agent_name and owner limit.
   await page.route('**/api/bots', (route) => route.fulfill({ json: {
     ok: true,
     bots: [MAIN, CSO].map((bot) => ({
@@ -836,13 +837,13 @@ test('a member who can read sees the Bots strip and opens a Bot without owner co
     })),
   } }));
   await page.route('**/api/session', (route) => route.fulfill({ json: {
-    remote: true, authenticated: true, authorization_state: 'current', instance_kind: 'organization', instance_role: 'member',
-    capabilities: { is_instance_owner: false, can_read_instance: true, can_chat: true, can_use_agents: true },
+    remote: true, authenticated: true, authorization_state: 'current', instance_kind: 'organization', instance_role: 'viewer',
+    capabilities: { is_instance_owner: false, can_read_instance: true, can_chat: false, can_use_agents: false },
   } }));
   await page.setViewportSize(DESKTOP);
   await open(page, '/', { lang: 'en' });
 
-  const sidebar = sidebarOf(page);
+  const sidebar = page.locator('aside').filter({ hasText: 'Agent OS' }); // A viewer has no capabilities to list.
   await expect(sidebar.getByText('Agent OS', { exact: true })).toBeVisible();
   const strip = sidebar.getByRole('region', { name: 'Bots' });
   await expect(strip).toBeVisible();
@@ -851,7 +852,7 @@ test('a member who can read sees the Bots strip and opens a Bot without owner co
   await expect(slots.nth(0)).toHaveAttribute('data-bot-handle', 'main');
   await expect(slots.nth(1)).toHaveAttribute('data-bot-handle', 'cso');
 
-  // Management controls stay Owner-only: no Add button, no Edit profile / Remove context menu, no profile dialog.
+  // No management controls: no Add button, no Edit profile / Remove context menu, no profile dialog.
   await expect(strip.getByRole('button', { name: 'Add a Bot' })).toHaveCount(0);
   await expect(strip.getByText('Add', { exact: true })).toHaveCount(0);
   await strip.getByRole('button', { name: '首席安全官, 2 unread' }).click({ button: 'right' });
@@ -869,7 +870,7 @@ test('a member who can read sees the Bots strip and opens a Bot without owner co
   await expect(page.getByText('The launch checklist is on track.')).toBeVisible();
   await expect(page.getByRole('dialog', { name: /Add a Bot|Edit profile/ })).toHaveCount(0);
 
-  // Only GET /api/bots is permitted on /api/bots for a non-owner; no owner-only endpoints attempted or denied.
+  // Only GET /api/bots is permitted on /api/bots for a viewer; no other endpoint attempted or denied.
   expect([...new Set(botRequests)]).toEqual(['GET /api/bots']);
   expect(sessionRequests.filter((request) => request.endsWith('/api/sessions/main'))).toEqual([]);
   expect(denied).toEqual([]);
@@ -981,8 +982,13 @@ test('with reduced motion a Bot takes its new place without sliding', async ({ p
 });
 
 for (const theme of ['light'] as const) {
-  test(`the Agents page shows Bots as Bots, and offers "Set as Bot" on eligible Vibey Agents (${theme})`, async ({ page }) => {
+  test(`Intelligence shows the Bots, and Agent templates the Agents alone, with "Set as Bot" on eligible Vibey Agents (${theme})`, async ({ page }) => {
     const { denied } = await serveBots(page, 'en', [MAIN, CSO, PM]);
+    // An instance with nothing in the Model Hub yet, in the shapes the server gives.
+    await page.route('**/api/models/sources', (route) => route.fulfill({ json: { ok: true, sources: [] } }));
+    await page.route('**/api/models/bots', (route) => route.fulfill({ json: { ok: true, contract_version: CONTRACT_VERSION, bots: [] } }));
+    await page.route('**/api/models/quota', (route) => route.fulfill({ json: { ok: true, quota: { refresh_interval_seconds: 300, sources: [] } } }));
+    await page.route('**/api/models/balance', (route) => route.fulfill({ json: { ok: true, balance: { refresh_interval_seconds: 300, accounts: [], unsupported: [], pending: [] } } }));
     for (const agent of AGENTS) {
       await page.route(`**/api/agents/${agent.name}`, (route) => route.fulfill({ json: {
         ok: true,
@@ -993,17 +999,9 @@ for (const theme of ['light'] as const) {
     await open(page, '/agents', { lang: 'en', theme });
     const content = page.getByRole('main');
     const panel = content.locator('aside');
-    // Bots come first, by name; a Bot's Agent is never listed as an Agent, the main Bot's included.
-    const bot = content.getByRole('button', { name: /^首席安全官/ });
+    const bot = content.locator('[data-partner="cso"]');
     await expect(bot).toBeVisible();
-    await expect(content.getByRole('button', { name: /^Product Lead/ })).toBeVisible();
-    await expect(content.getByRole('button', { name: /^reviewer/ })).toBeVisible();
-    await expect(content.getByRole('button', { name: /^cso/ })).toHaveCount(0);
-    await expect(content.getByRole('button', { name: /^main/ })).toHaveCount(0);
-    // The built-in worker is never offered as a Bot (D9).
-    await content.getByRole('button', { name: /^vibey/ }).click();
-    await expect(panel.getByText('Default', { exact: true })).toBeVisible();
-    await expect(panel.getByRole('button', { name: 'Set as Bot' })).toHaveCount(0);
+    await expect(content.locator('[data-partner]')).toHaveCount(3);
 
     // A Bot opens as itself: its conversation and removal, none of an Agent's controls.
     await bot.click();
@@ -1015,6 +1013,19 @@ for (const theme of ['light'] as const) {
     await expect(panel.getByRole('button', { name: 'Run' })).toHaveCount(0);
     await expect(panel.locator('input[value="cso"]')).toHaveCount(0);
     await page.screenshot({ animations: 'disabled', path: `${SHOTS}/bots-agents-bot-${theme}.png` });
+
+    // The Agents stand one door further, without any Bot's, the main Bot's included.
+    await panel.getByRole('button', { name: 'Close' }).click();
+    await content.locator('[data-door="templates"]').click();
+    await expect(content.getByRole('heading', { name: 'Agent templates' })).toBeVisible();
+    await expect(content.getByRole('button', { name: /^reviewer/ })).toBeVisible();
+    await expect(content.getByRole('button', { name: /^首席安全官/ })).toHaveCount(0);
+    await expect(content.getByRole('button', { name: /^cso/ })).toHaveCount(0);
+    await expect(content.getByRole('button', { name: /^main/ })).toHaveCount(0);
+    // The built-in worker is never offered as a Bot (D9).
+    await content.getByRole('button', { name: /^vibey/ }).click();
+    await expect(panel.getByText('Default', { exact: true })).toBeVisible();
+    await expect(panel.getByRole('button', { name: 'Set as Bot' })).toHaveCount(0);
 
     await content.getByRole('button', { name: /^security-auditor/ }).click();
     const set = panel.getByRole('button', { name: 'Set as Bot' });
@@ -1044,7 +1055,7 @@ test('the default Agent is offered as a Bot nowhere, and the add dialog says wha
   await page.setViewportSize(DESKTOP);
   const reason = 'It is the default Agent. Make another Agent the default first, then set it as a Bot.';
 
-  await open(page, '/agents', { lang: 'en', theme: 'light' });
+  await open(page, '/agents?tab=definitions', { lang: 'en', theme: 'light' });
   await page.getByRole('main').getByRole('button', { name: /^security-auditor/ }).click();
   // The Agents page draws only what applies: the default Agent has no "Set as Bot".
   await expect(page.getByRole('main').locator('aside').getByText('Default', { exact: true })).toBeVisible();
@@ -1127,198 +1138,6 @@ test('long names, roles, and Agent descriptions keep the Bot dialog at its width
   await page.locator('[data-bot-handle="compliance"] button').first().click({ button: 'right' });
   await page.getByRole('menuitem', { name: '编辑资料' }).click();
   await fits('编辑资料');
-  expect(denied).toEqual([]);
-});
-
-// ui/design: agents/bots-redesign/no-model-1100: when a Bot has no model selected, its
-// Main and "No model selected" chips must stay inside the Bot card without colliding
-// with each other or the neighbouring "Add a Bot" card across desktop widths (1024-1400 px),
-// while phone width keeps its single-row layout.
-test('Bot card chips stay inside the card and clear Add a Bot from 1024 to 1400 px', async ({ page }) => {
-  const noModelAgents = AGENTS
-    .filter((agent) => agent.name === 'main' || agent.name === 'vibey' || agent.name === 'reviewer')
-    .map((agent) => (agent.name === 'main' || agent.name === 'vibey' ? { ...agent, model: null, reasoning_effort: null } : agent));
-  const { denied } = await serveBots(page, 'en', [MAIN]);
-  await page.route(
-    (url) => url.pathname === '/api/agents',
-    (route) => route.fulfill({ json: { ok: true, agents: noModelAgents, default_agent_name: 'vibey' } }),
-  );
-  for (const agent of noModelAgents) {
-    await page.route(`**/api/agents/${agent.name}`, (route) => route.fulfill({ json: {
-      ok: true,
-      agent: { ...agent, display_name: agent.name, archived_at: null, updated_at: ago(60), system_prompt: null, metadata: {}, created_at: ago(600) },
-    } }));
-  }
-  await page.route(
-    (url) => url.pathname === '/api/models/agents',
-    (route) => route.fulfill({ json: {
-      agents: [{
-        backend: 'vibey',
-        cli_present: false,
-        mode: 'hub',
-        menu_kind: 'fixed',
-        named_agents: [
-          { name: 'main', effective_model_id: null, supply_status: null },
-          { name: 'vibey', effective_model_id: null, supply_status: null },
-        ],
-      }],
-    } }),
-  );
-
-  await page.setViewportSize({ width: 1100, height: 900 });
-  await open(page, '/agents?agent=vibey', { lang: 'en', theme: 'light' });
-
-  const mainContent = page.getByRole('main');
-  const botCard = mainContent.getByRole('button', { name: /Vibey.*Main.*No model selected/ });
-  const addBotCard = mainContent.getByRole('button', { name: 'Add a Bot' });
-  await expect(botCard).toBeVisible();
-  await expect(addBotCard).toBeVisible();
-  await expect(mainContent.locator('aside')).toBeVisible();
-
-  type Rect = { left: number; right: number; top: number; bottom: number; width: number; height: number };
-  const overlaps = (a: Rect, b: Rect) =>
-    a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
-  const inside = (inner: Rect, outer: Rect) =>
-    inner.left >= outer.left - 0.5 && inner.right <= outer.right + 0.5
-    && inner.top >= outer.top - 0.5 && inner.bottom <= outer.bottom + 0.5;
-
-  const measure = async () => {
-    const cardRect = await botCard.evaluate((el) => {
-      const r = el.getBoundingClientRect();
-      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
-    });
-    const addRect = await addBotCard.evaluate((el) => {
-      const r = el.getBoundingClientRect();
-      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
-    });
-    const nameRect = await botCard.getByText('Vibey', { exact: true }).evaluate((el) => {
-      const r = el.getBoundingClientRect();
-      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
-    });
-    const mainChip = await botCard.getByText('Main', { exact: true }).evaluate((el) => {
-      const chip = el.closest('.rounded-full') ?? el;
-      const r = chip.getBoundingClientRect();
-      return {
-        rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height },
-        truncated: el.scrollWidth > el.clientWidth + 1,
-      };
-    });
-    const missingChip = await botCard.getByText('No model selected', { exact: true }).evaluate((el) => {
-      const chip = el.closest('.rounded-full') ?? el;
-      const r = chip.getBoundingClientRect();
-      return {
-        rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height },
-        truncated: el.scrollWidth > el.clientWidth + 1,
-      };
-    });
-    return {
-      cardRect,
-      addRect,
-      nameRect,
-      mainChipRect: mainChip.rect,
-      missingChipRect: missingChip.rect,
-      mainTruncated: mainChip.truncated,
-      missingTruncated: missingChip.truncated,
-    };
-  };
-
-  // Truncated Bot name/role and chips expose full copy through title attributes.
-  await expect(botCard.getByText('Vibey', { exact: true })).toHaveAttribute('title', 'Vibey');
-  await expect(botCard.locator('span.text-muted')).toHaveAttribute('title', /\S+/);
-  await expect(botCard.getByText('Main', { exact: true }).locator('xpath=ancestor-or-self::*[contains(@class,"rounded-full")][1]')).toHaveAttribute('title', 'Main');
-  await expect(botCard.getByText('No model selected', { exact: true })).toHaveAttribute('title', 'No model selected');
-
-  for (const width of [1024, 1100, 1200, 1280, 1400]) {
-    await page.setViewportSize({ width, height: 900 });
-    const { cardRect, addRect, nameRect, mainChipRect, missingChipRect, mainTruncated, missingTruncated } = await measure();
-    expect(nameRect.width, `Bot name collapsed at ${width}px`).toBeGreaterThan(20);
-    expect(inside(nameRect, cardRect), `Bot name overflowed card at ${width}px`).toBe(true);
-    expect(inside(mainChipRect, cardRect), `Main chip overflowed card at ${width}px`).toBe(true);
-    expect(inside(missingChipRect, cardRect), `No model selected chip overflowed card at ${width}px`).toBe(true);
-    expect(overlaps(mainChipRect, missingChipRect), `Chips overlapped at ${width}px`).toBe(false);
-    expect(overlaps(missingChipRect, addRect), `No model selected chip overlapped Add a Bot at ${width}px`).toBe(false);
-    expect(overlaps(mainChipRect, addRect), `Main chip overlapped Add a Bot at ${width}px`).toBe(false);
-    expect(missingTruncated, `No model selected chip truncated at ${width}px`).toBe(false);
-    if (width >= 1100) expect(mainTruncated, `Main chip truncated at ${width}px`).toBe(false);
-  }
-
-  // Phone width keeps the warning chip beside the Bot name on one row.
-  await page.setViewportSize(PHONE);
-  await open(page, '/agents', { lang: 'en', theme: 'light' });
-  await expect(botCard).toBeVisible();
-  const { cardRect, addRect, nameRect, mainChipRect, missingChipRect } = await measure();
-  expect(inside(mainChipRect, cardRect), 'Main chip overflowed card on phone').toBe(true);
-  expect(inside(missingChipRect, cardRect), 'No model selected chip overflowed card on phone').toBe(true);
-  expect(overlaps(mainChipRect, missingChipRect), 'Chips overlapped on phone').toBe(false);
-  expect(overlaps(missingChipRect, addRect), 'Chip overlapped Add a Bot on phone').toBe(false);
-  expect(missingChipRect.left, 'Phone keeps No model selected to the right of Main').toBeGreaterThan(mainChipRect.right);
-  expect(Math.abs((missingChipRect.top + missingChipRect.bottom) / 2 - (cardRect.top + cardRect.bottom) / 2)).toBeLessThan(8);
-  expect(nameRect.width).toBeGreaterThan(20);
-
-  // A long Chinese Bot name and role also keep their chip inside the card and expose full titles.
-  const longZhBot: FixtureBot = {
-    handle: 'cso',
-    display_name: '首席安全与合规审查伙伴',
-    avatar: { kind: 'emoji', emoji: '🛡️', hue: 200 },
-    role: '负责依赖与权限的安全审计并每周汇报',
-  };
-  await page.route('**/api/bots', (route) => route.fulfill({ json: { ok: true, bots: [MAIN, longZhBot].map((bot) => payload(bot)) } }));
-  await page.route(
-    (url) => url.pathname === '/api/models/agents',
-    (route) => route.fulfill({ json: {
-      agents: [{
-        backend: 'vibey',
-        cli_present: false,
-        mode: 'hub',
-        menu_kind: 'fixed',
-        named_agents: [
-          { name: 'main', effective_model_id: null, supply_status: null },
-          { name: 'cso', effective_model_id: null, supply_status: null },
-          { name: 'vibey', effective_model_id: null, supply_status: null },
-        ],
-      }],
-    } }),
-  );
-  await page.setViewportSize({ width: 1100, height: 900 });
-  await open(page, '/agents?agent=vibey', { lang: 'en', theme: 'light' });
-  const zhCard = mainContent.getByRole('button', { name: /首席安全与合规审查伙伴.*No model selected/ });
-  await expect(zhCard).toBeVisible();
-  await expect(addBotCard).toBeVisible();
-  await expect(mainContent.locator('aside')).toBeVisible();
-  await expect(zhCard.getByText(longZhBot.display_name, { exact: true })).toHaveAttribute('title', longZhBot.display_name);
-  await expect(zhCard.getByText(longZhBot.role, { exact: true })).toHaveAttribute('title', longZhBot.role);
-  for (const width of [1024, 1100]) {
-    await page.setViewportSize({ width, height: 900 });
-    const zhBox = await zhCard.evaluate((el) => {
-      const r = el.getBoundingClientRect();
-      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
-    });
-    const mainBox = await botCard.evaluate((el) => {
-      const r = el.getBoundingClientRect();
-      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
-    });
-    const zhAddBox = await addBotCard.evaluate((el) => {
-      const r = el.getBoundingClientRect();
-      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
-    });
-    const zhNameRect = await zhCard.getByText(longZhBot.display_name, { exact: true }).evaluate((el) => {
-      const r = el.getBoundingClientRect();
-      return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
-    });
-    const zhMissing = await zhCard.getByText('No model selected', { exact: true }).evaluate((el) => {
-      const r = el.getBoundingClientRect();
-      return {
-        rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height },
-        truncated: el.scrollWidth > el.clientWidth + 1,
-      };
-    });
-    expect(zhNameRect.width, `Chinese Bot name collapsed at ${width}px`).toBeGreaterThan(20);
-    expect(inside(zhNameRect, zhBox), `Chinese Bot name overflowed card at ${width}px`).toBe(true);
-    expect(inside(zhMissing.rect, zhBox), `Chinese Bot chip overflowed card at ${width}px`).toBe(true);
-    expect(overlaps(zhMissing.rect, mainBox), `Chinese Bot chip overlapped Main Bot at ${width}px`).toBe(false);
-    expect(overlaps(zhMissing.rect, zhAddBox), `Chinese Bot chip overlapped Add a Bot at ${width}px`).toBe(false);
-    expect(zhMissing.truncated, `Chinese Bot chip truncated at ${width}px`).toBe(false);
-  }
   expect(denied).toEqual([]);
 });
 
@@ -1445,7 +1264,8 @@ test('on a phone the Inbox opens with one plain search bar', async ({ page }) =>
     return [node.getBoundingClientRect().height, style.borderTopWidth, style.boxShadow];
   })).toEqual([36, '0px', 'none']);
   await expect(page.locator('header').getByRole('button')).toHaveCount(0);
-  await expect(page.locator('main').getByRole('button', { name: '刷新' })).toBeVisible();
+  await expect(page.locator('main [data-inbox-bell]')).toBeVisible();
+  await expect(page.locator('main').getByRole('button', { name: '刷新' })).toHaveCount(0);
   await search.click();
   await expect(page).toHaveURL(/\/search/);
 });

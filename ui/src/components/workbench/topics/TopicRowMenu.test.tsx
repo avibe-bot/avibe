@@ -198,7 +198,7 @@ describe('TopicRowMenu', () => {
     document.body.innerHTML = '';
   });
 
-  it('renders the exact four entries in order (Move to…, Rename, Pin, Archive) and omits chat-only actions', () => {
+  it('renders its entries in order: Move to…, Rename, Pin, Archive, then Fork and Hide, and no chat-only action', () => {
     renderMenu({ mode: 'sheet' });
 
     const buttons = screen
@@ -209,11 +209,44 @@ describe('TopicRowMenu', () => {
       'rename',
       'pin',
       'archive',
+      'fork',
+      'visibility',
     ]);
-    // Reference / Fork / Visibility belong under ⋯ inside the chat, not the row menu.
     expect(screen.queryByText(/reference/i)).toBeNull();
-    expect(screen.queryByText(/fork/i)).toBeNull();
-    expect(screen.queryByText(/background/i)).toBeNull();
+  });
+
+  it.each(['sheet', 'popover'] as const)('ends a topic with a partner from its first entry, without asking (%s)', async (mode) => {
+    const { onArchived, onClose } = renderMenu({ mode, topic: makeTopic({ visibility: 'topic', partner: 'product' }) });
+    const entries = [...document.querySelectorAll<HTMLElement>('[data-topic-action]')];
+    expect(entries.map((entry) => entry.dataset.topicAction)).toEqual(['end', 'move', 'rename', 'pin']);
+    expect(entries[0].textContent).toBe('End topic');
+    expect(entries[0].className).toContain('text-mint-ink');
+    fireEvent.click(entries[0]);
+    expect(onClose).toHaveBeenCalled();
+    await waitFor(() => expect(onArchived).toHaveBeenCalledTimes(1));
+    expect(mocks.archiveSession).toHaveBeenCalledWith('proj_alpha', 'ses_demo_1');
+    expect(screen.queryByText(/archive/i)).toBeNull();
+  });
+
+  it('keeps Fork in reach where there is nothing to fork yet, and says why when it is pressed', () => {
+    renderMenu({ mode: 'sheet', topic: makeTopic({ native_session_id: null }) });
+    const fork = document.querySelector<HTMLButtonElement>('[data-topic-action="fork"]')!;
+    const reason = document.getElementById(fork.getAttribute('aria-describedby')!)!;
+    expect(reason.className).toBe('sr-only');
+    fireEvent.click(fork);
+    expect(mocks.forkSession).not.toHaveBeenCalled();
+    expect(reason.className).not.toContain('sr-only');
+    document.querySelector<HTMLElement>('[data-topic-action="archive"]')!.focus();
+    fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(fork);
+  });
+
+  it('forks from the row and opens the copy, as the row menu always did', async () => {
+    mocks.forkSession.mockResolvedValue({ id: 'ses_copy' });
+    const { onOpenSession, onClose } = renderMenu({ mode: 'sheet' });
+    fireEvent.click(document.querySelector('[data-topic-action="fork"]')!);
+    expect(onClose).toHaveBeenCalled();
+    await waitFor(() => expect(onOpenSession).toHaveBeenCalledWith('ses_copy'));
   });
 
   it('lists "No project" first then writable Projects in order, omitting read-only Projects and disabling current place', async () => {
@@ -327,6 +360,21 @@ describe('TopicRowMenu', () => {
     fireEvent.keyDown(screen.getByRole('button', { name: 'Move to…' }), { key: 'ArrowRight' });
     fireEvent.click(screen.getByRole('button', { name: 'Gamma Docs' }));
     await waitFor(() => expect(move).toHaveBeenCalledWith('ses_demo_1', 'proj_gamma'));
+  });
+
+  it('puts the focus on the sheet itself after a press, and on its first action when the keyboard opened it', () => {
+    const pressed = renderMenu({ mode: 'sheet' });
+    expect(document.activeElement).toBe(screen.getByRole('dialog'));
+    pressed.unmount();
+    const row = document.createElement('a');
+    row.href = '/chat/ses_demo_1';
+    document.body.appendChild(row);
+    row.focus();
+    // jsdom has no notion of which input moved the focus.
+    vi.spyOn(row, 'matches').mockImplementation((selector) => selector === ':focus-visible');
+    renderMenu({ mode: 'sheet' });
+    expect(document.activeElement?.hasAttribute('data-topic-action')).toBe(true);
+    row.remove();
   });
 
   it('closes an open sheet on browser Back without leaving the page and returns focus to the row', async () => {

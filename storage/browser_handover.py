@@ -14,6 +14,7 @@ requests = table(
     column("expires_at"),
     column("instance_name"),
     column("chat_title"),
+    column("topic_id"),
     column("state"),
 )
 

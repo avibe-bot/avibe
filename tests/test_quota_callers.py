@@ -27,8 +27,8 @@ def callers(harness):
     return h
 
 
-def dispatch(h, sender="sesA", sync=False, **metadata):
-    return _send(h, sender=sender, callback_session_id=sender, callback_active=not sync,
+def dispatch(h, sender="sesA", **metadata):
+    return _send(h, sender=sender, callback_session_id=sender,
                  metadata={"callback_mode": "failure", **metadata})
 
 
@@ -62,18 +62,112 @@ def accept(h, trial):
         return store.materialize_start_acceptance(conn, turn_id=trial, evidence={})
 
 
-def finish(h, trial, status="succeeded"):
-    _turn_reply(h, trial, "successor reply")
+def finish(h, trial, status="succeeded", reply="successor reply"):
+    if reply:
+        _turn_reply(h, trial, reply)
     ids = []
     with h.engine.begin() as conn:
         ids = store.accepted_agent_run_ids_for_turn(conn, trial)
         store.terminalize_turn(conn, trial, outcome="completed" if status == "succeeded" else "failed",
                                settled_by="terminal_result", evidence_kind="terminal_result",
-                               evidence={"settles_run": True, "result_text": "successor reply"})
+                               evidence={"settles_run": True, "result_text": reply})
     # Recovery must settle from this Turn even if the original dispatcher died.
     h.gate._reconcile_terminal_agent_runs()
     h.gate._reconcile_terminal_agent_runs()
     assert [h.requests.get_run(rid)["status"] for rid in ids] == [status] * len(ids)
+
+
+def test_only_the_waiting_sender_gets_the_quota_successor(callers):
+    h = callers
+    first = dispatch(h)
+    cut(h, _accept(h, first, finish=False))
+    other = dispatch(h, "sesC")
+    failed = _accept(h, other, finish=False)
+    finish(h, failed, "failed", "other failure")
+    assert h.requests.get_run(first.id)["wait_state"] == "waiting_for_quota"
+    trial = claim(h)
+    accept(h, trial)
+    with h.engine.connect() as conn:
+        assert store.accepted_agent_run_ids_for_turn(conn, failed) == [other.id]
+        assert store.accepted_agent_run_ids_for_turn(conn, trial) == [first.id]
+        text = store.get_turn(conn, trial)["dispatch_text"]
+        assert text.startswith("Your earlier Turn was cut at ")
+        assert "#<sesA>" in text and "sesC" not in text and "other failure" not in text
+    finish(h, trial)
+    assert [h.requests.get_run(rid)["result_text"] for rid in (first.id, other.id)] == ["successor reply", "other failure"]
+    assert [r.session_id for r in events(h, "waiting")] == ["sesA"]
+    assert not events(h, "stopped")
+    assert h.lane._notify(_pair(h)) and not h.lane._notify(_pair(h))
+    receipt, = _notices(h)
+    assert receipt["session_id"] == "sesA" and receipt["prompt"] == "It is idle now and has not answered the message from here."
+
+
+@pytest.mark.parametrize("kind", ["scheduled", "letter"])
+def test_completed_automation_does_not_answer_a_joined_question(callers, kind):
+    from core.scheduled_tasks_models import TaskExecutionRequest
+    from tests.test_delegation_safety_net import _person_input, _start_turn
+
+    h = callers
+    for tid in ("work", "question"):
+        with h.engine.begin() as conn:
+            _start_turn(conn, tid, [_person_input(conn, platform="avibe", delivery_id="msg_" + tid)])
+        cut(h, tid, source_label=tid, model_output_possible=tid == "work")
+    if kind == "scheduled":
+        other = TaskExecutionRequest(id="fire", request_type="scheduled", session_key="avibe::project::sesB",
+                                     session_policy="existing", session_id="sesB", agent_backend="vibey",
+                                     source_kind="scheduler", prompt="scheduled report")
+        h.requests.enqueue(other)
+        provenance = {other.id: {"platform_specific": {"task_trigger_kind": "scheduled", "task_execution_id": other.id}}}
+    else:
+        other = dispatch(h)
+        provenance = None
+    finish(h, _accept(h, other, finish=False, provenance=provenance), reply="a different answer")
+    trial = claim(h)
+    with h.engine.connect() as conn:
+        note = store.get_turn(conn, trial)["dispatch_text"]
+        assert "the quota of work ran out" in note
+        assert "Messages that came after it were cut too and are not answered yet." in note
+        assert "<silent>" not in note
+
+
+@pytest.mark.parametrize("kind,marked", [("cli", False), ("agent", True)])
+def test_who_reads_the_final_message_still_gets_one_after_the_quota(callers, kind, marked):
+    """A script has no address: its work goes on in a Turn that shows its final message, and is told nothing else."""
+    from storage import topic_list_setting, turn_speech
+
+    h = callers
+    with h.engine.begin() as conn:
+        topic_list_setting.update_settings(conn, {"enabled": True})
+        turn_speech.set_every_session(conn, True)
+    asked = dispatch(h)
+    if kind == "cli":
+        with h.engine.begin() as conn:
+            conn.execute(update(agent_runs).where(agent_runs.c.id == asked.id).values(source_kind="cli", source_actor=None))
+    cut(h, _accept(h, asked, finish=False))
+    trial = claim(h)
+    with h.engine.connect() as conn:
+        assert turn_speech.marked(conn, trial) is marked
+        note = store.get_turn(conn, trial)["dispatch_text"]
+    assert ("send nothing" in note) is marked and ("output only `<silent>reason</silent>`" in note) is not marked, note
+    accept(h, trial)
+    finish(h, trial)
+    if not marked:
+        assert h.requests.get_run(asked.id)["result_text"] == "successor reply"
+
+
+def test_silent_quota_success_does_not_quote_an_intervening_answer(callers):
+    h = callers
+    run = dispatch(h)
+    cut(h, _accept(h, run, finish=False))
+    other = dispatch(h, "sesC")
+    finish(h, _accept(h, other, finish=False), reply="a different answer")
+    trial = claim(h)
+    accept(h, trial)
+    finish(h, trial, reply="")
+    assert not h.requests.get_run(run.id)["result_text"] and not events(h, "stopped")
+    assert h.lane._notify(_pair(h))
+    receipt, = _notices(h)
+    assert receipt["session_id"] == "sesA" and receipt["prompt"] == "It is idle now and has not answered the message from here."
 
 
 def test_failed_wait_leader_lookup_preserves_the_run(callers, caplog):
@@ -155,7 +249,7 @@ def test_one_claim_one_message_two_live_runs_and_one_outcome_each(callers):
     finish(h, successor)
     assert _pair(h)["state"] == "answered"
     assert h.lane._notify(_pair(h, sender="sesC"))
-    assert len(_notices(h)) == 1 and _notices(h)[0]["prompt"].endswith("successor reply")
+    assert len(_notices(h)) == 1 and _notices(h)[0]["prompt"] == "It is idle now and has not answered the message from here."
     assert not h.lane._notify(_pair(h, sender="sesC"))
     assert all(h.requests.get_run(rid)["result_text"] == "successor reply" for rid in ids)
 
@@ -238,6 +332,7 @@ def test_cancel_any_member_stops_the_whole_wait_and_suppresses_stale_notices(cal
     notices = events(h, "waiting")
     member_id = h.requests.get_run(second.id)["delivery_id"]
     assert len(notices) == 2 and all("expected" not in notice.prompt for notice in notices)
+    assert all(_pair(h, sender=notice.session_id)["state"] == "open" for notice in notices)
     trial = claim(h) if path.startswith("claimed") else None
     stored, inline, returns = ACTORS[path]
     if path in {"claimed_late_person", "claimed_fence"}:
@@ -268,7 +363,8 @@ def test_cancel_any_member_stops_the_whole_wait_and_suppresses_stale_notices(cal
         assert not h.requests.claim(notice.id)
         saved = h.requests.get_run(request.id)
         assert saved["status"] == "canceled" and saved["result_text"].startswith(stopped(stored))
-        assert not h.lane._notify(_pair(h, sender=notice.session_id))
+        pair = _pair(h, sender=notice.session_id)
+        assert pair["state"] == "answered" and not h.lane._notify(pair)
     # A sender who canceled got the outcome inline; other callers get one return each.
     sent = {row.session_id: row.prompt for row in events(h, "stopped")}
     assert sent.keys() == returns.keys()
@@ -329,30 +425,6 @@ def test_only_the_session_that_stopped_it_reads_you(callers):
     assert cancel_as(h, second.id, "sesC", repeat).startswith(stopped(ME))
 
 
-@pytest.mark.parametrize("read", ["sync", "detach"])
-def test_a_sync_caller_that_stopped_the_wait_reads_you(callers, read):
-    from vibe.cli_agent import _wait_for_run_result
-
-    h = callers
-    first, second = dispatch(h, sync=True), dispatch(h, "sesC")
-    cut(h, _accept(h, first, second, finish=False))
-    assert cancel_as(h, second.id, "sesA").startswith(stopped(ME))
-    # sesA's own synchronous Run was stopped by sesA: its waiter or its detached
-    # return says "you"; the stored record and sesC's return name sesA.
-    assert h.requests.get_run(first.id)["result_text"].startswith(stopped(" by #<sesA>"))
-    if read == "sync":
-        result = asyncio.run(_wait_for_run_result(h.requests, first.id, wait_timeout=1))
-        assert result["result_text"].startswith(stopped(ME))
-    else:
-        h.requests.mark_callback_pending(first.id)
-        for callback in h.requests.list_pending_callbacks():
-            assert asyncio.run(h.service._process_run_callback(callback))
-    sent = {row.session_id: row.prompt for row in events(h, "stopped")}
-    expected = {"sesC": " by #<sesA>", **({"sesA": ME} if read == "detach" else {})}
-    assert sent.keys() == expected.keys()
-    assert all(sent[caller].startswith(stopped(by)) for caller, by in expected.items())
-
-
 @pytest.mark.parametrize("terminal_member", [True, False])
 def test_reconcile_terminal_participant_retires_exact_group_without_replacing_failure(callers, terminal_member):
     # The scheduler reconciles a refused terminal stamp without calling cancel.
@@ -399,7 +471,7 @@ def test_incomplete_group_cannot_stall_other_sessions_or_stop(callers, path, cap
     if path == "stop":
         assert asyncio.run(h.gate.cancel("sesB"))["ok"]
     elif path in {"claim", "orphan"}:
-        healthy = _send(h, sender="sesA", recipient="sesD", callback_session_id="sesA", callback_active=True)
+        healthy = _send(h, sender="sesA", recipient="sesD", callback_session_id="sesA")
         cut(h, _accept(h, healthy, finish=False))
         observations, _ = h.gate.scan_runtime_delivery_recovery(limit=50, occupied=frozenset())
         seen = {item.session_id: item for item in observations}
@@ -415,20 +487,15 @@ def test_incomplete_group_cannot_stall_other_sessions_or_stop(callers, path, cap
     assert [row.session_id for row in events(h, "stopped")] == [run.source_actor for run in surviving]
 
 
-@pytest.mark.parametrize("mode", ["sync", "detach", "failure", "no_reply"])
-def test_terminal_waiter_or_detached_return_but_not_both(callers, mode):
+@pytest.mark.parametrize("mode", ["silent", "failure", "no_reply"])
+def test_after_the_wait_a_failure_or_that_it_is_idle_but_not_both(callers, mode):
     h = callers
-    run = dispatch(h, sync=mode in {"sync", "detach"}, no_reply=mode == "no_reply")
+    run = dispatch(h, no_reply=mode == "no_reply")
     cut(h, _accept(h, run, finish=False))
     assert len(events(h, "waiting")) == (0 if mode == "no_reply" else 1)
-    if mode == "detach":
-        h.requests.mark_callback_pending(run.id)
     trial = claim(h)
     accept(h, trial)
     finish(h, trial, "failed" if mode == "failure" else "succeeded")
-    if mode == "sync":
-        h.requests.record_sync_return(run.id)
-        assert _pair(h)["state"] == "answered"
     if mode == "no_reply":
         assert not _pair(h)
     for callback in h.requests.list_pending_callbacks():
@@ -439,9 +506,45 @@ def test_terminal_waiter_or_detached_return_but_not_both(callers, mode):
         _accept(h, h.requests.claim(callback_id))
         assert _pair(h)["state"] == "answered"
     if mode != "no_reply":
-        assert h.lane._notify(_pair(h)) == (mode == "detach")
-    assert len(_notices(h)) == (1 if mode == "detach" else 0)
+        assert h.lane._notify(_pair(h)) == (mode == "silent")
+    assert len(_notices(h)) == (1 if mode == "silent" else 0)
     assert not h.requests.list_pending_callbacks()
+
+
+@pytest.mark.parametrize("wrote", [None, "before the cut", "while it waits", "after the wait", "but it never got through"])
+def test_a_letter_that_answers_can_hold_work_whose_failure_is_told(callers, wrote):
+    """It opens no debt, so none tells whether its sender still waits: only a word back does that he has taken in since."""
+    h = callers
+
+    def word_back(when):
+        if wrote == when:
+            _accept(h, _send(h, sender="sesB", recipient="sesA", metadata={"no_reply": True}))
+
+    _accept(h, _send(h, sender="sesB", recipient="sesA", metadata={"no_reply": True}))
+    run = dispatch(h, answers=1)
+    turn = _accept(h, run, finish=False)
+    word_back("before the cut")
+    cut(h, turn)
+    assert not _pair(h) and [row["session_id"] for row in events(h, "waiting")] == ([] if wrote == "before the cut" else ["sesA"])
+    word_back("while it waits")
+    trial = claim(h)
+    accept(h, trial)
+    word_back("after the wait")
+    if wrote == "but it never got through":
+        _accept(h, _send(h, sender="sesB", recipient="sesA", metadata={"no_reply": True}), start_only=True)
+        wrote = None
+    finish(h, trial, "failed")
+    for callback in h.requests.list_pending_callbacks():
+        assert asyncio.run(h.service._process_run_callback(callback))
+    assert bool(h.requests.get_run(run.id)["callback_run_id"]) is (wrote is None)
+    assert not h.requests.list_pending_callbacks()
+
+
+def test_of_two_letters_the_later_one_stands_for_both(callers):
+    h = callers
+    first, second = dispatch(h), dispatch(h)
+    cut(h, _accept(h, first, second, finish=False))
+    assert [row["source_actor"] for row in events(h, "waiting")] == [f"quota-waiting:{second.id}"]
 
 
 @pytest.mark.parametrize("fault", ["before", "after", "transferred", "terminal", "sent", "authority"])
@@ -520,7 +623,7 @@ async def test_async_reservation_rollback_settles_before_completion(callers, mon
 
 
 @pytest.mark.parametrize("kind", ["watch", "scheduled"])
-@pytest.mark.parametrize("outcome", ["failed", "succeeded", "canceled", "external_stop", "self"])
+@pytest.mark.parametrize("outcome", ["failed", "succeeded", "silent", "canceled", "external_stop", "self"])
 def test_automatic_fire_uses_original_failure_owner_or_result_destination(callers, kind, outcome):
     from core.scheduled_tasks_models import TaskExecutionRequest
     from storage.background import snapshot_task_failure_owner
@@ -550,9 +653,20 @@ def test_automatic_fire_uses_original_failure_owner_or_result_destination(caller
         with h.engine.connect() as conn:
             assert not quota.pending(conn, "sesB") and not store.outage_holds(conn, ("vibey", "fixture-model"))
         return
+    if outcome == "succeeded":
+        other = dispatch(h, "sesC")
+        finish(h, _accept(h, other, finish=False), "failed", "other failure")
     trial = claim(h)
     accept(h, trial)
+    if outcome == "silent":
+        finish(h, trial, reply="")
+        assert not h.requests.get_run(fire.id)["result_text"]
+        assert not h.bg.owed_failure_notice(fire.id) and not events(h, "stopped")
+        return
     finish(h, trial, "failed" if outcome == "self" else outcome)
+    if outcome == "succeeded":
+        assert h.requests.get_run(other.id)["result_text"] == "other failure"
+        assert not events(h, "stopped")
     saved = h.requests.get_run(fire.id)
     assert saved["deliver_key"] == "avibe::channel::sesC"
     assert saved["result_text"] == "successor reply"
@@ -589,24 +703,3 @@ async def test_dispatcher_does_not_report_failure_while_terminal_cas_is_still_pe
     assert h.requests.get_run(request.id)["status"] == "running" and not h.requests.list_pending_callbacks()
     h.gate._terminalize_durable_turn(turn, "failed", settled_by="terminal_result", evidence_kind="terminal_result", evidence=evidence)
     assert len(events(h, "waiting")) == 1 and not h.bg.owed_failure_notice(request.id)
-
-
-@pytest.mark.parametrize("outcome", ["ack", "detach"])
-def test_stop_during_sync_wait_has_one_terminal_reader(callers, outcome):
-    h = callers
-    run = dispatch(h, sync=True)
-    cut(h, _accept(h, run, finish=False))
-    # Stop came from outside the waiting caller (no inline cancel response).
-    assert h.requests.cancel_run(run.id)
-    saved = h.requests.get_run(run.id)
-    assert "was stopped while it waited" in saved["result_text"]
-    assert not events(h, "stopped")
-    if outcome == "ack":
-        h.requests.record_sync_return(run.id)
-        # A stale detach handoff after the terminal read must not duplicate it.
-        h.requests.mark_callback_pending(run.id, deliver_result=True)
-    else:
-        h.requests.mark_callback_pending(run.id)
-    for callback in h.requests.list_pending_callbacks():
-        assert asyncio.run(h.service._process_run_callback(callback))
-    assert [row.prompt for row in events(h, "stopped")] == ([saved["result_text"]] if outcome == "detach" else [])

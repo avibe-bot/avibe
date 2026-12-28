@@ -142,7 +142,10 @@ vi.mock('./ApiContext', async () => {
 // The provider reports its one never-sent refusal through the toast surface, which
 // this tree does not mount. Nothing here asserts that copy — a no-op keeps the
 // dependency from throwing.
-vi.mock('./ToastContext', () => ({ useToast: () => ({ showToast: () => {} }) }));
+vi.mock('./ToastContext', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./ToastContext')>()),
+  useToast: () => ({ showToast: () => {} }),
+}));
 
 function settle() {
   return act(async () => {
@@ -865,7 +868,7 @@ describe('Demand-driven shell bootstrap', () => {
         view.rerender(tree({ preferences: sessionsMuted, loaded: true, update: async () => true }));
         await settle();
         expect(setAppBadge).toHaveBeenLastCalledWith(2);
-        expect(latest).toMatchObject({ totalUnread: 10, badgeTotal: 2, unreadByCategory: { bot: 2, session: 8 } });
+        expect(latest).toMatchObject({ totalUnread: 10, badgeTotal: 2 });
 
         view.rerender(tree({ preferences: { ...sessionsMuted, enabled: false }, loaded: true, update: async () => true }));
         await settle();
@@ -1635,8 +1638,10 @@ describe('Demand-driven shell bootstrap', () => {
       );
       await settle();
 
+      // Pressed twice on a slow line: the menu that asked first is gone, one copy is made.
       await act(async () => {
-        await actions?.forkSession(project.id, session.id);
+        const [first, second] = await Promise.all([1, 2].map(() => actions!.forkSession(project.id, session.id)));
+        expect([first?.id, second]).toEqual(['ses_forked', null]);
       });
       await settle();
 

@@ -56,7 +56,7 @@ class AccountProjection:
     refusal: tuple[int, dict[str, str | bool]] | None = None
 
     def reject(self, code: str, status: int, *, field: str = "code"):
-        from starlette.responses import JSONResponse
+        from core.json_response import JSONResponse
 
         payload = {field: code}
         if field != "code":
@@ -91,7 +91,7 @@ class AccountOutput:
         fenced = isinstance(device_channel_release.decision_id(generation), str)
         if not fenced and projection is None:
             return await self.app(scope, receive, send)
-        from starlette.responses import JSONResponse
+        from core.json_response import JSONResponse
 
         output = ProtectedOutput(send, generation=generation)
         refusal_sent = False

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { at, sessionOf, topicServer } from '../lib/__fixtures__/topicServer';
 import type { TopicList, TopicPlace, TopicUnread } from '../lib/topicList/types';
-import { useTopicList } from '../lib/topicList/useTopicList';
+import { useTopicList, useTopicListSearch, type TopicSearchFn } from '../lib/topicList/useTopicList';
 import { useTopicUnread } from '../lib/topicList/useTopicUnread';
 import { EXPERIMENTS_CHANGED_EVENT } from '../lib/experimentsChanged';
 import { ApiError } from './ApiContext';
@@ -25,7 +25,10 @@ vi.mock('./ApiContext', async () => {
   const actual = await vi.importActual<typeof import('./ApiContext')>('./ApiContext');
   return { ...actual, useApi: () => apiRef.current };
 });
-vi.mock('./ToastContext', () => ({ useToast: () => ({ showToast: vi.fn() }) }));
+vi.mock('./ToastContext', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./ToastContext')>()),
+  useToast: () => ({ showToast: vi.fn() }),
+}));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
 type Server = ReturnType<typeof topicServer>;
@@ -42,14 +45,19 @@ function open(server: Server, { on = true, place, more = {} }: { on?: boolean; p
     ...more,
   };
   const page = {
-    list: null as unknown as TopicList, unread: null as unknown as TopicUnread, tree: null as unknown as WorkbenchProjectsTree, inboxTotal: 0,
+    list: null as unknown as TopicList,
+    search: null as unknown as TopicSearchFn,
+    unread: null as unknown as TopicUnread,
+    tree: null as unknown as WorkbenchProjectsTree,
+    inboxTotal: 0,
   };
   const Probe = ({ place: shown }: { place?: TopicPlace }) => {
     const list = useTopicList({ place: shown });
+    const search = useTopicListSearch();
     const unread = useTopicUnread();
     const tree = useWorkbenchProjectsTree();
     const { totalUnread } = useWorkbenchInbox({ feed: false });
-    useEffect(() => { Object.assign(page, { list, unread, tree, inboxTotal: totalUnread }); });
+    useEffect(() => { Object.assign(page, { list, search, unread, tree, inboxTotal: totalUnread }); });
     return null;
   };
   const app = (topicList: boolean, shown: TopicPlace | undefined) => (
@@ -149,6 +157,18 @@ describe('what the stream says', () => {
     act(server.answer('a001', 60, 'the new answer'));
     expect(ids(page, 'a')).toEqual(['a001', 'a003', 'a002']);
     expect(words(page, 'a', 'a001')).toBe('the new answer');
+    await pass(SETTLED);
+    expect(server.asked()).toEqual([]);
+  });
+
+  it('says the words the reader just sent, and keeps them while the Agent works', async () => {
+    const { server, page } = await openedPage((put) => { many(put, 2, 'a'); });
+    const said = { text: 'do it', message_id: 'mine', at: at(60), speaker: { kind: 'you' as const } };
+    act(() => server.activity('a001', 'user_message', { project_id: 'a', sorted_at: at(60), sentence: said }));
+    expect(ids(page, 'a')).toEqual(['a001', 'a002']);
+    expect(page.list.group('a').rows![0]).toMatchObject({ sentence: said, sorted_at: at(60) });
+    act(() => server.activity('a001', 'agent_activity', { project_id: 'a', sorted_at: at(60) }));
+    expect(page.list.group('a').rows![0].sentence).toEqual(said);
     await pass(SETTLED);
     expect(server.asked()).toEqual([]);
   });
@@ -258,7 +278,7 @@ describe('what the stream says', () => {
     act(server.answer('b001', 60, 'unseen'));
     act(() => server.tell((to) => to.onInboxSessionUpdated?.({
       session_id: 'partner-main', scope_id: null, project_id: null, project_name: null, title: 'Partner', last_activity_at: at(60),
-      last_message_author: 'agent', replied: false, preview_text: 'hello', preview_at: at(60), unread_count: 1, unread: true,
+      last_message_author: 'agent', preview_text: 'hello', preview_at: at(60), unread_count: 1, unread: true,
     })));
     await pass(SETTLED);
     expect(server.asked()).toEqual([]);
@@ -294,7 +314,7 @@ describe('what the reader does to a topic', () => {
   const session = (server: Server, id: string) => sessionOf(server.chats.get(id)!);
   const withWrites = async () => {
     const writes = {
-      createSession: vi.fn(async ({ project_id: place }: { project_id: string }) => {
+      createSession: vi.fn(async ({ project_id: place }: { project_id: string | null }) => {
         server.put('made', { place, at: at(200), title: 'Made here' });
         return { ...session(server, 'made'), created_at: at(200) };
       }),
@@ -342,6 +362,16 @@ describe('what the reader does to a topic', () => {
 
     await act(async () => { await page.tree.forkSession(null, 'r1'); });
     expect(ids(page, null)).toEqual(['fork', 'r1']);
+  });
+
+  it('a new one in no Project stands on top of the root at once, and in no Project', async () => {
+    const { page } = await withWrites();
+    let made: { id: string } | null = null;
+    await act(async () => { made = await page.tree.createSessionForProject(null); });
+    expect(made).toMatchObject({ id: 'made' });
+    expect(ids(page, null)).toEqual(['made', 'r1']);
+    expect(ids(page, 'a')).not.toContain('made');
+    expect(page.list.group('a').total).toBe(12);
   });
 
   it('archive takes it out once, however often it is told', async () => {
@@ -1131,5 +1161,44 @@ describe('the switch', () => {
     await pass(SETTLED);
     expect(ids(page, 'a')).toEqual(['a002', 'a001']);
     expect(server.asked()).toEqual(['list root:5 a:8']);
+  });
+
+  it('searches through the one list, keeps search identity across list publishes, drops stale answers after a turnover, and announces switch-off', async () => {
+    const { page, server } = await openedPage((s) => {
+      s.put('top2222222222', { title: 'Deploy', place: 'a', pinned: true, at: at(10) });
+      s.put('top3333333333', { title: 'Deploy', place: 'b', at: at(30) });
+      s.put('top4444444444', { title: '', place: null, at: at(20) });
+    });
+    const listBefore = page.list;
+    const searchBefore = page.search;
+    act(server.answer('top2222222222', 60, 'fresh words'));
+    await pass(SETTLED);
+    expect(page.list).not.toBe(listBefore);
+    expect(page.search).toBe(searchBefore);
+
+    const rows = await page.search({ q: 'deploy', limit: 12, exclude: 'top4444444444' });
+    expect(rows.map((row) => [row.id, row.title])).toEqual([
+      ['top2222222222', 'Deploy'],
+      ['top3333333333', 'Deploy'],
+    ]);
+
+    // A search still in flight across a switch turnover yields nothing from the old reader.
+    server.server.holding = true;
+    const inflight = page.list.search!({ q: '', limit: 12 });
+    const held = server.requests.pop()!;
+    act(() => page.turn(false));
+    held.release();
+    expect(await inflight).toEqual([]);
+    server.server.holding = false;
+
+    // Turning back on and receiving topic_list_disabled notifies the page.
+    act(() => page.turn(true));
+    await pass(SETTLED);
+    const heard = vi.fn();
+    window.addEventListener(EXPERIMENTS_CHANGED_EVENT, heard);
+    server.server.failing = new ApiError('off', 409, 'topic_list_disabled');
+    await expect(page.list.search!({ q: 'a', limit: 12 })).rejects.toMatchObject({ code: 'topic_list_disabled' });
+    window.removeEventListener(EXPERIMENTS_CHANGED_EVENT, heard);
+    expect(heard).toHaveBeenCalledTimes(1);
   });
 });

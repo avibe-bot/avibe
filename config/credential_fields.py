@@ -14,14 +14,43 @@ class PlatformCredentialHealth:
     approval: tuple[str, ...] = ()
     reentry: tuple[str, ...] = ()
 
+    outside_gui_session: tuple[str, ...] = ()
+    remote_access: str = 'ok'
+    remote_access_since: str | None = None
+
     def summary(self) -> dict:
-        # Approval can unblock several reads at once. Don't ask for reentry on
-        # those platforms; after approval, report any remaining damaged fields.
+        result = {'state': 'ok', 'affected_platforms': []}
+        if self.outside_gui_session:
+            result['outside_gui_session'] = list(self.outside_gui_session)
+        if self.remote_access != 'ok':
+            result.update(remote_access=self.remote_access, remote_access_since=self.remote_access_since)
+        platform_state, affected = 'ok', []
+        for state, platforms in (('needs_mac_approval', self.approval),
+                                 ('outside_gui_session', self.outside_gui_session), ('needs_reentry', self.reentry)):
+            if platforms:
+                platform_state, affected = state, list(platforms)
+                break
+        # Shipped 3-state UI consumers reject state == 'outside_gui_session' and
+        # retain stale health; keep top-level state in the 3-state contract while
+        # exposing outside_gui_session, platform_state, platform_affected, and remote_access.
         if self.approval:
-            return {"state": "needs_mac_approval", "affected_platforms": list(self.approval)}
-        if self.reentry:
-            return {"state": "needs_reentry", "affected_platforms": list(self.reentry)}
-        return {"state": "ok", "affected_platforms": []}
+            legacy_platform_state, legacy_affected = 'needs_mac_approval', list(self.approval)
+        elif self.reentry or self.outside_gui_session:
+            legacy_platform_state = 'needs_reentry'
+            legacy_affected = sorted(set(self.reentry) | set(self.outside_gui_session))
+        else:
+            legacy_platform_state, legacy_affected = 'ok', []
+        legacy_remote = self.remote_access if self.remote_access in ('needs_mac_approval', 'needs_reentry') else 'ok'
+        if legacy_platform_state == 'needs_mac_approval' or legacy_remote == 'needs_mac_approval':
+            result['state'] = 'needs_mac_approval'
+        elif legacy_platform_state == 'needs_reentry' or legacy_remote == 'needs_reentry':
+            result['state'] = 'needs_reentry'
+        if self.remote_access != 'ok' or self.outside_gui_session:
+            result.update(platform_state=platform_state, platform_affected=affected)
+        # Older clients label every affected card with the overall state.
+        if result['state'] == legacy_platform_state:
+            result['affected_platforms'] = legacy_affected
+        return result
 
 
 @dataclass(frozen=True)

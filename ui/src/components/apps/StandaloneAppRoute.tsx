@@ -16,12 +16,15 @@ import {
 import { useAppLaunchSnapshot } from '../../apps/useAppLaunchSnapshot';
 import { useStandaloneAppTab } from '../../context/StandaloneAppTabContext';
 import { AppsEditorPage } from '../workbench/AppsEditorPage';
+import { useIsDesktop } from '../../lib/useIsDesktop';
 import { NativeShowShareEntry } from './NativeShowShareEntry';
+import { PhoneAppPage } from './PhoneAppPage';
 
 // Reuses the shipped App bodies inside the shell's transient manager. The body
 // stays mounted under fallback windows, so its editor buffers/terminals survive.
 export function StandaloneAppRoute({ appId, children }: { appId: AppId; children?: ReactNode }) {
   const standalone = useStandaloneAppTab();
+  const isDesktop = useIsDesktop();
   const snapshot = useAppLaunchSnapshot();
   const location = useLocation();
   const { sessionId } = useParams();
@@ -40,9 +43,11 @@ export function StandaloneAppRoute({ appId, children }: { appId: AppId; children
     return <NativeWindowCloseScope windowId={windowId}><StandaloneShowBody key={sessionId} windowId={windowId} params={params} /></NativeWindowCloseScope>;
   }
   const windowId = launch?.windowId ?? `route-${appId}`;
-  return <NativeWindowCloseScope windowId={windowId}><div className="h-full min-h-0 w-full overflow-hidden bg-surface" data-theme={definition.lockTheme}>
-    <Body windowId={windowId} params={params} />
-  </div></NativeWindowCloseScope>;
+  return <NativeWindowCloseScope windowId={windowId}>
+    <PhoneAppPage appId={appId} phone={!standalone && !isDesktop}>
+      <Body windowId={windowId} params={params} />
+    </PhoneAppPage>
+  </NativeWindowCloseScope>;
 }
 
 // A body here IS its native window, which the in-page manager does not own: a
@@ -110,16 +115,18 @@ function StandaloneShowBody({ windowId, params }: { windowId: string; params: Re
   // flight: its answer may predate that rename.
   const [showTitle, setShowTitle] = useState<string | null | undefined>(undefined);
   const renames = useRef(0);
-  // The same lifecycle source as the Workbench's Show windows: archive is
-  // terminal for the frame and its controls, and every (re)connect re-reads
-  // the session to close the gap the event stream could not cover. A rename
-  // arrives on the same stream.
+  // The same lifecycle source as the Workbench's Show windows: withdraw the
+  // frame while the session is archived, revive it on `restored`, and re-read
+  // on every (re)connect to close any gap the stream missed.
   useEffect(() => api.connectWorkbenchEvents({
     onConnected: () => setRevalidateVersion((version) => version + 1),
     onSessionActivity: (data) => {
       if (data.session_id !== sessionId) return;
       if (data.event === 'archived') setArchived(true);
-      else if (data.event === 'updated' && Object.prototype.hasOwnProperty.call(data, 'title')) {
+      else if (data.event === 'restored') {
+        setArchived(false);
+        setRevalidateVersion((version) => version + 1);
+      } else if (data.event === 'updated' && Object.prototype.hasOwnProperty.call(data, 'title')) {
         renames.current += 1;
         setShowTitle(data.title ?? null);
       }

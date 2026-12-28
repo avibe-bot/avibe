@@ -23,6 +23,7 @@ export type NativeCapability =
   | 'push'
   | 'showHomeScreen'
   | 'systemSchedule'
+  | 'turnObservation'
   | 'viewport'
   | 'voice'
   | 'voiceCapture'
@@ -932,10 +933,14 @@ export function hasNativeVoiceHoldStart(): boolean {
   return hasNativeCapability('voiceHold', 3) && hasNativeVoiceHold();
 }
 
+/** The hold card's starting-microphone state and pre-audio App-end note. `false` brings back the
+ *  card without them. */
+export const VOICE_HOLD_STARTING_CARD = true;
+
 /** From `voiceHold` 4: the App vibrates and sends `live` only when the first real audio has
  *  arrived, instead of at `recognised`. */
 export function hasNativeVoiceHoldLive(): boolean {
-  return hasNativeCapability('voiceHold', 4) && hasNativeVoiceHold();
+  return VOICE_HOLD_STARTING_CARD && hasNativeCapability('voiceHold', 4) && hasNativeVoiceHold();
 }
 
 /** A place where a hold may record now, in the WebView's own points. */
@@ -1656,7 +1661,10 @@ export function nativeLiveActivitySetSetting(enabled: boolean) {
 }
 
 export function nativeLiveActivityObserve(observation: NativeLiveActivityObservation) {
-  return callNative<{ ok: true }>('lockScreenProgress', 'liveActivity.observe', observation);
+  const capability: NativeCapability = hasNativeCapability('lockScreenProgress')
+    ? 'lockScreenProgress'
+    : 'turnObservation';
+  return callNative<{ ok: true }>(capability, 'liveActivity.observe', observation);
 }
 
 export function nativeLiveActivityOpenSettings() {

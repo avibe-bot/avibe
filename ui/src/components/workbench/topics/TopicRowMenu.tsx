@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { isValidElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, isValidElement, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronLeft, ChevronRight, FolderInput, Loader2 } from 'lucide-react';
 import clsx from 'clsx';
@@ -218,10 +218,12 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
     }
   }, [archiveDialogOpen, onClose, restoreFocusToRow, step]);
 
-  // Exact four entries in Product's order: 移到…, rename, pin, archive.
-  // Everything else (reference, fork, visibility, ...) stays under ⋯ inside the chat.
+  // Product's order: end a partner's topic, 移到…, rename, pin, archive; under a hairline fork and hide,
+  // which the row's menu had before the one list. The rest stays under ⋯ inside the chat.
   const orderedEntries = useMemo<SessionActionDescriptor[]>(() => {
-    const entries: SessionActionDescriptor[] = [];
+    const byId = new Map(sessionActions.map((action) => [action.id, action]));
+    const end = byId.get('end');
+    const entries: SessionActionDescriptor[] = end ? [end] : [];
     if (topic.capabilities.can_move && !isSessionReadOnly(topic)) {
       entries.push({
         id: 'move',
@@ -231,14 +233,13 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
         onSelect: () => undefined,
       });
     }
-    const byId = new Map(sessionActions.map((action) => [action.id, action]));
     const rename = byId.get('rename');
     const pin = byId.get('pin');
     const archive = byId.get('archive');
+    const fork = byId.get('fork');
+    const visibility = byId.get('visibility');
 
-    if (rename) entries.push(rename);
-    if (pin) entries.push(pin);
-    if (archive) entries.push(archive);
+    for (const entry of [rename, pin, archive, fork, visibility]) if (entry) entries.push(entry);
     return entries;
   }, [sessionActions, t, topic]);
 
@@ -255,7 +256,7 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
         onClose();
         return;
       }
-      if (entry.id === 'pin') {
+      if (entry.id === 'end' || entry.id === 'pin' || entry.id === 'fork' || entry.id === 'visibility') {
         entry.onSelect();
         closeMenu();
         return;
@@ -354,9 +355,16 @@ const TopicRowMenuSession: React.FC<TopicRowMenuProps & { topic: TopicRowData }>
           }}
         >
           <DialogContent
-            className="max-w-sm gap-1 max-md:px-3 max-md:pt-3"
+            className="max-w-sm gap-1 outline-none max-md:px-3 max-md:pt-3"
             aria-describedby={undefined}
             closeLabel={t('common.close')}
+            // Only the keyboard lands on the first action. After a press the sheet itself takes the focus:
+            // on a page nobody has touched yet, the browser would ring the first action as if it were chosen.
+            onOpenAutoFocus={(event) => {
+              if (document.activeElement?.matches(':focus-visible')) return;
+              event.preventDefault();
+              (event.currentTarget as HTMLElement).focus();
+            }}
             onCloseAutoFocus={(event) => {
               event.preventDefault();
               restoreFocusToRow();
@@ -480,6 +488,8 @@ const TopicActionRows: React.FC<{
 }> = ({ entries, variant, label, onSelect, onEnterMove }) => {
   const buttonsRef = useRef<Array<HTMLButtonElement | null>>([]);
   const isSheet = variant === 'sheet';
+  const reasonId = useId();
+  const [reasonShown, setReasonShown] = useState(false);
 
   const moveFocus = (from: number, delta: number) => {
     if (entries.length === 0) return;
@@ -492,16 +502,21 @@ const TopicActionRows: React.FC<{
       {entries.map((entry, index) => {
         const Icon = entry.icon;
         const isMove = entry.id === 'move';
+        const reason = entry.disabled ? entry.title : undefined;
+        const below = index > 0 && entry.group === 'continue' && entries[index - 1].group !== 'continue';
         return (
+          <Fragment key={entry.id}>
+          {below && <div aria-hidden="true" className="my-1 h-px shrink-0 bg-border" />}
           <button
-            key={entry.id}
             ref={(node) => {
               buttonsRef.current[index] = node;
             }}
             type="button"
-            disabled={entry.disabled}
+            // Greyed, it can still be reached and says why when it is pressed.
+            aria-disabled={entry.disabled || undefined}
+            aria-describedby={reason ? reasonId : undefined}
             data-topic-action={entry.id}
-            onClick={() => onSelect(entry)}
+            onClick={() => (entry.disabled ? setReasonShown(Boolean(reason)) : onSelect(entry))}
             onKeyDown={(event) => {
               if (event.key === 'ArrowDown') {
                 event.preventDefault();
@@ -529,7 +544,9 @@ const TopicActionRows: React.FC<{
                 ? 'cursor-not-allowed text-muted'
                 : entry.danger
                   ? 'text-pink-ink hover:bg-pink/[0.08] active:bg-pink/[0.12]'
-                  : 'text-foreground hover:bg-wash active:bg-wash-press',
+                  : entry.mint
+                    ? 'text-mint-ink hover:bg-mint-soft active:bg-mint-soft'
+                    : 'text-foreground hover:bg-wash active:bg-wash-press',
             )}
           >
             {entry.pending ? (
@@ -542,7 +559,7 @@ const TopicActionRows: React.FC<{
                 className={clsx(
                   isSheet ? 'size-4.5' : 'size-3.5',
                   'shrink-0',
-                  entry.danger && !entry.disabled ? '' : 'text-muted',
+                  (entry.danger || entry.mint) && !entry.disabled ? '' : 'text-muted',
                 )}
                 aria-hidden="true"
               />
@@ -552,6 +569,12 @@ const TopicActionRows: React.FC<{
               <ChevronRight className="size-3.5 shrink-0 text-muted" aria-hidden="true" />
             ) : null}
           </button>
+          {reason && (
+            <span id={reasonId} role="note" className={reasonShown ? clsx('text-muted', isSheet ? 'px-3 pb-2 text-[12px]' : 'px-2 pb-1.5 text-[11px]') : 'sr-only'}>
+              {reason}
+            </span>
+          )}
+          </Fragment>
         );
       })}
     </div>

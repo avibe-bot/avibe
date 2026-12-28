@@ -268,7 +268,7 @@ def test_recovery_excludes_hidden_history_before_delivery_and_attachment_hydrati
     )
 
     delivery_lookups: list[str] = []
-    attachment_lookups: list[tuple[str, list[Any]]] = []
+    attachment_lookups: list[str] = []
     original_get_delivery = message_deliveries.get_delivery
     monkeypatch.setattr(
         message_deliveries,
@@ -280,26 +280,30 @@ def test_recovery_excludes_hidden_history_before_delivery_and_attachment_hydrati
     )
     import core.workbench_media as workbench_media
 
-    original_resolve = workbench_media.resolve_attachment_specs
+    original_resolve = workbench_media.resolve_delivery_attachments
     monkeypatch.setattr(
         workbench_media,
-        "resolve_attachment_specs",
-        lambda conn, *, session_id, attachments: (
-            attachment_lookups.append((str(session_id), list(attachments)))
-            or original_resolve(conn, session_id=session_id, attachments=attachments)
+        "resolve_delivery_attachments",
+        lambda conn, delivery, attachments: (
+            attachment_lookups.append(delivery["id"])
+            or original_resolve(conn, delivery, attachments)
         ),
     )
 
     agent = _agent(recovery_engine)
     inputs = agent._unconsumed_inputs(_SESSION)
 
-    assert {row[0] for row in inputs} == {real_id, forged_id, *negative_ids, null_source_id}
-    assert hidden_ids.isdisjoint(delivery_lookups)
-    assert set(delivery_lookups) == {real_id, forged_id, *negative_ids, null_source_id}
-    assert len(attachment_lookups) == 9
+    visible_ids = {real_id, forged_id, *negative_ids, null_source_id}
+    assert {row[0] for row in inputs} == visible_ids
+    for lookups in (delivery_lookups, attachment_lookups):
+        assert hidden_ids.isdisjoint(lookups)
+        assert set(lookups) == visible_ids
+        assert len(lookups) == 9
     delivery_lookups.clear()
+    attachment_lookups.clear()
     assert agent._sessions_with_unconsumed_inputs() == [_SESSION]
     assert delivery_lookups == []
+    assert attachment_lookups == []
 
 
 def test_global_recovery_seeks_only_vibey_sessions(recovery_engine):

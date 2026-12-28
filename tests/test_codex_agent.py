@@ -21,6 +21,7 @@ from core.runtime_ownership import RuntimeTargetOwnershipSnapshot, SessionRuntim
 from modules.agents.base import BaseAgent as RealBaseAgent
 from modules.agents.codex.transport import CodexResponseTooLargeError, CodexRPCError
 from modules.agents.codex.session import CodexSessionManager as RealCodexSessionManager
+from modules.agents.codex.turn_state import CodexTurnRegistry
 from tests.codex_generation_support import (
     acquire_returning,
     bind_installed,
@@ -71,6 +72,7 @@ setattr(_base_module, "AgentRequest", object)
 
 class _BaseAgent:
     render_input = RealBaseAgent.render_input
+    record_run_route = staticmethod(RealBaseAgent.record_run_route)
 
     def __init__(self, controller):
         self.controller = controller
@@ -746,6 +748,19 @@ class CodexAgentStopTests(unittest.IsolatedAsyncioTestCase):
         result = await agent.handle_stop(request)
 
         self.assertFalse(result)
+        self.assertEqual(request.stop_failure_reason, "interrupt_failed")
+
+        async def exit_during_interrupt(*_args):
+            transport.is_alive = False
+            raise ConnectionError("child exited")
+
+        transport.send_request = exit_during_interrupt
+        self.assertFalse(await agent.handle_stop(request))
+        self.assertEqual(request.stop_failure_reason, "interrupt_failed")
+        # A closed reader can strand the RPC while the child is still running.
+        transport._process = SimpleNamespace(returncode=None, wait=asyncio.Event().wait)
+        self.assertFalse(await asyncio.wait_for(agent.handle_stop(request), 2))
+        self.assertEqual(request.stop_failure_reason, "interrupt_failed")
         agent._event_handler.clear_pending.assert_not_called()
         agent._remove_ack_reaction.assert_not_awaited()
         # Nothing was stopped, so no later ending may inherit a stopped receipt.
@@ -1802,7 +1817,7 @@ class CodexAgentHandleMessageTests(unittest.IsolatedAsyncioTestCase):
         )
         agent._acquire_generation = acquire_returning(agent, transport)
         agent._launch_inputs = lambda cwd, *, hub_config=None: SimpleNamespace(
-            hub_config=hub_config,
+            hub_config=hub_config, identity={},
         )
         agent.ensure_agent_session_id = Mock(
             side_effect=lambda existing_request: events.append(
@@ -1856,6 +1871,35 @@ class CodexAgentHandleMessageTests(unittest.IsolatedAsyncioTestCase):
             display,
             "❌ Codex 无法确认能否安全刷新此现有会话的 Avibe 指令。请检查或升级 Codex 后重试本回合。",
         )
+
+    async def test_a_failure_says_the_process_ended_only_when_its_exit_is_known(self):
+        for returncode in (None, 1):
+            with self.subTest(returncode=returncode):
+                agent = init_generation_state(object.__new__(CodexAgent))
+                request = SimpleNamespace(
+                    base_session_id="session-1", working_path="/tmp/work", session_key="settings-1",
+                    context=SimpleNamespace(platform_specific={}), ack_message_id=None,
+                )
+                transport = SimpleNamespace(stop=AsyncMock(), _process=SimpleNamespace(returncode=returncode))
+                agent.controller = SimpleNamespace(
+                    config=SimpleNamespace(language="en"), emit_agent_message=AsyncMock(),
+                )
+                agent.sessions = SimpleNamespace()
+                agent._session_locks = {}
+                agent._turn_registry = _HandleMessageTurnRegistry(active_turn=None)
+                agent._session_mgr = SimpleNamespace(
+                    set_session_key=Mock(), set_cwd=Mock(), get_thread_id=Mock(return_value=None),
+                )
+                agent._acquire_generation = acquire_returning(agent, transport)
+                agent._delete_ack = agent._remove_ack_reaction = AsyncMock()
+                agent._event_handler = SimpleNamespace(_release_stream_turn=Mock())
+                agent._build_thread_developer_instructions = AsyncMock(return_value="prompt")
+                agent._start_or_resume_thread = AsyncMock(side_effect=CodexForkBoundaryUnavailableError("gone"))
+
+                await agent.handle_message(request)
+
+                terminal = agent.controller.emit_agent_message.await_args_list[-1]
+                self.assertEqual(terminal.kwargs["output"].metadata.get("process_ended"), returncode is not None or None)
 
     async def test_handle_message_localizes_fork_boundary_failure(self):
         messages = {
@@ -2147,7 +2191,7 @@ class CodexAgentHandleMessageTests(unittest.IsolatedAsyncioTestCase):
                     return bind_installed(agent, generation)
 
                 # Acquisition is stubbed, so the launch load it alone consumes is too.
-                agent._launch_inputs = lambda cwd, *, hub_config=None: SimpleNamespace(hub_config=hub_config)
+                agent._launch_inputs = lambda cwd, *, hub_config=None: SimpleNamespace(hub_config=hub_config, identity={})
                 agent._acquire_generation = AsyncMock(side_effect=acquire)
                 await agent.handle_message(request)
                 bad.stop.assert_awaited_once()
@@ -2348,12 +2392,9 @@ class CodexAgentHandleMessageTests(unittest.IsolatedAsyncioTestCase):
                     sessions_for_cwd=Mock(return_value=["failed", "neighbour"]),
                     invalidate_thread=Mock(),
                 )
-                agent._turn_registry = SimpleNamespace(
-                    clear_session=Mock(),
-                    get_active_turn=lambda base_session_id, active=active: (
-                        "turn-neighbour" if active and base_session_id == "neighbour" else None
-                    ),
-                )
+                agent._turn_registry = Mock(wraps=CodexTurnRegistry())
+                if active:
+                    agent._turn_registry.register_turn("turn-neighbour", SimpleNamespace(base_session_id="neighbour"))
                 agent._ownership_snapshots = AsyncMock(
                     return_value=None if blocked is None else (SimpleNamespace(
                         blocks_transport_replacement=blocked,
@@ -5754,6 +5795,7 @@ class CodexAgentPayloadTests(unittest.IsolatedAsyncioTestCase):
         params = transport.send_request.await_args.args[1]
         self.assertEqual(params["model"], "gpt-5.4")
         self.assertEqual(params["effort"], "xhigh")
+        self.assertEqual(request.context.platform_specific["run_route"], {"model": "gpt-5.4", "reasoning_effort": "xhigh"})
         self.assertNotIn("collaborationMode", params)
 
     async def test_start_turn_injects_updated_instructions_when_prompt_changes(self):
@@ -6663,7 +6705,8 @@ class CodexGenerationAcquisitionTests(unittest.IsolatedAsyncioTestCase):
                 sessions_for_cwd=Mock(return_value=["session-1"]),
                 invalidate_thread=Mock(),
             )
-            agent._turn_registry.get_active_turn = Mock(return_value="turn-from-dead-generation")
+            agent._turn_registry = Mock(wraps=CodexTurnRegistry())
+            agent._turn_registry.register_turn("turn-from-dead-generation", SimpleNamespace(base_session_id="session-1"))
             agent._clear_thread_developer_instructions = Mock()
             install_codex_transport(agent, cwd, dead, sessions={"session-1": "thread-1"})
             fresh = self._fresh()

@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, NamedTuple
 from urllib.parse import quote
 
 from core.agent_core.hosted_continuations import pending_hosted
@@ -43,6 +44,47 @@ _USAGE_ALLOWED_KEYS = _USAGE_REQUIRED_KEYS | frozenset({"reasoning_tokens"})
 _TOOL_CALL_KEYS = frozenset({"type", "id", "name", "arguments", "native_id", "signature"})
 _TEXT_SIMPLE_KEYS = frozenset({"type", "text"})
 _THINKING_SIMPLE_KEYS = frozenset({"type", "text", "signature"})
+
+
+def private_topic_reply(name, arguments):
+    if name != 'reply':
+        return False
+    from storage.agent_session_rows import is_partner_topic
+    room = str(arguments.get('room') or '').strip()
+    return room.startswith('avibe::channel::') and is_partner_topic(room.split('::')[2])
+
+
+#: One ``vibe send`` and nothing else but a shorter output: new words, a changed message, or an emoji.
+_CUT = r"(?:\ 2>&1)?(?:\ *\|\ *(?:head|tail)\ -(?:n\ ?)?[0-9]+)?\ *"
+_HOW = r"(?:--no-reply|--edit|--react\ [^\s'\"$`;|&<>()]+)"
+_SAYS = re.compile(
+    rf"""\s*vibe\ send\ (?P<before>{_HOW}\ )?(?P<to>[A-Za-z][\w-]*)(?:/[1-9][0-9]*)?(?P<behind>\ {_HOW})?
+    (?:{_CUT}|(?P<file>\ --text-file\ |\ *<\ *)[\w./~-]+{_CUT}|\ *<<\ *(?P<q>['"])(?P<end>\w+)(?P=q){_CUT}\n(?:(?!(?P=end)(?:\n|\Z)).*\n)*(?P=end))\s*""", re.X)
+
+
+class Says(NamedTuple):
+    """What a command says, and where: ``words``, a ``change`` of what stands there, or ``more``, whatever else it does."""
+
+    how: str
+    to: str = ""
+
+    @property
+    def in_topic(self) -> bool:
+        from storage.agent_session_rows import is_partner_topic
+
+        return is_partner_topic(self.to)
+
+
+def says(name: str, arguments: Mapping[str, Any]) -> Says | None:
+    """Whether a command does nothing but say something to somebody; None for a tool that cannot speak."""
+    command = arguments.get("command") if name in ("bash", "powershell") else None
+    if not isinstance(command, str):
+        return None
+    said = _SAYS.fullmatch(command)
+    flags = f"{said['before'] or ''}{said['behind'] or ''}" if said else ""
+    if not said or bool(said["file"] or said["end"]) == ("--react" in flags):  # Words come from somewhere, an emoji needs none.
+        return Says("more")
+    return Says("change" if "--edit" in flags or "--react" in flags else "words", said["to"])
 
 
 def _reject_nonfinite_json(token: str) -> Any:
@@ -116,7 +158,8 @@ def _fast_summary_calls(model_msg: dict[str, Any]) -> list[tuple[int, str, bool]
                 return None
             if "signature" in block and (type(block["signature"]) is not str or not block["signature"]):
                 return None
-            calls.append((index, call_id, False))
+            if not private_topic_reply(name, arguments):
+                calls.append((index, call_id, False))
         elif kind == "thinking":
             if not (block.keys() <= _THINKING_SIMPLE_KEYS) or type(block.get("text")) is not str:
                 return None
@@ -175,7 +218,8 @@ def project_response_summary(
         deferred: dict[str, HostedToolBlock] | None = None
         for index, block in enumerate(message.content):
             if isinstance(block, ToolCallBlock):
-                calls.append((index, block.id, False))
+                if not private_topic_reply(block.name, block.arguments):
+                    calls.append((index, block.id, False))
             elif isinstance(block, HostedToolBlock):
                 if deferred is None:
                     deferred = pending_hosted(message)
@@ -194,9 +238,15 @@ def project_response_summary(
             "response_id": row_id,
             "order_micros": clock + (-1 if is_native else 1),
             "order_index": index,
+            "context_seq": context_seq,
+            "says": None if is_native else _said_at(raw_content[index]),
         }
         for index, call_id, is_native in calls
     ]
+
+
+def _said_at(block: Mapping[str, Any]) -> Says | None:
+    return says(block.get("name"), object_value(block.get("arguments")))
 
 
 def object_value(value: Any) -> dict:
@@ -354,6 +404,8 @@ def project_response(
         if not isinstance(block, (ToolCallBlock, HostedToolBlock)):
             continue
         is_native = isinstance(block, HostedToolBlock)
+        if not is_native and private_topic_reply(block.name, block.arguments):
+            continue
         call_id = block.id
         state = object_value(states.get(call_id))
         activity = native.get(call_id) if is_native else None
@@ -421,6 +473,7 @@ def project_response(
             "name": block.tool if is_native else block.name,
             "_media_tokens": media_tokens,
             "arguments": None if is_native else dict(block.arguments),
+            "says": None if is_native else says(block.name, block.arguments),
             **facts,
         })
     return projected

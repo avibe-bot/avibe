@@ -135,11 +135,34 @@ def cmd_bot_update(args):
                 help_command=help_command,
             )
         with BotService() as service:
-            bot = service.update_bot(args.handle, **fields)
+            caller = cli.caller_context_from_env()
+            bot = service.update_bot(args.handle, caller_session_id=caller.session_id if caller else None, **fields)
         cli._print_cli_payload("bot", bot=_bot_cli_payload(bot))
         return 0
     except Exception as exc:
         return _bot_cli_error(exc, help_command=help_command)
+
+
+def _removal_message(counts: Mapping[str, int]) -> dict[str, str]:
+    """What the removal stopped, in words; a part with nothing in it is left out."""
+
+    def parts(*pairs: tuple[int, str]) -> str:
+        return " and ".join(f"{number} {noun}{'' if number == 1 else noun_plural(noun)}" for number, noun in pairs if number)
+
+    def noun_plural(noun: str) -> str:
+        return "es" if noun == "Watch" else "s"
+
+    stopped = counts["stopped_commands"]
+    sentences = []
+    if paused := parts((counts["tasks"], "Task"), (counts["watches"] - stopped, "Watch")):
+        sentences.append(f"Paused with it: {paused}.")
+    if stopped == 1:
+        sentences.append("1 running command is being stopped and will not start again.")
+    elif stopped:
+        sentences.append(f"{stopped} running commands are being stopped and will not start again.")
+    if rooms := parts((counts["groups"], "group"), (counts["direct"], "direct chat")):
+        sentences.append(f"No one answers any more in {rooms}.")
+    return {"message": " ".join(sentences)} if sentences else {}
 
 
 def cmd_bot_remove(args):
@@ -155,6 +178,8 @@ def cmd_bot_remove(args):
             agent_name=bot.agent.name,
             session_id=bot.session_id,
             directory=str(bot.directory),
+            counts=bot.removal_counts,
+            **_removal_message(bot.removal_counts),
         )
         return 0
     except Exception as exc:
