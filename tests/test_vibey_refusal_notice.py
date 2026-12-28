@@ -100,10 +100,18 @@ def _slack_delivery(conn, session_id: str, delivery_id: str, body: str) -> dict:
     )
 
 
+def _is_topic_opened(row: dict) -> bool:
+    return (
+        row.get("type") == "notify"
+        and row.get("author") == "system"
+        and (row.get("metadata") or {}).get("event") == messages_service.TOPIC_OPENED_EVENT
+    )
+
+
 def _notices(reader, sid: str) -> list[dict]:
     return [
         row for row in reader("GET", f"/api/sessions/{sid}/messages").get_json()["messages"]
-        if row["type"] == "notify"
+        if row["type"] == "notify" and not _is_topic_opened(row)
     ]
 
 
@@ -786,7 +794,10 @@ async def test_mixed_further_refusal_terminal_uses_plural_copy_once_in_existing_
     assert h.controller.terminals[-1]["is_error"] is True
     assert h.controller.terminal_errors[-1] == expected
 
-    main_rows = owner("GET", f"/api/sessions/{bot.session_id}/messages").get_json()["messages"]
+    main_rows = [
+        row for row in owner("GET", f"/api/sessions/{bot.session_id}/messages").get_json()["messages"]
+        if not _is_topic_opened(row)
+    ]
     main_notices = [row for row in main_rows if row["type"] == "notify"]
     assert len(main_notices) == 1
     assert main_notices[0]["text"] == f"❌ {expected}"
@@ -844,6 +855,7 @@ def test_missing_topic_or_delivery_for_topic_prefixed_input_never_falls_back_to_
     db_engine, owner, wakes = talk
     bot, _bots = partner
     topic_id = create(owner)
+    other_partner_topic = create(owner, "main")
     send(owner, topic_id, "orphan", key="k_orphan")
     dlv = wakes.pop()
     tid = start(db_engine, [dlv], tid="turn_orphan")
@@ -861,21 +873,22 @@ def test_missing_topic_or_delivery_for_topic_prefixed_input_never_falls_back_to_
             )
             is None
         )
-        # Delivery pointing to a deleted/missing topic row must fail closed, never fall back to main.
-        conn.exec_driver_sql(
-            "UPDATE message_deliveries SET room_id = ? WHERE id = ?",
-            ("top_deleted_room", dlv["id"]),
-        )
-        assert (
-            resolve_destination(
-                conn,
-                session_id=bot.session_id,
-                context_platform="avibe",
-                skipped_message_id=orphan_msg_id,
-                external=False,
+        # A stale room mapping must not send to main, a missing topic or another partner's topic.
+        for wrong_room in (bot.session_id, "top_deleted_room", other_partner_topic):
+            conn.exec_driver_sql(
+                "UPDATE message_deliveries SET room_id = ? WHERE id = ?",
+                (wrong_room, dlv["id"]),
             )
-            is None
-        )
+            assert (
+                resolve_destination(
+                    conn,
+                    session_id=bot.session_id,
+                    context_platform="avibe",
+                    skipped_message_id=orphan_msg_id,
+                    external=False,
+                )
+                is None
+            )
         # Missing message_id on a topic-started context must also fail closed.
         assert (
             resolve_destination(
@@ -888,6 +901,38 @@ def test_missing_topic_or_delivery_for_topic_prefixed_input_never_falls_back_to_
             )
             is None
         )
+
+
+def test_notice_stays_with_the_original_partner_even_if_the_topic_survives_removal(
+    talk, partner  # noqa: F811
+) -> None:
+    db_engine, owner, wakes = talk
+    bot, bots = partner
+    topic_id = create(owner)
+    send(owner, topic_id, "retained", key="k_retained")
+    delivery = wakes.pop()
+    tid = start(db_engine, [delivery], tid="turn_retained")
+    with db_engine.begin() as conn:
+        assert accept(conn, tid)
+        message_id = store.get_delivery(conn, delivery["id"])["message_id"]
+        # A delivery from before room_id was recorded still identifies its topic by key.
+        scope = f"avibe::channel::{topic_id}"
+        conn.exec_driver_sql(
+            "UPDATE message_deliveries SET room_id = NULL, dedupe_key = ? WHERE id = ?",
+            (f"avibe:avibe:scope:{len(scope)}:{scope}:k_retained", delivery["id"]),
+        )
+
+    def destination():
+        with db_engine.connect() as conn:
+            return resolve_destination(
+                conn, session_id=bot.session_id, context_platform="avibe",
+                skipped_message_id=message_id, external=False,
+            )
+
+    assert end(db_engine, tid, "completed", "")
+    assert destination().room_id == topic_id
+    bots.remove_bot(bot.handle)
+    assert destination() is None
 
 
 def test_external_admin_origin_always_routes_to_partner_web_main_chat(

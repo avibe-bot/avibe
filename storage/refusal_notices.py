@@ -10,7 +10,6 @@ from sqlalchemy import select
 from sqlalchemy.engine import Connection
 
 from storage import messages_service, rooms
-from storage.agent_session_rows import is_partner_topic
 from storage.models import agent_sessions, message_deliveries, messages
 
 REFUSAL_NOTICE_EVENT = "refusal_notice"
@@ -104,16 +103,16 @@ def resolve_destination(
         return NoticeDestination(room_id=session_id, platform="avibe", scope_id=scope_id) if exists else None
 
     topic = rooms.topic_of(delivery) if delivery is not None else None
-    is_topic_input = bool(
-        (skipped_message_id and skipped_message_id.startswith(rooms.TOPIC_INPUT))
-        or (topic and is_partner_topic(topic))
-        or (not skipped_message_id and str(context_delivery_id or "").startswith(rooms.TOPIC_INPUT))
-    )
-    if is_topic_input:
-        if not (topic and is_partner_topic(topic)):
+    if topic:
+        # A retained room may outlive its partner. A stale delivery must not redirect
+        # a topic notice to another person or even to this person's main chat.
+        place = rooms.place(conn, topic)
+        if place.topic is None or place.person != session_id:
             return None
-        exists, scope_id = _session_scope(conn, topic)
-        return NoticeDestination(room_id=topic, platform="avibe", scope_id=scope_id) if exists else None
+        exists, scope_id = _session_scope(conn, place.room)
+        return NoticeDestination(room_id=place.room, platform="avibe", scope_id=scope_id) if exists else None
+    if (skipped_message_id or context_delivery_id or "").startswith(rooms.TOPIC_INPUT):
+        return None
 
     if skipped_message_id and msg_row is None:
         return None
