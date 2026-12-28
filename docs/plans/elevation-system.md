@@ -40,26 +40,46 @@ own menu/dialog/drawer variables.
 | Level | For | Light | Dark |
 | --- | --- | --- | --- |
 | 0 flat | cards, rows, panels, inputs | the edge below | the edge below |
-| 1 raised | composer, segmented thumb, switch thumb, setup panel | `ring ink/.04, 0 1px 3px tint/.08` | `top highlight, ring white/.06, 0 1px 2px black/.45` |
-| 2 floating | popover, menu, hover card, tooltip, toast, Dock, jump-to-latest, unfocused window | `ring ink/.07, 0 2px 6px -2px tint/.08, 0 12px 32px -8px tint/.16` | `0 -1px 0 white/.07, ring white/.1, 0 2px 6px -2px black/.5, 0 12px 32px -8px black/.6` |
-| 3 overlay | dialog, search palette, drawer, image viewer, focused window | `ring ink/.07, 0 4px 12px -4px tint/.1, 0 28px 64px -16px tint/.24` | `0 -1px 0 white/.07, ring white/.1, 0 4px 12px -4px black/.5, 0 24px 64px -12px black/.7` |
+| 1 raised | composer, segmented thumb, switch thumb, setup panel | `ring ink/.04, 0 1px 3px tint/.08` | `top highlight, ring white/.065, 0 1px 2px black/.45` |
+| 2 floating | popover, menu, hover card, tooltip, toast, Dock, jump-to-latest, unfocused window | `ring ink/.07, 0 2px 6px -2px tint/.08, 0 12px 32px -8px tint/.16` | `0 -1px 0 white/.1, ring white/.1, 0 2px 6px -2px black/.5, 0 12px 32px -8px black/.6` |
+| 3 overlay | dialog, search palette, drawer, image viewer, focused window | `ring ink/.07, 0 4px 12px -4px tint/.1, 0 28px 64px -16px tint/.24` | `0 -1px 0 white/.1, ring white/.1, 0 4px 12px -4px black/.5, 0 24px 64px -12px black/.7` |
 | 3 up | a sheet rising from the bottom edge | `0 -1px 0 ink/.07, 0 -12px 32px -12px tint/.16` | `inset 0 1px 0 white/.07, 0 -2px 8px -4px black/.4, 0 -16px 40px -12px black/.6` |
 
 `ink` is `rgb(8 8 18)`, the colour `--border` mixes from; `tint` is the brand's deep teal
 `rgb(10 52 44)`, so Light shadows read as the brand rather than grey; "ring" is a `0 0 0 1px` shadow.
 Dark's top highlight sits on the ring, outside the box (`0 -1px 0`), not inside it: an inset
 highlight sat one pixel inside the transparent border and read as a second line along the top.
-The sheet (3 up) has no ring, so its highlight stays inset.
+The sheet (3 up) has no ring, so its highlight stays inset. The composer has an edge of its own
+(`composer-edge`, `--composer-shadow*`): in Dark its gradient hairline and nothing beside it but
+the drop shadow, since a ring outside and a line inside read as a second frame. It stands on a
+card's ground (`--surface`), no higher.
 Floating and overlay surfaces are opaque `bg-popover` with no border: their ring is in the level's
-shadow. Dark lifts `--popover` one step (`#11111c` → `#161622`) so the surface, not a black smear,
-separates a menu from the card under it. Tokens are themed runtime variables behind `@theme inline`
-entries, the same pattern as `--card-wash`.
+shadow. Tokens are themed runtime variables behind `@theme inline` entries, the same pattern as
+`--card-wash`.
+
+Dark separates layers by the lightness of their fills, as a ladder against the page `#080812`:
+
+| Rung | Token | Dark | Against the page |
+| --- | --- | --- | --- |
+| page | `--background` | `#080812` | 1 |
+| card, row, panel | `--surface` | `#10171e` | 1.10 |
+| card on a card | `--surface-2`, `--card` | `#141c25` | 1.16 |
+| floating, overlay | `--popover` | `#19242e` | 1.27 |
+
+Every rung keeps one hue and its colour, a blue-green ink (hue 210, saturation 30%), the colour
+of the glow behind the pages. A rung that only gets lighter loses colour and reads grey (the
+earlier rungs fell from 38% to 21%), and the page's own violet shows once it is lit. A card stays
+below the partner's bubble (mint at 9% over the page, 1.16). What frames the page keeps its
+old ground, below a card, so no card melts into it: the sidebar (`--sidebar-background`), and the
+phone's tab bar, a page's header bar or bottom bar and the Settings menu (`--chrome-background`,
+`bg-chrome`).
+`validate-theme.mjs` holds each rung apart from the one below.
 
 ### Edges: no opaque grey border on a resting surface
 
 | Surface | Edge |
 | --- | --- |
-| Card, panel, row | Transparent border. Light: `ring ink/.04, 0 1px 2px tint/.05, 0 4px 14px -6px tint/.08`. Dark: `0 -1px 0 white/.05, ring white/.06`. A card drawn on the page colour takes `--surface`. |
+| Card, panel, row | Transparent border. Light: `ring ink/.04, 0 1px 2px tint/.05, 0 4px 14px -6px tint/.08`. Dark: `0 -1px 0 white/.09, ring white/.065`: one edge, brighter along the top, fading round the corners into the sides. A card drawn on the page colour takes `--surface`. |
 | Input, select, textarea, search | Filled: `ink/.045` Light, `white/.05` Dark; no border, no shadow; the fill deepens on hover; focus is the ring. |
 | Outline/secondary button, small bordered action, chip | The same fill, no outline. |
 | Kept | Selected, focus, error, the dashed "add", table and list dividers. |
@@ -85,7 +105,7 @@ new-session button's extra drop shadow.
 
 ### Freshness
 
-The composer wears a gradient hairline (mint → cyan → violet) and a soft edge; on focus a mint ring
+The composer wears a gradient hairline (mint → cyan → violet), in Light with a soft edge; on focus a mint ring
 appears outside it; while an Agent works, a light sweeps its edge (2.8 s a turn, still under
 `prefers-reduced-motion`). No glass anywhere.
 

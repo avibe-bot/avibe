@@ -1391,6 +1391,9 @@ def collect(temp, index):
             )
             if inject_drill_failure:
                 os.environ[DRILL_RUNNER_ENV_KEY] = DRILL_ENV_VALUE
+            native.emit_live_progress(
+                f'[xctest] shard {index}: running {_named_id(target)} ({len(methods)} methods)'
+            )
             try:
                 proc = transport.run_methods(
                     products, target, {'runfile': plan['specs'][target]}, methods, result, log_path, temp,
@@ -1446,6 +1449,12 @@ def collect(temp, index):
                         r_log_raw = raw / f'{target}-retry-{r_idx}.log'
                         os.environ.pop(DRILL_ENV_KEY, None)
                         os.environ.pop(DRILL_RUNNER_ENV_KEY, None)
+                        _r_t, _r_cls, _r_meth = (method.split('/') + ['', '', ''])[:3]
+                        native.emit_live_progress(
+                            f'[xctest] shard {index}: retrying '
+                            f'{_named_id(_r_t)}/{_named_id(_r_cls)}/{_named_id(_r_meth)} '
+                            f'({r_idx + 1}/{len(failed_methods)})'
+                        )
                         r_proc = transport.run_methods(
                             products, target, {'runfile': plan['specs'][target]}, [method], r_result, r_log_raw, temp,
                         )
