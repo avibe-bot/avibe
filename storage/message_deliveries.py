@@ -1913,10 +1913,10 @@ def bind_native_start(
     return bound
 
 
-#: Start-receipt keys of a Turn rerun in place after restarts: the restarts in a row
-#: that cut it, and the context sequence of the last model response then committed.
 NATIVE_RESTART_BACKENDS = frozenset({"codex", "antigravity"})
 RESTART_BACKENDS = NATIVE_RESTART_BACKENDS | {"vibey"}
+
+#: The restart streak and the last committed response mark carried across rotations.
 RESTART_STREAK_KEYS = ("restart_streak", "restart_response_seq", "restart_process")
 
 
@@ -1937,8 +1937,9 @@ def record_acp_evidence(conn: Connection, turn_id: str, native: str, owner: dict
     if owner is not None and "acp_owner" in receipt:
         return  # A late notification must not reopen a returned prompt.
     receipt["acp_owner"] = owner
-    conn.execute(update(session_turns).where(session_turns.c.id == turn_id).values(
-        start_receipt_json=_canonical_json(receipt)))
+    if not cas_turn(conn, turn_id, expected_version=turn["version"], expected_states=("active",),
+                    values={"start_receipt_json": _canonical_json(receipt)}):
+        raise RuntimeError("ACP receipt no longer current")
 
 
 def interrupted_acp_owner(turn: dict[str, Any], thread: str):
@@ -2021,6 +2022,7 @@ def rotate_restart_generation(
     ):
         return None
     receipt = _start_receipt(turn)
+    receipt.pop("acp_owner", None)
     if turn["backend"] != "vibey" and process:
         _claim_restart_word(conn, turn, process)
     receipt.update({"restart_streak": streak, "restart_response_seq": response_seq, "restart_process": process})

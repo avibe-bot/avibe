@@ -13445,9 +13445,16 @@ class SessionTurnManager:
                 from core.process_isolation import orphaned_process_tree_presence
 
                 owner = delivery_store.interrupted_acp_owner(turn, thread)
-                if not owner or await asyncio.to_thread(
-                    orphaned_process_tree_presence, logger, "Antigravity", expected_identity=owner,
-                ) != "gone":
+                if not owner:
+                    return "unavailable"
+                try:
+                    presence = await asyncio.wait_for(asyncio.to_thread(
+                        orphaned_process_tree_presence, logger, "Antigravity", expected_identity=owner,
+                    ), timeout=3)
+                except Exception:
+                    logger.warning("Antigravity process check failed", exc_info=True)
+                    return "unavailable"
+                if presence != "gone":
                     return "unavailable"
             else:
                 from modules.agents.codex.search_history import interrupted_steps

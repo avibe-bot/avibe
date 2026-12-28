@@ -999,16 +999,22 @@ class AntigravityAgent(AcpRuntimeBase):
         if turn.evidence is None and isinstance(update, (AcpMessageChunkUpdate, AcpThoughtChunkUpdate, AcpToolCallUpdate)):
             from core.process_isolation import serialize_process_identity
 
-            identity = session.client.process_identity
-            if identity:
+            identity = getattr(session.client, "process_identity", None)
+            if identity and (turn.request.context.platform_specific or {}).get("turn_token"):
                 turn.evidence = asyncio.create_task(self._record_evidence(turn, serialize_process_identity(identity)))
         await self._emit_turn_update(session, turn, update)
 
     async def _record_evidence(self, turn, owner):
         token = (turn.request.context.platform_specific or {}).get("turn_token")
-        if token:
+        manager = getattr(self.controller, "session_turns", None)
+        if token and manager and hasattr(type(manager), "record_acp_evidence"):
             native = f"antigravity:{turn.native_session_id}:{turn.turn_id}"
-            await self.controller.session_turns.record_acp_evidence(token, native, owner)
+            try:
+                await manager.record_acp_evidence(token, native, owner)
+            except Exception:
+                if owner is None:
+                    raise  # Never dispatch a final with the restart gate still open.
+                logger.warning("Antigravity input receipt unavailable", exc_info=True)
 
     def _language(self) -> str:
         return str(getattr(self.config, "language", "en") or "en")
@@ -1462,9 +1468,6 @@ class AntigravityAgent(AcpRuntimeBase):
         try:
             while True:
                 response = await self._wait_prompt_chain(turn)
-                if turn.evidence:
-                    await asyncio.shield(turn.evidence)
-                    await self._record_evidence(turn, None)
                 turn.prompt_accepted = True
                 await _mark_fork_handoff_delivered()
                 raw_stop_reason = response.get("stopReason")
@@ -1597,6 +1600,13 @@ class AntigravityAgent(AcpRuntimeBase):
                 if attempt is not None:
                     attempt.prewrite_receipt = exc.receipt
                 return {}
+            finally:
+                # Both Stop and the normal runner can deliver a finished prompt.
+                # Retire the witness before either sees it done, never for a superseded steer.
+                if (turn.evidence and task_ref[0] is turn.prompt_task
+                        and task_ref[0] in turn.responded_prompts):
+                    await asyncio.shield(turn.evidence)
+                    await self._record_evidence(turn, None)
 
         task = asyncio.create_task(_run())
         task_ref[0] = task
