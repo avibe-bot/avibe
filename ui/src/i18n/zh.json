@@ -10968,6 +10968,7 @@
       "searchEmpty": "没有匹配的信。",
       "hasFiles": "有附件",
       "says": "{{name}}：",
+      "ofPartner": "· {{partner}}",
       "nothingOpen": "点一件，在这里看。",
       "date": {
         "yesterday": "昨天",
@@ -10997,6 +10998,8 @@
       "thread": {
         "notWoken": "不在通讯录里，没有叫醒{{partner}}",
         "notInContacts": "不在通讯录里",
+        "statusJoin": "{{first}} · {{second}}",
+        "between": "{{people}} · {{partner}}",
         "deletedOn": "{{day}}自动删除",
         "added": "已在通讯录",
         "whatTheButtonsDo": "这几个按钮会做什么",

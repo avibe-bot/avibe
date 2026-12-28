@@ -5,7 +5,7 @@
 import type { KeyboardEvent, ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { ChevronLeft, Filter, Mail, Paperclip, X } from 'lucide-react';
+import { ChevronLeft, Filter, Mail, Paperclip, QuestionMark, X } from 'lucide-react';
 import clsx from 'clsx';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
@@ -21,6 +21,7 @@ import {
   CAME_BACK,
   NOT_GONE,
   SEND_STATE_KEYS,
+  nameList,
   partyName,
   rowTime,
   threadHead,
@@ -66,9 +67,9 @@ export function PartyFace({ who, size = 24, inList = false }: { who: MailParty; 
         aria-hidden="true"
         data-party-face="unproven"
         style={{ width: size, height: size }}
-        className={clsx('grid shrink-0 place-items-center rounded-full bg-gold/15 font-semibold text-gold-ink', size > 28 ? 'text-base' : 'text-scope-badge')}
+        className="grid shrink-0 place-items-center rounded-full bg-gold/15 text-gold-ink"
       >
-        ?
+        <QuestionMark className={size > 28 ? 'size-4' : 'size-3'} strokeWidth={2.5} />
       </span>
     );
   }
@@ -103,7 +104,8 @@ function ThreadRowItem({
   now: number;
   onOpen: (thread: MailThreadRow) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const language = i18n.resolvedLanguage ?? i18n.language;
   const people = thread.people;
   const first = people[0];
   const last = thread.newest;
@@ -147,14 +149,14 @@ function ThreadRowItem({
         title={
           <span className="flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden text-scope-row leading-5">
             <bdi className={clsx('min-w-0 truncate text-foreground', thread.unread ? 'font-semibold' : 'font-medium', bare && 'font-mono text-scope-body')}>
-              {names.join('、')}
+              {nameList(names, language)}
             </bdi>
             {/* How many letters, right after who: the two are read as one. */}
             {thread.count > 1 ? (
               <span data-thread-count="" className="shrink-0 text-scope-meta font-normal tabular-nums text-muted">{thread.count}</span>
             ) : null}
             {narrowed?.kind === 'partner' ? null : (
-              <bdi className="shrink-0 font-normal text-muted">· {thread.partner.name}</bdi>
+              <bdi className="shrink-0 font-normal text-muted">{t('contacts.mail.ofPartner', { partner: thread.partner.name })}</bdi>
             )}
           </span>
         }
