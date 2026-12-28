@@ -232,6 +232,8 @@ class AuthorizationResolution:
     refresh_pending: bool = False
     bounded_freshness: bool = False
     claims_refresh_at: int | None = None
+    # Only the exact cached row this decision admitted can stand in for a current row.
+    admitted_stale_record: Mapping[str, Any] | None = None
 
     @classmethod
     def from_grant(
@@ -8862,14 +8864,21 @@ def resolve_current_authorization(
             "invalid_identity",
             reason="authorization_record_missing",
         )
+    stale = record is not None and record.get("authorization_state") == "stale"
+    # Older releases invalidated even a denial. Only the denied response
+    # writer stores a checked revision separately from the signed one.
+    revoked = record is not None and (
+        record.get("authorization_state") == "revoked"
+        or (stale and _AUTHORIZATION_CHECKED_REVISION_KEY in record["claims"])
+    )
     if require_live:
-        if record is not None and record.get('authorization_state') == 'revoked':
+        if revoked:
             return AuthorizationResolution('revoked', reason='access_denied')
         if not allow_refresh or not _runtime_pairing_available(config):
             return AuthorizationResolution('unavailable', reason='authorization_context_unavailable')
         # No recent result, owner background refresh, or outage grace.
         return _refresh_authorization_context(config, identity, record, now=current, force=True)
-    if record is not None and record.get("authorization_state") == "revoked":
+    if revoked:
         claims = record.get("claims")
         record_revision = (
             _authorization_checked_revision(claims)
@@ -8947,13 +8956,22 @@ def resolve_current_authorization(
         )
 
     grant = AuthorizationResolution.from_grant(payload, policy=instance_kind)
-    if instance_kind is not None and not grant.bounded_freshness:
-        if (
-            current_revision is not None
-            and signed_revision is not None
-            and current_revision != signed_revision
-            and allow_refresh
+    if stale:
+        # Revalidate before any outage grace. A pre-kind owner keeps only the
+        # legacy freshness checks below, never the durable Personal policy.
+        legacy_owner = (instance_kind is None and payload["vibe_instance_role"] == "owner"
+                        and payload["vibe_instance_access_source"] == "owner")
+        if not legacy_owner and not is_personal_owner_grant(
+            instance_kind, payload["vibe_instance_role"], payload["vibe_instance_access_source"],
         ):
+            if allow_refresh:
+                return _refresh_authorization_context(config, identity, record, now=current)
+            return AuthorizationResolution("unavailable", reason="authorization_context_missing")
+        grant = replace(grant, admitted_stale_record=record)
+    if instance_kind is not None and not grant.bounded_freshness:
+        if allow_refresh and (stale or (
+            current_revision is not None and signed_revision is not None and current_revision != signed_revision
+        )):
             _schedule_authorization_refresh(config, identity, record, now=current)
             return replace(grant, refresh_pending=True)
         return grant
@@ -9009,6 +9027,9 @@ def resolve_current_authorization(
         and not _authorization_refresh_due(payload, now=current)
     )
     if legacy_current:
+        if stale and allow_refresh:
+            _schedule_authorization_refresh(config, identity, record, now=current)
+            return replace(grant, refresh_pending=True)
         return grant
     if allow_refresh:
         return _refresh_authorization_context(config, identity, record, now=current)

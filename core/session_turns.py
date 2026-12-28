@@ -3568,7 +3568,8 @@ class SessionTurnManager:
                         and identity["_device_binding"] == remote_access.device_binding(config) and not revoked
                         and remote_access.session_identity_is_current(identity, now=now)):
                     return "remote_chat_access_forbidden"
-                if answer.state == "revoked" or not record or record["authorization_state"] != "current" or record["id"] != answer.payload["authorization_ref"]:
+                if not (answer.current and record and record["id"] == answer.payload["authorization_ref"]
+                        and (record["authorization_state"] == "current" or record == answer.admitted_stale_record)):
                     lost = record and record["authorization_state"] == "revoked" and (answer.state == "revoked" or record["id"] == answer.payload["authorization_ref"])
                     return _RemoteDenial("remote_chat_access_forbidden", "sender_access_lost") if lost else "remote_chat_access_forbidden"
                 resolved = context_from_session_payload(answer.payload)
