@@ -711,4 +711,80 @@ describe('TopicsHome, TopicGroup, and TopicsPlacePage', () => {
     );
     expect(screen.queryByText('projects.empty')).toBeNull();
   });
+
+  it('passes #app-shell-scroll as TopicsPlacePage IntersectionObserver root only while the shell scrolls, else null', () => {
+    const actions = makeActions();
+    const observedOptions: IntersectionObserverInit[] = [];
+    const OrigIO = window.IntersectionObserver;
+    class FakeIO {
+      constructor(_cb: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        observedOptions.push(options ?? {});
+      }
+      observe() {}
+      disconnect() {}
+    }
+    window.IntersectionObserver = FakeIO as unknown as typeof IntersectionObserver;
+
+    const shell = document.createElement('main');
+    shell.id = 'app-shell-scroll';
+    document.body.appendChild(shell);
+
+    const mountPlace = () =>
+      render(
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: null,
+            instanceRole: 'owner',
+            capabilities: OWNER_INSTANCE_CAPABILITIES,
+            topicList: true,
+          }}
+        >
+          <WorkbenchProjectsActionsContext.Provider value={actions}>
+            <TopicListContext.Provider
+              value={{
+                projects: [PROJ_A],
+                projectsLoaded: true,
+                projectsError: null,
+                group: () => ({
+                  rows: [makeTopic('c1', PROJ_A.id, 1)],
+                  total: 40,
+                  hasMore: true,
+                  loading: false,
+                  loadingMore: false,
+                  error: false,
+                }),
+                isOpen: () => false,
+                toggle: vi.fn(),
+                loadMore: vi.fn(),
+                reload: vi.fn(),
+                move: vi.fn().mockResolvedValue('moved'),
+              }}
+            >
+              <MemoryRouter initialEntries={[`/topics/${PROJ_A.id}`]}>
+                <Routes>
+                  <Route path="/topics/:place" element={<TopicsPlacePage />} />
+                </Routes>
+              </MemoryRouter>
+            </TopicListContext.Provider>
+          </WorkbenchProjectsActionsContext.Provider>
+        </InstanceAuthorizationContext.Provider>,
+      );
+
+    try {
+      shell.style.overflowY = 'visible';
+      const desktop = mountPlace();
+      expect(observedOptions.at(-1)).toEqual({ root: null, rootMargin: '200px 0px' });
+      desktop.unmount();
+
+      observedOptions.length = 0;
+      shell.style.overflowY = 'auto';
+      const phone = mountPlace();
+      expect(observedOptions.at(-1)).toEqual({ root: shell, rootMargin: '200px 0px' });
+      phone.unmount();
+    } finally {
+      shell.remove();
+      window.IntersectionObserver = OrigIO;
+    }
+  });
 });
