@@ -240,7 +240,7 @@ def test_nobody_is_shown_a_slip_written_by_habit(engine, session, said, seen):  
     # Broken: nobody can tell.
     '{"next": "/a", items: [1]}', '{"doing": "the quo', '{"did": "a",}', 'It is 42.\n{"did": "a',
     # The words before it point at it, or it stands inside of what is shown.
-    EXPLAINED, f'A slip looks like this:\n\n{SLIP}', f'A slip looks like this:\n\n    {SLIP}', f'长这样：\n```json\n{SLIP}\n```', f'One is {SLIP}', f'{SLIP}\nThat is one.', f'See: {SLIP}',
+    EXPLAINED, f'A slip looks like this:\n\n{SLIP}', f'A slip looks like this:\n\n    {SLIP}', f'长这样：\n```json\n{SLIP}\n```', f'One is {SLIP}', f'{SLIP}\nThat is one.', f'It ended so.\n```\nstarted\n{SLIP}\n```', f'See: {SLIP}',
     'The file contains only this:\n{}', 'class Foo\n{\n}', 'An empty one: {}', 'It is 42.', '',
 ])
 def test_an_answer_is_never_taken_for_a_slip(engine, session, said):  # noqa: F811
