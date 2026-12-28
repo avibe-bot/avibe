@@ -285,28 +285,29 @@ def _agent_of(row: dict) -> str | None:
     return metadata.get('author_agent_id')
 
 
-def held_in(text: str) -> str | None:
-    """What stands in a text beside words. Those decide who send it and show it, so the syntax as an example is none."""
-    from core.reply_enhancer import process_reply
-    from storage.shown_words import shows_media
+def held_in(text: str) -> set[str]:
+    """What a text holds beside words. Those decide who send it and show it, so the syntax as an example is nothing."""
+    from core.reply_enhancer import references
+    from storage.shown_words import shown_links
 
-    parsed = process_reply(text, include_quick_replies=False) if 'file:' in text.casefold() or '$<' in text else None
-    if parsed and parsed.files:
-        return 'attachment'
-    if shows_media(parsed.text if parsed else text):
-        return 'media'
-    return 'vault_marker' if parsed and parsed.secret_requests else None
+    files, secrets = references(text)
+    links = shown_links(text)
+    return {name for name, there in (
+        ('attachment', files),
+        ('media', any(picture or address.startswith('/api/media/') for picture, address in links)),
+        ('vault_marker', secrets or any(address.startswith('avibe-secret:') for _, address in links)),
+    ) if there}
 
 
 def _unsupported(row: dict, *, files: bool, secrets: bool) -> str | None:
     content, metadata, held = row['content'], row['metadata'], held_in(row['text'])
-    if files or content.get('attachments') or metadata.get('attachments') or held == 'attachment':
+    if files or content.get('attachments') or metadata.get('attachments') or 'attachment' in held:
         return 'attachment'
-    if content.get('media') or content.get('images') or metadata.get('hosted_media') or held == 'media':
+    if content.get('media') or content.get('images') or metadata.get('hosted_media') or 'media' in held:
         return 'media'
     if any(key in content or key in metadata for key in ('card', 'cards', 'hosted')):
         return 'card'
-    if secrets or metadata.get('vault_request_type') or content.get('secret_requests') or held:
+    if secrets or metadata.get('vault_request_type') or content.get('secret_requests') or 'vault_marker' in held:
         return 'vault_marker'
     return None
 

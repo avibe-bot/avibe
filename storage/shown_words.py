@@ -100,12 +100,12 @@ def _line(children):
     return ''.join(parts)
 
 
-def shows_media(text):
-    """Whether its bubble shows a picture or a file: an example in code, or the bare address, is none."""
-    if '![' not in text and '/api/media/' not in text:
-        return False
-    return any(token.type == 'image' or token.type == 'link_open' and str(token.attrs.get('href') or '').startswith('/api/media/')
-               for block in _parser().parse(text, {'asks': False}) for token in block.children or ())
+def shown_links(text):
+    """(is it a picture, its address) of all its bubble links to and shows, as the page reads them. An example in code is none."""
+    if '[' not in text and 'avibe-secret:' not in text:
+        return []
+    return [(token.type == 'image', str(token.attrs.get('src') or token.attrs.get('href') or ''))
+            for block in _parser().parse(text, {'asks': False}) for token in block.children or () if token.type in ('image', 'link_open')]
 
 
 @lru_cache(maxsize=256)

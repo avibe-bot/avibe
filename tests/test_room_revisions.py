@@ -551,6 +551,15 @@ async def test_an_example_is_neither_a_file_nor_a_secret(live, bot, text):
     assert _call(engine, row['id'] + '@1', 'plain')['changed'] and _call(engine, row['id'] + '@2')['withdrawn']
 
 
+def test_words_are_judged_as_they_stand():
+    """What the page shows of them counts: a silent block that is left in the text is no longer taken out."""
+    from storage import message_revisions as revisions
+
+    assert revisions.held_in('As here: <silent> $<KEY> </silent>') == {'vault_marker'}
+    assert revisions.held_in('[a](file:///tmp/a.txt), ![b](/api/media/b) and [c](avibe-secret:C)') == {'attachment', 'media', 'vault_marker'}
+    assert revisions.held_in('[a](https://example.test), `$<KEY>` and @<bot:main>') == set()
+
+
 async def test_the_example_body_of_a_remembered_offer_is_not_a_replacement(live):
     """Copying the offered heredoc without editing it must leave the reply intact."""
     from core.handlers.room_revisions import OFFERED_BODY as placeholder
@@ -574,7 +583,9 @@ async def test_command_rejects_unrepresentable_displays_before_touching_the_head
         assert (answer['code'], answer['reason']) == ('invalid_text', reason)
     assert (answer['count'], answer['limit']) == (30001, 30000)
     for text in ['[file](file:///file)', '![image](https://example.test)', '[file](/api/media/x)', '![image](/api/media/x?w=1&h=2)',
-                 '![image][1]\n\n[1]: /api/media/x', '$<key>', 'As in `![a](/api/media/a)`: ![b](/api/media/b)']:
+                 '![image][1]\n\n[1]: /api/media/x', '$<key>', 'As in `![a](/api/media/a)`: ![b](/api/media/b)',
+                 '[file](/api\\/media/x)', '[file](&#47;api/media/x)', '[give](avibe-secret:KEY)', '<avibe-secret:KEY>',
+                 'As `file://a` and <sil<silent></silent>ent> ![image](https://example.test/a.png) </silent>']:
         assert _call(engine, f'{mid}@1', text)['code'] == 'unsupported_content'
     for value in ['@1', f'{mid}@0', f'{mid}@9223372036854775808', f'{mid}@01', f'{mid}@1\n']:
         assert _call(engine, value)['code'] == 'invalid_request'
