@@ -1485,6 +1485,18 @@ class ConsolidatedMessageDispatcher:
                 logger.debug("Failed to delete status bubble %s; collapsing instead: %s", bubble_id, err)
         await self._collapse_status_bubble(context, im_client, reason=reason)
 
+    def _who_waits_for_the_end(self, context: MessageContext) -> tuple[bool, bool]:
+        """Whether a Run of this Turn was told to post its result, and whether a script reads it. Asked of the Runs it has taken
+        in: a context can be older than its Turn and still name those of another, and one Turn can hold several."""
+        from storage import turn_speech
+        from storage.db import get_cached_sqlite_engine
+
+        runs = self._durable_accepted_agent_run_ids(context)
+        if not runs:
+            return False, False
+        with get_cached_sqlite_engine().connect() as conn:
+            return turn_speech.posted(conn, runs), bool(turn_speech.reads_the_final_message(conn, runs))
+
     def _record_suppressed_run_message(
         self,
         context: MessageContext,
@@ -3216,25 +3228,37 @@ class ConsolidatedMessageDispatcher:
 
         marked = (context.platform_specific or {}).get('speaks_by_send') is True
         speech_end = marked and mutates_turn_lifecycle
-        # No reply of the program is a word of its Session then: not its last one, and none it gave before more came in.
-        # What belongs to no Turn (``detached``) stays as it was.
-        unheard = speech_end or (marked and canonical_type in {'result', 'output'} and current_runtime_turn
-                                 and not is_error and not output_semantics.detached)
-        kept = None
+        another_program = posted = a_script_reads_it = False
+        if marked and not is_error and canonical_type in {'result', 'output'}:
+            from core.caller_context import caller_context_from_platform_payload
+
+            caller = caller_context_from_platform_payload(context.platform_specific, message=context)
+            another_program = bool(caller) and caller.backend not in (None, 'vibey')
+        if speech_end and another_program:
+            join = getattr(getattr(self.controller, 'session_turns', None), '_join_pending_native_start', None)
+            if callable(join):  # Its Runs are on record with its start, and a quick program can be done before that is written.
+                await join(str((context.platform_specific or {}).get('turn_token') or ''))
+            posted, a_script_reads_it = await asyncio.to_thread(self._who_waits_for_the_end, context)
+        if posted:  # What a Run was told to post somewhere is its final message, whatever its Session does.
+            marked = speech_end = False
+        # No reply of the program is a word of its Session then: not its last one, none it gave before more came in, and
+        # none about something it had in the background (``detached``).
+        unheard = speech_end or (marked and canonical_type in {'result', 'output'} and not is_error
+                                 and (current_runtime_turn or output_semantics.detached))
+        kept = for_a_script = None
         topic_private = not unheard and self._topic_private(context, output_semantics)
         if marked and canonical_type == 'assistant':
             level = 'process'  # Beside the work of who speaks by sending stands no answer, however long the text is.
         if unheard:
-            from core.caller_context import caller_context_from_platform_payload
-
-            caller = caller_context_from_platform_payload(context.platform_specific, message=context)
-            if text and text.strip() and not is_error and caller and caller.backend not in (None, 'vibey'):
+            if text and text.strip() and another_program:
                 # Vibey's own memory has it. Of another backend it is kept as a step, and goes out to nobody.
                 unseen = copy.copy(context)
                 unseen.platform_specific = {**context.platform_specific, 'suppress_delivery': True}
                 key = output_semantics.idempotency_key
                 kept = await self.emit_agent_message(unseen, 'assistant', text, parse_mode, citations=citations, output=MessageOutput(
                     completes_turn=False, completes_run=False, idempotency_key=key) if key else None) or key or 'kept'
+                if speech_end and a_script_reads_it:
+                    for_a_script = materialize_citations(text, citations)
             text, citations, result_footer = '', None, None
         if topic_private and not mutates_turn_lifecycle and canonical_type not in _STEP_TYPES:
             return None  # A step goes on: it stands in the main chat, for the partner's owner.
@@ -3360,6 +3384,7 @@ class ConsolidatedMessageDispatcher:
         turn_reply: Optional[str] = None
         if not speech_end and ends_without_reply and terminal_reason == "done" and output_semantics.settles_run:
             turn_reply = await self._turn_last_reply(context)
+        turn_reply = turn_reply or for_a_script
         # Persist the exact terminal body in the Turn snapshot before delivery.
         # A steer accepted after this Turn settles can then complete its Agent Run
         # without guessing from transcript order or requiring a live sink.
@@ -3805,7 +3830,7 @@ class ConsolidatedMessageDispatcher:
                         terminal_error=terminal_error,
                         output_semantics=output_semantics,
                     )
-                elif canonical_type == "result" or suppressed_trigger_kind not in HARNESS_TRIGGER_KINDS:
+                elif not marked and (canonical_type == "result" or suppressed_trigger_kind not in HARNESS_TRIGGER_KINDS):
                     self._record_suppressed_run_message(
                         context,
                         written_recorded_text,

@@ -511,9 +511,30 @@ def harness_bootstrap():
     return jsonify({"counts": counts_payload, "tab": tab, "page": page_payload})
 
 
+def _said_in_its_chat(store, run: dict) -> None:
+    """A Session that speaks with ``vibe send`` leaves no result on its Run. ``said``: the chat where its words stand and the
+    first of them there, or None where it ended without a word."""
+    from core.speech import spoken
+    from storage import turn_speech
+    from storage.project_access_service import can_read_partner_topic
+
+    turn_id = (run.get("metadata") or {}).get("turn_id")
+    if run.get("result_text") or run.get("status") != "succeeded" or not turn_id:
+        return
+    with store.engine.connect() as conn:
+        if not turn_speech.marked(conn, turn_id):
+            return
+        words, home = spoken(conn, turn_id), run["session_id"]
+        reads_topics = can_read_partner_topic(conn, getattr(_ui_server().g, "authorization_context", None))
+        there = next((word for word in words if word.message_id and (word.destination == home or reads_topics)), None)
+    run["said"] = {"session_id": there.destination if there else home, "message_id": there and there.message_id} if words else None
+
+
 def harness_run_detail(run_id: str):
     with _ui_server()._harness_store(read_only=True) as store:
         run = store.get_run(run_id)
+        if run:
+            _said_in_its_chat(store, run)
     if not run:
         return jsonify({"ok": False, "code": "run_not_found"}), 404
     return jsonify({"ok": True, "run": run})

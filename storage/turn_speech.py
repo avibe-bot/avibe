@@ -8,7 +8,7 @@ from sqlalchemy.engine import Connection
 
 from modules.agents.catalog import NATIVE_CLI_BACKENDS
 from storage.agent_session_rows import is_bot_session, is_partner_topic
-from storage.models import agent_messages, agent_sessions, message_deliveries, messages, session_turns, state_meta
+from storage.models import agent_messages, agent_sessions, message_deliveries, messages, runtime_records, session_turns, state_meta
 from storage.state_switches import enabled_switches
 
 
@@ -144,10 +144,26 @@ _NOBODY_WAITS = frozenset({'callback', 'harness_failure_report', 'scheduler', 'v
 
 def all_reachable(conn: Connection, delivery_ids: list[str]) -> bool:
     """Whether ``vibe send`` reaches everybody who waits for the answer to these inputs: by facts, never by a name."""
+    return not _without_address(conn, delivery_ids, 'delivery_id')
+
+
+def reads_the_final_message(conn: Connection, run_ids: list[str]) -> list[str]:
+    """Those of these Runs whose asker has nothing else to read: a script on the command line has no address. It can come into
+    a Turn that speaks only where a program is still at work in the background (``_as_before``)."""
+    return _without_address(conn, run_ids, 'id')
+
+
+def posted(conn: Connection, run_ids: list[str]) -> bool:
+    """Whether one of these Runs was told to post its result (``post_to``, ``deliver_key``). Every Run has a place it would go to."""
+    return conn.exec_driver_sql("SELECT 1 FROM json_each(?) d CROSS JOIN agent_runs r ON r.id = d.value "
+                                "WHERE coalesce(r.post_to, '') || coalesce(r.deliver_key, '') <> '' LIMIT 1", (json.dumps(run_ids),)).scalar() is not None
+
+
+def _without_address(conn: Connection, ids: list[str], column: str) -> list[str]:
     runs = conn.exec_driver_sql(
-        "SELECT r.source_kind, r.source_actor, coalesce(r.post_to, '') || coalesce(r.deliver_key, '') FROM json_each(?) d "
-        "CROSS JOIN agent_runs r ON r.delivery_id = d.value", (json.dumps(delivery_ids),)).all()
-    return all(not posted and (kind in _NOBODY_WAITS or (kind == 'agent' and actor)) for kind, actor, posted in runs)
+        "SELECT r.id, r.source_kind, r.source_actor, coalesce(r.post_to, '') || coalesce(r.deliver_key, '') FROM json_each(?) d "
+        f"CROSS JOIN agent_runs r ON r.{column} = d.value", (json.dumps(ids),)).all()
+    return [run for run, kind, actor, posted in runs if posted or not (kind in _NOBODY_WAITS or (kind == 'agent' and actor))]
 
 
 def _said_in_a_topic(conn: Connection, delivery_ids: list[str]) -> bool:
@@ -178,6 +194,8 @@ def snapshot(conn: Connection, session_id: str, backend: str, *, delivery_ids: l
     """
     from storage import topic_list_setting
 
+    if backend != 'vibey' and _runs_on(conn, session_id):
+        return _as_before(conn, session_id)
     if (not backend_speaks(conn, backend) or not (topic or topic_list_setting.enabled(conn)) or held_back(conn, session_id)
             or not in_web_chat(conn, session_id) or not _ready()
             or not (all_reachable(conn, list(delivery_ids)) or _said_in_a_topic(conn, delivery_ids))):
@@ -188,6 +206,33 @@ def snapshot(conn: Connection, session_id: str, backend: str, *, delivery_ids: l
     if backend == 'vibey' and slip_enabled(conn):
         facts['slip'] = True
     return json.dumps(facts, separators=(',', ':'))
+
+
+def begun_by_its_program(conn: Connection, turn_id: str) -> bool:
+    """Nobody asked for this Turn: something its program had in the background is done, or it had set itself an alarm."""
+    return conn.exec_driver_sql("""SELECT m.type FROM session_turns t JOIN message_deliveries d ON d.id=t.initial_delivery_id
+        JOIN messages m ON m.id=d.message_id WHERE t.id=?""", (turn_id,)).scalar() == 'agent_initiated'
+
+
+def _runs_on(conn: Connection, session_id: str) -> bool:
+    """Whether something the program of this Session has started in the background still runs. Such a program is not started
+    anew for the next Turn: that would end the work. So it keeps the prompt and the shell it has."""
+    from storage.session_activities import ACTIVITY_RECORD_TYPE
+
+    rows = conn.execute(select(runtime_records.c.record_type, runtime_records.c.payload_json).where(
+        runtime_records.c.scope_id.is_(None), runtime_records.c.session_anchor == session_id)).all()
+    return any(row.record_type == ACTIVITY_RECORD_TYPE and json.loads(row.payload_json or '{}').get('phase') == 'active' for row in rows)
+
+
+#: One step back in ix_session_turns_session_created: it runs while the writer's lock is held, and a chat has thousands of Turns.
+LAST_TURN = ("SELECT id FROM session_turns WHERE session_id=? AND +state IN ('active','terminal') AND +started_at IS NOT NULL "
+             "ORDER BY created_at DESC, id DESC LIMIT 1")
+
+
+def _as_before(conn: Connection, session_id: str) -> str:
+    """The way of the Turn before, whatever the switch says and whoever asks. It takes effect once that work is over."""
+    last = conn.exec_driver_sql(LAST_TURN, (session_id,)).scalar()
+    return json.dumps({'speaks_by_send': True}, separators=(',', ':')) if last and marked(conn, last) else '{}'
 
 
 def speaks(conn: Connection, session_id: str) -> bool:

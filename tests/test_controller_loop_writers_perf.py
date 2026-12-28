@@ -533,6 +533,58 @@ def test_schedule_native_start_enforces_happens_before_with_fast_terminal_and_st
     asyncio.run(_exercise_steer_join())
 
 
+@pytest.mark.parametrize("busy, meanwhile, tries_made, recorded", [
+    (3, None, 4, True), (4, None, 4, False), (1, "p0", 2, True), (1, "p3", 2, True), (9, "p3", 2, False)])
+def test_a_busy_database_does_not_cost_a_turn_the_record_of_its_start(isolated_loop_census, monkeypatch, busy, meanwhile, tries_made, recorded):
+    """Until it is on record, no other program than Vibey may speak in that Turn, and what it writes instead reaches nobody.
+    ``meanwhile``: a Stop, or his next words. They wait for no pause: it is written once more at once, and not again."""
+    import sqlite3
+
+    from sqlalchemy.exc import OperationalError
+
+    tmp_path, engine = isolated_loop_census
+    _seed_session(engine, "ses_busy", backend="codex", workdir=str(tmp_path))
+    ctrl = _minimal_controller()
+    manager = SessionTurnManager(ctrl, build_context=lambda sid: _context(sid, backend="codex"))
+    ctrl.session_turns = manager
+
+    async def _noop_run(session_id, context, text, **kwargs):
+        return None
+
+    monkeypatch.setattr(manager, "_run", _noop_run)
+    monkeypatch.setattr(manager, "NATIVE_START_RECORD_RETRY_DELAYS", (600.0,) * 3 if meanwhile else (0.01,) * 3)
+    manager._active_identity = lambda _backend, _sid, tid: (tid, f"native-{tid}")
+    real, tries = manager._commit_native_start_db, []
+
+    def _busy(**kwargs):
+        tries.append(1)
+        if len(tries) <= busy:
+            raise OperationalError("BEGIN IMMEDIATE", (), sqlite3.OperationalError("database is locked"))
+        return real(**kwargs)
+
+    monkeypatch.setattr(manager, "_commit_native_start_db", _busy)
+
+    async def _exercise() -> str:
+        admitted = await manager.deliver(DeliveryRequest(session_id="ses_busy", priority="p1", content="Hello"), context=_context("ses_busy", backend="codex"))
+        context = _context("ses_busy", backend="codex")
+        context.platform_specific["turn_token"] = str(admitted.turn_id)
+        start = manager.schedule_native_start(context, backend="codex", runtime_key="key", runtime_turn_id="runtime")
+        if meanwhile:
+            while not tries:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)  # It pauses.
+            await asyncio.wait_for(manager.deliver(DeliveryRequest(session_id="ses_busy", priority=meanwhile, content=None if meanwhile == "p0" else "And?"),
+                                                   context=_context("ses_busy", backend="codex")), 30)
+        await start
+        return str(admitted.turn_id)
+
+    turn_id = asyncio.run(_exercise())
+    with engine.connect() as conn:
+        assert (delivery_store.get_turn(conn, turn_id)["start_receipt_outcome"] == "accepted") is recorded
+    assert len(tries) == tries_made
+
+
+
 def test_concurrent_same_session_p3_admissions_preserve_fifo_without_deadlock(
     isolated_loop_census,
     monkeypatch,
