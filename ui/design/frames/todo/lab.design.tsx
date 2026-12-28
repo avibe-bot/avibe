@@ -437,6 +437,7 @@ const designFrames = frames([
   lab('end-card', '话题里的卡片：结束这个话题？', PHONE, { click: ['[data-folded="endings"] button', '[data-todo-kind="ending"] >> nth=0'], wait: 600 }),
   lab('end-card-answered', '话题里的卡片：答过以后留在话题里', PHONE, { click: ['[data-folded="endings"] button', '[data-todo-kind="ending"] >> nth=0', '[data-end-topic="stay"]'], wait: 600 }),
   lab('end-card-desk', '桌面 · 话题里的卡片', DESK, { click: ['[data-folded="endings"] button', '[data-todo-kind="ending"] >> nth=0'], wait: 600 }),
+  lab('end-card-desk-pr', '桌面 · 话题里的卡片（社区的那个 PR）', DESK, { click: ['[data-folded="endings"] button', '[data-todo-kind="ending"] >> nth=2'], wait: 600 }),
   lab('desk', '桌面 · 待办', DESK),
   lab('all', '收件箱 · 全部（今天的样子）', PHONE, {}, {}, 'all'),
 ]);
