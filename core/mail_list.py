@@ -16,6 +16,7 @@ from storage.models import (
     mail_friend_work as work, mail_friends as friends, mail_known as known, mail_letters as letters, mail_outbox as outbox, mail_peer_refs as refs,
 )
 from vibe.authorization import InstanceAuthorizationError, instance_owner_context
+from vibe.i18n import get_supported_languages, t
 
 PAGE = 30
 WORDS = 8
@@ -135,7 +136,14 @@ def _names_shown(conn, scope, names):
         select(f.instance_id, f.nickname, f.display_name, f.added_by).where(*_of(friends, scope), _live(f)))]
     people = [(row.slot, data.get("nickname") or data.get("name")) for row in conn.execute(select(work).where(*_of(work, scope), work.c.kind == mail_people.KIND))
               if (data := json.loads(row.payload_json))]
-    return dict(friends=theirs, people=people, partners=mail_own.partners(conn, scope), bots=[(bot, name or bot) for bot, name in names.items()])
+    # The page calls the main partner by its name in his language, as long as nobody has given it another.
+    main = [("main", t("error.bots.mainBotDefaultName", language)) for language in get_supported_languages()] if not names.get("main") else []
+    return dict(friends=theirs, people=people, partners=mail_own.partners(conn, scope), bots=main + [(bot, name or bot) for bot, name in names.items() if name or bot != "main"])
+
+
+def _short(address):
+    """As a row shows it: without the ending that every Avibe has, and only at the end."""
+    return case((address.endswith(mail._SUFFIX, autoescape=True), func.substr(address, 1, func.length(address) - len(mail._SUFFIX))), else_=address)
 
 
 def _saying(c, word, shown):
@@ -158,10 +166,10 @@ def _saying(c, word, shown):
     called = [(instance, own) for instance, name, own in shown["friends"] if low in (name or "").lower()]
     there = [f"{name}@{instance}" for instance, name, display in shown["partners"] if low in display.lower()]
     person, sound = func.lower(c.from_addr), func.coalesce(func.json_extract(facts, "$.proof"), "").in_(mail_people.SOUND)
-    said = [has(c.subject), has(c.body), has(func.replace(other, mail._SUFFIX, "")),
+    said = [has(c.subject), has(c.body), has(_short(other)),
             among(ours, [bot for bot, name in shown["bots"] if low in name.lower()]),
             has(ours) & ~among(ours, [bot for bot, _ in shown["bots"]]),  # One that is gone goes by its handle.
-            ~mine & (c.to_bot == "") & has(func.replace(c.to_addr, mail._SUFFIX, "")),  # Nobody has this name here: the row shows it as it was written.
+            ~mine & (c.to_bot == "") & has(_short(c.to_addr)),  # Nobody has this name here: the row shows it as it was written.
             # A partner on his other Avibe stands under the name it has there, not under what he once called that Avibe.
             ~abroad & among(c.peer_instance_id, [instance for instance, own in called if not own]),
             ~abroad & c.stranger.is_not(None) & among(c.peer_instance_id, [instance for instance, own in called if own]),
