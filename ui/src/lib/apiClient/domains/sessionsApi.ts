@@ -75,7 +75,6 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     postJson,
     deleteJson,
     patchJson,
-    handleApiError,
     forgetRefusedSession,
     localStoreTicketFor,
     clearReadCacheMatching,
@@ -513,7 +512,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
     },
     getTurnState: async (
       sessionId: string,
-      options?: { handleError?: boolean },
+      _options?: { handleError?: boolean },
     ): Promise<SessionRuntimeState> => {
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/turn-state`;
       const res = await apiFetch(path);
@@ -530,10 +529,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         };
       }
       if (!res.ok) {
-        if (options?.handleError === false) {
-          throw new ApiError(`Request failed: ${path} (${res.status})`, res.status, null);
-        }
-        await handleApiError(res, path);
+        throw new ApiError(`Request failed: ${path} (${res.status})`, res.status, null);
       }
       return res.json();
     },
