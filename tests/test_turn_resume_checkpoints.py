@@ -1,16 +1,26 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from unittest.mock import AsyncMock
 
+import pytest
+from sqlalchemy import select, update
+
+from core.restart_resume import restart_streak
+from core.session_turns import DeliveryRequest
 from modules.agents.opencode.restart_resume import checkpoint as opencode_checkpoint
 from storage import message_deliveries
+from storage.models import agent_sessions, runtime_records
 from storage.turn_resume_checkpoints import (
+    MAX_EFFECTS,
     SQLiteTurnResumeCheckpointStore,
     get_in_connection,
     restart_effects,
 )
 from tests.test_session_delivery_fsm import (  # noqa: F401
     _activate,
+    _context,
     _fsm_schema_template,
     managers,
 )
@@ -167,3 +177,225 @@ def test_opencode_checkpoint_distinguishes_running_and_committed_effects() -> No
         "call-write": "started_unknown",
         "call-push": "committed_success",
     }
+
+
+def test_checkpoint_bounds_a_long_tool_history_before_its_sqlite_write(
+    managers,
+) -> None:
+    """MESSAGE-DELIVERY-352: a long tool history has a bounded durable write."""
+
+    manager, _other, engine, _engine_b, _starts = managers
+    turn_id, _context_value = asyncio.run(_activate(manager))
+    effects = [
+        {
+            "effect_id": f"call-{index}",
+            "tool": "shell",
+            "state": "started" if index % 5 == 0 else "committed_success",
+            "risk": "local_change",
+            "input_summary": "i" * 1000,
+            "result_summary": "r" * 1000,
+        }
+        for index in range(400)
+    ]
+
+    saved = asyncio.run(
+        manager.record_turn_resume_checkpoint(
+            {
+                "turn_id": turn_id,
+                "session_id": "ses_fsm",
+                "backend": "codex",
+                "effects": effects,
+                "observed_effect_count": len(effects),
+                "observed_started_effect_count": sum(
+                    effect["state"] == "started" for effect in effects
+                ),
+                "observed_committed_effect_count": sum(
+                    effect["state"] == "committed_success" for effect in effects
+                ),
+                "effects_digest": "digest-of-all-400-effects",
+            }
+        )
+    )
+
+    assert len(saved["effects"]) == MAX_EFFECTS
+    assert saved["observed_effect_count"] == 400
+    started = [
+        effect["effect_id"] for effect in effects if effect["state"] == "started"
+    ]
+    assert [effect["effect_id"] for effect in saved["effects"]] == started[-MAX_EFFECTS:]
+    assert saved["observed_started_effect_count"] == len(started)
+    assert saved["effects_digest"] == "digest-of-all-400-effects"
+    with engine.connect() as conn:
+        payload_json = conn.scalar(
+            select(runtime_records.c.payload_json).where(
+                runtime_records.c.record_type == "turn_resume_checkpoint",
+                runtime_records.c.record_key == turn_id,
+            )
+        )
+    assert payload_json is not None
+    assert len(payload_json.encode("utf-8")) < 25_000
+
+
+def test_restart_budget_has_one_authoritative_record_after_upgrade(
+    managers,
+) -> None:
+    """MESSAGE-DELIVERY-352: checkpoint progress cannot override the Turn budget."""
+
+    manager, _other, engine, _engine_b, _starts = managers
+    turn_id, _context_value = asyncio.run(_activate(manager))
+    store = SQLiteTurnResumeCheckpointStore(engine)
+    store.upsert(
+        {
+            "turn_id": turn_id,
+            "session_id": "ses_fsm",
+            "backend": "codex",
+            "effects": [],
+            "restart_observations": 99,
+            "restart_process": "stale-checkpoint-process",
+            "restart_response_seq": 99,
+        }
+    )
+    checkpoint = store.get(turn_id)
+    assert checkpoint is not None
+    assert not {
+        "restart_observations",
+        "restart_process",
+        "restart_progress_mark",
+        "restart_response_seq",
+    }.intersection(checkpoint)
+
+    turn = {
+        "id": turn_id,
+        "session_id": "ses_fsm",
+        "start_receipt_json": json.dumps(
+            {
+                "restart_streak": 2,
+                "restart_process": "previous-runtime",
+                "restart_response_seq": None,
+            }
+        ),
+    }
+    with engine.connect() as conn:
+        assert restart_streak(conn, turn)[0] == 3
+
+
+@pytest.mark.parametrize("pending_stop", [False, True])
+def test_refused_live_identity_settles_turn_and_releases_queued_input(
+    managers,
+    pending_stop,
+) -> None:
+    """MESSAGE-DELIVERY-351: failed reattachment settles or honors Stop."""
+
+    manager, _other, engine, _engine_b, starts = managers
+    with engine.begin() as conn:
+        conn.execute(
+            update(agent_sessions)
+            .where(agent_sessions.c.id == "ses_fsm")
+            .values(agent_name="opencode", agent_backend="opencode")
+        )
+    context = _context()
+    context.platform_specific["agent_session_target"]["agent_backend"] = "opencode"
+    admitted = asyncio.run(
+        manager.deliver(
+            DeliveryRequest(
+                session_id="ses_fsm",
+                priority="p3",
+                content="perform one effect",
+            ),
+            context=context,
+        )
+    )
+    assert admitted.turn_id is not None
+    turn_id = admitted.turn_id
+    native_turn_id = "opencode:oc-live:generation-live"
+    context.platform_specific["turn_token"] = turn_id
+    context.platform_specific["agent_runtime_turn_token"] = f"runtime-{turn_id}"
+    manager._active_identity = lambda _backend, _session, logical: (
+        logical,
+        native_turn_id,
+    )
+    manager.on_native_start(
+        context,
+        backend="opencode",
+        runtime_key="oc-live",
+        runtime_turn_id=native_turn_id,
+    )
+    asyncio.run(
+        manager.record_turn_resume_checkpoint(
+            {
+                "turn_id": turn_id,
+                "session_id": "ses_fsm",
+                "backend": "opencode",
+                "native_session_id": "oc-different",
+                "native_turn_id": "opencode:oc-different:generation-old",
+                "effects": [
+                    {
+                        "effect_id": "effect-write",
+                        "tool": "write",
+                        "state": "started",
+                        "risk": "local_change",
+                        "input_summary": '{"file_path":"/tmp/result"}',
+                    }
+                ],
+            }
+        )
+    )
+    queued_context = _context()
+    queued_context.platform_specific["agent_session_target"][
+        "agent_backend"
+    ] = "opencode"
+    queued = asyncio.run(
+        manager.deliver(
+            DeliveryRequest(
+                session_id="ses_fsm",
+                priority="p3",
+                content="queued after recovery",
+            ),
+            context=queued_context,
+        )
+    )
+    assert queued.state == "queued"
+    if pending_stop:
+        with engine.begin() as conn:
+            turn = message_deliveries.get_turn(conn, turn_id)
+            assert turn is not None
+            assert message_deliveries.cas_turn(
+                conn,
+                turn_id,
+                expected_version=int(turn["version"]),
+                expected_states=("active",),
+                values={
+                    "control_mode": "stop_only",
+                    "control_state": "pending",
+                    "control_attempt_id": message_deliveries.new_attempt_id(),
+                    "control_expected_native_turn_id": native_turn_id,
+                },
+            )
+        manager._run_pending_interrupt = AsyncMock(return_value=False)
+    manager._report_interrupted_turn = AsyncMock()
+
+    assert asyncio.run(
+        manager.recover_durable_delivery_state(
+            "ses_fsm",
+            service_restart=True,
+        )
+    ) == ["ses_fsm"]
+
+    with engine.connect() as conn:
+        terminal = message_deliveries.get_turn(conn, turn_id)
+        queued_row = message_deliveries.get_delivery(conn, str(queued.delivery_id))
+    assert terminal is not None and terminal["state"] == "terminal"
+    assert terminal["terminal_outcome"] == ("canceled" if pending_stop else "failed")
+    assert queued_row is not None and queued_row["state"] == "claimed"
+    assert starts[-1][1] == "queued after recovery"
+    if pending_stop:
+        manager._run_pending_interrupt.assert_awaited_once_with("ses_fsm", turn_id)
+        manager._report_interrupted_turn.assert_not_awaited()
+    else:
+        assert (
+            manager._report_interrupted_turn.await_args.kwargs["message_key"]
+            == "turn.interrupted.resumeIdentityMismatch"
+        )
+        assert manager._report_interrupted_turn.await_args.kwargs["notice_name"].startswith(
+            "write:"
+        )

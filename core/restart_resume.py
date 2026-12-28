@@ -67,12 +67,6 @@ class RestartResumeCoordinator:
             observed_session = _opencode_native_session(native_turn_id)
             if checkpoint_session and observed_session and checkpoint_session != observed_session:
                 return RestartResumeDecision("requires_user", "native_session_identity_changed")
-        previous_process = str((checkpoint or {}).get("restart_process") or "")
-        previous_progress = str((checkpoint or {}).get("restart_progress_mark") or "")
-        current_progress = str((checkpoint or {}).get("progress_mark") or "")
-        observations = int((checkpoint or {}).get("restart_observations") or 0)
-        if previous_process != PROCESS_TOKEN:
-            observations = 1 if previous_progress != current_progress else observations + 1
         upsert_in_connection(
             conn,
             {
@@ -83,9 +77,6 @@ class RestartResumeCoordinator:
                 "resume_kind": "attach_existing_poll",
                 "native_session_id": _opencode_native_session(native_turn_id),
                 "native_turn_id": native_turn_id,
-                "restart_process": PROCESS_TOKEN,
-                "restart_progress_mark": current_progress,
-                "restart_observations": observations,
                 "effects": (checkpoint or {}).get("effects", []),
             },
         )
@@ -105,32 +96,6 @@ class RestartResumeCoordinator:
             return RestartResumeDecision("wait", "accepted_steer_not_materialized")
         return RestartResumeDecision("unavailable", "vibey_resume_not_eligible")
 
-    def record_vibey_restart(
-        self,
-        conn: Connection,
-        turn: dict[str, Any],
-        *,
-        streak: int,
-        response_seq: int | None,
-    ) -> None:
-        checkpoint = get_in_connection(conn, str(turn["id"])) or {}
-        upsert_in_connection(
-            conn,
-            {
-                **checkpoint,
-                "turn_id": str(turn["id"]),
-                "session_id": str(turn["session_id"]),
-                "backend": "vibey",
-                "resume_kind": "resume_from_transcript",
-                "restart_process": PROCESS_TOKEN,
-                "restart_observations": streak,
-                "restart_response_seq": response_seq,
-                "progress_mark": str(response_seq) if response_seq is not None else "",
-                "effects": checkpoint.get("effects", []),
-            },
-        )
-
-
 def _opencode_native_session(native_turn_id: str) -> str:
     parts = str(native_turn_id or "").split(":", 2)
     return parts[1] if len(parts) == 3 and parts[0] == "opencode" else ""
@@ -142,20 +107,10 @@ def restart_streak(conn: Connection, turn: dict[str, Any]) -> tuple[int, int | N
     The mark is the context sequence of the Session's last committed model response.
     A response committed since the previous restart resets the streak to this one.
     """
-    checkpoint = get_in_connection(conn, str(turn["id"]))
     previous = deliveries.restart_receipt(turn)
-    streak = int(
-        (checkpoint or {}).get("restart_observations")
-        or previous.get("restart_streak")
-        or 0
-    )
-    restart_process = (checkpoint or {}).get("restart_process") or previous.get(
-        "restart_process"
-    )
-    response_mark = (checkpoint or {}).get("restart_response_seq")
-    if response_mark is None:
-        response_mark = previous.get("restart_response_seq")
-    if streak and restart_process == PROCESS_TOKEN:
+    streak = int(previous.get("restart_streak") or 0)
+    response_mark = previous.get("restart_response_seq")
+    if streak and previous.get("restart_process") == PROCESS_TOKEN:
         # This process already counted this restart (its recovery is being retried).
         return streak, response_mark
     responded = agent_transcript.last_response(conn, str(turn["session_id"]))

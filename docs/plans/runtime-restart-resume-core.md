@@ -15,8 +15,17 @@ effect.
   unchanged across automatic recovery.
 - Persist a versioned `turn_resume_checkpoint` in the existing
   `runtime_records` table. Older releases ignore the new record type.
+- Keep Vibey's existing start receipt as the only restart-budget record. The
+  checkpoint does not duplicate its count, process token, or response mark, so
+  downgrade and later upgrade cannot choose between divergent budgets.
 - Treat each native tool call as one exact effect. A committed success or error
   never regresses to a started/unknown state.
+- Bound the durable effect projection to a 32-call tail that prioritizes the
+  newest unresolved calls, with 256-character input and result summaries. The
+  checkpoint also records aggregate counts and a digest of the full off-lock
+  projection, so the SQLite write stays bounded even for long tool-heavy Turns.
+  A future lost-generation adapter must still inspect native history; this
+  compact tail is not a replacement effect ledger.
 - Delete the checkpoint in the same transaction that makes the Turn terminal.
 - Preserve Vibey's current transcript-resume behavior and restart budget.
 - For OpenCode, enable only reattachment to a generation whose identity and
@@ -25,13 +34,17 @@ effect.
 - Automatic recovery is visible through the existing running status. It does
   not send a recovery chat message.
 - Unsupported, corrupt, or unverified recovery evidence remains fail closed.
+  A rejected live identity settles the Turn instead of leaving it busy: an
+  existing Stop wins quietly; otherwise Avibe names the last observed step and
+  asks the person to inspect it before retrying.
 
 ## Backend boundary
 
-The shared coordinator owns recovery disposition, checkpoint persistence, and
-restart observation. Backend adapters own native liveness proof and progress
-projection. Turn settlement, Run settlement, callbacks, outbound idempotency,
-and IM finalization remain with their existing single owners.
+The shared coordinator owns recovery disposition and checkpoint persistence.
+The Turn start receipt remains the single restart-budget owner. Backend
+adapters own native liveness proof and progress projection. Turn settlement,
+Run settlement, callbacks, outbound idempotency, and IM finalization remain
+with their existing single owners.
 
 OpenCode checkpoints project assistant progress and exact tool-call states from
 native messages. This PR does not use that projection to continue a lost native
@@ -49,6 +62,10 @@ Behavior coverage must prove:
 - A committed fake effect remains counted once.
 - Recovery emits one final result and no recovery notification.
 - Terminal Turn settlement removes its checkpoint atomically.
+- A refused live identity settles the Turn, honors a pending Stop, and releases
+  queued input instead of leaving the chat working.
+- A 400-effect projection writes a checkpoint smaller than 25 KB while its
+  aggregate counts retain the full projection size.
 
 ## Non-goals
 

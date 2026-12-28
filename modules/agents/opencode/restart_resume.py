@@ -165,6 +165,9 @@ def checkpoint(
     progress_mark = hashlib.sha256(
         json.dumps(progress_shape, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+    effects_digest = hashlib.sha256(
+        json.dumps(effects, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
     snapshot = _snapshot(poll_info)
     return {
         "turn_id": turn_id,
@@ -178,6 +181,15 @@ def checkpoint(
         "native_protocol": str(snapshot.get("opencode_protocol") or ""),
         "model_cursor": cursor or None,
         "progress_mark": progress_mark,
+        "effects_digest": effects_digest,
+        "observed_effect_count": len(effects),
+        "observed_started_effect_count": sum(
+            item["state"] == "started" for item in effects
+        ),
+        "observed_committed_effect_count": sum(
+            item["state"] in {"committed_success", "committed_error"}
+            for item in effects
+        ),
         "effects": effects,
         "emitted_native_item_ids": sorted(
             str(item) for item in getattr(poll_info, "emitted_assistant_messages", []) if item

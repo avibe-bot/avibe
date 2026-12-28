@@ -9,6 +9,7 @@ not be replayed.
 from __future__ import annotations
 
 import json
+import hashlib
 from typing import Any, Iterable
 
 from sqlalchemy import delete, select
@@ -23,7 +24,18 @@ RECORD_TYPE = "turn_resume_checkpoint"
 VERSION = 1
 _COMMITTED_STATES = frozenset({"committed_success", "committed_error"})
 _EFFECT_STATES = frozenset({"started", *_COMMITTED_STATES})
-_SUMMARY_LIMIT = 1000
+_SUMMARY_LIMIT = 256
+_IDENTITY_LIMIT = 256
+_LABEL_LIMIT = 96
+MAX_EFFECTS = 32
+_OBSOLETE_RESTART_KEYS = frozenset(
+    {
+        "restart_observations",
+        "restart_process",
+        "restart_progress_mark",
+        "restart_response_seq",
+    }
+)
 
 
 def _bounded(value: Any) -> str | None:
@@ -33,24 +45,30 @@ def _bounded(value: Any) -> str | None:
     return text[:_SUMMARY_LIMIT]
 
 
+def _identity(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value)
+    if len(text) <= _IDENTITY_LIMIT:
+        return text
+    return f"sha256:{hashlib.sha256(text.encode('utf-8')).hexdigest()}"
+
+
 def _effect(effect: dict[str, Any]) -> dict[str, Any] | None:
-    effect_id = str(effect.get("effect_id") or "").strip()
+    effect_id = str(_identity(effect.get("effect_id")) or "").strip()
     state = str(effect.get("state") or "").strip()
     if not effect_id or state not in _EFFECT_STATES:
         return None
     normalized = {
         "effect_id": effect_id,
         "state": state,
-        "tool": str(effect.get("tool") or "tool"),
-        "risk": str(effect.get("risk") or "unknown"),
+        "tool": str(effect.get("tool") or "tool")[:_LABEL_LIMIT],
+        "risk": str(effect.get("risk") or "unknown")[:_LABEL_LIMIT],
     }
-    for key in (
-        "native_call_id",
-        "native_message_id",
-        "native_part_id",
-        "result_summary",
-        "input_summary",
-    ):
+    for key in ("native_call_id", "native_message_id", "native_part_id"):
+        if value := _identity(effect.get(key)):
+            normalized[key] = value
+    for key in ("result_summary", "input_summary"):
         if value := _bounded(effect.get(key)):
             normalized[key] = value
     return normalized
@@ -75,7 +93,55 @@ def _merge_effects(
         if old["state"] in _COMMITTED_STATES and normalized["state"] == "started":
             continue
         merged[effect_id] = {**old, **normalized}
-    return [merged[effect_id] for effect_id in order]
+        order.remove(effect_id)
+        order.append(effect_id)
+    ordered = [merged[effect_id] for effect_id in order]
+    if len(ordered) <= MAX_EFFECTS:
+        return ordered
+    started = [
+        effect["effect_id"]
+        for effect in ordered
+        if effect["state"] == "started"
+    ]
+    started_ids = set(started)
+    if len(started) >= MAX_EFFECTS:
+        keep = set(started[-MAX_EFFECTS:])
+    else:
+        committed_slots = MAX_EFFECTS - len(started)
+        committed_ids = [
+            effect["effect_id"]
+            for effect in ordered
+            if effect["state"] in _COMMITTED_STATES
+        ]
+        keep = started_ids | set(committed_ids[-committed_slots:])
+    return [effect for effect in ordered if effect["effect_id"] in keep]
+
+
+def compact(checkpoint: dict[str, Any]) -> dict[str, Any]:
+    """Bound a backend projection before entering SQLite's writer lock."""
+
+    payload = dict(checkpoint)
+    effects = payload.get("effects")
+    payload["effects"] = _merge_effects(
+        [],
+        effects if isinstance(effects, list) else [],
+    )
+    for key in _OBSOLETE_RESTART_KEYS:
+        payload.pop(key, None)
+    for key in ("model_cursor", "progress_mark", "effects_digest"):
+        if key in payload:
+            payload[key] = _identity(payload.get(key))
+    for key in (
+        "observed_effect_count",
+        "observed_started_effect_count",
+        "observed_committed_effect_count",
+    ):
+        if key in payload:
+            try:
+                payload[key] = max(0, int(payload[key]))
+            except (TypeError, ValueError):
+                payload.pop(key, None)
+    return payload
 
 
 def _decode(payload_json: Any) -> dict[str, Any] | None:
@@ -96,6 +162,8 @@ def _decode(payload_json: Any) -> dict[str, Any] | None:
         return None
     payload = dict(payload)
     payload["effects"] = _merge_effects([], effects)
+    for key in _OBSOLETE_RESTART_KEYS:
+        payload.pop(key, None)
     return payload
 
 
@@ -118,10 +186,9 @@ def upsert_in_connection(
     backend = str(checkpoint.get("backend") or "").strip()
     if not turn_id or not session_id or not backend:
         raise ValueError("resume checkpoint requires turn_id, session_id, and backend")
+    checkpoint = compact(checkpoint)
     previous = get_in_connection(conn, turn_id) or {}
-    effects = checkpoint.get("effects")
-    if not isinstance(effects, list):
-        effects = []
+    effects = checkpoint["effects"]
     payload = {
         **previous,
         **checkpoint,
@@ -131,9 +198,8 @@ def upsert_in_connection(
         "backend": backend,
         "effects": _merge_effects(previous.get("effects", []), effects),
     }
-    for key in ("model_cursor", "progress_mark"):
-        if key in payload:
-            payload[key] = _bounded(payload.get(key))
+    for key in _OBSOLETE_RESTART_KEYS:
+        payload.pop(key, None)
     now = utc_now_iso()
     values = {
         "id": f"runtime::{RECORD_TYPE}::{turn_id}",
@@ -194,6 +260,18 @@ def restart_effects(checkpoint: dict[str, Any] | None) -> list[dict[str, Any]]:
         for effect in effects
         if isinstance(effect, dict)
     ]
+
+
+def latest_effect_step(checkpoint: dict[str, Any] | None) -> str:
+    """Describe the last bounded effect without claiming whether it completed."""
+
+    effects = restart_effects(checkpoint)
+    if not effects:
+        return "OpenCode"
+    effect = effects[-1]
+    tool = str(effect.get("tool") or "tool")
+    summary = str(effect.get("input_summary") or "").strip()
+    return f"{tool}: {summary}" if summary else tool
 
 
 class SQLiteTurnResumeCheckpointStore:
