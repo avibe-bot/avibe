@@ -11267,6 +11267,7 @@
   "todo": {
     "tab": "To-do",
     "empty": "All done.",
+    "unreadWaiting": "All caught up. These are still waiting.",
     "urgent": "Urgent",
     "later": "No rush",
     "plain": "Normal",
