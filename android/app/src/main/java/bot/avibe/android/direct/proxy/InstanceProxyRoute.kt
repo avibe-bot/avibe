@@ -2,6 +2,7 @@ package bot.avibe.android.direct.proxy
 
 import java.io.Closeable
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal interface InstanceProxyOverride {
@@ -15,7 +16,10 @@ internal interface InstanceProxyOverride {
 internal enum class SystemProxyStatus { ABSENT, CONFIGURED, UNKNOWN }
 
 /** Owns the process-wide override. Calls and callbacks must run on the main thread. */
-internal class InstanceProxyRoute(private val override: InstanceProxyOverride) {
+internal class InstanceProxyRoute(
+    private val override: InstanceProxyOverride,
+    private val publicDialer: DirectCandidateDialer = PublicOriginDialer(),
+) {
     private class Request(
         val host: String?,
         val dialer: DirectCandidateDialer,
@@ -28,7 +32,9 @@ internal class InstanceProxyRoute(private val override: InstanceProxyOverride) {
     private class Installed(val request: Request, val listener: ConnectProxy, val admitting: AtomicBoolean)
 
     private var desired: Request? = null
+    private var currentOwner: Any? = null
     private var installed: Installed? = null
+    private val draining = ConcurrentHashMap.newKeySet<ConnectProxy>()
     private var changing = false
 
     fun eligible(systemProxy: () -> SystemProxyStatus): Boolean = canInstall(systemProxy)
@@ -38,19 +44,42 @@ internal class InstanceProxyRoute(private val override: InstanceProxyOverride) {
         hostname: String?,
         directDialer: DirectCandidateDialer,
         systemProxy: () -> SystemProxyStatus,
+        owner: Any,
         load: () -> Unit,
     ): Closeable {
         val request = Request(hostname?.let(::proxyHostname), directDialer, systemProxy, load)
+        if (currentOwner !== owner) {
+            retireConnections()
+            currentOwner = owner
+        }
         desired?.load = null
         desired = request
         update()
         return Closeable {
             if (desired === request) {
-                request.load = null
-                desired = null
-                update()
+                suspendOwner(owner)
             }
         }
+    }
+
+    /** Ends the current route even if its override has already cleared. The WebView can resume. */
+    fun suspendOwner(owner: Any) {
+        if (currentOwner !== owner) return
+        releaseRoute()
+    }
+
+    /** The WebView is gone; there is no later navigation to preserve. */
+    fun retireOwner(owner: Any) {
+        if (currentOwner !== owner) return
+        currentOwner = null
+        releaseRoute()
+    }
+
+    private fun releaseRoute() {
+        desired?.load = null
+        desired = null
+        retireConnections()
+        update()
     }
 
     private fun update(allowClearRetry: Boolean = true) {
@@ -64,7 +93,12 @@ internal class InstanceProxyRoute(private val override: InstanceProxyOverride) {
             override.clear { cleared ->
                 changing = false
                 if (cleared) {
-                    active.listener.close()
+                    if (currentOwner != null) {
+                        // Earlier traffic was closed at retirement. New fallback traffic admitted
+                        // before the acknowledgement can still be carrying the next document.
+                        draining.add(active.listener)
+                        active.listener.stopAccepting { draining.remove(active.listener) }
+                    } else active.listener.close()
                     installed = null
                     update()
                 } else {
@@ -84,7 +118,7 @@ internal class InstanceProxyRoute(private val override: InstanceProxyOverride) {
             val listener = try {
                 ConnectProxy(host, DirectCandidateDialer { target, port ->
                     if (admitting.get()) request.dialer.open(target, port) else null
-                })
+                }, publicDialer)
             } catch (_: IOException) {
                 null
             } catch (_: SecurityException) {
@@ -108,6 +142,15 @@ internal class InstanceProxyRoute(private val override: InstanceProxyOverride) {
             }
         }
         completeLoad(request)
+    }
+
+    private fun retireConnections() {
+        draining.forEach(ConnectProxy::close)
+        draining.clear()
+        installed?.let {
+            it.admitting.set(false)
+            it.listener.retireConnections()
+        }
     }
 
     private fun completeLoad(request: Request?) {

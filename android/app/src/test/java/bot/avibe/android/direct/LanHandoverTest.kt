@@ -63,7 +63,7 @@ class LanHandoverTest {
                             load: () -> Unit,
                         ): Closeable {
                             check(proxy == null)
-                            return ConnectProxy(hostname, dialer) { _, _ -> fallback.open() }.also {
+                            return ConnectProxy(hostname, dialer, DirectCandidateDialer { _, _ -> fallback.open() }).also {
                                 proxy = it
                                 load()
                             }

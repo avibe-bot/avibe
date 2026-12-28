@@ -3,6 +3,10 @@ package bot.avibe.android.direct.proxy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.atomic.AtomicInteger
 
 class InstanceProxyRouteTest {
     @Test fun eligibilityUsesTheSameCapabilityAndSystemProxyGateAsOpen() {
@@ -70,6 +74,114 @@ class InstanceProxyRouteTest {
             assertListenerClosed(port)
         }
         assertEquals(listOf("set instance.example", "clear"), provider.calls)
+    }
+
+    @Test fun timedOutSetAllowsFallbackPageBytesAcrossClearAcknowledgementUntilLeaseRetirement() {
+        val provider = FakeOverride()
+        val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+        ServerSocket(0, 1, loopback).use { upstream ->
+            upstream.soTimeout = 2000
+            val route = InstanceProxyRoute(provider, DirectCandidateDialer { _, _ ->
+                SocketConnection(Socket(loopback, upstream.localPort))
+            })
+            var client: Socket? = null
+            val lease = route.open("instance.example", DirectCandidateDialer { _, _ ->
+                error("Timed-out set must not admit direct streams")
+            }, { SystemProxyStatus.ABSENT }, Any()) {
+                client = connectBrowser(provider.port)
+            }
+            try {
+                provider.complete(success = false)
+                checkNotNull(client).use { browser ->
+                    upstream.accept().use { origin ->
+                        origin.soTimeout = 2000
+                        val port = provider.port
+                        origin.getOutputStream().write(41)
+                        assertEquals(41, browser.getInputStream().read())
+                        provider.complete()
+                        assertListenerClosed(port)
+                        origin.getOutputStream().write(42)
+                        assertEquals(42, browser.getInputStream().read())
+                        browser.getOutputStream().write(43)
+                        assertEquals(43, origin.getInputStream().read())
+                        lease.close()
+                        assertEquals(-1, browser.getInputStream().read())
+                    }
+                }
+            } finally {
+                lease.close()
+                client?.close()
+            }
+        }
+    }
+
+    @Test fun loginConnectAdmittedAfterRetirementSurvivesClearAckWhileOldStreamsCloseImmediately() {
+        val provider = FakeOverride()
+        val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+        val owner = Any()
+        ServerSocket(0, 2, loopback).use { upstream ->
+            upstream.soTimeout = 2000
+            val directDials = AtomicInteger()
+            val publicDials = AtomicInteger()
+            val dialer = DirectCandidateDialer { _, _ ->
+                directDials.incrementAndGet()
+                SocketConnection(Socket(loopback, upstream.localPort))
+            }
+            val route = InstanceProxyRoute(provider, DirectCandidateDialer { _, _ ->
+                publicDials.incrementAndGet()
+                SocketConnection(Socket(loopback, upstream.localPort))
+            })
+            val lease = route.open("instance.example", dialer, { SystemProxyStatus.ABSENT }, owner) {}
+            provider.complete()
+            val port = provider.port
+            connectBrowser(port).use { oldBrowser ->
+                upstream.accept().use { oldOrigin ->
+                    oldOrigin.soTimeout = 2000
+                    lease.close() // The authenticated document and all its existing streams are retired.
+                    assertEquals(-1, oldBrowser.getInputStream().read())
+                    assertEquals(-1, oldOrigin.getInputStream().read())
+                }
+            }
+            connectBrowser(port).use { loginBrowser ->
+                upstream.accept().use { loginOrigin ->
+                    loginOrigin.soTimeout = 2000
+                    assertEquals(1, directDials.get())
+                    assertEquals(1, publicDials.get())
+                    val request = "GET /auth/login HTTP/1.1\r\nHost: instance.example\r\n\r\n".toByteArray()
+                    loginBrowser.getOutputStream().write(request)
+                    org.junit.Assert.assertArrayEquals(request, loginOrigin.getInputStream().readNBytes(request.size))
+                    // The new fallback request is already waiting for its origin's response.
+                    provider.complete()
+                    assertListenerClosed(port)
+                    val response = "HTTP/1.1 302 Found\r\nLocation: https://avibe.bot/oauth/authorize\r\n\r\n".toByteArray()
+                    loginOrigin.getOutputStream().write(response)
+                    org.junit.Assert.assertArrayEquals(response, loginBrowser.getInputStream().readNBytes(response.size))
+                    // The same WebView may request a default route after clearing.
+                    route.open(null, dialer, { SystemProxyStatus.ABSENT }, owner) {}.use {
+                        loginOrigin.getOutputStream().write(51)
+                        assertEquals(51, loginBrowser.getInputStream().read())
+                        // A genuinely different owner must close the previous owner's drains.
+                        route.open(null, dialer, { SystemProxyStatus.ABSENT }, Any()) {}.use {
+                            assertEquals(-1, loginBrowser.getInputStream().read())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun connectBrowser(port: Int): Socket {
+        return Socket(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)), port).apply {
+            soTimeout = 2000
+            getOutputStream().write("CONNECT instance.example:443 HTTP/1.1\r\n\r\n".toByteArray())
+            val response = StringBuilder()
+            while (!response.endsWith("\r\n\r\n")) {
+                val next = getInputStream().read()
+                check(next >= 0)
+                response.append(next.toChar())
+            }
+            assertTrue(response.startsWith("HTTP/1.1 200"))
+        }
     }
 
     @Test fun instanceSwitchSerializesClearAndSetAndDiscardsOldLoad() {
@@ -175,7 +287,7 @@ class InstanceProxyRouteTest {
         host: String?,
         systemProxy: () -> SystemProxyStatus = { SystemProxyStatus.ABSENT },
         load: () -> Unit,
-    ) = open(host, DirectCandidateDialer { _, _ -> null }, systemProxy, load)
+    ) = open(host, DirectCandidateDialer { _, _ -> null }, systemProxy, Any(), load)
 
     private class FakeOverride(
         private val overrideSupported: Boolean = true,

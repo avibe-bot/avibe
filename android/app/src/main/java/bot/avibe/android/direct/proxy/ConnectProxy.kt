@@ -9,8 +9,11 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.Locale
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 /** A raw byte stream. Closing it must promptly unblock both directions. */
@@ -52,6 +55,8 @@ internal class ConnectProxy(
     hostname: String,
     private val directDialer: DirectCandidateDialer,
     private val publicDialer: DirectCandidateDialer = PublicOriginDialer(),
+    private val halfCloseGraceMillis: Long = 30_000,
+    private val maxConnections: Int = MAX_CONNECTIONS,
 ) : Closeable {
     private val host = requireNotNull(proxyHostname(hostname))
     private val server = ServerSocket().apply {
@@ -66,7 +71,15 @@ internal class ConnectProxy(
     private val workers = Executors.newCachedThreadPool { task ->
         Thread(task, "avibe-instance-proxy").apply { isDaemon = true }
     }
+    private val deadlines = ScheduledThreadPoolExecutor(1) { task ->
+        Thread(task, "avibe-instance-proxy-deadline").apply { isDaemon = true }
+    }.apply {
+        removeOnCancelPolicy = true
+        executeExistingDelayedTasksAfterShutdownPolicy = false
+    }
     private val tunnels = mutableSetOf<Tunnel>()
+    // Called once, when a retired listener's last admitted tunnel has finished.
+    private var onDrained: (() -> Unit)? = null
 
     init {
         workers.execute(::accept)
@@ -77,7 +90,7 @@ internal class ConnectProxy(
             while (!server.isClosed) {
                 val tunnel = Tunnel(server.accept())
                 synchronized(tunnels) {
-                    if (server.isClosed || tunnels.size >= MAX_CONNECTIONS) {
+                    if (server.isClosed || tunnels.size >= maxConnections) {
                         tunnel.close()
                     } else {
                         tunnels.add(tunnel)
@@ -86,14 +99,17 @@ internal class ConnectProxy(
                                 handle(tunnel)
                             } finally {
                                 tunnel.close()
-                                synchronized(tunnels) { tunnels.remove(tunnel) }
+                                synchronized(tunnels) {
+                                    tunnels.remove(tunnel)
+                                    shutdownIfDrained()
+                                }
                             }
                         }
                     }
                 }
             }
         } catch (_: IOException) {
-            close()
+            if (!server.isClosed) close()
         }
     }
 
@@ -107,6 +123,10 @@ internal class ConnectProxy(
             if (!admits(readRequestLine(input))) {
                 output.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n".toByteArray())
                 return
+            }
+            synchronized(tunnels) {
+                if (server.isClosed || client.isClosed) return
+                tunnel.admitted = true
             }
             client.soTimeout = 0
             val upstream = try {
@@ -132,6 +152,10 @@ internal class ConnectProxy(
             // The peer disconnected or the handshake exceeded its bounds.
         } catch (_: RejectedExecutionException) {
             // The route was closed before the second relay direction started.
+        } catch (_: ExecutionException) {
+            // Relay worker failure is confined to this tunnel.
+        } catch (_: RuntimeException) {
+            // Resolver or socket setup failure must not escape the worker.
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         }
@@ -149,6 +173,26 @@ internal class ConnectProxy(
             server.closeQuietly()
             tunnels.forEach(Tunnel::close)
             workers.shutdownNow()
+            deadlines.shutdownNow()
+        }
+    }
+
+    /** Remove the listening socket; already admitted traffic may finish using this proxy. */
+    fun stopAccepting(drained: () -> Unit) {
+        synchronized(tunnels) {
+            onDrained = drained
+            server.closeQuietly()
+            tunnels.filterNot { it.admitted }.forEach(Tunnel::close)
+            shutdownIfDrained()
+        }
+    }
+
+    private fun shutdownIfDrained() {
+        if (server.isClosed && tunnels.isEmpty()) {
+            workers.shutdown()
+            deadlines.shutdown()
+            onDrained?.invoke()
+            onDrained = null
         }
     }
 
@@ -159,8 +203,11 @@ internal class ConnectProxy(
         }
     }
 
-    private class Tunnel(val client: Socket) : Closeable {
+    private inner class Tunnel(val client: Socket) : Closeable {
+        // Guarded by the listener's tunnels monitor.
+        var admitted = false
         private var upstream: DuplexConnection? = null
+        private var halfCloseDeadline: ScheduledFuture<*>? = null
 
         @Synchronized
         fun attach(connection: DuplexConnection): Boolean {
@@ -181,6 +228,7 @@ internal class ConnectProxy(
                     output.write(buffer, 0, size)
                     output.flush()
                 }
+                beginHalfClose()
                 finish()
             } catch (_: Exception) {
                 // A failed direction must unblock the other one as well.
@@ -189,7 +237,16 @@ internal class ConnectProxy(
         }
 
         @Synchronized
+        private fun beginHalfClose() {
+            if (!client.isClosed && halfCloseDeadline == null) {
+                halfCloseDeadline = deadlines.schedule({ close() }, halfCloseGraceMillis, TimeUnit.MILLISECONDS)
+            }
+        }
+
+        @Synchronized
         override fun close() {
+            halfCloseDeadline?.cancel(false)
+            halfCloseDeadline = null
             client.closeQuietly()
             upstream?.closeQuietly()
             upstream = null

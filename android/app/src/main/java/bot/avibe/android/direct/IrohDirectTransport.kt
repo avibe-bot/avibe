@@ -181,6 +181,7 @@ private class IrohStreamConnection(
 
     override val input: InputStream = object : InputStream() {
         override fun read(): Int {
+            if (closed.get()) throw IOException("Direct stream is closed")
             val prefixByte = prefetched.read()
             if (prefixByte != -1) return prefixByte
             val bytes = readFromIroh(1)
@@ -190,6 +191,7 @@ private class IrohStreamConnection(
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
             require(offset >= 0 && length >= 0 && offset + length <= buffer.size)
             if (length == 0) return 0
+            if (closed.get()) throw IOException("Direct stream is closed")
             val fromPrefix = prefetched.read(buffer, offset, length)
             if (fromPrefix > 0) return fromPrefix
             val bytes = readFromIroh(length)
@@ -201,7 +203,7 @@ private class IrohStreamConnection(
         override fun available(): Int = prefetched.available()
 
         private fun readFromIroh(limit: Int): ByteArray {
-            if (closed.get()) return byteArrayOf()
+            if (closed.get()) throw IOException("Direct stream is closed")
             return readDirectBytes({ this@IrohStreamConnection.close() }) {
                 runOperation { receive.read(limit.toUInt()) }
             }

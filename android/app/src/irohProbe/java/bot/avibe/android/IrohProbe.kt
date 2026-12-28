@@ -14,6 +14,7 @@ import computer.iroh.IrohAndroid
 import computer.iroh.RelayMode
 import computer.iroh.SecretKey
 import computer.iroh.presetMinimal
+import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -53,9 +54,10 @@ class IrohProbe : Instrumentation() {
             }
         }
         directRoundTrip()
-        blockedReadCloseRoundTrip()
+        blockedReadCloseRoundTrip(closeConnection = false)
+        blockedReadCloseRoundTrip(closeConnection = true)
         finish(Activity.RESULT_OK, Bundle().apply {
-            putString("iroh", "context, endpoint bind, CONNECT stream and blocked-read cancellation OK")
+            putString("iroh", "context, endpoint bind, CONNECT, stream/connection close and read-after-close OK")
         })
     }
 
@@ -130,7 +132,7 @@ class IrohProbe : Instrumentation() {
         }
     }
 
-    private fun blockedReadCloseRoundTrip() = runBlocking {
+    private fun blockedReadCloseRoundTrip(closeConnection: Boolean) = runBlocking {
         val alpn = "avibe-direct/1"
         val serverOptions = EndpointOptions(
             preset = presetMinimal(),
@@ -202,9 +204,12 @@ class IrohProbe : Instrumentation() {
                     check(started.await(1, TimeUnit.SECONDS))
                     Thread.sleep(100)
                     check(reader.isAlive)
-                    stream.close()
+                    if (closeConnection) link.close() else stream.close()
                     check(finished.await(2, TimeUnit.SECONDS))
-                    check(answer.get() == -1)
+                    check(answer.get() is IOException) { "Blocked read completed with ${answer.get()}" }
+                    stream.close()
+                    val afterClose = runCatching { stream.input.read() }.exceptionOrNull()
+                    check(afterClose is IOException) { "A read started after close must fail" }
                     releaseServer.complete(Unit)
                     accepted.await()
                 }

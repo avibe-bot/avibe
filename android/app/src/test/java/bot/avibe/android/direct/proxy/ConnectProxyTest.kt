@@ -96,6 +96,71 @@ class ConnectProxyTest {
         }
     }
 
+    @Test fun clientFinAllowsAReplyThenClosesTheIdleOriginAndReleasesItsSlot() = halfClose(fromClient = true)
+
+    @Test fun originFinAllowsRemainingUploadThenClosesTheIdleClientAndReleasesItsSlot() = halfClose(fromClient = false)
+
+    @Test fun healthyDuplexIdleDoesNotStartTheHalfCloseDeadline() {
+        upstream().use { server ->
+            val dialer = DirectCandidateDialer { _, _ -> SocketConnection(client(server.localPort)) }
+            ConnectProxy(HOST, dialer, halfCloseGraceMillis = 200).use { proxy ->
+                client(proxy.port).use { browser ->
+                    sendRequest(browser, "CONNECT $HOST:443")
+                    assertEquals(200, responseCode(browser.getInputStream()))
+                    server.accept().use { origin ->
+                        origin.soTimeout = TIMEOUT
+                        Thread.sleep(350)
+                        browser.getOutputStream().write(31)
+                        assertEquals(31, origin.getInputStream().read())
+                        origin.getOutputStream().write(32)
+                        assertEquals(32, browser.getInputStream().read())
+                    }
+                }
+            }
+        }
+    }
+
+    private fun halfClose(fromClient: Boolean) {
+        upstream().use { server ->
+            val dialer = DirectCandidateDialer { _, _ -> SocketConnection(client(server.localPort)) }
+            ConnectProxy(HOST, dialer, halfCloseGraceMillis = 500, maxConnections = 1).use { proxy ->
+                client(proxy.port).use { browser ->
+                    sendRequest(browser, "CONNECT $HOST:443")
+                    assertEquals(200, responseCode(browser.getInputStream()))
+                    server.accept().use { origin ->
+                        origin.soTimeout = TIMEOUT
+                        val sender = if (fromClient) browser else origin
+                        val receiver = if (fromClient) origin else browser
+                        sender.shutdownOutput()
+                        assertEquals(-1, receiver.getInputStream().read())
+                        receiver.getOutputStream().write(77)
+                        assertEquals(77, sender.getInputStream().read())
+                        // The opposite direction never sends FIN. The grace deadline must end it.
+                        assertEquals(-1, sender.getInputStream().read())
+                    }
+                }
+                // A new connection must fit in the single slot after both relay workers exit.
+                val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2)
+                while (true) {
+                    val connected = try {
+                        client(proxy.port).use { browser ->
+                            sendRequest(browser, "CONNECT $HOST:443")
+                            responseCode(browser.getInputStream()) == 200
+                        }
+                    } catch (_: IOException) {
+                        false
+                    } catch (_: IllegalStateException) {
+                        false
+                    }
+                    if (connected) break
+                    check(System.nanoTime() < deadline) { "Half-closed tunnel retained its connection slot" }
+                    Thread.sleep(10)
+                }
+                server.accept().close()
+            }
+        }
+    }
+
     private fun exchange(direct: String) {
         val directAttempts = AtomicInteger()
         val publicAttempts = AtomicInteger()

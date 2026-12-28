@@ -28,6 +28,7 @@ internal class AndroidLanDirect private constructor(
         Thread(task, "avibe-lan-direct").apply { isDaemon = true }
     }
     private val systemProxy = { androidSystemProxy(manager) }
+    private val proxyOwner = Any()
     private val controller = LanDirectController(
         selection.origin.host,
         DirectLaunchFactory { IrohDirectLaunch.create(activity.applicationContext) },
@@ -49,12 +50,12 @@ internal class AndroidLanDirect private constructor(
                 dialer: DirectCandidateDialer,
                 systemProxy: () -> SystemProxyStatus,
                 load: () -> Unit,
-            ) = webViewProxyRoute.open(hostname, dialer, systemProxy, load)
+            ) = webViewProxyRoute.open(hostname, dialer, systemProxy, proxyOwner, load)
 
             override fun openDefault(
                 systemProxy: () -> SystemProxyStatus,
                 load: () -> Unit,
-            ) = webViewProxyRoute.open(null, DirectCandidateDialer { _, _ -> null }, systemProxy, load)
+            ) = webViewProxyRoute.open(null, DirectCandidateDialer { _, _ -> null }, systemProxy, proxyOwner, load)
         },
         systemProxy,
         DirectWork { task ->
@@ -103,12 +104,14 @@ internal class AndroidLanDirect private constructor(
             return
         }
         controller.background()
+        webViewProxyRoute.suspendOwner(proxyOwner)
     }
 
     fun authenticationEnded() {
         // Retire credentials even if the Activity is already in the background.
         controller.authenticationEnded()
         background()
+        if (disabled) webViewProxyRoute.suspendOwner(proxyOwner)
     }
 
     override fun close() {
@@ -118,6 +121,7 @@ internal class AndroidLanDirect private constructor(
             // Direct access is optional; the controller still retires its route below.
         }
         controller.close()
+        webViewProxyRoute.retireOwner(proxyOwner)
         worker.shutdownNow()
     }
 
