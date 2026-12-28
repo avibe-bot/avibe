@@ -201,7 +201,8 @@ function LetterHead({
               <bdi>{name}</bdi>
             </button>
           ) : (
-            <bdi className={clsx('min-w-0 truncate text-sm font-semibold text-foreground', posing && 'font-mono')}>{posing ? letter.who.address : name}</bdi>
+            // An address that stands in the name's place is what he checks: whole, never cut.
+            <bdi className={clsx('min-w-0 text-sm font-semibold text-foreground', posing ? 'break-all font-mono' : 'truncate')}>{posing ? letter.who.address : name}</bdi>
           )}
           {!letter.mine && !letter.who.proven && !nobody ? (
             // The one thing that stays in sight: nobody proved who sent this. Whole on a tap.
@@ -703,7 +704,8 @@ export function ThreadView({
   }
   if (junk && onNotJunkAll) {
     acts.push(
-      <Button key="notjunkall" type="button" variant="ghost" size="sm" className={clsx('text-muted', CARD_BUTTON)} data-thread-act="notjunkall" onClick={onNotJunkAll}>
+      // On a phone it stands on a line of its own, its sign on the sheet's left edge like every act that has no ground.
+      <Button key="notjunkall" type="button" variant="ghost" size="sm" className={clsx('text-muted max-md:-ml-4', CARD_BUTTON)} data-thread-act="notjunkall" onClick={onNotJunkAll}>
         <MailCheck aria-hidden="true" />
         {t('contacts.mail.notJunkAll')}
       </Button>,
@@ -762,7 +764,8 @@ export function ThreadView({
           ) : null}
         </div>
         {acts.length > 0 ? (
-          <div data-thread-acts="" className="flex flex-wrap items-center gap-2">
+          // The two acts on junk are too long for one line of a phone: there each has its own, never a line broken by chance.
+          <div data-thread-acts="" className={clsx('flex gap-2', junk ? 'flex-col items-start md:flex-row md:flex-wrap md:items-center' : 'flex-wrap items-center')}>
             {acts}
             {/* A finger cannot rest on a button: one ⓘ at the row's end says what each of them does. */}
             {!finePointer && hints.length > 0 ? (

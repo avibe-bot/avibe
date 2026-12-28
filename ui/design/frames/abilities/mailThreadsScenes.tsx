@@ -2,6 +2,8 @@
 // one, three and twelve letters, an unread one, a friend's partner, strangers, a letter that uses a known name
 // without proof (above that person's real thread), letters of ours that wait for his Send, one that came back, junk.
 // Every name, address and sentence here is made up.
+import { useTranslation } from 'react-i18next';
+
 import { ThreadsPageView, type ThreadsPageViewProps } from '@/components/workbench/contacts/threads/ThreadsPageView';
 import { SendLetterCard, ThreadView } from '@/components/workbench/contacts/threads/ThreadView';
 import {
@@ -241,6 +243,8 @@ export interface ThreadsScene {
   changed?: boolean;
   /** The partner the thread belongs to is no partner any more. */
   partnerGone?: boolean;
+  /** The address somebody may be posing with is a long one. */
+  longAddress?: boolean;
 }
 
 const noop = () => undefined;
@@ -255,7 +259,11 @@ function listOf(which: ThreadsCase, week: MailThread[]): MailThreadRow[] {
 }
 
 /** The week, with the letter to the editor as a scene wants it. */
-function weekOf({ state, why, lookalike }: ThreadsScene): MailThread[] {
+function weekOf({ state, why, lookalike, longAddress }: ThreadsScene): MailThread[] {
+  if (longAddress) {
+    const long = (who: MailParty): MailParty => ({ ...who, address: 'li.gong.accounts-receivable@acme-pay-settlement.example' });
+    return THREADS.map((each) => (each.id !== 't_posing' ? each : { ...each, letters: each.letters.map((one) => ({ ...one, who: long(one.who) })) }));
+  }
   if (!state && !why && !lookalike) return THREADS;
   return THREADS.map((each) =>
     each.id !== 't_editor'
@@ -272,7 +280,7 @@ function weekOf({ state, why, lookalike }: ThreadsScene): MailThread[] {
   );
 }
 
-function propsOf(scene: ThreadsScene, phone: boolean): ThreadsPageViewProps {
+function propsOf(scene: ThreadsScene, phone: boolean, title: string): ThreadsPageViewProps {
   const { which = 'all', open = null, letters = [], unfolded = false, changed = false, partnerGone = false } = scene;
   const week = weekOf(scene);
   const opened = week.find((each) => each.id === open) ?? null;
@@ -302,7 +310,7 @@ function propsOf(scene: ThreadsScene, phone: boolean): ThreadsPageViewProps {
         onToggle={noop}
         unfolded={unfolded}
         onUnfold={noop}
-        backLabel="邮件"
+        backLabel={title}
         onBack={phone ? noop : undefined}
         onTalk={noop}
         onAddPerson={noop}
@@ -322,12 +330,14 @@ function propsOf(scene: ThreadsScene, phone: boolean): ThreadsPageViewProps {
 
 /** Mail on a phone: the list, or the thread that was opened from it. */
 export function ThreadsPhoneScene(scene: ThreadsScene) {
-  return <ThreadsPageView {...propsOf(scene, true)} />;
+  const { t } = useTranslation();
+  return <ThreadsPageView {...propsOf(scene, true, t('contacts.mail.title'))} />;
 }
 
 /** Mail in the window: the list on the left at one width, and the open thread on the right. */
 export function ThreadsDeskScene(scene: ThreadsScene) {
-  return <DesktopScreen page={<ThreadsPageView {...propsOf(scene, false)} />} />;
+  const { t } = useTranslation();
+  return <DesktopScreen page={<ThreadsPageView {...propsOf(scene, false, t('contacts.mail.title'))} />} />;
 }
 
 /** The letters that wait, as cards in the partner's chat: one that answers a letter, one long, one he declined. */
