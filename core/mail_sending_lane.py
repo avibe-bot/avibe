@@ -124,16 +124,20 @@ class OutgoingMail(Beside):
         with self.engine.connect() as conn:
             after = store.word(conn).get("after") or 0
         relay, turn = self._relay()
+
+        def told(found, until, after):
+            with letters._connection(write=True, history=True, durable=True) as conn:
+                for one in found:
+                    if uid := conn.scalar(select(sending.c.row_id).filter_by(**scope, letter_id=one.letter_id)):
+                        store.settle(conn, uid, one.state, one.reason, one.message_id, one.change)
+                store.remember(conn, until, after)
+
         for _ in range(20):
             found, last, more, until = relay.outside_outcomes(after)
             if last < after:  # avibe.bot has begun to count anew. A state never goes back, so all of it may come again.
                 after = 0
                 continue
-            with letters._connection(write=True, history=True, durable=True) as conn:
-                for one in found:
-                    if uid := conn.scalar(select(sending.c.row_id).filter_by(**scope, letter_id=one.letter_id)):
-                        store.settle(conn, uid, one.state, one.reason, one.message_id, one.change)
-                after = found[-1].change if more and found else last
-                store.remember(conn, until, after)
+            after = found[-1].change if more and found else last
+            turn.commit(told, found, until, after)  # Unpaired meanwhile, it is a word for somebody else.
             if not more or not found:
                 return
