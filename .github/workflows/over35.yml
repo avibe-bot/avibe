@@ -1,0 +1,57 @@
+name: Work given over an update
+
+# Runs only on this branch: one wheel installed twice, each with all product files of one commit: the merged one and its parent.
+on:
+  push:
+    branches: ['check/over35*']
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  over:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.7"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          source way-back/over.env
+          gh release download gh-v3.2.15rc34 --repo "$GITHUB_REPOSITORY" --pattern '*.whl' --dir old-wheel
+          if [[ -n "$WHEEL_RUN" ]]; then
+            gh run download "$WHEEL_RUN" --repo "$GITHUB_REPOSITORY" --name dry-run-release-dist-1 --dir all-of-it
+            mkdir new-wheel && find all-of-it -name 'avibe_os-3.2.15rc35-*.whl' -exec cp {} new-wheel/ \;
+            echo "$WHEEL_SHA  $(ls new-wheel/*.whl)" | sha256sum -c -
+          else
+            cp -r old-wheel new-wheel
+          fi
+          sha256sum old-wheel/*.whl new-wheel/*.whl
+          for one in new old; do
+            uv venv --python 3.12 "$RUNNER_TEMP/$one"
+            uv pip install --python "$RUNNER_TEMP/$one/bin/python" $one-wheel/*.whl
+          done
+          if [[ -n "$WHEEL_RUN" ]]; then
+            echo "new is the wheel of run $WHEEL_RUN, for $MERGE"
+          elif [[ $MERGE == rc34 ]]; then
+            echo "new is the published rc34 as well"
+          else
+            git fetch -q origin "$MERGE"
+            git archive "$MERGE" core modules storage vibe config | tar -x -C "$(echo "$RUNNER_TEMP/new"/lib/python*/site-packages)"
+            git show "$MERGE:main.py" > "$(echo "$RUNNER_TEMP/new"/lib/python*/site-packages)/vibe/service_main.py"
+            echo "new is $MERGE laid over the wheel of rc34"
+          fi
+          # A systemd scope turns the new way of #6118 off, and a Mac has none.
+          D=/run/user/$(id -u)/systemd; [[ ! -d $D ]] || sudo mount -t tmpfs -o "size=1m,mode=0700,uid=$(id -u),gid=$(id -g)" tmpfs "$D"
+          "$RUNNER_TEMP/new/bin/python" -I -c 'from vibe import runtime; assert getattr(runtime, "systemd_scope_possible", lambda: False)() is False'
+          "$RUNNER_TEMP/new/bin/python" way-back/over35.py "$RUNNER_TEMP/old" "$RUNNER_TEMP/new" "$RUNNER_TEMP/work" "$MERGE" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "${PIPESTATUS[0]}"
+      - if: failure()
+        run: tail -n 120 "$RUNNER_TEMP"/work/avibe/logs/vibe_*.log
