@@ -1959,6 +1959,7 @@ class SessionHandler(BaseHandler):
 
         system_prompt_injection = await asyncio.to_thread(
             build_system_prompt_injection,
+            backend="claude",
             agent_instructions=base_prompt or "",
             include_quick_replies=quick_replies_on and platform != "wechat",
             context=context,
