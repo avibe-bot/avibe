@@ -1,0 +1,161 @@
+{
+  "schema_version": 1,
+  "texts": [
+    {
+      "id": "apache-2.0",
+      "path": "Apache-2.0.txt",
+      "spdx": "Apache-2.0",
+      "source": "https://raw.githubusercontent.com/spdx/license-list-data/d46e94e2c78ceede1cfc63cfa0396472d2798d4c/text/Apache-2.0.txt",
+      "sha256": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff"
+    },
+    {
+      "id": "iroh-apache-2.0",
+      "path": "Iroh-LICENSE-APACHE.txt",
+      "spdx": "Apache-2.0",
+      "source": "https://raw.githubusercontent.com/n0-computer/iroh-ffi/v1.2.0/LICENSE-APACHE",
+      "sha256": "903131e2786f073a942fbf8fae122d9e576e4dad758c6da7f9f2ba58fd8611ab"
+    },
+    {
+      "id": "iroh-mit",
+      "path": "Iroh-LICENSE-MIT.txt",
+      "spdx": "MIT",
+      "source": "https://raw.githubusercontent.com/n0-computer/iroh-ffi/v1.2.0/LICENSE-MIT",
+      "sha256": "f169adb8124d3b005416d8485d00777c9a7bdd9099982c52a4493f9732e6d050"
+    },
+    {
+      "id": "jna-apache-2.0",
+      "path": "JNA-LICENSE-APACHE.txt",
+      "spdx": "Apache-2.0",
+      "source": "https://raw.githubusercontent.com/java-native-access/jna/5.15.0/AL2.0",
+      "sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
+    },
+    {
+      "id": "jna-lgpl-2.1-or-later",
+      "path": "JNA-LICENSE-LGPL-2.1.txt",
+      "spdx": "LGPL-2.1-or-later",
+      "source": "https://raw.githubusercontent.com/java-native-access/jna/5.15.0/LGPL2.1",
+      "sha256": "eea173a556abac0370461e57e12aab266894ea6be3874c2be05fd87871f75449"
+    }
+  ],
+  "components": [
+    {
+      "name": "androidx.annotation:annotation-experimental",
+      "version": "1.4.1",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "androidx.annotation:annotation-jvm",
+      "version": "1.8.1",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "androidx.arch.core:core-common",
+      "version": "2.0.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "androidx.collection:collection",
+      "version": "1.0.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "androidx.core:core",
+      "version": "1.1.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "androidx.lifecycle:lifecycle-common",
+      "version": "2.0.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "androidx.lifecycle:lifecycle-runtime",
+      "version": "2.0.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "androidx.versionedparcelable:versionedparcelable",
+      "version": "1.1.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "androidx.webkit:webkit",
+      "version": "1.12.1",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "computer.iroh:iroh",
+      "version": "1.2.0",
+      "origin": "native",
+      "license": "MIT OR Apache-2.0",
+      "texts": ["iroh-apache-2.0", "iroh-mit"]
+    },
+    {
+      "name": "computer.iroh:iroh-android",
+      "version": "1.2.0",
+      "origin": "native",
+      "license": "MIT OR Apache-2.0",
+      "texts": ["iroh-apache-2.0", "iroh-mit"]
+    },
+    {
+      "name": "net.java.dev.jna:jna",
+      "version": "5.15.0",
+      "origin": "native",
+      "license": "Apache-2.0 OR LGPL-2.1-or-later",
+      "texts": ["jna-apache-2.0", "jna-lgpl-2.1-or-later"]
+    },
+    {
+      "name": "org.jetbrains:annotations",
+      "version": "23.0.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "org.jetbrains.kotlin:kotlin-stdlib",
+      "version": "2.3.10",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "org.jetbrains.kotlinx:kotlinx-coroutines-android",
+      "version": "1.9.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "org.jetbrains.kotlinx:kotlinx-coroutines-core",
+      "version": "1.9.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    },
+    {
+      "name": "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm",
+      "version": "1.9.0",
+      "origin": "native",
+      "license": "Apache-2.0",
+      "texts": ["apache-2.0"]
+    }
+  ]
+}
