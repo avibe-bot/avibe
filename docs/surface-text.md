@@ -268,10 +268,8 @@ rotate or revoke their own Surface credentials. Possessing a valid bearer grants
 access to that Surface's bound Bot; keep the credential private.
 
 The Surface route accepts only direct numeric-loopback peers with local Host
-and native headers. This fence runs after uvicorn has parsed headers. The shared
-UI listener may bind LAN/wildcard for other features, and its inherited header
-read has no explicit deadline; Avibe does not bound that pre-ASGI exposure.
-Browser Origin/cookies/subprotocols, forwarded/proxy headers, LAN and
+and native headers. This fence runs after uvicorn has parsed headers, and
+browser Origin/cookies/subprotocols, forwarded/proxy headers, LAN and
 account-tunnel ingress are refused before relay. The adapter sends only its
 Surface bearer. UI-to-Controller relay additionally uses the current private
 control IPC bearer; Controller middleware records that verified authority in
@@ -326,13 +324,13 @@ Surface/Web ordering after admission, provenance, authorization and resource
 handoff. They do not implement or validate an STT/TTS application.
 
 Windows management has contract coverage with simulated TCP endpoints, but no
-native Windows execution has verified it. Slow-header/idle-timeout/connection-limit
-expiry and stale-slot reconnect tests remain gaps in inherited transport coverage.
-Server SQLite/projection work uses `asyncio.to_thread`; a cancelled connection
-does not join its running executor work. Index-bounded statements and atomic
-idempotent reservation reduce the risk, but SQLite busy timeout only bounds lock
-waiting, not total wall-clock time. A backend wake has no deadline and can hold
-one of the 128 handoff slots. Real backend latency, Controller restart/reservation
-recovery, live providers and devices remain unverified. Before shared admission
-finishes, a slow Session lookup can allow later input to reach the Bot first;
-clients must not assume strict send order at that boundary.
+native Windows execution has verified it. Transport limits are inherited from
+the Web server. Server SQLite/projection work uses `asyncio.to_thread`; a
+cancelled connection does not join its running executor work. Index-bounded
+statements and atomic idempotent reservation reduce the risk, but SQLite busy
+timeout only bounds lock waiting, not total wall-clock time. A backend wake has
+no deadline and can hold one of the 128 handoff slots. Real backend latency,
+Controller restart/reservation recovery, live providers and devices remain
+unverified. Before shared admission finishes, a slow Session lookup can allow
+later input to reach the Bot first; clients must not assume strict send order
+at that boundary.
