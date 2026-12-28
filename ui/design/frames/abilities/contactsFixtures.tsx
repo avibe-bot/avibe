@@ -149,7 +149,14 @@ export function PartnerCardScene({ failed = false }: { failed?: boolean }) {
       waitsRow={null}
       selectedHandle={subject.handle}
       detailOpen
-      detail={<PartnerCardView model={model} onBack={() => undefined} />}
+      detail={
+        <PartnerCardView
+          model={model}
+          onBack={() => undefined}
+          onOpenAllLetters={() => undefined}
+          newTopicHref="/chat"
+        />
+      }
     />
   );
 }

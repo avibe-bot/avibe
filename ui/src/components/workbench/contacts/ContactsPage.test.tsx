@@ -363,7 +363,12 @@ describe('ContactsPage', () => {
     });
     expect(screen.queryByText('在和谁来往')).toBeNull();
     expect(screen.getByRole('link', { name: '打开对话' }).getAttribute('href')).toBe('/chat/ses_release');
+    // 它的设置 stands behind the ⋯ at the right end of the card's head; the menu closes again.
+    expect(screen.queryByRole('link', { name: '它的设置' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
     expect(screen.getByRole('link', { name: '它的设置' }).getAttribute('href')).toBe('/agents?agent=release');
+    fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
+    expect(screen.queryByRole('link', { name: '它的设置' })).toBeNull();
     expect(screen.getByRole('link', { name: /正在跑的会话/ }).getAttribute('href')).toBe(
       '/agents?tab=running&from=release',
     );
@@ -769,6 +774,8 @@ describe('ContactsPage', () => {
     await screen.findByRole('heading', { name: '歪比' });
     expect(getHarnessWaitsCountsMock).not.toHaveBeenCalled();
     expect(screen.queryByText('定时和等待')).toBeNull();
+    // No way to its settings: nothing stands behind a ⋯, so there is none.
+    expect(screen.queryByRole('button', { name: '更多操作' })).toBeNull();
     expect(screen.queryByText('它的设置')).toBeNull();
     expect(screen.queryByText('正在跑的会话')).toBeNull();
     expect(screen.queryByText(zh.bots.mainRole)).toBeNull();
@@ -784,6 +791,7 @@ describe('ContactsPage', () => {
       getBotCard: async () => ({ handle: 'cso', session_id: 'ses_cso', when: null }),
     });
     await screen.findByRole('heading', { name: 'Audit' });
+    fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
     expect(screen.getByText('它的设置')).toBeTruthy();
     expect(screen.getAllByText('Looks after releases').length).toBeGreaterThan(0);
   });

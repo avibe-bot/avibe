@@ -132,6 +132,14 @@ def _history(conn, book, names):
     return result
 
 
+def sent_state(row) -> dict:
+    """What is known about a letter of ours, as its page and its row in the list say it."""
+    state, reason = row.state or "unknown", row.reason
+    if state == "accepted" and row.accepted_at and row.accepted_at <= (mail._now() - timedelta(days=14)).isoformat():
+        state, reason = "failed", "expired"  # Gone from avibe.bot, also before the exchange has swept it.
+    return dict(state=state, reason=reason, uncertain=bool(state == "waiting" and row.attempted_at))
+
+
 def letter(conn, book: Friends, uid: str, bot: str, at: str | None) -> dict:
     """One letter between a friend and a partner, the newest unless ``at`` names it, and what is older.
 
@@ -167,14 +175,11 @@ def letter(conn, book: Friends, uid: str, bot: str, at: str | None) -> dict:
     full = conn.execute(select(c.from_addr, c.to_addr, c.route, c.outside, c.subject, c.body, o.state, o.reason, o.attempted_at,
                                o.accepted_at).outerjoin(mail_outbox, o.row_id == c.id).where(c.id == row.id)).one()
     mine = full.route == "outgoing"
-    state, reason = (full.state or "unknown", full.reason) if mine else (None, None)
-    if state == "accepted" and full.accepted_at and full.accepted_at <= (mail._now() - timedelta(days=14)).isoformat():
-        state, reason = "failed", "expired"  # Gone from avibe.bot, also before the exchange has swept it.
     return dict(id=row.id, mine=mine, partner=_bot(_partners(conn), bot),
                 friend=dict(address=(full.to_addr if mine else full.from_addr).removesuffix(mail._SUFFIX),
                             name=data.get("nickname") or data.get("name") if contact else friend.nickname or friend.display_name),
                 address=full.from_addr.removesuffix(mail._SUFFIX), at=row.date, subject=full.subject, text=full.body,
-                state=state, reason=reason, uncertain=bool(state == "waiting" and full.attempted_at),
+                **(sent_state(full) if mine else dict(state=None, reason=None, uncertain=False)),
                 older=older.id if older else None, more=more,
                 **(dict(proof=json.loads(full.outside)["proof"], **mail_quiet._facts(full)) if full.outside else {}))
 
@@ -269,11 +274,14 @@ class Target:
 def validate(action, data):
     keys = {"add": {"address", "name", "note", "confirmed"}, "answer": {"id", "answer", "confirmed"},
             "edit": {"id", "name", "remark"}, "find": {"address"}, "again": {"id", "confirmed"},
-            "read": {"id", "bot", "at"}, "hand_over": {"id", "all"}}.get(action, {"id"})
+            "read": {"id", "bot", "at"}, "hand_over": {"id", "all"}, "letters": {"box", "card", "bot", "before", "like"}}.get(action, {"id"})
     if (not isinstance(data, dict) or data.keys() - keys or type(data.get("confirmed", False)) is not bool
             or type(data.get("all", False)) is not bool
             or any(not isinstance(data[k], str) or _CONTROL.search(data[k]) for k in data.keys() - {"confirmed", "all"})
-            or (action not in ("add", "find") and not data.get("id"))
+            or (action not in ("add", "find", "letters") and not data.get("id"))
+            or (action == "letters" and (max(map(len, data.values()), default=0) > 256 or data.get("box", "all") not in ("all", "strangers", "junk") or not all(data.values())
+                                         or {"card", "like"} <= data.keys()
+                                         or "before" in data and not all(data["before"].partition("|"))))
             or (action in ("add", "find") and "address" not in data)
             or (action == "edit" and not data.keys() & {"name", "remark"})
             or (action == "read" and not data.get("bot"))

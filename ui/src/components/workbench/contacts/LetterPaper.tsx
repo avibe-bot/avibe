@@ -1,18 +1,27 @@
 // One letter as it was written: who, to whom, when, what is known about it, and the text.
+// Its head reads as a row of the list reads (the writer's face, writer → reader, the time), with the writer's
+// address once under the name; what is known about the sender is one line under it, gold when it is a warning;
+// what can be done about the letter stands under that, before the words; then the words, framed as theirs.
 // Security: subject (optional, no subject is normal) and body are plain text inside a framed
 // `<article>` labeled with the writer's address. Never Markdown, never clickable links, never images.
+import { useRef, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Paperclip } from 'lucide-react';
+import { ArrowRight, Check, Copy, Info, Paperclip, TriangleAlert } from 'lucide-react';
 
 import type { LetterAttachments } from '@/components/workbench/letters/lettersWire';
+import { useCopyAddressFeedback } from '@/components/workbench/letters/usePartnerMailbox';
 import { formatBytes } from '@/lib/formatBytes';
 import { cn } from '@/lib/utils';
 
-import { sanitizeDisplayText } from './friendsModel';
+import { monogramInitial, sanitizeDisplayText } from './friendsModel';
 
 export interface LetterPaperProps {
   /** The writer's address. */
   address: string;
+  /** What the reader calls the writer, when that is more than the address. A stranger's name is its own claim. */
+  name?: string | null;
+  /** The writer's face: a partner's avatar for a letter of ours. Without it, the writer's initial. */
+  face?: ReactNode;
   onOpenAddress?: () => void;
   time?: string | null;
   /** Whom it was written to, as the reader calls them. */
@@ -28,10 +37,15 @@ export interface LetterPaperProps {
   more: number;
   moreLabel?: string;
   onOpenMore?: () => void;
+  /** What can be done about this letter: one place, under its head, on every page. */
+  actions?: ReactNode;
 }
 
-export function LetterPaper({ address, onOpenAddress, time, to, facts, warning = false, subject, text, attachments, more, moreLabel, onOpenMore }: LetterPaperProps) {
+export function LetterPaper({ address, name = null, face, onOpenAddress, time, to, facts, warning = false, subject, text, attachments, more, moreLabel, onOpenMore, actions }: LetterPaperProps) {
   const { t } = useTranslation();
+  const copyFeedback = useCopyAddressFeedback();
+  const addressRef = useRef<HTMLElement | null>(null);
+  const copied = copyFeedback.copiedKey === address;
   const cleanSubject = sanitizeDisplayText(subject).trim();
   const authorLabel = t('contacts.mailFriends.quiet.letter.authorFrameLabel', { address });
   const moreLine = moreLabel ?? t('contacts.mailFriends.quiet.letter.more', { count: more });
@@ -64,41 +78,87 @@ export function LetterPaper({ address, onOpenAddress, time, to, facts, warning =
       ? t('contacts.mailFriends.paper.missingMore', { files: named, count: attachments.moreMissing })
       : named;
 
+  const called = name && name.trim() && name.trim() !== address ? name.trim() : null;
+  const atSign = address.lastIndexOf('@');
+  const writer = called ? (
+    <bdi>{called}</bdi>
+  ) : (
+    // A long address breaks after its @: what stands behind it, the place the letter came from, is read in one
+    // piece. Only a place longer than the line breaks inside.
+    <bdi className="font-mono [overflow-wrap:anywhere]">
+      {address.slice(0, atSign + 1)}
+      <span className="inline-block max-w-full">{address.slice(atSign + 1)}</span>
+    </bdi>
+  );
+  // The sign says only that a fact follows, or that it is a warning: what the fact is, the words say.
+  const FactsIcon = warning ? TriangleAlert : Info;
+  const reader = (
+    <span className="font-normal text-muted">
+      <ArrowRight aria-label={t('contacts.mail.to')} className={cn('inline size-3.5 align-baseline', called ? 'mx-1.5' : 'mr-1.5')} />
+      <bdi>{to}</bdi>
+    </span>
+  );
+
   return (
     <>
-      <div className="flex flex-col gap-1">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          {onOpenAddress ? (
+      <div className="flex items-start gap-3">
+        {face ?? (
+          <span aria-hidden="true" className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold text-muted">
+            {monogramInitial(called ?? address)}
+          </span>
+        )}
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <div className="flex items-baseline justify-between gap-2">
+            <span className="min-w-0 text-base font-semibold leading-snug text-foreground">
+              {onOpenAddress ? (
+                <button
+                  type="button"
+                  onClick={onOpenAddress}
+                  className="text-left underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  {writer}
+                </button>
+              ) : (
+                writer
+              )}
+              {called ? reader : null}
+            </span>
+            {time ? <span className="shrink-0 text-xs text-muted">{time}</span> : null}
+          </div>
+          {/* Under the name its address; a writer known by the address alone has the reader on this line. */}
+          {called ? (
+            // A tap on the address copies it, as on a card.
             <button
               type="button"
-              onClick={onOpenAddress}
-              className="min-w-0 break-all text-left font-mono text-base font-semibold text-foreground md:text-sm underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-letter-address=""
+              aria-label={t(copied ? 'letters.mailbox.card.copiedAddressAria' : 'letters.mailbox.card.copyAddressAria', { address })}
+              onClick={() => void copyFeedback.copy(address, address, addressRef.current)}
+              className="inline-flex max-w-full items-center gap-1.5 self-start text-left text-xs text-muted transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
-              {address}
+              <bdi ref={addressRef} className="min-w-0 break-all font-mono">{address}</bdi>
+              {copied ? <Check aria-hidden="true" className="size-3 shrink-0 text-mint-ink" /> : <Copy aria-hidden="true" className="size-3 shrink-0" />}
             </button>
           ) : (
-            <span className="min-w-0 break-all font-mono text-base font-semibold text-foreground md:text-sm">{address}</span>
+            <span className="text-sm">{reader}</span>
           )}
-          {time ? <span className="shrink-0 text-xs text-muted">{time}</span> : null}
+          {copyFeedback.selectFallback ? (
+            <span role="status" className="text-xs text-muted">{t('letters.mailbox.card.selectToCopy')}</span>
+          ) : null}
         </div>
-        <span className="text-sm text-muted md:text-xs">{t('contacts.mailFriends.quiet.letter.writtenTo', { partner: to })}</span>
       </div>
 
-      <p
-        className={cn(
-          'rounded-lg bg-field px-3 py-2.5 text-xs leading-relaxed',
-          warning ? 'text-gold-ink' : 'text-muted',
-        )}
-      >
-        {facts}
+      <p data-letter-facts="" className={cn('flex items-start gap-2 text-xs leading-relaxed', warning ? 'text-gold-ink' : 'text-muted')}>
+        <FactsIcon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
+        <span>{facts}</span>
       </p>
+
+      {actions ?? null}
 
       <article
         data-quiet-letter-frame=""
         aria-label={authorLabel}
         className="flex flex-col gap-2 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0"
       >
-        <span className="text-xs text-muted">{authorLabel}</span>
         {cleanSubject ? (
           <h3 className="break-words text-base font-semibold leading-snug text-foreground">
             <bdi>{cleanSubject}</bdi>

@@ -6818,6 +6818,7 @@ def _mail_owner(context) -> None:
     authorize(context, _is_direct_loopback_connection() or _is_trusted_docker_loopback_request(), request.headers)
 
 
+@app.get("/api/mail/letters", include_in_schema=False)
 @app.get("/api/mail/quiet", include_in_schema=False)
 @app.get("/api/mail/quiet/letter", include_in_schema=False)
 @app.post("/api/mail/quiet/hand_over", include_in_schema=False)
@@ -6852,9 +6853,11 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
             path = starlette_request.url.path
             action = path.rsplit("/", 1)[-1]
             query = starlette_request.query_params
-            if fields := {"suggest": {"bot"}, "letter": {"id"}, "stranger": {"id"}, "read": {"id", "bot", "at"}}.get(action):
-                # `at` is the one optional field. Never let a repeated one hide another.
-                if len(query.multi_items()) != len(query) or not fields - {"at"} <= query.keys() <= fields:
+            if fields := {"suggest": {"bot"}, "letter": {"id"}, "stranger": {"id"}, "read": {"id", "bot", "at"},
+                          "letters": {"box", "card", "bot", "before", "like"}}.get(action):
+                # `at`, and all of the list's, are optional. Never let a repeated one hide another.
+                needed = set() if action == "letters" else fields - {"at"}
+                if len(query.multi_items()) != len(query) or not needed <= query.keys() <= fields:
                     raise InstanceAuthorizationError("owner")
             elif query:
                 raise InstanceAuthorizationError("owner")
@@ -6862,13 +6865,13 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                 if await starlette_request.body():
                     raise InstanceAuthorizationError("owner")
                 data = dict(query)
-                if action not in ("suggest", "count", "quiet", "letter", "read", "strangers", "stranger"):
+                if action not in ("suggest", "count", "quiet", "letter", "read", "strangers", "stranger", "letters"):
                     action = "list"
             else:
                 data = await request.load_json()
                 if isinstance(data, dict) and any("session" in k.lower() for k in data):
                     raise InstanceAuthorizationError("owner")
-            if path.startswith(("/api/mail/friends", "/api/mail/quiet", "/api/mail/strangers")):
+            if path.startswith(("/api/mail/friends", "/api/mail/quiet", "/api/mail/strangers", "/api/mail/letters")):
                 from vibe.mail_friends import request_friends
                 result, status = await asyncio.to_thread(request_friends, _projects_engine, context, action, data)
             else:

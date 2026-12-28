@@ -93,20 +93,12 @@ export function useQuietMail(box: QuietBoxKind = 'quiet') {
     [act],
   );
 
-  /** 「不是垃圾」 in the list: everything of this sender that lies there for the same reason. */
+  /** 「不是垃圾」 for a whole sender: everything of his that lies there for the same reason as this letter. */
   const handOverAll = useCallback(
-    async (sender: QuietSender): Promise<QuietActionResult<void>> => {
-      const res = await act(
-        { dedupeKey: `hand_over_all:${sender.newest}`, mark: letterMark(sender.newest), serialize: true },
-        () => defaultQuietMailClient.handOver(sender.newest, true),
-        (prev) => ({
-          ...prev,
-          count: Math.max(0, prev.count - sender.letters),
-          senders: prev.senders.filter((s) => s.id !== sender.id),
-        }),
-      );
-      return res as QuietActionResult<void>;
-    },
+    async (id: string): Promise<QuietActionResult<void>> =>
+      (await act({ dedupeKey: `hand_over_all:${id}`, mark: letterMark(id), serialize: true }, () =>
+        defaultQuietMailClient.handOver(id, true),
+      )) as QuietActionResult<void>,
     [act],
   );
 
