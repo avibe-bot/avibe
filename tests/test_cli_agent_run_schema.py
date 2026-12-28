@@ -1280,13 +1280,11 @@ def test_brief_run_payload_parses_supported_iso_instants(activity_at: str) -> No
 
 
 @pytest.mark.parametrize(("argv", "caller", "line"), [
-    (["--session-id", "sesk8m4q2p7x", "--queue", "--message", "Update docs"], None,
-     "Not sent: this is now `vibe send sesk8m4q2p7x --when next`, with the text on standard input."),
-    (["--bot", "reviewer", "--no-reply", "--callback", "--message-file", "-"], None,
-     "Not sent: this is now `vibe send reviewer --no-reply`, with the text on standard input."),
     (["--bot", "product/50414", "--sync", "--message-file", "/tmp/a b.md"], "sesq7m2x9kf5d",
      "Not sent: this is now `vibe send product/50414 --text-file '/tmp/a b.md'`."),
-    (["--bot", "main", "--message", "The backup is done"], "ses_main",
+    (["--session-id", "sesk8m4q2p7x", "--queue", "--wait-timeout", "5", "--message", "Update docs"], None,
+     "Not sent: this is now `vibe send sesk8m4q2p7x --when next`, with the text on standard input."),
+    (["--bot", "main", "--sync", "--message", "The backup is done"], "ses_main",
      "Not sent: this is now `vibe send ses_main`, with the text on standard input."),
     (["--agent", "worker", "--sync", "--title", "Read\nit", "--message", "x"], "sesq7m2x9kf5d",
      "Not started: --sync is gone. This is now `vibe agent run --agent worker --title 'Read it' --message '…'`. "
@@ -1294,14 +1292,9 @@ def test_brief_run_payload_parses_supported_iso_instants(activity_at: str) -> No
     (["--agent", "worker", "--sync", "--wait-timeout", "0", "--message", "x"], None,
      "Not started: --sync and --wait-timeout are gone. This is now `vibe agent run --agent worker --message '…'`. "
      "Nothing waits for it: `vibe runs show RUN` shows how it went, with the id it prints."),
-    (["--agent", "worker", "--no-callback", "--message-file", "brief.md"], None,
-     "Not started: --no-callback is gone. This is now `vibe agent run --agent worker --message-file brief.md`."),
-    (["--callback-session-id", "sesabc", "--fork-self", "--visible", "--speed", "fast", "--close-after", "--message", "x"], None,
-     "Not started: --callback-session-id is gone. This is now `vibe agent run --fork-self --speed fast --close-after --visible --message '…'`."),
-    (["--agent", "worker", "--queue", "--message", "x"], None,
-     "Not started: --queue is gone. This is now `vibe agent run --agent worker --message '…'`."),
-    (["--agent", "worker", "--no-reply", "--message", "x"], None,
-     "Not started: --no-reply is gone. This is now `vibe agent run --agent worker --message '…'`."),
+    (["--callback-session-id", "sesabc", "--sync", "--fork-self", "--visible", "--speed", "fast", "--close-after", "--message", "x"], None,
+     "Not started: --sync is gone. This is now `vibe agent run --fork-self --speed fast --close-after --visible --message '…'`. "
+     "Nothing waits for it: `vibe runs show RUN` shows how it went, with the id it prints."),
 ])
 def test_a_form_that_is_gone_answers_with_the_command_to_use_now(monkeypatch, capsys, argv, caller, line):
     """Owner, 2026-12-28. Sessions have the old forms in their memory and people in scripts: one line, and nothing half done."""
@@ -1332,3 +1325,24 @@ def test_a_form_that_is_gone_answers_with_the_command_to_use_now(monkeypatch, ca
     answer = asyncio.run(handle_control_request(object(), new_request("agent.run", {**arguments, "message": "x"}).to_payload()))
     assert (answer["execution"], answer["payload"]["code"]) == ("not_executed", "old_form")
     assert answer["payload"]["error"].split("`")[0] == line.split("`")[0]
+
+
+@pytest.mark.parametrize(("argv", "note"), [
+    (["--agent", "worker", "--no-callback", "--message", "x"], "--no-callback does nothing any more: whoever you bring in answers with a letter."),
+    (["--agent", "worker", "--callback", "--callback-session-id", "sesabc", "--message", "x"],
+     "--callback and --callback-session-id do nothing any more: whoever you bring in answers with a letter."),
+    (["--agent", "worker", "--queue", "--no-reply", "--message", "x"], "--queue and --no-reply do nothing any more: whoever you bring in answers with a letter."),
+    (["--bot", "reviewer", "--message", "x"], "Old command, gone from 3.2.17. This is now `vibe send reviewer`, with the text on standard input."),
+    (["--agent", "worker", "--message", "x"], ""),
+])
+def test_an_old_form_that_still_does_its_work_says_what_to_use(monkeypatch, capsys, argv, note):
+    """It goes to the service as it is: one from before an update comes along the same way."""
+    from core.control_requests import result
+    from vibe import internal_client
+
+    asked = []
+    monkeypatch.setattr(internal_client, "control_request_sync", lambda payload, **_: asked.append(payload) or result({"ok": True, "run": {"id": "r1", "number": 7}}))
+    assert cli.cmd_agent_run(_parse_agent_run(argv)) == 0
+    said = capsys.readouterr()
+    assert json.loads(said.out)["run"] == {"id": "r1", "number": 7} and said.err == (note and note + "\n")
+    assert [each["operation"] for each in asked] == ["agent.run"]

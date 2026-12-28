@@ -194,6 +194,7 @@ HARNESS_SOURCE_FIELDS = (
     "failed_message_number",
     "failed_message_target",
     "failed_message_words",
+    "old_command",
 )
 #: ``source_actor`` of a failure notice: ``<run>:notice:<status>`` (``core.scheduled_tasks``).
 _NOTICE_ACTOR_MARKER = ":notice:"
