@@ -338,4 +338,249 @@ describe('usePartnerTopics', () => {
       window.removeEventListener(EXPERIMENTS_CHANGED_EVENT, onExperimentsChanged);
     }
   });
+
+  it('replays rename, archive, and answer events arriving during deferred refresh and loadMore without overwriting them', async () => {
+    const t1 = makeRow('top2222222222', 'main', 'Alpha', '2026-12-28T03:00:00Z');
+    const t2 = makeRow('top3333333333', 'main', 'Beta', '2026-12-28T02:00:00Z');
+    const t3 = makeRow('top4444444444', 'main', 'Gamma', '2026-12-28T01:00:00Z');
+    const t4 = makeRow('top5555555555', 'main', 'Delta', '2026-12-28T00:30:00Z');
+    const t5 = makeRow('top6666666666', 'main', 'Epsilon', '2026-12-28T00:15:00Z');
+
+    let handlers: WorkbenchEventHandlers | null = null;
+    const deferredRefresh = deferred<PartnerTopicsPageAnswer>();
+    const deferredMore = deferred<PartnerTopicsPageAnswer>();
+    let page1Calls = 0;
+    const readPartnerTopicsPage = vi.fn(
+      async ({ cursor }: { partner: string; cursor?: string | null; limit?: number }): Promise<PartnerTopicsPageAnswer> => {
+        if (cursor) return deferredMore.promise;
+        page1Calls += 1;
+        if (page1Calls === 1) return { rows: [t1, t2, t3], next: 'cur_2', total: 5 };
+        if (page1Calls === 2) return deferredRefresh.promise;
+        return { rows: [t2, t3, t5], next: null, total: 3 };
+      },
+    );
+    const api = {
+      readPartnerTopicsPage,
+      connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
+        handlers = h;
+        return () => undefined;
+      }),
+    } as unknown as ApiContextType;
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <InstanceAuthorizationContext.Provider
+        value={{
+          remote: false,
+          instanceKind: 'personal',
+          instanceRole: 'owner',
+          capabilities: OWNER_INSTANCE_CAPABILITIES,
+          topicList: true,
+        }}
+      >
+        <ApiContext.Provider value={api}>{children}</ApiContext.Provider>
+      </InstanceAuthorizationContext.Provider>
+    );
+
+    const { result } = renderHook(() => usePartnerTopics('main'), { wrapper });
+    await waitFor(() => expect(result.current?.rows.map((r) => r.id)).toEqual(['top2222222222', 'top3333333333', 'top4444444444']));
+
+    // Trigger a reconnect refresh (in-flight snapshot from BEFORE the events below).
+    act(() => handlers?.onConnected?.());
+    await waitFor(() => expect(readPartnerTopicsPage).toHaveBeenCalledTimes(2));
+
+    // While the refresh is pending: archive t1 and rename t2.
+    act(() => {
+      handlers?.onSessionActivity?.({
+        session_id: 'top2222222222',
+        scope_id: null,
+        event: 'archived',
+        project_id: null,
+        partner: 'main',
+      });
+      handlers?.onSessionActivity?.({
+        session_id: 'top3333333333',
+        scope_id: null,
+        event: 'updated',
+        title: 'Beta live rename',
+        project_id: null,
+        partner: 'main',
+      });
+    });
+
+    // Stale refresh resolves with pre-event [t1, t2, t3]: t1 must NOT resurrect and t2 keeps its new title.
+    await act(async () => {
+      deferredRefresh.resolve({ rows: [t1, t2, t3], next: 'cur_2', total: 5 });
+    });
+    expect(result.current?.rows.map((r) => r.id)).toEqual(['top3333333333', 'top4444444444']);
+    expect(result.current?.rows[0].title).toBe('Beta live rename');
+
+    // Start loadMore; while page 2 is pending, archive UNHELD t4 before page 2 resolves.
+    act(() => result.current?.onLoadMore());
+    await waitFor(() => expect(readPartnerTopicsPage).toHaveBeenCalledWith({ partner: 'main', cursor: 'cur_2', limit: 3 }));
+    act(() => {
+      handlers?.onSessionActivity?.({
+        session_id: 'top5555555555',
+        scope_id: null,
+        event: 'archived',
+        project_id: null,
+        partner: 'main',
+      });
+    });
+    await act(async () => {
+      deferredMore.resolve({ rows: [t4, t5], next: null, total: 5 });
+    });
+    expect(result.current?.rows.map((r) => r.id)).toEqual(['top3333333333', 'top4444444444', 'top6666666666']);
+  });
+
+  it('drops every cached partner immediately on authorization change, invalidates in-flight reads, and never shows old rows on a failing re-read', async () => {
+    const m1 = makeRow('top2222222222', 'main', 'Secret main topic', '2026-12-28T03:00:00Z');
+    const r1 = makeRow('top3333333333', 'research', 'Secret research topic', '2026-12-28T02:00:00Z');
+    const staleResearch = deferred<PartnerTopicsPageAnswer>();
+
+    let handlers: WorkbenchEventHandlers | null = null;
+    let calls = 0;
+    const readPartnerTopicsPage = vi.fn(async ({ partner }: { partner: string }): Promise<PartnerTopicsPageAnswer> => {
+      calls += 1;
+      if (calls === 1 && partner === 'main') return { rows: [m1], next: null, total: 1 };
+      if (calls === 2 && partner === 'research') return { rows: [r1], next: null, total: 1 };
+      if (calls === 3 && partner === 'research') return staleResearch.promise;
+      throw new Error('forbidden or offline after auth change');
+    });
+    const api = {
+      readPartnerTopicsPage,
+      connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
+        handlers = h;
+        return () => undefined;
+      }),
+    } as unknown as ApiContextType;
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <InstanceAuthorizationContext.Provider
+        value={{
+          remote: false,
+          instanceKind: 'personal',
+          instanceRole: 'owner',
+          capabilities: OWNER_INSTANCE_CAPABILITIES,
+          topicList: true,
+        }}
+      >
+        <ApiContext.Provider value={api}>{children}</ApiContext.Provider>
+      </InstanceAuthorizationContext.Provider>
+    );
+
+    const { result, rerender } = renderHook(({ handle }: { handle: string | null }) => usePartnerTopics(handle), {
+      initialProps: { handle: 'main' as string | null },
+      wrapper,
+    });
+    await waitFor(() => expect(result.current?.rows.map((r) => r.id)).toEqual(['top2222222222']));
+
+    rerender({ handle: 'research' });
+    await waitFor(() => expect(result.current?.rows.map((r) => r.id)).toEqual(['top3333333333']));
+
+    // Start an in-flight read on `research` right before permissions narrow.
+    act(() => handlers?.onConnected?.());
+    await waitFor(() => expect(readPartnerTopicsPage).toHaveBeenCalledTimes(3));
+
+    // Authorization changes -> both `research` and cached `main` drop immediately; re-read fails.
+    act(() => handlers?.onAuthorizationChanged?.({}));
+    expect(result.current?.rows).toEqual([]);
+    await waitFor(() => expect(result.current?.error).toBe(true));
+
+    // Even if the pre-auth-change read resolves later, it must NOT resurrect old rows.
+    await act(async () => {
+      staleResearch.resolve({ rows: [r1], next: null, total: 1 });
+    });
+    expect(result.current?.rows).toEqual([]);
+
+    // Switching back to previously visited `main` also has zero cached old rows.
+    rerender({ handle: 'main' });
+    expect(result.current?.rows).toEqual([]);
+    await waitFor(() => expect(result.current?.error).toBe(true));
+    expect(result.current?.rows).toEqual([]);
+  });
+
+  it('refreshes on moved topic without partner field, keeps known-empty cards error-free on refresh failure, and preserves loadMore when overtaken by refresh', async () => {
+    const t1 = makeRow('top2222222222', 'main', 'One', '2026-12-28T03:00:00Z');
+    const t2 = makeRow('top3333333333', 'main', 'Two', '2026-12-28T02:00:00Z');
+    const t3 = makeRow('top4444444444', 'main', 'Three', '2026-12-28T01:00:00Z');
+    const t4 = makeRow('top5555555555', 'main', 'Four', '2026-12-28T00:30:00Z');
+
+    let handlers: WorkbenchEventHandlers | null = null;
+    const deferredMore = deferred<PartnerTopicsPageAnswer>();
+    let call = 0;
+    const readPartnerTopicsPage = vi.fn(
+      async ({ partner, cursor, limit }: { partner: string; cursor?: string | null; limit?: number }): Promise<PartnerTopicsPageAnswer> => {
+        call += 1;
+        if (partner === 'empty_bot') {
+          if (call === 1) return { rows: [], next: null };
+          throw new Error('flaky reconnect');
+        }
+        if (cursor) return deferredMore.promise;
+        if (limit && limit >= 6) return { rows: [t1, t2, t3, t4], next: null, total: 4 };
+        return { rows: [t1, t2, t3], next: 'cur_2', total: 4 };
+      },
+    );
+    const api = {
+      readPartnerTopicsPage,
+      connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
+        handlers = h;
+        return () => undefined;
+      }),
+    } as unknown as ApiContextType;
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <InstanceAuthorizationContext.Provider
+        value={{
+          remote: false,
+          instanceKind: 'personal',
+          instanceRole: 'owner',
+          capabilities: OWNER_INSTANCE_CAPABILITIES,
+          topicList: true,
+        }}
+      >
+        <ApiContext.Provider value={api}>{children}</ApiContext.Provider>
+      </InstanceAuthorizationContext.Provider>
+    );
+
+    // 1. Known-empty partner stays error-free when a later background refresh fails.
+    const { result, rerender } = renderHook(({ handle }: { handle: string | null }) => usePartnerTopics(handle), {
+      initialProps: { handle: 'empty_bot' as string | null },
+      wrapper,
+    });
+    await waitFor(() => expect(readPartnerTopicsPage).toHaveBeenCalledTimes(1));
+    expect(result.current?.rows).toEqual([]);
+    expect(result.current?.error).toBe(false);
+
+    act(() => handlers?.onConnected?.());
+    await waitFor(() => expect(readPartnerTopicsPage).toHaveBeenCalledTimes(2));
+    expect(result.current?.error).toBe(false);
+
+    // 2. Switch to `main`: server's `moved` payload (no `partner` field) into a readable Project triggers refresh.
+    rerender({ handle: 'main' });
+    await waitFor(() => expect(result.current?.rows).toHaveLength(3));
+    const beforeMoved = readPartnerTopicsPage.mock.calls.length;
+    act(() => {
+      handlers?.onSessionActivity?.({
+        session_id: 'top9999999999',
+        scope_id: 'avibe::project::proj_shared',
+        event: 'moved',
+        project_id: 'proj_shared',
+        previous_project_id: 'proj_private',
+      });
+    });
+    await waitFor(() => expect(readPartnerTopicsPage.mock.calls.length).toBeGreaterThan(beforeMoved));
+
+    // 3. Refresh overtaking an in-flight loadMore asks for held + 3 (limit=6) so the click is not swallowed.
+    act(() => result.current?.onLoadMore());
+    await waitFor(() => expect(result.current?.loadingMore).toBe(true));
+    act(() => handlers?.onConnected?.());
+    await waitFor(() => expect(readPartnerTopicsPage).toHaveBeenLastCalledWith({ partner: 'main', limit: 6 }));
+    await waitFor(() => expect(result.current?.rows.map((r) => r.id)).toEqual([
+      'top2222222222',
+      'top3333333333',
+      'top4444444444',
+      'top5555555555',
+    ]));
+    expect(result.current?.loadingMore).toBe(false);
+  });
 });

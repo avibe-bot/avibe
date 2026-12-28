@@ -288,7 +288,14 @@ export function PartnerCardView({
             className="flex items-center justify-between gap-3 rounded-xl border border-dashed border-border-strong px-4 py-3 text-sm leading-relaxed text-muted"
           >
             {t('waits.loadErrorInitial')}
-            <Button type="button" variant="ghost" size="xs" className="shrink-0 text-foreground" onClick={topics.onRetry}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              disabled={topics.retrying}
+              className="shrink-0 text-foreground"
+              onClick={topics.onRetry}
+            >
               {t('common.retry')}
             </Button>
           </div>

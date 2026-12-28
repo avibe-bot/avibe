@@ -237,16 +237,28 @@ describe('ContactsPage partner topics section', () => {
     expect(screen.getByTestId('location-probe').textContent).toBe('/chat/top2222222222');
   });
 
-  it('shows 暂时读不到列表。 with 重试 on initial failure and recovers on retry', async () => {
+  it('shows 暂时读不到列表。 with 重试 on initial failure, keeps the section mounted while retrying, and recovers', async () => {
+    let resolveRetry!: (value: PartnerTopicsPageAnswer) => void;
+    const retryPromise = new Promise<PartnerTopicsPageAnswer>((resolve) => {
+      resolveRetry = resolve;
+    });
     const read = vi
       .fn<() => Promise<PartnerTopicsPageAnswer>>()
       .mockRejectedValueOnce(new Error('offline'))
-      .mockResolvedValueOnce({ rows: [makeTopic('top2222222222', '恢复后的话题', '已恢复', 1)], next: null, total: 1 });
+      .mockImplementationOnce(() => retryPromise);
 
     mountContacts({ readPartnerTopicsPage: read });
 
     expect(await screen.findByText('暂时读不到列表。')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    const retryButton = screen.getByRole('button', { name: '重试' }) as HTMLButtonElement;
+    fireEvent.click(retryButton);
+    // Section stays mounted (no layout jump / focus loss) with button disabled while retrying.
+    expect(screen.getByText('暂时读不到列表。')).toBeTruthy();
+    expect(retryButton.disabled).toBe(true);
+
+    await act(async () => {
+      resolveRetry({ rows: [makeTopic('top2222222222', '恢复后的话题', '已恢复', 1)], next: null, total: 1 });
+    });
     expect(await screen.findByText('恢复后的话题')).toBeTruthy();
   });
 

@@ -8,7 +8,7 @@ import { sessionActivityInboxAction } from '@/lib/inboxActivity';
 import { isPartnerTopicId } from '@/lib/partnerTopicId';
 
 import { applyTopicRowAnswer, compareTimes } from './state';
-import type { TopicRowData } from './types';
+import type { TopicRowData, TopicSentence } from './types';
 import { useTopicListEnabled } from './useTopicListEnabled';
 import { useTopicUnread } from './useTopicUnread';
 import type { TopicWireRow } from './wire';
@@ -43,6 +43,8 @@ export interface PartnerTopicsState {
   hasMore: boolean;
   loadingMore: boolean;
   error: boolean;
+  /** True while an explicit retry after an initial load failure is in flight. */
+  retrying?: boolean;
   onLoadMore: () => void;
   onRetry: () => void;
 }
@@ -53,6 +55,7 @@ type PartnerTopicsEntry = {
   loaded: boolean;
   loadingMore: boolean;
   error: boolean;
+  retrying: boolean;
 };
 
 const EMPTY_ENTRY: PartnerTopicsEntry = {
@@ -61,7 +64,31 @@ const EMPTY_ENTRY: PartnerTopicsEntry = {
   loaded: false,
   loadingMore: false,
   error: false,
+  retrying: false,
 };
+
+type LiveOp =
+  | { seq: number; kind: 'drop'; id: string }
+  | { seq: number; kind: 'rename'; id: string; title: string | null }
+  | { seq: number; kind: 'answer'; id: string; sentence?: TopicSentence | null; sortedAt?: string };
+
+/** Replay live events that landed while a read was in flight onto that read's answer rows. */
+function applyLiveOps(rows: readonly TopicWireRow[], ops: readonly LiveOp[], afterSeq: number): TopicWireRow[] {
+  let next = [...rows];
+  for (const op of ops) {
+    if (op.seq <= afterSeq) continue;
+    if (op.kind === 'drop') {
+      next = next.filter((row) => row.id !== op.id);
+    } else if (op.kind === 'rename') {
+      next = next.map((row) => (row.id === op.id ? { ...row, title: op.title } : row));
+    } else {
+      next = next.map((row) =>
+        row.id === op.id ? applyTopicRowAnswer(row, { sentence: op.sentence, sortedAt: op.sortedAt }) : row,
+      );
+    }
+  }
+  return next.sort(comparePartnerTopicRows);
+}
 
 function mergePartnerRows(existing: readonly TopicWireRow[], incoming: readonly TopicWireRow[]): TopicWireRow[] {
   const byId = new Map<string, TopicWireRow>();
@@ -101,8 +128,16 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
   const mountedRef = useRef(true);
   const entriesRef = useRef(entries);
   const activeHandleRef = useRef<string | null>(topicsEnabled && !refused ? handle : null);
+  // Monotonic generation counter + fence: never reset to 0 so an old in-flight answer can never
+  // match a newly allocated generation after an invalidation (auth change or switch toggle).
+  const nextGenRef = useRef(0);
+  const minValidGenRef = useRef(0);
   const genByHandleRef = useRef<Map<string, number>>(new Map());
   const loadingMoreRef = useRef<Set<string>>(new Set());
+  // Sequence clock & overlay buffer for live events that arrive while a read is in flight.
+  const seqRef = useRef(0);
+  const inFlightCountRef = useRef(0);
+  const liveOpsRef = useRef<LiveOp[]>([]);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dirtyWhenHiddenRef = useRef(false);
 
@@ -127,18 +162,29 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
     };
   }, []);
 
-  // When the topic-list switch goes off, discard kept rows and any prior 409 refusal asynchronously
-  // so turning it back on later starts fresh.
-  useEffect(() => {
-    if (topicsEnabled) return undefined;
-    let cancelled = false;
+  const invalidateAll = useCallback(() => {
+    const fence = ++nextGenRef.current;
+    minValidGenRef.current = fence;
     genByHandleRef.current.clear();
     loadingMoreRef.current.clear();
+    liveOpsRef.current = [];
     dirtyWhenHiddenRef.current = false;
     if (refreshTimerRef.current !== null) {
       clearTimeout(refreshTimerRef.current);
       refreshTimerRef.current = null;
     }
+  }, []);
+
+  const isGenCurrent = useCallback((target: string, gen: number): boolean => (
+    mountedRef.current && gen > minValidGenRef.current && genByHandleRef.current.get(target) === gen
+  ), []);
+
+  // When the topic-list switch goes off, invalidate in-flight reads and discard kept rows/refusal
+  // asynchronously so turning it back on later starts fresh.
+  useEffect(() => {
+    if (topicsEnabled) return undefined;
+    let cancelled = false;
+    invalidateAll();
     queueMicrotask(() => {
       if (cancelled || !mountedRef.current) return;
       setRefused(false);
@@ -147,46 +193,50 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
     return () => {
       cancelled = true;
     };
-  }, [topicsEnabled]);
+  }, [invalidateAll, topicsEnabled]);
 
   const handleDisabled = useCallback(() => {
-    genByHandleRef.current.clear();
-    loadingMoreRef.current.clear();
-    dirtyWhenHiddenRef.current = false;
-    if (refreshTimerRef.current !== null) {
-      clearTimeout(refreshTimerRef.current);
-      refreshTimerRef.current = null;
-    }
+    invalidateAll();
     announceExperimentsChanged();
     if (!mountedRef.current) return;
     setRefused(true);
     setEntries({});
-  }, []);
+  }, [invalidateAll]);
+
+  const scheduleRefreshRef = useRef<(target: string) => void>(() => undefined);
 
   const readPage = useCallback(
-    async (target: string, options?: { preserveWindow?: boolean; clearError?: boolean }) => {
+    async (target: string, options?: { preserveWindow?: boolean; retry?: boolean }) => {
       if (!target || !topicsEnabled) return;
       const existing = entriesRef.current[target];
-      const limit =
-        options?.preserveWindow && existing && existing.rows.length > PARTNER_TOPICS_PAGE_SIZE
-          ? Math.min(existing.rows.length, MAX_REFRESH_LIMIT)
+      const wasLoadingMore = loadingMoreRef.current.has(target);
+      const baseLen =
+        options?.preserveWindow && existing
+          ? Math.max(existing.rows.length, PARTNER_TOPICS_PAGE_SIZE)
           : PARTNER_TOPICS_PAGE_SIZE;
-      const gen = (genByHandleRef.current.get(target) ?? 0) + 1;
+      const wanted = wasLoadingMore ? baseLen + PARTNER_TOPICS_PAGE_SIZE : baseLen;
+      const limit = Math.min(wanted, MAX_REFRESH_LIMIT);
+
+      const gen = ++nextGenRef.current;
       genByHandleRef.current.set(target, gen);
       loadingMoreRef.current.delete(target);
 
-      if (options?.clearError) {
+      const readSeq = ++seqRef.current;
+      inFlightCountRef.current += 1;
+
+      if (options?.retry) {
         setEntries((prev) => {
-          const cur = prev[target];
-          if (!cur || !cur.error) return prev;
-          return { ...prev, [target]: { ...cur, error: false } };
+          const cur = prev[target] ?? EMPTY_ENTRY;
+          if (cur.retrying) return prev;
+          return { ...prev, [target]: { ...cur, retrying: true } };
         });
       }
 
       try {
         const answer = await api.readPartnerTopicsPage({ partner: target, limit });
-        if (!mountedRef.current || genByHandleRef.current.get(target) !== gen) return;
-        const rows = [...answer.rows].sort(comparePartnerTopicRows);
+        if (!isGenCurrent(target, gen)) return;
+        const rows = applyLiveOps(answer.rows, liveOpsRef.current, readSeq);
+        const droppedDuringRead = rows.length < answer.rows.length;
         setEntries((prev) => ({
           ...prev,
           [target]: {
@@ -195,29 +245,38 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
             loaded: true,
             loadingMore: false,
             error: false,
+            retrying: false,
           },
         }));
+        if (droppedDuringRead && answer.next !== null && rows.length < PARTNER_TOPICS_PAGE_SIZE) {
+          scheduleRefreshRef.current(target);
+        }
       } catch (error) {
-        if (!mountedRef.current || genByHandleRef.current.get(target) !== gen) return;
+        if (!isGenCurrent(target, gen)) return;
         if (isTopicListDisabledError(error)) {
           handleDisabled();
           return;
         }
         setEntries((prev) => {
           const cur = prev[target] ?? EMPTY_ENTRY;
-          // Keep rows that are already shown; surface error cleanly when none are loaded.
+          // Surface the empty-section load error only before this partner has ever loaded;
+          // keep already-known state (including known-empty) untouched on a flaky background refresh.
           return {
             ...prev,
             [target]: {
               ...cur,
               loadingMore: false,
-              error: true,
+              retrying: false,
+              error: !cur.loaded,
             },
           };
         });
+      } finally {
+        inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
+        if (inFlightCountRef.current === 0) liveOpsRef.current = [];
       }
     },
-    [api, handleDisabled, topicsEnabled],
+    [api, handleDisabled, isGenCurrent, topicsEnabled],
   );
 
   const scheduleRefresh = useCallback(
@@ -241,6 +300,10 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
     },
     [readPage],
   );
+
+  useEffect(() => {
+    scheduleRefreshRef.current = scheduleRefresh;
+  }, [scheduleRefresh]);
 
   // Initial read when a partner opens, and quiet window-preserving refresh on revisit.
   useEffect(() => {
@@ -268,6 +331,18 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
   useEffect(() => {
     if (!shouldSubscribe) return undefined;
 
+    const recordOp = (
+      op:
+        | { kind: 'drop'; id: string }
+        | { kind: 'rename'; id: string; title: string | null }
+        | { kind: 'answer'; id: string; sentence?: TopicSentence | null; sortedAt?: string },
+    ) => {
+      const seq = ++seqRef.current;
+      if (inFlightCountRef.current > 0) {
+        liveOpsRef.current.push({ ...op, seq });
+      }
+    };
+
     const patchHeldRow = (
       sessionId: string,
       updater: (row: TopicWireRow) => TopicWireRow,
@@ -291,15 +366,13 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
       });
     };
 
-    const dropHeldRow = (sessionId: string): { droppedFromActive: boolean; needsRefill: boolean } => {
-      let droppedFromActive = false;
+    const dropHeldRow = (sessionId: string): boolean => {
       let needsRefill = false;
       const current = activeHandleRef.current;
       const prevEntries = entriesRef.current;
       for (const [key, entry] of Object.entries(prevEntries)) {
         if (!entry.rows.some((row) => row.id === sessionId)) continue;
         if (key === current) {
-          droppedFromActive = true;
           needsRefill = entry.next !== null && entry.rows.length - 1 < PARTNER_TOPICS_PAGE_SIZE;
         }
       }
@@ -315,7 +388,7 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
         }
         return nextEntries ?? prev;
       });
-      return { droppedFromActive, needsRefill };
+      return needsRefill;
     };
 
     const isHeldInActive = (sessionId: string): boolean => {
@@ -323,6 +396,9 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
       if (!current) return false;
       return entriesRef.current[current]?.rows.some((row) => row.id === sessionId) ?? false;
     };
+
+    const matchesPartnerOrTopicId = (partner: string | null | undefined, sessionId: string, current: string): boolean =>
+      partner === current || (partner === undefined && isPartnerTopicId(sessionId));
 
     const disconnect = api.connectWorkbenchEvents({
       onConnected: () => {
@@ -334,8 +410,17 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
         if (current) scheduleRefresh(current);
       },
       onAuthorizationChanged: () => {
+        // Permissions may have narrowed: invalidate in-flight reads and drop all cached rows across
+        // every visited partner immediately so unreadable titles/sentences never remain visible.
+        invalidateAll();
+        setEntries((prev) => (Object.keys(prev).length === 0 ? prev : {}));
         const current = activeHandleRef.current;
-        if (current) scheduleRefresh(current);
+        if (!current) return;
+        if (isPageHidden()) {
+          dirtyWhenHiddenRef.current = true;
+        } else {
+          void readPage(current);
+        }
       },
       onBotsChanged: ({ handle: changed }) => {
         const current = activeHandleRef.current;
@@ -348,38 +433,42 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
 
         if (data.event === 'moved') {
           if (!listed) {
-            const { needsRefill } = dropHeldRow(id);
+            recordOp({ kind: 'drop', id });
+            const needsRefill = dropHeldRow(id);
             if (needsRefill && current) scheduleRefresh(current);
             return;
           }
-          if (current && data.partner === current && !isHeldInActive(id)) {
+          if (current && !isHeldInActive(id) && matchesPartnerOrTopicId(data.partner, id, current)) {
             scheduleRefresh(current);
           }
           return;
         }
 
         if (sessionActivityInboxAction(data) === 'drop') {
-          const { needsRefill } = dropHeldRow(id);
+          recordOp({ kind: 'drop', id });
+          const needsRefill = dropHeldRow(id);
           if (needsRefill && current) scheduleRefresh(current);
           return;
         }
 
         if (data.event === 'updated') {
           if (Object.prototype.hasOwnProperty.call(data, 'title')) {
-            patchHeldRow(id, (row) => (row.title === (data.title ?? null) ? row : { ...row, title: data.title ?? null }));
+            const title = data.title ?? null;
+            recordOp({ kind: 'rename', id, title });
+            patchHeldRow(id, (row) => (row.title === title ? row : { ...row, title }));
           }
           return;
         }
 
         if (data.event === 'created' || data.event === 'restored') {
-          if (!current) return;
-          if (data.partner === current || (data.partner === undefined && isPartnerTopicId(id))) {
+          if (current && matchesPartnerOrTopicId(data.partner, id, current)) {
             scheduleRefresh(current);
           }
           return;
         }
 
         if (!listed || data.sorted_at === undefined) return;
+        recordOp({ kind: 'answer', id, sentence: data.sentence, sortedAt: data.sorted_at });
         const held = isHeldInActive(id);
         patchHeldRow(
           id,
@@ -394,6 +483,7 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
         if (row.sorted_at === undefined) return;
         const id = row.session_id;
         const current = activeHandleRef.current;
+        recordOp({ kind: 'answer', id, sentence: row.sentence, sortedAt: row.sorted_at });
         const held = isHeldInActive(id);
         patchHeldRow(
           id,
@@ -421,7 +511,7 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
       disconnect();
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [api, readPage, scheduleRefresh, shouldSubscribe]);
+  }, [api, invalidateAll, readPage, scheduleRefresh, shouldSubscribe]);
 
   const onLoadMore = useCallback(() => {
     const target = activeHandleRef.current;
@@ -431,6 +521,8 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
 
     const cursor = entry.next;
     const mineGen = genByHandleRef.current.get(target) ?? 0;
+    const readSeq = ++seqRef.current;
+    inFlightCountRef.current += 1;
     loadingMoreRef.current.add(target);
     setEntries((prev) => {
       const cur = prev[target];
@@ -446,7 +538,8 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
           limit: PARTNER_TOPICS_PAGE_SIZE,
         });
         loadingMoreRef.current.delete(target);
-        if (!mountedRef.current || (genByHandleRef.current.get(target) ?? 0) !== mineGen) return;
+        if (!isGenCurrent(target, mineGen)) return;
+        const incoming = applyLiveOps(answer.rows, liveOpsRef.current, readSeq);
         setEntries((prev) => {
           const cur = prev[target];
           if (!cur) return prev;
@@ -454,17 +547,18 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
             ...prev,
             [target]: {
               ...cur,
-              rows: mergePartnerRows(cur.rows, answer.rows),
+              rows: mergePartnerRows(cur.rows, incoming),
               next: answer.next,
               loaded: true,
               loadingMore: false,
               error: false,
+              retrying: false,
             },
           };
         });
       } catch (error) {
         loadingMoreRef.current.delete(target);
-        if (!mountedRef.current || (genByHandleRef.current.get(target) ?? 0) !== mineGen) return;
+        if (!isGenCurrent(target, mineGen)) return;
         if (isTopicListDisabledError(error)) {
           handleDisabled();
           return;
@@ -474,14 +568,18 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
           if (!cur) return prev;
           return { ...prev, [target]: { ...cur, loadingMore: false } };
         });
+      } finally {
+        inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
+        if (inFlightCountRef.current === 0) liveOpsRef.current = [];
       }
     })();
-  }, [api, handleDisabled]);
+  }, [api, handleDisabled, isGenCurrent]);
 
   const onRetry = useCallback(() => {
     const target = activeHandleRef.current;
     if (!target) return;
-    void readPage(target, { clearError: true });
+    if (entriesRef.current[target]?.retrying) return;
+    void readPage(target, { retry: true });
   }, [readPage]);
 
   const activeEntry = activeHandle ? (entries[activeHandle] ?? EMPTY_ENTRY) : null;
@@ -514,6 +612,7 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
       hasMore: activeEntry.next !== null,
       loadingMore: activeEntry.loadingMore,
       error: activeEntry.error,
+      retrying: activeEntry.retrying,
       onLoadMore,
       onRetry,
     };

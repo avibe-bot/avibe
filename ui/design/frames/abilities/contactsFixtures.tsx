@@ -134,7 +134,29 @@ export function BookScene({ mode }: { mode: 'book' | 'first-day' | 'rows' }) {
   );
 }
 
-export function PartnerCardScene({ failed = false }: { failed?: boolean }) {
+function samplePartnerTopics(handle: string, pick: <T,>(zh: T, en: T) => T) {
+  return {
+    rows: [
+      partnerTopic(handle, 'top0000000001', pick('3.3 的发版清单', 'Release list for 3.3'), pick('校验值对过了，四个平台都一致。', 'Checksums match on all four platforms.'), 12 * 60_000),
+      partnerTopic(handle, 'top0000000002', pick('Windows 安装包的签名', 'Signing the Windows installer'), pick('证书下周到期，先续上。', 'The certificate expires next week, renew it first.'), 3 * HOUR_MS, true),
+      partnerTopic(handle, 'top0000000003', pick('回滚演练', 'Rollback drill'), null, 2 * DAY_MS),
+    ],
+    unreadOf: (id: string) => (id === 'top0000000001' ? 2 : 0),
+    hasMore: true,
+    loadingMore: false,
+    error: false,
+    onLoadMore: () => undefined,
+    onRetry: () => undefined,
+  };
+}
+
+export function PartnerCardScene({
+  failed = false,
+  topicsError = false,
+}: {
+  failed?: boolean;
+  topicsError?: boolean;
+}) {
   const { t, pick, release, security } = useCast();
   const subject = failed
     ? {
@@ -183,19 +205,17 @@ export function PartnerCardScene({ failed = false }: { failed?: boolean }) {
           topics={
             failed
               ? null
-              : {
-                  rows: [
-                    partnerTopic(subject.handle, 'top0000000001', pick('3.3 的发版清单', 'Release list for 3.3'), pick('校验值对过了，四个平台都一致。', 'Checksums match on all four platforms.'), 12 * 60_000),
-                    partnerTopic(subject.handle, 'top0000000002', pick('Windows 安装包的签名', 'Signing the Windows installer'), pick('证书下周到期，先续上。', 'The certificate expires next week, renew it first.'), 3 * HOUR_MS, true),
-                    partnerTopic(subject.handle, 'top0000000003', pick('回滚演练', 'Rollback drill'), null, 2 * DAY_MS),
-                  ],
-                  unreadOf: (id) => (id === 'top0000000001' ? 2 : 0),
-                  hasMore: true,
-                  loadingMore: false,
-                  error: false,
-                  onLoadMore: () => undefined,
-                  onRetry: () => undefined,
-                }
+              : topicsError
+                ? {
+                    rows: [],
+                    unreadOf: () => 0,
+                    hasMore: false,
+                    loadingMore: false,
+                    error: true,
+                    onLoadMore: () => undefined,
+                    onRetry: () => undefined,
+                  }
+                : samplePartnerTopics(subject.handle, pick)
           }
         />
       }
@@ -204,7 +224,7 @@ export function PartnerCardScene({ failed = false }: { failed?: boolean }) {
 }
 
 export function DesktopContactsScene({ opened = true }: { opened?: boolean }) {
-  const { t, main, release, security, pm } = useCast();
+  const { t, pick, main, release, security, pm } = useCast();
   const partners = [main, release, security, pm];
   const counts: HarnessWaitsCounts = { waiting: 274, problem: 2 };
   const card: BotCard = {
@@ -238,7 +258,15 @@ export function DesktopContactsScene({ opened = true }: { opened?: boolean }) {
           waitsRow={resolveWaitsRowSummary(counts, true, t)}
           selectedHandle={opened ? release.handle : null}
           detailOpen={opened}
-          detail={opened ? <PartnerCardView model={model} /> : null}
+          detail={
+            opened ? (
+              <PartnerCardView
+                model={model}
+                newTopicHref="/chat"
+                topics={samplePartnerTopics(release.handle, pick)}
+              />
+            ) : null
+          }
         />
       }
     />
