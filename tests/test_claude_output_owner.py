@@ -49,6 +49,7 @@ def _context(target, number):
         ([POST, HUMAN], None),
         ([POST, OTHER], None),
         ([HUMAN, HUMAN], None),
+        ([HUMAN, POST], "matched"),
         ([HUMAN, POST], "activity"),
         ([POST, HUMAN], "activity"),
         ([OTHER, POST], "activity"),
@@ -59,11 +60,12 @@ def _context(target, number):
     ],
 )
 async def test_output_owner(turns, late, tmp_path):
-    agent, _ = _build_agent()
+    agent, service = _build_agent()
     del agent._adopt_pending_turn_token  # Exercise the real receiver's adoption.
     agent._get_formatter = lambda _: _ToolcallFormatter()
     sent = []
     uploads = []
+    cleanups = []
     attachment = tmp_path / "answer.txt"
     if late == "file":
         attachment.write_text("details")
@@ -74,6 +76,8 @@ async def test_output_owner(turns, late, tmp_path):
             return "file-id"
 
         async def send_message(self, context, text, **kwargs):
+            if context.platform_specific.get("close_after"):
+                cleanups.append(context.platform_specific.get("_close_after_backend_cleanup"))
             sent.append((text, (context.channel_id, context.thread_id, context.user_id), context.message_id))
             return await super().send_message(context, text, **kwargs)
 
@@ -88,6 +92,11 @@ async def test_output_owner(turns, late, tmp_path):
         for i, context in enumerate(contexts):
             request = AgentRequest(context, "ask", "ask", "/work", "session", key, "discord::C")
             agent._pending_requests.setdefault(key, []).append(request)
+            if late == "matched" and i == 1:
+                context.platform_specific["close_after"] = True
+                yield AssistantMessage(_agent("tool", "check"))
+                yield TaskStartedMessage("build", tool_use_id="tool")
+                yield TaskNotificationMessage("build", "done")
             if late == "activity" and i == 0:
                 yield AssistantMessage(_agent("tool", "check"))
                 yield TaskStartedMessage("background", tool_use_id="tool")
@@ -122,4 +131,7 @@ async def test_output_owner(turns, late, tmp_path):
     if late == "file":
         expected[-1] = ("answer 1\ndetails", HUMAN, "1")
         assert uploads == [(str(attachment), "thread", "1")]
+    if late == "matched":
+        assert len(cleanups) == 1 and cleanups[0].is_set()
+        assert not service.activities.has_completed_output("claude", key)
     assert sent == expected

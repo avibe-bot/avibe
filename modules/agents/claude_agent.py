@@ -5269,8 +5269,6 @@ class ClaudeAgent(BaseAgent):
         )
         # A completed phase is a reply like any other: a ``result`` that does not end
         # the Turn (docs/plans/reply-and-turn-end.md).
-        if activity is not None:
-            context = self._output_context(context, activities)
         receipt = await emit_output(self.controller, context, Reply(emitted_text, output=output))
         if activity is None:
             return
@@ -5787,7 +5785,10 @@ class ClaudeAgent(BaseAgent):
     ) -> None:
         """Apply the Activity's explicit visible-or-silent output policy."""
 
-        context = self._output_context(context, activities=activities or self._request_activities(request) or [activity])
+        # An attached batch already has its matched request's route and live
+        # settlement state (including the close-after cleanup barrier).
+        if detached:
+            context = self._output_context(context, activities or [activity])
         request_output = getattr(request, "output", None) if request is not None else None
         if output is None:
             output = (
