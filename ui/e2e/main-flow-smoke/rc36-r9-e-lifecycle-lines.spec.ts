@@ -106,11 +106,17 @@ test('Row 9 Point E (#6834): Quiet opened/ended lines in main chat (+, empty dis
     await waitAllVisibleImagesLoaded(page);
     shots.push(await saveShot(page, outDir, 'desktop-e-opened-lines.png'));
 
-    // 4. End userTopicId from sidebar ⋯ menu -> [data-topic-ended] line appears in ses_main -> click 撤销 -> line disappears live!
+    // 4. Wait for Partner Opened Topic row to settle in sidebar so FLIP layout doesn't shift mid-click,
+    //    then end userTopicId from sidebar ⋯ menu -> [data-topic-ended] line appears in ses_main -> click 撤销!
+    await expect(page.locator('aside').filter({ hasText: 'Partner Opened Topic' })).toBeVisible({ timeout: 15_000 });
+    await page.waitForTimeout(400);
     const sideRow = page.locator(`aside [data-flip-id="${userTopicId}"]`).first();
     await expect(sideRow).toBeVisible({ timeout: 12_000 });
     await sideRow.hover();
-    await sideRow.locator('button[aria-haspopup], button[aria-label*="操作"], button[aria-label*="actions" i]').first().click();
+    const ellipsisBtn = sideRow.locator('[data-topic-ellipsis-slot] button, button[aria-haspopup]').first();
+    await expect(ellipsisBtn).toBeVisible({ timeout: 8_000 });
+    await ellipsisBtn.click();
+    await expect(page.locator('[data-topic-action="archive"]').first()).toBeVisible({ timeout: 8_000 });
     await page.locator('[data-topic-action="archive"]').first().click();
     await expect(page.locator('[data-topic-ended]').first()).toBeVisible({ timeout: 10_000 });
     shots.push(await saveShot(page, outDir, 'desktop-e-ended-line.png'));
