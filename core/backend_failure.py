@@ -653,6 +653,8 @@ async def emit_backend_failure(
     maybe_recover = getattr(auth_service, "maybe_emit_auth_recovery_message", None)
     if (not harness_run_id and callable(maybe_recover) and not isinstance(cause, FolderTimeout)
             and not is_model_hub_refusal(cause)
+            # Given back as not sent, the adapter knows the cause. Its text may quote any word.
+            and not terminal.metadata.get("input_unsent")
             and not private_diagnostic(context)):
         try:
             handled_auth = await maybe_recover(

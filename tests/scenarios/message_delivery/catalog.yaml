@@ -38,6 +38,15 @@ scenarios:
     kind: regression
     layer: contract
     test: tests/test_codex_prompt_delivery_contract.py::test_excluded_resume_preserves_native_history_and_model_settings
+  - id: MESSAGE-DELIVERY-348
+    name: A Codex chat whose thread cannot be opened says why once, gives the message back and stays free
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_codex_unopened_chat.py::test_it_is_said_once_and_truthfully_and_the_next_message_is_free
+    related_tests:
+      - tests/test_codex_unopened_chat.py::test_an_archived_conversation_is_taken_out_and_goes_on
+      - tests/test_codex_unopened_chat.py::test_a_key_that_the_error_quotes_reaches_nobody
   - id: MESSAGE-DELIVERY-035
     name: A Computer Use script's notify message draws as a visible Agent message during a running Web Turn
     status: covered
