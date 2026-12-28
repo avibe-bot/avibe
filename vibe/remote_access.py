@@ -7615,9 +7615,11 @@ def _persist_pairing_impl(
         was_bound = record.get('source_was_bound', bool(record['source_instance_id']))
         on_cli_bound = getattr(_pairing_worker, "on_cli_bound", None)
         if on_cli_bound is not None and (not was_bound or connector_requested()):
-            on_cli_bound()
             if _queue_connector_after_cli_pairing(config, was_bound=was_bound):
                 start_result = {"pending": True, "started": False}
+            # A closed terminal can interrupt this write. Publish any handoff
+            # first, and still report the binding before a foreground download.
+            on_cli_bound()
         if start_result is None:
             start_result = _continue_requested_after_pairing(config) if was_bound else start(config)
         if start_result is not None:

@@ -2006,7 +2006,7 @@ scenarios:
     reason: >-
       The real command redeems against a fixture and publishes the local binding.
       The owned download remains blocked while the CLI reports success and status
-      reads its byte count. An explicit Stop fences the pending start. Without a
-      UI owner the CLI shows the binding while waiting and reports a download
-      failure separately from the published pairing.
+      reads its byte count. The pending start survives a closed terminal and
+      honors an explicit Stop. Without a UI owner the CLI shows the binding
+      while waiting and reports a download failure separately from the published pairing.
 next_priority: []

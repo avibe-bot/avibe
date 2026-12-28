@@ -1877,7 +1877,7 @@ def test_cloud_pairing_recovery_closed_loop(monkeypatch, tmp_path, capsys, consu
     )
 
 
-@pytest.mark.parametrize("outcome", ["background", "stopped", "foreground-failure"])
+@pytest.mark.parametrize("outcome", ["background", "closed-output", "stopped", "foreground-failure"])
 def test_cli_pairing_reports_binding_while_connector_download_is_blocked(
     monkeypatch, tmp_path, capfd, outcome,
 ):
@@ -1944,19 +1944,31 @@ def test_cli_pairing_reports_binding_while_connector_download_is_blocked(
     monkeypatch.setattr(sys, "argv", pair_argv)
     command = threading.Thread(target=pair, daemon=True)
     worker = None
-    command.start()
     try:
-        assert hang_guard.get(events, "pairing return or download start") == (0 if ui_running else "download")
+        with monkeypatch.context() as terminal:
+            if outcome == "closed-output":
+                stream = Mock(wraps=sys.stderr)
+                stream.write.side_effect = BrokenPipeError("terminal closed at the binding notice")
+                terminal.setattr(sys, "stderr", stream)
+            command.start()
+            observed = hang_guard.get(events, "pairing return or download start")
+            if outcome == "closed-output":
+                assert isinstance(observed, BrokenPipeError)
+                assert "Binding saved" in stream.write.call_args.args[0]
+            else:
+                assert observed == (0 if ui_running else "download")
         bound = V2Config.load().remote_access.vibe_cloud
         assert bound.instance_id == redeem["instance_id"]
         assert remote_access_authorization_service.load_instance_binding_state(ensure=False)["instance_id"] == bound.instance_id
         output = capfd.readouterr()
-        assert "Binding saved" in (output.out if outcome == "background" else output.err)
+        if outcome != "closed-output":
+            assert "Binding saved" in (output.out if outcome == "background" else output.err)
         if ui_running:
+            assert remote_access.connector_requested()
             if outcome == "background":
                 assert "prepare and start the tunnel in the background" in output.out
                 assert redeem["public_url"] in output.out
-            else:
+            elif outcome == "stopped":
                 pairing = json.loads(output.out)
                 assert pairing["ok"] and pairing["pairing"]["ok"]
                 assert pairing["start"]["pending"] and not pairing["start"]["started"]
@@ -1986,7 +1998,7 @@ def test_cli_pairing_reports_binding_while_connector_download_is_blocked(
     finally:
         release.set()
         hang_guard.join_all([command, worker] if worker else [command], "download and pairing to finish")
-    if outcome == "background":
+    if outcome in {"background", "closed-output"}:
         spawn.assert_called_once()
         assert exit_code() == 0
         assert "Tunnel: running" in capfd.readouterr().out
