@@ -75,7 +75,7 @@ export function useEndTopic() {
         showToast(t('topics.ended'), 'success', {
           label: t('common.undo'),
           onClick: () =>
-            void api.restoreSession(sessionId).catch((err: { code?: string }) =>
+            void api.restoreSession(sessionId, { undo: true }).catch((err: { code?: string }) =>
               showToast(
                 t(
                   err?.code === 'project_archived'
