@@ -1,18 +1,18 @@
 // SCRATCH (a lab to hold in the hand), never merged. One frame file as a small static app: the design canvas built
 // with only that file in it. The file is still read on demand, as on the canvas, so that the built page and the
 // canvas read things in the same order (the shell's fixed clock first, then the frame).
-// usage (from ui/): node <this file> <outDir> <frame file, as in a frame's id: mail/lab>
+// usage (from ui/): node <this file> <outDir> <frame file, as in a frame's id: threads/lab> [more frame files]
 import { join, resolve } from 'node:path';
 
 import { build } from 'vite';
 
 const uiRoot = process.cwd();
 const outDir = resolve(process.argv[2]);
-const file = `./frames/${process.argv[3]}.design.tsx`;
+const files = process.argv.slice(3).map((each) => `./frames/${each}.design.tsx`);
 const GLOB = "const loaders = import.meta.glob<{ default: FrameSpec[] }>('./frames/**/*.design.tsx');";
 const ONE = [
   'const loaders: Record<string, () => Promise<{ default: FrameSpec[] }>> = {',
-  `  '${file}': () => import('${file}'),`,
+  ...files.map((file) => `  '${file}': () => import('${file}'),`),
   '};',
 ].join('\n');
 await build({

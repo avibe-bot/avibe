@@ -490,7 +490,7 @@ try {
   // SCRATCH (the 待办 lab): the page to hold as a small static app beside the pictures, then the prototype
   // walked by a finger, with pictures and what was measured. The walk has its time and never holds the run.
   if (lang === 'zh' && prefixes.length > 0 && prefixes.every((each) => each.startsWith('threads/lab'))) {
-    const built = spawnSync(process.execPath, [join(uiRoot, 'scripts', 'design-build-lab.scratch.mjs'), join(out, '_mail'), 'threads/lab'], { cwd: uiRoot, stdio: 'inherit', timeout: 300_000 });
+    const built = spawnSync(process.execPath, [join(uiRoot, 'scripts', 'design-build-lab.scratch.mjs'), join(out, '_mail'), 'threads/lab', 'abilities/mail'], { cwd: uiRoot, stdio: 'inherit', timeout: 300_000 });
     if (built.status !== 0) failed = true;
     // Over the built page, not the canvas's: he gets the built one.
     const page = await serveBuilt(join(out, '_mail'));
