@@ -286,3 +286,44 @@ async def test_a_change_from_a_worker_wakes_the_waiter(monkeypatch):
         asyncio.get_running_loop().set_debug(False)
         await teller_.stop()
     assert len(looks) == 2
+
+
+async def test_struck_in_the_very_turn_that_has_read_of_it(talk, here, turn, clock, teller):  # noqa: F811
+    """The line has gone out with his words, and these are read: nothing above them can be changed, and nothing has to be."""
+    engine, owner, wakes = talk
+    row, ref = await _one(talk, here, turn)
+    change(owner, here, row, n=0, hurry="urgent")
+    async with turn(here) as vibe:  # noqa: F811
+        assert await lines(engine, wakes[-1]) == [f"The user marked the to-do {ref} as urgent."]
+        assert await vibe("send", "--done", ref, words="Settled.") == f'Struck: {ref}, "choose A or B".'
+    clock(600)
+    since = len(wakes)
+    assert await teller() is None and len(wakes) == since
+
+
+async def test_an_emoji_and_a_strike_are_told_in_an_input_each(talk, here, turn, clock, teller):  # noqa: F811
+    """An earlier version that takes the emoji back while the input waits knows nothing of the other half."""
+    engine, owner, wakes = talk
+    row, ref = await _one(talk, here, turn)
+    since = len(wakes)
+    assert owner("PUT", f"/api/sessions/{here}/messages/{row['id']}/reaction", payload={"emoji": "👍"}).status_code == 200
+    change(owner, here, row, n=0, waits=False)
+    clock(6)
+    await teller()
+    told = [await lines(engine, wake) for wake in wakes[since:]]
+    assert sorted(len(each) for each in told) == [1, 1] and [f'The user struck your to-do {ref}: "choose A or B".'] in told
+
+
+async def test_a_chat_that_is_only_called_like_a_partner_has_no_list(talk, vibe, monkeypatch):  # noqa: F811
+    from core.speech import RoomRefused, speak
+    from storage.background import run_update_event_transaction
+
+    monkeypatch.setattr("core.speech.is_bot_session", lambda *_: False)
+    engine, owner, wakes = talk
+    _say(owner, PERSON, "Well?", "well")
+    tid = await begin(engine, wakes[-1], "turn_named")
+    block = ToolCallBlock("named", "bash", {"command": "true"})
+    entry = await SQLiteTranscriptStore(engine).append_response(PERSON, assistant("", calls=(block,)), final=False, turn_id=tid)
+    call = CallInstance(PERSON, entry.row_id, entry.context_seq, block.id)
+    with shell_call({}, tid, call), run_update_event_transaction(engine) as conn, pytest.raises(RoomRefused, match="todo_elsewhere"):
+        speak(conn, call, "main", None, "A or B?", "k" * 32, todo={"line": "choose", "hurry": None})

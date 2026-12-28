@@ -1023,7 +1023,7 @@ def _change_todo(args: argparse.Namespace) -> int:
     payload = response["payload"]
     code = str(payload.get("code") or "")
     if response["execution"] == "execution_unknown" or code == "execution_unknown":
-        return _error("Not certain: no clear answer came from the service. The same command again is safe.", code="execution_unknown")
+        return _error("Not certain: no clear answer came from the service. `vibe topic` shows how it stands.", code="execution_unknown")
     if payload.get("ok"):
         line = f'"{_safe(str(payload.get("line") or ""))}"'
         said = (f"Struck: {_safe(ref)}, {line}." if payload.get("changed") else f"{_safe(ref)} is struck already.") if strikes else (

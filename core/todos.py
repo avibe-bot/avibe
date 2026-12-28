@@ -112,9 +112,11 @@ def _locked(conn: Connection, sid: str, args) -> dict:
     from vibe.authorization import InstanceAuthorizationError
 
     try:
-        _scope(conn, sid)
+        own = _scope(conn, sid)
     except (LookupError, InstanceAuthorizationError, VibeAgentAccessError):
         return _refused("not_owner")
+    if not own:
+        return _refused("no_todo")
     try:
         address, n = parse_todo(args.ref)
     except AddressError:

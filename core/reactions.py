@@ -102,7 +102,8 @@ def put(conn: Connection, where: Place, chat: str, message_id: str, who: str, em
             other = _kept(key).held(conn, mid, key)
             if (mid, key) != (message_id, who) and other.get("delivery") == entry["delivery"]:
                 other["heard"], other["delivery"] = other.pop("before", None), None
-                other["owed"] = _owed(now, speaker, key) if speaker else None
+                # To-dos are everybody's: what somebody else has done to another one is told as his.
+                other["owed"] = _owed(now, other.get("speaker") or speaker, key) if speaker else None
                 _kept(key).write(conn, chat, mid, key, other, other["at"])
         entry["heard"], entry["delivery"] = entry.pop("before", None), None
         believed = entry["heard"]
@@ -118,8 +119,8 @@ def forget(conn: Connection, chat: str, message_id: str, key: str) -> None:
     entry = _kept(key).held(conn, message_id, key)
     if entry:
         _kept(key).write(conn, chat, message_id, key, {}, entry["at"])
-    if (ride := entry.get("rides")) and deliveries.words_of_his(conn, ride["on"]) != "away":
-        _retell(conn, chat, ride["on"])
+    if (ride := entry.get("rides")) and deliveries.words_of_his(conn, ride["on"]) in ("waits", "unsent"):
+        _retell(conn, chat, ride["on"])  # What is on its way, or read, stands as it was sent.
 
 
 def _arrived(conn: Connection, now: datetime, key: str, entry: dict) -> str | None:
@@ -222,12 +223,13 @@ def line(conn: Connection, chat: str, row: dict, emoji: str | None, before: str 
 
 def _waiting(conn: Connection) -> list[tuple[datetime, str, list[tuple[str, str, dict]]]]:
     """(when, chat, entries) of what each person still owes to be told in each chat: once the last of it is no longer his."""
-    groups: dict[tuple[str, str], list] = {}
+    groups: dict[tuple[str, str, bool], list] = {}
     for chat, message_id, key, entry in _all_owed(conn):
         if not entry.get("rides") and not entry.get("quiet"):
-            groups.setdefault((chat, _whose(key, entry)), []).append((message_id, key, entry))
+            # Emojis and to-dos never share an input: an earlier version that takes such a one back would know half of it.
+            groups.setdefault((chat, _whose(key, entry), _kept(key) is todo_telling), []).append((message_id, key, entry))
     out = []
-    for (chat, _), entries in groups.items():
+    for (chat, *_), entries in groups.items():
         dues = [datetime.fromisoformat(entry["owed"]["due"]) for *_, entry in entries]
         since = [datetime.fromisoformat(entry["owed"].get("since") or entry["owed"]["due"]) for *_, entry in entries]
         most = timedelta(seconds=TOGETHER_SECONDS[any(reactions.is_on_words(key) for _, key, _ in entries)])
@@ -269,7 +271,9 @@ def tell_due(conn: Connection) -> tuple[list[dict], float | None]:
         if lines:
             delivery = _admit(conn, where, chat, "\n".join(lines), speaker)
             together = [[message_id, key] for message_id, key, _ in heard]
-            for *_, entry in heard:
+            for _, key, entry in heard:
+                if _kept(key) is todo_telling:
+                    entry["speaker"] = speaker
                 entry["heard"], entry["delivery"] = entry.get("emoji"), delivery["id"]
                 entry["with"] = together
             told.append(delivery)
