@@ -2485,6 +2485,36 @@ def _device_json_request(
     secret only travels in the required request header.
     """
 
+    from vibe import browser_account_transport
+
+    if browser_account_transport.handles(suffix):
+        try:
+            response = browser_account_transport.request(
+                config,
+                method,
+                suffix,
+                payload,
+                timeout=timeout,
+            )
+        except (OSError, ValueError, TimeoutError, http.client.HTTPException) as exc:
+            raise RuntimeError("resource_acl_device_unavailable") from exc
+        if 300 <= response.status < 400:
+            raise BackendRequestError(
+                response.status,
+                {"error": "backend_http_redirect_blocked"},
+            )
+        if response.status >= 400:
+            error_payload = (
+                response.payload
+                if isinstance(response.payload, dict)
+                else {}
+            )
+            error_payload.setdefault("error", "resource_acl_device_rejected")
+            raise BackendRequestError(response.status, error_payload)
+        if not isinstance(response.payload, dict):
+            raise RuntimeError("resource_acl_device_invalid_response")
+        return response.payload
+
     cloud = config.remote_access.vibe_cloud
     headers = {
         "Accept": "application/json",
