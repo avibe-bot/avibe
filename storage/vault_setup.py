@@ -15,7 +15,7 @@ class SetupMetadataError(ValueError):
     pass
 
 
-def validate_copies(copies: Any) -> None:
+def validate_copies(copies: Any, *, legacy_single: bool = False) -> None:
     if not isinstance(copies, list) or not 1 <= len(copies) <= 2:
         raise SetupMetadataError("shared Vault root requires one or two Passkey copies")
     for item in copies:
@@ -26,6 +26,12 @@ def validate_copies(copies: Any) -> None:
             raise SetupMetadataError("invalid shared Vault root copy fields")
         for key, size in (("prf_salt", 32), ("nonce", 12), ("wrapped", 48)):
             value = item.get(key)
+            # The released setup reader allowed unpadded/URL-safe single copies.
+            # HD and new custody envelopes have always required canonical bytes.
+            if legacy_single and len(copies) == 1:
+                if not isinstance(value, str) or len(vault_webauthn.b64decode(value)) != size:
+                    raise SetupMetadataError("invalid shared Vault root copy encoding")
+                continue
             raw = base64.b64decode(value, validate=True) if isinstance(value, str) else b""
             if len(raw) != size or vault_webauthn.b64encode(raw) != value:
                 raise SetupMetadataError("invalid shared Vault root copy encoding")
@@ -34,8 +40,8 @@ def validate_copies(copies: Any) -> None:
             vault_policy.credential_bytes(item.get("credential_id"))
     if len(copies) == 2:
         first, second = copies
-        if (first["prf_salt"] != second["prf_salt"] or first["nonce"] == second["nonce"]
-                or first["credential_id"] == second["credential_id"]):
+        # Distinct salts exist on disk. Shared salt is a custody output invariant.
+        if first["nonce"] == second["nonce"] or first["credential_id"] == second["credential_id"]:
             raise SetupMetadataError("invalid shared Vault root copy pair")
 
 
@@ -49,7 +55,7 @@ def base_wrap_meta(value: Any) -> dict[str, Any]:
         meta = json.loads(value) if isinstance(value, str) else value
         if not isinstance(meta, dict) or type(meta.get("v")) is not int or meta["v"] != 1:
             raise SetupMetadataError("invalid shared Vault root version")
-        validate_copies(meta.get("copies"))
+        validate_copies(meta.get("copies"), legacy_single=True)
         base = {key: child for key, child in meta.items() if key not in RECORD_FIELDS}
         if len(vault_policy.canonical_json(base).encode()) > vault_policy.MAX_CONTEXT_BYTES:
             raise SetupMetadataError("shared Vault root metadata is too large")

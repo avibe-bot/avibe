@@ -7450,7 +7450,7 @@ def test_vault_shared_setup_reload_policy_confirmation_and_last_delete_close_loo
         assert factor["disabled_at"] is None and factor["sign_count"] == 3
 
 
-@pytest.mark.parametrize("operation", ["legacy", "add", "replace", "revoke"])
+@pytest.mark.parametrize("operation", ["legacy", "single", "add", "replace", "revoke"])
 def test_vault_passkey_change_replaces_live_policy_authority(operation):
     """AUTH-SETUP-960: fresh policy challenges accept every retained/new key, not a removed one."""
     import base64
@@ -7471,16 +7471,37 @@ def test_vault_passkey_change_replaces_live_policy_authority(operation):
             }},
         )
     first = (flow.old, flow.old_user["id"])
+    path = "/api/vault/secrets/CONFIRM_KEY/signing-policy"
+    enrollment = "/api/vault/authz/factors/webauthn"
+    extra = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"authorization-only")
+    options = flow.post(enrollment + "/options", {})
+    auth = options["authorization"]
+    registration = extra.registration_payload(challenge_id=options["challenge_id"], challenge_b64=options["webauthn"]["challenge"])
+    registration["authz"] = flow.old.assertion_authz(
+        challenge_id=auth["challenge_id"], factor_id=flow.status()["keys"][0]["id"],
+        challenge_b64=auth["webauthn"]["challenge"], user_handle=first[1], sign_count=2,
+    )
+    extra_id = flow.post(enrollment, registration)["factor"]["id"]
+    prior = flow.post(path + "/challenge", {"always_ask": False})["context"]
+    assert {"factorId": extra_id, "credentialId": extra.credential_id_b64} in prior["factors"]
     removed = None
-    if operation == "legacy":
-        flow.post("commit", flow.stage(flow.authorize(flow.begin())))
+    if operation in ("legacy", "single"):
+        if operation == "legacy":
+            flow.post("commit", flow.stage(flow.authorize(flow.begin(count=3))))
+        else:
+            flow.start("replace")
+            flow.post("commit", flow.verify_candidate(flow.candidate()))
         removed = first
         active = [(flow.new, flow.handle)]
     else:
         _, second_key = flow.add()
         second = (flow.new, flow.handle)
         active = [first, second]
-        if operation in ("replace", "revoke"):
+        if operation == "add":
+            active.append((extra, first[1]))
+        else:
+            # A challenge issued immediately before removal includes the outgoing key.
+            prior = flow.post(path + "/challenge", {"always_ask": False})["context"]
             removed = second
             active = [first]
             flow.start("replace", second_key["id"])
@@ -7491,7 +7512,7 @@ def test_vault_passkey_change_replaces_live_policy_authority(operation):
                 flow.post("commit", flow.verify_candidate(flow.candidate()))
                 active.append((flow.new, flow.handle))
     assert flow.status()["protected_count"] == 1
-    path = "/api/vault/secrets/CONFIRM_KEY/signing-policy"
+    assert flow.status()["extra_authz_factor_count"] == int(operation == "add")
 
     def lower(context, factor_id, signer, status):
         credential, handle = signer
@@ -7502,6 +7523,10 @@ def test_vault_passkey_change_replaces_live_policy_authority(operation):
         )
         return flow.post(path, {"context": context, "authorization": authorization}, status)
 
+    if removed:
+        previous = {f["credentialId"]: f["factorId"] for f in prior["factors"]}
+        assert lower(prior, previous[removed[0].credential_id_b64], removed, 403)["code"] == "vault_policy_authz_invalid"
+        assert lower(prior, extra_id, (extra, first[1]), 403)["code"] == "vault_policy_authz_invalid"
     for index, signer in enumerate(active):
         if index:
             assert flow.client.patch("/api/vault/secrets/CONFIRM_KEY", json={"always_ask": True}, headers=flow.headers).status_code == 200
@@ -7512,6 +7537,8 @@ def test_vault_passkey_change_replaces_live_policy_authority(operation):
         if removed:
             assert lower(context, factor_id, removed, 403)["code"] == "vault_policy_authz_invalid"
         assert lower(context, factor_id, signer, 200)["secret"]["policy"]["always_ask"] is False
+    if operation == "revoke":
+        assert flow.status()["revoke_rollback_pending"] is True  # Policy UV never proves the new VMK opened.
 
 
 def test_vault_passkey_reset_reenrollment_restores_signing_policy(monkeypatch, tmp_path):

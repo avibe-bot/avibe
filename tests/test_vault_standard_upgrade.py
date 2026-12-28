@@ -1750,7 +1750,7 @@ def _two_copy_wrap_meta(cred_a: WebAuthnTestCredential, cred_b: WebAuthnTestCred
                     "kind": "passkey",
                     "kdf": "webauthn-prf-hkdf-sha256",
                     "credential_id": cred_b.credential_id_b64,
-                    "prf_salt": base64.b64encode(bytes([salt_byte]) * 32).decode("ascii"),
+                    "prf_salt": base64.b64encode(bytes([salt_byte + 3]) * 32).decode("ascii"),
                     "nonce": base64.b64encode(bytes([salt_byte + 4]) * 12).decode("ascii"),
                     "wrapped": base64.b64encode(bytes([salt_byte + 5]) * 48).decode("ascii"),
                 },

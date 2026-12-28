@@ -11,6 +11,8 @@ from typing import Any
 from storage import vault_policy, vault_protected_hd, vault_setup, vault_webauthn
 
 META_KEY = "vault.passkey_change_staged.v1"
+REVOKE_ROLLBACK = "vault.passkey_revoke_rollback.v1"
+MAX_ROLLBACK_BYTES = 16 * 1024 * 1024
 AUTHORIZE = "vault-passkey-rotate-authorize"
 REGISTER = "vault-passkey-rotate-register"
 VERIFY = "vault-passkey-rotate-verify"
@@ -22,7 +24,7 @@ SIGNATURE_DOMAIN = b"avibe:vault:passkey-rotate-context:v1\n"
 TAG = re.compile(r"[0-9a-f]{64}")
 PAYLOADS = {
     "begin": set(),
-    "revoke": {"rotation_id", "new_wrap_meta", "rewrapped_records", "rewrapped_digest"},
+    "revoke": {"rotation_id", "new_wrap_meta", "rewrapped_records", "rewrapped_digest", "rollback_clear_commitment"},
     "authorize": {"rotation_id", "challenge_id", "assertion"},
     "stage": {"rotation_id", "registration", "new_wrap_meta", "tag1"},
     "commit": {"rotation_id", "challenge_id", "assertion", "tag2"},
@@ -40,10 +42,12 @@ def valid_payload(action: str, payload: Any) -> bool:
                 or (set(payload) == {"mode", "target_factor_id"} and payload["mode"] == "replace"
                     and isinstance(payload["target_factor_id"], str) and bool(payload["target_factor_id"])))
     optional = {"rewrapped_records", "confirm_legacy_not_apple"} if action == "stage" else set()
+    if action == "revoke":
+        optional = {"rollback_root_meta"}
     if set(payload) - optional != PAYLOADS[action]:
         return False
     for key, value in payload.items():
-        if key in ("registration", "assertion"):
+        if key in ("registration", "assertion", "rollback_root_meta"):
             if not isinstance(value, dict):
                 return False
         elif key == "confirm_legacy_not_apple":
@@ -52,7 +56,9 @@ def valid_payload(action: str, payload: Any) -> bool:
         elif key == "rewrapped_records":
             if not isinstance(value, list):
                 return False
-        elif not isinstance(value, str) or not value or (key in ("tag1", "tag2", "rewrapped_digest") and not TAG.fullmatch(value)):
+        elif not isinstance(value, str) or not value or (
+            key in ("tag1", "tag2", "rewrapped_digest", "rollback_clear_commitment") and not TAG.fullmatch(value)
+        ):
             return False
     return True
 
@@ -88,6 +94,13 @@ def fresh_handle(old_scope: str | None, current: bytes | None, handles: list[str
     raise ValueError("no distinct handle")
 
 
+def surviving_base(meta: dict, index: int) -> dict:
+    """Drop the outgoing slot by durable factor order, never by parsing its contents."""
+    if not isinstance(meta, dict) or not isinstance(meta.get("copies"), list) or len(meta["copies"]) != 2:
+        raise ValueError("missing paired custody root")
+    return vault_setup.base_wrap_meta({**meta, "copies": [meta["copies"][index]]})
+
+
 def validate_base(base: dict, rp_id: str) -> None:
     vault_setup.validate_copies(base.get("copies"))
     if (set(base) - {"v", "copies", "rp_id", "vault_user_handle", "root_meta"}
@@ -105,6 +118,8 @@ def validate_base(base: dict, rp_id: str) -> None:
                 or type(box["v"]) is not int or box["v"] != 1):
             raise ValueError("invalid root box")
         for field in ("nonce", "ciphertext"):
+            if not isinstance(box[field], str) or len(box[field]) > vault_protected_hd.MAX_WRAP_BYTES:
+                raise ValueError("invalid root box size")
             raw = base64.b64decode(box[field], validate=True)
             if (vault_webauthn.b64encode(raw) != box[field]
                     or (len(raw) != 12 if field == "nonce" else len(raw) < 16)):
@@ -116,6 +131,8 @@ def replacement_base(raw: str, parsed: dict, state: dict, old: dict, *, revoke: 
     vault_protected_hd.root_meta(raw)
     validate_base(base, state["rp_id"])
     copies = base["copies"]
+    if len({copy["prf_salt"] for copy in copies}) != 1:
+        raise ValueError("new copies must share one salt")
     adding = state["mode"] == "add"
     keeps_key = adding or len(old["copies"]) == 2
     scope = old.get("vault_user_handle") if keeps_key else None
@@ -132,13 +149,27 @@ def replacement_base(raw: str, parsed: dict, state: dict, old: dict, *, revoke: 
             raise ValueError("original copy changed")
     elif keeps_key:
         survivor = state["authorizer"]["credentialId"]
-        prior = next(c for c in old["copies"] if c["credential_id"] == survivor)
+        prior = old["copies"][state["survivor_index"]]
         retained = next((c for c in copies if c["credential_id"] == survivor), None)
         if (not retained or retained["prf_salt"] != prior["prf_salt"] or retained["nonce"] == prior["nonce"]
                 or retained["wrapped"] == prior["wrapped"]):
             raise ValueError("invalid surviving copy")
     elif not state["legacy_wire"] and copies[0]["prf_salt"] == old["copies"][0]["prf_salt"]:
         raise ValueError("replacement salt reused")
+    return base
+
+
+def rollback_base(state: dict, old: dict, new: dict, payload: dict) -> dict:
+    """The recovery box is sealed for the old VMK with survivor-only AAD."""
+    if ("rollback_root_meta" in payload) != state["had_root_meta"]:
+        raise ValueError("rollback metadata presence mismatch")
+    base = surviving_base(old, state["survivor_index"])
+    if state["had_root_meta"]:
+        base["root_meta"] = payload["rollback_root_meta"]
+        validate_base(base, state["rp_id"])
+        if base["root_meta"]["nonce"] in (old["root_meta"]["nonce"], new["root_meta"]["nonce"]):
+            raise ValueError("rollback nonce reused")
+        vault_protected_hd.root_meta(vault_policy.canonical_json(base))
     return base
 
 

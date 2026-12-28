@@ -45,7 +45,8 @@ EMPTY = {
 READY = {**EMPTY, "configured": True, "can_reset": True}
 EMPTY_STATUS = {**EMPTY, "can_change": False, "change_blocked_reason": "no_protected_items",
                 "can_add": False, "add_blocked_reason": "no_protected_items", "key_count": 0,
-                "keys": [], "max_keys": 2, "single_key_notice_dismissed": False}
+                "keys": [], "max_keys": 2, "single_key_notice_dismissed": False,
+                "extra_authz_factor_count": 0, "revoke_rollback_pending": False}
 
 
 @pytest.fixture
@@ -149,6 +150,7 @@ def test_last_delete_then_explicit_reset_forgets_only_enrollment_and_rotates_han
     assert event["requester"] is None and event["secret_name"] is None
     assert json.loads(event["delivery"]) == {
         "had_setup_row": True, "removed_factor_count": 1, "cleared_open_challenge_count": 0, "cleared_user_handle": True,
+        "cleared_revoke_rollback": False,
     }
     assert [r for r in after[vault_audit] if r != event] == before[vault_audit]
     refused(http, "vault_passkey_not_configured")

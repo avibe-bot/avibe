@@ -1,6 +1,7 @@
 """Owner custody: a second copy must survive, never just a second auth-only registration."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -12,6 +13,7 @@ from uuid import UUID
 
 import pytest
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -32,6 +34,11 @@ UNKNOWN = UUID(int=0)
 
 def digest(items):
     return hashlib.sha256(canonical(sorted(items, key=lambda r: r["record_key"]))).hexdigest()
+
+
+def clear_token(vmk, base):
+    key = HKDF(algorithm=hashes.SHA256(), length=32, salt=b"", info=b"avibe:vault:root-unlock-proof-key:v1").derive(vmk)
+    return hmac.digest(key, b"avibe:vault:root-unlock-proof:v1\n" + hashlib.sha256(canonical(base)).hexdigest().encode(), "sha256")
 
 
 def snapshot():
@@ -77,7 +84,7 @@ class Custody(PasskeyChange):
             assert start["target_factor_id"] == target != start["authorizing_factor_id"]
         if wrong:
             self.post("authorize", self.assertion(context, verify=False, credential=wrong, count=9), 403)
-        auth = self.post("authorize", self.assertion(context, verify=False, count=len(self.base["copies"]) + 1))
+        auth = self.post("authorize", self.assertion(context, verify=False, count=len(self.base["copies"]) + 2))
         self.handle, self.nonce = auth["vault_user_handle"], auth["server_nonce"]
         self.options = auth["authz_registration_options"]
         web = self.options["webauthn"]
@@ -107,14 +114,19 @@ class Custody(PasskeyChange):
             copies.append({**self.old.wrap_meta(4)["copies"][0], "prf_salt": salt})
         if not revoke:
             copies.append({**self.new.wrap_meta(3 if adding else 5)["copies"][0], "prf_salt": salt})
-        self.replacement = {**self.base, "copies": copies, "root_meta": box(b"y" if adding else b"z")}
+        self.replacement = {**self.base, "copies": copies}
+        if "root_meta" in self.base:
+            self.replacement["root_meta"] = box(b"y" if adding else b"z")
         if len(old) == 1 and not adding:
             self.replacement["vault_user_handle"] = self.handle
         payload = {"rotation_id": self.rotation_id, "new_wrap_meta": json.dumps(self.replacement)}
         if not adding:
             payload["rewrapped_records"] = self.wraps
         if revoke:
-            return {**payload, "rewrapped_digest": self.digest}
+            if "root_meta" in self.base:
+                payload["rollback_root_meta"] = box(b"r")
+            return {**payload, "rewrapped_digest": self.digest,
+                    "rollback_clear_commitment": hashlib.sha256(clear_token(b"x" * 32, self.replacement)).hexdigest()}
         registration = self.new.registration_payload(challenge_id=self.options["challenge_id"], aaguid=provider.bytes,
                                                       challenge_b64=self.options["webauthn"]["challenge"])
         return {**payload, "registration": registration, "tag1": self.proof()}
@@ -226,13 +238,60 @@ def test_root_shape_and_exact_original_copy_are_enforced():
     flow.start("add")
     payload = flow.candidate()
     a, b = flow.replacement["copies"]
-    for pair in ([a, b, b], [a, {**b, "nonce": a["nonce"]}], [a, {**b, "prf_salt": b64(b"q" * 32)}], [a, a]):
+    for pair in ([a, b, b], [a, {**b, "nonce": a["nonce"]}], [a, a]):
         bad = {**flow.replacement, "copies": pair}
         with pytest.raises(vault_setup.SetupMetadataError):
             vault_setup.base_wrap_meta(bad)
         flow.post("stage", {**payload, "new_wrap_meta": json.dumps(bad)}, 409)
-    for pair in ([b, a], [{**a, "wrapped": b64(b"f" * 48)}, b]):
+    for pair in ([a, {**b, "prf_salt": b64(b"q" * 32)}], [b, a], [{**a, "wrapped": b64(b"f" * 48)}, b]):
         flow.post("stage", {**payload, "new_wrap_meta": json.dumps({**flow.replacement, "copies": pair})}, 409)
+
+
+ROLLBACK = "vault.passkey_revoke_rollback.v1"
+
+
+def test_stored_single_copy_keeps_legacy_decoding_and_strict_hd_encoding():
+    from storage import vault_protected_hd
+
+    base = WebAuthnTestCredential().wrap_meta()
+    copy = base["copies"][0]
+    del copy["credential_id"]
+    copy["prf_salt"] = copy["prf_salt"].rstrip("=")
+    assert vault_setup.base_wrap_meta(base) == base
+    with pytest.raises(ValueError):
+        vault_protected_hd.root_meta(json.dumps(base))
+    copy["prf_salt"] = "short"
+    with pytest.raises(vault_setup.SetupMetadataError):
+        vault_setup.base_wrap_meta(base)
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+@pytest.mark.parametrize("damage", [{"nonce": "bad"}, {"credential_id": ""}, {"prf_salt": b64(b"x" * 32)}])
+def test_only_the_discarded_copy_may_be_damaged(revoke, damage):
+    flow = Custody()
+    first, second = flow.add()
+    flow.base["copies"][1].update(damage)
+    setup = meta(SETUP)
+    with api._vault_engine().begin() as conn:
+        setup["wrap_meta"] = json.dumps(flow.base)
+        conn.execute(state_meta.update().where(state_meta.c.key == SETUP).values(value_json=json.dumps(setup)))
+        conn.execute(vault_secrets.update().values(wrap_meta=envelope(flow.base)["wrap_meta"]))
+    assert flow.status()["key_count"] == 2
+    if "prf_salt" in damage:
+        create = {"name": "SAME_ROOT", "protection": "protected", "sealed": envelope(flow.base)}
+        flow.post("/api/vault/secrets", create)
+        flow.post("/api/vault/secrets", {**create, "name": "DRIFT", "sealed": envelope(flow.old.wrap_meta())}, 409)
+    else:
+        flow.post("begin", {"mode": "replace", "target_factor_id": first["id"]}, 409)
+    flow.new = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"fresh")
+    flow.start("replace", second["id"])
+    payload = flow.candidate(revoke=revoke)
+    if revoke:
+        flow.post("revoke", payload)
+    else:
+        flow.post("commit", flow.verify_candidate(payload))
+    assert json.loads(meta(SETUP)["wrap_meta"]) == flow.replacement
+    assert all(vault_setup.base_wrap_meta(wrap) == flow.replacement for _, _, wrap in records().values())
 
 
 @pytest.mark.parametrize("operation", ["replace", "revoke"])
@@ -272,7 +331,7 @@ def test_all_headers_atomic_at_scale_and_rollback_after_nine_writes(operation):
     with pytest.raises(IntegrityError, match="after nine"):
         api.change_vault_passkey(action, final, origin=ORIGIN, vault_host="localhost")
     print(f"{operation} rollback 19 rows: {perf_counter() - started:.3f}s")
-    assert snapshot() == before and len(before[0]) == 19
+    assert snapshot() == before and len(before[0]) == 19 and meta(ROLLBACK) is None
     with api._vault_engine().begin() as conn:
         conn.execute(text("DROP TRIGGER fail_tenth"))
         conn.execute(vault_secrets.delete().where(vault_secrets.c.name != "ACCOUNT"))
@@ -289,6 +348,35 @@ def test_all_headers_atomic_at_scale_and_rollback_after_nine_writes(operation):
     assert json.loads(meta(SETUP)["wrap_meta"]) == flow.replacement
     assert rows(vault_requests)[0]["status"] == "expired"
     assert any(r["event"] == f"vault-passkey-{operation}d" for r in rows(vault_audit))
+    if revoke:
+        backup = meta(ROLLBACK)
+        assert backup == {
+            "surviving_factor_id": second["id"], "old_root_sha256": hashlib.sha256(canonical(flow.base)).hexdigest(),
+            "new_root_sha256": hashlib.sha256(canonical(flow.replacement)).hexdigest(),
+            "clear_token_sha256": payload["rollback_clear_commitment"], "old_root_meta": payload["rollback_root_meta"],
+            "old_surviving_copy": flow.base["copies"][1], "rp_id": RP, "vault_user_handle": flow.base["vault_user_handle"],
+            "old_dek_headers": {k: {f: m[f] for f in ("dek_nonce", "wrapped_dek")} for k, (_, _, m) in before.items()},
+            "created_at": backup["created_at"],
+        }
+        assert backup["created_at"] and lost.credential_id_b64 not in json.dumps(backup)
+        verified = "/api/vault/passkey/verified"
+        notice = {"factor_id": second["id"], "device_class": "macos", "browser_family": "chrome", "source_surface": "web"}
+        opened = {**notice, "root_sha256": backup["new_root_sha256"],
+                  "rollback_clear_proof": clear_token(b"x" * 32, flow.replacement).hex()}
+        for invalid in ({"factor_id": first["id"]}, {"root_sha256": backup["old_root_sha256"]},
+                        {"rollback_clear_proof": backup["clear_token_sha256"]}):
+            assert flow.post(verified, {**opened, **invalid}, 403)["code"] == "proof_mismatch"
+        for field in ("root_sha256", "rollback_clear_proof"):
+            flow.post(verified, {**opened, field: "X" * 64}, 400)
+        flow.post(verified, {**notice, "root_sha256": backup["new_root_sha256"]})
+        flow.post(verified, notice)
+        flow.post("/api/vault/passkey/drifted", {"factor_id": second["id"]})
+        assert meta(ROLLBACK) == backup
+        flow.post(verified, opened)
+        flow.post(verified, opened)
+        flow.post(verified, {**opened, "rollback_clear_proof": "!"}, 400)
+        assert meta(ROLLBACK) is None
+        assert sum(r["event"] == "vault-passkey-revoke-rollback-cleared" for r in rows(vault_audit)) == 1
     after = records()
     assert after.keys() == before.keys() and len(after) == len(flow.wraps) == 450
     for item in flow.wraps:
@@ -296,6 +384,142 @@ def test_all_headers_atomic_at_scale_and_rollback_after_nine_writes(operation):
         assert after[key][:2] == before[key][:2]
         assert after[key][2] == {**before[key][2], **flow.replacement,
                                  "wrapped_dek": item["wrapped_dek"], "dek_nonce": item["dek_nonce"]}
+
+
+def test_revoke_survivor_only_recovery_preserves_daemon_pin_and_protected_record():
+    """Real sandbox AADs, synthetic PRF inputs. No VMK or PRF goes over HTTP."""
+    decode = base64.b64decode
+    flow = Custody()
+    first, second = flow.add()
+    old, new, dek = b"o" * 32, b"n" * 32, b"d" * 32
+    pinned = api.get_vault_sandbox_root_metadata()["root_metadata"]
+    assert flow.key in pinned["daemon"]["verificationKeys"]
+
+    def kek(prf, copy):
+        return AESGCM(HKDF(algorithm=hashes.SHA256(), length=32, salt=decode(copy["prf_salt"]),
+                           info=b"avault:protected-vmk:kek-passkey:v1").derive(prf))
+
+    def root_aad(base):
+        return canonical({"domain": "avault:protected-root-meta:v1", "vault": {k: v for k, v in base.items() if k != "root_meta"}})
+
+    def seal_root(vmk, nonce, base):
+        return {"v": 1, "nonce": b64(nonce), "ciphertext": b64(AESGCM(vmk).encrypt(nonce, canonical(pinned), root_aad(base)))}
+
+    for copy, prf in zip(flow.base["copies"], (b"a" * 32, b"b" * 32), strict=True):
+        copy["wrapped"] = b64(kek(prf, copy).encrypt(decode(copy["nonce"]), old, None))
+    flow.base["root_meta"] = seal_root(old, b"1" * 12, flow.base)
+    aad = canonical({"domain": "avault:protected-record:aad:v2", "name": "ACCOUNT", "scheme": "machine-aesgcm-v1",
+                     "version": 1, "record": {"kind": "static"}})
+    sealed = envelope(flow.base)
+    wrap = json.loads(sealed["wrap_meta"])
+    wrap["wrapped_dek"] = b64(AESGCM(old).encrypt(decode(wrap["dek_nonce"]), dek, aad))
+    sealed.update(wrap_meta=json.dumps(wrap), ciphertext=b64(AESGCM(dek).encrypt(decode(sealed["nonce"]), b"fixture", aad)))
+    setup = {**meta(SETUP), "wrap_meta": json.dumps(flow.base)}
+    with api._vault_engine().begin() as conn:
+        conn.execute(state_meta.update().where(state_meta.c.key == SETUP).values(value_json=json.dumps(setup)))
+        conn.execute(vault_secrets.update().values(**sealed))
+    flow.start("replace", second["id"])
+    payload = flow.candidate(revoke=True)
+    kept, removed = flow.base["copies"]
+    survivor_base = {**flow.base, "copies": [kept]}
+    renewed, = flow.replacement["copies"]
+    renewed["wrapped"] = b64(kek(b"a" * 32, renewed).encrypt(decode(renewed["nonce"]), new, None))
+    flow.replacement["root_meta"] = seal_root(new, b"2" * 12, flow.replacement)
+    header, = flow.wraps
+    header["wrapped_dek"] = b64(AESGCM(new).encrypt(decode(header["dek_nonce"]), dek, aad))
+    payload.update(new_wrap_meta=json.dumps(flow.replacement), rewrapped_digest=digest(flow.wraps),
+                   rollback_root_meta=seal_root(old, b"3" * 12, survivor_base),
+                   rollback_clear_commitment=hashlib.sha256(clear_token(new, flow.replacement)).hexdigest())
+    flow.post("revoke", payload)
+    backup = meta(ROLLBACK)
+    assert removed["wrapped"] not in json.dumps(backup) and removed["credential_id"] not in json.dumps(backup)
+    saved = backup["old_surviving_copy"]
+    restored = {"v": 1, "rp_id": backup["rp_id"], "vault_user_handle": backup["vault_user_handle"], "copies": [saved]}
+    opened = kek(b"a" * 32, saved).decrypt(decode(saved["nonce"]), decode(saved["wrapped"]), None)
+    box = backup["old_root_meta"]
+    assert json.loads(AESGCM(opened).decrypt(decode(box["nonce"]), decode(box["ciphertext"]), root_aad(restored))) == pinned
+    row, = rows(vault_secrets)
+    previous = backup["old_dek_headers"][row["id"] + ":"]
+    recovered = AESGCM(opened).decrypt(decode(previous["dek_nonce"]), decode(previous["wrapped_dek"]), aad)
+    assert AESGCM(recovered).decrypt(decode(row["nonce"]), decode(row["ciphertext"]), aad) == b"fixture"
+    current = json.loads(meta(SETUP)["wrap_meta"])
+    copy, = current["copies"]
+    opened_new = kek(b"a" * 32, copy).decrypt(decode(copy["nonce"]), decode(copy["wrapped"]), None)
+    flow.post("/api/vault/passkey/verified", {"factor_id": first["id"], "device_class": "macos", "browser_family": "chrome",
+              "source_surface": "web", "rollback_clear_proof": clear_token(opened_new, current).hex()})
+    assert meta(ROLLBACK) is None
+
+
+def test_revoke_requires_bounded_fresh_resealed_metadata_and_clear_commitment(monkeypatch):
+    from storage import vault_passkey_change as rotation
+
+    flow = Custody()
+    _, target = flow.add()
+    flow.start("replace", target["id"])
+    payload = flow.candidate(revoke=True)
+    for k in ("rollback_root_meta", "rollback_clear_commitment"):
+        flow.post("revoke", {key: value for key, value in payload.items() if key != k}, 400)
+    flow.post("revoke", {**payload, "rollback_clear_commitment": "A" * 64}, 400)
+    for bad in (flow.base["root_meta"], flow.replacement["root_meta"], {**box(b"r"), "other": 1},
+                {**box(b"r"), "v": True}, {**box(b"r"), "ciphertext": "not-base64"}, {**box(b"r"), "nonce": b64(b"bad")}):
+        flow.post("revoke", {**payload, "rollback_root_meta": bad}, 400)
+    before = snapshot()
+    with monkeypatch.context() as patch:
+        patch.setattr(rotation, "MAX_ROLLBACK_BYTES", 10)
+        assert flow.post("revoke", payload, 409)["code"] == "rollback_too_large"
+    assert snapshot() == before and meta(ROLLBACK) is None
+    flow.post("revoke", payload)
+
+
+def test_unpinned_revoke_forbids_a_rollback_box():
+    flow = Custody()
+    _, second = flow.add()
+    del flow.base["root_meta"]
+    flow.key = None
+    setup = {**meta(SETUP), "wrap_meta": json.dumps(flow.base)}
+    with api._vault_engine().begin() as conn:
+        conn.execute(state_meta.update().where(state_meta.c.key == SETUP).values(value_json=json.dumps(setup)))
+        conn.execute(vault_secrets.update().values(wrap_meta=envelope(flow.base)["wrap_meta"]))
+    flow.start("replace", second["id"])
+    payload = flow.candidate(revoke=True)
+    flow.post("revoke", {**payload, "rollback_root_meta": box(b"r")}, 400)
+    flow.post("revoke", payload)
+    assert "old_root_meta" not in meta(ROLLBACK)
+
+
+def test_pending_revoke_blocks_custody_prunes_deletions_and_clears_on_empty_reset():
+    flow = Custody()
+    _, target = flow.add()
+    populate(flow, 6)
+    flow.start("replace", target["id"])
+    status = flow.post("revoke", flow.candidate(revoke=True))["passkey"]
+    assert status["revoke_rollback_pending"] and not status["can_change"] and not status["can_add"]
+    assert status["change_blocked_reason"] == status["add_blocked_reason"] == "revoke_rollback_pending"
+    for payload in ({}, {"mode": "add"}, {"mode": "replace"}):
+        assert flow.post("begin", payload, 409)["code"] == "revoke_rollback_pending"
+    assert flow.post("/api/vault/passkey/reset", {}, 409)["code"] == "vault_passkey_reset_protected_items_exist"
+    before = meta(ROLLBACK)
+    with pytest.raises(RuntimeError, match="abort pruning"):
+        with api._vault_engine().begin() as conn:
+            vs.remove_secret_field(conn, "ROW1", "other")
+            vs.delete_secret(conn, "ROW3")
+            raise RuntimeError("abort pruning")
+    assert meta(ROLLBACK) == before
+    with api._vault_engine().begin() as conn:
+        vs.remove_secret_field(conn, "ROW1", "other")
+        vs.delete_secret(conn, "ROW3")
+    assert meta(ROLLBACK)["old_dek_headers"].keys() == before["old_dek_headers"].keys() - {"id1:other", "id3:", "id3:other"}
+    row5 = next(r for r in rows(vault_secrets) if r["name"] == "ROW5")
+    with api._vault_engine().begin() as conn:
+        vs.update_secret_fields(conn, "ROW5", expected_updated_at=row5["updated_at"], remove=["other"])
+    assert "id5:other" not in meta(ROLLBACK)["old_dek_headers"] and "id5:" in meta(ROLLBACK)["old_dek_headers"]
+    for row in rows(vault_secrets):
+        api.delete_vault_secret(row["name"])
+    assert meta(ROLLBACK)["old_dek_headers"] == {}
+    flow.post("/api/vault/passkey/reset", {})
+    assert meta(ROLLBACK) is None
+    event, = [r for r in rows(vault_audit) if r["event"] == "vault-passkey-reset"]
+    assert json.loads(event["delivery"])["cleared_revoke_rollback"] is True
 
 
 @pytest.mark.parametrize("revoke", [False, True], ids=["replace", "revoke"])
