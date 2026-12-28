@@ -7713,7 +7713,10 @@ def _authorize_rotation(conn: Connection, state: dict, payload: dict, base: dict
     )
     result = {}
     if not state["legacy_wire"]:
-        options["webauthn"]["excludeCredentials"] = [{"type": "public-key", "id": f["credential_id"]} for f in active]
+        # Excluding the outgoing credential would prevent a fresh key in its store.
+        # Stage still checks the registered id against every previous credential.
+        if descriptor["factorId"] != state["target_factor_id"]:
+            options["webauthn"]["excludeCredentials"] = [{"type": "public-key", "id": descriptor["credentialId"]}]
         if state["mode"] == "replace":
             result["records"] = _rotation_headers(conn)
             state["headers_digest"] = rotation.records_digest(result["records"])

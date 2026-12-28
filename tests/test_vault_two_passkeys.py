@@ -80,7 +80,8 @@ class Custody(PasskeyChange):
         self.options = auth["authz_registration_options"]
         web = self.options["webauthn"]
         assert web["user"]["id"] == self.handle != self.old_user["id"]
-        assert {item["id"] for item in web["excludeCredentials"]} == {c["credential_id"] for c in self.base["copies"]}
+        retained = mode == "add" or len(self.base["copies"]) == 2
+        assert web.get("excludeCredentials", []) == ([{"type": "public-key", "id": self.old.credential_id_b64}] if retained else [])
         if mode == "add":
             assert "records" not in auth
         else:
