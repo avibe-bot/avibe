@@ -3319,7 +3319,7 @@ class CLIProxyEngineAdapter:
 
     async def revoke_credential(self, credential_ref: str) -> None:
         self._projection_epoch += 1
-        metadata = await run_owned_in_thread(self.state_store.credential_metadata_if_present, credential_ref)
+        metadata = await run_owned_in_thread(self.state_store.undamaged_credential_metadata, credential_ref)
         if metadata is not None and metadata.get("kind") == "api_key" and metadata.get("protocol") == "search":
             await self.revoke_search_credential(credential_ref)
             return
@@ -3332,7 +3332,7 @@ class CLIProxyEngineAdapter:
             credential_ref,
         )
         metadata = await run_owned_in_thread(
-            self.state_store.credential_metadata_if_present,
+            self.state_store.undamaged_credential_metadata,
             credential_ref,
         )
         if metadata is not None and metadata.get("protocol") == "search":
@@ -3343,6 +3343,8 @@ class CLIProxyEngineAdapter:
             if metadata.get("activation_state") != "staged":
 
                 def remove_grant(client: EngineClient | None) -> None:
+                    if self.state_store.grant_file_shared(credential_ref):
+                        return
                     if client is not None:
                         try:
                             client.management_request(
@@ -4401,7 +4403,7 @@ class CLIProxyEngineAdapter:
         inventory = await run_owned_in_thread(_auth_inventory, client)
         provider_records = [record for record in inventory.values() if record.provider == flow.auth_provider]
         try:
-            foreign = await run_owned_in_thread(self._foreign_bound_identities, provider_records, flow.source_id)
+            foreign = await run_owned_in_thread(self._foreign_bound_identities, provider_records, flow)
         except EngineStateError:
             self._set_retained_material(flow, RetainedMaterialDisposition.UNKNOWN)
             self._fail_flow(flow, "models.oauth.binding_failed")
@@ -4440,7 +4442,7 @@ class CLIProxyEngineAdapter:
                 # Restore the existing ref before ownership or cleanup decisions.
                 await run_owned_in_thread(self.state_store.reconcile_claude_login, auth.name)
                 foreign = await run_owned_in_thread(
-                    self._foreign_bound_identities, provider_records, flow.source_id,
+                    self._foreign_bound_identities, provider_records, flow,
                 )
             except (EngineStateError, OSError):
                 self._set_retained_material(flow, RetainedMaterialDisposition.UNKNOWN)
@@ -4570,15 +4572,22 @@ class CLIProxyEngineAdapter:
         flow.state = "success"
         self._release_provider(flow)
 
-    def _foreign_bound_identities(self, records: Sequence[_AuthRecord], source_id: str) -> set[str]:
+    def _foreign_bound_identities(self, records: Sequence[_AuthRecord], flow: _OAuthFlow) -> set[str]:
         """Identities of auth records another Source's credential is bound to."""
         foreign: set[str] = set()
         for record in records:
             credential_ref = self.state_store.oauth_credential_ref(record.name)
             if credential_ref is None:
-                continue
-            owner = self.state_store.credential_metadata(credential_ref).get("source_id")
-            if owner and owner != source_id:
+                fresh = record.identity not in flow.before_auth_fingerprints
+                try:
+                    held = self.state_store.unrecorded_grant_source(record.name, flow.source_id, flow.vendor, fresh=fresh)
+                    owner = held.source_id if held is not None else None
+                except EngineCredentialDamagedError as exc:
+                    owner = "unknown"  # Taken by somebody: this account is refused, any other may sign in.
+                    logger.warning("Model Hub sign-in treats an account as taken. %s", exc)
+            else:
+                owner = self.state_store.credential_metadata(credential_ref).get("source_id")
+            if owner and owner != flow.source_id:
                 foreign.add(record.identity)
         return foreign
 
@@ -4600,6 +4609,8 @@ class CLIProxyEngineAdapter:
 
     async def _cleanup_oauth_material(self, auth_name: str, credential_ref: str) -> bool:
         def remove_grant(client: EngineClient | None) -> bool:
+            if self.state_store.grant_file_shared(credential_ref):
+                return True
             engine_delete_succeeded = True
             if client is not None:
                 try:
