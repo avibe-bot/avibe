@@ -163,9 +163,9 @@ async def test_accepted_duplicate_is_not_a_send_now_command(managers):
     with engine.connect() as conn:
         assert store.get_delivery(conn, waiting.delivery_id)["state"] == "queued"
     assert admit("feishu")["id"] == first.delivery_id
-    assert manager._steer.await_args.args[1].input_metadata.harness_source == (
-        f"Topic lark::channel::C/{_number(admit('lark'))}, IM lark sender=<U3> role=admin"
-    )
+    with engine.connect() as conn:
+        number = conn.exec_driver_sql("SELECT number FROM agent_messages WHERE room_message_id=?", (first.delivery_id,)).scalar()
+    assert manager._steer.await_args.args[1].input_metadata.harness_source == f"Topic lark::channel::C/{number}, IM lark sender=<U3> role=admin"
 
 
 @pytest.mark.asyncio

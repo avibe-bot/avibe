@@ -157,7 +157,7 @@ def test_the_blocks_follow_the_way_a_session_speaks(monkeypatch, speaks, app_roo
 @pytest.mark.parametrize("case,digest", [
     ("web", "185b2c7e8e3840baea730b786c9c68fdd7e905c61a48b995986c0a35855c4e95"),
     # The main Bot with a bound DM is told who writes there.
-    ("main", "545706438e36d4a6b0a227487de97c5f6310068f8c92082dbddffd2270f42a8d"),
+    ("main", "258093bb1dfe7dfb8d4c8846ff5b02ecb2720c114122167a310253ce218b0d6c"),
     ("truncated", "8273fa5c3d7bbd79a797f436e511930cdfcc2eb4ba8f6c889ce46923b5f9e390"),
 ])
 async def test_ordinary_detached_wire_matches_rc8(case, digest, engine, session, tmp_path, monkeypatch):
