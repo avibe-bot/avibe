@@ -34,6 +34,7 @@ from vibe.desktop_runtime import (
     DESKTOP_SHELL_ENV,
     desktop_caller_provenance,
     desktop_runtime_id,
+    is_desktop_trampoline,
     is_private_desktop_runtime_path,
 )
 from vibe.launcher_path import cache_running_vibe_path, get_running_vibe_path
@@ -389,16 +390,6 @@ def _replaced_runtime_environ() -> Mapping[str, str] | None:
     return None
 
 
-def _desktop_trampoline(path: Path) -> bool:
-    # The two wrappers rendered by desktop/runtime-host/src/trampoline.rs.
-    with contextlib.suppress(OSError):
-        if path.is_file() and os.access(path, os.X_OK):
-            with path.open("rb") as script:
-                lines = script.read(128).splitlines()
-            return len(lines) > 1 and lines[1] in (b"# AVIBE_DESKTOP_TRAMPOLINE_V1", b"rem AVIBE_DESKTOP_TRAMPOLINE_V1")
-    return False
-
-
 def _desktop_launcher(source: Mapping[str, str], bundled: Path) -> Path:
     # Desktop records the pre-takeover launcher per physical home, even off PATH.
     with contextlib.suppress(KeyError, TypeError, ValueError, OSError):
@@ -407,7 +398,7 @@ def _desktop_launcher(source: Mapping[str, str], bundled: Path) -> Path:
         launcher = Path(record["original_launcher"])
         if sys.platform == "win32":
             launcher = launcher.with_suffix(".cmd")
-        if launcher.is_absolute() and _desktop_trampoline(launcher):
+        if launcher.is_absolute() and is_desktop_trampoline(launcher):
             return launcher
     return bundled
 
@@ -432,7 +423,7 @@ def desktop_restart_plan(launcher: str | None = None) -> tuple[str | None, str |
             return launcher, None
         if is_private_desktop_runtime_path(launcher or sys.executable, source):
             return launcher, None
-        if launcher and _desktop_trampoline(Path(launcher)):
+        if launcher and is_desktop_trampoline(Path(launcher)):
             return launcher, None
         bundled = Path(source[DESKTOP_RUNTIME_ROOT_ENV]) / "bin" / ("vibe.cmd" if sys.platform == "win32" else "vibe")
         # The private wrapper runs python -m vibe without changing PATH. After a

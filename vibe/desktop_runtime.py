@@ -229,6 +229,18 @@ def _private_desktop_runtime_file(
     return resolved
 
 
+def is_desktop_trampoline(path: Path) -> bool:
+    # The two wrappers rendered by desktop/runtime-host/src/trampoline.rs.
+    try:
+        if path.is_file() and os.access(path, os.X_OK):
+            with path.open("rb") as script:
+                lines = script.read(128).splitlines()
+            return len(lines) > 1 and lines[1] in (b"# AVIBE_DESKTOP_TRAMPOLINE_V1", b"rem AVIBE_DESKTOP_TRAMPOLINE_V1")
+    except OSError:
+        return False
+    return False
+
+
 def is_private_desktop_runtime_path(
     path: str | os.PathLike[str] | None,
     base_env: Mapping[str, str] | None = None,

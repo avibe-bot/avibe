@@ -4971,15 +4971,15 @@ mod tests {
         let install = app.join("runtime");
         let entry = home.join(".local/bin/vibe");
         let profile = home.join(".zprofile");
-        let original = b"# user settings\r\nexport EXAMPLE=1";
-        fs::write(&profile, original).unwrap();
         let login = || {
             Command::new("/bin/zsh")
-                .args(["-lic", "command -v vibe && vibe version"])
+                .args([
+                    "-lic",
+                    "export PATH=\"$PATH:$HOME/.local/bin\"; command -v vibe && vibe version",
+                ])
                 .output()
                 .unwrap()
         };
-        assert!(!login().status.success());
         let ready = |version: &str| {
             let bundle = PrivateRuntimeBundle::new(app.join("bundle"), install.clone());
             let tree = bundle.trees_root().join(version).join("0123456789abcdef");
@@ -5013,8 +5013,7 @@ mod tests {
         assert!(app.join("current-runtime.json").is_file());
         assert!(entry.is_file(), "ready Desktop must publish a terminal launcher");
         let launcher = fs::read(&entry).unwrap();
-        let configured = fs::read(&profile).unwrap();
-        assert!(configured.starts_with(original));
+        assert!(!profile.exists());
         let check = |version: &str| {
             let out = login();
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -5027,28 +5026,35 @@ mod tests {
         ready("3.2.15");
         assert!(!first.exists());
         assert_eq!(fs::read(&entry).unwrap(), launcher);
-        assert_eq!(fs::read(&profile).unwrap(), configured);
+        assert!(!profile.exists());
         check("3.2.15");
-        let mut edited = configured;
-        edited.extend_from_slice(b"export ADDED=2\n");
-        fs::write(&profile, edited).unwrap();
+        // An older Desktop can remove the pointer or tree without knowing the
+        // standalone command. Its error must still tell the user how to proceed.
+        let pointer = app.join("current-runtime.json");
+        fs::remove_file(&pointer).unwrap();
+        let stale = login();
+        assert!(!stale.status.success());
+        let message = String::from_utf8(stale.stderr).unwrap();
+        assert_eq!(message.lines().count(), 1);
+        assert!(
+            message.contains("rm ~/.local/bin/vibe") && message.contains("reinstall"),
+            "{message}"
+        );
+        // The marker survives changes to the body across Desktop versions.
+        let mut changed = launcher;
+        changed.extend_from_slice(b"# later renderer\n");
+        fs::write(&entry, changed).unwrap();
         let bundle = PrivateRuntimeBundle::new(app.join("bundle"), install.clone());
         bundle.remove_all().unwrap();
         assert!(!entry.exists());
-        assert_eq!(
-            fs::read(&profile).unwrap(),
-            [original.as_slice(), b"\nexport ADDED=2\n"].concat()
-        );
+        assert!(!profile.exists());
 
-        let restored = Command::new("/bin/zsh")
-            .args(["-lic", "test \"$EXAMPLE\" = 1 && test \"$ADDED\" = 2"])
-            .status()
-            .unwrap();
-        assert!(restored.success());
-
-        // A fresh account has no profile. A subsequent script install can
-        // replace the trampoline and keeps its launcher on Desktop uninstall.
-        fs::remove_file(&profile).unwrap();
+        // A later install can replace the standalone command. A take-over
+        // trampoline shares the installer marker but has separate ownership.
+        fs::write(&entry, crate::trampoline::render_unix_trampoline(&pointer).unwrap()).unwrap();
+        bundle.remove_all().unwrap();
+        assert!(entry.exists());
+        fs::remove_file(&entry).unwrap();
         ready("3.2.15");
         check("3.2.15");
         fs::remove_file(&entry).unwrap();

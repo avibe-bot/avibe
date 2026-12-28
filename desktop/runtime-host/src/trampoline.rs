@@ -40,6 +40,7 @@ pub const LAUNCHER_BACKUPS_DIR_NAME: &str = "launcher-backups";
 pub const TRAMPOLINE_MARKER: &str = "AVIBE_DESKTOP_TRAMPOLINE_V1";
 
 const UNIX_TRAMPOLINE_MARKER_LINE: &str = "# AVIBE_DESKTOP_TRAMPOLINE_V1";
+const STANDALONE_MARKER_LINE: &str = "# Avibe Desktop standalone launcher";
 const WINDOWS_TRAMPOLINE_MARKER_LINE: &str = "rem AVIBE_DESKTOP_TRAMPOLINE_V1";
 const BACKUP_METADATA_FILE: &str = "backup.json";
 const BACKUP_BINARY_FILE: &str = "backup.bin";
@@ -513,6 +514,30 @@ pub fn is_desktop_trampoline(path: &Path) -> bool {
 /// (`current-runtime.json`) in a single file open without `eval` or external
 /// tools and `exec`s Desktop's bundled Python with managed-runtime provenance.
 pub fn render_unix_trampoline(pointer_path: &Path) -> Result<String, TrampolineError> {
+    render_unix_launcher(pointer_path, false)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn render_standalone_launcher(pointer_path: &Path) -> Result<String, TrampolineError> {
+    render_unix_launcher(pointer_path, true)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn has_standalone_marker(path: &Path) -> bool {
+    let Ok(file) = crate::selection::ordinary_open(path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file.take(MAX_MARKER_READ_BYTES).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    let mut lines = bytes.split(|byte| *byte == b'\n');
+    lines.next() == Some(b"#!/bin/sh".as_slice())
+        && lines.next() == Some(UNIX_TRAMPOLINE_MARKER_LINE.as_bytes())
+        && lines.next() == Some(STANDALONE_MARKER_LINE.as_bytes())
+}
+
+fn render_unix_launcher(pointer_path: &Path, standalone: bool) -> Result<String, TrampolineError> {
     if !pointer_path.is_absolute() {
         return Err(TrampolineError::InvalidPointer);
     }
@@ -521,15 +546,25 @@ pub fn render_unix_trampoline(pointer_path: &Path) -> Result<String, TrampolineE
         return Err(TrampolineError::InvalidPointer);
     }
     let escaped = raw.replace('\'', "'\\''");
+    let ownership = if standalone {
+        STANDALONE_MARKER_LINE
+    } else {
+        "# Managed by Avibe Desktop. Do not edit by hand."
+    };
+    let recovery = if standalone {
+        ", so run rm ~/.local/bin/vibe or reinstall Avibe Desktop."
+    } else {
+        ". Open Avibe Desktop to repair, or reinstall the CLI (re-run the install script)."
+    };
     Ok(format!(
         r#"#!/bin/sh
 {marker}
-# Managed by Avibe Desktop. Do not edit by hand.
+{ownership}
 set -eu
 
 POINTER_FILE='{escaped}'
 if [ ! -f "$POINTER_FILE" ] || [ -L "$POINTER_FILE" ]; then
-  printf '%s\n' 'Avibe Desktop runtime pointer is missing. Open Avibe Desktop to repair, or reinstall the CLI (re-run the install script).' >&2
+  printf '%s\n' 'Avibe Desktop runtime pointer is missing{recovery}' >&2
   exit 1
 fi
 
@@ -574,26 +609,26 @@ while IFS= read -r line || [ -n "$line" ]; do
 done < "$POINTER_FILE"
 
 if [ -z "$RUNTIME_ROOT" ] || [ -z "$RUNTIME_ID" ] || [ -z "$PYTHON_BIN" ] || [ -z "$NODE_BIN" ] || [ -z "$NPM_CLI" ] || [ -z "$BACKENDS_ROOT" ]; then
-  printf '%s\n' 'Avibe Desktop runtime pointer is invalid. Open Avibe Desktop to repair, or reinstall the CLI (re-run the install script).' >&2
+  printf '%s\n' 'Avibe Desktop runtime pointer is invalid{recovery}' >&2
   exit 1
 fi
 if [ ! -d "$RUNTIME_ROOT" ] || [ -L "$RUNTIME_ROOT" ]; then
-  printf '%s\n' 'Avibe Desktop runtime root is invalid. Open Avibe Desktop to repair, or reinstall the CLI (re-run the install script).' >&2
+  printf '%s\n' 'Avibe Desktop runtime root is invalid{recovery}' >&2
   exit 1
 fi
 if [ ! -f "$RUNTIME_ROOT/.avibe-runtime.json" ] || [ -L "$RUNTIME_ROOT/.avibe-runtime.json" ]; then
-  printf '%s\n' 'Avibe Desktop runtime marker is missing. Open Avibe Desktop to repair, or reinstall the CLI (re-run the install script).' >&2
+  printf '%s\n' 'Avibe Desktop runtime marker is missing{recovery}' >&2
   exit 1
 fi
 case "$PYTHON_BIN" in
   "$RUNTIME_ROOT"/*) ;;
   *)
-    printf '%s\n' 'Avibe Desktop runtime pointer is invalid. Open Avibe Desktop to repair, or reinstall the CLI (re-run the install script).' >&2
+    printf '%s\n' 'Avibe Desktop runtime pointer is invalid{recovery}' >&2
     exit 1
     ;;
 esac
 if [ ! -x "$PYTHON_BIN" ]; then
-  printf '%s\n' 'Avibe Desktop runtime interpreter is missing. Open Avibe Desktop to repair, or reinstall the CLI (re-run the install script).' >&2
+  printf '%s\n' 'Avibe Desktop runtime interpreter is missing{recovery}' >&2
   exit 1
 fi
 

@@ -553,11 +553,18 @@ the next launch. Build-machine Python console scripts are removed.
 On macOS, once the bundled Runtime is ready, Desktop creates `~/.local/bin/vibe`
 if the user has no existing command. It uses the same `current-runtime.json`
 pointer as an explicit CLI take-over, so a new terminal runs the active version
-across updates. If the default zsh login PATH lacks `~/.local/bin`, Desktop
-appends a marked block to `~/.zprofile` to add the directory after existing
-entries. Open a new terminal to use it. Desktop leaves other shells, symlinked
-or unreadable profiles and ambiguous blocks alone. A later shell startup file
-can still override PATH.
+across updates. Desktop leaves shell configuration files untouched. If your
+terminal cannot find `vibe`, run this command to append the directory for the
+current shell. To retain it, add the same line to your shell's startup file.
+
+```sh
+export PATH="$PATH:$HOME/.local/bin"
+```
+
+Settings → Diagnostics and `vibe doctor` show the same command when the
+Desktop launcher exists and its directory is missing from PATH. If an older
+Desktop uninstall leaves a stale launcher, run `rm ~/.local/bin/vibe` or
+reinstall Desktop.
 
 **Agent login-shell limitation:** a user profile that prepends a new global CLI
 directory or replaces PATH can override the bundled `vibe`. Profiles that
@@ -806,8 +813,8 @@ Choose **Uninstall Avibe…** from the first application menu before removing th
 application. Avibe asks for confirmation, gracefully stops a private Runtime
 that it owns, deletes the private Runtime and Avibe-managed backend installs
 under the operating system's application-data directory, and then quits. On
-macOS it removes the standalone `vibe` it created and its intact PATH block,
-preserving other profile contents and replacement launchers. A take-over uses
+macOS it removes only the standalone `vibe` carrying Desktop’s ownership marker,
+preserving replacement launchers. A take-over uses
 its original backup for restoration. It never deletes `~/.avibe`, so projects, sessions, credentials, and settings
 remain available to a later installation. External backend installations are
 also untouched. After the confirmation completes, delete the macOS application

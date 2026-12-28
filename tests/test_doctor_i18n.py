@@ -109,6 +109,33 @@ def test_doctor_bundles_have_identical_keys_and_interpolation() -> None:
             assert not placeholder.search(rendered), f"unresolved placeholder in {language}:{key}"
 
 
+@pytest.mark.parametrize("language", ["en", "zh"])
+def test_desktop_terminal_path_uses_the_user_launcher_not_the_private_bin(monkeypatch, tmp_path, language):
+    root = tmp_path / "runtime"
+    private = root / "bin" / "vibe"
+    entry = tmp_path / ".local" / "bin" / "vibe"
+    for path in (private, entry):
+        path.parent.mkdir(parents=True)
+        path.write_text("#!/bin/sh\nexit 0\n")
+        path.chmod(0o755)
+    entry.write_text("#!/bin/sh\n# AVIBE_DESKTOP_TRAMPOLINE_V1\n# Avibe Desktop standalone launcher\nexit 0\n")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AVIBE_DESKTOP_RUNTIME_ROOT", str(root))
+    monkeypatch.setenv("PATH", str(private.parent))
+    items = cli._local_cli_installation_items(language=language)
+    assert [item.get("action") for item in items] == ['export PATH="$PATH:$HOME/.local/bin"']
+    assert items[0]["status"] == "warn"
+    assert items[0]["copy_action"] is True
+    monkeypatch.setenv("PATH", f"{private.parent}:{entry.parent}")
+    items = cli._local_cli_installation_items(language=language)
+    assert [item["status"] for item in items] == ["pass"]
+    assert str(entry) in items[0]["message"]
+    entry.write_text("#!/bin/sh\nexit 0\n")
+    assert not any(item.get("copy_action") for item in cli._local_cli_installation_items(language=language))
+
+
 def test_doctor_finite_vocabulary_has_one_projection_owner() -> None:
     assert set(cli.DOCTOR_DISPLAY_PROJECTIONS) == {
         "tunnel_state",
