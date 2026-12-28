@@ -2894,13 +2894,6 @@ class ScheduledTaskService:
             return
         if due and self._recovery.before_activation(due):
             return
-        if expected_run_at is not None and expected_job_id is not None:
-            scheduled = resolve_run_at(expected_run_at, expected_timezone)
-            if self._recovery.before_activation(scheduled) and not self._recovery.is_plan(self.store.get_task(task_id)):
-                # APS can submit a pre-install date inside its ordinary grace.
-                await self._handle_scheduler_event(JobExecutionEvent(
-                    EVENT_JOB_MISSED, expected_job_id, 'default', scheduled))
-                return
         with track_read_op("scheduler_tick"):
             task = await self._run_runtime_sync(self.store.refresh_task, task_id)
         if self._running is False:
