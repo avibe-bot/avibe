@@ -110,7 +110,7 @@ def _clean(text: str, limit: int, without: str = "") -> str:
 
 def draft(conn, binding: Binding, label: str, session_id: str, address: str, body: str, subject: str | None, answers: int | None) -> Draft:
     scope = asdict(binding)
-    if not mail_names.sending_released(conn):
+    if not mail_names.sending_released(conn, address):
         raise MailError("outside_address")
     bot = mail._sender(conn, session_id)
     name = mail_names.writer(conn, bot)

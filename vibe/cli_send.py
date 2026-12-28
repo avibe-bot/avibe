@@ -464,7 +464,7 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
     from vibe.mail_cli import OUTCOME_SENTENCES, _ORDINARY_OUTCOME_SENTENCES, _quote_subject, _shown_addr, outcome_sentence
 
     code = payload.get("code", "")
-    if code in {"not_offered", "instance_access_forbidden"}:
+    if code in {"not_offered", "instance_access_forbidden"} and not payload.get("ordinary"):
         return _refusal("foreign_address", raw_address, None, "")
     base_addr = payload.get("address") or raw_address.strip().partition("/")[0]
     shown = _shown_addr(base_addr)
@@ -512,7 +512,7 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
     if payload.get("ordinary") and code not in ("not_confirmed", "unknown"):
         number = payload.get("number")
         return _error(f"{outcome_sentence(code, str(base_addr))} It is {shown}/{number} in `vibe outbox --all`.")
-    if code in _ORDINARY_OUTCOME_SENTENCES and "." in avibe:
+    if code in _ORDINARY_OUTCOME_SENTENCES and code != "not_confirmed" and "." in avibe:
         return _error(outcome_sentence(code, str(base_addr)))
     fixed = {
         "outside_address": "ordinary mail comes in here, but none can be sent yet.",
@@ -593,7 +593,7 @@ def _send_letter(args: argparse.Namespace) -> int:
         return _uncertain()
     payload = response["payload"]
     if response["exit_code"] or not payload.get("ok"):
-        if payload.get("code") in {"not_offered", "instance_access_forbidden"}:
+        if payload.get("code") in {"not_offered", "instance_access_forbidden"} and not payload.get("ordinary"):
             from core.send_address import AddressError, parse_address
 
             try:

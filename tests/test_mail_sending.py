@@ -571,14 +571,33 @@ def test_without_the_row_nothing_runs_and_nothing_is_offered(out):
     assert "none can be sent yet" in out.send()[1] and out.run() == 0 and out.relay.calls["outside/send"] == out.relay.calls["outside/outcomes"] == 0
 
 
-@pytest.mark.parametrize("row", ['["li@acme.example"]', "[]", "false", "null", "{", '"true"', "1"])
+@pytest.mark.parametrize("row", ['["Li@Acme.example"]', "[]", '[""]', "[5]", "false", "null", "{", '"true"', "1"])
 def test_while_it_is_tried_nobody_else_gets_one(out, row):
     _contact(out.homes, WU)
     out.send(go=False)
     with out.homes.use("Two").engine.begin() as conn:
         conn.execute(models.state_meta.update().filter_by(key="letters.sending").values(value_json=row))
-    assert out.send(to=WU, go=False)[0] == 1 and out.run() < 3
-    assert [mail["to"] for mail in out.relay.amazon] == (["Li@acme.example"] if row.startswith('["') else [])
+    code, said = out.send(to=WU, go=False)
+    assert code == 1 and "none can be sent yet" in said and out.run() < 3
+    assert [mail["to"] for mail in out.relay.amazon] == (["Li@acme.example"] if "Li" in row else [])
+
+
+def test_what_ends_while_the_command_waits_is_said_as_what_it_is(out, monkeypatch):
+    """The way is closed, or he blocks him after the first try: neither reads as if there were no such address."""
+    monkeypatch.setattr(handler, "_ORDINARY_WAIT", 60)
+    service = out.homes.use("Two")
+
+    def ends(reason):
+        def wait(seconds):
+            with service.engine.begin() as conn:
+                conn.execute(models.mail_outbox.update().where(models.mail_outbox.c.state == "waiting").values(state="failed", reason=reason))
+        monkeypatch.setattr(service.stop, "wait", wait)
+        return out.send(go=False)
+
+    code, said = ends("not_offered")
+    assert code == 1 and "ordinary mail cannot go out from this Avibe" in said
+    code, said = ends("not_confirmed")
+    assert code == 0 and said.startswith("Not certain"), said
 
 
 def test_the_help_names_it_only_where_it_goes(out, monkeypatch):
