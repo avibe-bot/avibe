@@ -13,7 +13,7 @@ import re
 import secrets
 import threading
 import weakref
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic as _monotonic
@@ -1783,6 +1783,25 @@ class BoundedProvenanceStore:
             return None
 
 
+def _with_words_already_heard(
+    outcome: TurnOutcomeProjectionInput | None, earlier: TurnOutcomeProjectionInput | None,
+) -> TurnOutcomeProjectionInput | None:
+    """Keep what a provider said to an earlier request of this Turn when a later one is refused for the same Source.
+
+    Claude Code asks with a request of its own before it sends the person's: that one hears the provider, and the
+    person's only the saved state.
+    """
+
+    said = earlier.last_upstream_failure if earlier is not None else None
+    if (
+        said is None or outcome is None or outcome.outcome != "no_candidate" or outcome.supply_facts is None
+        or outcome.last_upstream_failure is not None
+        or said.source_id not in {blocker.source_id for blocker in outcome.supply_facts.blockers}
+    ):
+        return outcome
+    return replace(outcome, last_upstream_failure=said)
+
+
 class TurnCorrelationRegistry:
     """Correlate process credentials to the existing Workbench turn token."""
 
@@ -3117,7 +3136,7 @@ class TurnCorrelationRegistry:
         with self._lock:
             trace = self._traces.get(turn_id)
             if trace is not None and not trace.outcome_frozen:
-                trace.terminal_outcome = turn_outcome
+                trace.terminal_outcome = _with_words_already_heard(turn_outcome, trace.terminal_outcome)
                 trace.ending_quota_cut = None
                 trace.ending_quota_cut = quota_cut_or_none(
                     lambda: (

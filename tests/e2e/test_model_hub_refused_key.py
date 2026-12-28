@@ -168,11 +168,14 @@ def test_a_refused_key_is_said_once_and_soon_and_the_chat_goes_on(
         if program.backend == "opencode":  # Its title request must be told apart, or it would count as a repeat.
             assert any(row["title"] for row in chat.requests()), chat.requests()
 
-        for act in (found_out, known):
-            assert act["rows"] == [("notify", (
-                f"Model {program.model} is unavailable: {SOURCE}: credential invalid or lacks permission. "
-                "Open Models to resolve it."
-            ))], scene
+        sentence = (
+            f"Model {program.model} is unavailable: {SOURCE}: credential invalid or lacks permission. "
+            "Open Models to resolve it."
+        )
+        # What the provider said is there once: when it said it.
+        providers_words = f" Last provider error ({SOURCE}, HTTP 401): invalid API key"
+        for act, heard in ((found_out, sentence + providers_words), (known, sentence)):
+            assert act["rows"] == [("notify", heard)], scene
             assert act["status"] in OVER and act["steps"] == ["models"], scene
             assert 1 <= len(act["statuses"]) <= GATEWAY_REQUESTS, scene
             assert act["sentence_after"] <= SENTENCE_SECONDS, scene
