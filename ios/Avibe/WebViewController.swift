@@ -372,7 +372,7 @@ final class WebViewFactory {
     private var keyboardViewportLayoutControllers: [
         ObjectIdentifier: KeyboardViewportLayoutController
     ] = [:]
-    let selectionTouchForwarder = SelectionEndGuard.TouchForwarder()
+    let selectionTouchForwarder: SelectionEndGuard.TouchForwarder
     private lazy var nativeConfiguration = NativeBridgeConfiguration.make(
         instanceOrigin: instanceOrigin,
         websiteDataStore: websiteDataStore,
@@ -496,7 +496,8 @@ final class WebViewFactory {
         ) async -> [String: Any]? = { _, _, _ in nil },
         deviceLinkAdmission: @escaping (WKWebView, WebOrigin) -> DeviceLinkAdmission? = { _, _ in nil },
         deviceLinkEnabled: Bool = DeviceChannelRelease.shipsV1,
-        pushCoordinator: NativePushCoordinator? = nil
+        pushCoordinator: NativePushCoordinator? = nil,
+        selectionTouchForwarder: SelectionEndGuard.TouchForwarder = .init()
     ) {
         self.instanceOrigin = instanceOrigin
         self.websiteDataStore = websiteDataStore
@@ -528,6 +529,7 @@ final class WebViewFactory {
         self.deviceLinkAdmission = deviceLinkAdmission
         self.deviceLinkEnabled = deviceLinkEnabled
         self.pushCoordinator = pushCoordinator
+        self.selectionTouchForwarder = selectionTouchForwarder
     }
 
     func makeWebView<Delegate: WKNavigationDelegate & WKUIDelegate>(
@@ -628,10 +630,6 @@ final class WebViewFactory {
     func unregister(_ webView: WKWebView) {
         showShare.cancel(in: webView)
         selectionTouchForwarder.reset(for: webView)
-        webView.configuration.userContentController.removeScriptMessageHandler(
-            forName: SelectionEndGuard.followMessageHandlerName,
-            contentWorld: SelectionEndGuard.contentWorld
-        )
         outerScrollLockControllers.removeValue(forKey: ObjectIdentifier(webView))
         keyboardViewportLayoutControllers.removeValue(
             forKey: ObjectIdentifier(webView)

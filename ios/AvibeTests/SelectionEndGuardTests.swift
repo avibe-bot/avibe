@@ -324,6 +324,62 @@ final class SelectionEndGuardTests: XCTestCase {
             XCTAssertEqual(phases, [.began, .cancelled])
         }
     }
+
+    func testUnregisteringPopupChildKeepsMainFollowHandlerAlive() throws {
+        let origin = try XCTUnwrap(WebOrigin(scheme: "https", host: "app.example.test", port: nil))
+        var now: TimeInterval = 100.0
+        var calls: [String] = []
+        let received = expectation(description: "main page follow reaches forwarder after popup child unregister")
+        let forwarder = SelectionEndGuard.TouchForwarder(
+            now: { now },
+            isHoldFollowingPress: { false },
+            evaluate: { _, js, done in
+                calls.append(js)
+                done()
+                if js.contains("(7, \"start\"") {
+                    received.fulfill()
+                }
+            }
+        )
+        let factory = WebViewFactory(
+            instanceOrigin: origin,
+            websiteDataStore: .nonPersistent(),
+            selectionTouchForwarder: forwarder
+        )
+        let delegate = StubPopupWebViewDelegate()
+        let mainWebView = factory.makeWebView(delegate: delegate)
+        defer { factory.unregister(mainWebView) }
+        let childWebView = factory.makeWebView(configuration: mainWebView.configuration, delegate: delegate)
+
+        // Closing a popup child calls unregister(childWebView) while sharing userContentController.
+        factory.unregister(childWebView)
+
+        let loaded = expectation(description: "main page finished loading")
+        delegate.onFinish = { loaded.fulfill() }
+        mainWebView.loadHTMLString("<!doctype html><body><p>ok</p></body>", baseURL: origin.url)
+        wait(for: [loaded], timeout: 10.0)
+
+        forwarder.handle(.began, at: CGPoint(x: 30, y: 200), in: mainWebView)
+        now += 0.300
+        mainWebView.evaluateJavaScript(
+            "window.webkit.messageHandlers.avibeSelectionFollow.postMessage({ seq: 7 });",
+            in: nil,
+            in: SelectionEndGuard.contentWorld,
+            completionHandler: nil
+        )
+        wait(for: [received], timeout: 10.0)
+        XCTAssertTrue(calls.contains { $0.contains("(7, \"start\", 30.0, 200.0, 30.0, 200.0)") })
+    }
+}
+
+@MainActor
+private final class StubPopupWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
+    var onFinish: (() -> Void)?
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        onFinish?()
+        onFinish = nil
+    }
 }
 
 private final class StubUITouch: UITouch {
