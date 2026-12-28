@@ -159,9 +159,10 @@ def _like(conn, scope, box, uid, strangers):
     may have left the box since: handed over, blocked, its writer added. He must only be able to read it."""
     c = letters.c
     there = (conn.execute(query.where(c.id == uid)).first() for at in ("all", "junk") for _, query in _sources(scope, at, None, None, strangers))
-    if box == "all" or not any(there):
+    writer = box != "all" and any(there) and conn.execute(select(c.peer_instance_id, c.from_addr).where(c.id == uid)).first()
+    if not writer:  # It may also have been deleted between the two looks.
         raise MailError("changed")
-    return conn.execute(select(c.peer_instance_id, c.from_addr).where(c.id == uid)).one()
+    return writer
 
 
 def _names_shown(conn, scope, names):
@@ -284,8 +285,8 @@ def _whole(conn, book, uid, strangers) -> dict:
     """What came with a letter that stands in this list, and with no other."""
     c = letters.c
     if any(conn.execute(query.where(c.id == uid)).first() for box in ("all", "junk") for _, query in _sources(book.scope, box, None, None, strangers)):
-        facts, ours = conn.execute(select(c.outside, sending.c.files_json).outerjoin(sending, sending.c.row_id == c.id).where(c.id == uid)).one()
-        return json.loads(facts or "{}") or dict(files=json.loads(ours or "[]"))
+        if row := conn.execute(select(c.outside, sending.c.files_json).outerjoin(sending, sending.c.row_id == c.id).where(c.id == uid)).first():
+            return json.loads(row.outside or "{}") or dict(files=json.loads(row.files_json or "[]"))
     raise MailError("changed")
 
 
