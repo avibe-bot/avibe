@@ -356,7 +356,9 @@ class OwnAvibes:
             hand = grants._entry(conn, self.scope, HAND, row.instance_id) is not None
             self._friend_again(conn, row) if hand else self._forget(conn, row)
         conn.execute(work.delete().filter_by(**self.scope).where(work.c.kind.in_(
-            (ASK, NO, LEFT, AWAY, NONE, NAMES, TOLD, OWED, SAID, WORD, HAND))))
+            (ASK, NO, LEFT, AWAY, NONE, NAMES, TOLD, OWED, SAID, WORD, HAND))
+            | (work.c.kind == mail_key_notices.KIND) & work.c.slot.startswith("own:", autoescape=True)))
+        grants.changed(conn)
 
     # What the two machines tell each other
 

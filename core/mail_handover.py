@@ -56,7 +56,10 @@ def remember(round_) -> None:
         # A computer that was paired before still hears who the owner is, after a transfer too. Whoever is asked for its key does
         # not: so if avibe.bot has this very pair now, nobody else was the owner a moment ago.
         record = round_.relay.get()
-    except RelayError:  # Letters go on without it. Asked again later, for without the fact there is never a new pair.
+    except RelayError as exc:
+        if exc.code in (Failure.REBIND, Failure.UNAUTHORIZED, Failure.ABSENT):
+            raise
+        # Letters go on without it. Asked again later, for without the fact there is never a new pair.
         service.owner_at = mail._now().timestamp() + 900
         return
     if not record.on or record.key_id != key_id:
@@ -65,8 +68,10 @@ def remember(round_) -> None:
 
     def write():
         with round_.store.store._connection(write=True) as conn:
-            if fact and fact.get("key_id") != key_id and fact.get("owner") != owner:
+            mark = grants._entry(conn, asdict(round_.binding), KIND, _MARK)
+            if mark and json.loads(mark.payload_json).get("taken") == key_id:  # It says what `taken` did, and nothing else changes a pair so.
                 mail_key_notices.tell(conn, asdict(round_.binding), "handover:" + key_id, "mail.notice.newPair", round_.label, mail._now())
+            conn.execute(work.delete().filter_by(**asdict(round_.binding), kind=KIND, slot=_MARK))
             grants._put(conn, asdict(round_.binding), KIND, "", dict(key_id=key_id, epoch=epoch, owner=owner), mail._now())
 
     round_.commit(write)

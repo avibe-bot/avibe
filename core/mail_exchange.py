@@ -377,6 +377,10 @@ class _Round:
             self.check()
             return identity.retire_foreign_slot(config=self.config)
 
+    def _refusal(self, record, slot) -> str:
+        """Of this very pair, at this state on both sides."""
+        return hashlib.sha256((self.snapshot.revision + record.state + slot.key_id).encode()).hexdigest()
+
     def register(self, *, refused=False) -> None:
         """GET is the recovery path for every uncertain PUT, even with a saved candidate.
 
@@ -391,16 +395,19 @@ class _Round:
         current, candidate = self.snapshot.current, self.snapshot.candidate
         # A registration refused as retired must not be tried again until
         # either side changes, including across a service update.
-        fingerprint = hashlib.sha256((self.snapshot.revision + record.state).encode()).hexdigest()
-        refused = refused or self.marker.rejected == fingerprint
+        if candidate and self._refusal(record, candidate) == self.marker.rejected:
+            raise _Pause(State.OWNER)
+        refused = refused or current is not None and self._refusal(record, current) == self.marker.rejected
         # Beside a current pair a candidate stands only where a handover made it, and that is written down with it.
         ours, now = mail_handover.under_way(self, current) if current and candidate else (False, False)
         if ours and record.key_id == candidate.key_id:
             target, slot = "candidate", candidate  # avibe.bot has it. The answer was lost.
-        elif now and not (refused or record.key_id or self.commit(self.store.has_held, current.key_id)):
+        elif now and record.key_id is None:
+            if self.commit(self.store.has_held, current.key_id):
+                raise _Pause(State.OWNER)
             target, slot = "candidate", candidate  # We stopped before it went out.
         elif refused:
-            if not current or record.key_id or now or candidate and not ours or not mail_handover.owed(self, current):
+            if record.key_id or candidate and not ours or not mail_handover.owed(self, current):
                 raise _Pause(State.OWNER)
             self.commit(mail_handover.begin, self, current)
             if not candidate:
@@ -430,7 +437,7 @@ class _Round:
             self.relay.put(record.state, slot, proof)
         except RelayError as exc:
             if exc.code == Failure.REPLACE:
-                self.marker.rejected = hashlib.sha256((self.snapshot.revision + record.state).encode()).hexdigest()
+                self.marker.rejected = self._refusal(record, slot)
                 self.marker.withdraw = record.on
                 self.commit(self.marker.save, self.engine)
                 if target == "current" and record.key_id is None and mail_handover.owed(self, current):

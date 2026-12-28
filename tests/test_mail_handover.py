@@ -147,7 +147,7 @@ def test_whoever_cannot_be_asked_for_the_owner_changes_nothing_and_is_asked_agai
 
 
 def test_nothing_else_of_the_owner_before_speaks_in_the_new_ones_name(two):
-    from core import mail_friends as grants, mail_own
+    from core import mail_friends as grants, mail_key_notices, mail_own
 
     F, now = models.mail_friends, two.relay.now
     with two.use("Two").engine.begin() as conn:
@@ -158,6 +158,7 @@ def test_nothing_else_of_the_owner_before_speaks_in_the_new_ones_name(two):
         grants._put(conn, book.scope, "request", "Asked", dict(request="Asked", receipt="r", letter_id=uid()), now, due=now + timedelta(days=9))
         grants._put(conn, book.scope, "yes", "Agreed", dict(request="Agreed", receipt="r", letter_id=uid()), now, due=now + timedelta(days=9))
         grants._put(conn, book.scope, mail_own.HAND, "Hand", dict(added_by=None, name="hand", display_name=None), now)
+        mail_key_notices.tell(conn, book.scope, "own:x", "mail.notice.ownAsk", "x", now)  # A question to the first owner.
         for kind in (mail_own.ASK, mail_own.NO, mail_own.SAID):
             grants._put(conn, book.scope, kind, "x", dict(label="x", key_id="k", wary=True), now)
     _hand_over(two)
@@ -167,7 +168,7 @@ def test_nothing_else_of_the_owner_before_speaks_in_the_new_ones_name(two):
         there = {row.instance_id: (row.state, row.added_by) for row in conn.execute(select(F).where(F.c.state != "ended"))}
         kinds = set(conn.scalars(select(W.c.kind)))
     assert there == {"One": ("friend", None), "Hand": ("friend", None)} and two.relay.calls["send"] == sent
-    assert not kinds & {"request", "yes"} and not {kind for kind in kinds if kind.startswith("own_")}
+    assert _notices(two) == ["mail.notice.newPair"] and not kinds & {"request", "yes"} and not {kind for kind in kinds if kind.startswith("own_")}
 
 
 @pytest.mark.parametrize("cut", ["before the PUT", "after the PUT", "before it is installed", "before the old letters are ended"])
@@ -291,6 +292,65 @@ def test_a_pair_made_for_somebody_else_is_not_taken_for_this_handover(two, monke
     _pair_again(two)
     _until(two)
     assert two.made() == made + 1 and two.relay.live("Two") and _fact(two)["key_id"] == two.relay.keys["Two"].key_id
+
+
+def _notices(two):
+    with two.use("Two").engine.connect() as conn:
+        return [json.loads(raw)["text"] for raw in conn.scalars(select(W.c.payload_json).filter_by(kind="key_notice"))]
+
+
+@pytest.mark.parametrize("third", [False, True])
+def test_a_refusal_of_the_old_pair_is_none_of_the_new_one(two, monkeypatch, third):
+    """The new pair fails to go out for a while, at the very state at which the old one was refused."""
+    made, real, down = two.made(), two.relay.apply, [True]
+    _hand_over(two)
+    _stop_before_the_new_pair_goes_out(two, monkeypatch)
+    if third:
+        two.owner = "third"
+        _pair_again(two)
+
+    def apply(name, action, body):
+        if name == "Two" and action == "put" and down and body["seal_key"] != two.first.seal_key:
+            return 503, {"error": "unavailable"}
+        return real(name, action, body)
+
+    monkeypatch.setattr(two.relay, "apply", apply)
+    for _ in range(3):
+        two.relay.advance(1000)
+        two.tick("Two", restart=True)
+    down.clear()
+    _until(two)
+    assert two.made() == made + 1 and two.relay.live("Two") and _notices(two) == ["mail.notice.newPair"]
+
+
+def test_a_held_letter_stops_a_new_pair_that_is_made_already_only_for_its_days(two, monkeypatch):
+    made, held = two.made(), [1]
+    _hand_over(two)
+    _stop_before_the_new_pair_goes_out(two, monkeypatch)
+    monkeypatch.setattr("core.mail_peer.PeerMailStore.has_held", lambda self, key_id: bool(held))
+    puts = two.relay.calls["put"]
+    _until(two, State.OWNER)
+    assert two.relay.calls["put"] == puts  # Nor is the old one offered again.
+    held.clear()
+    _until(two)
+    assert two.made() == made + 1
+
+
+def test_a_pair_that_avibe_bot_names_and_refuses_is_not_sent_again_and_again(two, monkeypatch):
+    _hand_over(two)
+    _stop_before_the_new_pair_goes_out(two, monkeypatch)
+    two.use("Two")
+    new, real, state = identity.read_snapshot().candidate, two.relay.apply, uid().replace("-", "")
+
+    def apply(name, action, body):
+        if name == "Two" and action == "get":
+            return 200, dict(key_id=new.key_id, on=False, state=state)
+        return (409, {"error": "new_key_required"}) if name == "Two" and action == "put" else real(name, action, body)
+
+    monkeypatch.setattr(two.relay, "apply", apply)
+    puts = two.relay.calls["put"]
+    _until(two, State.OWNER)
+    assert two.relay.calls["put"] == puts + 1
 
 
 def test_a_candidate_that_no_handover_made_is_left_alone(two):
