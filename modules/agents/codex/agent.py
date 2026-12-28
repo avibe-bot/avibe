@@ -266,6 +266,10 @@ class CodexResumeUnavailableError(RuntimeError):
         super().__init__(f"{msg} ({detail})" if detail else msg)
 
 
+class CodexProviderChangeRefusedError(RuntimeError):
+    """Codex 0.168.0 and later keep a thread on the provider it began on and refuse its resume on another one."""
+
+
 class CodexAgent(BaseAgent):
     """Codex CLI integration via persistent ``codex app-server`` subprocesses.
 
@@ -891,9 +895,14 @@ class CodexAgent(BaseAgent):
             # fallbacks).
             if isinstance(e, (CodexResumeUnavailableError, CodexResponseTooLargeError)):
                 mark_prewrite_recovery_required(request.context, "codex_resume_unavailable")
+            if isinstance(e, CodexProviderChangeRefusedError):
+                # Codex answered, and answers the same until the provider is changed back. Held, the input would block
+                # every later one, so its start counts: the Turn fails once, with Retry, and the chat stays free.
+                mark_backend_dispatch_attempted(request.context)
+                self._mark_runtime_turn_started(request.context)
             self._turn_registry.clear_pending_turn_start(request.base_session_id, request)
             logger.error("Error in Codex handle_message: %s", e, exc_info=True)
-            if not isinstance(e, FolderTimeout):
+            if not isinstance(e, (CodexProviderChangeRefusedError, FolderTimeout)):
                 await self._record_model_hub_native_failure(request.context, str(e))
             # A successful replacement consumes no shared pressure evidence.
             # Diagnose only the transport whose failure is actually reported.
@@ -3146,7 +3155,7 @@ class CodexAgent(BaseAgent):
         return max(idle_timeout * multiplier, floor)
 
     def _is_recoverable_transport_error(self, error: Exception) -> bool:
-        if isinstance(error, (CodexResponseTooLargeError, FolderTimeout)):
+        if isinstance(error, (CodexResponseTooLargeError, CodexProviderChangeRefusedError, FolderTimeout)):
             return False
         if isinstance(error, (ConnectionError, TimeoutError)):
             return True
@@ -3946,6 +3955,9 @@ class CodexAgent(BaseAgent):
             except Exception as e:
                 if isinstance(e, (CodexPromptRefreshUnavailableError, CodexResponseTooLargeError, FolderTimeout)):
                     raise
+                if "Cannot change this thread's model provider" in str(e):
+                    # It reads "failed to load configuration" too, but no restart changes the answer.
+                    raise CodexProviderChangeRefusedError(str(e)) from e
                 if self._is_recoverable_transport_error(e):
                     # Transient: reconnect the SAME thread (handled by the outer
                     # retry) — not context loss, keep.
