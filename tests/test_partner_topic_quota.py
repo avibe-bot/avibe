@@ -63,8 +63,15 @@ async def test_live_failure_never_mirrors_diagnostic_even_with_shared_input(talk
         if any(e == 'message.new' and r.get('type') == 'notify' for e, r in published):
             break
         await asyncio.sleep(0.01)
-    live = [r for e, r in published if e == 'message.new' and r.get('session_id') == 'ses_main' and r['type'] == 'notify']
-    shared = management_http('member')('GET', '/api/sessions/ses_main/messages').get_json()['messages']
+    live = [
+        r for e, r in published
+        if e == 'message.new' and r.get('session_id') == 'ses_main' and r['type'] == 'notify'
+        and (r.get('metadata') or {}).get('event') != 'topic_opened'
+    ]
+    shared = [
+        r for r in management_http('member')('GET', '/api/sessions/ses_main/messages').get_json()['messages']
+        if (r.get('metadata') or {}).get('event') != 'topic_opened'
+    ]
     notice, = [r for r in shared if r['type'] == 'notify']
     assert [r['id'] for r in live] == [notice['id']]
     assert 'Private' not in str((live, shared)) and sid not in str((live, shared))

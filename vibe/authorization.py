@@ -522,9 +522,9 @@ def required_workbench_event_role(event_type: str) -> str:
 
     if event_type in {MAILBOXES_UPDATED_EVENT, MAIL_FRIENDS_UPDATED_EVENT}:
         return "owner"
-    if event_type in _VIEWER_WORKBENCH_EVENTS:
+    if event_type == 'keeps.changed' or event_type in _VIEWER_WORKBENCH_EVENTS:
         return "viewer"
-    if event_type in _MEMBER_WORKBENCH_EVENTS:
+    if event_type == 'todos.changed' or event_type in _MEMBER_WORKBENCH_EVENTS:
         return "member"
     return "owner"
 
@@ -570,6 +570,7 @@ _VIEWER_HTTP_RULES = tuple(
         r"^/api/events$",
         r"^/api/inbox$",
         r"^/api/notifications/preferences$",
+        r"^/api/keeps$",
         r"^/api/home/preferences$",
         r"^/api/media/[^/]+(?:/(?:meta|thumb|preview))?$",
         r"^/api/permissions$",
@@ -598,6 +599,7 @@ _VIEWER_HTTP_NAMESPACES = (
     "/api/web-push",
 )
 _VIEWER_HTTP_MUTATION_RULES = (
+    ("PUT", re.compile(r"^/api/sessions/[^/]+/messages/[^/]+/keep$")),
     ("PUT", re.compile(r"^/api/devices/[^/]+/(?:notifications|schedule)$")),
     ("POST", re.compile(r"^/api/devices/health/clear$")),
     ("POST", re.compile(r"^/api/devices/(?:self|sign-out-others|[^/]+/sign-out)$")),
@@ -848,6 +850,8 @@ _MEMBER_WORKBENCH_HTTP_RULES = tuple(
         ("GET", r"^/api/sessions/[^/]+/browser-handovers$"),
         ("POST", r"^/api/sessions/[^/]+/browser-handovers/[^/]+/take-back$"),
         ("POST", r"^/api/sessions/[^/]+/(?:messages|attachments|cancel|reset)$"),
+        ("GET", r"^/api/todos$"),
+        ("PUT", r"^/api/sessions/[^/]+/messages/[^/]+/todo$"),
         ("PUT", r"^/api/sessions/[^/]+/messages/[^/]+/reaction$"),
         ("POST", r"^/api/sessions/[^/]+/quota-continuations/[^/]+/cancel$"),
         ("DELETE", r"^/api/sessions/[^/]+/queue/[^/]+$"),

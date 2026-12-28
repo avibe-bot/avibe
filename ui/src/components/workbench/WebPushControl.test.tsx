@@ -12,6 +12,7 @@ const { api, native, page, push, toast } = vi.hoisted(() => ({
   },
   native: {
     hasNativeCapability: vi.fn(),
+    isAndroidNativeShell: vi.fn(),
     nativePushStatus: vi.fn(),
   },
   push: {
@@ -49,6 +50,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   vi.stubGlobal('Notification', { permission: 'granted' });
   native.hasNativeCapability.mockReturnValue(false);
+  native.isAndroidNativeShell.mockReturnValue(false);
   push.reconcileWebPush.mockResolvedValue({ support, status: 'disabled' });
   push.enableWebPush.mockResolvedValue(undefined);
   push.disableWebPush.mockResolvedValue({

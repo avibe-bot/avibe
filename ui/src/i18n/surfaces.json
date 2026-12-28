@@ -568,6 +568,8 @@
     "settings.notifications.pushHint",
     "settings.notifications.nativePushTitle",
     "settings.notifications.nativePushHint",
+    "settings.notifications.androidPushTitle",
+    "settings.notifications.androidPushHint",
     "settings.notifications.desktopTitle",
     "settings.notifications.desktopHint",
     "settings.notifications.desktopHintAnswers",

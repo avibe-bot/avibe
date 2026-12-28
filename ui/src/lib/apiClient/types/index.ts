@@ -14,4 +14,5 @@ export * from './harness';
 export * from './models';
 export * from './sessions';
 export * from './settings';
+export * from './todos';
 export * from './vault';

@@ -11,6 +11,7 @@ import { useLatestRef } from '../../lib/useLatestRef';
 // - `open` (topic rows, ui/design: topics/swipe/*): pulling toward an enabled side uncovers a button
 //   of a given `width` and stays open once released past half that width or flicked that way; pulling
 //   beyond `width` follows with rising resistance and never commits. From open it can be pulled back,
+//   an open row pulled back (or caught springing shut) stops at rest and never uncovers its other side in that stroke,
 //   and at most one row stays open at a time (closing on tap on itself/another row/elsewhere, scroll,
 //   pulling another row, pagehide/background, unmount, or Escape).
 //
@@ -456,8 +457,8 @@ export function useCardSwipe(
       finish();
       return;
     }
-    // Keep the resting pose underneath the animation when opening, or keep `fromOffset` written
-    // while returning to 0 so a list that drops the card meanwhile draws its leaving copy where it was.
+    // Keep the resting pose underneath the animation when opening. While returning to 0 `fromOffset` stays
+    // written; a list that drops the card meanwhile draws its leaving copy where the spring shows it (FlipList).
     if (targetOffset !== 0) {
       place(targetOffset);
     }
@@ -904,7 +905,13 @@ export function useCardSwipe(
     }
 
     const raw = current.base + event.clientX - current.x;
-    current.offset = applyResistance(raw, startRef.current, endRef.current);
+    // Taken open, or caught while it springs shut, an `open` side stops at rest: closing it never uncovers the other.
+    const heldBack = current.base !== 0 && (current.base > 0 ? startRef : endRef).current?.mode !== 'commit';
+    current.offset = applyResistance(
+      raw,
+      heldBack && current.base < 0 ? null : startRef.current,
+      heldBack && current.base > 0 ? null : endRef.current,
+    );
     trackGesture(current.samples, { t: event.timeStamp, at: event.clientX });
     place(current.offset);
 

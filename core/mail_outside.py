@@ -104,6 +104,7 @@ class OutsideLetter:
     later: tuple[dict, ...] = ()
     place: str | None = None
     left_at: str | None = None
+    auto: bool = False
 
 
 def parse_outside(data: bytes) -> OutsideLetter:
@@ -156,7 +157,7 @@ def parse_outside(data: bytes) -> OutsideLetter:
     return OutsideLetter(
         head["name"].lower(), head["label"], sender, None if head["from_name"] is None else _line(head["from_name"], 64) or None,
         proof, head["spam"], head["virus"], _line(head["subject"], 200), head["date"], message_id, text, head["cut"],
-        tuple(files), tuple(missing), _count(head["more"], 10_000), later, head.get("place"), head.get("left_at"))
+        tuple(files), tuple(missing), _count(head["more"], 10_000), later, head.get("place"), head.get("left_at"), head["auto"])
 
 
 def _later(items: object, place: object, left_at: object, files: list[File]) -> tuple[dict, ...]:
@@ -295,6 +296,8 @@ class OutsideStore:
         facts = dict(proof=letter.proof, name=letter.sender_name, cut=letter.cut, files=arrived.files, whole=arrived.whole,
                      missing=[dict(name=name, size=size) for name, size in letter.missing], more=letter.more,
                      disk=sum(item["size"] for item in arrived.files) + (len(letter.text.encode()) if arrived.whole else 0))
+        if letter.auto:
+            facts["auto"] = True  # Written by a machine. Two of them could answer each other for ever.
         if letter.virus == "fail":
             facts.update(missing=[], more=0)  # Not for want of room: they were taken out, and that is said.
         elif letter.later:

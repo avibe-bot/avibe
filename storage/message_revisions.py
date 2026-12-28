@@ -29,8 +29,10 @@ def web_generation(raw: str | None) -> str | None:
 
 
 def _generation(data: dict) -> str | None:
+    if data.get('enabled') is False:
+        return None
     generation = data.get('generation', 'initial')
-    return generation if data.get('enabled') is True and isinstance(generation, str) and generation else None
+    return generation if isinstance(generation, str) and generation else 'initial'
 
 
 def writer_generation(conn: Connection) -> str | None:
@@ -524,6 +526,8 @@ def change_display(conn: Connection, sid: str, mid: str, source: dict, *, freeze
             WHERE session_id=? AND message_id=? AND freeze_delivery_id IS ? AND revision=?''',
             (n, 'withdrawn' if withdrawn else 'live', sid, mid, freeze, current)))
     if withdrawn:
+        conn.exec_driver_sql('DELETE FROM message_keeps WHERE message_id=?', (mid,))
+        conn.exec_driver_sql('DELETE FROM message_todos WHERE message_id=?', (mid,))
         media_service.close_links(conn, sid, shown_files(row[3] or ''))
     revision_events.defer(conn, sid, mid, revision=n, consumed_unread=consumed, unread=unread,
                           words=bool(op_key and not withdrawn and row[2] is None))

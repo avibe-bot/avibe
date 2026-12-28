@@ -42,6 +42,7 @@ vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: lookup }) }));
 vi.mock('@/lib/webPush', () => push);
 vi.mock('@/lib/native', () => ({
   hasNativeCapability: () => false,
+  isAndroidNativeShell: () => false,
   nativePushStatus: vi.fn(),
 }));
 

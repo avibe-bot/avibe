@@ -115,13 +115,63 @@ def test_dash_reads_stdin_as_utf8_verbatim(invoke):
     (["product", "qa-bot"], "give one address and nothing behind it. The text goes on standard input or into --text-file."),
     (["product", "do this"], "give one address and nothing behind it. The text goes on standard input or into --text-file."),
     (["product", "The", "build", "is", "done."], "give one address and nothing behind it. The text goes on standard input or into --text-file."),
-    (["slack::channel::C0A1B2"], 'vibe send reaches Bots and Sessions of this Avibe. "slack::channel::C0A1B2" is neither.'),
     (["ann@example.com"], 'vibe send reaches Bots and Sessions of this Avibe. "ann@example.com" is neither.'),
     (["top_01KD"], 'vibe send reaches Bots and Sessions of this Avibe. "top_01KD" is neither.'),
 ])
 def test_local_refusals_are_never_submitted(invoke, argv, expected):
     run, submit = invoke
     assert run(*argv, stdin="  ") == (1, f"Not sent: {expected}\n")
+    submit.assert_not_called()
+
+
+def test_whose_room_of_a_chat_app_it_is_only_the_service_knows(invoke, monkeypatch):
+    run, submit = invoke
+    neither = (1, 'Not sent: vibe send reaches Bots and Sessions of this Avibe. "slack::channel::C0A1B2" is neither.\n')
+    submit.return_value = failure("foreign_address", "")
+    assert run("slack::channel::C0A1B2/50433") == neither
+    assert submit.call_args.args[0]["arguments"]["address"] == "slack::channel::C0A1B2/50433"
+    monkeypatch.delenv("AVIBE_SESSION_ID")
+    submit.reset_mock()
+    assert run("slack::channel::C0A1B2") == neither  # From a terminal, nobody speaks there.
+    submit.assert_not_called()
+
+
+@pytest.mark.parametrize("answer, code, line", [
+    ({"ok": True, "kind": "room", "number": 7, "address": "wechat::user::a@im.wechat"}, 0, "Sent as wechat::user::a@im.wechat/7."),
+    ({"ok": False, "code": "room_not_bound"}, 1, "Not sent: wechat::user::a@im.wechat is no room of yours. The first line of an input from a chat app shows the address to answer."),
+    ({"ok": False, "code": "room_wrong_answer", "number": "6"}, 1, "Not sent: 6 is not a message in wechat::user::a@im.wechat. The first line of an input shows the address to answer."),
+    ({"ok": False, "code": "room_background", "handle": "wechat::user::a@im.wechat"}, 1, "Not sent: a command in the background cannot speak in wechat::user::a@im.wechat. Send it from the Turn itself."),
+    ({"ok": False, "code": "room_unready", "app": "wechat"}, 1, "Not sent: WeChat is not connected right now."),
+    ({"ok": False, "code": "room_partly", "app": "lark", "there": 1, "parts": 3, "reason": "slow down"}, 1,
+     "Not all of it is there: Lark has the first 1 of 3 parts, and Lark refused the next one (slow down). Do not send those again."),
+    ({"ok": False, "code": "room_partly", "app": "lark", "there": 2, "parts": 3}, 1,
+     "Not all of it is there: Lark has the first 2 of 3 parts, and Lark did not confirm the next one. Do not send those again."),
+    ({"ok": False, "code": "room_partly", "app": "slack", "there": 1, "parts": 2, "stopped": "room_not_bound", "unsent": ["a.png", "b.pdf"]}, 1,
+     "Not all of it is there: Slack has the first 1 of 2 parts, and the rest was not sent, because the room is no longer yours. Do not send those again. Its files were not sent: a.png, b.pdf."),
+])
+def test_what_a_partner_is_told_of_a_word_in_a_room(invoke, monkeypatch, answer, code, line):
+    """The address holds an ``@``, and is no letter to another Avibe."""
+    run, submit = invoke
+    monkeypatch.setenv("AVIBE_SPEECH_CALL", 'rooms:["x","ses_caller","r",1,"c"]')
+    submit.return_value = result({"address": "wechat::user::a@im.wechat", **answer})
+    said, out = run("wechat::user::a@im.wechat/6")
+    assert (said, out.splitlines()[0]) == (code, line) and submit.call_count == 1
+    assert submit.call_args.args[0]["arguments"]["speech_call"].startswith("rooms:")
+
+
+def test_in_such_a_turn_a_word_to_anybody_else_is_what_it_was(invoke, monkeypatch):
+    run, submit = invoke
+    monkeypatch.setenv("AVIBE_SPEECH_CALL", 'rooms:["x","ses_caller","r",1,"c"]')
+    submit.return_value = result({"ok": True, "run": {"number": 50415}})
+    assert run("product") == (0, "Sent as product/50415.\n")
+    assert submit.call_args.args[0]["arguments"] == dict(address="product", queue=False, no_reply=False, message="brief\n")
+
+
+def test_what_stands_in_a_chat_app_cannot_be_changed(invoke):
+    run, submit = invoke
+    assert run("--edit", "slack::channel::C/7") == (1, "Not changed: what stands in a chat app cannot be changed from here. Say it in a new message.\n")
+    assert run("--withdraw", "slack::channel::C/7") == (1, "Not withdrawn: what stands in a chat app cannot be changed from here.\n")
+    assert run("--react", "👍", "slack::channel::C/7") == (1, "No emoji put there: slack::channel::C/7 is not a message of the user in a topic of yours.\n")
     submit.assert_not_called()
 
 
@@ -154,10 +204,11 @@ def test_what_was_meant_for_somebody_else_is_not_sent_with_it(invoke, behind, ho
 
 
 @pytest.mark.parametrize("first, second", [
+    ("vibe send discord::channel::840512723741966396/50433", "vibe send main/50434"),
     ("vibe send topk7m2x9qf4c/50433", "vibe send main/50434"),
     ("vibe send qa@harbor/50433", "vibe send main/50434"),
     ("vibe topic new --title 'The table'", "vibe send main/50434"),
-    ("vibe send --edit topk7m2x9qf4c/50441", "vibe send main/50434")], ids=["topic", "letter", "new-topic", "edit"])
+    ("vibe send --edit topk7m2x9qf4c/50441", "vibe send main/50434")], ids=["room", "topic", "letter", "new-topic", "edit"])
 @pytest.mark.parametrize("broken", ["MSG_END'", "MSG_END mol", "MSG_END'}'", "MSG_END and that was the first one"])
 def test_two_commands_in_one_call_and_the_first_text_does_not_end(invoke, monkeypatch, tmp_path, capsys, first, second, broken):
     """What the shell really hands to the first command, by the shell itself: the second command and its private words."""
@@ -444,7 +495,7 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
     assert cli._CLI_COMMAND_FLOORS[("send",)] == "member"
     parser = cli.build_parser()
     send_parser = next(a.choices["send"] for a in parser._actions if isinstance(a.choices, dict) and "send" in a.choices)
-    assert send_parser.format_usage().strip() == "usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen] [--json]"
+    assert send_parser.format_usage().strip() == "usage: vibe send [--react EMOJI | --edit | --withdraw | --done] ADDRESS[/N] [--todo LINE [--urgent | --no-rush]] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen] [--json]"
 
     with pytest.raises(SystemExit) as help_exit:
         parser.parse_args(["send", "--help"])
@@ -452,12 +503,17 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
     out, err = capsys.readouterr()
     assert err == ""
     assert out == (
-        "usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen] [--json]\n"
+        "usage: vibe send [--react EMOJI | --edit | --withdraw | --done] ADDRESS[/N] [--todo LINE [--urgent | --no-rush]] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen] [--json]\n"
         "Send a message to a Bot or a Session of this Avibe. The text comes from standard input.\n"
-        "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), or product/50414 to answer that message\n"
+        "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), discord::channel::123 (a room of a chat app bound to you), or product/50414 to answer that message\n"
         "  --react EMOJI     put 👍 or another emoji on message N of the user, where a word would say no more; takes no text and notifies nobody. A question needs words\n"
         "  --edit            replace message N of yours to the user, until they write below it in that topic; one they have read notifies again. The earlier words stay readable (--withdraw removes them)\n"
         "  --withdraw        take message N back: one to the user, until they write below it, or one the other has not read yet\n"
+        "  --todo LINE       keeps this message on the user's to-do list until it is settled; LINE says in one line what they have to do. As ADDRESS/N, N being an open to-do of yours, it takes that one's place\n"
+        "  --urgent          with --todo: goes wrong if the user does not do it today\n"
+        "  --no-rush         with --todo: can lie for a week\n"
+        "  --done            strikes to-do N off that list, or N-1, one the user put there. The text says why, and they can read it\n"
+        "  --edit --todo LINE   gives to-do N-1 a clearer line; takes no text and changes no message\n"
         "  --text-file FILE  read the text from a UTF-8 file instead\n"
         "  --no-reply        no answer wanted\n"
         "  --when now        joins the running Turn, or starts one (default)\n"
@@ -652,6 +708,7 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys, monkeypatch):
         _, err = run(addr)
         captured.append((label, err.rstrip("\n")))
 
+    submit.return_value = failure("foreign_address", "")
     _, err = run("slack::channel::C0A1B2")
     captured.append(("foreign", err.rstrip("\n")))
     _, err = run("product", "extra")
@@ -745,7 +802,7 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys, monkeypatch):
     assert expected["parse_unknown_flag"] == "Not sent: unrecognized arguments: --bot. See `vibe send --help`."
     assert expected["parse_bad_when"].startswith("Not sent: argument --when: invalid choice: 'soon'")
     assert expected["parse_bad_when"].endswith(". See `vibe send --help`.")
-    assert expected["help"].startswith("usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen] [--json]\n")
+    assert expected["help"].startswith("usage: vibe send [--react EMOJI | --edit | --withdraw | --done] ADDRESS[/N] [--todo LINE [--urgent | --no-rush]] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen] [--json]\n")
     for name, text in captured:
         print(f"=== {name} ===\n{text}")
 
