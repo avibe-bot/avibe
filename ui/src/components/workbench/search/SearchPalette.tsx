@@ -201,14 +201,14 @@ const SearchPresentation = ({ query, setQuery, includeArchived, setIncludeArchiv
     }
   };
 
-  // Scroll the highlighted row into view as the selection walks past the fold.
-  // SearchResultRow marks the active row with aria-current="true"; lean on that
-  // rather than threading a new data attribute through the shared P2 component.
+  // Scroll the highlighted row into view only when the selected key actually changes,
+  // so updating/unsaving another saved item never jumps a scrolled list back to the top.
+  const selectedTargetKey = selectedTarget?.key ?? null;
   useEffect(() => {
-    if (!selectedTarget || !listRef.current) return;
+    if (!selectedTargetKey || !listRef.current) return;
     const el = listRef.current.querySelector<HTMLElement>('[aria-current="true"]');
     el?.scrollIntoView({ block: 'nearest' });
-  }, [selectedTarget]);
+  }, [selectedTargetKey]);
 
   return (
     <Dialog open onOpenChange={(next) => { if (!next && presented.current) onClose(); }}>

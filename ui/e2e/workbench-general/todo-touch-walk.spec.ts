@@ -642,46 +642,52 @@ test.describe('Todo and Saved real-touch walk', () => {
         capabilities: { can_chat: true },
       },
     }));
+    let waitingTodos = [
+      {
+        id: 'm_w1:0',
+        message_id: 'm_w1',
+        n: 0,
+        session_id: 'top_1',
+        partner: 'main',
+        topic: '发布准备',
+        kind: 'message',
+        line: '定一下发版窗口',
+        words: null,
+        hurry: 'urgent',
+        by: { kind: 'partner' },
+        at: new Date(Date.now() - 10 * 60_000).toISOString(),
+        answered_at: null,
+        answered_by: null,
+      },
+      {
+        id: 'm_w2:0',
+        message_id: 'm_w2',
+        n: 0,
+        session_id: 'top_1',
+        partner: 'main',
+        topic: '发布准备',
+        kind: 'message',
+        line: '核对最后一张截图',
+        words: null,
+        hurry: null,
+        by: { kind: 'me' },
+        at: new Date(Date.now() - 5 * 60_000).toISOString(),
+        answered_at: null,
+        answered_by: null,
+      },
+    ];
     await page.route('**/api/todos', (route) => route.fulfill({
       json: {
-        todos: [
-          {
-            id: 'm_w1:0',
-            message_id: 'm_w1',
-            n: 0,
-            session_id: 'top_1',
-            partner: 'main',
-            topic: '发布准备',
-            kind: 'message',
-            line: '定一下发版窗口',
-            words: null,
-            hurry: 'urgent',
-            by: { kind: 'partner' },
-            at: new Date(Date.now() - 10 * 60_000).toISOString(),
-            answered_at: null,
-            answered_by: null,
-          },
-          {
-            id: 'm_w2:0',
-            message_id: 'm_w2',
-            n: 0,
-            session_id: 'top_1',
-            partner: 'main',
-            topic: '发布准备',
-            kind: 'message',
-            line: '核对最后一张截图',
-            words: null,
-            hurry: null,
-            by: { kind: 'me' },
-            at: new Date(Date.now() - 5 * 60_000).toISOString(),
-            answered_at: null,
-            answered_by: null,
-          },
-        ],
+        todos: waitingTodos,
         struck_today: [],
         server_time: new Date().toISOString(),
       },
     }));
+    await page.route('**/api/sessions/top_1/messages/*/todo', (route) => {
+      const mid = route.request().url().split('/messages/')[1]!.split('/todo')[0]!;
+      waitingTodos = waitingTodos.filter((item) => item.message_id !== mid);
+      return route.fulfill({ json: { todo: null, changed: true } });
+    });
 
     const arrivedRow = {
       session_id: 'ses_new',
@@ -706,10 +712,17 @@ test.describe('Todo and Saved real-touch walk', () => {
       });
     }, arrivedRow);
 
-    // 1. Idle: new unread immediately replaces waiting to-dos with the normal Unread list + Mark all read.
+    // 1. Swipe one of two waiting rows away by real touch, lift, then deliver a new unread message:
+    //    Unread list must replace the remaining waiting row without needing another touch.
     await open(page, '/inbox', { lang: 'zh', theme: 'light' });
     await expect(page.getByText('都看完了，还有这些在等你')).toBeVisible();
     await expect(page.locator('[data-todo="m_w1:0"]').first()).toBeVisible();
+    await expect(page.locator('[data-todo="m_w2:0"]').first()).toBeVisible();
+
+    await swipeRowLeft(page, browserName, cdp, '[data-flip-id="m_w1:0"]:not([data-flip-ghost])');
+    await expect(page.locator('[data-flip-id="m_w1:0"]:not([data-flip-ghost])')).toHaveCount(0);
+    await expect(page.locator('[data-todo="m_w2:0"]').first()).toBeVisible();
+    await page.waitForTimeout(250);
 
     await emitUnread();
     await expect(page.locator('[data-inbox-unread-waiting]')).toHaveCount(0);
@@ -720,7 +733,7 @@ test.describe('Todo and Saved real-touch walk', () => {
     //    and lifting opens THAT waiting to-do's chat (never the newly arrived unread row).
     await open(page, '/inbox', { lang: 'zh', theme: 'light' });
     await expect(page.getByText('都看完了，还有这些在等你')).toBeVisible();
-    const firstRow = page.locator('[data-todo="m_w1:0"]').first();
+    const firstRow = page.locator('[data-todo="m_w2:0"]').first();
     const box = await firstRow.boundingBox();
     expect(box).not.toBeNull();
     const x = Math.round(box!.x + box!.width * 0.45);
@@ -737,12 +750,12 @@ test.describe('Todo and Saved real-touch walk', () => {
     await expect(firstRow).toBeVisible();
     await expect(page.getByText('新来的消息')).toHaveCount(0);
 
-    // Lift finger: tap counts for the original waiting row, navigating to top_1?msg=m_w1, not ses_new.
+    // Lift finger: tap counts for the original waiting row, navigating to top_1?msg=m_w2, not ses_new.
     if (cdp) {
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
     } else {
       await page.mouse.up();
     }
-    await expect(page).toHaveURL(/\/chat\/top_1\?msg=m_w1/);
+    await expect(page).toHaveURL(/\/chat\/top_1\?msg=m_w2/);
   });
 });

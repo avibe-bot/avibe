@@ -308,4 +308,73 @@ describe('SearchPalette owner and presentation lifetime', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(document.querySelector('[data-loc]')?.textContent).toBe('/chat/ses_2?msg=m_2');
   });
+
+  it('does not re-scroll the saved list when keeps changes without changing the selected key', async () => {
+    const store = new TodoStore();
+    const keep1 = {
+      id: 'k_1',
+      message_id: 'm_1',
+      session_id: 'ses_1',
+      partner: null,
+      topic: null,
+      title: 'First chat',
+      line: 'First saved item',
+      words: null,
+      at: new Date().toISOString(),
+    };
+    const keep2 = {
+      id: 'k_2',
+      message_id: 'm_2',
+      session_id: 'ses_2',
+      partner: null,
+      topic: null,
+      title: 'Second chat',
+      line: 'Second saved item',
+      words: null,
+      at: new Date().toISOString(),
+    };
+    store.seed({
+      keeps: [keep1, keep2],
+      keepsStatus: 'loaded',
+      keepsLoadedOnce: true,
+    });
+    const scrollSpy = vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(() => {});
+    try {
+      render(
+        <I18nextProvider i18n={i18n}>
+          <MemoryRouter initialEntries={['/inbox']}>
+            <RouteSurfaceActivityBoundary active>
+              <TodosContext.Provider
+                value={{
+                  store,
+                  canManageTodos: true,
+                  addTodo: () => {},
+                  strikeTodo: () => {},
+                  putBackTodo: () => {},
+                  setTodoHurry: () => {},
+                  setKeep: () => {},
+                  unkeepWithUndo: () => {},
+                  refreshTodos: () => {},
+                  refreshKeeps: () => {},
+                }}
+              >
+                <SearchPalette open onClose={() => {}} />
+              </TodosContext.Provider>
+            </RouteSurfaceActivityBoundary>
+          </MemoryRouter>
+        </I18nextProvider>,
+      );
+
+      await screen.findByText('First saved item');
+      scrollSpy.mockClear();
+
+      // Changing keeps (e.g. unsaving row 2 or refreshing) while k_1 stays selected must not jump scroll.
+      act(() => {
+        store.seed({ keeps: [keep1], keepsStatus: 'loaded', keepsLoadedOnce: true });
+      });
+      expect(scrollSpy).not.toHaveBeenCalled();
+    } finally {
+      scrollSpy.mockRestore();
+    }
+  });
 });

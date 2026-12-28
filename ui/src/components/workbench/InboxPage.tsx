@@ -173,6 +173,11 @@ function useHoldWhilePointerActive(canShowWaiting: boolean, unreadCaughtUp: bool
       'pointerup',
       (event) => {
         activePointers.delete(event.pointerId);
+        // A swipe commit can unmount the touched row on pointerup before touchend fires;
+        // the browser dispatches touchend to that detached row so it never reaches window.
+        if (event.pointerType === 'touch' && activePointers.size === 0) {
+          touchDown = false;
+        }
         if (activePointers.size === 0 && !touchDown) {
           scheduleRelease(POST_LIFT_CLICK_GRACE_MS);
         }
@@ -681,6 +686,13 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     && unreadSessions === 0
     && totalUnread === 0;
   const showWaitingUnderUnread = useHoldWhilePointerActive(canShowWaiting, unreadCaughtUp);
+  const focusInsideWaitingRef = useRef(false);
+  useLayoutEffect(() => {
+    if (showWaitingUnderUnread || !focusInsideWaitingRef.current) return;
+    focusInsideWaitingRef.current = false;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    listRef.current?.querySelector<HTMLElement>('[data-inbox-filter="unread"]')?.focus();
+  }, [showWaitingUnderUnread]);
 
   return (
     <div
@@ -748,7 +760,17 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
         {activeFilter === 'todo' ? (
           <TodoTab finePointer={finePointer} />
         ) : showWaitingUnderUnread ? (
-          <section data-inbox-unread-waiting="" className="flex flex-col">
+          <section
+            data-inbox-unread-waiting=""
+            className="flex flex-col"
+            onFocus={() => { focusInsideWaitingRef.current = true; }}
+            onBlur={(event) => {
+              const next = event.relatedTarget as Node | null;
+              if (next && !event.currentTarget.contains(next)) {
+                focusInsideWaitingRef.current = false;
+              }
+            }}
+          >
             <p data-inbox-empty="" className="px-4 pt-6 pb-3 text-center text-scope-lead leading-5 text-muted">
               {t('todo.unreadWaiting')}
             </p>

@@ -471,7 +471,12 @@ describe('InboxPage third tab and bar permissions', () => {
       expect(screen.queryByText('今天划掉的')).toBeNull();
       expect(document.querySelector('[data-inbox-filter="unread"]')?.textContent?.trim()).toBe('未读');
 
-      // 2. While idle (no finger pressing), new unread arrives -> immediately swaps to normal Unread list + Mark all read.
+      // 2. While idle (no finger pressing), new unread arrives -> immediately swaps to normal Unread list + Mark all read,
+      //    and moves keyboard focus from the unmounted waiting row to the Unread tab instead of body.
+      const focusedWaitLink = document.querySelector<HTMLAnchorElement>('[data-todo="t_wait:0"] a[href]')!;
+      focusedWaitLink.focus();
+      expect(document.activeElement).toBe(focusedWaitLink);
+
       inboxFeed.inboxSessions = [unreadSession] as never;
       inboxFeed.unreadBySession = { ses_new: 1 };
       inboxFeed.unreadSessions = 1;
@@ -481,6 +486,7 @@ describe('InboxPage third tab and bar permissions', () => {
       expect(document.querySelector('[data-inbox-unread-waiting]')).toBeNull();
       expect(screen.getByText('刚到的新消息')).toBeTruthy();
       expect(document.querySelector('[data-inbox-markall]')).toBeTruthy();
+      expect(document.activeElement).toBe(document.querySelector('[data-inbox-filter="unread"]'));
 
       // 3. Clear unread (read / Mark all read) -> waiting to-dos connect back in place.
       inboxFeed.inboxSessions = [];
@@ -553,6 +559,29 @@ describe('InboxPage third tab and bar permissions', () => {
       fireEvent.pointerUp(arrivedLink, { pointerId: 3, pointerType: 'touch' });
       fireEvent.click(arrivedLink, { detail: 1 });
       expect(document.querySelector('[data-loc]')?.textContent).toBe('/chat/ses_new');
+
+      // 5b. Touch swipe-off where pointerup unmounts the row so touchend never reaches window:
+      //     touchDown must still clear on pointerup so a later unread message replaces the remaining waiting row.
+      inboxFeed.inboxSessions = [];
+      inboxFeed.unreadBySession = {};
+      inboxFeed.unreadSessions = 0;
+      inboxFeed.totalUnread = 0;
+      second.rerender(renderInbox());
+      const swipeRowEl = document.querySelector<HTMLElement>('[data-todo="t_wait:0"]')!;
+      fireEvent.touchStart(swipeRowEl, { touches: [{ identifier: 10 }] });
+      fireEvent.pointerDown(swipeRowEl, { pointerId: 10, pointerType: 'touch', clientX: 220, clientY: 220 });
+      fireEvent.pointerUp(swipeRowEl, { pointerId: 10, pointerType: 'touch', clientX: 40, clientY: 220 });
+      // No window touchend fires (emulating detached-node touchend); post-lift grace clears the hold.
+      act(() => {
+        vi.advanceTimersByTime(185);
+      });
+      inboxFeed.inboxSessions = [unreadSession] as never;
+      inboxFeed.unreadBySession = { ses_new: 1 };
+      inboxFeed.unreadSessions = 1;
+      inboxFeed.totalUnread = 1;
+      second.rerender(renderInbox());
+      expect(document.querySelector('[data-inbox-unread-waiting]')).toBeNull();
+      expect(screen.getByText('刚到的新消息')).toBeTruthy();
 
       // 6. While todos failed / not loaded -> only "都看完了。", never "还有这些".
       inboxFeed.inboxSessions = [];
