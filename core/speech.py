@@ -143,7 +143,7 @@ def _say(conn, sid, person, agent, parsed, native, prepared, parent, turn, name=
     from storage.revision_display import Projection
 
     session = _session_row(conn, person)
-    body = parsed.text if not parsed.files else rewrite_agent_media(
+    body = parsed.text if not parsed.files and '/api/media/' not in parsed.text else rewrite_agent_media(
         conn, scope_id=session['scope_id'] if sid == person else None, session_id=sid, text=parsed.text, prepared=prepared)
     metadata = {'author_agent_id': agent, 'author_backend': session['agent_backend'], 'turn_id': turn}
     author_id, name = assistant_history.mirror_author(conn, agent, name or session['agent_name'], session['agent_backend'])
