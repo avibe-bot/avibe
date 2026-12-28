@@ -365,7 +365,8 @@ async def test_a_session_whose_words_are_not_its_own_strikes_nothing(talk, turn,
     assert todo(engine, row)["state"] == "waits"
 
 
-async def test_put_back_and_made_urgent_in_one_go_still_wakes(talk, here, turn, clock, teller):  # noqa: F811
+@pytest.mark.parametrize("told_first", [False, True])
+async def test_put_back_and_made_urgent_in_one_go_still_wakes(talk, here, turn, clock, teller, told_first):  # noqa: F811
     """It believes that its to-do was struck. How much of a hurry it has now does not make that wait for his next words."""
     engine, owner, wakes = talk
     row, ref = await _one(talk, here, turn)
@@ -373,10 +374,13 @@ async def test_put_back_and_made_urgent_in_one_go_still_wakes(talk, here, turn, 
     clock(6)
     await teller()
     assert end(engine, await begin(engine, wakes[-1], "turn_struck"))
-    since = len(wakes)
     change(owner, here, row, n=0, waits=True)
+    if told_first:  # As an input of its own, and nobody has begun with it.
+        clock(6)
+        await teller()
+    since = len(wakes)
     change(owner, here, row, n=0, hurry="urgent")
-    clock(6)
+    clock(12)
     await teller()
     assert len(wakes) == since + 1 and await lines(engine, wakes[-1]) == [f"The user put your to-do {ref} back on their list (urgent)."]
 

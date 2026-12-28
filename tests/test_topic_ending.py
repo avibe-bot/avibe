@@ -233,6 +233,7 @@ async def test_what_an_earlier_version_let_its_partner_ask_instead_ends_nothing(
             earlier.setattr("core.topic_ending.stays", lambda *_, **__: False)
             ref = f"{topic}/{said(owner, topic)[-1]['number']}"
             assert (await vibe("send", "--edit", ref, words="Which day?\n\n---\n[Monday] | [Tuesday]")).startswith("Changed ")
+        assert await vibe("topic", "end", topic, words=WHY) == f"Not asked: a to-do of it is not struck yet: {ref}."  # It still waits for a day.
     row, since = said(owner, topic)[-1], len(wakes)
     assert row["content"]["quick_replies"] == ["Monday", "Tuesday"]
     assert press(owner, topic, row, 0).status_code == 202 and len(wakes) == since + 1  # His answer, as to any question.
