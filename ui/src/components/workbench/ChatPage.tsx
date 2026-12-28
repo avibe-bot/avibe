@@ -3160,7 +3160,7 @@ export const ChatPage: React.FC = () => {
       },
       onQueueUpdated: (data) => {
         // The send-while-busy queue changed (enqueue / flush / per-item delete).
-        if (isOurs(data.session_id)) void workbenchEventsCallbacksRef.current.refreshQueue();
+        if (data.session_id === sessionIdRef.current || isOurs(data.session_id)) void workbenchEventsCallbacksRef.current.refreshQueue();
       },
       onSessionActivity: (data) => {
         const cb = workbenchEventsCallbacksRef.current;
