@@ -76,7 +76,7 @@ from modules.im.base import FileAttachment
 from modules.agents.subagent_router import SubagentDefinition, load_codex_subagent
 from modules.agents.codex.event_handler import CodexEventHandler
 from modules.agents.codex.session import CodexSessionManager
-from modules.agents.codex.transport import CodexResponseTooLargeError, CodexRPCError, CodexTransport
+from modules.agents.codex.transport import CodexResponseTooLargeError, CodexRPCError, CodexTransport, codex_words
 from modules.agents.codex.turn_state import CodexTurnRegistry
 from modules.agents.runtime_generations import (
     RuntimeBinding,
@@ -108,10 +108,8 @@ if TYPE_CHECKING:
 _CODEX_MANAGED_PROVIDER_IDS = frozenset((MANAGED_PROVIDER_ID, *LEGACY_MANAGED_PROVIDER_IDS))
 _CODEX_MODEL_HUB_PROVIDER_ID = "avibe_model_hub"
 _CODEX_DEFAULT_PROVIDER_ID = "openai"
+_CONFIGURATION_NOT_LOADED = "failed to load configuration"
 _ARCHIVED_DIRECTORY = "archived_sessions"  # Where Codex keeps an archived thread (codex-rs/rollout/src/lib.rs).
-# What a parser quotes: the source line it draws (``2 | key = ...``), a string, and the value it did not expect.
-_QUOTED_LINE_RE = re.compile(r"\s*\d*\s*\|")
-_QUOTED_TEXT_RE = re.compile(r'"(?:[^"\\]|\\.)*(?:"|$)|`[^`]*`(?=, expected)')
 _CODEX_REBINDABLE_SAME_ID_PROVIDERS = _CODEX_MANAGED_PROVIDER_IDS | frozenset(
     (_CODEX_MODEL_HUB_PROVIDER_ID,)
 )
@@ -261,7 +259,7 @@ class CodexResumeUnavailableError(RuntimeError):
 
     Raised instead of silently starting a fresh thread, so the user is told rather
     than landing in an empty thread without knowing (product decision: no silent
-    fallbacks). ``history_unreadable``: its stored history is gone or damaged, so no retry opens it."""
+    fallbacks). ``history_unreadable``: the file of its history is gone, so no retry opens it."""
 
     def __init__(self, thread_id: str, detail: str = "", *, history_unreadable: bool = False) -> None:
         self.thread_id = thread_id
@@ -271,15 +269,6 @@ class CodexResumeUnavailableError(RuntimeError):
 
 class CodexConfigurationError(RuntimeError):
     """Codex cannot read its own configuration, so it opens no thread until that is repaired."""
-
-
-def _codex_words(error: Exception) -> str:
-    """What Codex says is wrong, without what it quotes: a line of its configuration may hold a key."""
-    from core.handlers.model_hub.events import bounded_diagnostic_detail
-
-    lines = getattr(error, "message", str(error)).splitlines()
-    text = " ".join(line for line in lines if not _QUOTED_LINE_RE.match(line))
-    return bounded_diagnostic_detail(_QUOTED_TEXT_RE.sub('"…"', text)) or type(error).__name__
 
 
 class CodexProviderChangeRefusedError(RuntimeError):
@@ -877,7 +866,7 @@ class CodexAgent(BaseAgent):
                 logger.warning(
                     "Recoverable Codex transport failure for session %s, restarting transport and retrying: %s",
                     request.base_session_id,
-                    e,
+                    codex_words(e),
                 )
                 if await self._drop_generation_after_failure(generation, request, binding):
                     try:
@@ -907,8 +896,11 @@ class CodexAgent(BaseAgent):
                     except Exception as retry_err:
                         e = retry_err  # fall through to normal error handling
 
-            if await self._configuration_unreadable(transport, request, e):
-                e = CodexConfigurationError(_codex_words(e))
+            if isinstance(e, CodexRPCError) and (
+                # Still so after the new app-server that a deleted directory gets.
+                _CONFIGURATION_NOT_LOADED in e.message.lower() or await self._configuration_unreadable(transport, request, e)
+            ):
+                e = CodexConfigurationError(codex_words(e))
             # FAIL LOUD: surface the error instead of silently clearing the mapping and starting a fresh thread, which
             # hid the context loss (product decision: no silent fallbacks). The mapping is kept.
             if isinstance(e, (
@@ -3191,7 +3183,7 @@ class CodexAgent(BaseAgent):
                 # thread/start; a cwd deleted out from under the app-server
                 # surfaces as this RPC error (#561). A restart respawns the
                 # process in the (re-created) directory.
-                "failed to load configuration",
+                _CONFIGURATION_NOT_LOADED,
             )
         )
 
@@ -3976,7 +3968,7 @@ class CodexAgent(BaseAgent):
                     # loaded is a cheap ``notLoaded``.
                     self._bind_session_thread(holder, request.base_session_id, persisted)
                 resp = await self._open_stored_thread(
-                    transport, "thread/fork" if moved_to else "thread/resume", resume_params,
+                    transport, request, "thread/fork" if moved_to else "thread/resume", resume_params,
                 )
                 # thread/resume returns Thread directly OR may nest under "thread"
                 thread_id = resp.get("id", "")
@@ -3986,13 +3978,14 @@ class CodexAgent(BaseAgent):
                         thread_id = thread_obj.get("id", "")
             except Exception as e:
                 if isinstance(e, (
-                    CodexPromptRefreshUnavailableError, CodexResponseTooLargeError, CodexResumeUnavailableError, FolderTimeout,
+                    CodexPromptRefreshUnavailableError, CodexResponseTooLargeError, CodexResumeUnavailableError,
+                    CodexConfigurationError, FolderTimeout,
                 )):
                     raise
                 if self._is_recoverable_transport_error(e):
                     # Transient: reconnect the SAME thread (handled by the outer
                     # retry) — not context loss, keep.
-                    logger.warning("Failed to resume Codex thread %s due to transport failure: %s", persisted, e)
+                    logger.warning("Failed to resume Codex thread %s due to transport failure: %s", persisted, codex_words(e))
                     raise
                 from core.agent_auth_service import classify_auth_error
 
@@ -4000,15 +3993,15 @@ class CodexAgent(BaseAgent):
                     # Auth expired/invalid: preserve the ORIGINAL error so
                     # handle_message's auth-recovery classifier can surface the
                     # reset-OAuth button — don't mask it as a generic resume failure.
-                    logger.warning("Codex auth error while resuming thread %s: %s", persisted, e)
+                    logger.warning("Codex auth error while resuming thread %s: %s", persisted, codex_words(e))
                     raise
                 if moved_to and isinstance(e, CodexRPCError):
                     # The thread stays as it is, on the provider it began on, and so does the Session's binding to it.
-                    raise CodexProviderChangeRefusedError(str(e)) from e
+                    raise CodexProviderChangeRefusedError(codex_words(e)) from None
                 # FAIL LOUD: an associated thread that won't resume (expired/gone) is
                 # context loss — surface it rather than silently starting a fresh
                 # thread (product decision: no silent fallbacks).
-                detail = _codex_words(e)
+                detail = codex_words(e)
                 logger.warning("Failed to resume Codex thread %s: %s", persisted, detail)
                 raise CodexResumeUnavailableError(persisted, detail) from None
             if not thread_id:
@@ -4046,37 +4039,38 @@ class CodexAgent(BaseAgent):
             transport, request, developer_instructions=developer_instructions
         )
 
-    async def _open_stored_thread(self, transport: CodexTransport, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def _open_stored_thread(
+        self, transport: CodexTransport, request: AgentRequest, method: str, params: dict[str, Any],
+    ) -> dict[str, Any]:
         """Open a stored thread. If Codex refuses, ask it once where the history lies, and act on that alone."""
         try:
             return await transport.send_request(method, params)
         except CodexRPCError as refusal:
             if self._is_recoverable_transport_error(refusal):
                 raise
-            thread_id, path = params["threadId"], None
+            if await self._configuration_unreadable(transport, request, refusal):
+                raise CodexConfigurationError(codex_words(refusal)) from None
+            thread_id = params["threadId"]
             try:
                 stored = await transport.send_request("thread/read", {"threadId": thread_id, "includeTurns": False})
-                path = (stored.get("thread") or {}).get("path")
-                readable = not path or await asyncio.to_thread(os.path.exists, path)
             except CodexRPCError:
-                readable = False
-            if path and _ARCHIVED_DIRECTORY in PurePath(path).parts:
+                raise refusal from None  # Damaged, or only busy: nobody is told to leave a chat on a guess.
+            path = (stored.get("thread") or {}).get("path")
+            if path and PurePath(path).parent.name == _ARCHIVED_DIRECTORY:
                 # Whoever writes into this chat wants it to go on. It can be archived in Codex again.
                 await transport.send_request("thread/unarchive", {"threadId": thread_id})
                 return await transport.send_request(method, params)
-            if not readable:
-                raise CodexResumeUnavailableError(thread_id, _codex_words(refusal), history_unreadable=True) from None
+            if path and not await asyncio.to_thread(os.path.exists, path):
+                raise CodexResumeUnavailableError(thread_id, codex_words(refusal), history_unreadable=True) from None
             raise
 
     @staticmethod
-    async def _configuration_unreadable(transport: CodexTransport, request: AgentRequest, error: Exception) -> bool:
-        """Whether Codex refused because it cannot read its configuration: then reading that alone fails too."""
-        if not isinstance(error, (CodexRPCError, CodexResumeUnavailableError)) or getattr(error, "history_unreadable", False):
-            return False
+    async def _configuration_unreadable(transport: CodexTransport, request: AgentRequest, error: CodexRPCError) -> bool:
+        """Whether Codex refused because it cannot read its configuration: then reading that alone gets the same answer."""
         try:
             await transport.send_request("config/read", {"includeLayers": False, "cwd": request.working_path})
         except Exception as exc:
-            return isinstance(exc, CodexRPCError)
+            return isinstance(exc, CodexRPCError) and exc.message == error.message
         return False
 
     def _bind_moved_thread(
@@ -4162,7 +4156,7 @@ class CodexAgent(BaseAgent):
                 },
             )
         except Exception as exc:
-            logger.warning("Failed to read Codex thread %s provider before resume: %s", thread_id, exc)
+            logger.warning("Failed to read Codex thread %s provider before resume: %s", thread_id, codex_words(exc))
             return None
 
         thread_obj = resp.get("thread") if isinstance(resp, dict) else None
@@ -4201,7 +4195,7 @@ class CodexAgent(BaseAgent):
         try:
             resp = await transport.send_request("config/read", params)
         except Exception as exc:
-            logger.warning("Failed to read effective Codex model provider before resume: %s", _codex_words(exc))
+            logger.warning("Failed to read effective Codex model provider before resume: %s", codex_words(exc))
             return None
 
         config_obj = resp.get("config") if isinstance(resp, dict) else None

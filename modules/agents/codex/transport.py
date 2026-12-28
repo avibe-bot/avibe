@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from core.folder_health import read_folder
 from config.workdirs import ensure_workdir
 import signal
@@ -33,6 +34,21 @@ STREAM_BUFFER_LIMIT = 128 * 1024 * 1024  # 128 MB
 # Enough of a launcher's last words to say why it exited before ``initialize``.
 _STDERR_TAIL_LINES = 64
 _LAUNCH_EXIT_GRACE_SECONDS = 2.0
+# What a parser quotes of the file: the line it draws (``2 | key = ...``), a string, and a value in backticks. Kept are
+# the backticks around what it expected, where it stands, and a provider's name.
+_QUOTED_LINE_RE = re.compile(r"\s*\d*\s*\|")
+_QUOTED_TEXT_RE = re.compile(
+    r"""(\b(?:expected|one of|in|or|provider) `[^`]*`|, `[^`]*`)|"(?:[^"\\]|\\.)*(?:"|$)|(?<!\w)'[^']*(?:'|$)|`[^`]*(?:`|$)""")
+
+
+def codex_words(error: Exception | str) -> str:
+    """What Codex says is wrong, without what it quotes: a line of its configuration may hold a key."""
+    from core.handlers.model_hub.events import bounded_diagnostic_detail
+
+    lines = str(getattr(error, "message", error)).splitlines()
+    text = " ".join(line for line in lines if not _QUOTED_LINE_RE.match(line))
+    text = _QUOTED_TEXT_RE.sub(lambda found: found[1] or "“…”", text)
+    return bounded_diagnostic_detail(text) or type(error).__name__
 
 
 # Avibe owns the user-facing surface, durable automation, and agent delegation.
@@ -779,7 +795,10 @@ class CodexTransport:
                     break
                 decoded = line.decode(errors="ignore").rstrip()
                 self._stderr_tail.append(decoded[:2000])
-                logger.info("Codex stderr: %s", decoded[:2000])
+                if _QUOTED_LINE_RE.match(decoded):
+                    continue  # A line of its configuration, drawn under an error.
+                shown = codex_words(decoded) if "config" in decoded.lower() else decoded[:2000]
+                logger.info("Codex stderr: %s", shown)
         except asyncio.CancelledError:
             return
         except Exception:

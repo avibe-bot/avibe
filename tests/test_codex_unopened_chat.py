@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from core.backend_failure_retry import notice_retryable
-from modules.agents.codex.transport import CodexResponseTooLargeError, CodexRPCError
+from modules.agents.codex.transport import CodexResponseTooLargeError, CodexRPCError, CodexTransport
 from tests.test_codex_provider_change import OWN, codex_chat  # noqa: F401
 from tests.test_partner_topic_talk import local_owner, send
 from tests.test_rooms import page
@@ -67,7 +67,7 @@ def unopened(codex_chat, monkeypatch, tmp_path):  # noqa: F811
 
 @pytest.mark.parametrize("cause, sentence", [
     ("gone", "This chat's history can't be loaded, so Codex can't continue it. Start a new chat"),
-    ("damaged", "This chat's history can't be loaded, so Codex can't continue it. Start a new chat"),
+    ("damaged", "Codex error: failed to read thread: failed to read session metadata"),
     ("too-large", "Codex returned a response larger than 128 MiB"),
     (CONFIGURATION, "Codex error: failed to read configuration layers: /home/someone/.codex/config.toml:2:8: unclosed table"),
     (OLDER_CONFIGURATION, "Codex error: failed to load configuration: expected `=`, found newline"),
@@ -81,6 +81,7 @@ def test_it_is_said_once_and_truthfully_and_the_next_message_is_free(unopened, c
         told = chat.write(words)
         assert (len(chat.starts), chat.held(), len(told), chat.bound()) == (count, [], count, "thread-0")
         assert sentence in told[-1] and "expired" not in told[-1]
+        assert ("Start a new chat" in told[-1]) == (cause == "gone")
         rows = page(chat.owner, SESSION, "queue")["queued"]
         assert [(row["text"], row["unsent"]) for row in rows] == [("first", True), ("second", True)][:count]
         assert not any(notice_retryable({**row, "metadata": json.loads(row["metadata_json"])}) for row in chat.notices())
@@ -105,13 +106,17 @@ def test_an_archive_that_does_not_give_it_back_is_said_once(unopened):
 
 
 @pytest.mark.parametrize("quoted, names", [
-    # The first three as the real Codex 0.169.0 and 0.180.0 say them, the last as its parser draws a line elsewhere.
+    # The first three as the real Codex 0.169.0 and 0.180.0 say them, the others in forms a parser can use as well.
     (f"invalid configuration: invalid type: string \"Authorization: Bearer {KEY}\", expected a map\nin `model_providers.x.http_headers`\n",
      "expected a map in `model_providers.x.http_headers`"),
     ("invalid configuration: invalid type: string \"correct-horse-battery\", expected a map\nin `model_providers.x.http_headers`\n",
      "expected a map in `model_providers.x.http_headers`"),
     ("invalid configuration: unknown variant `correct-horse-battery`, expected one of `untrusted`, `never`\nin `approval_policy`\n",
      "expected one of `untrusted`, `never` in `approval_policy`"),
+    ("failed to load configuration: config.toml:2:9: expected `=`, found `correct-horse-battery`",
+     "failed to load configuration: config.toml:2:9: expected `=`, found “…”"),
+    ("invalid configuration: invalid type: string 'correct-horse-battery', expected a map", "string “…”, expected a map"),
+    ("invalid configuration: oauth 401 unauthorized: unknown value `correct-horse-battery`", "unknown value “…”"),
     (f"config.toml:3:1: TOML parse error at line 3, column 1\n  |\n3 | experimental_bearer_token {KEY}\n  | ^\nexpected `=`",
      "config.toml:3:1: TOML parse error at line 3, column 1 expected `=`"),
 ])
@@ -135,3 +140,48 @@ def test_a_word_in_the_configuration_is_no_reason_to_sign_in_again(unopened):
         "failed to read configuration layers: config.toml:2:1: oauth authentication required 401 unauthorized")}))
     assert len(chat.write("first")) == 1 and not chat.held()
     recover.assert_not_awaited()
+
+
+def test_a_sign_in_that_ran_out_still_offers_to_sign_in(unopened):
+    """Codex then refuses to read the thread as well, which says nothing about its history."""
+    chat = unopened
+    recover = AsyncMock(return_value=True)
+    chat.controller.agent_auth_service = SimpleNamespace(maybe_emit_auth_recovery_message=recover)
+    chat.unopened = chat.refuses["thread/read"] = CodexRPCError({"code": -32603, "message": "401 unauthorized: not logged in"})
+    chat.write("first")
+    recover.assert_awaited()
+
+
+@pytest.mark.parametrize("method", ["thread/read", "config/read"])
+def test_a_busy_codex_is_neither_a_lost_history_nor_a_broken_configuration(unopened, method):
+    chat = unopened
+    chat.unopened = UNKNOWN
+    chat.refuses[method] = CodexRPCError({"code": -32603, "message": "server overloaded"})
+    (told,) = chat.write("first")
+    assert "Codex error: thread store is busy" in told and not chat.held()
+    chat.repair()
+    chat.write("second")
+    assert (chat.answers(), chat.bound()) == (["answer"], "thread-0")
+
+
+def test_what_codex_writes_on_its_own_error_output_keeps_no_quoted_value(caplog):
+    """As the real Codex 0.180.0 writes it when it starts, and as its parser draws the line."""
+    transport = CodexTransport("codex", "/tmp")
+    output = (
+        b'ERROR codex_app_server: Invalid configuration; using defaults. /home/x/.codex/config.toml:5:16: '
+        b'invalid type: string "correct-horse-battery", expected a map\n'
+        b'5 | http_headers = "correct-horse-battery"\n'
+        b'ERROR stream: "connection reset"\n'
+    )
+
+    async def read():
+        stderr = asyncio.StreamReader()
+        stderr.feed_data(output)
+        stderr.feed_eof()
+        transport._process = SimpleNamespace(stderr=stderr)
+        await transport._stderr_reader()
+
+    with caplog.at_level("INFO"):
+        asyncio.run(read())
+    assert "correct-horse-battery" not in caplog.text
+    assert "config.toml:5:16: invalid type: string “…”, expected a map" in caplog.text and '"connection reset"' in caplog.text
