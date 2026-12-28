@@ -259,12 +259,17 @@ function LetterBody({ letter, clamp = false, veiled = false }: { letter: MailLet
 
 /** Why this letter asks him first, under the address it goes to: the most important lines on it. That it looks
  *  like somebody he knows is the one warning. */
-function AsksWhy({ letter, partner }: { letter: MailLetter; partner: string }) {
+function AsksWhy({ letter, partner, inContacts }: { letter: MailLetter; partner: string; inContacts: boolean }) {
   const why = letter.asksWhy ?? 'stranger';
-  const words = why === 'stranger' ? (letter.first ? WORDS.asksWhy.strangerFirst : WORDS.asksWhy.stranger) : why === 'automatic' ? WORDS.asksWhy.automatic : WORDS.asksWhy.complained(partner);
+  // True in every state that shows it: once he has added the address, the line about 通讯录 is gone.
+  const words =
+    why === 'stranger'
+      ? inContacts ? null : letter.first ? WORDS.asksWhy.strangerFirst : WORDS.asksWhy.stranger
+      : why === 'automatic' ? WORDS.asksWhy.automatic : WORDS.asksWhy.complained(partner);
+  if (!words && !letter.lookalike) return null;
   return (
     <div data-asks-why={why} className="flex flex-col gap-1.5 text-xs leading-relaxed">
-      <p className="text-foreground">{words}</p>
+      {words ? <p className="text-foreground">{words}</p> : null}
       {letter.lookalike ? (
         <p data-send-warning="lookalike" className="flex items-start gap-2 font-medium text-gold-ink">
           <TriangleAlert aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
@@ -310,7 +315,6 @@ export function SendDecision({
         <label data-send-signature="" className="flex min-w-0 items-center gap-2.5 text-xs text-muted">
           <Switch size="sm" checked={letter.signed !== false} onCheckedChange={(on) => onSign(letter.id, on)} label={WORDS.signature} />
           <span className="shrink-0 font-medium text-foreground">{WORDS.signature}</span>
-          <bdi className="min-w-0 truncate">{letter.signature}</bdi>
         </label>
       ) : null}
       <div className="flex flex-wrap items-center gap-2">
@@ -386,7 +390,7 @@ function OpenLetter({
       >
         <LetterHead letter={letter} thread={thread} now={now} onOpenPerson={onOpenPerson} onFold={onFold} />
       </div>
-      {state === 'asks' ? <AsksWhy letter={letter} partner={thread.partner.name} /> : null}
+      {state === 'asks' ? <AsksWhy letter={letter} partner={thread.partner.name} inContacts={inContacts} /> : null}
       {state && !waits && state !== 'sent' ? (
         <p data-letter-state={state} role="status" className={clsx('text-xs font-medium', tone)}>
           {WORDS.state[state]}
@@ -633,7 +637,7 @@ export function SendLetterCard({
     <div data-send-card={letter.id} className="flex w-full max-w-xl flex-col gap-3 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0">
       {(letter.state ?? 'asks') === 'asks' || letter.state === 'sending' ? <p data-letter-asks="" className="text-xs font-semibold text-mint-ink">{WORDS.asks}</p> : null}
       <LetterHead letter={letter} thread={thread} now={now} />
-      {(letter.state ?? 'asks') === 'asks' ? <AsksWhy letter={letter} partner={thread.partner.name} /> : null}
+      {(letter.state ?? 'asks') === 'asks' ? <AsksWhy letter={letter} partner={thread.partner.name} inContacts={inContacts} /> : null}
       {subject ? (
         <h3 className="break-words text-base font-semibold leading-snug text-foreground">
           <bdi>{subject}</bdi>
