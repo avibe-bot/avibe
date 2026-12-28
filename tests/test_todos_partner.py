@@ -259,3 +259,30 @@ async def test_an_earlier_version_passes_its_entries_by(talk, turn, clock):  # n
     with engine.connect() as conn:
         assert [each[2] for each in todo_telling.owed(conn)] == ["todo:0"] and not list(message_reactions.owed(conn))
         assert reactions.next_due(conn) == pytest.approx(5.0) and message_deliveries.active_turn(conn, PERSON) is None
+
+
+async def test_a_change_from_a_worker_wakes_the_waiter(monkeypatch):
+    """The route of the list runs in a thread. Set from there, an event of the loop wakes nobody until something else does."""
+    from vibe.reaction_teller import ReactionTeller
+
+    teller_, looks = ReactionTeller(lambda: None), []
+    looked = asyncio.Event()
+
+    async def tell():
+        looks.append(1)
+        looked.set()
+
+    monkeypatch.setattr(teller_, "tell", tell)
+    teller_.wake()  # Before it has begun there is nobody to wake, and it looks by itself.
+    await teller_.start()
+    await asyncio.wait_for(looked.wait(), 5)
+    looked.clear()
+    asyncio.get_running_loop().set_debug(True)  # Here a wrong thread is an error, and not only late.
+    try:
+        await asyncio.sleep(0)
+        await asyncio.to_thread(teller_.wake)
+        await asyncio.wait_for(looked.wait(), 5)
+    finally:
+        asyncio.get_running_loop().set_debug(False)
+        await teller_.stop()
+    assert len(looks) == 2

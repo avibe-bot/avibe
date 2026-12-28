@@ -56,7 +56,7 @@ _WHAT_STANDS = (
     "What came out differently than asked needs words."
 )
 
-#: The user's to-do list, a partner's alone. Words of Product; tried on three families.
+#: The user's to-do list, a partner's alone. Words of Product.
 _TODOS = (
     "`vibe send {handle} --todo 'choose A or B' <<'MSG_END'` keeps your message on the user's to-do list until it is settled. "
     "For what only they can do or decide and you stand still without. `--urgent`: something goes wrong if it is not done today.\n"
