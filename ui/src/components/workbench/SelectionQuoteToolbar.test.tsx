@@ -3,8 +3,7 @@ import { createRef } from 'react';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { atHand } from '../../lib/atHand';
-import { AT_HAND } from '../../lib/reactionEmojis';
+import { AT_HAND, atHand } from '../../lib/atHand';
 import { Markdown } from '../ui/markdown';
 import { SelectionQuoteToolbar } from './SelectionQuoteToolbar';
 
