@@ -3285,9 +3285,12 @@ final class NavigationPolicyTests: XCTestCase {
             file: file,
             line: line
         )
+        // On iOS 27.2 WebKit attaches two left-edge recognizers (the active edge
+        // swipe and a disabled content-swipe recognizer), so require at least one
+        // enabled left-edge recognizer rather than every one enabled.
         XCTAssertTrue(
-            leftDirect.allSatisfy(\.isEnabled),
-            "\(context): expected left-edge Back recognizer enabled (\(summary))",
+            leftDirect.contains(where: \.isEnabled),
+            "\(context): expected an enabled left-edge Back recognizer (\(summary))",
             file: file,
             line: line
         )
@@ -3439,6 +3442,7 @@ final class NavigationPolicyTests: XCTestCase {
         XCTAssertNotNil(webView.goBack())
         try await waitUntil("Back worked after blocked auth back recovery") {
             webView.url?.path == "/returned"
+                && !webView.allowsBackForwardNavigationGestures
         }
         XCTAssertFalse(webView.allowsBackForwardNavigationGestures)
 
@@ -3510,16 +3514,16 @@ final class NavigationPolicyTests: XCTestCase {
             "Expected immediate left-edge recognizer on WKWebView (\(immediateSummary))"
         )
         XCTAssertTrue(
-            immediateLeft.allSatisfy(\.isEnabled),
-            "Expected immediate left-edge recognizer enabled (\(immediateSummary))"
+            immediateLeft.contains(where: \.isEnabled),
+            "Expected an enabled immediate left-edge recognizer (\(immediateSummary))"
         )
         XCTAssertFalse(
             immediateRight.isEmpty,
             "Expected immediate right-edge recognizer on WKWebView (\(immediateSummary))"
         )
         XCTAssertTrue(
-            immediateRight.allSatisfy(\.isEnabled),
-            "Expected immediate right-edge recognizer enabled before shell disables it (\(immediateSummary))"
+            immediateRight.contains(where: \.isEnabled),
+            "Expected an enabled immediate right-edge recognizer before shell disables it (\(immediateSummary))"
         )
 
         // Verify toggling false -> true attaches recognizers synchronously too.
