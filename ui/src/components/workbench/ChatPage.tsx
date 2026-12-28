@@ -384,6 +384,7 @@ const isQueueDeliveryFenced = (item: WorkbenchMessage) =>
 // replies the user didn't trigger (scheduled task / watch / proactive). Sending
 // is a plain fire-and-forget POST; the reply arrives over the same stream.
 const scheduledEmptyTopicDiscards = new Map<string, number>();
+const emptyTopicDiscardGeneration = new Map<string, number>();
 
 export const ChatPage: React.FC = () => {
   const { sessionId } = useParams<{ sessionId: string }>();
@@ -5917,6 +5918,7 @@ export const ChatPage: React.FC = () => {
   useEffect(() => {
     const leavingId = sessionId;
     if (leavingId) {
+      emptyTopicDiscardGeneration.set(leavingId, (emptyTopicDiscardGeneration.get(leavingId) ?? 0) + 1);
       const scheduled = scheduledEmptyTopicDiscards.get(leavingId);
       if (scheduled !== undefined) {
         window.clearTimeout(scheduled);
@@ -5954,16 +5956,21 @@ export const ChatPage: React.FC = () => {
           && !(api.getCachedSessionDraft(leavingId) ?? '').trim()
         ) {
           const leavingEpoch = pendingTopicReaderEpoch();
+          const discardGen = (emptyTopicDiscardGeneration.get(leavingId) ?? 0) + 1;
+          emptyTopicDiscardGeneration.set(leavingId, discardGen);
+          const stillCanceled = () => (
+            pendingTopicReaderEpoch() !== leavingEpoch
+            || emptyTopicDiscardGeneration.get(leavingId) !== discardGen
+          );
           void readVoiceTakes(leavingId)
             .then((keptTakes) => {
-              if (keptTakes.length > 0) return;
-              if (pendingTopicReaderEpoch() !== leavingEpoch) return;
-              if (mountedRef.current && sessionIdRef.current === leavingId) return;
+              if (keptTakes.length > 0 || stillCanceled()) return;
+              emptyTopicDiscardGeneration.delete(leavingId);
               void api.discardEmptySession(leavingId, { keepalive: true, token: snapshot.token });
             })
             .catch(() => {
-              if (pendingTopicReaderEpoch() !== leavingEpoch) return;
-              if (mountedRef.current && sessionIdRef.current === leavingId) return;
+              if (stillCanceled()) return;
+              emptyTopicDiscardGeneration.delete(leavingId);
               void api.discardEmptySession(leavingId, { keepalive: true, token: snapshot.token });
             });
         }
