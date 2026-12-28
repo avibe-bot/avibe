@@ -14179,11 +14179,13 @@ class SessionTurnManager:
 
     async def _run_restart_retirement(self, turn_id: str) -> None:
         delay_index = 0
-        active_abort = turn_id in self._restart_retirement_abort_pending
-        self._restart_retirement_abort_pending.discard(turn_id)
+        active_abort = False
         pending_abort_observation: RestartOwnerRetireResult | None = None
         while not self._shutting_down:
             try:
+                if turn_id in self._restart_retirement_abort_pending:
+                    active_abort = True
+                    self._restart_retirement_abort_pending.discard(turn_id)
                 snapshot = await asyncio.to_thread(
                     self._restart_retirement_snapshot,
                     turn_id,

@@ -1926,6 +1926,115 @@ def test_active_abort_yields_to_dead_generation_proof_in_the_same_process(
     assert settled == [turn_id]
 
 
+def test_running_passive_retirement_consumes_later_abort_authorization(
+    managers,
+    monkeypatch,
+) -> None:
+    """MESSAGE-DELIVERY-353: a live worker consumes a later gate authorization."""
+
+    manager, _other, _engine, _engine_b, _starts = managers
+    manager.RESTART_OWNER_PASSIVE_DELAYS = (0.001,)
+    turn_id = "turn-late-abort-authorization"
+    state = {"value": "requested"}
+
+    def checkpoint() -> dict[str, object]:
+        return {
+            "turn_id": turn_id,
+            "session_id": "ses_fsm",
+            "backend": "opencode",
+            "effects": [],
+            "retirement": {
+                "state": state["value"],
+                "identity": {"logical_turn_id": turn_id},
+                "attempt": {
+                    "last_process": "process-test",
+                    "disposition": "pending",
+                },
+            },
+        }
+
+    def snapshot(_turn_id: str):
+        if state["value"] == "terminal":
+            return None
+        return (
+            {"id": turn_id, "session_id": "ses_fsm", "state": "active"},
+            checkpoint(),
+            "valid",
+        )
+
+    manager._restart_retirement_snapshot = snapshot
+    manager._claim_restart_retirement_manual = lambda *_args, **_kwargs: False
+    manager._update_restart_retirement = lambda *_args, **_kwargs: True
+    monkeypatch.setattr(
+        message_deliveries,
+        "pending_control_for_turn",
+        lambda *_args, **_kwargs: None,
+    )
+    manager._restart_retirement_abort_pending = set()
+    manager._restart_retirement_tasks = {}
+    first_confirmation_started = asyncio.Event()
+    release_first_confirmation = asyncio.Event()
+    confirmation_count = 0
+
+    async def confirm_owner(
+        _checkpoint,
+        *,
+        allow_force_stop: bool,
+        before_force_stop=None,
+    ):
+        nonlocal confirmation_count
+        confirmation_count += 1
+        assert not allow_force_stop
+        assert before_force_stop is None
+        if confirmation_count == 1:
+            first_confirmation_started.set()
+            await release_first_confirmation.wait()
+            return SimpleNamespace(
+                outcome="unknown",
+                reason="native_status_unreadable",
+                details={},
+            )
+        return SimpleNamespace(
+            outcome="unknown",
+            reason="native_owner_still_active",
+            details={},
+        )
+
+    async def retire_owner(*_args, **_kwargs):
+        state["value"] = "terminal"
+        return SimpleNamespace(
+            outcome="unknown",
+            reason="native_interrupt_timed_out",
+            details={"abort_invoked": True},
+        )
+
+    abort = AsyncMock(side_effect=retire_owner)
+    manager.controller.agent_service = SimpleNamespace(
+        agents={
+            "opencode": SimpleNamespace(
+                retire_persisted_restart_owner=abort,
+                confirm_persisted_restart_owner=confirm_owner,
+            )
+        }
+    )
+    manager._report_interrupted_turn = AsyncMock()
+
+    async def exercise() -> None:
+        manager._ensure_restart_retirement_task(turn_id)
+        worker = manager._restart_retirement_tasks[turn_id]
+        await first_confirmation_started.wait()
+        manager._ensure_restart_retirement_task(turn_id, active_abort=True)
+        assert manager._restart_retirement_tasks[turn_id] is worker
+        release_first_confirmation.set()
+        await asyncio.wait_for(worker, timeout=1)
+
+    asyncio.run(exercise())
+
+    abort.assert_awaited_once()
+    assert confirmation_count == 2
+    assert turn_id not in manager._restart_retirement_abort_pending
+
+
 def test_active_abort_waits_when_confirmation_does_not_prove_a_live_owner(
     managers,
     monkeypatch,

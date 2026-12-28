@@ -692,6 +692,7 @@ scenarios:
       - tests/test_turn_resume_checkpoints.py::test_proven_retirement_reports_failure_before_resuming_the_queue
       - tests/test_turn_resume_checkpoints.py::test_proven_retirement_stop_stays_silent_without_reading_failure_attribution
       - tests/test_turn_resume_checkpoints.py::test_proven_retirement_agent_run_owner_suppresses_duplicate_failure_report
+      - tests/test_turn_resume_checkpoints.py::test_running_passive_retirement_consumes_later_abort_authorization
       - tests/test_turn_resume_checkpoints.py::test_sessions_facade_delegates_exact_poll_cleanup_once
       - tests/test_turn_resume_checkpoints.py::test_active_retirement_uses_the_production_sessions_facade
       - tests/test_turn_resume_checkpoints.py::test_passive_confirmation_uses_the_production_sessions_facade
