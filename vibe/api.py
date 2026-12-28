@@ -13523,8 +13523,8 @@ def _system_unseal_failure(stderr: bytes, env: dict[str, str]) -> str | None:
             except OSError:
                 pass
     return {
-        b'master key has invalid length': 'corrupt_envelope',
-        b'master key has invalid length: failed to fill whole buffer': 'corrupt_envelope',
+        b'master key has invalid length': 'master_key_damaged',
+        b'master key has invalid length: failed to fill whole buffer': 'master_key_damaged',
         b'invalid or unauthenticated system credential envelope': 'corrupt_envelope',
         b'credential key does not match the envelope': 'key_mismatch',
         b'not a system credential envelope': 'invalid_domain',

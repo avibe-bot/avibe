@@ -3339,6 +3339,7 @@
             "oauthExpired": "需要重新登录",
             "balanceExhausted": "余额用完",
             "credentialRevoked": "无效或无权限",
+            "credentialUnreadable": "凭据读不出来",
             "accountBanned": "账号被限制",
             "planExcludesProduct": "套餐不含 Codex",
             "spendLimitReached": "已达用量上限"
@@ -4508,6 +4509,7 @@
         "oauth_expired": "需要重新登录",
         "balance_exhausted": "余额不足，需要充值",
         "credential_revoked": "凭据无效或无权限，请检查或更换",
+        "credential_unreadable": "凭据读不出来",
         "account_banned": "账号被限制使用",
         "plan_excludes_product": "套餐不含 Codex，需要升级套餐或改用其他供应商",
         "spend_limit_reached": "已达用量上限，需要提高上限或改用其他供应商"
@@ -7867,6 +7869,7 @@
         "request_refused": "请求被拒绝",
         "model_unavailable": "该供应商不提供此模型",
         "credential_revoked": "凭据无效或无权限",
+        "credential_unreadable": "凭据读不出来",
         "balance_exhausted": "余额不足",
         "account_banned": "账号被封禁",
         "plan_excludes_product": "套餐不含此产品",
