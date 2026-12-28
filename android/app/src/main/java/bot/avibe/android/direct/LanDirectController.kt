@@ -1,0 +1,478 @@
+package bot.avibe.android.direct
+
+import bot.avibe.android.direct.proxy.DirectCandidateDialer
+import bot.avibe.android.direct.proxy.DuplexConnection
+import bot.avibe.android.direct.proxy.SystemProxyStatus
+import bot.avibe.android.direct.rendezvous.ValidatedLanOffer
+import java.io.Closeable
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
+
+internal interface DirectLaunch : Closeable {
+    val endpointId: String
+    fun connect(offer: ValidatedLanOffer): DirectLink?
+}
+
+internal interface DirectLink : DirectCandidateDialer, Closeable {
+    val remoteEndpointId: String
+}
+
+internal fun interface DirectLaunchFactory {
+    fun create(): DirectLaunch
+}
+
+internal interface DirectRendezvous {
+    fun fetch(): ValidatedLanOffer?
+    fun acceptsPeer(offer: ValidatedLanOffer, remoteEndpointId: String): Boolean
+}
+
+internal interface DirectRouteInstaller {
+    fun eligible(systemProxy: () -> SystemProxyStatus): Boolean
+    fun open(
+        hostname: String,
+        dialer: DirectCandidateDialer,
+        systemProxy: () -> SystemProxyStatus,
+        load: () -> Unit,
+    ): Closeable
+
+    fun openDefault(
+        systemProxy: () -> SystemProxyStatus,
+        load: () -> Unit,
+    ): Closeable
+}
+
+internal fun interface DirectWork {
+    fun execute(task: () -> Unit)
+}
+
+internal fun interface DirectMain {
+    fun post(task: () -> Unit)
+}
+
+internal fun interface DirectDelay {
+    fun schedule(delayMillis: Long, task: () -> Unit): Closeable
+}
+
+/**
+ * One selected Workbench. Lifecycle methods run on the main thread; probes run on one serial worker.
+ */
+internal class LanDirectController(
+    private val hostname: String,
+    private val launchFactory: DirectLaunchFactory,
+    private val rendezvousFactory: (String) -> DirectRendezvous,
+    private val routes: DirectRouteInstaller,
+    private val systemProxy: () -> SystemProxyStatus,
+    private val work: DirectWork,
+    private val main: DirectMain,
+    private val delay: DirectDelay,
+    private val elapsedMillis: () -> Long,
+) : Closeable {
+    private enum class ProbeMode { REPLACE, REFRESH }
+    private enum class RouteMode { DIRECT, DEFAULT }
+
+    private data class Session(val launch: DirectLaunch, val rendezvous: DirectRendezvous)
+    private data class Result(
+        val session: Session?,
+        val offer: ValidatedLanOffer?,
+        val link: DirectLink?,
+        val reused: ActivePath?,
+    )
+
+    /**
+     * New streams use the latest admitted offer. Retiring a path stops new streams immediately,
+     * while an ordinary refresh lets already-open tunnels drain before closing their Iroh link.
+     */
+    private class ActivePath(
+        private val session: Session,
+        initialOffer: ValidatedLanOffer,
+        private val link: DirectLink,
+        private val closed: () -> Unit,
+    ) {
+        private val offer = AtomicReference(initialOffer)
+        private val lock = Any()
+        private var activeStreams = 0
+        private var retired = false
+        private var linkClosed = false
+
+        fun canRenew(next: ValidatedLanOffer): Boolean {
+            val current = offer.get()
+            return current.generation == next.generation &&
+                current.serverEndpointId == next.serverEndpointId &&
+                current.addresses == next.addresses &&
+                current.alpn == next.alpn &&
+                link.remoteEndpointId == next.serverEndpointId
+        }
+
+        fun renew(next: ValidatedLanOffer): Boolean = synchronized(lock) {
+            if (retired || linkClosed || !canRenew(next)) return false
+            offer.set(next)
+            true
+        }
+
+        fun probe(): Boolean {
+            val stream = open(hostname = offer.get().hostname, port = 443) ?: return false
+            stream.close()
+            return true
+        }
+
+        fun open(hostname: String, port: Int): DuplexConnection? {
+            synchronized(lock) {
+                if (retired || linkClosed) return null
+                val current = offer.get()
+                if (!session.rendezvous.acceptsPeer(current, link.remoteEndpointId)) return null
+                activeStreams++
+            }
+            val stream = try {
+                link.open(hostname, port)
+            } catch (_: Exception) {
+                null
+            } catch (_: LinkageError) {
+                null
+            }
+            if (stream == null) {
+                releaseStream()
+                return null
+            }
+            return RetainedConnection(stream, ::releaseStream)
+        }
+
+        fun retireWhenIdle() {
+            val closeLink = synchronized(lock) {
+                retired = true
+                activeStreams == 0 && markLinkClosed()
+            }
+            if (closeLink) closeLink()
+        }
+
+        fun closeNow() {
+            val closeLink = synchronized(lock) {
+                retired = true
+                markLinkClosed()
+            }
+            if (closeLink) closeLink()
+        }
+
+        private fun releaseStream() {
+            val closeLink = synchronized(lock) {
+                check(activeStreams > 0)
+                activeStreams--
+                retired && activeStreams == 0 && markLinkClosed()
+            }
+            if (closeLink) closeLink()
+        }
+
+        private fun markLinkClosed(): Boolean {
+            if (linkClosed) return false
+            linkClosed = true
+            return true
+        }
+
+        private fun closeLink() {
+            try {
+                link.close()
+            } finally {
+                closed()
+            }
+        }
+    }
+
+    private class RetainedConnection(
+        private val delegate: DuplexConnection,
+        private val released: () -> Unit,
+    ) : DuplexConnection {
+        private var closed = false
+        override val input: InputStream get() = delegate.input
+        override val output: OutputStream get() = delegate.output
+        override fun shutdownOutput() = delegate.shutdownOutput()
+        override fun close() {
+            synchronized(this) {
+                if (closed) return
+                closed = true
+            }
+            try {
+                delegate.close()
+            } finally {
+                released()
+            }
+        }
+    }
+
+    private var session: Session? = null
+    private val activePath = AtomicReference<ActivePath?>()
+    private val allPaths = ConcurrentHashMap.newKeySet<ActivePath>()
+    private val routeDialer = DirectCandidateDialer { host, port -> activePath.get()?.open(host, port) }
+    private var route: Closeable? = null
+    private var routeMode: RouteMode? = null
+    private var pendingLoad: (() -> Unit)? = null
+    private var fallback: Closeable? = null
+    private var renewal: Closeable? = null
+    private var generation = 0L
+    private var foreground = false
+    private var disabled = false
+    private var closed = false
+    private var probing = false
+    private var pendingProbe: ProbeMode? = null
+    private var failures = 0
+
+    fun start(load: () -> Unit) {
+        check(pendingLoad == null && !closed)
+        pendingLoad = load
+    }
+
+    fun foreground() {
+        if (closed || disabled) return
+        foreground = true
+    }
+
+    fun reprobe() {
+        if (!foreground || closed || disabled) return
+        requestProbe(ProbeMode.REPLACE)
+    }
+
+    private fun refresh() {
+        if (!foreground || closed || disabled) return
+        requestProbe(ProbeMode.REFRESH)
+    }
+
+    private fun requestProbe(mode: ProbeMode) {
+        generation++
+        if (mode == ProbeMode.REPLACE) {
+            failures = 0
+            retireDirectRoute()
+        }
+        if (!routes.eligible(systemProxy)) {
+            retireDirectRoute()
+            loadDefault()
+            return
+        }
+        ensureFallback()
+        if (probing) {
+            if (mode == ProbeMode.REPLACE || pendingProbe == null) pendingProbe = mode
+            return
+        }
+        startProbe(generation, mode)
+    }
+
+    fun background() {
+        if (!foreground) return
+        foreground = false
+        generation++
+        pendingProbe = null
+        fallback?.close()
+        fallback = null
+        retireDirectRoute()
+    }
+
+    fun unavailable() {
+        if (closed || disabled) return
+        foreground = false
+        disabled = true
+        generation++
+        pendingProbe = null
+        fallback?.close()
+        fallback = null
+        retireDirectRoute()
+        session?.launch?.close()
+        session = null
+        loadDefault()
+    }
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        foreground = false
+        generation++
+        pendingProbe = null
+        fallback?.close()
+        fallback = null
+        renewal?.close()
+        renewal = null
+        closeRoute()
+        closeAllPaths()
+        pendingLoad = null
+        session?.launch?.close()
+        session = null
+    }
+
+    private fun ensureFallback() {
+        if (pendingLoad == null || fallback != null) return
+        fallback = delay.schedule(INITIAL_FALLBACK_MILLIS) {
+            fallback = null
+            if (foreground && !closed) loadDefault()
+        }
+    }
+
+    private fun startProbe(ticket: Long, mode: ProbeMode) {
+        probing = true
+        val existing = session
+        val currentPath = activePath.get().takeIf { mode == ProbeMode.REFRESH }
+        try {
+            work.execute {
+                val result = probe(existing, currentPath)
+                main.post { completed(ticket, mode, result) }
+            }
+        } catch (_: RuntimeException) {
+            probing = false
+            loadDefault()
+        }
+    }
+
+    private fun probe(existing: Session?, currentPath: ActivePath?): Result {
+        var current = existing
+        var offer: ValidatedLanOffer? = null
+        var connected: DirectLink? = null
+        try {
+            if (current == null) {
+                val launch = launchFactory.create()
+                current = try {
+                    Session(launch, rendezvousFactory(launch.endpointId))
+                } catch (error: Exception) {
+                    launch.close()
+                    throw error
+                }
+            }
+            offer = current.rendezvous.fetch() ?: return Result(current, null, null, null)
+            if (currentPath != null && currentPath.renew(offer) && currentPath.probe()) {
+                return Result(current, offer, null, currentPath)
+            }
+            connected = current.launch.connect(offer) ?: return Result(current, offer, null, null)
+            if (!current.rendezvous.acceptsPeer(offer, connected.remoteEndpointId)) {
+                return Result(current, offer, null, null)
+            }
+            val probe = connected.open(hostname, 443) ?: return Result(current, offer, null, null)
+            probe.use { }
+            if (!current.rendezvous.acceptsPeer(offer, connected.remoteEndpointId)) {
+                return Result(current, offer, null, null)
+            }
+            return Result(current, offer, connected, null).also { connected = null }
+        } catch (_: Exception) {
+            return Result(current, offer, null, null)
+        } catch (_: LinkageError) {
+            return Result(current, offer, null, null)
+        } finally {
+            connected?.close()
+        }
+    }
+
+    private fun completed(ticket: Long, mode: ProbeMode, result: Result) {
+        probing = false
+        val returned = result.session
+        if (session == null && returned != null && !closed) {
+            session = returned
+        } else if (returned != null && returned !== session) {
+            returned.launch.close()
+        }
+
+        val eligibleNow = routes.eligible(systemProxy)
+        val accepted = !closed && !disabled && foreground && ticket == generation && eligibleNow &&
+            result.offer != null && result.session === session &&
+            (result.reused != null || result.link != null)
+        if (accepted) {
+            failures = 0
+            fallback?.close()
+            fallback = null
+            if (result.reused == null) {
+                val activeSession = checkNotNull(session)
+                val activeOffer = checkNotNull(result.offer)
+                val activeLink = checkNotNull(result.link)
+                lateinit var replacement: ActivePath
+                replacement = ActivePath(activeSession, activeOffer, activeLink) { allPaths.remove(replacement) }
+                allPaths.add(replacement)
+                activePath.getAndSet(replacement)?.retireWhenIdle()
+            }
+            installDirectRoute()
+            scheduleRenewal(checkNotNull(result.offer).deadlineElapsedMillis)
+        } else {
+            result.link?.close()
+            if (!closed && !disabled && foreground && ticket == generation) {
+                if (!eligibleNow) {
+                    retireDirectRoute()
+                    loadDefault()
+                } else {
+                    if (mode == ProbeMode.REPLACE) loadDefault()
+                    scheduleRefresh(RETRY_MILLIS[minOf(failures++, RETRY_MILLIS.lastIndex)])
+                }
+            }
+        }
+
+        val next = pendingProbe
+        if (next != null && foreground && !closed && !disabled) {
+            pendingProbe = null
+            startProbe(generation, next)
+        }
+    }
+
+    private fun installDirectRoute() {
+        if (routeMode == RouteMode.DIRECT) return
+        replaceRoute(
+            RouteMode.DIRECT,
+            routes.open(hostname, routeDialer, systemProxy, ::completeInitialLoad),
+        )
+    }
+
+    private fun loadDefault() {
+        fallback?.close()
+        fallback = null
+        if (pendingLoad == null || routeMode == RouteMode.DEFAULT) return
+        replaceRoute(
+            RouteMode.DEFAULT,
+            routes.openDefault(systemProxy, ::completeInitialLoad),
+        )
+    }
+
+    private fun completeInitialLoad() {
+        fallback?.close()
+        fallback = null
+        val load = pendingLoad ?: return
+        pendingLoad = null
+        load()
+    }
+
+    private fun replaceRoute(mode: RouteMode, replacement: Closeable) {
+        val previous = route
+        route = replacement
+        routeMode = mode
+        previous?.close()
+    }
+
+    private fun closeRoute() {
+        route?.close()
+        route = null
+        routeMode = null
+    }
+
+    private fun retireDirectRoute() {
+        renewal?.close()
+        renewal = null
+        closeRoute()
+        closeAllPaths()
+    }
+
+    private fun closeAllPaths() {
+        activePath.set(null)
+        allPaths.toList().forEach(ActivePath::closeNow)
+    }
+
+    private fun scheduleRenewal(deadline: Long) {
+        val remaining = (deadline - elapsedMillis()).coerceAtLeast(0L)
+        val margin = minOf(RENEWAL_MARGIN_MILLIS, remaining / 5)
+        scheduleRefresh((remaining - margin).coerceAtLeast(MIN_RENEWAL_DELAY_MILLIS))
+    }
+
+    private fun scheduleRefresh(waitMillis: Long) {
+        renewal?.close()
+        renewal = delay.schedule(waitMillis) {
+            renewal = null
+            refresh()
+        }
+    }
+
+    private companion object {
+        const val INITIAL_FALLBACK_MILLIS = 1_500L
+        const val RENEWAL_MARGIN_MILLIS = 30_000L
+        const val MIN_RENEWAL_DELAY_MILLIS = 5_000L
+        val RETRY_MILLIS = longArrayOf(1_000L, 5_000L, 15_000L, 60_000L, 300_000L)
+    }
+}

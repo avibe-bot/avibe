@@ -9,20 +9,23 @@ class LanNetworkMonitorTest {
     private var pending: (() -> Unit)? = null
     private var now = 0L
     private var due = 0L
+    private var identity = identity("wifi-1")
     private val probes = mutableListOf<Long>()
-    private val monitor = LanNetworkMonitor(
-        NetworkChanges { changed ->
+    private val changes = object : NetworkChanges {
+        override fun current() = identity
+        override fun register(changed: () -> Unit): () -> Unit {
             check(callback == null)
             callback = changed
-            val unregister = { callback = null }
-            unregister
-        },
+            return { callback = null }
+        }
+    }
+    private val monitor = LanNetworkMonitor(
+        changes,
         ReprobeQueue { delay, action ->
             check(pending == null)
             due = now + delay
             pending = action
-            val cancel = { pending = null }
-            cancel
+            { pending = null }
         },
     ) { probes.add(now) }
 
@@ -35,10 +38,19 @@ class LanNetworkMonitorTest {
         }
     }
 
-    @Test fun sustainedChangesCoalesceWithoutStarvingTheReprobe() {
+    @Test fun initialCallbackBurstWithTheSameIdentityDoesNotReplaceTheFirstProbe() {
         monitor.foreground()
+        repeat(4) { callback!!() }
+        advance(250)
+
+        assertEquals(listOf(0L), probes)
+        assertNull(pending)
+    }
+
+    @Test fun meaningfulChangesCoalesceWithoutStarvingTheReprobe() {
         monitor.foreground()
         repeat(10) {
+            identity = identity("wifi-${it + 2}")
             callback!!()
             advance(50)
         }
@@ -46,10 +58,26 @@ class LanNetworkMonitorTest {
         assertNull(pending)
     }
 
+    @Test fun signalOnlyCallbacksAreIgnoredButProxyAndRouteChangesAreNot() {
+        monitor.foreground()
+        callback!!()
+        assertNull(pending)
+
+        identity = identity("wifi-1", proxy = "proxy.example|8080")
+        callback!!()
+        advance(250)
+        identity = identity("wifi-1", routes = listOf("192.168.1.0/24"))
+        callback!!()
+        advance(250)
+
+        assertEquals(listOf(0L, 250L, 500L), probes)
+    }
+
     @Test fun backgroundUnregistersAndCancelsEvenAcrossAQuickRestart() {
         monitor.background()
         monitor.foreground()
         val oldCallback = callback!!
+        identity = identity("wifi-2")
         oldCallback()
         val oldTask = pending!!
         monitor.background()
@@ -60,6 +88,7 @@ class LanNetworkMonitorTest {
         oldCallback()
         oldTask()
         assertNull(pending)
+        identity = identity("wifi-3")
         callback!!()
         advance(250)
         assertEquals(listOf(0L, 0L, 250L), probes)
@@ -67,16 +96,33 @@ class LanNetworkMonitorTest {
         assertNull(callback)
     }
 
-    @Test fun failedRegistrationLeavesTheMonitorRestartable() {
+    @Test fun failedSnapshotLeavesTheMonitorRestartable() {
         var attempts = 0
-        val retry = LanNetworkMonitor(NetworkChanges {
-            if (++attempts == 1) throw SecurityException()
-            val unregister = {}
-            unregister
+        val retry = LanNetworkMonitor(object : NetworkChanges {
+            override fun current(): NetworkIdentity {
+                if (++attempts == 1) throw SecurityException()
+                return identity("wifi")
+            }
+
+            override fun register(changed: () -> Unit): () -> Unit = {}
         }, ReprobeQueue { _, _ -> error("Unexpected scheduling") }) { probes.add(now) }
         org.junit.Assert.assertThrows(SecurityException::class.java) { retry.foreground() }
         retry.foreground()
         assertEquals(listOf(0L), probes)
         retry.background()
     }
+
+    private fun identity(
+        network: String,
+        proxy: String? = null,
+        routes: List<String> = listOf("0.0.0.0/0"),
+    ) = NetworkIdentity(
+        network,
+        listOf("192.168.1.2/24"),
+        routes,
+        proxy,
+        setOf(1),
+        internet = true,
+        validated = true,
+    )
 }

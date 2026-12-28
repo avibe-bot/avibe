@@ -30,6 +30,8 @@ internal class InstanceProxyRoute(private val override: InstanceProxyOverride) {
     private var installed: Installed? = null
     private var changing = false
 
+    fun eligible(systemProxy: () -> SystemProxyStatus): Boolean = canInstall(systemProxy)
+
     /** Pass the selected HTTPS port-443 hostname. Release the lease when retiring its WebView. */
     fun open(
         hostname: String?,

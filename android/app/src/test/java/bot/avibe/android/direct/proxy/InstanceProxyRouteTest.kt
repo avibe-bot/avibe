@@ -5,6 +5,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class InstanceProxyRouteTest {
+    @Test fun eligibilityUsesTheSameCapabilityAndSystemProxyGateAsOpen() {
+        assertTrue(InstanceProxyRoute(FakeOverride()).eligible { SystemProxyStatus.ABSENT })
+        assertTrue(!InstanceProxyRoute(FakeOverride(overrideSupported = false)).eligible { SystemProxyStatus.ABSENT })
+        assertTrue(!InstanceProxyRoute(FakeOverride(reverseSupported = false)).eligible { SystemProxyStatus.ABSENT })
+        assertTrue(!InstanceProxyRoute(FakeOverride()).eligible { SystemProxyStatus.CONFIGURED })
+        assertTrue(!InstanceProxyRoute(FakeOverride()).eligible { throw SecurityException() })
+    }
+
     // ANDROID-DIRECT-6793-B3: first load is gated by capabilities and the provider callback.
     @Test fun losingEitherFeatureKeepsTheDefaultRoute() {
         for (provider in listOf(FakeOverride(overrideSupported = false), FakeOverride(reverseSupported = false))) {
