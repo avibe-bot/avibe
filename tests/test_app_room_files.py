@@ -154,7 +154,7 @@ def app(request, send, engine, monkeypatch):  # noqa: F811
     controller.im_clients[name] = client
     channel = scope.rpartition("::")[2]
     bind(engine, scope, chat=channel)
-    number = heard(engine, invoke.sid, MessageContext("A", channel, name, thread, "17.2", {"is_dm": name == "wechat"}))
+    number = heard(engine, invoke.sid, MessageContext("A", channel, name, thread, "172", {"is_dm": name == "wechat"}))
     room = scope + (f"::thread::{thread}" if thread else "")
     return SimpleNamespace(say=lambda words: invoke(room, words, number=number), seen=seen, broken=broken, name=name, picture=picture, place=place)
 

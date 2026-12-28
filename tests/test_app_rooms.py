@@ -22,7 +22,7 @@ from core.im_reply import Refused, destination, has_bound_room, parse_room
 from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
 from core.session_turns import SessionTurnManager
 from core.speech import spoken
-from core.speech_route import ENV, shell_call
+from core.speech_route import ENV, send_room, shell_call
 from modules.agents.vibey.prompt import FINAL_REPLY_RULE, ROOMS_FINAL_RULE
 from modules.im import MessageContext
 from modules.im.base import RoomNotBound, SendRejected
@@ -332,9 +332,14 @@ async def test_a_number_belongs_to_its_room(send, engine):
 async def test_a_message_delivered_twice_keeps_its_number(send, engine):
     invoke, _, _ = send
     context = MessageContext("A", "C", "discord", None, "M")
-    assert heard(engine, invoke.sid, context) == heard(engine, invoke.sid, context)
-    with engine.connect() as conn:
-        assert conn.exec_driver_sql("SELECT count(*) FROM agent_messages WHERE receiver_session_id=? AND sender_session_id IS NULL", (invoke.sid,)).scalar() == 1
+
+    def numbers():
+        with engine.connect() as conn:
+            return conn.exec_driver_sql("SELECT number FROM agent_messages ORDER BY number").scalars().all()
+
+    number = heard(engine, invoke.sid, context)
+    known = numbers()
+    assert known[-1] == number == heard(engine, invoke.sid, context) and numbers() == known
 
 
 async def test_only_a_command_that_runs_may_speak_there(send, engine, monkeypatch):
@@ -349,8 +354,8 @@ async def test_only_a_command_that_runs_may_speak_there(send, engine, monkeypatc
     with shell_call({}, invoke.turn, CallInstance(invoke.sid, "no", 1, "no"), to_user=False) as env:
         gone = env[ENV]
     assert await ask(None) == dict(ok=False, code="room_background", handle=room) == await ask(gone)
-    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_vibey")
-    assert (await ask(None))["code"] == "foreign_address"
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_vibey")  # An ordinary chat has no such rooms: "neither a Bot nor a Session".
+    assert send_room(controller, new_request("message.send", dict(address=room, message="hi", queue=False, no_reply=False))) is None
     client.send_message.assert_not_awaited()
 
 

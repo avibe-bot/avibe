@@ -164,7 +164,7 @@ async def test_accepted_duplicate_is_not_a_send_now_command(managers):
         assert store.get_delivery(conn, waiting.delivery_id)["state"] == "queued"
     assert admit("feishu")["id"] == first.delivery_id
     assert manager._steer.await_args.args[1].input_metadata.harness_source == (
-        "IM lark room=lark::channel::C message=1 sender=<U3> role=admin"
+        f"Topic lark::channel::C/{_number(admit('lark'))}, IM lark sender=<U3> role=admin"
     )
 
 
