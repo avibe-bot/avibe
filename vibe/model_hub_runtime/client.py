@@ -2671,6 +2671,7 @@ def _reduce_protocol_observation(
                 observation.error_payload or b"",
                 observation.error_envelope_paths or (("error",),),
                 observation.error_message,
+                observation.error_code_candidates,
             ),
         )
     return _outcome(
@@ -2892,6 +2893,7 @@ def _upstream_rejection(
     payload: bytes,
     envelope_paths: tuple[ErrorEnvelopePath, ...],
     message: str | None,
+    codes: tuple[str, ...] = (),
 ) -> UpstreamRejection | None:
     """Project a 400 before output into the closed tokens the evidence rules read.
 
@@ -2938,6 +2940,7 @@ def _upstream_rejection(
             "google_search" if _GOOGLE_SEARCH_REFUSAL_MESSAGE.search(text) else None
         ),
         invalid_encrypted_content_block=named(_INVALID_ENCRYPTED_CONTENT_MESSAGE),
+        foreign_encrypted_content="invalid_encrypted_content" in codes,
     )
 
 

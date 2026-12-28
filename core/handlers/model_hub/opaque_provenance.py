@@ -30,6 +30,11 @@ _MAX_STREAM_EVENT_BYTES = 1024 * 1024
 _MAX_OBSERVED_OPAQUE_BYTES = 512 * 1024
 _MAX_IDENTITIES_PER_FINGERPRINT = 2
 _TYPE_FIELD = "type"
+_COMPACTIONS = frozenset({"compaction", "compaction_summary", "context_compaction"})
+# PLACEHOLDER: the words are Product's. Model-facing, and the same on every later request of the chat.
+_COMPACTED_PAST_LINE = {"type": "message", "role": "developer", "content": [{
+    "type": "input_text", "text": "[PLACEHOLDER: an earlier part of this chat is not shown here]",
+}]}
 
 # The finite protocol-owned opaque slots are mirrored by observation and filtering:
 # Anthropic thinking.signature / redacted_thinking.data; Responses reasoning.encrypted_content;
@@ -586,6 +591,27 @@ def _portable_responses_reasoning(item: Mapping[str, Any]) -> list[Any]:
     return values if isinstance(values, list) else []
 
 
+def compacted_pasts(payload: Mapping[str, Any]) -> frozenset[str]:
+    """The compacted histories a Responses request carries, each encrypted by the account that compacted it."""
+
+    items = payload.get("input")
+    return frozenset(
+        item["encrypted_content"] for item in (items if isinstance(items, list) else [])
+        if _event_type(item) in _COMPACTIONS and isinstance(item.get("encrypted_content"), str) and item["encrypted_content"]
+    )
+
+
+def without_compacted_pasts(payload: Mapping[str, Any], unreadable: frozenset[str]) -> Mapping[str, Any]:
+    """Put the line in the place of each of these, so that the model knows of the gap; the same for the same history."""
+
+    fields = {**payload, "input": [
+        copy.deepcopy(_COMPACTED_PAST_LINE)
+        if _event_type(item) in _COMPACTIONS and item.get("encrypted_content") in unreadable else item
+        for item in payload["input"]
+    ]}
+    return payload.with_payload(fields) if isinstance(payload, ModelHubRequest) else fields
+
+
 def _filter_responses_input(items: list[Any], registry: OpaqueProvenanceRegistry, identity: str | None) -> list[Any]:
     output: list[Any] = []
     for item in items:
@@ -680,5 +706,7 @@ __all__ = [
     "DEFAULT_TTL_SECONDS",
     "OpaqueProvenanceRegistry",
     "OpaqueResponseObserver",
+    "compacted_pasts",
     "filter_opaque_history",
+    "without_compacted_pasts",
 ]

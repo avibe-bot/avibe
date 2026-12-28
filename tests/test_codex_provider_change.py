@@ -1,7 +1,7 @@
-"""Codex refuses to resume a thread on another provider: the person hears it once, the message stands as not sent, and the chat stays free.
+"""A Codex chat goes on with another provider in a copy of its thread. If Codex refuses, nothing is held or lost.
 
-The Turn owner, delivery recovery, the Codex adapter and the stored rows are real. The app-server's answers are the
-ones measured from Codex 0.180.0.
+The Turn owner, delivery recovery, the Codex adapter, the Session store and the page's queue are real. The app-server
+is a double that keeps threads by provider, as measured from Codex 0.169.0 and 0.180.0.
 """
 
 from __future__ import annotations
@@ -12,14 +12,18 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
+from config import paths
 from core.backend_failure_retry import notice_retryable
-from core.native_dispatch_phase import DISPATCH_PHASE_PREWRITE, set_dispatch_phase
+from core.message_output import terminal_turn_output
+from core.native_dispatch_phase import DISPATCH_PHASE_PREWRITE, mark_backend_dispatch_attempted, set_dispatch_phase
 from core.scheduled_tasks import TaskExecutionStore
 from modules.agents.base import AgentRequest
+from modules.agents.codex.agent import CODEX_PROMPT_STRATEGY_METADATA_KEY
 from modules.agents.codex.transport import CodexRPCError
-from storage.models import agent_runs
+from storage.models import agent_runs, agent_sessions
+from storage.sessions_service import SQLiteSessionsService
 from tests.codex_generation_support import acquire_returning, codex_agent_shell
 from tests.test_delegation_safety_net import _accept
 from tests.test_model_hub_needs_person_launch import _Chat
@@ -31,10 +35,10 @@ from tests.test_vibey_agent import SESSION, _insert_session, engine, session  # 
 from vibe import internal_client
 
 HUB, OWN = "avibe_model_hub", "openai"
-REFUSED = f"failed to load configuration: Cannot change this thread's model provider from `{OWN}` to `{HUB}` on resume."
-# On the way back the app-server does not know the thread's provider, and says that instead.
-UNKNOWN = f"failed to load configuration: Model provider `{HUB}` not found"
+REFUSED = "thread cannot be forked"
 MISSING_DIRECTORY = "failed to load configuration: No such file or directory (os error 2)"
+MARKER = {"thread_id": "thread-0", "strategy": "fallback", "sha256": "ab" * 32}
+BOTH_WAYS = pytest.mark.parametrize("began_on, now_on", [(OWN, HUB), (HUB, OWN)], ids=["to-hub", "back"])
 
 
 class _Registry:
@@ -44,41 +48,73 @@ class _Registry:
 
 @pytest.fixture
 def codex_chat(engine, session, tmp_path):  # noqa: F811
-    def build(message, *, began_on, now_on):
+    def build(*, began_on, now_on, refusals=()):
         chat = _Chat(engine, tmp_path, _vibey_service(tmp_path, []))
         controller = chat.controller
         controller.resolve_agent_for_context = lambda _context: "codex"
         controller.model_hub_runtime = None
+        with engine.begin() as conn:
+            conn.execute(update(agent_sessions).where(agent_sessions.c.id == SESSION).values(
+                agent_backend="codex", native_session_id="thread-0"))
+        store = SQLiteSessionsService(paths.get_sqlite_state_path())
+        assert store.set_agent_session_runtime_marker(
+            SESSION, backend="codex", native_session_id="thread-0", key=CODEX_PROMPT_STRATEGY_METADATA_KEY, value=MARKER)
+
+        def bound():
+            with engine.connect() as conn:
+                return conn.scalar(select(agent_sessions.c.native_session_id).where(agent_sessions.c.id == SESSION))
+
         agent = codex_agent_shell()
         agent.controller = controller
-        agent.sessions = SimpleNamespace(get_agent_session_id=lambda *_args: "thread-old")
-        agent.resumes = []
+        agent.sessions = SimpleNamespace(
+            get_agent_session_id=lambda *_args: bound(),
+            replace_agent_session_native=lambda sid, **ids: store.replace_agent_session_native(session_id=sid, **ids),
+            get_agent_session_runtime_marker=store.get_agent_session_runtime_marker,
+            set_agent_session_runtime_marker=store.set_agent_session_runtime_marker,
+        )
+        chat.now_on, chat.threads, chat.forks, chat.bound = now_on, {"thread-0": began_on}, [], bound
+        chat.refusals, chat.turns_on = list(refusals), []
 
-        async def answer(method, params):
+        async def app_server(method, params):
             if method == "config/read":
-                return {"config": {"model_provider": None if now_on == OWN else now_on}}
+                return {"config": {"model_provider": None if chat.now_on == OWN else chat.now_on}}
+            thread = params["threadId"]
             if method == "thread/read":
-                return {"thread": {"id": "thread-old", "modelProvider": began_on}}
-            assert method == "thread/resume" and params["modelProvider"] == now_on
-            agent.resumes.append(params["threadId"])
-            raise CodexRPCError({"code": -32600, "message": message})
+                return {"thread": {"id": thread, "modelProvider": chat.threads[thread]}}
+            if method == "thread/resume":
+                assert params.get("modelProvider", chat.threads[thread]) == chat.threads[thread], "Codex refuses this"
+                return {"thread": {"id": thread}}
+            assert method == "thread/fork" and params["model"] == "gpt-6.2-sol"
+            chat.forks.append(params)
+            if chat.refusals:
+                raise CodexRPCError({"code": -32600, "message": chat.refusals.pop(0)})
+            copy = f"thread-{len(chat.threads)}"
+            chat.threads[copy] = params["modelProvider"]
+            return {"thread": {"id": copy}}
 
-        transports = [SimpleNamespace(send_request=answer, stop=AsyncMock()) for _ in range(12)]
+        async def start_turn(_transport, request, thread_id, *, developer_instructions=None):
+            chat.turns_on.append(thread_id)
+            mark_backend_dispatch_attempted(request.context)
+            agent._mark_runtime_turn_started(request.context)
+            await controller.emit_agent_message(request.context, "result", "answer", output=terminal_turn_output())
+            return thread_id
+
+        transports = [SimpleNamespace(send_request=app_server, stop=AsyncMock()) for _ in range(12)]
         agent._acquire_generation = acquire_returning(agent, *transports, session=None)
-        agent._turn_registry = _Registry()
+        agent._turn_registry, agent._start_turn = _Registry(), start_turn
         agent._session_mgr = SimpleNamespace(
             set_session_key=Mock(), set_cwd=Mock(), get_thread_id=Mock(return_value=None), set_thread_id=Mock())
         agent._event_handler = SimpleNamespace(_release_stream_turn=lambda context: controller.mark_turn_complete(context))
         agent.ensure_agent_session_id = agent.bind_agent_session_id = Mock(return_value=SESSION)
         agent._bind_runtime_agent_session_id = Mock()
-        agent._reserved_native_session_id = Mock(return_value="thread-old")
+        agent._reserved_native_session_id = lambda *_args: bound()
         agent._inject_caller_env_config = Mock(return_value=(None, None))
-        agent._process_environment = Mock(return_value={})
+        agent._process_environment = agent._caller_env_for_request = Mock(return_value={})
         agent._resource_failure_for_transport = Mock(return_value=None)
         agent._drop_generation_after_failure = AsyncMock(return_value=True)
+        agent._refresh_thread_developer_instructions_if_needed = AsyncMock()
         agent._move_session_to = agent._delete_ack = agent._remove_ack_reaction = AsyncMock()
         agent._build_thread_developer_instructions = AsyncMock(return_value=None)
-
         controller.agent_service.register(agent)
 
         async def handle(context, body, *, lifecycle_snapshot=None):
@@ -90,19 +126,42 @@ def codex_chat(engine, session, tmp_path):  # noqa: F811
                 vibe_agent_model="gpt-6.2-sol"))
 
         controller.message_handler = SimpleNamespace(handle_user_message=handle, handle_scheduled_message=handle)
-        return chat, agent
+        return chat, agent, store
 
     return build
 
 
-BOTH_WAYS = pytest.mark.parametrize("message, began_on, now_on", [(REFUSED, OWN, HUB), (UNKNOWN, HUB, OWN)], ids=["to-hub", "back"])
+def _marker(store, thread):
+    return store.get_agent_session_runtime_marker(
+        SESSION, backend="codex", native_session_id=thread, key=CODEX_PROMPT_STRATEGY_METADATA_KEY)
 
 
 @BOTH_WAYS
-def test_a_refused_provider_change_is_said_once_and_the_message_goes_back_as_not_sent(
-    codex_chat, monkeypatch, message, began_on, now_on,
-):
-    chat, agent = codex_chat(message, began_on=began_on, now_on=now_on)
+def test_the_chat_goes_on_in_a_copy_and_makes_another_only_for_another_change(codex_chat, began_on, now_on):
+    chat, _agent, store = codex_chat(began_on=began_on, now_on=now_on)
+
+    async def scenario():
+        for words in ("first", "second"):
+            await chat.say(words)
+        assert (chat.turns_on, len(chat.forks)) == (["thread-1", "thread-1"], 1)
+        assert {key: chat.forks[0][key] for key in ("threadId", "modelProvider", "approvalPolicy", "sandbox")} == {
+            "threadId": "thread-0", "modelProvider": now_on, "approvalPolicy": "never", "sandbox": "danger-full-access"}
+        # The prompt its source was given is in the copy: it is not given a second time.
+        assert _marker(store, "thread-1") == {**MARKER, "thread_id": "thread-1"}
+        chat.now_on = began_on
+        await chat.say("back again")
+        await chat.gateway.close()
+
+    asyncio.run(scenario())
+    # What was said on the other side is only in that copy, so the way back is a copy of it.
+    assert (chat.turns_on[-1], chat.forks[-1]["threadId"], chat.bound()) == ("thread-2", "thread-1", "thread-2")
+    assert chat.answers() == ["answer"] * 3 and not chat.held() and not chat.notices()
+    assert "thread-0" in chat.threads  # Nothing is deleted.
+
+
+@BOTH_WAYS
+def test_a_refused_copy_is_said_once_and_the_message_goes_back_as_not_sent(codex_chat, monkeypatch, began_on, now_on):
+    chat, agent, _store = codex_chat(began_on=began_on, now_on=now_on, refusals=[REFUSED] * 2)
     monkeypatch.setattr(internal_client, "dispatch_async", AsyncMock(return_value={"status_code": 202, "body": {"ok": True}}))
     owner = local_owner()
 
@@ -112,22 +171,23 @@ def test_a_refused_provider_change_is_said_once_and_the_message_goes_back_as_not
     for count, words in enumerate(("first", "second"), start=1):
         send(owner, SESSION, words, key=words)
         asyncio.run(settle())
-        # Nothing is held, so the second one starts as well.
-        assert (len(chat.starts), len(agent.resumes), chat.held()) == (count, count, [])
+        # Nothing is held, so the second one starts as well, still on the thread the chat began on.
+        assert (len(chat.starts), len(chat.forks), chat.held(), chat.bound()) == (count, count, [], "thread-0")
         rows = page(owner, SESSION, "queue")["queued"]
         assert [(row["text"], row["unsent"]) for row in rows] == [("first", True), ("second", True)][:count]
-        notices = [json.loads(row["metadata_json"]) | {"text": row["content_text"]} for row in chat.notices()]
-        assert len(notices) == count and all(message in notice["text"] for notice in notices)
+        notices = chat.notices()
+        assert len(notices) == count and all(REFUSED in notice["content_text"] for notice in notices)
         # The row offers to send it again. A Retry on the notice would have no input to take.
-        assert not any(notice_retryable({**row, "metadata": json.loads(row["metadata_json"])}) for row in chat.notices())
-    asyncio.run(chat.gateway.close())
-    # No app-server is replaced for an answer that a new one gives as well, and no Source is blamed twice.
+        assert not any(notice_retryable({**row, "metadata": json.loads(row["metadata_json"])}) for row in notices)
     agent._drop_generation_after_failure.assert_not_awaited()
+    send(owner, SESSION, "third", key="third")
+    asyncio.run(settle())
+    assert (chat.answers(), chat.bound()) == (["answer"], "thread-1")
+    asyncio.run(chat.gateway.close())
 
 
-@BOTH_WAYS
-def test_a_letter_that_meets_it_fails_once_for_its_sender(codex_chat, engine, tmp_path, message, began_on, now_on):  # noqa: F811
-    chat, _agent = codex_chat(message, began_on=began_on, now_on=now_on)
+def test_a_letter_that_meets_a_refused_copy_fails_once_for_its_sender(codex_chat, engine, tmp_path):  # noqa: F811
+    chat, _agent, _store = codex_chat(began_on=OWN, now_on=HUB, refusals=[REFUSED])
     requests = TaskExecutionStore()
     with engine.begin() as conn:
         _insert_session(conn, "ses_sender", None)
@@ -148,17 +208,39 @@ def test_a_letter_that_meets_it_fails_once_for_its_sender(codex_chat, engine, tm
     with engine.connect() as conn:
         told = list(conn.execute(select(agent_runs.c.prompt).where(agent_runs.c.session_id == "ses_sender")).scalars())
     assert (chat.starts, chat.held(), requests.get_run(run.id)["status"]) == (["work"], [], "failed")
-    assert len(told) == 1 and message in told[0]
+    assert len(told) == 1 and REFUSED in told[0]
 
 
-def test_a_missing_directory_still_gets_a_new_app_server(codex_chat):
-    """The same words begin it, but no change was asked for, and a restart does help there."""
-    chat, agent = codex_chat(MISSING_DIRECTORY, began_on=HUB, now_on=HUB)
+def test_a_missing_directory_gets_a_new_app_server_and_the_chat_then_moves(codex_chat):
+    chat, agent, _store = codex_chat(began_on=OWN, now_on=HUB, refusals=[MISSING_DIRECTORY])
 
     async def scenario():
         await chat.say("first")
         await chat.gateway.close()
 
     asyncio.run(scenario())
-    assert agent._drop_generation_after_failure.await_count == len(chat.starts) == 3
-    assert chat.held() == [("first", True)]
+    agent._drop_generation_after_failure.assert_awaited_once()
+    assert (chat.starts, chat.answers(), chat.bound()) == (["first"], ["answer"], "thread-1")
+
+
+def test_a_cut_before_the_binding_keeps_the_chat_on_its_old_thread(codex_chat):
+    chat, agent, _store = codex_chat(began_on=OWN, now_on=HUB)
+    replace, cut = agent.sessions.replace_agent_session_native, [True]
+
+    def interrupted(*args, **kwargs):
+        if cut:
+            cut.clear()
+            raise asyncio.CancelledError
+        return replace(*args, **kwargs)
+
+    agent.sessions.replace_agent_session_native = interrupted
+
+    async def scenario():
+        await chat.say("first")
+        await chat.say("second")
+        await chat.gateway.close()
+
+    asyncio.run(scenario())
+    # The unused copy stays behind; the chat went on in one made of the whole old thread.
+    assert [fork["threadId"] for fork in chat.forks] == ["thread-0", "thread-0"]
+    assert set(chat.turns_on) == {"thread-2"} and chat.bound() == "thread-2"

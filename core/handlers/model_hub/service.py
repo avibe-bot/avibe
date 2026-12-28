@@ -264,7 +264,7 @@ from .provenance import (
     produce_turn_outcome,
     quota_cut_or_none,
 )
-from .opaque_provenance import OpaqueProvenanceRegistry, filter_opaque_history
+from .opaque_provenance import OpaqueProvenanceRegistry, compacted_pasts, filter_opaque_history, without_compacted_pasts
 from .fast_mode import FAST_SPEED, FastModeCatalog, FastTierObservations, load_fast_mode_catalog
 from .request import ModelHubRequest, without_opaque_history
 from .reasoning_tiers import catalog_wire_efforts, ordered_efforts, rederive_persisted_tiers, resolve_reasoning_tiers
@@ -1069,6 +1069,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # Opaque provider continuations are process-local by design. Unlike turn
         # provenance and capability evidence, this registry never touches disk.
         self.opaque_provenance = opaque_provenance or OpaqueProvenanceRegistry()
+        self._refused_pasts: dict[str, frozenset[str]] = {}  # By account, for this process; a refusal is learned again.
         # Execution identity comes from the adapter/producing admission, never
         # a packaged stamp. The static overlays below are still startup-cached.
         self.engine_stamp = UNKNOWN_ENGINE_RELEASE
@@ -9303,6 +9304,14 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         identity=identity,
                         registry=self.opaque_provenance,
                     )
+                    if pasts := compacted_pasts(attempt_request):
+                        # A ChatGPT account may be the one that wrote it, after a takeover, and says if it is not. Any
+                        # other provider cannot read it, and might not say so.
+                        unreadable = (
+                            self._refused_pasts.get(identity, frozenset()) & pasts
+                            if source.kind == "subscription" and source.vendor == "openai" else pasts
+                        )
+                        attempt_request = without_compacted_pasts(attempt_request, unreadable) if unreadable else attempt_request
                 if fast_catalog is not None:
                     # Read on this final snapshot: a hop asks for the fast tier only
                     # where its exact Source and model can carry the field.
@@ -9461,6 +9470,20 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 self.recovery.release(source.id, model_id, generation)
                 raise cancelled
 
+        if (
+            cancelled is None and outcome is not None
+            and outcome.rejection is not None and outcome.rejection.foreign_encrypted_content
+            and (refused := compacted_pasts(request) - self._refused_pasts.get(identity := identity_digest(source), frozenset()))
+        ):
+            # Another account compacted this chat. Once more without that part, and without it from now on.
+            self._refused_pasts[identity] = self._refused_pasts.get(identity, frozenset()) | refused
+            self.recovery.release(source.id, model_id, generation)
+            return await self._invoke(
+                source=source, model_id=model_id, request=request, stream=stream, backend=backend,
+                requested_model_id=requested_model_id, excluded_source_ids=excluded_source_ids,
+                excluded_hops=excluded_hops, supply_channel=supply_channel, exact_retry=True, on_admitted=on_admitted,
+                recovery_request=recovery_request, hosted=hosted, fast_catalog=fast_catalog,
+            )
         if (
             cancelled is None and not (recovery_request and recovery_request.resending)
             and _fast_tier_refused(outcome)

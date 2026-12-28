@@ -268,7 +268,7 @@ class CodexResumeUnavailableError(RuntimeError):
 
 
 class CodexProviderChangeRefusedError(RuntimeError):
-    """Codex keeps a thread on the provider it began on and refused to resume it on another one."""
+    """Codex keeps a thread on the provider it began on, and refused to copy it to another one."""
 
 
 class CodexAgent(BaseAgent):
@@ -3899,6 +3899,7 @@ class CodexAgent(BaseAgent):
         if not getattr(request, "subagent_name", None) and not _ctx_spec.get("routing_subagent"):
             persisted = self._reserved_native_session_id(getattr(request, "context", None), self.name) or persisted
         if persisted:
+            marker = moved_to = None
             try:
                 self.bind_agent_session_id(request, persisted)
                 resume_params: Dict[str, Any] = {
@@ -3937,6 +3938,14 @@ class CodexAgent(BaseAgent):
                 )
                 if model_provider:
                     resume_params["modelProvider"] = model_provider
+                if model_provider and getattr(request, "_codex_thread_provider", model_provider) != model_provider:
+                    # Codex keeps a thread on the provider it began on, but copies it to another one.
+                    moved_to = model_provider
+                    _, model, _, _ = await self._folder_call(request, self._resolve_codex_agent_settings, request)
+                    resume_params |= {
+                        "cwd": request.working_path, "approvalPolicy": "never", "sandbox": "danger-full-access",
+                        **({"model": model} if model else {}),
+                    }
                 holder = self._generation_running(transport)
                 if holder is not None:
                     # A resume whose answer is lost may still load the thread
@@ -3945,7 +3954,7 @@ class CodexAgent(BaseAgent):
                     # loaded is a cheap ``notLoaded``.
                     self._bind_session_thread(holder, request.base_session_id, persisted)
                 resp = await transport.send_request(
-                    "thread/resume",
+                    "thread/fork" if moved_to else "thread/resume",
                     resume_params,
                 )
                 # thread/resume returns Thread directly OR may nest under "thread"
@@ -3957,12 +3966,6 @@ class CodexAgent(BaseAgent):
             except Exception as e:
                 if isinstance(e, (CodexPromptRefreshUnavailableError, CodexResponseTooLargeError, FolderTimeout)):
                     raise
-                if isinstance(e, CodexRPCError) and await self._resolve_resume_model_provider_override(
-                    transport, request, persisted
-                ):
-                    # Avibe asked for another provider. The answer's words differ by direction and version, and some
-                    # begin like a lost directory's, but no restart changes it.
-                    raise CodexProviderChangeRefusedError(str(e)) from e
                 if self._is_recoverable_transport_error(e):
                     # Transient: reconnect the SAME thread (handled by the outer
                     # retry) — not context loss, keep.
@@ -3976,6 +3979,9 @@ class CodexAgent(BaseAgent):
                     # reset-OAuth button — don't mask it as a generic resume failure.
                     logger.warning("Codex auth error while resuming thread %s: %s", persisted, e)
                     raise
+                if moved_to and isinstance(e, CodexRPCError):
+                    # The thread stays as it is, on the provider it began on, and so does the Session's binding to it.
+                    raise CodexProviderChangeRefusedError(str(e)) from e
                 # FAIL LOUD: an associated thread that won't resume (expired/gone) is
                 # context loss — surface it rather than silently starting a fresh
                 # thread (product decision: no silent fallbacks).
@@ -3983,6 +3989,8 @@ class CodexAgent(BaseAgent):
                 raise CodexResumeUnavailableError(persisted) from e
             if not thread_id:
                 raise CodexResumeUnavailableError(persisted, detail="thread/resume returned no thread id")
+            if moved_to:
+                self._bind_moved_thread(request, persisted, thread_id, marker)
             self._session_mgr.set_thread_id(request.base_session_id, thread_id)
             self._remember_thread_model_settings_from_response(
                 request.base_session_id,
@@ -4013,6 +4021,22 @@ class CodexAgent(BaseAgent):
         return await self._start_thread(
             transport, request, developer_instructions=developer_instructions
         )
+
+    def _bind_moved_thread(
+        self, request: AgentRequest, source_thread_id: str, thread_id: str, marker: Optional[dict[str, str]],
+    ) -> None:
+        """Go on in the copy. Only now, and only from the thread it was made of, so a cut before this keeps the chat."""
+        agent_session_id = self._prompt_state_agent_session_id(request)
+        if not self.sessions.replace_agent_session_native(
+            agent_session_id, expected_native_session_id=source_thread_id, replacement_native_session_id=thread_id,
+        ):
+            raise CodexResumeUnavailableError(source_thread_id, detail="its Session moved to another thread")
+        if marker:
+            # The copy has the prompt its source was given.
+            self._persist_prompt_strategy(
+                request, thread_id, None, strategy=marker["strategy"], prompt_sha256=marker.get("sha256"),
+                agent_session_id=agent_session_id,
+            )
 
     async def _native_thread_prompt(
         self,
@@ -4082,7 +4106,7 @@ class CodexAgent(BaseAgent):
         if not isinstance(stored_provider, str) or not stored_provider.strip():
             return None
 
-        stored_provider = stored_provider.strip()
+        stored_provider = request._codex_thread_provider = stored_provider.strip()
         if stored_provider == current_provider:
             if rebind_same_provider and current_provider in _CODEX_REBINDABLE_SAME_ID_PROVIDERS:
                 return current_provider

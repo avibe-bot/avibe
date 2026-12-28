@@ -284,6 +284,7 @@ class UpstreamRejection:
     invalid_value: str | None = None  # "Invalid value: '<value>'"
     unsupported_tool_type: str | None = None  # "Unsupported tool type: <type>"
     invalid_encrypted_content_block: str | None = None  # "Invalid encrypted_content in <kind> block"
+    foreign_encrypted_content: bool = False  # code "invalid_encrypted_content": another account's history
 
 
 @dataclass(frozen=True, repr=False)
