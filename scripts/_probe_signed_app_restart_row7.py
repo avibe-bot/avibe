@@ -606,11 +606,17 @@ def wait_until(predicate: Any, *, timeout: float, interval: float = 0.1, label: 
 
 
 def wait_http_ready(api: LoopbackApiClient, *, expected_runtime_id: str, timeout: float = 90.0) -> dict[str, Any]:
+    last_diag: list[str] = ["none"]
+
     def _probe() -> dict[str, Any] | None:
         try:
             st_r, r_body = api.get_raw("/ready", timeout=3.0)
             st_h, h_body = api.get_raw("/health", timeout=3.0)
             st_v, v_body = api.get_raw("/api/version", timeout=3.0)
+            last_diag[0] = (
+                f"ready={st_r}:{r_body} health={st_h}:{h_body} "
+                f"ver={st_v}:{v_body} exp_rt={expected_runtime_id}"
+            )
             if (
                 st_r == 200
                 and r_body.get("ready") is True
@@ -622,11 +628,16 @@ def wait_http_ready(api: LoopbackApiClient, *, expected_runtime_id: str, timeout
                 and isinstance(v_body.get("current"), str)
             ):
                 return {"ready": True, "version": v_body["current"], "desktop_runtime_id": r_body["desktop_runtime_id"]}
-        except Exception:
+        except Exception as exc:
+            last_diag[0] = f"exc={type(exc).__name__}:{exc}"
             return None
         return None
 
-    return wait_until(_probe, timeout=timeout, interval=0.15, label="http_ready")
+    try:
+        return wait_until(_probe, timeout=timeout, interval=0.15, label="http_ready")
+    except Row7Error:
+        _log(f"http_ready timeout last_probe: {last_diag[0][:500]}")
+        raise
 
 
 class PageAwayMonitor:
