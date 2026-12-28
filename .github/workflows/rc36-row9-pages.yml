@@ -65,20 +65,26 @@ jobs:
           t=$SECONDS
           (cd ui && AVIBE_SMOKE_PYTHON="$GITHUB_WORKSPACE/.venv/bin/python" AVIBE_STAGED_MODEL_HUB_ENGINE_DIR="$STAGE_HOME/runtime/model-hub/engine" RC36_F_PHASE=seed_rc36 RC36_F_HOME="$SHARED_HOME" npx playwright test --config=playwright.rc36-row9.config.ts --project="$BROWSER" e2e/main-flow-smoke/rc36-r9-f-way-back-up.spec.ts)
           rc=$?
-          printf "F-seed-rc36	%s	%s
-" "$rc" "$((SECONDS - t))" >> "$OUT"
+          printf "F-seed-rc36\t%s\t%s\n" "$rc" "$((SECONDS - t))" >> "$OUT"
           [ "$rc" -ne 0 ] && failed=1
 
           # Phase 2: downgrade straight to rc33 (7d612c4bf4) on SAME SHARED_HOME (NO alembic downgrade!)
           git checkout --force 7d612c4bf43fcd201385f13d11324dbbd2e1dbfa
-          git checkout "$RC36_SHA" --             tests/e2e/drivers/rc34_row7_harness.py             tests/e2e/drivers/rc35_row6_harness.py             tests/e2e/drivers/rc36_row9_harness.py             ui/e2e/main-flow-smoke/rc34Row7Client.ts             ui/e2e/main-flow-smoke/rc35Row6Client.ts             ui/e2e/main-flow-smoke/rc36Row9Client.ts             ui/e2e/main-flow-smoke/rc36-r9-f-way-back-up.spec.ts             ui/playwright.rc36-row9.config.ts
+          git checkout "$RC36_SHA" -- \
+            tests/e2e/drivers/rc34_row7_harness.py \
+            tests/e2e/drivers/rc35_row6_harness.py \
+            tests/e2e/drivers/rc36_row9_harness.py \
+            ui/e2e/main-flow-smoke/rc34Row7Client.ts \
+            ui/e2e/main-flow-smoke/rc35Row6Client.ts \
+            ui/e2e/main-flow-smoke/rc36Row9Client.ts \
+            ui/e2e/main-flow-smoke/rc36-r9-f-way-back-up.spec.ts \
+            ui/playwright.rc36-row9.config.ts
           uv sync --python 3.12 --locked --no-install-project --group dev
           (cd ui && npm ci && npm run build)
           t=$SECONDS
           (cd ui && AVIBE_SMOKE_PYTHON="$GITHUB_WORKSPACE/.venv/bin/python" RC36_F_PHASE=check_rc33 RC36_F_HOME="$SHARED_HOME" npx playwright test --config=playwright.rc36-row9.config.ts --project="$BROWSER" e2e/main-flow-smoke/rc36-r9-f-way-back-up.spec.ts)
           rc=$?
-          printf "F-check-rc33	%s	%s
-" "$rc" "$((SECONDS - t))" >> "$OUT"
+          printf "F-check-rc33\t%s\t%s\n" "$rc" "$((SECONDS - t))" >> "$OUT"
           [ "$rc" -ne 0 ] && failed=1
 
           # Phase 3: back up to rc36 on SAME SHARED_HOME
@@ -88,8 +94,7 @@ jobs:
           t=$SECONDS
           (cd ui && AVIBE_SMOKE_PYTHON="$GITHUB_WORKSPACE/.venv/bin/python" AVIBE_STAGED_MODEL_HUB_ENGINE_DIR="$STAGE_HOME/runtime/model-hub/engine" RC36_F_PHASE=check_rc36_up RC36_F_HOME="$SHARED_HOME" npx playwright test --config=playwright.rc36-row9.config.ts --project="$BROWSER" e2e/main-flow-smoke/rc36-r9-f-way-back-up.spec.ts)
           rc=$?
-          printf "F-check-rc36-up	%s	%s
-" "$rc" "$((SECONDS - t))" >> "$OUT"
+          printf "F-check-rc36-up\t%s\t%s\n" "$rc" "$((SECONDS - t))" >> "$OUT"
           [ "$rc" -ne 0 ] && failed=1
 
           exit "$failed"
@@ -154,8 +159,7 @@ jobs:
           t=$SECONDS
           npx playwright test --config=playwright.rc36-row9.config.ts --project=${{ matrix.browser }} e2e/main-flow-smoke/rc36-r9-e-lifecycle-lines.spec.ts
           rc=$?
-          printf "r9-e-lifecycle-lines	%s	%s
-" "$rc" "$((SECONDS - t))" >> "$OUT"
+          printf "r9-e-lifecycle-lines\t%s\t%s\n" "$rc" "$((SECONDS - t))" >> "$OUT"
           exit "$rc"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
@@ -182,16 +186,15 @@ jobs:
           for tsv in sorted(glob.glob("row9-artifacts/**/exits-*.tsv", recursive=True)):
               eng = "webkit" if "webkit" in tsv else "chromium"
               for line in open(tsv, encoding="utf-8"):
-                  parts = line.strip().split("	")
-                  if len(parts) < 3: continue
+                  parts = line.strip().split("\t")
+                  if len(parts) < 3:
+                      continue
                   key, rc, sec = parts[0], int(parts[1]), parts[2]
                   rows.setdefault(key, {})[eng] = f"{'GREEN' if rc == 0 else 'RED'} ({sec}s)"
           lines = ["## rc36 Row 9 Pass 5 (F Chromium+WebKit & E Chromium+WebKit, paired binding)", "", "| Point | Chromium | WebKit |", "| --- | --- | --- |"]
           for k in sorted(rows):
               lines.append(f"| {k} | {rows[k].get('chromium', '—')} | {rows[k].get('webkit', '—')} |")
-          table = "
-".join(lines) + "
-"
+          table = "\n".join(lines) + "\n"
           print(table)
           sf = os.environ.get("GITHUB_STEP_SUMMARY")
           if sf:
