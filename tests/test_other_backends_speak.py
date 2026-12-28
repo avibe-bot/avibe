@@ -255,14 +255,15 @@ def test_a_line_that_was_never_read_does_not_hold_up_what_he_says_next(chat, end
     send(chat.owner, chat.sid, 'And then?', key='later')
     his = chat.wakes[-1]['id']
     with chat.engine.begin() as conn:
-        store.cas_delivery(conn, his, expected_version=store.get_delivery(conn, his)['version'], expected_states=('reserved',), values={'state': 'queued'})
+        store.cas_delivery(conn, his, expected_version=store.get_delivery(conn, his)['version'], expected_states=('reserved',),
+                           values={'state': 'queued', 'priority': 'p1'})  # He has pressed for it.
     manager = SessionTurnManager()
     manager._engine = chat.engine
     starts = 3 if ends == 'it cannot be started' else 1
     for n in range(starts):
         with chat.engine.begin() as conn:
-            row = store.get_delivery(conn, line['id'])
-            assert row['state'] == 'queued', n
+            row = store.claimable_fifo_head(conn, chat.sid)  # Tried again before his words, or it would speak of the wrong last message.
+            assert row['id'] == line['id'], n
             store.claim_start_batch(conn, turn_id=f'turn_try{n}', session_id=chat.sid, backend=chat.backend, deliveries=[row], dispatch_text=row['dispatch_text'])
         why = dict(settled_by='no_terminal_result', evidence_kind='definitive_prewrite_failure', evidence={'reason': 'no_terminal_result'}
                    ) if starts == 3 else dict(settled_by='stopped', evidence_kind='stop', evidence={'origin': 'person_stop'})
@@ -270,6 +271,22 @@ def test_a_line_that_was_never_read_does_not_hold_up_what_he_says_next(chat, end
     with chat.engine.connect() as conn:
         assert store.get_delivery(conn, line['id'])['state'] == 'retired'
         assert store.claimable_fifo_head(conn, chat.sid)['id'] == his or store.get_delivery(conn, his)['state'] != 'queued'
+
+
+def test_a_line_whose_program_went_away_before_it_began_comes_first_again(chat):
+    from core.session_turns import SessionTurnManager
+
+    line, = ends_with_words(chat, begin(chat))
+    send(chat.owner, chat.sid, 'And then?', key='later')
+    his = chat.wakes[-1]['id']
+    with chat.engine.begin() as conn:
+        store.cas_delivery(conn, his, expected_version=store.get_delivery(conn, his)['version'], expected_states=('reserved',), values={'state': 'queued', 'priority': 'p1'})
+        store.claim_start_batch(conn, turn_id='turn_gone', session_id=chat.sid, backend=chat.backend, deliveries=[line], dispatch_text=line['dispatch_text'])
+    manager = SessionTurnManager()
+    manager._engine = chat.engine
+    assert manager._compensate_retired_start_claim('turn_gone')
+    with chat.engine.connect() as conn:
+        assert store.claimable_fifo_head(conn, chat.sid)['id'] == line['id']
 
 
 def test_the_line_has_the_authority_and_the_place_of_who_asked(chat):

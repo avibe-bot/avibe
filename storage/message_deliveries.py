@@ -2722,7 +2722,7 @@ def record_definitive_attempt(
         "current_receipt_json": "{}",
         "current_attempt_opened_at": None,
     }
-    if next_priority:
+    if next_priority and not for_the_agent_alone(delivery):  # It speaks of the last message, so nothing may come before it.
         values["priority"] = next_priority
     if next_state in {"queued", "reserved", "retired"}:
         values.update(turn_id=None, turn_role=None, turn_position=None)
