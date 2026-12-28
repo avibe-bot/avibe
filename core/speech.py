@@ -220,16 +220,19 @@ async def send_out(controller, engine, row, context) -> dict:
 
 
 def _became_of_a_room(word, app, there, parts) -> dict:
-    """The same for a partner's word in a room of a chat app: all of its text, some of it, or nothing."""
+    """The same for a partner's word in a room of a chat app: all of its text, some of it, or nothing. Files that go without a
+    text are there when one of them is."""
     stopped = word.stopped and (code if (code := str(word.stopped)).startswith('room_') else 'room_not_bound')
-    if there == parts:
+    if there == parts and word.sent:
         return {'ok': True, **({'app': app, **lost} if (lost := word.files_lost()) else {})}
     if there:
         return {'ok': False, 'code': 'room_partly', 'app': app, 'there': there, 'parts': parts,
                 **({} if word.silent else {'stopped': stopped} if stopped else {'reason': word.refused})}
     if word.silent:
         return {'ok': False, 'code': 'room_not_confirmed', 'app': app}
-    return {'ok': False, 'code': stopped, 'app': app} if stopped else {'ok': False, 'code': 'room_refused', 'app': app, 'reason': word.refused}
+    if stopped:
+        return {'ok': False, 'code': stopped, 'app': app}
+    return {'ok': False, 'code': 'room_refused', 'app': app, 'reason': word.refused or next((f.why for f in word.lost_files if isinstance(f.why, str)), None)}
 
 
 async def send_to_room(controller, engine, row, turn, room, reply_to) -> dict:

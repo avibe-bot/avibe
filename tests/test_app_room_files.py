@@ -171,6 +171,14 @@ async def test_a_picture_without_a_name_goes_alone(app, tmp_path):
     assert app.seen == [(app.picture, app.place)]
 
 
+@pytest.mark.parametrize("silent", [False, True])
+async def test_a_file_alone_that_did_not_get_there_was_not_sent(app, tmp_path, silent):
+    (tmp_path / "notes.pdf").write_bytes(b"%PDF-1.4")
+    app.broken["document"] = TimeoutError("no answer") if silent else SendRejected("too big")
+    said = await app.say(f"[](file://{tmp_path}/notes.pdf)")
+    assert (said["code"], said.get("reason")) == (("room_not_confirmed", None) if silent else ("room_refused", "too big")) and app.seen == []
+
+
 async def test_what_the_app_refuses_is_named_with_its_reason_and_the_rest_arrives(app, files):
     app.broken["document" if app.picture == "photo" else "photo"] = SendRejected("too big")
     said = await app.say(files)

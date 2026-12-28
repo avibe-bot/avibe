@@ -18,7 +18,7 @@ from core.control_requests import new_request
 from core.handlers.cli_requests import handle_control_request
 from core.handlers.im_delivery import RemovedBotNotice, reserve_bot_input
 from core.im_input import admit_bot_im_input
-from core.im_reply import Refused, destination, has_bound_room, parse_room
+from core.im_reply import Refused, answered, destination, has_bound_room, parse_room
 from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
 from core.session_turns import SessionTurnManager
 from core.speech import spoken
@@ -242,6 +242,13 @@ def test_merged_im_witness_checks_the_later_room_and_message_together(engine, bo
             )
         first, later = accepted
         assert first["message_id"] == later["message_id"] and later["snapshot_json"] is None
+        # The number in the line of each still names its own message.
+        numbers = {row["id"]: conn.exec_driver_sql("SELECT number FROM agent_messages WHERE room_message_id=?", (row["id"],)).scalar() for row in accepted}
+        mine, other = numbers[later["id"]], numbers[first["id"]]
+        assert answered(conn, sid, scope + "::thread::T2", mine) == "M2"
+        assert answered(conn, sid, "lark::channel::C1::thread::T1", other) == "M1"
+        with pytest.raises(Refused, match="room_wrong_answer"):
+            answered(conn, sid, scope + "::thread::T2", other)
     room = parse_room(scope + "::thread::T2")
     target = destination(engine, sid, room, "M2")
     assert (target.channel_id, target.thread_id) == ("C2", "T2")

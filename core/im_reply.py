@@ -17,7 +17,7 @@ from core.input_source import IM_PLATFORMS
 from core.scheduled_tasks_models import ParsedSessionKey, parse_session_key
 from modules.im import MessageContext
 from storage.agent_session_rows import visible_bot_session_agent_id
-from storage.message_deliveries import execution_delivery_payload, native_dedupe_key, scheduled_delivery_provenance
+from storage.message_deliveries import execution_delivery_payload, native_dedupe_key
 from storage.models import message_deliveries, scope_settings, scopes
 from storage.settings_service import make_scope_id, room_handles
 
@@ -42,6 +42,19 @@ def parse_room(room: str) -> ParsedSessionKey:
     return key
 
 
+def _origins(conn: Connection, row, room: str):
+    """What came in from this room with a Delivery. Accepted batch members point at one Message, which keeps the origin of each."""
+    payload = execution_delivery_payload(conn, dict(row)) if row else {}
+    if payload.get("author") != "harness":
+        return
+    metadata = payload.get("metadata") or {}
+    first = (metadata.get("scheduled_provenance") or {}).get("platform_specific")
+    for source in (first, *(metadata.get("merged_harness_sources") or [])):
+        origin = source.get("im_origin") if isinstance(source, dict) else None
+        if isinstance(origin, dict) and origin.get("room") == room:
+            yield origin
+
+
 def _witness(conn: Connection, room: ParsedSessionKey, message_id: str | None, *, channel: str | None = None) -> dict | None:
     """One indexed SL identity, or the first in the exact room's prefix range.
 
@@ -59,19 +72,8 @@ def _witness(conn: Connection, room: ParsedSessionKey, message_id: str | None, *
         # Replace the final ':' with its ASCII successor for the exclusive upper bound.
         query = query.where(column >= key[:-1], column < key[:-2] + ";").order_by(column)
     row = conn.execute(query.limit(1)).mappings().first()
-    if not row:
-        return None
-    payload = execution_delivery_payload(conn, dict(row))
-    if payload.get("author") != "harness":
-        return None
-    metadata = payload.get("metadata") or {}
-    # Accepted batch members point at one Message. Match the full address and
-    # message id on one stored origin, never across different batch members.
-    first = (metadata.get("scheduled_provenance") or {}).get("platform_specific")
-    for source in (first, *(metadata.get("merged_harness_sources") or [])):
-        origin = source.get("im_origin") if isinstance(source, dict) else None
-        if not isinstance(origin, dict) or origin.get("room") != room.to_key():
-            continue
+    # Match the full address and message id on one stored origin, never across different batch members.
+    for origin in _origins(conn, row, room.to_key()):
         if message_id is not None and origin.get("message_id") != message_id:
             continue
         if room.is_dm and (origin.get("platform") != platform or origin.get("sender_id") != room.scope_id
@@ -144,11 +146,10 @@ def answered(conn: Connection, session_id: str, room: str, number: int) -> str:
     """The app's own id of the message with this number, which has to be one of this very room."""
     row = conn.exec_driver_sql("SELECT d.* FROM agent_messages n CROSS JOIN message_deliveries d ON d.id = n.room_message_id "
                                "WHERE n.number = ? AND n.receiver_session_id = ? AND d.session_id = ?", (number, session_id, session_id)).mappings().first()
-    provenance = scheduled_delivery_provenance(execution_delivery_payload(conn, dict(row))) if row else None
-    origin = ((provenance or {}).get("platform_specific") or {}).get("im_origin")
-    if not isinstance(origin, dict) or origin.get("room") != room or origin.get("number") != number:
-        raise Refused("room_wrong_answer")
-    return origin["message_id"]
+    for origin in _origins(conn, row, room):
+        if origin.get("number") == number:
+            return origin["message_id"]
+    raise Refused("room_wrong_answer")
 
 
 def destination(engine: Engine, session_id: str, room: ParsedSessionKey, reply_to: str | None) -> MessageContext:
