@@ -70,6 +70,8 @@ from modules.agents.acp import (
     AcpClient,
     AcpConfigOptionUpdate,
     AcpMessageChunkUpdate,
+    AcpThoughtChunkUpdate,
+    AcpToolCallUpdate,
     AcpRpcError,
     AcpSessionInfoUpdate,
     AcpTransportError,
@@ -243,6 +245,7 @@ class _ActiveTurn:
     cancelled: bool = False
     settled: bool = False
     prompt_accepted: bool = False
+    evidence: asyncio.Task | None = None
     prompt_task: asyncio.Task[dict[str, Any]] | None = None
     prompt_tasks: list[asyncio.Task[dict[str, Any]]] = field(default_factory=list)
     responded_prompts: set[asyncio.Task[dict[str, Any]]] = field(default_factory=set)
@@ -660,7 +663,11 @@ class AntigravityAgent(AcpRuntimeBase):
         refresh: _RuntimeSession | None = None,
     ) -> _RuntimeSession:
         async with self._session_lock(runtime_key):
+            resume = (request.context.platform_specific or {}).get("native_restart")
             existing = self._sessions.get(runtime_key)
+            if resume and (resume.get("auth_scope") != spec.auth_fingerprint or (existing and (
+                    existing.active_turn or existing.native_session_id != resume["thread_id"]))):
+                raise AcpTransportError("Antigravity restart binding changed")
             previous_native_id: str | None = None
             if refresh is not None:
                 # Never replace a successor or reopen a binding retired during admission.
@@ -742,6 +749,8 @@ class AntigravityAgent(AcpRuntimeBase):
                     else pending_native_fork(request.context, self.name)
                 )
 
+                if resume and stored_native_id != resume["thread_id"]:
+                    raise AcpTransportError("Original Antigravity conversation unavailable")
                 if stored_native_id:
                     if not client.supports_resume:
                         raise AntigravityResumeUnavailableError(
@@ -762,8 +771,8 @@ class AntigravityAgent(AcpRuntimeBase):
                     except AcpTransportError as exc:
                         raise AntigravityResumeUnavailableError(stored_native_id, str(exc)) from exc
                     native_session_id = str(resp.get("sessionId") or stored_native_id)
-                    if refresh is not None and native_session_id != stored_native_id:
-                        raise AcpTransportError("Antigravity catalog refresh resumed a different session")
+                    if (refresh is not None or resume) and native_session_id != stored_native_id:
+                        raise AcpTransportError("Antigravity resumed a different session")
                 else:
                     resp = None
                     if pending_fork is not None and client.supports_fork:
@@ -987,7 +996,19 @@ class AntigravityAgent(AcpRuntimeBase):
         turn.prompt_accepted = True
         session.last_activity = time.monotonic()
 
+        if turn.evidence is None and isinstance(update, (AcpMessageChunkUpdate, AcpThoughtChunkUpdate, AcpToolCallUpdate)):
+            from core.process_isolation import serialize_process_identity
+
+            identity = session.client.process_identity
+            if identity:
+                turn.evidence = asyncio.create_task(self._record_evidence(turn, serialize_process_identity(identity)))
         await self._emit_turn_update(session, turn, update)
+
+    async def _record_evidence(self, turn, owner):
+        token = (turn.request.context.platform_specific or {}).get("turn_token")
+        if token:
+            native = f"antigravity:{turn.native_session_id}:{turn.turn_id}"
+            await self.controller.session_turns.record_acp_evidence(token, native, owner)
 
     def _language(self) -> str:
         return str(getattr(self.config, "language", "en") or "en")
@@ -1291,6 +1312,7 @@ class AntigravityAgent(AcpRuntimeBase):
             await self._refuse_disabled_turn(request)
             return
 
+        resume = (request.context.platform_specific or {}).get("native_restart")
         runtime_key = self.runtime_turn_key(request)
         resolved_model, resolved_effort = resolve_requested_model_and_effort(request)
         if not resolved_model:
@@ -1343,6 +1365,9 @@ class AntigravityAgent(AcpRuntimeBase):
                     logger.info("Antigravity catalog refresh failed: %s", exc)
                     raise missing from exc
                 applied = await self._apply_session_selection(session, resolved_model, resolved_effort)
+            if resume and (session.native_session_id != resume["thread_id"] or session.pending_fork_handoff
+                           or applied.model != resume["model"] or applied.effort != resume.get("reasoning_effort")):
+                raise AcpTransportError("Antigravity restart selection changed")
             if resolved_effort is not None and applied.effort != resolved_effort:
                 await emit_output(self.controller, request.context, Notice(text=i18n_t(
                     "antigravityNotice.effortAdjusted" if applied.effort else "antigravityNotice.noEffort",
@@ -1389,6 +1414,8 @@ class AntigravityAgent(AcpRuntimeBase):
                 delivering_fork_handoff = True
 
         prompt_blocks = await self._prompt_blocks(session.client, request, input_metadata)
+        if resume:
+            await self.controller.session_turns.fence_native_restart(request.context)
 
         now = time.monotonic()
         turn = _ActiveTurn(
@@ -1402,11 +1429,18 @@ class AntigravityAgent(AcpRuntimeBase):
         session.turn_started_at = now
         session.last_activity = now
 
-        turn.prompt_task = self._start_turn_prompt(session, turn, prompt_blocks)
+        def started():
+            mark_backend_dispatch_attempted(request.context)
+            self.record_run_route(request.context, applied.model, applied.effort)
+            payload = request.context.platform_specific or {}
+            if "run_route" in payload and not request.subagent_name and not payload.get("routing_subagent"):
+                payload["run_route"].update(thread_id=session.native_session_id, cwd=request.working_path,
+                    agent_id=request.vibe_agent_id, selection=request.vibe_agent_model, auth_scope=spec.auth_fingerprint)
+            self.mark_runtime_turn_started(request.context, activation_identity=session.activation)
 
-        mark_backend_dispatch_attempted(request.context)
-        self.record_run_route(request.context, applied.model, applied.effort)
-        self.mark_runtime_turn_started(request.context, activation_identity=session.activation)
+        turn.prompt_task = self._start_turn_prompt(session, turn, prompt_blocks, on_written=started if resume else None)
+        if not resume:
+            started()
 
         if skill_catalog is not None:
             from core.skill_observability import accept_catalog
@@ -1428,12 +1462,16 @@ class AntigravityAgent(AcpRuntimeBase):
         try:
             while True:
                 response = await self._wait_prompt_chain(turn)
+                if turn.evidence:
+                    await asyncio.shield(turn.evidence)
+                    await self._record_evidence(turn, None)
                 turn.prompt_accepted = True
                 await _mark_fork_handoff_delivered()
                 raw_stop_reason = response.get("stopReason")
                 stop_reason = raw_stop_reason.strip() if isinstance(raw_stop_reason, str) else ""
                 if (
                     stop_reason == "refusal"
+                    and not resume
                     and not refusal_retried
                     and not turn.cancelled
                     and not session.retired
@@ -1536,6 +1574,7 @@ class AntigravityAgent(AcpRuntimeBase):
         blocks: Sequence[Mapping[str, Any]],
         *,
         before_write: Callable[[], None] | None = None,
+        on_written: Callable[[], None] | None = None,
         attempt: _SteerAttempt | None = None,
     ) -> asyncio.Task[dict[str, Any]]:
         task_ref: list[asyncio.Task[dict[str, Any]] | None] = [None]
@@ -1552,6 +1591,7 @@ class AntigravityAgent(AcpRuntimeBase):
                     timeout=None,
                     before_write=before_write,
                     on_response=_mark_responded,
+                    **({"on_written": on_written} if on_written else {}),
                 )
             except _SteerPrewriteRejected as exc:
                 if attempt is not None:

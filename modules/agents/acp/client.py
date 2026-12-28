@@ -296,6 +296,10 @@ class AcpClient:
         return True
 
     @property
+    def process_identity(self) -> PersistedProcessIdentity | None:
+        return self._process_identity
+
+    @property
     def pid(self) -> int | None:
         proc = self._process
         return proc.pid if proc is not None and proc.returncode is None else None
@@ -498,6 +502,7 @@ class AcpClient:
         timeout: float | None = None,
         before_write: Callable[[], None] | None = None,
         on_response: Callable[[], None] | None = None,
+        on_written: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "sessionId": session_id,
@@ -509,6 +514,7 @@ class AcpClient:
             timeout=timeout,
             before_write=before_write,
             on_response=on_response,
+            on_written=on_written,
         )
 
     async def session_cancel(self, session_id: str) -> None:
@@ -539,6 +545,7 @@ class AcpClient:
         timeout: float | None = None,
         before_write: Callable[[], None] | None = None,
         on_response: Callable[[], None] | None = None,
+        on_written: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Send a request; ``before_write`` may reject it under the write lock before any bytes."""
         if not self.is_alive:
@@ -556,7 +563,7 @@ class AcpClient:
         self._pending[req_id] = (fut, on_response)
 
         try:
-            await self._write_message(msg, before_write=before_write)
+            await self._write_message(msg, before_write=before_write, on_written=on_written)
         except BaseException:
             self._pending.pop(req_id, None)
             if not fut.done():
@@ -599,7 +606,8 @@ class AcpClient:
         await self._write_message(msg)
 
     async def _write_message(
-        self, msg: dict[str, Any], *, before_write: Callable[[], None] | None = None
+        self, msg: dict[str, Any], *, before_write: Callable[[], None] | None = None,
+        on_written: Callable[[], None] | None = None,
     ) -> None:
         proc = self._process
         if proc is None or proc.stdin is None or proc.stdin.is_closing():
@@ -610,6 +618,8 @@ class AcpClient:
                 if before_write is not None:
                     before_write()
                 proc.stdin.write(payload)
+                if on_written is not None:
+                    on_written()
                 await proc.stdin.drain()
         except (BrokenPipeError, ConnectionResetError, OSError) as exc:
             raise AcpTransportError(f"Failed to write to ACP server stdin: {exc}") from exc

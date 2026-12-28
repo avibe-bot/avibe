@@ -29,13 +29,15 @@ _PENDING_CONTROL_STATES = frozenset({"pending", "interrupting", "waiting_termina
 Plan = Literal["wait", "rerun", "unavailable"]
 
 
-def restart_line(steps: tuple[str, ...], at: datetime, *, with_word: bool = False) -> str:
+def restart_line(steps: tuple[str, ...] | None, at: datetime, *, with_word: bool = False) -> str:
     """The Stop-fact slot precedes the person's input; a standalone fact belongs to Harness."""
     from core.agent_input import format_harness_time
 
-    fact = "Avibe stopped and cut this work off" + ("" if steps else " between two steps")
+    fact = "Avibe stopped and cut this work off" + (" between two steps" if steps == () else "")
     fact += f"; it is back since {format_harness_time(at)}."
-    if len(steps) == 1:
+    if steps is None:
+        fact += " Which step was running then is not known: a command may have taken effect, an answer did not arrive."
+    elif len(steps) == 1:
         fact += f" {steps[0]} was running then; it may have taken effect even if it is marked as aborted."
     elif steps:
         names = ", ".join(steps[:-1]) + " and " + steps[-1]

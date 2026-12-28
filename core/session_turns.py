@@ -6841,7 +6841,7 @@ class SessionTurnManager:
                     projected = self.in_flight.get(request.session_id)
                     should_cancel_prewrite = bool(
                         (current["state"] == "starting" or (
-                            current["backend"] == "codex" and delivery_store.restart_receipt(current)
+                            current["backend"] in delivery_store.NATIVE_RESTART_BACKENDS and delivery_store.restart_receipt(current)
                             and not current["native_turn_id"]
                         ))
                         and projected is not None
@@ -7831,7 +7831,7 @@ class SessionTurnManager:
         execution = delivery_store.recorded_execution(turn)
         known, agent = self._turn_vibe_agent(session_id, turn_id, execution, turn["backend"])
         restart_input = ""
-        if steps is not None:
+        if turn["backend"] != "vibey":
             from core.restart_resume import restart_line
 
             resolved.platform_specific.pop("vibey_resume")
@@ -11289,6 +11289,17 @@ class SessionTurnManager:
                 exc_info=True,
             )
 
+    async def record_acp_evidence(self, turn_id: str, native: str, owner: dict | None) -> None:
+        """First response opens eligibility; close it before handling a returned prompt."""
+        await self._join_pending_native_start(turn_id)
+
+        def write():
+            with self._sqlite_engine().begin() as conn:
+                reserve_write_lock(conn)
+                delivery_store.record_acp_evidence(conn, turn_id, native, owner)
+
+        await self._run_off_loop(write)
+
     async def fence_native_restart(self, context: MessageContext) -> None:
         """Recheck Stop and ownership just before the one native write."""
         from core.restart_resume import stop_requested
@@ -13307,14 +13318,14 @@ class SessionTurnManager:
             turn = delivery_store.get_turn(conn, turn_id)
             if not turn or turn["backend"] != "codex" or turn["state"] != "active" or not turn["native_turn_id"]:
                 return None
-            thread = self._codex_thread(conn, turn["session_id"])
+            thread = self._native_thread(conn, turn["session_id"])
         answer = completed_answer(thread, turn["native_turn_id"]) if thread else None
         return (thread, turn["native_turn_id"], answer) if answer else None
 
     @staticmethod
-    def _codex_thread(conn: Connection, session_id: str) -> str:
+    def _native_thread(conn: Connection, session_id: str, backend: str = "codex") -> str:
         return str(decode_session_value(conn.scalar(select(agent_sessions.c.native_session_id).where(
-            agent_sessions.c.id == session_id, agent_sessions.c.agent_backend == "codex",
+            agent_sessions.c.id == session_id, agent_sessions.c.agent_backend == backend,
             agent_sessions.c.status == "active",
         ))) or "")
 
@@ -13338,7 +13349,7 @@ class SessionTurnManager:
                 if not turn or turn["state"] != "active" or turn["start_attempt_id"] != attempt_id:
                     return True
                 if (turn["native_turn_id"] != native or turn["start_receipt_outcome"] != "accepted"
-                        or self._codex_thread(conn, session_id) != thread
+                        or self._native_thread(conn, session_id) != thread
                         or stop_requested(conn, turn) or turn_id in self._early_stops):
                     return False
                 if delivery_store.turn_has_unresolved_steer(conn, turn_id):
@@ -13423,18 +13434,27 @@ class SessionTurnManager:
                 held.append((session_id, turn_id))
             return "held"
         steps = None
-        if turn["backend"] == "codex":
-            from modules.agents.codex.search_history import interrupted_steps
-
+        if turn["backend"] != "vibey":
             route = delivery_store.recorded_execution(turn)
             with self._sqlite_engine().connect() as conn:
-                thread = self._codex_thread(conn, session_id)
+                thread = self._native_thread(conn, session_id, turn["backend"])
             if (not thread or route.get("thread_id") != thread or not turn["native_turn_id"]
                     or not all(route.get(k) for k in ("agent_id", "model", "cwd")) or turn_id in self._early_stops):
                 return "unavailable"
-            steps = await asyncio.to_thread(interrupted_steps, thread, turn["native_turn_id"])
-            if steps is None:
-                return "unavailable"
+            if turn["backend"] == "antigravity":
+                from core.process_isolation import orphaned_process_tree_presence
+
+                owner = delivery_store.interrupted_acp_owner(turn, thread)
+                if not owner or await asyncio.to_thread(
+                    orphaned_process_tree_presence, logger, "Antigravity", expected_identity=owner,
+                ) != "gone":
+                    return "unavailable"
+            else:
+                from modules.agents.codex.search_history import interrupted_steps
+
+                steps = await asyncio.to_thread(interrupted_steps, thread, turn["native_turn_id"])
+                if steps is None:
+                    return "unavailable"
         if not await asyncio.to_thread(self._rotate_for_rerun, turn_id, attempt_id, int(turn["version"])):
             return "wait"  # it changed meanwhile: the retry decides again
         try:
@@ -13442,7 +13462,7 @@ class SessionTurnManager:
         except Exception:
             # No native generation remains to identify a second reopen. Only Vibey retries setup.
             logger.exception("restart rerun could not start Turn=%s", turn_id)
-            return "unavailable" if steps is not None else "wait"
+            return "unavailable" if turn["backend"] != "vibey" else "wait"
         return "rerun" if started else "unavailable"
 
     def _rotate_for_rerun(self, turn_id: str, attempt_id: str, decided_version: int) -> bool:
@@ -15228,7 +15248,7 @@ class SessionTurnManager:
             )
             if not user_stopped and owner["backend"] == "vibey":
                 continue
-            if not user_stopped and owner["backend"] == "codex":
+            if not user_stopped and owner["backend"] in delivery_store.NATIVE_RESTART_BACKENDS:
                 with self._sqlite_engine().connect() as conn:
                     cut = delivery_store.get_turn(conn, turn_id)
                 if (cut and cut["state"] == "active" and delivery_store.recorded_execution(cut).get("thread_id")):

@@ -63,6 +63,24 @@ existing failure path. A live owner, Stop, replacement or cancellation wins.
   Stop target. Refusal or timeout must settle and release the queue. A rollback
   can read the same Turn and Delivery states; no migration or new queue.
 
+## Third boundary: Antigravity's ACP process stopped
+
+The transcript contains completed tool activity, not a list of open calls or a
+provable final. Record the first ACP evidence for the exact prompt generation,
+not individual steps. Close eligibility on return before dispatching a reply.
+Buffered writing is not a delivered final. Reopen only the same conversation
+with matching launch authority and a read-only proof that the old process tree
+is gone. Never resend a refused continuation. A fresh native generation must
+supply its own evidence before it can continue again. Earlier builds' activity
+can prove receipt, not the identity of the old process or the dispatch boundary.
+
+The regression uses a synthetic ACP peer. Exercise shutdown and lost runtime,
+with and without activity, buffered writing, a returned answer, a surviving
+process and a resume refusal. Existing adapter resume tests begin with a new
+user request and cannot catch replay of the original prompt, a second send after
+refusal or an incorrect claim about a step. This cannot show whether a signed-in
+program will finish the work.
+
 ## Remaining seams
 
 1. Validate reopening on installed builds. Reopen only the original conversation with the original Agent, folder, model

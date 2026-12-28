@@ -1915,7 +1915,8 @@ def bind_native_start(
 
 #: Start-receipt keys of a Turn rerun in place after restarts: the restarts in a row
 #: that cut it, and the context sequence of the last model response then committed.
-RESTART_BACKENDS = frozenset({"vibey", "codex"})
+NATIVE_RESTART_BACKENDS = frozenset({"codex", "antigravity"})
+RESTART_BACKENDS = NATIVE_RESTART_BACKENDS | {"vibey"}
 RESTART_STREAK_KEYS = ("restart_streak", "restart_response_seq", "restart_process")
 
 
@@ -1925,6 +1926,30 @@ def _start_receipt(turn: dict[str, Any]) -> dict[str, Any]:
     except (TypeError, ValueError):
         return {}
     return receipt if isinstance(receipt, dict) else {}
+
+
+def record_acp_evidence(conn: Connection, turn_id: str, native: str, owner: dict | None) -> None:
+    turn = get_turn(conn, turn_id)
+    if (not turn or turn["backend"] != "antigravity" or turn["state"] != "active"
+            or turn["native_turn_id"] != native):
+        return
+    receipt = _start_receipt(turn)
+    if owner is not None and "acp_owner" in receipt:
+        return  # A late notification must not reopen a returned prompt.
+    receipt["acp_owner"] = owner
+    conn.execute(update(session_turns).where(session_turns.c.id == turn_id).values(
+        start_receipt_json=_canonical_json(receipt)))
+
+
+def interrupted_acp_owner(turn: dict[str, Any], thread: str):
+    from core.process_isolation import process_identity_from_payload
+
+    owner = _start_receipt(turn).get("acp_owner")
+    if isinstance(owner, dict) and str(turn["native_turn_id"]).startswith(f"antigravity:{thread}:"):
+        identity = process_identity_from_payload(owner, owner.get("pid"))
+        if identity and identity.pid > 0:
+            return identity
+    return None
 
 
 def restart_receipt(turn: dict[str, Any]) -> dict[str, Any]:
