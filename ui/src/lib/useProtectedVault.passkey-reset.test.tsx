@@ -578,4 +578,32 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
     delete (api as Record<string, unknown>).getVaultSettings;
     delete (api as Record<string, unknown>).recordVaultPasskeyDrifted;
   });
+
+  it('notifies passkey status subscribers when durable first-time setup finishes via afterCreated', async () => {
+    const { useProtectedVault } = await import('./useProtectedVault');
+    const { subscribeVaultPasskeyStatusChanged } = await import('./vaultPasskeys');
+    const listener = vi.fn();
+    const unsub = subscribeVaultPasskeyStatusChanged(listener);
+    try {
+      sandbox.setup.mockResolvedValueOnce({
+        wrapMeta: WRAP_META,
+        expiresAt: Date.now() + 60_000,
+        authzRegistration: {
+          challenge_id: 'ch-first',
+          credential: { id: 'cred', rawId: 'cred', type: 'public-key', response: {} },
+        },
+      });
+      api.completeVaultSetup.mockResolvedValueOnce({ ok: true, wrap_meta: WRAP_META });
+      const { result } = renderHook(() => useProtectedVault());
+      await act(async () => {
+        await result.current.setupPasskey();
+      });
+      expect(listener).toHaveBeenCalled();
+      listener.mockClear();
+      act(() => result.current.afterCreated());
+      expect(listener).toHaveBeenCalledTimes(1);
+    } finally {
+      unsub();
+    }
+  });
 });

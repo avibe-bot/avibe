@@ -1147,6 +1147,33 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
     expect(badge.closest('li')?.textContent).toContain('Google');
     expect(badge.closest('li')?.textContent).not.toContain('1Password');
   });
+
+  it('omits two-key replacement instruction in Lost Passkey dialog when Stage-1 management gate is off', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'false');
+    api.getVaultSettings.mockResolvedValue(
+      settingsResponse({
+        configured: true,
+        protected_count: 3,
+        key_count: 2,
+        keys: [KEY_LEGACY, KEY_ONEPW],
+        can_reset: false,
+        reset_blocked_reason: 'has_protected_items',
+        can_change: true,
+        change_blocked_reason: null,
+        can_add: false,
+        add_blocked_reason: 'max_keys_reached',
+        staged_change_state: null,
+        is_owner: true,
+        legacy: false,
+      }),
+    );
+
+    await renderDialog('zh');
+    fireEvent.click(await screen.findByRole('button', { name: zh.vaults.settings.passkey.lostLink }));
+    expect(await screen.findByText(zh.vaults.settings.passkey.lostDialog.twoKeysFactSafe)).toBeTruthy();
+    expect(screen.getByText(zh.vaults.settings.passkey.lostDialog.twoKeysFactBothLost)).toBeTruthy();
+    expect(screen.queryByText(zh.vaults.settings.passkey.lostDialog.twoKeysFactReplace)).toBeNull();
+  });
 });
 
 // Passkeys of every Avibe lie together in a password manager under names nobody can tell apart,

@@ -108,6 +108,7 @@ function writeRoot(
   authzFactorRegistration: VaultWebAuthnRegistrationPayload | null = null,
   durableSetupPending = false,
 ): void {
+  const completedPendingSetup = sessionVault.durableSetupPending && !durableSetupPending && Boolean(wrapMeta);
   if (!sameRoot(sessionVault.wrapMeta, wrapMeta)) {
     clearCachedProtectedPasskeyKeys();
   }
@@ -124,6 +125,7 @@ function writeRoot(
   sessionVault.authzFactorRegistration = authzFactorRegistration;
   sessionVault.durableSetupPending = durableSetupPending;
   setActiveProtectedVaultRoot(wrapMeta, rootEpoch);
+  if (completedPendingSetup) notifyVaultPasskeyStatusChanged();
 }
 
 // The unlock-window deadline (ms epoch) is now owned by the sandbox — the parent only *mirrors*
@@ -867,6 +869,7 @@ export function useProtectedVault() {
   const afterCreated = useCallback(() => {
     if (sessionVault.durableSetupPending) return;
     writeRoot(sessionVault.wrapMeta);
+    if (sessionVault.wrapMeta) notifyVaultPasskeyStatusChanged();
   }, []);
 
   const syncProtectedOperationStatus = useCallback(async (wrapMeta: string) => {

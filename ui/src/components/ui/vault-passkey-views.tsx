@@ -877,12 +877,13 @@ export function VaultPasskeyLostView({
   let showResetAction = false;
   let showSettingsAction = false;
   if (passkey.protected_count > 0 && keyCount >= 2) {
+    const canManageTwoKeys = isTwoPasskeysManagementEnabled() && passkey.is_owner;
     lines = [
       t('vaults.settings.passkey.lostDialog.twoKeysFactSafe'),
-      t('vaults.settings.passkey.lostDialog.twoKeysFactReplace'),
+      ...(canManageTwoKeys ? [t('vaults.settings.passkey.lostDialog.twoKeysFactReplace')] : []),
       t('vaults.settings.passkey.lostDialog.twoKeysFactBothLost'),
     ];
-    showSettingsAction = Boolean(onOpenSettings);
+    showSettingsAction = Boolean(onOpenSettings) && canManageTwoKeys;
   } else if (passkey.protected_count > 0) {
     lines = [
       t('vaults.settings.passkey.lostDialog.protectedFactOnlyKey', { count: passkey.protected_count }),
