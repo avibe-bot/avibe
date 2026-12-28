@@ -1942,6 +1942,14 @@ def record_acp_evidence(conn: Connection, turn_id: str, native: str, owner: dict
         raise RuntimeError("ACP receipt no longer current")
 
 
+def acp_result_recorded(conn: Connection, turn: dict[str, Any]) -> bool:
+    return bool(conn.scalar(text(
+        'SELECT 1 FROM messages INDEXED BY ix_messages_turn_id '
+        f'WHERE ({MESSAGE_TURN_ID_SQL}) = :turn AND session_id = :session '
+        "AND author = 'agent' AND type = 'result' LIMIT 1"
+    ), {'turn': turn['id'], 'session': turn['session_id']}))
+
+
 def interrupted_acp_owner(turn: dict[str, Any], thread: str):
     from core.process_isolation import process_identity_from_payload
 

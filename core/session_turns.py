@@ -13442,19 +13442,19 @@ class SessionTurnManager:
                     or not all(route.get(k) for k in ("agent_id", "model", "cwd")) or turn_id in self._early_stops):
                 return "unavailable"
             if turn["backend"] == "antigravity":
-                from core.process_isolation import orphaned_process_tree_presence
+                from modules.agents.antigravity.agent import prior_writer_gone
 
                 owner = delivery_store.interrupted_acp_owner(turn, thread)
                 if not owner:
                     return "unavailable"
+                with self._sqlite_engine().connect() as conn:
+                    if delivery_store.acp_result_recorded(conn, turn):
+                        return "unavailable"
                 try:
-                    presence = await asyncio.wait_for(asyncio.to_thread(
-                        orphaned_process_tree_presence, logger, "Antigravity", expected_identity=owner,
-                    ), timeout=3)
+                    if not await asyncio.wait_for(asyncio.to_thread(prior_writer_gone, owner), timeout=3):
+                        return "unavailable"
                 except Exception:
                     logger.warning("Antigravity process check failed", exc_info=True)
-                    return "unavailable"
-                if presence != "gone":
                     return "unavailable"
             else:
                 from modules.agents.codex.search_history import interrupted_steps

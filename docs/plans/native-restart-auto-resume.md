@@ -67,12 +67,22 @@ existing failure path. A live owner, Stop, replacement or cancellation wins.
 
 The transcript contains completed tool activity, not a list of open calls or a
 provable final. Record the first ACP evidence for the exact prompt generation,
-not individual steps. Close eligibility on return before dispatching a reply.
-Buffered writing is not a delivered final. Reopen only the same conversation
-with matching launch authority and a read-only proof that the old process tree
-is gone. Never resend a refused continuation. A fresh native generation must
-supply its own evidence before it can continue again. Earlier builds' activity
-can prove receipt, not the identity of the old process or the dispatch boundary.
+not individual steps. Try to close eligibility on return before dispatching a
+reply. Bound the wait for the optional write: failing to log a return must not
+lose a finished answer. A recorded result independently bars a continuation.
+There is no atomic boundary between a return at the pipe and a committed
+receipt. Buffered writing alone is not a delivered final.
+
+Reopen only the same conversation with matching launch authority. Check the
+old writer and marked helpers read-only, including those outside its group.
+An unknown survivor forbids reopening. A positively identified background
+server need not be dead; never signal it to prove a writer is gone. A service
+shutdown leaves the Turn and its Runs for recovery, not a backend refresh.
+Never resend a refused continuation. A fresh native generation must supply
+its own evidence before it can continue again. Earlier builds' activity can
+prove receipt, not the old writer's identity or the dispatch boundary. An
+older reader of a new receipt takes its ordinary interruption path and can
+still admit the next queued input.
 
 The regression uses a synthetic ACP peer. Exercise shutdown and lost runtime,
 with and without activity, buffered writing, a returned answer, a surviving

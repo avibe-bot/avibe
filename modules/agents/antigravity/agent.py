@@ -445,6 +445,27 @@ def _pinned_agent_session_id(request: AgentRequest) -> str | None:
     return str(pinned).strip() or None if pinned else None
 
 
+def prior_writer_gone(owner) -> bool:
+    """A surviving command is not a writer. Only exempt positively identified servers."""
+    import re
+    from core.process_isolation import probe_process_liveness, processes_carrying_marker
+
+    if probe_process_liveness(owner.pid) != "gone":
+        return False
+    for child in processes_carrying_marker(
+        owner.worker_fingerprint, unreadable_may_match=lambda p: p.create_time() >= owner.create_time,
+    ):
+        exe = Path(child.exe()).name.lower().removesuffix(".exe")
+        if child.create_time() < owner.create_time or not child.is_running():
+            return False
+        if exe in {"nginx", "httpd", "caddy", "redis-server"}:
+            continue
+        if re.fullmatch(r"python(?:3(?:\.\d+)?)?", exe) and child.cmdline()[1:3] == ["-m", "http.server"]:
+            continue
+        return False  # agy, its helpers, or an unclassified survivor
+    return True
+
+
 class AntigravityAgent(AcpRuntimeBase):
     """Avibe agent adapter directly composing ``AcpClient`` for ``agy acp``."""
 
@@ -1012,8 +1033,6 @@ class AntigravityAgent(AcpRuntimeBase):
             try:
                 await manager.record_acp_evidence(token, native, owner)
             except Exception:
-                if owner is None:
-                    raise  # Never dispatch a final with the restart gate still open.
                 logger.warning("Antigravity input receipt unavailable", exc_info=True)
 
     def _language(self) -> str:
@@ -1605,8 +1624,14 @@ class AntigravityAgent(AcpRuntimeBase):
                 # Retire the witness before either sees it done, never for a superseded steer.
                 if (turn.evidence and task_ref[0] is turn.prompt_task
                         and task_ref[0] in turn.responded_prompts):
-                    await asyncio.shield(turn.evidence)
-                    await self._record_evidence(turn, None)
+                    # A store worker may join an outstanding transaction on cancellation.
+                    # Leave it running rather than making a finished answer wait for the lock.
+                    await asyncio.wait({turn.evidence}, timeout=0.2)
+                    closing = asyncio.create_task(self._record_evidence(turn, None))
+                    self._background_tasks.add(closing)
+                    closing.add_done_callback(self._background_tasks.discard)
+                    if not (await asyncio.wait({closing}, timeout=0.5))[0]:
+                        logger.warning("ACP return receipt delayed; preserve the answer")
 
         task = asyncio.create_task(_run())
         task_ref[0] = task
@@ -1952,6 +1977,11 @@ class AntigravityAgent(AcpRuntimeBase):
                 session.intentional_teardown = True
                 turn = session.active_turn
                 if turn is not None and not turn.settled:
+                    if settle_reason is None and not turn.cancelled:
+                        # A service stop leaves the durable owner to startup recovery.
+                        turn.settled = True
+                        if turn.prompt_task and turn.prompt_task not in turn.responded_prompts:
+                            turn.prompt_task.cancel()
                     if session.client.is_alive:
                         try:
                             await session.client.session_cancel(turn.native_session_id)

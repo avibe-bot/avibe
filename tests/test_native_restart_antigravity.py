@@ -14,8 +14,24 @@ from tests.test_backend_failure_retry import _accepted_turn, _restart
 from tests.test_ui_session_stream import isolated_state  # noqa: F401
 
 
-@pytest.mark.parametrize("case", ["present", "unknown", "probe_error", "no_evidence", "other", "stale"])
-def test_interrupted_acp_requires_current_evidence_and_dead_tree(isolated_state, tmp_path, monkeypatch, case):
+@pytest.mark.parametrize(
+    "case",
+    [
+        "present",
+        "unknown",
+        "probe_error",
+        "no_evidence",
+        "other",
+        "stale",
+        "server",
+        "helper",
+        "unclassified",
+        "old_birth",
+        "unreadable",
+        "recorded_result",
+    ],
+)
+def test_interrupted_acp_requires_current_evidence_and_no_writer(isolated_state, tmp_path, monkeypatch, case):
     from sqlalchemy import update
     from core import process_isolation
     from storage import message_deliveries as deliveries
@@ -49,27 +65,88 @@ def test_interrupted_acp_requires_current_evidence_and_dead_tree(isolated_state,
             ),
         )
 
-    def probe(*args, expected_identity):
-        assert expected_identity.pid == owner["pid"]
+    from types import SimpleNamespace
+
+    def probe(pid):
+        assert pid == owner["pid"]
         if case == "probe_error":
             raise OSError("unavailable")
-        return case if case in {"present", "unknown"} else "gone"
+        return {"present": "alive", "unknown": "unknown"}.get(case, "gone")
 
-    monkeypatch.setattr(process_isolation, "orphaned_process_tree_presence", probe)
+    def survivors(marker, *, unreadable_may_match):
+        assert marker == owner["worker_fingerprint"]
+        if case == "unreadable" and unreadable_may_match(SimpleNamespace(create_time=lambda: 12)):
+            raise PermissionError("unknown owner")
+        exe = {"helper": "agy", "server": "python3", "old_birth": "python3", "unclassified": "unclassified"}.get(case)
+        return (
+            [
+                SimpleNamespace(
+                    exe=lambda: "/bin/" + exe,
+                    create_time=lambda: 8 if case == "old_birth" else 12,
+                    is_running=lambda: True,
+                    cmdline=lambda: [exe, "-m", "http.server"],
+                )
+            ]
+            if exe
+            else []
+        )
+
+    monkeypatch.setattr(process_isolation, "probe_process_liveness", probe)
+    monkeypatch.setattr(process_isolation, "processes_carrying_marker", survivors)
     if case != "no_evidence":
         asyncio.run(cut.manager.record_acp_evidence(cut.turn_id, "earlier" if case == "stale" else native, owner))
+    if case == "recorded_result":
+        # A crash after dispatch but before the terminal commit, with a failed close mark.
+        from core.agent_output import Reply, emit_output
+
+        context = cut.context(cut.session_id)
+        context.platform_specific["turn_token"] = cut.turn_id
+        asyncio.run(emit_output(cut.manager.controller, context, Reply(text="done")))
+        with cut.engine.connect() as conn:
+            turn = deliveries.get_turn(conn, cut.turn_id)
+            assert turn["state"] == "active" and deliveries.interrupted_acp_owner(turn, "sess-1")
+            assert deliveries.acp_result_recorded(conn, turn)
     _restart(cut)
-    assert not cut.starts
+    assert len(cut.starts) == int(case == "server")
 
 
-@pytest.mark.parametrize("message", ["say_then_wait:partial", "STEER_CHAIN", "say:done"])
-def test_real_prompt_witness_expires_before_dispatch(isolated_state, tmp_path, message):
+@pytest.mark.parametrize(
+    "mode", ["writing", "tool", "returned", "locked", "timeout", "shutdown", "rollback", "rollback_chat"]
+)
+def test_real_prompt_witness_expires_before_dispatch(isolated_state, tmp_path, monkeypatch, mode):
+    from core import process_isolation
+    from core.agent_output import TurnEnd, emit_output
+    from core.controller import Controller
+    from core.scheduled_tasks import TaskExecutionStore
+    from core.session_turns import Turn
+    from storage.background import attach_agent_run_delivery_in_connection
+    from tests.test_harness_failure_visibility import _drain_service
+    from tests.test_backend_failure_retry import _notices
+
+    monkeypatch.setattr(process_isolation, "processes_carrying_marker", lambda _, **kw: [])
+    message = {
+        "writing": "say_then_wait:partial",
+        "returned": "say:done",
+        "locked": "say:done",
+        "timeout": "say:done",
+    }.get(mode, "STEER_CHAIN")
     from sqlalchemy import update
     from storage import message_deliveries as deliveries
     from storage.models import agent_sessions, session_turns
 
     cut = _accepted_turn(tmp_path, backend="antigravity")
+    manager, sid, tid = cut.manager, cut.session_id, cut.turn_id
+    manager.controller._session_id_from_context = Controller._session_id_from_context
+    runs = TaskExecutionStore()
+    manager.controller.scheduled_task_service = _drain_service(tmp_path, manager.controller, runs.sqlite_backend, runs)
+    run = None
+    if mode != "rollback_chat":
+        run = runs.enqueue_agent_run(message="work", session_id=sid, agent_name="worker", agent_backend="antigravity")
+        assert runs.claim(run.id)
     with cut.engine.begin() as conn:
+        first = deliveries.delivery_for_turn(conn, tid)
+        if run:
+            assert attach_agent_run_delivery_in_connection(conn, run.id, session_id=sid, delivery_id=first["id"])
         conn.execute(
             update(agent_sessions).where(agent_sessions.c.id == cut.session_id).values(native_session_id="sess-1")
         )
@@ -108,6 +185,10 @@ def test_real_prompt_witness_expires_before_dispatch(isolated_state, tmp_path, m
             original = cut.manager.record_acp_evidence
 
             async def record(*args):
+                if args[-1] is None and mode in {"locked", "timeout"}:
+                    if mode == "timeout":
+                        await asyncio.Event().wait()
+                    raise OSError("writer locked")
                 await original(*args)
                 seen.append(witness() is not None)
 
@@ -115,23 +196,76 @@ def test_real_prompt_witness_expires_before_dispatch(isolated_state, tmp_path, m
             task = h.start_turn(req)
             if message == "say:done":
                 await task
-                assert seen == [True, False]
-                assert h.controller.events("result")[0][1] == "done"
+                assert seen == ([True, False] if mode == "returned" else [True])
+                assert [event[1] for event in h.controller.events("result")] == ["done"]
+                if mode in {"locked", "timeout"}:
+                    context = cut.context(sid)
+                    context.platform_specific["turn_token"] = tid
+                    await emit_output(manager.controller, context, TurnEnd(text=h.controller.events("result")[0][1]))
+                    assert runs.get_run(run.id)["status"] == "succeeded"
             else:
                 await h.wait_for_signal(h.controller.token_noted, task)
                 session = next(iter(h.agent._sessions.values()))
                 await session.active_turn.evidence
                 assert seen == [True] and witness().pid == session.client.pid
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+                if mode in {"shutdown", "rollback", "rollback_chat"}:
+                    manager.in_flight[sid] = Turn(task=task, context=req.context, logical_turn_id=tid)
+                    assert await manager.release_for_service_shutdown() == 0
+                    await h.agent.shutdown_runtime()
+                    await asyncio.gather(task, return_exceptions=True)
+                    assert not h.controller.events("result")
+                    if run:
+                        assert runs.get_run(run.id)["status"] == "running"
+                    manager.in_flight.clear()
+                    manager._shutting_down = False
+                else:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(active())
+    if mode.startswith("rollback"):
+        # Read the same durable Turn with the previous release's eligibility set.
+        monkeypatch.setattr(deliveries, "RESTART_BACKENDS", frozenset({"vibey", "codex"}))
+        with cut.engine.begin() as conn:
+            deliveries.enqueue_queued(conn, scope_id=None, session_id=sid, text="next")
     _restart(cut)
-    if message != "say:done":
+    if mode.startswith("rollback"):
+        if run:
+            stored = runs.get_run(run.id)
+            assert stored["status"] == "failed" and stored["error"]
+        else:
+            assert len(_notices(cut.engine, sid)) == 1
+        with cut.engine.connect() as conn:
+            assert deliveries.get_turn(conn, tid)["state"] == "terminal"
+        assert cut.starts == [(sid, "next")]
+        assert cut.contexts[0].platform_specific["turn_token"] != tid
+    elif message != "say:done":
         assert len(cut.starts) == 1
         assert cut.contexts[0].platform_specific["turn_token"] == cut.turn_id
         assert cut.starts[0][1].startswith("[Harness: Avibe stopped and cut this work off; it is back since ")
         assert "Which step was running then is not known:" in cut.starts[0][1]
+        if mode == "shutdown":
+
+            async def finish():
+                context = cut.contexts[0]
+                await manager.fence_native_restart(context)
+                assert manager._commit_native_start_db(
+                    session_id=sid,
+                    logical_turn_id=tid,
+                    runtime_key="new",
+                    runtime_turn_id="new-runtime",
+                    native_turn_id="antigravity:sess-1:second",
+                    execution=None,
+                    handoff_id="",
+                )
+                with cut.engine.connect() as conn:
+                    assert deliveries.accepted_agent_run_ids_for_turn(conn, tid) == [run.id]
+                    assert witness() is None
+                await emit_output(manager.controller, context, TurnEnd(text="finished"))
+
+            asyncio.run(finish())
+            stored = runs.get_run(run.id)
+            assert stored["status"] == "succeeded" and stored["result_text"] == "finished"
     else:
         assert not cut.starts
 
