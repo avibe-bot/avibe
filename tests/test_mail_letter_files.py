@@ -6,7 +6,7 @@ import struct
 from pathlib import Path
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageOps
 from sqlalchemy import select
 
 from core import mail_files, mail_outside
@@ -56,6 +56,21 @@ def _file(homes, token):
 ])
 def test_a_picture_is_one_by_its_own_bytes(data, seen):
     assert mail_files.picture(io.BytesIO(data)) == seen
+
+
+@pytest.mark.parametrize("order", ["II", "MM"])
+@pytest.mark.parametrize("turn", range(10))
+def test_a_phones_upright_photo_is_upright_here_too(turn, order):
+    """The frame on the page is drawn from this, and the browser turns the photo by itself."""
+    small, notes = ("<", b"II*\0") if order == "II" else (">", b"MM\0*")
+    entries = [(0x010F, 2, 4, b"Us\0\0"), (0x0112, 3, 1, struct.pack(small + "HH", turn, 0))]
+    exif = b"Exif\0\0" + notes + struct.pack(small + "IH", 8, 2) + b"".join(struct.pack(small + "HHI", *entry[:3]) + entry[3] for entry in entries) + b"\0" * 4
+    photo = _image("JPEG", (320, 200), exif=exif)
+    with Image.open(io.BytesIO(photo)) as whole:
+        assert mail_files.picture(io.BytesIO(photo)) == ("image/jpeg", *ImageOps.exif_transpose(whole).size)
+    assert mail_files.picture(io.BytesIO(photo))[1:] == ((200, 320) if 5 <= turn <= 8 else (320, 200))
+    for cut in range(6, len(exif), 3):  # Broken notes turn nothing, and cost the picture nothing.
+        assert mail_files.picture(io.BytesIO(_image("JPEG", (320, 200), exif=exif[:cut])))[1:] in ((320, 200), (200, 320))
 
 
 def _hidden(lead: bytes) -> bytes:

@@ -7301,6 +7301,8 @@
       "changed": "This message just changed. Read it first."
     },
     "quote": {
+      "letter": "A letter",
+      "letterGone": "The letter is gone",
       "withdrawn": "Taken back",
       "picture": "Picture",
       "file": "File",
@@ -10921,6 +10923,7 @@
       "files_other": "{{count}} files",
       "more": "Load more",
       "notJunkAll": "None from this address is junk",
+      "talk": "Talk to {{partner}} about it",
       "searchEmpty": "No matching letters."
     },
     "mailFriends": {
@@ -11209,6 +11212,7 @@
         "reallyOpens": "(really opens {{url}})",
         "fetch": "Fetch",
         "fetching": "Fetching…",
+        "fetchingPart": "Fetching, {{part}}%",
         "fetchGone": "No longer available",
         "fetchFailed": "That did not work. Try again.",
         "fetchUntilToday": "Can be fetched for less than a day.",

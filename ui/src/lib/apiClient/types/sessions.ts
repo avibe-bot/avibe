@@ -328,8 +328,10 @@ export type MessageQuote = {
   text?: string;
   /** The same with names where `text` has mentions, as this reader may see them. Absent without any. */
   shown?: string;
-  kind?: 'image' | 'file';
+  kind?: 'image' | 'file' | 'letter';
   name?: string | null;
+  /** Of a letter (`kind`): its row as the list 「邮件」 has it now. Absent for whoever may not read letters. */
+  letter?: unknown;
   /** The words are a sentence somebody picked, not the message by its first line. */
   picked?: boolean;
   /** The message says more than the words here. */

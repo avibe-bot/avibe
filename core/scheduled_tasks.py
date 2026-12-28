@@ -5954,7 +5954,8 @@ class ScheduledTaskService:
                 self.request_store.requeue(request.id, metadata=metadata)
                 self._schedule_runtime_work_wake(RuntimeWorkLane.REQUESTS, _RESTART_RECHECK_SECONDS)
                 return False
-            if _clock_fire(request) and not command_snapshot_of_run({'metadata': request.metadata}):
+            sent = request.request_type == 'agent_run' and request.source_kind in ('agent', 'cli') and request.session_id
+            if (sent or _clock_fire(request)) and not command_snapshot_of_run({'metadata': request.metadata}):
                 return self.request_store.mark_execution_started(request.id, awaiting_delivery=True)
             return self.request_store.mark_execution_started(request.id)
 
