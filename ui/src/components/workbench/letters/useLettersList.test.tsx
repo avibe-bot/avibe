@@ -34,7 +34,7 @@ const page = (id: string, next: string | null = null) =>
     }],
   });
 const asked = () => apiFetchMock.mock.calls.map(([path]) => new URLSearchParams(path.split('?')[1]).get('q'));
-const mount = () => renderHook(({ q }) => useLettersList({ tab: 'all', card: null, bot: null, q }), { wrapper, initialProps: { q: '' } });
+const mount = () => renderHook(({ q }) => useLettersList({ tab: 'all', card: null, bot: null, like: null, q }), { wrapper, initialProps: { q: '' } });
 const settle = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
 
 beforeEach(() => { vi.useFakeTimers(); });
