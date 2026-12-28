@@ -3861,6 +3861,8 @@
       "pushHint": "Whether this browser receives pushes at all.",
       "nativePushTitle": "iPhone notifications",
       "nativePushHint": "Alerts from this Avibe app. This iPhone only.",
+      "androidPushTitle": "Android notifications",
+      "androidPushHint": "Alerts from this Avibe app. This Android device only.",
       "desktopTitle": "Desktop app notifications",
       "desktopHint": "Vault approvals and finished background runs. This computer only; same switch as the menu bar.",
       "desktopHintMenuBar": "Vault approvals and finished background runs. Switch them for this computer from the menu bar icon › Notifications.",
@@ -5291,6 +5293,7 @@
       "notifications": {
         "checking": "Checking notifications",
         "unsupported": "This browser can't receive push notifications",
+        "androidUpdateRequired": "Update the Avibe Android app to manage notifications",
         "localOnly": "Notifications unavailable for this account",
         "installFirst": "Add to Home Screen first",
         "enable": "Enable notifications",

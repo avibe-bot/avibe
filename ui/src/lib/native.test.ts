@@ -4,6 +4,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Blob as NodeBlob, Buffer } from 'node:buffer';
 
 import {
+  disableNativeLocalNotifications,
+  enableNativeLocalNotifications,
+  hasAndroidLocalNotifications,
+  hasAndroidNotificationSettings,
   hasNativeCapability,
   hasNativeShowHomeScreen,
   hasNativeShare,
@@ -16,6 +20,7 @@ import {
   nativeAppInfo,
   nativeDeviceOpenRequest,
   nativeHapticImpact,
+  nativeLocalNotificationStatus,
   nativePageDiagnosticsAvailable,
   nativePushStatusOutcome,
   nativePushSubscribe,
@@ -38,6 +43,7 @@ import {
   setNativeAccountActionAvailable,
   setNativeBadge,
   setNativeOuterScrollLocked,
+  testNativeLocalNotifications,
 } from './native';
 
 const installBridge = (
@@ -146,6 +152,65 @@ describe('native shell bridge', () => {
     await expect(nativeHapticImpact('light')).resolves.toBe(true);
     expect(call.mock.calls).toEqual([['haptics.impact', { style: 'light' }]]);
     expect(isNativeShell()).toBe(false);
+  });
+
+  it('uses the versioned Android notification settings contract on both bridge paths', async () => {
+    for (const compatibility of [false, true]) {
+      const call = vi.fn(async (method: string, params: Record<string, unknown>) => ({
+        state: method === 'localNotifications.disable' ? 'off' : 'on',
+        permission: 'granted',
+        ...(method === 'localNotifications.test' ? { posted: true } : {}),
+        params,
+      }));
+      if (compatibility) {
+        vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('AvibeAndroidCompat/1');
+        Object.defineProperty(window, 'avibeAndroidVoice', {
+          configurable: true,
+          value: {
+            contract: 1,
+            platform: 'android',
+            capabilities: { localNotifications: 1, localNotificationSettings: 1 },
+            call,
+            on: vi.fn(),
+          },
+        });
+      } else {
+        installBridge({
+          platform: 'android',
+          capabilities: { localNotifications: 1, localNotificationSettings: 1 },
+          call,
+        });
+      }
+
+      expect(hasAndroidLocalNotifications()).toBe(true);
+      expect(hasAndroidNotificationSettings()).toBe(true);
+      await expect(nativeLocalNotificationStatus()).resolves.toMatchObject({ state: 'on' });
+      await expect(enableNativeLocalNotifications()).resolves.toMatchObject({ state: 'on' });
+      await expect(testNativeLocalNotifications('Ready', 'Notifications are ready.')).resolves.toMatchObject({
+        state: 'on',
+      });
+      await expect(disableNativeLocalNotifications()).resolves.toMatchObject({ state: 'off' });
+      expect(call.mock.calls).toEqual([
+        ['localNotifications.status', {}],
+        ['localNotifications.enable', {}],
+        ['localNotifications.test', { title: 'Ready', body: 'Notifications are ready.' }],
+        ['localNotifications.disable', {}],
+      ]);
+
+      Reflect.deleteProperty(window, 'avibeNative');
+      Reflect.deleteProperty(window, 'avibeAndroidVoice');
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('keeps the released local-notification capability compatible with older Workbench UI', () => {
+    installBridge({
+      platform: 'android',
+      capabilities: { localNotifications: 1 },
+    });
+
+    expect(hasAndroidLocalNotifications()).toBe(true);
+    expect(hasAndroidNotificationSettings()).toBe(false);
   });
 
   it('accepts only the versioned native contract', () => {

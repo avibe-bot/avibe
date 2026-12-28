@@ -12,6 +12,17 @@ separate Android WebView profile keeps each account's control plane and runtime
 cookies together and retires them at sign-out. Back closes Web overlays and
 checks local same-origin history before returning to the account instance list.
 
+The Android bridge keeps `localNotifications: 1` for compatibility with
+released Workbench instances and advertises `localNotificationSettings: 1`
+for notification settings owned by this App installation. The Workbench reads
+`localNotifications.status()`, asks for `POST_NOTIFICATIONS` through
+`localNotifications.enable()`, posts a device-local test through
+`localNotifications.test({title, body})`, and persists the local opt-out through
+`localNotifications.disable()`. These methods are also available on the
+compatibility bridge. They control notifications on this Android device only;
+background delivery after the App process exits requires a separate provider
+push channel.
+
 The build uses Android SDK platform 36 and Build Tools 35.0.0. The wrapper
 pins Gradle 8.13 for Android Gradle Plugin 8.13.2 and Kotlin Gradle Plugin
 2.3.10. JDK 17 or JDK 18 can run this combination. See the

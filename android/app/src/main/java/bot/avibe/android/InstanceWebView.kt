@@ -31,6 +31,10 @@ internal class InstanceWebView(
     private val setUnreadCount: (Int) -> Unit,
     private val setUnreadSessions: (Map<String, Int>) -> Unit,
     private val resetUnreadCount: () -> Unit,
+    localNotificationStatus: () -> LocalNotificationStatus,
+    enableLocalNotifications: ((LocalNotificationStatus) -> Unit) -> Unit,
+    testLocalNotifications: (String, String) -> LocalNotificationTestResult,
+    disableLocalNotifications: () -> LocalNotificationStatus,
     profileName: String? = null,
     showAccount: ((String) -> Boolean)? = null,
     private val setAccountActionAvailable: (Boolean) -> Unit = {},
@@ -55,6 +59,7 @@ internal class InstanceWebView(
     private val bridge = NativeBridge(view, origin, policy, { !destroyed && committedOrigin == origin },
         openExternal, ::isForegroundInstance, voice, { method, params -> documents.generated(this, method, params) },
         ::receiveUnreadCount, ::receiveUnreadSessions,
+        localNotificationStatus, enableLocalNotifications, testLocalNotifications, disableLocalNotifications,
         showAccount, setAccountActionAvailable, instanceName, compatibility)
     val bridgeInstalled: Boolean
 

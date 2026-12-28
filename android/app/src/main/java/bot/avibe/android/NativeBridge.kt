@@ -24,13 +24,20 @@ internal class NativeBridge(
     private val saveGeneratedDocument: (String, JSONObject) -> Boolean,
     private val setUnreadCount: (Int) -> Unit,
     private val setUnreadSessions: (Map<String, Int>) -> Unit,
+    private val localNotificationStatus: () -> LocalNotificationStatus,
+    private val enableLocalNotifications: ((LocalNotificationStatus) -> Unit) -> Unit,
+    private val testLocalNotifications: (String, String) -> LocalNotificationTestResult,
+    private val disableLocalNotifications: () -> LocalNotificationStatus,
     private val showAccount: ((String) -> Boolean)? = null,
     private val setAccountActionAvailable: (Boolean) -> Unit = {},
     private val instanceName: String? = null,
     private val compatibility: Boolean = false,
 ) {
     private val capabilities = JSONObject().apply {
-        put("haptics", 1).put("localNotifications", 1).put("documentSave", 1)
+        put("haptics", 1)
+            .put("localNotifications", 1)
+            .put("localNotificationSettings", 1)
+            .put("documentSave", 1)
         if (!compatibility) {
             put("app", 1).put("badge", 1)
             if (showAccount != null) put("accountPresentation", 2).put("instancePresentation", 1)
@@ -156,6 +163,12 @@ internal class NativeBridge(
                     send(if (result == null) error("failed", reason ?: "gone") else success(result))
                 }
             }
+        } else if (method == "localNotifications.enable") {
+            when {
+                params.length() != 0 -> send(error("invalid_argument", "Expected no parameters."))
+                !isForegroundInstance() -> send(inactive())
+                else -> enableLocalNotifications { send(success(it.toJson())) }
+            }
         } else {
             send(answer(method, params))
         }
@@ -211,6 +224,25 @@ internal class NativeBridge(
                 setUnreadSessions(counts)
                 success()
             }
+        }
+        "localNotifications.status" -> when {
+            params.length() != 0 -> error("invalid_argument", "Expected no parameters.")
+            else -> success(localNotificationStatus().toJson())
+        }
+        "localNotifications.test" -> {
+            val title = (params.opt("title") as? String)?.takeIf { it.length in 1..100 }
+            val body = (params.opt("body") as? String)?.takeIf { it.length in 1..300 }
+            when {
+                params.length() != 2 || title == null || body == null ->
+                    error("invalid_argument", "Expected a notification title and body.")
+                !isForegroundInstance() -> inactive()
+                else -> success(testLocalNotifications(title, body).toJson())
+            }
+        }
+        "localNotifications.disable" -> when {
+            params.length() != 0 -> error("invalid_argument", "Expected no parameters.")
+            !isForegroundInstance() -> inactive()
+            else -> success(disableLocalNotifications().toJson())
         }
         in documentSaveMethods -> when {
             !isForegroundInstance() -> inactive()
@@ -275,6 +307,8 @@ internal class NativeBridge(
         val compatibilityMethods = documentSaveMethods + setOf(
             "voice.permission", "voice.capturePrepare", "voice.captureStart", "voice.captureStop",
             "haptics.impact", "haptics.notify", "haptics.selection", "notifications.unread",
+            "localNotifications.status", "localNotifications.enable",
+            "localNotifications.test", "localNotifications.disable",
         )
     }
 }
