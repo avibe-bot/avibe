@@ -146,7 +146,11 @@ def draft(conn, binding: Binding, label: str, session_id: str, address: str, bod
         raise MailError("too_many_waiting", limit=ASKING)
     if not body.strip() or "\0" in body:
         raise MailError("no_text")
-    if len(body.encode(errors="replace")) > mail.MAX_BODY_BYTES:
+    called = mail_names._bots(conn).get(bot) or ""
+    display = "" if "=?" in called else _clean(called, 100, "<>\"\\,;:@")
+    signature = None if parent is not None else signed_by(display or name, label, language)
+    # With the line under it, which he may leave in: it is part of what goes out.
+    if len(body.encode(errors="replace")) + (len(f"\n\n{signature}".encode()) if signature else 0) > mail.MAX_BODY_BYTES:
         raise MailError("too_large")
     subject = _clean(subject or "", mail.MAX_SUBJECT_CHARS)
     if not subject and parent is not None:
@@ -166,9 +170,6 @@ def draft(conn, binding: Binding, label: str, session_id: str, address: str, bod
         # Also what the mail itself named: the other side may have begun it long before us.
         named = [*json.loads(parent.outside or "{}").get("refs", ()), *above]
         refs = [ref for ref in dict.fromkeys(named) if REFERENCE.match(ref) and ref != parent.peer_message_id][-19:] + [parent.peer_message_id]
-    display = _clean(mail_names._bots(conn).get(bot) or "", 100, "<>\"\\,;:@")
-    display = "" if "=?" in display else display
-    signature = None if parent is not None else signed_by(display or name, label, language)
     return Draft(bot, name, label, display, f"{local}@{domain.lower()}", subject, body.encode(errors="replace").decode(), parent, tuple(refs), signature, why)
 
 
@@ -374,8 +375,8 @@ def _waiting(scope: dict):
     return _open(scope, "ready", "sending")
 
 
-def next_at(conn, scope: dict) -> str | None:
-    return conn.scalar(_open(scope, "asks", "ready", "sending").with_only_columns(func.min(sending.c.due_at)))
+def next_at(conn, scope: dict, *states: str) -> str | None:
+    return conn.scalar(_open(scope, *states).with_only_columns(func.min(sending.c.due_at)))
 
 
 def due(conn, scope: dict, now: datetime) -> str | None:
@@ -477,9 +478,17 @@ def after_no(store: mail.MailStore, uid: str, *, never: bool, reason: str | None
             conn.execute(sending.update().filter_by(row_id=uid, state="sending").values(state="ready"))
         if reason:
             conn.execute(sending.update().filter_by(row_id=uid).values(reason=why))
-            end(conn, uid, reason)
+            end(conn, uid, "stopped_still" if reason == "stopped" and _heard_of_the_stop(conn, uid) else reason)
         else:
             _rest(conn, uid, wait)
+
+
+def _heard_of_the_stop(conn, uid: str) -> bool:
+    """This partner has been asked to tell its user since the last mail of its own that went out. Once is enough."""
+    mine, c = letters.alias("mine"), letters.c
+    last = select(outbox.c.reason).join(sending, sending.c.row_id == outbox.c.row_id).join(letters, c.id == outbox.c.row_id).join(mine, mine.c.id == uid).where(
+        c.id != uid, c.from_bot == mine.c.from_bot, (outbox.c.state != "failed") & (outbox.c.state != "waiting") | outbox.c.reason.in_(("stopped", "stopped_still")))
+    return conn.scalar(last.order_by(c.date.desc(), c.id.desc()).limit(1)) is not None
 
 
 def later(store: mail.MailStore, uid: str, wait: float) -> None:

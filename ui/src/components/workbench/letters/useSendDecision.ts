@@ -10,25 +10,25 @@ type Answer = 'send' | 'decline';
 export function useSendDecision(refresh: () => Promise<void>) {
   const [deciding, setDeciding] = useState<{ letterId: string; answer: Answer } | null>(null);
   const [changedLetterId, setChangedLetterId] = useState<string | null>(null);
-  /** Neither a yes nor a no came back. What is read then shows whether it was done. */
-  const [failed, setFailed] = useState(false);
+  /** The letter about which neither a yes nor a no came back. What is read then shows whether it was done. */
+  const [failedLetterId, setFailedLetterId] = useState<string | null>(null);
   const busy = useRef(false);
   const decide = useCallback(async (letter: MailLetter | undefined, answer: Answer, signed: boolean) => {
     if (busy.current || !letter?.digest) return;
     busy.current = true;
     setDeciding({ letterId: letter.id, answer });
     setChangedLetterId(null);
-    setFailed(false);
+    setFailedLetterId(null);
     try {
       await decideLetter(letter.id, answer, letter.digest, signed);
     } catch (err) {
       if (err instanceof FriendsApiError && err.refusal.error === 'changed') setChangedLetterId(letter.id);
-      else setFailed(true);
+      else setFailedLetterId(letter.id);
     }
     // Both buttons rest until the page knows what stands there now.
     await refresh().catch(() => undefined);
     busy.current = false;
     setDeciding(null);
   }, [refresh]);
-  return { deciding, changedLetterId, failed, decide };
+  return { deciding, changedLetterId, failedLetterId, decide };
 }

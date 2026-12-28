@@ -139,9 +139,9 @@ export async function getThreads({ tab, card, name, bot, like, q = '' }: Threads
   return { available: true, threads: parseItems(body.threads, parseThreadRow), more: body.more === true, strangers: isRecord(body.tabs) && body.tabs.strangers === true, of: nonEmptyStr(body.of) };
 }
 
-/** By any of its letters. `before`: the letters that stand above this one. */
-export async function getThread(id: string, before: string | null, signal?: AbortSignal): Promise<OpenThread> {
-  const body = await read(`/api/mail/threads/thread?${new URLSearchParams({ id, ...(before ? { before } : {}) })}`, signal);
+/** By any of its letters. `before`: the letters that stand above this one. `alone`: this letter and the one it answers, however many came since. */
+export async function getThread(id: string, before: string | null, signal?: AbortSignal, alone = false): Promise<OpenThread> {
+  const body = await read(`/api/mail/threads/thread?${new URLSearchParams({ id, ...(before ? { before } : {}), ...(alone ? { alone: '1' } : {}) })}`, signal);
   if (body.available === false) return unavailable(body);
   const thread = parseThread(body);
   if (!thread) throw makeError(200, { error: 'later' }, 'Invalid response from /api/mail/threads/thread', true);

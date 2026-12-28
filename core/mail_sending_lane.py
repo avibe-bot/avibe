@@ -72,7 +72,8 @@ class OutgoingMail(Beside):
                 elif self.exchange._translate and await mail_send_cards.post(letters.engine, row, self.exchange._translate):
                     await run(store.carded, letters, row.row_id)
                 else:
-                    self.cards_rest_until = time.monotonic() + _REST  # Still owed. A later round tries again.
+                    self.cards_rest_until = time.monotonic() + _REST  # Still owed, and so are the others. A later round tries again.
+                    return
         except Exception as exc:
             logger.warning("A mail waits for its user, and its card could not be shown: %s", type(exc).__name__)
             self.cards_rest_until = time.monotonic() + _REST
@@ -104,9 +105,15 @@ class OutgoingMail(Beside):
             logger.warning("Ordinary mail waits: %s", type(exc).__name__)
             self.rest_until = time.monotonic() + _REST
             return _REST
+        def until(at: str) -> float:
+            return max(0.0, (datetime.fromisoformat(at) - mail._now()).total_seconds())
+
         with self.engine.connect() as conn:
-            next_at = store.next_at(conn, scope)
-        return None if not next_at else min(3600.0, max(0.0, (datetime.fromisoformat(next_at) - mail._now()).total_seconds()))
+            mails, cards = store.next_at(conn, scope, "ready", "sending"), store.next_at(conn, scope, "asks")
+        waits = [until(mails)] if mails else []
+        if cards:  # Woken before its rest is over, the lane would find nothing to do and wake nobody again.
+            waits.append(max(until(cards), self.cards_rest_until - time.monotonic()))
+        return min(3600.0, *waits) if waits else None
 
     def _send(self, binding: Binding, label: str, uid: str) -> None:
         from core.mail_relay import Failure, RelayError, Unsent

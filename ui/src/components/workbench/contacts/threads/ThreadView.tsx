@@ -412,6 +412,7 @@ function SendDecision({
             size="sm"
             className={clsx('text-muted', CARD_BUTTON)}
             data-send="add"
+            disabled={deciding !== null}
             title={t('contacts.mail.send.addHint')}
             onClick={() => onAddPerson?.(letter.who.address)}
           >
@@ -459,7 +460,8 @@ function OpenLetter({
   const { t } = useTranslation();
   // The signature lies on the page until he answers: left in or out, the words above follow, and it goes with his answer.
   const [signed, setSigned] = useState(read.signed !== false);
-  const letter = read.signature ? { ...read, signed } : read;
+  // Once it is decided the letter says itself how it went, whoever decided it and wherever.
+  const letter = read.signature && read.state === 'asks' ? { ...read, signed } : read;
   const state = letter.mine ? letter.state ?? null : null;
   // Only a letter that asks waits for him. One that is being sent is a letter like the others, with its line.
   const waits = state === 'asks';
@@ -868,7 +870,8 @@ export interface SendLetterCardProps {
 export function SendLetterCard({ letter: read, partner, subject: rawSubject, answers = null, now, inContacts, deciding = null, changed = false, onAddPerson, onDecide, onOpenThread }: SendLetterCardProps) {
   const { t } = useTranslation();
   const [signed, setSigned] = useState(read.signed !== false);
-  const letter = read.signature ? { ...read, signed } : read;
+  // Once it is decided the letter says itself how it went, whoever decided it and wherever.
+  const letter = read.signature && read.state === 'asks' ? { ...read, signed } : read;
   const state = letter.state ?? 'asks';
   const subject = sanitizeDisplayText(rawSubject).trim();
   return (

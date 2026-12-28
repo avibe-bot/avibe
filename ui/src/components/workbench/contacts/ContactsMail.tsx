@@ -122,7 +122,7 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsLis
   ContactsMailProps & { letterId: string }) {
   const { t } = useTranslation();
   const finePointer = useFinePointer();
-  const { thread: read, gone, loadError, loadingEarlier, earlier, look, refresh } = useThread(letterId);
+  const { thread: read, gone, loadError, refreshError, loadingEarlier, earlier, look, refresh } = useThread(letterId);
   const send = useSendDecision(refresh);
   const partner = usePartner(botForHandle, resolveBotName);
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set([letterId]));
@@ -202,7 +202,7 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsLis
   return (
     <>
       {failed && failed.box === thread.box ? <p role="alert" data-thread-failed="" className="mb-3 text-xs leading-relaxed text-destructive-ink">{failed.message}</p> : null}
-      {send.failed && thread.letters.some((letter) => letter.state === 'asks') ? <p role="alert" className="mb-3 text-xs leading-relaxed text-destructive-ink">{t('contacts.mail.send.failed')}</p> : null}
+      {thread.letters.some((letter) => letter.id === send.failedLetterId && letter.state === 'asks') ? <p role="alert" className="mb-3 text-xs leading-relaxed text-destructive-ink">{t(refreshError ? 'contacts.mailFriends.refusal.timedOut' : 'contacts.mail.send.failed')}</p> : null}
       <ThreadView
         thread={thread}
         now={now}

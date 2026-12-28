@@ -316,6 +316,8 @@ def page_state(sent, state, reason) -> str:
         return sent if sent in ("asks", "uncertain") else "sending"
     if state == "accepted":
         return "sent"
+    if reason == "stopped_still":
+        return "stopped"
     return reason if reason in _TOLD else "uncertain" if reason in mail.UNCERTAIN else "not_sent"
 
 

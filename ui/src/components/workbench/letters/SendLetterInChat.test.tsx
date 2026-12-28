@@ -54,12 +54,13 @@ function serve(path: string, init?: RequestInit): Response | Promise<Response> {
   return answer({ error: 'changed' }, 409);
 }
 
+let changed = () => {};
 const Where = () => <span data-testid="where">{useLocation().pathname + useLocation().search}</span>;
 const show = (readOnly = false) =>
   render(
     <MemoryRouter initialEntries={['/chat']}>
       <RouteSurfaceActiveContext.Provider value>
-        <ApiContext.Provider value={{ connectWorkbenchEvents: vi.fn(() => () => {}) } as unknown as ApiContextType}>
+        <ApiContext.Provider value={{ connectWorkbenchEvents: (on: { onFriendsUpdated?: () => void }) => { if (on.onFriendsUpdated) changed = on.onFriendsUpdated; return () => {}; } } as unknown as ApiContextType}>
           <InstanceAuthorizationContext.Provider value={{ capabilities: OWNER_INSTANCE_CAPABILITIES, letters: true } as never}>
             <SendLetterInChat letterId="L" line={LINE} readOnly={readOnly} />
             <Where />
@@ -155,6 +156,44 @@ describe('a letter that waits, in the chat', () => {
     apiFetchMock.mockImplementation(async (path, init) => serve(path, init));
     show(true);
     expect(((await screen.findByRole('button', { name: '发送' })) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('says how it went as the letter has it, whoever decided it and wherever', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    show();
+    await screen.findByText(/歪比，studio 的 AI 伙伴/);
+    // On his other device he left the signature out and sent it. This card stands open and still has it in.
+    state.letter = { ...state.letter, state: 'sent', signed: false };
+    act(() => changed());
+    await vi.advanceTimersByTimeAsync(10_000);
+    await screen.findByText('已发出');
+    expect(screen.queryByText(/歪比，studio 的 AI 伙伴/)).toBeNull();
+    expect(apiFetchMock.mock.calls.every(([path]) => !path.includes('/thread?') || path.endsWith('?id=L&alone=1'))).toBe(true);
+  });
+
+  it('says that nobody knows when neither the answer nor what stands there now could be read', async () => {
+    show();
+    await screen.findByRole('button', { name: '发送' });
+    apiFetchMock.mockImplementation(async () => new Response('', { status: 502 }));
+    await press('发送');
+    await screen.findByText('没有收到回应，不知道有没有生效。', undefined, { timeout: 8000 });
+    expect(screen.queryByText('刚才那一下没有办成，再点一次。')).toBeNull();
+  }, 15_000);
+
+  it('never says that a letter waits which is gone', async () => {
+    apiFetchMock.mockImplementation(async () => answer({ error: 'changed' }, 409));
+    show();
+    expect(await screen.findByText('这封信已经不在了。')).toBeTruthy();
+    expect(screen.queryByText(LINE)).toBeNull();
+  });
+
+  it('adds an address once, however often he taps', async () => {
+    show();
+    const add = await screen.findByRole('button', { name: '加进通讯录' });
+    fireEvent.click(add);
+    fireEvent.click(add);
+    await screen.findByText('已在通讯录');
+    expect(state.posts).toHaveLength(1);
   });
 
   it('stands where the message that names it stands', () => {

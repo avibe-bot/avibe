@@ -68,43 +68,57 @@ def _ours(row) -> str:
     return (row.from_addr if row.route == "outgoing" else row.to_addr).removesuffix(mail._SUFFIX)
 
 
-def _skeleton(address: str) -> str:
+#: What stands before the last part of a domain without being anybody's name.
+_SHELVES = frozenset({"co", "com", "net", "org", "gov", "edu", "ac"})
+
+
+def _skeleton(text: str) -> str:
     """What an eye makes of it at a glance."""
-    for pair, one in (("rn", "m"), ("vv", "w"), ("cl", "d"), ("0", "o"), ("1", "l"), ("i", "l"), ("5", "s"), ("-", ""), ("_", "")):
-        address = address.replace(pair, one)
-    return address
+    for pair, one in (("rn", "m"), ("vv", "w"), ("cl", "d"), ("0", "o"), ("1", "l"), ("i", "l"), ("5", "s"), ("-", ""), ("_", ""), (".", "")):
+        text = text.replace(pair, one)
+    return text
 
 
-def _near(a: str, b: str, most: int) -> bool:
-    """No more than so many letters added, left out, changed, or two that changed places."""
-    if abs(len(a) - len(b)) > most:
+def _house(domain: str) -> str:
+    """Whose domain it is, as somebody reads it: acme in acme.example, in mail.acme.example and in acme.co.uk."""
+    parts = domain.split(".")[:-1]
+    while len(parts) > 1 and parts[-1] in _SHELVES:
+        parts.pop()
+    return parts[-1] if parts else domain
+
+
+def _slip(a: str, b: str) -> bool:
+    """One letter added, left out or changed, or two that changed places."""
+    if abs(len(a) - len(b)) > 1:
         return False
-    before, last = None, list(range(len(b) + 1))
-    for i, x in enumerate(a, 1):
-        row = [i]
-        for j, y in enumerate(b, 1):
-            row.append(min(last[j] + 1, row[-1] + 1, last[j - 1] + (x != y)))
-            if before and x == b[j - 2] and a[i - 2] == y and j > 1 and i > 1:
-                row[j] = min(row[j], before[j - 2] + 1)
-        if min(row) > most:
-            return False
-        before, last = last, row
-    return last[-1] <= most
+    at = next((n for n, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    return any(a[at + x:] == b[at + y:] for x, y in ((1, 1), (1, 0), (0, 1))) or a[at:at + 2] == b[at:at + 2][::-1] and a[at + 2:] == b[at + 2:]
+
+
+def _alike(mine: str, there: str) -> int:
+    """How easily one is taken for the other: 0 not at all, 2 at a glance. Two people of one company are nobody's trap, however short their names."""
+    (a, _, at), (b, _, bt) = mine.rpartition("@"), there.rpartition("@")
+    same_name = _skeleton(a) == _skeleton(b)
+    slip = min(len(a), len(b)) > 4 and _slip(a, b)
+    if at == bt:
+        return 2 if same_name else 1 if slip else 0
+    one, other = _house(at), _house(bt)
+    if _skeleton(one) == _skeleton(other):
+        return 2 if same_name else 1 if slip else 0
+    borrowed = one in other.split("-") or other in one.split("-")  # acme-pay beside acme.
+    return 1 if same_name and min(len(one), len(other)) > 3 and (borrowed or _slip(one, other)) else 0
 
 
 def _lookalike(conn, scope, address: str) -> dict | None:
     """Somebody in his Contacts whose address this could be taken for, and is not."""
-    mine, (local, _, domain) = address.lower(), address.lower().rpartition("@")
+    mine, best = address.lower(), (0, None)
     for entry in conn.execute(select(work.c.slot, work.c.payload_json).filter_by(**scope, kind=mail_people.KIND).order_by(work.c.slot)):
-        there = entry.slot
-        if there == mine:
-            return None
-        its_local, _, its_domain = there.rpartition("@")
-        same_house = domain.split(".")[0] == its_domain.split(".")[0] and len(domain.split(".")[0]) > 3
-        if _skeleton(there) == _skeleton(mine) or _near(there, mine, 2 if len(there) > 12 else 1) or local == its_local and (same_house or _near(domain, its_domain, 2)):
-            data = json.loads(entry.payload_json)
-            return dict(name=data.get("nickname") or data.get("name") or data["address"], address=data["address"])
-    return None
+        if entry.slot == mine:
+            return None  # It is he himself.
+        if (alike := _alike(mine, entry.slot)) > best[0]:
+            best = alike, json.loads(entry.payload_json)
+    data = best[1]
+    return data and dict(name=data.get("nickname") or data.get("name") or data["address"], address=data["address"])
 
 
 def _question(conn, scope, row) -> dict:
@@ -222,8 +236,9 @@ def _find(conn, scope, uid, strangers) -> tuple[str, list]:
     raise MailError("changed")
 
 
-def thread(conn, book, names, uid, *, before=None, strangers=True) -> dict:
-    """One matter, open: the newest letters whole, oldest first. By any of its letters, so that every place may name one."""
+def thread(conn, book, names, uid, *, before=None, alone=False, strangers=True) -> dict:
+    """One matter, open: the newest letters whole, oldest first. By any of its letters, so that every place may name one.
+    `alone`: this letter, however many came after it, and the one before it that it answers. So its card in a chat shows it."""
     scope, c, s = book.scope, letters.c, sending.c
     key, rows = _find(conn, scope, uid, strangers)
     summary = _rows(conn, scope, names, [(key, rows)])
@@ -231,6 +246,9 @@ def thread(conn, book, names, uid, *, before=None, strangers=True) -> dict:
         raise MailError("changed")
     place = next((n for n, row in enumerate(rows) if row.id == before), 0) if before else len(rows)
     some = [row.id for row in rows[max(0, place - SHOWN):place]]
+    if alone:
+        above = [row.id for row in rows[:next(n for n, row in enumerate(rows) if row.id == uid)] if row.route == "incoming"]
+        some = [*above[-1:], uid]
     full = {row["id"]: row for row in mail_list._rows(conn, scope, names, some)}
     result = []
     for row in conn.execute(select(c.id, c.body, c.outside, c.to_addr, c.peer_instance_id, s.files_json, s.signature, s.signed, s.digest, s.reason.label("why"),
@@ -249,7 +267,7 @@ def thread(conn, book, names, uid, *, before=None, strangers=True) -> dict:
     ordinary = bool(last) and "@" in (last.peer_instance_id or "")
     blockable = bool(last) and summary[0]["box"] == "strangers" and not (
         ordinary and (last.peer_instance_id == NOBODY or mail_people.holds(conn, scope, last.peer_instance_id)))
-    return dict(summary[0], letters=result, earlier=some[0] if some and rows[0].id != some[0] else None, last=last.id if last else None, blockable=blockable,
+    return dict(summary[0], letters=result, earlier=some[0] if some and rows[0].id != some[0] and not alone else None, last=last.id if last else None, blockable=blockable,
                 addable=not last or last.peer_instance_id != NOBODY)
 
 

@@ -222,13 +222,24 @@ def test_after_a_complaint_he_sees_each_one(out, cards):
 
 
 @pytest.mark.parametrize("address, like", [
-    ("li@acrne.example", True), ("1i@acme.example", True), ("li@acme.exampIe", False), ("lii@acme.example", True), ("li@acme-example.example", False), ("li@acme.co", True),
-    ("wu.chen@acme.example", False), ("li@other.example", False), ("il@acme.example", True), ("someone@else.example", False)])
+    ("Ii@acme.example", "Li@Acme.example"), ("li@acrne.example", "Li@Acme.example"), ("li@acme.co", "Li@Acme.example"), ("li@acne.example", "Li@Acme.example"), ("li@acme-pay.example", "Li@Acme.example"),
+    ("zhang.wel@mail.example", "zhang.wei@mail.example"), ("zhang.wie@mail.example", "zhang.wei@mail.example"),
+    # Colleagues with short names, somebody of the same name elsewhere, a shelf that many domains share: nobody's trap.
+    ("al@acme.example", None), ("lin@acme.example", None), ("hr@acme.example", None), ("li@other.example", None), ("zhang.wei@else.example", None), ("wu@mail.beta.example", None), ("somebody@acme.example", None)])
 def test_who_looks_like_somebody_he_knows(out, address, like):
+    for there in ("zhang.wei@mail.example", "wu@mail.alpha.example", "aa@acme.example"):
+        _contact(out.homes, there)
     with out.homes.use("Two").engine.connect() as conn:
         found = mail_pages._lookalike(conn, SCOPE, address)
-    assert bool(found) == like or address == "li@acme.exampIe", found
-    assert not found or found == dict(name="Lee", address="Li@Acme.example")
+    assert (found and found["address"]) == like
+
+
+def test_he_himself_is_no_lookalike_of_a_colleague(out):
+    """Once he is in Contacts, whoever stands before him there in the alphabet."""
+    for there in ("zhang.wei@mail.example", "zhang.wel@mail.example"):
+        _contact(out.homes, there)
+    with out.homes.use("Two").engine.connect() as conn:
+        assert [mail_pages._lookalike(conn, SCOPE, there) for there in ("zhang.wei@mail.example", "Zhang.Wel@mail.example")] == [None, None]
 
 
 def test_a_card_that_could_not_be_written_is_tried_again(out, cards, monkeypatch):
@@ -298,3 +309,94 @@ def test_a_card_that_cannot_be_shown_keeps_no_other_mail_waiting(out, cards, mon
     out.lane.cards_rest_until = 0.0
     out.run()
     assert [uid for _, uid, *_ in cards] == tried
+
+
+@pytest.mark.parametrize("subject", ["Re: [invoice](file:///Users/somebody/Documents/secret.pdf)", "![x](FILE:///etc/hosts)", "\ufb01le:///etc/hosts", "file://localhost/etc/hosts", "$<OPENAI_API_KEY>", "<silent>no</silent>"])
+def test_a_strangers_subject_opens_nothing_on_this_computer(out, monkeypatch, subject):
+    """It stands in the partner's chat under the partner's name. There such words are links, pictures, files and questions for a secret."""
+    from core import message_mirror
+
+    said = []
+
+    async def persist(context, kind, text, **more):
+        said.append((context, kind, text))
+
+    monkeypatch.setattr(message_mirror, "persist_agent_message_async", persist)
+    row = SimpleNamespace(row_id="L1", from_bot="bob", to_addr=WU, subject=subject)
+    asyncio.run(mail_send_cards.post(out.homes.use("Two").engine, row, lambda key, **facts: "{name}: {address}: {subject}".format(**facts)))
+    (context, kind, text), = said
+    assert message_mirror._media_sources(context, kind, text, None) is None and not set("[]<>`") & set(text) and WU in text
+
+
+def test_the_line_under_it_counts_as_part_of_the_mail(out, cards):
+    line = len("\n\nbob, an AI partner of two")
+    code, said = out.send("x" * (mail.MAX_BODY_BYTES - line + 1), to=WU)
+    assert code == 1 and "longer than 32 KiB" in said and not cards
+    assert out.send("x" * (mail.MAX_BODY_BYTES - line), to=WU)[0] == 0
+    _ask(out, cards[0][1])
+    assert len(out.relay.amazon[0]["text"].encode()) == mail.MAX_BODY_BYTES
+
+
+def test_a_card_that_rests_wakes_the_lane_when_its_rest_is_over(out, cards, monkeypatch):
+    waits, tried = [], []
+
+    async def post(engine, row, translate):
+        tried.append(row.row_id)
+        return False
+
+    monkeypatch.setattr(mail_send_cards, "post", post)
+    monkeypatch.setattr(out.lane.exchange.supervisor, "notify_lane_after", lambda lane, delay: waits.append(delay))
+    out.send(to=WU, go=False), out.send(to="x@y.example", go=False)
+    out.run()
+    assert len(tried) == 1 and 20 < waits[-1] <= 30  # The disk that failed for one is not asked for the next, and nobody has to wake it.
+
+
+def test_the_card_shows_its_letter_however_many_came_after_it(out, cards, come, monkeypatch):
+    monkeypatch.setattr(mail_pages, "SHOWN", 2)
+    come(1, sender=WU)
+    out.shell("Two", "inbox", "read")
+    out.send(to=f"{WU}/{_number(out.homes, _last(out.homes).id)}", subject=None)
+    uid = cards[0][1]
+    out.relay.advance(60)
+    for n in range(2, 6):
+        come(n, "<1@m.example>", sender=WU)
+    assert uid not in [letter["id"] for letter in _open(out.homes, uid)["letters"]]
+    before, letter = _open(out.homes, uid, alone="1")["letters"]
+    assert (letter["id"], letter["state"], bool(letter["digest"]), before["mine"]) == (uid, "asks", True, False)
+
+
+def test_taken_back_it_says_so_at_once_on_an_open_card(out, cards, monkeypatch):
+    told = []
+    out.send(to=WU)
+    monkeypatch.setattr("core.inbox_events.publish_mail_friends_updated", lambda: told.append(1))
+    assert out.shell("Two", "send", "--withdraw", f"{WU}/1")[0] == 0
+    assert told and _open(out.homes, cards[0][1], alone="1")["letters"][0]["state"] == "taken_back"
+
+
+@pytest.mark.parametrize("proof", ["failed", "none", "no_rule"])
+def test_whom_it_was_let_write_to_is_in_nobodys_contacts(out, cards, come, proof):
+    """What uses his address without proof is a stranger's. That it uses the address of somebody in Contacts would be false."""
+    out.send(to=WU)
+    _ask(out, cards[0][1])
+    out.relay.advance(60)
+    for n in range(1, 6):
+        come(n, sender=WU, proof=proof, subject=f"Matter {n}")
+    reasons = {row["reason"] for row in _threads(out.homes, box="strangers")}
+    assert reasons == {"outside"}
+
+
+def test_a_partner_is_asked_once_to_tell_of_a_stop(out):
+    refusal = (409, dict(error="stopped", reason="complaints"))
+    for n, expected in ((1, "tell your user."), (2, "once is enough"), (3, "once is enough")):
+        out.relay.advance(60)
+        out.relay.said = [refusal]
+        code, said = out.send(f"Letter {n}.")
+        assert expected in out.box("--all"), n
+        assert out.standing()[1] == ("stopped" if n == 1 else "stopped_still")
+    assert {row["newest"]["state"] for row in _threads(out.homes)} == {"stopped"}
+    out.relay.advance(60)
+    assert out.send("It goes again.")[0] == 0 and out.standing()[0] == "accepted"
+    out.relay.advance(60)
+    out.relay.said = [refusal]
+    out.send("Another stop.")
+    assert out.standing()[1] == "stopped"

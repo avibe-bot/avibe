@@ -218,21 +218,23 @@ def _wakes_too(conn, scope, bot: str, now: datetime) -> bool:
     return True
 
 
-def _place(conn, scope, letter: OutsideLetter, bot: str, known: bool, blocked: bool, now: datetime) -> tuple[str | None, str | None]:
-    """Why it told nobody (`quiet`), and what makes it a stranger's (`stranger`). Neither: it wakes. C6, the first that fits."""
+def _place(conn, scope, letter: OutsideLetter, bot: str, known: bool, listed: bool, blocked: bool, now: datetime) -> tuple[str | None, str | None]:
+    """Why it told nobody (`quiet`), and what makes it a stranger's (`stranger`). Neither: it wakes. C6, the first that fits.
+    `known`: he stands in Contacts (`listed`), or a partner was let write to him. Only of the first it can be said whose address it uses."""
     stranger = None if known and letter.proof in ("domain", "no_rule") else (
-        "outside_posing" if known and letter.proof == "failed" else "outside_unchecked" if known else "outside")
+        "outside" if not listed else "outside_posing" if letter.proof == "failed" else "outside_unchecked")
+    waits = "outside_waits" if listed else "outside"
     if letter.virus == "fail":
         return "virus", stranger
     if not bot:
         return "no_name", stranger
     if blocked:
         # Unblocked, a pile of what nobody can prove would wake him at once.
-        return "blocked", stranger or ("outside_waits" if letter.proof == "no_rule" else None)
+        return "blocked", stranger or (waits if letter.proof == "no_rule" else None)
     if stranger and letter.spam == "fail":
         return "spam", stranger
     if not stranger and letter.proof == "no_rule" and not _wakes_too(conn, scope, bot, now):
-        return None, "outside_waits"
+        return None, waits
     return None, stranger
 
 
@@ -302,7 +304,7 @@ class OutsideStore:
         blocked = bool(mail_friends._entry(conn, self.scope, "blocked", who))
         listed = bool(contact(conn, self.scope, letter.sender))
         known = listed or bool(bot and letter.sender) and conn.scalar(select(mail_known.c.who).filter_by(**self.scope, bot=bot, who=letter.sender.lower())) is not None
-        quiet, stranger = _place(conn, self.scope, letter, bot or "", known, blocked, now)
+        quiet, stranger = _place(conn, self.scope, letter, bot or "", known, listed, blocked, now)
         facts = dict(proof=letter.proof, name=letter.sender_name, cut=letter.cut, files=arrived.files, whole=arrived.whole,
                      missing=[dict(name=name, size=size) for name, size in letter.missing], more=letter.more,
                      disk=sum(item["size"] for item in arrived.files) + (len(letter.text.encode()) if arrived.whole else 0))

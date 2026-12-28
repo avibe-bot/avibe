@@ -151,7 +151,7 @@ export function useThread(letterId: string, { card = false }: { card?: boolean }
     async (signal?: AbortSignal): Promise<Opened> => {
       reading.current += 1;
       try {
-        const first = await getThread(letterId, null, signal);
+        const first = await getThread(letterId, null, signal, card);
         if (!first.available) return { ...first, thread: null, pages: 0 };
         let { earlier, letters } = first.thread;
         let pages = 1;
@@ -172,7 +172,7 @@ export function useThread(letterId: string, { card = false }: { card?: boolean }
         reading.current -= 1;
       }
     },
-    [letterId],
+    [card, letterId],
   );
   const resource = useLettersResource<Opened, FriendsRefusal>({ read, event: 'friends' });
   const { act, refresh, refreshError, snapshot } = resource;
@@ -196,6 +196,7 @@ export function useThread(letterId: string, { card = false }: { card?: boolean }
     gone: snapshot !== null && snapshot.available && !thread,
     loading: resource.loading,
     loadError: resource.loadError,
+    refreshError,
     loadingEarlier: Boolean(thread?.earlier) && wanted > shown && !refreshError,
     earlier: more,
     refresh,

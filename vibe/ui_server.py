@@ -6915,9 +6915,9 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
             query = starlette_request.query_params
             if fields := {"suggest": {"bot"}, "letter": {"id"}, "stranger": {"id"}, "read": {"id", "bot", "at"},
                           "letters": {"box", "card", "bot", "before", "like", "name", "q"}, "threads": {"box", "card", "bot", "pages", "like", "name", "q"},
-                          "thread": {"id", "before"}}.get(action):
+                          "thread": {"id", "before", "alone"}}.get(action):
                 # `at`, `before`, and all of a list's, are optional. Never let a repeated one hide another.
-                needed = set() if action in ("letters", "threads") else fields - {"at", "before"}
+                needed = set() if action in ("letters", "threads") else fields - {"at", "before", "alone"}
                 if len(query.multi_items()) != len(query) or not needed <= query.keys() <= fields:
                     raise InstanceAuthorizationError("owner")
             elif query:

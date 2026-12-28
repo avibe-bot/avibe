@@ -153,7 +153,7 @@ def _answered(incoming):
 _REFUSED = {"refused", "no_such_bot", "unreadable", "unverified_sender", "key_replaced", "mailbox_full", "rate_limited",
             "no_mailbox", "key_changed", "held", "blocked", "given_up", "withdrawn", "pairing_reset", "failed",
             # Ordinary mail.
-            "not_out", "not_offered", "declined", "undecided", "contact_blocked", "day_full", "address_full", "stopped", "label_changed",
+            "not_out", "not_offered", "declined", "undecided", "contact_blocked", "day_full", "address_full", "stopped", "stopped_still", "label_changed",
             "not_yours", "kind_refused", "too_many_avibes"} | mail.SENDING_NOTES - {"complained"}
 
 

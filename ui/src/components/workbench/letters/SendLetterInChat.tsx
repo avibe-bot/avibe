@@ -1,6 +1,6 @@
 // The card of a letter that waits for 「发送」 in its partner's chat. The message only names the letter: what it says and what
 // became of it is read from the thread, so the card, the thread and the partner have one state.
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 
@@ -21,10 +21,13 @@ export function SendLetterInChat({ letterId, line, readOnly = false }: { letterI
   const navigate = useNavigate();
   const now = useMinute() * 60_000;
   const { botForHandle, displayName } = useBots();
-  const { thread, refresh } = useThread(letterId, { card: true });
-  const { deciding, changedLetterId, failed, decide } = useSendDecision(refresh);
+  const { thread, gone, refresh, refreshError } = useThread(letterId, { card: true });
+  const { deciding, changedLetterId, failedLetterId, decide } = useSendDecision(refresh);
   const [refused, setRefused] = useState<string | null>(null);
+  const adding = useRef(false);
   const add = async (address: string) => {
+    if (adding.current) return;
+    adding.current = true;
     setRefused(null);
     try {
       await defaultFriendsClient.addPerson({ address });
@@ -32,6 +35,7 @@ export function SendLetterInChat({ letterId, line, readOnly = false }: { letterI
       setRefused(err instanceof FriendsApiError ? formatFriendsRefusal(err.refusal, t, { context: 'add', timedOut: err.noServerAnswer }) : t('contacts.mailFriends.refusal.timedOut'));
     }
     await refresh();
+    adding.current = false;
   };
   const at = thread?.letters.findIndex((item) => item.id === letterId) ?? -1;
   const letter = at < 0 ? undefined : thread?.letters[at];
@@ -41,6 +45,8 @@ export function SendLetterInChat({ letterId, line, readOnly = false }: { letterI
     return before ? { name: before.who.name || before.who.address, at: before.at } : null;
   }, [at, thread]);
 
+  // It was deleted, or whoever it goes to was blocked since. The line of the message would still say that it waits.
+  if (gone) return <p className="px-1 text-sm leading-relaxed text-muted">{t('contacts.mailFriends.quiet.letter.notFound')}</p>;
   // Not his to read, or it is not read yet: the line of the message, as a notification has it.
   if (!thread || !letter) return <p className="px-1 text-sm leading-relaxed text-foreground">{line}</p>;
   const { bot } = thread.partner;
@@ -60,7 +66,7 @@ export function SendLetterInChat({ letterId, line, readOnly = false }: { letterI
         onDecide={readOnly ? nothing : (_, answer, signed) => void decide(letter, answer, signed)}
         onOpenThread={() => navigate(mailPath({ tab: 'all', card: null, bot: null, like: null, open: letterId }))}
       />
-      {refused || (failed && letter.state === 'asks') ? <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">{refused ?? t('contacts.mail.send.failed')}</p> : null}
+      {refused || (failedLetterId === letterId && letter.state === 'asks') ? <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">{refused ?? t(refreshError ? 'contacts.mailFriends.refusal.timedOut' : 'contacts.mail.send.failed')}</p> : null}
     </div>
   );
 }
