@@ -69,10 +69,13 @@ async function waitForCondition(fn, timeoutMs = 20_000, label = 'condition') {
 }
 
 async function signInViaOidc(page, origin) {
-  await page.goto(`${origin}/auth/login?next=%2F`, { waitUntil: 'domcontentloaded' });
-  // LoopbackOIDCProvider defaults to _consent_ui=False (auto-302 callback into /),
-  // so the real OIDC PKCE exchange completes automatically and lands in the app.
+  await page.goto(`${origin}/auth/login?next=%2Fprojects`, { waitUntil: 'domcontentloaded' });
+  // LoopbackOIDCProvider defaults to _consent_ui=False (auto-302 callback into /projects),
+  // so the real OIDC PKCE exchange completes automatically and lands on Topics home (/projects).
   await page.waitForURL((u) => u.origin === origin && !u.pathname.startsWith('/auth/'), { timeout: 25_000 });
+  if (new URL(page.url()).pathname !== '/projects') {
+    await page.goto(`${origin}/projects`, { waitUntil: 'domcontentloaded' });
+  }
   await page.locator('[data-topics-plus]').waitFor({ state: 'visible', timeout: 25_000 });
 }
 
@@ -173,6 +176,8 @@ async function run() {
   };
 
   let browser;
+  let ownerPage;
+  let mgr2Page;
   try {
     const info = await waitForReady(75_000);
     const { control_url: controlUrl, origin, draft_chat_id: draftChatId } = info;
@@ -188,7 +193,7 @@ async function run() {
       ignoreHTTPSErrors: true,
       locale: 'en-US',
     });
-    const ownerPage = await ownerCtx.newPage();
+    ownerPage = await ownerCtx.newPage();
     ownerPage.on('pageerror', (err) => report.pageErrors.push({ who: 'owner', message: String(err) }));
     ownerPage.on('response', (resp) => {
       if (resp.status() >= 500) report.http5xx.push({ who: 'owner', status: resp.status(), url: resp.url() });
@@ -208,7 +213,7 @@ async function run() {
       ignoreHTTPSErrors: true,
       locale: 'en-US',
     });
-    const mgr2Page = await mgr2Ctx.newPage();
+    mgr2Page = await mgr2Ctx.newPage();
     mgr2Page.on('pageerror', (err) => report.pageErrors.push({ who: 'manager2', message: String(err) }));
     mgr2Page.on('response', (resp) => {
       if (resp.status() >= 500) report.http5xx.push({ who: 'manager2', status: resp.status(), url: resp.url() });
@@ -473,7 +478,7 @@ async function run() {
     // Verify second manager also loads rc34 /api/topic-list cleanly
     const mgr2Rc34 = await mgr2Ctx.request.get(`${origin}/api/topic-list`);
     assert.equal(mgr2Rc34.status(), 200);
-    await mgr2Page.goto(`${origin}/`, { waitUntil: 'domcontentloaded' });
+    await mgr2Page.goto(`${origin}/projects`, { waitUntil: 'domcontentloaded' });
     await mgr2Page.locator('[data-topics-plus]').waitFor({ state: 'visible', timeout: 15_000 });
 
     report.checks.rollback_to_rc34_with_empty_chat_open = {
@@ -493,6 +498,12 @@ async function run() {
   } catch (err) {
     report.verdict = 'FAIL';
     report.error = String(err?.stack || err);
+    report.debug = {
+      ownerUrl: ownerPage ? ownerPage.url() : null,
+      ownerText: ownerPage ? await ownerPage.evaluate(() => (document.body?.innerText || '').slice(0, 400)).catch(() => null) : null,
+      mgr2Url: mgr2Page ? mgr2Page.url() : null,
+    };
+    console.error('[row2:debug]', JSON.stringify(report.debug));
     report.harnessStderr = stderrChunks.join('').slice(-6000);
     throw err;
   } finally {
