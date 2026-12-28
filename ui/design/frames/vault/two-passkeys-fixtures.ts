@@ -1,31 +1,11 @@
-// One synthetic vault for vault/two-passkeys and vault/two-passkeys-window: 19 Protected entries, a first
-// passkey from before Avibe recorded where one is stored, and a second in 1Password.
+// The synthetic vault behind vault/two-passkeys: its 19 Protected entries, and an Agent's request for one.
 import type { VaultRequest, VaultSecret } from '@/context/ApiContext';
 
-import { APPLE_PASSWORDS, type VaultKey } from '../../kit/vault-keys';
 import { DESIGN_NOW } from '../../shell/clock';
 import { accessRequest, grant, secret, vaultApi, vaultFixtures, vaultSecrets } from './fixtures';
+import { COMMAND, SECRET_NAME, SESSION_TITLE } from './two-passkeys-keys';
 
-const now = new Date(DESIGN_NOW).toISOString();
 const daysAgo = (days: number) => new Date(DESIGN_NOW - days * 86_400_000).toISOString();
-
-/** Its name on screen, 「12 月 27 日建的通行密钥」, is this date in the reader's language, never a string. */
-const FIRST_CREATED = '2025-12-27T08:00:00Z';
-
-export const first: VaultKey = { id: 'first', createdAt: FIRST_CREATED, last: { kind: 'used', at: now } };
-/** The first one, for someone who set the vault up this same day. */
-export const firstToday: VaultKey = { ...first, createdAt: now };
-export const second: VaultKey = { id: 'second', place: '1Password', createdAt: '2026-01-04T08:00:00Z', last: { kind: 'verified', at: '2026-03-12T08:00:00Z' } };
-export const secondJustNow: VaultKey = { ...second, createdAt: now, last: { kind: 'verified', at: now } };
-/** Its store did not say. Added the day after the first, so its name reads 「12 月 28 日建的通行密钥」. */
-export const secondUnplaced: VaultKey = { ...secondJustNow, place: null, createdAt: new Date(2025, 11, 28, 14, 20).toISOString() };
-/** The first one, had it been created that same day: both names then carry the time. */
-export const firstSameDay: VaultKey = { ...first, createdAt: new Date(2025, 11, 28, 9, 5).toISOString() };
-export const secondInUse: VaultKey = { ...second, last: { kind: 'used', at: now } };
-export const firstDead: VaultKey = { ...first, fault: { kind: 'dead', since: now } };
-export const firstDrifted: VaultKey = { ...first, fault: { kind: 'drifted', since: now } };
-/** What replaced the first one. */
-export const replacement: VaultKey = { id: 'third', place: APPLE_PASSWORDS, createdAt: now, last: { kind: 'verified', at: now } };
 
 const PROTECTED = [
   'STRIPE_LIVE_KEY', 'PAYPAL_LIVE_SECRET', 'APP_STORE_CONNECT_KEY', 'BACKUP_ENCRYPTION_KEY', 'BANK_EXPORT_LOGIN',
@@ -33,7 +13,6 @@ const PROTECTED = [
   'KUBE_PROD_ADMIN', 'MONGO_PROD_URI', 'NAS_ADMIN', 'NOTARY_PASSWORD', 'PAYROLL_LOGIN', 'POSTGRES_PROD_URL',
   'SSH_JUMP_HOST', 'TAX_PORTAL_LOGIN',
 ];
-export const PROTECTED_COUNT = PROTECTED.length;
 
 const secrets: VaultSecret[] = [
   ...vaultSecrets.filter((s) => s.protection === 'standard'),
@@ -42,10 +21,6 @@ const secrets: VaultSecret[] = [
     ?? secret(name, { protection: 'protected', use_count: index % 4, last_used_at: index % 4 ? daysAgo(index + 1) : null })
   )),
 ];
-
-export const SECRET_NAME = 'STRIPE_LIVE_KEY';
-export const SESSION_TITLE = '月底对账';
-export const COMMAND = 'python scripts/settle_payouts.py --month 2026-10';
 
 /** An Agent asks to use a Protected secret: the approval the changed passkey interrupts. */
 const request: VaultRequest = {

@@ -21,21 +21,19 @@ import { VaultKeyLostView, VaultKeyNotice, VaultKeysSection, VaultKeysStatus } f
 import { PatchedScreen } from '../../shell/PatchedScreen';
 import type { WorkbenchFixtures } from '../../shell/fixtures';
 import { consolePage, phoneShell } from '../workbench/fixtures';
+import { answered, asked, quiet } from './two-passkeys-fixtures';
 import {
-  answered,
-  asked,
   first,
   firstDead,
   firstDrifted,
   firstSameDay,
   PROTECTED_COUNT as N,
-  quiet,
   replacement,
   second,
   secondInUse,
   secondJustNow,
   secondUnplaced,
-} from './two-passkeys-fixtures';
+} from './two-passkeys-keys';
 
 const noop = () => {};
 

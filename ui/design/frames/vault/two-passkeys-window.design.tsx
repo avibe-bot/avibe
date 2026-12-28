@@ -31,7 +31,7 @@ import {
   SECRET_NAME,
   secondUnplaced,
   SESSION_TITLE,
-} from './two-passkeys-fixtures';
+} from './two-passkeys-keys';
 
 /** One step in the desktop's popup and on a phone. */
 const both = (name: string, title: string, render: (phone: boolean) => ReactNode): FrameSpec[] => [
