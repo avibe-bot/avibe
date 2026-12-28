@@ -16,11 +16,17 @@ import { firstWords, todoStore, useTodos, WORDS } from './todoStore';
 
 /** Whose chat a message stands in, for the row it becomes: the lab's directory, a server's knowledge in a real build. */
 const places = new Map<string, { topic: string | null; partner: string }>();
+const chats = new Map<string, string>();
 export const todoPlaces = {
   set(sessionId: string, place: { topic: string | null; partner: string }) {
     places.set(sessionId, place);
   },
   of: (sessionId: string | null | undefined) => (sessionId ? places.get(sessionId) : undefined),
+  /** In which chat a message stands: the bar over chosen words knows the message alone. */
+  setMessage(messageId: string, sessionId: string) {
+    chats.set(messageId, sessionId);
+  },
+  chatOf: (messageId: string | null | undefined) => (messageId ? chats.get(messageId) : undefined),
 };
 
 /** The words he chose light up once where they stand, when the chat has come to their message. */

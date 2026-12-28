@@ -337,6 +337,7 @@ function begin(data: LabData, opening: { form: HurryForm; empty?: boolean; endin
   for (const chat of data.chats) {
     rows.set(chatId(chat), chat.messages.map((said) => rowOf(chat, said)));
     todoPlaces.set(chatId(chat), { topic: chat.title, partner: chat.partner });
+    for (const said of chat.messages) todoPlaces.setMessage(said.id, chatId(chat));
   }
   const chatOf = (id: string) => data.chats.find((each) => chatId(each) === id);
   const todoOf = (each: Waiting): Todo => {

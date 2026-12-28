@@ -470,7 +470,7 @@ export const SelectionQuoteToolbar: React.FC<{
   }
 
   // SCRATCH (the 待办 lab): the chosen words become a thing to do, and are the row's line.
-  const chatId = decodeURIComponent(window.location.pathname.split('/chat/')[1] ?? '');
+  const chatId = todoPlaces.chatOf(sel.from) ?? '';
   const place = todoPlaces.of(chatId);
   const todoFrom = sel.text && place ? sel.from : null;
   const runTodo = () => {
