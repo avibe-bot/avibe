@@ -1770,6 +1770,8 @@ def test_webauthn_user_handle_decoder_rejects_long_input_before_base64_decode(mo
 def test_webauthn_selected_factor_accepts_legacy_new_null_and_missing_user_handles(vault):
     with vault.begin() as conn:
         first, first_factor = _establish_protected_secret(conn, "HANDLE_ALIASES")
+        # Released factors lack their own handle and accept both historical aliases.
+        conn.execute(vault_auth_factors.update().values(user_handle=None))
 
     with vault.connect() as conn:
         stored = conn.execute(

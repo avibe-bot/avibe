@@ -97,7 +97,7 @@ OPENER_REQUIRES_REFUSAL = frozenset({
     '20261224_0139',  # Required mailbox address and friendship tables.
     '20261225_0140',  # Task edits and resume write the cron clock in the definition transaction.
     '20261225_0141',  # Head admission requires all three mail_outbox retry columns in model metadata even with mail off.
-    '20261228_0155',  # Pairing reset clears ordinary mail that is on its way even with mail off; its index is optional.
+    '20261228_0156',  # Pairing reset clears ordinary mail that is on its way even with mail off; its index is optional.
     '20261225_0142',  # Pairing reset clears private friend work even with mail off.
     '20261225_0143',  # Direct Agent Run admission requires the numbered message ledger.
     '20261225_0144',  # Reads must know which letters may arm notices.
@@ -108,6 +108,7 @@ OPENER_REQUIRES_REFUSAL = frozenset({
     '20261226_0150',  # Head admission requires mail_known, and every mail read names the stranger column.
     '20261226_0151',  # A mail read names the outside column.
     '20261228_0153',  # Session projections include marked_unread_at.
+    '20261228_0155',  # Head admission and Vault factor reads require the new nullable custody columns.
     '20261227_0152',  # Head admission requires the two message_search_words tables in model metadata.
 })  # Required model schema needs a service update before opening.
 EXTRA = {"opaque": ["future", {"value": 7}]}

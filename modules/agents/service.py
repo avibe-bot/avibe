@@ -432,6 +432,32 @@ class AgentService:
         # WeChat, typing-only, avibe Web).
         indicator = getattr(self.controller, "processing_indicator", None)
         queued_reaction_task: Optional[asyncio.Task] = None
+        early_bubble: Optional[str] = None
+
+        async def show_wait() -> None:
+            nonlocal early_bubble
+            if not gate.lock.locked():  # Else the chat's bubble is the running Turn's.
+                try:
+                    await self._begin_turn_status(request.context)
+                finally:  # A Stop may come while it is being posted.
+                    early_bubble = self._status_bubble_key(request.context)
+
+        async def leave_unhanded() -> None:
+            await self._finish_unhanded_indicator(indicator, request, queued_reaction_task)
+            if early_bubble is not None:
+                await self._retire_status_bubble(request.context, early_bubble)
+
+        from modules.agents.model_hub import wait_for_own_sign_in
+
+        try:
+            # Before the gate: a Turn that holds it counts as running, so nobody could sign in again meanwhile and a
+            # restart of the backend would wait for it.
+            # Nothing overtakes it here only because the Turn owner admits one Turn per Session at a time. An input that
+            # came by another road would (see the queue note below).
+            await wait_for_own_sign_in(self.controller, agent.name, request, on_wait=show_wait)
+        except BaseException:
+            await leave_unhanded()
+            raise
         if indicator is not None and gate.lock.locked():
             # Contended: show the queued 👌. Fire it as a CONCURRENT task instead of
             # awaiting it here — awaiting a network reaction call before acquire()
@@ -449,7 +475,7 @@ class AgentService:
             # CancelledError handler never runs. The turn was never handed off, so
             # this path still owns the indicator: let the queued-reaction task
             # settle, then finish the 👌 and any eager typing so neither leaks.
-            await self._finish_unhanded_indicator(indicator, request, queued_reaction_task)
+            await leave_unhanded()
             raise
         # A restart may have started while this turn waited behind the previous
         # owner of the runtime key. Keep the key lock, wait for cutover, then
@@ -462,7 +488,7 @@ class AgentService:
                 # Disable and re-enable cannot resurrect a waiter owned by the retired adapter.
                 raise KeyError(agent_name)
         except BaseException:
-            await self._finish_unhanded_indicator(indicator, request, queued_reaction_task)
+            await leave_unhanded()
             if gate.lock.locked() and not gate.token:
                 gate.lock.release()
             raise
@@ -1514,6 +1540,17 @@ class AgentService:
                 await begin_status_bubble(context)
             except Exception:
                 logger.debug("begin_status_bubble failed at turn start", exc_info=True)
+
+    def _status_bubble_key(self, context: Any) -> Optional[str]:
+        key = getattr(getattr(self.controller, "message_dispatcher", None), "status_key_for_context", None)
+        return key(context) if callable(key) else None
+
+    async def _retire_status_bubble(self, context: Any, key: str) -> None:
+        """Take back the bubble of a Turn that ended before it had a runtime."""
+        try:
+            await self.controller.message_dispatcher.finish_prewrite_stop_surfaces(context, consolidated_key=key)
+        except Exception:
+            logger.debug("Failed to retire the status bubble of an ended wait", exc_info=True)
 
     async def _wait_for_show_checkpoint(self, context: Any) -> None:
         """Wait for the Session's PRE_TURN Show checkpoint, if one is queued."""

@@ -439,7 +439,7 @@ mail_letters = Table(
     Index("ix_mail_letters_date", "date", "id"),
     Index("ix_mail_letters_peer", "peer_instance_id", "date", "id", "to_bot", "from_bot"),
     # Whose letter it is that a mail says it answers.
-    Index("ix_mail_letters_wire", "peer_message_id", sqlite_where=text("peer_message_id IS NOT NULL")),
+    Index("ix_mail_letters_wire", "peer_message_id"),
 )
 
 mail_pins = Table(
@@ -2587,6 +2587,14 @@ vault_auth_factors = Table(
     Column("updated_at", String, nullable=False),
     Column("last_used_at", String, nullable=True),
     Column("disabled_at", String, nullable=True),
+    Column("aaguid", String(36), nullable=True),
+    Column("provider_id", String(64), nullable=True),
+    Column("probe_salt", Text(), nullable=True),
+    Column("probe_fp", String(64), nullable=True),
+    Column("status", String(32), nullable=True),
+    Column("last_verified_at", String(), nullable=True),
+    Column("verified_surfaces_json", Text(), nullable=True),
+    Column("user_handle", Text(), nullable=True),
     UniqueConstraint("credential_id", name="uq_vault_auth_factors_credential_id"),
     Index("ix_vault_auth_factors_kind_rp", "kind", "rp_id", "disabled_at"),
 )
