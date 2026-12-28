@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from collections import defaultdict
 
 import pytest
 
@@ -15,6 +16,7 @@ ROOT = ANDROID.parent
 sys.path.insert(0, str(ANDROID / "scripts"))
 sys.path.insert(0, str(ANDROID / "tests"))
 import generate_app_licenses as android_licenses  # noqa: E402
+import generate_iroh_rust_licenses as rust_generator  # noqa: E402
 import dependency_verification as verification  # noqa: E402
 import app_licenses  # noqa: E402
 
@@ -47,6 +49,22 @@ def component_coordinates(data: dict) -> set[str]:
     return {f"{item['name']}:{item['version']}" for item in data["components"]}
 
 
+def rust_manifest(path: Path = ANDROID / "licenses" / "iroh-rust.json") -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def runtime_inventory(data: dict) -> dict:
+    components = sorted(component_coordinates(data))
+    return {
+        "schema_version": 1,
+        "configuration": "releaseRuntimeClasspath",
+        "qualification_configuration": "irohProbeRuntimeClasspath",
+        "release_components": list(components),
+        "qualification_delta": [],
+        "components": list(components),
+    }
+
+
 def generate(tmp_path: Path) -> dict:
     (tmp_path / android_licenses.WEB_NAME).write_bytes(WEB)
     result = subprocess.run(
@@ -68,11 +86,8 @@ def generate(tmp_path: Path) -> dict:
 
 def test_android_license_manifest_is_the_exact_resolved_runtime_inventory() -> None:
     data = manifest()
-    inventory = {
-        "schema_version": 1,
-        "configuration": "irohProbeRuntimeClasspath",
-        "components": sorted(component_coordinates(data)),
-    }
+    assert len(data["components"]) == 17
+    inventory = runtime_inventory(data)
     verification.assert_license_inventory(ANDROID / "licenses" / "components.json", inventory)
     assert {(item["name"], item["version"], item["origin"], item["license"]) for item in data["components"]} >= {
         ("computer.iroh:iroh-android", "1.2.0", "native", "MIT OR Apache-2.0"),
@@ -87,11 +102,7 @@ def test_android_license_manifest_is_the_exact_resolved_runtime_inventory() -> N
 
 def test_stale_android_license_manifest_version_fails(tmp_path: Path) -> None:
     data = manifest()
-    inventory = {
-        "schema_version": 1,
-        "configuration": "irohProbeRuntimeClasspath",
-        "components": sorted(component_coordinates(data)),
-    }
+    inventory = runtime_inventory(data)
     for component in data["components"]:
         if component["name"] == "computer.iroh:iroh-android":
             component["version"] = "1.2.1"
@@ -102,18 +113,42 @@ def test_stale_android_license_manifest_version_fails(tmp_path: Path) -> None:
         verification.assert_license_inventory(stale, inventory)
 
 
+def test_runtime_inventory_uses_release_as_the_shipping_source() -> None:
+    data = manifest()
+    inventory = runtime_inventory(data)
+    probe_only = "example:qualification-only:1.0"
+    inventory["qualification_delta"].append(probe_only)
+    verification.assert_license_inventory(ANDROID / "licenses" / "components.json", inventory)
+    inventory["components"].append(probe_only)
+    with pytest.raises(verification.VerificationError, match="does not equal releaseRuntimeClasspath"):
+        verification.assert_license_inventory(ANDROID / "licenses" / "components.json", inventory)
+
+
+def test_runtime_inventory_requires_iroh_in_the_shipping_release_graph() -> None:
+    data = manifest()
+    inventory = runtime_inventory(data)
+    iroh = "computer.iroh:iroh-android:1.2.0"
+    inventory["release_components"].remove(iroh)
+    inventory["qualification_delta"].append(iroh)
+    with pytest.raises(verification.VerificationError, match="releaseRuntimeClasspath does not contain iroh-android"):
+        verification.assert_license_inventory(ANDROID / "licenses" / "components.json", inventory)
+
+
 def test_generated_page_preserves_web_schema_and_groups_exact_android_texts(tmp_path: Path) -> None:
     result = generate(tmp_path)
     data = manifest()
+    rust = rust_manifest()
     assert result["schema_version"] == 1
     assert result["native"] is None
-    assert result["sources"] == []
+    assert result["sources"] == rust["sources"]
     assert result["web"] == {
         "sha256": android_licenses.sha256(WEB),
         "packages": 1,
     }
     expected_components = {
         (item["name"], item["version"], item["origin"]) for item in data["components"]
+    } | {
+        (item["name"], item["version"], item["origin"]) for item in rust["components"]
     } | {("example-web-package", "1.0.0", "web")}
     actual_components = {
         (component["name"], component["version"], component["origin"])
@@ -124,21 +159,81 @@ def test_generated_page_preserves_web_schema_and_groups_exact_android_texts(tmp_
     assert result["components"] == len(expected_components)
 
     by_text = {group["text"]: group for group in result["groups"]}
+    expected_by_text: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
     components = data["components"]
     for notice in data["texts"]:
         path = ANDROID / "licenses" / notice["path"]
         text = app_licenses.decode(notice["path"], path.read_bytes())
-        expected = {
+        expected_by_text[text].update({
             (component["name"], component["version"], component["origin"])
             for component in components
             if notice["id"] in component["texts"]
-        }
+        })
+    rust_components = rust["components"]
+    for notice in rust["texts"]:
+        path = ANDROID / "licenses" / notice["path"]
+        text = app_licenses.decode(notice["path"], path.read_bytes())
+        expected_by_text[text].update({
+            (component["name"], component["version"], component["origin"])
+            for component in rust_components
+            if notice["id"] in component["texts"]
+        })
+    for text, expected in expected_by_text.items():
         actual = {
             (component["name"], component["version"], component["origin"])
             for component in by_text[text]["components"]
         }
         assert actual == expected
-        assert by_text[text]["title"] == notice["spdx"]
+
+
+def test_generated_maven_and_rust_group_titles_use_declared_expressions() -> None:
+    maven_texts = android_licenses.Texts()
+    android_licenses.android_notices(maven_texts)
+    maven_groups = {group["text"]: group for group in maven_texts.result()}
+    data = manifest()
+    for notice in data["texts"]:
+        path = ANDROID / "licenses" / notice["path"]
+        text = app_licenses.decode(notice["path"], path.read_bytes())
+        assert maven_groups[text]["title"] == notice["spdx"]
+
+    native_texts = android_licenses.Texts()
+    android_licenses.android_rust_notices(native_texts)
+    native_groups = {group["text"]: group for group in native_texts.result()}
+    rust = rust_manifest()
+    entries = {entry["id"]: entry for entry in rust["texts"]}
+    expected_titles: dict[str, str] = {}
+    for component in rust["components"]:
+        for text_id in component["texts"]:
+            entry = entries[text_id]
+            path = ANDROID / "licenses" / entry["path"]
+            text = app_licenses.decode(entry["path"], path.read_bytes())
+            expected_titles.setdefault(
+                text,
+                app_licenses.title_for(entry["names"][0], text, component["license"]),
+            )
+    assert {text: native_groups[text]["title"] for text in expected_titles} == expected_titles
+
+    expected_statement_titles = {
+        "typenum": "MIT OR Apache-2.0",
+        "minimal-lexical": "LICENSE.md",
+        "askama_parser": "LICENSE.md",
+    }
+    for name, expected_title in expected_statement_titles.items():
+        component = next(item for item in rust["components"] if item["name"] == name)
+        text_id = next(
+            text_id
+            for text_id in component["texts"]
+            if entries[text_id]["names"][0].lower() in {"license", "license.md"}
+        )
+        entry = entries[text_id]
+        path = ANDROID / "licenses" / entry["path"]
+        text = app_licenses.decode(entry["path"], path.read_bytes())
+        assert native_groups[text]["title"] == expected_title
+        assert native_groups[text]["title"] != app_licenses.title_for(
+            entry["names"][0],
+            text,
+            component["selected_license"],
+        )
 
 
 def test_android_license_texts_are_checksum_bound(tmp_path: Path) -> None:
@@ -148,6 +243,255 @@ def test_android_license_texts_are_checksum_bound(tmp_path: Path) -> None:
         handle.write("\nchanged\n")
     with pytest.raises(ValueError, match="checksum changed"):
         android_licenses.android_notices(android_licenses.Texts(), copied / "components.json")
+
+
+def test_android_rust_license_texts_are_checksum_bound(tmp_path: Path) -> None:
+    copied = tmp_path / "licenses"
+    shutil.copytree(ANDROID / "licenses", copied)
+    data = json.loads((copied / "iroh-rust.json").read_text(encoding="utf-8"))
+    target = copied / data["texts"][0]["path"]
+    with target.open("a", encoding="utf-8") as handle:
+        handle.write("\nchanged\n")
+    with pytest.raises(ValueError, match="checksum changed"):
+        android_licenses.android_rust_notices(
+            android_licenses.Texts(),
+            copied / "iroh-rust.json",
+        )
+
+
+def test_android_rust_manifest_rejects_notice_path_prefix_tampering(tmp_path: Path) -> None:
+    copied = tmp_path / "licenses"
+    shutil.copytree(ANDROID / "licenses", copied)
+    path = copied / "iroh-rust.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["texts"][0]["path"] = f"extra/{data['texts'][0]['path']}"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid Android Rust license text entry"):
+        android_licenses.android_rust_notices(android_licenses.Texts(), path)
+
+
+def test_android_rust_manifest_rejects_native_digest_tampering(tmp_path: Path) -> None:
+    copied = tmp_path / "licenses"
+    shutil.copytree(ANDROID / "licenses", copied)
+    path = copied / "iroh-rust.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["artifact"]["libraries"][0]["sha256"] = "0" * 64
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="does not match the official Iroh AAR"):
+        android_licenses.android_rust_notices(android_licenses.Texts(), path)
+
+
+@pytest.mark.parametrize("change", ["missing", "stale"])
+def test_android_rust_manifest_rejects_missing_or_stale_components(tmp_path: Path, change: str) -> None:
+    copied = tmp_path / "licenses"
+    shutil.copytree(ANDROID / "licenses", copied)
+    path = copied / "iroh-rust.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    index = next(index for index, component in enumerate(data["components"]) if component["name"] == "jni")
+    if change == "missing":
+        data["components"].pop(index)
+        expected = "components do not match"
+    else:
+        data["components"][index]["version"] = "0.22.5"
+        expected = "target membership is stale"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match=expected):
+        android_licenses.android_rust_notices(android_licenses.Texts(), path)
+
+
+def test_android_rust_manifest_requires_every_mpl_source_offer(tmp_path: Path) -> None:
+    copied = tmp_path / "licenses"
+    shutil.copytree(ANDROID / "licenses", copied)
+    path = copied / "iroh-rust.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    for source in data["sources"]:
+        source["crates"] = [crate for crate in source["crates"] if crate["name"] != "uniffi_bindgen"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="source offers do not match"):
+        android_licenses.android_rust_notices(android_licenses.Texts(), path)
+
+
+def test_android_rust_manifest_requires_complete_rust_distribution_notices(tmp_path: Path) -> None:
+    copied = tmp_path / "licenses"
+    shutil.copytree(ANDROID / "licenses", copied)
+    path = copied / "iroh-rust.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    distribution = data["source_inputs"]["rust_distribution"]
+    distribution["files"] = [
+        item for item in distribution["files"] if item["path"] != "COPYRIGHT.html"
+    ]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="omits required notices"):
+        android_licenses.android_rust_notices(android_licenses.Texts(), path)
+
+
+def test_android_rust_manifest_is_the_generated_android_target_union() -> None:
+    data = rust_manifest()
+    targets = data["targets"]
+    assert set(targets) == android_licenses.RUST_TARGETS
+    target_union = {identity for packages in targets.values() for identity in packages}
+    cargo_components = {
+        f"{item['name']}@{item['version']}"
+        for item in data["components"]
+        if item["class"] != "toolchain"
+    }
+    assert cargo_components == target_union
+    assert {"jni@0.22.4", "ndk-context@0.1.1", "rustls-platform-verifier-android@0.2.0"} <= target_union
+    assert not {
+        "block2@0.6.2",
+        "dispatch2@0.3.1",
+        "objc2@0.6.5",
+        "objc2-security@0.3.2",
+        "objc2-system-configuration@0.3.2",
+    } & target_union
+    toolchain = [item for item in data["components"] if item["class"] == "toolchain"]
+    assert toolchain == [{
+        "authors": ["The Rust Project Developers"],
+        "class": "toolchain",
+        "crate_sha256": None,
+        "license": "Apache-2.0 OR MIT",
+        "name": "Rust standard library",
+        "origin": "native",
+        "repository": "https://github.com/rust-lang/rust",
+        "selected_license": "Apache-2.0",
+        "targets": sorted(android_licenses.RUST_TARGETS),
+        "texts": toolchain[0]["texts"],
+        "version": "1.99.1",
+    }]
+    distribution = data["source_inputs"]["rust_distribution"]
+    assert set(toolchain[0]["texts"]) == {item["sha256"] for item in distribution["files"]}
+    assert {
+        "COPYRIGHT.html",
+        "licenses/Apache-2.0.txt",
+        "licenses/MIT.txt",
+    } <= {item["path"] for item in distribution["files"]}
+    assert data["counts"] == {
+        "components": len(cargo_components) + 1,
+        "cargo_components": len(cargo_components),
+        "texts": len(data["texts"]),
+        "mpl_components": 10,
+    }
+
+
+def test_committed_android_rust_notice_directory_is_a_complete_generated_artifact() -> None:
+    data = rust_manifest()
+    directory = ANDROID / "licenses" / rust_generator.TEXT_DIRECTORY.name
+    rust_generator.verify_text_artifact(data, directory)
+    expected = {rust_generator.TEXT_ATTRIBUTES_NAME} | {
+        Path(entry["path"]).name for entry in data["texts"]
+    }
+    assert {path.name for path in directory.iterdir()} == expected
+    assert (directory / rust_generator.TEXT_ATTRIBUTES_NAME).read_bytes() == rust_generator.TEXT_ATTRIBUTES
+
+
+def test_android_rust_generator_stages_required_non_notice_artifacts(tmp_path: Path) -> None:
+    notice_directory = tmp_path / "collected"
+    (notice_directory / "iroh-ffi-1.2.0").mkdir(parents=True)
+    (notice_directory / "uniffi_bindgen-0.31.2").mkdir()
+    (notice_directory / "iroh-ffi-1.2.0" / "LICENSE").write_text(
+        "iroh license\n",
+        encoding="utf-8",
+    )
+    (notice_directory / "uniffi_bindgen-0.31.2" / "LICENSE").write_text(
+        "uniffi license\n",
+        encoding="utf-8",
+    )
+    registry = (
+        "https://static.crates.io/crates/uniffi_bindgen/"
+        "uniffi_bindgen-0.31.2.crate"
+    )
+    upstream = "https://github.com/mozilla/uniffi-rs/tree/" + "a" * 40
+    (notice_directory / "NOTICE.md").write_text(
+        f"Source offers:\n{registry}\n{upstream}\n",
+        encoding="utf-8",
+    )
+    rust_notices = tmp_path / "rust-notices"
+    (rust_notices / "licenses").mkdir(parents=True)
+    (rust_notices / "COPYRIGHT.html").write_text("Rust copyright\n", encoding="utf-8")
+    (rust_notices / "licenses" / "Apache-2.0.txt").write_text(
+        "Apache license\n",
+        encoding="utf-8",
+    )
+    (rust_notices / "licenses" / "MIT.txt").write_text("MIT license\n", encoding="utf-8")
+    package_files = {
+        "iroh-ffi": "LICENSES/iroh-ffi-1.2.0/LICENSE",
+        "uniffi_bindgen": "LICENSES/uniffi_bindgen-0.31.2/LICENSE",
+    }
+    collection = {
+        "packages": [
+            {
+                "name": "iroh-ffi",
+                "version": "1.2.0",
+                "license": "MIT OR Apache-2.0",
+                "selected_license": "MIT",
+                "class": "workspace",
+                "crate_sha256": None,
+                "repository": rust_generator.UPSTREAM_REPOSITORY,
+                "authors": [],
+                "files": [package_files["iroh-ffi"]],
+            },
+            {
+                "name": "uniffi_bindgen",
+                "version": "0.31.2",
+                "license": "MPL-2.0",
+                "selected_license": "MPL-2.0",
+                "class": "registry",
+                "crate_sha256": "b" * 64,
+                "repository": "https://github.com/mozilla/uniffi-rs",
+                "authors": [],
+                "files": [package_files["uniffi_bindgen"]],
+            },
+        ],
+        "mpl_sources": [{
+            "name": "uniffi_bindgen",
+            "version": "0.31.2",
+            "registry_url": registry,
+            "upstream_url": upstream,
+        }],
+    }
+    identities = ["iroh-ffi@1.2.0", "uniffi_bindgen@0.31.2"]
+    membership = {target: list(identities) for target in rust_generator.TARGETS.values()}
+    manifest_data, staged = rust_generator.pack(
+        collection,
+        notice_directory,
+        membership,
+        [],
+        {"schema_version": 1},
+        rust_notices,
+        rust_generator.RUST_TOOLCHAIN,
+    )
+    try:
+        generated = staged / rust_generator.TEXT_DIRECTORY.name
+        rust_generator.verify_text_artifact(manifest_data, generated)
+        expected = {rust_generator.TEXT_ATTRIBUTES_NAME} | {
+            Path(entry["path"]).name for entry in manifest_data["texts"]
+        }
+        assert {path.name for path in generated.iterdir()} == expected
+        assert (generated / rust_generator.TEXT_ATTRIBUTES_NAME).read_bytes() == rust_generator.TEXT_ATTRIBUTES
+        (generated / rust_generator.TEXT_ATTRIBUTES_NAME).unlink()
+        with pytest.raises(
+            rust_generator.GenerationError,
+            match="notice directory is incomplete",
+        ):
+            rust_generator.verify_text_artifact(manifest_data, generated)
+    finally:
+        shutil.rmtree(staged)
+
+
+@pytest.mark.parametrize("prepared", [ROOT, ROOT.parent, ANDROID])
+def test_prepared_gradle_home_rejects_checkout_overlap(tmp_path: Path, prepared: Path) -> None:
+    temporary_root = tmp_path / "proof"
+    temporary_root.mkdir()
+    with pytest.raises(verification.VerificationError, match="must not overlap the checkout"):
+        verification.prepared_home(prepared, temporary_root)
+
+
+def test_prepared_gradle_home_accepts_a_disjoint_temporary_directory(tmp_path: Path) -> None:
+    temporary_root = tmp_path / "proof"
+    temporary_root.mkdir()
+    prepared = tmp_path / "prepared-gradle-home"
+    prepared.mkdir()
+    assert verification.prepared_home(prepared, temporary_root) == prepared.resolve()
 
 
 def test_verification_metadata_covers_the_shipping_iroh_stack() -> None:

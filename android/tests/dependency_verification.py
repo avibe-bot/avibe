@@ -102,8 +102,29 @@ def assert_license_inventory(manifest_path: Path, inventory: dict) -> None:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest.get("schema_version") != 1 or inventory.get("schema_version") != 1:
         raise VerificationError("unknown Android license or runtime inventory schema")
-    if inventory.get("configuration") != "irohProbeRuntimeClasspath":
-        raise VerificationError("runtime inventory did not resolve irohProbeRuntimeClasspath")
+    if inventory.get("configuration") != "releaseRuntimeClasspath":
+        raise VerificationError("runtime inventory is not based on releaseRuntimeClasspath")
+    if inventory.get("qualification_configuration") != "irohProbeRuntimeClasspath":
+        raise VerificationError("runtime inventory did not qualify irohProbeRuntimeClasspath")
+    release = inventory.get("release_components")
+    delta = inventory.get("qualification_delta")
+    resolved = inventory.get("components")
+    for label, values in (
+        ("release", release),
+        ("Iroh qualification delta", delta),
+        ("combined", resolved),
+    ):
+        if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
+            raise VerificationError(f"runtime inventory has an invalid {label} component list")
+    release_set = set(release)
+    delta_set = set(delta)
+    resolved_set = set(resolved)
+    if release_set & delta_set:
+        raise VerificationError("Iroh qualification delta overlaps releaseRuntimeClasspath")
+    if "computer.iroh:iroh-android:1.2.0" not in release_set:
+        raise VerificationError("releaseRuntimeClasspath does not contain iroh-android 1.2.0")
+    if release_set != resolved_set:
+        raise VerificationError("runtime inventory does not equal releaseRuntimeClasspath")
     components = manifest.get("components")
     if not isinstance(components, list):
         raise VerificationError("Android license manifest has no component list")
@@ -120,10 +141,6 @@ def assert_license_inventory(manifest_path: Path, inventory: dict) -> None:
         if coordinate in licensed:
             raise VerificationError(f"duplicate Android license component: {coordinate}")
         licensed.add(coordinate)
-    resolved = inventory.get("components")
-    if not isinstance(resolved, list) or not all(isinstance(item, str) for item in resolved):
-        raise VerificationError("runtime inventory has an invalid component list")
-    resolved_set = set(resolved)
     if licensed != resolved_set:
         missing = sorted(resolved_set - licensed)
         stale = sorted(licensed - resolved_set)
@@ -169,6 +186,9 @@ def prepared_home(path: Path | None, temporary_root: Path) -> Path:
     user_gradle = (Path.home() / ".gradle").resolve()
     if resolved == user_gradle or user_gradle in resolved.parents:
         raise VerificationError("the prepared Gradle home must not be ~/.gradle or one of its children")
+    checkout = ANDROID.parent.resolve()
+    if resolved == checkout or checkout in resolved.parents or resolved in checkout.parents:
+        raise VerificationError("the prepared Gradle home must not overlap the checkout")
     if not resolved.is_dir():
         raise VerificationError(f"prepared Gradle home does not exist: {resolved}")
     return resolved
@@ -226,7 +246,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--prepared-gradle-home",
         type=Path,
-        help="reuse an isolated, test-owned Gradle home; ~/.gradle is rejected",
+        help="reuse an isolated, test-owned Gradle home; ~/.gradle and checkout-overlapping paths are rejected",
     )
     parser.add_argument("--keep-temp", action="store_true", help="retain the copied test project and caches")
     arguments = parser.parse_args(argv)

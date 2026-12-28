@@ -35,32 +35,70 @@ gradle.projectsEvaluated {
     }
     app.tasks.register("writeAndroidRuntimeInventory") {
         group = "verification"
-        description = "Writes the resolved Iroh Android runtime coordinates for license verification."
+        description = "Writes release runtime coordinates and the temporary Iroh qualification delta."
         doLast {
             def output = app.providers.gradleProperty("verificationInventoryOutput").orNull
             if (output == null) {
                 throw new GradleException("verificationInventoryOutput is required")
             }
-            def configuration = app.configurations.getByName("irohProbeRuntimeClasspath")
-            def coordinates = configuration.incoming.artifacts.resolvedArtifacts.get()
-                .collect { it.id.componentIdentifier }
-                .findAll { it instanceof ModuleComponentIdentifier }
-                .collect { "${it.group}:${it.module}:${it.version}" }
-                .toSet()
-            configuration.incoming.resolutionResult.allComponents.each { component ->
-                def id = component.id
-                if (id instanceof ModuleComponentIdentifier
-                        && id.group == "org.jetbrains.kotlinx"
-                        && id.module == "kotlinx-coroutines-core") {
-                    coordinates.add("${id.group}:${id.module}:${id.version}")
+            def coordinatesFor = { configuration ->
+                def coordinates = configuration.incoming.artifacts.resolvedArtifacts.get()
+                    .collect { it.id.componentIdentifier }
+                    .findAll { it instanceof ModuleComponentIdentifier }
+                    .collect { "${it.group}:${it.module}:${it.version}".toString() }
+                    .toSet()
+                configuration.incoming.resolutionResult.allComponents.each { component ->
+                    def id = component.id
+                    if (id instanceof ModuleComponentIdentifier
+                            && id.group == "org.jetbrains.kotlinx"
+                            && id.module == "kotlinx-coroutines-core") {
+                        coordinates.add("${id.group}:${id.module}:${id.version}".toString())
+                    }
+                }
+                coordinates
+            }
+            def release = app.configurations.getByName("releaseRuntimeClasspath")
+            def qualification = app.configurations.getByName("irohProbeRuntimeClasspath")
+            def releaseCoordinates = coordinatesFor(release)
+            def qualificationCoordinates = coordinatesFor(qualification)
+            def moduleVersions = { coordinates ->
+                coordinates.collectEntries { coordinate ->
+                    def parts = coordinate.split(":", 3)
+                    [(("${parts[0]}:${parts[1]}").toString()): parts[2].toString()]
                 }
             }
+            def releaseVersions = moduleVersions(releaseCoordinates)
+            def qualificationVersions = moduleVersions(qualificationCoordinates)
+            def conflicting = releaseVersions.keySet().intersect(qualificationVersions.keySet())
+                .findAll { releaseVersions[it] != qualificationVersions[it] }
+                .sort()
+                .collectEntries { module ->
+                    [(module): [
+                        release: releaseVersions[module],
+                        qualification: qualificationVersions[module],
+                    ]]
+                }
+            if (!conflicting.isEmpty()) {
+                throw new GradleException(
+                    "irohProbeRuntimeClasspath changes release dependency versions: ${conflicting}"
+                )
+            }
+            if (!qualificationCoordinates.any { it == "computer.iroh:iroh-android:1.2.0" }) {
+                throw new GradleException("irohProbeRuntimeClasspath does not contain iroh-android 1.2.0")
+            }
+            if (!releaseCoordinates.any { it == "computer.iroh:iroh-android:1.2.0" }) {
+                throw new GradleException("releaseRuntimeClasspath does not contain iroh-android 1.2.0")
+            }
+            def qualificationDelta = qualificationCoordinates - releaseCoordinates
             def outputFile = new File(output)
             outputFile.parentFile.mkdirs()
             outputFile.text = JsonOutput.prettyPrint(JsonOutput.toJson([
                 schema_version: 1,
-                configuration: configuration.name,
-                components: coordinates.sort(),
+                configuration: release.name,
+                qualification_configuration: qualification.name,
+                release_components: releaseCoordinates.sort(),
+                qualification_delta: qualificationDelta.sort(),
+                components: releaseCoordinates.sort(),
             ])) + "\n"
         }
     }
