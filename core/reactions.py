@@ -134,6 +134,8 @@ def forget(conn: Connection, chat: str, message_id: str, key: str) -> None:
         _kept(key).write(conn, chat, message_id, key, {}, entry["at"])
     if (ride := entry.get("rides")) and deliveries.words_of_his(conn, ride["on"]) in ("waits", "unsent"):
         _retell(conn, chat, ride["on"])  # What is on its way, or read, stands as it was sent.
+    elif entry.get("delivery") and len(entry.get("with") or ()) == 1 and (person := place(conn, chat).person):
+        deliveries.retire_not_written(conn, person, entry["delivery"], reason="reaction_changed")  # An input of its own that waits.
 
 
 def _arrived(conn: Connection, now: datetime, key: str, entry: dict) -> str | None:

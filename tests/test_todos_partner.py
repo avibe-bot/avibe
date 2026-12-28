@@ -403,3 +403,26 @@ async def test_once_it_has_read_that_it_stands_again_a_hurry_wakes_nobody(talk, 
     assert await teller() is None and len(wakes) == since
     _say(owner, here, "And this", "this")
     assert await lines(engine, wakes[-1]) == [f"The user marked the to-do {ref} as urgent."]
+
+
+@pytest.mark.parametrize("beside", [False, True])
+async def test_struck_before_it_reads_that_it_stands_again(talk, here, turn, clock, teller, beside):  # noqa: F811
+    """The notice waits as an input of its own while it is at work. Read after its own strike it would send it back to what is
+    settled. What stands there beside another notice stays, for that one has to be told."""
+    engine, owner, wakes = talk
+    (row, ref), (other, _) = await _one(talk, here, turn), await _one(talk, here, turn)
+    change(owner, here, row, n=0, waits=False)
+    clock(6)
+    await teller()
+    assert end(engine, await begin(engine, wakes[-1], "turn_struck"))
+    async with turn(here) as vibe:  # noqa: F811
+        change(owner, here, row, n=0, waits=True)
+        if beside:
+            change(owner, here, other, n=0, waits=False)
+        since = len(wakes)
+        clock(12)
+        await teller()
+        assert len(wakes) == since + 1
+        assert (await vibe("send", "--done", ref, words="It was settled.")).startswith("Struck: ")
+        with engine.connect() as conn:
+            assert message_deliveries.words_of_his(conn, wakes[-1]["id"]) == ("waits" if beside else "back")
