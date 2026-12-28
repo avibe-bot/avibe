@@ -178,6 +178,15 @@ async def test_a_picture_without_a_name_goes_alone(app, tmp_path):
     assert app.seen == [(app.picture, app.place)] and (app.name != "telegram" or quoted == [{"message_id": 172}])
 
 
+async def test_a_number_of_ours_is_no_message_of_telegram(monkeypatch, tmp_path):
+    """An ordinary Session gets an answer to its message 50414, and sends a picture then: ``answers`` in its context is our number."""
+    (tmp_path / "plot.png").write_bytes(PNG)
+    client, seen = telegram(monkeypatch, lambda _: None)
+    context = MessageContext("A", "C", "telegram", None, None, {"answers": 50414, "message_number": 50415})
+    assert await client.upload_image_from_path(context, str(tmp_path / "plot.png")) and await client.upload_file_from_path(context, str(tmp_path / "plot.png"))
+    assert [kind for kind, _ in seen] == ["photo", "document"] and quoted == [None, None]
+
+
 @pytest.mark.parametrize("silent", [False, True])
 async def test_a_file_alone_that_did_not_get_there_was_not_sent(app, tmp_path, silent):
     (tmp_path / "notes.pdf").write_bytes(b"%PDF-1.4")
