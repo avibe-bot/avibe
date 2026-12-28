@@ -206,7 +206,8 @@ const ROW_LABEL = 'w-[74px] shrink-0 pt-0.5 text-[12px] text-muted';
 
 // A name a person or an Agent wrote can be any length: it breaks onto more lines, never cut or past the edge.
 const WRITTEN_NAME = 'min-w-0 [overflow-wrap:anywhere] font-mono text-[13px] font-semibold';
-const WRITTEN_CHIP = 'max-w-full whitespace-normal [overflow-wrap:anywhere] font-mono';
+const WRITTEN_TAG = 'max-w-full whitespace-normal [overflow-wrap:anywhere]';
+const WRITTEN_CHIP = `${WRITTEN_TAG} font-mono`;
 
 /** One labeled row of the approval's detail list. The label is our own short word, never a written name. */
 export const DetailRow: React.FC<{ label: string; children: React.ReactNode }> = ({ label, children }) => (
@@ -886,7 +887,7 @@ export const VaultApprovalCard: React.FC<{
           <DetailRow label={t('vaults.approval.description')}><span className="text-[13px] text-foreground">{card.description}</span></DetailRow>
         ) : null}
         {isDelete && card.tags?.length ? (
-          <DetailRow label={t('vaults.approval.tags')}>{card.tags.map((tag) => <Badge key={tag} variant="outline">{tag}</Badge>)}</DetailRow>
+          <DetailRow label={t('vaults.approval.tags')}>{card.tags.map((tag) => <Badge key={tag} variant="outline" className={WRITTEN_TAG}>{tag}</Badge>)}</DetailRow>
         ) : null}
         {totpTargetLabel ? (
           <DetailRow label={t('vaults.totp.approvalFieldLabel')}>
@@ -1003,7 +1004,7 @@ export const VaultApprovalCard: React.FC<{
               {sourceChips.map((chip) => {
                 const Icon = chip.icon;
                 return (
-                  <Badge key={chip.key} variant="outline" className={cn('gap-1', chip.mono && WRITTEN_CHIP)}>
+                  <Badge key={chip.key} variant="outline" className={cn('gap-1', chip.mono ? WRITTEN_CHIP : WRITTEN_TAG)}>
                     <Icon className="size-3 shrink-0 text-muted" />
                     {chip.label}
                   </Badge>

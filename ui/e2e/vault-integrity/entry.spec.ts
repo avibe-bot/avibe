@@ -159,12 +159,12 @@ test('non-owner standard signing remains on the ordinary API path', async ({ con
 const longName = 'ANALYTICS_PRODUCTION_REPORTING_DATABASE_CONNECTION_FOR_THE_NIGHTLY_WAREHOUSE_EXPORT_JOB';
 const longField = 'read_only_replica_connection_url_for_the_nightly_warehouse_export';
 const shortName = 'DEPLOY_LOGIN';
-const fieldsRequest = (members: { name: string; default_field: string; fields: string[] }[]) => {
+const fieldsRequest = (members: { name: string; default_field: string; fields: string[] }[], selector: 'env' | 'env_from' = 'env') => {
   const names = members.map((member) => member.name);
   return {
     ...access, secret_name: names.length === 1 ? names[0] : null,
     card: {
-      request_type: 'access', protection: 'protected', secret_names: names, protected_secret_names: names, source_selector: { env: names },
+      request_type: 'access', protection: 'protected', secret_names: names, protected_secret_names: names, source_selector: { [selector]: names },
       grant_options: [{
         grant_id: 'fixture-grant', member_snapshot: names, member_fields: members,
         unlock_material: names.map((name) => ({ name, envelope: { ciphertext: 'invalid', nonce: 'invalid', wrap_meta: '{}' } })),
@@ -176,6 +176,7 @@ const longMember = { name: longName, default_field: 'migrate_url', fields: ['mig
 for (const [label, current, shown] of [
   ['one secret', fieldsRequest([longMember]), [longName, longField]],
   ['several secrets', fieldsRequest([longMember, { name: shortName, default_field: 'password', fields: ['password', 'username'] }]), [longName, longField, shortName, 'username']],
+  ['every field of one secret', fieldsRequest([longMember], 'env_from'), [longName, `All fields · ${longName}`]],
   ['a key pair', { ...sign, card: { ...sign.card, secret_name: longName } }, [longName]],
   ['a TOTP field', {
     ...access, secret_name: longName, delivery: { field: 'totp' },
@@ -196,7 +197,7 @@ for (const [label, current, shown] of [
   // The painted boxes of every piece of text, so a label that leaves its own column is caught.
   const faults = await dialog.evaluate((element) => {
     const edge = element.getBoundingClientRect();
-    const boxes: { text: string; rect: DOMRect }[] = [];
+    const boxes: { node: Node; text: string; rect: DOMRect }[] = [];
     const found: string[] = [];
     const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
@@ -210,9 +211,9 @@ for (const [label, current, shown] of [
         for (const other of boxes) {
           const width = Math.min(rect.right, other.rect.right) - Math.max(rect.left, other.rect.left);
           const height = Math.min(rect.bottom, other.rect.bottom) - Math.max(rect.top, other.rect.top);
-          if (other.text !== text && width > 1 && height > 4) found.push(`overlap: ${other.text} / ${text}`);
+          if (other.node !== node && width > 1 && height > 4) found.push(`overlap: ${other.text} / ${text}`);
         }
-        boxes.push({ text, rect });
+        boxes.push({ node, text, rect });
       }
       if (getComputedStyle(parent).overflowX === 'hidden' && parent.scrollWidth > parent.clientWidth) found.push(`cut: ${text}`);
     }
