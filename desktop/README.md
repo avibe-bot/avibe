@@ -550,10 +550,18 @@ installer uses an isolated mutable prefix. This keeps an external npm global
 install from adding packages to the immutable Runtime and triggering a repair on
 the next launch. Build-machine Python console scripts are removed.
 
-**Login-shell limitation:** a user profile that prepends a new global CLI
+On macOS, once the bundled Runtime is ready, Desktop creates `~/.local/bin/vibe`
+if the user has no existing command. It uses the same `current-runtime.json`
+pointer as an explicit CLI take-over, so a new terminal runs the active version
+across updates. If the default zsh login PATH lacks `~/.local/bin`, Desktop
+appends a marked block to `~/.zprofile` to add the directory after existing
+entries. Open a new terminal to use it. Desktop leaves other shells, symlinked
+or unreadable profiles and ambiguous blocks alone. A later shell startup file
+can still override PATH.
+
+**Agent login-shell limitation:** a user profile that prepends a new global CLI
 directory or replaces PATH can override the bundled `vibe`. Profiles that
-preserve its precedence continue to use the private Runtime. Desktop does not
-modify user profiles or force shell startup options. If a profile overrides it,
+preserve its precedence continue to use the private Runtime. If a profile overrides it,
 put `$AVIBE_DESKTOP_RUNTIME_ROOT/bin` first after your PATH changes when that
 variable is set. Codex's caller-context `BASH_ENV` injection does not run in zsh
 and is not a fallback for this case.
@@ -797,8 +805,10 @@ byte-reproducible: use a new rc if immutable asset comparison fails.
 Choose **Uninstall Avibe…** from the first application menu before removing the
 application. Avibe asks for confirmation, gracefully stops a private Runtime
 that it owns, deletes the private Runtime and Avibe-managed backend installs
-under the operating system's application-data directory, and then quits. It
-never deletes `~/.avibe`, so projects, sessions, credentials, and settings
+under the operating system's application-data directory, and then quits. On
+macOS it removes the standalone `vibe` it created and its intact PATH block,
+preserving other profile contents and replacement launchers. A take-over uses
+its original backup for restoration. It never deletes `~/.avibe`, so projects, sessions, credentials, and settings
 remain available to a later installation. External backend installations are
 also untouched. After the confirmation completes, delete the macOS application
 or continue with the Windows system uninstaller.

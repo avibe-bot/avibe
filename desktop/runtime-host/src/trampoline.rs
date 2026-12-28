@@ -269,7 +269,7 @@ pub fn backup_root_for_install_root(install_root: &Path) -> Option<PathBuf> {
     Some(parent.join(LAUNCHER_BACKUPS_DIR_NAME))
 }
 
-fn pointer_write_lock() -> &'static Mutex<()> {
+pub(crate) fn pointer_write_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
 }
@@ -1280,7 +1280,7 @@ fn backup_and_install_windows_trampoline_core(
 
     // Exclusively publish complete `<dir>\vibe.cmd` atomically without
     // clobbering any sibling file or leaving a partial file on crash/power loss.
-    write_bytes_atomic_noclobber(&installed_trampoline_path, trampoline_body.as_bytes()).map_err(|err| {
+    write_bytes_atomic_noclobber(&installed_trampoline_path, trampoline_body.as_bytes(), None).map_err(|err| {
         if err.kind() == ErrorKind::AlreadyExists {
             TrampolineError::Collision
         } else {
@@ -1518,7 +1518,7 @@ pub fn restore_trampoline_from_backup_for_launcher(backup_dir: &Path, expected_l
                         if sha256_hex(&bytes) != expected {
                             return false;
                         }
-                        write_bytes_atomic_noclobber(&meta.original_path, &bytes).is_ok()
+                        write_bytes_atomic_noclobber(&meta.original_path, &bytes, None).is_ok()
                     }
                     Err(_) => false,
                 }
@@ -1582,13 +1582,34 @@ pub fn restore_trampoline_from_backup_for_launcher(backup_dir: &Path, expected_l
 /// disk, and publishes it to `dest` atomically ONLY IF `dest` does not exist
 /// (`persist_noclobber`). Never leaves a zero-byte or partial file at `dest`
 /// and never unlinks or clobbers a concurrently arrived file at `dest`.
-fn write_bytes_atomic_noclobber(dest: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+pub(crate) fn write_bytes_atomic_noclobber(dest: &Path, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
+    stage_bytes(dest, bytes, false, mode)?
+        .persist_noclobber(dest)
+        .map_err(|err| err.error)?;
+    Ok(())
+}
+
+fn stage_bytes(
+    dest: &Path,
+    bytes: &[u8],
+    append_newline: bool,
+    unix_mode: Option<u32>,
+) -> std::io::Result<NamedTempFile> {
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     let mut temp = NamedTempFile::new_in(parent)?;
     temp.write_all(bytes)?;
+    if append_newline {
+        temp.write_all(b"\n")?;
+    }
+    #[cfg(unix)]
+    if let Some(mode) = unix_mode {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file().set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = unix_mode;
     temp.as_file().sync_all()?;
-    temp.persist_noclobber(dest).map_err(|err| err.error)?;
-    Ok(())
+    Ok(temp)
 }
 
 #[cfg(windows)]
@@ -1646,6 +1667,12 @@ pub(crate) fn reconcile_trampolines_on_uninstall(install_root: &Path) {
     }
 
     let pointer_path = app_dir.join(CURRENT_RUNTIME_POINTER_FILE_NAME);
+    #[cfg(target_os = "macos")]
+    let _guard = pointer_write_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(target_os = "macos")]
+    crate::terminal::remove(&pointer_path);
     if let Ok(meta) = fs::symlink_metadata(&pointer_path) {
         if meta.is_file() && !meta.file_type().is_symlink() {
             let _ = fs::remove_file(&pointer_path);
@@ -1729,21 +1756,9 @@ pub fn atomic_write_bytes(
     append_newline: bool,
     unix_mode: Option<u32>,
 ) -> Result<(), std::io::Error> {
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    let mut temp = NamedTempFile::new_in(parent)?;
-    temp.write_all(bytes)?;
-    if append_newline {
-        temp.write_all(b"\n")?;
-    }
-    #[cfg(unix)]
-    if let Some(mode) = unix_mode {
-        use std::os::unix::fs::PermissionsExt;
-        temp.as_file().set_permissions(fs::Permissions::from_mode(mode))?;
-    }
-    #[cfg(not(unix))]
-    let _ = unix_mode;
-    temp.as_file().sync_all()?;
-    temp.persist(dest).map_err(|err| err.error)?;
+    stage_bytes(dest, bytes, append_newline, unix_mode)?
+        .persist(dest)
+        .map_err(|err| err.error)?;
     Ok(())
 }
 
@@ -2188,11 +2203,11 @@ printf '\n'
         let dest = root.path().join("vibe.exe");
 
         // Fresh destination receives complete bytes atomically.
-        write_bytes_atomic_noclobber(&dest, b"MZ-complete-payload").expect("publish to absent dest");
+        write_bytes_atomic_noclobber(&dest, b"MZ-complete-payload", None).expect("publish to absent dest");
         assert_eq!(fs::read(&dest).unwrap(), b"MZ-complete-payload");
 
         // Occupied destination fails with AlreadyExists and leaves existing bytes untouched.
-        let err = write_bytes_atomic_noclobber(&dest, b"MZ-must-not-clobber").unwrap_err();
+        let err = write_bytes_atomic_noclobber(&dest, b"MZ-must-not-clobber", None).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&dest).unwrap(), b"MZ-complete-payload");
     }
