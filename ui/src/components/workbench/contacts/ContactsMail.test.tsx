@@ -420,9 +420,9 @@ describe('「邮件」 in 通讯录', () => {
     drafts.getSessionDraft.mockResolvedValue({ text: 'half a thought' });
     drafts.setSessionDraft.mockResolvedValue({ ok: true });
     const strange = row('s', { box: 'strangers', reason: 'avibe', who: STRANGER });
-    state.pages['box=all'] = { threads: [row('a'), strange, row('gone', { partner: { bot: 'former', name: '前任', address: 'former@studio' } })], more: null };
+    state.pages['box=all'] = { threads: [row('a'), strange, row('w', { mine: true, delivery: { state: 'taken', reason: null, uncertain: false } }), row('gone', { partner: { bot: 'former', name: '前任', address: 'former@studio' } })], more: null };
     state.pages['box=junk'] = { threads: [row('j', { box: 'junk', reason: 'scam', who: BULK })], more: null };
-    for (const id of ['a', 's']) {
+    for (const id of ['a', 's', 'w']) {
       open('/contacts?view=mail');
       fireEvent.click(await threadRow(id));
       fireEvent.click(await screen.findByRole('button', { name: '和发布负责人聊这封' }));

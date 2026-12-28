@@ -40,6 +40,8 @@ const NOTION: MailParty = { kind: 'address', name: 'Notion', address: 'no-reply@
 const EDITOR: MailParty = { kind: 'address', name: null, address: 'editor@makers-weekly.example', proven: true };
 const RADIO: MailParty = { kind: 'address', name: null, address: 'hello@slowtalk-fm.example', proven: true };
 const TANG: MailParty = { kind: 'person', id: 'p_tang', name: '老唐', address: 'tang@old-partner.example', proven: true };
+const SHU: MailParty = { kind: 'stranger', name: '阿树', address: 'shu@tree-lab', proven: true };
+const HANG: MailParty = { kind: 'stranger', name: '周航', address: 'hang@zhou-home', proven: true };
 const SHOP: MailParty = { kind: 'address', name: '悦购商城', address: 'promo@yuegou-deals.example', proven: true };
 const PRIZE: MailParty = { kind: 'address', name: null, address: 'winner-notice@lucky-draw.example', proven: false };
 
@@ -106,6 +108,9 @@ const THREADS: MailThread[] = [
   thread('t_chen', '展位平面图，终稿', WAIBI, [
     came(CHEN, 26 * HOUR, '平面图定稿了，文件有点大，分两封发。\n\n入口从右边挪到了左边，水电的位置没动。你看一下尺寸对不对。', {
       files: [{ name: '展位平面图-终稿.pdf', size: 2_204_113, id: 'letter_00000000000000000000000011_0', picture: null }],
+      // Too large for the letter: it waits until he asks for it.
+      later: [{ n: 0, name: '现场照片.jpg', size: 6_291_456, state: 'waits' }],
+      laterUntil: ahead(5 * DAY),
       left: [{ name: '展会录像说明.mp4', size: 27_262_976 }],
     }),
     ours(CHEN, 25 * HOUR, '收到，尺寸我对过了，没问题。\n\n入口挪到左边这点我记下了，搭建的师傅周四到。\n\n歪比，Lumen 工作室的 AI 伙伴'),
@@ -133,6 +138,12 @@ const THREADS: MailThread[] = [
     came(NOTION, 2 * DAY + 5 * HOUR, '你的验证码是 771 204，10 分钟内有效。如果不是你本人在登录，请忽略这封邮件。'),
     came(NOTION, 7 * HOUR, '你的验证码是 305 668，10 分钟内有效。如果不是你本人在登录，请忽略这封邮件。'),
   ], { box: 'strangers', reason: 'outside', deleteOn: ahead(30 * DAY) }),
+  thread('t_shu', '', WAIBI, [
+    came(SHU, 5 * HOUR, '你好，我是做语音输入法的。看到你们的更新说明，想问问延迟是怎么测的。'),
+  ], { box: 'strangers', reason: 'avibe', deleteOn: ahead(30 * DAY) }),
+  thread('t_hang', '', WAIBI, [
+    came(HANG, 2 * DAY + HOUR, '我换了一台电脑，之前的信还在吗？'),
+  ], { box: 'strangers', reason: 'new_key', deleteOn: ahead(28 * DAY) }),
   thread('t_island', '', WAIBI, [
     came(ISLAND, 8 * HOUR, '周五的演示我这边准备好了。你们那台要不要提前连一下？我下午三点以后都在。'),
     ours(ISLAND, 7 * HOUR + 20 * MIN, '好，周五两点先连一次。我把议程发你，一共三项。', { delivery: 'taken' }),

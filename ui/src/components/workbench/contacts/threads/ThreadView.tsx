@@ -496,7 +496,7 @@ function OpenLetter({
         />
       ) : null}
       {/* What one does after reading a letter stands under it, and is about this one. */}
-      {!letter.mine && onTalk ? (
+      {!waits && onTalk ? (
         <div data-letter-talk="" className="flex">
           <Explained on={finePointer} hint={t('contacts.mail.thread.talkHint', { partner: thread.partner.name })}>
             <TalkButton partner={thread.partner.name} onTalk={() => onTalk(letter.id)} />
@@ -560,6 +560,10 @@ export function ThreadView({
   const strange = thread.box === 'strangers';
   const junk = thread.box === 'junk';
   const posing = thread.reason === 'outside_posing' || thread.reason === 'outside_unchecked';
+  // A warning stands under the subject: it uses a name he knows without proof, or its key is another than before.
+  const warned = posing || thread.reason === 'new_key';
+  // He knows the address, but its domain offers no proof: it lies with the strangers and is in Contacts all the same.
+  const waits = thread.reason === 'outside_waits';
   const outside = first.kind === 'address' || first.kind === 'person';
   const last = thread.letters.length - 1;
   // Of a long thread the middle is one line: the first, that line, the two before the newest, the newest.
@@ -571,20 +575,17 @@ export function ThreadView({
   const oursIn = thread.letters.some((letter) => letter.mine);
   // He added the person from this head: the button says so in its place, and nothing moves under the finger.
   const [addedHere, setAddedHere] = useState<string | null>(null);
-  const headAdds = strange && !posing && thread.reason !== 'outside_waits' && thread.addable !== false && Boolean(onAddPerson);
+  const headAdds = strange && !posing && !waits && thread.addable !== false && Boolean(onAddPerson);
   const headAdded = addedHere === thread.id;
 
   const status: string[] = [];
-  // Why it lies here is not always that he is not in Contacts. Where it is something else, today's whole sentence says it.
-  const nobody = thread.addable === false;
-  if (strange && !posing) {
-    status.push(
-      thread.reason === 'outside_waits' ? t('contacts.mailFriends.strangers.outside.facts.waits', { partner })
-      : thread.reason === 'new_key' ? t('contacts.mailFriends.strangers.facts.new_key', { partner })
-      : nobody ? t('contacts.mailFriends.strangers.outside.facts.nobody', { partner })
-      : oursIn ? t('contacts.mail.thread.notInContacts')
-      : t('contacts.mail.thread.notWoken', { partner }),
-    );
+  // What is said of a stranger is true of this one: an ordinary address is not in Contacts, another Avibe is no
+  // friend yet, and one that waits for proof is in Contacts and says why it lies here.
+  if (strange && !warned) {
+    if (waits) status.push(t('contacts.mailFriends.strangers.outside.facts.waits', { partner }));
+    else if (thread.addable === false) status.push(t('contacts.mailFriends.strangers.outside.facts.nobody', { partner }));
+    else if (outside) status.push(oursIn ? t('contacts.mail.thread.notInContacts') : t('contacts.mail.thread.notWoken', { partner }));
+    else status.push(oursIn ? t('contacts.mail.thread.notFriend') : t('contacts.mail.thread.notFriendNotWoken', { partner }));
   }
   if (junk && thread.reason) status.push(t(senderReasonKey(thread.reason), { name: thread.reason === 'no_name' ? thread.partner.name.split('@')[0] : first.address, domain: first.address.split('@').pop() ?? '' }));
   if (thread.deleteOn && !(strange && oursIn)) status.push(t('contacts.mail.thread.deletedOn', { day: dayOf(thread.deleteOn, now, t) }));
@@ -676,15 +677,17 @@ export function ThreadView({
           <h2 data-thread-subject="" className="break-words text-xl font-semibold leading-snug text-foreground">
             <bdi>{subject || t('contacts.mail.thread.between', { people: nameList(people.map(partyName), language), partner })}</bdi>
           </h2>
-          {posing ? (
-            <p data-thread-status="posing" className="flex items-start gap-2 text-xs leading-relaxed text-gold-ink">
+          {warned ? (
+            <p data-thread-status={posing ? 'posing' : 'new_key'} className="flex items-start gap-2 text-xs leading-relaxed text-gold-ink">
               <TriangleAlert aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
               <span>
-                {t(thread.reason === 'outside_unchecked' ? 'contacts.mailFriends.strangers.outside.facts.unchecked' : 'contacts.mailFriends.strangers.outside.facts.posing', {
-                  name: first.known ?? '',
-                  domain: first.address.split('@').pop() ?? '',
-                  partner,
-                })}
+                {posing
+                  ? t(thread.reason === 'outside_unchecked' ? 'contacts.mailFriends.strangers.outside.facts.unchecked' : 'contacts.mailFriends.strangers.outside.facts.posing', {
+                      name: first.known ?? '',
+                      domain: first.address.split('@').pop() ?? '',
+                      partner,
+                    })
+                  : t('contacts.mailFriends.strangers.facts.new_key', { partner })}
               </span>
             </p>
           ) : null}

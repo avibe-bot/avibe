@@ -742,7 +742,7 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     fireEvent.click(document.querySelector('[data-thread="st_2"]')!);
     const paper = () => document.querySelector('[data-thread-open]')?.textContent ?? '';
     await waitFor(() => expect(paper()).toContain('body of st_2'));
-    expect(screen.getByText(/^不在通讯录里，没有叫醒发布负责人.*自动删除$/)).toBeTruthy();
+    expect(screen.getByText(/^还不是好友，没有叫醒发布负责人.*自动删除$/)).toBeTruthy();
     expect(screen.getByTestId('location-spy').dataset.path).toBe('/contacts?view=mail&tab=strangers&open=st_2');
     expect(screen.queryByText(/交给/)).toBeNull();
 

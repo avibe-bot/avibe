@@ -10998,6 +10998,8 @@
       "thread": {
         "notWoken": "不在通讯录里，没有叫醒{{partner}}",
         "notInContacts": "不在通讯录里",
+        "notFriendNotWoken": "还不是好友，没有叫醒{{partner}}",
+        "notFriend": "还不是好友",
         "statusJoin": "{{first}} · {{second}}",
         "between": "{{people}} · {{partner}}",
         "deletedOn": "{{day}}自动删除",

@@ -10998,6 +10998,8 @@
       "thread": {
         "notWoken": "Not in Contacts, so {{partner}} was not woken",
         "notInContacts": "Not in Contacts",
+        "notFriendNotWoken": "Not a friend yet, so {{partner}} was not woken",
+        "notFriend": "Not a friend yet",
         "statusJoin": "{{first}} · {{second}}",
         "between": "{{people}} · {{partner}}",
         "deletedOn": "Deleted by itself on {{day}}",
