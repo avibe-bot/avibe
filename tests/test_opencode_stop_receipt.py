@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from config.v2_sessions import ActivePollInfo
 from core.native_dispatch_phase import mark_prewrite_user_stop
 from core.processing_indicator import STOPPED_REACTION_EMOJI, ProcessingIndicatorService
+from core.services.agent_steering import ActiveSteerTarget
 from modules.agents.base import AgentRequest
 from modules.agents.opencode.agent import OpenCodeAgent
 from modules.agents.opencode.poll_loop import OpenCodePollLoop
@@ -334,7 +335,7 @@ def _process_message_request():
             user_id="u",
             channel_id="c",
             platform="slack",
-            platform_specific={"agent_session_id": "ses_test"},
+            platform_specific={"agent_session_id": "ses_test", "turn_token": "turn-test"},
         ),
         message="hello",
         user_message="hello",
@@ -381,7 +382,10 @@ class OpenCodeProcessMessageStopReceiptTests(unittest.IsolatedAsyncioTestCase):
                 message = asyncio.create_task(agent.handle_message(request))
                 await asyncio.wait_for(agent._poll_loop.entered.wait(), timeout=5)
                 owner = agent._active_requests["base"]
-                target = SimpleNamespace(agent_request=request)
+                target = ActiveSteerTarget(
+                    runtime_key="base", logical_turn_id="turn-test",
+                    context=request.context, agent_request=request, agent=agent,
+                )
                 identity = agent.steering_native_turn_id(target)
                 self.assertIsNotNone(identity)
                 for _ in range(2):

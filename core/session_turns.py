@@ -13263,7 +13263,7 @@ class SessionTurnManager:
 
         def _query() -> set[str]:
             if not self._durable_schema_available():
-                return set()
+                raise RuntimeError("OpenCode inbox attempt inventory is unavailable")
             attempt_ids: set[str] = set()
             with self._sqlite_engine().connect() as conn:
                 turn_row = delivery_store.get_turn(conn, turn_id)
@@ -13289,14 +13289,16 @@ class SessionTurnManager:
             for (raw_history,) in rows:
                 try:
                     parsed = json.loads(raw_history) if isinstance(raw_history, str) and raw_history else {}
-                except ValueError:
-                    parsed = {}
-                events = parsed.get("events") if isinstance(parsed, dict) else None
+                except ValueError as exc:
+                    raise ValueError("Unreadable OpenCode steer attempt history") from exc
+                if not isinstance(parsed, dict):
+                    raise ValueError("Unreadable OpenCode steer attempt history")
+                events = parsed.get("events", [])
                 if not isinstance(events, list):
-                    continue
+                    raise ValueError("Unreadable OpenCode steer attempt events")
                 for event in events:
                     if not isinstance(event, dict):
-                        continue
+                        raise ValueError("Unreadable OpenCode steer attempt event")
                     if (
                         str(event.get("kind") or "") == "steer"
                         and str(event.get("outcome") or "") == "accepted"
@@ -13666,6 +13668,8 @@ class SessionTurnManager:
                 "poll_owner": list(poll.get("poll_owner") or ()),
                 "base_session_id": str(poll.get("base_session_id") or ""),
                 "working_path": str(poll.get("working_path") or ""),
+                "native_protocol": str(poll.get("native_protocol") or ""),
+                "caller_context_path": str(poll.get("caller_context_path") or ""),
             }
             manual_required = streak >= RESTART_RESUME_LIMIT
             retirement = {
@@ -14153,6 +14157,9 @@ class SessionTurnManager:
                 else SETTLED_BY_NO_TERMINAL_RESULT
             ),
             evidence_kind="restart_resume_owner_retired",
+            # A checkpoint can be persisted before native start acceptance.
+            # Exact retirement proof permits retiring an unresolved start too.
+            abandon_unaccepted_start=True,
             evidence={
                 "backend": "opencode",
                 "reason": "restored_owner_identity_refused",

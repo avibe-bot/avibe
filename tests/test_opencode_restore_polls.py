@@ -137,6 +137,17 @@ def _build_agent(active_polls: dict[str, ActivePollInfo], *, language: str = "en
             active_polls.pop(session_id, None)
             removed.append(session_id)
 
+        def remove_active_poll_if_owner(self, session_id, expected_owner):
+            from storage.sessions_service import normalize_poll_owner
+
+            current = active_polls.get(session_id)
+            if current is None:
+                return True
+            if normalize_poll_owner(current) != normalize_poll_owner(expected_owner):
+                return False
+            self.remove_active_poll(session_id)
+            return True
+
     class _Controller:
         def __init__(self):
             from core.processing_indicator import ProcessingIndicatorService

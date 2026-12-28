@@ -345,6 +345,42 @@ def unbind_session(
     return True
 
 
+def unbind_retired_owner(
+    opencode_session_id: str,
+    generation_id: str,
+    *,
+    path: str | Path | None = None,
+) -> None:
+    """Remove a fenced owner without the previous controller's binding token.
+
+    A different generation's binding is already evidence of absence of this
+    owner. Unreadable files must raise so retirement retains its retry anchor.
+    """
+    if not opencode_session_id or not generation_id:
+        raise ValueError("Incomplete OpenCode caller binding owner")
+    path = Path(path) if path is not None else binding_path()
+    with _binding_lock(path):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        if not isinstance(data, dict) or not isinstance(data.get("sessions"), dict):
+            raise ValueError("Unreadable OpenCode caller bindings")
+        sessions = data["sessions"]
+        if opencode_session_id not in sessions:
+            return
+        entry = sessions[opencode_session_id]
+        if not isinstance(entry, dict):
+            raise ValueError("Unreadable OpenCode caller binding")
+        recorded_generation = entry.get("generation_id")
+        if recorded_generation is not None and not isinstance(recorded_generation, str):
+            raise ValueError("Unreadable OpenCode caller binding generation")
+        if recorded_generation and recorded_generation != generation_id:
+            return
+        del sessions[opencode_session_id]
+        _write_bindings(path, data)
+
+
 def refresh_session(
     opencode_session_id: str,
     *,

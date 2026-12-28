@@ -956,6 +956,7 @@ def test_passive_confirmation_uses_the_production_sessions_facade(
 
     agent = OpenCodeAgent.__new__(OpenCodeAgent)
     agent.sessions = facade
+    agent._poll_loop = SimpleNamespace(remove_restored_ack=AsyncMock())
     agent._active_requests = {}
     agent._steering_states = {}
     agent._ensure_adopted = AsyncMock()

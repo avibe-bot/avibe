@@ -166,6 +166,7 @@ def _build_restore_harness(
     session_turns=None,
 ):
     removed: list[str] = []
+    cas_deleted: list[str] = []
     markers: dict[tuple[str, str, str, str], Any] = {}
     restore_running_calls: list[str] = []
     fail_turn_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
@@ -227,6 +228,7 @@ def _build_restore_harness(
             if normalize_poll_owner(current) != normalized_expected:
                 return False
             polls.pop(sid, None)
+            cas_deleted.append(sid)
             return True
 
         def get_agent_session_runtime_marker(self, sid, *, backend, native_session_id, key):
@@ -312,6 +314,7 @@ def _build_restore_harness(
         sessions=sessions,
         runtime=runtime,
         removed=removed,
+        cas_deleted=cas_deleted,
         markers=markers,
         restore_running_calls=restore_running_calls,
         fail_turn_calls=fail_turn_calls,
@@ -1553,13 +1556,13 @@ async def test_dead_or_cross_version_restore_cancels_own_inbox_and_fails_turn(
             assert await h.agent.restore_active_polls() == 0
             assert set(deleted) == {"inb_start", "inb_acc", "inb_pend"}
             assert [item["id"] for item in inbox] == ["inb_other"]
-            assert h.removed == [oc_sid]
+            assert h.cas_deleted == [oc_sid]
             assert h.results_emitted == []
     else:
         server = _FakeV1Server("ocg_replacement", [], {"type": "idle"})
         h = _build_restore_harness({oc_sid: poll}, server, monkeypatch, session_turns=turns)
         assert await h.agent.restore_active_polls() == 0
-        assert h.removed == [oc_sid]
+        assert h.cas_deleted == [oc_sid]
         assert h.results_emitted == []
 
     assert len(interrupted_notices) == 1
@@ -1620,7 +1623,7 @@ async def test_dead_v2_inbox_delete_failure_blocks_turn_until_retry_succeeds(man
 
         assert await h.agent.restore_active_polls() == 0
         assert delete_attempts[0] == 1
-        assert h.removed == []
+        assert h.cas_deleted == []
         assert oc_sid in h.agent._polls_awaiting_restore
         assert notices == []
         assert len(inbox) == 1
@@ -1630,7 +1633,7 @@ async def test_dead_v2_inbox_delete_failure_blocks_turn_until_retry_succeeds(man
         assert await h.agent.restore_active_polls() == 0
         assert delete_attempts[0] == 2
         assert inbox == []
-        assert h.removed == [oc_sid]
+        assert h.cas_deleted == [oc_sid]
         assert len(notices) == 1
         with engine.connect() as conn:
             assert delivery_store.get_turn(conn, turn_id)["state"] == "terminal"
@@ -1680,7 +1683,7 @@ async def test_dead_restore_skips_interruption_notice_for_already_terminal_turn(
         poll.processing_indicator["opencode_protocol"] = PROTOCOL_V2
         h = _build_restore_harness({oc_sid: poll}, client, monkeypatch, session_turns=turns)
         assert await h.agent.restore_active_polls() == 0
-        assert h.removed == [oc_sid]
+        assert h.cas_deleted == [oc_sid]
         assert notices == []
         assert delete_calls == []
 
@@ -1706,7 +1709,7 @@ async def test_dead_v2_poll_persists_v2_touched_before_cleanup_and_blocks_later_
     async with _loopback_v2_client(routes, generation_id="ocg_v2_new") as client:
         h_v2 = _build_restore_harness({oc_sid: poll_v2}, client, monkeypatch)
         assert await h_v2.agent.restore_active_polls() == 0
-        assert h_v2.removed == [oc_sid]
+        assert h_v2.cas_deleted == [oc_sid]
         assert is_session_v2_touched(h_v2.sessions, "ses_wb", oc_sid) is True
 
         poll_later = _make_poll(
@@ -1759,7 +1762,7 @@ async def test_dead_restore_offline_im_notice_delivers_on_transport_ready(manage
         poll.processing_indicator["opencode_protocol"] = PROTOCOL_V2
         h = _build_restore_harness({oc_sid: poll}, client, monkeypatch, session_turns=turns)
         assert await h.agent.restore_active_polls() == 0
-        assert h.removed == [oc_sid]
+        assert h.cas_deleted == [oc_sid]
         assert delivered == []
 
         transport_ready["slack"] = True
@@ -2796,7 +2799,7 @@ def test_restore_nonblocking_under_sqlite_write_contention_and_preserves_poll_on
             assert restored == 0
             assert len(tick_ms) == 1
             assert tick_ms[0] < 200.0, f"controller loop stalled for {tick_ms[0]:.1f}ms under SQLite contention"
-            assert h.removed == ["oc_contend"]
+            assert h.cas_deleted == ["oc_contend"]
 
             with engine.connect() as conn:
                 final_turn = delivery_store.get_turn(conn, turn_id)
@@ -2845,16 +2848,17 @@ def test_dead_restore_remove_active_poll_runs_off_event_loop_and_lands_on_cancel
             remove_threads: list[threading.Thread] = []
             delete_started = threading.Event()
             delete_finished = threading.Event()
-            orig_remove = h.sessions.remove_active_poll
+            orig_remove = h.sessions.remove_active_poll_if_owner
 
-            def _slow_remove(sid: str) -> None:
+            def _slow_remove(sid: str, expected_owner) -> bool:
                 remove_threads.append(threading.current_thread())
                 delete_started.set()
                 time.sleep(0.15)
-                orig_remove(sid)
+                result = orig_remove(sid, expected_owner)
                 delete_finished.set()
+                return result
 
-            h.sessions.remove_active_poll = _slow_remove  # type: ignore[method-assign]
+            h.sessions.remove_active_poll_if_owner = _slow_remove  # type: ignore[method-assign]
 
             ticks = 0
 
@@ -2872,10 +2876,19 @@ def test_dead_restore_remove_active_poll_runs_off_event_loop_and_lands_on_cancel
             assert len(remove_threads) == 1
             assert remove_threads[0] is not main_thread
             assert ticks == 5
-            assert h.removed == ["oc_del"]
+            assert h.cas_deleted == ["oc_del"]
 
             delete_started.clear()
             delete_finished.clear()
+            original_bare_remove = h.sessions.remove_active_poll
+
+            def slow_bare_remove(sid):
+                delete_started.set()
+                time.sleep(0.15)
+                original_bare_remove(sid)
+                delete_finished.set()
+
+            h.sessions.remove_active_poll = slow_bare_remove
             polls["oc_del_cancel"] = poll
             cancel_task = asyncio.create_task(h.agent._remove_active_poll_off_loop("oc_del_cancel"))
             for _ in range(50):
@@ -2958,12 +2971,12 @@ def test_restore_contains_transient_sqlite_errors_per_poll_and_processes_remaini
 
             assert await h.agent.restore_active_polls() == 0
             assert oc_sid_a in h.agent._polls_awaiting_restore
-            assert oc_sid_a not in h.removed
-            assert oc_sid_b in h.removed
+            assert oc_sid_a not in h.cas_deleted
+            assert oc_sid_b in h.cas_deleted
             assert len(h.failures_emitted) == 1
 
             assert await h.agent.restore_active_polls() == 0
-            assert oc_sid_a in h.removed
+            assert oc_sid_a in h.cas_deleted
             assert len(notices) == 1
 
     asyncio.run(_run())
@@ -2994,19 +3007,19 @@ def test_terminal_delete_failure_retries_only_cleanup(monkeypatch, successor):
             h = _build_restore_harness(polls, client, monkeypatch)
             release = AsyncMock(wraps=h.agent._release_binding)
             h.agent._release_binding = release
-            remove = h.sessions.remove_active_poll
+            remove = h.sessions.remove_active_poll_if_owner
             failed = False
 
-            def flaky_delete(sid):
+            def flaky_delete(sid, expected_owner):
                 nonlocal failed
                 if sid == "oc_first" and not failed:
                     failed = True
                     raise sqlite3.OperationalError("database is locked")
-                remove(sid)
+                return remove(sid, expected_owner)
 
-            h.sessions.remove_active_poll = flaky_delete
+            h.sessions.remove_active_poll_if_owner = flaky_delete
             await h.agent.restore_active_polls()
-            assert h.removed == ["oc_second"]
+            assert h.cas_deleted == ["oc_second"]
             assert "oc_first" in h.agent._polls_awaiting_restore
             assert release.await_count == 2
             if successor:
@@ -3023,7 +3036,7 @@ def test_terminal_delete_failure_retries_only_cleanup(monkeypatch, successor):
 
                 h.sessions.get_active_poll = replace_on_recheck
             await h.agent.restore_active_polls()
-            assert h.removed == (["oc_second"] if successor else ["oc_second", "oc_first"])
+            assert h.cas_deleted == (["oc_second"] if successor else ["oc_second", "oc_first"])
             if successor:
                 assert polls["oc_first"].processing_indicator["opencode_generation_id"] == "ocg_new"
             assert release.await_count == 2
@@ -3342,3 +3355,126 @@ def test_v2_tool_name_flows_through_live_restored_poll_and_question_guard(
             ) is True
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("accepted_start", [True, False], ids=["accepted", "unresolved-start"])
+async def test_retired_idle_v2_owner_cannot_execute_queued_attempts_in_successor(
+    managers, monkeypatch, tmp_path, accepted_start,
+):
+    """MESSAGE-DELIVERY-354: native idle does not prove an empty V2 inbox."""
+    from config.v2_sessions import SessionsStore
+    from modules.sessions_facade import SessionsFacade
+
+    turns, _, engine, _, _ = managers
+    sid, turn_id, native_id = "ses_fsm", "turn-retirement-inbox", "oc-retirement-inbox"
+    generation_id = "generation-observed"
+    steer_id = "atm_" + "cd" * 16
+    with engine.begin() as conn:
+        _set_opencode_session(conn, sid)
+        _claim_start(conn, turns, sid, turn_id, "del-old", "old request")
+        claimed = delivery_store.get_turn(conn, turn_id)
+        start_id = str(claimed["start_attempt_id"])
+        if accepted_start:
+            assert delivery_store.bind_native_start(
+                conn, turn_id, expected_version=int(claimed["version"]),
+                runtime_key=native_id, runtime_turn_id=f"opencode:{native_id}:generation-expected",
+                native_turn_id=f"opencode:{native_id}:generation-expected",
+            )
+            delivery_store.materialize_start_acceptance(conn, turn_id=turn_id, evidence={"kind": "native_start"})
+            _insert_steer(
+                conn, sid, turn_id, "del-old-steer", "old steer", attempt_id=steer_id,
+                native_turn=f"opencode:{native_id}:{generation_id}", state="steering",
+            )
+        delivery_store.insert_delivery(
+            conn, delivery_id="del-next", session_id=sid, priority="p3", state="queued",
+            snapshot=_human_message(sid, "new request", None), dispatch_text="new request",
+        )
+    SQLiteTurnResumeCheckpointStore(engine).upsert({
+        "turn_id": turn_id, "session_id": sid, "backend": "opencode",
+        "native_session_id": native_id, "native_generation_id": "generation-expected",
+        "native_turn_id": f"opencode:{native_id}:generation-expected", "effects": [],
+        "native_protocol": PROTOCOL_V2,
+    })
+    poll = _make_poll(
+        opencode_session_id=native_id, base_session_id=sid, generation_id=generation_id,
+        attempt_id=start_id, logical_turn_id=turn_id,
+    )
+    poll.processing_indicator["opencode_protocol"] = PROTOCOL_V2
+    inbox = [
+        {"id": "inb-start", "payload": {"metadata": {"avibeAttempt": start_id}}},
+    ]
+    if accepted_start:
+        inbox.append({"id": "inb-steer", "payload": {"metadata": {"avibeAttempt": steer_id}}})
+    initial_inbox_ids = [item["id"] for item in inbox]
+    events = []
+    executions = []
+    dispatched = asyncio.Event()
+
+    async def list_inbox(_request):
+        events.append(("list", [item["id"] for item in inbox]))
+        return web.json_response({"data": inbox})
+
+    async def delete_inbox(request):
+        iid = request.match_info["inbox_id"]
+        events.append(("cancel", iid))
+        inbox[:] = [item for item in inbox if item["id"] != iid]
+        return web.Response(status=204)
+
+    async def prompt(request):
+        body = await request.json()
+        # The shared native inbox is drained when the next prompt wakes the
+        # session, including any old attempts the controller failed to cancel.
+        executions.extend(item["payload"]["metadata"]["avibeAttempt"] for item in inbox)
+        inbox.clear()
+        executions.append(body["text"])
+        events.append(("prompt", body["text"]))
+        dispatched.set()
+        return web.Response(status=202)
+
+    routes = _idle_routes(native_id, [], inbox_handler=list_inbox)
+    routes.extend([
+        ("DELETE", f"/api/session/{native_id}/inbox/{{inbox_id}}", delete_inbox),
+        ("POST", f"/api/session/{native_id}/prompt", prompt),
+    ])
+    store = SessionsStore(tmp_path / "retirement-sessions.json")
+    try:
+        store.add_active_poll(poll)
+        async with _loopback_v2_client(routes, generation_id=generation_id) as client:
+            client.ensure_plugin_ready = AsyncMock()
+            client._prepare_turn_controls = AsyncMock()
+            h = _build_restore_harness({}, client, monkeypatch, session_turns=turns)
+            h.agent.sessions = SessionsFacade(store)
+            client.active_run_sessions.add(native_id)
+            turns.controller.agent_service.agents["opencode"] = h.agent
+            turns._report_interrupted_turn = AsyncMock()
+            turns.RESTART_OWNER_PASSIVE_DELAYS = (0.001,)
+            turns._restart_retirement_foreign_records = lambda: []
+            gate = turns._gate_opencode_restart_poll({
+                "logical_turn_id": turn_id, "native_session_id": native_id,
+                "generation_id": generation_id, "base_session_id": sid,
+                "working_path": poll.working_path, "poll_owner": h.agent._poll_owner(poll),
+                "start_attempt_id": start_id, "native_protocol": PROTOCOL_V2,
+            })
+            assert gate["action"] == "fenced"
+
+            async def run_successor(_sid, context, text, **kwargs):
+                assert kwargs["logical_turn_id"] != turn_id
+                await client.prompt_async(
+                    native_id, poll.working_path, text,
+                    attempt_id=context.platform_specific.get("delivery_start_attempt_id"),
+                )
+
+            turns._run = run_successor
+            await asyncio.wait_for(turns._run_restart_retirement(turn_id), timeout=5)
+            await asyncio.wait_for(dispatched.wait(), timeout=5)
+            assert executions == ["new request"]
+            assert events[0] == ("list", initial_inbox_ids)
+            end = 1 + len(initial_inbox_ids)
+            assert set(events[1:end]) == {("cancel", iid) for iid in initial_inbox_ids}
+            assert events[end:] == [("list", []), ("prompt", "new request")]
+            assert store.get_active_poll(native_id) is None
+            with engine.connect() as conn:
+                assert delivery_store.get_turn(conn, turn_id)["state"] == "terminal"
+                assert delivery_store.get_delivery(conn, "del-next")["turn_id"] != turn_id
+    finally:
+        store.close()

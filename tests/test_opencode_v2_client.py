@@ -1106,12 +1106,13 @@ console.log(JSON.stringify({{
     assert res["child_of_active"] == {"blocked": False, "env": {"AVIBE_SESSION_ID": "ses_parent_active"}}
 
 
-def test_steering_and_reconcile_pass_turn_boundary_and_check_inbox():
+def test_steering_and_reconcile_pass_turn_boundary_and_check_inbox(tmp_path):
     """Contract: steer_active_turn and reconcile_steer_attempt bound V2 list_messages reads to the active turn boundary and check V2 inbox before unbounded scans.
     Regression: Calling server.list_messages without stop_at_ids hit the 50-page cap on >10k-row V2 sessions.
     Gap: Existing steering tests used small histories where unbounded list_messages never hit the page cap.
     """
-    from core.services.agent_steering import SteerOutcome, SteerRequest
+    from config.v2_sessions import SessionsStore
+    from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
     from modules.agents.opencode.agent import OpenCodeAgent, _OpenCodeSteerState
 
     observed_stop_ids: list[set[str] | None] = []
@@ -1119,6 +1120,7 @@ def test_steering_and_reconcile_pass_turn_boundary_and_check_inbox():
 
     class _BoundedV2Server:
         protocol = PROTOCOL_V2
+        generation_id = "generation-bounded"
 
         def __init__(self, *, inbox_hit: str | None = None):
             self.inbox_hit = inbox_hit
@@ -1145,7 +1147,10 @@ def test_steering_and_reconcile_pass_turn_boundary_and_check_inbox():
             "oc_1": _make_wb_poll(baseline_message_ids=["msg_stored"]),
             "oc_other": _make_wb_poll("oc_other", baseline_message_ids=["msg_other"]),
         }
-        store = SimpleNamespace(get_active_poll=polls.get, get_all_active_polls=Mock(return_value=polls))
+        store = SessionsStore(tmp_path / "bounded-sessions.json")
+        for poll in polls.values():
+            store.add_active_poll(poll)
+        store.get_all_active_polls = Mock(wraps=store.get_all_active_polls)
         agent.sessions = SessionsFacade(store)
         agent._user_stopped_sessions = set()
         agent._settling_request_tasks = set()
@@ -1175,14 +1180,14 @@ def test_steering_and_reconcile_pass_turn_boundary_and_check_inbox():
             agent._runtime = SimpleNamespace(current=lambda: server)
             agent.render_input = lambda text, _meta=None: text
 
-            target = SimpleNamespace(
-                base_session_id="ses_1",
-                agent_request=SimpleNamespace(base_session_id="ses_1"),
+            target = ActiveSteerTarget(
+                runtime_key="ses_1", logical_turn_id="turn_1", context=None,
+                agent_request=None, agent=agent,
             )
             req = SteerRequest(
                 target_session_id="ses_1",
                 expected_logical_turn_id="turn_1",
-                expected_native_turn_id=state.native_turn_id,
+                expected_native_turn_id="opencode:oc_1:generation-bounded",
                 text="keep going",
                 attempt_id="atm_1234567890abcdef1234567890abcdef",
             )
@@ -1212,6 +1217,7 @@ def test_steering_and_reconcile_pass_turn_boundary_and_check_inbox():
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
+            store.close()
 
     asyncio.run(_run())
 
