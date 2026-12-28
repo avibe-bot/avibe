@@ -108,6 +108,7 @@ from vibe.model_hub_runtime.installer import (
 )
 from vibe.model_hub_runtime.config import image_prefix
 from vibe.model_hub_runtime.state import (
+    EngineCredentialDamagedError,
     EngineCredentialHelperUnavailableError,
     EngineStateError,
     EngineStateStore,
@@ -2552,6 +2553,17 @@ class CLIProxyEngineAdapter:
                 await self._restart_lost_engine()
                 await run_owned_in_thread(self._sync_sources_transaction, tuple(bindings))
 
+    def unreadable_credentials(self) -> frozenset[str]:
+        return self.state_store.unreadable
+
+    @engine_operation
+    async def restore_readable_credentials(self) -> bool:
+        """Try the left-out credentials again; True when the engine needs its config applied anew."""
+        refs, still = self.state_store.unreadable, set()
+        await run_owned_in_thread(self.state_store.read_api_keys, sorted(refs), left_out=still)
+        async with self._routing_lock:  # Not while reading: custody may hang, and requests take this lock.
+            return refs == self.state_store.unreadable != still and not await run_owned_in_thread(self.supervisor.mark_unreadable_while_stopped, frozenset(still))
+
     def _sync_sources_transaction(self, bindings: Sequence[SourceBinding]) -> None:
         try:
             previous = self.state_store.list_sources()
@@ -4295,6 +4307,9 @@ class CLIProxyEngineAdapter:
                         os_errno=local_os_errno(exc),
                     )
                 )
+            if source.credential_ref in self.state_store.unreadable:
+                # The engine runs without this Source and would answer that it offers no such model.
+                raise EngineCredentialDamagedError("credential_unreadable", "credential is unavailable")
             if getattr(request, "protocol", None) == "openai_images":
                 metadata = await run_owned_in_thread(self.state_store.credential_metadata, source.credential_ref)
                 if metadata["kind"] == "api_key":

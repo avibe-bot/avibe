@@ -269,7 +269,7 @@ def test_mixed_health_never_mislabels_slack(custody):
     (b'not a system credential envelope', 'invalid_domain'),
     (b'master key not found: The system cannot find the file specified. (os error 2)', 'envelope_missing'),
     (b'failed to stat master key: No such file or directory (os error 2)', 'envelope_missing'),
-    (b'master key has invalid length', 'corrupt_envelope'),
+    (b'master key has invalid length', 'master_key_damaged'),
     (b'master key not found: Permission denied (os error 13)', 'avault_unavailable'),
     (b'unexpected diagnostic', 'avault_unavailable'),
 ])

@@ -9345,6 +9345,8 @@ def test_slow_source_prelude_is_bounded_without_blocking_other_routes(
                 return None
 
         class Store:
+            unreadable: frozenset[str] = frozenset()
+
             def __init__(self, sources: tuple[SourceRecord, ...]) -> None:
                 self.sources = {source.source_id: source for source in sources}
 
