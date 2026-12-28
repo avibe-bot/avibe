@@ -96,7 +96,7 @@ def _numbered(store, config, bot, name, label, answer):
 _ORDINARY_WAIT = 25.0
 
 
-def _topic(store, sid, args) -> tuple[str | None, str | None]:
+def _topic(store, sid, begun) -> tuple[str | None, str | None]:
     """The topic where its user spoke last in the Turn that writes, so where he waits: should he be asked, the card stands there.
     And the same as the partner reads it. Looked up here, while it is known who calls."""
     from storage import rooms
@@ -104,7 +104,7 @@ def _topic(store, sid, args) -> tuple[str | None, str | None]:
 
     reader = resolve_resource_access_context()
     with store._connection(history=True) as conn:
-        topic = rooms.card_topic_unnamed(conn, reader, sid, getattr(args, "begun", None))
+        topic = rooms.card_topic_unnamed(conn, reader, sid, begun)
         return topic, rooms.card_stands_in(conn, reader, sid, topic)
 
 
@@ -208,6 +208,7 @@ def _execute(
     exchange: Any = None,
     defer_remote: bool = False,
     send_executor: Any = None,
+    begun: str | None = None,
 ):
     verb = args.mail_command
     if verb in ("propose", "retract"):
@@ -218,7 +219,7 @@ def _execute(
             config, bot = _admitted(store, session_id)
             name, label, answer = mail_box.parse(args.address)
             if "." in label:
-                deliver = functools.partial(_send_ordinary, exchange, store, config, session_id, f"{name}@{label}", answer, args, _topic(store, session_id, args))
+                deliver = functools.partial(_send_ordinary, exchange, store, config, session_id, f"{name}@{label}", answer, args, _topic(store, session_id, begun))
                 return _submit(deliver, f"{name}@{label}", defer_remote, send_executor)
             if getattr(args, "subject", None) or getattr(args, "files", None):
                 raise MailError("only_ordinary")
@@ -274,6 +275,7 @@ def execute_mail(
     exchange: Any = None,
     defer_remote: bool = False,
     send_executor: Any = None,
+    begun: str | None = None,
 ):
     try:
         result = _execute(
@@ -283,6 +285,7 @@ def execute_mail(
             exchange=exchange,
             defer_remote=defer_remote,
             send_executor=send_executor,
+            begun=begun,
         )
     except (MailError, LookupError) as exc:
         return _error_response(exc)

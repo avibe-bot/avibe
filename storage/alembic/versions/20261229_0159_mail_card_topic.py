@@ -12,9 +12,10 @@ MIGRATION_COMPATIBILITY = "additive"
 
 def upgrade() -> None:
     # A database made from the models has it already.
-    if "topic" not in {row[1] for row in op.get_bind().exec_driver_sql("PRAGMA table_info(mail_sending)")}:
-        op.add_column("mail_sending", sa.Column("topic", sa.String()))
+    if "topic" not in {column["name"] for column in sa.inspect(op.get_bind()).get_columns("mail_sending")}:
+        op.add_column("mail_sending", sa.Column("topic", sa.String(), nullable=True))
 
 
 def downgrade() -> None:
-    op.drop_column("mail_sending", "topic")
+    with op.batch_alter_table("mail_sending") as batch:
+        batch.drop_column("topic")

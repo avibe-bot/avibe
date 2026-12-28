@@ -482,8 +482,8 @@ def test_the_service_knows_with_which_message_the_turn_began(monkeypatch):
     from vibe import cli
 
     heard = []
-    monkeypatch.setattr("core.handlers.mail.execute_mail", lambda engine, sid, args, **more: heard.append((sid, args.begun)))
+    monkeypatch.setattr("core.handlers.mail.execute_mail", lambda engine, sid, args, **more: heard.append((sid, more["begun"], vars(args))))
     stores = SimpleNamespace(session_engine=None, mail_exchange=None, acquire_mail_send_executor=None)
     cli._mail_operation(Namespace(), SimpleNamespace(caller_env=CallerContext(session_id="ses_bob", message_id="M1").to_env(), stores=stores))
     cli._mail_operation(Namespace(), SimpleNamespace(caller_env=CallerContext(session_id="ses_bob").to_env(), stores=stores))
-    assert heard == [("ses_bob", "M1"), ("ses_bob", None)]
+    assert heard == [("ses_bob", "M1", {}), ("ses_bob", None, {})]  # Beside the arguments: some commands take exactly theirs.

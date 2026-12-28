@@ -184,7 +184,6 @@ async def test_what_changed_after_he_hung_it_there_holds_for_him_and_for_the_par
 @pytest.mark.parametrize("since", ["", "ended", "he spoke elsewhere"])
 async def test_the_card_of_a_mail_stands_where_he_asked_for_it(talk, room, since, monkeypatch):  # noqa: F811
     """As every card of a partner: where he spoke last in the Turn that wrote the mail. Not where he speaks when it is posted."""
-    from argparse import Namespace
     from types import SimpleNamespace
 
     from core import mail_send_cards
@@ -198,9 +197,9 @@ async def test_the_card_of_a_mail_stands_where_he_asked_for_it(talk, room, since
     await begin(engine, wakes[-1], "turn_mail")
     with engine.connect() as conn:
         begun = conn.scalar(select(models.message_deliveries.c.message_id).where(models.message_deliveries.c.id == wakes[-1]["id"]))
-    topic, stands = _topic(mail.MailStore(engine), "ses_main", Namespace(begun=begun))
+    topic, stands = _topic(mail.MailStore(engine), "ses_main", begun)
     assert (topic, stands) == ((None, "main") if here == "ses_main" else (here, here)), said
-    assert _topic(mail.MailStore(engine), "ses_main", Namespace())[0] == topic  # Some backends do not say what the Turn began with.
+    assert _topic(mail.MailStore(engine), "ses_main", None)[0] == topic  # Some backends do not say what the Turn began with.
     if since == "ended" and topic:
         with engine.begin() as conn:
             conn.execute(models.agent_sessions.update().where(models.agent_sessions.c.id == topic).values(status="archived"))

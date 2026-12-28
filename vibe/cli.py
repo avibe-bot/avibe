@@ -19755,11 +19755,11 @@ def _mail_operation(args, invocation: _ServiceInvocation):
     from core.handlers.mail import execute_mail
 
     caller = caller_context_from_env(invocation.caller_env)
-    args.begun = caller.message_id if caller else None
     return execute_mail(
         invocation.stores.session_engine,
         _default_session_id_from_caller(caller) or "",
         args,
+        begun=caller.message_id if caller else None,
         exchange=invocation.stores.mail_exchange,
         defer_remote=True,
         send_executor=invocation.stores.acquire_mail_send_executor,
