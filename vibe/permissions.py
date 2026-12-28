@@ -24,6 +24,7 @@ from sqlalchemy.engine import Connection
 
 from storage.db import get_cached_sqlite_engine
 from storage.models import state_meta
+from vibe.health_refusal_log import log_device_cause
 from vibe.i18n import notice_headers, notice_language
 
 
@@ -1083,8 +1084,15 @@ def _backend_request(
         )
     except requests.RequestException as exc:
         _guard_current_pairing(credentials, load_current_config)
+        if method == 'GET' and not suffix:
+            log_device_cause('live_owner', 'permissions_get_request_error', error=exc, kinds={
+                requests.Timeout: 'permissions_get_timeout', requests.exceptions.ProxyError: 'permissions_get_proxy',
+                requests.ConnectionError: 'permissions_get_connection',
+            })
         raise PermissionsUnavailableError("permissions_backend_unavailable") from exc
     _guard_current_pairing(credentials, load_current_config)
+    if method == 'GET' and not suffix and response.status_code >= 400:
+        log_device_cause('live_owner', status=response.status_code)
     if 300 <= response.status_code < 400:
         raise PermissionsInvalidResponseError("permissions_backend_redirect_blocked")
     try:
