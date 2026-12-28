@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -480,6 +481,46 @@ async def test_live_same_protocol_restore_reattaches_and_delivers(monkeypatch, p
         assert h.fail_turn_calls == []
         client.prompt_async.assert_not_awaited()
         assert is_session_v2_touched(h.sessions, "ses_wb", sid) is (protocol == PROTOCOL_V2)
+
+
+async def test_resume_checkpoint_projection_does_not_occupy_controller_loop(
+    monkeypatch,
+):
+    poll = _make_poll(
+        opencode_session_id="oc_projection_worker",
+        generation_id="ocg_projection_worker",
+        baseline_message_ids=["msg_prev"],
+    )
+    projected = threading.Event()
+
+    def project_in_worker(*_args, **kwargs):
+        with pytest.raises(RuntimeError, match="no running event loop"):
+            asyncio.get_running_loop()
+        assert kwargs["baseline_message_ids"] == {"msg_prev"}
+        projected.set()
+        return None
+
+    monkeypatch.setattr(
+        poll_loop_mod,
+        "project_resume_checkpoint",
+        project_in_worker,
+    )
+    async with _completed_session(
+        PROTOCOL_V1,
+        PROTOCOL_V1,
+        "ocg_projection_worker",
+        ATTEMPT_MSG_ID,
+    ) as server:
+        server.active_run_sessions.add("oc_projection_worker")
+        h = _build_restore_harness(
+            {"oc_projection_worker": poll},
+            server,
+            monkeypatch,
+        )
+        assert await h.agent.restore_active_polls() == 1
+        await asyncio.gather(*h.agent._active_requests.values())
+
+    assert projected.is_set()
 
 
 @pytest.mark.parametrize(

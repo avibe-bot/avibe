@@ -68,6 +68,11 @@ def _summary(value: Any) -> str | None:
     return rendered[:1000]
 
 
+def _message_id(message: dict[str, Any]) -> str:
+    info = message.get("info")
+    return str(info.get("id") or "") if isinstance(info, dict) else ""
+
+
 def _effects(
     messages: Iterable[dict[str, Any]],
     *,
@@ -122,12 +127,19 @@ def _effects(
 def checkpoint(
     poll_info: Any,
     messages: Iterable[dict[str, Any]] = (),
+    *,
+    baseline_message_ids: Iterable[str] = (),
 ) -> dict[str, Any] | None:
     turn_id = logical_turn_id(poll_info)
     session_id = agent_session_id(poll_info)
     if not turn_id or not session_id:
         return None
-    rows = list(messages)
+    baseline_ids = {str(message_id) for message_id in baseline_message_ids if message_id}
+    rows = [
+        message
+        for message in messages
+        if _message_id(message) not in baseline_ids
+    ]
     assistant = [
         message
         for message in rows

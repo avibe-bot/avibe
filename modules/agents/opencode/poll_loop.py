@@ -621,7 +621,12 @@ class OpenCodePollLoop:
                 )
                 poll_failures = 0
                 if checkpoint_owner is not None:
-                    projected = project_resume_checkpoint(checkpoint_owner, messages)
+                    projected = await run_owned_in_thread(
+                        project_resume_checkpoint,
+                        checkpoint_owner,
+                        messages,
+                        baseline_message_ids=baseline_message_ids,
+                    )
                     progress_mark = (
                         str(projected.get("progress_mark") or "")
                         if projected is not None

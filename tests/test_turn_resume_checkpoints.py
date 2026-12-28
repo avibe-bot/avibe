@@ -107,6 +107,22 @@ def test_opencode_checkpoint_distinguishes_running_and_committed_effects() -> No
         poll,
         [
             {
+                "info": {"id": "msg-old", "role": "assistant", "time": {}},
+                "parts": [
+                    {
+                        "id": "part-old",
+                        "callID": "call-old",
+                        "type": "tool",
+                        "tool": "bash",
+                        "state": {
+                            "status": "completed",
+                            "input": {"command": "git push origin old-turn"},
+                            "output": "done",
+                        },
+                    }
+                ],
+            },
+            {
                 "info": {"id": "msg-running", "role": "assistant", "time": {}},
                 "parts": [
                     {
@@ -133,11 +149,13 @@ def test_opencode_checkpoint_distinguishes_running_and_committed_effects() -> No
                 ],
             }
         ],
+        baseline_message_ids={"msg-old"},
     )
 
     assert projected is not None
     assert projected["native_turn_id"] == "opencode:oc-1:generation-1"
     effects = {item["native_call_id"]: item for item in projected["effects"]}
+    assert "call-old" not in effects
     assert effects["call-write"]["state"] == "started"
     assert effects["call-write"]["risk"] == "local_change"
     assert effects["call-push"]["state"] == "committed_success"
