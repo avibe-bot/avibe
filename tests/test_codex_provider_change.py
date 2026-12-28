@@ -1,4 +1,4 @@
-"""Codex refuses to resume a thread on another provider: the person hears it once and the chat stays free.
+"""Codex refuses to resume a thread on another provider: the person hears it once, the message stands as not sent, and the chat stays free.
 
 The Turn owner, delivery recovery, the Codex adapter and the stored rows are real. The app-server's answers are the
 ones measured from Codex 0.180.0.
@@ -12,16 +12,23 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from sqlalchemy import select
 
 from core.backend_failure_retry import notice_retryable
 from core.native_dispatch_phase import DISPATCH_PHASE_PREWRITE, set_dispatch_phase
+from core.scheduled_tasks import TaskExecutionStore
 from modules.agents.base import AgentRequest
 from modules.agents.codex.transport import CodexRPCError
-from storage import message_deliveries
+from storage.models import agent_runs
 from tests.codex_generation_support import acquire_returning, codex_agent_shell
+from tests.test_delegation_safety_net import _accept
 from tests.test_model_hub_needs_person_launch import _Chat
 from tests.test_model_hub_vibey_consumer import _vibey_service
-from tests.test_vibey_agent import SESSION, engine, session  # noqa: F401
+from tests.test_partner_topic_talk import local_owner, send
+from tests.test_rooms import page
+from tests.test_scheduled_tasks import _callback_service
+from tests.test_vibey_agent import SESSION, _insert_session, engine, session  # noqa: F401
+from vibe import internal_client
 
 HUB, OWN = "avibe_model_hub", "openai"
 REFUSED = f"failed to load configuration: Cannot change this thread's model provider from `{OWN}` to `{HUB}` on resume."
@@ -88,26 +95,60 @@ def codex_chat(engine, session, tmp_path):  # noqa: F811
     return build
 
 
-@pytest.mark.parametrize("message, began_on, now_on", [(REFUSED, OWN, HUB), (UNKNOWN, HUB, OWN)], ids=["to-hub", "back"])
-def test_a_refused_provider_change_is_said_once_and_the_chat_stays_free(codex_chat, message, began_on, now_on):
+BOTH_WAYS = pytest.mark.parametrize("message, began_on, now_on", [(REFUSED, OWN, HUB), (UNKNOWN, HUB, OWN)], ids=["to-hub", "back"])
+
+
+@BOTH_WAYS
+def test_a_refused_provider_change_is_said_once_and_the_message_goes_back_as_not_sent(
+    codex_chat, monkeypatch, message, began_on, now_on,
+):
     chat, agent = codex_chat(message, began_on=began_on, now_on=now_on)
+    monkeypatch.setattr(internal_client, "dispatch_async", AsyncMock(return_value={"status_code": 202, "body": {"ok": True}}))
+    owner = local_owner()
+
+    async def settle():
+        await chat.settled()
+
+    for count, words in enumerate(("first", "second"), start=1):
+        send(owner, SESSION, words, key=words)
+        asyncio.run(settle())
+        # Nothing is held, so the second one starts as well.
+        assert (len(chat.starts), len(agent.resumes), chat.held()) == (count, count, [])
+        rows = page(owner, SESSION, "queue")["queued"]
+        assert [(row["text"], row["unsent"]) for row in rows] == [("first", True), ("second", True)][:count]
+        notices = [json.loads(row["metadata_json"]) | {"text": row["content_text"]} for row in chat.notices()]
+        assert len(notices) == count and all(message in notice["text"] for notice in notices)
+        # The row offers to send it again. A Retry on the notice would have no input to take.
+        assert not any(notice_retryable({**row, "metadata": json.loads(row["metadata_json"])}) for row in chat.notices())
+    asyncio.run(chat.gateway.close())
+    # No app-server is replaced for an answer that a new one gives as well, and no Source is blamed twice.
+    agent._drop_generation_after_failure.assert_not_awaited()
+
+
+@BOTH_WAYS
+def test_a_letter_that_meets_it_fails_once_for_its_sender(codex_chat, engine, tmp_path, message, began_on, now_on):  # noqa: F811
+    chat, _agent = codex_chat(message, began_on=began_on, now_on=now_on)
+    requests = TaskExecutionStore()
+    with engine.begin() as conn:
+        _insert_session(conn, "ses_sender", None)
+    run = requests.enqueue_agent_run(
+        session_id=SESSION, session_policy="existing", message="work", agent_backend="codex", source_kind="agent",
+        source_actor="ses_sender", callback_session_id="ses_sender", metadata={"callback_mode": "failure"})
+    _accept(SimpleNamespace(engine=engine), run, queue_only=True)
 
     async def scenario():
-        first = await chat.say("first")
-        assert (chat.starts, agent.resumes, chat.held()) == (["first"], ["thread-old"], [])
-        [notice] = chat.notices()
-        assert message in notice["content_text"]
-        assert notice_retryable({**notice, "metadata": json.loads(notice["metadata_json"])})
-        with chat.engine.connect() as conn:
-            row = message_deliveries.get_delivery(conn, first.delivery_id)
-            assert message_deliveries.get_turn(conn, row["turn_id"])["terminal_outcome"] == "failed"
-        await chat.say("second")
-        assert (chat.starts, chat.held(), len(chat.notices())) == (["first", "second"], [], 2)
+        await chat.settled()
         await chat.gateway.close()
 
     asyncio.run(scenario())
-    # No app-server is replaced for an answer that a new one gives as well.
-    agent._drop_generation_after_failure.assert_not_awaited()
+    chat.turns._reconcile_terminal_agent_runs()
+    lane = _callback_service(tmp_path=tmp_path, request_store=requests)
+    for _ in range(2):
+        asyncio.run(lane._drain_callbacks())
+    with engine.connect() as conn:
+        told = list(conn.execute(select(agent_runs.c.prompt).where(agent_runs.c.session_id == "ses_sender")).scalars())
+    assert (chat.starts, chat.held(), requests.get_run(run.id)["status"]) == (["work"], [], "failed")
+    assert len(told) == 1 and message in told[0]
 
 
 def test_a_missing_directory_still_gets_a_new_app_server(codex_chat):

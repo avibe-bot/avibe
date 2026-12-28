@@ -14,7 +14,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Optional, Sequence
 
@@ -37,6 +37,7 @@ from core.managed_skills import (
 from core.native_dispatch_phase import (
     backend_dispatch_attempted,
     mark_backend_dispatch_attempted,
+    mark_prewrite_input_retired,
     mark_prewrite_recovery_required,
 )
 from core.processing_indicator import STOPPED_REACTION_EMOJI
@@ -896,13 +897,12 @@ class CodexAgent(BaseAgent):
             if isinstance(e, (CodexResumeUnavailableError, CodexResponseTooLargeError)):
                 mark_prewrite_recovery_required(request.context, "codex_resume_unavailable")
             if isinstance(e, CodexProviderChangeRefusedError):
-                # Codex answered, and answers the same until the provider is changed back. Held, the input would block
-                # every later one, so its start counts: the Turn fails once, with Retry, and the chat stays free.
-                mark_backend_dispatch_attempted(request.context)
-                self._mark_runtime_turn_started(request.context)
+                # Codex answers the same until the provider is changed back. Held, the input would block every later
+                # one, so it goes back to the person as not sent.
+                mark_prewrite_input_retired(request.context, "codex_provider_change_refused", unsent=True)
             self._turn_registry.clear_pending_turn_start(request.base_session_id, request)
             logger.error("Error in Codex handle_message: %s", e, exc_info=True)
-            if not isinstance(e, (CodexProviderChangeRefusedError, FolderTimeout)):
+            if not isinstance(e, FolderTimeout):
                 await self._record_model_hub_native_failure(request.context, str(e))
             # A successful replacement consumes no shared pressure evidence.
             # Diagnose only the transport whose failure is actually reported.
@@ -914,6 +914,8 @@ class CodexAgent(BaseAgent):
             output = terminal_output_for(request)
             if getattr(transport, "_process", None) is not None and self._process_exited(transport):
                 output = process_ended(output)
+            if isinstance(e, CodexProviderChangeRefusedError):
+                output = replace(output, metadata={**output.metadata, "input_unsent": True})
             await emit_backend_failure(
                 self.controller,
                 request.context,
