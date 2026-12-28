@@ -68,6 +68,20 @@ async def test_he_decides_and_nobody_is_woken(talk, topic, turn, clock, teller, 
         f"The user ended the topic {topic}." if place == 0 else f"The user wants to go on with the topic {topic}."]
 
 
+async def test_struck_off_his_list_it_means_that_he_goes_on(talk, topic, turn, clock, teller):  # noqa: F811
+    engine, owner, wakes = talk
+    _, row = await ask(talk, topic, turn)
+    since = len(wakes)
+    answer = owner("PUT", f"/api/sessions/{topic}/messages/{row['id']}/todo", payload={"n": 0, "waits": False})
+    assert answer.status_code == 200, answer.text
+    card = said(owner, topic)[-1]["content"]
+    assert card["end_topic"]["ended"] is False and card["quick_reply_chosen"] == card["quick_replies"][1] and topic in listed(owner)
+    clock(600)
+    assert await teller() is None and len(wakes) == since and press(owner, topic, row, 0).status_code == 409
+    _say(owner, topic, "Well then", "then")
+    assert await lines(engine, wakes[-1]) == [f"The user wants to go on with the topic {topic}."]
+
+
 async def test_what_keeps_it_from_asking(talk, topic, turn):  # noqa: F811
     engine, owner, _ = talk
     async with turn(topic) as vibe:  # noqa: F811

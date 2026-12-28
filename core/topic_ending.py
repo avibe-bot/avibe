@@ -61,6 +61,13 @@ def mark(conn: Connection, message_id: str, facts: dict) -> dict:
     return facts
 
 
+def swiped(conn: Connection, context, room: str, message_id: str, speaker) -> None:
+    """He has struck the question off his list without pressing a button: so he goes on, and it does not stand there unanswered."""
+    options = json.loads(conn.scalar(select(messages.c.content_json).where(messages.c.id == message_id)) or "{}").get("quick_replies") or []
+    if len(options) > GO_ON:
+        press(conn, context, room, message_id, options[GO_ON], speaker)
+
+
 def press(conn: Connection, context, room: str, message_id: str, choice: str, speaker) -> dict | None:
     """He has pressed a button of such a question, an older one too. None: this message asks something else. In his transaction,
     which holds the write lock. ``speaker`` is asked only where there is a partner to tell."""

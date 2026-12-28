@@ -15871,6 +15871,10 @@ def sessions_message_mark(session_id: str, message_id: str):
         metadata, _ = _person_input_metadata(conn, where.person, {}, web_push_user_key)
         scope_id = conn.exec_driver_sql('SELECT scope_id FROM agent_sessions WHERE id=?', (where.person,)).scalar()
         speaker = {'scope_id': scope_id, 'author_id': author_id, 'metadata': metadata, 'steer': _steer_session_messages_enabled()}
+        if before and before['kind'] == 'ending' and request.json.get('waits') is False:
+            from core.topic_ending import swiped
+
+            return swiped(conn, context, session_id, message_id, lambda *_: speaker)
         todos.changed(conn, where, session_id, message_id, n, todos.state(before, n), message_reactions.person(context), speaker)
 
     try:
@@ -15885,6 +15889,12 @@ def sessions_message_mark(session_id: str, message_id: str):
         if todo:
             message_todos.publish(engine, session_id)
             _reaction_teller.wake()
+            if (result.get('todo') or {}).get('kind') == 'ending':  # Its card in the topic shows what became of it.
+                from storage import messages_service
+
+                with engine.connect() as conn:
+                    if row := messages_service.get_message(conn, message_id, session_id=session_id, authorization_context=context):
+                        broker.publish('message.updated', row)
         else:
             broker.publish('keeps.changed', {'person': message_reactions.person(context)})
     return jsonify(result)
