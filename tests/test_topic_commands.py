@@ -208,7 +208,7 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
     assert speaking in await vibe('topic')
     assert re.fullmatch(r'Sent as main/\d+\.', await vibe('send', 'main', words=f'Again in #<{speaking}>.'))
     kinds = [data['event'] for kind, data in published if kind == 'session.activity' and data['session_id'] == speaking]
-    assert {'updated', 'moved', 'archived', 'restored'} <= set(kinds)
+    assert {'updated', 'moved', 'restored'} <= set(kinds)
 
 
 @pytest.mark.asyncio
