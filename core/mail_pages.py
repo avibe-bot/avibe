@@ -111,8 +111,8 @@ def _alike(mine: str, there: str) -> int:
     if _skeleton(one) == _skeleton(other):
         return 2 if same_name else 1 if slip else 0
     # acme-pay.example and acme.example.evil.com beside acme.example, whoever of the two stands in Contacts.
-    borrowed = _skeleton(other) in _words(at) or _skeleton(one) in _words(bt)
-    return 1 if same_name and min(len(one), len(other)) > 3 and (borrowed or _slip(one, other)) else 0
+    borrowed = len(other) > 3 and _skeleton(other) in _words(at) or len(one) > 3 and _skeleton(one) in _words(bt)
+    return 1 if same_name and (borrowed or min(len(one), len(other)) > 3 and _slip(one, other)) else 0
 
 
 def _lookalike(conn, scope, address: str) -> dict | None:

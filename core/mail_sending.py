@@ -35,7 +35,7 @@ from core.mail_threads import ANSWER
 from core.ulid import ulid
 from storage.agent_messages import reserve_number
 from storage.agent_session_rows import reserve_write_lock
-from storage.models import mail_known as known, mail_letters as letters, mail_numbers, mail_outbox as outbox, mail_sending as sending, state_meta
+from storage.models import mail_known as known, mail_letters as letters, mail_numbers, mail_outbox as outbox, mail_peer_refs as came, mail_sending as sending, state_meta
 from vibe.account_session_revoke import pairing_epoch
 
 logger = logging.getLogger(__name__)
@@ -158,6 +158,8 @@ def draft(conn, binding: Binding, label: str, session_id: str, address: str, bod
     parent, facts = None, {}
     if answers:
         parent = conn.execute(select(letters).where(letters.c.id == mail_box.parent(conn, bot, address, answers))).one()
+        if not conn.scalar(select(came.c.row_id).filter_by(**scope, row_id=parent.id)):
+            raise MailError("wrong_answer", number=answers)  # From before this pairing: its matter is not this owner's any more.
         name = parent.to_addr.partition("@")[0]
         if mail_names.recipient(conn, name) != bot:
             raise MailError("reply_name_closed", name=name)
