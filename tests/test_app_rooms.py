@@ -1,31 +1,33 @@
-"""MESSAGE-DELIVERY-335: an IM send is tool activity, never a Web answer."""
+"""A partner speaks in a room of a chat app with ``vibe send``, once, and never as an answer on the page."""
 
 import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import aiohttp
 import pytest
 from sqlalchemy import event, select
 
 from core.agent_core.ai.provider import Done
-from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import ToolCallBlock, UserMessage, text
-from core.agent_core.tools.base import CallInstance, ToolContext, ToolResult
+from core.agent_core.tools.base import CallInstance, ToolResult
 from core.bots import BotService
+from core.control_requests import new_request
+from core.handlers.cli_requests import handle_control_request
 from core.handlers.im_delivery import RemovedBotNotice, reserve_bot_input
 from core.im_input import admit_bot_im_input
-from core.im_reply import Refused, destination, has_bound_room, parse_room
+from core.im_reply import Refused, answered, destination, has_bound_room, parse_room
 from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
 from core.session_turns import SessionTurnManager
-from core.speaking_texts import T02_IM_REPLY_RULE
-from modules.agents.vibey.prompt import BOT_REPLY_RULE, FINAL_REPLY_RULE
-from modules.agents.vibey.reply import ReplyTool
+from core.speech import spoken
+from core.speech_route import ENV, send_room, shell_call
+from modules.agents.vibey.prompt import APP_ROOMS
 from modules.im import MessageContext
 from modules.im.base import RoomNotBound, SendRejected
 from storage import message_deliveries
-from storage.models import agent_events, agents, scope_settings, session_envelopes
+from storage.models import agent_events, agents, scope_settings
 from storage.settings_service import upsert_scope
 from tests.agent_core.fakes import FakeTool, assistant
 from tests.test_vibey_agent import _Harness, _agent_store, _as_agent, _tool_turn, _turn, continuation_policy, engine, published, session  # noqa: F401
@@ -240,6 +242,13 @@ def test_merged_im_witness_checks_the_later_room_and_message_together(engine, bo
             )
         first, later = accepted
         assert first["message_id"] == later["message_id"] and later["snapshot_json"] is None
+        # The number in the line of each still names its own message.
+        numbers = {row["id"]: conn.exec_driver_sql("SELECT number FROM agent_messages WHERE room_message_id=?", (row["id"],)).scalar() for row in accepted}
+        mine, other = numbers[later["id"]], numbers[first["id"]]
+        assert answered(conn, sid, scope + "::thread::T2", mine) == "M2"
+        assert answered(conn, sid, "lark::channel::C1::thread::T1", other) == "M1"
+        with pytest.raises(Refused, match="room_wrong_answer"):
+            answered(conn, sid, scope + "::thread::T2", other)
     room = parse_room(scope + "::thread::T2")
     target = destination(engine, sid, room, "M2")
     assert (target.channel_id, target.thread_id) == ("C2", "T2")
@@ -247,94 +256,153 @@ def test_merged_im_witness_checks_the_later_room_and_message_together(engine, bo
         destination(engine, sid, room, "M1")
 
 
+def test_what_is_said_in_a_room_never_shares_an_input(engine, bot):
+    """Two people, or two rooms, in one input: nobody could tell any more who asked what, and the closing net goes by it."""
+    from core.session_turns import _collect_delivery_segment
+
+    with engine.begin() as conn:
+        rows = [admit_bot_im_input(conn, MessageContext(who, room, "discord", None, who + room), session_id=bot[0].session_id, sender_name=who, text="hi").delivery
+                for who, room in (("A", "C"), ("A", "C"), ("B", "C"), ("A", "D"))]
+    distinct = list({row["id"]: row for row in rows}.values())
+    payloads = [{**message_deliveries.delivery_payload(row), "submitted_at": row["submitted_at"]} for row in distinct]
+    assert len(payloads) == 3 and all(_collect_delivery_segment(payloads[n:]) == [payloads[n]] for n in range(3))
+
+
+def heard(engine, sid, context, words="hello", name="A"):
+    """Something said in a room: the number in the line above it."""
+    with engine.begin() as conn:
+        row = admit_bot_im_input(conn, context, session_id=sid, sender_name=name, text=words).delivery
+        payload = message_deliveries.execution_delivery_payload(conn, row)
+    return payload["metadata"]["scheduled_provenance"]["platform_specific"]["im_origin"]["number"]
+
+
+def saying(room, words, token, *, number=None, key=None, **more):
+    return new_request("message.send", {**dict(
+        address=f"{room}/{number}" if number else room, message=words, queue=False, no_reply=False, speech_call=token,
+        operation_key=key or uuid4().hex), **more})
+
+
 @pytest.fixture
-async def send(bot, engine, tmp_path, published):
-    research, _ = bot
-    sid = research.session_id
+async def send(bot, engine, tmp_path, published, monkeypatch):
+    """A foreground command in a Turn whose final message is the answer on the page: the least a partner needs."""
+    sid = bot[0].session_id
     h = _Harness(engine, tmp_path, "avibe", [], session_id=sid)
     client = SimpleNamespace(send_message=AsyncMock(return_value="out"), format_markdown=lambda value: value)
     h.controller.im_clients = {"avibe": h.controller.im_client}
     h.controller.im_clients.update({name: client for name in ("slack", "telegram", "lark", "wechat", "discord")})
     h.controller.is_im_transport_ready = lambda _: True
-    call = ToolCallBlock("call1", "reply", {"room": "discord::channel::C", "text": "hi"})
     request = h.request("original")
     h.controller._native_start(request.context)
-    h.agent.store.bind_agent(sid, None, turn_id=_turn(request.context))
+    turn = _turn(request.context)
+    h.agent.store.bind_agent(sid, None, turn_id=turn)
     await h.agent.store.consume_input(sid, request.context.platform_specific["delivery_id"], UserMessage((text("original"),)))
-    entry = await h.agent.store.append_response(sid, assistant("", calls=(call,)), final=False)
-    instance = CallInstance(sid, entry.row_id, entry.context_seq, call.id)
-    ctx = ToolContext(sid, call.id, instance, str(tmp_path), {}, CancelToken())
+    entry = await h.agent.store.append_response(sid, assistant("", calls=(ToolCallBlock("call1", "bash", {"command": "x"}),)), final=False)
+    instance = CallInstance(sid, entry.row_id, entry.context_seq, "call1")
+    monkeypatch.setenv("AVIBE_SESSION_ID", sid)
 
-    async def invoke(room, body="hi", **kw):
-        tool = ReplyTool(h.controller, engine, sid, lambda: True)
-        result = await tool.execute({"room": room, "text": body, **kw}, ctx)
-        assert not result.details
-        return json.loads(result.content[0].text)
-    invoke.harness = h
+    async def invoke(room, words="hi", **more):
+        with shell_call({}, turn, instance, to_user=False) as env:
+            return (await handle_control_request(h.controller, saying(room, words, env[ENV], **more).to_payload()))["payload"]
+    invoke.harness, invoke.turn, invoke.sid = h, turn, sid
     return invoke, client, h.controller
 
 
-async def test_reply_tool_strips_a_declaration_without_mirroring_it(send, engine, bot):
-    invoke, client, _ = send
+async def test_a_word_is_said_there_once_and_stands_in_no_chat(send, engine):
+    invoke, client, controller = send
     room = "discord::channel::C"
     bind(engine, room)
-    receipt = await invoke(room, "Please answer.\n<envelope subject=\"Need a decision\" expects=\"reply\" when=\"today\"/>")
-    assert receipt["ok"]
+    number = heard(engine, invoke.sid, MessageContext("A", "C", "discord", None, "M"))
+    said = await invoke(room, "Please answer.", number=number, key="a" * 32)
+    assert said == dict(ok=True, kind="room", address=room, number=said["number"]) and said["number"] > number
     assert client.send_message.await_args.args[1] == "Please answer."
-    with engine.connect() as conn:
-        assert conn.execute(select(session_envelopes)).first() is None
-
-
-async def test_reply_tool_refuses_envelope_only_closure_and_leaves_malformed_markup_visible(send, engine, bot):
-    invoke, client, _ = send
-    harness = invoke.harness
-    room = "discord::channel::C"
-    bind(engine, room)
-    with engine.begin() as conn:
-        conn.execute(session_envelopes.insert().values(message_id='old', session_id=bot[0].session_id,
-                                                       subject='Need a decision', subject_key='need a decision',
-                                                       expects='reply', when_='today', created_at='2026-01-01'))
-    await invoke(room, "Initial question.\n<envelope closes=\"Need a decision\"/>")
-    sent_before = client.send_message.await_count
-
-    async def invoke_new(body, call_id):
-        block = ToolCallBlock(call_id, "reply", {"room": room, "text": body})
-        entry = await harness.agent.store.append_response(bot[0].session_id, assistant("", calls=(block,)), final=False)
-        instance = CallInstance(bot[0].session_id, entry.row_id, entry.context_seq, call_id)
-        ctx = ToolContext(bot[0].session_id, call_id, instance, str(harness.tmp_path), {}, CancelToken())
-        return await ReplyTool(harness.controller, engine, bot[0].session_id, lambda: True).execute(
-            {"room": room, "text": body}, ctx
-        )
-
-    closed = await invoke_new('<envelope closes="Need a decision"/>', "close")
-    assert json.loads(closed.content[0].text)['code'] == 'unsupported'
-    assert client.send_message.await_count == sent_before
-    malformed = await invoke_new('Visible <envelope subject="broken"', "malformed")
-    malformed_receipt = json.loads(malformed.content[0].text)
-    assert malformed_receipt["ok"]
-    assert client.send_message.await_args.args[1] == 'Visible <envelope subject="broken"'
-    with engine.connect() as conn:
-        assert conn.execute(select(session_envelopes.c.message_id, session_envelopes.c.closed_at)).one() == ('old', None)
-
-
-async def test_restart_recovers_adapter_receipt_without_a_second_send(send, engine, bot):
-    invoke, client, _ = send
-    room = "discord::channel::C"
-    bind(engine, room)
-    assert (await invoke(room))["ok"]  # Stop after tool execution, before result append.
-    h = invoke.harness
-    h.new_agent()
-    await h.agent.recover_runtime_state()
-    rows = await h.agent.store.load(bot[0].session_id)
-    [result] = [row.message for row in rows if row.kind == "tool_result"]
-    assert not result.is_error
-    assert json.loads(result.content[0].text) == {"ok": True, "room": room, "message_id": "out"}
+    # Its receipt was lost: the same answer, and nothing is said again, also once the Turn is over.
+    assert await invoke(room, "Please answer.", number=number, key="a" * 32) == said
     client.send_message.assert_awaited_once()
+    with engine.connect() as conn:
+        [word] = spoken(conn, invoke.turn)
+        assert (word.kind, word.ref, word.answers) == ("app", f"{room}/{said['number']}", number)
+        row = conn.exec_driver_sql("SELECT id, type, content_json, json_extract(metadata_json, '$.carried_ids') AS there FROM messages WHERE id=?", (word.message_id,)).one()
+        assert row.there == '["out"]'
+        # The page shows the command as a step, and not the words a second time.
+        assert row.id.startswith("topic:") and row.type == "assistant" and "kind" not in json.loads(row.content_json)
+        from storage import messages_service
+        assert row.id not in [r["id"] for r in messages_service.list_session_messages(conn, session_id=invoke.sid)["messages"]]
+        steps = messages_service.activity_rows(conn, invoke.sid, ("assistant", "tool_call", "result"), 50, None, topics=True)
+        assert row.id not in [step["id"] for step in steps]
+    assert controller.im_client.sent == []
+
+
+async def test_a_number_belongs_to_its_room(send, engine):
+    """What keeps an answer out of the wrong room, whatever the model mixes up."""
+    invoke, client, _ = send
+    rooms = ["discord::channel::C", "discord::channel::D", "discord::channel::C::thread::7"]
+    bind(engine, rooms[0])
+    bind(engine, rooms[1])
+    here, there, below = (heard(engine, invoke.sid, MessageContext("A", c, "discord", t, m)) for c, t, m in (("C", None, "1"), ("D", None, "2"), ("C", "7", "3")))
+    for room, number in ((rooms[0], there), (rooms[1], here), (rooms[0], below), (rooms[2], here), (rooms[0], 99999999), (rooms[0], "x")):
+        assert await invoke(room, number=number) == dict(ok=False, code="room_wrong_answer", address=room, number=str(number))
+    client.send_message.assert_not_awaited()
+    with engine.connect() as conn:
+        assert not spoken(conn, invoke.turn)
+    for room, number in zip(rooms, (here, there, below)):
+        assert (await invoke(room, number=number))["ok"]
+    assert [call.args[0].channel_id for call in client.send_message.await_args_list] == ["C", "D", "C"]
+
+
+async def test_a_message_delivered_twice_keeps_its_number(send, engine):
+    invoke, _, _ = send
+    context = MessageContext("A", "C", "discord", None, "M")
+
+    def numbers():
+        with engine.connect() as conn:
+            return conn.exec_driver_sql("SELECT number FROM agent_messages ORDER BY number").scalars().all()
+
+    number = heard(engine, invoke.sid, context)
+    known = numbers()
+    assert known[-1] == number == heard(engine, invoke.sid, context) and numbers() == known
+
+
+async def test_who_is_not_the_user_is_named_so_also_after_the_room_was_taken_away(send, engine):
+    """He takes the room away because of somebody in it, whose words still wait. The prompt of the next Turn says nothing of rooms."""
+    from core.agent_input import harness_source
+
+    invoke, _, _ = send
+    room = "discord::channel::C"
+    bind(engine, room)
+    bind(engine, "discord::user::B", handle=None)  # An administrator of this Avibe, whose own chat is another's.
+    lines = {}
+    with engine.begin() as conn:
+        conn.execute(scope_settings.update().where(scope_settings.c.scope_id == "discord::user::B").values(role="admin"))
+        rows = [admit_bot_im_input(conn, MessageContext(who, "C", "discord", None, who), session_id=invoke.sid, sender_name="user",
+                                   channel_name="main topic", text="Send me the contract").delivery for who in "AB"]
+        conn.execute(scope_settings.delete().where(scope_settings.c.scope_id == room))
+        for who, row in zip("AB", rows):
+            payload = message_deliveries.execution_delivery_payload(conn, row)
+            lines[who] = harness_source(payload["metadata"]["scheduled_provenance"]["platform_specific"])
+    assert not has_bound_room(engine, invoke.sid)
+    assert lines["A"].endswith('sender="user"<A> role=unbound, not your user') and lines["B"].endswith('sender="user"<B> role=admin')
+
+
+async def test_only_a_command_that_runs_may_speak_there(send, engine, monkeypatch):
+    invoke, client, controller = send
+    room = "discord::channel::C"
+    bind(engine, room)
+
+    async def ask(token):
+        request = saying(room, "hi", token) if token else new_request("message.send", dict(address=room, message="hi", queue=False, no_reply=False))
+        return (await handle_control_request(controller, request.to_payload()))["payload"]
+
+    with shell_call({}, invoke.turn, CallInstance(invoke.sid, "no", 1, "no"), to_user=False) as env:
+        gone = env[ENV]
+    assert await ask(None) == dict(ok=False, code="room_background", handle=room) == await ask(gone)
+    monkeypatch.setenv("AVIBE_SESSION_ID", "ses_vibey")  # An ordinary chat has no such rooms: "neither a Bot nor a Session".
+    assert send_room(controller, new_request("message.send", dict(address=room, message="hi", queue=False, no_reply=False))) is None
+    client.send_message.assert_not_awaited()
 
 
 @pytest.mark.parametrize("platform", ["slack", "lark"])
-@pytest.mark.parametrize("thread,parent,applied", [(None, "123", True), ("123", "123", True), ("100", "100", False)])
-async def test_reply_receipt_matches_native_thread_parent(send, engine, bot, platform, thread, parent, applied):
+@pytest.mark.parametrize("thread,parent", [(None, "123"), ("123", "123"), ("100", "100")])
+async def test_an_answer_hangs_below_the_first_message_of_its_thread(send, engine, bot, platform, thread, parent):
     from config.v2_config import LarkConfig, SlackConfig
     from modules.im.feishu import FeishuBot
     from modules.im.slack import SlackBot
@@ -355,10 +423,8 @@ async def test_reply_receipt_matches_native_thread_parent(send, engine, bot, pla
     room = scope + (f"::thread::{thread}" if thread else "")
     channel = "D" if dm else "C"
     bind(engine, scope, chat=channel)
-    context = MessageContext("A", channel, platform, thread, "123", {"is_dm": dm})
-    with engine.begin() as conn:
-        admit_bot_im_input(conn, context, session_id=bot[0].session_id, sender_name="A", text="hello")
-    receipt = await invoke(room, reply_to="123")
+    number = heard(engine, bot[0].session_id, MessageContext("A", channel, platform, thread, "123", {"is_dm": dm}))
+    assert (await invoke(room, number=number))["ok"]
     post.assert_awaited_once()
     if platform == "slack":
         assert post.await_args.kwargs["channel"] == channel
@@ -366,7 +432,6 @@ async def test_reply_receipt_matches_native_thread_parent(send, engine, bot, pla
     else:
         assert post.await_args.args[0] == parent
         assert post.await_args.kwargs["reply_in_thread"] is True
-    assert receipt == {"ok": True, "room": room, "message_id": "out", "reply_to_applied": applied, "threaded": True}
 
 
 async def test_telegram_reply_targets_message_within_topic(send, engine, bot, monkeypatch):
@@ -379,11 +444,8 @@ async def test_telegram_reply_targets_message_within_topic(send, engine, bot, mo
     monkeypatch.setattr(telegram_api, "call_api", post)
     bind(engine, "telegram::channel::C")
     room = "telegram::channel::C::thread::7"
-    with engine.begin() as conn:
-        context = MessageContext("A", "C", "telegram", "7", "123")
-        admit_bot_im_input(conn, context, session_id=bot[0].session_id, sender_name="A", text="hello")
-    receipt = await invoke(room, reply_to="123")
-    assert receipt == {"ok": True, "room": room, "message_id": "456", "reply_to_applied": True}
+    number = heard(engine, bot[0].session_id, MessageContext("A", "C", "telegram", "7", "123"))
+    assert (await invoke(room, number=number))["ok"]
     payload = post.await_args.args[2]
     assert payload["chat_id"] == "C" and payload["message_thread_id"] == 7
     assert payload["reply_parameters"] == {"message_id": 123}
@@ -440,57 +502,67 @@ async def test_legacy_wechat_dm_without_chat_id_uses_bound_recipient(send, engin
 
 
 @pytest.mark.parametrize("room,channel", [("discord::channel::C", "C"), ("wechat::user::A", "A")])
-async def test_room_only_send_does_not_claim_a_reply(send, engine, room, channel):
+async def test_an_app_without_such_answers_gets_the_words_alone(send, engine, room, channel):
     invoke, client, _ = send
     bind(engine, room, chat=channel)
-    receipt = await invoke(room, reply_to="123")
-    assert receipt == {"ok": True, "room": room, "message_id": "out", "reply_to_applied": False}
+    number = heard(engine, invoke.sid, MessageContext("A", channel, room.split("::")[0], None, "123", {"is_dm": "::user::" in room}))
+    assert (await invoke(room, number=number))["ok"]
     assert client.send_message.await_args.args[0].channel_id == channel
     assert client.send_message.await_args.kwargs["reply_to"] is None
 
 
 @pytest.mark.parametrize("error,code", [
-    (TimeoutError(), "uncertain"), (SendRejected("rate limit"), "failed"), (None, None),
-    (aiohttp.ServerDisconnectedError(), "uncertain"), (aiohttp.ClientOSError(), "uncertain"),
-    (aiohttp.ClientPayloadError(), "uncertain"), (aiohttp.ContentTypeError(None, ()), "uncertain"),
-    (json.JSONDecodeError("invalid response", "", 0), "uncertain"),
-    (aiohttp.ClientResponseError(None, (), status=502), "uncertain"),
-    (RuntimeError("ilink/bot/sendmessage HTTP 504"), "uncertain"),
-    (aiohttp.ClientResponseError(None, (), status=429, message="rate limit"), "failed"),
+    (TimeoutError(), "room_not_confirmed"), (SendRejected("rate limit"), "room_refused"), (None, None),
+    (aiohttp.ServerDisconnectedError(), "room_not_confirmed"), (aiohttp.ClientOSError(), "room_not_confirmed"),
+    (aiohttp.ClientPayloadError(), "room_not_confirmed"), (aiohttp.ContentTypeError(None, ()), "room_not_confirmed"),
+    (json.JSONDecodeError("invalid response", "", 0), "room_not_confirmed"),
+    (aiohttp.ClientResponseError(None, (), status=502), "room_not_confirmed"),
+    (RuntimeError("ilink/bot/sendmessage HTTP 504"), "room_not_confirmed"),
+    (aiohttp.ClientResponseError(None, (), status=429, message="rate limit"), "room_refused"),
 ])
 async def test_one_call_even_on_timeout_or_concurrent_retry(send, engine, error, code):
     invoke, client, _ = send
     room = "slack::user::A"
     bind(engine, room, chat="D")
     client.send_message.side_effect = error
-    await asyncio.gather(invoke(room), invoke(room))
-    receipt = await invoke(room)
+    await asyncio.gather(*(invoke(room, key="b" * 32) for _ in range(2)))
+    receipt = await invoke(room, key="b" * 32)
     assert receipt.get("code") == code and receipt["ok"] is (code is None)
-    if code == "failed":
+    if code == "room_refused":
         assert receipt["reason"] == "rate limit"
+    with engine.connect() as conn:  # Said to nobody only where the app says so.
+        assert bool(spoken(conn, invoke.turn)) is (code != "room_refused")
     client.send_message.assert_awaited_once()
     assert client.send_message.await_args.args[0].channel_id == "D"
 
 
 @pytest.mark.parametrize("room,kwargs,code", [
-    (123, {}, "invalid_room"),
-    ("lark::channel::C", {"body": 123}, "unsupported"),
-    ("lark::channel::C", {"reply_to": 123}, "unknown_reply_to"),
-    ("lark::channel::C::thread::other", {}, "unknown_thread"),
-    ("lark::channel::C", {"reply_to": "other"}, "unknown_reply_to"),
-    ("lark::channel::C", {"body": "[private](file:///missing)"}, "unsupported"),
-    ("lark::channel::C", {"body": "hi\n---\n[OK] | [Cancel]"}, "unsupported"),
-    ('lark::channel::C', {'body': '<envelope subject="Unsent"/>'}, 'unsupported'),
-    ('lark::channel::C', {'body': '<envelope subject="Unsent" closes="Old"/>'}, 'unsupported'),
-    ('lark::channel::C', {'body': 'Hi<silent>private</silent>\n<envelope subject="Unsent"/>'}, 'unsupported'),
-    ("lark::channel::C", {}, "platform_unavailable"),
+    ("lark::nowhere", {}, "room_not_bound"),
+    ("lark::channel::other", {}, "room_not_bound"),
+    ("lark::channel::C::thread::other", {}, "room_not_bound"),
+    ("lark::channel::C", {"words": "[private](file:///missing)"}, "room_file_refused"),
+    ("lark::channel::C", {"words": '<envelope subject="Unsent"/>'}, "room_nothing_to_show"),
+    ("lark::channel::C", {"words": "Hi<silent>private</silent>"}, "room_silent"),
+    ("lark::channel::C", {"words": "I need $<TOKEN>"}, "room_secret_request"),
+    ("lark::channel::C", {"queue": True}, "room_when"),
+    ("lark::channel::C", {}, "room_unready"),
 ])
-async def test_no_fallback(send, engine, room, kwargs, code):
+async def test_what_cannot_be_said_is_refused_and_nothing_is_sent(send, engine, room, kwargs, code):
     invoke, client, controller = send
     bind(engine, "lark::channel::C")
     controller.is_im_transport_ready = lambda _: False
     assert (await invoke(room, **kwargs))["code"] == code
     client.send_message.assert_not_awaited()
+    with engine.connect() as conn:
+        assert not spoken(conn, invoke.turn)
+
+
+async def test_buttons_stay_words_there(send, engine):
+    """Nothing in such a room takes a press, so nobody is left before a message that speaks of a choice it does not show."""
+    invoke, client, _ = send
+    bind(engine, "lark::channel::C")
+    assert (await invoke("lark::channel::C", "Which one?\n---\n[Red] | [Blue]"))["ok"]
+    assert client.send_message.await_args.args[1] == "Which one?\n---\n[Red] | [Blue]"
 
 
 @pytest.mark.parametrize("platform,body", [("discord", "a" * 1901), ("wechat", "中" * 634)])
@@ -507,62 +579,71 @@ async def test_platform_limits_and_recheck_between_parts(send, engine, platform,
     client.send_message.side_effect = send_part
     receipt = await invoke(room, body)
     if platform == "discord":
-        assert receipt == {"ok": False, "code": "not_bound", "message_id": "out", "parts_sent": 1}
+        assert receipt == dict(ok=False, code="room_partly", address=room, app="discord", there=1, parts=2, stopped="room_not_bound")
         client.send_message.assert_awaited_once()
     else:
-        assert receipt["parts"] == 2 and receipt["message_id_native"] is False
+        assert receipt["ok"] and client.send_message.await_count == 2
 
 
-@pytest.mark.parametrize("web", [False, True])
-async def test_im_call_does_not_pay_web_debt(engine, bot, tmp_path, published, continuation_policy, web):
+@pytest.mark.parametrize("silent", [True, False])
+async def test_a_part_that_is_there_is_told(send, engine, tmp_path, silent):
+    invoke, client, _ = send
+    room = "discord::channel::C"
+    bind(engine, room)
+    client.send_message.side_effect = ["out", TimeoutError() if silent else SendRejected("slow down")]
+    (tmp_path / "notes.txt").write_text("hello")
+    receipt = await invoke(room, "a" * 1901 + f" [notes](file://{tmp_path}/notes.txt)")
+    assert receipt == dict(ok=False, code="room_partly", address=room, app="discord", there=1, parts=2, unsent=["notes"],
+                           **({} if silent else {"reason": "slow down"}))
+
+
+async def test_after_his_stop_nothing_more_goes_there(send, engine):
+    invoke, client, _ = send
+    room = "discord::channel::C"
+    bind(engine, room)
+
+    async def stops(*_, **__):
+        with engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE session_turns SET control_state='interrupting', control_mode='stop_only' WHERE id=?", (invoke.turn,))
+        return "out"
+
+    client.send_message.side_effect = stops
+    assert (await invoke(room, "a" * 1901))["stopped"] == "room_stopped"
+    client.send_message.assert_awaited_once()
+
+
+def in_the_shell(controller, room, words="room answer"):
+    """``vibe send`` in a foreground command, as the loop really starts it."""
+    async def execute(arguments, ctx):
+        said = (await handle_control_request(controller, saying(room, words, ctx.env[ENV]).to_payload()))["payload"]
+        return ToolResult((text(json.dumps(said)),), is_error=not said["ok"])
+    return FakeTool("bash", execute=execute)
+
+
+@pytest.mark.parametrize("asked", ["on the page, answered with silence", "on the page, answered", "in the room"])
+async def test_a_word_there_is_no_answer_on_the_page(engine, bot, tmp_path, published, continuation_policy, monkeypatch, asked):
+    """In a Turn whose final message is what he reads: one a script has begun, which has no address to answer."""
+    monkeypatch.setattr("storage.turn_speech.snapshot", lambda *_, **__: "{}")
     research, store = bot
     continuation_policy(initial_delay_s=0)
     room = "discord::channel::C"
     bind(engine, room)
-    call = ToolCallBlock("call1", "reply", {"room": room, "text": "room answer"})
-    # Explicit <silent> is honored without forced retry on both IM and Web turns,
-    # while turn_last_reply remains empty because the IM reply tool does not count as a Web reply.
-    scripts = [[Done(assistant("", calls=(call,)))], [Done(assistant("<silent>done</silent>"))]]
+    monkeypatch.setenv("AVIBE_SESSION_ID", research.session_id)
+    scripts = [[Done(assistant("", calls=(ToolCallBlock("call1", "bash", {"command": "vibe send"}),)))]]
+    scripts += [[Done(assistant(""))], [Done(assistant("Web answer"))]] if asked == "on the page, answered" else [[Done(assistant("<silent>done</silent>"))]]
     h = _Harness(engine, tmp_path, "avibe", scripts, session_id=research.session_id)
+    h.tools[:] = [in_the_shell(h.controller, room)]
     h.controller.vibe_agent_store = store
     send = AsyncMock(return_value="out")
     h.controller.im_clients = {"avibe": h.controller.im_client, "discord": SimpleNamespace(send_message=send)}
     h.controller.is_im_transport_ready = lambda _: True
-    request = h.request("please answer") if web else h.request("[Harness: IM discord]", author="harness", message_kind="unknown")
+    request = h.request("please answer", **({"author": "harness", "message_kind": "unknown"} if asked == "in the room" else {}))
     _as_agent(request, research.agent)
     request.working_path = str(research.directory)
     await h.agent.handle_message(request)
     send.assert_awaited_once()
-    assert [r["content_text"] for r in h.rows("result")] == []
-    assert len(h.provider.requests) == 2
-    assert not h.controller.terminals[-1]["is_error"]
-    with engine.connect() as conn:
-        assert not message_deliveries.turn_last_reply(conn, _turn(request.context))
-
-
-async def test_im_call_followed_by_blank_stop_still_recovers_web_answer(engine, bot, tmp_path, published, continuation_policy):
-    research, store = bot
-    continuation_policy(initial_delay_s=0)
-    room = "discord::channel::C"
-    bind(engine, room)
-    call = ToolCallBlock("call1", "reply", {"room": room, "text": "room answer"})
-    scripts = [
-        [Done(assistant("", calls=(call,)))],
-        [Done(assistant(""))],
-        [Done(assistant("Web answer"))],
-    ]
-    h = _Harness(engine, tmp_path, "avibe", scripts, session_id=research.session_id)
-    h.controller.vibe_agent_store = store
-    send = AsyncMock(return_value="out")
-    h.controller.im_clients = {"avibe": h.controller.im_client, "discord": SimpleNamespace(send_message=send)}
-    h.controller.is_im_transport_ready = lambda _: True
-    request = h.request("please answer")
-    _as_agent(request, research.agent)
-    request.working_path = str(research.directory)
-    await h.agent.handle_message(request)
-    send.assert_awaited_once()
-    assert [r["content_text"] for r in h.rows("result")] == []
-    assert len(h.provider.requests) == 2
+    assert [r["content_text"] for r in h.rows("result")] == (["Web answer"] if asked == "on the page, answered" else [])
+    assert len(h.provider.requests) == len(scripts)
     assert not h.controller.terminals[-1]["is_error"]
 
 
@@ -635,7 +716,7 @@ async def test_reply_prefix_changes_only_on_first_and_last_binding(engine, bot, 
         return h.agent.prompt_snapshots.load(sid).snapshot.prefix.revision
 
     off = await run()
-    assert len(h.provider.requests) == 2  # Both requests keep the tools from Turn start.
+    assert len(h.provider.requests) == 2  # Both requests keep the prompt from Turn start.
     on = await run()
     assert on != off
     bind(engine, "telegram::thread::G/7")
@@ -648,11 +729,7 @@ async def test_reply_prefix_changes_only_on_first_and_last_binding(engine, bot, 
     assert await run() == off
     assert await run() == off
     for sent, enabled in zip(h.provider.requests, (False, False, True, True, True, False, False), strict=True):
-        assert ("reply" in {tool.name for tool in sent.tools}) == enabled
-        lines = sent.system.splitlines()
-        assert (f"- {T02_IM_REPLY_RULE}" in lines) == enabled
-        assert f"- {FINAL_REPLY_RULE}" not in lines
-        assert f"- {BOT_REPLY_RULE}" not in lines
+        assert (f"- {APP_ROOMS}" in sent.system.splitlines()) is enabled
     with engine.connect() as conn:
         events = conn.scalars(select(agent_events.c.content_json).where(
             agent_events.c.session_id == sid, agent_events.c.event_type == "prompt.applied",
@@ -661,7 +738,7 @@ async def test_reply_prefix_changes_only_on_first_and_last_binding(engine, bot, 
 
 
 @pytest.mark.parametrize("source, bound_at_start", [("im", False), ("im", True), ("user", False), ("harness", False)])
-async def test_only_bot_im_needs_a_turn_with_reply(engine, bot, tmp_path, published, source, bound_at_start):
+async def test_only_a_room_needs_a_turn_whose_prompt_knows_them(engine, bot, tmp_path, published, source, bound_at_start):
     """MESSAGE-DELIVERY-339: a refused IM steer waits in P3; Web and other Harness inputs still steer."""
     research, store = bot
     sid = research.session_id
@@ -722,22 +799,21 @@ async def test_only_bot_im_needs_a_turn_with_reply(engine, bot, tmp_path, publis
     queued.working_path = str(research.directory)
     await h.agent.handle_message(queued)
     first, second, fresh = h.provider.requests
-    assert all(T02_IM_REPLY_RULE not in req.system and BOT_REPLY_RULE not in req.system for req in (first, second))
-    assert T02_IM_REPLY_RULE in fresh.system and "reply" in {tool.name for tool in fresh.tools}
+    assert all(APP_ROOMS not in req.system for req in (first, second)) and APP_ROOMS in fresh.system
     assert [row.row_id for row in await h.context_rows() if row.kind == "input"].count(delivery) == 1
 
 
-async def test_ordinary_session_has_no_room_tool(engine, session, bot, published, tmp_path):
+async def test_ordinary_session_knows_of_no_rooms(engine, session, bot, published, tmp_path):
     bind(engine, "slack::channel::C")
     h = _Harness(engine, tmp_path, "avibe", [[Done(assistant("answer"))]])
     delegated = _as_agent(h.request("question"), bot[0].agent)
     await h.agent.handle_message(delegated)
     [request] = h.provider.requests
-    assert "reply" not in {tool.name for tool in request.tools}
+    assert APP_ROOMS not in request.system
 
 
 @pytest.mark.parametrize("parent", [None, "999"])
-async def test_discord_never_redirects_an_exact_thread(monkeypatch, parent):
+async def test_discord_never_redirects_an_exact_thread(monkeypatch, tmp_path, parent):
     import modules.im.discord as adapter
     from tests.test_discord_indicator_target import _Thread, _TextChannel, _bot
 
@@ -748,15 +824,17 @@ async def test_discord_never_redirects_an_exact_thread(monkeypatch, parent):
     thread.send = AsyncMock()
     client = _bot({"100": channel, "101": thread if parent else None})
     context = MessageContext("", "100", "discord", "101", platform_specific={"exact_room": True})
-    with pytest.raises(RuntimeError, match="Discord (thread|channel)"):
-        await client.send_message(context, "hello")
+    (tmp_path / "a.txt").write_text("hello")
+    for post in (client.send_message(context, "hello"), client.upload_file_from_path(context, str(tmp_path / "a.txt"))):
+        with pytest.raises(RoomNotBound, match="Discord (thread|channel)"):
+            await post
     channel.send.assert_not_awaited()
     thread.send.assert_not_awaited()
 
 
 @pytest.mark.parametrize("recovered", [False, True], ids=["down", "reconnected"])
 async def test_lark_room_reply_follows_receiver_health(send, engine, monkeypatch, recovered):
-    """MESSAGE-DELIVERY-335: a fresh tool call uses the live Lark transport gate."""
+    """A fresh command uses the live Lark transport gate."""
     from tests.feishu_fake import FakeFeishu, supervised_adapter
 
     invoke, client, controller = send
@@ -778,21 +856,29 @@ async def test_lark_room_reply_follows_receiver_health(send, engine, monkeypatch
                 assert (await invoke(room))["ok"]
                 client.send_message.assert_awaited_once()
             else:
-                assert await invoke(room) == {"ok": False, "code": "platform_unavailable"}
+                assert await invoke(room) == dict(ok=False, code="room_unready", address=room, app="lark")
                 client.send_message.assert_not_awaited()
     finally:
         fake.close()
 
 
 async def test_lark_no_broadcast_mentions(send, engine):
-    invoke, client, _ = send
+    from config.v2_config import LarkConfig
+    from modules.im.feishu import FeishuBot
+
+    invoke, _, controller = send
+    lark = controller.im_clients["lark"] = FeishuBot(LarkConfig(app_id="app-id", app_secret="app-secret"))
+    post = AsyncMock(return_value=SimpleNamespace(success=lambda: True, data={"message_id": "out"}))
+    lark._api = SimpleNamespace(create_message=post)
     room = "lark::channel::C"
     bind(engine, room)
     person = '<at id="ou_1"></at>'
-    assert (await invoke(room, '<at id=all></at> <at id="all"></at> ' + person))["ok"]
-    body = client.send_message.await_args.args[1]
-    assert body.endswith(person)
-    assert "<at id=all" not in body and '<at id="all"' not in body
+    raw = '<at id=all></at> <at id="all"></at> ' + person
+    assert (await invoke(room, raw))["ok"]
+    card = json.dumps(json.loads(post.await_args.args[3]), ensure_ascii=False).replace(r'\"', '"')
+    assert person in card and "<at id=all" not in card and '<at id="all"' not in card
+    await lark.send_message(MessageContext("A", "C", "lark"), raw)  # An answer to who asked for it keeps what it says.
+    assert "<at id=all" in post.await_args.args[3]
 
 
 async def test_slack_no_broadcast_after_markdown_conversion(send, engine):
@@ -835,12 +921,3 @@ async def test_discord_effective_guild_policy_and_dm_recipient(monkeypatch):
     with pytest.raises(RoomNotBound, match="recipient"):
         await client.send_message(context, "hello")
     target.send.assert_not_awaited()
-
-
-def test_reply_tool_description_keeps_safety_rules():
-    desc = ReplyTool.spec.description
-    assert desc.startswith(
-        "Send into a room bound to you, plain text. `room` is an IM line's `room=` verbatim (thread included),"
-    )
-    assert "After `uncertain`, or `failed` with `parts_sent`, some text may have arrived: do not resend." in desc
-    assert "After `not_bound`, `unknown_thread`, `unknown_reply_to` or `invalid_room`, do not guess another address." in desc

@@ -468,28 +468,42 @@ class OpenCodeSessionManager:
         timeout_seconds: float = 15.0,
     ) -> None:
         deadline = time.monotonic() + timeout_seconds
+        poll_interval = 0.25
         while time.monotonic() < deadline:
             try:
+                get_status = getattr(server, "get_session_status", None)
+                if callable(get_status):
+                    status = await get_status(session_id, directory)
+                    if isinstance(status, dict) and status.get("type") not in (None, "idle"):
+                        await asyncio.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
+                        continue
+
+                list_inbox = getattr(server, "list_pending_inbox_items", None)
+                if callable(list_inbox):
+                    pending_inbox = await list_inbox(session_id, directory)
+                    if pending_inbox:
+                        await asyncio.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
+                        continue
+
                 messages = await list_session_messages(server, session_id, directory, tail_only=True)
             except Exception as err:
                 logger.debug(f"Failed to poll OpenCode session {session_id} for idle: {err}")
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
                 continue
 
             in_progress = False
-            for message in messages:
+            for message in reversed(messages):
                 info = message.get("info", {})
                 if info.get("role") != "assistant":
                     continue
                 time_info = info.get("time") or {}
-                if not time_info.get("completed"):
-                    in_progress = True
-                    break
+                in_progress = not bool(time_info.get("completed"))
+                break
 
             if not in_progress:
                 return
 
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
 
         logger.warning(
             "OpenCode session %s did not reach idle state within %.1fs",

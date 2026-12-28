@@ -13,7 +13,9 @@ from typing import Literal
 from core.agent_core.harness.context import text_tokens
 from core.prompt_registry import prompt_module
 from modules.agents.vibey.instructions import file_frame, project_opening
-from modules.agents.vibey.prompt import LEADING_AVIBE_MODULES, VIBEY_PREAMBLE, coding_parts
+from modules.agents.vibey.prompt import (
+    APP_ROOMS, FINAL_REPLY_RULE, LEADING_AVIBE_MODULES, ROOMS_FINAL_RULE, VIBEY_PREAMBLE, coding_parts,
+)
 from modules.agents.vibey.prompt_snapshot import Prefix
 from vibe.i18n import t
 
@@ -90,9 +92,11 @@ def _split_system(prefix: Prefix, language: str) -> tuple[SystemBlock, ...]:
 
     # The diagnostic coding-rules component deliberately uses generic identity
     # and no rg. Re-render the real boundaries using the *saved* inputs.
+    said = parts["coding-rules"].content
     identity, rules = coding_parts(
         (spec.name for spec in prefix.tools), builtin_agent=parts["agent-identity"].content == VIBEY_PREAMBLE,
         rg=parts["tool-environment"].content == "True",
+        speaks_by_send=not (FINAL_REPLY_RULE in said or ROOMS_FINAL_RULE in said), app_rooms=APP_ROOMS in said,
     )
     head_source = "modules/agents/vibey/prompt.py"
     add("agent-identity", identity, head_source)

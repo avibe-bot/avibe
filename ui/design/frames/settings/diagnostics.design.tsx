@@ -64,7 +64,7 @@ const check = (status: 'pass' | 'warn' | 'fail', message: string, action?: strin
 
 const withIssues = {
   ok: false,
-  summary: { pass: 9, warn: 2, fail: 1 },
+  summary: { pass: 9, warn: 3, fail: 1 },
   groups: [
     {
       name: '运行环境',
@@ -72,6 +72,7 @@ const withIssues = {
         check('pass', 'Python 3.12.12'),
         check('pass', '配置文件可读：~/.avibe/config/config.json'),
         check('pass', '服务进程运行中（PID 48213）'),
+        { ...check('warn', '在终端执行下方命令即可使用 vibe。要让新终端也能使用，请将同一行加入 shell 启动文件。', 'export PATH="$PATH:$HOME/.local/bin"'), copy_action: true },
         check('warn', '日志目录占用 1.8 GB', '在「服务」页查看日志文件位置后清理旧日志'),
       ],
     },

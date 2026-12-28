@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from core.message_dispatcher import ConsolidatedMessageDispatcher
 from core.reply_enhancer import FileLink, process_reply
 from modules.im import MessageContext
+from modules.im.base import SendRejected
 from storage.db import create_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.models import media_objects
@@ -82,9 +83,11 @@ class _NoUploadIMClient:
 
 
 class _FailingImageUploadIMClient(_StubIMClient):
+    failure: Exception
+
     async def upload_image_from_path(self, context, file_path, title=None):
         self.image_uploads.append((context.channel_id, file_path, title))
-        raise RuntimeError("image endpoint timeout")
+        raise self.failure
 
 
 class MessageDispatcherFileUploadTests(unittest.IsolatedAsyncioTestCase):
@@ -434,9 +437,16 @@ class MessageDispatcherFileUploadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(debugs), 1)
         self.assertEqual(im_client.file_upload_calls, 1)
 
-    async def test_image_upload_real_error_warns_and_falls_back_to_file_upload(self):
+    async def test_a_picture_the_app_refuses_goes_as_a_file(self):
+        await self._a_picture_fails(SendRejected("image endpoint refused"), as_a_file=True)
+
+    async def test_a_picture_the_app_may_have_is_not_shown_twice(self):
+        await self._a_picture_fails(RuntimeError("image endpoint timeout"), as_a_file=False)
+
+    async def _a_picture_fails(self, failure, *, as_a_file):
         dispatcher = ConsolidatedMessageDispatcher(_StubController())
         im_client = _FailingImageUploadIMClient()
+        im_client.failure = failure
         context = MessageContext(user_id="U1", channel_id="C1")
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -452,10 +462,10 @@ class MessageDispatcherFileUploadTests(unittest.IsolatedAsyncioTestCase):
                 )
 
         self.assertEqual(len(logs.records), 1)
-        self.assertIn("Image upload failed", logs.records[0].getMessage())
-        self.assertIn("image endpoint timeout", logs.records[0].getMessage())
+        self.assertIn("Image upload failed" if as_a_file else "Failed to upload file", logs.records[0].getMessage())
+        self.assertIn(str(failure), logs.records[0].getMessage())
         self.assertEqual(im_client.image_uploads, [("C1", resolved_path, "preview.png")])
-        self.assertEqual(im_client.file_uploads, [("C1", resolved_path, "preview.png")])
+        self.assertEqual(im_client.file_uploads, [("C1", resolved_path, "preview.png")] if as_a_file else [])
 
 
 if __name__ == "__main__":

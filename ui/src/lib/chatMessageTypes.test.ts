@@ -103,6 +103,8 @@ describe('isTerminalAgentMessage', () => {
     expect(isDetachedCompletionMessage(message)).toBe(false);
     expect(isTranscriptMessage(message)).toBe(true);
     expect(isRetryableFailureNotice(message)).toBe(true);
+    // Its message never reached the program and is sent again from its own row.
+    expect(isRetryableFailureNotice({ ...message, metadata: { ...message.metadata, input_unsent: true } })).toBe(false);
     expect(shouldRefreshAgentActivityForMessage(message)).toBe(true);
     expect(isTerminalAgentMessage({
       ...message, metadata: { ...message.metadata, replayed: false },

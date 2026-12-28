@@ -479,3 +479,26 @@ def test_broken_native_file_still_warns(monkeypatch, tmp_path, caplog, source):
 
     assert native.read_all() == {}
     assert len(caplog.records) == 1
+
+
+def test_opencode_v2_remote_mcp_preserves_singular_oauth_scope(native_files):
+    """Contract: OpenCode remote MCP entries using singular oauth.scope map cleanly to definition oauth.scopes."""
+    path = native_files[2]
+    path.write_text(
+        json.dumps(
+            {
+                "mcp": {
+                    "servers": {
+                        "oauth-remote": {
+                            "type": "remote",
+                            "url": "https://mcp.example/sse",
+                            "oauth": {"clientId": "cid-1", "scope": "read write"},
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    found = native.read_all()
+    assert found["oauth-remote"].definition["oauth"] == {"clientId": "cid-1", "scopes": "read write"}

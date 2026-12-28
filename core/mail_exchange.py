@@ -25,6 +25,7 @@ from core import mail, mail_files, mail_handover, mail_key_notices, mail_notice,
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
 from core.mail_friend_exchange import FriendExchange
+from core.mail_key_exchange import KeyListExchange
 from core.mail_own_exchange import OwnExchange
 from core.mail_stranger_exchange import Hand, StrangerExchange
 from core.mail_exchange_work import binding_tag, read_marker
@@ -267,6 +268,7 @@ class _Round:
         self.friends = FriendExchange(self)
         self.strangers = StrangerExchange(self)
         self.own = OwnExchange(self)
+        self.key_list = KeyListExchange(self)
         self.state = State.READY
         self.attested = False
         self.submission: Result | None = None
@@ -392,6 +394,7 @@ class _Round:
         self.check()
         if record.on:
             self._remember(withdraw=True)
+        wanted = self.snapshot.current is None and mail_handover.his_word(self, record.key_id)
         current, candidate = self.snapshot.current, self.snapshot.candidate
         # A registration refused as retired must not be tried again until
         # either side changes, including across a service update.
@@ -425,6 +428,12 @@ class _Round:
             target, slot = "candidate", candidate
         elif candidate and candidate.key_id == record.key_id and not current:
             target, slot = "candidate", candidate
+        elif wanted:
+            if candidate is None:
+                self.check()
+                self.snapshot = identity.create_candidate(config=self.config)
+                candidate = self.snapshot.candidate
+            target, slot = "candidate", candidate
         else:
             raise _Pause(State.OWNER)
         if self.marker.rejected and not refused:
@@ -447,6 +456,8 @@ class _Round:
         if target == "candidate":
             if current:
                 mail_handover.taken(self, current, candidate)
+            else:
+                mail_handover.spent(self, candidate)
             self.snapshot = identity.install_candidate(self.snapshot, config=self.config)
             self.check()
         service.active = self.snapshot.revision
@@ -915,6 +926,8 @@ class _Round:
         self.work("outbox", self.outbox)
         if not self.network_failed and not service.submitting.is_set():
             self.work("strangers", self.strangers.run)
+        if not self.network_failed and not service.submitting.is_set():
+            self.work("key list", self.key_list.run)
         if not self.network_failed:
             self.work("expiry", self.expire)
         return None
@@ -948,6 +961,10 @@ class MailExchange:
         self.misses: dict[str, list[float]] = {}
         self.own_rests: dict[str, tuple[float, str]] = {}
         self.cleanup_at = self.quiet_until = self.strangers_at = self.outside_at = self.own_at = self.owner_at = 0.0
+        self.list_at = 0.0
+        self.list_pages = 0
+        self.list_lied: str | None = None  # The list whose last page was a lie.
+        self.list_key: bytes | None = None
         self.strangers: Hand | None = None
         self.polled_at: float | None = None
         self.lane_busy = False
@@ -991,7 +1008,8 @@ class MailExchange:
             self._scope = scope
             self.active = self.label = None
             self.polled_at = None
-            self.next_pull = self.retry_at = self.address_until = self.cleanup_at = self.strangers_at = self.own_at = self.owner_at = 0
+            self.next_pull = self.retry_at = self.address_until = self.cleanup_at = self.strangers_at = self.own_at = self.owner_at = self.list_at = 0
+            self.list_key = None
             self.strangers = None
             self.failures = 0
             self.delays.clear()

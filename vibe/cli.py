@@ -388,10 +388,26 @@ class VibeArgumentParser(argparse.ArgumentParser):
         # than this leaf; generation promises a stable, actionable help hint.
         previous_help = self.error_help_command
         previous_plain = self.plain_error
+        send_parser = None
+        previous_send_help = None
+        previous_send_plain = None
+        send_json = self.prog == "vibe" and parsed_args[:1] == ["send"] and "--json" in parsed_args
+        if send_json:
+            for action in self._actions:
+                if isinstance(action, argparse._SubParsersAction) and "send" in action.choices:
+                    send_parser = action.choices["send"]
+                    previous_send_help = send_parser.error_help_command
+                    previous_send_plain = send_parser.plain_error
+                    send_parser.error_help_command = "vibe send --help"
+                    send_parser.plain_error = None
+                    break
         if self.prog == "vibe" and parsed_args[:2] == ["vault", "generate"]:
             self.error_help_command = "vibe vault generate --help"
-        if self.prog == "vibe" and parsed_args[:1] == ["send"]:
+        if self.prog == "vibe" and parsed_args[:1] == ["send"] and not send_json:
             self.plain_error = "Not sent: {message}. See `vibe send --help`."
+        elif send_json:
+            self.error_help_command = "vibe send --help"
+            self.plain_error = None
         elif self.prog == "vibe" and parsed_args[:2] == ["inbox", "read"]:
             self.plain_error = "{message}. See `vibe inbox read --help`."
         elif self.prog == "vibe" and parsed_args[:1] == ["inbox"]:
@@ -405,6 +421,9 @@ class VibeArgumentParser(argparse.ArgumentParser):
         finally:
             self.error_help_command = previous_help
             self.plain_error = previous_plain
+            if send_parser is not None:
+                send_parser.error_help_command = previous_send_help
+                send_parser.plain_error = previous_send_plain
         if lifted_attribute is not None:
             setattr(parsed, lifted_attribute, lifted_command)
         return parsed
@@ -4663,20 +4682,36 @@ def _run_payload(run: dict, *, brief: bool = False) -> dict:
 
 
 def _cli_run_result_payload(
-    store: TaskExecutionStore | SQLiteBackgroundTaskStore, run: dict, *, brief: bool = False,
+    store: TaskExecutionStore | SQLiteBackgroundTaskStore,
+    run: dict,
+    *,
+    brief: bool = False,
+    include_withheld_reason: bool = False,
 ) -> dict:
     """Project a Run for the CLI, which does not authenticate a human at the terminal."""
     from core.scheduled_tasks import TurnResultPrivacy, classify_turn_result, private_turn_result_message
     from storage.background import TERMINAL_RUN_STATUSES, normalize_run_status
 
-    if brief and not run.get("error"):
+    if brief and not run.get("error") and not include_withheld_reason:
         return _run_payload(run, brief=True)
     status = normalize_run_status(run.get("status"))
     privacy = classify_turn_result(store, run, require_settled=False)
+    withheld_reason = {
+        TurnResultPrivacy.PERSON_INPUT: "person_input",
+        TurnResultPrivacy.UNKNOWN: "unknown",
+    }.get(privacy)
+    if brief and not run.get("error"):
+        payload = _run_payload(run, brief=True)
+        if include_withheld_reason:
+            payload["result_withheld_reason"] = withheld_reason
+        return payload
     if privacy is TurnResultPrivacy.SHAREABLE:
         if not brief:
             run = _filter_cli_run_output_ledger(store, run)
-        return _run_payload(run, brief=brief)
+        payload = _run_payload(run, brief=brief)
+        if include_withheld_reason:
+            payload["result_withheld_reason"] = None
+        return payload
     # A reply can appear in the output ledger, provider diagnostics or other
     # free-form fields. Build the private view from status and identity only.
     safe_run = {key: run[key] for key in (
@@ -4692,6 +4727,8 @@ def _cli_run_result_payload(
     if number := _run_message_number(run):
         safe_run["number"] = number
     payload = _run_payload(safe_run, brief=brief)
+    if include_withheld_reason:
+        payload["result_withheld_reason"] = withheld_reason
     if privacy is TurnResultPrivacy.UNKNOWN:
         payload["result_withheld"] = True
     if privacy is TurnResultPrivacy.QUIET and not brief:
@@ -12413,11 +12450,29 @@ def _stable_launcher_items(*, language: str = "en") -> list[dict]:
 
 def _local_cli_installation_items(*, language: str = "en") -> list[dict]:
     from core.install_integrity import verify_site_packages
+    from vibe.desktop_runtime import is_desktop_trampoline, is_private_desktop_runtime_path, private_desktop_runtime_root
 
     items: list[dict] = []
 
     vibe_paths = _path_entries_for_executable("vibe")
     preferred_vibe = (Path.home() / ".local" / "bin" / "vibe").expanduser()
+    if sys.platform == "darwin" and private_desktop_runtime_root() is not None:
+        # Both the service and the terminal trampoline prepend the private bin.
+        # Only the remaining entries describe what a terminal can resolve.
+        vibe_paths = [path for path in vibe_paths if not is_private_desktop_runtime_path(path)]
+        if not vibe_paths and is_desktop_trampoline(preferred_vibe):
+            _add_doctor_item(
+                items,
+                "warn",
+                i18n_t("doctor.item.desktopTerminalPath", language),
+                i18n_t("doctor.action.desktopTerminalPath", language),
+                copy_action=True,
+            )
+            return items
+        if vibe_paths and is_desktop_trampoline(vibe_paths[0]):
+            _add_doctor_item(items, "pass", i18n_t("doctor.item.cliPath", language, path=vibe_paths[0]))
+            return items
+
     active_vibe_path: Path | None = None
     if not vibe_paths:
         _add_doctor_item(
@@ -13125,9 +13180,19 @@ def _repair_tmux(*, dry_run: bool = False) -> dict:
 
 
 def _repair_git_runtime(*, dry_run: bool = False) -> dict:
+    from core.control_requests import new_request
     from core.git_runtime import GitRuntimeManager
+    from vibe import internal_client, runtime
 
-    return _repair_managed_dependency("git-runtime", GitRuntimeManager().ensure, dry_run=dry_run)
+    result = _repair_managed_dependency("git-runtime", GitRuntimeManager().ensure, dry_run=dry_run)
+    if result["status"] in {"repaired", "skipped"} and runtime.resolve_service_owner_pid(include_starting=False):
+        try:
+            request = new_request("show-git.refresh", {})
+            response = internal_client.control_request_sync(request.to_payload(), timeout=10.0)
+            result["checkpointing_active"] = response["payload"]["ok"]
+        except (internal_client.InternalServerUnavailable, internal_client.InternalServerTimeout):
+            logger.debug("Could not refresh Show Git in the running service", exc_info=True)
+    return result
 
 
 def _repair_show_runtime(*, dry_run: bool = False) -> dict:
@@ -14415,7 +14480,16 @@ def _print_remote_status(result: dict) -> None:
     if result.get("enabled") is not None:
         print(f"  Enabled: {'yes' if result.get('enabled') else 'no'}")
     if result.get("running") is not None:
-        print(f"  Tunnel: {'running' if result.get('running') else 'stopped'}")
+        if result.get("running"):
+            print("  Tunnel: running")
+        elif download := result.get("cloudflared_download"):
+            total = f" of {download['total_bytes']:,}" if "total_bytes" in download else ""
+            print(f"  Tunnel: downloading cloudflared ({download['downloaded_bytes']:,}{total} bytes)")
+        elif result.get("connector_requested") and result.get("enabled") and result.get("paired"):
+            stage = "waiting to start" if result.get("binary_found") else "waiting for cloudflared"
+            print(f"  Tunnel: {stage}")
+        else:
+            print("  Tunnel: stopped")
     if result.get("binary_found") is not None:
         print(f"  cloudflared: {'found' if result.get('binary_found') else 'not found'}")
     direct = result.get("direct")
@@ -14652,10 +14726,17 @@ def _print_remote_start_failure(start_result: dict) -> None:
     print("  vibe remote start", file=sys.stderr)
 
 
-def _print_remote_pair_success(result: dict, start_result: dict) -> None:
+def _print_remote_pair_success(result: dict, start_result: dict, *, binding_reported: bool) -> None:
     print("")
+    if start_result.get("pending"):
+        if public_url := result.get("public_url"):
+            print(f"Remote URL: {public_url}")
+        print("Avibe will prepare and start the tunnel in the background.")
+        print("  vibe remote status   Check preparation and tunnel status")
+        return
     if not start_result.get("ok"):
-        print("Step 3: Binding saved")
+        if not binding_reported:
+            print("Step 3: Binding saved")
         _print_remote_start_failure(start_result)
         return
     print("Step 3: Remote access is ready")
@@ -14746,12 +14827,22 @@ def _run_remote_pair(args, *, guided: bool) -> int:
             print("Run 'vibe remote' to restart setup.", file=sys.stderr)
         return 1
 
-    if not getattr(args, "json", False):
+    json_output = getattr(args, "json", False)
+    if not json_output:
         print("Pairing this device with Avibe Cloud remote access...", flush=True)
-    result = remote_access.pair(
+    binding_reported = False
+
+    def report_binding():
+        nonlocal binding_reported
+        binding_reported = True
+        print("Binding saved. Preparing the remote access tunnel...",
+              file=sys.stderr if json_output else sys.stdout, flush=True)
+
+    result = remote_access.pair_for_cli(
         pairing_key,
         getattr(args, "backend_url", "https://avibe.bot"),
         getattr(args, "device_name", "avibe"),
+        on_bound=report_binding,
     )
     start_result = result.get("start") if isinstance(result.get("start"), dict) else {}
     # Pairing over a computer whose remote access was off keeps it off and starts
@@ -14761,8 +14852,10 @@ def _run_remote_pair(args, *, guided: bool) -> int:
     # at all, or with a start that the setting refused.
     settings_disabled = bool(result.get("ok")) and result.get("enabled") is False and (
         kept_off or start_result.get("error") == "remote_access_disabled")
-    command_ok = bool(result.get("ok") and (kept_off or settings_disabled or start_result.get("ok")))
-    if getattr(args, "json", False):
+    command_ok = bool(result.get("ok") and (
+        kept_off or settings_disabled or start_result.get("ok") or start_result.get("pending")
+    ))
+    if json_output:
         payload = {**result, "ok": command_ok}
         if result.get("ok") and not command_ok:
             payload.setdefault("pairing", {"ok": True})
@@ -14787,7 +14880,7 @@ def _run_remote_pair(args, *, guided: bool) -> int:
         print("Turn it on with:")
         print("  vibe remote start")
         return 0
-    _print_remote_pair_success(result, start_result)
+    _print_remote_pair_success(result, start_result, binding_reported=binding_reported)
     return 0 if command_ok else 1
 
 
@@ -14821,6 +14914,12 @@ def cmd_remote_status(args):
     except Exception:
         config = None  # status() reports its defaults for a config that does not load.
     result = remote_access.status(config)
+    result["connector_requested"] = remote_access.connector_requested()
+    if result.get("paired") and result.get("enabled") and not result.get("running"):
+        from core.cloudflared_runtime import CloudflaredRuntimeManager
+
+        if download := CloudflaredRuntimeManager().download_progress():
+            result["cloudflared_download"] = download
     if config is not None:
         # The direct lifecycle lives in the UI process. This one only knows
         # the setting, so ask the owner as `remote direct status` does: one

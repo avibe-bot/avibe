@@ -4624,11 +4624,14 @@ def _exited_connector_requested(config: V2Config | None) -> bool:
     may hold ``_CONNECTOR_LOCK``.
     """
 
+    return connector_requested() and _connector_can_start_in_monitor(config)
+
+
+def _connector_can_start_in_monitor(config: V2Config | None) -> bool:
     if config is None or config.remote_access.provider != "vibe_cloud":
         return False
     cloud = config.remote_access.vibe_cloud
-    # A path that is not a regular file (one a stop could not remove) is no request.
-    if not cloud.enabled or not cloud.has_credential('tunnel_token') or not _connector_requested_path().is_file():
+    if not cloud.enabled or not cloud.has_credential('tunnel_token'):
         return False
     from vibe.binding_health import connector_start_denial
     if connector_start_denial(config):
@@ -4686,7 +4689,7 @@ def _restart_exited_connector(
             schedule.due_at = None
             schedule.attempts += 1
             schedule.delay_seconds = _connector_retry_delay(schedule.attempts + 1)
-            logger.warning("Tunnel connector exited; restarting it")
+            logger.info("Starting requested tunnel connector")
             # Only explicit starts record the request and only stop() withdraws it.
             result = _start(None, record_request=False, install_failure=install_failure)
     except _ConnectorLifecycleBusy:
@@ -6637,6 +6640,34 @@ def _continue_requested_after_pairing(config: V2Config) -> dict[str, Any] | None
         return {'ok': False, 'error': 'remote_access_busy', 'started': False}
 
 
+def _queue_connector_after_cli_pairing(config: V2Config, *, was_bound: bool) -> bool:
+    """Hand an outstanding start to the local UI's connector monitor."""
+    if not runtime.ui_pid_file_points_to_running_ui() or not _cloudflared_pin_needed(config):
+        return False
+    try:
+        with _connector_lifecycle(timeout=0):
+            live = V2Config.load()
+            if (
+                _pairing_identity_from_cloud(live.remote_access.vibe_cloud)
+                != _pairing_identity_from_cloud(config.remote_access.vibe_cloud)
+                or not _connector_can_start_in_monitor(live)
+                or resolve_remote_access(live)[1].error
+            ):
+                return False
+            if connector_requested():
+                return True
+            if was_bound:
+                return False  # A concurrent Stop withdrew the request.
+            request = _connector_requested_path()
+            request.parent.mkdir(parents=True, exist_ok=True)
+            request.touch(exist_ok=False)
+            _record_device_access_switch(live, True)
+            return True
+    except (OSError, _ConnectorLifecycleBusy):
+        # The caller still owns a foreground start if handoff was unavailable.
+        return False
+
+
 def _pairing_result_status(config: V2Config, *, start_result: dict[str, Any] | None = None) -> dict[str, Any]:
     result = {**status(config), "ok": True, "pairing": {"ok": True}}
     if start_result is not None:
@@ -6866,6 +6897,18 @@ def pair(
         if record and record.get('desktop_enrollment') and record['phase'] == 'prepared' and record.get('redeem_request'):
             return _resume_installation_request(record)
     return _pair_key(pairing_key, backend_url, device_name, unbound_only=unbound_only)
+
+
+def pair_for_cli(
+    pairing_key: str, backend_url: str, device_name: str, *, on_bound: Callable[[], None],
+) -> dict[str, Any]:
+    """Observe publication for this CLI invocation, including a journal replay."""
+    previous = getattr(_pairing_worker, "on_cli_bound", None)
+    _pairing_worker.on_cli_bound = on_bound
+    try:
+        return pair(pairing_key, backend_url, device_name)
+    finally:
+        _pairing_worker.on_cli_bound = previous
 
 
 @pairing_operation
@@ -7600,7 +7643,15 @@ def _persist_pairing_impl(
         # Older sealed records have no source credential flag: preserve their
         # conservative Off behavior when an instance ID was already present.
         was_bound = record.get('source_was_bound', bool(record['source_instance_id']))
-        start_result = _continue_requested_after_pairing(config) if was_bound else start(config)
+        on_cli_bound = getattr(_pairing_worker, "on_cli_bound", None)
+        if on_cli_bound is not None and (not was_bound or connector_requested()):
+            if _queue_connector_after_cli_pairing(config, was_bound=was_bound):
+                start_result = {"pending": True, "started": False}
+            # A closed terminal can interrupt this write. Publish any handoff
+            # first, and still report the binding before a foreground download.
+            on_cli_bound()
+        if start_result is None:
+            start_result = _continue_requested_after_pairing(config) if was_bound else start(config)
         if start_result is not None:
             _check_pairing_home()
             _report_runtime_status_async(config, event="pair", last_error=start_result.get("error"))

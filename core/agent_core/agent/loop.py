@@ -450,6 +450,7 @@ class Agent:
         discard_blank_final: Optional[Callable[[], Awaitable[bool]]] = None,
         closing: Optional[Callable[[AssistantMessage], Awaitable[Optional[AgentInput]]]] = None,
         speaks_by_send: bool = False,
+        speaks_in_apps: bool = False,
     ) -> None:
         self.session_id = session_id
         self.models = models
@@ -469,6 +470,7 @@ class Agent:
         self._closing = closing
         self.closed = False
         self._speaks_by_send = speaks_by_send
+        self._speaks_in_apps = speaks_in_apps
         self.rehydrate = rehydrate
         if context is not None and self.hooks:
             # Hooks with context management are a post-v1 design item (plan section 10).
@@ -2132,12 +2134,14 @@ class Agent:
             from core.speech_route import ENV, shell_call
 
             ctx.env.pop(ENV, None)
-            if (instance and getattr(self, '_speaks_by_send', False) and call.name in ('bash', 'powershell')):
+            to_user = getattr(self, '_speaks_by_send', False)
+            # A partner can speak in a room of a chat app from any Turn, also where its final message is what the user reads.
+            if (instance and (to_user or getattr(self, '_speaks_in_apps', False)) and call.name in ('bash', 'powershell')):
                 from dataclasses import replace
 
                 if (call.arguments or {}).get('watch') is True:
                     return await tool.execute(call.arguments, replace(ctx, env={**ctx.env, ENV: ''}))
-                with shell_call(ctx.env, self._ctx.turn_id, instance) as env:
+                with shell_call(ctx.env, self._ctx.turn_id, instance, to_user=to_user) as env:
                     return await tool.execute(call.arguments, replace(ctx, env=env))
             return await tool.execute(call.arguments, ctx)
 

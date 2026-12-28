@@ -352,21 +352,68 @@ test('phone topic row swipe opens and stays, End + Undo works, Archive opens con
   await expect.poll(() => settledTx(page, 'top_chat_1')).toBe(0);
   expect(archiveCalls).toEqual(['top_end_1']);
 
-  // 5. Real touch drag downward on Chromium scrolls the list without moving the row.
+  // 5. Real touch drag in Chromium: 30 deg & 45 deg left-down open the row without scrolling the list,
+  //    while a 70 deg steep drag scrolls the list without moving the row.
   if (cdp) {
     const scroller = page.locator('#app-shell-scroll');
-    const row = page.locator('a[data-topic="top_fill_1"]');
-    const box = (await row.boundingBox())!;
+
+    // Scroll down partway first so a left-down (+dy) drag WOULD scroll the list back up unless prevented.
+    await scroller.evaluate((el) => {
+      el.scrollTop = 120;
+    });
+    const baseScroll = await scroller.evaluate((el) => el.scrollTop);
+    expect(baseScroll).toBeGreaterThanOrEqual(100);
+
+    // 30 deg left-down (dx = -96, dy = +55): opens and does not scroll.
+    const row30 = page.locator('a[data-topic="top_fill_1"]');
+    const box30 = (await row30.boundingBox())!;
     await cdpDrag(
       cdp,
       page,
-      { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) },
-      18,
-      -260,
+      { x: Math.round(box30.x + box30.width - 36), y: Math.round(box30.y + box30.height / 2) },
+      -96,
+      55,
+      10,
+      200,
+    );
+    await expect.poll(() => settledTx(page, 'top_fill_1')).toBeLessThanOrEqual(-76);
+    expect(Math.abs((await scroller.evaluate((el) => el.scrollTop)) - baseScroll)).toBeLessThanOrEqual(2);
+
+    // Tap to close top_fill_1.
+    const closeBox = (await row30.boundingBox())!;
+    await page.mouse.click(Math.max(40, closeBox.x + 120), closeBox.y + closeBox.height / 2);
+    await expect.poll(() => settledTx(page, 'top_fill_1')).toBe(0);
+
+    // 45 deg left-down (dx = -96, dy = +96): opens and does not scroll.
+    const box45 = (await row30.boundingBox())!;
+    await cdpDrag(
+      cdp,
+      page,
+      { x: Math.round(box45.x + box45.width - 36), y: Math.round(box45.y + box45.height / 2) },
+      -96,
+      96,
+      10,
+      200,
+    );
+    await expect.poll(() => settledTx(page, 'top_fill_1')).toBeLessThanOrEqual(-76);
+    expect(Math.abs((await scroller.evaluate((el) => el.scrollTop)) - baseScroll)).toBeLessThanOrEqual(2);
+
+    // Close again, then drag at 70 deg steep (dx = -65, dy = -180): must scroll the list, row stays at 0.
+    const closeBox2 = (await row30.boundingBox())!;
+    await page.mouse.click(Math.max(40, closeBox2.x + 120), closeBox2.y + closeBox2.height / 2);
+    await expect.poll(() => settledTx(page, 'top_fill_1')).toBe(0);
+
+    const box70 = (await row30.boundingBox())!;
+    await cdpDrag(
+      cdp,
+      page,
+      { x: Math.round(box70.x + box70.width / 2), y: Math.round(box70.y + box70.height / 2) },
+      -65,
+      -180,
       10,
       40,
     );
-    await expect.poll(() => scroller.evaluate((el) => el.scrollTop)).toBeGreaterThan(80);
+    await expect.poll(() => scroller.evaluate((el) => el.scrollTop)).toBeGreaterThan(baseScroll + 80);
     expect(await settledTx(page, 'top_fill_1')).toBe(0);
     expect(page.url()).toContain('/projects');
   }

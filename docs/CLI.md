@@ -665,6 +665,9 @@ vibe doctor repair show-runtime --yes
 vibe doctor repair tmux --yes
 ```
 
+Repairing Git Runtime also enables Show Page checkpointing in the running
+service for subsequent turns.
+
 **Checks:**
 - Configuration file validity
 - Slack token configuration
@@ -784,8 +787,8 @@ apply independently.
 **Flow:**
 - The CLI explains what remote access does before asking for anything.
 - Open `https://avibe.bot`, sign up or log in, create a new remote-access bot, claim your personal domain, and copy the one-time pairing key.
-- Press Enter in the CLI, paste the pairing key, and Avibe saves the config and starts the managed tunnel automatically.
-- On success, the CLI prints your remote URL and the next commands for checking or stopping the tunnel. When you open the URL, sign in with the same avibe.bot account.
+- Press Enter in the CLI and paste the pairing key. The CLI reports as soon as the binding is saved. If a tunnel download is needed and the running Avibe can take over, pairing returns while Avibe prepares the tunnel in the background. Otherwise the CLI also reports the result of the tunnel start.
+- The CLI prints your remote URL and the next commands for checking or stopping the tunnel. `vibe remote status` shows the cloudflared download in bytes while it is in progress. When you open the URL, sign in with the same avibe.bot account.
 
 If you already have a pairing key and want to skip the guided copy, use:
 
@@ -801,7 +804,7 @@ vibe remote start
 vibe remote stop
 ```
 
-Use `--json` on these subcommands for the JSON envelope.
+Use `--json` on these subcommands for the JSON envelope. When pairing hands off a tunnel start, its exit code is 0 and the result includes `pairing.ok: true` and `start.pending: true`. Check `vibe remote status --json` for download progress and whether the tunnel is running. A foreground start failure still returns a nonzero exit code and includes the successful pairing and failed start in the result. Any immediate binding notice is written to stderr in JSON mode.
 
 To bind a computer again, run this by hand in a terminal on that computer (an SSH session works):
 
@@ -954,7 +957,10 @@ Avibe-injected Agent run and defaults to `AVIBE_RUN_ID`. It prints the full
 record once: status and timing, `error`, the callback fields, the text sent to
 the Agent as `message`, the reply as `result_text`, and where the Run ran and
 came from (Agent, Session, `source_kind`, `source_session_id`,
-`parent_run_id`). Reply text delivered beside the final reply, such as a
+`parent_run_id`). `result_withheld_reason` is `person_input` when a person's
+accepted input makes the reply private, `unknown` when the CLI cannot yet prove
+the reply safe to show, and `null` when no result is withheld. Reply text
+delivered beside the final reply, such as a
 message sent mid-turn, is `other_outputs`; delivery bookkeeping, turn and
 process ids, and copies of other fields are not printed. `--brief` prints the
 same compact row as `vibe runs list`, for status checks.
@@ -1241,6 +1247,14 @@ MSG_END
   an Agent Session, and is refused while the receiver is waiting for your answer
   or when answering an unread message).
 - `--no-reply` marks informational messages: no answer is wanted.
+- `--json` prints exactly one JSON line with `address`, `number`, and `run_id`.
+  `run_id` is `null` when the command creates no Run: a message kept with
+  `--when later`, a letter to another Avibe, a message spoken directly into a
+  room, or an edit, withdrawal, or reaction. A letter to another Avibe also has
+  `outcome`, since a number alone does not say that it has left: `accepted`
+  (avibe.bot has it), `taken` (its Avibe has it), `waiting` (kept here, it goes
+  out by itself) or `not_certain` (it may have been sent; `vibe outbox` shows
+  what is known). Failures use the CLI's standard JSON error envelope.
 - On success, stdout prints `Sent as product/50415.` (or `Kept for product
   as 50415, until it reads its inbox.` for `--when later`, with `, answering
   50414` when answering). If the receiver has set a `--when` card (shown once
@@ -1261,6 +1275,14 @@ MSG_END
   or in one of its [topics](#vibe-topic). There, `ADDRESS/NUMBER` quotes that
   message. The own command of a Watch or a Task speaks to nobody: what it sends to
   the Session it belongs to, by handle or id, wakes that Session.
+- A Bot also speaks with it in a room of a chat app bound to it: a Slack, Discord, Telegram, Lark or WeChat group,
+  thread or direct chat. The address stands in the first line of an input from there,
+  `[Topic discord::channel::840512723741966396/50433, IM discord channel="tea" sender="Alex"<7> role=member, not your user, ...]`,
+  with the number of that message. A number belongs to its room: with the address of another one nothing is sent. Telegram
+  quotes the message, Slack and Lark answer in its thread. Files and pictures (`[name](file:///path)`, `![name](file:///path)`)
+  go along behind the text, a picture as a picture where the app has a way of its own for them; each app has its own limit
+  of size. Whatever an app does not take is named with its reason, and where an app gives no clear answer, nothing is sent
+  a second time. The binding is checked again before every part. What stands there cannot be changed or withdrawn from here.
 - A topic that was ended takes nothing at first: the command says who ended it and
   when, and sends nothing. An answer the user asked for still belongs in it: send it
   again with `--reopen`, and the topic comes back to the user with it, unread.

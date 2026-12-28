@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -132,6 +133,10 @@ class OpenCodeRuntimeConfigInvalidError(RuntimeError):
     """The inherited OpenCode runtime override cannot be safely managed."""
 
 
+class OpenCodeJsoncWriteUnsupportedError(ValueError):
+    """Refusing to overwrite an opencode.jsonc file with plain JSON."""
+
+
 def _project_v2_hub_providers(
     payload: dict[str, Any],
     policies: list[dict[str, str]],
@@ -153,9 +158,29 @@ def _project_v2_hub_providers(
                 "headers": dict(mcfg["headers"]) if isinstance(mcfg.get("headers"), dict) else {},
                 "body": {},
             }
+            if isinstance(mcfg.get("limit"), dict):
+                entry["limit"] = dict(mcfg["limit"])
+            if isinstance(mcfg.get("modalities"), dict):
+                modalities = {
+                    k: list(v)
+                    for k, v in mcfg["modalities"].items()
+                    if isinstance(k, str) and isinstance(v, list)
+                }
+                if modalities:
+                    entry["modalities"] = modalities
+            if isinstance(mcfg.get("tool_call"), bool):
+                entry["tool_call"] = mcfg["tool_call"]
+            if isinstance(mcfg.get("reasoning"), bool):
+                entry["reasoning"] = mcfg["reasoning"]
             raw_variants = mcfg.get("variants")
             if isinstance(raw_variants, dict) and raw_variants:
-                entry["variants"] = [{"id": str(vid)} for vid in raw_variants]
+                entry["variants"] = [
+                    {
+                        "id": str(vid),
+                        "settings": dict(vcfg) if isinstance(vcfg, dict) else {},
+                    }
+                    for vid, vcfg in raw_variants.items()
+                ]
             v2_models[mid] = entry
         opts = pcfg.get("options") if isinstance(pcfg.get("options"), dict) else {}
         prov_settings: dict[str, Any] = {"transport": "http"}
@@ -249,6 +274,13 @@ def managed_opencode_runtime_config_content(
     # Computer Use is exposed through ``vibe computer`` and must never be
     # reintroduced from a stale user or runtime configuration.
     managed_mcp.pop("avibe_computer", None)
+    if isinstance(managed_mcp.get("servers"), dict):
+        managed_servers = dict(managed_mcp["servers"])
+        managed_servers.pop("avibe_computer", None)
+        if managed_servers:
+            managed_mcp["servers"] = managed_servers
+        else:
+            managed_mcp.pop("servers", None)
     # V2 supports a policy that covers project-native servers whose names are
     # unknown to Avibe. Unknown versions keep the V2 integration policy; V1 keeps
     # the existing per-name behavior and cannot suppress project-level MCP.
@@ -291,12 +323,33 @@ def managed_opencode_runtime_config_content(
     return json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n"
 
 
+def _env_matches_resolved_home(resolved_home: Path) -> bool:
+    env_home = os.environ.get("HOME") or os.environ.get("USERPROFILE")
+    if not env_home:
+        return True
+    try:
+        return Path(env_home).expanduser().resolve() == resolved_home.expanduser().resolve()
+    except OSError:
+        return Path(env_home) == resolved_home
+
+
 def get_opencode_config_paths(home: Path | None = None) -> list[Path]:
     resolved_home = home or Path.home()
-    return [
-        resolved_home / ".config" / "opencode" / "opencode.json",
-        resolved_home / ".opencode" / "opencode.json",
-    ]
+    primary_dir = resolved_home / ".config" / "opencode"
+    if home is None and _env_matches_resolved_home(resolved_home):
+        xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
+        if xdg_config:
+            primary_dir = Path(xdg_config).expanduser() / "opencode"
+    dirs = [primary_dir, resolved_home / ".opencode"]
+    paths: list[Path] = []
+    seen_dirs: set[Path] = set()
+    for directory in dirs:
+        if directory in seen_dirs:
+            continue
+        seen_dirs.add(directory)
+        paths.append(directory / "opencode.json")
+        paths.append(directory / "opencode.jsonc")
+    return paths
 
 
 def _strip_jsonc_comments(source: str) -> str:
@@ -836,9 +889,17 @@ def _provider_write_targets(
     return [("provider", "options", _get_provider_config(config, provider_id, block_key="provider"))]
 
 
+def ensure_opencode_config_path_writable(target_path: Path | None) -> None:
+    if target_path is not None and target_path.suffix.lower() == ".jsonc":
+        raise OpenCodeJsoncWriteUnsupportedError(
+            f"Cannot overwrite {target_path.name} from Settings because comments would be lost; edit {target_path.name} directly."
+        )
+
+
 def _write_opencode_config(config: Dict[str, Any], target_path: Path, *, ensure_schema: bool = True) -> Path:
     from config.atomic_io import write_atomic
 
+    ensure_opencode_config_path_writable(target_path)
     if ensure_schema and "$schema" not in config:
         config["$schema"] = "https://opencode.ai/config.json"
     write_atomic(
@@ -1493,14 +1554,41 @@ def get_opencode_auth_path(home: Path | None = None) -> Path:
     """Return the absolute path to OpenCode's per-provider auth bundle.
 
     OpenCode stores ``{providerId: {type: "api"|"oauth", key?, ...}}`` at
-    ``~/.local/share/opencode/auth.json``. The Settings UI uses this to
-    render a masked preview ("``sk-proj-•••H8mN``") for each configured
-    cloud provider — mirroring the Claude / Codex pages so the user can
-    see at a glance which providers carry a stored key without having to
-    expand each card.
+    ``$XDG_DATA_HOME/opencode/auth.json`` (default ``~/.local/share/opencode/auth.json``).
+    The Settings UI uses this to render a masked preview ("``sk-proj-•••H8mN``")
+    for each configured cloud provider — mirroring the Claude / Codex pages so
+    the user can see at a glance which providers carry a stored key without
+    having to expand each card.
     """
     resolved_home = home or Path.home()
+    if home is None and _env_matches_resolved_home(resolved_home):
+        xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+        if xdg_data:
+            return Path(xdg_data).expanduser() / "opencode" / "auth.json"
     return resolved_home / ".local" / "share" / "opencode" / "auth.json"
+
+
+def opencode_auth_matches_config_profile(home: Path | None = None) -> bool:
+    """Return False when XDG_CONFIG_HOME redirects config away from home while XDG_DATA_HOME stays default."""
+    resolved_home = home or Path.home()
+    if home is not None or not _env_matches_resolved_home(resolved_home):
+        return True
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if not xdg_cfg:
+        return True
+    try:
+        cfg_is_custom = Path(xdg_cfg).expanduser().resolve() != (resolved_home / ".config").resolve()
+    except OSError:
+        cfg_is_custom = Path(xdg_cfg).expanduser() != (resolved_home / ".config")
+    if not cfg_is_custom:
+        return True
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    if not xdg_data:
+        return False
+    try:
+        return Path(xdg_data).expanduser().resolve() != (resolved_home / ".local" / "share").resolve()
+    except OSError:
+        return Path(xdg_data).expanduser() != (resolved_home / ".local" / "share")
 
 
 def read_opencode_provider_keys(
