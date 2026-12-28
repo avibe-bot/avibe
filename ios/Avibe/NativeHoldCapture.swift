@@ -2785,13 +2785,12 @@ final class NativeHoldTouchObserver: UIGestureRecognizer, UIGestureRecognizerDel
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        if tracked != nil || touches.count > 1 {
-            if let webView = view as? WKWebView {
+        guard tracked == nil, let touch = touches.first, let webView = view as? WKWebView else {
+            if tracked != nil, let webView = view as? WKWebView {
                 onTouch?(webView, .cancelled, .zero)
             }
             return
         }
-        guard let touch = touches.first, let webView = view as? WKWebView else { return }
         tracked = touch
         following = true
         let point = touch.location(in: webView)
@@ -2802,7 +2801,7 @@ final class NativeHoldTouchObserver: UIGestureRecognizer, UIGestureRecognizerDel
             // whether or not UIKit goes on telling this recogniser.
             touch: { [weak touch, weak webView] in Self.state(of: touch, in: webView) }
         )
-        onTouch?(webView, .began, point)
+        onTouch?(webView, touches.count > 1 ? .cancelled : .began, touches.count > 1 ? .zero : point)
     }
 
     /// What `touch` says of itself: when it lifted, by its own time (nil

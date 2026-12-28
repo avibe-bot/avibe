@@ -45,11 +45,40 @@ enum SelectionEndGuard {
         )
     }
 
+    static func allowsFollowOrigin(
+        isMainFrame: Bool,
+        scheme: String,
+        host: String,
+        port: Int,
+        instanceOrigin: WebOrigin
+    ) -> Bool {
+        guard isMainFrame else { return false }
+        let origin = WebOrigin(
+            scheme: scheme,
+            host: host,
+            port: port == 0 ? nil : port
+        )
+        return origin == instanceOrigin
+    }
+
+    static func parseFollowSequence(_ body: Any) -> Int? {
+        guard
+            let dict = body as? [String: Any],
+            let seqNumber = dict["seq"] as? NSNumber,
+            CFGetTypeID(seqNumber) != CFBooleanGetTypeID(),
+            let seq = Int(exactly: seqNumber.doubleValue),
+            seq > 0
+        else {
+            return nil
+        }
+        return seq
+    }
+
     final class FollowHandler: NSObject, WKScriptMessageHandler {
         private let instanceOrigin: WebOrigin
-        private let onFollow: @MainActor (WKWebView) -> Void
+        private let onFollow: @MainActor (WKWebView, Int) -> Void
 
-        init(instanceOrigin: WebOrigin, onFollow: @escaping @MainActor (WKWebView) -> Void) {
+        init(instanceOrigin: WebOrigin, onFollow: @escaping @MainActor (WKWebView, Int) -> Void) {
             self.instanceOrigin = instanceOrigin
             self.onFollow = onFollow
         }
@@ -60,16 +89,20 @@ enum SelectionEndGuard {
         ) {
             guard
                 message.name == SelectionEndGuard.followMessageHandlerName,
-                message.frameInfo.isMainFrame,
                 let webView = message.webView,
-                let url = message.frameInfo.request.url,
-                let origin = WebOrigin(url: url, requiresHTTPS: instanceOrigin.scheme == "https"),
-                origin == instanceOrigin
+                SelectionEndGuard.allowsFollowOrigin(
+                    isMainFrame: message.frameInfo.isMainFrame,
+                    scheme: message.frameInfo.securityOrigin.protocol,
+                    host: message.frameInfo.securityOrigin.host,
+                    port: message.frameInfo.securityOrigin.port,
+                    instanceOrigin: instanceOrigin
+                ),
+                let seq = SelectionEndGuard.parseFollowSequence(message.body)
             else {
                 return
             }
             MainActor.assumeIsolated {
-                onFollow(webView)
+                onFollow(webView, seq)
             }
         }
     }
@@ -83,15 +116,19 @@ enum SelectionEndGuard {
             case cancelled
         }
 
+        private let minTouchAgeSeconds: TimeInterval
         private let postLiftGraceSeconds: TimeInterval
         private let now: () -> TimeInterval
+        private let isHoldFollowingPress: @MainActor () -> Bool
         private let evaluate: Evaluator
 
         private weak var activeWebView: WKWebView?
         private var isDown = false
+        private var downTime: TimeInterval = -.infinity
         private var downPoint: CGPoint?
         private var currentPoint: CGPoint?
         private var following = false
+        private var activeFollowSeq: Int?
 
         private var lastEndedWebViewID: ObjectIdentifier?
         private var lastEndedDownPoint: CGPoint?
@@ -101,20 +138,38 @@ enum SelectionEndGuard {
         private var generation = 0
         private var inFlight = false
         private var pendingMove: CGPoint?
-        private var pendingTerminal: Terminal?
 
         init(
+            minTouchAgeSeconds: TimeInterval = 0.150,
             postLiftGraceSeconds: TimeInterval = 0.150,
             now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+            isHoldFollowingPress: @escaping @MainActor () -> Bool = { NativeHoldCapture.shared.followsPress },
             evaluate: @escaping Evaluator = { webView, script, done in
                 webView.evaluateJavaScript(script, in: nil, in: SelectionEndGuard.contentWorld) { _ in
                     done()
                 }
             }
         ) {
+            self.minTouchAgeSeconds = minTouchAgeSeconds
             self.postLiftGraceSeconds = postLiftGraceSeconds
             self.now = now
+            self.isHoldFollowingPress = isHoldFollowingPress
             self.evaluate = evaluate
+        }
+
+        func reset(for webView: WKWebView) {
+            if activeWebView === webView {
+                generation &+= 1
+                activeWebView = nil
+                clearActive()
+                inFlight = false
+            }
+            if lastEndedWebViewID == ObjectIdentifier(webView) {
+                lastEndedWebViewID = nil
+                lastEndedDownPoint = nil
+                lastEndedLiftPoint = nil
+                lastEndedTime = -.infinity
+            }
         }
 
         func handle(_ phase: NativeHoldTouchObserver.TouchPhase, at point: CGPoint, in webView: WKWebView) {
@@ -124,48 +179,68 @@ enum SelectionEndGuard {
                 generation &+= 1
                 activeWebView = webView
                 isDown = true
+                downTime = now()
                 downPoint = point
                 currentPoint = point
                 following = false
+                activeFollowSeq = nil
                 inFlight = false
                 pendingMove = nil
-                pendingTerminal = nil
                 lastEndedTime = -.infinity
             case .moved:
                 guard isDown, activeWebView === webView, point.x.isFinite, point.y.isFinite else { return }
                 currentPoint = point
-                guard following else { return }
+                guard following, let seq = activeFollowSeq else { return }
                 if inFlight {
                     pendingMove = point
                     return
                 }
-                dispatch(Self.jsCall("move", point: point), to: webView)
+                dispatchMove(Self.jsCall("move", seq: seq, point: point), to: webView)
             case .ended:
                 guard isDown, activeWebView === webView, point.x.isFinite, point.y.isFinite else { return }
                 let wasFollowing = following
-                lastEndedWebViewID = ObjectIdentifier(webView)
-                lastEndedDownPoint = downPoint
-                lastEndedLiftPoint = point
-                lastEndedTime = now()
+                let seq = activeFollowSeq
+                if wasFollowing {
+                    lastEndedTime = -.infinity
+                } else {
+                    lastEndedWebViewID = ObjectIdentifier(webView)
+                    lastEndedDownPoint = downPoint
+                    lastEndedLiftPoint = point
+                    lastEndedTime = now()
+                }
                 clearActive()
-                guard wasFollowing else { return }
-                sendTerminal(.ended(point), to: webView)
+                guard wasFollowing, let seq else { return }
+                sendTerminalImmediately(.ended(point), seq: seq, to: webView)
             case .cancelled:
                 let wasFollowing = following
+                let seq = activeFollowSeq
                 let targetWebView = activeWebView ?? webView
                 lastEndedTime = -.infinity
                 clearActive()
-                guard wasFollowing else { return }
-                sendTerminal(.cancelled, to: targetWebView)
+                guard wasFollowing, let seq else { return }
+                sendTerminalImmediately(.cancelled, seq: seq, to: targetWebView)
             }
         }
 
-        func follow(in webView: WKWebView) {
+        func follow(seq: Int, in webView: WKWebView) {
+            guard seq > 0 else { return }
+            if isHoldFollowingPress() {
+                sendImmediate(Self.jsCancelCall(seq: seq), to: webView)
+                return
+            }
             if isDown, activeWebView === webView, let down = downPoint, let cur = currentPoint {
+                // A second "follow" for the same touch does nothing.
+                if following { return }
+                // A touch younger than 150 ms cannot have produced this coarse selection:
+                // the "follow" belongs to the previous touch.
+                if now() - downTime < minTouchAgeSeconds {
+                    sendImmediate(Self.jsCancelCall(seq: seq), to: webView)
+                    return
+                }
                 following = true
+                activeFollowSeq = seq
                 pendingMove = nil
-                pendingTerminal = nil
-                dispatch(Self.jsCall("start", point: cur, down: down), to: webView)
+                dispatchMove(Self.jsCall("start", seq: seq, point: cur, down: down), to: webView)
                 return
             }
             if
@@ -176,68 +251,69 @@ enum SelectionEndGuard {
                 now() - lastEndedTime <= postLiftGraceSeconds
             {
                 lastEndedTime = -.infinity
-                dispatch(Self.jsCall("ended", point: lift, down: down), to: webView)
+                sendImmediate(Self.jsCall("ended", seq: seq, point: lift, down: down), to: webView)
                 return
             }
-            dispatch(Self.jsCancelCall, to: webView)
+            sendImmediate(Self.jsCancelCall(seq: seq), to: webView)
         }
 
         private func clearActive() {
             isDown = false
+            downTime = -.infinity
             downPoint = nil
             currentPoint = nil
             following = false
+            activeFollowSeq = nil
             pendingMove = nil
         }
 
-        private func sendTerminal(_ terminal: Terminal, to webView: WKWebView) {
+        /// Terminal events ("ended" / "cancelled") go at once without waiting for any
+        /// in-flight move callback; WKWebView preserves FIFO execution order in WebContent.
+        private func sendTerminalImmediately(_ terminal: Terminal, seq: Int, to webView: WKWebView) {
+            generation &+= 1
+            inFlight = false
             pendingMove = nil
-            if inFlight {
-                pendingTerminal = terminal
-                return
-            }
-            dispatch(Self.jsTerminalCall(terminal), to: webView)
+            sendImmediate(Self.jsTerminalCall(terminal, seq: seq), to: webView)
         }
 
-        private func dispatch(_ script: String, to webView: WKWebView) {
+        private func sendImmediate(_ script: String, to webView: WKWebView) {
+            evaluate(webView, script) {}
+        }
+
+        private func dispatchMove(_ script: String, to webView: WKWebView) {
             let gen = generation
             inFlight = true
             evaluate(webView, script) { [weak self, weak webView] in
                 guard let self, self.generation == gen else { return }
-                if let terminal = self.pendingTerminal, let webView {
-                    self.pendingTerminal = nil
+                if self.following, let seq = self.activeFollowSeq, let move = self.pendingMove, let webView {
                     self.pendingMove = nil
-                    self.dispatch(Self.jsTerminalCall(terminal), to: webView)
-                    return
-                }
-                if self.following, let move = self.pendingMove, let webView {
-                    self.pendingMove = nil
-                    self.dispatch(Self.jsCall("move", point: move), to: webView)
+                    self.dispatchMove(Self.jsCall("move", seq: seq, point: move), to: webView)
                     return
                 }
                 self.inFlight = false
             }
         }
 
-        private static let jsCancelCall =
-            "window.__avibeSelectionTouch && window.__avibeSelectionTouch(\"cancelled\", 0, 0);"
+        private static func jsCancelCall(seq: Int) -> String {
+            "window.__avibeSelectionTouch && window.__avibeSelectionTouch(\(seq), \"cancelled\", 0, 0);"
+        }
 
-        private static func jsTerminalCall(_ terminal: Terminal) -> String {
+        private static func jsTerminalCall(_ terminal: Terminal, seq: Int) -> String {
             switch terminal {
             case .ended(let pt):
-                return jsCall("ended", point: pt)
+                return jsCall("ended", seq: seq, point: pt)
             case .cancelled:
-                return jsCancelCall
+                return jsCancelCall(seq: seq)
             }
         }
 
-        private static func jsCall(_ phase: String, point: CGPoint, down: CGPoint? = nil) -> String {
+        private static func jsCall(_ phase: String, seq: Int, point: CGPoint, down: CGPoint? = nil) -> String {
             let x = rounded(point.x)
             let y = rounded(point.y)
             if let down {
-                return "window.__avibeSelectionTouch && window.__avibeSelectionTouch(\"\(phase)\", \(x), \(y), \(rounded(down.x)), \(rounded(down.y)));"
+                return "window.__avibeSelectionTouch && window.__avibeSelectionTouch(\(seq), \"\(phase)\", \(x), \(y), \(rounded(down.x)), \(rounded(down.y)));"
             }
-            return "window.__avibeSelectionTouch && window.__avibeSelectionTouch(\"\(phase)\", \(x), \(y));"
+            return "window.__avibeSelectionTouch && window.__avibeSelectionTouch(\(seq), \"\(phase)\", \(x), \(y));"
         }
 
         private static func rounded(_ value: CGFloat) -> Double {

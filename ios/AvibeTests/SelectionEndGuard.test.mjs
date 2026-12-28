@@ -157,6 +157,7 @@ function makeRectDOM({ bubbles, scrollY = 0 }) {
   const writes = [];
   const timers = [];
   let followRequests = 0;
+  const followSeqs = [];
   let now = 1000;
 
   const sel = {
@@ -181,9 +182,9 @@ function makeRectDOM({ bubbles, scrollY = 0 }) {
 
   const controller = createCoarseSelectionGuard({
     nowFn: () => now,
-    setTimer: (fn) => { timers.push(fn); return timers.length - 1; },
+    setTimer: (fn, ms) => { timers.push({ fn, ms }); return timers.length - 1; },
     clearTimer: (id) => { timers[id] = null; },
-    onRequestFollow: () => { followRequests += 1; },
+    onRequestFollow: (seq) => { followRequests += 1; followSeqs.push(seq); },
     postLiftMs: 35,
   });
 
@@ -198,6 +199,8 @@ function makeRectDOM({ bubbles, scrollY = 0 }) {
     writes,
     touchStart,
     get followRequests() { return followRequests; },
+    get followSeqs() { return followSeqs; },
+    get lastFollowSeq() { return followSeqs.length > 0 ? followSeqs[followSeqs.length - 1] : 0; },
     get lastWriteDir() { return lastWriteDir; },
     setRange(sn, so, en, eo) { curRange = sn ? makeRange(sn, so, en, eo) : null; },
     getOffsets() { return curRange ? [curRange.startOffset, curRange.endOffset] : null; },
@@ -206,10 +209,13 @@ function makeRectDOM({ bubbles, scrollY = 0 }) {
     advance(ms) { now += ms; },
     runTimers() {
       for (let i = 0; i < timers.length; i++) {
-        const fn = timers[i];
+        const entry = timers[i];
         timers[i] = null;
-        if (fn) fn();
+        if (entry && entry.fn) entry.fn();
       }
+    },
+    pendingTimerDelays() {
+      return timers.filter(Boolean).map((t) => t.ms);
     },
   };
 }
@@ -297,14 +303,14 @@ test('Reader A case A: overshoot right of short last line keeps last clause', ()
 
   env.touchStart(37, 211);
   env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
-  env.controller.onNativeTouch(env.sel, 'start', 37, 211, 37, 211);
-  env.controller.onNativeTouch(env.sel, 'move', 215, 234);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 215, 234);
   env.setRange(n, 0, n, text.length); env.controller.onSelectionChange(env.sel);
   assert.deepEqual(env.getOffsets(), [0, text.length]);
 
   // Also lower at x=250, y=262 and after lift:
-  env.controller.onNativeTouch(env.sel, 'move', 250, 262);
-  env.controller.onNativeTouch(env.sel, 'ended', 250, 262);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 250, 262);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'ended', 250, 262);
   env.setRange(n, 0, n, text.length); env.controller.onSelectionChange(env.sel);
   env.runTimers();
   assert.deepEqual(env.getOffsets(), [0, text.length]);
@@ -317,8 +323,8 @@ test('Reader A case B: below single line at left (x=60, y=245) keeps whole line'
 
   env.touchStart(37, 211);
   env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
-  env.controller.onNativeTouch(env.sel, 'start', 37, 211, 37, 211);
-  env.controller.onNativeTouch(env.sel, 'move', 60, 245);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 60, 245);
   env.setRange(n, 0, n, text.length); env.controller.onSelectionChange(env.sel);
   assert.deepEqual(env.getOffsets(), [0, text.length]);
 });
@@ -333,8 +339,8 @@ test('Reader A case C: mirror upwards slightly left of line 1 start keeps line 1
 
   env.touchStart(65, 234);
   env.setRange(n, l1.length + 1, n, l1.length + 3); env.controller.onSelectionChange(env.sel);
-  env.controller.onNativeTouch(env.sel, 'start', 65, 234, 65, 234);
-  env.controller.onNativeTouch(env.sel, 'move', 22, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 65, 234, 65, 234);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 22, 211);
   env.setRange(n, 0, n, l1.length + 3); env.controller.onSelectionChange(env.sel);
   assert.deepEqual(env.getOffsets(), [0, l1.length + 3]);
 });
@@ -346,8 +352,8 @@ test('Reader A case C2: finger above first line keeps prefix before opening quot
 
   env.touchStart(80, 211);
   env.setRange(n, 3, n, 5); env.controller.onSelectionChange(env.sel);
-  env.controller.onNativeTouch(env.sel, 'start', 80, 211, 80, 211);
-  env.controller.onNativeTouch(env.sel, 'move', 100, 180);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 80, 211, 80, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 100, 180);
   env.setRange(n, 0, n, 5); env.controller.onSelectionChange(env.sel);
   assert.deepEqual(env.getOffsets(), [0, 5]);
 });
@@ -362,8 +368,8 @@ test('Reader B P1-4: finger right of short line 2 does NOT snap back up to line 
 
   env.touchStart(37, 211);
   env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
-  env.controller.onNativeTouch(env.sel, 'start', 37, 211, 37, 211);
-  env.controller.onNativeTouch(env.sel, 'move', 185, 234);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 185, 234);
   env.setRange(n, 0, n, text.length); env.controller.onSelectionChange(env.sel);
   assert.deepEqual(env.getOffsets(), [0, text.length]);
 });
@@ -381,7 +387,7 @@ test('Reader A P2-1: quick flick lift before drag selectionchange still corrects
   env.setRange(n, 2, n, 4); env.controller.onSelectionChange(env.sel);
   assert.equal(env.followRequests, 1);
   // Finger lifted BEFORE any drag selectionchange; App delivers ended(down, lift) directly:
-  env.controller.onNativeTouch(env.sel, 'ended', 99, 211, 65, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'ended', 99, 211, 65, 211);
   env.advance(4);
   env.setRange(n, 2, n, 6); env.controller.onSelectionChange(env.sel);
   assert.deepEqual(env.getOffsets(), [2, 5]);
@@ -394,9 +400,9 @@ test('Reader A P2-2: post-lift window corrects EVERY system commit for 35ms, the
 
   env.touchStart(37, 211);
   env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
-  env.controller.onNativeTouch(env.sel, 'start', 37, 211, 37, 211);
-  env.controller.onNativeTouch(env.sel, 'move', 99, 211);
-  env.controller.onNativeTouch(env.sel, 'ended', 99, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 99, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'ended', 99, 211);
 
   // First queued drag update after lift:
   env.advance(2);
@@ -422,9 +428,9 @@ test('timer-only post-lift restore (when no post-lift selectionchange arrives)',
 
   env.touchStart(37, 211);
   env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
-  env.controller.onNativeTouch(env.sel, 'start', 37, 211, 37, 211);
-  env.controller.onNativeTouch(env.sel, 'move', 99, 211);
-  env.controller.onNativeTouch(env.sel, 'ended', 99, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 99, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'ended', 99, 211);
   // System silently mutated selection to [0,6] without firing selectionchange; 35ms timer restores it:
   env.setRange(n, 0, n, 6);
   env.runTimers();
@@ -440,12 +446,12 @@ test('Reader A P3-3: thumb roll <= 6 pt at lift keeps what was shown on screen; 
     const n = env.bubbles[0].nodes[0];
     env.touchStart(37, 211);
     env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
-    env.controller.onNativeTouch(env.sel, 'start', 37, 211, 37, 211);
-    env.controller.onNativeTouch(env.sel, 'move', 105, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 105, 211);
     env.setRange(n, 0, n, 6); env.controller.onSelectionChange(env.sel);
     assert.deepEqual(env.getOffsets(), [0, 5]);
 
-    env.controller.onNativeTouch(env.sel, 'ended', 108, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'ended', 108, 211);
     env.setRange(n, 0, n, 6); env.controller.onSelectionChange(env.sel);
     assert.deepEqual(env.getOffsets(), [0, 5]);
   }
@@ -455,12 +461,12 @@ test('Reader A P3-3: thumb roll <= 6 pt at lift keeps what was shown on screen; 
     const n = env.bubbles[0].nodes[0];
     env.touchStart(37, 211);
     env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
-    env.controller.onNativeTouch(env.sel, 'start', 37, 211, 37, 211);
-    env.controller.onNativeTouch(env.sel, 'move', 100, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 100, 211);
     env.setRange(n, 0, n, 6); env.controller.onSelectionChange(env.sel);
     assert.deepEqual(env.getOffsets(), [0, 5]);
 
-    env.controller.onNativeTouch(env.sel, 'ended', 152, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'ended', 152, 211);
     env.setRange(n, 0, n, 9); env.controller.onSelectionChange(env.sel);
     env.runTimers();
     assert.deepEqual(env.getOffsets(), [0, 9]);
@@ -480,16 +486,16 @@ test('start side (dragging backwards): stops before mark, preserves backward bas
 
   env.touchStart(120, 211);
   env.setRange(n, 6, n, 7); env.controller.onSelectionChange(env.sel);
-  env.controller.onNativeTouch(env.sel, 'start', 120, 211, 120, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 120, 211, 120, 211);
 
   // Drag left to "？" (x=90 >= 79): system jumps to [3,7] ("天？晚两") -> corrected to [4,7] ("？晚两")!
-  env.controller.onNativeTouch(env.sel, 'move', 90, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 90, 211);
   env.setRange(n, 3, n, 7); env.controller.onSelectionChange(env.sel);
   assert.deepEqual(env.getOffsets(), [4, 7]);
   assert.equal(env.lastWriteDir, 'backward', 'backward drag keeps base at end, extent at start');
 
   // Drag further left past "天" midpoint (x=75 < 79): leaves system's [3,7]!
-  env.controller.onNativeTouch(env.sel, 'move', 75, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 75, 211);
   env.setRange(n, 3, n, 7); env.controller.onSelectionChange(env.sel);
   assert.deepEqual(env.getOffsets(), [3, 7]);
 });
@@ -501,13 +507,13 @@ test('move-only live evaluation adjusts without needing a second selectionchange
 
   env.touchStart(37, 211);
   env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
-  env.controller.onNativeTouch(env.sel, 'start', 37, 211, 37, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
   // System sets [0,6] while finger is past midpoint (x=112) -> left at [0,6].
-  env.controller.onNativeTouch(env.sel, 'move', 112, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 112, 211);
   env.setRange(n, 0, n, 6); env.controller.onSelectionChange(env.sel);
   assert.deepEqual(env.getOffsets(), [0, 6]);
   // Finger slides back onto "？" (x=98) with NO new selectionchange -> move-only adjusts to [0,5]!
-  env.controller.onNativeTouch(env.sel, 'move', 98, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 98, 211);
   assert.deepEqual(env.getOffsets(), [0, 5]);
 });
 
@@ -518,9 +524,9 @@ test('touchesCancelled clears drag & post-lift state so later system changes are
 
   env.touchStart(37, 211);
   env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
-  env.controller.onNativeTouch(env.sel, 'start', 37, 211, 37, 211);
-  env.controller.onNativeTouch(env.sel, 'move', 99, 211);
-  env.controller.onNativeTouch(env.sel, 'cancelled', 0, 0);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 99, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'cancelled', 0, 0);
   env.setRange(n, 0, n, 6); env.controller.onSelectionChange(env.sel);
   env.runTimers();
   assert.deepEqual(env.getOffsets(), [0, 6]);
@@ -542,8 +548,8 @@ test('two blocks (<p> to <p>) and <br> stop the walk', () => {
     const [n0, n1] = env.bubbles[0].nodes;
     env.touchStart(37, 211);
     env.setRange(n0, 0, n0, 2); env.controller.onSelectionChange(env.sel);
-    env.controller.onNativeTouch(env.sel, 'start', 37, 211, 37, 211);
-    env.controller.onNativeTouch(env.sel, 'move', 99, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 99, 211);
     env.setRange(n0, 0, n1, 1); env.controller.onSelectionChange(env.sel);
     assert.equal(env.getNodes()[1], n1, 'must not walk across block boundary');
   }
@@ -565,8 +571,8 @@ test('two blocks (<p> to <p>) and <br> stop the walk', () => {
     const [n0, n1] = env.bubbles[0].nodes;
     env.touchStart(37, 211);
     env.setRange(n0, 0, n0, 2); env.controller.onSelectionChange(env.sel);
-    env.controller.onNativeTouch(env.sel, 'start', 37, 211, 37, 211);
-    env.controller.onNativeTouch(env.sel, 'move', 99, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 99, 211);
     env.setRange(n0, 0, n1, 1); env.controller.onSelectionChange(env.sel);
     assert.equal(env.getNodes()[1], n1, 'must not walk across <br>');
   }
@@ -581,8 +587,8 @@ test('data-own-bubble works identically to data-message-bubble', () => {
   env.touchStart(37, 211);
   env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
   assert.equal(env.followRequests, 1);
-  env.controller.onNativeTouch(env.sel, 'start', 37, 211, 37, 211);
-  env.controller.onNativeTouch(env.sel, 'move', 99, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 99, 211);
   env.setRange(n, 0, n, 6); env.controller.onSelectionChange(env.sel);
   assert.deepEqual(env.getOffsets(), [0, 5]);
 });
@@ -611,8 +617,8 @@ test('stop at initial anchor word, space stops walk, RTL skipped, multi-touch st
     const n = env.bubbles[0].nodes[0];
     env.touchStart(37, 211);
     env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
-    env.controller.onNativeTouch(env.sel, 'start', 37, 211, 37, 211);
-    env.controller.onNativeTouch(env.sel, 'move', 70, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 70, 211);
     env.setRange(n, 0, n, 5); env.controller.onSelectionChange(env.sel);
     assert.deepEqual(env.getOffsets(), [0, 5], 'space ends walk');
   }
@@ -623,8 +629,8 @@ test('stop at initial anchor word, space stops walk, RTL skipped, multi-touch st
     const n = env.bubbles[0].nodes[0];
     env.touchStart(100, 211);
     env.setRange(n, 4, n, 6); env.controller.onSelectionChange(env.sel);
-    env.controller.onNativeTouch(env.sel, 'start', 100, 211, 100, 211);
-    env.controller.onNativeTouch(env.sel, 'move', 99, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 100, 211, 100, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 99, 211);
     env.setRange(n, 4, n, 7); env.controller.onSelectionChange(env.sel);
     assert.deepEqual(env.getOffsets(), [4, 7], 'must not step back across initial anchor end (6)');
   }
@@ -634,8 +640,8 @@ test('stop at initial anchor word, space stops walk, RTL skipped, multi-touch st
     const n = env.bubbles[0].nodes[0];
     env.touchStart(90, 211);
     env.setRange(n, 3, n, 5); env.controller.onSelectionChange(env.sel);
-    env.controller.onNativeTouch(env.sel, 'start', 90, 211, 90, 211);
-    env.controller.onNativeTouch(env.sel, 'move', 90, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 90, 211, 90, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 90, 211);
     env.setRange(n, 2, n, 5); env.controller.onSelectionChange(env.sel);
     assert.deepEqual(env.getOffsets(), [2, 5], 'must not step forward across initial anchor start (3)');
   }
@@ -666,11 +672,11 @@ test('stop at initial anchor word, space stops walk, RTL skipped, multi-touch st
     env.touchStart(37, 211, [{ clientX: 200, clientY: 400 }]);
     env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
     assert.equal(env.followRequests, 0, 'multi-touch never follows');
-    env.controller.onTouchEndOrCancel(1); // still 1 finger down
+    env.controller.onTouchEnd(1); // still 1 finger down
     env.touchStart(37, 211);
     env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
     assert.equal(env.followRequests, 0, 'still standing down until 0 fingers');
-    env.controller.onTouchEndOrCancel(0); // all up
+    env.controller.onTouchEnd(0); // all up
     env.setRange(null); // clear standing selection before fresh long-press
     env.touchStart(37, 211);
     env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
@@ -684,8 +690,8 @@ test('stop at initial anchor word, space stops walk, RTL skipped, multi-touch st
     const pEl = n.parentElement;
     env.touchStart(37, 211);
     env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
-    env.controller.onNativeTouch(env.sel, 'start', 37, 211, 37, 211);
-    env.controller.onNativeTouch(env.sel, 'move', 99, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 99, 211);
     // System puts end on <p> element at child offset 1 (end of text node):
     env.setRange(n, 0, pEl, 1); env.controller.onSelectionChange(env.sel);
     assert.equal(env.getNodes()[1], n);
@@ -703,9 +709,9 @@ test('coordinate offset calibration from touchstart vs native down point + activ
   // Page touchstart is (37, 211), native WebView down point is shifted by (0, +50) inset -> (37, 261):
   env.touchStart(37, 211);
   env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
-  env.controller.onNativeTouch(env.sel, 'start', 37, 261, 37, 261);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 261, 37, 261);
   // Native move at (99, 261) translates to page (99, 211)!
-  env.controller.onNativeTouch(env.sel, 'move', 99, 261);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 99, 261);
   env.setRange(n, 0, n, 6); env.controller.onSelectionChange(env.sel);
   assert.deepEqual(env.getOffsets(), [0, 5]);
 });
@@ -719,9 +725,9 @@ test('autoscroll, emoji, two marks, split bold/link, end-of-message, 3点半起�
     const n = env.bubbles[0].nodes[0];
     env.touchStart(37, 311);
     env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
-    env.controller.onNativeTouch(env.sel, 'start', 37, 311, 37, 311);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 311, 37, 311);
     env.setScrollY(80);
-    env.controller.onNativeTouch(env.sel, 'move', 100, 231);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 100, 231);
     env.setRange(n, 0, n, 6); env.controller.onSelectionChange(env.sel);
     assert.deepEqual(env.getOffsets(), [0, 5]);
   }
@@ -731,8 +737,8 @@ test('autoscroll, emoji, two marks, split bold/link, end-of-message, 3点半起�
     const n = env.bubbles[0].nodes[0];
     env.touchStart(37, 211);
     env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
-    env.controller.onNativeTouch(env.sel, 'start', 37, 211, 37, 211);
-    env.controller.onNativeTouch(env.sel, 'move', 99, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 99, 211);
     env.setRange(n, 0, n, emojiEnd); env.controller.onSelectionChange(env.sel);
     assert.deepEqual(env.getOffsets(), [0, markEnd]);
   }
@@ -742,8 +748,8 @@ test('autoscroll, emoji, two marks, split bold/link, end-of-message, 3点半起�
     const n = env.bubbles[0].nodes[0];
     env.touchStart(37, 211);
     env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
-    env.controller.onNativeTouch(env.sel, 'start', 37, 211, 37, 211);
-    env.controller.onNativeTouch(env.sel, 'move', x, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', x, 211);
     env.setRange(n, 0, n, sysEnd); env.controller.onSelectionChange(env.sel);
     assert.deepEqual(env.getOffsets(), [0, expEnd]);
   }
@@ -765,8 +771,8 @@ test('autoscroll, emoji, two marks, split bold/link, end-of-message, 3点半起�
     const [n0, n1, n2] = env.bubbles[0].nodes;
     env.touchStart(37, 211);
     env.setRange(n0, 0, n0, 2); env.controller.onSelectionChange(env.sel);
-    env.controller.onNativeTouch(env.sel, 'start', 37, 211, 37, 211);
-    env.controller.onNativeTouch(env.sel, 'move', 99, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 99, 211);
     env.setRange(n0, 0, n2, 1); env.controller.onSelectionChange(env.sel);
     assert.equal(env.getNodes()[1], n1);
     assert.deepEqual(env.getOffsets(), [0, 3]);
@@ -778,8 +784,8 @@ test('autoscroll, emoji, two marks, split bold/link, end-of-message, 3点半起�
     const n = env.bubbles[0].nodes[0];
     env.touchStart(37, 211);
     env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
-    env.controller.onNativeTouch(env.sel, 'start', 37, 211, 37, 211);
-    env.controller.onNativeTouch(env.sel, 'move', 98, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 98, 211);
     env.setRange(n, 0, n, 5); env.controller.onSelectionChange(env.sel);
     assert.deepEqual(env.getOffsets(), [0, 5]);
     assert.equal(env.writes.length, 0);
@@ -791,8 +797,8 @@ test('autoscroll, emoji, two marks, split bold/link, end-of-message, 3点半起�
     const n = env.bubbles[0].nodes[0];
     env.touchStart(37, 211);
     env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
-    env.controller.onNativeTouch(env.sel, 'start', 37, 211, 37, 211);
-    env.controller.onNativeTouch(env.sel, 'move', 99, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 99, 211);
     env.setRange(n, 0, n, sysEnd); env.controller.onSelectionChange(env.sel);
     assert.deepEqual(env.getOffsets(), [0, 5]);
   }
@@ -808,11 +814,11 @@ test('autoscroll, emoji, two marks, split bold/link, end-of-message, 3点半起�
     const n1 = env.bubbles[0].nodes[0], n2 = env.bubbles[1].nodes[0];
     env.touchStart(37, 211);
     env.setRange(n1, 0, n1, 2); env.controller.onSelectionChange(env.sel);
-    env.controller.onNativeTouch(env.sel, 'start', 37, 211, 37, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
     env.setRange(n1, 0, n2, 2); env.controller.onSelectionChange(env.sel);
-    env.controller.onNativeTouch(env.sel, 'move', 99, 271);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 99, 271);
     assert.equal(env.getNodes()[1], n2);
-    env.controller.onNativeTouch(env.sel, 'move', 99, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 99, 211);
     env.setRange(n1, 0, n1, 6); env.controller.onSelectionChange(env.sel);
     assert.equal(env.getNodes()[1], n1);
     assert.deepEqual(env.getOffsets(), [0, 5]);
@@ -828,5 +834,282 @@ test('autoscroll, emoji, two marks, split bold/link, end-of-message, 3点半起�
     env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
     assert.equal(env.followRequests, 0);
     assert.equal(env.writes.length, 0);
+  }
+});
+
+// ============================================================
+// Round 3: P1/P2 repairs + 5 uncovered mutation guards
+// ============================================================
+
+test('Round 3 P1: rule (b) one-word requires sameLine and y in [top-tol, bottom+20]', () => {
+  // 1) 「好的，谢谢」 dragged below message: y=211, 231, 242 -> mark; y=262, 300 -> keeps 「好的，谢谢」!
+  for (const [y, expected] of [[211, [0, 3]], [231, [0, 3]], [242, [0, 3]], [262, [0, 5]], [300, [0, 5]]]) {
+    const text = '好的，谢谢';
+    const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects: lineRects(text, 30, 200) }] }] });
+    const n = env.bubbles[0].nodes[0];
+    env.touchStart(37, 211);
+    env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 65, y);
+    env.setRange(n, 0, n, 5); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'ended', 65, y);
+    env.advance(4); env.setRange(n, 0, n, 5); env.controller.onSelectionChange(env.sel);
+    env.runTimers();
+    assert.deepEqual(env.getOffsets(), expected, `好的，谢谢 y=${y}`);
+  }
+
+  // 2) Full line 1 ending in 「，」, last line 「谢谢」: overshoot far right on line 2 (y=236, y=262) keeps 「谢谢」!
+  //    While thumb 20 pt under line 1 middle (y=231) still reaches the mark via rule (a)!
+  const l1 = '我们明天上午出发去上海开会讨论新的产品计划，';
+  const l2 = '谢谢';
+  for (const [x, y, expected] of [[330, 236, [0, l1.length + l2.length]], [330, 262, [0, l1.length + l2.length]], [331, 231, [0, l1.length]]]) {
+    const text = l1 + l2;
+    const rects = [...lineRects(l1, 30, 200), ...lineRects(l2, 30, 223)];
+    const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects }] }] });
+    const n = env.bubbles[0].nodes[0];
+    env.touchStart(37, 211);
+    env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', x, y);
+    env.setRange(n, 0, n, text.length); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'ended', x, y);
+    env.advance(4); env.setRange(n, 0, n, text.length); env.controller.onSelectionChange(env.sel);
+    env.runTimers();
+    assert.deepEqual(env.getOffsets(), expected, `wrapped 谢谢 (${x},${y})`);
+  }
+
+  // 3) Mirrored 「明天「回程」」: finger above line (y=180, y=120) keeps 「明天」; on-line (y=211, 195) takes 「!
+  for (const [y, expected] of [[211, [2, 5]], [195, [2, 5]], [180, [0, 5]], [120, [0, 5]]]) {
+    const text = '明天「回程」';
+    const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects: lineRects(text, 30, 200) }] }] });
+    const n = env.bubbles[0].nodes[0];
+    env.touchStart(80, 211);
+    env.setRange(n, 3, n, 5); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 80, 211, 80, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 60, y);
+    env.setRange(n, 0, n, 5); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'ended', 60, y);
+    env.advance(4); env.setRange(n, 0, n, 5); env.controller.onSelectionChange(env.sel);
+    env.runTimers();
+    assert.deepEqual(env.getOffsets(), expected, `mirrored 明天「回程」 y=${y}`);
+  }
+});
+
+test('Round 3 P2-2: remembers last system range and restores it when finger moves/lifts past mark', () => {
+  // S: commit 0..9 arrives while stale point 103 is held (cut to 0..5), then lift arrives at 152 -> restores 0..9!
+  {
+    const text = '回程哪天？晚两天走';
+    const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects: lineRects(text, 30, 200) }] }] });
+    const n = env.bubbles[0].nodes[0];
+    env.touchStart(37, 211);
+    env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 103, 211);
+    env.setRange(n, 0, n, 6); env.controller.onSelectionChange(env.sel);
+    assert.deepEqual(env.getOffsets(), [0, 5]);
+    env.setRange(n, 0, n, 9); env.controller.onSelectionChange(env.sel);
+    assert.deepEqual(env.getOffsets(), [0, 5]); // cut using stale 103, while systemRange remembers 0..9
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'ended', 152, 211);
+    env.runTimers();
+    assert.deepEqual(env.getOffsets(), [0, 9], 'lift at 152 restores remembered system range 0..9');
+  }
+
+  // S2: finger rests on 「走」, newest move (152) arrives after range 0..9 -> restores 0..9 live!
+  {
+    const text = '回程哪天？晚两天走';
+    const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects: lineRects(text, 30, 200) }] }] });
+    const n = env.bubbles[0].nodes[0];
+    env.touchStart(37, 211);
+    env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 103, 211);
+    env.setRange(n, 0, n, 9); env.controller.onSelectionChange(env.sel);
+    assert.deepEqual(env.getOffsets(), [0, 5]);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 152, 211);
+    assert.deepEqual(env.getOffsets(), [0, 9], 'live move to 152 restores system range 0..9');
+  }
+});
+
+test('Round 3 P2-3: 6 pt lift roll compares against lastFinger regardless of what was shown', () => {
+  // R1: shown 「…？」 at 105, extra move to 106, lift at 108 (<= 6 pt from 106) -> keeps 0..5!
+  {
+    const text = '回程哪天？晚两天走';
+    const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects: lineRects(text, 30, 200) }] }] });
+    const n = env.bubbles[0].nodes[0];
+    env.touchStart(37, 211);
+    env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 105, 211);
+    env.setRange(n, 0, n, 6); env.controller.onSelectionChange(env.sel);
+    assert.deepEqual(env.getOffsets(), [0, 5]);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 106, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'ended', 108, 211);
+    env.advance(4); env.setRange(n, 0, n, 6); env.controller.onSelectionChange(env.sel);
+    env.runTimers();
+    assert.deepEqual(env.getOffsets(), [0, 5]);
+  }
+  // R2: shown 「…？晚」 at 109, lift rolls back to 106 (<= 6 pt from 109) -> keeps 0..6!
+  {
+    const text = '回程哪天？晚两天走';
+    const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects: lineRects(text, 30, 200) }] }] });
+    const n = env.bubbles[0].nodes[0];
+    env.touchStart(37, 211);
+    env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 109, 211);
+    env.setRange(n, 0, n, 6); env.controller.onSelectionChange(env.sel);
+    assert.deepEqual(env.getOffsets(), [0, 6]);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'ended', 106, 211);
+    env.advance(4); env.setRange(n, 0, n, 6); env.controller.onSelectionChange(env.sel);
+    env.runTimers();
+    assert.deepEqual(env.getOffsets(), [0, 6]);
+  }
+});
+
+test('Round 3 P2-4: second long press on new word beside standing selection starts new gesture', () => {
+  const text = '回程哪天？晚两天走';
+  const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects: lineRects(text, 30, 200) }] }] });
+  const n = env.bubbles[0].nodes[0];
+  // Standing selection [0, 2] ("回程"), user long-presses "哪天" at x=80 (within 44 pt of old handle):
+  env.setRange(n, 0, n, 2);
+  env.touchStart(80, 211);
+  // First change moves BOTH ends -> [2, 4] ("哪天") -> new gesture!
+  env.setRange(n, 2, n, 4); env.controller.onSelectionChange(env.sel);
+  assert.equal(env.followRequests, 1);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 80, 211, 80, 211);
+  env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 95, 211);
+  env.setRange(n, 2, n, 6); env.controller.onSelectionChange(env.sel);
+  assert.deepEqual(env.getOffsets(), [2, 5]);
+});
+
+test('Round 3 B2/B4/seq: touchend clears idle touch, touchcancel waits 150ms, multiTouch page-only, stale seq ignored', () => {
+  // B2a: touchend(0) with no selection clears touchDown immediately (no follow on later range).
+  {
+    const text = '回程哪天？晚两天走';
+    const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects: lineRects(text, 30, 200) }] }] });
+    const n = env.bubbles[0].nodes[0];
+    env.touchStart(200, 400);
+    env.controller.onTouchEnd(0);
+    env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+    assert.equal(env.followRequests, 0, 'finished tap/scroll must not trigger follow on later selectionchange');
+  }
+
+  // B2b: touchcancel(0) waits 150ms: if selectionchange arrives before timer, coarse selection proceeds!
+  {
+    const text = '回程哪天？晚两天走';
+    const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects: lineRects(text, 30, 200) }] }] });
+    const n = env.bubbles[0].nodes[0];
+    env.touchStart(37, 211);
+    env.controller.onTouchCancel(0);
+    assert.deepEqual(env.pendingTimerDelays(), [150]);
+    env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+    assert.equal(env.followRequests, 1, 'selectionchange right after touchcancel still promotes to coarse');
+    env.runTimers(); // cancelled timer must NOT clear active coarse selection
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 99, 211);
+    env.setRange(n, 0, n, 6); env.controller.onSelectionChange(env.sel);
+    assert.deepEqual(env.getOffsets(), [0, 5]);
+  }
+
+  // B2c: touchcancel(0) with NO selection clears after 150ms timer fires.
+  {
+    const text = '回程哪天？晚两天走';
+    const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects: lineRects(text, 30, 200) }] }] });
+    const n = env.bubbles[0].nodes[0];
+    env.touchStart(200, 400);
+    env.controller.onTouchCancel(0);
+    env.runTimers();
+    env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+    assert.equal(env.followRequests, 0, 'expired touchcancel clears touchDown');
+  }
+
+  // B4: native "cancelled" must NOT clear multiTouch while 2 fingers remain down.
+  {
+    const text = '回程哪天？晚两天走';
+    const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects: lineRects(text, 30, 200) }] }] });
+    const n = env.bubbles[0].nodes[0];
+    env.touchStart(37, 211);
+    env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+    const seq1 = env.lastFollowSeq;
+    // Finger 2 lands -> multiTouch = true:
+    env.touchStart(37, 211, [{ clientX: 200, clientY: 400 }]);
+    // Native "cancelled" for touch 1 arrives while both fingers are still down:
+    env.controller.onNativeTouch(env.sel, seq1, 'cancelled', 0, 0);
+    // Finger 1 lifts (1 finger still down -> multiTouch MUST stay true):
+    env.controller.onTouchEnd(1);
+    env.touchStart(37, 211);
+    env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+    assert.equal(env.followRequests, 1, 'still standing down until page sees 0 fingers');
+  }
+
+  // Touch seq: stale ended/cancelled from Touch 1 does nothing to Touch 2!
+  {
+    const text = '回程哪天？晚两天走';
+    const env = makeRectDOM({ bubbles: [{ id: 'b1', segments: [{ text, rects: lineRects(text, 30, 200) }] }] });
+    const n = env.bubbles[0].nodes[0];
+    env.touchStart(37, 211);
+    env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+    const seq1 = env.lastFollowSeq;
+    assert.equal(seq1, 1);
+
+    // Touch 2 starts before Touch 1's native ended/cancelled arrives:
+    env.setRange(null);
+    env.touchStart(37, 211);
+    env.setRange(n, 0, n, 2); env.controller.onSelectionChange(env.sel);
+    const seq2 = env.lastFollowSeq;
+    assert.equal(seq2, 2);
+
+    // Stale Touch 1 cancelled & ended arrive -> MUST do nothing to Touch 2!
+    env.controller.onNativeTouch(env.sel, seq1, 'cancelled', 0, 0);
+    env.controller.onNativeTouch(env.sel, seq1, 'ended', 152, 211);
+    env.controller.onNativeTouch(env.sel, seq2, 'start', 37, 211, 37, 211);
+    env.controller.onNativeTouch(env.sel, seq2, 'move', 99, 211);
+    env.setRange(n, 0, n, 6); env.controller.onSelectionChange(env.sel);
+    assert.deepEqual(env.getOffsets(), [0, 5], 'Touch 2 stays intact after stale Touch 1 calls');
+  }
+});
+
+test('Round 3 uncovered mutation guards (rule b, wrapped y end & start, start outer x, word/edge same line)', () => {
+  // 1) Rule (b) itself: y=238 is past markRect.bottom+tol (233) but <= markRect.bottom+20 (242) on same line!
+  {
+    const markRect = { left: 86, right: 100, top: 200, bottom: 222, width: 14, height: 22 };
+    const wordRect = { left: 100, right: 114, top: 200, bottom: 222, width: 14, height: 22 };
+    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect: wordRect, isOneWord: true, fingerX: 99, fingerY: 238 }), true, 'rule (b) accepts y=238 within bottom+20');
+    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect: wordRect, isOneWord: false, fingerX: 99, fingerY: 238 }), false, 'multi-word rejects y=238 past bottom+tol');
+    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect: wordRect, isOneWord: true, fingerX: 99, fingerY: 243 }), false, 'rule (b) rejects y=243 past bottom+20');
+  }
+  // 2) Wrapped y limit at end side: y=229 <= bottom+tol (230) but >= wordMidY (228) -> rejected!
+  {
+    const markRect = { left: 316, right: 330, top: 200, bottom: 220, width: 14, height: 20 };
+    const wordRect = { left: 30, right: 44, top: 221, bottom: 235, width: 14, height: 14 };
+    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect: wordRect, isOneWord: false, fingerX: 330, fingerY: 229 }), false, 'wrapped end rejects y >= wordMidY');
+    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect: wordRect, isOneWord: false, fingerX: 330, fingerY: 227 }), true, 'wrapped end accepts y < wordMidY');
+  }
+  // 3) Wrapped y limit at start side: y=191 >= top-tol (190) but <= wordMidY (192) -> rejected!
+  {
+    const wordRect = { left: 316, right: 330, top: 185, bottom: 199, width: 14, height: 14 };
+    const markRect = { left: 30, right: 44, top: 200, bottom: 220, width: 14, height: 20 };
+    assert.equal(shouldTakeCandidateByRects({ side: 'start', markRect, wordRect, edgeRect: wordRect, isOneWord: false, fingerX: 35, fingerY: 191 }), false, 'wrapped start rejects y <= wordMidY');
+    assert.equal(shouldTakeCandidateByRects({ side: 'start', markRect, wordRect, edgeRect: wordRect, isOneWord: false, fingerX: 35, fingerY: 193 }), true, 'wrapped start accepts y > wordMidY');
+  }
+  // 4) Outer x limit at start side: fingerX > markRect.right + markW -> rejected!
+  {
+    const wordRect = { left: 86, right: 100, top: 200, bottom: 222, width: 14, height: 22 };
+    const markRect = { left: 100, right: 114, top: 200, bottom: 222, width: 14, height: 22 };
+    assert.equal(shouldTakeCandidateByRects({ side: 'start', markRect, wordRect, edgeRect: wordRect, isOneWord: true, fingerX: 130, fingerY: 211 }), false, 'start outer x rejects x > markRight+markW');
+    assert.equal(shouldTakeCandidateByRects({ side: 'start', markRect, wordRect, edgeRect: wordRect, isOneWord: true, fingerX: 125, fingerY: 211 }), true, 'start outer x accepts x <= markRight+markW');
+  }
+  // 5) Word and edge on different visual lines -> rejected!
+  {
+    const markRect = { left: 86, right: 100, top: 200, bottom: 222, width: 14, height: 22 };
+    const wordRect = { left: 100, right: 114, top: 200, bottom: 222, width: 14, height: 22 };
+    const edgeRect = { left: 30, right: 44, top: 223, bottom: 245, width: 14, height: 22 };
+    assert.equal(shouldTakeCandidateByRects({ side: 'end', markRect, wordRect, edgeRect, isOneWord: false, fingerX: 99, fingerY: 211 }), false, 'word and edge on different lines rejected');
+  }
+  // 6) RTL on start side (mark left of word on same line, fingerX inside [wordMidX, markRight+markW]): only RTL guard rejects.
+  {
+    const markRect = { left: 80, right: 94, top: 200, bottom: 222, width: 14, height: 22 };
+    const wordRect = { left: 100, right: 114, top: 200, bottom: 222, width: 14, height: 22 };
+    assert.equal(shouldTakeCandidateByRects({ side: 'start', markRect, wordRect, edgeRect: wordRect, isOneWord: true, fingerX: 107.5, fingerY: 211 }), false, 'RTL start side rejected');
   }
 });

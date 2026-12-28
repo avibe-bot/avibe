@@ -450,8 +450,8 @@ final class WebViewFactory {
             self?.deviceLinkAdmission(webView, origin)
         },
         deviceLinkEnabled: deviceLinkEnabled,
-        onSelectionFollow: { [weak self] webView in
-            self?.selectionTouchForwarder.follow(in: webView)
+        onSelectionFollow: { [weak self] webView, seq in
+            self?.selectionTouchForwarder.follow(seq: seq, in: webView)
         }
     )
 
@@ -601,6 +601,7 @@ final class WebViewFactory {
 
     func resetForNavigationCommit(in webView: WKWebView) {
         showShare.cancel(in: webView)
+        selectionTouchForwarder.reset(for: webView)
         outerScrollLockControllers[
             ObjectIdentifier(webView)
         ]?.resetForNavigationCommit()
@@ -626,6 +627,11 @@ final class WebViewFactory {
 
     func unregister(_ webView: WKWebView) {
         showShare.cancel(in: webView)
+        selectionTouchForwarder.reset(for: webView)
+        webView.configuration.userContentController.removeScriptMessageHandler(
+            forName: SelectionEndGuard.followMessageHandlerName,
+            contentWorld: SelectionEndGuard.contentWorld
+        )
         outerScrollLockControllers.removeValue(forKey: ObjectIdentifier(webView))
         keyboardViewportLayoutControllers.removeValue(
             forKey: ObjectIdentifier(webView)
@@ -3562,6 +3568,7 @@ extension WebViewController: WKNavigationDelegate {
         }
         // The page that held the take is gone: nothing can stop it but us.
         NativeHoldCapture.shared.stop(webView: webView)
+        retainedWebViewFactory?.selectionTouchForwarder.reset(for: webView)
         cancelPendingDialogs(for: webView)
         if isPrimaryWebView(webView) {
             primaryDocumentVerifiedEpoch = nil

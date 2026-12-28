@@ -21,7 +21,7 @@ final class SelectionEndGuardTests: XCTestCase {
             instanceOrigin: origin,
             websiteDataStore: .nonPersistent(),
             setOuterScrollLocked: { _, _ in true },
-            onSelectionFollow: { _ in }
+            onSelectionFollow: { _, _ in }
         )
         let matchingScripts = config.userContentController.userScripts.filter {
             $0.source.contains("__AVIBE_INSTANCE_ORIGIN")
@@ -30,9 +30,28 @@ final class SelectionEndGuardTests: XCTestCase {
         XCTAssertTrue(matchingScripts[0].isForMainFrameOnly)
     }
 
+    func testFollowOriginAndSequenceValidation() throws {
+        let origin = try XCTUnwrap(WebOrigin(scheme: "https", host: "app.example.test", port: nil))
+        XCTAssertTrue(SelectionEndGuard.allowsFollowOrigin(isMainFrame: true, scheme: "https", host: "app.example.test", port: 0, instanceOrigin: origin))
+        XCTAssertTrue(SelectionEndGuard.allowsFollowOrigin(isMainFrame: true, scheme: "https", host: "app.example.test", port: 443, instanceOrigin: origin))
+        XCTAssertFalse(SelectionEndGuard.allowsFollowOrigin(isMainFrame: false, scheme: "https", host: "app.example.test", port: 0, instanceOrigin: origin))
+        XCTAssertFalse(SelectionEndGuard.allowsFollowOrigin(isMainFrame: true, scheme: "http", host: "app.example.test", port: 0, instanceOrigin: origin))
+        XCTAssertFalse(SelectionEndGuard.allowsFollowOrigin(isMainFrame: true, scheme: "https", host: "evil.example.test", port: 0, instanceOrigin: origin))
+
+        XCTAssertEqual(SelectionEndGuard.parseFollowSequence(["seq": 1]), 1)
+        XCTAssertEqual(SelectionEndGuard.parseFollowSequence(["seq": 42]), 42)
+        XCTAssertNil(SelectionEndGuard.parseFollowSequence(["seq": 0]))
+        XCTAssertNil(SelectionEndGuard.parseFollowSequence(["seq": -3]))
+        XCTAssertNil(SelectionEndGuard.parseFollowSequence(["seq": true]))
+        XCTAssertNil(SelectionEndGuard.parseFollowSequence(["seq": 1.5]))
+        XCTAssertNil(SelectionEndGuard.parseFollowSequence(["seq": "1"]))
+        XCTAssertNil(SelectionEndGuard.parseFollowSequence([:]))
+    }
+
     func testTouchForwarderIsSilentWithoutFollow() {
         var calls: [String] = []
         let forwarder = SelectionEndGuard.TouchForwarder(
+            isHoldFollowingPress: { false },
             evaluate: { _, js, done in calls.append(js); done() }
         )
         let webView = WKWebView(frame: .zero)
@@ -48,10 +67,13 @@ final class SelectionEndGuardTests: XCTestCase {
         XCTAssertTrue(calls.isEmpty)
     }
 
-    func testTouchForwarderCoalescesMovesBehindInFlightCallAndDeliversEnd() {
+    func testTouchForwarderCoalescesMovesAndSendsEndImmediatelyWhileMoveIsInFlight() {
+        var now: TimeInterval = 100.0
         var calls: [String] = []
         var pendingCompletions: [@MainActor () -> Void] = []
         let forwarder = SelectionEndGuard.TouchForwarder(
+            now: { now },
+            isHoldFollowingPress: { false },
             evaluate: { _, js, done in
                 calls.append(js)
                 pendingCompletions.append(done)
@@ -63,12 +85,13 @@ final class SelectionEndGuardTests: XCTestCase {
         forwarder.handle(.moved, at: CGPoint(x: 32, y: 200), in: webView)
         XCTAssertTrue(calls.isEmpty)
 
-        // Script requests "follow": immediately sends down + current point.
-        forwarder.follow(in: webView)
+        // Long press has lasted >= 150 ms: "follow" starts with seq 7.
+        now += 0.400
+        forwarder.follow(seq: 7, in: webView)
         XCTAssertEqual(calls.count, 1)
-        XCTAssertTrue(calls[0].contains("\"start\", 32.0, 200.0, 30.0, 200.0"))
+        XCTAssertTrue(calls[0].contains("(7, \"start\", 32.0, 200.0, 30.0, 200.0)"))
 
-        // While in flight, three moves arrive: only newest is kept behind it.
+        // While "start" is in flight, three moves arrive: only newest is kept behind it.
         forwarder.handle(.moved, at: CGPoint(x: 50, y: 200), in: webView)
         forwarder.handle(.moved, at: CGPoint(x: 70, y: 200), in: webView)
         forwarder.handle(.moved, at: CGPoint(x: 90, y: 200), in: webView)
@@ -76,15 +99,18 @@ final class SelectionEndGuardTests: XCTestCase {
 
         pendingCompletions.removeFirst()()
         XCTAssertEqual(calls.count, 2)
-        XCTAssertTrue(calls[1].contains("\"move\", 90.0, 200.0"))
+        XCTAssertTrue(calls[1].contains("(7, \"move\", 90.0, 200.0)"))
 
-        // Finger lifts while move is in flight -> ended queued and sent next, then silent.
+        // Finger lifts WHILE move is still in flight -> "ended" MUST go AT ONCE (never queued behind move).
         forwarder.handle(.ended, at: CGPoint(x: 98, y: 200), in: webView)
-        XCTAssertEqual(calls.count, 2)
-        pendingCompletions.removeFirst()()
         XCTAssertEqual(calls.count, 3)
-        XCTAssertTrue(calls[2].contains("\"ended\", 98.0, 200.0"))
-        pendingCompletions.removeFirst()()
+        XCTAssertTrue(calls[2].contains("(7, \"ended\", 98.0, 200.0)"))
+
+        // Completing earlier in-flight move & ended callbacks sends nothing more.
+        while !pendingCompletions.isEmpty {
+            pendingCompletions.removeFirst()()
+        }
+        XCTAssertEqual(calls.count, 3)
 
         // Next touch is silent again until another "follow".
         forwarder.handle(.began, at: CGPoint(x: 40, y: 300), in: webView)
@@ -92,97 +118,211 @@ final class SelectionEndGuardTests: XCTestCase {
         XCTAssertEqual(calls.count, 3)
     }
 
-    func testTouchForwarderFollowAfterLiftWithin150msAndAfterExpiry() {
+    func testTouchForwarderRefusesYoungTouchAndPressToTalkAndIgnoresDuplicateFollow() {
+        var now: TimeInterval = 100.0
+        var holdFollowing = false
+        var calls: [String] = []
+        let forwarder = SelectionEndGuard.TouchForwarder(
+            minTouchAgeSeconds: 0.150,
+            now: { now },
+            isHoldFollowingPress: { holdFollowing },
+            evaluate: { _, js, done in calls.append(js); done() }
+        )
+        let webView = WKWebView(frame: .zero)
+
+        // Present touch is younger than 150 ms -> refused ("cancelled" with seq), does not attach follow.
+        forwarder.handle(.began, at: CGPoint(x: 30, y: 200), in: webView)
+        now += 0.080
+        forwarder.follow(seq: 3, in: webView)
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertTrue(calls[0].contains("(3, \"cancelled\", 0, 0)"))
+        forwarder.handle(.moved, at: CGPoint(x: 40, y: 200), in: webView)
+        XCTAssertEqual(calls.count, 1)
+
+        // Present touch is >= 150 ms, but NativeHoldCapture is following a press -> refused ("cancelled").
+        now += 0.200
+        holdFollowing = true
+        forwarder.follow(seq: 4, in: webView)
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertTrue(calls[1].contains("(4, \"cancelled\", 0, 0)"))
+        forwarder.handle(.moved, at: CGPoint(x: 50, y: 200), in: webView)
+        XCTAssertEqual(calls.count, 2)
+
+        // Once hold is not active, first valid follow attaches; second follow for the same touch does nothing.
+        holdFollowing = false
+        forwarder.follow(seq: 5, in: webView)
+        XCTAssertEqual(calls.count, 3)
+        XCTAssertTrue(calls[2].contains("(5, \"start\", 50.0, 200.0, 30.0, 200.0)"))
+        forwarder.follow(seq: 5, in: webView)
+        forwarder.follow(seq: 6, in: webView)
+        XCTAssertEqual(calls.count, 3)
+    }
+
+    func testTouchForwarderFollowAfterLiftWithin150msAfterExpiryAndReset() {
         var now: TimeInterval = 100.0
         var calls: [String] = []
         let forwarder = SelectionEndGuard.TouchForwarder(
             postLiftGraceSeconds: 0.150,
             now: { now },
+            isHoldFollowingPress: { false },
             evaluate: { _, js, done in calls.append(js); done() }
         )
         let webView = WKWebView(frame: .zero)
 
-        // Lifted 80 ms before "follow" arrives -> sends lift + down immediately.
+        // Lifted 80 ms before "follow" arrives -> sends lift + down immediately, once.
         forwarder.handle(.began, at: CGPoint(x: 40, y: 200), in: webView)
         now += 0.5
         forwarder.handle(.ended, at: CGPoint(x: 98, y: 200), in: webView)
         now += 0.080
-        forwarder.follow(in: webView)
+        forwarder.follow(seq: 9, in: webView)
         XCTAssertEqual(calls.count, 1)
-        XCTAssertTrue(calls[0].contains("\"ended\", 98.0, 200.0, 40.0, 200.0"))
+        XCTAssertTrue(calls[0].contains("(9, \"ended\", 98.0, 200.0, 40.0, 200.0)"))
+        // Second "follow" after grace consumed -> "cancelled".
+        forwarder.follow(seq: 9, in: webView)
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertTrue(calls[1].contains("(9, \"cancelled\", 0, 0)"))
 
-        // Second "follow" or > 150 ms after lift -> sends "cancelled".
+        // > 150 ms after lift -> sends "cancelled".
         calls.removeAll()
         forwarder.handle(.began, at: CGPoint(x: 40, y: 200), in: webView)
         now += 0.5
         forwarder.handle(.ended, at: CGPoint(x: 98, y: 200), in: webView)
         now += 0.200
-        forwarder.follow(in: webView)
+        forwarder.follow(seq: 10, in: webView)
         XCTAssertEqual(calls.count, 1)
-        XCTAssertTrue(calls[0].contains("\"cancelled\""))
+        XCTAssertTrue(calls[0].contains("(10, \"cancelled\", 0, 0)"))
+
+        // reset(for:) clears active follow and post-lift grace (navigation / process termination / teardown).
+        calls.removeAll()
+        forwarder.handle(.began, at: CGPoint(x: 40, y: 200), in: webView)
+        now += 0.5
+        forwarder.follow(seq: 11, in: webView)
+        XCTAssertEqual(calls.count, 1)
+        forwarder.reset(for: webView)
+        forwarder.handle(.moved, at: CGPoint(x: 80, y: 200), in: webView)
+        forwarder.handle(.ended, at: CGPoint(x: 80, y: 200), in: webView)
+        XCTAssertEqual(calls.count, 1)
+
+        // Reset also clears pending post-lift grace so a new page cannot receive the old page's lift.
+        forwarder.handle(.began, at: CGPoint(x: 40, y: 200), in: webView)
+        now += 0.5
+        forwarder.handle(.ended, at: CGPoint(x: 98, y: 200), in: webView)
+        forwarder.reset(for: webView)
+        forwarder.follow(seq: 12, in: webView)
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertTrue(calls[1].contains("(12, \"cancelled\", 0, 0)"))
     }
 
-    func testObserverCallsNativeHoldCaptureFirstAndCancelsOnResetWithoutEnd() {
+    func testObserverPreservesMasterPressToTalkOnSimultaneousTwoFingersAndOrder() {
         let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
-        var order: [String] = []
-        let capture = NativeHoldCapture(
-            audio: StubSelectionHoldAudio(),
-            afterQueued: { $0() },
-            isInBackground: { false },
-            after: { _, _ in {} },
-            onceTouchesAreHeard: { _ in {} }
-        )
-        capture.watch(webView)
-        capture.setSurfaces(
-            [
-                NativeHoldCapture.Surface(
-                    id: "composer",
-                    rect: CGRect(x: 0, y: 0, width: 390, height: 844),
-                    startsAtRecognition: true,
-                    preparesAtStart: true
-                ),
-            ],
-            for: webView
-        )
-
-        var phases: [NativeHoldTouchObserver.TouchPhase] = []
-        let observer = NativeHoldTouchObserver(capture: capture) { _, phase, _ in
-            // By the time onTouch runs, NativeHoldCapture has already processed touchDown/touchEnded!
-            if phase == .began {
-                order.append(capture.followsPress ? "capture-first" : "observer-first")
-            } else if phase == .ended {
-                order.append(!capture.followsPress ? "capture-ended-first" : "observer-ended-first")
-            }
-            phases.append(phase)
+        let makeCapture: () -> NativeHoldCapture = {
+            let capture = NativeHoldCapture(
+                audio: StubSelectionHoldAudio(),
+                afterQueued: { $0() },
+                isInBackground: { false },
+                after: { _, _ in {} },
+                onceTouchesAreHeard: { _ in {} }
+            )
+            capture.watch(webView)
+            capture.setSurfaces(
+                [
+                    NativeHoldCapture.Surface(
+                        id: "composer",
+                        rect: CGRect(x: 0, y: 0, width: 390, height: 844),
+                        startsAtRecognition: true,
+                        preparesAtStart: true
+                    ),
+                ],
+                for: webView
+            )
+            return capture
         }
-        webView.addGestureRecognizer(observer)
 
-        let touch = StubUITouch(point: CGPoint(x: 50, y: 100), phase: .began)
-        observer.touchesBegan([touch], with: UIEvent())
-        XCTAssertEqual(order, ["capture-first"])
-        XCTAssertEqual(phases, [.began])
+        // 1) Simultaneous 2-finger touch-down: NativeHoldCapture STILL starts (exact master behavior),
+        //    while ONLY our selection callback stands down with .cancelled!
+        do {
+            let capture = makeCapture()
+            var phases: [NativeHoldTouchObserver.TouchPhase] = []
+            var captureActiveWhenCallbackRan = false
+            let observer = NativeHoldTouchObserver(capture: capture) { _, phase, _ in
+                captureActiveWhenCallbackRan = capture.followsPress
+                phases.append(phase)
+            }
+            webView.addGestureRecognizer(observer)
+            defer { webView.removeGestureRecognizer(observer) }
 
-        // UIKit resets recognizer while touch is still down (phase == .moved -> not lifted):
-        // observer must send .cancelled so SelectionEndGuard never stays stuck.
-        touch.stubPhase = .moved
-        observer.reset()
-        XCTAssertEqual(phases, [.began, .cancelled])
+            let t1 = StubUITouch(point: CGPoint(x: 50, y: 100), phase: .began)
+            let t2 = StubUITouch(point: CGPoint(x: 200, y: 300), phase: .began)
+            observer.touchesBegan([t1, t2], with: UIEvent())
+            XCTAssertTrue(capture.followsPress, "Simultaneous 2-finger down must still enter NativeHoldCapture like master")
+            XCTAssertTrue(captureActiveWhenCallbackRan, "NativeHoldCapture must run BEFORE onTouch")
+            XCTAssertEqual(phases, [.cancelled], "Only selection observer stands down on multi-touch")
 
-        // Normal ended touch: capture finishes BEFORE onTouch(.ended).
-        let touch2 = StubUITouch(point: CGPoint(x: 50, y: 100), phase: .began)
-        observer.touchesBegan([touch2], with: UIEvent())
-        touch2.stubPhase = .ended
-        observer.touchesEnded([touch2], with: UIEvent())
-        XCTAssertEqual(order, ["capture-first", "capture-first", "capture-ended-first"])
+            t1.stubPhase = .ended
+            t2.stubPhase = .ended
+            observer.touchesEnded([t1, t2], with: UIEvent())
+            XCTAssertFalse(capture.followsPress)
+        }
 
-        // Passive flags stay unchanged.
-        let other = UIPanGestureRecognizer()
-        XCTAssertFalse(observer.cancelsTouchesInView)
-        XCTAssertFalse(observer.delaysTouchesBegan)
-        XCTAssertFalse(observer.delaysTouchesEnded)
-        XCTAssertFalse(observer.canPrevent(other))
-        XCTAssertFalse(observer.canBePrevented(by: other))
-        XCTAssertTrue(observer.gestureRecognizer(observer, shouldRecognizeSimultaneouslyWith: other))
+        // 2) Single-touch capture-first order on both began and ended + second-finger cancel.
+        do {
+            let capture = makeCapture()
+            var order: [String] = []
+            var phases: [NativeHoldTouchObserver.TouchPhase] = []
+            let observer = NativeHoldTouchObserver(capture: capture) { _, phase, _ in
+                if phase == .began {
+                    order.append(capture.followsPress ? "capture-first" : "observer-first")
+                } else if phase == .ended {
+                    order.append(!capture.followsPress ? "capture-ended-first" : "observer-ended-first")
+                }
+                phases.append(phase)
+            }
+            webView.addGestureRecognizer(observer)
+            defer { webView.removeGestureRecognizer(observer) }
+
+            let t1 = StubUITouch(point: CGPoint(x: 50, y: 100), phase: .began)
+            observer.touchesBegan([t1], with: UIEvent())
+            XCTAssertEqual(order, ["capture-first"])
+            XCTAssertEqual(phases, [.began])
+
+            // Second finger arrives while tracked != nil -> capture stays on t1, selection receives .cancelled.
+            let t2 = StubUITouch(point: CGPoint(x: 200, y: 300), phase: .began)
+            observer.touchesBegan([t2], with: UIEvent())
+            XCTAssertTrue(capture.followsPress)
+            XCTAssertEqual(phases, [.began, .cancelled])
+
+            t1.stubPhase = .ended
+            observer.touchesEnded([t1], with: UIEvent())
+            XCTAssertEqual(order, ["capture-first", "capture-ended-first"])
+            XCTAssertEqual(phases, [.began, .cancelled, .ended])
+
+            // Passive flags stay unchanged.
+            let other = UIPanGestureRecognizer()
+            XCTAssertFalse(observer.cancelsTouchesInView)
+            XCTAssertFalse(observer.delaysTouchesBegan)
+            XCTAssertFalse(observer.delaysTouchesEnded)
+            XCTAssertFalse(observer.canPrevent(other))
+            XCTAssertFalse(observer.canBePrevented(by: other))
+            XCTAssertTrue(observer.gestureRecognizer(observer, shouldRecognizeSimultaneouslyWith: other))
+        }
+
+        // 3) UIKit reset() while touch is still down (.moved): capture keeps hold, selection gets .cancelled.
+        do {
+            let capture = makeCapture()
+            var phases: [NativeHoldTouchObserver.TouchPhase] = []
+            let observer = NativeHoldTouchObserver(capture: capture) { _, phase, _ in
+                phases.append(phase)
+            }
+            webView.addGestureRecognizer(observer)
+            defer { webView.removeGestureRecognizer(observer) }
+
+            let t = StubUITouch(point: CGPoint(x: 50, y: 100), phase: .began)
+            observer.touchesBegan([t], with: UIEvent())
+            t.stubPhase = .moved
+            observer.reset()
+            XCTAssertTrue(capture.followsPress)
+            XCTAssertEqual(phases, [.began, .cancelled])
+        }
     }
 }
 
@@ -223,7 +363,7 @@ private final class StubSelectionHoldAudio: NativeHoldCaptureAudio {
         onChange: @escaping @MainActor (NativeHoldInputChange) -> Void,
         completion: @escaping @MainActor (Result<NativeHoldCapture.BeginTimings, NativeHoldCapture.StartError>) -> Void
     ) {
-        completion(.success(.init(arm: .init(categoryMs: 0, activateMs: 0, prepareMs: 0), startMs: 0, inputPort: .builtIn, haptics: .allowed)))
+        completion(.success(.init(armed: .init(categoryMs: 0, activateMs: 0, prepareMs: 0), startMs: 0, inputPort: .builtIn)))
     }
     func restartAfterInterruption(
         allowBluetooth: Bool,
@@ -233,7 +373,7 @@ private final class StubSelectionHoldAudio: NativeHoldCaptureAudio {
         onChange: @escaping @MainActor (NativeHoldInputChange) -> Void,
         completion: @escaping @MainActor (Result<NativeHoldCapture.BeginTimings, NativeHoldCapture.StartError>) -> Void
     ) {
-        completion(.success(.init(arm: .init(categoryMs: 0, activateMs: 0, prepareMs: 0), startMs: 0, inputPort: .builtIn, haptics: .allowed)))
+        completion(.success(.init(armed: .init(categoryMs: 0, activateMs: 0, prepareMs: 0), startMs: 0, inputPort: .builtIn)))
     }
     func disarm() {}
     func taken() {}
@@ -246,7 +386,7 @@ private final class StubSelectionHoldAudio: NativeHoldCaptureAudio {
         onInterruption: @escaping @MainActor (NativeHoldInterruptionReason) -> Void,
         onChange: @escaping @MainActor (NativeHoldInputChange) -> Void
     ) throws -> NativeHoldCapture.Timings {
-        .init(categoryMs: 0, activateMs: 0, startMs: 0, inputPort: .builtIn, haptics: .allowed)
+        .init(activateMs: 0, engineMs: 0, categoryMs: 0, haptics: .allowed, inputPort: .builtIn)
     }
     func stop(stopped: @escaping @MainActor () -> Void) { stopped() }
 }

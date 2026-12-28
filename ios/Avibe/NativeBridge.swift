@@ -580,7 +580,7 @@ enum NativeBridgeConfiguration {
         },
         deviceLinkAdmission: @escaping @MainActor (WKWebView, WebOrigin) -> DeviceLinkAdmission? = { _, _ in nil },
         deviceLinkEnabled: Bool = DeviceChannelRelease.shipsV1,
-        onSelectionFollow: (@MainActor (WKWebView) -> Void)? = nil
+        onSelectionFollow: (@MainActor (WKWebView, Int) -> Void)? = nil
     ) -> WKWebViewConfiguration {
         // `direct` exists only with a provider: a shell with no direct
         // transport neither advertises it nor answers `direct.status`.
