@@ -592,6 +592,10 @@ class SQLiteTranscriptStore:
             message, final=final, display_text=display_text, replied=replied, superseded=superseded
         )
 
+        from core.closing_slip import for_people, read
+
+        for_a_person = await asyncio.to_thread(
+            for_people, self._engine, session_id, display_text, stored_message, final=final or superseded) if "{" in display_text else display_text
         prepared = {}
 
         def work(conn: Connection) -> ContextEntry:
@@ -613,11 +617,8 @@ class SQLiteTranscriptStore:
             hidden = (final or superseded) and spoken.get("speaks_by_send") is True
             shown = display_text
             if shown and not hidden:
-                from core.closing_slip import for_people, read
-
                 # A slip beside a command is for the system too, not a step.
-                shown = read(shown).prose if spoken.get("slip") is True else for_people(
-                    conn, session_id, shown, stored_message, final=final or superseded)
+                shown = read(shown).prose if spoken.get("slip") is True else for_a_person
             kind = 'assistant' if private or hidden or resolved_type == 'result' and not shown.strip() else resolved_type
             row = messages_service.append(
                 conn,

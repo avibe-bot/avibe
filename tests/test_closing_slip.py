@@ -201,42 +201,42 @@ EXPLAINED = f'Only partners are asked for it. It looks like this:\n\n```\n{SLIP}
 BUTTONS = '\n---\n[Go] | [Stop]'
 
 
-def _wrote_slips(conn, session_id, seq=None, metadata=None):
-    conn.exec_driver_sql(
-        "INSERT INTO messages (id, session_id, platform, author, source, type, content_text, content_json, metadata_json, context_seq, created_at, updated_at) "
-        "VALUES (?, ?, 'avibe', 'agent', 'agent', 'assistant', '', '{}', ?, ?, '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')",
-        (f'msg_old_{session_id}_{seq}', session_id, metadata or json.dumps({closing_slip.TAKEN: {'did': 'x'}}), seq))
+def _wrote_slips(engine, session_id, seq=None, metadata=None):  # noqa: F811
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "INSERT INTO messages (id, session_id, platform, author, source, type, content_text, content_json, metadata_json, context_seq, created_at, updated_at) "
+            "VALUES (?, ?, 'avibe', 'agent', 'agent', 'assistant', '', '{}', ?, ?, '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')",
+            (f'msg_old_{session_id}_{seq}', session_id, metadata or json.dumps({closing_slip.TAKEN: {'did': 'x'}}), seq))
 
 
-def _seen(conn, session_id, said, *, final=True, raw=None):
-    return closing_slip.for_people(conn, session_id, said, assistant(raw or said), final=final)
+def _seen(engine, session_id, said, *, final=True, raw=None):  # noqa: F811
+    return closing_slip.for_people(engine, session_id, said, assistant(raw or said), final=final)
 
 
 @pytest.mark.parametrize('said,seen', [
     # Nothing else: what it says in words is left. In a fence too, and more than one.
     (SLIP, 'read the letter'), (f'```json\n{SLIP}\n```', 'read the letter'), (f'{SLIP}\n{{"did": "b"}}\n', 'b'), ('{"doing": "waits for X", "next": null}', 'waits for X'),
-    ('{}', ''), ('{"doing": "", "next": {"a": null, "next": {"at": "1", "after": "main/3", "message": "x"}}}', ''),
+    ('{"did": "half \\ud83d"}', 'half ?'), ('{}', ''), ('{"doing": "", "next": {"a": null, "next": {"at": "1", "after": "main/3", "message": "x"}}}', ''),
     # Behind words, as the real models did it: on its own line, in a fence, straight behind the sentence.
     *((f'It is 42.{gap}{SLIP}{end}', 'It is 42.') for gap, end in (('\n\n', ''), ('\n', ' \n'), ('\n```json\n', '\n```'), (' ', ''), ('', ''))),
     ('It is 42.\n{}', 'It is 42.'), (f'It is 42.\n{SLIP}\n{{"did": "b"}}\n', 'It is 42.'), (f'- one\n- two\n{SLIP}', '- one\n- two'),
     (f'It is 42.\n{SLIP}{BUTTONS}', f'It is 42.{BUTTONS}'), (f'{SLIP}{BUTTONS}', f'read the letter{BUTTONS}'),
 ])
 def test_nobody_is_shown_a_slip_written_by_habit(engine, session, said, seen):  # noqa: F811
-    with engine.begin() as conn:
-        # An answer is an answer, whatever it looks like, in a Session that was never asked for a slip.
-        assert _seen(conn, session, said) == said
-        _wrote_slips(conn, session)
-        assert _seen(conn, session, said) == seen
-        # Beside a command, or where the partner has chosen silence, it says nothing in its place.
-        nothing_else = not said.startswith(('It is', '- one'))
-        for quiet in (dict(final=False), dict(raw=f'<silent>x</silent>\n{said}')):
-            assert _seen(conn, session, said, **quiet) == ((BUTTONS if BUTTONS in said else '') if nothing_else else seen)
+    # An answer is an answer, whatever it looks like, in a Session that was never asked for a slip.
+    assert _seen(engine, session, said) == said
+    _wrote_slips(engine, session)
+    assert _seen(engine, session, said) == seen
+    # Beside a command, or where the partner has chosen silence, it says nothing in its place.
+    nothing_else = not said.startswith(('It is', '- one'))
+    for quiet in (dict(final=False), dict(raw=f'<silent>x</silent>\n{said}')):
+        assert _seen(engine, session, said, **quiet) == ((BUTTONS if BUTTONS in said else '') if nothing_else else seen)
 
 
 @pytest.mark.parametrize('said', [
     # Somebody's answer: another key beside ours, or ours in another shape.
     '{"next": {"cursor": "abc"}, "items": [1, 2]}', '{"doing": "build", "status": "green", "eta": 5}', '{"did": "did:plc:abc", "handle": "alice.example"}',
-    'Here is the page.\n{"next": {"cursor": "abc"}}', '{"next": "/page/2"}', '{"next": null}', '{"next": {"a": {"href": "/b"}}}', '{"did": ["a"]}', '{"answer": {"did": "x"}}',
+    'Here is the page.\n{"next": {"cursor": "abc"}}', '{"next": "/page/2"}', '{"next": null}', '{"next": {"a": {"href": "/b"}}}', '{"next": {"a": {"at": {"x": 1}}}}', '{"did": ["a"]}', '{"answer": {"did": "x"}}',
     # Broken: nobody can tell.
     '{"next": "/a", items: [1]}', '{"doing": "the quo', '{"did": "a",}', 'It is 42.\n{"did": "a',
     # The words before it point at it, or it stands inside of what is shown.
@@ -245,9 +245,8 @@ def test_nobody_is_shown_a_slip_written_by_habit(engine, session, said, seen):  
 ])
 def test_an_answer_is_never_taken_for_a_slip(engine, session, said):  # noqa: F811
     with engine.begin() as conn:
-        _wrote_slips(conn, session)
         turn_speech.set_slip(conn, True)
-        assert _seen(conn, session, said) == said
+    assert _seen(engine, session, said) == said
 
 
 @pytest.mark.parametrize('how', ['a fork', 'on now'])
@@ -256,23 +255,42 @@ def test_whose_slips_are_a_habit(engine, speech_partner, how):  # noqa: F811
     where its words are read."""
     from tests.test_vibey_agent import SESSION
 
-    with engine.begin() as conn:
-        assert _seen(conn, SESSION, SLIP) == SLIP
-        if how == 'a fork':
+    assert _seen(engine, SESSION, SLIP) == SLIP
+    if how == 'a fork':
+        with engine.begin() as conn:
             conn.exec_driver_sql('UPDATE agent_sessions SET metadata_json = ? WHERE id = ?',
                                  (json.dumps({'fork_source_session_id': SID, 'fork_source_context_seq': 5}), SESSION))
-            _wrote_slips(conn, SID, 6)
-            assert _seen(conn, SESSION, SLIP) == SLIP
-            _wrote_slips(conn, SID, 5)
-        else:
+        _wrote_slips(engine, SID, 6)
+        assert _seen(engine, SESSION, SLIP) == SLIP
+        _wrote_slips(engine, SID, 5)
+    else:
+        with engine.begin() as conn:
             turn_speech.set_slip(conn, True)
-        assert _seen(conn, SESSION, SLIP) == 'read the letter'
+    assert _seen(engine, SESSION, SLIP) == 'read the letter'
+
+
+async def test_the_record_is_asked_before_the_lock_is_taken(engine, session, tmp_path, monkeypatch):  # noqa: F811
+    """It goes through all the Session ever wrote, and others wait for the lock."""
+    asked = []
+
+    def look(conn, session_id):
+        with engine.connect() as other:
+            other.exec_driver_sql('PRAGMA busy_timeout = 0')
+            other.exec_driver_sql('BEGIN IMMEDIATE')
+            other.rollback()
+        asked.append(session_id)
+        return True
+
+    monkeypatch.setattr(closing_slip, '_writes_slips', look)
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(f'It is 42.\n{SLIP}'))]])
+    await harness.agent.handle_message(harness.request('What is it?'))
+    assert asked == [session, session]  # For the row, and for what is sent.
+    assert [row['content_text'] for row in harness.rows('result')] == ['It is 42.']
 
 
 async def test_a_damaged_row_costs_no_answer(engine, session, tmp_path):  # noqa: F811
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(f'It is 42.\n{SLIP}'))]])
-    with engine.begin() as conn:
-        _wrote_slips(conn, session, metadata='{broken')
+    _wrote_slips(engine, session, metadata='{broken')
     await harness.agent.handle_message(harness.request('What is it?'))
     assert not harness.controller.terminals[0]['is_error'] and harness.rows('result')[0]['content_text'].startswith('It is 42.')
 
@@ -284,8 +302,7 @@ async def test_with_the_switch_off_again_no_slip_stands_before_a_person(engine, 
     as it was (test machine, 2026-12-29)."""
     harness = _Harness(engine, tmp_path, platform, [
         [Done(assistant(f'I look first.\n{SLIP}', calls=(ToolCallBlock('c1', 'read', {'path': '/nowhere'}),)))], [Done(assistant(final))]])
-    with engine.begin() as conn:
-        _wrote_slips(conn, session)
+    _wrote_slips(engine, session)
     await harness.agent.handle_message(harness.request('Is the backup through?'))
     [terminal] = harness.controller.terminals
     assert not terminal['is_error']

@@ -15,7 +15,7 @@ import re
 from typing import Any, Iterable, Mapping
 
 from sqlalchemy import text as sql
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, Engine
 
 from core.reply_enhancer import strip_silent_blocks
 from storage.models import MESSAGE_TURN_ID_SQL
@@ -96,9 +96,8 @@ def read(said: str) -> Slip:
             words.append(inside)
         else:
             try:
-                # Models write line breaks in a string, and halves of an emoji that nothing can store.
-                whole = json.loads(said[start:end], strict=False)
-                slips.append(_known(json.loads(json.dumps(whole, ensure_ascii=False).encode("utf-8", "replace"))))
+                # Models write line breaks in a string.
+                slips.append(_known(json.loads(said[start:end], strict=False)))
             except (ValueError, RecursionError):
                 broken = True
             if fenced and (closing := _FENCED_END.match(said, end)):
@@ -114,7 +113,8 @@ def read(said: str) -> Slip:
 
 
 def _known(value: dict) -> dict:
-    """What can be used of it. A broken key takes nothing else with it."""
+    """What can be used of it. A broken key takes nothing else with it, nor half an emoji, which nothing can store."""
+    value = json.loads(json.dumps(value, ensure_ascii=False).encode("utf-8", "replace"))
     facts: dict[str, Any] = {key: " ".join(value[key].split()) for key in ("doing", "did") if isinstance(value.get(key), str)}
     if "doing" in value and value["doing"] is None:
         facts["doing"] = ""  # Nothing in hand any more, as an empty one says.
@@ -140,11 +140,12 @@ def _nothing_else(value: Any) -> bool:
     """A slip has our keys alone, each in its own shape. Whatever else opens with one of them is somebody's answer."""
     if not isinstance(value, dict) or not set(value) <= set(KEYS) or value == {"next": None}:
         return False
-    if any(not isinstance(value.get(key), (str, type(None))) for key in ("doing", "did")):
-        return False
+    def words(of: Mapping[str, Any], *keys: str) -> bool:
+        return all(isinstance(of.get(key), (str, type(None))) for key in keys)
+
     plans = value.get("next")
-    return plans is None or isinstance(plans, dict) and all(
-        plan is None or isinstance(plan, dict) and set(plan) <= {"at", "after", "message"} for plan in plans.values())
+    return words(value, "doing", "did") and (plans is None or isinstance(plans, dict) and all(
+        plan is None or isinstance(plan, dict) and set(plan) <= {"at", "after", "message"} and words(plan, *plan) for plan in plans.values()))
 
 
 def by_habit(said: str) -> tuple[str, str, dict[str, Any]] | None:
@@ -192,20 +193,22 @@ def _back(text: str, end: int) -> int:
     return end
 
 
-def for_people(conn: Connection, session_id: str, said: str, message: Any, *, final: bool) -> str:
+def for_people(engine: Engine, session_id: str, said: str, message: Any, *, final: bool) -> str:
     """What a person sees of this text of a message in a Turn that was asked for no slip.
 
     A Session writes one there out of habit: the switch is off again, or a script's letter began the Turn and its final
     message is read (test machine, 2026-12-29). Only one that was ever asked for slips does; elsewhere such an object is
     the answer. Of a final message that is nothing else, what the slip says in words is left, if it did not choose silence.
+    The record is asked only where a text ends with one, and before the writer's lock is taken: it goes through all the Session wrote.
     """
     from storage.agent_transcript import render_text
 
     if (found := by_habit(said)) is None:
         return said
     try:
-        if not _writes_slips(conn, session_id):
-            return said
+        with engine.connect() as conn:
+            if not _writes_slips(conn, session_id):
+                return said
     except Exception:  # One damaged row is no reason to lose the answer.
         logger.warning("Could not look for old slips of Session=%s", session_id, exc_info=True)
         return said

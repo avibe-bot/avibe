@@ -1501,15 +1501,7 @@ class VibeyAgent(BaseAgent):
         """``core.closing_slip``: what is shown never ends with a slip. The row was written by the same rule."""
         from core.closing_slip import for_people
 
-        def look() -> str:
-            with self._engine.connect() as conn:
-                return for_people(conn, session_id, body, message, final=final)
-
-        try:
-            return await asyncio.to_thread(look) if "{" in body else body
-        except Exception:
-            logger.warning("Could not look for an old slip of Session=%s", session_id, exc_info=True)
-            return body
+        return await asyncio.to_thread(for_people, self._engine, session_id, body, message, final=final) if "{" in body else body
 
     def _bring_back(self, session_id: str, turn_id: str, message: AssistantMessage) -> tuple[str, str] | None:
         """``core.closing_slip``: the line for words that reached nobody. A fault here never costs the Turn its end."""
