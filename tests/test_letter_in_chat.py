@@ -3,6 +3,7 @@ import asyncio
 from datetime import timedelta
 
 import pytest
+from sqlalchemy import select
 
 from core import mail, mail_list, mail_names
 from config.v2_config import V2Config
@@ -178,3 +179,37 @@ async def test_what_changed_after_he_hung_it_there_holds_for_him_and_for_the_par
         assert line.endswith("quotes a letter that is no longer there]")
         return
     assert await _gone(engine, owner, wakes)
+
+
+@pytest.mark.parametrize("since", ["", "ended", "he spoke elsewhere"])
+async def test_the_card_of_a_mail_stands_where_he_asked_for_it(talk, room, since, monkeypatch):  # noqa: F811
+    """As every card of a partner: where he spoke last in the Turn that wrote the mail. Not where he speaks when it is posted."""
+    from argparse import Namespace
+    from types import SimpleNamespace
+
+    from core import mail_send_cards
+    from core.handlers.mail import _topic
+    from tests.two_rooms import open_topic
+
+    monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
+    engine, owner, wakes = talk
+    here, other = room("ses_main"), open_topic("ses_main", title="Elsewhere")
+    said = _say(owner, here, "Write to Wu, please.", "ask")
+    await begin(engine, wakes[-1], "turn_mail")
+    with engine.connect() as conn:
+        begun = conn.scalar(select(models.message_deliveries.c.message_id).where(models.message_deliveries.c.id == wakes[-1]["id"]))
+    topic, stands = _topic(mail.MailStore(engine), "ses_main", Namespace(begun=begun))
+    assert (topic, stands) == ((None, "main") if here == "ses_main" else (here, here)), said
+    assert _topic(mail.MailStore(engine), "ses_main", Namespace())[0] == topic  # Some backends do not say what the Turn began with.
+    if since == "ended" and topic:
+        with engine.begin() as conn:
+            conn.execute(models.agent_sessions.update().where(models.agent_sessions.c.id == topic).values(status="archived"))
+    if since == "he spoke elsewhere":
+        _say(owner, other, "And something else.", "more")
+    row = SimpleNamespace(row_id="L1", from_bot="main", to_addr="wu@other.example", subject="The photo", topic=topic)
+    for _ in range(2):  # Cut after it was written, it is posted once more, and stands there once.
+        assert await mail_send_cards.post(engine, row, lambda key, **facts: "{name}: {address}: {subject}".format(**facts) if facts else "Main")
+    with engine.connect() as conn:
+        cards = conn.execute(select(models.messages.c.session_id, models.messages.c.content_text).where(models.messages.c.metadata_json.contains('"mail_send"'))).all()
+    (stood, text), = cards
+    assert stood == ("ses_main" if since == "ended" else here) and "wu@other.example: The photo" in text

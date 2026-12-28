@@ -263,7 +263,7 @@ def test_the_message_names_the_letter_and_nothing_twice(out, monkeypatch):
         said.append((context.channel_id, kind, text, more["native_message_id"], more["metadata"]))
 
     monkeypatch.setattr(message_mirror, "persist_agent_message_async", persist)
-    row = SimpleNamespace(row_id="L1", from_bot="bob", to_addr=WU, subject="A photo")
+    row = SimpleNamespace(row_id="L1", from_bot="bob", to_addr=WU, subject="A photo", topic=None)
     assert asyncio.run(mail_send_cards.post(out.homes.use("Two").engine, row, lambda key, **facts: json.dumps(dict(facts, key=key))))
     (session, kind, text, native, names), = said
     assert (session, kind, native, names) == ("ses_bob", "result", "mail-send:L1", {"mail_send": "L1"}) and json.loads(text) == dict(name="bob", address=WU, subject="A photo", key="mail.notice.asksToSend")
@@ -315,7 +315,7 @@ def test_a_strangers_subject_opens_nothing_on_this_computer(out, monkeypatch, su
         said.append((context, kind, text))
 
     monkeypatch.setattr(message_mirror, "persist_agent_message_async", persist)
-    row = SimpleNamespace(row_id="L1", from_bot="bob", to_addr=WU, subject=subject)
+    row = SimpleNamespace(row_id="L1", from_bot="bob", to_addr=WU, subject=subject, topic=None)
     asyncio.run(mail_send_cards.post(out.homes.use("Two").engine, row, lambda key, **facts: "{name}: {address}: {subject}".format(**facts)))
     (context, kind, text), = said
     assert message_mirror._media_sources(context, kind, text, None) is None and not set("[]<>`") & set(text) and WU in text
@@ -458,3 +458,32 @@ def test_a_mail_that_answers_nothing_names_no_other(out, cards):
     out.send(to=WU)
     letter, = _open(out.homes, cards[0][1], alone="1")["letters"]
     assert (letter["subject"], letter["otherSubject"]) == ("The meeting", False)
+
+
+def test_the_topic_of_the_card_is_kept_with_the_mail_and_told(out, cards, monkeypatch):
+    """Found when the mail is written, for then it is known who asked. The lane that posts the card knows no Turn."""
+    from storage import rooms
+
+    asked, topic = [], "topk7m2x9qf4c"
+    monkeypatch.setattr(rooms, "card_topic_unnamed", lambda conn, reader, person, begun=None: asked.append((person, begun)) or topic)
+    monkeypatch.setattr(rooms, "card_stands_in", lambda conn, reader, person, at: at)
+    said = out.send(to=WU, go=False)[1]
+    assert said.endswith(f" The card stands in {topic}.\n") and asked == [("ses_bob", None)]
+    with out.homes.use("Two").engine.connect() as conn:
+        row, = mail_sending.carding(conn, SCOPE, mail._now())
+    assert row.topic == topic
+    assert "The card stands" not in out.send()[1]  # To somebody in his Contacts it goes, and there is no card.
+
+
+def test_the_service_knows_with_which_message_the_turn_began(monkeypatch):
+    from argparse import Namespace
+
+    from core.caller_context import CallerContext
+    from vibe import cli
+
+    heard = []
+    monkeypatch.setattr("core.handlers.mail.execute_mail", lambda engine, sid, args, **more: heard.append((sid, args.begun)))
+    stores = SimpleNamespace(session_engine=None, mail_exchange=None, acquire_mail_send_executor=None)
+    cli._mail_operation(Namespace(), SimpleNamespace(caller_env=CallerContext(session_id="ses_bob", message_id="M1").to_env(), stores=stores))
+    cli._mail_operation(Namespace(), SimpleNamespace(caller_env=CallerContext(session_id="ses_bob").to_env(), stores=stores))
+    assert heard == [("ses_bob", "M1"), ("ses_bob", None)]

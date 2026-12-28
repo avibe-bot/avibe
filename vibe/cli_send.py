@@ -652,7 +652,8 @@ def _send_letter(args: argparse.Namespace) -> int:
         _success(shown, number, run_id=None, human="", outcome="not_certain" if uncertain else "waiting_for_your_user" if outcome == "asks" else outcome)
         return 0
     if outcome == "asks":
-        line = f"Kept as {shown}/{number}{answering}. {outcome_sentence(str(payload.get('why')), shown)}"
+        stands = payload.get("stands_in")
+        line = f"Kept as {shown}/{number}{answering}. {outcome_sentence(str(payload.get('why')), shown)}{f' The card stands in {_shown_addr(stands)}.' if stands else ''}"
     elif payload.get("ordinary") and outcome in ("accepted", "waiting"):
         kept = outcome == "waiting" and not payload.get("attempted_at")
         head = f"Kept as {shown}/{number}{answering}." if kept else format_sent_echo(shown, number, answers=answers)

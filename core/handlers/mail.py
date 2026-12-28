@@ -96,7 +96,19 @@ def _numbered(store, config, bot, name, label, answer):
 _ORDINARY_WAIT = 25.0
 
 
-def _send_ordinary(exchange, store, config, sid, address, answer, args, *, queued_at=None, queue_budget=None):
+def _topic(store, sid, args) -> tuple[str | None, str | None]:
+    """The topic where its user spoke last in the Turn that writes, so where he waits: should he be asked, the card stands there.
+    And the same as the partner reads it. Looked up here, while it is known who calls."""
+    from storage import rooms
+    from storage.resource_access_service import resolve_resource_access_context
+
+    reader = resolve_resource_access_context()
+    with store._connection(history=True) as conn:
+        topic = rooms.card_topic_unnamed(conn, reader, sid, getattr(args, "begun", None))
+        return topic, rooms.card_stands_in(conn, reader, sid, topic)
+
+
+def _send_ordinary(exchange, store, config, sid, address, answer, args, place=(None, None), *, queued_at=None, queue_budget=None):
     """Kept here first, then its own lane takes it. Most are out within seconds, so that is waited for."""
     from core import mail_sending
 
@@ -104,7 +116,7 @@ def _send_ordinary(exchange, store, config, sid, address, answer, args, *, queue
         return dict(ok=False, code="no_exchange", address=address)
     try:
         uid = mail_sending.write(store, config, sid, address, args.message, subject=getattr(args, "subject", None),
-                                 files=getattr(args, "files", None) or (), answers=answer)
+                                 files=getattr(args, "files", None) or (), answers=answer, topic=place[0])
     except (MailError, LookupError) as exc:
         reply = _error_response(exc)
         if answer and reply["code"] == "not_found":
@@ -127,7 +139,7 @@ def _send_ordinary(exchange, store, config, sid, address, answer, args, *, queue
         store.acknowledge_failure(bot, sid, uid)  # He reads it right here.
         return dict(ok=False, code=reason, **fields)
     if known == "asks":
-        return dict(ok=True, outcome="asks", why=reason, **fields, **(dict(answers=answer) if answer else {}))
+        return dict(ok=True, outcome="asks", why=reason, stands_in=place[1], **fields, **(dict(answers=answer) if answer else {}))
     return dict(ok=True, outcome=state, **fields, **(dict(answers=answer) if answer else {}), **(dict(attempted_at=attempted) if attempted else {}))
 
 
@@ -206,7 +218,7 @@ def _execute(
             config, bot = _admitted(store, session_id)
             name, label, answer = mail_box.parse(args.address)
             if "." in label:
-                deliver = functools.partial(_send_ordinary, exchange, store, config, session_id, f"{name}@{label}", answer, args)
+                deliver = functools.partial(_send_ordinary, exchange, store, config, session_id, f"{name}@{label}", answer, args, _topic(store, session_id, args))
                 return _submit(deliver, f"{name}@{label}", defer_remote, send_executor)
             if getattr(args, "subject", None) or getattr(args, "files", None):
                 raise MailError("only_ordinary")

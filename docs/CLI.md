@@ -1364,7 +1364,7 @@ vibe topic restore topk7m2x9qf4c
   brings it back. A Bot that writes to an ended topic, or links to one in a
   message, is told who ended it and when.
 - `#<topk7m2x9qf4c>` in a message is shown as a link to that topic.
-- When a Bot asks for a secret, an approval or a browser tab, the card stands
+- When a Bot asks for a secret, an approval, a browser tab or the Send of a mail, the card stands
   where the user spoke to it last in the running Turn, or in its main chat.
   `--topic ADDRESS` on the `vibe vault` command or on `vibe device tab request`
   names another of its topics. The answer says where the card stands.

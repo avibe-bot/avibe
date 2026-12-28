@@ -551,6 +551,8 @@ mail_sending = Table(
     Column("until", String, nullable=False),
     # When his user said yes to this very mail. Null where nobody had to be asked.
     Column("approved_at", String),
+    # The topic its card stands in, where its user spoke last before it was written. NULL: the partner's main chat.
+    Column("topic", String),
     Index("ix_mail_sending_until", "until"),
 )
 

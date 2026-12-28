@@ -243,7 +243,7 @@ def digest(letter_id: str, one: Draft, files: list[File]) -> str:
     return whole.hexdigest()
 
 
-def write(store: mail.MailStore, config, session_id: str, address: str, body: str, *, subject=None, files=(), answers=None) -> str:
+def write(store: mail.MailStore, config, session_id: str, address: str, body: str, *, subject=None, files=(), answers=None, topic: str | None = None) -> str:
     """Off the controller's loop. The files are copied before any lock; if no mail comes of it, they go again."""
     binding, label = bound(config)
     args = binding, label, session_id, address, body, subject, answers
@@ -255,14 +255,14 @@ def write(store: mail.MailStore, config, session_id: str, address: str, body: st
         kept, _ = mail_files.save(uid, found, "")
         with store._connection(write=True, history=True, durable=True) as conn:
             one = draft(conn, *args)
-            _keep(conn, binding, pairing_epoch(config), uid, letter_id, one, kept, digest(letter_id, one, found), now)
+            _keep(conn, binding, pairing_epoch(config), uid, letter_id, one, kept, digest(letter_id, one, found), now, topic)
     except BaseException:
         shutil.rmtree(mail_files.root() / uid, ignore_errors=True)
         raise
     return uid
 
 
-def _keep(conn, binding: Binding, epoch: str, uid: str, letter_id: str, one: Draft, files: list[dict], whole: str, now: datetime) -> None:
+def _keep(conn, binding: Binding, epoch: str, uid: str, letter_id: str, one: Draft, files: list[dict], whole: str, now: datetime, topic: str | None) -> None:
     message_id, stamp = f"{uid}@{one.label}{mail._SUFFIX}", now.isoformat()
     envelope = Envelope(
         id=uid, message_id=message_id, in_reply_to=one.parent.message_id if one.parent else None, thread_id=one.parent.thread_id if one.parent else message_id,
@@ -274,7 +274,7 @@ def _keep(conn, binding: Binding, epoch: str, uid: str, letter_id: str, one: Dra
     conn.execute(outbox.insert().values(letter_id=letter_id, row_id=uid, state="waiting", queued_at=stamp, waiting_since=stamp, stranger=True))
     conn.execute(sending.insert().values(
         row_id=uid, letter_id=letter_id, **asdict(binding), pairing_epoch=epoch, name=one.name, label=one.label, display=one.display, refs_json=json.dumps(one.refs),
-        files_json=json.dumps(files, ensure_ascii=False), digest=whole, state="ready", tries=0, due_at=stamp,
+        files_json=json.dumps(files, ensure_ascii=False), digest=whole, topic=topic, state="ready", tries=0, due_at=stamp,
         until=(now + TRIED_FOR).isoformat()))
     if one.asks:
         ask(conn, uid, one.asks, now)
@@ -313,7 +313,7 @@ def decide(conn, scope: dict, epoch: str, uid: str, whole: str, send: bool) -> s
 
 def carding(conn, scope: dict, now: datetime) -> list:
     """The mails whose card is still owed, and those nobody has decided in time. Each stands due once for either."""
-    return conn.execute(_open(scope, "asks").add_columns(sending.c.until, letters.c.from_bot, letters.c.to_addr, letters.c.subject).join(
+    return conn.execute(_open(scope, "asks").add_columns(sending.c.until, sending.c.topic, letters.c.from_bot, letters.c.to_addr, letters.c.subject).join(
         letters, letters.c.id == sending.c.row_id).where(sending.c.due_at <= now.isoformat()).order_by(sending.c.due_at).limit(20)).all()
 
 
