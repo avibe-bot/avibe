@@ -7556,9 +7556,13 @@ def test_state_under_any_directory_name_migrates_in_place(tmp_path: Path) -> Non
 
 def test_surface_migration_preserves_the_existing_registry_in_both_directions(tmp_path: Path) -> None:
     """SURFACE-V1-007: existing registry objects and stored rows survive the additive migration."""
-    predecessor = "20261228_0154"
-    revision = "20261228_0155"
-    db_path = _seed_revision(tmp_path / "surface.sqlite", predecessor)
+    db_path = tmp_path / "surface.sqlite"
+    surface, = (
+        script for script in ScriptDirectory(str(migrations.alembic_dir())).walk_revisions()
+        if script.path.endswith("_device_surfaces.py")
+    )
+    predecessor, revision = surface.down_revision, surface.revision
+    _seed_revision(db_path, predecessor)
     cfg = migrations.alembic_config(db_path)
 
     def snapshot(conn, names):
