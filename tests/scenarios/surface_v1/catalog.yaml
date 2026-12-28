@@ -156,8 +156,14 @@ scenarios:
     layer: scenario
     test: tests/scenarios/surface_v1/test_surface_security.py::test_rollback_reset_upgrade_never_revives_credentials
   - id: SURFACE-SEC-005
-    name: Undecided adapter policy refuses both native and direct admission
+    name: Local adapters use a valid bearer without process classification
     status: covered
     kind: authority
     layer: scenario
-    test: tests/scenarios/surface_v1/test_surface_security.py::test_default_peer_policy_refuses_before_authentication
+    test: tests/scenarios/surface_v1/test_surface_security.py::test_adapter_bearer_needs_no_process_identity
+  - id: SURFACE-SEC-006
+    name: Controller relay requires verified control authority and a Surface bearer
+    status: covered
+    kind: authority
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_security.py::test_controller_transport_requires_both_bearers

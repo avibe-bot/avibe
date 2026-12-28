@@ -1,8 +1,9 @@
 # Local Surface text adapter
 
-This local implementation is not cleared for push or live activation. Adapter
-process permission is undecided and production peer admission defaults to refusal. The commands describe the eventual local
-contract and are exercised only with isolated test state in this change.
+An Owner registers a local adapter once. The adapter then connects over direct
+loopback with its Surface bearer; no adapter process or executable check is
+required. The examples below describe this local contract. Validation uses
+isolated test state; no live Twilio call or device operation has been performed.
 
 An adapter (for example a Twilio application using its own STT and TTS) runs on
 the Avibe host. It submits final transcripts and reads committed sentences:
@@ -25,7 +26,7 @@ mode-0600 file and prints only the digest; the Owner keeps the local CLI authori
 
 ```bash
 python examples/surface_text.py --init --credential surface-credential.json
-# Owner terminal, after security approval:
+# Owner terminal:
 vibe surface invite --kind phone --name 'Local phone' --bot main --credential-digest PASTE_DIGEST
 python examples/surface_text.py --request-id call-001 --text 'When is the meeting?'
 # Recovery is a pure read and prints durable receipts without invoking TTS:
@@ -148,7 +149,22 @@ can lose speech rather than replay it. Revised queued sentences are discarded;
 already-started speech is not interrupted. This is not an audio delivery or
 playback acknowledgment protocol.
 
-## Security state before push/live text
+## Connection and management authority
+
+On December 29, 2026, the Owner chose bearer-only local adapter connections.
+Agents already run as the user, so an additional adapter executable check offers
+little protection. The process boundary is management: Agents cannot issue,
+rotate or revoke their own Surface credentials. Possessing a valid bearer grants
+access to that Surface's bound Bot; keep the credential private.
+
+The UI accepts only direct numeric-loopback peers with local Host and native
+headers. Browser Origin/cookies/subprotocols, forwarded/proxy headers, LAN and
+account-tunnel ingress are refused before relay. The adapter sends only its
+Surface bearer. UI-to-Controller relay additionally uses the current private
+control IPC bearer; Controller middleware records that verified authority in
+server scope, then the route authenticates the Surface bearer separately.
+Client identity headers cannot replace either credential. The Controller never
+uses the UI relay's process identity as the adapter's identity.
 
 Controller management classifies the real calling process before reading the
 request body. POSIX uses kernel UDS peer UID/PID/executable identity from the
@@ -180,18 +196,10 @@ checked. Standalone credentials also pin the existing installation identity,
 which old reset versions delete; authentication never recreates it. New Owner
 enrollment under current policy is required.
 
-Adapter process permission (A: executable/script identity; B: caller
-classification) remains the Owner's decision. A single peer-policy owner receives
-the real loopback client/server endpoints and resolved caller classification
-before authentication. Its production implementation refuses every adapter.
-Controller relay/direct ingress also refuses by default; the relay's process
-identity is never substituted for the adapter's identity. Future relay admission
-requires a trusted Controller-issued decision. Tests alone install an explicit
-fake policy. No production flag enables this unfinished policy.
-
-The first four prerequisites have local behavior coverage; independent review
-and all authorized delivery gates still apply. The fifth prerequisite remains
-open. No push, PR, installation or live activation is authorized.
+A single peer-policy seam receives the real loopback client/server endpoints.
+Its default permits the existing local bearer path without scanning processes.
+It remains the extension point for a future Owner-opt-in executable policy;
+no executable allowlist or Agent classification is applied to adapter connections.
 
 Credential revocation fences access but does not automatically retire already
 accepted durable work; changing that policy requires the security owner.

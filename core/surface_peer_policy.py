@@ -1,4 +1,4 @@
-"""Surface process gates. Adapter permission remains an explicit Owner decision."""
+"""Owner process gates and the Owner-approved bearer-only local adapter policy."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ import ipaddress
 
 from core import surface_v1 as wire
 from vibe import local_caller as callers
+
+CONTROL_AUTH_SCOPE_KEY = "avibe_surface_control_authenticated"
 
 
 def _endpoints(connection) -> tuple[tuple, tuple]:
@@ -37,18 +39,19 @@ async def require_owner(connection) -> None:
 
 
 class SurfacePeerPolicy:
-    """One owner for the pending A/B choice, with no production allow path.
+    """Local adapters use bearer authority, without process classification.
 
-    A can resolve executable/script identity using the original endpoints.
-    B can evaluate caller.agent. A relay must eventually present a trusted
-    Controller-issued decision; its own process identity is never the adapter.
+    Real endpoints remain available for a future Owner-opt-in executable policy.
+    Controller ingress requires the relay's existing control IPC authentication,
+    then the route separately authenticates the adapter's Surface bearer.
     """
 
-    def admit_loopback(self, caller: callers.Caller, client: tuple, server: tuple) -> None:
-        raise wire.SurfaceError("surface_unauthorized", 403)
+    def admit_loopback(self, client: tuple, server: tuple) -> None:
+        return None
 
     def admit_controller(self, connection) -> None:
-        raise wire.SurfaceError("surface_unauthorized", 403)
+        if connection.scope.get(CONTROL_AUTH_SCOPE_KEY) is not True:
+            raise wire.SurfaceError("surface_unauthorized", 403)
 
 
 POLICY = SurfacePeerPolicy()
@@ -57,10 +60,7 @@ POLICY = SurfacePeerPolicy()
 async def require_loopback_peer(connection) -> None:
     client, server = _endpoints(connection)
     try:
-        caller = await asyncio.to_thread(callers.local_caller, client, server)
-        if not isinstance(caller, callers.Caller):
-            raise wire.SurfaceError("surface_unauthorized", 403)
-        await asyncio.to_thread(POLICY.admit_loopback, caller, client, server)
+        await asyncio.to_thread(POLICY.admit_loopback, client, server)
     except (callers.CallerGone, OSError):
         raise wire.SurfaceError("surface_unauthorized", 403) from None
 

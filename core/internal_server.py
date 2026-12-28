@@ -221,6 +221,12 @@ def _control_auth(instance_id: str, bearer_token: str):
                     MutableHeaders(scope=message)[control_ipc.CONTROL_IPC_INSTANCE_HEADER] = instance_id
                 await send(message)
 
+            if websocket and surface_route:
+                from core.surface_peer_policy import CONTROL_AUTH_SCOPE_KEY
+
+                # Only current control credentials confer relay authority. This
+                # server-owned scope value is never read from client headers.
+                scope = {**scope, CONTROL_AUTH_SCOPE_KEY: True}
             return await app(scope, receive, stamped)
 
         return authenticate

@@ -60,15 +60,11 @@ async def _start(task, ready):
 
 @pytest.fixture
 async def surface_runtime(tmp_path, monkeypatch):
-    from core import surface_peer_policy
     from vibe import local_caller
 
     real_classifier = local_caller.caller_for_pid
-    # Explicit isolated approval only. Production peer policy remains denied.
-    monkeypatch.setattr(surface_peer_policy, "POLICY", SimpleNamespace(
-        admit_loopback=lambda *args: None, admit_controller=lambda *args: None))
+    # Enrollment models an Owner terminal. Adapter sockets use production policy.
     monkeypatch.setattr(local_caller, "caller_for_pid", lambda pid: local_caller.Caller("Fixture Owner"))
-    monkeypatch.setattr(local_caller, "local_caller", lambda *ends: local_caller.Caller("Fixture adapter"))
     # Conftest redirected the whole process and credential resolution before collection.
     assert paths.get_vibe_remote_dir().is_relative_to(tmp_path)
     V2Config.default().save()
@@ -370,6 +366,7 @@ async def test_surface_conversations_are_loopback_only(surface_runtime, monkeypa
     """SURFACE-V1-006: neither a LAN peer nor a declared proxy can reach the Surface upgrade."""
     from starlette.testclient import TestClient, WebSocketDenialResponse
     from vibe import runtime as runtime_state
+    from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 
     runtime = surface_runtime
     bearer, link = await _register(runtime)
@@ -383,6 +380,15 @@ async def test_surface_conversations_are_loopback_only(surface_runtime, monkeypa
         ):
             pytest.fail("LAN peer was upgraded")
     assert denied.value.status_code == 403
+    async def tagged_ingress(scope, receive, send):
+        scope[DIRECT_INGRESS_SCOPE_KEY] = {"fixture": "account tunnel"}
+        await ui_server.app(scope, receive, send)
+    with pytest.raises(WebSocketDenialResponse) as denied:
+        with TestClient(tagged_ingress, base_url="http://127.0.0.1", client=("127.0.0.1", 49152)).websocket_connect(
+            websocket_path, headers=_headers(bearer),
+        ):
+            pytest.fail("forwarded ingress inherited loopback authority")
+    assert denied.value.status_code == 403
     proxy = {"X-Forwarded-Host": "surface.fixture.test", "X-Forwarded-Proto": "https",
              "X-Forwarded-For": "192.168.40.6"}
     with pytest.raises(InvalidStatus) as denied:
@@ -390,8 +396,14 @@ async def test_surface_conversations_are_loopback_only(surface_runtime, monkeypa
             pytest.fail("declared proxy was upgraded")
     assert denied.value.response.status_code == 403
     with pytest.raises(InvalidStatus) as denied:
-        async with connect(runtime.base.replace("http://", "ws://", 1) + websocket_path, proxy=None):
+        async with connect(runtime.base.replace("http://", "ws://", 1) + websocket_path, proxy=None,
+                           additional_headers={"X-Avibe-Local-Caller": "owner",
+                                               "X-Avibe-Control-Authenticated": "true"}):
             pytest.fail("missing Surface bearer was upgraded")
+    assert denied.value.response.status_code == 401
+    with pytest.raises(InvalidStatus) as denied:
+        async with _socket(runtime, _new_bearer()[0], headers={"X-Avibe-Local-Caller": "owner"}):
+            pytest.fail("identity header replaced the Surface bearer")
     assert denied.value.response.status_code == 401
     with monkeypatch.context() as patch:
         patch.setattr(runtime_state, "database_migration_in_progress", lambda: True)

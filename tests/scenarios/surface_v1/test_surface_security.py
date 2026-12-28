@@ -1,4 +1,4 @@
-"""SURFACE-SEC: process authority, credential policy and disabled peer admission.
+"""SURFACE-SEC: management process authority and bearer-only local adapters.
 
 Existing transport tests admitted every local control bearer and compared entire
 manifests. These tests pin the security boundaries without a live runtime.
@@ -20,7 +20,9 @@ from storage import device_surface_registry as registry
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
 from storage.models import device_surface_links as links
-from tests.scenarios.surface_v1.test_surface_v1_scenarios import _new_bearer, surface_runtime  # noqa: F401
+from tests.scenarios.surface_v1.test_surface_v1_scenarios import (
+    _new_bearer, _open, _recv, _register, _send, _socket, surface_runtime,  # noqa: F401
+)
 from tests.test_binding_reset import paired_reset_base  # noqa: F401
 from tests.test_pairing_recovery import pairing_host  # noqa: F401
 
@@ -186,46 +188,79 @@ async def test_owner_management_completes_redemption_in_one_call(enrolled, monke
         assert forbidden.status_code == 404
 
 
-async def test_default_peer_policy_refuses_before_authentication(monkeypatch):
-    """SURFACE-SEC-005: no live path opens until a peer policy is chosen."""
-    from vibe import local_caller as callers, ui_surface_routes
+async def test_adapter_bearer_needs_no_process_identity(surface_runtime, monkeypatch):
+    """SURFACE-SEC-005: real UI relay admits a valid bearer without a process lookup."""
+    from vibe import local_caller as callers
+    bearer, link = await _register(surface_runtime)
+    forbidden = Mock(side_effect=AssertionError("adapter connection inspected a process"))
+    monkeypatch.setattr(callers, "local_caller", forbidden)
+    monkeypatch.setattr(callers, "caller_for_pid", forbidden)
+    async with _socket(surface_runtime, bearer) as websocket:
+        assert (await _open(websocket))["surface_id"] == link["surface_id"]
+        await _send(websocket, {"type": "request.status", "request_id": "not-submitted"})
+        assert await _recv(websocket) == {
+            "type": "request.error", "request_id": "not-submitted",
+            "code": "request_not_found", "retryable": False,
+        }
+    forbidden.assert_not_called()
+
+
+async def test_controller_route_cannot_forge_control_authentication(monkeypatch):
+    """SURFACE-SEC-006: mounting the route without control auth never admits a link."""
     from starlette.testclient import TestClient, WebSocketDenialResponse
-    calls = []
-    monkeypatch.setattr(callers, "local_caller", lambda *ends: calls.append(ends) or callers.Caller("adapter"))
-    monkeypatch.setattr(registry, "authenticate", Mock(side_effect=AssertionError("authentication preceded policy")))
-    app = FastAPI()
-    ui_surface_routes.register_surface_routes(app)
+    monkeypatch.setattr(registry, "authenticate", Mock(side_effect=AssertionError("untrusted control ingress")))
     bearer, _ = _new_bearer()
-    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 49152)) as client:
-        with pytest.raises(WebSocketDenialResponse) as denied:
-            with client.websocket_connect("ws://127.0.0.1:5123" + wire.LOOPBACK_CONVERSATIONS,
-                                          headers={"Authorization": "Bearer " + bearer}):
-                pytest.fail("undecided adapter policy admitted")
-    assert denied.value.status_code == 403
-    assert calls
     control = FastAPI()
     surfaces.register_ipc_routes(control)
     with TestClient(control) as client:
         with pytest.raises(WebSocketDenialResponse) as denied:
-            with client.websocket_connect(wire.IPC_CONVERSATIONS, headers={wire.IPC_SURFACE_AUTH: "Bearer " + bearer}):
-                pytest.fail("direct Controller ingress admitted")
+            with client.websocket_connect(wire.IPC_CONVERSATIONS, headers={
+                wire.IPC_SURFACE_AUTH: "Bearer " + bearer, "Authorization": "Bearer fixture-control",
+                "X-Avibe-Control-Authenticated": "true", "X-Avibe-Local-Caller": "owner",
+            }):
+                pytest.fail("client headers forged trusted Controller admission")
     assert denied.value.status_code == 403
     registry.authenticate.assert_not_called()
 
 
-async def test_peer_policy_receives_classification_and_actual_endpoints(monkeypatch):
+async def test_controller_transport_requires_both_bearers(surface_runtime):
+    """SURFACE-SEC-006: the real relay needs control AND Surface authority."""
+    from websockets.asyncio.client import unix_connect
+    from websockets.exceptions import InvalidStatus
+    from vibe import internal_client
+    bearer, link = await _register(surface_runtime)
+    endpoint = await internal_client._resolve_endpoint_async(None)
+    for control in (None, "Bearer wrong", endpoint.headers["Authorization"]):
+        for surface in (None, "Bearer " + _new_bearer()[0], "Bearer " + bearer):
+            headers = {"X-Avibe-Control-Authenticated": "true", "X-Avibe-Local-Caller": "owner"}
+            if control is not None:
+                headers["Authorization"] = control
+            if surface is not None:
+                headers[wire.IPC_SURFACE_AUTH] = surface
+            socket = unix_connect(str(endpoint.socket_path), uri="ws://localhost" + wire.IPC_CONVERSATIONS,
+                                  additional_headers=headers)
+            if control == endpoint.headers["Authorization"] and surface == "Bearer " + bearer:
+                async with socket as websocket:
+                    assert (await _open(websocket))["surface_id"] == link["surface_id"]
+            else:
+                with pytest.raises(InvalidStatus) as denied:
+                    async with socket:
+                        pytest.fail("one credential replaced the other")
+                assert denied.value.response.status_code == (401 if control == endpoint.headers["Authorization"] else 403)
+
+
+async def test_peer_policy_receives_actual_endpoints_without_classification(monkeypatch):
     from vibe import local_caller as callers
     from core import surface_peer_policy as policy
     from starlette.requests import HTTPConnection
     seen = []
-    caller = callers.Caller("fixture adapter", "started by Avibe", "ses_fixture")
     endpoints = (("127.0.0.1", 49152), ("127.0.0.1", 5123))
-    monkeypatch.setattr(callers, "local_caller", lambda *ends: caller)
+    monkeypatch.setattr(callers, "local_caller", Mock(side_effect=AssertionError("unexpected process lookup")))
     fake = SimpleNamespace(admit_loopback=lambda *args: seen.append(args))
     monkeypatch.setattr(policy, "POLICY", fake)
     connection = HTTPConnection({"type": "websocket", "client": endpoints[0], "server": endpoints[1]})
     await policy.require_loopback_peer(connection)
-    assert seen == [(caller, *endpoints)]
+    assert seen == [endpoints]
     assert asyncio.get_running_loop()
 
 

@@ -41,9 +41,10 @@ observations:
       - Exercise multiple live STT submissions while TTS runs on the same socket.
   - id: OBS-SURFACE-SEC-001
     source: controller_process_and_credential_policy
-    related_scenarios: [SURFACE-SEC-001, SURFACE-SEC-002, SURFACE-SEC-003, SURFACE-SEC-004, SURFACE-SEC-005]
-    summary: Process identity comes from the transport and credential policy survives older writers without trusting runtime capabilities.
+    related_scenarios: [SURFACE-SEC-001, SURFACE-SEC-002, SURFACE-SEC-003, SURFACE-SEC-004, SURFACE-SEC-005, SURFACE-SEC-006]
+    summary: Management process identity comes from the transport; local adapters use bearer authority, and credential policy survives older writers independently of runtime capabilities.
     required_updates:
       - Preserve legacy IPC compatibility independently of strict new process gates.
       - Reject pre-policy credentials and consult old binding retirement tombstones.
-      - Keep adapter admission denied until the Owner selects a process policy.
+      - Admit direct loopback adapters without process classification, preserving native/proxy fences and both relay credentials.
+      - Exercise production peer policy in real sockets; never replace it with a permissive fixture.
