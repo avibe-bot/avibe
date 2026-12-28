@@ -115,7 +115,7 @@ from modules.agents.vibey.context import (
     budgeted,
     mark_skill_loads,
 )
-from modules.agents.vibey.errors import error_text
+from modules.agents.vibey.errors import error_text, refusal_notice_text
 from core.folder_health import FolderFlushing, FolderTimeout, read_folder
 from core.prompt_registry import RenderedPromptBlock
 from modules.agents.vibey.instructions import InstructionFile, load_instruction_files
@@ -200,6 +200,13 @@ def _hub_error_kind(kind: Optional[str]) -> Optional[str]:
     return kind if kind in NAMED_ERROR_KINDS else None
 
 
+def _terminal_refusal_notice(message: Optional[AssistantMessage]) -> Any:
+    """The refusal notice carried by a silent refusal that ends the Turn."""
+    if message is None or message.stop_reason != "refusal" or has_reply(message) or message.tool_calls:
+        return None
+    return getattr(message, "refusal_notice", None)
+
+
 @dataclass(frozen=True, repr=False)
 class _FolderInputs:
     sections: list[RenderedPromptBlock]
@@ -282,6 +289,8 @@ class _Run:
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
     # When each tool call started (monotonic, ISO-8601), for hosted duration and fallback display facts.
     tool_started: dict[str, tuple[float, str]] = field(default_factory=dict)
+    # Committed response rows whose refusal recovery notice was already emitted in this run.
+    announced_refusals: set[str] = field(default_factory=set)
 
     @property
     def came_back(self) -> bool:
@@ -306,6 +315,7 @@ class _Run:
         self.tool_calls.clear()
         self.tool_responses.clear()
         self.tool_started.clear()
+        self.announced_refusals.clear()
         # Keep admission evidence for steers already in flight.
 
     @property
@@ -1736,6 +1746,9 @@ class VibeyAgent(BaseAgent):
             if message is not None:
                 run.tool_calls.update({call.id: call for call in message.tool_calls})
                 run.tool_responses.update({call.id: event.message_id for call in message.tool_calls})
+                refusal_notice = getattr(message, "refusal_notice", None)
+                if refusal_notice is not None and not (event.final and _terminal_refusal_notice(message) is not None):
+                    await self._emit_refusal_notice(run, event.message_id, refusal_notice)
             # A response's native hosted calls show before the text that reads their results.
             await self._emit_native_hosted(run, event.message_id)
             await self.controller.message_dispatcher.publish_tool_projection(
@@ -1858,7 +1871,9 @@ class VibeyAgent(BaseAgent):
             if reason not in _COMPLETED or explained:
                 kind = kind or explained
                 self._log_failure(run, reason, kind, origin, diagnostic)
-                return await self._fail(request, kind, diagnostic, reason=reason, refusal=run.refusal,
+                terminal_notice = _terminal_refusal_notice(final) if not run.came_back else None
+                notice_copy = refusal_notice_text(terminal_notice, self._language()) if terminal_notice is not None else None
+                return await self._fail(request, kind, diagnostic, reason=reason, refusal=run.refusal or notice_copy,
                                         source=source, lost=lost, cause=run.refusal_cause if run.refusal else None)
             if run.slip and run.final_row:
                 await asyncio.to_thread(self._take_slip, run)
@@ -1893,11 +1908,17 @@ class VibeyAgent(BaseAgent):
                     if error_kind:
                         output = replace(output, metadata={**output.metadata, "error_kind": error_kind})
                     # Record the concise localized reason, never a possibly multi-KB partial/full reply body.
-                    terminal_error = error_text(
-                        error_kind,
-                        self._language(),
-                        reason=reason,
-                    )
+                    terminal_notice = _terminal_refusal_notice(final)
+                    if terminal_notice is not None:
+                        terminal_error = refusal_notice_text(terminal_notice, self._language())
+                    elif run.committed_display and error_kind == "refusal" and not has_reply(final):
+                        terminal_error = run.committed_display
+                    else:
+                        terminal_error = error_text(
+                            error_kind,
+                            self._language(),
+                            reason=reason,
+                        )
                 await self.emit_result_message(
                     context,
                     body,
@@ -2561,6 +2582,9 @@ class VibeyAgent(BaseAgent):
         value = render_text(message)
         # A textless normal stop needs no explanation if the Turn already replied.
         if final and not value.strip() and not replied:
+            terminal_notice = _terminal_refusal_notice(message)
+            if terminal_notice is not None:
+                return refusal_notice_text(terminal_notice, self._language())
             kind = message.stop_reason if message.stop_reason in _EXPLAINED_STOPS else "empty_response"
             return error_text(kind, self._language())
         return _visible(message)(value)
@@ -2807,6 +2831,71 @@ class VibeyAgent(BaseAgent):
         return lines
 
     # --- output helpers ------------------------------------------------------
+
+    async def _emit_refusal_notice(self, run: _Run, row_id: str, notice: Any) -> None:
+        if row_id in run.announced_refusals:
+            return
+        run.announced_refusals.add(row_id)
+        copy = refusal_notice_text(notice, self._language())
+        external = isinstance(getattr(notice, "who", None), str) and bool(notice.who.strip())
+        skipped_id = getattr(notice, "message_id", None)
+        skipped_message_id = skipped_id if isinstance(skipped_id, str) and skipped_id else None
+        context = run.request.context
+        payload = context.platform_specific or {}
+        if "delivery_override" in payload:
+            trimmed = dict(payload)
+            trimmed.pop("delivery_override", None)
+            context = replace(context, platform_specific=trimmed)
+        from core.message_mirror import scope_id_for_context
+
+        context_scope_id = scope_id_for_context(context) if context.platform != "avibe" else None
+        context_delivery_id = str((context.platform_specific or {}).get("delivery_id") or "") or None
+
+        def persist() -> tuple[Optional[str], Optional[dict[str, Any]]]:
+            from storage.refusal_notices import record_web_notice, resolve_destination
+
+            with self._engine.begin() as conn:
+                destination = resolve_destination(
+                    conn,
+                    session_id=run.session_id,
+                    context_platform=context.platform,
+                    context_scope_id=context_scope_id,
+                    context_thread_id=context.thread_id,
+                    context_delivery_id=context_delivery_id,
+                    skipped_message_id=skipped_message_id,
+                    external=external,
+                )
+                if destination is None:
+                    return None, None
+                if destination.platform != "avibe":
+                    return destination.platform, None
+                row = record_web_notice(
+                    conn,
+                    destination=destination,
+                    turn_id=run.turn_id,
+                    response_id=row_id,
+                    skipped_message_id=skipped_message_id,
+                    text=copy,
+                )
+                return "avibe", row
+
+        try:
+            platform, row = await asyncio.to_thread(persist)
+        except Exception:
+            logger.exception("Vibey could not persist refusal notice %s", row_id)
+            return
+        if platform is None:
+            return
+        if platform == "avibe":
+            if row is not None and not (context.platform_specific or {}).get("suppress_delivery"):
+                from core.message_mirror import _publish_session_message
+
+                _publish_session_message(row)
+            return
+        try:
+            await emit_output(self.controller, context, Notice(copy))
+        except Exception:
+            logger.exception("Vibey could not show refusal notice %s", row_id)
 
     async def _emit_narration(self, run: _Run, row_id: str) -> None:
         """A non-final response through the same process path as the other backends' narration."""

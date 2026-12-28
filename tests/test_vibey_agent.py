@@ -2118,7 +2118,7 @@ async def test_a_failed_run_shows_localized_copy_and_a_refusal_shows_its_explana
         engine,
         tmp_path,
         "telegram",
-        [[Done(assistant(""))], [Done(assistant(""))], [Done(refusal)], [Done(refusal)]],
+        [[Done(assistant(""))], [Done(assistant(""))], [Done(refusal)], [Done(refusal)], [Done(refusal)]],
         language=language,
     )
     reported: list[str] = []
@@ -2134,7 +2134,7 @@ async def test_a_failed_run_shows_localized_copy_and_a_refusal_shows_its_explana
 
     sent = harness.controller.im_client.sent
     empty_copy = i18n_t("vibeyAgent.error.emptyResponse", language)
-    refusal_copy = i18n_t("vibeyAgent.error.refusal", language)
+    refusal_copy = i18n_t("vibeyAgent.refusalNotice.own", language, provider=ORIGIN.provider)
     # Each failed final carries its own explanation in its row.
     assert sent == [empty_copy, refusal_copy]
     assert sorted(row["content_text"] for row in harness.rows("error")) == sorted([empty_copy, refusal_copy])
@@ -3938,7 +3938,7 @@ async def test_existing_partner_transitions_once_on_real_task_or_watch_before_le
 @pytest.mark.parametrize('body', ['', 'never show this refusal'])
 async def test_marked_refusal_is_not_a_successful_empty_end(engine, speech_partner, tmp_path, published, reason, body):
     final = AssistantMessage((text(body),) if body else (), ORIGIN, reason)
-    attempts = 2 if reason == 'refusal' and not body else 1
+    attempts = 3 if reason == 'refusal' and not body else 1
     h = _Harness(engine, tmp_path, 'avibe', [[Done(final)] for _ in range(attempts)], session_id='ses_main')
     await h.agent.handle_message(h.request('answer', message_kind='original'))
     assert len(h.provider.requests) == attempts
@@ -3946,6 +3946,8 @@ async def test_marked_refusal_is_not_a_successful_empty_end(engine, speech_partn
     [notice] = h.rows('notify')
     assert not h.rows('result') and 'never show this refusal' not in repr(published)
     assert json.loads(notice['metadata_json'])['event'] == 'backend_failure'
+    if reason == 'refusal' and not body:
+        assert notice['content_text'] == f"❌ {i18n_t('vibeyAgent.refusalNotice.own', 'en', provider=ORIGIN.provider)}"
 
 
 @pytest.mark.parametrize('missing', [
@@ -5255,7 +5257,10 @@ async def test_a_final_is_stored_with_its_outcome_semantics(
         "refusal": AssistantMessage((), ORIGIN, "refusal"),
     }[final]
     retry_script = [Done(message)] if final == "refusal" else [Done(assistant(""))]
-    harness = _Harness(engine, tmp_path, "avibe", [[Done(message)], retry_script])
+    scripts = [[Done(message)], retry_script]
+    if final == "refusal":
+        scripts.append([Done(message)])  # Also refuse the one request without the offending input.
+    harness = _Harness(engine, tmp_path, "avibe", scripts)
 
     # Exercise a committed blank final only where no direct-reply notice is owed.
     request = (
@@ -8636,20 +8641,18 @@ async def test_a_turns_failed_model_request_is_kept_with_its_session_and_turn(en
 async def test_refusal_retry_succeeds_silently_and_second_refusal_shows_plain_copy_once(
     engine, session, tmp_path, published, caplog, language
 ) -> None:
-    from modules.agents.vibey.errors import error_text
-
     detail = (
         "category: reasoning_extraction; explanation: This request was blocked. "
         "https://www.anthropic.com/legal/commercial-terms."
     )
     refusal = AssistantMessage((), ORIGIN, "refusal", error_message=detail)
     # Turn 1: refused once, answered on retry -> user sees only the normal reply, zero errors.
-    # Turn 2: refused twice -> user sees one plain message (no category/URL leaked), log keeps detail.
+    # Turn 2: refused past the changed request -> user sees one plain message (no category/URL leaked), log keeps detail.
     harness = _Harness(
         engine,
         tmp_path,
         "telegram",
-        [[Done(refusal)], [Done(assistant("all good"))], [Done(refusal)], [Done(refusal)]],
+        [[Done(refusal)], [Done(assistant("all good"))], [Done(refusal)], [Done(refusal)], [Done(refusal)]],
         language=language,
     )
 
@@ -8657,7 +8660,7 @@ async def test_refusal_retry_succeeds_silently_and_second_refusal_shows_plain_co
         await harness.agent.handle_message(harness.request("first"))
         await harness.agent.handle_message(harness.request("second"))
 
-    expected_refusal = error_text("refusal", language)
+    expected_refusal = i18n_t("vibeyAgent.refusalNotice.own", language, provider=ORIGIN.provider)
     assert "reasoning_extraction" not in expected_refusal
     assert "https://" not in expected_refusal
     assert harness.controller.im_client.sent == ["all good", expected_refusal]

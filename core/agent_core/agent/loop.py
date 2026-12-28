@@ -96,6 +96,7 @@ from core.agent_core.ai.provider import (
 from core.agent_core.ai.registry import sent_effort
 from core.agent_core.cancel import CancelToken
 from core.agent_core.cloning import clone_endpoint, clone_messages, clone_tool_spec
+from core.agent_core.harness import refused as refusal_memory
 from core.agent_core.harness.cache_detail import BASELINE_FIELDS
 from core.agent_core.harness.cache_metrics import CacheTracker
 from core.agent_core.harness.context import (
@@ -393,6 +394,7 @@ class _Attempt:
     request_facts: Optional[dict[str, int | str]] = None
     error: Optional[ProviderError] = None
     committed: bool = False
+    confirmed_refusal: bool = False
     audited: bool = False
     cache: Optional[dict[str, Any]] = None
 
@@ -501,6 +503,7 @@ class Agent:
         # The ``context_seq`` of each input this run consumed, its first and every steer: a checkpoint inside the Turn
         # keeps them as they were (C-9 section 5).
         self._turn_inputs: set[int] = set()
+        self._legacy_omissions: tuple[str, ...] = ()
         # What a person typed, by input row id, as the host answered (None: not a person's message); a message never
         # changes, so the answer holds for the Agent's life (C-9 section 7, the memo).
         self._typed: dict[str, Optional[str]] = {}
@@ -877,6 +880,9 @@ class Agent:
         # The attempt this response answered: the ledger's latest conversation attempt (the C-9 anchor).
         attempt = next((item for item in reversed(self._attempts) if item.purpose == "conversation"), None)
         facts = {"request": attempt.request_facts, "cache": attempt.cache} if attempt and attempt.request_facts is not None else {}
+        if self._legacy_omissions:
+            # The first successor must remember how an old, stuck prefix was actually sent.
+            message = replace(message, refusal_omitted=(*self._legacy_omissions, *(message.refusal_omitted or ())))
         row = await self._scope.call(
             lambda: self.store.append_response(
                 self.session_id,
@@ -888,6 +894,7 @@ class Agent:
             ),
             interruptible=False,
         )
+        self._legacy_omissions = ()
         if attempt is not None:
             attempt.committed = True
             self._unsettled_wire_facts.pop(id(attempt.cache), None)
@@ -932,6 +939,7 @@ class Agent:
                     self._cache_tracker.change_seqs = dict(runtime.change_seqs)
                     self._cache_fork = bool(self._rows) and not any(row.session_id == self.session_id for row in self._rows)
                 projection = _borrowed_context_view(self._rows)
+                self._legacy_omissions = refusal_memory.history(self._rows).legacy if projection.omitted else ()
                 self._ctx.state = deepcopy(dict(projection.state))
                 self._committed_state_json = state_representation(self._ctx.state)
                 self._committed_state = deepcopy(self._ctx.state)
@@ -1154,6 +1162,8 @@ class Agent:
         after: Sequence[Message] = (),
         steerable: bool = False,
         transcript_resume: bool = False,
+        recovering: bool = False,
+        checkpoint_results: bool = False,
     ) -> AsyncIterator[tuple[Done | ProviderError, dict[str, Tool]]]:
         """One model request with its transient retries.
 
@@ -1188,8 +1198,9 @@ class Agent:
             portable = False
             # A provider that refuses a conversation request is asked once more, unchanged, when the refusal would
             # otherwise end the Turn with nothing shown: refusals are rarely deterministic, and the attempt is never
-            # context (invariant 4). A second refusal is the Turn's answer.
+            # context (invariant 4). Only a silent refusal of that same input can authorize omission.
             refusal_retried = False
+            refused_request: ModelRequest | None = None
             omitted: dict[tuple, set[str]] = {}
             switched: tuple[tuple, set[str]] | None = None
             batches: set[tuple[bool, bool]] = set()
@@ -1419,8 +1430,9 @@ class Agent:
                     # keeps the Turn going past it. Thinking deltas are private (Vibey displays committed rows), and
                     # tool calls are never run before admission, so nothing of this request has reached the user.
                     refusal_retry = (
-                        purpose == "conversation"
+                        (purpose == "conversation" or checkpoint_results)
                         and not refusal_retried
+                        and not recovering
                         and isinstance(terminal, Done)
                         and terminal.message.stop_reason == "refusal"
                         and not streamed_text
@@ -1437,7 +1449,9 @@ class Agent:
                         if isinstance(terminal, ProviderError) and not relieve and rerender is None and not drop_effort
                         else None
                     )
-                    if self.closed:
+                    if recovering:
+                        batch = False
+                    if self.closed or recovering:
                         relieve = drop_effort = refusal_retry = False
                         rerender = delay = None
                     if delay is not None and terminal.after_thinking:
@@ -1474,6 +1488,14 @@ class Agent:
                                 # Only an immediate success with the originals still present implicates the copies.
                                 if switched[1].issubset(set().union(*trial.sent.values())):
                                     await trial.confirm(identity, {f"copy:{key}" for key in switched[1]})
+                        if ((purpose == "conversation" or checkpoint_results) and isinstance(terminal, Done)
+                                and refusal_memory.silent_refusal(terminal.message)):
+                            # Even a single refusal can be committed when a delivery was waiting.
+                            # Mark it explicitly, so reload cannot mistake it for an old final refusal.
+                            terminal = replace(terminal, message=replace(terminal.message, refusal_omitted=()))
+                            self._attempts[-1].confirmed_refusal = not streamed_text and (
+                                recovering or (refused_request is not None and refused_request == request)
+                            )
                         yield terminal, tools
                         return
                 finally:
@@ -1493,6 +1515,8 @@ class Agent:
                     continue
                 if refusal_retry:
                     refusal_retried = True
+                    if refusal_memory.silent_refusal(terminal.message):
+                        refused_request = request
                     retries, started, retry_error = 0, time.monotonic(), None
                     logger.warning(
                         "Model refused a request; sending it once more: session=%s detail=%s",
@@ -1602,6 +1626,7 @@ class Agent:
         *,
         replied: bool,
         keep_open: bool = False,
+        terminal_refusal: bool = False,
         discard_silent_final: bool = False,
         discard_blank_final: Optional[Callable[[], Awaitable[bool]]] = None,
     ) -> tuple[Optional[ContextEntry], bool]:
@@ -1617,12 +1642,12 @@ class Agent:
         row = None
         try:
             async with self._lock:
-                if not message.tool_calls and not failed:
+                if not message.tool_calls and not failed and not terminal_refusal:
                     pending = [(item, True) for item in self._steers]
                     if not pending:
                         pending = [(item, False) for item in self._follow_ups]
                 line = None
-                if (not pending and not failed and not message.tool_calls and self._closing is not None
+                if (not terminal_refusal and not pending and not failed and not message.tool_calls and self._closing is not None
                         and not self.closed and (line := await self._closing(message)) is not None):
                     self._follow_ups.append(line)
                     pending = [(line, False)]
@@ -1669,10 +1694,13 @@ class Agent:
         discard_silent_final = steerable = not transcript_resume
         first_selection: Optional[ModelSelection] = selected
         length_tool_retries = 0
+        recovery: refusal_memory.Repair | None = None
+        repaired = False
         while True:
             malformed_recovery: Optional[tuple[ProviderError, dict[str, Tool], ContextEntry]] = None
             async with self._model(
-                system, emit, first_selection, steerable=steerable,
+                system, emit, first_selection, steerable=steerable and recovery is None,
+                recovering=recovery is not None,
                 transcript_resume=transcript_resume and first_selection is not None,
             ) as (terminal, tools):
                 first_selection = None
@@ -1723,6 +1751,31 @@ class Agent:
                         return reason
                 if malformed_recovery is None:
                     message = terminal.message
+                    confirmed = self._attempts[-1].confirmed_refusal
+                    if recovery is not None:
+                        # Only the outcome decides which notice belongs to this delivery.
+                        # A mixed recovery retains the user's input until this third refusal.
+                        if confirmed and recovery.personal:
+                            message = replace(message, refusal_omitted=recovery.personal, refusal_notice=(
+                                refusal_memory.RefusalNotice(message.origin.provider, None, recovery.personal[0], plural=True)
+                            ))
+                        elif confirmed or refusal_memory.answered(message):
+                            message = replace(message, refusal_notice=recovery.notice)
+                        recovery = None
+                    elif confirmed and not self.closed:
+                        view = _borrowed_context_view(self._rows)
+                        visible = {row.row_id for unit in view.units for row, _ in unit.entries if row}
+                        change = refusal_memory.repair(self._rows, visible, message.origin.provider)
+                        if change:
+                            message = replace(message, refusal_omitted=change.omitted,
+                                              refusal_notice=change.notice if repaired else None)
+                            if not repaired:
+                                # Commit the decision BEFORE another send. Keep later deliveries queued:
+                                # neither the repeat nor its one recovery may answer for them by accident.
+                                row = await self._response(message, final=False, replied=False)
+                                await emit(MessageCommitted, message_id=row.row_id, context_seq=row.context_seq, final=False)
+                                recovery, repaired = change, True
+                                continue
                     failed = message.stop_reason in {"error", "aborted"}
                     if not (message.tool_calls and message.stop_reason == "length"):
                         length_tool_retries = 0
@@ -1738,13 +1791,14 @@ class Agent:
                         )
                     # A normal stop with only private/blank content is a retryable source failure for Vibey. Do not
                     # commit it as a final (or feed it back as assistant context); the adapter resumes this transcript.
-                    replied = self._speaks_by_send or has_reply(message)
+                    replied = not confirmed and (self._speaks_by_send or has_reply(message))
                     # A tool_use stop with only thinking or whitespace has no call to execute.
                     blank_stop = message.stop_reason in {"stop", "tool_use"} and _silent_stop(message) and not replied
                     response, final = await self._commit_model_message(
                         message,
                         emit,
                         replied=replied,
+                        terminal_refusal=confirmed,
                         discard_silent_final=discard_silent_final and blank_stop,
                         discard_blank_final=(
                             self._discard_blank_final if blank_stop and not discard_silent_final else None
@@ -2696,7 +2750,7 @@ class Agent:
         if last.lead.kind == "input":
             if refused:
                 return "context_exhausted"
-            without = measured.est - message_tokens(last.lead.message, extra=measured.extra) + measured.output
+            without = measured.est - message_tokens(last.messages[0], extra=measured.extra) + measured.output
             return "input_too_large" if without <= measured.input_limit else "context_exhausted"
         results = self._batch_tokens(view, measured)
         if refused:
@@ -2706,7 +2760,7 @@ class Agent:
         rest = measured.est - results + measured.output
         if rest <= measured.input_limit:
             return "tool_output_too_large"  # the results, even at their notes, are the excess
-        if rest - message_tokens(last.lead.message, extra=measured.extra) <= measured.input_limit:
+        if rest - message_tokens(last.messages[0], extra=measured.extra) <= measured.input_limit:
             return "step_too_large"  # the step itself: its tool-call arguments or text
         return "context_exhausted"
 
@@ -3006,6 +3060,7 @@ class Agent:
             if entry.kind == "input"
             and (boundary < entry.context_seq <= last or entry.context_seq in released)
             and entry.row_id not in self._typed
+            and entry.row_id not in view.omitted
         ]
         if not missing:
             return
@@ -3041,6 +3096,7 @@ class Agent:
             and (boundary < entry.context_seq <= through or entry.context_seq in released)
             and entry.context_seq not in kept
             and entry.context_seq not in known
+            and entry.row_id not in view.omitted
         ]
         typed = self._typed_by(offered)
         new = tuple(memo_item(entry.context_seq, typed[entry.row_id]) for entry in offered if entry.row_id in typed)
@@ -3258,7 +3314,8 @@ class Agent:
                     scratch.update(checked)  # publish precisely the mind and memo the validator read
                 if scratch and None in scratch.values():
                     raise ValueError("incomplete checkpoint scratch")
-                return Step(turn.freeze, stamp, tuple(so_far), rounds, repaired, closed, scratch, total_usage(), complete).encode()
+                return Step(turn.freeze, stamp, tuple(so_far), rounds, repaired, closed, scratch, total_usage(), complete,
+                            refusal_recovery=recovering).encode()
 
             try:
                 data = await self._scope.call(lambda: to_thread_joined(encode), interruptible=False)
@@ -3293,11 +3350,17 @@ class Agent:
                     reply = SideReply(so_far[-1], rounds, saved.usage, saved.files, closed)
                 elif saved and seeds and not seeded:
                     raise _ResumeUnavailable("cannot restore checkpoint scratch")
+                recovering = changed_results = bool(saved and saved.refusal_recovery)
                 while turn.refused is None and reply is None and error is None:
+                    # A checkpoint owns only its private suffix. Never indict its
+                    # conversation prefix, the memo, or an earlier answered step.
+                    fresh_results = (turn.purpose == "checkpoint" and not changed_results and bool(so_far)
+                                     and isinstance(so_far[-1], ToolResultMessage))
                     try:
                         async with self._model(
                             system, _silent, selection, compose=compose, purpose="side_turn",
-                            checkpoint=checkpoint, after=(turn.prompt, *so_far)
+                            checkpoint=checkpoint, after=(turn.prompt, *so_far),
+                            checkpoint_results=fresh_results, recovering=recovering,
                         ) as (terminal, tools):
                             selection = None
                     except _SideTurnTooLarge:
@@ -3321,6 +3384,18 @@ class Agent:
                         break
                     message = terminal.message
                     self._scope.check()
+                    recovering = False
+                    if fresh_results and self._attempts[-1].confirmed_refusal:
+                        for index in reversed(range(len(so_far))):
+                            result = so_far[index]
+                            if not isinstance(result, ToolResultMessage):
+                                break
+                            so_far[index] = result.with_projected_content((text(refusal_memory.RESULT),))
+                        # No calls are run a second time. The audit retains the
+                        # original batch; the next step resumes with the markers.
+                        recovering = changed_results = True
+                        await save_step()
+                        continue
                     so_far.append(message)
                     if message.stop_reason == "stop" and not message.tool_calls:
                         left = await files()

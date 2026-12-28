@@ -90,6 +90,22 @@ async def test_restart_continues_the_exact_checkpoint_step_and_keeps_later_input
     assert await harness.agent._transcript.checkpoint_work(SESSION) is None
 
 
+async def test_stop_during_refusal_recovery_does_not_restore_the_private_result_or_reset_retry(engine, session, tmp_path):
+    boundary = Barrier()
+    first = [Done(assistant("", calls=[mind_edit(tmp_path)]))]
+    refused = [Done(assistant("", stop_reason="refusal"))]
+    harness = setup_checkpoint(engine, tmp_path, first, refused, refused, boundary.stream)
+    await interrupt(harness, boundary)
+    changed = harness.provider.requests[-1].messages
+    assert changed[-1].content == (text("[A result was left out here: the provider refused to answer it.]"),)
+    harness.new_agent()
+    harness.provider.scripts.extend([refused, [Done(assistant("ordinary answer"))]])
+    await _turn(harness, "later input")
+    assert harness.provider.requests[-2].messages == changed
+    assert _texts(harness, "result") == ["noted", "ordinary answer"]
+    assert await harness.agent._transcript.checkpoint_work(SESSION) is None
+
+
 async def test_stopped_after_the_final_step_resumes_publication_not_the_model(engine, session, tmp_path, monkeypatch):
     boundary = Barrier()
     harness = setup_checkpoint(engine, tmp_path, [Done(assistant(CHECKPOINT))])

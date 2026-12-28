@@ -497,7 +497,7 @@ class SQLiteTranscriptStore:
                 stored_msg = message_from_dict(stored_model["message"]) if stored_model != active_model else active_message
                 return ContextEntry(
                     session_id, seq, "input", message_id, message=stored_msg,
-                    payload={**stored_model, **({"carry_render": render or meta["carry_render"]} if render or meta.get("carry_render") else {})},
+                    payload={**stored_model, **_input_facts(row["type"], meta), **({"carry_render": render or meta["carry_render"]} if render or meta.get("carry_render") else {})},
                     created_at=_epoch(row["created_at"]),
                 )
             seq = _next_context_seq(conn, session_id)
@@ -509,7 +509,7 @@ class SQLiteTranscriptStore:
             )
             return ContextEntry(
                 session_id, seq, "input", message_id, message=active_message,
-                payload={**active_model, **({"carry_render": render or meta["carry_render"]} if render or meta.get("carry_render") else {})}, created_at=_epoch(row["created_at"])
+                payload={**active_model, **_input_facts(row["type"], meta), **({"carry_render": render or meta["carry_render"]} if render or meta.get("carry_render") else {})}, created_at=_epoch(row["created_at"])
             )
 
         return await self._write(session_id, work)
@@ -573,6 +573,8 @@ class SQLiteTranscriptStore:
         if not isinstance(message, AssistantMessage):
             raise TypeError("append_response takes an AssistantMessage")
         row_metadata = dict(metadata or {})
+        if message.refusal_omitted is not None:
+            row_metadata["refusal_omitted"] = list(message.refusal_omitted)
         if message.hosted_call_unretained:
             row_metadata["hosted_call_unretained"] = True
         stored_message = _with_response_metadata(message, row_metadata)
@@ -1721,6 +1723,9 @@ def _with_response_metadata(message: AssistantMessage, metadata: Mapping[str, An
         value = metadata.get(key)
         if type(value) is int:
             changes[key] = value
+    skipped = metadata.get("refusal_omitted")
+    if isinstance(skipped, list) and all(isinstance(row, str) and row for row in skipped):
+        changes["refusal_omitted"] = tuple(skipped)
     omitted = metadata.get("hosted_render_omitted")
     if isinstance(omitted, list) and all(isinstance(row, str) and row for row in omitted):
         changes["hosted_render_omitted"] = tuple(omitted)
@@ -1740,6 +1745,21 @@ def _with_carry_facts(kind: str, payload: dict, metadata: Mapping[str, Any]) -> 
     return payload
 
 
+def _input_facts(kind: str, metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """Only admitted routing facts, never a header parsed from the input text."""
+    if kind == "user":
+        return {}
+    facts: dict[str, Any] = {"input_type": kind}
+    source = metadata.get("scheduled_provenance")
+    platform = source.get("platform_specific") if isinstance(source, Mapping) else None
+    origin = platform.get("im_origin") if isinstance(platform, Mapping) else None
+    if isinstance(origin, Mapping):
+        facts["im_origin"] = {key: origin[key] for key in (
+            "platform", "sender_name", "sender_id", "role", "room", "channel_name", "number",
+        ) if key in origin}
+    return facts
+
+
 def _message_entry(session_id: str, row: Mapping[str, Any]) -> ContextEntry:
     row_id = row["id"]
     if row["type"] in INPUT_TYPES:
@@ -1756,6 +1776,8 @@ def _message_entry(session_id: str, row: Mapping[str, Any]) -> ContextEntry:
     except TranscriptError:
         metadata = {}
     payload = _with_carry_facts(kind, payload, metadata)
+    if kind == "input":
+        payload = {**payload, **_input_facts(row["type"], metadata)}
     if isinstance(message, AssistantMessage):
         message = replace(_with_response_metadata(message, metadata), transcript_row_id=row_id)
     return ContextEntry(

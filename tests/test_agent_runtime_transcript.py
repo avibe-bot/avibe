@@ -418,6 +418,32 @@ async def test_pinned_input_and_pending_call_survive_checkpoint_and_late_result(
     assert next(row for row in runtime.entries if row.row_id == result.row_id) == result
 
 
+@pytest.mark.parametrize("bound", [False, True])
+async def test_pinned_refusal_evidence_survives_cold_and_warm_checkpoint(engine, bound):
+    with engine.begin() as conn:
+        scope = _scope(conn, "C-refused")
+        _session(conn, "ses_main", scope)
+    store = SQLiteTranscriptStore(engine)
+    safe = await _input(engine, store, scope, "answered")
+    await store.append_response("ses_main", _assistant("ok"), final=True)
+    stuck = await _input(engine, store, scope, "refused")
+    refusal = replace(_assistant(""), stop_reason="refusal", refusal_omitted=(stuck.row_id,) if bound else None)
+    await store.append_response("ses_main", refusal, final=False)
+    if bound:
+        await store.append_response("ses_main", _assistant("back"), final=True)
+    steer = await _input(engine, store, scope, "steer")
+    await store.append_payload("ses_main", "compaction", {
+        **COMPACTION, "memo": [], "first_kept_seq": steer.context_seq,
+        "summarized_to_seq": steer.context_seq - 1, "kept_inputs": [safe.context_seq, stuck.context_seq],
+    })
+    canonical = await store.load("ses_main")
+    for entries in (canonical, _read(engine)[0].entries, _read(engine)[0].entries):
+        view = context_view(entries)
+        assert view.units[0].messages == (_user("answered"),)
+        assert view.units[1].messages == (_user("[A message was left out here: the provider refused to answer it.]"),)
+        assert view.units[-1].messages == (_user("steer"),)
+
+
 async def test_canonical_corruption_raises_instead_of_becoming_cache_repair(engine):
     store, _, _, _, checkpoint = await _history(engine, anchor=False)
     _read(engine)

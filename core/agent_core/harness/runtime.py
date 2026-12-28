@@ -15,6 +15,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
+from core.agent_core.harness import refused
 from core.agent_core.harness.cache_metrics import CacheTracker
 from core.agent_core.harness.context import _valid_usage
 from core.agent_core.harness.projection import ProjectionError, _borrowed_context_view, _index_results, _ordered
@@ -150,6 +151,27 @@ def compact_runtime(
             row.context_seq for row in ordered
             if row.kind == "input" and (row.context_seq > boundary or row.context_seq in pins)
         )
+
+        # Inputs surviving a cut (pins and not-yet-offered memo candidates) may
+        # have lost their answer or the refusal that bound their omission. Keep
+        # only evidence for retained rows. A single last answer bounds every
+        # still-unanswered suffix, including a future refusal after this cut.
+        retained = {row.row_id for row in ordered if row.context_seq in selected and row.kind in ("input", "tool_result")}
+        last_answer = None
+        last_legacy = None
+        for row in ordered:
+            if row.kind != "response":
+                continue
+            if row.message.refusal_omitted and retained.intersection(row.message.refusal_omitted):
+                selected.add(row.context_seq)
+            if refused.answered(row.message):
+                last_answer, last_legacy = row, None
+            elif row.message.refusal_omitted is None and refused.silent_refusal(row.message):
+                last_legacy = row
+        if last_answer and any(row.context_seq < last_answer.context_seq and row.row_id in retained for row in ordered):
+            selected.add(last_answer.context_seq)
+        if last_legacy and view.omitted.intersection(retained):
+            selected.add(last_legacy.context_seq)
 
         by_id = {row.row_id: row for row in ordered}
         # Keep the true head even when it is an edit of a summarized result.

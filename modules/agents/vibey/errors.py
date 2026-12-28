@@ -7,7 +7,7 @@ Every kind maps to one ``vibe/i18n`` key under ``vibeyAgent.error``.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Optional
 
 from core.agent_core.agent.events import NAMED_ERROR_KINDS
 from core.agent_core.ai._common import PROVIDER_SILENCE_TIMEOUT_S
@@ -75,6 +75,22 @@ def error_key(kind: Optional[str], *, reason: Optional[str] = None) -> str:
     return f"vibeyAgent.error.{name}"
 
 
+_PROVIDER_ALIASES: dict[str, str] = {
+    "claude": "Anthropic",
+    "codex": "OpenAI",
+    "google": "Google",
+}
+_PLATFORM_KEYS: dict[str, str] = {
+    "slack": "harness.notice.platform.slack",
+    "discord": "harness.notice.platform.discord",
+    "telegram": "harness.notice.platform.telegram",
+    "lark": "harness.notice.platform.lark",
+    "feishu": "harness.notice.platform.lark",
+    "wechat": "harness.notice.platform.wechat",
+    "avibe": "harness.notice.platform.avibe",
+}
+
+
 def error_text(kind: Optional[str], lang: str, *, reason: Optional[str] = None) -> str:
     return i18n_t(
         error_key(kind, reason=reason),
@@ -82,3 +98,40 @@ def error_text(kind: Optional[str], lang: str, *, reason: Optional[str] = None) 
         backend=display_name_for_backend("vibey"),
         minutes=f"{PROVIDER_SILENCE_TIMEOUT_S / 60:g}",
     )
+
+
+def refusal_provider_label(provider: Optional[str], lang: str, *, source_name: Optional[str] = None) -> str:
+    """Human-readable provider name using existing vendor labels and catalog fallback."""
+    raw = (provider or "").strip()
+    lower = raw.lower()
+    if not raw or lower == "custom" or lower.startswith("endpoint:"):
+        if isinstance(source_name, str) and source_name.strip():
+            return source_name.strip()
+        fallback = i18n_t("modelHub.events.sourceFallback", lang)
+        return fallback[:1].upper() + fallback[1:] if fallback else fallback
+    from vibe.model_hub_runtime.api_key_vendors import catalog_api_key_vendor_label
+
+    return catalog_api_key_vendor_label(raw) or _PROVIDER_ALIASES.get(lower) or raw
+
+
+def refusal_source_label(who: str, lang: str) -> str:
+    """Display label for an external source identifier (platform only, never a sender name)."""
+    raw = who.strip()
+    key = _PLATFORM_KEYS.get(raw.lower())
+    return i18n_t(key, lang) if key is not None else raw
+
+
+def refusal_notice_text(notice: Any, lang: str, *, source_name: Optional[str] = None) -> str:
+    """Localized copy for a core ``RefusalNotice`` (external source, own, or mixed further refusal)."""
+    provider = refusal_provider_label(getattr(notice, "provider", None), lang, source_name=source_name)
+    who = getattr(notice, "who", None)
+    if isinstance(who, str) and who.strip():
+        return i18n_t(
+            "vibeyAgent.refusalNotice.other",
+            lang,
+            provider=provider,
+            who=refusal_source_label(who, lang),
+        )
+    if getattr(notice, "plural", False):
+        return i18n_t("vibeyAgent.refusalNotice.mixed", lang, provider=provider)
+    return i18n_t("vibeyAgent.refusalNotice.own", lang, provider=provider)

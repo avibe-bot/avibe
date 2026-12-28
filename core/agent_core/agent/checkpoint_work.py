@@ -70,6 +70,9 @@ class Step:
     files: dict[str, str] | None
     usage: Usage | None
     complete: bool
+    # Only private checkpoint results can be substituted. A restart must
+    # neither restore their content nor grant another changed request.
+    refusal_recovery: bool = False
 
     def encode(self) -> str:
         record = dict(
@@ -77,6 +80,7 @@ class Step:
             messages=[message_to_dict(m) for m in self.messages], rounds=self.rounds,
             repair=self.repair, closed=self.closed, files=self.files,
             usage=usage_to_dict(self.usage) if self.usage is not None else None, complete=self.complete,
+            **({"refusal_recovery": True} if self.refusal_recovery else {}),
         )
         return _encode([_digest(record), record])
 

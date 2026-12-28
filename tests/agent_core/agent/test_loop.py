@@ -1283,7 +1283,7 @@ ERROR_SITES = {
         "empty answer",
         "refusal",
         "source",
-        [[Done(assistant("", stop_reason="refusal"))], [Done(assistant("", stop_reason="refusal"))]],
+        [[Done(assistant("", stop_reason="refusal"))]] * 3,
         {},
     ),
     "tool call cut by the output limit past the retries": (
@@ -1833,6 +1833,9 @@ async def test_tool_free_final_reply_is_committed_and_empty_success_is_an_error(
 
     retried_refusal = continuation == "final" and stop_reason == "refusal" and shape != "visible"
     scripts = [first, [Done(message)]] if retried_refusal else [first, [Done(assistant("next visible reply"))]]
+    repaired = retried_refusal and not hosted
+    if repaired:
+        scripts.append([Done(message)])
     provider = ScriptedProvider(scripts)
     agent = make_agent(provider)
     events = await collect(agent)
@@ -1846,11 +1849,11 @@ async def test_tool_free_final_reply_is_committed_and_empty_success_is_an_error(
     else:
         assert responses[0].message == message
     committed = [event for event in events if isinstance(event, MessageCommitted)]
-    expected_finals = [] if retryable_empty else [True] if continuation == "final" else [False, True]
+    expected_finals = [] if retryable_empty else [True] if continuation == "final" and not repaired else [False, True]
     assert [agent.store.final[row.row_id] for row in responses] == expected_finals
     assert [event.final for event in committed] == expected_finals
     assert [event.message_id for event in committed] == [row.row_id for row in responses]
-    expected_calls = 2 if retried_refusal else 1 if retryable_empty else len(expected_finals)
+    expected_calls = 3 if repaired else 2 if retried_refusal else 1 if retryable_empty else len(expected_finals)
     assert len(provider.requests) == provider.closed_streams == expected_calls
     assert [row.row_id for row in rows if row.kind == "input"] == (
         ["input"] if continuation == "final" else ["input", "pending"]
@@ -2680,13 +2683,15 @@ async def test_conversation_refusal_retries_at_most_once_and_does_not_retry_afte
     import logging
 
     refusal = replace(assistant("", stop_reason="refusal"), error_message="category: cyber")
-    provider = ScriptedProvider([[Done(refusal)], [Done(refusal)]])
+    provider = ScriptedProvider([[Done(refusal)], [Done(refusal)], [Done(refusal)]])
     agent = make_agent(provider)
 
     with caplog.at_level(logging.INFO, logger="core.agent_core.agent.loop"):
         events = await collect(agent)
 
-    assert len(provider.requests) == 2
+    assert len(provider.requests) == 3
+    assert user_texts(provider.requests[0]) == user_texts(provider.requests[1]) == ["hello"]
+    assert user_texts(provider.requests[2]) == ["[A message was left out here: the provider refused to answer it.]"]
     assert events[-1].reason == "error"
     assert [e.kind for e in events if isinstance(e, AgentError)] == ["refusal"]
     assert any("Model refusal retry refused again" in r.getMessage() for r in caplog.records)
@@ -2697,6 +2702,112 @@ async def test_conversation_refusal_retries_at_most_once_and_does_not_retry_afte
     events2 = await collect(make_agent(provider2))
     assert len(provider2.requests) == 1
     assert events2[-1].reason == "completed"
+
+
+async def test_refusal_repair_survives_answer_and_reload_without_changing_original():
+    refused = Done(assistant("", stop_reason="refusal"))
+    store = InMemoryTranscriptStore()
+    await store.consume_input("session", "previous", user("previous"))
+    await store.append_response("session", assistant("accepted"), final=True)
+    provider = ScriptedProvider([[refused], [refused], [Done(assistant("back"))], [Done(assistant("next"))]])
+    events = await collect(make_agent(provider, store=store), value="unanswered")
+    assert events[-1].reason == "completed"
+    assert not [event for event in events if isinstance(event, AgentError)]
+    await collect(make_agent(provider, store=store), row_id="different", value="new question", turn_id="next")
+    original, repeat, healed, later = [request.messages for request in provider.requests]
+    assert original == repeat
+    assert healed[:2] == later[:2] == original[:2]
+    assert "unanswered" not in repr((healed, later))
+    assert healed[2] == later[2] == user("[A message was left out here: the provider refused to answer it.]")
+    assert later[-1] == user("new question")
+    rows = await store.load("session")
+    assert next(row.message for row in rows if row.row_id == "input") == user("unanswered")
+
+
+@pytest.mark.parametrize("join", ["steer", "follow_up"])
+async def test_single_refusal_with_waiting_input_does_not_cost_a_message_on_restart(join):
+    async def first(request, cancel):
+        assert await getattr(agent, join)(input_row("waiting", "also this"))
+        yield Done(assistant("", stop_reason="refusal"))
+
+    provider = ScriptedProvider([first, [ProviderError("server", "unavailable", False)], [Done(assistant("ok"))]])
+    agent = make_agent(provider)
+    events = await collect(agent)
+    assert events[-1].reason == "error"
+    await collect(make_agent(provider, store=agent.store), row_id="new", value="now", turn_id="next")
+    assert [user_texts(request) for request in provider.requests] == [
+        ["hello"], ["hello", "also this"], ["hello", "also this", "now"],
+    ]
+
+
+async def test_recovery_does_not_swallow_a_steer_waiting_on_the_second_refusal():
+    async def second(request, cancel):
+        assert await agent.steer(input_row("waiting", "still waiting"))
+        yield refused
+
+    refused = Done(assistant("", stop_reason="refusal"))
+    provider = ScriptedProvider([[refused], second, [refused]])
+    agent = make_agent(provider)
+    events = await collect(agent)
+    assert events[-1].reason == "error"
+    assert len(provider.requests) == 3
+    assert "still waiting" not in repr(provider.requests)
+    assert [item.message_id for item in await agent.take_pending_inputs()] == ["waiting"]
+    rows = await agent.store.load("session")
+    assert rows[-1].message.refusal_notice.message_id == "input"
+    assert rows[-2].message.refusal_notice is None
+
+
+@pytest.mark.parametrize("outcome", ["answered", "refused", "transport"])
+async def test_refusal_with_tool_result_tries_the_persons_input_first_and_never_loops(outcome):
+    store = InMemoryTranscriptStore()
+    calls = [ToolCallBlock(str(i), "echo") for i in range(5)]
+    await store.consume_input("session", "base", user("known"))
+    await store.append_response("session", assistant(calls=calls), final=False)
+    for i in range(5):
+        await store.append_tool_result("session", ToolResultMessage(str(i), "echo", (text(f"result {i}"),)), details={})
+        if i == 2:
+            # Two late settlements. Their call ids, not their position after this answer, own them.
+            await store.append_response("session", assistant("accepted"), final=True)
+    refused = Done(assistant("", stop_reason="refusal"))
+    last = {"refused": refused, "answered": Done(assistant("recovered")),
+            "transport": ProviderError("server", "unavailable", True)}[outcome]
+    provider = ScriptedProvider([[refused], [refused], [last]])
+    events = await collect(make_agent(provider, store=store, speaks_by_send=True), value="my question")
+    assert events[-1].reason == ("completed" if outcome == "answered" else "error")
+    first, repeat, recovery = provider.requests
+    assert first.messages == repeat.messages
+    assert user_texts(recovery) == ["known", "my question"]
+    results = [m for m in recovery.messages if isinstance(m, ToolResultMessage)]
+    assert [m.tool_call_id for m in results] == [str(i) for i in range(5)]
+    assert [m.content[0].text for m in results] == [
+        "result 0", "result 1", "result 2",
+        "[A result was left out here: the provider refused to answer it.]",
+        "[A result was left out here: the provider refused to answer it.]",
+    ]
+    rows = await store.load("session")
+    projected = project(rows).messages
+    assert (user("my question") in projected) == (outcome != "refused")
+    assert ("result 3" not in repr(projected)) and "result 3" in repr(rows)
+    notices = [r.message.refusal_notice for r in rows if r.kind == "response" and r.message.refusal_notice]
+    assert [notice.plural for notice in notices] == ([True] if outcome == "refused" else [])
+
+
+@pytest.mark.parametrize("later_answer", [False, True])
+async def test_only_still_stuck_old_refusals_are_healed_then_stay_healed_on_fork(later_answer):
+    store = InMemoryTranscriptStore()
+    await store.consume_input("session", "old", user("old words"))
+    await store.append_response("session", assistant("", stop_reason="refusal"), final=True)
+    if later_answer:
+        await store.append_response("session", assistant("old version answered"), final=True)
+    provider = ScriptedProvider([[Done(assistant("new answer"))]])
+    await collect(make_agent(provider, store=store), value="new question")
+    rows = await store.load("session")
+    assert (user("old words") in provider.requests[0].messages) == later_answer
+    assert project(rows).messages[0] == provider.requests[0].messages[0]
+    assert project(rows, fork_point=1).messages == (user("old words"),)
+    assert user("old words") not in project(rows, fork_point=2).messages
+    assert rows[-1].message.refusal_notice is None
 
 
 @pytest.mark.parametrize("answer", ["refusal", "effort"])

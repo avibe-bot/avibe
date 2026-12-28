@@ -27,7 +27,7 @@ from storage.models import agent_events, messages
 from storage.payload_blobs import PayloadBlobError, hydrate_event_rows
 
 CAPSULE_KEY = "vibey_runtime"
-CAPSULE_VERSION = 1
+CAPSULE_VERSION = 2  # v1 may have dropped the refusal or answer of a retained input.
 Publication = tuple[str, str | None, str]
 Chain = Sequence[tuple[str, int | None]]
 

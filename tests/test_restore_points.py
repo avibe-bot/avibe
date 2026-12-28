@@ -204,6 +204,49 @@ async def test_effective_copy_round_trips_exact_dry_wire_and_survives_online_sli
     assert replay.wire.body == baseline.wire.body
 
 
+@pytest.mark.parametrize("legacy_answered", [False, True])
+async def test_refused_input_after_upgrade_restart_older_writer_and_return(engine, session, tmp_path, legacy_answered):
+    from core.agent_core.ai.provider import Done
+    from storage.context_return import switch
+    from tests.agent_core.fakes import input_row
+
+    transcript = SQLiteTranscriptStore(engine)
+    original = UserMessage((text("the old message"),))
+    mid = _input(engine, session, "the old message")
+    await transcript.consume_input(session, mid, original)
+    await transcript.append_response(session, assistant("", stop_reason="refusal"), final=True)
+    if legacy_answered:
+        await transcript.append_response(session, assistant("answer under old version"), final=True)
+    provider = ScriptedProvider([[Done(assistant("new answer"))]])
+    agent = Agent(session_id=session, models=FakeModelRouter(provider), tools=(), hooks=(), store=transcript,
+                  jobs=FakeJobHost(), cwd=str(tmp_path))
+    question = input_row(_input(engine, session, "next question"), "next question")
+    events = [event async for event in agent.run(question, turn_id="fresh")]
+    assert events[-1].reason == "completed"
+    expected = original if legacy_answered else UserMessage((text(
+        "[A message was left out here: the provider refused to answer it.]"),))
+    assert provider.requests[0].messages[0] == expected
+    with engine.begin() as conn:
+        store.set_enabled(conn, True)
+        content = conn.scalars(select(messages.c.content_json).where(messages.c.session_id == session)).all()
+        assert "refusal_omitted" not in "".join(content)
+    engine.dispose()
+    restarted = SQLiteTranscriptStore(engine)
+    assert context_view((await restarted.load_for_run(session)).entries).messages[0] == expected
+    # A writer with no knowledge of the new response annotation leaves the prior one intact.
+    await restarted.append_response(session, assistant("answer after downgrade"), final=True)
+    version = _capture(engine, session)
+    _, entries = decode(version.id, version.body)
+    assert entries[0].message == original
+    assert context_view(entries).messages[0] == expected
+    pid = _save(engine, session, version=version)
+    await restarted.consume_input(session, _input(engine, session, "later"), UserMessage((text("later"),)))
+    switch(engine, session, pid, save_present=False)
+    restored = (await SQLiteTranscriptStore(engine).load_for_run(session)).entries
+    assert context_view(restored).messages[0] == expected
+    assert context_view(restored, originals=True).messages[0] == original
+
+
 async def test_legacy_hosted_omission_preserves_signed_successor_wire(engine, session):
     from core.agent_core.ai.preview import preview_wire_request
     from core.agent_core.ai.provider import ModelEndpoint, ModelRequest
