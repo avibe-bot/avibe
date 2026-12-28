@@ -4168,7 +4168,10 @@ def complete_vault_setup(
     require_instance_owner_access(user_context=user_context)
     _reserve_vault_setup(conn)
     with conn.begin_nested():
+        new_setup = _vault_setup_row(conn) is None
         stored = _establish_vault_setup(conn, payload["wrap_meta"], payload["authz_factor_registration"], rp_id=rp_id, origin=origin)
+        if new_setup:
+            _save_rotation_meta(conn, PASSKEY_SETTINGS_KEY, {**_passkey_settings(conn), "single_key_notice_dismissed": True})
         return {"ok": True, "exists": True, "wrap_meta": stored["wrap_meta"]}
 
 
@@ -4366,7 +4369,7 @@ def get_vault_passkey_status(
         return {
             **status, "keys": [_passkey_summary(f) for f in factors], "max_keys": 2,
             "can_add": add_reason is None, "add_blocked_reason": add_reason,
-            "single_key_notice_dismissed": _passkey_settings(conn).get("single_key_notice_dismissed") is True,
+            "single_key_notice_dismissed": configured and _passkey_settings(conn).get("single_key_notice_dismissed") is True,
             "can_reset": configured and reason is None, "reset_blocked_reason": reason,
             "can_change": change_reason is None, "change_blocked_reason": change_reason,
             "staged_change_state": staged["state"] if staged else None, "legacy": legacy,
@@ -7774,8 +7777,10 @@ def _stage_rotation(conn: Connection, state: dict, payload: dict, count: int, ol
             c.protection == "protected",
         ).order_by(c.name).limit(1)).mappings().one())
         key = sample.pop("id") + ":"
-        if not state["legacy_wire"]:
-            header = next((r for r in rewraps if r["record_key"] == key), None)
+        # Add proves the unchanged VMK against the original one-copy record.
+        # Only renewal needs a sample carrying a staged DEK header.
+        if rewraps:
+            header = next(r for r in rewraps if r["record_key"] == key)
             sample["wrap_meta"] = rotation.splice(sample["wrap_meta"], base, header)
     state.update(state="staged", new_factor=factor, registration_sha256=vault_setup.registration_digest(registration),
                  new_wrap_meta=raw, new_root_sha256=vault_policy.identity_hash(base), tag1=payload["tag1"])
@@ -7906,7 +7911,7 @@ def _commit_rotation(conn: Connection, state: dict, payload: dict, count: int, o
         "protected_row_count": count, "updated_field_count": updated, "had_root_meta": state["had_root_meta"],
         "from_legacy": state["from_legacy"], "expired_request_count": expired,
     })
-    return {"changed": True, "wrap_meta": state["new_wrap_meta"], "passkey": get_vault_passkey_status(conn)}
+    return {"changed": True, "wrap_meta": state["new_wrap_meta"]}
 
 
 def change_vault_passkey(
@@ -7914,7 +7919,7 @@ def change_vault_passkey(
     load_binding_key, user_context: Any = None,
 ) -> dict:
     """Single-slot transitions. No setup or envelope writes until the verified cutover."""
-    require_instance_owner_access(user_context=user_context)
+    owner = require_instance_owner_access(user_context=user_context)
     _reserve_vault_setup(conn)
     purge_expired_passkey_change(conn)
     if not rotation.valid_payload(action, payload):
@@ -7927,7 +7932,8 @@ def change_vault_passkey(
             matched = state is not None and payload.get("rotation_id", state["rotation_id"]) == state["rotation_id"]
             if matched or not state:
                 _clear_rotation(conn)
-            return {"ok": True, "cancelled": matched, "passkey": get_vault_passkey_status(conn)}
+            status = get_vault_passkey_status(conn, user_context=owner, owner_session_ok=True)
+            return {"ok": True, "cancelled": matched, "passkey": status}
         count = _protected_item_count(conn)
         root = _rotation_root(conn, rp_id, count)
         base = json.loads(root.canonical_base_json)
@@ -7988,7 +7994,9 @@ def change_vault_passkey(
             elif action == "stage":
                 result = _stage_rotation(conn, state, payload, count, base, load_binding_key)
             else:
-                return {"ok": True, **_commit_rotation(conn, state, payload, count, base, revoke=action == "revoke")}
+                result = _commit_rotation(conn, state, payload, count, base, revoke=action == "revoke")
+                status = get_vault_passkey_status(conn, user_context=owner, owner_session_ok=True)
+                return {"ok": True, **result, "passkey": status}
         except (InvalidProtectedAuthzError, vault_webauthn.WebAuthnVerificationError) as exc:
             raise VaultPasskeyChangeError("authz_invalid", 403) from exc
         except (TypeError, ValueError, RecursionError, FieldsCorruptError) as exc:

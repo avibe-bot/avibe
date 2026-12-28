@@ -22,7 +22,7 @@ from tests.test_vault_passkey_change import PAST, SETUP, meta, rows
 from tests.vault_passkey_change_helpers import ORIGIN, RP, PasskeyChange, b64, box, canonical, envelope
 from tests.vault_webauthn_helpers import WebAuthnTestCredential
 from vibe import api
-from vibe.authorization import AuthorizationContext
+from vibe.authorization import AuthorizationContext, invocation_authority
 
 APPLE = UUID("fbfc3007-154e-4ecc-8c0b-6e020557d7bd")
 MANAGED = UUID("dd4ec289-e01d-41c9-bb89-70fa845d4bf2")
@@ -131,6 +131,8 @@ class Custody(PasskeyChange):
         sample = staged["sample_record"]
         if not records():
             assert sample is None
+        elif self.mode == "add":
+            assert vault_setup.base_wrap_meta(sample["wrap_meta"]) == self.base
         elif self.mode == "replace":
             header = next(r for r in self.wraps if r["name"] == sample["name"] and r["field"] is None)
             wrap = json.loads(sample["wrap_meta"])
@@ -278,8 +280,11 @@ def test_explicit_single_replace_cannot_downgrade_to_v1(size):
 
 def test_legacy_timestamp_private_verified_counts_and_bounded_surface_enum():
     flow = Custody()
+    assert flow.status()["single_key_notice_dismissed"] is True
     with api._vault_engine().begin() as conn:
+        conn.execute(state_meta.delete().where(state_meta.c.key == "vault.settings.v1"))
         conn.execute(vault_auth_factors.update().values(aaguid=None, provider_id=None, status=None, created_at=PAST))
+    assert flow.status()["single_key_notice_dismissed"] is False
     key, = flow.status()["keys"]
     assert key == {"id": key["id"], "provider_id": None, "independence": "unverified", "created_at": PAST,
                    "last_verified_at": None, "status": "active", "verified_device_count": 0,
@@ -353,6 +358,17 @@ def test_closed_provider_vectors_and_hardware_exception(aaguid, provider):
 
     assert classify(True, ["usb"]) == classify(False, ["internal", "usb"]) == provider
     assert classify(False, ["nfc"]) == ("security_key" if provider == "unknown" else provider)
+
+
+def test_rotation_response_uses_checked_owner_not_ambient_principal():
+    flow = Custody()
+    flow.start("add")
+    final = flow.verify_candidate(flow.candidate())
+    with invocation_authority(AuthorizationContext(instance_role="viewer", is_remote=True)):
+        for action, payload in (("commit", final), ("cancel", {})):
+            result = api.change_vault_passkey(action, payload, origin=ORIGIN, vault_host="localhost",
+                                               user_context=AuthorizationContext(instance_role="owner"))
+            assert len(result["passkey"]["keys"]) == 2
 
 
 def test_staged_headers_bound_to_signed_digest_and_original_snapshot():
