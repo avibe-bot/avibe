@@ -1464,6 +1464,8 @@ def test_validation_precedes_even_first_registration_and_helper(homes, monkeypat
         _friend(conn, BOB, peer.binding)
     peer.queue("ses_alice", BOB, "carol", "", "text")
     with pytest.raises(mail.MailError, match="rate_limited"):
+        service.send("ses_alice", Address("carol", BOB.label), "subject", "one more")
+    with pytest.raises(mail.MailError, match="not_a_friend"):
         homes.send()
     assert not homes.relay.calls and not homes.pipes.calls
 

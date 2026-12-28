@@ -8,6 +8,7 @@ list, never a directory response, authorizes the signer.
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
@@ -31,6 +32,7 @@ from storage.models import (
     mail_friend_work as work, mail_friends as friends, mail_known as known, mail_numbers, mail_outbox as outbox, mail_peer_refs as refs,
 )
 
+logger = logging.getLogger(__name__)
 PEER_HOURLY = 30
 PEER_DAILY = 200
 WHOLE_DAILY, THEN_DAILY = 2000, 20  # Of all friends together, and from then on of each.
@@ -419,18 +421,19 @@ class PeerMailStore:
                 address = original
             if address is None:
                 raise MailError("not_found")
-            known_by_name = None if author else mail_friends.resolve(conn, self.binding, address.label)
-            self._draft(conn, session_id, address, subject, body, reply_to, author, friend_id=known_by_name and known_by_name.instance_id)
+            envelope, *_ = self._draft(conn, session_id, address, subject, body, reply_to, author, limited=False)
             if author:
                 if blocked(conn, self.binding, author):
                     raise MailError(mail_holds.BLOCKED)
                 friend = self._friend(conn, author)
             else:
-                friend = known_by_name
-            if self._stranger(conn, friend):
-                return address, author, True
-            self._require_friend(friend, address.label)
-            return address, friend.instance_id, False
+                friend = mail_friends.resolve(conn, self.binding, address.label)
+            stranger = self._stranger(conn, friend)
+            if not stranger:
+                self._require_friend(friend, address.label)
+            # Last, for only here it is known that he may write there at all, and mostly who that is, before anybody is asked.
+            self._limits(conn, envelope.from_bot, address, author if stranger else friend.instance_id)
+            return address, author if stranger else friend.instance_id, stranger
 
     @staticmethod
     def _stranger(conn: Connection, friend) -> bool:
@@ -449,20 +452,38 @@ class PeerMailStore:
             yield
         except MailError as exc:
             if exc.details.get("day"):
-                now, scope, (bot, address, instance_id) = mail._now(), asdict(self.binding), exc.pair
-                with self.store._connection(write=True) as conn:
-                    told = dict(**scope, kind="told", entry_id=f"{bot} {address.bot}@{instance_id}")
-                    conn.execute(limits.delete().filter_by(**scope, kind="told").where(limits.c.expires_at <= now.isoformat()))
-                    if conn.execute(insert(limits).values(**told, expires_at=(now + timedelta(days=1)).isoformat()).on_conflict_do_nothing()).rowcount:
-                        mail_key_notices.tell(conn, scope, "day:" + told["entry_id"], "mail.notice.dayFull", str(address).removesuffix(mail._SUFFIX), now,
-                                              name=mail_names._bots(conn).get(bot) or bot, count=exc.details["day"],
-                                              until=(now + timedelta(seconds=exc.retry_after)).isoformat())
-                        mail_friends.changed(conn)
+                try:
+                    self._tell_full_day(*exc.pair, exc.details["day"], exc.retry_after)
+                except Exception as failed:  # The refusal is what the partner has to hear. The next one tells his user.
+                    logger.warning("Mail day notice: %s", type(failed).__name__)
+            raise
+
+    def _tell_full_day(self, bot: str, address: Address, instance_id: str, count: int, wait: int) -> None:
+        now, scope, until = mail._now(), asdict(self.binding), limits.c.expires_at
+        tomorrow, pair = (now + timedelta(days=1)).isoformat(), f"{bot} {address.bot}@{instance_id}"
+        with self.store._connection(write=True, history=True) as conn:
+            conn.execute(limits.delete().filter_by(**scope, kind="told").where((until <= now.isoformat()) | (until > tomorrow)))
+            if conn.execute(insert(limits).values(**scope, kind="told", entry_id=pair, expires_at=tomorrow).on_conflict_do_nothing()).rowcount:
+                mail_key_notices.tell(conn, scope, "day:" + pair, "mail.notice.dayFull", str(address).removesuffix(mail._SUFFIX), now,
+                                      name=mail_names._bots(conn).get(bot) or bot, count=count, until=(now + timedelta(seconds=wait)).isoformat())
+                mail_friends.changed(conn)
+
+    def _own(self, conn: Connection, instance_id: str | None) -> bool:
+        """One of his other Avibes, as long as that is known: not while it rests, and not under another key."""
+        friend = self._friend(conn, instance_id) if instance_id else None
+        return bool(friend and friend.added_by == mail_own.OWN and friend.state == "friend" and not mail_own.missing(conn, asdict(self.binding), instance_id))
+
+    def _limits(self, conn: Connection, sender: str, target: Address, instance_id: str | None) -> None:
+        here = select(outbox.c.row_id).filter_by(**asdict(self.binding)).where(outbox.c.row_id == letters.c.id)
+        try:
+            mail._check_rates(conn, sender, f"{target.bot}@{instance_id}" if instance_id else "", mail._now(), peer_match=here.exists(),
+                              own=self._own(conn, instance_id))
+        except MailError as exc:
+            exc.pair = sender, target, instance_id
             raise
 
     def _draft(self, conn: Connection, session_id: str, target: Address, subject: str, body: str,
-               reply_to: str | None, instance_id: str | None, *, friend_id: str | None = None) -> tuple[Envelope, str, str | None, str | None]:
-        """``friend_id``: who that will be, where it is not settled yet. For the limits alone."""
+               reply_to: str | None, instance_id: str | None, *, limited: bool = True) -> tuple[Envelope, str, str | None, str | None]:
         sender = mail._sender(conn, session_id)
         if not body.strip():
             raise MailError("no_text")
@@ -477,9 +498,6 @@ class PeerMailStore:
         if instance_id is None and target.label in ("local", self.local_label):
             raise MailError("not_this_instance")
         now = mail._now()
-        towards = instance_id or friend_id
-        friend = self._friend(conn, towards) if towards else None
-        own = bool(friend and friend.added_by == mail_own.OWN)
         hops = 0
         uid = ulid(now)
         message_id = f"{uid}@{self.local_label}.avibe.email"
@@ -506,7 +524,7 @@ class PeerMailStore:
             if mail_names.recipient(conn, name) != sender:
                 raise MailError("reply_name_closed", name=name)
             hops = parent.hops + 1
-            if own:  # Two of his own Avibes at work. For them the day has an end, not the thread.
+            if self._own(conn, instance_id):  # Two of his own Avibes at work. For them the day has an end, not the thread.
                 hops = min(hops, mail.MAX_HOPS)
             parent_id, wire_parent = parent.message_id, parent.peer_message_id
             thread_id = parent.thread_id
@@ -515,12 +533,8 @@ class PeerMailStore:
         if hops > mail.MAX_HOPS:
             raise MailError("hop_limit", hops=hops)
         qualified = f"{to_bot}@{instance_id}" if instance_id else ""
-        queued_here = select(outbox.c.row_id).filter_by(**asdict(self.binding)).where(outbox.c.row_id == letters.c.id)
-        try:
-            mail._check_rates(conn, sender, f"{to_bot}@{towards}" if towards else "", now, peer_match=queued_here.exists(), own=own)
-        except MailError as exc:
-            exc.pair = sender, target, towards
-            raise
+        if limited:
+            self._limits(conn, sender, target, instance_id)
         try:
             if len(body.encode()) > mail.MAX_BODY_BYTES or len(subject) > mail.MAX_SUBJECT_CHARS or _CONTROL.search(subject):
                 raise ValueError
