@@ -311,15 +311,20 @@ def test_somebody_called_like_a_line_of_the_system_stays_somebody(chat, monkeypa
     assert 'from' in _read(chat.engine, [chat.wakes[-1]], tid)[0]
 
 
-def test_the_line_names_the_last_of_his_questions(chat):
-    tid = begin(chat, 'The first question')
-    send(chat.owner, chat.sid, 'The second one', key='joins')
+def joins(chat, tid, text):
+    """He writes on while the Turn runs, and the program takes it in."""
+    send(chat.owner, chat.sid, text, key='joins')
     with chat.engine.begin() as conn:
         row = store.get_delivery(conn, chat.wakes[-1]['id'])
         opened = store.open_steer_attempt(conn, row['id'], expected_version=row['version'], turn_id=tid, attempt_id='joins',
                                           expected_native_turn_id=store.get_turn(conn, tid)['native_turn_id'])
         assert store.mark_attempt_receipt(conn, row['id'], expected_version=opened['version'], outcome='accepted', receipt={})
         assert store.materialize_steer_acceptance(conn, leader_delivery_id=row['id'], expected_attempt_id='joins', turn_id=tid, evidence={})
+
+
+def test_the_line_names_the_last_of_his_questions(chat):
+    tid = begin(chat, 'The first question')
+    joins(chat, tid, 'The second one')
     numbers = {row['text']: row['number'] for row in chat.owner('GET', f'/api/sessions/{chat.sid}/messages').get_json()['messages']}
     line, = ends_with_words(chat, tid)
     assert line['dispatch_text'].endswith(f"vibe send {chat.sid}/{numbers['The second one']}]"), (line['dispatch_text'], numbers)
@@ -380,15 +385,20 @@ def by_itself(chat, tid, author='harness'):
     return tid
 
 
-@pytest.mark.parametrize('case, comes', [('as much as an emoji says', False), ('a report', True), ('on another message', True), ('put there before it went on by itself', True)])
+@pytest.mark.parametrize('case, comes', [
+    ('as much as an emoji says', False), ('a report', True), ('nobody knows how long', True), ('on another message', True), ('put there before it went on by itself', True),
+    ('he said two things', True), ('a question', True), ('eine Frage？', True)])
 def test_an_emoji_of_its_own_on_what_he_said_last_is_its_answer(chat, case, comes):
-    """After "thank you", or where a thumbs-up was asked for. A report that was only written is lost, whatever emoji stands there."""
+    """After "thank you", or where a thumbs-up was asked for. Where it is not certain, it is asked: that costs a moment, and an
+    answer that was only written is lost, whatever emoji stands there."""
     from tests.test_every_session_speaks import _react
 
-    first = begin(chat, 'Thank you', 'turn_first')
+    first = begin(chat, {'a question': 'What is the port? Thanks', 'eine Frage？': '端口是多少？'}.get(case, 'Thank you'), 'turn_first')
+    if case == 'he said two things':  # The emoji stands on the second one, and the answer to the first was only written.
+        joins(chat, first, 'Thanks')
     number = chat.owner('GET', f'/api/sessions/{chat.sid}/messages').get_json()['messages'][-1]['number']
     assert _react(chat.engine, chat.sid, f'{chat.sid}/{number}')['ok']
-    ending = dict(tid=first, words=71)
+    ending = dict(tid=first, words=True if case == 'nobody knows how long' else 71)
     if case == 'a report':
         ending['words'] = 201
     elif case == 'on another message':
