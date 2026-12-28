@@ -1,0 +1,401 @@
+"""The partner's half of the user's to-do list, through the real command, the real routes and the one teller."""
+import asyncio
+from contextlib import asynccontextmanager
+import re
+
+import pytest
+
+from core import reactions
+from core.agent_core.messages import ToolCallBlock
+from core.agent_core.tools.base import CallInstance
+from core.speech_route import ENV, shell_call
+from storage import message_deliveries, message_todos, todo_telling
+from storage.agent_transcript import SQLiteTranscriptStore
+from tests.agent_core.fakes import assistant
+from tests.test_partner_topic_talk import create, end, talk  # noqa: F401
+from tests.test_partner_topics import management_http, partner  # noqa: F401
+from tests.test_quotes_both_ways import _read, _say
+from tests.test_reactions import clock, teller  # noqa: F401
+from tests.test_rooms import PERSON, here, page  # noqa: F401
+from tests.test_topic_commands import vibe  # noqa: F401
+from tests.test_vibey_agent import published  # noqa: F401
+from tests.two_rooms import begin
+
+ANSWERS = "[This answers your to-do {}, which stands until you strike it: `vibe send --done {}`, why on stdin."
+
+
+@pytest.fixture
+def turn(talk, vibe, monkeypatch):  # noqa: F811
+    """``async with turn(room) as vibe``: the partner at work after a word of his there, with its real command."""
+    engine, owner, wakes = talk
+    count = iter(range(99))
+
+    @asynccontextmanager
+    async def running(room):
+        n = next(count)
+        _say(owner, room, "How far are you?", f"ask{n}")
+        tid = await begin(engine, wakes[-1], f"turn_{n}")
+        block = ToolCallBlock(f"call{n}", "bash", {"command": "true"})
+        entry = await SQLiteTranscriptStore(engine).append_response(PERSON, assistant("", calls=(block,)), final=False, turn_id=tid)
+        with shell_call({}, tid, CallInstance(PERSON, entry.row_id, entry.context_seq, block.id)) as env:
+            monkeypatch.setenv(ENV, env[ENV])
+            yield vibe
+        monkeypatch.delenv(ENV)
+        assert end(engine, tid)
+
+    return running
+
+
+def address(room):
+    return "main" if room == PERSON else room
+
+
+def said(owner, room):
+    return [row for row in page(owner, room)["messages"] if row["author"] == "agent"]
+
+
+def todo(engine, row, n=0):
+    with engine.connect() as conn:
+        return message_todos.of(conn, row["id"], n)
+
+
+def change(owner, room, row, **body):
+    response = owner("PUT", f"/api/sessions/{room}/messages/{row['id']}/todo", payload=body)
+    assert response.status_code == 200, response.text
+    return response.get_json()
+
+
+async def lines(engine, wake):
+    return [line for line in await asyncio.to_thread(_read, engine, [wake]) if line.startswith(("The user ", "[This answers"))]
+
+
+async def test_a_message_goes_on_the_list_with_its_words_and_is_struck_with_a_reason(talk, here, turn):  # noqa: F811
+    engine, owner, _ = talk
+    at = address(here)
+    async with turn(here) as vibe:  # noqa: F811
+        out = await vibe("send", at, "--todo", "choose  A\nor B", "--urgent", words="Which one, A or B?")
+        [row] = said(owner, here)
+        ref = f"{at}/{row['number']}"
+        assert out == f"Sent as {ref}, on the user's to-do list, urgent."
+        assert (row["text"], todo(engine, row)["line"], todo(engine, row)["hurry"]) == ("Which one, A or B?", "choose A or B", "urgent")
+        assert re.search(rf'\n  to-do {re.escape(ref)}, urgent: "choose A or B"', "\n" + await vibe("topic"))
+        for nothing in ("", " \n", "…"):
+            assert await vibe("send", "--done", ref, words=nothing) == "Not struck: say in one sentence why, on standard input. The user can read it."
+        assert await vibe("send", "--done", ref, words="You took A.") == f'Struck: {ref}, "choose A or B".'
+        assert (todo(engine, row)["state"], todo(engine, row)["why"]) == ("struck", "You took A.")
+        assert await vibe("send", "--done", ref, words="Again.") == f"{ref} is struck already."
+        assert todo(engine, row)["why"] == "You took A." and "to-do" not in await vibe("topic")
+
+
+async def test_a_new_one_takes_the_place_of_the_one_it_names_and_of_no_other(talk, here, turn):  # noqa: F811
+    engine, owner, _ = talk
+    at = address(here)
+    async with turn(here) as vibe:  # noqa: F811
+        await vibe("send", at, "--todo", "choose A or B", "--urgent", words="A or B?")
+        [first] = said(owner, here)
+        asked = next(row for row in page(owner, here)["messages"] if row["author"] == "user")
+        out = await vibe("send", f"{at}/{asked['number']}", "--todo", "sign the form", words="Please sign.")
+        second = said(owner, here)[-1]
+        assert out == f"Sent as {at}/{second['number']}, on the user's to-do list." and todo(engine, first)["state"] == "waits"
+        out = await vibe("send", f"{at}/{first['number']}", "--todo", "choose A, B or C", words="There is a C now.")
+        third = said(owner, here)[-1]
+        assert out == f"Sent as {at}/{third['number']}, on the user's to-do list in place of {first['number']}."
+        assert [todo(engine, row)["state"] for row in (first, second, third)] == ["struck", "waits", "waits"]
+        assert todo(engine, third)["hurry"] == "urgent"  # Nobody has said that there is time now.
+        # An answer without ``--todo`` to its own message strikes nothing.
+        await vibe("send", f"{at}/{third['number']}", words="C costs 3 more.")
+        assert todo(engine, third)["state"] == "waits"
+        # One that is struck has no place to take, and no hurry to hand on.
+        await vibe("send", "--done", f"{at}/{third['number']}", words="You took C.")
+        out = await vibe("send", f"{at}/{third['number']}", "--todo", "pay for C", words="Please pay.")
+        fourth = said(owner, here)[-1]
+        assert out == f"Sent as {at}/{fourth['number']}, on the user's to-do list." and todo(engine, fourth)["hurry"] is None
+
+
+@pytest.mark.parametrize("argv, words, why", [
+    (("main", "--todo", " "), "A or B?", "say in one line what the user has to do, as in --todo 'choose A or B'."),
+    (("main", "--todo", "x" * 231), "A or B?", "the line of --todo has 231 characters, and 200 is the most. The rest belongs in the message."),
+    (("main", "--urgent"), "A or B?", "--urgent and --no-rush go with --todo."),
+    (("main", "--todo", "choose", "--urgent", "--no-rush"), "A or B?", "--urgent or --no-rush, not both."),
+    (("research", "--todo", "choose"), "A or B?", "the user's to-do list takes messages of your own rooms on the page only. Without --todo this one can go to research."),
+    (("slack::channel::C1", "--todo", "choose"), "A or B?",
+     "the user's to-do list takes messages of your own rooms on the page only. Without --todo this one can go to slack::channel::C1."),
+    (("qa@harbor", "--todo", "choose"), "A or B?", "the user's to-do list takes messages of your own rooms on the page only. Without --todo this one can go to qa@harbor."),
+])
+async def test_what_is_refused_is_not_sent(talk, turn, argv, words, why):  # noqa: F811
+    engine, owner, _ = talk
+    async with turn(PERSON) as vibe:  # noqa: F811
+        assert await vibe("send", *argv, words=words) == f"Not sent: {why}"
+        assert not said(owner, PERSON)
+    with engine.connect() as conn:
+        assert not message_todos.open_in(conn, [PERSON])
+        assert not conn.exec_driver_sql("SELECT 1 FROM agent_runs WHERE prompt='A or B?'").first()
+
+
+async def test_what_is_no_to_do_is_neither_struck_nor_changed(talk, turn):  # noqa: F811
+    engine, owner, _ = talk
+    async with turn(PERSON) as vibe:  # noqa: F811
+        await vibe("send", "main", words="Only news.")
+        [row] = said(owner, PERSON)
+        for ref in (f"main/{row['number']}", f"main/{row['number']}-1", "main/999999", "research/3"):
+            assert await vibe("send", "--done", ref, words="Settled.") == f"Not struck: {ref} is no to-do. `vibe topic` shows the open ones."
+            assert await vibe("send", "--edit", ref, "--todo", "better") == f"Not changed: {ref} is no to-do. `vibe topic` shows the open ones."
+        assert "say which to-do" in await vibe("send", "--done", "main", words="Settled.")
+        assert await vibe("send", "--done", f"main/{row['number']}", "--todo", "x", words="Settled.") == (
+            "Not struck: give the to-do alone, as in vibe send --done product/50414.")
+        assert "Nothing was done" in await vibe("send", "--react", "👍", f"main/{row['number']}", "--urgent")
+
+
+async def _one(talk, here, turn, *flags):  # noqa: F811
+    engine, owner, _ = talk
+    async with turn(here) as vibe:  # noqa: F811
+        await vibe("send", address(here), "--todo", "choose A or B", *flags, words="A or B?\n\n---\n[A] | [B]")
+    row = said(owner, here)[-1]
+    return row, f"{address(here)}/{row['number']}"
+
+
+async def test_that_he_struck_it_wakes_the_partner_and_the_rest_waits_for_his_words(talk, here, turn, clock, teller):  # noqa: F811
+    engine, owner, wakes = talk
+    row, ref = await _one(talk, here, turn)
+    since = len(wakes)
+    change(owner, here, row, n=0, waits=False)
+    clock(3)
+    change(owner, here, row, n=0, waits=True)  # He thinks better of it.
+    clock(20)
+    assert await teller() is None and len(wakes) == since
+    change(owner, here, row, n=0, hurry="urgent")
+    change(owner, here, row, waits=True)  # The whole message, his own.
+    clock(600)
+    assert await teller() is None and len(wakes) == since  # Nobody is woken, and nobody waits for it.
+    _say(owner, here, "Something else", "else")
+    told = await lines(engine, wakes[-1])
+    assert told == [f"The user marked the to-do {ref} as urgent.",
+                    f"The user put your message {ref} on their to-do list, as {ref}-1. Settled: `vibe send --done {ref}-1`, why on stdin. "
+                    f"A clearer line: `vibe send --edit {ref}-1 --todo '...'`."]
+    assert end(engine, await begin(engine, wakes[-1], "turn_reads"))
+    change(owner, here, row, n=1, waits=False)
+    change(owner, here, row, n=0, waits=False)
+    clock(6)
+    await teller()
+    assert len(wakes) == since + 2 and await lines(engine, wakes[-1]) == [f'The user struck your to-do {ref}: "choose A or B".']
+    assert end(engine, await begin(engine, wakes[-1], "turn_struck"))
+    change(owner, here, row, n=0, waits=True)
+    clock(6)
+    await teller()
+    assert await lines(engine, wakes[-1]) == [f"The user put your to-do {ref} back on their list (urgent)."]
+
+
+async def test_words_he_chose_are_named_and_get_a_clearer_line(talk, here, turn, clock, teller):  # noqa: F811
+    engine, owner, wakes = talk
+    async with turn(here) as vibe:  # noqa: F811
+        await vibe("send", address(here), words="I need two things: the form from the bank, and a date.")
+    row = said(owner, here)[-1]
+    ref = f"{address(here)}/{row['number']}"
+    change(owner, here, row, waits=True, words={"text": "the form from the bank", "nth": 0})
+    change(owner, here, row, n=1, hurry="later")
+    _say(owner, here, "Well", "well")
+    [told] = await lines(engine, wakes[-1])
+    assert told.startswith(f'The user put "the form from the bank" in your message {ref} on their to-do list, as {ref}-1 (no rush). Settled: ')
+    async with turn(here) as vibe:  # noqa: F811
+        assert await vibe("send", "--edit", f"{ref}-1", "--todo", "ask the bank for the form") == (
+            f'{ref}-1 now reads "ask the bank for the form". The message is as it was.')
+        assert f"  to-do {ref}-1, the user's own, no rush: \"ask the bank for the form\"" in (await vibe("topic")).splitlines()
+        assert said(owner, here)[-1]["text"] == row["text"]
+        assert await vibe("send", "--done", f"{ref}-1", words="It is here.") == f'Struck: {ref}-1, "ask the bank for the form".'
+    # What the partner did itself nobody tells it.
+    clock(600)
+    since = len(wakes)
+    _say(owner, here, "And now?", "now")
+    assert await teller() is None and len(wakes) == since + 1 and await lines(engine, wakes[-1]) == []
+
+
+async def test_every_input_that_answers_it_names_it_until_it_is_struck(talk, here, turn):  # noqa: F811
+    engine, owner, wakes = talk
+    row, ref = await _one(talk, here, turn)
+    line = ANSWERS.format(ref, ref)
+    _say(owner, here, "Something else", "else")
+    assert await lines(engine, wakes[-1]) == []
+    _say(owner, here, "Let me think", "think", {"message_id": row["id"], "text": None})
+    [told] = await lines(engine, wakes[-1])
+    assert told.startswith(line) and todo(engine, row)["state"] == "answered"
+    async with turn(here) as vibe:  # noqa: F811
+        assert re.search(rf'  to-do {re.escape(ref)}, answered \d\d:\d\d: "choose A or B"', await vibe("topic"))
+    # As the page sends it. Its buttons still count below newer words, which is what he comes back for from the list.
+    pressed = owner("POST", f"/api/sessions/{here}/messages", payload={"text": "A", "metadata": {"quick_reply_for": row["id"]}})
+    assert pressed.status_code in (200, 202), pressed.text
+    [told] = await lines(engine, wakes[-1])
+    assert told.startswith(line)  # That he was undecided first does not leave the answer that counts without it.
+    async with turn(here) as vibe:  # noqa: F811
+        await vibe("send", "--done", ref, words="A it is.")
+    _say(owner, here, "Good", "good", {"message_id": row["id"], "text": None})
+    assert await lines(engine, wakes[-1]) == []
+
+
+async def test_a_fault_in_it_keeps_nobodys_words_back(talk, turn, monkeypatch):  # noqa: F811
+    engine, owner, wakes = talk
+    row, _ = await _one(talk, PERSON, turn)
+
+    def broken(*_):
+        raise RuntimeError("broken")
+
+    monkeypatch.setattr(message_todos, "answered_in", broken)
+    _say(owner, PERSON, "A", "a", {"message_id": row["id"], "text": None})
+    assert await lines(engine, wakes[-1]) == []
+
+
+async def test_an_earlier_version_passes_its_entries_by(talk, turn, clock):  # noqa: F811
+    engine, owner, _ = talk
+    from storage import message_reactions
+
+    row, _ = await _one(talk, PERSON, turn)
+    assert owner("PUT", f"/api/sessions/{PERSON}/messages/{row['id']}/reaction", payload={"emoji": "👍"}).status_code == 200
+    assert owner("PUT", f"/api/sessions/{PERSON}/messages/{row['id']}/reaction", payload={"emoji": None}).status_code == 200
+    change(owner, PERSON, row, n=0, waits=False)
+    assert owner("PUT", f"/api/sessions/{PERSON}/messages/{row['id']}/reaction", payload={"emoji": "👍"}).status_code == 200
+    with engine.connect() as conn:
+        assert [each[2] for each in message_reactions.owed(conn)] == ["owner"]
+        assert [each[2] for each in todo_telling.owed(conn)] == ["todo:0"]
+    assert owner("PUT", f"/api/sessions/{PERSON}/messages/{row['id']}/reaction", payload={"emoji": None}).status_code == 200
+    with engine.connect() as conn:
+        assert [each[2] for each in todo_telling.owed(conn)] == ["todo:0"] and not list(message_reactions.owed(conn))
+        assert reactions.next_due(conn) == pytest.approx(5.0) and message_deliveries.active_turn(conn, PERSON) is None
+
+
+async def test_a_change_from_a_worker_wakes_the_waiter(monkeypatch):
+    """The route of the list runs in a thread. Set from there, an event of the loop wakes nobody until something else does."""
+    from vibe.reaction_teller import ReactionTeller
+
+    teller_, looks = ReactionTeller(lambda: None), []
+    looked = asyncio.Event()
+
+    async def tell():
+        looks.append(1)
+        looked.set()
+
+    monkeypatch.setattr(teller_, "tell", tell)
+    teller_.wake()  # Before it has begun there is nobody to wake, and it looks by itself.
+    await teller_.start()
+    await asyncio.wait_for(looked.wait(), 5)
+    looked.clear()
+    asyncio.get_running_loop().set_debug(True)  # Here a wrong thread is an error, and not only late.
+    try:
+        await asyncio.sleep(0)
+        await asyncio.to_thread(teller_.wake)
+        await asyncio.wait_for(looked.wait(), 5)
+    finally:
+        asyncio.get_running_loop().set_debug(False)
+        await teller_.stop()
+    assert len(looks) == 2
+
+
+async def test_struck_in_the_very_turn_that_has_read_of_it(talk, here, turn, clock, teller):  # noqa: F811
+    """The line has gone out with his words, and these are read: nothing above them can be changed, and nothing has to be."""
+    engine, owner, wakes = talk
+    row, ref = await _one(talk, here, turn)
+    change(owner, here, row, n=0, hurry="urgent")
+    async with turn(here) as vibe:  # noqa: F811
+        assert await lines(engine, wakes[-1]) == [f"The user marked the to-do {ref} as urgent."]
+        assert await vibe("send", "--done", ref, words="Settled.") == f'Struck: {ref}, "choose A or B".'
+    clock(600)
+    since = len(wakes)
+    assert await teller() is None and len(wakes) == since
+
+
+async def test_an_emoji_and_a_strike_are_told_in_an_input_each(talk, here, turn, clock, teller):  # noqa: F811
+    """An earlier version that takes the emoji back while the input waits knows nothing of the other half."""
+    engine, owner, wakes = talk
+    row, ref = await _one(talk, here, turn)
+    since = len(wakes)
+    assert owner("PUT", f"/api/sessions/{here}/messages/{row['id']}/reaction", payload={"emoji": "👍"}).status_code == 200
+    change(owner, here, row, n=0, waits=False)
+    clock(6)
+    await teller()
+    told = [await lines(engine, wake) for wake in wakes[since:]]
+    assert sorted(len(each) for each in told) == [1, 1] and [f'The user struck your to-do {ref}: "choose A or B".'] in told
+
+
+async def test_a_chat_that_is_only_called_like_a_partner_has_no_list(talk, vibe, monkeypatch):  # noqa: F811
+    from core.speech import RoomRefused, speak
+    from storage.background import run_update_event_transaction
+
+    monkeypatch.setattr("core.speech.is_bot_session", lambda *_: False)
+    engine, owner, wakes = talk
+    _say(owner, PERSON, "Well?", "well")
+    tid = await begin(engine, wakes[-1], "turn_named")
+    block = ToolCallBlock("named", "bash", {"command": "true"})
+    entry = await SQLiteTranscriptStore(engine).append_response(PERSON, assistant("", calls=(block,)), final=False, turn_id=tid)
+    call = CallInstance(PERSON, entry.row_id, entry.context_seq, block.id)
+    with shell_call({}, tid, call), run_update_event_transaction(engine) as conn, pytest.raises(RoomRefused, match="todo_elsewhere"):
+        speak(conn, call, "main", None, "A or B?", "k" * 32, todo={"line": "choose", "hurry": None})
+
+
+async def test_what_another_person_undoes_leaves_its_neighbour_to_who_did_it(talk, turn, clock, teller):  # noqa: F811
+    """Two strikes of one person wait in one input. Another one undoes the first: the second is still told, in the name and with the rights of who did it."""
+    from core import todos
+    from storage.background import run_update_event_transaction
+    from storage.rooms import place
+
+    engine, owner, wakes = talk
+    first, _ = await _one(talk, PERSON, turn)
+    second, ref = await _one(talk, PERSON, turn)
+    for row in (first, second):
+        change(owner, PERSON, row, n=0, waits=False)
+    clock(6)
+    await teller()
+    assert len(await lines(engine, wakes[-1])) == 2
+    with run_update_event_transaction(engine) as conn:
+        before = todos.state(message_todos.of(conn, first["id"], 0), 0)
+        mine = todo_telling.held(conn, second["id"], "todo:0")["speaker"]
+        assert message_todos.put(conn, PERSON, first["id"], 0, by="remote:mara")
+        todos.changed(conn, place(conn, PERSON), PERSON, first["id"], 0, before, "remote:mara", {**mine, "author_id": "mara"})
+        [(*_, left)] = todo_telling.owed(conn)
+        assert left["owed"]["speaker"] == mine and mine["author_id"] != "mara"
+    clock(12)
+    await teller()
+    assert await lines(engine, wakes[-1]) == [f'The user struck your to-do {ref}: "choose A or B".']
+
+
+async def test_a_session_whose_words_are_not_its_own_strikes_nothing(talk, turn, monkeypatch):  # noqa: F811
+    engine, owner, _ = talk
+    row, ref = await _one(talk, PERSON, turn)
+    async with turn(PERSON) as vibe:  # noqa: F811
+        with monkeypatch.context() as other:
+            other.setattr("core.handlers.room_revisions.revisions.author_session", lambda *_: None)
+            assert (await vibe("send", "--done", ref, words="Settled.")).startswith("Not struck: ")
+    assert todo(engine, row)["state"] == "waits"
+
+
+async def test_put_back_and_made_urgent_in_one_go_still_wakes(talk, here, turn, clock, teller):  # noqa: F811
+    """It believes that its to-do was struck. How much of a hurry it has now does not make that wait for his next words."""
+    engine, owner, wakes = talk
+    row, ref = await _one(talk, here, turn)
+    change(owner, here, row, n=0, waits=False)
+    clock(6)
+    await teller()
+    assert end(engine, await begin(engine, wakes[-1], "turn_struck"))
+    since = len(wakes)
+    change(owner, here, row, n=0, waits=True)
+    change(owner, here, row, n=0, hurry="urgent")
+    clock(6)
+    await teller()
+    assert len(wakes) == since + 1 and await lines(engine, wakes[-1]) == [f"The user put your to-do {ref} back on their list (urgent)."]
+
+
+async def test_once_it_has_read_that_it_stands_again_a_hurry_wakes_nobody(talk, here, turn, clock, teller):  # noqa: F811
+    """It has read so above his words, and the teller has not looked since: what it believes is what it has read."""
+    engine, owner, wakes = talk
+    row, ref = await _one(talk, here, turn)
+    change(owner, here, row, n=0, waits=False)
+    clock(6)
+    await teller()
+    assert end(engine, await begin(engine, wakes[-1], "turn_struck"))
+    change(owner, here, row, n=0, waits=True)
+    _say(owner, here, "By the way", "way")
+    assert await lines(engine, wakes[-1]) == [f"The user put your to-do {ref} back on their list."]
+    assert end(engine, await begin(engine, wakes[-1], "turn_way"))
+    since = len(wakes)
+    change(owner, here, row, n=0, hurry="urgent")
+    clock(600)
+    assert await teller() is None and len(wakes) == since
+    _say(owner, here, "And this", "this")
+    assert await lines(engine, wakes[-1]) == [f"The user marked the to-do {ref} as urgent."]

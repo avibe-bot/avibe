@@ -7,6 +7,7 @@ import logging
 import re
 import unicodedata
 
+from core import topic_ending
 from core.caller_context import caller_context_from_env
 from core.citations import without_citation_markers
 from core.message_output import DEFAULT_RESULT_MAX_CHARS
@@ -118,6 +119,8 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
             return _refused('im_not_editable')
     if saved:
         return {**json.loads(saved), 'changed': False, 'replayed': True}
+    if topic_ending.stays(conn, sid, mid, withdrawn=bool(display.get('withdrawn'))):
+        return _refused('holds_a_card', ref=ref)
     cut = latest(conn, [(sid, None)])
     number = revisions.visible_revision(target, cut)
     head = revisions.standing(conn, sid, mid, generation, cut.event_id if cut else None, number)
