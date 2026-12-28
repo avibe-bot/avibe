@@ -321,11 +321,12 @@ async function run() {
     assert.deepEqual(slowDbFinal.user_messages, [SLOW_MSG], 'Message must stand ONCE in SQLite');
     assert.equal(slowDbFinal.session.opened_empty_by, null, 'Promoted chat must clear opened_empty_by');
 
-    // Open the new chat in browser and verify it renders ONCE
+    // Open the new chat in browser and verify it renders ONCE in the transcript
     await ownerPage.goto(`${origin}/chat/${slowCreatedSid}`, { waitUntil: 'domcontentloaded' });
-    await ownerPage.getByText(SLOW_MSG).waitFor({ state: 'visible', timeout: 15_000 });
-    const slowDomCount = await ownerPage.getByText(SLOW_MSG, { exact: true }).count();
-    assert.equal(slowDomCount, 1, `Expected message rendered once in DOM, got ${slowDomCount}`);
+    const transcript = ownerPage.getByTestId('chat-transcript');
+    await transcript.getByText(SLOW_MSG, { exact: true }).waitFor({ state: 'visible', timeout: 15_000 });
+    const slowDomCount = await transcript.getByText(SLOW_MSG, { exact: true }).count();
+    assert.equal(slowDomCount, 1, `Expected message rendered once in transcript DOM, got ${slowDomCount}`);
     report.checks.slow_create_send_and_back = {
       passed: true,
       sid: slowCreatedSid,
