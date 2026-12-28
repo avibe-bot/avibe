@@ -1299,7 +1299,7 @@ MSG_END
 ### `vibe topic`
 
 A Bot's topics with the user: rooms with a title and their own messages. Needs
-the running service, and topics turned on. A Bot opens and changes its own topics
+the running service. A Bot opens and changes its own topics
 and reads those of the user's other Bots. A Turn that runs for somebody who may
 only read this Avibe is refused.
 

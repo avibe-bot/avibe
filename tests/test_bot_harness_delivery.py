@@ -86,7 +86,11 @@ async def test_the_words_of_an_old_command_arrive_and_say_that_it_is_old(home, c
     else:
         request = controller.session_turns._steer.await_args.args[1]
         line = request.input_metadata.render(request.text, SimpleNamespace(include_time_info=False)).splitlines()[0]
-        origin = f"message from sender/{payload['run']['number']}" if sender else f"message {payload['run']['number']} from the CLI"
+        origin = (
+            f"message from sender/{payload['run']['number']}"
+            if sender
+            else f"message {payload['run']['number']} from the CLI. It has no address, so it cannot be answered."
+        )
         owed = f", {words}" if sender or "--no-reply" in flags else ""  # A script has no address to write back to.
         assert line == f"[Harness: {origin}, sent with an old command, gone from 3.2.17: vibe send {address}{owed}]"
     store.sqlite_backend.close()

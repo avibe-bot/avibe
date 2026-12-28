@@ -1245,12 +1245,12 @@ def test_sessions_patch_on_archived_session_is_409(monkeypatch, tmp_path):
     blocked = client.patch(f"/api/sessions/{sid}", json={"title": "Nope"}, headers=csrf_headers(client))
     assert blocked.status_code == 409
     body = blocked.get_json()
-    # Sourced from the i18n bundle, NOT a literal in the route. Resolving the key
-    # here (rather than pinning the English sentence) is what makes a hardcoded
-    # regression fail: an inlined string would no longer equal the bundle value.
-    expected_message = i18n_t(SESSION_ARCHIVED_I18N_KEY, "en")
-    assert expected_message != SESSION_ARCHIVED_I18N_KEY  # the key really resolves
-    assert body["message"] == expected_message == session_archived_message("en")
+    # Sourced from the i18n bundle, NOT a literal in the route. With Topics always on,
+    # the Web server resolves the ``topicList.*`` override from the bundle.
+    expected_message = i18n_t(f"topicList.{SESSION_ARCHIVED_I18N_KEY}", "en")
+    assert expected_message != f"topicList.{SESSION_ARCHIVED_I18N_KEY}"  # the key really resolves
+    assert body["message"] == expected_message
+    assert session_archived_message("en") == i18n_t(SESSION_ARCHIVED_I18N_KEY, "en")
     # ...and the pre-fix literal is gone for good.
     assert body["message"] != "session is archived"
     # What the Web UI parser consumes: a nested object carrying the machine code.
@@ -1275,11 +1275,12 @@ def test_sessions_patch_archived_message_follows_configured_language(monkeypatch
     would break.
     """
     from config import paths
-    from core.services.sessions import session_archived_message
+    from core.services.sessions import SESSION_ARCHIVED_I18N_KEY
     from core.services.settings import default_config
     from storage.db import create_sqlite_engine
     from storage.projects_service import create_project
     from storage.workbench_sessions_service import archive_session, create_session
+    from vibe.i18n import t as i18n_t
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     ensure_sqlite_state()
@@ -1299,8 +1300,8 @@ def test_sessions_patch_archived_message_follows_configured_language(monkeypatch
     blocked = client.patch(f"/api/sessions/{sid}", json={"title": "Nope"}, headers=csrf_headers(client))
     assert blocked.status_code == 409
     body = blocked.get_json()
-    assert body["message"] == session_archived_message("zh")
-    assert body["message"] != session_archived_message("en")
+    assert body["message"] == i18n_t(f"topicList.{SESSION_ARCHIVED_I18N_KEY}", "zh")
+    assert body["message"] != i18n_t(f"topicList.{SESSION_ARCHIVED_I18N_KEY}", "en")
     assert body["error"]["message"] == body["message"]
 
 
@@ -4673,9 +4674,9 @@ def test_sessions_create_names_a_project_that_is_archived_or_gone(monkeypatch, t
     assert refused.status_code == 409
     assert refused.get_json()["error"] == {
         "code": "project_archived",
-        "message": "This project was archived, so no new session can start in it.",
+        "message": "This project was archived, so no new topic can start in it.",
     }
-    assert create(archived["id"], "zh").get_json()["error"]["message"] == "这个项目已归档，无法在其中新建会话。"
+    assert create(archived["id"], "zh").get_json()["error"]["message"] == "这个项目已归档，无法在其中新建话题。"
 
     missing = create("proj_000000000000")
     assert missing.status_code == 404

@@ -17,26 +17,16 @@ from storage.db import get_cached_sqlite_engine
 from tests.test_member_management_parity import management_http  # noqa: F401
 
 
-def test_only_owner_changes_the_instance_flag(management_http, monkeypatch):
-    from vibe.sse_broker import broker
-
+def test_topic_list_toggle_route_is_retired_and_always_on(management_http):
     path = "/api/settings/experimental/topic-list"
-    changes = []
-    monkeypatch.setattr(broker, "publish", lambda kind, data: changes.append((kind, data)))
-    for role in ("viewer",):
+    for role in ("viewer", "member", "owner"):
         client = management_http(role)
+        allowed = (403, 404) if role == "viewer" else (404,)
         for verb in ("GET", "PUT"):
-            assert client(verb, path, payload={"enabled": True}).status_code == 403
-    member = management_http("member")
-    assert member("GET", path).get_json() == {"enabled": False}
-    owner = management_http("owner")
-    assert "topic_list" not in owner("GET", "/api/session").get_json()
-    assert owner("GET", path).get_json() == {"enabled": False}
-    assert member("PUT", path, payload={"enabled": 1}).status_code == 400
-    assert not changes
-    assert member("PUT", path, payload={"enabled": True}).get_json() == {"enabled": True}
-    assert changes == [("experiments.changed", {"topic_list": True})]
-    assert management_http("viewer")("GET", "/api/session").get_json()["topic_list"] is True
+            assert client(verb, path, payload={"enabled": False}).status_code in allowed
+        assert client("GET", "/api/session").get_json()["topic_list"] is True
+    with pytest.raises(topic_list_setting.InvalidSetting, match="retired"):
+        topic_list_setting.apply(get_cached_sqlite_engine(), {"enabled": False})
 
 
 def test_root_chat_requires_explicit_null_and_root_access(management_http, tmp_path):
@@ -44,9 +34,7 @@ def test_root_chat_requires_explicit_null_and_root_access(management_http, tmp_p
     url = '/api/sessions'
     missing = owner('POST', url, payload={})
     assert missing.status_code == 400 and missing.get_json() == {'error': 'project_id is required'}
-    assert owner('POST', url, payload={'project_id': None}).content == missing.content
     with get_cached_sqlite_engine().begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
         project = _create(conn, tmp_path / 'restricted')
     for payload in ({}, {'project_id': ''}, {'project_id': ' '}):
         response = owner('POST', url, payload=payload)
@@ -114,51 +102,9 @@ def test_root_chat_create_and_dispatch_without_project(management_http, tmp_path
     assert first.context.platform_specific['agent_run_target']['project_base'] is None
     with engine.begin() as conn:
         _answer(conn, sid, 'uniquereply')
-    for enabled in (False, True):
-        topic_list_setting.apply(engine, {'enabled': enabled})
-        assert client('GET', f'/api/sessions/{sid}').get_json()['project_id'] is None
-        assert sid in {r['session_id'] for r in client('GET', '/api/inbox').get_json()['sessions']}
-        assert sid in {r['session_id'] for r in client('GET', '/api/search/messages?q=uniquereply').get_json()['sessions']}
-
-
-def test_unscoped_page_keeps_root_access_pins_and_inbox_counts_when_disabled(management_http, tmp_path):
-    owner, member, viewer = (management_http(role) for role in ("owner", "member", "viewer"))
-    url = "/api/sessions?unscoped=1"
-    empty = {"sessions": [], "next_before_id": None}
-    engine = get_cached_sqlite_engine()
-    with engine.begin() as conn:
-        project = _create(conn, tmp_path / "placed")
-        placed = _chat(conn, project)
-        pinned, latest, lower_id, higher_id = sorted(_chat(conn) for _ in range(4))
-        _answer(conn, pinned, "one")
-        _answer(conn, pinned, "two")
-        _answer(conn, latest, "already read", read_at="2026-03-02")
-        c = agent_sessions.c
-        conn.execute(agent_sessions.update().where(c.id == pinned).values(pinned=1, last_active_at="2026-01-01"))
-        conn.execute(agent_sessions.update().where(c.id == latest).values(last_active_at="2026-03-01"))
-        conn.execute(agent_sessions.update().where(c.id.in_([lower_id, higher_id])).values(
-            last_active_at=None, created_at="2026-02-01"))
-        topic_list_setting.update_settings(conn, {"enabled": True})
-    assert member("GET", url).get_json() == empty
-    frame = member("GET", "/api/topic-list").get_json()
-    expected = [pinned, latest, higher_id, lower_id]
-    assert {row["id"] for row in frame["root"]["rows"]} == set(expected)
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": False})
-    assert viewer("GET", url).get_json() == empty
-    assert owner("GET", f"{url}&project_id={project['id']}").get_json() == empty
-    assert placed in {s["id"] for s in owner("GET", "/api/sessions").get_json()["sessions"]}
-    inbox = member("GET", "/api/inbox").get_json()["unread_by_session"]
-    assert inbox[pinned] == 2 and inbox.get(latest, 0) == 0
-    cursor = ""
-    for sid in expected:
-        page = member("GET", f"{url}&limit=1&before_id={cursor}").get_json()
-        row, = page["sessions"]
-        assert row["id"] == sid and row["unread"] == inbox.get(sid, 0)
-        cursor = page["next_before_id"]
-        assert cursor == sid
-    assert member("GET", f"{url}&before_id={cursor}").get_json() == empty
-    assert [s["id"] for s in owner("GET", url).get_json()["sessions"]] == expected
+    assert client('GET', f'/api/sessions/{sid}').get_json()['project_id'] is None
+    assert sid in {r['session_id'] for r in client('GET', '/api/inbox').get_json()['sessions']}
+    assert sid in {r['session_id'] for r in client('GET', '/api/search/messages?q=uniquereply').get_json()['sessions']}
 
 
 def test_root_chat_uses_non_temp_default(monkeypatch):
@@ -171,9 +117,7 @@ def test_root_chat_uses_non_temp_default(monkeypatch):
 def test_first_frame_and_its_continuations(management_http, tmp_path):
     owner = management_http("owner")
     url = "/api/topic-list"
-    assert owner("GET", url).status_code == 409
     with get_cached_sqlite_engine().begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True})
         project = projects_service.create_project(conn, str(tmp_path))
         pid = project["id"]
         scope = project["scope_id"]
@@ -226,38 +170,6 @@ def test_everyone_who_can_move_a_topic_to_root_can_still_read_it(management_http
     assert client("GET", path).get_json()["row"] == moved
     assert client("GET", "/api/topic-list").get_json()["root"]["rows"] == [moved]
     assert client("GET", "/api/topic-list/page?place=root").get_json()["rows"] == [moved]
-
-
-def test_uncertain_pairing_cannot_commit_or_announce_a_return(management_http, tmp_path, monkeypatch):
-    from vibe import network_position
-    from vibe.sse_broker import broker
-
-    client = management_http("owner")
-    path = "/api/settings/experimental/topic-list"
-    assert client("PUT", path, payload={"enabled": True}).status_code == 200
-    with get_cached_sqlite_engine().begin() as conn:
-        sid = _chat(conn, _create(conn, tmp_path / "placed"))
-        sessions.update_session(conn, sid, scope_id=None)
-    changes = []
-    monkeypatch.setattr(broker, "publish", lambda kind, data: changes.append(kind))
-    monkeypatch.setattr(network_position, "position_snapshot", lambda: (None, BindingState.UNAVAILABLE))
-    refusal = client("PUT", path, payload={"enabled": False})
-    assert (refusal.status_code, refusal.get_json()) == (503, {"code": "unavailable"})
-    assert client("GET", path).get_json() == {"enabled": True}
-    assert client("GET", "/api/topic-list").get_json()["root"]["rows"][0]["id"] == sid
-    assert "experiments.changed" not in changes
-
-
-def test_disabled_rejects_new_reads_and_move_but_keeps_the_scope_edit(management_http, tmp_path):
-    owner = management_http("owner")
-    with get_cached_sqlite_engine().begin() as conn:
-        sid = _chat(conn, _create(conn, tmp_path / "old"))
-    url = f"/api/sessions/{sid}"
-    for response in (owner("GET", "/api/topic-list/page?place=root"), owner("GET", f"/api/topic-list/row/{sid}"),
-                     owner("PATCH", url, payload={"project_id": None})):
-        assert (response.status_code, response.get_json()["code"]) == (409, "topic_list_disabled")
-    legacy = owner("PATCH", url, payload={"scope_id": None})
-    assert legacy.status_code == 200 and legacy.get_json()["scope_id"] is None
 
 
 def test_viewer_has_no_root_rows_pages_or_unread_map_entries(management_http):
@@ -319,11 +231,6 @@ def test_omitted_chats_are_not_addressable_or_movable(isolated_state):
         standalone = _chat(conn)
         with pytest.raises(topic_list.ListError, match="project_archived"):
             topic_list.move(conn, owner, standalone, {"project_id": project["id"]}, None)
-        topic_list_setting.update_settings(conn, {"enabled": False})
-        topic = _chat(conn)
-        conn.execute(agent_sessions.update().where(agent_sessions.c.id == topic).values(visibility="topic"))
-        page = sessions.list_sessions(conn, unscoped=True, status="all", authorization_context=owner)
-        assert [row["id"] for row in page["sessions"]] == [standalone]
 
 
 def _create(conn, folder):
@@ -407,17 +314,12 @@ def test_page_key_survives_moves_and_the_last_page_does_not_recount_earlier_unre
             topic_list.snapshot(conn, owner, place=b["id"], cursor=page["next"])
 
 
-def test_first_delivery_after_failed_subscribe_primes_the_flag_once(isolated_state, monkeypatch):
+def test_subscribe_primes_empty_topic_and_events_stay_enabled(isolated_state):
     db = get_cached_sqlite_engine()
     with db.begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True})
         sid = _chat(conn)
-    with monkeypatch.context() as m:
-        def unavailable(conn):
-            raise RuntimeError("busy")
-        m.setattr(topic_list_setting, "enabled", unavailable)
-        with pytest.raises(RuntimeError, match="busy"):
-            topic_list_setting.subscribe(db)
+    assert topic_list_setting.events_enabled(db) is True
+    topic_list_setting.subscribe(db)
     data = _event("session.activity", {"session_id": sid, "event": "user_message"})
     assert data["project_id"] is None and data["sorted_at"]
     with event_counter(db) as queries:
@@ -473,11 +375,6 @@ def test_only_current_result_and_only_list_chats_gain_live_fields(isolated_state
         conn.execute(messages.update().where(messages.c.id == withdrawn).values(delivered_at="2099-01-01"))
     data = {"session_id": chat, "preview_text": "old", "summary": {"text": "old"}}
     topic_list_setting.subscribe(db)
-    with event_counter(db) as reads:
-        assert _event("inbox.session.updated", data) == data
-        assert _event("session.activity", {**data, "event": "agent_activity"}) == {**data, "event": "agent_activity"}
-    assert not reads
-    topic_list_setting.apply(db, {"enabled": True})
     with db.connect() as conn:
         row = topic_list.read_row(conn, owner, chat)["row"]
         for sid in (hidden, "absent"):
@@ -544,129 +441,240 @@ def test_moved_discloses_only_the_recipients_side(isolated_state):
         assert _event("session.activity", dict(moved, project_id=None), context)["project_id"] is None
 
 
-def test_switch_round_trip_respects_manual_moves_and_keeps_work_running(isolated_state):
+def test_ensure_migrated_restores_returned_root_chats_and_is_idempotent(isolated_state):
+    """Step 1a startup migration: upgrades legacy homes (including previously toggled-off ones with
+    returned root chats), skips manually-moved and archived-project chats, preserves running work
+    and anchors, stamps rollback-safe state_meta JSON, and is a no-op on repeat calls."""
+    from concurrent.futures import ThreadPoolExecutor
+
     db = get_cached_sqlite_engine()
-    binding = (None, BindingState.UNBOUND)
     with db.begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True}, binding=binding)
-        old, other = [_create(conn, isolated_state / name) for name in ("old", "other")]
-        running, manual = _chat(conn, old), _chat(conn, old)
+        old, other, closed = [_create(conn, isolated_state / name) for name in ("old", "other", "closed")]
+        restored, manual, archived_proj = _chat(conn, old), _chat(conn, other), _chat(conn, closed)
         conn.execute(agent_sessions.update().values(agent_status="running", native_session_id="native"))
-        for sid in (running, manual):
-            sessions.update_session(conn, sid, scope_id=None)
-        topic_list_setting.update_settings(conn, {"enabled": False}, binding=binding)
-        assert sessions.get_session(conn, running)["project_id"] == old["id"]
-    db.dispose()
-    with db.begin() as conn:
-        sessions.update_session(conn, manual, scope_id=other["scope_id"])
-        topic_list_setting.update_settings(conn, {"enabled": True}, binding=binding)
-        assert sessions.get_session(conn, manual)["project_id"] == other["id"]
-        row = sessions.get_session(conn, running)
+        # Simulate a legacy home whose Topics switch was toggled off in an older version:
+        # `restored` and `archived_proj` still live in the project they were returned to,
+        # while `manual` was subsequently moved by the user to `other`.
+        for sid, returned_pid in ((restored, old["id"]), (manual, old["id"]), (archived_proj, closed["id"])):
+            meta = {"topic_root": {"id": sid, "project_id": returned_pid, "returned": True}}
+            conn.execute(agent_sessions.update().where(agent_sessions.c.id == sid).values(metadata_json=json.dumps(meta)))
+        projects_service.archive_project(conn, closed["id"])
+        conn.exec_driver_sql(
+            "INSERT OR REPLACE INTO state_meta(key, value_json, updated_at) VALUES (?, ?, '2026-01-01')",
+            (topic_list_setting.KEY, json.dumps({"enabled": False, "returned": [restored, manual, archived_proj], "future": 7})),
+        )
+
+    # Concurrent startup calls (controller + ui_server) safely run once and agree.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futs = [pool.submit(topic_list_setting.ensure_migrated, db) for _ in range(2)]
+        for fut in futs:
+            fut.result()
+
+    with db.connect() as conn:
+        state = topic_list_setting.settings(conn)
+        assert state["enabled"] is True
+        assert state["migrated_always_on"] is True
+        assert state["future"] == 7
+        assert state["generation"] and state["since"]
+        row = sessions.get_session(conn, restored)
         assert (row["project_id"], row["session_anchor"], row["native_session_id"], row["agent_status"]) == (
-            None, running, "native", "running")
-        events = conn.execute(select(agent_events).where(agent_events.c.session_id == running)).mappings().all()
-        assert sorted(ev["source"] for ev in events) == ["person", "switch", "switch"]
-        assert all(ev["visibility"] == "audit" and ev["event_type"] == "topic_moved" and ev["context_seq"] is None
-                   for ev in events)
+            None, restored, "native", "running"
+        )
+        assert sessions.get_session(conn, manual)["project_id"] == other["id"]
+        assert sessions.get_session(conn, archived_proj)["project_id"] == closed["id"]
+        events = conn.execute(select(agent_events).where(agent_events.c.session_id == restored)).mappings().all()
+        assert [ev["source"] for ev in events] == ["switch"]
+
+    # Second call sees migrated_always_on=True and performs zero writes.
+    with event_counter(db) as queries:
+        topic_list_setting.ensure_migrated(db)
+    assert all(not sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")) for sql, _ in queries)
+    with db.connect() as conn:
+        assert topic_list_setting.settings(conn)["generation"] == state["generation"]
 
 
-def test_repeated_off_remembers_its_return_but_never_relocates_a_fork(isolated_state):
-    from core.services.session_fork import reserve_forked_session
+def test_ensure_migrated_preserves_initial_generation_for_already_enabled_home(isolated_state):
+    """Deputy #18932 point 1: an existing home with ``{"enabled": true}`` (no ``generation``, no ``since``)
+    must keep generation ``"initial"`` and ``since`` unset across ``ensure_migrated`` so pre-existing
+    live revision heads remain editable and withdrawable."""
+    from storage import message_revisions
 
     db = get_cached_sqlite_engine()
-    binding = (None, BindingState.UNBOUND)
     with db.begin() as conn:
-        project = _create(conn, isolated_state / "old")
-        topic_list_setting.update_settings(conn, {"enabled": True}, binding=binding)
-        sid = _chat(conn, project)
-        conn.execute(agent_sessions.update().where(agent_sessions.c.id == sid).values(native_session_id="native"))
-        sessions.update_session(conn, sid, scope_id=None)
-    root_fork = reserve_forked_session(source_session_id=sid).session_id
-    with db.begin() as conn:
-        for _ in range(2):
-            topic_list_setting.update_settings(conn, {"enabled": False}, binding=binding)
-            assert sessions.get_session(conn, sid)["project_id"] == project["id"]
-            assert sessions.get_session(conn, root_fork)["project_id"] is None
-    placed_fork = reserve_forked_session(source_session_id=sid).session_id
-    with db.begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True}, binding=binding)
-        assert sessions.get_session(conn, sid)["project_id"] is None
-        assert sessions.get_session(conn, root_fork)["project_id"] is None
-        assert sessions.get_session(conn, placed_fork)["project_id"] == project["id"]
+        conn.exec_driver_sql(
+            "INSERT OR REPLACE INTO state_meta(key, value_json, updated_at) VALUES (?, ?, '2026-01-01')",
+            (topic_list_setting.KEY, json.dumps({"enabled": True})),
+        )
+        assert message_revisions.writer_generation(conn) == "initial"
+        assert "since" not in topic_list_setting.settings(conn)
+
+    topic_list_setting.ensure_migrated(db)
+
+    with db.connect() as conn:
+        state = topic_list_setting.settings(conn)
+        assert state == {"enabled": True, "migrated_always_on": True}
+        assert message_revisions.writer_generation(conn) == "initial"
+        assert "generation" not in state and "since" not in state
 
 
-@pytest.mark.parametrize("second_at_root", [False, True], ids=["occupied-project", "two-returning"])
-def test_off_skips_only_the_conflicting_return(isolated_state, second_at_root):
+def test_explicitly_disabled_generation_stays_inactive_until_migration_commits(isolated_state, monkeypatch):
+    """Explicitly disabled topic-list rows (including rc35 toggle-off retaining migrated_always_on:true
+    and an old generation) must return None from web_generation/writer_generation while startup
+    migration is deferred, then rotate to a fresh generation once ensure_migrated commits."""
+    from storage import message_revisions
+
     db = get_cached_sqlite_engine()
-    binding = (None, BindingState.UNBOUND)
-    with db.begin() as conn:
-        project = _create(conn, isolated_state / "old")
-        topic_list_setting.update_settings(conn, {"enabled": True}, binding=binding)
-        ordinary = _chat(conn, project)
-        sessions.update_session(conn, ordinary, scope_id=None)
-        pair = []
-        for moves in (True, second_at_root):
-            sid = _chat(conn, project)
-            pair.append(sid)
-            conn.execute(agent_sessions.update().where(agent_sessions.c.id == sid).values(session_anchor="legacy"))
-            if moves:
-                sessions.update_session(conn, sid, scope_id=None)
-    with db.begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": False}, binding=binding)
-    with db.begin() as conn:
-        assert not topic_list_setting.enabled(conn)
-        placed = {sid for sid in pair if sessions.get_session(conn, sid)["project_id"] == project["id"]}
-        assert len(placed) == 1
-        if not second_at_root:
-            assert placed == {pair[1]}
-        assert sessions.get_session(conn, ordinary)["project_id"] == project["id"]
-        audit = conn.scalars(select(agent_events.c.session_id).where(agent_events.c.source == "switch")).all()
-        assert set(audit) == ({ordinary} | (placed if second_at_root else set()))
-        topic_list_setting.update_settings(conn, {"enabled": True}, binding=binding)
-        assert sessions.get_session(conn, ordinary)["project_id"] is None
-        assert sessions.get_session(conn, pair[0])["project_id"] is None
-        assert sessions.get_session(conn, pair[1])["project_id"] == (None if second_at_root else project["id"])
+    for raw_state in (
+        {"enabled": False},
+        {"enabled": False, "generation": "g1"},
+        {"enabled": False, "migrated_always_on": True, "generation": "g1"},
+    ):
+        raw_json = json.dumps(raw_state)
+        assert message_revisions.web_generation(raw_json) is None
+        with db.begin() as conn:
+            conn.exec_driver_sql(
+                "INSERT OR REPLACE INTO state_meta(key, value_json, updated_at) VALUES (?, ?, '2026-01-01')",
+                (topic_list_setting.KEY, raw_json),
+            )
+            assert message_revisions.writer_generation(conn) is None
+
+    # Simulate a deferred/failed startup migration on the rc35 toggled-off shape (migrated_always_on:true + enabled:false).
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("sqlite busy during startup")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(topic_list_setting, "_migrate_always_on_in_tx", _boom)
+        with pytest.raises(RuntimeError, match="sqlite busy"):
+            topic_list_setting.ensure_migrated(db)
+
+    with db.connect() as conn:
+        assert message_revisions.writer_generation(conn) is None
+        assert message_revisions.web_generation(json.dumps(topic_list_setting.settings(conn))) is None
+
+    # Once ensure_migrated retries and commits, generation rotates cleanly and cannot revive 'g1' or 'initial'.
+    topic_list_setting.ensure_migrated(db)
+    with db.connect() as conn:
+        state = topic_list_setting.settings(conn)
+        assert state["enabled"] is True and state["migrated_always_on"] is True
+        gen = message_revisions.writer_generation(conn)
+        assert isinstance(gen, str) and gen not in {"", "initial", "g1"}
+        assert message_revisions.web_generation(json.dumps(state)) == gen
+        assert state.get("since")
 
 
-def test_on_does_not_resurrect_a_topic_archived_with_its_project(isolated_state):
-    binding = (None, BindingState.UNBOUND)
-    with get_cached_sqlite_engine().begin() as conn:
-        project = _create(conn, isolated_state / "old")
-        topic_list_setting.update_settings(conn, {"enabled": True}, binding=binding)
-        sid = _chat(conn, project)
-        sessions.update_session(conn, sid, scope_id=None)
-        topic_list_setting.update_settings(conn, {"enabled": False}, binding=binding)
-        projects_service.archive_project(conn, project["id"])
-        topic_list_setting.update_settings(conn, {"enabled": True}, binding=binding)
-        assert sessions.get_session(conn, sid)["project_id"] == project["id"]
-        assert not topic_list.snapshot(conn, instance_owner_context())["root"]["rows"]
+def test_chat_visibility_role_and_sql_single_rule_parity(isolated_state):
+    """ONE visibility rule (`chat_visibility_role` & `chat_visibility_sql`) governs Owner, 管理者,
+    and 查看者 across ordinary chats, root chats, partner topics, partner main chats, archived chats,
+    restricted/archived projects, and private empty chats."""
+    from core.bots import BotService
+    from storage import empty_topic
 
-
-def test_unsafe_returns_stay_at_root_and_a_failed_commit_changes_nothing(isolated_state, monkeypatch):
     db = get_cached_sqlite_engine()
-    cloud = SimpleNamespace(instance_kind="personal", instance_id="paired")
-    binding = (SimpleNamespace(remote_access=SimpleNamespace(vibe_cloud=cloud)), BindingState.BOUND)
+    with BotService() as bots:
+        partner_bot = bots.ensure_main_bot()
+        partner_main_id = partner_bot.session_id
+        partner_agent_id = partner_bot.agent.id
+
     with db.begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True}, binding=binding)
-        a, b, c, d = [_create(conn, isolated_state / name) for name in "abcd"]
-        ids = [_chat(conn, p) for p in (a, b, c, d)]
-        for sid in ids:
-            sessions.update_session(conn, sid, scope_id=None)
-        projects_service.archive_project(conn, a["id"])
-        _restrict(conn, b, ["someone"])
-        conn.execute(scopes.delete().where(scopes.c.id == c["scope_id"]))
-    with monkeypatch.context() as m:
-        def crash(*args):
-            raise RuntimeError("restart before commit")
-        m.setattr(topic_list_setting, "record_move", crash)
-        with pytest.raises(RuntimeError, match="restart before commit"), db.begin() as conn:
-            topic_list_setting.update_settings(conn, {"enabled": False}, binding=binding)
-    db.dispose()
-    with db.begin() as conn:
-        assert topic_list_setting.enabled(conn)
-        assert all(sessions.get_session(conn, sid)["project_id"] is None for sid in ids)
-        topic_list_setting.update_settings(conn, {"enabled": False}, binding=binding)
-        assert [sessions.get_session(conn, sid)["project_id"] for sid in ids] == [None, None, None, d["id"]]
+        open_proj = _create(conn, isolated_state / "open")
+        restricted_proj = _create(conn, isolated_state / "restricted")
+        archived_proj = _create(conn, isolated_state / "archived")
+        _restrict(conn, restricted_proj, ["alice"])
+
+        ordinary_open = _chat(conn, open_proj)
+        ordinary_restricted = _chat(conn, restricted_proj)
+        ordinary_archived_proj = _chat(conn, archived_proj)
+        root_ordinary = _chat(conn)
+        archived_ordinary_open = _chat(conn, open_proj)
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == archived_ordinary_open).values(status="archived"))
+
+        topic_open = sessions.create_partner_topic(conn, agent_id=partner_agent_id, title="Open topic", project_id=open_proj["id"], opened_from=None)
+        topic_restricted = sessions.create_partner_topic(conn, agent_id=partner_agent_id, title="Restricted topic", project_id=restricted_proj["id"], opened_from=None)
+        topic_root = sessions.create_partner_topic(conn, agent_id=partner_agent_id, title="Root topic", project_id=None, opened_from=None)
+        topic_archived_open = sessions.create_partner_topic(conn, agent_id=partner_agent_id, title="Archived open topic", project_id=open_proj["id"], opened_from=None)
+        sessions.set_partner_topic_archived(conn, topic_archived_open, True, authorization_context=instance_owner_context())
+        bg_chat = _chat(conn, open_proj, visibility="background")
+
+        member_ctx = AuthorizationContext(instance_role="member", subject="member@example.org", instance_id="inst", is_remote=True, instance_access_source="email")
+        private_empty = sessions.create_session(conn, scope_id=open_proj["scope_id"], agent_backend="codex")["id"]
+        priv_meta = empty_topic.stamp_opened_empty({}, member_ctx)
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == private_empty).values(metadata_json=json.dumps(priv_meta)))
+
+        projects_service.archive_project(conn, archived_proj["id"])
+
+    owner_ctx = instance_owner_context()
+    viewer_alice = AuthorizationContext(instance_role="viewer", subject="alice-sub", email="alice@example.org", instance_id="inst", is_remote=True, instance_access_source="email")
+    viewer_bob = AuthorizationContext(instance_role="viewer", subject="bob-sub", email="bob@example.org", instance_id="inst", is_remote=True, instance_access_source="email")
+    stranger_ctx = None
+
+    all_ids = [
+        ordinary_open, ordinary_restricted, ordinary_archived_proj, root_ordinary, archived_ordinary_open,
+        topic_open, topic_restricted, topic_root, topic_archived_open, partner_main_id, bg_chat, private_empty,
+    ]
+    expected_active = {
+        "owner": {ordinary_open, ordinary_restricted, root_ordinary, topic_open, topic_restricted, topic_root},
+        "member": {ordinary_open, ordinary_restricted, root_ordinary, topic_open, topic_restricted, topic_root, private_empty},
+        "alice": {ordinary_open, ordinary_restricted, topic_open, topic_restricted},
+        "bob": {ordinary_open, topic_open},
+        "none": set(),
+    }
+    expected_archived = {
+        "owner": {archived_ordinary_open, topic_archived_open},
+        "member": {archived_ordinary_open, topic_archived_open},
+        "alice": {archived_ordinary_open},
+        "bob": {archived_ordinary_open},
+        "none": set(),
+    }
+    ctxs = {"owner": owner_ctx, "member": member_ctx, "alice": viewer_alice, "bob": viewer_bob, "none": stranger_ctx}
+
+    with db.connect() as conn:
+        for label, ctx in ctxs.items():
+            # Active list snapshot parity (readable active Projects + root + chat_visibility_sql).
+            if ctx is None:
+                # Unauthenticated / None context fails closed in chat_visibility_role and chat_visibility_sql.
+                assert all(access.chat_visibility_role(conn, ctx, sid) is None for sid in all_ids)
+                continue
+            open_spec = ["root:50", f"{open_proj['id']}:50", f"{restricted_proj['id']}:50", f"{archived_proj['id']}:50"]
+            snap = topic_list.snapshot(conn, ctx, opened=open_spec)
+            snap_ids = {r["id"] for r in snap["root"]["rows"]}
+            for group in snap["open"].values():
+                snap_ids.update(r["id"] for r in group["rows"])
+            snap_ids &= set(all_ids)
+            assert snap_ids == expected_active[label], f"active mismatch for {label}: {snap_ids} != {expected_active[label]}"
+
+            # Archived list (/api/archived-chats) parity: viewers NEVER see archived partner topics in the list.
+            arch_rows = topic_list.archived_chats(conn, ctx, limit="50")["rows"]
+            arch_ids = {r["id"] for r in arch_rows if r["id"] in all_ids}
+            assert arch_ids == expected_archived[label], f"archived mismatch for {label}: {arch_ids} != {expected_archived[label]}"
+
+            # Single canonical chat_visibility_role check for every session in all_ids.
+            for sid in all_ids:
+                role_active = access.chat_visibility_role(conn, ctx, sid)
+                if sid in expected_active[label]:
+                    assert role_active == ("viewer" if label in ("alice", "bob") else ("member" if label == "member" else "owner"))
+                elif sid in (topic_root, root_ordinary, topic_restricted, private_empty):
+                    if label in ("alice", "bob"):
+                        if sid == topic_restricted and label == "alice":
+                            assert role_active == "viewer"
+                        else:
+                            assert role_active is None
+                    elif sid == private_empty and label == "owner":
+                        assert role_active is None
+                # Ended partner topic in a readable active Project stays out of /api/archived-chats for viewers,
+                # while opening it by link stays read-only ("viewer") for viewers who can read its Project.
+                if sid == topic_archived_open:
+                    if label in ("alice", "bob"):
+                        assert role_active == "viewer"
+                    elif label in ("owner", "member"):
+                        assert role_active == label
+            # Partner main chat: excluded from Topics list for everyone, None for viewer without bot_conversation,
+            # and read-only ("viewer") for viewer when bot_conversation=True.
+            assert partner_main_id not in snap_ids
+            if label in ("alice", "bob"):
+                assert access.chat_visibility_role(conn, ctx, partner_main_id, bot_conversation=False) is None
+                assert access.chat_visibility_role(conn, ctx, partner_main_id, bot_conversation=True) == "viewer"
+            elif label in ("owner", "member"):
+                assert access.chat_visibility_role(conn, ctx, partner_main_id, bot_conversation=True) == label
 
 
 @contextmanager
