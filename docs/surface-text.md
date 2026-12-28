@@ -170,7 +170,9 @@ receives every page; `wait()` returns the terminal page/receipt and drains TTS.
 Status-only submissions are silent even when the same socket previously
 submitted that request ID live or received a conflict for it.
 
-The local spoken-ID file records an initiation before calling TTS, so a crash
+The local spoken-ID file stores a fixed-size SHA-256 identifier of each exact
+UTF-8 sentence with its output ID and occurrence, rather than the sentence text.
+The digest is an identifier, not encryption. It records an initiation before calling TTS, so a crash
 can lose speech rather than replay it. Revised queued sentences are discarded;
 already-started speech is not interrupted. A callback failure raises from
 `wait()` promptly and refuses new submissions until the caller resolves it.

@@ -119,7 +119,8 @@ class TextClient:
                             part = sentence["text"]
                             occurrence = occurrences.get(part, 0)
                             occurrences[part] = occurrence + 1
-                            key = json.dumps(["sentence-v2", row["output_id"], part, occurrence], ensure_ascii=False)
+                            digest = hashlib.sha256(part.encode("utf-8")).hexdigest()
+                            key = json.dumps(["sentence-v2-sha256", row["output_id"], digest, occurrence])
                             if key not in self.seen or key == self.active_speech_key:
                                 previous = self.queued.get(key)
                                 if (previous and previous["revision"] == row["revision"]

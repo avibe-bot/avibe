@@ -409,3 +409,24 @@ async def test_explicit_tts_retry_uses_latest_unchanged_sentence(monkeypatch, tm
         await client.resolve_speech('retry')
         await asyncio.wait_for(client.wait('r1'), 1)
     assert calls == ['Same.', 'Same.', 'Added.']
+
+
+async def test_live_retry_after_reopen_keeps_dedup_without_plaintext(monkeypatch, tmp_path):
+    """SURFACE-PULL-011: persisted identity survives restart without retaining replies."""
+    sentence = 'Private sentence sentinel 83e1f07c.'
+    async def reply(frame):
+        assert frame['type'] == 'input.text'
+        assert frame['request_id'] == 'r1' and frame['text'] == 'Speak'
+        return receipt(frame, [output([sentence, sentence])])
+    say = AsyncMock()
+    async with adapter(monkeypatch, tmp_path, reply, say) as (client, _):
+        await client.submit('r1', 'Speak')
+        await asyncio.wait_for(client.wait('r1'), 1)
+    assert say.await_count == 2  # Repeated identical sentences remain distinct.
+    assert sentence not in (tmp_path / 'seen').read_text()
+    say.reset_mock()
+    async with adapter(monkeypatch, tmp_path, reply, say) as (client, _):
+        await client.submit('r1', 'Speak')
+        assert (await asyncio.wait_for(client.wait('r1'), 1))['type'] == 'input.accepted'
+        assert 'r1' in client.live  # Silence must come from durable deduplication.
+    say.assert_not_called()
