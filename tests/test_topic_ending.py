@@ -23,10 +23,11 @@ def topic(talk):  # noqa: F811
     return create(talk[1], "main")
 
 
-def press(owner, topic, row, place):
+def press(owner, topic, row, place, *, from_a_notice=False):
     options = row["content"]["quick_replies"]
     return owner("POST", f"/api/sessions/{topic}/messages", payload={
-        "text": options[place], "metadata": {"quick_reply_for": row["id"]}, "revision": revision(options), "operation_id": f"press{place}{row['number']}"})
+        "text": options[place], "metadata": {"quick_reply_for": row["id"]},
+        **({"revision": revision(options), "operation_id": f"press{place}{row['number']}"} if from_a_notice else {})})
 
 
 def listed(owner):
@@ -51,7 +52,7 @@ async def test_he_decides_and_nobody_is_woken(talk, topic, turn, clock, teller, 
     _say(owner, topic, "One more thing", "more")  # Something newer below it does not make the question a stale one.
     assert end(engine, await begin(engine, wakes[-1], "turn_more"))
     since = len(wakes)
-    answer = press(owner, topic, row, place)
+    answer = press(owner, topic, row, place, from_a_notice=place == 0)
     assert answer.status_code == 200 and answer.get_json()["answer"]["outcome"] == "accepted", answer.text
     assert press(owner, topic, row, 1 - place).status_code == 409
     clock(600)
