@@ -72,11 +72,7 @@ function ArchivedChatsSlot({
     <div
       data-flip-id={flipId}
       aria-hidden={!shown || undefined}
-      className={
-        shown
-          ? (variant === 'phone' ? 'mt-1' : undefined)
-          : (variant === 'phone' ? '-mt-2 h-0' : '-mt-0.5 h-0')
-      }
+      className={shown ? undefined : (variant === 'phone' ? '-mt-2 h-0' : '-mt-0.5 h-0')}
     >
       {shown ? <ArchivedChatsRowLink variant={variant} count={count} onOpen={onOpen} /> : null}
     </div>

@@ -393,7 +393,7 @@ export function TopicsHome({
               <button
                 type="button"
                 onClick={() => topicList.reload(null)}
-                className="mt-1 flex items-center justify-center gap-2 rounded-xl border border-edge bg-surface px-4 py-4 text-[13px] text-muted shadow-elevation-0 transition hover:text-foreground"
+                className="flex items-center justify-center gap-2 rounded-xl border border-edge bg-surface px-4 py-4 text-[13px] text-muted shadow-elevation-0 transition hover:text-foreground"
               >
                 <RotateCw className="size-3.5" />
                 {t('projects.loadFailed')}

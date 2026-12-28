@@ -653,6 +653,12 @@ for (const surface of ['desktop', 'phone'] as const) {
     for (const frame of first.samples) {
       expect(frame.overlap, `${surface} 0->1 overlap at ${frame.t}ms (${frame.cause}): ${JSON.stringify(frame)}`).toBeLessThanOrEqual(2);
     }
+    const restingGap = await page.evaluate(() => {
+      const last = document.querySelector<HTMLElement>('[data-flip-id="project:proj-1"]')!;
+      const archived = document.querySelector<HTMLElement>('[data-archived-entry]')!;
+      return Math.round(archived.getBoundingClientRect().top - last.getBoundingClientRect().bottom);
+    });
+    expect(restingGap).toBe(isDesktop ? 2 : 8);
 
     // 2. Second ended topic (count 1 -> 2): ArchivedChatsRow is already visible and glides in lockstep with proj-1.
     await page.waitForTimeout(1100);
