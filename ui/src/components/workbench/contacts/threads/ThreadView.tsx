@@ -51,7 +51,8 @@ export interface ThreadViewProps {
   onBack?: () => void;
   /** Talking to the partner about a letter: always one letter. */
   onTalk?: (letterId: string) => void;
-  onAddPerson?: (address: string) => void;
+  /** `false`: he is not in Contacts by this alone. */
+  onAddPerson?: (address: string) => void | Promise<boolean>;
   onBlock?: () => void;
   onNotJunk?: () => void;
   /** A tap on a name: all letters of that one. */
@@ -587,8 +588,10 @@ export function ThreadView({
           className={CARD_BUTTON}
           data-thread-act="add"
           onClick={() => {
-            setAddedHere(thread.id);
-            onAddPerson(first.address);
+            // The answer first: to another Avibe a dialog opens, and an address can be refused.
+            void Promise.resolve(onAddPerson(first.address)).then((added) => {
+              if (added !== false) setAddedHere(thread.id);
+            });
           }}
         >
           <UserPlus aria-hidden="true" />
