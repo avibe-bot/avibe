@@ -45,6 +45,10 @@ export function TodosProvider({ children }: { children: ReactNode }) {
           showToastRef.current(tRef.current('chat.react.changed'));
           return;
         }
+        // Late PUT on an already-decided ending row returns 409 already_handled: reload silently.
+        if (error instanceof ApiError && error.status === 409 && error.code === 'already_handled') {
+          return;
+        }
         if (error instanceof ApiError && error.status === 409) {
           showToastRef.current(tRef.current('todo.topicEnded'));
           return;

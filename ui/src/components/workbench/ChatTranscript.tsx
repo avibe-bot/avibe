@@ -236,6 +236,7 @@ interface TranscriptProps {
   onResetConversation?: () => void;
   provisionRequestsByMessage: Map<string, VaultRequest[]>;
   onVaultRequestResolved: () => void;
+  onRefreshMessages?: () => void | Promise<void>;
   // Chat-selection toolbar: quote the selection into the composer, or fork +
   // ask in a new session seeded with the quote.
   onQuoteSelection: (words: SelectedWords, message?: WorkbenchMessage) => void;
@@ -364,6 +365,7 @@ export const Transcript = memo(function Transcript({
   onResetConversation,
   provisionRequestsByMessage,
   onVaultRequestResolved,
+  onRefreshMessages,
   onQuoteSelection,
   onQuoteMessage,
   onReact,
@@ -1060,6 +1062,7 @@ export const Transcript = memo(function Transcript({
           }
           vaultRequests={provisionRequestsByMessage.get(message.id)}
           onVaultRequestResolved={onVaultRequestResolved}
+          onRefreshMessages={onRefreshMessages}
           onOpenLocalFile={openLocalFile}
           readOnly={readOnly}
           highlighted={message.id === highlightedId}
