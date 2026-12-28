@@ -768,6 +768,11 @@ def test_what_is_older_is_of_the_same_partner_there(his):
         conn.execute(F.update().values(nickname="Harbor"))
     assert [row["first"] for row in _api(his, "Two", "letters", q="shop")["letters"]] == ["second", "first"]
     assert _api(his, "Two", "letters", q="harbor")["letters"] == []
+    # However many partners his other Avibes have: they are one value in the question, not one condition each.
+    with his.use("Two").engine.begin() as conn:
+        conn.execute(W.update().filter_by(kind="own_names").values(payload_json=json.dumps(dict(names=[
+            dict(name="alice", display="Shop 0")] + [dict(name=f"qa-{n}", display=f"Shop {n}") for n in range(1, 5000)]))))
+    assert [row["first"] for row in _api(his, "Two", "letters", q="s h o p 0 sh ho op")["letters"]] == ["second", "first"]
     newest = _api(his, "Two", "read", id=entry["id"], bot="bob", at=rows[0]["id"])
     assert (newest["more"], newest["older"]) == (1, rows[1]["id"])
     with his.use("Two").engine.begin() as conn:  # Written before that Avibe was renamed.

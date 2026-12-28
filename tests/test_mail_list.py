@@ -320,7 +320,8 @@ def test_a_search_finds_what_the_rows_say_and_nothing_else(homes, post, seed):  
         post(**{"from": address, "from_name": name, "proof": proof})
         homes.relay.advance(1)
     with homes.use("Two").engine.begin() as conn:
-        people = conn.execute(select(work).filter_by(kind="person")).all()
+        people = conn.execute(select(work).filter_by(kind=mail_people.KIND)).all()
+        assert len(people) == 2
         for row in people:
             data = json.loads(row.payload_json)
             data.update(nickname=draw.choice([None, "Bob from Acme", "\u041e\u0442\u0447\u0451\u0442"]), name=draw.choice([None, data.get("name")]))
@@ -331,6 +332,9 @@ def test_a_search_finds_what_the_rows_say_and_nothing_else(homes, post, seed):  
             if draw.random() < 0.2:
                 values["stranger"] = draw.choice([None, "new_key"])
             conn.execute(models.mail_letters.update().where(c.id == uid).values(**values))
+            if draw.random() < 0.5:  # To a name nobody has here, and to a partner that is gone.
+                conn.execute(models.mail_letters.update().where(c.id == uid, c.route == "incoming", c.quiet.is_not(None)).values(to_bot="", quiet="no_name", to_addr="nobody@two.avibe.email"))
+                conn.execute(models.mail_letters.update().where(c.id == uid, c.to_bot == "carol").values(to_bot="former"))
             if draw.random() < 0.3:  # Written with that Avibe when it was no friend. An ordinary mail has neither.
                 conn.execute(refs.update().where(refs.c.row_id == uid, refs.c.peer_instance_id == "One").values(peer_instance_id="One#k"))
                 conn.execute(models.mail_outbox.update().where(models.mail_outbox.c.row_id == uid).values(stranger=True))
@@ -339,12 +343,12 @@ def test_a_search_finds_what_the_rows_say_and_nothing_else(homes, post, seed):  
     assert all(letters.values()) and len(rows) > 8
     texts = " ".join(" ".join((row["title"], letters[row["id"]]["text"][:60], row["who"]["address"], row["who"]["name"] or "", row["partner"]["name"] or "")) for row in rows).split()
     words = {*texts, *(word.upper() for word in texts), *(word.lower() for word in texts), "email", "avibe", "Alice", "Desk", "Lee", "Claimed", "\u00fcber", "\u00c9LODIE",
-             "acme", "bob", "two", "%", "_", "'", '"', "\\", "e", "x" * 200}
+             "acme", "bob", "two", "nobody", "former", "Bob from", "\u043e\u0442\u0447\u0451\u0442", "\u041e\u0422\u0427\u0401\u0422", "%", "_", "'", '"', "\\", "e", "x" * 200}
     queries = [[word] for word in sorted(words)] + [draw.sample(sorted(words), 2) for _ in range(20)]
     for asked in queries:
         for box in ("all", "junk"):
             got = {row["id"] for row in _all(homes, box=box, q=" ".join(asked))}
-            assert got == {row["id"] for row in _all(homes, box=box) if _found_by_eye(row, letters[row["id"]], asked)}, (box, asked)
+            assert got == {row["id"] for row in _all(homes, box=box) if _found_by_eye(row, letters[row["id"]], " ".join(asked).split())}, (box, asked)
 
 
 def test_a_row_that_holds_no_facts_breaks_no_search(homes, post):  # noqa: F811

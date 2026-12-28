@@ -130,8 +130,9 @@ def _like(conn, scope, box, uid, strangers):
 
 def _names_shown(conn, scope, names):
     """Everything that a row can be called by, and for whom it stands there. As `_row` says it: what no row shows finds nothing."""
+    f = friends.c
     theirs = [(row.instance_id, row.nickname or row.display_name, row.added_by == mail_own.OWN) for row in conn.execute(
-        select(friends).where(*_of(friends, scope), _live(friends.c)))]
+        select(f.instance_id, f.nickname, f.display_name, f.added_by).where(*_of(friends, scope), _live(f)))]
     people = [(row.slot, data.get("nickname") or data.get("name")) for row in conn.execute(select(work).where(*_of(work, scope), work.c.kind == mail_people.KIND))
               if (data := json.loads(row.payload_json))]
     return dict(friends=theirs, people=people, partners=mail_own.partners(conn, scope), bots=[(bot, name or bot) for bot, name in names.items()])
@@ -150,19 +151,21 @@ def _saying(c, word, shown):
         return column.in_(select(func.json_each(json.dumps(list(found))).table_valued("value").c.value))
 
     mine, facts = c.route == "outgoing", case((func.json_valid(c.outside), c.outside))
-    other = case((mine, c.to_addr), else_=c.from_addr)
+    other, ours = case((mine, c.to_addr), else_=c.from_addr), case((mine, c.from_bot), else_=c.to_bot)
     abroad = c.outside.is_(None) & case((mine, select(outbox.c.row_id).where(outbox.c.row_id == c.id, outbox.c.stranger.is_(True)).correlate_except(outbox).exists()),
                                         else_=c.stranger.is_(None) & c.quiet.is_(None) & select(refs.c.row_id).where(
                                             refs.c.row_id == c.id, refs.c.peer_instance_id.contains("#")).correlate_except(refs).exists())
     called = [(instance, own) for instance, name, own in shown["friends"] if low in (name or "").lower()]
-    there = [(instance, name) for instance, name, display in shown["partners"] if low in display.lower()]
+    there = [f"{name}@{instance}" for instance, name, display in shown["partners"] if low in display.lower()]
     person, sound = func.lower(c.from_addr), func.coalesce(func.json_extract(facts, "$.proof"), "").in_(mail_people.SOUND)
     said = [has(c.subject), has(c.body), has(func.replace(other, mail._SUFFIX, "")),
-            among(case((mine, c.from_bot), else_=c.to_bot), [bot for bot, name in shown["bots"] if low in name.lower()]),
+            among(ours, [bot for bot, name in shown["bots"] if low in name.lower()]),
+            has(ours) & ~among(ours, [bot for bot, _ in shown["bots"]]),  # One that is gone goes by its handle.
+            ~mine & (c.to_bot == "") & has(func.replace(c.to_addr, mail._SUFFIX, "")),  # Nobody has this name here: the row shows it as it was written.
             # A partner on his other Avibe stands under the name it has there, not under what he once called that Avibe.
             ~abroad & among(c.peer_instance_id, [instance for instance, own in called if not own]),
             ~abroad & c.stranger.is_not(None) & among(c.peer_instance_id, [instance for instance, own in called if own]),
-            *(~abroad & c.stranger.is_(None) & (c.peer_instance_id == instance) & other.startswith(name + "@", autoescape=True) for instance, name in there),
+            ~abroad & c.stranger.is_(None) & among(func.substr(other, 1, func.instr(other, "@")).concat(c.peer_instance_id), there),
             # His own name for somebody, before what the writer calls himself; neither where the mail only uses the address.
             c.outside.is_not(None) & sound & among(person, [slot for slot, name in shown["people"] if low in (name or "").lower()]),
             has(func.json_extract(facts, "$.name")) & ~among(person, [slot for slot, name in shown["people"] if name])
