@@ -86,6 +86,7 @@ async def test_it_stays_open_while_another_message_of_the_chat_shows_the_file(ta
     elsewhere = linked_token(shown(owner, MAIN, await told(engine, tid, 'c', link))['text'])
     token = linked_token(shown(owner, topic, one)['text'])
     assert token == linked_token(shown(owner, topic, two)['text']) != elsewhere
+    await told(engine, tid, 'd', f'The link is `[plot](/api/media/{token})`, its name {token}', topic)  # This one shows nothing.
     assert _call(engine, one)['withdrawn'] and opens(owner, token)
     assert _call(engine, two)['withdrawn'] and not opens(owner, token)
     assert opens(owner, elsewhere)  # Another chat has a link of its own.

@@ -15,7 +15,7 @@ import secrets
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional
 
-from sqlalchemy import and_, func, literal_column, or_, select
+from sqlalchemy import and_, case, func, literal_column, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
@@ -256,6 +256,7 @@ def close_links(conn: Connection, session_id: str, tokens: Iterable[str]) -> Non
     """
     from storage import context_visibility
     from storage.messages_service import TRANSCRIPT_TYPES
+    from storage.shown_words import shown_files
 
     m = messages.c
     for token in tokens:
@@ -265,13 +266,11 @@ def close_links(conn: Connection, session_id: str, tokens: Iterable[str]) -> Non
             continue
         with context_visibility.scope(conn, session_id) as mask:  # A message before which he went back shows nothing.
             # The unary plus keeps to the index by type: a long Turn has thousands of other rows.
-            shows = and_(or_(func.instr(m.content_text, token) > 0, func.instr(m.content_json, token) > 0),
-                         *context_visibility.visible(mask, messages)).label("shows")
-            since = select(shows).where(
+            names_it = and_(func.instr(m.content_text, token) > 0, *context_visibility.visible(mask, messages))
+            since = conn.execute(select(case((names_it, m.content_text))).where(
                 m.session_id == session_id, literal_column("+messages.platform") == "avibe", m.type.in_(TRANSCRIPT_TYPES),
-                m.created_at >= row["created_at"][:19]).limit(_LOOKED_AT + 1).subquery()
-            seen, shown = conn.execute(select(func.count(), func.max(since.c.shows)).select_from(since)).one()
-        if seen <= _LOOKED_AT and not shown:
+                m.created_at >= row["created_at"][:19]).limit(_LOOKED_AT + 1)).scalars().all()
+        if len(since) <= _LOOKED_AT and not any(token in shown_files(text) for text in since if text):
             conn.execute(media_objects.update().where(media_objects.c.token == token).values(
                 expires_at=utc_now_iso_z(timespec="seconds")))
 
