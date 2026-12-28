@@ -556,9 +556,36 @@ function Folded({ name, label, count, children }: { name: string; label: string;
   );
 }
 
+function useOpenTodoItem() {
+  const navigate = useNavigate();
+  return (item: Pick<TodoItem, 'session_id' | 'message_id' | 'words'>) => {
+    if (item.words && item.words.stands !== false && item.message_id) {
+      lightWhenThere(item.message_id, item.words.text, { text: item.words.text, nth: item.words.nth });
+    }
+    void navigate(hrefOf(item.session_id, item.message_id));
+  };
+}
+
+/** Waiting to-dos panel alone (no pale rows, no crossed-off fold), reused under Unread when caught up. */
+export function TodoWaitingList({ finePointer }: { finePointer: boolean }) {
+  const { todos } = useTodos();
+  const rows = useMemo(() => waitingTodos(todos), [todos]);
+  const open = useOpenTodoItem();
+  const flipIds = useMemo(() => rows.map((each) => each.id), [rows]);
+  if (rows.length === 0) return null;
+  return (
+    <div className={PANEL_CLASS}>
+      <FlipList ids={flipIds} group="todo-unread" className="flex flex-col gap-0.5 px-2 py-2">
+        {rows.map((todo) => (
+          <TodoRow key={todo.id} todo={todo} finePointer={finePointer} onOpen={open} />
+        ))}
+      </FlipList>
+    </div>
+  );
+}
+
 export function TodoTab({ finePointer }: { finePointer: boolean }) {
   const { t } = useTranslation();
-  const navigate = useNavigate();
   const { todos, struckToday, todosStatus, todosLoadedOnce, todosRefreshFailed } = useTodos();
   const { refreshTodos, strikeTodo, putBackTodo } = useTodosContext();
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -568,13 +595,7 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
   const crossed = useMemo(() => struckMessageTodos(struckToday), [struckToday]);
   const rows = useMemo(() => waitingTodos(todos), [todos]);
   const pale = useMemo(() => answeredTodos(todos), [todos]);
-
-  const open = (item: Pick<TodoItem, 'session_id' | 'message_id' | 'words'>) => {
-    if (item.words && item.words.stands !== false && item.message_id) {
-      lightWhenThere(item.message_id, item.words.text, { text: item.words.text, nth: item.words.nth });
-    }
-    void navigate(hrefOf(item.session_id, item.message_id));
-  };
+  const open = useOpenTodoItem();
 
   const flipIds = useMemo(
     () => [...rows.map((each) => each.id), ...pale.map((each) => each.id)],

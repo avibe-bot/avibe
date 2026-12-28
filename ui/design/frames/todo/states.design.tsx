@@ -458,6 +458,32 @@ const designFrames: FrameSpec[] = frames([
     render: renderSearch,
   },
   {
+    name: 'unread-caught-up-waiting',
+    title: '未读 · 都看完了，还有待办在等（手机）',
+    ...PHONE,
+    status: 'shipped',
+    route: '/inbox',
+    fixtures: inboxShellFixtures(
+      { todos: SAMPLE_TODOS, struckToday: SAMPLE_STRUCK, todosStatus: 'loaded', todosLoadedOnce: true },
+      { inboxSessions: [], unreadBySession: {} },
+      'unread',
+    ),
+    render: renderInbox,
+  },
+  {
+    name: 'unread-caught-up-waiting-desk',
+    title: '未读 · 都看完了，还有待办在等（桌面）',
+    ...DESK,
+    status: 'shipped',
+    route: '/inbox',
+    fixtures: inboxShellFixtures(
+      { todos: SAMPLE_TODOS, struckToday: SAMPLE_STRUCK, todosStatus: 'loaded', todosLoadedOnce: true },
+      { inboxSessions: [], unreadBySession: {} },
+      'unread',
+    ),
+    render: renderInbox,
+  },
+  {
     name: 'chat-marks',
     title: '对话 · 气泡下方的待办、已回过与收藏标记',
     ...PHONE,
