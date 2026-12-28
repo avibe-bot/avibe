@@ -67,7 +67,8 @@ def _no_exchange(to_addr: str) -> dict:
     }
 
 
-def _numbered(store, session_id, args):
+def _admitted(store, session_id):
+    """The pairing, if this caller has a mailbox to write from."""
     from vibe.mailboxes import availability
     authority = mail_box.owner()
     with store.engine.connect() as conn:
@@ -79,10 +80,10 @@ def _numbered(store, session_id, args):
         raise MailError("not_paired") from None
     if reason := availability(authority, config):
         raise MailError(reason)
-    bot = store.require_writer(session_id)
-    name, label, answer = mail_box.parse(args.address)
-    if "." in label:
-        raise MailError("outside_address")
+    return config, store.require_writer(session_id)
+
+
+def _numbered(store, config, bot, name, label, answer):
     target = Address(name, label)
     with store._connection(history=True) as conn:
         if label in (instance_label(config), "local"):
@@ -90,6 +91,42 @@ def _numbered(store, session_id, args):
             raise MailError("this_avibe", bot=local, own=local == bot)
         parent = mail_box.parent(conn, bot, f"{name}@{label}", answer) if answer else None
     return target, parent, answer
+
+
+_ORDINARY_WAIT = 25.0
+
+
+def _send_ordinary(exchange, store, config, sid, address, answer, args, *, queued_at=None, queue_budget=None):
+    """Kept here first, then its own lane takes it. Most are out within seconds, so that is waited for."""
+    from core import mail_sending
+
+    if exchange is None or (queued_at is not None and _monotonic() - queued_at >= queue_budget):
+        return dict(ok=False, code="no_exchange", address=address)
+    try:
+        uid = mail_sending.write(store, config, sid, address, args.message, subject=getattr(args, "subject", None),
+                                 files=getattr(args, "files", None) or (), answers=answer)
+    except (MailError, LookupError) as exc:
+        reply = _error_response(exc)
+        if answer and reply["code"] == "not_found":
+            reply["code"] = "wrong_answer"
+        return {**reply, "address": address, **(dict(number=answer) if answer else {})}
+    # Two at a time wait, as for a friend's receipt: the letters between Avibes go through the same few workers.
+    slot = exchange._receipt_waits.acquire(blocking=False)
+    until = _monotonic() + (_ORDINARY_WAIT if slot else 0)
+    try:
+        while True:
+            with store._connection(history=True) as conn:
+                number, state, reason, attempted, bot, known = conn.execute(mail_sending.standing(uid)).one()
+            if state != "waiting" or known == "uncertain" or _monotonic() >= until or exchange.stop.wait(.25):
+                break
+    finally:
+        if slot:
+            exchange._receipt_waits.release()
+    fields = dict(address=address, number=number, ordinary=True)
+    if state == "failed":
+        store.acknowledge_failure(bot, sid, uid)  # He reads it right here.
+        return dict(ok=False, code=reason, **fields)
+    return dict(ok=True, outcome=state, **fields, **(dict(answers=answer) if answer else {}), **(dict(attempted_at=attempted) if attempted else {}))
 
 
 def _send_numbered(exchange, store, sid, target, body, parent, answer, *, queued_at=None, queue_budget=None):
@@ -164,7 +201,14 @@ def _execute(
         return propose(store, session_id, args)
     if verb == "letter":
         try:
-            target, parent, answer = _numbered(store, session_id, args)
+            config, bot = _admitted(store, session_id)
+            name, label, answer = mail_box.parse(args.address)
+            if "." in label:
+                deliver = functools.partial(_send_ordinary, exchange, store, config, session_id, f"{name}@{label}", answer, args)
+                return _submit(deliver, f"{name}@{label}", defer_remote, send_executor)
+            if getattr(args, "subject", None) or getattr(args, "files", None):
+                raise MailError("only_ordinary")
+            target, parent, answer = _numbered(store, config, bot, name, label, answer)
         except MailError as exc:
             if exc.code == "mailbox_disabled":
                 return _error_response(MailError("not_offered"))

@@ -29,7 +29,7 @@ from storage.agent_messages import reserve_number
 from storage.agent_session_rows import reserve_write_lock
 from storage.models import (
     mail_decisions as decisions, mail_held as held, mail_letters as letters, mail_open_limits as limits,
-    mail_friend_work as work, mail_friends as friends, mail_known as known, mail_numbers, mail_outbox as outbox, mail_peer_refs as refs,
+    mail_friend_work as work, mail_friends as friends, mail_known as known, mail_numbers, mail_outbox as outbox, mail_peer_refs as refs, mail_sending as sending,
 )
 
 logger = logging.getLogger(__name__)
@@ -164,7 +164,11 @@ class PeerMailStore:
             mail.outbox_end(conn, c.state.in_(("held", "waiting")) & other, "pairing_reset",
                             backend_origin=None, local_instance_id=None, peer_json=None, target_id=None,
                             wire_parent=None, wire_thread=None, request=None, receipt=None)
-            legacy = c.receipt.is_(None) | c.request.is_(None)
+            # Ordinary mail has neither of the two, and its pairing beside it.
+            from core.mail_sending import of_another
+
+            mail.outbox_end(conn, (c.state == "waiting") & c.row_id.in_(of_another(self.binding)), "pairing_reset")
+            legacy = (c.receipt.is_(None) | c.request.is_(None)) & c.row_id.not_in(select(sending.c.row_id))
             mail.outbox_end(conn, c.state.in_(("held", "waiting")) & legacy, "failed")
             remember_local(conn, self.binding, self.local_label)
 

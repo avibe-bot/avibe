@@ -38,7 +38,7 @@ def _b64(data: bytes) -> str:
 def lane(homes, monkeypatch):  # noqa: F811
     """The second lane of Two's service, driven by hand. A piece is a thousand bytes here."""
     monkeypatch.setattr(mail_outside, "PIECE", 1000)
-    work = SimpleNamespace(engine=None, service=None, stopped=False, supervisor=SimpleNamespace(run_sync=asyncio.to_thread))
+    work = SimpleNamespace(engine=None, service=None, stopped=False, beside=[], supervisor=SimpleNamespace(run_sync=asyncio.to_thread))
 
     def run(steps=50):
         work.service = homes.use("Two")

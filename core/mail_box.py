@@ -151,7 +151,10 @@ def _answered(incoming):
 
 
 _REFUSED = {"refused", "no_such_bot", "unreadable", "unverified_sender", "key_replaced", "mailbox_full", "rate_limited",
-            "no_mailbox", "key_changed", "held", "blocked", "given_up", "withdrawn", "pairing_reset", "failed"}
+            "no_mailbox", "key_changed", "held", "blocked", "given_up", "withdrawn", "pairing_reset", "failed",
+            # Ordinary mail.
+            "not_out", "not_offered", "not_in_contacts", "contact_blocked", "complained_lately", "day_full", "address_full", "stopped", "label_changed",
+            "not_yours", "kind_refused", "too_many_avibes"} | mail.SENDING_NOTES - {"complained"}
 
 
 def _state(row, now):
@@ -168,6 +171,8 @@ def _state(row, now):
     if row.state == "failed" and row.reason == "taken_back":
         return "withdrawn", None
     reason = row.reason if row.state == "failed" else "held" if row.state == "held" else "unknown"
+    if reason == "complained":  # He has it, and did not want it.
+        return "delivered", reason
     if reason == "address_changed":
         reason = "failed"
     if reason in _REFUSED:

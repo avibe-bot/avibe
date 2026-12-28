@@ -80,7 +80,7 @@ export interface WorkbenchProjectsActions {
   /** Permanently archive a session: calls the API (which reclaims its bound
    *  tasks/watches/runs) then drops the row from the tree. Throws on failure.
    *  `null` project = standalone session (nothing to drop from the tree). */
-  archiveSession: (projectId: string | null, sessionId: string) => Promise<void>;
+  archiveSession: (projectId: string | null, sessionId: string) => Promise<WorkbenchSession | void>;
   /** Create a project AND place it in the shared tree (dedup-by-id, append new,
    *  expand, fetch sessions), then return it so the caller can navigate/select.
    *

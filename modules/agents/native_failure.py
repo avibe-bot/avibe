@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -71,6 +72,14 @@ def codex_failure_reason(error: Any) -> str | None:
             status = detail.get("httpStatusCode")
             return "network" if status is None else _status_reason(status)
     return "unclassified_error"
+
+
+def codex_history_refused(error: Any) -> bool:
+    """Whether OpenAI refused a history another account encrypted (openai/codex#13724). Codex hands on its answer."""
+    try:
+        return json.loads(error["message"])["error"]["code"] == "invalid_encrypted_content"
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def _claude_subscription_reset(rejected: Any) -> datetime | None:

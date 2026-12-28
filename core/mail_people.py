@@ -21,7 +21,8 @@ SOUND = ("domain", "no_rule")  # What a letter of a known address must be to cou
 def ordinary(address: object) -> str | None:
     """The address as he may have typed it, if it is an ordinary one."""
     text = address.strip() if isinstance(address, str) else ""
-    return text if text.isascii() and domain_address(text) and person(text) != NOBODY else None
+    # "=?" begins an encoded word: some programs would read another address in it than stands here.
+    return text if text.isascii() and "=?" not in text and domain_address(text) and person(text) != NOBODY else None
 
 
 def _sound(scope, address: str):

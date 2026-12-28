@@ -85,7 +85,7 @@ class ExchangeWork:
         self._key_notice = None
         self.supervisor = supervisor
         self.service: MailExchange | None = None
-        self.large_files = None  # The lane beside this one. It ends with it.
+        self.beside = []  # The lanes beside this one. They end with it.
         self.stopped = False
         self._hint = self._handled = None
         self._friends = self._checked = None
@@ -234,5 +234,5 @@ class ExchangeWork:
         service = self.service
         if service:
             service.stop.set()
-        if self.large_files:
-            self.large_files.close()
+        for lane in self.beside:
+            lane.close()

@@ -11,6 +11,7 @@ import threading
 import time
 from concurrent.futures import CancelledError, Future, InvalidStateError, TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from enum import Enum
 from typing import Callable, Literal
 
@@ -22,9 +23,13 @@ PULL_BYTES = 1_572_864
 BATCH = 64
 _DEADLINE = 20
 _PULL_DEADLINE = 100
+_FILES_DEADLINE = 120  # Three megabytes going up, and Amazon's answer.
 _CONNECTING = threading.BoundedSemaphore(1)
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 Refusal = Literal["refused", "unreadable"]
+#: Why avibe.bot did not hand an ordinary mail to Amazon. Each of them: it is not there.
+UNSENT = frozenset({"kind_refused", "label_changed", "not_yours", "stopped", "too_many_avibes", "different_letter", "not_offered",
+                    "day_full", "address_full", "rate_limited", "all_full", "again"})
 
 
 class Failure(str, Enum):
@@ -61,6 +66,23 @@ class Record:
     on: bool
     state: str
     list_key: bytes | None = field(default=None, repr=False)
+
+
+class Unsent(Exception):
+    """A clear no to one ordinary mail, with avibe.bot's own word."""
+
+    def __init__(self, word: str, *, why: str | None = None, retry_after: int = 0):
+        super().__init__(word)
+        self.word, self.why, self.retry_after = word, why, retry_after
+
+
+@dataclass(frozen=True)
+class Outcome:
+    letter_id: str
+    state: str
+    reason: str | None
+    message_id: str | None
+    change: int = 0
 
 
 class RelayError(Exception):
@@ -234,7 +256,23 @@ def _batch(obj, key):
     return values
 
 
+def _why(value) -> str | None:
+    _require(value is None or isinstance(value, str) and re.fullmatch(r"[A-Za-z_]{1,40}", value))
+    return value
+
+
+def _said(obj, letter_id: str, change: int = 0) -> Outcome:
+    """What became of one ordinary mail. A state of a later avibe.bot is none this version can act on."""
+    from core.mail_sending import STATES
+
+    message_id = obj["message_id"]
+    _require(obj["state"] in STATES and (message_id is None or isinstance(message_id, str) and re.fullmatch(r"<[\x21-\x7e]{1,253}>", message_id)))
+    return Outcome(letter_id, obj["state"], _why(obj["reason"]), message_id, change)
+
+
 def _error(status, obj, action, retry):
+    if action == "outside/send" and status in (409, 429) and obj.get("error") in UNSENT and not obj.repeated:
+        return Unsent(obj["error"], why=_why(obj.get("reason")), retry_after=retry)
     # A pre-relay backend can return an HTML 404. Only an exact negative
     # directory answer may ever cause a refusal or a permanent send failure.
     if status == 404:
@@ -253,7 +291,7 @@ def _error(status, obj, action, retry):
             _exact(obj, "error", "friends_state")
             return RelayError(Failure.FRIENDS, friends_state=_friends_state(obj["friends_state"]))
     conflicts = [Failure.REBIND]
-    action = action.removeprefix("strangers/")
+    action = action.removeprefix("strangers/").removeprefix("outside/")
     if action in ("put", "delete", "pull", "send", "ack", "refuse"):
         conflicts.append(Failure.STATE)
     if action == "put":
@@ -456,10 +494,10 @@ class Relay:
         if action == "friends":
             method = "PUT"
         data = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("ascii")
-        cap = {"friends": PULL_BYTES, "send": 98_304, "notes": 16_384, "ack": 16_384, "refuse": 16_384}.get(
+        cap = {"friends": PULL_BYTES, "send": 98_304, "outside/send": 4_190_000, "notes": 16_384, "ack": 16_384, "refuse": 16_384}.get(
             action.removeprefix("strangers/"), 2048)
         _require(not data or len(data) <= cap)
-        deadline = time.monotonic() + (_PULL_DEADLINE if action.endswith("pull") else _DEADLINE)
+        deadline = time.monotonic() + (_PULL_DEADLINE if action.endswith("pull") else _FILES_DEADLINE if action == "outside/send" else _DEADLINE)
         if self.deadline is not None:
             deadline = min(deadline, self.deadline)
         self.check()
@@ -491,7 +529,7 @@ class Relay:
                     status = response.status
                     try:
                         # NOTES carries up to two full, independently capped batches.
-                        limit = {"pull": PULL_BYTES, "friends": PULL_BYTES, "piece": PULL_BYTES, "list": PULL_BYTES, "notes": 32_768}.get(
+                        limit = {"pull": PULL_BYTES, "friends": PULL_BYTES, "piece": PULL_BYTES, "list": PULL_BYTES, "notes": 32_768, "outside/outcomes": 65_536}.get(
                             action.removeprefix("strangers/"), 16_384)
                         obj = _read(response, limit, deadline)
                     except (RelayError, OSError, http.client.HTTPException):
@@ -649,6 +687,33 @@ class Relay:
     def drop_pieces(self, key_id: str, place: str, letter_ids: list[str]) -> None:
         _require(1 <= len(letter_ids) <= BATCH)
         self._call("strangers/pieces/done", dict(key_id=key_id, place=place, letter_ids=letter_ids))
+
+    def send_outside(self, key_id: str, call: dict, *, before_write) -> Outcome:
+        """One ordinary mail, for Amazon. `Unsent`: a clear no. Everything else that goes wrong after `before_write` may have reached it;
+        the same number again is answered from avibe.bot's own note and never sent twice."""
+        _, obj = self._call("outside/send", dict(call, key_id=key_id), before_write=before_write)
+        _exact(obj, "state", "reason", "message_id")
+        return _said(obj, call["letter_id"])
+
+    def outside_outcomes(self, after: int) -> tuple[list[Outcome], int, bool, str | None]:
+        """What changed since that number; the last number there is; whether there is more; until when his user is asked."""
+        _, obj = self._call("outside/outcomes", {"after": after})
+        _exact(obj, "outcomes", "last", "more", "stopped", "ask_until")
+        _require(type(obj["last"]) is int and 0 <= obj["last"] < 2**53 and type(obj["more"]) is bool and isinstance(obj["outcomes"], list) and len(obj["outcomes"]) <= 100)
+        found = []
+        for item in obj["outcomes"]:
+            _exact(item, "letter_id", "state", "reason", "message_id", "change")
+            _require(type(item["change"]) is int and after < item["change"] <= obj["last"])
+            found.append(_said(item, _uuid(item["letter_id"]), item["change"]))
+        until = obj["ask_until"]
+        _require(until is None or isinstance(until, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z", until))
+        if until:
+            try:  # Never longer than it can be: a word that is wrong must not close the way for good.
+                until = min(datetime.fromisoformat(until[:19] + "+00:00"), mail._now() + timedelta(days=31)).isoformat()
+            except ValueError:
+                raise RelayError(Failure.PROTOCOL) from None
+        _why(obj["stopped"])  # Each mail hears of a stop itself.
+        return found, obj["last"], obj["more"], until
 
     def ack_strangers(self, key_id: str, rows: list[Stranger]) -> None:
         """A row handed out again in the meantime comes back, and its decision is on record."""
