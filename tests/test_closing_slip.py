@@ -123,11 +123,13 @@ ASKED = dict(message_kind='original')
 FROM_A_TASK = dict(author='harness', author_name='scheduled', metadata={'scheduled_provenance': {'platform_specific': {'task_trigger_kind': 'scheduled'}}})
 
 
+@pytest.mark.parametrize('switched_on', [True, False])
 @pytest.mark.parametrize('how,said,final,comes_back', [
     (ASKED, None, 'It is 42.', True),
     (ASKED, None, f'It is 42.\n{SLIP}', True),
     (ASKED, None, SLIP, False),
     (ASKED, None, '', False),
+    (ASKED, None, '<silent>He said thanks.</silent>', False),
     (ASKED, 'room', 'Answered.', False),
     # Product, 10:18: he asked, the work went to a Session, and he hears nothing of it.
     (ASKED, 'letter', 'I have asked X, back in an hour.', True),
@@ -135,10 +137,14 @@ FROM_A_TASK = dict(author='harness', author_name='scheduled', metadata={'schedul
     (ASKED, 'page', 'Answered on the page.', False),
     (ASKED, 'older page', 'It is 42.', True),
     (ASKED, 'note on a page', 'It is 42.', True),
+    # Nobody asked: there a silent end is the rule (Product, 2026-12-29).
     (FROM_A_TASK, 'letter', 'Handed on.', False),
-    (FROM_A_TASK, None, 'Nothing new.', True),
+    (FROM_A_TASK, None, 'Nothing new.', False),
 ])
-async def test_words_that_reached_nobody_come_back_once(engine, slip, tmp_path, published, how, said, final, comes_back):  # noqa: F811
+async def test_words_that_reached_nobody_come_back_once(engine, slip, tmp_path, published, how, said, final, comes_back, switched_on):  # noqa: F811
+    """With the switch of the slip and without it."""
+    with engine.begin() as conn:
+        turn_speech.set_slip(conn, switched_on)
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(final))], [Done(assistant('I said it is 42.'))]], session_id=SID)
     request = harness.request('What is it?', **how)
     tid = _turn(request.context)
@@ -319,10 +325,24 @@ async def test_with_the_switch_off_again_no_slip_stands_before_a_person(engine, 
         assert harness.controller.im_client.sent[-1].startswith(seen[:20])
 
 
-async def test_off_is_nothing(engine, speech_partner, tmp_path):  # noqa: F811
-    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('It is 42.'))]], session_id=SID)
+@pytest.mark.parametrize('final,comes_back', [('{"next": "/page/2"}', True), ('{"doing": "build", "status": "green"}', True), (SLIP, False)])
+async def test_without_the_switch_other_json_is_an_answer(engine, speech_partner, tmp_path, final, comes_back):  # noqa: F811
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(final))], [Done(assistant(''))]], session_id=SID)
     await harness.agent.handle_message(harness.request('What is it?', **ASKED))
-    assert len(harness.provider.requests) == 1
+    assert len(harness.provider.requests) == (2 if comes_back else 1)
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT count(*) FROM session_who_lines WHERE session_id=?', (SID,)).scalar() == 0
+
+
+async def test_who_was_told_costs_no_writers_lock(engine, speech_partner, tmp_path, monkeypatch):  # noqa: F811
+    """Most Turns end with words behind an answer that has gone out. All the others would wait for each of them."""
+    looked = []
+    monkeypatch.setattr(closing_slip, 'bring_back', lambda *_: looked.append(1))
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('Answered.'))]], session_id=SID)
+    request = harness.request('What is it?', **ASKED)
+    _sent(engine, _turn(request.context), room=True)
+    await harness.agent.handle_message(request)
+    assert not looked and len(harness.provider.requests) == 1
 
 
 @pytest.mark.parametrize('continuable', [False, True])

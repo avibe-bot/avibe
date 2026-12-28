@@ -1,8 +1,9 @@
-"""The last text of a Turn is a slip for the system, and prose in it that nobody was told comes back once.
+"""What becomes of the last text of a Turn, which nobody reads in a Session that speaks with ``vibe send``.
 
-Owner, 2026-12-27: nobody reads the final message of a Session that speaks with ``vibe send``. It is one JSON object:
-what the Session has in hand, what this Turn did, what it means to do next. A model that answers there all the same
-is told so once, and only when its words reached nobody. A silent Turn is left alone.
+THE NET, always there: where a person wrote and was told nothing, and the last text has words, they come back once. A Turn
+that a letter, a Watch or a Task began by itself may end in silence, and so may one that chose it.
+THE SLIP, behind a switch of its own (owner, 2026-12-27): that text is one JSON object, what the Session has in hand, what
+this Turn did, what it means to do next.
 """
 from __future__ import annotations
 
@@ -247,14 +248,23 @@ PAGE_ANSWER = (
     "WHERE +e.event_type = 'assistant.mark.created' AND json_valid(e.payload_json) AND json_extract(e.payload_json, '$.replyTo') IS NOT NULL LIMIT 1")
 
 
-def reached_nobody(conn: Connection, turn_id: str, *, person: bool, app_room: str | None = None) -> bool:
-    """Whether the words of this Turn are lost: a person asked and was told nothing, or nothing went out at all.
+def last_words(said: str, *, slip: bool) -> str:
+    """The words of a final message. Without the switch a slip in it is a habit (``by_habit``), and other JSON an answer."""
+    said = strip_silent_blocks(said)
+    if slip:
+        return read(said).prose
+    habit = by_habit(said)
+    return (habit[0] if habit else said).strip()
+
+
+def reached_nobody(conn: Connection, turn_id: str, *, app_room: str | None = None) -> bool:
+    """Whether a person who asked in this Turn was told nothing. A letter to another Session tells him nothing.
 
     What was said in a room of a chat app is an answer to nobody but who asked there (``app_room``).
     """
     from core.speech import spoken
 
-    if any(not person or word.kind == "room" or (word.kind == "app" and word.ref.rpartition("/")[0] == app_room) for word in spoken(conn, turn_id)):
+    if any(word.kind == "room" or (word.kind == "app" and word.ref.rpartition("/")[0] == app_room) for word in spoken(conn, turn_id)):
         return False
     # An answer on a Show Page stands where he asked; a note it put there itself (``vibe show mark``) answers nobody. It keeps
     # no Turn: it is one this Session has given since this one began, on its own page or on that of a topic.
@@ -294,14 +304,6 @@ def _heard_last(conn: Connection, turn_id: str) -> Mapping[str, Any] | None:
         "ORDER BY m.author = 'user' DESC, m.context_seq IS NULL DESC, m.context_seq DESC, d.turn_position DESC LIMIT 1"), {"turn": turn_id}).mappings().first()
 
 
-def _only_others(conn: Connection, turn_id: str) -> bool:
-    """Whether nothing but what people wrote in rooms of chat apps came into this Turn."""
-    others, all_ = conn.execute(sql(
-        "SELECT count(json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin')), count(*) "
-        "FROM message_deliveries d JOIN messages m ON m.id = d.message_id WHERE d.turn_id = :turn AND d.state = 'accepted'"), {"turn": turn_id}).one()
-    return 0 < others == all_
-
-
 def _line(conn: Connection, session_id: str, heard: Mapping[str, Any] | None) -> str:
     """With the command that reaches the person where he spoke last; else the Session's own main chat."""
     from core.agent_input import resolve_room_input
@@ -314,18 +316,27 @@ def _line(conn: Connection, session_id: str, heard: Mapping[str, Any] | None) ->
     return unheard_line(f"{room.address}/{room.number}" if room and room.number else room.address if room else rooms.address_of(session_id))
 
 
-def bring_back(conn: Connection, session_id: str, turn_id: str) -> tuple[str, str] | None:
+def lost(conn: Connection, turn_id: str, length: int | bool) -> tuple[bool, Mapping[str, Any] | None]:
+    """Whether the last words of this Turn, so many characters, are lost on a person who wrote in it; and what he said last.
+
+    An emoji on what he said is an answer where it says as much as they do (``_an_emoji_says_it``)."""
+    from storage.session_delegations import turn_took_person_input
+
+    heard = _heard_last(conn, turn_id)
+    if heard is None and not turn_took_person_input(conn, turn_id) or not reached_nobody(conn, turn_id, app_room=heard and heard["im_room"]):
+        return False, heard
+    return not (heard and _an_emoji_says_it(conn, turn_id, heard["message_id"], length)), heard
+
+
+def bring_back(conn: Connection, session_id: str, turn_id: str, length: int | bool = True) -> tuple[str, str] | None:
     """The line for words that are lost, kept as an input of this very Turn: its row and its text. None when they are not.
 
     It stands in the memory of the Session alone: the mark of its id keeps it out of every chat.
     """
     from storage import messages_service
-    from storage.session_delegations import turn_took_person_input
 
-    heard = _heard_last(conn, turn_id)
-    if not reached_nobody(conn, turn_id, person=heard is not None or turn_took_person_input(conn, turn_id), app_room=heard and heard["im_room"]):
-        return None
-    if heard is None and _only_others(conn, turn_id):
+    gone, heard = lost(conn, turn_id, length)
+    if not gone:
         return None
     # A process that died before the answer to it was written left one behind.
     left = conn.execute(sql(
@@ -389,14 +400,14 @@ def _an_emoji_says_it(conn: Connection, turn_id: str, message_id: str, length: i
     Where that is not certain it is asked: once too often costs a silent request, once too little an answer. So not where
     nobody knows how long the last message was, where more came in than this, and where he has asked a question.
     """
-    from storage import message_reactions
+    from storage import message_reactions, rooms
 
     if type(length) is not int or length > EMOJI_SAYS_IT:
         return False
     came_in, words = conn.execute(sql(
         "SELECT (SELECT count(*) FROM message_deliveries WHERE turn_id = :turn AND state = 'accepted'), content_text FROM messages WHERE id = :id"),
         {"turn": turn_id, "id": message_id}).one()
-    return came_in == 1 and not {"?", "？"} & set(words or "") and bool(message_reactions.held(conn, message_id, message_reactions.AGENT).get("emoji"))
+    return came_in == 1 and not {"?", "？"} & set(words or "") and bool(message_reactions.held(conn, rooms.shown_id(message_id), message_reactions.AGENT).get("emoji"))
 
 
 def ask_again(conn: Connection, turn: Mapping[str, Any], length: int | bool) -> None:
@@ -407,7 +418,7 @@ def ask_again(conn: Connection, turn: Mapping[str, Any], length: int | bool) -> 
 
     session_id = turn["session_id"]
     asked, heard = _asked(conn, turn)
-    if asked is None or not reached_nobody(conn, turn["id"], person=True, app_room=heard and heard["im_room"]):
+    if asked is None or not reached_nobody(conn, turn["id"], app_room=heard and heard["im_room"]):
         return
     if heard and asked["id"] == turn["id"] and _an_emoji_says_it(conn, turn["id"], heard["message_id"], length):
         return

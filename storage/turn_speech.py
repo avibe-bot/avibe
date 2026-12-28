@@ -12,8 +12,8 @@ from storage.models import agent_messages, agent_sessions, message_deliveries, m
 from storage.state_switches import enabled_switches
 
 
-#: The final message is a slip for the system, and lost words come back once (``core.closing_slip``). Internal, read
-#: with the rest when a Turn starts; off, the prompt and the end of a Turn are what they were.
+#: The final message is a slip for the system (``core.closing_slip``). Internal, read with the rest when a Turn starts; off,
+#: the prompt is what it was. That lost words come back once does not hang on it.
 _SLIP = 'experimental.closing_slip'
 #: Holds back the Sessions that are no partner until their words are proven. It goes out together with the old way.
 _EVERY_SESSION = 'experimental.speaks_by_send.every_session'
@@ -42,7 +42,7 @@ def slip_enabled(conn: Connection) -> bool:
 
 
 def set_slip(conn: Connection, enabled: bool) -> None:
-    """Internal switch of the closing slip and its net, for all at once."""
+    """Internal switch of the closing slip, for all at once."""
     from storage.message_deliveries import turn_now_iso
 
     if type(enabled) is not bool:
