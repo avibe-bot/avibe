@@ -791,11 +791,11 @@ describe('TopicRow swipe to end / archive', () => {
     mockRowWidths('t_angle');
     const link = rowLink('t_angle');
 
-    // 2. Angles up to ~50 deg left-down (0, 30, 45, 50 deg) prevent default on first move AND open;
+    // 2. Angles up to ~50 deg left-down (0, 30, 45, 50 deg) prevent default once travel reaches 5 px AND open;
     //    even if the finger later curves straight downward, every subsequent touchmove stays prevented.
     for (const [label, dx1, dy1] of [
-      ['0deg', -4, 0],
-      ['30deg', -4, 2.3],
+      ['0deg', -6, 0],
+      ['30deg', -5, 2.9],
       ['45deg', -4, 4],
       ['50deg', -5, 5.9],
     ] as const) {
@@ -969,5 +969,118 @@ describe('TopicRow swipe to end / archive', () => {
     act(() => { link.dispatchEvent(touchMove); });
 
     expect(touchMove.defaultPrevented).toBe(true);
+  });
+
+  it('waits 5 px before deciding (real-thumb jitter never kills scroll or taps) and suppresses click when an open row closes on downward drift', () => {
+    const dispatchTouch = (
+      target: EventTarget,
+      type: 'touchstart' | 'touchmove' | 'touchend',
+      touches: Array<{ identifier?: number; clientX: number; clientY: number }>,
+    ) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      const items = touches.map((t, index) => ({
+        identifier: t.identifier ?? index + 1,
+        clientX: t.clientX,
+        clientY: t.clientY,
+        target,
+      }));
+      const touchList = Object.assign([...items], { item: (i: number) => items[i] ?? null });
+      Object.defineProperties(event, {
+        touches: { value: type === 'touchend' ? Object.assign([], { item: () => null }) : touchList },
+        changedTouches: { value: touchList },
+      });
+      act(() => {
+        target.dispatchEvent(event);
+      });
+      return event;
+    };
+
+    const actions = { renameSession: vi.fn() } as unknown as WorkbenchProjectsActions;
+    const mountAtProjects = () => {
+      const view = render(
+        <WorkbenchProjectsActionsContext.Provider value={actions}>
+          <MemoryRouter initialEntries={['/projects']}>
+            <Routes>
+              <Route path="/projects" element={<TopicRow topic={makeTopic('t_thumb')} unread={0} onLeave={vi.fn()} />} />
+              <Route path="/chat/:sessionId" element={<ChatDestination />} />
+            </Routes>
+          </MemoryRouter>
+        </WorkbenchProjectsActionsContext.Provider>,
+      );
+      mockRowWidths('t_thumb');
+      return view;
+    };
+
+    // 1. First move (-0.3, 0), then straight down 60 px: nothing prevented, row stays still.
+    const view = mountAtProjects();
+    const link = rowLink('t_thumb');
+    dispatchTouch(link, 'touchstart', [{ clientX: 240, clientY: 100 }]);
+    dispatchPointer(link, 'pointerdown', 240, 100, 0);
+    expect(dispatchTouch(link, 'touchmove', [{ clientX: 239.7, clientY: 100 }]).defaultPrevented).toBe(false);
+    dispatchPointer(link, 'pointermove', 239.7, 100, 16);
+    expect(dispatchTouch(link, 'touchmove', [{ clientX: 239.7, clientY: 160 }]).defaultPrevented).toBe(false);
+    dispatchPointer(link, 'pointermove', 239.7, 160, 32);
+    dispatchPointer(link, 'pointerup', 239.7, 160, 48);
+    dispatchTouch(link, 'touchend', [{ clientX: 239.7, clientY: 160 }]);
+    expect(rowSlider('t_thumb').style.transform).toBe('');
+
+    // 2. First move (-1, 1), then straight down 60 px: nothing prevented, row stays still.
+    dispatchTouch(link, 'touchstart', [{ clientX: 240, clientY: 100 }]);
+    dispatchPointer(link, 'pointerdown', 240, 100, 0);
+    expect(dispatchTouch(link, 'touchmove', [{ clientX: 239, clientY: 101 }]).defaultPrevented).toBe(false);
+    dispatchPointer(link, 'pointermove', 239, 101, 16);
+    expect(dispatchTouch(link, 'touchmove', [{ clientX: 239, clientY: 161 }]).defaultPrevented).toBe(false);
+    dispatchPointer(link, 'pointermove', 239, 161, 32);
+    dispatchPointer(link, 'pointerup', 239, 161, 48);
+    dispatchTouch(link, 'touchend', [{ clientX: 239, clientY: 161 }]);
+    expect(rowSlider('t_thumb').style.transform).toBe('');
+
+    // 3. First move (-1, 1), then left-down at 45 deg: opens cleanly.
+    dispatchTouch(link, 'touchstart', [{ clientX: 260, clientY: 100 }]);
+    dispatchPointer(link, 'pointerdown', 260, 100, 0);
+    expect(dispatchTouch(link, 'touchmove', [{ clientX: 259, clientY: 101 }]).defaultPrevented).toBe(false);
+    dispatchPointer(link, 'pointermove', 259, 101, 16);
+    expect(dispatchTouch(link, 'touchmove', [{ clientX: 248, clientY: 112 }]).defaultPrevented).toBe(true);
+    dispatchPointer(link, 'pointermove', 248, 112, 32);
+    expect(dispatchTouch(link, 'touchmove', [{ clientX: 190, clientY: 170 }]).defaultPrevented).toBe(true);
+    dispatchPointer(link, 'pointermove', 190, 170, 48);
+    dispatchPointer(link, 'pointerup', 190, 170, 548);
+    dispatchTouch(link, 'touchend', [{ clientX: 190, clientY: 170 }]);
+    expect(rowSlider('t_thumb').style.transform).toBe(`translateX(-${TOPIC_ROW_SWIPE_WIDTH}px)`);
+
+    // 4a. Open row tapped with 1 px drift down: closes, does NOT open the chat.
+    dispatchTouch(link, 'touchstart', [{ clientX: 160, clientY: 100 }]);
+    dispatchPointer(link, 'pointerdown', 160, 100, 0);
+    dispatchTouch(link, 'touchmove', [{ clientX: 160, clientY: 101 }]);
+    dispatchPointer(link, 'pointermove', 160, 101, 16);
+    dispatchPointer(link, 'pointerup', 160, 101, 60);
+    dispatchTouch(link, 'touchend', [{ clientX: 160, clientY: 101 }]);
+    fireEvent.click(link, { clientX: 160, clientY: 101, detail: 1 });
+    expect(rowSlider('t_thumb').style.transform).toBe('');
+    expect(screen.queryByTestId('chat-page')).toBeNull();
+
+    // 4b. Open row tapped with 6 px drift down (past 5 px -> dropToScroll closes): closes, does NOT open the chat.
+    pullLeft(link, 50);
+    expect(rowSlider('t_thumb').style.transform).toBe(`translateX(-${TOPIC_ROW_SWIPE_WIDTH}px)`);
+    dispatchTouch(link, 'touchstart', [{ clientX: 160, clientY: 100 }]);
+    dispatchPointer(link, 'pointerdown', 160, 100, 0);
+    expect(dispatchTouch(link, 'touchmove', [{ clientX: 160, clientY: 106 }]).defaultPrevented).toBe(false);
+    dispatchPointer(link, 'pointermove', 160, 106, 16);
+    dispatchPointer(link, 'pointerup', 160, 106, 60);
+    dispatchTouch(link, 'touchend', [{ clientX: 160, clientY: 106 }]);
+    fireEvent.click(link, { clientX: 160, clientY: 106, detail: 1 });
+    expect(rowSlider('t_thumb').style.transform).toBe('');
+    expect(screen.queryByTestId('chat-page')).toBeNull();
+
+    // 5. Row at rest tapped with 3 px drift to the left: nothing prevented, chat OPENS.
+    dispatchTouch(link, 'touchstart', [{ clientX: 160, clientY: 100 }]);
+    dispatchPointer(link, 'pointerdown', 160, 100, 0);
+    expect(dispatchTouch(link, 'touchmove', [{ clientX: 157, clientY: 100 }]).defaultPrevented).toBe(false);
+    dispatchPointer(link, 'pointermove', 157, 100, 16);
+    dispatchPointer(link, 'pointerup', 157, 100, 60);
+    dispatchTouch(link, 'touchend', [{ clientX: 157, clientY: 100 }]);
+    fireEvent.click(link, { clientX: 157, clientY: 100, detail: 1 });
+    expect(screen.getByTestId('chat-page').textContent).toBe('t_thumb');
+    view.unmount();
   });
 });

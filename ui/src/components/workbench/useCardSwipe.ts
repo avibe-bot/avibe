@@ -16,18 +16,21 @@ import { useLatestRef } from '../../lib/useLatestRef';
 //
 // Shared gesture rules:
 // - Touch only. A mouse or a pen drags as it always did (it selects text).
-// - Direction is decided once per touch on the first non-zero touchmove (via a passive: false
-//   listener on the row's outer element, attached only while the row has an action): up to ~50 deg
-//   from horizontal (`|dy| <= 1.2 * |dx|`) toward an enabled side (or either way while open) claims
-//   the touch and calls `preventDefault()` on every move until release; steeper angles, disabled
-//   sides from rest, non-cancelable moves (rolling list), or two-finger pinches are dropped at once
-//   so the browser owns scrolling/zooming cleanly.
+// - Direction is decided once per touch once travel from the start reaches `DECIDE` (5 px), via a
+//   passive: false `touchmove` listener on the row's outer element attached only while the row has
+//   an action: below 5 px nothing is decided or prevented (so real-thumb trembles never kill vertical
+//   scrolling or taps); at >= 5 px, up to ~50 deg from horizontal (`|dy| <= 1.2 * |dx|`) toward an
+//   enabled side (or either way while open) claims `'x'` and calls `preventDefault()` on every move
+//   until release; steeper angles, disabled sides from rest, non-cancelable moves (rolling list),
+//   or two-finger pinches are dropped at once so the browser owns scrolling/zooming cleanly.
 // - The card itself begins sliding once horizontal travel passes `LOCK` (10 px), so small finger
 //   trembles neither jump the row nor cancel long press.
 // - Not from the left edge of the screen (24 px), which belongs to the system's Back.
 // - Never also a press: a row that moved under the finger (or was tapped to close) does not open.
 // The finger is followed from refs, writing transforms directly; nothing renders per frame.
 
+/** Minimum travel (px) from touch start before deciding swipe vs scroll (avoids real-thumb jitter). */
+const DECIDE = 5;
 /** How far the finger travels horizontally before the card begins to slide. */
 const LOCK = 10;
 /** Steepest |dy| / |dx| slope treated as a sideways swipe (~50 deg: atan(1.2) = 50.2 deg).
@@ -128,6 +131,8 @@ type Gesture = {
   /** Where the row was when the finger took it: 0, open width, or partway back from an earlier swipe. */
   base: number;
   offset: number;
+  /** Decided direction for pointer-only environments without TouchEvents. */
+  axis: TouchAxis | null;
   active: boolean;
   width: number;
   /** Letting go here would commit a `commit` side. */
@@ -536,6 +541,7 @@ export function useCardSwipe(
       return;
     }
     if (openSideRef.current !== null) {
+      swiped.current = true;
       close();
     } else if (current && current.base !== 0) {
       animateTo(current.base, 0);
@@ -647,7 +653,7 @@ export function useCardSwipe(
       }
       const rawDx = touch.clientX - lock.startX;
       const rawDy = touch.clientY - lock.startY;
-      if (rawDx === 0 && rawDy === 0) return;
+      if (Math.hypot(rawDx, rawDy) < DECIDE) return;
       lock.seenMove = true;
       const hasBase =
         openSideRef.current !== null ||
@@ -742,6 +748,7 @@ export function useCardSwipe(
       y: event.clientY,
       base,
       offset: base,
+      axis: null,
       active: false,
       width: 0,
       armed: false,
@@ -756,17 +763,17 @@ export function useCardSwipe(
       const rawDx = event.clientX - current.x;
       const rawDy = event.clientY - current.y;
       const dx = Math.abs(rawDx);
-      const dy = Math.abs(rawDy);
       const lock = touchLock.current;
-      let axis: TouchAxis | null = lock ? lock.axis : null;
+      let axis: TouchAxis | null = lock ? lock.axis : current.axis;
       if (axis === 'y') {
         dropToScroll();
         return;
       }
       if (axis === null) {
-        if (dx < LOCK && dy < LOCK) return;
+        if (Math.hypot(rawDx, rawDy) < DECIDE) return;
         axis = decideSwipeAxis(rawDx, rawDy, current.base !== 0, startRef.current, endRef.current);
         if (lock) lock.axis = axis;
+        current.axis = axis;
         if (axis === 'y') {
           dropToScroll();
           return;
