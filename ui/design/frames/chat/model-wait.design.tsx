@@ -19,7 +19,7 @@ const wait = {
   next_eligible_at: inSeconds(24),
 };
 
-export default frames([
+const designFrames = frames([
   {
     name: 'phone',
     title: '手机 · 供应商短暂出错，这条消息在等待重试',
@@ -38,3 +38,5 @@ export default frames([
     render: chatPhone,
   },
 ]);
+
+export default designFrames;

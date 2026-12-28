@@ -452,6 +452,8 @@ class AgentService:
         try:
             # Before the gate: a Turn that holds it counts as running, so nobody could sign in again meanwhile and a
             # restart of the backend would wait for it.
+            # Nothing overtakes it here only because the Turn owner admits one Turn per Session at a time. An input that
+            # came by another road would (see the queue note below).
             await wait_for_own_sign_in(self.controller, agent.name, request, on_wait=show_wait)
         except BaseException:
             await leave_unhanded()
