@@ -539,7 +539,7 @@ mail_sending = Table(
     Column("refs_json", Text, nullable=False),
     Column("files_json", Text, nullable=False),
     Column("digest", String, nullable=False),
-    # Always empty: nothing is put under a mail. They go with the next migration of this table.
+    # Always empty: nothing is put under a mail. They go once nobody can go back to a version that names them.
     Column("signature", Text),
     Column("signed", Boolean),
     Column("state", String, nullable=False),
