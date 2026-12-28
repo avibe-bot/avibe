@@ -757,7 +757,13 @@ def main() -> int:
                 "model": ANTH_MODEL,
                 "title": "Row3 Sender",
             })["id"]
-            log(f"Created sender session {sender_sid}")
+            peer_sid = api("POST", "/api/sessions", {
+                "project_id": project_id,
+                "agent_name": "row3-vibey-claude",
+                "model": ANTH_MODEL,
+                "title": "Row3 Peer",
+            })["id"]
+            log(f"Created sender session {sender_sid} and peer session {peer_sid}")
 
             # Enable topic-list up front so `#<topic_id>` mention facts (#6688) resolve in all 4 chats,
             # materialize the main Bot via /api/bots, and create one titled partner topic ("Deploy Plan").
@@ -925,7 +931,7 @@ def main() -> int:
                 q_words = f"Need your go on step 4 for {chat_kind}."
                 q_sent = run_cli(
                     cli_bin,
-                    ["send", sender_sid, "--when", "later"],
+                    ["send", peer_sid, "--when", "later"],
                     env=caller_env_for(env, sid),
                     cwd=root / "work",
                     stdin_text=q_words,
@@ -937,7 +943,7 @@ def main() -> int:
                 ans_sent = run_cli(
                     cli_bin,
                     ["send", f"{sid}/{q_num}"],
-                    env=caller_env_for(env, sender_sid),
+                    env=caller_env_for(env, peer_sid),
                     cwd=root / "work",
                     stdin_text=w_ans,
                 )
@@ -949,7 +955,7 @@ def main() -> int:
                     input_kind="letter_answer",
                     rendered_text=text_a,
                     expected_words=w_ans,
-                    sender_sid=sender_sid,
+                    sender_sid=peer_sid,
                     letter_number=a_num,
                     answers_number=q_num,
                     answers_words_prefix='"Need your go on step 4',
@@ -957,7 +963,7 @@ def main() -> int:
                 chat_records.append({
                     "input_kind": "letter_answer",
                     "session_id": sid,
-                    "sender_sid": sender_sid,
+                    "sender_sid": peer_sid,
                     "letter_number": a_num,
                     "answers_number": q_num,
                     "expected_words": w_ans,
@@ -1194,7 +1200,7 @@ def main() -> int:
             pq_words = "Need your go on step 4 for partner_main."
             pq_sent = run_cli(
                 cli_bin,
-                ["send", sender_sid, "--when", "later"],
+                ["send", peer_sid, "--when", "later"],
                 env=caller_env_for(env, main_sid),
                 cwd=root / "work",
                 stdin_text=pq_words,
@@ -1205,7 +1211,7 @@ def main() -> int:
             pans_sent = run_cli(
                 cli_bin,
                 ["send", f"main/{pq_num}"],
-                env=caller_env_for(env, sender_sid),
+                env=caller_env_for(env, peer_sid),
                 cwd=root / "work",
                 stdin_text=pw_ans,
             )
@@ -1216,7 +1222,7 @@ def main() -> int:
                 input_kind="letter_answer",
                 rendered_text=ptext_a,
                 expected_words=pw_ans,
-                sender_sid=sender_sid,
+                sender_sid=peer_sid,
                 letter_number=pa_num,
                 answers_number=pq_num,
                 answers_words_prefix='"Need your go on step 4',
@@ -1224,7 +1230,7 @@ def main() -> int:
             partner_records.append({
                 "input_kind": "letter_answer",
                 "session_id": main_sid,
-                "sender_sid": sender_sid,
+                "sender_sid": peer_sid,
                 "letter_number": pa_num,
                 "answers_number": pq_num,
                 "expected_words": pw_ans,
