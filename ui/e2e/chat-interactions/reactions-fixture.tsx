@@ -21,14 +21,15 @@ export function Fixture() {
   const [reactions, setReactions] = useState<MessageReaction[]>([{ emoji: AT_HAND[0], by: 'user' }]);
   const tap = (emoji: string) => setReactions((had) => withTapped({ reactions: had }, { words: null, emoji: afterMyTap({ reactions: had }, emoji) }).reactions);
   const [marks, setMarks] = useState<MessageMark[]>([]);
+  const [here, setHere] = useState(true);
   return (
     <main className="p-10">
-      <div data-message-id="one" className="flex">
+      {here && <div data-message-id="one" className="flex">
         <div data-message-bubble="" className="relative rounded-2xl border border-edge px-4 py-3">
           The pictures are in.
           <MessageMarks own={false} reactions={reactions} onReact={tap} />
         </div>
-      </div>
+      </div>}
       <div data-testid="hand" className="mt-10 flex gap-2">
         {[...AT_HAND, '🚀', '🥂', '🐢'].map((emoji) => (
           <button key={emoji} type="button" aria-label={emoji} className="grid size-11 place-items-center" onClick={(event) => { leavesFrom(event.currentTarget, emoji); tap(emoji); }}>
@@ -37,6 +38,7 @@ export function Fixture() {
         ))}
         {/* As the partner puts one there: from nowhere on the page. */}
         <button type="button" data-testid="partner" className="size-11" onClick={() => setReactions((had) => [...had, { emoji: AT_HAND[3], by: 'agent' }])}>+</button>
+        <button type="button" data-testid="gone" className="size-11" onClick={() => setHere(false)}>-</button>
       </div>
       <div data-message-id="two" className="mt-10 w-80">
         <div data-message-bubble="" className="relative rounded-2xl border border-edge px-4 py-3 text-sm">

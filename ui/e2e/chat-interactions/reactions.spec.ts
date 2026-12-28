@@ -31,7 +31,9 @@ const watch = (page: Page, emoji: string, ms = 2_200) => page.evaluate(async ([e
     const home = Array.from(document.querySelectorAll<HTMLElement>('[data-reaction] [data-drawing]')).find((each) => each.dataset.drawing === emoji);
     if (!home) continue;
     const flying = document.querySelector('[data-emoji-sky] > span > [data-glyph]');
-    frames.push(flying ? { ...at(flying), flies: true } : getComputedStyle(home).opacity === '0' ? null : { ...at(home.querySelector('[data-glyph]')!), flies: false });
+    const shown = getComputedStyle(home).opacity !== '0';
+    // Here or on its way: never both, and never neither.
+    frames.push(Boolean(flying) === shown ? null : { ...at(flying ?? home.querySelector('[data-glyph]')!), flies: Boolean(flying) });
   }
   return frames;
 }, [emoji, ms] as const);
@@ -59,6 +61,10 @@ for (const emoji of [...AT_HAND.slice(1), '🚀', '🥂', '🐢']) {
     const place = (await page.locator(`[data-reaction="${emoji}"]`).boundingBox())!;
     expect(Math.abs(last.x - place.x - place.width / 2)).toBeLessThan(1);
     expect(await still(page)).toBe(0);
+    // Whole again, also one that came apart.
+    const parts = page.locator(`[data-reaction="${emoji}"] [data-glyph] > *`);
+    await expect(parts).toHaveCount(1);
+    await expect(parts).toBeVisible();
     expect(errors).toEqual([]);
     // The drawing is the system's: no picture, and nothing from anywhere else.
     expect(asked.filter((url) => /assets\/noto\//.test(url))).toEqual([]);
@@ -83,6 +89,14 @@ test('one the partner puts there comes where it stands, and what flies from it g
   });
   expect(await apart()).toBeLessThan(1);
   await expect.poll(() => still(page)).toBe(0);
+});
+
+test('what flies for it goes with it when its row leaves the page', async ({ page }) => {
+  await open(page);
+  await button(page, AT_HAND[3]).click();
+  await expect(page.locator('[data-emoji-sky]')).toHaveCount(1);
+  await page.getByTestId('gone').click();
+  expect(await page.locator('[data-emoji-sky]').count()).toBe(0);
 });
 
 test('for who wants less motion it stands there at once', async ({ page }) => {

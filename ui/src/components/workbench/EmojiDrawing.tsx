@@ -1,14 +1,20 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 
-import { EYES } from '../../lib/emojiMotion';
-import { DRAWN, EMOJI_FONT, glyphShift, systemDraws } from '../../lib/systemEmoji';
+import { EYES, stopEmoji } from '../../lib/emojiMotion';
+import { DRAWN, EMOJI_FONT, glyphFit, systemDraws } from '../../lib/systemEmoji';
 import { SEEN_EYES } from './useSeenSign';
 
 /** An emoji on a message, in its menu and in the full set, standing still (`lib/emojiMotion` plays it): as this device
  *  draws it, or a picture where it cannot. The eyes are our own. Drawn large and scaled down, so it is sharp while it grows. */
 export function Drawing({ emoji, size = 18 }: { emoji: string; size?: number }) {
+  const home = useRef<HTMLSpanElement>(null);
+  // Gone from the page, with its row or its chat: what flies for it goes too.
+  useLayoutEffect(() => {
+    const el = home.current;
+    return () => { if (el) stopEmoji(el); };
+  }, []);
   return (
-    <span data-drawing={emoji} className="relative block shrink-0 leading-none" style={{ width: size, height: size }}>
+    <span ref={home} data-drawing={emoji} className="relative block shrink-0 leading-none" style={{ width: size, height: size }}>
       <span
         data-glyph=""
         className="absolute left-1/2 top-1/2"
@@ -20,18 +26,26 @@ export function Drawing({ emoji, size = 18 }: { emoji: string; size?: number }) 
   );
 }
 
+type Stills = typeof import('../../lib/emojiStills');
+let stills: Stills | null = null;
 function Glyph({ emoji }: { emoji: string }) {
-  const [still, setStill] = useState<{ of: string; url?: string } | null>(null);
+  const [pictures, setPictures] = useState(stills);
   const draws = systemDraws(emoji);
   useEffect(() => {
-    if (draws) return undefined;
+    if (draws || pictures) return undefined;
     let here = true;
-    void import('../../lib/emojiStills').then(({ stillOf }) => { if (here) setStill({ of: emoji, url: stillOf(emoji) }); }, () => undefined);
+    void import('../../lib/emojiStills').then((module) => {
+      stills = module;
+      if (here) setPictures(module);
+    }, () => undefined);
     return () => { here = false; };
-  }, [draws, emoji]);
-  if (!draws && still?.of === emoji && still.url) return <img src={still.url} alt="" draggable={false} className="size-full" />;
+  }, [draws, pictures]);
+  const still = draws ? undefined : pictures?.stillOf(emoji);
+  if (still) return <img src={still} alt="" draggable={false} className="size-full" />;
+  const { size, shift } = glyphFit();
   return (
-    <span className="block whitespace-nowrap text-center" style={{ font: `${DRAWN}px/${DRAWN}px ${EMOJI_FONT}`, transform: `translateY(${glyphShift()}px)` }}>
+    // In the middle also where the font makes it wider than it is high.
+    <span className="flex size-full items-center justify-center whitespace-nowrap" style={{ font: `${size}px/${DRAWN}px ${EMOJI_FONT}`, transform: `translateY(${shift}px)` }}>
       {emoji}
     </span>
   );

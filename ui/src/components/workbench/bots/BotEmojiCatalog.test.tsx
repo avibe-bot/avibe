@@ -49,10 +49,10 @@ function systemDrawing(lacks: (emoji: string) => boolean) {
     font: '',
     textBaseline: '',
     fillStyle: '',
-    measureText: (text: string) => ({ width: lacks(text) ? 4 : 2 }),
+    measureText: (text: string) => ({ width: lacks(text) ? 16 : 8 }),
     clearRect: () => {},
     fillText: () => {},
-    getImageData: () => ({ data: new Uint8ClampedArray(16).fill(200) }),
+    getImageData: () => ({ data: new Uint8ClampedArray(256).fill(200) }),
   };
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context as unknown as CanvasRenderingContext2D);
 }
@@ -109,6 +109,13 @@ describe('BotEmojiCatalog', () => {
     await renderCatalog();
     const recent = screen.getByRole('group', { name: 'bots.emojiPicker.recent' });
     expect([...recent.querySelectorAll('button')].map((button) => button.textContent)).toEqual(['🐙', '🦊']);
+  });
+
+  it.each([['火箭', '🚀'], ['rocket', '🚀'], ['Eyes', '👀']])('puts the one that is called just so first: %s', async (name, emoji) => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    await renderCatalog();
+    search(name);
+    await waitFor(() => expect(screen.getAllByRole('gridcell')[0].textContent).toBe(emoji));
   });
 
   it.each([

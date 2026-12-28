@@ -48,13 +48,13 @@ function ghostOf(sign: HTMLElement, from: { x: number; y: number }): HTMLElement
   ghost.setAttribute('aria-hidden', 'true');
   ghost.style.left = `${from.x - SIZE / 2}px`;
   ghost.style.top = `${from.y - SIZE / 2}px`;
-  ghost.append(...Array.from((sign.querySelector('[data-eyes]') ?? sign).childNodes, (node) => node.cloneNode(true)));
+  ghost.append(...Array.from(sign.childNodes, (node) => node.cloneNode(true)));
   return ghost;
 }
 
-/** Nothing came of the message: they blink once and are gone. */
-function leave(column: HTMLElement, from: { x: number; y: number }, sign: HTMLElement): () => void {
-  if (!canAnimate(column) || prefersReducedMotion() || sign.querySelector('[data-reaction]')) return () => undefined;
+/** Nothing came of the message: they blink once and are gone. Beside an emoji of his they just go. */
+function leave(column: HTMLElement, from: { x: number; y: number }, sign: HTMLElement, bubble: HTMLElement): () => void {
+  if (!canAnimate(column) || prefersReducedMotion() || bubble.querySelector('[data-reaction]')) return () => undefined;
   const ghost = ghostOf(sign, from);
   column.appendChild(ghost);
   const eyes = ghost.firstElementChild;
@@ -124,8 +124,10 @@ export function useSeenSign({ sessionId, messages, toTheEnd, working, isLive, co
     const column = columnRef.current;
     const row = (each: string) => column?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(each)}"]`) ?? null;
     const before = shown.current;
-    const sign = id ? row(id)?.querySelector<HTMLElement>('[data-seen-sign]') ?? null : null;
-    shown.current = { session: sessionId, id, sign, bubble: sign?.parentElement ?? null, working };
+    // The eyes themselves: what else stands with them on the corner stays there. Looked for with every change of the
+    // messages, for an emoji of the partner takes their place.
+    const sign = id ? row(id)?.querySelector<HTMLElement>('[data-eyes]') ?? null : null;
+    shown.current = { session: sessionId, id, sign, bubble: sign?.closest<HTMLElement>('[data-message-marks]')?.parentElement ?? null, working };
     if (!column || !before?.id || !before.sign || !before.bubble || before.session !== sessionId || before.id === id) return;
     let goal: Element | null = null;
     if (answer && isLive(answer)) goal = row(answer);
@@ -137,10 +139,10 @@ export function useSeenSign({ sessionId, messages, toTheEnd, working, isLive, co
     const corner = { x: middle.x - before.bubble.offsetWidth / 2 + 14 - SIZE / 2, y: middle.y - before.bubble.offsetHeight / 2 };
     endSlide.current();
     if (!(face instanceof HTMLElement)) {
-      endSlide.current = leave(column, corner, before.sign);
+      endSlide.current = leave(column, corner, before.sign, before.bubble);
       return;
     }
     endSlide.current = slide(column, corner, before.sign, face, answer !== null && before.working);
-  }, [sessionId, id, answer, over, working, bubble.took, isLive, columnRef]);
+  }, [sessionId, id, answer, over, working, bubble.took, messages, isLive, columnRef]);
   return { id, live: id !== null && isLive(id) };
 }

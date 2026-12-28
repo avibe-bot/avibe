@@ -335,10 +335,11 @@ export const stopEmoji = (home: HTMLElement): void => playing.get(home)?.();
 export function playEmoji(home: HTMLElement, emoji: string, { on, fresh = false, wait = 0 }: { on?: HTMLElement | null; fresh?: boolean; wait?: number } = {}): void {
   const start = tapped && tapped.emoji === bare(emoji) && performance.now() - tapped.at < 500 ? tapped : null;
   if (start) tapped = null;
-  const glyph = home.querySelector<HTMLElement>('[data-glyph]');
-  if (!glyph || !canAnimate(glyph) || prefersReducedMotion()) return;
   stopEmoji(home);
+  const glyph = home.querySelector<HTMLElement>('[data-glyph]');
   const size = home.offsetWidth;
+  // Nor where nobody looks: in another tab, or in a chat that something else covers.
+  if (!glyph || !size || document.hidden || !canAnimate(glyph) || prefersReducedMotion()) return;
   const unit = size * PLAYS;
   const motion: Motion = MOTIONS[motionOf(emoji)];
   const first = motion.at(0);
@@ -417,7 +418,7 @@ export function playEmoji(home: HTMLElement, emoji: string, { on, fresh = false,
 
 /** What stood on `at` a moment ago goes: the eyes shut, anything else draws back. `glyph` is no longer on the page. */
 export function leaveEmoji(home: HTMLElement, glyph: HTMLElement, at: { x: number; y: number }, size: number, eyes: boolean): void {
-  if (prefersReducedMotion()) return;
+  if (!home.offsetWidth || document.hidden || prefersReducedMotion()) return;
   const holder = rise(home, at);
   const copy = copyInto(holder, glyph);
   const s = size / DRAWN;

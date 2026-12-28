@@ -7,7 +7,7 @@ import { useTranslation } from 'react-i18next';
 
 import type { MessageReaction } from '../../context/ApiContext';
 import { canAnimate, prefersReducedMotion } from '../../lib/motion';
-import { leaveEmoji, playEmoji, stopEmoji } from '../../lib/emojiMotion';
+import { leaveEmoji, playEmoji } from '../../lib/emojiMotion';
 import { counted } from '../../lib/reactions';
 import { cn } from '../../lib/utils';
 import { Drawing } from './EmojiDrawing';
@@ -43,10 +43,7 @@ export function MessageMarks({ reactions, seen, own, onReact }: {
     const had = before.current;
     const stands: Stood = { width: el?.offsetWidth ?? 0, each: new Map() };
     before.current = stands;
-    if (!el) {
-      for (const { home } of had?.each.values() ?? []) stopEmoji(home);
-      return;
-    }
+    if (!el) return;
     // Never past the row's own edge: at a bubble of full width it moves in over the corner.
     el.style.translate = '';
     const box = el.getBoundingClientRect();
@@ -58,13 +55,12 @@ export function MessageMarks({ reactions, seen, own, onReact }: {
       const count = items.find((each) => each.emoji === emoji)?.count ?? 1;
       stands.each.set(emoji, { count, from: place.offsetLeft - (own ? stands.width : 0), home: place.querySelector<HTMLElement>('[data-drawing]')! });
     }
-    if (!had && seen !== 'live') return;
-    const stood = had?.each ?? new Map<string, never>();
-    // What is gone goes softly, and before what takes its place.
+    const stood: Stood['each'] = had?.each ?? new Map(Array.from(stands.each).filter(([emoji]) => emoji !== SEEN_EYES || seen !== 'live'));
+    // What is gone goes softly, and before what takes its place. Eyes that nothing here took the place of are on their
+    // way elsewhere (useSeenSign).
     let left = false;
     for (const [emoji, { from, home }] of stood) {
-      if (stands.each.has(emoji)) continue;
-      stopEmoji(home);
+      if (stands.each.has(emoji) || (emoji === SEEN_EYES && !seen)) continue;
       const glyph = home.querySelector<HTMLElement>('[data-glyph]');
       if (!glyph || !canAnimate(el)) continue;
       leaveEmoji(el, glyph, { x: (own ? box.right : box.left) + over + from + SIZE / 2, y: box.top + box.height / 2 }, SIZE, emoji === SEEN_EYES);
@@ -74,7 +70,7 @@ export function MessageMarks({ reactions, seen, own, onReact }: {
       if (count > (stood.get(emoji)?.count ?? 0)) playEmoji(home, emoji, { on: capsule.current, fresh: !stood.size, wait: left ? LEAVES_MS : 0 });
     }
     // What stays moves over, and what they stand on grows with it.
-    if (!stood.size || !had || had.width === stands.width || !canAnimate(el) || prefersReducedMotion()) return;
+    if (!stood.size || !had?.width || had.width === stands.width || !canAnimate(el) || prefersReducedMotion()) return;
     capsule.current?.animate([{ transform: `scaleX(${had.width / stands.width})` }, { transform: 'none' }], MOVES_OVER);
     for (const [emoji, { from, home }] of stands.each) {
       const was = stood.get(emoji)?.from ?? from;

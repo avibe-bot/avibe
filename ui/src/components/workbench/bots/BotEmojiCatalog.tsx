@@ -6,7 +6,7 @@
 // search and keyboard movement; the data is the build-time catalog
 // (`virtual:emoji-catalog`), never a CDN. Emoji newer than this system draws are
 // left out, as are flags where the system spells them as letters.
-import { createContext, useCallback, useContext, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useMemo, useRef, useState } from 'react';
 import type { ComponentProps } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronLeft, Loader2, Search } from 'lucide-react';
@@ -196,6 +196,7 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
   const { t, i18n } = useTranslation();
   const locale = i18n.language?.toLowerCase().startsWith('zh') ? 'zh' : 'en';
   const [search, setSearch] = useState('');
+  const searched = useRef('');
   const [recents] = useState(() => readRecents().filter((emoji) => !forMessages || offered(emoji)));
   const [initialSkinTone] = useState(readSkinTone);
 
@@ -213,11 +214,12 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
   const resolveEmojiData = useCallback((): EmojiData => {
     const support = emojiSupport(catalog);
     const emojis: EmojiData['emojis'] = [];
+    const byName = new Map<string, EmojiData['emojis'][number]>();
     for (const [emoji, group, version, flag, , en, zh, skins] of catalog) {
       if (forMessages && !offered(emoji)) continue;
       if (support && (version > support.version || (flag === 1 && !support.flags))) continue;
       const [own, other] = locale === 'zh' && zh.length > 0 ? [zh, en] : [en, zh];
-      emojis.push({
+      const entry = {
         emoji,
         category: group,
         version,
@@ -226,12 +228,24 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
         skins: skins && !forMessages
           ? Object.fromEntries(SKIN_TONES.map((tone, index) => [tone, skins[index]])) as Record<(typeof SKIN_TONES)[number], string>
           : undefined,
-      });
+      };
+      emojis.push(entry);
+      for (const [name] of [other, own]) if (name && !byName.has(name.toLowerCase())) byName.set(name.toLowerCase(), entry);
     }
+    const categories = GROUPS.map(([index, key]) => ({ index, label: t(`bots.emojiPicker.groups.${key}`) }));
+    // The list keeps the groups in their order and reads both anew at each search: the one that is called just so goes
+    // first with its group, before the many that only have the word among theirs.
+    const named = () => byName.get(searched.current);
     return {
       locale,
-      emojis,
-      categories: GROUPS.map(([index, key]) => ({ index, label: t(`bots.emojiPicker.groups.${key}`) })),
+      get emojis() {
+        const first = named();
+        return first ? [{ ...first, tags: Array.from({ length: 50 }, () => searched.current) }, ...emojis.filter((each) => each !== first)] : emojis;
+      },
+      get categories() {
+        const first = named();
+        return first ? [...categories].sort((a, b) => Number(b.index === first.category) - Number(a.index === first.category)) : categories;
+      },
       skinTones: {
         light: toneLabels.light,
         'medium-light': toneLabels['medium-light'],
@@ -274,7 +288,10 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
             <Search className="pointer-events-none absolute left-2.5 size-3.5 text-muted" aria-hidden="true" />
             <EmojiPicker.Search
               value={search}
-              onChange={(event) => setSearch(event.target.value)}
+              onChange={(event) => {
+                searched.current = event.target.value.trim().toLowerCase();
+                setSearch(event.target.value);
+              }}
               autoFocus={autoFocus}
               placeholder={t('bots.emojiPicker.search')}
               aria-label={t('bots.emojiPicker.search')}

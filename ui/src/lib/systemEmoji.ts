@@ -14,15 +14,17 @@ export function emojiPen(): CanvasRenderingContext2D | null {
 }
 
 const drawn = new Map<string, boolean>();
+/** How much two pixels may differ and be the same: some browsers add a little noise to what a page reads. */
+const NOISE = 8;
 /** Whether `emoji` is drawn as one color glyph: a sequence the font lacks comes
- *  out as several glyphs (wider), and a missing glyph as a monochrome fallback
- *  (it takes the fill color, which a color emoji ignores). */
+ *  out as several glyphs (wider), and a missing glyph as nothing or as a monochrome
+ *  fallback (it takes the fill color, which a color emoji ignores). */
 export function systemDraws(emoji: string): boolean {
   const had = drawn.get(emoji);
   if (had !== undefined) return had;
   const context = emojiPen();
   if (!context) return true;
-  const size = 2;
+  const size = 8;
   context.canvas.width = size;
   context.canvas.height = size;
   context.font = `${size}px ${EMOJI_FONT}`;
@@ -32,14 +34,12 @@ export function systemDraws(emoji: string): boolean {
     const pixels = (fill: string) => {
       context.clearRect(0, 0, size, size);
       context.fillStyle = fill;
-      context.fillText(emoji, 0, 0);
+      context.fillText(emoji, 0, size / 2);
       return context.getImageData(0, 0, size, size).data;
     };
     const blue = pixels('#00f');
     const red = pixels('#f00');
-    for (let index = 0; answer && index < blue.length; index += 4) {
-      answer = blue[index] === red[index] && blue[index + 1] === red[index + 1] && blue[index + 2] === red[index + 2];
-    }
+    answer = blue.some((value, index) => index % 4 === 3 && value > NOISE) && blue.every((value, index) => Math.abs(value - red[index]) <= NOISE);
   }
   drawn.set(emoji, answer);
   return answer;
@@ -48,17 +48,22 @@ export function systemDraws(emoji: string): boolean {
 /** An emoji is drawn at this size and scaled down, so that it stays sharp up to twice the size it stands at. From about
  *  24 px on the font's widths and heights are also in proportion, which below they are not. */
 export const DRAWN = 36;
-let shift: number | null = null;
-/** How far the picture stands above the middle of its line, which each font and engine has its own way about. */
-export function glyphShift(): number {
-  if (shift !== null) return shift;
-  shift = 0;
+let fit: { size: number; shift: number } | null = null;
+/** How to draw it so that its picture fills that size and stands in the middle: each font has its own width for it, and
+ *  its own place on the line. Measured on one that is round and full. */
+export function glyphFit(): { size: number; shift: number } {
+  if (fit) return fit;
+  fit = { size: DRAWN, shift: 0 };
   const context = emojiPen();
-  if (!context) return shift;
+  if (!context || !systemDraws('🔴')) return fit;
   context.font = `${DRAWN}px ${EMOJI_FONT}`;
   context.textBaseline = 'alphabetic';
   const box = context.measureText('🔴');
-  const [line, picture] = [box.fontBoundingBoxAscent - box.fontBoundingBoxDescent, box.actualBoundingBoxAscent - box.actualBoundingBoxDescent];
-  if (Number.isFinite(line) && Number.isFinite(picture)) shift = (picture - line) / 2;
-  return shift;
+  const [high, line] = [box.actualBoundingBoxAscent + box.actualBoundingBoxDescent, box.fontBoundingBoxAscent - box.fontBoundingBoxDescent];
+  if (!(high > 0) || !Number.isFinite(line)) return fit;
+  const less = Math.min(1, DRAWN / Math.max(high, box.actualBoundingBoxLeft + box.actualBoundingBoxRight));
+  // An engine may count a pixel on each side of the picture: that is no wider font.
+  const scale = less > 0.9 ? 1 : less;
+  fit = { size: DRAWN * scale, shift: ((box.actualBoundingBoxAscent - box.actualBoundingBoxDescent - line) / 2) * scale };
+  return fit;
 }

@@ -1,5 +1,5 @@
 // Pictures of the common emojis, for a device without an emoji font of its own (src/assets/noto). A module by itself, so
-// that no other device loads even their names.
+// that a chat on any other device loads not even their names; the full set does, to know what it can offer.
 const stills = import.meta.glob<string>('../assets/noto/*.webp', { eager: true, query: '?url&no-inline', import: 'default' });
 
 /** A picture is named by its code points, some of them without the mark that asks for a picture. */
