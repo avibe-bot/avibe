@@ -485,9 +485,11 @@ export function ThreadView({
   }
   if (strange && onBlock) {
     hints.push(blockHint);
+    // Alone in the row it has no ground of its own: its sign stands on the sheet's left edge, not a padding inside it.
+    const alone = acts.length === 0;
     acts.push(
       <Explained key="block" on={finePointer} hint={blockHint}>
-        <Button type="button" variant="ghost" size="sm" className={clsx('text-muted', CARD_BUTTON)} data-thread-act="block" onClick={onBlock}>
+        <Button type="button" variant="ghost" size="sm" className={clsx('text-muted', CARD_BUTTON, alone && '-ml-4 md:-ml-3')} data-thread-act="block" onClick={onBlock}>
           <Ban aria-hidden="true" />
           {t('contacts.mailFriends.strangers.block')}
         </Button>

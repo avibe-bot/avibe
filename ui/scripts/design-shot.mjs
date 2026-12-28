@@ -263,6 +263,12 @@ async function mailWalk(base) {
     acts: [...document.querySelectorAll('[data-thread-acts] button')].map((each) => each.textContent || each.getAttribute('aria-label')),
     // One row: every act's middle on one height.
     actsRows: new Set([...document.querySelectorAll('[data-thread-acts] > *')].map((each) => { const box = each.getBoundingClientRect(); return Math.round((box.top + box.height / 2) / 6); })).size,
+    // Left edges: the subject, the first act's box, and its sign (a ghost alone must put its sign on the subject's edge).
+    actsEdge: (() => {
+      const left = (each) => (each ? Math.round(each.getBoundingClientRect().left) : null);
+      const first = document.querySelector('[data-thread-acts] button');
+      return { subject: left(document.querySelector('[data-thread-subject]')), box: left(first), sign: left(first?.querySelector('svg')) };
+    })(),
     talk: document.querySelectorAll('[data-letter-talk] button').length,
     why: [...document.querySelectorAll('[data-asks-why]')].map((each) => each.textContent),
     signature: document.querySelector('[data-send-signature]')?.textContent ?? null,
@@ -448,6 +454,7 @@ async function mailWalk(base) {
     seen.explainedGone = await page.evaluate(() => document.querySelector('[data-explained]') === null);
     await click('[data-thread="t_posing"]');
     await page.waitForTimeout(500);
+    seen.deskPosing = (await thread()).actsEdge;
     await snap('9-desk-posing');
     await click('[data-thread="t_lin"]');
     await page.waitForTimeout(500);
