@@ -8,7 +8,7 @@ from typing import Mapping, Sequence
 
 from core.agent_core.harness.store import ContextEntry
 from core.agent_core.messages import (
-    AssistantMessage, RefusalNotice, TextBlock, ThinkingBlock, UserMessage, has_reply, text,
+    AssistantMessage, RefusalNotice, RefusalRecovery, TextBlock, ThinkingBlock, UserMessage, has_reply, text,
 )
 from core.agent_input import im_name
 from core.input_source import IM_PLATFORMS
@@ -117,6 +117,29 @@ class Repair:
     omitted: tuple[str, ...]
     personal: tuple[str, ...]
     notice: RefusalNotice | None
+
+    def decision(self, turn_id: str) -> RefusalRecovery:
+        return RefusalRecovery(turn_id, self.personal, self.notice.message_id if self.notice else None,
+                               self.notice.who if self.notice else None)
+
+
+def resume(rows: Sequence[ContextEntry], session_id: str, turn_id: str) -> tuple[Repair | None, bool]:
+    """The decision spends this Turn's allowance. Its first successor ends the recovery phase."""
+    successor = False
+    for row in reversed(rows):
+        if row.kind != "response" or row.session_id != session_id:
+            continue
+        decision = row.message.refusal_recovery
+        if decision is not None:
+            if decision.turn_id != turn_id:
+                break
+            if successor:
+                return None, True
+            notice = (RefusalNotice(row.message.origin.provider, decision.platform, decision.notice_id)
+                      if decision.notice_id else None)
+            return Repair(row.message.refusal_omitted, decision.personal, notice), True
+        successor = True
+    return None, False
 
 
 def repair(rows: Sequence[ContextEntry], visible: set[str], provider: str) -> Repair | None:

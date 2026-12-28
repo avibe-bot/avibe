@@ -159,9 +159,13 @@ def compact_runtime(
         retained = {row.row_id for row in ordered if row.context_seq in selected and row.kind in ("input", "tool_result")}
         last_answer = None
         last_legacy = None
+        last_decision = last_response = None
         for row in ordered:
             if row.kind != "response":
                 continue
+            last_response = row
+            if row.message.refusal_recovery is not None:
+                last_decision = row
             if row.message.refusal_omitted and retained.intersection(row.message.refusal_omitted):
                 selected.add(row.context_seq)
             if refused.answered(row.message):
@@ -172,6 +176,11 @@ def compact_runtime(
             selected.add(last_answer.context_seq)
         if last_legacy and view.omitted.intersection(retained):
             selected.add(last_legacy.context_seq)
+        if last_decision is not None:
+            # A resumed Turn needs both the spent allowance and whether a reply
+            # followed it, even if the entire substituted batch has been folded.
+            selected.add(last_decision.context_seq)
+            selected.add(last_response.context_seq)
 
         by_id = {row.row_id: row for row in ordered}
         # Keep the true head even when it is an edit of a summarized result.

@@ -1694,8 +1694,7 @@ class Agent:
         discard_silent_final = steerable = not transcript_resume
         first_selection: Optional[ModelSelection] = selected
         length_tool_retries = 0
-        recovery: refusal_memory.Repair | None = None
-        repaired = False
+        recovery, repaired = refusal_memory.resume(self._rows, self.session_id, self._ctx.turn_id)
         while True:
             malformed_recovery: Optional[tuple[ProviderError, dict[str, Tool], ContextEntry]] = None
             async with self._model(
@@ -1709,6 +1708,9 @@ class Agent:
                     await self._error(emit, "UnsupportedResume", terminal.message, "local", cause=decided)
                     return "error"
                 if isinstance(terminal, ProviderError):
+                    if recovery is not None:
+                        # The adapter must not start another continuation for the changed request.
+                        terminal = replace(terminal, continuable=False, pending_input_retry=False)
                     malformed = terminal.malformed_tool_calls
                     if terminal.partial is not None and malformed:
                         calls_by_id = {call.id: call for call in terminal.partial.tool_calls}
@@ -1752,6 +1754,7 @@ class Agent:
                 if malformed_recovery is None:
                     message = terminal.message
                     confirmed = self._attempts[-1].confirmed_refusal
+                    was_recovery = recovery is not None
                     if recovery is not None:
                         # Only the outcome decides which notice belongs to this delivery.
                         # A mixed recovery retains the user's input until this third refusal.
@@ -1772,6 +1775,7 @@ class Agent:
                             if not repaired:
                                 # Commit the decision BEFORE another send. Keep later deliveries queued:
                                 # neither the repeat nor its one recovery may answer for them by accident.
+                                message = replace(message, refusal_recovery=change.decision(self._ctx.turn_id))
                                 row = await self._response(message, final=False, replied=False)
                                 await emit(MessageCommitted, message_id=row.row_id, context_seq=row.context_seq, final=False)
                                 recovery, repaired = change, True
@@ -1793,7 +1797,8 @@ class Agent:
                     # commit it as a final (or feed it back as assistant context); the adapter resumes this transcript.
                     replied = not confirmed and (self._speaks_by_send or has_reply(message))
                     # A tool_use stop with only thinking or whitespace has no call to execute.
-                    blank_stop = message.stop_reason in {"stop", "tool_use"} and _silent_stop(message) and not replied
+                    blank_stop = (not was_recovery and message.stop_reason in {"stop", "tool_use"}
+                                  and _silent_stop(message) and not replied)
                     response, final = await self._commit_model_message(
                         message,
                         emit,

@@ -247,6 +247,44 @@ async def test_refused_input_after_upgrade_restart_older_writer_and_return(engin
     assert context_view(restored, originals=True).messages[0] == original
 
 
+@pytest.mark.parametrize("phase", ["pending", "after_tool", "new_turn"])
+async def test_refusal_recovery_survives_a_cold_same_turn_resume(engine, session, tmp_path, phase):
+    """A cold adapter must neither replay the unchanged retry nor earn another substitution."""
+    from core.agent_core.ai.provider import Done, ProviderError
+    from tests.agent_core.fakes import input_row
+
+    def run_with(provider):
+        return Agent(session_id=session, models=FakeModelRouter(provider), tools=(), hooks=(),
+                     store=SQLiteTranscriptStore(engine), jobs=FakeJobHost(), cwd=str(tmp_path))
+
+    store = SQLiteTranscriptStore(engine)
+    await store.consume_input(session, _input(engine, session, "known"), UserMessage((text("known"),)))
+    await store.append_response(session, assistant(calls=[ToolCallBlock("a", "echo")]), final=False)
+    await store.append_tool_result(session, ToolResultMessage("a", "echo", (text("first batch"),)), details={})
+    question = input_row(_input(engine, session, "my question"), "my question")
+    refused = [Done(assistant("", stop_reason="refusal"))]
+    tool = [Done(assistant(calls=[ToolCallBlock("b", "echo")]))]
+    # A cut with no committed reply, either on the substitution or on the next tool's result.
+    cut = [ProviderError("server", "shutdown", False, continuable=True, pending_input_retry=True)]
+    first = ScriptedProvider([refused, refused, *([tool] if phase == "after_tool" else []), cut])
+    events = [event async for event in run_with(first).run(question, turn_id="original")]
+    assert events[-1].reason == "error"
+    events_before = events[-1].cause
+    assert len(first.requests) == (4 if phase == "after_tool" else 3)
+    engine.dispose()
+    provider = ScriptedProvider([refused, refused, [Done(assistant("unexpected recovery"))]])
+    turn_id = "fresh" if phase == "new_turn" else "original"
+    events = [event async for event in run_with(provider).resume(question, turn_id=turn_id)]
+    assert len(provider.requests) == {"pending": 1, "after_tool": 2, "new_turn": 3}[phase]
+    assert provider.requests[0].messages == first.requests[-1].messages
+    assert events[-1].reason == ("completed" if phase == "new_turn" else "error")
+    if phase == "pending":
+        assert not any((events_before.continuable, events_before.pending_input_retry))
+        rows = (await SQLiteTranscriptStore(engine).load_for_run(session)).entries
+        assert rows[-1].message.refusal_omitted == (question.message_id,)
+        assert "my question" not in repr(context_view(rows).messages)
+
+
 async def test_legacy_hosted_omission_preserves_signed_successor_wire(engine, session):
     from core.agent_core.ai.preview import preview_wire_request
     from core.agent_core.ai.provider import ModelEndpoint, ModelRequest

@@ -876,6 +876,16 @@ class RefusalNotice:
 
 
 @dataclass(frozen=True)
+class RefusalRecovery:
+    """Turn-local decision on the nonfinal response before the one changed request."""
+
+    turn_id: str
+    personal: tuple[str, ...]
+    notice_id: str | None
+    platform: str | None
+
+
+@dataclass(frozen=True)
 class AssistantMessage:
     content: tuple[AssistantContent, ...]
     origin: Origin
@@ -905,6 +915,7 @@ class AssistantMessage:
     #: Omitted input/result row IDs, stored beside the response, not in canonical message JSON.
     #: An empty tuple distinguishes an unconfirmed refusal from a legacy row with no evidence.
     refusal_omitted: tuple[str, ...] | None = field(default=None, compare=False, repr=False)
+    refusal_recovery: RefusalRecovery | None = field(default=None, compare=False, repr=False)
     refusal_notice: RefusalNotice | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:

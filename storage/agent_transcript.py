@@ -73,7 +73,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence, TypeVar
@@ -91,6 +91,7 @@ from core.agent_core.harness.store import ContextEntry, EntryKind
 from core.agent_core.hosted_continuations import pending_hosted
 from core.agent_core.messages import (
     AssistantMessage,
+    RefusalRecovery,
     HostedRecord,
     HostedToolBlock,
     TextBlock,
@@ -575,6 +576,8 @@ class SQLiteTranscriptStore:
         row_metadata = dict(metadata or {})
         if message.refusal_omitted is not None:
             row_metadata["refusal_omitted"] = list(message.refusal_omitted)
+        if message.refusal_recovery is not None:
+            row_metadata["refusal_recovery"] = asdict(message.refusal_recovery)
         if message.hosted_call_unretained:
             row_metadata["hosted_call_unretained"] = True
         stored_message = _with_response_metadata(message, row_metadata)
@@ -1726,6 +1729,14 @@ def _with_response_metadata(message: AssistantMessage, metadata: Mapping[str, An
     skipped = metadata.get("refusal_omitted")
     if isinstance(skipped, list) and all(isinstance(row, str) and row for row in skipped):
         changes["refusal_omitted"] = tuple(skipped)
+        recovery = metadata.get("refusal_recovery")
+        if skipped and message.stop_reason == "refusal" and isinstance(recovery, dict):
+            turn, personal = recovery.get("turn_id"), recovery.get("personal")
+            notice, platform = recovery.get("notice_id"), recovery.get("platform")
+            if (isinstance(turn, str) and turn and turn == metadata.get("turn_id", turn)
+                    and isinstance(personal, (list, tuple)) and all(isinstance(i, str) and i for i in personal)
+                    and (notice is None or notice in skipped) and (platform is None or isinstance(platform, str))):
+                changes["refusal_recovery"] = RefusalRecovery(turn, tuple(personal), notice, platform)
     omitted = metadata.get("hosted_render_omitted")
     if isinstance(omitted, list) and all(isinstance(row, str) and row for row in omitted):
         changes["hosted_render_omitted"] = tuple(omitted)
