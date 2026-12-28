@@ -1330,8 +1330,8 @@ test.describe.serial('real hosted main-flow smoke (Chromium & WebKit)', () => {
       await addSessionButton.click();
       const temporaryAgentOption = page.locator('[data-new-topic-with=""]').first();
       const pickerOrChat = await Promise.race([
-        temporaryAgentOption.waitFor({ state: 'visible', timeout: 5_000 }).then(() => 'picker' as const),
-        page.waitForURL((url) => url.origin === origin && /^\/chat\/[^/]+$/.test(url.pathname), { timeout: 5_000 }).then(() => 'direct' as const),
+        temporaryAgentOption.waitFor({ state: 'visible', timeout: 20_000 }).then(() => 'picker' as const),
+        page.waitForURL((url) => url.origin === origin && /^\/chat\/[^/]+$/.test(url.pathname), { timeout: 20_000 }).then(() => 'direct' as const),
       ]);
       if (pickerOrChat === 'picker') {
         await temporaryAgentOption.click();

@@ -28,7 +28,9 @@ def web_generation(raw: str | None) -> str | None:
     return _generation(topic_list_setting.decode(raw))
 
 
-def _generation(data: dict) -> str:
+def _generation(data: dict) -> str | None:
+    if data.get('enabled') is False:
+        return None
     generation = data.get('generation', 'initial')
     return generation if isinstance(generation, str) and generation else 'initial'
 

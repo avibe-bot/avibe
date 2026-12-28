@@ -285,7 +285,7 @@ function useContextRewriteSetting(owner: boolean) {
 export const SettingsExperimentalPage: React.FC = () => {
   const { t } = useTranslation();
   const { status } = useSourceFilter();
-  // Voice hardware stays the instance Owner's; Restore points, Context rewrite, and Topics are Member-managed.
+  // Voice hardware stays the instance Owner's; Restore points and Context rewrite are Member-managed.
   const { capabilities, provisional } = useInstanceAuthorization();
   const canManage = capabilities.can_manage_instance && !provisional;
   const owner = capabilities.is_instance_owner && !provisional;

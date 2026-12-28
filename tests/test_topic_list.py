@@ -517,6 +517,51 @@ def test_ensure_migrated_preserves_initial_generation_for_already_enabled_home(i
         assert "generation" not in state and "since" not in state
 
 
+def test_explicitly_disabled_generation_stays_inactive_until_migration_commits(isolated_state, monkeypatch):
+    """Explicitly disabled topic-list rows (including rc35 toggle-off retaining migrated_always_on:true
+    and an old generation) must return None from web_generation/writer_generation while startup
+    migration is deferred, then rotate to a fresh generation once ensure_migrated commits."""
+    from storage import message_revisions
+
+    db = get_cached_sqlite_engine()
+    for raw_state in (
+        {"enabled": False},
+        {"enabled": False, "generation": "g1"},
+        {"enabled": False, "migrated_always_on": True, "generation": "g1"},
+    ):
+        raw_json = json.dumps(raw_state)
+        assert message_revisions.web_generation(raw_json) is None
+        with db.begin() as conn:
+            conn.exec_driver_sql(
+                "INSERT OR REPLACE INTO state_meta(key, value_json, updated_at) VALUES (?, ?, '2026-01-01')",
+                (topic_list_setting.KEY, raw_json),
+            )
+            assert message_revisions.writer_generation(conn) is None
+
+    # Simulate a deferred/failed startup migration on the rc35 toggled-off shape (migrated_always_on:true + enabled:false).
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("sqlite busy during startup")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(topic_list_setting, "_migrate_always_on_in_tx", _boom)
+        with pytest.raises(RuntimeError, match="sqlite busy"):
+            topic_list_setting.ensure_migrated(db)
+
+    with db.connect() as conn:
+        assert message_revisions.writer_generation(conn) is None
+        assert message_revisions.web_generation(json.dumps(topic_list_setting.settings(conn))) is None
+
+    # Once ensure_migrated retries and commits, generation rotates cleanly and cannot revive 'g1' or 'initial'.
+    topic_list_setting.ensure_migrated(db)
+    with db.connect() as conn:
+        state = topic_list_setting.settings(conn)
+        assert state["enabled"] is True and state["migrated_always_on"] is True
+        gen = message_revisions.writer_generation(conn)
+        assert isinstance(gen, str) and gen not in {"", "initial", "g1"}
+        assert message_revisions.web_generation(json.dumps(state)) == gen
+        assert state.get("since")
+
+
 def test_chat_visibility_role_and_sql_single_rule_parity(isolated_state):
     """ONE visibility rule (`chat_visibility_role` & `chat_visibility_sql`) governs Owner, 管理者,
     and 查看者 across ordinary chats, root chats, partner topics, partner main chats, archived chats,
