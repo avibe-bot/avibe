@@ -487,23 +487,31 @@ test('a topic ended from its open row never opens again on its way out, whenever
     await expect.poll(() => settledTx(page, id)).toBeGreaterThanOrEqual(76);
     server.leaveMs = leaveMs;
 
-    // From the tap on, every frame: how far the card stands off its place, in the row or in the copy that leaves.
+    // From the tap on: how far the card stands off its place, in the row at every frame and in the copy that
+    // leaves when it is drawn. (The copy lives 160 ms, less than a frame of a slow headless WebKit.)
     const seen = await page.evaluate(async (rowId) => {
       const offset = (slider: Element | null) =>
         slider ? slider.getBoundingClientRect().left - slider.parentElement!.getBoundingClientRect().left : null;
       const live = () => document.querySelector(`[data-flip-id="${rowId}"] [data-swipe-slider]`);
       const frames: { at: number; copy: boolean }[] = [];
+      const copies = new MutationObserver((records) => {
+        for (const node of records.flatMap((record) => [...record.addedNodes])) {
+          if (!(node instanceof HTMLElement) || !node.hasAttribute('data-flip-ghost')) continue;
+          const at = offset(node.querySelector('[data-swipe-slider]'));
+          if (at !== null) frames.push({ at, copy: true });
+        }
+      });
+      copies.observe(document.body, { childList: true, subtree: true });
       document.querySelector<HTMLElement>(`[data-flip-id="${rowId}"] [data-topic-swipe-action="end"]`)!.click();
       const start = performance.now();
       let gone = 0;
       while (performance.now() - start < 3_000 && (gone === 0 || performance.now() - gone < 400)) {
         await new Promise((resolve) => requestAnimationFrame(resolve));
         const row = offset(live());
-        const copy = offset(document.querySelector('[data-flip-ghost] [data-swipe-slider]'));
         if (row === null && gone === 0) gone = performance.now();
         if (row !== null) frames.push({ at: row, copy: false });
-        else if (copy !== null) frames.push({ at: copy, copy: true });
       }
+      copies.disconnect();
       return frames;
     }, id);
 
