@@ -47,6 +47,7 @@ const designFrames = frames([
   phoneFrame('book-rows', '通讯录 · 伙伴行的几种状态', <BookScene mode="rows" />),
   phoneFrame('partner-card', '通讯录 · 伙伴的名片', <PartnerCardScene />),
   phoneFrame('partner-card-failed', '通讯录 · 上一轮出错的名片', <PartnerCardScene failed />),
+  phoneFrame('partner-card-topics-error', '通讯录 · 伙伴的话题暂时读不到', <PartnerCardScene topicsError />),
   {
     name: 'desktop',
     title: '通讯录 · 桌面双栏（已打开一位）',
