@@ -592,6 +592,7 @@ export const ChatPage: React.FC = () => {
     attachments: ComposerAttachment[];
     references?: MentionReference[];
     metadata?: Record<string, unknown>;
+    startReaderEpoch: number;
     resolve: (ok: boolean) => void;
   } | null>(null);
   const sessionRowRefreshGateRef = useRef(createSessionRowRefreshGate());
@@ -5534,6 +5535,146 @@ export const ChatPage: React.FC = () => {
     [],
   );
 
+  const persistDeferredDraft = useCallback(
+    (
+      targetId: string,
+      bodyText: string,
+      readyItems: ComposerAttachment[] | undefined,
+      startReaderEpoch: number,
+    ) => {
+      if (pendingTopicReaderEpoch() !== startReaderEpoch) return;
+      if (bodyText.trim().length > 0) {
+        api.cacheSessionDraft(targetId, bodyText);
+        void api.setSessionDraft(targetId, bodyText).catch(() => undefined);
+      }
+      const readyDrafts: SessionDraftAttachment[] = (readyItems ?? [])
+        .filter((item) => item.token && item.url)
+        .map((item) => ({
+          token: item.token,
+          name: item.name,
+          mime: item.mime,
+          size: item.size,
+          kind: item.kind,
+          url: item.url,
+          ...(typeof item.width === 'number' ? { width: item.width } : {}),
+          ...(typeof item.height === 'number' ? { height: item.height } : {}),
+        }));
+      if (readyDrafts.length > 0 && sessionDraftAttachmentsCache.read(targetId).length === 0) {
+        sessionDraftAttachmentsCache.write(targetId, readyDrafts);
+      }
+    },
+    [api],
+  );
+
+  const finishOffPageDeferredSend = useCallback(
+    async ({
+      sessionId: targetId,
+      text,
+      attachments: uploadedAttachments,
+      references,
+      metadata,
+      startReaderEpoch,
+    }: {
+      sessionId: string;
+      text: string;
+      attachments: ComposerAttachment[];
+      references?: MentionReference[];
+      metadata?: Record<string, unknown>;
+      startReaderEpoch: number;
+    }): Promise<boolean> => {
+      const sameReader = () => pendingTopicReaderEpoch() === startReaderEpoch;
+      // Drop the adopted snapshot so reopening this chat later in the same document
+      // fetches the live transcript (including this off-page send) instead of painting
+      // an empty pre-send adopted row.
+      clearAdoptedSession(targetId);
+      if (!sameReader()) return false;
+      // User already left for Inbox, another route, or another chat after pressing Send:
+      // never pull them back; finish the begun submission with the standard client_message_id
+      // + unacknowledged-send record (lib/unacknowledgedSends) so lost responses never duplicate.
+      const ready = (uploadedAttachments ?? []).filter((a) => a.status === 'ready');
+      const refs = references ?? [];
+      const readyDrafts: SessionDraftAttachment[] = ready
+        .filter((item) => item.token && item.url)
+        .map((item) => ({
+          token: item.token,
+          name: item.name,
+          mime: item.mime,
+          size: item.size,
+          kind: item.kind,
+          url: item.url,
+          ...(typeof item.width === 'number' ? { width: item.width } : {}),
+          ...(typeof item.height === 'number' ? { height: item.height } : {}),
+        }));
+      const content =
+        ready.length > 0 || refs.length > 0
+          ? {
+              text,
+              ...(ready.length > 0
+                ? {
+                    attachments: ready.map((a) => ({
+                      token: a.token,
+                      name: a.name,
+                      mime: a.mime,
+                      size: a.size,
+                      kind: a.kind,
+                      url: a.url,
+                      width: a.width,
+                      height: a.height,
+                    })),
+                  }
+                : {}),
+              ...(refs.length > 0 ? { references: refs } : {}),
+            }
+          : undefined;
+      const clientId = newClientMessageId();
+      const sentMetadata = {
+        ...(metadata ?? {}),
+        ...clientMessageMetadata(clientId),
+      };
+      const keepUntilAnswered = metadata?.input !== 'voice';
+      if (keepUntilAnswered) {
+        rememberSend({
+          sessionId: targetId,
+          clientId,
+          text,
+          attachments: readyDrafts,
+        });
+      }
+      try {
+        const response = await apiFetch(`/api/sessions/${encodeURIComponent(targetId)}/messages`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text,
+            ...(content ? { content } : {}),
+            metadata: sentMetadata,
+          }),
+        });
+        const body = await response.json().catch(() => null);
+        if (!sameReader()) return false;
+        if (response.ok) {
+          if (keepUntilAnswered) settleSend(targetId, clientId);
+          if (body?.draft_advanced === true && body?.draft && typeof body.draft === 'object') {
+            void api.reconcileSessionDraftAfterSend(targetId, body.draft);
+          }
+          return true;
+        }
+      } catch {
+        // Network/response error: settle the in-flight marker and persist submitted words
+        // and uploaded files into the session draft, matching the ordinary chat page.
+      }
+      if (!sameReader()) return false;
+      if (keepUntilAnswered) settleSend(targetId, clientId);
+      const currentCached = (api.getCachedSessionDraft(targetId) ?? '').trim();
+      const recovered = currentCached.length > 0
+        ? (text.trim().length > 0 && currentCached !== text.trim() ? `${text}\n\n${currentCached}` : currentCached)
+        : text;
+      persistDeferredDraft(targetId, recovered, uploadedAttachments, startReaderEpoch);
+      return false;
+    },
+    [api, persistDeferredDraft],
+  );
+
   const handleComposerSend = useCallback(
     async (
       text: string,
@@ -5552,28 +5693,6 @@ export const ChatPage: React.FC = () => {
         const startReaderEpoch = pendingTopicReaderEpoch();
         const sameReader = () => pendingTopicReaderEpoch() === startReaderEpoch;
         const stillHere = () => sameReader() && mountedRef.current && sessionIdRef.current === pendingId;
-        const persistDeferredDraft = (targetId: string, bodyText: string, readyItems?: ComposerAttachment[]) => {
-          if (!sameReader()) return;
-          if (bodyText.trim().length > 0) {
-            api.cacheSessionDraft(targetId, bodyText);
-            void api.setSessionDraft(targetId, bodyText).catch(() => undefined);
-          }
-          const readyDrafts: SessionDraftAttachment[] = (readyItems ?? [])
-            .filter((item) => item.token && item.url)
-            .map((item) => ({
-              token: item.token,
-              name: item.name,
-              mime: item.mime,
-              size: item.size,
-              kind: item.kind,
-              url: item.url,
-              ...(typeof item.width === 'number' ? { width: item.width } : {}),
-              ...(typeof item.height === 'number' ? { height: item.height } : {}),
-            }));
-          if (readyDrafts.length > 0 && sessionDraftAttachmentsCache.read(targetId).length === 0) {
-            sessionDraftAttachmentsCache.write(targetId, readyDrafts);
-          }
-        };
         setPendingTopicSending(pendingId, true, text);
         const created = await retryPendingTopicCreate(pendingId, api, t('newSession.createFailed'));
         if (!sameReader()) return false;
@@ -5598,7 +5717,7 @@ export const ChatPage: React.FC = () => {
           const recoveredOnFail = liveOnFail.trim().length > 0
             ? (text.trim().length > 0 && liveOnFail !== text ? `${text}\n\n${liveOnFail}` : liveOnFail)
             : text;
-          persistDeferredDraft(created.id, recoveredOnFail);
+          persistDeferredDraft(created.id, recoveredOnFail, undefined, startReaderEpoch);
           editedSessionIdRef.current = created.id;
           markPendingTopicAdopted(pendingId, created);
           setPendingTopicSending(pendingId, false);
@@ -5628,7 +5747,7 @@ export const ChatPage: React.FC = () => {
             const recovered = liveNextDraft.trim().length > 0
               ? (text.trim().length > 0 && liveNextDraft !== text ? `${text}\n\n${liveNextDraft}` : liveNextDraft)
               : text;
-            persistDeferredDraft(created.id, recovered, uploadedAttachments);
+            persistDeferredDraft(created.id, recovered, uploadedAttachments, startReaderEpoch);
             editedSessionIdRef.current = created.id;
             markPendingTopicAdopted(pendingId, created);
             setPendingTopicSending(pendingId, false);
@@ -5651,94 +5770,14 @@ export const ChatPage: React.FC = () => {
         markPendingTopicAdopted(pendingId, adoptedRow);
         setPendingTopicSending(pendingId, false);
         if (!stillHere()) {
-          // Drop the adopted snapshot so reopening this chat later in the same document
-          // fetches the live transcript (including this off-page send) instead of painting
-          // an empty pre-send adopted row.
-          clearAdoptedSession(created.id);
-          if (!sameReader()) return false;
-          // User already left for Inbox, another route, or another chat after pressing Send:
-          // never pull them back; finish the begun submission with the standard client_message_id
-          // + unacknowledged-send record (lib/unacknowledgedSends) so lost responses never duplicate.
-          const ready = (uploadedAttachments ?? []).filter((a) => a.status === 'ready');
-          const refs = references ?? [];
-          const readyDrafts: SessionDraftAttachment[] = ready
-            .filter((item) => item.token && item.url)
-            .map((item) => ({
-              token: item.token,
-              name: item.name,
-              mime: item.mime,
-              size: item.size,
-              kind: item.kind,
-              url: item.url,
-              ...(typeof item.width === 'number' ? { width: item.width } : {}),
-              ...(typeof item.height === 'number' ? { height: item.height } : {}),
-            }));
-          const content =
-            ready.length > 0 || refs.length > 0
-              ? {
-                  text,
-                  ...(ready.length > 0
-                    ? {
-                        attachments: ready.map((a) => ({
-                          token: a.token,
-                          name: a.name,
-                          mime: a.mime,
-                          size: a.size,
-                          kind: a.kind,
-                          url: a.url,
-                          width: a.width,
-                          height: a.height,
-                        })),
-                      }
-                    : {}),
-                  ...(refs.length > 0 ? { references: refs } : {}),
-                }
-              : undefined;
-          const clientId = newClientMessageId();
-          const sentMetadata = {
-            ...(metadata ?? {}),
-            ...clientMessageMetadata(clientId),
-          };
-          const keepUntilAnswered = metadata?.input !== 'voice';
-          if (keepUntilAnswered) {
-            rememberSend({
-              sessionId: created.id,
-              clientId,
-              text,
-              attachments: readyDrafts,
-            });
-          }
-          try {
-            const response = await apiFetch(`/api/sessions/${encodeURIComponent(created.id)}/messages`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                text,
-                ...(content ? { content } : {}),
-                metadata: sentMetadata,
-              }),
-            });
-            const body = await response.json().catch(() => null);
-            if (!sameReader()) return false;
-            if (response.ok) {
-              if (keepUntilAnswered) settleSend(created.id, clientId);
-              if (body?.draft_advanced === true && body?.draft && typeof body.draft === 'object') {
-                void api.reconcileSessionDraftAfterSend(created.id, body.draft);
-              }
-              return true;
-            }
-          } catch {
-            // Network/response error: settle the in-flight marker and persist submitted words
-            // and uploaded files into the session draft, matching the ordinary chat page.
-          }
-          if (!sameReader()) return false;
-          if (keepUntilAnswered) settleSend(created.id, clientId);
-          const currentCached = (api.getCachedSessionDraft(created.id) ?? '').trim();
-          const recovered = currentCached.length > 0
-            ? (text.trim().length > 0 && currentCached !== text.trim() ? `${text}\n\n${currentCached}` : currentCached)
-            : text;
-          persistDeferredDraft(created.id, recovered, uploadedAttachments);
-          return false;
+          return await finishOffPageDeferredSend({
+            sessionId: created.id,
+            text,
+            attachments: uploadedAttachments,
+            references,
+            metadata,
+            startReaderEpoch,
+          });
         }
         const sendOutcome = new Promise<boolean>((resolve) => {
           pendingImmediateSendRef.current = {
@@ -5747,6 +5786,7 @@ export const ChatPage: React.FC = () => {
             attachments: uploadedAttachments,
             references,
             metadata,
+            startReaderEpoch,
             resolve,
           };
         });
@@ -5798,7 +5838,7 @@ export const ChatPage: React.FC = () => {
         throw error;
       });
     },
-    [api, navigate, sendMessage, sessionId, setDraftQuote, showToast, t, uploadStagedAttachments],
+    [api, finishOffPageDeferredSend, navigate, persistDeferredDraft, sendMessage, sessionId, setDraftQuote, showToast, t, uploadStagedAttachments],
   );
 
   // Flush any title/pinned/route edits made while pending through the regular row-refresh-gated writer,
@@ -5984,9 +6024,18 @@ export const ChatPage: React.FC = () => {
               });
             } else if (current.session && peekAdoptedSession(current.session.id) !== null) {
               // Fast Back / interrupted navigation unmounted ChatPage after markPendingTopicAdopted
-              // before the adopted route committed its own passive mount effect: finish the handoff
-              // here so an untouched empty topic is never stranded.
+              // before the adopted route committed its own passive mount effect: finish any queued
+              // immediate send first, or discard if genuinely untouched so nothing is lost or stranded.
               const adoptedId = current.session.id;
+              const queuedSend = pendingImmediateSendRef.current;
+              if (queuedSend && queuedSend.sessionId === adoptedId) {
+                pendingImmediateSendRef.current = null;
+                void finishOffPageDeferredSend(queuedSend).then(
+                  queuedSend.resolve,
+                  () => queuedSend.resolve(false),
+                );
+                return;
+              }
               const adoptedMeta = current.session.metadata as Record<string, unknown> | undefined;
               const adoptedOpenedEmpty =
                 typeof adoptedMeta?.opened_empty_by === 'string' && adoptedMeta.opened_empty_by.length > 0;
@@ -6028,7 +6077,7 @@ export const ChatPage: React.FC = () => {
       }, 0);
       scheduledEmptyTopicDiscards.set(leavingId, timer);
     };
-  }, [api, sessionId]);
+  }, [api, finishOffPageDeferredSend, sessionId]);
   const focusComposerInput = useCallback(() => composerRef.current?.focusInput(), []);
 
   const transcriptFind = useMemo(

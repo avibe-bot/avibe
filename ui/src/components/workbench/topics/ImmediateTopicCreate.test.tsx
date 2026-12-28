@@ -1424,4 +1424,113 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
       expect(peekAdoptedSession(createdId)).toBeNull();
     },
   );
+
+  it('finishes a queued immediate send when Back interrupts the adoption transition before the real route commits', async () => {
+    let resolveCreate!: (res: Response) => void;
+    const createdId = 'ses_fastback_send';
+    const sentMessages: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const bootstrapCalls: string[] = [];
+    const createdRow = makeSession(createdId, {
+      visibility: 'foreground',
+      partner: undefined,
+      metadata: { opened_empty_by: 'local', opened_empty_token: 'tok_fb_send' },
+    });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith('/api/sessions') && method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveCreate = resolve;
+        });
+      }
+      if (url.includes(`/api/sessions/${createdId}/bootstrap`)) {
+        bootstrapCalls.push(url);
+        return new Response(
+          JSON.stringify({
+            session: createdRow,
+            capabilities: { can_chat: true },
+            agents: [],
+            default_agent_name: null,
+            config: { ui: {} },
+            messages: [],
+            next_after_id: null,
+            next_before_id: null,
+            turn_state: { foreground: 'idle', background_activities: [] },
+            queued: [],
+            draft: { text: '', updated_at: null },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes(`/api/sessions/${createdId}/attachments`) && method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            token: 'att_fb_1',
+            url: '/api/media/att_fb_1',
+            kind: 'file',
+            mime: 'text/plain',
+            size: 6,
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes(`/api/sessions/${createdId}/messages`) && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sentMessages.push({ url, body });
+        return new Response(
+          JSON.stringify({ ok: true, id: 'msg_fb_1', session_id: createdId, text: body.text }),
+          { status: 202, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/turn-state')) {
+        return new Response(JSON.stringify({ in_flight: false, foreground: 'idle', background_activities: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const { router, getCompose } = mountRealChat();
+    const box = await screen.findByRole('textbox');
+    await waitFor(() => expect(getCompose()).not.toBeNull());
+
+    act(() => {
+      expect(getCompose()!.appendLine('send then back at once')).toBe(true);
+    });
+    await waitFor(() => expect(box.textContent ?? '').toContain('send then back at once'));
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(fileInput, {
+      target: { files: [new File(['attach'], 'fastback.txt', { type: 'text/plain' })] },
+    });
+    await screen.findByText('fastback.txt');
+
+    // Intercept the adoption navigation synchronously inside router.subscribe BEFORE React commits
+    // /chat/ses_fastback_send, simulating a phone Back tap in the exact transition window.
+    const unsub = router.subscribe((state) => {
+      if (state.location.pathname === `/chat/${createdId}`) {
+        unsub();
+        void router.navigate('/projects');
+      }
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await act(async () => {
+      resolveCreate(
+        new Response(JSON.stringify(createdRow), { status: 201, headers: { 'Content-Type': 'application/json' } }),
+      );
+    });
+
+    await waitFor(() => expect(sentMessages.length).toBe(1));
+    expect(router.state.location.pathname).toBe('/projects');
+    expect(bootstrapCalls).toEqual([]);
+    expect(peekAdoptedSession(createdId)).toBeNull();
+    expect(sentMessages[0].body.text).toBe('send then back at once');
+    const content = sentMessages[0].body.content as { attachments?: Array<{ token: string }> } | undefined;
+    expect(content?.attachments?.[0]?.token).toBe('att_fb_1');
+  });
 });
