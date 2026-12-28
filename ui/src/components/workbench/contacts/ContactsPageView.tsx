@@ -1,5 +1,5 @@
-// 通讯录 (Contacts) page view (props only): partner list (plus friends & pending requests
-// when `letters` is on) on the left, selected card/requests on the right on desktop; on a
+// 通讯录 (Contacts) page view (props only): this Avibe's partners, and under their own heading the friends
+// outside it and pending requests (when `letters` is on), on the left, selected card/requests on the right on desktop; on a
 // phone the detail replaces the list one level down.
 // ui/design: abilities/contacts/book
 import { useEffect, useRef, type ReactNode } from 'react';
@@ -148,6 +148,16 @@ export function ContactsPageView({
   }, []);
 
   const hasFriendsRows = partners.length > 0 || outsideFriends.length > 0;
+  const hasOutside = outsideFriends.length > 0;
+  const twoKinds = partners.length > 0 && hasOutside;
+  /** What could not be read of the friends, or how one gets a first friend: under the last list that is drawn. */
+  const friendsNote = friendsLoadError ? (
+    <p role="status" className="px-1 pt-1 text-xs leading-relaxed text-muted">
+      {friendsLoadError}
+    </p>
+  ) : inviteHint ? (
+    <p className="px-1 pt-1 text-xs leading-relaxed text-muted">{inviteHint}</p>
+  ) : null;
 
   return (
     <div className="mx-auto flex w-full max-w-6xl flex-col gap-5 py-2 md:max-w-5xl md:gap-6">
@@ -197,60 +207,74 @@ export function ContactsPageView({
             </ContactsGroup>
           ) : null}
 
-          <section className="flex flex-col gap-1.5">
-            <PageSectionTitle title={t('contacts.friends')} />
-            {partnersLoading && !hasFriendsRows ? (
-              <ContactsListSkeleton label={t('common.loading')} />
-            ) : listError && !hasFriendsRows ? (
-              <div
-                role="status"
-                className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted"
-              >
-                {listError}
-              </div>
-            ) : hasFriendsRows ? (
-              <div
-                onPointerEnter={(event) => {
-                  if (event.pointerType === 'mouse') {
-                    mouseInsideRef.current = true;
-                    syncHold();
-                  }
-                }}
-                onPointerLeave={(event) => {
-                  if (event.pointerType === 'mouse') {
-                    mouseInsideRef.current = false;
-                    syncHold();
-                  }
-                }}
-                onTouchStart={() => {
-                  touchActiveRef.current = true;
-                  syncHold();
-                }}
-              >
+          {/* The people, in two kinds: this Avibe's partners, then the friends outside it. A kind with nobody in
+              it is not drawn, and where only one is left it has no heading: a list of one kind needs none. */}
+          <div
+            className="flex flex-col gap-5"
+            onPointerEnter={(event) => {
+              if (event.pointerType === 'mouse') {
+                mouseInsideRef.current = true;
+                syncHold();
+              }
+            }}
+            onPointerLeave={(event) => {
+              if (event.pointerType === 'mouse') {
+                mouseInsideRef.current = false;
+                syncHold();
+              }
+            }}
+            onTouchStart={() => {
+              touchActiveRef.current = true;
+              syncHold();
+            }}
+          >
+            {partners.length > 0 || !hasOutside ? (
+              <section data-contacts-kind="here" className="flex flex-col gap-1.5">
+                {twoKinds ? <PageSectionTitle title={t('contacts.partnersHere')} /> : null}
+                {partnersLoading && !hasFriendsRows ? (
+                  <ContactsListSkeleton label={t('common.loading')} />
+                ) : listError && !hasFriendsRows ? (
+                  <div
+                    role="status"
+                    className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted"
+                  >
+                    {listError}
+                  </div>
+                ) : partners.length > 0 ? (
+                  <ContactsGroup>
+                    {partners.map((partner) => (
+                      <ContactsRow
+                        key={partner.handle}
+                        dataHandle={partner.handle}
+                        lead={
+                          <BotAvatar
+                            avatar={partner.avatar}
+                            name={partner.displayName}
+                            size={40}
+                            inList
+                          />
+                        }
+                        title={partner.displayName}
+                        line={partner.line?.text}
+                        tone={partner.line?.tone}
+                        selected={selectedHandle === partner.handle}
+                        href={partner.href}
+                        onSelect={
+                          onSelectPartner ? () => onSelectPartner(partner.handle) : undefined
+                        }
+                        onNavigate={onNavigate}
+                      />
+                    ))}
+                  </ContactsGroup>
+                ) : null}
+                {hasOutside ? null : friendsNote}
+              </section>
+            ) : null}
+
+            {hasOutside ? (
+              <section data-contacts-kind="friends" className="flex flex-col gap-1.5">
+                {twoKinds ? <PageSectionTitle title={t('contacts.myFriends')} /> : null}
                 <ContactsGroup>
-                  {partners.map((partner) => (
-                    <ContactsRow
-                      key={partner.handle}
-                      dataHandle={partner.handle}
-                      lead={
-                        <BotAvatar
-                          avatar={partner.avatar}
-                          name={partner.displayName}
-                          size={40}
-                          inList
-                        />
-                      }
-                      title={partner.displayName}
-                      line={partner.line?.text}
-                      tone={partner.line?.tone}
-                      selected={selectedHandle === partner.handle}
-                      href={partner.href}
-                      onSelect={
-                        onSelectPartner ? () => onSelectPartner(partner.handle) : undefined
-                      }
-                      onNavigate={onNavigate}
-                    />
-                  ))}
                   {outsideFriends.map((row) => {
                     const key = `${row.kind}:${row.id}`;
                     return (
@@ -278,16 +302,10 @@ export function ContactsPageView({
                     );
                   })}
                 </ContactsGroup>
-              </div>
+                {friendsNote}
+              </section>
             ) : null}
-            {friendsLoadError ? (
-              <p role="status" className="px-1 pt-1 text-xs leading-relaxed text-muted">
-                {friendsLoadError}
-              </p>
-            ) : inviteHint ? (
-              <p className="px-1 pt-1 text-xs leading-relaxed text-muted">{inviteHint}</p>
-            ) : null}
-          </section>
+          </div>
 
           {blocked.length > 0 ? (
             <section className="flex flex-col gap-1.5">

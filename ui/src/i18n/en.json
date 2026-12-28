@@ -10870,7 +10870,8 @@
   },
   "contacts": {
     "title": "Contacts",
-    "friends": "Friends",
+    "partnersHere": "Bots on this Avibe",
+    "myFriends": "My friends",
     "none": "None",
     "list": {
       "loadFailed": "Cannot read the list right now; trying again soon."
