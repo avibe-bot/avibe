@@ -203,6 +203,31 @@ def test_a_new_pair_that_is_refused_too_is_not_followed_by_another(two):
     assert two.made() == made + 1
 
 
+@pytest.mark.parametrize("new_one_too", [False, True])
+def test_a_state_that_changes_with_every_question_makes_no_circle(two, monkeypatch, new_one_too):
+    made, real, asked = two.made(), two.relay.apply, []
+    _hand_over(two)
+
+    def apply(name, action, body):
+        if name == "Two" and action in ("get", "put"):
+            asked.append(action)
+            if action == "get":
+                two.relay.state["Two"] = uid().replace("-", "")
+            elif new_one_too:
+                return 409, {"error": "new_key_required"}
+        return real(name, action, body)
+
+    monkeypatch.setattr(two.relay, "apply", apply)
+    two.relay.advance(1000)
+    state = two.tick("Two")
+    assert asked == ["get", "put"] * 2 and two.made() == made + 1
+    assert state == (State.OWNER if new_one_too else State.READY)
+    asked.clear()
+    two.relay.advance(1000)
+    two.tick("Two", restart=True)
+    assert asked == ["get", "put"] and two.made() == made + 1
+
+
 def test_a_held_letter_is_not_thrown_away_and_after_its_days_the_new_pair_comes(two, monkeypatch):
     made, held = two.made(), []
     monkeypatch.setattr("core.mail_peer.PeerMailStore.has_held", lambda self, key_id: bool(held))

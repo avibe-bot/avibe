@@ -377,8 +377,10 @@ class _Round:
             self.check()
             return identity.retire_foreign_slot(config=self.config)
 
-    def register(self) -> None:
-        """GET is the recovery path for every uncertain PUT, even with a saved candidate."""
+    def register(self, *, refused=False) -> None:
+        """GET is the recovery path for every uncertain PUT, even with a saved candidate.
+
+        ``refused``: the second and last pass, after avibe.bot has refused the current pair for good, whatever state it names now."""
         service = self.exchange
         if service.active == self.snapshot.revision and self.marker.withdraw and not self.marker.deleting:
             return
@@ -390,7 +392,7 @@ class _Round:
         # A registration refused as retired must not be tried again until
         # either side changes, including across a service update.
         fingerprint = hashlib.sha256((self.snapshot.revision + record.state).encode()).hexdigest()
-        refused = self.marker.rejected == fingerprint
+        refused = refused or self.marker.rejected == fingerprint
         if refused and (not current or candidate or record.key_id or not mail_handover.owed(self, current)):
             raise _Pause(State.OWNER)
         if self.marker.rejected and not refused:
@@ -421,7 +423,7 @@ class _Round:
                 self.marker.withdraw = record.on
                 self.commit(self.marker.save, self.engine)
                 if target == "current" and record.key_id is None and mail_handover.owed(self, current):
-                    return self.register()
+                    return self.register(refused=True)
             raise
         self.check()
         if target == "candidate":
