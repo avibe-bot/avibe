@@ -359,7 +359,8 @@ def test_complete_registered_api_management_inventory():
     # + 1 Scoped empty-topic silent discard (DELETE /api/sessions/{session_id}/empty).
     # Three Owner-only custody actions: revoke, verified, drifted.
     # - 2 Retired experimental.topic-list toggle (GET/PUT /api/settings/experimental/topic-list; Step 1a always ON).
-    assert len(endpoints) == 536
+    # + 4 shared to-do and private keep reads and writes.
+    assert len(endpoints) == 540
     assert ("GET", "/api/settings/experimental/topic-list") not in endpoints
     assert ("PUT", "/api/settings/experimental/topic-list") not in endpoints
     assert ("DELETE", "/api/sessions/{session_id}/empty") in endpoints
@@ -557,6 +558,10 @@ def test_complete_registered_api_management_inventory():
         "GET /api/topic-list/page": "viewer",
         "GET /api/topic-list/search": "viewer",
         "GET /api/topic-list/row/example": "viewer",
+        "GET /api/todos": "member",
+        "PUT /api/sessions/example/messages/example/todo": "member",
+        "GET /api/keeps": "viewer",
+        "PUT /api/sessions/example/messages/example/keep": "viewer",
         "GET /api/sessions/example/messages/find": "viewer",
         "GET /api/sessions/example/messages/example/versions": "viewer",
         "GET /api/media/example/thumb": "viewer",

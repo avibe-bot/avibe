@@ -6616,6 +6616,7 @@ export const ChatPage: React.FC = () => {
           onResetConversation={canResetConversation ? openResetDialog : undefined}
           provisionRequestsByMessage={provisionPlacement.byMessageId}
           onVaultRequestResolved={refreshVaultRequests}
+          onRefreshMessages={refresh}
           onQuoteSelection={quoteSelectionToComposer}
           onQuoteMessage={quoteMessage}
           onReact={reactToMessage}

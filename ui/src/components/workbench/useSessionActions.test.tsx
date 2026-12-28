@@ -14,7 +14,7 @@ import { useSessionActions, type SessionActionsHandle, type SessionActionsOption
 const mocks = vi.hoisted(() => ({
   forkSession: vi.fn<(projectId: string | null, sessionId: string) => Promise<WorkbenchSession | null>>(),
   setSessionPinned: vi.fn<(projectId: string | null, sessionId: string, pinned: boolean) => Promise<void>>(),
-  archiveSession: vi.fn<(projectId: string | null, sessionId: string) => Promise<void>>(),
+  archiveSession: vi.fn<(projectId: string | null, sessionId: string) => Promise<WorkbenchSession | void>>(),
   setSessionVisibility: vi.fn(),
   restoreSession: vi.fn(),
   showToast: vi.fn(),
@@ -295,6 +295,11 @@ describe('a topic with a partner', () => {
   const topic = session({ id: 'topk7m2x9qf4c', visibility: 'topic', partner: 'product', project_id: 'proj_1' });
 
   it('is ended from the first entry, at once, and 撤销 brings it back', async () => {
+    mocks.archiveSession.mockResolvedValue({
+      ...topic,
+      status: 'archived',
+      metadata: { archived: { by: 'user', at: '2026-12-28T00:00:00Z', token: 'tok_end1' } },
+    });
     const onArchived = vi.fn();
     const h = mount(options({ session: topic, onArchived, onMoveStart: vi.fn() }));
     expect(h.actions.map((action) => action.id)).toEqual(['end', 'move', 'pin', 'rename']);
@@ -311,7 +316,7 @@ describe('a topic with a partner', () => {
     expect(onArchived).toHaveBeenCalledWith(topic.id);
     expect([message, undo.label]).toEqual(['topics.ended', 'common.undo']);
     undo.onClick();
-    expect(mocks.restoreSession).toHaveBeenCalledWith(topic.id);
+    expect(mocks.restoreSession).toHaveBeenCalledWith(topic.id, { undo: true, undoToken: 'tok_end1' });
   });
 
   it('is ended by the keyboard too, and stays when the server refuses', async () => {

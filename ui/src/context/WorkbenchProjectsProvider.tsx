@@ -2197,18 +2197,21 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
   );
 
   const archiveSession = useCallback(
-    async (projectId: string | null, sessionId: string) => {
+    async (projectId: string | null, sessionId: string): Promise<WorkbenchSession | void> => {
       // Archive is terminal — the API reclaims bound tasks/watches/runs server-side.
       // Drop the row from the tree on success; throw so the caller's dialog can react.
-      await api.archiveSession(sessionId);
+      const archived = await api.archiveSession(sessionId);
       acceptSessionMutation(projectId, sessionId);
       sessionProjectRef.current.delete(sessionId);
       forgetProjectSessionsListing(sessionId, projectId);
-      if (isTopicListOn()) return topics.onActivity({ session_id: sessionId, scope_id: null, event: 'archived' });
+      if (isTopicListOn()) {
+        topics.onActivity({ session_id: sessionId, scope_id: null, event: 'archived' });
+        return archived;
+      }
       if (projectId == null) {
         unscoped.removeRow(sessionId);
         unscoped.scheduleRefresh();
-        return;
+        return archived;
       }
       setSessions((prev) => {
         const state = prev[projectId];
@@ -2218,6 +2221,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
           [projectId]: { ...state, sessions: state.sessions.filter((s) => s.id !== sessionId) },
         };
       });
+      return archived;
     },
     [acceptSessionMutation, api, topics, unscoped],
   );
