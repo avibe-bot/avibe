@@ -14,6 +14,7 @@ from core import mail, mail_fetch, mail_files, mail_friend_settings as settings,
 from core.mail import MailError
 from storage.models import (
     mail_friend_work as work, mail_friends as friends, mail_known as known, mail_letters as letters, mail_outbox as outbox, mail_peer_refs as refs,
+    mail_sending as sending,
 )
 from vibe.authorization import InstanceAuthorizationError, instance_owner_context
 from vibe.i18n import get_supported_languages, t
@@ -58,6 +59,13 @@ def _sources(scope, box, whose, bot, strangers, name=None):
             query = mail_people.everybody(scope, c.date, c.id)
             query = query.where(work.c.slot == who) if who else query
             yield True, query.where(c.to_bot == bot) if bot else query
+        if kind in (None, mail_people.KIND):  # What went out to an ordinary address, whoever stands there. Not to one he has blocked, as with friends.
+            shut = work.alias("shut_out").c
+            # From the table of what went out, which has at most fifty a day; never through all letters.
+            query = select(c.date, c.id).where(c.id.in_(select(sending.c.row_id).where(*_of(sending, scope))), ~select(shut.id).where(
+                *(shut[k] == v for k, v in scope.items()), shut.kind == "blocked", shut.slot == c.peer_instance_id).exists())
+            query = query.where(func.lower(c.to_addr) == who) if who else query
+            yield False, query.where(c.from_bot == bot) if bot else query
         if not whose and strangers:
             for route, side in (("incoming", c.to_bot), ("outgoing", c.from_bot)):
                 yield True, settings._abroad(scope, route, c.date, c.id).where(side == bot if bot else side != "")
@@ -97,23 +105,23 @@ def _correspondents(conn, scope, bot, before):
     return sorted((row for row in rows if row.last), key=lambda row: row.last, reverse=True)
 
 
-def _found(conn, scope, sources, who, bot, before, saying):
+def _found(conn, scope, sources, who, bot, before, saying, size=None):
     """The newest of a page, and one more. Nothing is read of what other correspondents, an earlier pairing or a removed
     friend have left behind: this is asked every few seconds while the page is open, and letters are kept for good."""
-    each, c, found = letters.alias("each"), letters.c, []
+    each, c, found, size = letters.alias("each"), letters.c, [], size or PAGE + 1
 
     def take(query, at):
         query = query.where(*saying(at))
         if before:
             query = query.where(tuple_(at.date, at.id) < before)
-        rows = conn.execute(query.order_by(at.date.desc(), at.id.desc()).limit(PAGE + 1)).all()
-        found[:] = sorted({*found, *((row.date, row.id) for row in rows)}, reverse=True)[:PAGE + 1]
+        rows = conn.execute(query.order_by(at.date.desc(), at.id.desc()).limit(size)).all()
+        found[:] = sorted({*found, *((row.date, row.id) for row in rows)}, reverse=True)[:size]
 
     for query in (query for carded, query in sources if not carded):
         take(query, c)
     if carded := [query.where(c.id == each.c.id).exists() for under, query in sources if under]:
         for peer, last in [(who, None)] if who else _correspondents(conn, scope, bot, before):
-            if last and len(found) > PAGE and found[-1][0] > last:
+            if last and len(found) >= size and found[-1][0] > last:
                 break  # The page is full, and nobody after this one has anything as new.
             take(select(each.c.date, each.c.id).where(each.c.peer_instance_id == peer, *_with(each.c, bot), or_(*carded)), each.c)
     return found
@@ -225,29 +233,31 @@ def quoted(conn, refs, reader=None) -> dict:
     return {row["id"]: row for row in _rows(conn, scope, settings._partners(conn), there)}
 
 
-def _rows(conn, scope, names, ids) -> list[dict]:
+def _rows(conn, scope, names, ids, first=_FIRST) -> list[dict]:
     """Whole letters are read for one page only. The names stand beside them as in the two boxes."""
-    c, o, f, p, b = letters.c, outbox.c, friends.c, work.alias("person").c, work.alias("blocked").c
+    c, o, f, p, b, s = letters.c, outbox.c, friends.c, work.alias("person").c, work.alias("blocked").c, sending.c
     query = select(c.id, c.date, c.route, c.from_addr, c.to_addr, c.from_bot, c.to_bot, c.subject, func.substr(c.body, 1, 600).label("body"),
                    c.read_at, c.quiet, c.stranger, c.outside, o.state, o.reason, o.attempted_at, o.accepted_at, f.nickname, f.display_name,
                    select(refs.c.row_id).where(refs.c.row_id == c.id, refs.c.peer_instance_id.contains("#")).exists().label("abroad"), o.stranger.label("to_stranger"),
-                   f.entry_id, f.blocked_at, p.id.label("person_id"), p.payload_json.label("contact"), b.id.label("block_id")).select_from(letters).outerjoin(
-        outbox, o.row_id == c.id).outerjoin(
+                   s.state.label("sent"), f.entry_id, f.blocked_at, p.id.label("person_id"), p.payload_json.label("contact"), b.id.label("block_id")).select_from(letters).outerjoin(
+        outbox, o.row_id == c.id).outerjoin(sending, s.row_id == c.id).outerjoin(
         friends, (f.instance_id == c.peer_instance_id) & (f.backend_origin == scope["backend_origin"])
         & (f.local_instance_id == scope["local_instance_id"]) & _live(f)).outerjoin(
-        p.id.table, c.outside.is_not(None) & (p.kind == mail_people.KIND) & (p.slot == func.lower(c.from_addr))
+        p.id.table, (c.outside.is_not(None) | s.row_id.is_not(None)) & (p.kind == mail_people.KIND)
+        & (p.slot == func.lower(case((c.route == "outgoing", c.to_addr), else_=c.from_addr)))
         & (p.backend_origin == scope["backend_origin"]) & (p.local_instance_id == scope["local_instance_id"])).outerjoin(
         b.id.table, (b.kind == "blocked") & (b.slot == c.peer_instance_id)
         & (b.backend_origin == scope["backend_origin"]) & (b.local_instance_id == scope["local_instance_id"]))
     his = mail_own.called(conn, scope)
-    return [_row(row, names, his) for row in conn.execute(query.where(c.id.in_(ids)).order_by(c.date.desc(), c.id.desc())).all()]
+    return [_row(row, names, his, first) for row in conn.execute(query.where(c.id.in_(ids)).order_by(c.date.desc(), c.id.desc())).all()]
 
 
 def _whole(conn, book, uid, strangers) -> dict:
     """What came with a letter that stands in this list, and with no other."""
     c = letters.c
     if any(conn.execute(query.where(c.id == uid)).first() for box in ("all", "junk") for _, query in _sources(book.scope, box, None, None, strangers)):
-        return json.loads(conn.scalar(select(c.outside).where(c.id == uid)) or "{}")
+        facts, ours = conn.execute(select(c.outside, sending.c.files_json).outerjoin(sending, sending.c.row_id == c.id).where(c.id == uid)).one()
+        return json.loads(facts or "{}") or dict(files=json.loads(ours or "[]"))
     raise MailError("changed")
 
 
@@ -269,7 +279,20 @@ def fetch(conn, book, uid, n, *, strangers=True) -> dict:
     return dict(later=mail_fetch.states(conn, uid, facts))
 
 
-def _row(row, names, his) -> dict:
+#: What the page has words of its own for. Everything else that never left says that alone.
+_TOLD = frozenset({"day_full", "address_full", "stopped", "known_dead", "virus", "label_changed", "taken_back", "no_such_address", "not_taken", "rejected", "complained"})
+
+
+def page_state(sent, state, reason) -> str:
+    """How far a letter of ours to an ordinary address is. That it arrived is known to nobody, so it is never said."""
+    if state == "waiting":
+        return "uncertain" if sent == "uncertain" else "sending"
+    if state == "accepted":
+        return "sent"
+    return reason if reason in _TOLD else "uncertain" if reason in mail.UNCERTAIN else "not_sent"
+
+
+def _row(row, names, his, first=_FIRST) -> dict:
     mine, facts = row.route == "outgoing", json.loads(row.outside) if row.outside else None
     place = "letters" if mine or not row.quiet and not row.stranger else "junk" if row.quiet else "strangers"
     if mine:
@@ -277,12 +300,16 @@ def _row(row, names, his) -> dict:
         partner = settings._bot(names, row.from_bot)
     else:
         who, partner = mail_quiet._sender(row), mail_quiet._receiver(row, names)
-    abroad = place == "letters" and not facts and (row.to_stranger if mine else row.abroad)
+    ordinary = bool(facts or row.sent)
+    abroad = place == "letters" and not ordinary and (row.to_stranger if mine else row.abroad)
     if row.entry_id in his and not row.stranger and not abroad:
         who["name"], who["own"] = his[row.entry_id].get(who["address"].split("@")[0]), True
     # Only a letter that counts as his is shown under his card. Whoever merely uses the address of somebody known is an address.
     if abroad:  # Its address alone: whatever name it had, nobody here has agreed to it.
         who.update(kind="stranger", id=None, name=None)
+    elif row.sent:
+        data = json.loads(row.contact) if row.contact else {}
+        who.update(kind="person" if data else "address", id=row.person_id, name=data.get("nickname") or data.get("name"))
     elif place == "letters":
         who["kind"], who["id"] = ("person", row.person_id) if facts else ("friend", row.entry_id)
     else:
@@ -292,7 +319,8 @@ def _row(row, names, his) -> dict:
         who["id"] = row.entry_id if who["kind"] == "friend" and (row.quiet != "blocked" or blocked) else row.block_id
         if facts and row.contact and facts["proof"] not in mail_people.SOUND:
             # His own name for somebody is never lent to a mail that only uses the address. The warning says it, as `known`.
-            who["known"], who["name"] = who["name"], None
+            who["known"], who["name"] = who["name"] or who["address"], None
     return dict(id=row.id, at=row.date, mine=mine, box=place, who=who, partner=partner, title=row.subject,
-                first=" ".join(row.body.split())[:_FIRST], files=len(facts["files"]) + len(facts.get("later", {}).get("files", ())) if facts else 0, read=bool(row.read_at),
-                **(settings.sent_state(row, stranger=abroad) if mine else dict(state=None, reason=row.quiet or row.stranger, uncertain=False)))
+                ordinary=ordinary, first=" ".join(row.body.split())[:first], files=len(facts["files"]) + len(facts.get("later", {}).get("files", ())) if facts else 0, read=bool(row.read_at),
+                **(dict(state=page_state(row.sent, row.state, row.reason), reason=None, uncertain=False) if row.sent else
+                   settings.sent_state(row, stranger=abroad) if mine else dict(state=None, reason=row.quiet or row.stranger, uncertain=False)))

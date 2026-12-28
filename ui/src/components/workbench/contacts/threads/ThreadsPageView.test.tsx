@@ -1,0 +1,81 @@
+/** @vitest-environment jsdom */
+// The list of mail threads: one row is one matter. What a row must never get wrong: whose name stands on a letter
+// nobody proved, that a letter of ours waits for him, and where the word for a stranger tells something.
+import { cleanup, render } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import i18n from '@/i18n';
+
+import { ThreadsPageView, type ThreadsPageViewProps } from './ThreadsPageView';
+import type { MailParty, MailThreadRow } from './threadsModel';
+
+const NOW = Date.parse('2026-11-01T08:00:00Z');
+const partner = { bot: 'main', name: 'Vibey', address: 'vibey@home.example' };
+const li: MailParty = { kind: 'person', id: 'p1', name: '李工', address: 'li@acme.example', proven: true };
+const notLi: MailParty = { kind: 'address', name: null, address: 'li@acme.example', proven: false, known: '李工' };
+
+let made = 0;
+const row = (extra: Partial<MailThreadRow> = {}): MailThreadRow => ({
+  id: `t${(made += 1)}`,
+  subject: '十二月的账单',
+  partner,
+  unread: false,
+  box: 'all',
+  people: [li],
+  count: 1,
+  files: false,
+  newest: { id: 'l1', at: new Date(NOW - 3_600_000).toISOString(), mine: false, text: '账单出来了。' },
+  asks: null,
+  ...extra,
+});
+
+const nothing = () => undefined;
+function show(threads: MailThreadRow[], props: Partial<ThreadsPageViewProps> = {}) {
+  render(
+    <MemoryRouter>
+      <ThreadsPageView
+        tab="all"
+        tabs={{ strangers: true }}
+        onTab={nothing}
+        narrowed={null}
+        threads={threads}
+        hasMore={false}
+        loading={false}
+        error={null}
+        now={NOW}
+        onOpen={nothing}
+        {...props}
+      />
+    </MemoryRouter>,
+  );
+}
+const rows = () => [...document.querySelectorAll<HTMLElement>('[data-thread]')];
+
+describe('a row of the mail list', () => {
+  beforeEach(() => i18n.changeLanguage('zh'));
+  afterEach(cleanup);
+
+  it('shows the address, not the name he knows, on a letter nobody proved', () => {
+    show([row({ people: [notLi], box: 'strangers', reason: 'outside_posing' }), row()]);
+    const [posing, real] = rows();
+    expect(posing.hasAttribute('data-thread-posing')).toBe(true);
+    expect(posing.querySelector('bdi')?.textContent).toBe('li@acme.example');
+    expect(posing.querySelector('[data-thread-reason]')?.textContent).toContain('没通过验证');
+    expect(real.hasAttribute('data-thread-posing')).toBe(false);
+    expect(real.querySelector('bdi')?.textContent).toBe('李工');
+  });
+
+  it('says that a letter of ours waits for him, also when somebody wrote after it', () => {
+    show([row({ asks: 'l0', count: 3 })]);
+    expect(rows()[0].querySelector('[data-thread-state="asks"]')?.textContent).toContain('等你发送');
+  });
+
+  it('writes the word for a stranger on a row only where the list holds others too', () => {
+    show([row({ box: 'strangers', reason: 'outside' }), row()]);
+    expect(document.querySelectorAll('[data-thread-strange]')).toHaveLength(1);
+    cleanup();
+    show([row({ box: 'strangers', reason: 'outside' })], { tab: 'strangers' });
+    expect(document.querySelectorAll('[data-thread-strange]')).toHaveLength(0);
+  });
+});

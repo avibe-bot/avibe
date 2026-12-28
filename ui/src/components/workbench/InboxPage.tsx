@@ -29,6 +29,7 @@ import { usePendingVaultRequestsList } from '../../context/PendingVaultRequestsC
 import { livePendingDeviceRequests, usePendingDeviceRequestsList } from '../../context/PendingDeviceRequestsContext';
 import { liveVaultRequests } from '../../lib/vaultPendingRequests';
 import { VaultPendingRequests } from '../ui/vault-pending-requests';
+import { useFinePointer } from '../../lib/useFinePointer';
 import { useMinute } from '../../lib/useMinute';
 import { UnsavedChangesContext } from '../../context/unsavedChangesContext';
 import { Button } from '../ui/button';
@@ -57,17 +58,6 @@ const BASE_FILTER_TABS = ['unread', 'all'] as const;
 const MANAGER_FILTER_TABS = ['unread', 'all', 'todo'] as const;
 
 const MemoVaultPendingRequests = memo(VaultPendingRequests);
-
-/** Whether this device has a fine pointer with hover (mouse/trackpad), by pointer capability
- *  rather than viewport width. */
-function useFinePointer(): boolean {
-  return useMemo(
-    () => typeof window !== 'undefined'
-      && typeof window.matchMedia === 'function'
-      && window.matchMedia('(hover: hover) and (pointer: fine)').matches,
-    [],
-  );
-}
 
 /** Notifications bell button + shipped NotificationMenu popover, isolated so opening or closing
  *  the menu never re-renders visible InboxRow items. */

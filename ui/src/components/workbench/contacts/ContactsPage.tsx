@@ -236,7 +236,7 @@ export function ContactsPage({
     let fallback: string | null = null;
     if (prev.letterOpen && !letterOpen && activeFriendsDetail?.kind === 'mail') {
       selector = letterTriggerSelectorRef.current;
-      fallback = '[data-letters-tab][aria-selected="true"], [data-letters-narrowed]';
+      fallback = '[data-mail-tab][aria-selected="true"], [data-mail-narrowed]';
     } else if (prev.detailOpen && !detailOpen) {
       selector = listTriggerSelectorRef.current;
       fallback = '[data-contacts-title]';
@@ -1132,19 +1132,13 @@ export function ContactsPage({
           home={mailHome}
           now={now}
           isDesktop={isDesktop}
-          botsListed={botsListed}
           botForHandle={botForHandle}
           resolveBotName={resolveBotName}
           friends={friendsState}
           junk={quietState}
-          strangers={strangersState}
           onGo={goInMail}
           onCloseLetter={closeLetter}
           onLeave={leaveMail}
-          onOpenCard={(id, address) =>
-            openFriendsDetail({ kind: 'friend', id, name: friendsState.own.some((item) => item.id === id) ? address?.split('@')[0] : null })
-          }
-          onOpenPartner={handleSelectPartner}
           onAddFriend={openAddDialog}
           onTalk={talkAboutLetter}
         />
