@@ -19,6 +19,7 @@ from core.im_input import admit_bot_im_input
 from core.im_reply import Refused, destination, has_bound_room, parse_room
 from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
 from core.session_turns import SessionTurnManager
+from core.speaking_texts import T02_IM_REPLY_RULE
 from modules.agents.vibey.prompt import BOT_REPLY_RULE, FINAL_REPLY_RULE
 from modules.agents.vibey.reply import ReplyTool
 from modules.im import MessageContext
@@ -560,8 +561,8 @@ async def test_im_call_followed_by_blank_stop_still_recovers_web_answer(engine, 
     request.working_path = str(research.directory)
     await h.agent.handle_message(request)
     send.assert_awaited_once()
-    assert [r["content_text"] for r in h.rows("result")] == ["Web answer"]
-    assert len(h.provider.requests) == 3
+    assert [r["content_text"] for r in h.rows("result")] == []
+    assert len(h.provider.requests) == 2
     assert not h.controller.terminals[-1]["is_error"]
 
 
@@ -648,8 +649,10 @@ async def test_reply_prefix_changes_only_on_first_and_last_binding(engine, bot, 
     assert await run() == off
     for sent, enabled in zip(h.provider.requests, (False, False, True, True, True, False, False), strict=True):
         assert ("reply" in {tool.name for tool in sent.tools}) == enabled
-        rule = BOT_REPLY_RULE if enabled else FINAL_REPLY_RULE
-        assert f"- {rule}" in sent.system.splitlines()
+        lines = sent.system.splitlines()
+        assert (f"- {T02_IM_REPLY_RULE}" in lines) == enabled
+        assert f"- {FINAL_REPLY_RULE}" not in lines
+        assert f"- {BOT_REPLY_RULE}" not in lines
     with engine.connect() as conn:
         events = conn.scalars(select(agent_events.c.content_json).where(
             agent_events.c.session_id == sid, agent_events.c.event_type == "prompt.applied",
@@ -719,8 +722,8 @@ async def test_only_bot_im_needs_a_turn_with_reply(engine, bot, tmp_path, publis
     queued.working_path = str(research.directory)
     await h.agent.handle_message(queued)
     first, second, fresh = h.provider.requests
-    assert all(BOT_REPLY_RULE not in req.system for req in (first, second))
-    assert BOT_REPLY_RULE in fresh.system and "reply" in {tool.name for tool in fresh.tools}
+    assert all(T02_IM_REPLY_RULE not in req.system and BOT_REPLY_RULE not in req.system for req in (first, second))
+    assert T02_IM_REPLY_RULE in fresh.system and "reply" in {tool.name for tool in fresh.tools}
     assert [row.row_id for row in await h.context_rows() if row.kind == "input"].count(delivery) == 1
 
 

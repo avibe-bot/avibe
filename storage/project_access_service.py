@@ -396,17 +396,17 @@ def chat_visibility_role(
     session_id: str,
     *,
     bot_conversation: bool = False,
-    for_archive_list: bool = False,
 ) -> str | None:
     """Single canonical rule for who sees which conversation (owner/管理者 vs 查看者).
 
     - Untouched private empty chats (`metadata.opened_empty_by`) are visible to their creator alone.
     - Owner & 管理者 (`manages(context)`) see every active/archived ordinary chat and partner topic
       (including root chats/topics without a Project).
-    - 查看者 / non-managers see ONLY ordinary chats and active/linked partner topics inside active
-      Projects they can read (`can_read_project`), read-only (`"viewer"`) on partner topics — never
-      root chats/topics, never archived partner topics in `/api/archived-chats`, and never another
-      user's untouched empty chat.
+    - 查看者 / non-managers see ONLY ordinary chats and partner topics inside active Projects they can
+      read (`can_read_project`), read-only (`"viewer"`) on partner topics — never root chats/topics
+      and never another user's untouched empty chat. An ended (archived) partner topic stays out of
+      `/api/archived-chats` (`chat_visibility_sql(..., archived=True)`), while opening it by link
+      stays read-only for a Viewer who can read its active Project.
     - When `bot_conversation=True`, live visible partner main chats delegate to `bot_conversation_roles`
       (read-only `"viewer"` for 查看者; `"owner"`/`"member"` for managers).
     """
@@ -433,8 +433,6 @@ def chat_visibility_role(
     if is_partner_topic(session_id) or row.visibility == "topic":
         if manages(context):
             return context.instance_role
-        if for_archive_list and row.status == "archived":
-            return None
         pid = project_id_from_scope_id(row.scope_id)
         if pid and is_active_project(conn, pid) and can_read_project(conn, context, pid):
             return "viewer"
@@ -472,15 +470,6 @@ def can_read_partner_history(conn: Connection, context: AuthorizationContext, si
     if not is_partner_topic(sid):
         return False
     return chat_visibility_role(conn, context, sid) is not None
-
-
-def history_visibility(context):
-    """Batch visibility clause for active lists already restricted to readable active Projects."""
-    c = agent_sessions.c
-    if context is None:
-        return c.visibility == "foreground"
-    topic = c.visibility == "topic"
-    return (c.visibility == "foreground") | (topic if manages(context) else topic & c.scope_id.is_not(None))
 
 
 def get_effective_session_role(

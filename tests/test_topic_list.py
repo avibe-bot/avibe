@@ -493,6 +493,30 @@ def test_ensure_migrated_restores_returned_root_chats_and_is_idempotent(isolated
         assert topic_list_setting.settings(conn)["generation"] == state["generation"]
 
 
+def test_ensure_migrated_preserves_initial_generation_for_already_enabled_home(isolated_state):
+    """Deputy #18932 point 1: an existing home with ``{"enabled": true}`` (no ``generation``, no ``since``)
+    must keep generation ``"initial"`` and ``since`` unset across ``ensure_migrated`` so pre-existing
+    live revision heads remain editable and withdrawable."""
+    from storage import message_revisions
+
+    db = get_cached_sqlite_engine()
+    with db.begin() as conn:
+        conn.exec_driver_sql(
+            "INSERT OR REPLACE INTO state_meta(key, value_json, updated_at) VALUES (?, ?, '2026-01-01')",
+            (topic_list_setting.KEY, json.dumps({"enabled": True})),
+        )
+        assert message_revisions.writer_generation(conn) == "initial"
+        assert "since" not in topic_list_setting.settings(conn)
+
+    topic_list_setting.ensure_migrated(db)
+
+    with db.connect() as conn:
+        state = topic_list_setting.settings(conn)
+        assert state == {"enabled": True, "migrated_always_on": True}
+        assert message_revisions.writer_generation(conn) == "initial"
+        assert "generation" not in state and "since" not in state
+
+
 def test_chat_visibility_role_and_sql_single_rule_parity(isolated_state):
     """ONE visibility rule (`chat_visibility_role` & `chat_visibility_sql`) governs Owner, 管理者,
     and 查看者 across ordinary chats, root chats, partner topics, partner main chats, archived chats,
@@ -564,7 +588,6 @@ def test_chat_visibility_role_and_sql_single_rule_parity(isolated_state):
             if ctx is None:
                 # Unauthenticated / None context fails closed in chat_visibility_role and chat_visibility_sql.
                 assert all(access.chat_visibility_role(conn, ctx, sid) is None for sid in all_ids)
-                assert all(access.chat_visibility_role(conn, ctx, sid, for_archive_list=True) is None for sid in all_ids)
                 continue
             open_spec = ["root:50", f"{open_proj['id']}:50", f"{restricted_proj['id']}:50", f"{archived_proj['id']}:50"]
             snap = topic_list.snapshot(conn, ctx, opened=open_spec)
@@ -574,7 +597,7 @@ def test_chat_visibility_role_and_sql_single_rule_parity(isolated_state):
             snap_ids &= set(all_ids)
             assert snap_ids == expected_active[label], f"active mismatch for {label}: {snap_ids} != {expected_active[label]}"
 
-            # Archived list (/api/archived-chats) parity: viewers NEVER see archived partner topics.
+            # Archived list (/api/archived-chats) parity: viewers NEVER see archived partner topics in the list.
             arch_rows = topic_list.archived_chats(conn, ctx, limit="50")["rows"]
             arch_ids = {r["id"] for r in arch_rows if r["id"] in all_ids}
             assert arch_ids == expected_archived[label], f"archived mismatch for {label}: {arch_ids} != {expected_archived[label]}"
@@ -582,7 +605,6 @@ def test_chat_visibility_role_and_sql_single_rule_parity(isolated_state):
             # Single canonical chat_visibility_role check for every session in all_ids.
             for sid in all_ids:
                 role_active = access.chat_visibility_role(conn, ctx, sid)
-                role_archive = access.chat_visibility_role(conn, ctx, sid, for_archive_list=True)
                 if sid in expected_active[label]:
                     assert role_active == ("viewer" if label in ("alice", "bob") else ("member" if label == "member" else "owner"))
                 elif sid in (topic_root, root_ordinary, topic_restricted, private_empty):
@@ -593,11 +615,13 @@ def test_chat_visibility_role_and_sql_single_rule_parity(isolated_state):
                             assert role_active is None
                     elif sid == private_empty and label == "owner":
                         assert role_active is None
+                # Ended partner topic in a readable active Project stays out of /api/archived-chats for viewers,
+                # while opening it by link stays read-only ("viewer") for viewers who can read its Project.
                 if sid == topic_archived_open:
                     if label in ("alice", "bob"):
-                        assert role_archive is None
+                        assert role_active == "viewer"
                     elif label in ("owner", "member"):
-                        assert role_archive == label
+                        assert role_active == label
             # Partner main chat: excluded from Topics list for everyone, None for viewer without bot_conversation,
             # and read-only ("viewer") for viewer when bot_conversation=True.
             assert partner_main_id not in snap_ids

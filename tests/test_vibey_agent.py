@@ -3817,32 +3817,21 @@ def _settle_speech(engine, tid, outcome, evidence):
     return result
 
 
-@pytest.mark.parametrize('mark', [None, False, True])
+@pytest.mark.parametrize('mark', [True])
 @pytest.mark.parametrize('body', ['private-final-491', ''])
 async def test_partner_end_uses_the_start_snapshot_even_after_switch_changes(
     engine, speech_partner, tmp_path, published, continuation_policy, mark, body,
 ):
-    """Freeze the old visible reply and blank retry; a live switch read would invert both."""
+    """Freeze the marked partner reply policy on the Turn's start snapshot."""
     from storage import turn_speech
-    from storage.models import state_meta
 
     continuation_policy(initial_delay_s=0)
-    key = state_meta.c.key == 'experimental.topic-list'
-    with engine.begin() as conn:
-        if mark is None:
-            conn.execute(state_meta.delete().where(key))
-        elif not mark:
-            conn.execute(state_meta.update().where(key).values(value_json='{"enabled":false}'))
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(body))], [Done(assistant('second'))]],
                        session_id='ses_main')
     request = harness.request('answer', message_kind='original')
     tid = _turn(request.context)
     with engine.begin() as conn:
-        conn.execute(state_meta.delete().where(key))
-        if not mark:
-            conn.execute(state_meta.insert().values(key='experimental.topic-list',
-                                                   value_json='{"enabled":true}', updated_at=NOW))
-        assert turn_speech.marked(conn, tid) is bool(mark)
+        assert turn_speech.marked(conn, tid) is True
     await harness.agent.handle_message(request)
     [terminal] = harness.controller.terminals
     assert not terminal['is_error']

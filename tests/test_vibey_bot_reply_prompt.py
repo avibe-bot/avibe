@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 from core.agent_core.ai.provider import Done
 from core.bots import BotService
+from core.speaking_texts import T02_IM_REPLY_RULE
 from modules.agents.vibey import prompt
 from storage.models import state_meta
 from tests.agent_core.fakes import assistant
@@ -68,7 +69,7 @@ async def test_old_opt_in_is_ignored_but_not_deleted(engine, session, published,
         request.working_path = str(bot.directory)
         await h.agent.handle_message(request)
         [sent] = h.provider.requests
-        assert sent.system.count(prompt.BOT_REPLY_RULE) == 1
+        assert sent.system.count(T02_IM_REPLY_RULE) == 1
         [reply] = [tool for tool in sent.tools if tool.name == "reply"]
         assert reply.input_schema["required"] == ["room", "text"]
         assert not reply.input_schema["additionalProperties"]

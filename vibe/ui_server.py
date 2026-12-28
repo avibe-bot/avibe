@@ -22485,16 +22485,6 @@ def drain_desktop_backend_installs_on_shutdown() -> None:
 # connections before running lifespan shutdown, and a managed stop escalates to
 # SIGKILL well before a long-lived stream closes. Exits that set should_exit
 # directly still pass through lifespan shutdown.
-async def ensure_topic_list_migrated_on_startup() -> None:
-    from storage import topic_list_setting
-
-    try:
-        await asyncio.to_thread(topic_list_setting.ensure_migrated, _projects_engine())
-    except Exception:
-        logger.debug("Topic list startup migration deferred during bootstrap", exc_info=True)
-
-
-app.add_event_handler("startup", ensure_topic_list_migrated_on_startup)
 app.add_event_handler("shutdown", drain_desktop_backend_installs_on_shutdown)
 app.add_event_handler("shutdown", drain_storage_slimming_on_shutdown)
 

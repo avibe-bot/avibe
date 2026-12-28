@@ -143,8 +143,8 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
 # wording in PRECEDENCE and bot-memory.md, and for partner-topic media/quick-reply support in ReplyTool.spec.description.
 @pytest.mark.parametrize("case,digest", [
     ("web", "185b2c7e8e3840baea730b786c9c68fdd7e905c61a48b995986c0a35855c4e95"),
-    # The main Bot with a bound DM keeps its room-addressed reply tool and rule.
-    ("main", "49c5a38a6df4020c8bbc29a8fbf5aad8585b6c3fa067ddfeed92dd22614406b2"),
+    # The main Bot with a bound DM speaks by send (Topics always ON in Step 1a) and keeps its room-addressed reply tool.
+    ("main", "f731a45de04b81d26e5d41f58eb8dc5c543f5278ee4d1e7b086bdbd0a3300f03"),
     ("truncated", "8273fa5c3d7bbd79a797f436e511930cdfcc2eb4ba8f6c889ce46923b5f9e390"),
 ])
 async def test_ordinary_detached_wire_matches_rc8(case, digest, engine, session, tmp_path, monkeypatch):

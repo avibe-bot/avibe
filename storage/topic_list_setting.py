@@ -120,9 +120,6 @@ def _migrate_always_on_in_tx(conn: Connection, *, binding=None) -> dict:
     if data.get("enabled") is not True:
         # Never revive a Bot reply head across a previously disabled interval, nor a word from before it.
         data["generation"], data["since"] = uuid.uuid4().hex, now
-    elif not data.get("generation") or not data.get("since"):
-        data.setdefault("generation", uuid.uuid4().hex)
-        data.setdefault("since", now)
     returned = data.pop("returned", [])
     if isinstance(returned, list) and returned:
         _relocate(conn, turning_on=True, returned=returned, binding=binding, now=now)
