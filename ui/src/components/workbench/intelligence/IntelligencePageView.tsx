@@ -26,6 +26,7 @@ import {
   formatPlan,
   formatShortQuotaWindow,
   formatSubtitleText,
+  isPrivateAccountTag,
   looksLikeAddress,
 } from './intelligenceCopy';
 import {
@@ -195,8 +196,8 @@ export function QuotaRow({
     <span className="flex min-w-0 items-baseline gap-1.5">
       <RowTitle name={quota.name} />
       {planText ? <span className="shrink-0 text-xs text-muted">{planText}</span> : null}
-      {quota.account?.kind === 'text' ? (
-        <PrivateTag value={quota.account.text} />
+      {accountText && isPrivateAccountTag(quota.account) ? (
+        <PrivateTag value={accountText} />
       ) : accountText ? (
         <span className="min-w-0 truncate text-xs text-muted">{accountText}</span>
       ) : null}
@@ -744,10 +745,35 @@ export function IntelligencePageView({
     />
   );
 
+  // One eye for the page: at the first list that stands and, where only a sentence above carries an
+  // address, at 伙伴. None where there is nothing to hide.
+  const listsStand = canReadModels && !isFirstUse && !(wide && detail);
+  const quotaStands = listsStand && quota.length > 0;
+  const balanceStands = listsStand && balance.length > 0;
+  const sentences = (hidden: boolean) => [
+    formatSubtitleText(t, i18n.language, subtitle, hidden),
+    ...(canReadModels ? partners : []).map((partner) =>
+      partner.stopped
+        ? formatPartnerStoppedLine(t, i18n.language, partner.stopped, hidden)
+        : formatPartnerModelLine(t, partner, hidden),
+    ),
+  ].join('\n');
+  const canHide =
+    (quotaStands && quota.some((row) => isPrivateAccountTag(row.account) || looksLikeAddress(row.name))) ||
+    (balanceStands && balance.some((row) => Boolean(row.host) || looksLikeAddress(row.name ?? ''))) ||
+    sentences(true) !== sentences(false);
+  // A finger gets 44 px; the drawn button keeps the size it has in the Model Hub.
+  const eye = canHide ? (
+    <SourcePrivacyToggle className="relative after:absolute after:-inset-2.5 after:content-['']" />
+  ) : undefined;
+
   const who =
     partners.length > 0 ? (
       <section className="flex flex-col gap-1.5" {...holdHandlers}>
-        <PageSectionTitle title={t('intelligence.sections.partners')} />
+        <PageSectionTitle
+          title={t('intelligence.sections.partners')}
+          action={quotaStands || balanceStands ? undefined : eye}
+        />
         <div className={GROUP_CLASS}>
           {partners.map((partner) => (
             <PartnerRow
@@ -761,15 +787,6 @@ export function IntelligencePageView({
         </div>
       </section>
     ) : null;
-
-  // One eye for the page, at the first list that stands; none where there is nothing to hide.
-  const canHide =
-    quota.some((row) => row.account?.kind === 'text' || looksLikeAddress(row.name)) ||
-    balance.some((row) => Boolean(row.host) || looksLikeAddress(row.name ?? ''));
-  // A finger gets 44 px; the drawn button keeps the size it has in the Model Hub.
-  const eye = canHide ? (
-    <SourcePrivacyToggle className="relative after:absolute after:-inset-2.5 after:content-['']" />
-  ) : undefined;
 
   const quotaSection =
     canReadModels && !isFirstUse ? (
@@ -789,7 +806,7 @@ export function IntelligencePageView({
         rows={balance}
         now={now}
         status={balanceStatus}
-        action={quota.length === 0 ? eye : undefined}
+        action={quotaStands ? undefined : eye}
         onOpen={onOpenBalance}
         onPointerHoldChange={onPointerHoldChange}
       />

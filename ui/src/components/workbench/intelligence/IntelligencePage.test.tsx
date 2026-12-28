@@ -913,6 +913,13 @@ describe('IntelligencePage container', () => {
         }],
       })),
     });
+    const direct = (display_name: string, days_left: number | null): BalanceSummary => ({
+      ...SAMPLE_BALANCE,
+      accounts: [{
+        ...SAMPLE_BALANCE.accounts[0], id: 'bal_direct', kind: 'direct', host: 'api.example.com', display_name,
+        balances: [{ ...SAMPLE_BALANCE.accounts[0].balances[1], days_left }],
+      }],
+    });
     const eyes = () => screen.queryAllByRole('button', { name: /隐藏账号和 API 连接信息|显示账号和 API 连接信息/ });
 
     afterEach(() => setSourceDetailsHidden(false));
@@ -947,33 +954,61 @@ describe('IntelligencePage container', () => {
       first.view.unmount();
 
       vi.mocked(modelsApi.getQuota).mockResolvedValue(twoGemini([null, null]));
-      vi.mocked(modelsApi.getBalance).mockResolvedValue({ ...SAMPLE_BALANCE, accounts: [] });
+      vi.mocked(modelsApi.getBalance).mockResolvedValue(direct('DeepSeek', null));
       renderPage();
       await screen.findByText('60% 剩余');
+      expect(screen.getByText('DeepSeek')).toBeTruthy();
       expect(eyes()).toHaveLength(0);
     });
 
     it('is the switch of the Model Hub, and the sentences above name no address either', async () => {
       vi.mocked(modelsApi.getQuota).mockResolvedValue(twoGemini([EMAIL, null], 100));
-      const via = (display_name: string) => ({
-        available: true,
-        bots: [
-          { ...SAMPLE_BOT_STATUSES[0], usual: false, current_source: { id: 'src_relay', display_name } },
-          SAMPLE_BOT_STATUSES[1],
-        ],
+      const via = { ...SAMPLE_BOT_STATUSES[0], usual: false, current_source: { id: 'src_relay', display_name: 'relay.example.com' } };
+      const { view } = renderPage({
+        api: { getModelBots: vi.fn().mockResolvedValue({ available: true, bots: [via, SAMPLE_BOT_STATUSES[1]] }) },
       });
-      const { view } = renderPage({ api: { getModelBots: vi.fn().mockResolvedValue(via('relay.example.com')) } });
       await screen.findByText(/现在走 relay\.example\.com/);
       await screen.findByText(new RegExp(`Gemini（${EMAIL}） 订阅已用完`));
       act(() => setSourceDetailsHidden(true));
       expect(view.container.textContent).not.toContain('relay.example.com');
       expect(view.container.textContent).not.toContain(EMAIL);
-      expect(view.container.textContent).not.toContain('现在走');
-      expect(view.container.textContent).toContain('Gemini 订阅已用完');
-      view.unmount();
+      expect(view.container.textContent).toContain('现在走 已隐藏');
+      expect(view.container.textContent).toContain('Gemini（已隐藏） 订阅已用完');
+    });
 
-      renderPage({ api: { getModelBots: vi.fn().mockResolvedValue(via('Z.ai')) } });
-      expect(await screen.findByText(/现在走 Z\.ai/)).toBeTruthy();
+    it('hides a source called after its address in every row and sentence, and leaves a chosen name', async () => {
+      const named = twoGemini([EMAIL, null]);
+      named.sources[0].display_name = '林的工作号';
+      named.sources.push({ ...named.sources[1], source_id: 'q_own', vendor: 'custom', display_name: '192.168.1.10:8080' });
+      vi.mocked(modelsApi.getQuota).mockResolvedValue(named);
+      vi.mocked(modelsApi.getBalance).mockResolvedValue(direct('Relay.example.com', 2));
+      const stopped = {
+        ...SAMPLE_BOT_STATUSES[1], state: 'interrupted', reason: 'credential_expired',
+        action_source: { id: 'src_x', display_name: 'my-relay:9000' }, current_source: null,
+      } as unknown as ModelBotStatus;
+      const { view } = renderPage({
+        api: { getModelBots: vi.fn().mockResolvedValue({ available: true, bots: [SAMPLE_BOT_STATUSES[0], stopped] }) },
+      });
+      await screen.findByText('192.168.1.10:8080');
+      const addresses = ['192.168.1.10:8080', 'Relay.example.com', 'my-relay:9000'];
+      for (const address of addresses) expect(view.container.textContent).toContain(address);
+      fireEvent.click(eyes()[0]);
+      for (const address of addresses) expect(view.container.innerHTML).not.toContain(address);
+      expect(screen.getByText('林的工作号')).toBeTruthy();
+    });
+
+    it('stands at 伙伴 where only a line there carries an address', async () => {
+      vi.mocked(modelsApi.getBalance).mockResolvedValue({ ...SAMPLE_BALANCE, accounts: [] });
+      const via = { ...SAMPLE_BOT_STATUSES[0], usual: false, current_source: { id: 'src_relay', display_name: 'localhost' } };
+      const { view } = renderPage({
+        api: { getModelBots: vi.fn().mockResolvedValue({ available: true, bots: [via, SAMPLE_BOT_STATUSES[1]] }) },
+      });
+      await screen.findByText(/现在走 localhost/);
+      expect(eyes()).toHaveLength(1);
+      expect(eyes()[0].closest('section')!.querySelector('h2')!.textContent).toBe('伙伴');
+      fireEvent.click(eyes()[0]);
+      expect(view.container.textContent).not.toContain('localhost');
+      expect(eyes()).toHaveLength(1);
     });
   });
 });
