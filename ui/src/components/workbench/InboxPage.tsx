@@ -146,7 +146,8 @@ const InboxControlsRow = memo(function InboxControlsRow({
   const markAllLabel = t('workbench.inbox.markAllRead');
   const showMarkAll = canChat && totalUnread > 0 && filter !== 'todo';
   const canCompactMarkAll = showMarkAll && showTodoTab;
-  const isCompactMarkAll = canCompactMarkAll && compactMarkAll;
+  // Keep compact width while Presence fades the button out so it never widens mid-exit.
+  const isCompactMarkAll = showTodoTab && compactMarkAll;
   const labels: Record<FilterMode, string> = { unread: unreadLabel, all: allLabel, todo: todoLabel };
   const tabs: readonly FilterMode[] = showTodoTab ? MANAGER_FILTER_TABS : BASE_FILTER_TABS;
 
@@ -167,7 +168,7 @@ const InboxControlsRow = memo(function InboxControlsRow({
       const markAllFull = showMarkAll ? markAllProbe.offsetWidth : 0;
       const fitsMarkAllWord = !canCompactMarkAll
         || (words.offsetWidth + 12 + markAllFull + rightGap + bellBare <= room);
-      setCompactMarkAll(!fitsMarkAllWord);
+      if (showMarkAll) setCompactMarkAll(!fitsMarkAllWord);
       if (mode !== 'all') {
         const markAllWidth = showMarkAll ? (fitsMarkAllWord ? markAllFull : 32) : 0;
         setRoomy(words.offsetWidth + 20 + markAllWidth + rightGap + bellBare + bellWord.offsetWidth + 6 <= room);

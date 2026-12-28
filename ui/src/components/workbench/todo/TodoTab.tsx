@@ -127,7 +127,7 @@ function TodoChoices({
   todo: TodoItem;
   sheet: boolean;
   onStrike: (todo: TodoItem, keyboard: boolean) => void;
-  onDone: () => void;
+  onDone: (keyboard: boolean) => void;
 }) {
   const { t } = useTranslation();
   const { setTodoHurry } = useTodosContext();
@@ -149,9 +149,9 @@ function TodoChoices({
               aria-pressed={on}
               data-hurry-choice={String(hurry)}
               className={row}
-              onClick={() => {
+              onClick={(event) => {
                 setTodoHurry(todo, hurry);
-                onDone();
+                onDone(event.detail === 0);
               }}
             >
               <span className={clsx('min-w-0 flex-1 truncate', hurry === 'urgent' && 'text-gold-ink', hurry === 'later' && 'text-muted')}>
@@ -169,7 +169,7 @@ function TodoChoices({
         className={row}
         onClick={(event) => {
           onStrike(todo, event.detail === 0);
-          onDone();
+          onDone(false);
         }}
       >
         <span className="min-w-0 flex-1 truncate">{t('todo.cross')}</span>
@@ -193,7 +193,7 @@ function TodoRow({
   const { bot, name, place } = useTodoWho(todo);
   const [menu, setMenu] = useState<'sheet' | 'popover' | null>(null);
   const rowLinkRef = useRef<HTMLAnchorElement | null>(null);
-  const closedByOutsidePointerRef = useRef(false);
+  const restoreFocusOnCloseRef = useRef(true);
   const href = hrefOf(todo.session_id, todo.message_id);
   const opens = useCardOpen(href, () => onOpen(todo));
   const { row: swipeRow, sliderRef, actionRef, settling, cancel } = useCardSwipe({
@@ -241,7 +241,7 @@ function TodoRow({
       onContextMenu={(event: MouseEvent<HTMLElement>) => {
         event.preventDefault();
         if (menu === null) {
-          closedByOutsidePointerRef.current = false;
+          restoreFocusOnCloseRef.current = true;
           setMenu(finePointer ? 'popover' : 'sheet');
         }
       }}
@@ -382,7 +382,7 @@ function TodoRow({
         <Popover
           open={menu === 'popover'}
           onOpenChange={(next) => {
-            if (next) closedByOutsidePointerRef.current = false;
+            if (next) restoreFocusOnCloseRef.current = true;
             setMenu(next ? 'popover' : null);
           }}
         >
@@ -391,19 +391,29 @@ function TodoRow({
             align="end"
             className="w-40 p-1"
             onPointerDownOutside={() => {
-              closedByOutsidePointerRef.current = true;
+              restoreFocusOnCloseRef.current = false;
             }}
             onCloseAutoFocus={(event) => {
-              // The "More" trigger returns to display:none once closed; focus the visible row link instead.
+              // The "More" trigger returns to display:none once closed; restore focus to the visible
+              // row link only on keyboard close (Escape or keyboard choice) so pointer choices never
+              // leave group-focus-within hiding the chosen priority and time.
               event.preventDefault();
-              const outside = closedByOutsidePointerRef.current;
-              closedByOutsidePointerRef.current = false;
-              if (!outside && rowLinkRef.current?.isConnected) {
+              const restore = restoreFocusOnCloseRef.current;
+              restoreFocusOnCloseRef.current = true;
+              if (restore && rowLinkRef.current?.isConnected) {
                 rowLinkRef.current.focus();
               }
             }}
           >
-            <TodoChoices todo={todo} sheet={false} onStrike={onStrike} onDone={() => setMenu(null)} />
+            <TodoChoices
+              todo={todo}
+              sheet={false}
+              onStrike={onStrike}
+              onDone={(keyboard) => {
+                restoreFocusOnCloseRef.current = keyboard;
+                setMenu(null);
+              }}
+            />
           </PopoverContent>
         </Popover>
       ) : (
@@ -812,9 +822,11 @@ function KeptRow({
 export function KeptList({
   finePointer: finePointerProp,
   onOpen,
+  onFocusSearch,
 }: {
   finePointer?: boolean;
   onOpen?: () => void;
+  onFocusSearch?: () => void;
 } = {}) {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -837,10 +849,14 @@ export function KeptList({
         )
       : new Map<string | undefined, HTMLElement>();
     const nextId = leaving.next.find((id) => byId.has(id));
-    const target = (nextId ? byId.get(nextId)?.querySelector<HTMLElement>('a[href]') : null)
-      ?? (leaving.fallback?.isConnected ? leaving.fallback : null);
-    target?.focus();
-  }, [keeps]);
+    if (nextId) {
+      byId.get(nextId)?.querySelector<HTMLElement>('a[href]')?.focus();
+    } else if (onFocusSearch) {
+      onFocusSearch();
+    } else if (leaving.fallback?.isConnected) {
+      leaving.fallback.focus();
+    }
+  }, [keeps, onFocusSearch]);
 
   // First read in progress: draw nothing (no heading, no skeleton).
   if (!keepsLoadedOnce && (keepsStatus === 'idle' || keepsStatus === 'loading')) return null;
@@ -870,15 +886,24 @@ export function KeptList({
     if (keyboard) {
       const keepIds = keeps.map((each) => each.id);
       const idx = keepIds.indexOf(keep.id);
+      const next = idx >= 0 ? [...keepIds.slice(idx + 1), ...keepIds.slice(0, idx).reverse()] : [];
       const section = sectionRef.current;
       const fallback = section?.closest('[role="dialog"]')?.querySelector<HTMLElement>('input')
         ?? section?.parentElement?.querySelector<HTMLElement>('input')
         ?? document.querySelector<HTMLElement>('main input, input[type="search"], input');
-      leavingKeepRef.current = {
-        id: keep.id,
-        next: idx >= 0 ? [...keepIds.slice(idx + 1), ...keepIds.slice(0, idx).reverse()] : [],
-        fallback: fallback ?? null,
-      };
+      if (next.length === 0) {
+        // SearchPage and SearchPalette unmount KeptList on the same update the last item leaves,
+        // so focus the search input synchronously before unkeepWithUndo unmounts this component.
+        leavingKeepRef.current = null;
+        if (onFocusSearch) onFocusSearch();
+        else fallback?.focus();
+      } else {
+        leavingKeepRef.current = {
+          id: keep.id,
+          next,
+          fallback: fallback ?? null,
+        };
+      }
     } else {
       leavingKeepRef.current = null;
     }

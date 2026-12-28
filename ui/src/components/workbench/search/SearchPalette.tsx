@@ -252,7 +252,7 @@ const SearchPresentation = ({ query, setQuery, includeArchived, setIncludeArchiv
 
           {/* Results / states. */}
           <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-2.5 py-2">
-            {showHint && showKept && <KeptList onOpen={onClose} />}
+            {showHint && showKept && <KeptList onOpen={onClose} onFocusSearch={() => inputRef.current?.focus()} />}
             {showHint && !showKept && (
               <div className="px-2.5 py-10 text-center text-[13px] text-muted">
                 {t('workbench.search.hint')}
