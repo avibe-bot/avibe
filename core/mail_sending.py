@@ -16,6 +16,7 @@ import shutil
 import stat
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -23,6 +24,7 @@ from sqlalchemy import false, func, select
 from sqlalchemy.dialects.sqlite import insert
 
 from core import mail, mail_box, mail_files, mail_friends, mail_names, mail_threads
+from core.folder_health import read_folder_sync
 from core.mail import Address, Envelope, MailError
 from core.mail_content import _CONTROL
 from core.mail_outside import _DIRECTION, _TYPE, REFERENCE, File, contact, person
@@ -108,7 +110,7 @@ def _clean(text: str, limit: int, without: str = "") -> str:
 
 def draft(conn, binding: Binding, label: str, session_id: str, address: str, body: str, subject: str | None, answers: int | None) -> Draft:
     scope = asdict(binding)
-    if not mail_names.sending_released(conn):
+    if not mail_names.sending_released(conn, address):
         raise MailError("outside_address")
     bot = mail._sender(conn, session_id)
     name = mail_names.writer(conn, bot)
@@ -171,7 +173,8 @@ def read_files(paths) -> list[File]:
         if name.rpartition(".")[2].lower() in KINDS and "." in name:
             raise MailError("kind_refused", name=name)
         try:
-            data = _plain(path, room + 1)
+            # A folder that does not answer (a Mac asks its user first, a disk is gone) must not hold up the letters of everybody.
+            data = read_folder_sync(path.parent, partial(_plain, path, room + 1))
         except (OSError, ValueError):
             raise MailError("no_such_file", name=path.name) from None
         room -= len(data)

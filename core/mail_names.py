@@ -83,7 +83,7 @@ def sending_released(conn: Connection, to: str | None = None) -> bool:
     if not outside_released(conn):
         return False
     row = True if SENDING_RELEASED else _json(conn.scalar(select(state_meta.c.value_json).filter_by(key="letters.sending")))
-    return row is True or isinstance(row, list) and bool(row) and (to is None or to.lower() in row)
+    return row is True or isinstance(row, list) and any(isinstance(one, str) and one and (to is None or one.lower() == to.lower()) for one in row)
 
 
 def _json(raw: str | None):

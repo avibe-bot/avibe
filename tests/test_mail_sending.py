@@ -3,6 +3,8 @@ import asyncio
 import base64
 import json
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -192,6 +194,53 @@ def test_a_file_that_becomes_a_pipe_holds_nobody_up(out, tmp_path):
         mail_sending._plain(tmp_path / "pipe", 10)
     (tmp_path / "large").write_bytes(b"x" * 100)
     assert len(mail_sending._plain(tmp_path / "large", 10)) == 10
+
+
+@pytest.fixture
+def silent(monkeypatch, tmp_path):
+    """A folder that does not answer: whoever opens a file in it does not come back."""
+    free, real, where = threading.Event(), os.open, tmp_path / "Documents"
+    where.mkdir(), (where / "offer.pdf").write_bytes(b"x")
+
+    def slow(path, *args, **kwargs):
+        if str(where) in str(path):
+            free.wait(60)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", slow)
+    yield where / "offer.pdf"
+    free.set()
+
+
+def test_a_folder_that_does_not_answer_leaves_the_letters_alone(out, silent):
+    """Four mails with a file from it, on the four workers of all letters; then somebody else's letter."""
+    pool, said = ThreadPoolExecutor(4), []
+
+    def read():
+        try:
+            mail_sending.read_files([str(silent)])
+        except mail.MailError as exc:
+            said.append(exc.code)
+
+    for _ in range(4):
+        pool.submit(read)
+    assert pool.submit(lambda: "sent").result(timeout=14) == "sent"
+    pool.shutdown()
+    assert said == ["no_such_file"] * 4 and not _files()
+
+
+def test_the_service_can_stop_beside_a_folder_that_does_not_answer(silent):
+    from core.handlers.cli_requests import WarmCliStores
+
+    def read():
+        with pytest.raises(mail.MailError):
+            mail_sending.read_files([str(silent)])
+
+    stores = WarmCliStores(SimpleNamespace())
+    stores.acquire_mail_send_executor().submit(read)
+    closing = threading.Thread(target=stores.close, daemon=True)
+    closing.start(), closing.join(15)
+    assert not closing.is_alive()
 
 
 def test_a_name_that_is_no_text_is_a_name_all_the_same():
@@ -485,6 +534,28 @@ def test_after_a_complaint_nobody_is_written_to_without_him(out):
         assert mail_sending.word(conn)["ask_until"] < out.relay.now.isoformat()
 
 
+def test_a_word_that_comes_after_he_unpaired_is_nobodys(out, monkeypatch):
+    """Else the complaints of one owner would close the way of the next one."""
+    from core import mail_exchange, mail_names
+
+    out.send()
+    out.relay.ask_until = (out.relay.now + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    apply = out.relay.apply
+
+    def reset_between(name, action, body):
+        answer = apply(name, action, body)
+        if action == "outside/outcomes":
+            with out.homes.use("Two").engine.begin() as conn:
+                conn.execute(models.state_meta.delete().filter_by(key=mail_names.SENDING_WORD))
+            monkeypatch.setattr(mail_exchange, "reset_in_progress", lambda: True)
+        return answer
+
+    monkeypatch.setattr(out.relay, "apply", reset_between)
+    out.later(400)
+    with out.homes.use("Two").engine.connect() as conn:
+        assert out.relay.calls["outside/outcomes"] and mail_sending.word(conn) == {}
+
+
 def test_an_answer_goes_to_who_wrote_with_his_number_and_his_subject(out):
     out.post(message_id="<first@acme.example>", subject="Your offer", **{"from": "li@acme.example"})
     number = _number(out.homes, _last(out.homes).id)
@@ -546,8 +617,6 @@ def test_cut_anywhere_it_goes_out_once_or_says_that_nobody_knows(out, monkeypatc
 
 def test_two_lanes_at_once_send_it_once(out):
     """An update has the old service and the new one for a moment."""
-    from concurrent.futures import ThreadPoolExecutor
-
     out.send(go=False)
     service = out.homes.use("Two")
     lanes = []
@@ -571,14 +640,33 @@ def test_without_the_row_nothing_runs_and_nothing_is_offered(out):
     assert "none can be sent yet" in out.send()[1] and out.run() == 0 and out.relay.calls["outside/send"] == out.relay.calls["outside/outcomes"] == 0
 
 
-@pytest.mark.parametrize("row", ['["li@acme.example"]', "[]", "false", "null", "{", '"true"', "1"])
+@pytest.mark.parametrize("row", ['["Li@Acme.example"]', "[]", '[""]', "[5]", "false", "null", "{", '"true"', "1"])
 def test_while_it_is_tried_nobody_else_gets_one(out, row):
     _contact(out.homes, WU)
     out.send(go=False)
     with out.homes.use("Two").engine.begin() as conn:
         conn.execute(models.state_meta.update().filter_by(key="letters.sending").values(value_json=row))
-    assert out.send(to=WU, go=False)[0] == 1 and out.run() < 3
-    assert [mail["to"] for mail in out.relay.amazon] == (["Li@acme.example"] if row.startswith('["') else [])
+    code, said = out.send(to=WU, go=False)
+    assert code == 1 and "none can be sent yet" in said and out.run() < 3
+    assert [mail["to"] for mail in out.relay.amazon] == (["Li@acme.example"] if "Li" in row else [])
+
+
+def test_what_ends_while_the_command_waits_is_said_as_what_it_is(out, monkeypatch):
+    """The way is closed, or he blocks him after the first try: neither reads as if there were no such address."""
+    monkeypatch.setattr(handler, "_ORDINARY_WAIT", 60)
+    service = out.homes.use("Two")
+
+    def ends(reason):
+        def wait(seconds):
+            with service.engine.begin() as conn:
+                conn.execute(models.mail_outbox.update().where(models.mail_outbox.c.state == "waiting").values(state="failed", reason=reason))
+        monkeypatch.setattr(service.stop, "wait", wait)
+        return out.send(go=False)
+
+    code, said = ends("not_offered")
+    assert code == 1 and "ordinary mail cannot go out from this Avibe" in said
+    code, said = ends("not_confirmed")
+    assert code == 0 and said.startswith("Not certain"), said
 
 
 def test_the_help_names_it_only_where_it_goes(out, monkeypatch):

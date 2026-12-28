@@ -21,15 +21,17 @@ SID, TOPIC = "ses_main", "top_" + "0" * 26
 
 
 @pytest.mark.parametrize("platform", ["avibe", "telegram", "slack", "discord", "lark", "feishu", "wechat"])
-def test_non_topic_labels_unchanged(platform):
+def test_labels_of_an_older_card_and_of_rooms_of_chat_apps(platform):
+    """A card of the older experiment keeps its label. A room of a chat app is addressed like a topic (``vibe send``)."""
     card_room = platform == "avibe"
     room = f"{platform}::channel::" + ("ses_main.msg" if card_room else "top_123")
     origin = {"platform": platform, "room": room, "message_id": "m", "sender_name": "Pat", "sender_id": "p",
               "role": "admin", "is_reply": not card_room, "topic": "not a topic"}
     if not card_room:
         origin["channel_name"] = "Launch"
-    rest = 'message=m' if card_room else 'channel="Launch" message=m in_reply=true'
-    assert harness_source({"im_origin": origin}) == f'IM {platform} room={room} {rest} sender="Pat"<p> role=admin'
+    assert harness_source({"im_origin": origin}) == (
+        f'IM {platform} room={room} message=m sender="Pat"<p> role=admin' if card_room else
+        f'Topic {room}, IM {platform} channel="Launch" in_reply=true sender="Pat"<p> role=admin')
 
 
 async def test_an_older_topics_words_protect_a_delegated_turn_without_owing_a_web_reply(store, app):  # noqa: F811

@@ -30,7 +30,7 @@ If the last text still has words and they reached nobody, they come back to the 
 Turn: `[Nobody reads the final message. To say this to the user: vibe send ADDRESS]`. "Reached": in a Turn that a
 person's input began or joined, something went to a person; in any other, something went out at all. What counts is what
 was accepted, not what was tried. A silent Turn, and one that ends with a slip alone, is left alone. ADDRESS is where
-the person of this Turn spoke last; for a chat app the command is `reply` with its room.
+the person of this Turn spoke last, also in a room of a chat app.
 
 From that moment the work of the Turn is done, and it completes whatever becomes of the line: no notice, no Retry, no
 wait for a quota. The loop asks each request once that has only the line to answer (`Agent.closed`). The answer in which the
