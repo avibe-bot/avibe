@@ -16,21 +16,21 @@ import { useLatestRef } from '../../lib/useLatestRef';
 //
 // Shared gesture rules:
 // - Touch only. A mouse or a pen drags as it always did (it selects text).
-// - Direction is decided once per touch once travel from the start reaches `LOCK` (10 px), via a
+// - Direction is decided once per touch once travel from the start reaches `LOCK` (8 px), via a
 //   passive: false `touchmove` listener on the row's outer element attached only while the row has
-//   an action: below 10 px nothing is decided or prevented (so real-thumb trembles and tap drifts
-//   under 10 px never kill vertical scrolling or clicks); at >= 10 px, up to ~50 deg from
+//   an action: below 8 px nothing is decided or prevented (so real-thumb trembles and tap drifts
+//   under 8 px never kill vertical scrolling or clicks); at >= 8 px, up to ~50 deg from
 //   horizontal (`|dy| <= 1.2 * |dx|`) toward an enabled side (or either way while open) claims `'x'`
 //   and calls `preventDefault()` on every move until release; steeper angles, disabled sides from
 //   rest, non-cancelable moves (rolling list), or two-finger pinches are dropped at once so the
 //   browser owns scrolling/zooming cleanly.
-// - The card begins sliding once horizontal travel passes the same `LOCK` (10 px).
+// - The card begins sliding once horizontal travel passes the same `LOCK` (8 px).
 // - Not from the left edge of the screen (24 px), which belongs to the system's Back.
 // - Never also a press: a row that moved under the finger (or was tapped to close) does not open.
 // The finger is followed from refs, writing transforms directly; nothing renders per frame.
 
-/** Travel threshold (px): distance from touch start to decide swipe vs scroll, and horizontal travel before the card slides. */
-const LOCK = 10;
+/** Travel threshold (px) for direction lock and sliding: below 8 px iOS still makes the click, from ~9.5 px unprevented it takes the touch for scrolling. */
+const LOCK = 8;
 /** Steepest |dy| / |dx| slope treated as a sideways swipe (~50 deg: atan(1.2) = 50.2 deg).
  *  45 deg (1.0) always opens; 60 deg (1.73) always scrolls. */
 const MAX_SWIPE_SLOPE = 1.2;

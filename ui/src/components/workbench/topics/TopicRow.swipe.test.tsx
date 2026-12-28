@@ -791,13 +791,13 @@ describe('TopicRow swipe to end / archive', () => {
     mockRowWidths('t_angle');
     const link = rowLink('t_angle');
 
-    // 2. Angles up to ~50 deg left-down (0, 30, 45, 50 deg) prevent default once travel reaches LOCK (10 px) AND open;
+    // 2. Angles up to ~50 deg left-down (0, 30, 45, 50 deg) prevent default once travel reaches LOCK (8 px) AND open;
     //    even if the finger later curves straight downward, every subsequent touchmove stays prevented.
     for (const [label, dx1, dy1] of [
-      ['0deg', -11, 0],
-      ['30deg', -10, 5.8],
-      ['45deg', -8, 8],
-      ['50deg', -8, 9.5],
+      ['0deg', -9, 0],
+      ['30deg', -8, 4.6],
+      ['45deg', -6, 6],
+      ['50deg', -6, 7.1],
     ] as const) {
       closeActiveSwipe();
       dispatchTouch(link, 'touchstart', [{ clientX: 300, clientY: 100 }]);
@@ -807,7 +807,7 @@ describe('TopicRow swipe to end / archive', () => {
       expect(move1.defaultPrevented, `${label} first move prevented`).toBe(true);
       dispatchPointer(link, 'pointermove', 300 + dx1, 100 + dy1, 16);
 
-      // Cross horizontal LOCK (10px) at same angle, then turn steeply downward: STILL prevented until finger lifts!
+      // Cross horizontal LOCK (8px) at same angle, then turn steeply downward: STILL prevented until finger lifts!
       const move2 = dispatchTouch(link, 'touchmove', [{ clientX: 288, clientY: 112 }]);
       expect(move2.defaultPrevented, `${label} second move prevented`).toBe(true);
       dispatchPointer(link, 'pointermove', 288, 112, 32);
@@ -824,7 +824,7 @@ describe('TopicRow swipe to end / archive', () => {
     // 3. Open row pulled right (closing) prevents default and closes smoothly.
     dispatchTouch(link, 'touchstart', [{ clientX: 200, clientY: 100 }]);
     dispatchPointer(link, 'pointerdown', 200, 100, 0);
-    const closeMove1 = dispatchTouch(link, 'touchmove', [{ clientX: 210, clientY: 105 }]);
+    const closeMove1 = dispatchTouch(link, 'touchmove', [{ clientX: 208, clientY: 104 }]);
     expect(closeMove1.defaultPrevented).toBe(true);
     dispatchPointer(link, 'pointermove', 212, 106, 16);
     dispatchPointer(link, 'pointermove', 270, 120, 32);
@@ -834,9 +834,9 @@ describe('TopicRow swipe to end / archive', () => {
 
     // 4. Steep angles (60, 70, 90 deg) are scrolling: never prevented, never move even if finger later goes left.
     for (const [label, dx1, dy1] of [
-      ['60deg', -6, 10.4],
-      ['70deg', -4, 11],
-      ['90deg', 0, 11],
+      ['60deg', -5, 8.7],
+      ['70deg', -3, 8.3],
+      ['90deg', 0, 9],
     ] as const) {
       dispatchTouch(link, 'touchstart', [{ clientX: 300, clientY: 100 }]);
       dispatchPointer(link, 'pointerdown', 300, 100, 0);
@@ -962,8 +962,8 @@ describe('TopicRow swipe to end / archive', () => {
 
     const touchMove = new Event('touchmove', { bubbles: true, cancelable: true });
     Object.defineProperty(touchMove, 'touches', {
-      value: Object.assign([{ identifier: 1, clientX: 292, clientY: 108, target: link }], {
-        item: (i: number) => (i === 0 ? { identifier: 1, clientX: 292, clientY: 108, target: link } : null),
+      value: Object.assign([{ identifier: 1, clientX: 294, clientY: 106, target: link }], {
+        item: (i: number) => (i === 0 ? { identifier: 1, clientX: 294, clientY: 106, target: link } : null),
       }),
     });
     act(() => { link.dispatchEvent(touchMove); });
@@ -971,7 +971,7 @@ describe('TopicRow swipe to end / archive', () => {
     expect(touchMove.defaultPrevented).toBe(true);
   });
 
-  it('waits LOCK (10 px) before deciding (real-thumb jitter and <10 px taps stay unprevented) and suppresses click when an open row closes on drift', () => {
+  it('waits LOCK (8 px) before deciding (real-thumb jitter and <8 px taps stay unprevented) and suppresses click when an open row closes on drift', () => {
     const dispatchTouch = (
       target: EventTarget,
       type: 'touchstart' | 'touchmove' | 'touchend',
@@ -1035,11 +1035,11 @@ describe('TopicRow swipe to end / archive', () => {
     dispatchTouch(link, 'touchend', [{ clientX: 239, clientY: 161 }]);
     expect(rowSlider('t_thumb').style.transform).toBe('');
 
-    // 3. First move (-8, 8) (distance 11.3 >= 10): prevented immediately and opens cleanly.
+    // 3. First move (-6, 6) (distance 8.5 >= 8): prevented immediately and opens cleanly.
     dispatchTouch(link, 'touchstart', [{ clientX: 260, clientY: 100 }]);
     dispatchPointer(link, 'pointerdown', 260, 100, 0);
-    expect(dispatchTouch(link, 'touchmove', [{ clientX: 252, clientY: 108 }]).defaultPrevented).toBe(true);
-    dispatchPointer(link, 'pointermove', 252, 108, 16);
+    expect(dispatchTouch(link, 'touchmove', [{ clientX: 254, clientY: 106 }]).defaultPrevented).toBe(true);
+    dispatchPointer(link, 'pointermove', 254, 106, 16);
     expect(dispatchTouch(link, 'touchmove', [{ clientX: 248, clientY: 112 }]).defaultPrevented).toBe(true);
     dispatchPointer(link, 'pointermove', 248, 112, 32);
     expect(dispatchTouch(link, 'touchmove', [{ clientX: 190, clientY: 170 }]).defaultPrevented).toBe(true);
@@ -1048,13 +1048,13 @@ describe('TopicRow swipe to end / archive', () => {
     dispatchTouch(link, 'touchend', [{ clientX: 190, clientY: 170 }]);
     expect(rowSlider('t_thumb').style.transform).toBe(`translateX(-${TOPIC_ROW_SWIPE_WIDTH}px)`);
 
-    // 4. Open row tapped with small drifts (1 px down, 7 px left, (-6, 5), and 12 px down past LOCK):
+    // 4. Open row tapped with small drifts (1 px down, 7 px left, (-6, 5), and 10 px down past LOCK):
     //    every one closes the row and NEVER opens the chat.
     for (const [dx, dy] of [
       [0, 1],
       [-7, 0],
       [-6, 5],
-      [0, 12],
+      [0, 10],
     ] as const) {
       if (rowSlider('t_thumb').style.transform === '') {
         pullLeft(link, 50);
@@ -1072,7 +1072,7 @@ describe('TopicRow swipe to end / archive', () => {
     }
     view.unmount();
 
-    // 5. Row at rest tapped with 3 px left, 7 px left, or (-6, 5) drift (< 10 px): nothing prevented, chat OPENS.
+    // 5. Row at rest tapped with 3 px left, 7 px left, or (-6, 5) drift (< 8 px): nothing prevented, chat OPENS.
     for (const [dx, dy] of [
       [-3, 0],
       [-7, 0],
