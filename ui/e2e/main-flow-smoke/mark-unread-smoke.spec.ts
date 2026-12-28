@@ -542,13 +542,21 @@ test.describe('Mark Unread (#6687 + #6689) real-service suite', () => {
 
       const topicBefore = await harness.controlPost<{ ok: boolean; stdout: string; stderr: string }>('/__control/vibe-topic', { bot: 'main' });
       vibeTopicBefore = topicBefore.stdout;
-      if (!topicBefore.ok) faults.push(`Req C: vibe topic before failed: ${JSON.stringify(topicBefore)}`);
+      console.log(`REQ_C_VIBE_TOPIC_BEFORE engine=${engine} ok=${topicBefore.ok} stdout=${JSON.stringify(vibeTopicBefore)}`);
+      if (!topicBefore.ok || !vibeTopicBefore.includes('Partner Unread Topic')) {
+        faults.push(`Req C: vibe topic before missing Partner Unread Topic: ${JSON.stringify(topicBefore)}`);
+      }
 
       const idxMark = markLog.length;
       const rowPartner = page.locator(`[data-inbox-session-id="${seed.partner_topic}"]`);
       await expect(rowPartner).toBeVisible({ timeout: 15_000 });
       await rowPartner.hover();
+      const markPartnerResp = page.waitForResponse(
+        (r) => r.request().method() === 'POST' && r.url().includes(`/api/sessions/${seed.partner_topic}/mark-unread`),
+        { timeout: 10_000 },
+      );
       await rowPartner.getByRole('button', { name: en.workbench.inbox.markUnread }).click();
+      await markPartnerResp;
       await expect(rowPartner.locator('[data-unread-count]')).toHaveText('1', { timeout: 10_000 });
       await page.waitForTimeout(800);
       recordStepDelta('C-mark-partner-topic-unread', idxMark, { markUnread: 1, markRead: 0, sessionId: seed.partner_topic });

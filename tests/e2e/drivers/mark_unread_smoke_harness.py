@@ -197,7 +197,13 @@ class MarkUnreadSmokeHarness(BrowserMainFlowHarness):
                         text = str(body.get("text", "Trigger real agent reply for mark-unread test"))
                         code, out, err = _run_in_instance(
                             inst,
-                            [sys.executable, "-m", "vibe.cli", "send", sid],
+                            [
+                                sys.executable,
+                                "-c",
+                                "import sys; from vibe.cli import main; sys.argv = ['vibe', *sys.argv[1:]]; raise SystemExit(main() or 0)",
+                                "send",
+                                sid,
+                            ],
                             tag="trigger_reply",
                             stdin_text=text + "\n",
                             extra_env={"AVIBE_SESSION_ID": "ses_main"},
@@ -210,7 +216,14 @@ class MarkUnreadSmokeHarness(BrowserMainFlowHarness):
                         bot_name = str(body.get("bot", "main"))
                         code, out, err = _run_in_instance(
                             inst,
-                            [sys.executable, "-m", "vibe.cli", "topic", "--bot", bot_name],
+                            [
+                                sys.executable,
+                                "-c",
+                                "import sys; from vibe.cli import main; sys.argv = ['vibe', *sys.argv[1:]]; raise SystemExit(main() or 0)",
+                                "topic",
+                                "--bot",
+                                bot_name,
+                            ],
                             tag="vibe_topic",
                             extra_env={"AVIBE_SESSION_ID": "ses_main"},
                             timeout=30.0,
