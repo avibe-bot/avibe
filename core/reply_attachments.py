@@ -116,9 +116,12 @@ def protected_reason(path: str) -> str | None:
     # Resolve the protected state root, never the media exception itself: a
     # replaced media directory must not whitelist its protected symlink target.
     states = _roots(("state",))
-    media = [os.path.normpath(os.path.join(root, name)) for root in states for name in _MEDIA_DIRS]
-    if _inside(folded, _protected_roots()) or (_inside(folded, states) and not _inside(folded, media)):
+    if _inside(folded, _protected_roots()):
         return "protected_path"
+    for root in states:
+        media = [os.path.normpath(os.path.join(root, name)) for name in _MEDIA_DIRS]
+        if _inside(folded, [root]) and not _inside(folded, media):
+            return "protected_path"
     parts = (PureWindowsPath(folded) if sys.platform == "win32" else Path(folded)).parts
     if any(part.casefold() in _SECRET_DIRS for part in parts[:-1]):
         return "protected_path"

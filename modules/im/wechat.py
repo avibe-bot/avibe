@@ -308,7 +308,7 @@ class _WeChatCDN:
                 file_path=file_path,
                 media_type=media_type,
             )
-        except DatabaseReadDenied:
+        except (DatabaseReadDenied, SendRejected, _wechat_cdn_mod._CdnUploadStatusError):
             raise
         except Exception as exc:
             logger.error("CDN upload error: %s", exc)
@@ -331,7 +331,7 @@ class _WeChatCDN:
                 to_user_id=to_user_id,
                 file_path=file_path,
             )
-        except DatabaseReadDenied:
+        except (DatabaseReadDenied, SendRejected, _wechat_cdn_mod._CdnUploadStatusError):
             raise
         except Exception as exc:
             logger.error("CDN image upload error: %s", exc)
@@ -878,6 +878,8 @@ class WeChatBot(BaseIMClient):
             if _is_session_expired_code(_get_wechat_error_code(resp)):
                 self._mark_session_expired(_get_wechat_error_code(resp))
             _raise_if_wechat_api_error(resp, "send file message")
+        except SendRejected:
+            raise
         except Exception as exc:
             logger.error("WeChat send file message error: %s", exc)
             return ""
@@ -935,6 +937,8 @@ class WeChatBot(BaseIMClient):
             if _is_session_expired_code(_get_wechat_error_code(resp)):
                 self._mark_session_expired(_get_wechat_error_code(resp))
             _raise_if_wechat_api_error(resp, "send image message")
+        except SendRejected:
+            raise
         except Exception as exc:
             logger.error("WeChat send image message error: %s", exc)
             return ""
@@ -992,6 +996,8 @@ class WeChatBot(BaseIMClient):
             if _is_session_expired_code(_get_wechat_error_code(resp)):
                 self._mark_session_expired(_get_wechat_error_code(resp))
             _raise_if_wechat_api_error(resp, "send video message")
+        except SendRejected:
+            raise
         except Exception as exc:
             logger.error("WeChat send video message error: %s", exc)
             return ""

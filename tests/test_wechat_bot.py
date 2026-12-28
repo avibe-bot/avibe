@@ -1095,7 +1095,7 @@ class WeChatBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent_items[0]["video_item"]["video_size"], 12)
         self.assertEqual(mock_upload.await_args.kwargs["media_type"], 2)  # type: ignore[union-attr]
 
-    async def test_upload_image_from_path_returns_empty_on_send_error_response(self):
+    async def test_upload_image_from_path_preserves_send_rejection(self):
         bot = self._make_bot()
         context = MessageContext(user_id="user-1", channel_id="user-1", platform_specific={"context_token": "ctx-1"})
 
@@ -1108,9 +1108,10 @@ class WeChatBotTests(unittest.IsolatedAsyncioTestCase):
                     "modules.im.wechat.wechat_api.send_message",
                     new=AsyncMock(return_value={"ret": 500, "errmsg": "bad media"}),
                 ):
-                    result = await bot.upload_image_from_path(context, str(image_path))
+                    from modules.im.base import SendRejected
 
-        self.assertEqual(result, "")
+                    with self.assertRaises(SendRejected):
+                        await bot.upload_image_from_path(context, str(image_path))
 
     async def test_shutdown_times_out_without_cancelling_transport_completion(self):
         bot = self._make_bot()

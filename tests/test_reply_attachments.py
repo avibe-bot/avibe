@@ -158,6 +158,22 @@ def test_a_symlinked_directory_into_the_home_is_refused(tmp_path, home):
     assert _refusal(tmp_path / "share" / "config.json").reason == "protected_path"
 
 
+@pytest.mark.parametrize("outer_home", ["default", "legacy"])
+@pytest.mark.parametrize("media", ["media/generated-images", "agent_core/media"])
+def test_each_state_root_enforces_its_own_media_exceptions(home, outer_home, media):
+    from config import paths
+
+    outer = paths._default_avibe_dir() if outer_home == "default" else paths._legacy_vibe_remote_dir()
+    relocated = _file(outer / "state" / media / "settings.json").parent
+    home.mkdir(exist_ok=True)
+    (home / "state").symlink_to(relocated, target_is_directory=True)
+    # The outer home's media exception cannot exempt the inner home's state.
+    for path in (home / "state/settings.json", relocated / "settings.json"):
+        assert _refusal(path).reason == "protected_path"
+    image = _file(relocated / "media/generated-images/chart.png")
+    assert admit(FileLink("", str(image)), max_bytes=None).path == str(image)
+
+
 def test_missing_paths_directories_and_special_files_are_refused(tmp_path, home):
     assert _refusal(tmp_path / "missing.txt").reason == "not_found"
     (tmp_path / "dangling.txt").symlink_to(tmp_path / "gone.txt")

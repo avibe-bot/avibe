@@ -137,3 +137,35 @@ tests). All 18 new cases fail against `e795a9d0d` for the intended namespace or
 device-path reason. Changed-file Ruff 0.4.9, the core SQLite result check and
 the whitespace check passed. Native Windows host execution remains outside
 this Linux validation.
+
+Further review corrections preserve two invariants:
+
+- Every containing state root enforces its own media exception independently.
+  A custom state root relocated into another home's media directory must still
+  protect its settings through either spelling. Previous relocation tests did
+  not overlap two homes' state/media trees. The admission regression covers
+  default and legacy homes, both media trees, aliases and direct paths, while
+  keeping files inside the relocated root's own media directory sendable.
+- Explicit attachment rejection remains definite through the full adapter
+  path; timeouts and server failures remain uncertain. WeChat's three native
+  attachment send methods preserve `SendRejected`. Its CDN facade preserves
+  iLink preparation rejections and typed CDN HTTP errors, and `get_upload_url`
+  identifies explicit protocol error codes. Previous tests stubbed the CDN
+  facade and did not check reply receipts or safe image fallback through it.
+  The reply regression covers image/file/video sends, preparation refusals,
+  CDN 4xx/5xx, and send timeouts through the real adapter and CDN pipeline.
+
+The adapter sweep also found Slack SDK binary-upload 4xx responses converted
+to a generic `SlackRequestError`. The adapter recognizes only that SDK error
+shape, returns a sanitized `SendRejected`, and leaves 5xx/unknown errors
+uncertain. Its regression drives the real SDK's conversion and checks that
+upload completion never runs and provider response bodies stay out of receipts.
+Discord, Telegram, Lark and multi propagate their upload errors; base image and
+video fallbacks delegate without catching them. No other root-relative positive
+exceptions exist in the shared admission policy.
+
+Validation: the previous 15-file isolated set plus WeChat bot/CDN/auth/download,
+multi-platform runtime and Slack DM tests passed all 831 tests. Before fixes,
+the new state/WeChat cases produced 16 intended failures and 6 uncertainty
+passes; Slack produced one intended 4xx failure and one 5xx uncertainty pass.
+Changed-file Ruff 0.4.9, the core SQLite result check and whitespace check passed.

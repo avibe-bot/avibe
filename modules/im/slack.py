@@ -12,7 +12,7 @@ from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.socket_mode.aiohttp import SocketModeClient
 from slack_sdk.socket_mode.request import SocketModeRequest
 from slack_sdk.socket_mode.response import SocketModeResponse
-from slack_sdk.errors import SlackApiError
+from slack_sdk.errors import SlackApiError, SlackRequestError
 from markdown_to_mrkdwn import SlackMarkdownConverter
 
 from .base import (
@@ -22,6 +22,7 @@ from .base import (
     InlineKeyboard,
     InlineButton,
     FileAttachment,
+    SendRejected,
 )
 from .connected_account import account_fact
 from .user_info import UserInfoBackoff
@@ -1222,13 +1223,21 @@ class SlackBot(BaseIMClient):
         filename = os.path.basename(file_path)
         display_title = title or filename
 
-        result = await self.web_client.files_upload_v2(
-            channel=context.channel_id,
-            thread_ts=context.thread_id,
-            file=await attachment_bytes(file_path, max_bytes=_MAX_UPLOAD_BYTES),
-            filename=filename,
-            title=display_title,
-        )
+        try:
+            result = await self.web_client.files_upload_v2(
+                channel=context.channel_id,
+                thread_ts=context.thread_id,
+                file=await attachment_bytes(file_path, max_bytes=_MAX_UPLOAD_BYTES),
+                filename=filename,
+                title=display_title,
+            )
+        except SlackRequestError as exc:
+            # The SDK discards the binary-upload response status, retaining it
+            # only in this message. Never expose its body or infer other errors.
+            match = re.match(r"\AFailed to upload a file \(status: (4\d{2}), body:", str(exc))
+            if match:
+                raise SendRejected(f"Slack file upload rejected: HTTP {match[1]}") from None
+            raise
         file_id = result.get("file", {}).get("id")
         if not file_id:
             file_id = result.get("files", [{}])[0].get("id")

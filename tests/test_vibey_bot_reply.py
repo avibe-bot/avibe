@@ -1099,3 +1099,61 @@ async def test_lark_attachment_rejections_allow_fallback_but_transport_failures_
     elif status == "uncertain":
         assert receipt["code"] == "uncertain"
         assert client._api.create_message.await_count == int(rejection == "malformed_message")
+
+
+@pytest.mark.parametrize("kind", ["image", "file", "video"])
+@pytest.mark.parametrize("stage,status", [("send", "failed"), ("send_timeout", "uncertain"),
+    ("prepare", "failed"), ("prepare_http", "failed"), ("cdn_client", "failed"), ("cdn_server", "uncertain")])
+async def test_wechat_attachment_rejections_keep_their_delivery_certainty(send, engine, tmp_path, monkeypatch, kind, stage, status):
+    from config.v2_config import WeChatConfig
+    from modules.im.wechat import WeChatBot
+    from modules.im.wechat_cdn import _CdnUploadStatusError
+
+    invoke, _, controller = send
+    client = WeChatBot(WeChatConfig(bot_token="fixture", base_url="https://wechat.invalid"))
+    client._get_context_token = lambda _context: "fixture-context"
+    controller.im_clients["wechat"] = client
+    bind(engine, "wechat::user::A", chat=None)
+    prepare = AsyncMock(return_value={"upload_param": "fixture"})
+    if stage == "prepare":
+        prepare.return_value = {"ret": 400, "errmsg": "rejected"}
+    elif stage == "prepare_http":
+        prepare.side_effect = SendRejected("getUploadUrl HTTP 403")
+    monkeypatch.setattr("modules.im.wechat_api._api_fetch", prepare)
+    cdn = AsyncMock(return_value="download-param")
+    if stage in {"cdn_client", "cdn_server"}:
+        cdn.side_effect = _CdnUploadStatusError(403 if stage == "cdn_client" else 503, "CDN rejected", retryable=stage == "cdn_server")
+    monkeypatch.setattr("modules.im.wechat_cdn.upload_buffer_to_cdn", cdn)
+    native = AsyncMock(return_value={"ret": 400, "errmsg": "bad media"} if stage == "send" else {})
+    if stage == "send_timeout":
+        native.side_effect = TimeoutError()
+    monkeypatch.setattr("modules.im.wechat.wechat_api.send_message", native)
+    suffix = {"image": ".png", "file": ".pdf", "video": ".mp4"}[kind]
+    report = _write(tmp_path / ("report" + suffix), b"content")
+    receipt = await invoke("wechat::user::A", f"{'!' if kind == 'image' else ''}[]({report.as_uri()})")
+    assert receipt["code"] == status and receipt["files"][0]["status"] == status
+    attempts = 2 if kind == "image" and status == "failed" else 1
+    assert prepare.await_count == attempts
+    assert native.await_count == (attempts if stage.startswith("send") else 0)
+
+
+@pytest.mark.parametrize("status,expected", [(403, "failed"), (503, "uncertain")])
+async def test_slack_binary_upload_rejection_survives_sdk_error_conversion(send, engine, tmp_path, status, expected):
+    from config.v2_config import SlackConfig
+    from modules.im.slack import SlackBot
+    from slack_sdk.web.async_client import AsyncWebClient
+
+    invoke, _, controller = send
+    client = SlackBot(SlackConfig(bot_token="fixture"))
+    client._ensure_clients = lambda: None
+    sdk = client.web_client = AsyncWebClient(token="fixture")
+    sdk.files_getUploadURLExternal = AsyncMock(return_value={"file_id": "F", "upload_url": "https://slack.invalid"})
+    sdk._upload_file = AsyncMock(return_value=SimpleNamespace(status=status, body="private response"))
+    sdk.files_completeUploadExternal = AsyncMock()
+    controller.im_clients["slack"] = client
+    bind(engine, "slack::channel::C")
+    report = _write(tmp_path / "report.pdf", b"content")
+    receipt = await invoke("slack::channel::C", f"[]({report.as_uri()})")
+    assert receipt["code"] == receipt["files"][0]["status"] == expected
+    assert "private response" not in json.dumps(receipt)
+    sdk.files_completeUploadExternal.assert_not_awaited()

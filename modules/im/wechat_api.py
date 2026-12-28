@@ -297,13 +297,17 @@ async def get_upload_url(
         Parsed JSON dict with either ``upload_full_url`` or ``upload_param``
         (and possibly thumbnail upload fields).
     """
-    return await _api_fetch(
+    result = await _api_fetch(
         base_url,
         "ilink/bot/getuploadurl",
         params,
         token=token,
         timeout_ms=DEFAULT_API_TIMEOUT_MS,
     )
+    code = result.get("errcode") or result.get("ret")
+    if code not in (None, 0):
+        raise SendRejected(f"WeChat getUploadUrl failed: code={code}")
+    return result
 
 
 async def get_config(
