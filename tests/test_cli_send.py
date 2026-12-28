@@ -104,7 +104,7 @@ def test_a_broken_closing_word_does_not_stand_in_the_message(invoke, line):
 def test_what_was_meant_for_somebody_else_is_not_sent_with_it(invoke, behind, how):
     """Two commands in one call, and the first text did not end: the second one, words and all, stands in it."""
     run, submit = invoke
-    code, line = run(*how, "main/50433", stdin=f"The table is booked.\nMSG_END'\n{behind}\n")
+    code, line = run(*how, "topk7m2x9qf4c/50433", stdin=f"The table is booked.\nMSG_END'\n{behind}\n")
     refused = "Not changed" if how else "Not sent"
     assert (code, line) == (1, f'{refused}: the text goes on behind the line "MSG_END\'". MSG_END ends it only alone on its line, '
                                "and what came after would have been sent with it.\n")
