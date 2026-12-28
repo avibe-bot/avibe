@@ -328,8 +328,10 @@ class OutsideStore:
                                              claimed_date=letter.date, stranger=stranger, outside=json.dumps(facts, ensure_ascii=False)))
         conn.execute(mail_numbers.insert().values(number=reserve_number(conn), row_id=uid))
         conn.execute(refs.insert().values(**self.scope, peer_instance_id=who, row_id=uid, wire_id=letter.message_id or uid))
-        if quiet or stranger and not mail_threads.ours(conn, self.scope, bot, thread):
+        if quiet or stranger:
             mail_quiet.keep(conn, uid, now)
+        if stranger and not quiet:
+            mail_threads.keep_ours(conn, self.scope, {uid})
         if stranger == "outside" and not quiet:
             from core import mail_junk
 

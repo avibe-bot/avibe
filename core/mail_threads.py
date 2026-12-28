@@ -36,19 +36,17 @@ def _here(scope: dict, bot: str):
     return ((c.route == "incoming") & (c.to_bot == bot) & c.outside.is_not(None) & came) | ((c.route == "outgoing") & (c.from_bot == bot) & went)
 
 
-def ours(conn, scope: dict, bot: str, thread: str) -> bool:
-    """Whether this partner has written in it, also what still waits. Then none of it is deleted by itself any more."""
-    c = letters.c
-    return bool(conn.scalar(select(c.id).where(c.thread_id == thread, c.route == "outgoing", _here(scope, bot)).limit(1)))
-
-
-def kept(conn, scope: dict, bot: str, thread: str) -> None:
-    """The partner has just written in it: what a stranger wrote there before stays."""
+def keep_ours(conn, scope: dict, ids=None, thread: str | None = None) -> None:
+    """Where a partner here has written, also what still waits, nothing a stranger wrote is deleted by itself any more."""
     from core import mail_quiet
 
-    c = letters.c
-    if ids := set(conn.scalars(select(c.id).where(c.thread_id == thread, c.route == "incoming", c.stranger.is_not(None), c.quiet.is_(None), _here(scope, bot)))):
-        mail_quiet.forget(conn, ids)
+    c, mine = letters.c, letters.alias("ours")
+    went = select(sending.c.row_id).where(sending.c.row_id == mine.c.id, *(sending.c[key] == value for key, value in scope.items())).exists()
+    written = select(mine.c.id).where(mine.c.thread_id == c.thread_id, mine.c.route == "outgoing", mine.c.from_bot == c.to_bot, went).exists()
+    of = c.id.in_(ids) if thread is None else c.thread_id == thread
+    if found := set(conn.scalars(select(c.id).join(refs, refs.c.row_id == c.id).where(
+            of, c.route == "incoming", c.outside.is_not(None), c.stranger.is_not(None), c.quiet.is_(None), *(refs.c[key] == value for key, value in scope.items()), written))):
+        mail_quiet.stay(conn, found)
 
 
 def _joins(conn, scope: dict, bot: str, thread: str, who: str, proof: str, known: bool) -> bool:

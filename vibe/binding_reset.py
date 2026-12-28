@@ -305,7 +305,7 @@ def _advance(record, *, open_source=None):
     from storage.models import (instance_address_clearings, instance_address_clearing_receipts,
                                 mail_addresses, mail_changes, mail_decisions, mail_friend_work, mail_friends, mail_held, mail_known, mail_open_limits,
                                 mail_outbox,
-                                mail_peer_refs, mail_pins, mail_retired_keys, mail_sending,
+                                mail_peer_refs, mail_pins, mail_retired_keys, mail_seen, mail_sending,
                                 remote_access_authorizations, remote_device_sessions, state_meta)
     from sqlalchemy import select
     from storage.db import get_cached_sqlite_engine
@@ -347,7 +347,7 @@ def _advance(record, *, open_source=None):
                 backend_origin=None, local_instance_id=None, peer_json=None, target_id=None,
                 wire_parent=None, wire_thread=None, request=None, receipt=None))
             for table in (mail_addresses, mail_changes, mail_friend_work, mail_friends, mail_held, mail_known, mail_open_limits,
-                          mail_peer_refs, mail_pins, mail_retired_keys, mail_sending):
+                          mail_peer_refs, mail_pins, mail_retired_keys, mail_seen, mail_sending):
                 deletion = table.delete()
                 if table is mail_friend_work:
                     # Preserve only anonymous local letter expiry. References

@@ -226,7 +226,7 @@ def _keep(conn, binding: Binding, epoch: str, uid: str, letter_id: str, one: Dra
     conn.execute(sending.insert().values(
         row_id=uid, letter_id=letter_id, **asdict(binding), pairing_epoch=epoch, name=one.name, label=one.label, display=one.display, refs_json=json.dumps(one.refs),
         files_json=json.dumps(files, ensure_ascii=False), digest=whole, state="ready", tries=0, due_at=stamp, until=(now + TRIED_FOR).isoformat()))
-    mail_threads.kept(conn, asdict(binding), one.bot, envelope.thread_id)
+    mail_threads.keep_ours(conn, asdict(binding), thread=envelope.thread_id)
     conn.execution_options(mail_friends_changed=True)
 
 

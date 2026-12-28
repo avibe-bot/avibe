@@ -3,12 +3,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from core import mail_outside
+from core import mail_outside, mail_quiet
 from core.mail_threads import matter
 from storage import models
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_outside import LETTERS, _change, _contact, _last, post as post
-from tests.test_mail_sending import LI, out as out
+from tests.test_mail_sending import LI, SCOPE, out as out
 from tests.test_mail_strangers import _rows, shell as shell
 
 WU = "wu@other.example"
@@ -90,9 +90,13 @@ def test_the_answer_to_ours_is_found_by_our_number(out, come):
 
 
 def _goes(homes):  # noqa: F811
-    """Which letters are deleted by themselves one day."""
+    """Which letters are deleted by themselves one day. Whatever stays must still be found: the boxes look by the same row."""
+    c = models.mail_friend_work.c
     with homes.use("Two").engine.connect() as conn:
-        return set(conn.scalars(models.mail_friend_work.select().with_only_columns(models.mail_friend_work.c.slot).filter_by(kind="quiet")))
+        rows = conn.execute(models.mail_friend_work.select().with_only_columns(c.slot, c.due_at).filter_by(kind="quiet")).all()
+        shown = set(conn.scalars(mail_quiet._current(SCOPE, models.mail_letters.c.id, box=mail_quiet._STRANGERS | mail_quiet._JUNK)))
+    assert {row.slot for row in rows} == shown
+    return {row.slot for row in rows if row.due_at != mail_quiet.FOR_GOOD}
 
 
 def test_where_our_partner_has_written_nothing_is_deleted_by_itself(out, come):

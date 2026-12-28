@@ -554,6 +554,13 @@ mail_sending = Table(
     Index("ix_mail_sending_until", "until"),
 )
 
+# What the owner has seen of a thread of letters. His, and no partner's read state.
+mail_seen = Table(
+    "mail_seen", metadata,
+    Column("thread", String, primary_key=True),
+    Column("at", String, nullable=False),
+)
+
 # Whom a Bot has written to without being friends. Outlives the letters, so that an answer is an answer.
 mail_known = Table(
     "mail_known", metadata,
