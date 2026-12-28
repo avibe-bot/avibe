@@ -245,6 +245,9 @@ class PeerMailStore:
         if value.type in ("roster", "not_mine"):
             if friend.added_by == mail_own.OWN and friend.state == "friend":
                 mail_own.heard(conn, mail_friends.Friends(self), friend, value, now)
+            elif value.type == "roster" and friend.state == "asked" and not mail_friends.expired(friend, now):
+                # It has taken us in as one of his, and our request went with that. More than the yes we asked for.
+                mail_friends.promote(conn, self.binding, peer.instance_id, now)
             return Decision("discarded")
         if value.type != "letter" or (friend.state == "asked" and (
                 value.request != friend.request or mail_friends.expired(friend, now))):

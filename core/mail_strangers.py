@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from sqlalchemy import func, select
 
-from core import mail, mail_friends, mail_names, mail_quiet
+from core import mail, mail_friends, mail_names, mail_own, mail_quiet
 from core.mail import Address, Envelope
 from core.mail_content import parse_content
 from core.mail_peer import Opened, PeerMailStore, _ref_scope, _reference, stranger_scope
@@ -69,6 +69,8 @@ class StrangerStore:
         peer = Peer(friend.instance_id, friend.label, friend.seal_key, friend.sign_key, friend.key_id)
         if friend.state != "friend" or peer.keys() != _keys(opened):
             return None, "drop"
+        if friend.added_by == mail_own.OWN and mail_own.missing(conn, self.scope, friend.instance_id):
+            return peer, None  # Is it still his? Until that is known it is a stranger, and wakes nobody.
         return peer, "blocked" if friend.blocked_at else "friend"
 
     def unknown(self, opened: Opened) -> bool:
@@ -76,7 +78,7 @@ class StrangerStore:
         if opened.kind != 1 or opened.sender_id == self.binding.local_instance_id:
             return False
         with self.store._connection() as conn:
-            return self._pinned(conn, opened)[1] is None and not self._settled(conn, opened)
+            return self._pinned(conn, opened) == (None, None) and not self._settled(conn, opened)
 
     def _settled(self, conn, opened: Opened) -> bool:
         return bool(conn.scalar(select(decisions.c.action).filter_by(

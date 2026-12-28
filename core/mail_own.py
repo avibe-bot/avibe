@@ -105,6 +105,7 @@ class OwnAvibes:
             for what, row in self._changes(conn, ids, stamp):
                 if what == "back":
                     _drop(conn, self.scope, row.instance_id, AWAY)
+                    mail_quiet.befriended(conn, self.scope, grants._peer(row), now)  # What it left with the strangers meanwhile.
                 elif what == "away":
                     grants._put(conn, self.scope, AWAY, row.instance_id, {}, now, due=now + MISSING)
                 elif what == "leave":
@@ -250,8 +251,10 @@ class OwnAvibes:
             raise MailError("limit", retry_after=3600)
         peer = grants.follow(conn, self.binding, self.book.label, peer, now, claim=claim)
         prior = grants._friend(conn, self.scope, peer.instance_id)
+        # It may have asked to be a friend. Letters under its own request are a yes to it, should one be there before the names.
+        request = _data(grants._entry(conn, self.scope, "incoming", peer.instance_id)).get("request") or str(uuid4())
         _drop(conn, self.scope, peer.instance_id, "blocked", "incoming", ASK, LEFT, NONE, AWAY, TOLD)
-        values = dict(**asdict(peer), entry_id=str(uuid4()), request=str(uuid4()), state="friend", since=now.isoformat(), added_by=OWN, name=None,
+        values = dict(**asdict(peer), entry_id=str(uuid4()), request=request, state="friend", since=now.isoformat(), added_by=OWN, name=None,
                       note=None, proposal_bot=None, asked_us=False, same_owner=True, display_name=None, key_changed=None, blocked_at=None,
                       nickname=prior.nickname if prior else None, remark=prior.remark if prior else None)
         conn.execute(insert(friends).values(**self.scope, **values).on_conflict_do_update(set_=values))
@@ -290,7 +293,10 @@ class OwnAvibes:
                 return self._still_a_friend(conn, friend, now)
             _drop(conn, self.scope, held.slot, ASK)
             mail_key_notices.settle(conn, self.scope, "own:" + held.slot)
-            return self._move_in(conn, friend, now, told=True)
+            self._move_in(conn, friend, now, told=True)
+            if friend.state == "stopped" and data.get("seen"):  # Its key changed while he was asked. The card asks about that.
+                another_key(conn, self.scope, friend, data["seen"], now)
+            return
         if not mine:
             return self._not_mine(conn, held.slot, data["label"], now)
         if refused:  # A mistake. What it wrote comes back, and the next answer of avibe.bot brings it in again.
@@ -404,9 +410,12 @@ class OwnAvibes:
                 conn.execute(work.delete().filter_by(**self.scope, kind=OWED, id=settles))
 
 
-def another_key(conn, scope, friend, peer: Peer, now) -> None:
-    """Remembered with the stop, for his answer."""
-    grants._put(conn, scope, LEFT, friend.instance_id, dict(key_id=friend.key_id, seen=peer.key_id), now)
+def another_key(conn, scope, friend, seen: str, now) -> None:
+    """Remembered with the stop, for his answer. Where he has not said yet whether it is his, with that question."""
+    if friend.added_by == OWN or friend.state == "stopped":
+        return grants._put(conn, scope, LEFT, friend.instance_id, dict(key_id=friend.key_id, seen=seen), now)
+    if ask := grants._entry(conn, scope, ASK, friend.instance_id):
+        conn.execute(work.update().filter_by(id=ask.id).values(payload_json=json.dumps(dict(_data(ask), seen=seen), ensure_ascii=False)))
 
 
 def heard(conn, book, friend, value: Content, now) -> None:
@@ -490,3 +499,16 @@ def listed(conn, scope, dealings) -> tuple[list[dict], list[dict]]:
 def open_question(scope):
     """A question he has not answered. It has no end of its own."""
     return standing(scope) & func.json_extract(work.c.payload_json, "$.yes").is_(None)
+
+
+def notice(conn, scope, slot: str, text: str) -> str | None:
+    """What a notice says when it goes out: that of a question says what the question is by then. None: nothing is asked any more."""
+    if not text.startswith("mail.notice.ownAsk"):
+        return text
+    instance = slot.removeprefix("own:")
+    if not conn.scalar(select(work.c.id).filter_by(**scope, slot=instance).where(open_question(scope))):
+        return None
+    friend = grants._friend(conn, scope, instance)
+    if friend and friend.state in ("friend", "stopped"):
+        return "mail.notice.ownAskFriend"
+    return "mail.notice.ownAsk" if text.endswith("Friend") else text

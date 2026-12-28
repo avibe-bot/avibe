@@ -58,6 +58,8 @@ def _sources(scope, box, whose, bot, strangers, name=None):
         query = mail_quiet._current(scope, c.date, c.id, box=mail_quiet._JUNK if box == "junk" else mail_quiet._STRANGERS)
         if whose:
             query = query.where(c.peer_instance_id == (mail_people.person(who) if kind == mail_people.KIND else who))
+        if name:
+            query = query.where(c.from_addr.startswith(name + "@", autoescape=True))
         yield False, query.where(c.to_bot == bot) if bot else query
 
 
