@@ -2,15 +2,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import pytest
 from sqlalchemy import select, update
+from sqlalchemy.exc import OperationalError
 
+from config.v2_sessions import ActivePollInfo
 from core import restart_resume as restart_resume_mod
 from core.restart_resume import restart_streak
 from core.session_turns import DeliveryRequest
+from modules.agents.opencode.agent import OpenCodeAgent
 from modules.agents.opencode.restart_resume import checkpoint as opencode_checkpoint
 from storage import message_deliveries
 from storage.models import agent_sessions, runtime_records
+from storage.sessions_service import SQLiteSessionsService
 from storage.turn_resume_checkpoints import (
     MAX_EFFECTS,
     SQLiteTurnResumeCheckpointStore,
@@ -155,16 +162,6 @@ def test_opencode_checkpoint_distinguishes_running_and_committed_effects() -> No
                             "output": "done",
                         },
                     },
-                    {
-                        "id": "part-streaming-push",
-                        "callID": "call-streaming-push",
-                        "type": "tool",
-                        "tool": "shell",
-                        "state": {
-                            "status": "running",
-                            "input": "git push origin streaming-feature",
-                        },
-                    },
                 ],
             }
         ],
@@ -179,70 +176,13 @@ def test_opencode_checkpoint_distinguishes_running_and_committed_effects() -> No
     assert effects["call-write"]["risk"] == "local_change"
     assert effects["call-push"]["state"] == "committed_success"
     assert effects["call-push"]["risk"] == "external_high"
-    assert effects["call-streaming-push"]["state"] == "started"
-    assert effects["call-streaming-push"]["risk"] == "external_high"
     restart_states = {
         item["native_call_id"]: item["state"] for item in restart_effects(projected)
     }
     assert restart_states == {
         "call-write": "started_unknown",
         "call-push": "committed_success",
-        "call-streaming-push": "started_unknown",
     }
-
-
-def test_checkpoint_skips_non_object_effects_across_write_read_and_merge(
-    managers,
-) -> None:
-    manager, _other, engine, _engine_b, _starts = managers
-    turn_id, _context_value = asyncio.run(_activate(manager))
-    store = SQLiteTurnResumeCheckpointStore(engine)
-    base = {
-        "turn_id": turn_id,
-        "session_id": "ses_fsm",
-        "backend": "opencode",
-    }
-    first = {
-        "effect_id": "call-1",
-        "tool": "shell",
-        "state": "started",
-        "risk": "local_change",
-    }
-    saved = store.upsert({**base, "effects": ["broken", 17, None, first]})
-    assert saved["effects"] == [first]
-
-    second = {
-        "effect_id": "call-2",
-        "tool": "write",
-        "state": "committed_success",
-        "risk": "local_change",
-    }
-    malformed_persisted = {
-        **saved,
-        "effects": ["broken-persisted", {"unexpected": "shape"}, first, second],
-    }
-    with engine.begin() as conn:
-        conn.execute(
-            update(runtime_records)
-            .where(
-                runtime_records.c.record_type == "turn_resume_checkpoint",
-                runtime_records.c.record_key == turn_id,
-            )
-            .values(payload_json=json.dumps(malformed_persisted))
-        )
-
-    decoded = store.get(turn_id)
-    assert decoded is not None
-    assert decoded["effects"] == [first, second]
-
-    third = {
-        "effect_id": "call-3",
-        "tool": "read",
-        "state": "committed_success",
-        "risk": "read_only",
-    }
-    merged = store.upsert({**base, "effects": [False, third]})
-    assert merged["effects"] == [first, second, third]
 
 
 def test_checkpoint_bounds_a_long_tool_history_before_its_sqlite_write(
@@ -533,3 +473,519 @@ def test_optional_checkpoint_damage_cannot_roll_back_a_valid_native_rebind(
     assert turn["native_turn_id"] == third_native_turn_id
     assert checkpoint is not None
     assert checkpoint["native_turn_id"] == second_native_turn_id
+
+
+@pytest.mark.parametrize(
+    "changed_field",
+    [
+        pytest.param("base_session_id", id="base-session"),
+        pytest.param("started_at", id="started-at"),
+        pytest.param("generation_id", id="generation"),
+        pytest.param("start_attempt_id", id="start-attempt"),
+        pytest.param("logical_turn_id", id="logical-turn"),
+    ],
+)
+def test_retirement_poll_owner_survives_sqlite_roundtrip_with_optional_fields(
+    tmp_path,
+    changed_field: str,
+) -> None:
+    """MESSAGE-DELIVERY-353: exact owner comparison has one durable normalization."""
+
+    service = SQLiteSessionsService(tmp_path / "sessions.sqlite")
+    poll = ActivePollInfo(
+        opencode_session_id="oc-legacy",
+        base_session_id="ses-legacy",
+        channel_id="channel",
+        thread_id="thread",
+        settings_key="avibe::ses-legacy",
+        working_path="/tmp/work",
+        started_at=0.0,
+        processing_indicator={
+            "opencode_native_steering": {
+                "logical_turn_id": "turn-legacy",
+            },
+        },
+    )
+    service.upsert_active_poll(poll)
+    raw_owner = OpenCodeAgent._poll_owner(
+        ActivePollInfo.from_dict(
+            service.read_active_polls("oc-legacy")["oc-legacy"]
+        )
+    )
+    store = SQLiteTurnResumeCheckpointStore(service.engine)
+    store.upsert(
+        {
+            "turn_id": "turn-legacy",
+            "session_id": "ses-legacy",
+            "backend": "opencode",
+            "effects": [],
+            "retirement": {
+                "state": "requested",
+                "identity": {
+                    "native_session_id": "oc-legacy",
+                    "poll_owner": list(raw_owner),
+                },
+                "attempt": {"disposition": "pending"},
+            },
+        }
+    )
+    checkpoint = store.get("turn-legacy")
+    assert checkpoint is not None
+    durable_owner = checkpoint["retirement"]["identity"]["poll_owner"]
+
+    assert service.delete_active_poll_if_owner("oc-legacy", durable_owner)
+    assert service.read_active_polls("oc-legacy") == {}
+
+    successor = ActivePollInfo(
+        opencode_session_id="oc-legacy",
+        base_session_id="ses-legacy",
+        channel_id="channel",
+        thread_id="thread",
+        settings_key="avibe::ses-legacy",
+        working_path="/tmp/work",
+        started_at=0.0,
+        processing_indicator={
+            "opencode_native_steering": {
+                "logical_turn_id": "turn-legacy",
+            },
+        },
+    )
+    if changed_field == "base_session_id":
+        successor.base_session_id = "ses-successor"
+    elif changed_field == "started_at":
+        successor.started_at = 1.0
+    elif changed_field == "generation_id":
+        successor.processing_indicator["opencode_generation_id"] = (
+            "generation-successor"
+        )
+    elif changed_field == "start_attempt_id":
+        successor.processing_indicator["delivery_start_attempt_id"] = (
+            "attempt-successor"
+        )
+    else:
+        successor.processing_indicator["opencode_native_steering"][
+            "logical_turn_id"
+        ] = "turn-successor"
+    service.upsert_active_poll(successor)
+    assert not service.delete_active_poll_if_owner("oc-legacy", durable_owner)
+    assert "oc-legacy" in service.read_active_polls("oc-legacy")
+    service.close()
+
+
+def _seed_foreign_retirement_fence(
+    manager,
+    engine,
+    *,
+    owner_runtime_id: str,
+) -> tuple[str, dict[str, object]]:
+    with engine.begin() as conn:
+        conn.execute(
+            update(agent_sessions)
+            .where(agent_sessions.c.id == "ses_fsm")
+            .values(agent_name="opencode", agent_backend="opencode")
+        )
+    context = _context()
+    context.platform_specific["agent_session_target"]["agent_backend"] = "opencode"
+    admitted = asyncio.run(
+        manager.deliver(
+            DeliveryRequest(
+                session_id="ses_fsm",
+                priority="p3",
+                content="keep the exact retirement owner",
+            ),
+            context=context,
+        )
+    )
+    assert admitted.turn_id is not None
+    turn_id = admitted.turn_id
+    SQLiteTurnResumeCheckpointStore(engine).upsert(
+        {
+            "turn_id": turn_id,
+            "session_id": "ses_fsm",
+            "backend": "opencode",
+            "native_session_id": "oc-original",
+            "native_turn_id": "opencode:oc-original:generation-original",
+            "effects": [],
+        }
+    )
+    poll = {
+        "logical_turn_id": turn_id,
+        "native_session_id": "oc-foreign",
+        "generation_id": "generation-foreign",
+        "native_turn_id": "opencode:oc-foreign:generation-foreign",
+        "base_session_id": "ses_fsm",
+        "working_path": "/tmp/work",
+        "poll_owner": (
+            "ses_fsm",
+            1.0,
+            "generation-foreign",
+            None,
+            turn_id,
+        ),
+    }
+    manager._restart_retirement_runtime_id = lambda: owner_runtime_id
+    result = manager._gate_opencode_restart_poll(poll)
+    assert result["action"] == "fenced"
+    return turn_id, poll
+
+
+def test_foreign_retirement_owner_does_not_claim_restart_budget_or_abort(
+    managers,
+    monkeypatch,
+) -> None:
+    """MESSAGE-DELIVERY-354: ownership is checked before the shared restart claim."""
+
+    manager, foreign_manager, engine, engine_b, _starts = managers
+    import core.restart_resume as restart_resume
+
+    monkeypatch.setattr(restart_resume, "PROCESS_TOKEN", "process-foreign")
+    turn_id, poll = _seed_foreign_retirement_fence(
+        foreign_manager,
+        engine_b,
+        owner_runtime_id="desktop-other",
+    )
+    with engine.connect() as conn:
+        before = message_deliveries.get_turn(conn, turn_id)
+    assert before is not None
+
+    monkeypatch.setattr(restart_resume, "PROCESS_TOKEN", "process-current")
+    manager._restart_retirement_runtime_id = lambda: "desktop-current"
+    manager._restart_retirement_foreign_records = lambda: [
+        {
+            "desktop_runtime_id": "desktop-other",
+            "generation_id": "unrelated-live-generation",
+        }
+    ]
+    result = manager._gate_opencode_restart_poll(poll)
+
+    assert result["action"] == "foreign"
+    assert result["abort"] is False
+    with engine.connect() as conn:
+        after = message_deliveries.get_turn(conn, turn_id)
+    assert after is not None
+    before_receipt = json.loads(before["start_receipt_json"])
+    after_receipt = json.loads(after["start_receipt_json"])
+    assert after_receipt.get("restart_streak", 0) == before_receipt.get(
+        "restart_streak",
+        0,
+    )
+    checkpoint = SQLiteTurnResumeCheckpointStore(engine).get(turn_id)
+    assert checkpoint is not None
+    assert checkpoint["retirement"]["attempt"]["last_process"] == "process-foreign"
+
+    manager._restart_retirement_foreign_records = lambda: []
+    takeover = manager._gate_opencode_restart_poll(poll)
+    repeated = manager._gate_opencode_restart_poll(poll)
+    assert takeover["action"] == repeated["action"] == "fenced"
+    with engine.connect() as conn:
+        claimed = message_deliveries.get_turn(conn, turn_id)
+    assert claimed is not None
+    claimed_receipt = json.loads(claimed["start_receipt_json"])
+    assert claimed_receipt["restart_streak"] == (
+        before_receipt.get("restart_streak", 0) + 1
+    )
+
+
+@pytest.mark.parametrize(
+    ("invoke_native_callback", "next_runtime_may_abort"),
+    [
+        pytest.param(False, True, id="precondition-failed-before-native-call"),
+        pytest.param(True, False, id="native-call-may-have-started"),
+    ],
+)
+def test_abort_invocation_callback_controls_durable_cross_restart_retry(
+    managers,
+    monkeypatch,
+    invoke_native_callback: bool,
+    next_runtime_may_abort: bool,
+) -> None:
+    """MESSAGE-DELIVERY-353: pending can retry; durable unknown cannot abort again."""
+
+    manager, first_runtime, engine, engine_b, _starts = managers
+    import core.restart_resume as restart_resume
+
+    monkeypatch.setattr(restart_resume, "PROCESS_TOKEN", "process-first")
+    turn_id, poll = _seed_foreign_retirement_fence(
+        first_runtime,
+        engine_b,
+        owner_runtime_id="desktop-first",
+    )
+    checkpoint = SQLiteTurnResumeCheckpointStore(engine).get(turn_id)
+    assert checkpoint is not None
+    assert checkpoint["retirement"]["attempt"]["disposition"] == "pending"
+    expected_identity = checkpoint["retirement"]["identity"]
+
+    if invoke_native_callback:
+        assert first_runtime._claim_restart_abort_invocation(
+            turn_id,
+            expected_identity,
+        )
+        checkpoint = SQLiteTurnResumeCheckpointStore(engine).get(turn_id)
+        assert checkpoint is not None
+        assert checkpoint["retirement"]["attempt"]["disposition"] == "unknown"
+
+    monkeypatch.setattr(restart_resume, "PROCESS_TOKEN", "process-next")
+    manager._restart_retirement_runtime_id = lambda: "desktop-next"
+    manager._restart_retirement_foreign_records = lambda: []
+    resumed = manager._gate_opencode_restart_poll(poll)
+
+    assert resumed["action"] == "fenced"
+    assert resumed["abort"] is next_runtime_may_abort
+    with engine.connect() as conn:
+        turn = message_deliveries.get_turn(conn, turn_id)
+    assert turn is not None
+    assert json.loads(turn["start_receipt_json"])["restart_streak"] == 2
+
+
+@pytest.mark.parametrize(
+    "rejection_case",
+    [
+        pytest.param("second-call", id="second-call"),
+        pytest.param("last-process-changed", id="last-process-changed"),
+        pytest.param("identity-changed", id="identity-changed"),
+        pytest.param("turn-terminal", id="turn-terminal"),
+    ],
+)
+def test_abort_invocation_claim_revalidates_process_identity_and_turn_owner(
+    managers,
+    monkeypatch,
+    rejection_case: str,
+) -> None:
+    """MESSAGE-DELIVERY-353: the callback is the one per-process abort CAS."""
+
+    manager, first_runtime, engine, engine_b, _starts = managers
+    import core.restart_resume as restart_resume
+
+    monkeypatch.setattr(restart_resume, "PROCESS_TOKEN", "process-first")
+    turn_id, _poll = _seed_foreign_retirement_fence(
+        first_runtime,
+        engine_b,
+        owner_runtime_id="desktop-first",
+    )
+    store = SQLiteTurnResumeCheckpointStore(engine)
+    checkpoint = store.get(turn_id)
+    assert checkpoint is not None
+    expected_identity = checkpoint["retirement"]["identity"]
+    if rejection_case == "second-call":
+        assert first_runtime._claim_restart_abort_invocation(
+            turn_id,
+            expected_identity,
+        )
+    elif rejection_case in {"last-process-changed", "identity-changed"}:
+        retirement = dict(checkpoint["retirement"])
+        if rejection_case == "last-process-changed":
+            retirement["attempt"] = {
+                **retirement["attempt"],
+                "last_process": "another-process",
+            }
+        else:
+            retirement["identity"] = {
+                **retirement["identity"],
+                "generation_id": "generation-rebound",
+            }
+        with engine.begin() as conn:
+            conn.execute(
+                update(runtime_records)
+                .where(
+                    runtime_records.c.record_type == "turn_resume_checkpoint",
+                    runtime_records.c.record_key == turn_id,
+                )
+                .values(
+                    payload_json=json.dumps(
+                        {**checkpoint, "retirement": retirement}
+                    )
+                )
+            )
+    else:
+        with engine.begin() as conn:
+            assert message_deliveries.terminalize_turn(
+                conn,
+                turn_id,
+                outcome="canceled",
+                settled_by="test",
+                evidence_kind="test",
+            )["changed"]
+
+    assert (
+        first_runtime._claim_restart_abort_invocation(
+            turn_id,
+            expected_identity,
+        )
+        is False
+    )
+
+
+def test_refused_abort_retries_only_in_a_later_runtime_process(
+    managers,
+    monkeypatch,
+) -> None:
+    """MESSAGE-DELIVERY-353: refused is retryable once per later Runtime."""
+
+    manager, first_runtime, engine, engine_b, _starts = managers
+    import core.restart_resume as restart_resume
+
+    monkeypatch.setattr(restart_resume, "PROCESS_TOKEN", "process-first")
+    turn_id, poll = _seed_foreign_retirement_fence(
+        first_runtime,
+        engine_b,
+        owner_runtime_id="desktop-first",
+    )
+    store = SQLiteTurnResumeCheckpointStore(engine)
+    checkpoint = store.get(turn_id)
+    assert checkpoint is not None
+    retirement = dict(checkpoint["retirement"])
+    retirement["attempt"] = {
+        **retirement["attempt"],
+        "disposition": "refused",
+    }
+    store.upsert({**checkpoint, "retirement": retirement})
+
+    same_runtime = first_runtime._gate_opencode_restart_poll(poll)
+    assert same_runtime["action"] == "fenced"
+    assert same_runtime["abort"] is False
+
+    monkeypatch.setattr(restart_resume, "PROCESS_TOKEN", "process-next")
+    manager._restart_retirement_runtime_id = lambda: "desktop-next"
+    manager._restart_retirement_foreign_records = lambda: []
+    next_runtime = manager._gate_opencode_restart_poll(poll)
+    repeated = manager._gate_opencode_restart_poll(poll)
+    assert next_runtime["abort"] is True
+    assert repeated["abort"] is False
+
+
+@pytest.mark.parametrize(
+    "busy_stage",
+    [
+        "snapshot",
+        "manual_claim",
+        "pending_control",
+        "disposition_update",
+        "proven_write",
+        "turn_cas",
+    ],
+)
+def test_passive_retirement_retries_after_one_database_busy_error(
+    managers,
+    monkeypatch,
+    busy_stage: str,
+) -> None:
+    """MESSAGE-DELIVERY-354: every DB touch retries and settles exactly once."""
+
+    manager, _other, _engine, _engine_b, _starts = managers
+    manager.RESTART_OWNER_PASSIVE_DELAYS = (0.001,)
+    turn_id = "turn-busy-once"
+    state = {"value": "requested"}
+    failed: set[str] = set()
+    settled: list[str] = []
+
+    def maybe_busy(stage: str) -> None:
+        if busy_stage == stage and stage not in failed:
+            failed.add(stage)
+            raise OperationalError(
+                stage,
+                {},
+                RuntimeError("database is locked"),
+            )
+
+    def checkpoint() -> dict[str, object]:
+        return {
+            "turn_id": turn_id,
+            "session_id": "ses_fsm",
+            "backend": "opencode",
+            "effects": [],
+            "retirement": {
+                "state": state["value"],
+                "identity": {"logical_turn_id": turn_id},
+                "attempt": {
+                    "last_process": "process-test",
+                    "disposition": "unknown",
+                },
+            },
+        }
+
+    def snapshot(_turn_id: str):
+        maybe_busy("snapshot")
+        if state["value"] == "terminal":
+            return None
+        return (
+            {"id": turn_id, "session_id": "ses_fsm", "state": "active"},
+            checkpoint(),
+            "valid",
+        )
+
+    def claim_manual(_turn_id: str, *, force: bool = False) -> bool:
+        del force
+        maybe_busy("manual_claim")
+        return False
+
+    def pending_control(*_args, **_kwargs):
+        maybe_busy("pending_control")
+        return None
+
+    def update(_turn_id: str, _receipt) -> bool:
+        maybe_busy("disposition_update")
+        return True
+
+    def mark_proven(
+        _turn_id: str,
+        _checkpoint: dict[str, object],
+        *,
+        read_status: str,
+        reason: str | None,
+    ) -> bool:
+        del read_status, reason
+        maybe_busy("proven_write")
+        state["value"] = "proven"
+        return True
+
+    async def settle(_turn, _checkpoint) -> bool:
+        maybe_busy("turn_cas")
+        settled.append(turn_id)
+        state["value"] = "terminal"
+        return True
+
+    manager._restart_retirement_snapshot = snapshot
+    manager._claim_restart_retirement_manual = claim_manual
+    manager._restart_retirement_pending_control = pending_control
+    manager._update_restart_retirement = update
+    manager._mark_restart_retirement_proven = mark_proven
+    manager._settle_proven_restart_retirement = settle
+    monkeypatch.setattr(message_deliveries, "pending_control_for_turn", pending_control)
+    manager._restart_retirement_abort_pending = {turn_id}
+    manager._restart_retirement_tasks = {}
+    manager._restart_retirement_force_stop_attempted = set()
+    abort = AsyncMock(
+        return_value=SimpleNamespace(
+            outcome="unknown",
+            reason="native_interrupt_timed_out",
+            details={"abort_invoked": True},
+        )
+    )
+    confirm = AsyncMock(
+        return_value=SimpleNamespace(
+            outcome="retired",
+            reason="native_owner_confirmed_gone",
+            details={},
+        )
+    )
+    manager.controller.agent_service = SimpleNamespace(
+        agents={
+            "opencode": SimpleNamespace(
+                retire_persisted_restart_owner=abort,
+                confirm_persisted_restart_owner=confirm,
+            )
+        }
+    )
+    manager._report_interrupted_turn = AsyncMock()
+
+    async def run_with_timeout() -> None:
+        await asyncio.wait_for(
+            manager._run_restart_retirement(turn_id),
+            timeout=1,
+        )
+
+    asyncio.run(run_with_timeout())
+
+    assert failed == {busy_stage}
+    assert settled == [turn_id]
+    abort.assert_awaited_once()

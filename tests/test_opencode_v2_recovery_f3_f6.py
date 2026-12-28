@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import web
+from sqlalchemy.exc import OperationalError
 
 from config.v2_sessions import ActivePollInfo
 from core.agent_output import ToolActivity, TurnEnd, TurnOutcome
@@ -43,6 +44,7 @@ from modules.agents.opencode.v2_client import (
 )
 from modules.im import MessageContext
 from storage import message_deliveries as delivery_store
+from storage.sessions_service import SQLiteSessionsService
 from storage.turn_resume_checkpoints import SQLiteTurnResumeCheckpointStore
 from tests.opencode_generation_fakes import FakeBinding, serve_opencode_agent
 from tests.test_session_delivery_fsm import _fsm_schema_template, managers  # noqa: F401 -- fixture dependencies
@@ -173,6 +175,9 @@ def _build_restore_harness(
     outputs_emitted: list[Any] = []
     marked_active: list[tuple[str, str]] = []
     marked_inactive: list[tuple[str, str]] = []
+    owner_cas_calls: list[tuple[str, tuple[str, ...]]] = []
+    cleanup_events: list[tuple[str, str]] = []
+    before_owner_cas: list[Any] = [None]
 
     async def _mark_active(sid: str) -> None:
         server.active_run_sessions.add(sid)
@@ -181,6 +186,7 @@ def _build_restore_harness(
     async def _mark_inactive(sid: str) -> None:
         server.active_run_sessions.discard(sid)
         marked_inactive.append((server.generation_id, sid))
+        cleanup_events.append(("mark_run_inactive", sid))
 
     server.mark_run_active = _mark_active
     server.mark_run_inactive = _mark_inactive
@@ -199,6 +205,29 @@ def _build_restore_harness(
         def remove_active_poll(self, sid: str) -> None:
             polls.pop(sid, None)
             removed.append(sid)
+
+        def remove_active_poll_if_owner(
+            self,
+            sid: str,
+            expected_owner: tuple[Any, ...],
+        ) -> bool:
+            from storage.sessions_service import normalize_poll_owner
+
+            normalized_expected = tuple(
+                str(value) for value in expected_owner
+            )
+            owner_cas_calls.append((sid, normalized_expected))
+            cleanup_events.append(("owner_cas", sid))
+            hook = before_owner_cas[0]
+            if hook is not None:
+                hook()
+            current = polls.get(sid)
+            if current is None:
+                return True
+            if normalize_poll_owner(current) != normalized_expected:
+                return False
+            polls.pop(sid, None)
+            return True
 
         def get_agent_session_runtime_marker(self, sid, *, backend, native_session_id, key):
             return markers.get((sid, backend, native_session_id, key))
@@ -277,6 +306,7 @@ def _build_restore_harness(
     monkeypatch.setattr(poll_loop_mod, "_POLL_INTERVAL_SECONDS", 0.02)
 
     runtime = serve_opencode_agent(agent, server)
+    runtime.retirement_generation = lambda _generation_id: ("live", server)
     return SimpleNamespace(
         agent=agent,
         sessions=sessions,
@@ -291,6 +321,9 @@ def _build_restore_harness(
         outputs_emitted=outputs_emitted,
         marked_active=marked_active,
         marked_inactive=marked_inactive,
+        owner_cas_calls=owner_cas_calls,
+        cleanup_events=cleanup_events,
+        before_owner_cas=before_owner_cas,
     )
 
 
@@ -352,6 +385,464 @@ def _complete_on_emit(h, session_turns, turn_id):
         )
 
     h.agent.emit_result_message = emit
+
+
+def _retirement_identity(
+    poll: ActivePollInfo,
+    agent: OpenCodeAgent,
+    *,
+    roundtrip_path=None,
+) -> dict[str, Any]:
+    generation_id = str(
+        poll.processing_indicator.get("opencode_generation_id") or ""
+    )
+    steering = poll.processing_indicator["opencode_native_steering"]
+    checkpoint = {
+        "turn_id": steering["logical_turn_id"],
+        "session_id": poll.base_session_id,
+        "backend": "opencode",
+        "effects": [],
+        "retirement": {
+            "state": "requested",
+            "identity": {
+                "backend": "opencode",
+                "logical_turn_id": steering["logical_turn_id"],
+                "native_turn_id": (
+                    f"opencode:{poll.opencode_session_id}:{generation_id}"
+                ),
+                "native_session_id": poll.opencode_session_id,
+                "generation_id": generation_id,
+                "base_session_id": poll.base_session_id,
+                "working_path": poll.working_path,
+                "poll_owner": list(agent._poll_owner(poll)),
+            },
+            "attempt": {"disposition": "pending"},
+        },
+    }
+    if roundtrip_path is None:
+        return checkpoint
+    service = SQLiteSessionsService(roundtrip_path)
+    try:
+        store = SQLiteTurnResumeCheckpointStore(service.engine)
+        store.upsert(checkpoint)
+        persisted = store.get(steering["logical_turn_id"])
+        assert persisted is not None
+        return persisted
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize(
+    "restore_route",
+    [
+        pytest.param("dead-generation", id="dead-generation"),
+        pytest.param("live-missing-start", id="live-missing-start"),
+        pytest.param("ordinary-reattach", id="ordinary-reattach"),
+    ],
+)
+def test_retirement_gate_precedes_every_competing_restore_route(
+    monkeypatch: pytest.MonkeyPatch,
+    restore_route: str,
+) -> None:
+    """MESSAGE-DELIVERY-353: a fenced poll cannot bypass the single restore gate."""
+
+    async def _run() -> None:
+        poll = _make_poll(generation_id="generation-original")
+        live_generation = restore_route != "dead-generation"
+        status = {"type": "busy"} if restore_route == "ordinary-reattach" else {"type": "idle"}
+        messages = (
+            [
+                {
+                    "info": {
+                        "id": ATTEMPT_MSG_ID,
+                        "role": "user",
+                        "time": {"created": 2000},
+                    },
+                    "parts": [
+                        {
+                            "id": ATTEMPT_PART_ID,
+                            "type": "text",
+                            "text": "run task",
+                        }
+                    ],
+                }
+            ]
+            if restore_route == "ordinary-reattach"
+            else []
+        )
+        server = _FakeV1Server(
+            "generation-original" if live_generation else "generation-replacement",
+            messages,
+            status,
+        )
+        gate = AsyncMock(return_value=False)
+        h = _build_restore_harness(
+            {poll.opencode_session_id: poll},
+            server,
+            monkeypatch,
+        )
+        h.agent.controller.session_turns.gate_opencode_restart_poll = gate
+        missing_start = AsyncMock()
+        h.agent._retire_live_missing_start_poll = missing_start
+
+        assert await h.agent.restore_active_polls() == 0
+
+        gate.assert_awaited_once()
+        gated = gate.await_args.args[0]
+        assert gated["logical_turn_id"] == "turn_1"
+        assert gated["native_session_id"] == "oc_sess"
+        assert gated["generation_id"] == "generation-original"
+        assert (
+            gated["native_turn_id"]
+            == "opencode:oc_sess:generation-original"
+        )
+        assert len(gated["poll_owner"]) == 5
+        assert all(isinstance(value, str) for value in gated["poll_owner"])
+        assert h.fail_turn_calls == []
+        assert h.not_written_calls == []
+        assert h.restore_running_calls == []
+        assert h.agent._active_requests == {}
+        assert h.sessions.get_active_poll(poll.opencode_session_id) is poll
+        missing_start.assert_not_awaited()
+
+    asyncio.run(_run())
+
+
+def test_restore_gate_database_busy_defers_one_poll_and_continues_the_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MESSAGE-DELIVERY-354: one busy gate cannot strand unrelated durable polls."""
+
+    async def _run() -> None:
+        first = _make_poll(
+            opencode_session_id="oc-busy",
+            base_session_id="ses-busy",
+            logical_turn_id="turn-busy",
+        )
+        second = _make_poll(
+            opencode_session_id="oc-next",
+            base_session_id="ses-next",
+            logical_turn_id="turn-next",
+        )
+        server = _FakeV1Server(
+            "ocg_dead_original",
+            [],
+            {"type": "idle"},
+        )
+        busy = OperationalError(
+            "BEGIN IMMEDIATE",
+            {},
+            RuntimeError("database is locked"),
+        )
+        gate = AsyncMock(side_effect=[busy, False])
+        turns = SimpleNamespace(
+            read_turn_status_async=AsyncMock(return_value=None),
+            gate_opencode_restart_poll=gate,
+            schedule_native_start=lambda *args, **kwargs: None,
+            turn_inbox_attempt_ids_async=AsyncMock(return_value=set()),
+            restore_running=lambda _session_id: None,
+            fail_restored_backend_turn=lambda *args, **kwargs: True,
+            fail_restored_backend_turn_async=AsyncMock(return_value=True),
+            reconcile_start_attempt_not_written=AsyncMock(return_value=True),
+        )
+        h = _build_restore_harness(
+            {
+                first.opencode_session_id: first,
+                second.opencode_session_id: second,
+            },
+            server,
+            monkeypatch,
+        )
+        h.agent.controller.session_turns = turns
+
+        assert await h.agent.restore_active_polls() == 0
+
+        assert gate.await_count == 2
+        assert "oc-busy" in h.agent._polls_awaiting_restore
+        assert h.sessions.get_active_poll("oc-next") is second
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    ("failure_point", "expected_invoked"),
+    [
+        pytest.param("foreign-owner", False, id="precondition-blocked"),
+        pytest.param("adoption-timeout", False, id="pre-invocation-timeout"),
+        pytest.param("native-timeout", True, id="native-call-unknown"),
+    ],
+)
+def test_active_abort_receipt_records_whether_native_abort_was_invoked(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    failure_point: str,
+    expected_invoked: bool,
+) -> None:
+    """MESSAGE-DELIVERY-353: durable unknown is committed immediately before abort."""
+
+    async def _run() -> None:
+        poll = _make_poll()
+        server = _FakeV1Server(
+            "ocg_dead_original",
+            [],
+            {"type": "busy"},
+        )
+        if failure_point == "native-timeout":
+            server.abort_session = AsyncMock(
+                side_effect=TimeoutError("native timeout")
+            )
+        h = _build_restore_harness(
+            {poll.opencode_session_id: poll},
+            server,
+            monkeypatch,
+        )
+        if failure_point == "adoption-timeout":
+            h.agent._ensure_adopted = AsyncMock(
+                side_effect=TimeoutError("adoption timeout")
+            )
+        monkeypatch.setattr(
+            agent_mod,
+            "other_runtimes_live_records",
+            lambda: (
+                [{"generation_id": server.generation_id}]
+                if failure_point == "foreign-owner"
+                else []
+            ),
+        )
+        before_abort = AsyncMock(return_value=True)
+
+        receipt = await h.agent.retire_persisted_restart_owner(
+            _retirement_identity(
+                poll,
+                h.agent,
+                roundtrip_path=tmp_path / f"{failure_point}.sqlite",
+            ),
+            before_abort=before_abort,
+        )
+
+        assert receipt.details["abort_invoked"] is expected_invoked
+        if expected_invoked:
+            before_abort.assert_awaited_once()
+            server.abort_session.assert_awaited_once()
+        else:
+            before_abort.assert_not_awaited()
+            assert server.aborted == []
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    "callback_behavior",
+    [
+        pytest.param(False, id="callback-refused"),
+        pytest.param(
+            OperationalError(
+                "BEGIN IMMEDIATE",
+                {},
+                RuntimeError("database is locked"),
+            ),
+            id="callback-database-busy",
+        ),
+    ],
+)
+def test_active_abort_never_calls_native_when_invocation_claim_did_not_commit(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    callback_behavior: object,
+) -> None:
+    """MESSAGE-DELIVERY-353: callback failure leaves native abort uninvoked."""
+
+    async def _run() -> None:
+        poll = _make_poll()
+        server = _FakeV1Server(
+            "ocg_dead_original",
+            [],
+            {"type": "busy"},
+        )
+        h = _build_restore_harness(
+            {poll.opencode_session_id: poll},
+            server,
+            monkeypatch,
+        )
+        before_abort = (
+            AsyncMock(side_effect=callback_behavior)
+            if isinstance(callback_behavior, BaseException)
+            else AsyncMock(return_value=callback_behavior)
+        )
+
+        receipt = await h.agent.retire_persisted_restart_owner(
+            _retirement_identity(
+                poll,
+                h.agent,
+                roundtrip_path=tmp_path / "callback.sqlite",
+            ),
+            before_abort=before_abort,
+        )
+
+        assert receipt.details["abort_invoked"] is False
+        assert getattr(receipt.outcome, "value", receipt.outcome) == "unknown"
+        before_abort.assert_awaited_once()
+        assert server.aborted == []
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    ("generation_state", "owner_changed"),
+    [
+        pytest.param("live", False, id="live-owner-unchanged"),
+        pytest.param("live", True, id="live-owner-replaced"),
+        pytest.param("gone", False, id="dead-owner-unchanged"),
+        pytest.param("gone", True, id="dead-owner-replaced"),
+    ],
+)
+def test_passive_confirmation_cleans_only_the_exact_persisted_poll_owner(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    generation_state: str,
+    owner_changed: bool,
+) -> None:
+    """MESSAGE-DELIVERY-354: live and dead cleanup share one exact-owner fence."""
+
+    async def _run() -> None:
+        poll = _make_poll(
+            generation_id="generation-original",
+            attempt_id=None,
+        )
+        poll.started_at = 0.0
+        server = _FakeV1Server(
+            (
+                "generation-original"
+                if generation_state == "live"
+                else "generation-replacement"
+            ),
+            [],
+            {"type": "idle"},
+        )
+        stored_polls = {poll.opencode_session_id: poll}
+        h = _build_restore_harness(
+            stored_polls,
+            server,
+            monkeypatch,
+        )
+        h.runtime.retirement_generation = lambda _generation_id: (
+            (generation_state, server)
+            if generation_state == "live"
+            else ("gone", None)
+        )
+        monkeypatch.setattr(agent_mod, "other_runtimes_live_records", lambda: [])
+        checkpoint = _retirement_identity(
+            poll,
+            h.agent,
+            roundtrip_path=tmp_path / f"{generation_state}-{owner_changed}.sqlite",
+        )
+        successor = _make_poll(
+            generation_id="generation-successor",
+            attempt_id="attempt-successor",
+            logical_turn_id="turn-successor",
+        )
+        successor.started_at = 10.0
+        if owner_changed:
+            def replace_before_cas() -> None:
+                stored_polls[poll.opencode_session_id] = successor
+
+            h.before_owner_cas[0] = replace_before_cas
+
+        receipt = await h.agent.confirm_persisted_restart_owner(checkpoint)
+
+        outcome = getattr(receipt.outcome, "value", receipt.outcome)
+        durable_owner = tuple(
+            checkpoint["retirement"]["identity"]["poll_owner"]
+        )
+        assert h.removed == []
+        assert h.owner_cas_calls == [
+            (poll.opencode_session_id, durable_owner)
+        ]
+        if owner_changed:
+            assert outcome == "unknown"
+            assert h.sessions.get_active_poll(poll.opencode_session_id) is successor
+            if generation_state == "live":
+                assert h.marked_inactive == [
+                    ("generation-original", poll.opencode_session_id)
+                ]
+            else:
+                assert h.marked_inactive == []
+        else:
+            assert outcome == "retired"
+            assert h.sessions.get_active_poll(poll.opencode_session_id) is None
+            if generation_state == "live":
+                assert h.marked_inactive == [
+                    ("generation-original", poll.opencode_session_id)
+                ]
+            else:
+                assert h.marked_inactive == []
+        if generation_state == "live":
+            assert h.cleanup_events == [
+                ("mark_run_inactive", poll.opencode_session_id),
+                ("owner_cas", poll.opencode_session_id),
+            ]
+        else:
+            assert h.cleanup_events == [
+                ("owner_cas", poll.opencode_session_id)
+            ]
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize(
+    "read_failure",
+    [
+        pytest.param("poll", id="poll-record"),
+        pytest.param("generation", id="generation-record"),
+        pytest.param("status", id="native-status"),
+    ],
+)
+def test_passive_confirmation_treats_unreadable_owner_evidence_as_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    read_failure: str,
+) -> None:
+    """MESSAGE-DELIVERY-354: unreadable evidence can never become proof."""
+
+    async def _run() -> None:
+        poll = _make_poll(attempt_id=None)
+        poll.started_at = 0.0
+        server = _FakeV1Server(
+            "ocg_dead_original",
+            [],
+            {"type": "idle"},
+        )
+        h = _build_restore_harness(
+            {poll.opencode_session_id: poll},
+            server,
+            monkeypatch,
+        )
+        monkeypatch.setattr(agent_mod, "other_runtimes_live_records", lambda: [])
+        checkpoint = _retirement_identity(
+            poll,
+            h.agent,
+            roundtrip_path=tmp_path / f"{read_failure}.sqlite",
+        )
+        if read_failure == "poll":
+            h.sessions.get_active_poll = lambda _session_id: (_ for _ in ()).throw(
+                RuntimeError("poll read failed")
+            )
+        elif read_failure == "generation":
+            h.runtime.retirement_generation = lambda _generation_id: (
+                _ for _ in ()
+            ).throw(RuntimeError("generation read failed"))
+        else:
+            server.get_session_status = AsyncMock(
+                side_effect=RuntimeError("status read failed")
+            )
+
+        receipt = await h.agent.confirm_persisted_restart_owner(checkpoint)
+
+        assert getattr(receipt.outcome, "value", receipt.outcome) == "unknown"
+        assert h.removed == []
+        assert h.marked_inactive == []
+
+    asyncio.run(_run())
 
 
 def _set_opencode_session(conn, session_id):

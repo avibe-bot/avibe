@@ -487,6 +487,154 @@ def test_runtime_gen_020_a_busy_generation_finishes_its_run_while_new_turns_move
     assert new.generation_id in fake_processes.alive
 
 
+def test_retirement_force_stop_rechecks_full_exclusivity_under_the_stop_lock(
+    fake_processes,
+    monkeypatch,
+) -> None:
+    """MESSAGE-DELIVERY-354: a late shared run prevents the atomic stop claim."""
+
+    class ObservedLock:
+        def __init__(self, lock: asyncio.Lock) -> None:
+            self._lock = lock
+            self._acquires = 0
+            self.waiter_started = asyncio.Event()
+
+        async def acquire(self) -> bool:
+            self._acquires += 1
+            if self._acquires > 1:
+                self.waiter_started.set()
+            return await self._lock.acquire()
+
+        def release(self) -> None:
+            self._lock.release()
+
+        async def __aenter__(self):
+            await self.acquire()
+            return self
+
+        async def __aexit__(self, *_args) -> None:
+            self.release()
+
+    async def scenario():
+        runtime = _runtime()
+        binding = await runtime.acquire(
+            OpenCodeLaunchSpec(digest="v1", binary="opencode")
+        )
+        generation = binding.generation.runtime
+        generation.desktop_runtime_id = "runtime-owner"
+        await binding.release()
+        await generation.mark_run_active("oc-target")
+
+        stop_lock = ObservedLock(runtime._generations._stop_lock)
+        runtime._generations._stop_lock = stop_lock
+        async with stop_lock:
+            stopping = asyncio.create_task(
+                runtime.force_stop_exclusive(
+                    generation.generation_id,
+                    "oc-target",
+                )
+            )
+            await asyncio.wait_for(stop_lock.waiter_started.wait(), timeout=1)
+            await generation.mark_run_active("oc-shared")
+
+        shared_stopped = await stopping
+        await generation.mark_run_inactive("oc-shared")
+        exclusive_stopped = await runtime.force_stop_exclusive(
+            generation.generation_id,
+            "oc-target",
+        )
+        return runtime, generation, shared_stopped, exclusive_stopped
+
+    monkeypatch.setattr(
+        client_manager,
+        "desktop_caller_provenance",
+        lambda: frozenset({"runtime-owner"}),
+    )
+    runtime, generation, shared_stopped, exclusive_stopped = asyncio.run(
+        scenario()
+    )
+
+    assert shared_stopped is False
+    assert exclusive_stopped is True
+    assert generation not in runtime.generations()
+    assert generation in fake_processes.started
+    assert generation in fake_processes.stopped
+
+
+@pytest.mark.parametrize(
+    ("evidence_case", "expected_state"),
+    [
+        pytest.param("adoption-incomplete", "unknown", id="adoption-incomplete"),
+        pytest.param("live-record", "unknown", id="live-record-without-wrapper"),
+        pytest.param("wrapper-stopping", "stopping", id="wrapper-stopping"),
+        pytest.param("adopted-record-absent", "gone", id="adopted-record-absent"),
+        pytest.param("record-read-failed", "unknown", id="record-read-failed"),
+    ],
+)
+def test_retirement_generation_requires_adoption_and_durable_process_proof(
+    isolated_launch,
+    monkeypatch,
+    evidence_case: str,
+    expected_state: str,
+) -> None:
+    """MESSAGE-DELIVERY-354: an absent wrapper alone never proves owner death."""
+
+    generation_id = "ocg-retirement-proof"
+    runtime = _runtime()
+    if evidence_case != "adoption-incomplete":
+        runtime._adopted = True
+    if evidence_case == "live-record":
+        pid = fake_pid(101)
+        _record(
+            isolated_launch.records,
+            generation_id,
+            pid,
+            50101,
+        )
+        monkeypatch.setattr(
+            opencode_server.runtime,
+            "pid_alive",
+            lambda candidate: candidate == pid,
+        )
+        monkeypatch.setattr(
+            opencode_server.runtime,
+            "get_process_command",
+            lambda candidate: (
+                "/bin/opencode serve --hostname=127.0.0.1 --port=50101"
+                if candidate == pid
+                else None
+            ),
+        )
+    elif evidence_case == "wrapper-stopping":
+        runtime._wrappers[generation_id] = SimpleNamespace(
+            stopped=True,
+            runtime=SimpleNamespace(generation_id=generation_id),
+        )
+    elif evidence_case == "record-read-failed":
+        record = _record(
+            isolated_launch.records,
+            generation_id,
+            fake_pid(102),
+            50102,
+        )
+        original_read_text = Path.read_text
+
+        def unreadable_record(path: Path, *args, **kwargs):
+            if path == record:
+                raise OSError("generation records unreadable")
+            return original_read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", unreadable_record)
+
+    try:
+        state, _generation = runtime.retirement_generation(generation_id)
+    except OSError:
+        assert evidence_case == "record-read-failed"
+        return
+
+    assert state == expected_state
+
+
 def test_an_old_generation_stays_until_the_activity_it_started_ends(fake_processes):
     """A launch change retires the old generation, and its turn ends, but a
     background Activity it started still runs there. No binding names that
