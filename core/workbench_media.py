@@ -516,7 +516,12 @@ def rewrite_agent_media(conn: Connection, *, scope_id: str | None, session_id: s
                 logger.debug("workbench_media: no dimensions for %s", safe_path, exc_info=True)
         return url
 
-    return _replace_file_links(text, _replace)
+    text = _replace_file_links(text, _replace)
+    if "/api/media/" in text:
+        from storage.shown_words import shown_files
+
+        media_service.open_links(conn, session_id, shown_files(text))
+    return text
 
 
 def upload_card(token, name, mime, size, kind, width, height):

@@ -138,7 +138,8 @@ reader and for the file, its details and both previews. The file on the disk
 stays, and so does the Agent's memory, which asks `revoked_at` alone. One file
 has one link in a chat, so the link stays open while another message shows it
 too, and where more than 1,000 rows stand since it was made: then it was made
-for an earlier one. Sending the file again opens the same link again. A link of
+for an earlier one. A new message that shows the file opens the same link
+again. A message before which he went back shows nothing. A link of
 another chat is never touched, nor that of a file a person gave.
 
 Not undone: who has it open keeps what he sees, and a picture of the work steps

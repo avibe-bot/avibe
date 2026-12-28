@@ -65,8 +65,14 @@ async def test_the_link_dies_with_the_message_for_every_reader(talk, management_
                                                source=media_service.AGENT_CONTEXT_SOURCE, local_path=str(picture.resolve()))
     assert MediaSnapshots(engine, picture.parent)._lookup(token)[0] == picture.resolve() and not opens(viewer, token)
 
-    again = linked_token(shown(owner, MAIN, await told(engine, tid, 'b', f'The right one after all: {link}'))['text'])
-    assert again == token and opens(viewer, token)
+    # It was the right one after all: by the file, or by the link the chat gave it.
+    for name, words in (('b', link), ('c', f'![plot](/api/media/{token})')):
+        again = await told(engine, tid, name, f'Again: {words}')
+        assert linked_token(shown(owner, MAIN, again)['text']) == token and opens(viewer, token)
+        assert _call(engine, again)['withdrawn'] and not opens(viewer, token)
+    # Written out in another chat it opens nothing.
+    await told(engine, tid, 'd', f'![plot](/api/media/{token})', create(owner, 'main'))
+    assert not opens(viewer, token) and not opens(owner, token)
 
 
 @pytest.mark.asyncio
@@ -83,6 +89,33 @@ async def test_it_stays_open_while_another_message_of_the_chat_shows_the_file(ta
     assert _call(engine, one)['withdrawn'] and opens(owner, token)
     assert _call(engine, two)['withdrawn'] and not opens(owner, token)
     assert opens(owner, elsewhere)  # Another chat has a link of its own.
+
+
+@pytest.mark.asyncio
+async def test_a_message_he_went_back_before_does_not_keep_it_open(talk, picture):
+    """It is kept, but nobody sees it any more."""
+    from core.handlers import restore_points as handler
+    from storage import context_return, restore_points
+
+    engine, owner, wakes = talk
+    link = f'![plot]({picture.as_uri()})'
+
+    async def turn(name, words):
+        send(owner, MAIN, f'Go on, {name}', key=name)
+        tid = await begin(engine, wakes[-1], f'turn_{name}')
+        return tid, await told(engine, tid, name, words)
+
+    assert end(engine, (await turn('a', 'Words'))[0])
+    with engine.begin() as conn:
+        restore_points.set_enabled(conn, True)
+        point = restore_points.save(conn, MAIN, handler.capture(conn, MAIN), kind='manual', label=None)
+    tid, first = await turn('b', link)
+    token = linked_token(shown(owner, MAIN, first)['text'])
+    assert end(engine, tid)
+    context_return.switch(engine, MAIN, point, save_present=False)
+    _, again = await turn('c', link)
+    assert linked_token(shown(owner, MAIN, again)['text']) == token
+    assert _call(engine, again)['withdrawn'] and not opens(owner, token)
 
 
 @pytest.mark.asyncio
