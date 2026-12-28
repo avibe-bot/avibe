@@ -190,6 +190,7 @@ def letter(conn, book: Friends, uid: str, bot: str, at: str | None) -> dict:
     before = tuple_(c.date, c.id) < (row.date, row.id)
     if friend and friend.added_by == mail_own.OWN:  # A card there is one partner's, and so is what is older.
         theirs = case((c.route == "incoming", c.from_addr), else_=c.to_addr)
+        theirs = func.substr(theirs, 1, func.instr(theirs, "@") - 1)  # Its Avibe may have had another name then.
         before &= theirs == conn.scalar(select(theirs).where(c.id == row.id))
     older = newest(before)
     more = sum(conn.scalar(query.where(before)) for query in sides(func.count())) if older else 0
@@ -256,7 +257,8 @@ def read(conn, book: Friends, *, count: bool) -> dict:
     now = mail._now().isoformat()
     if count:
         waiting = select(func.count()).select_from(work).filter_by(**book.scope).where(
-            work.c.kind.in_(("incoming", "proposal", mail_own.ASK)), (work.c.due_at > now) | mail_own.open_question())
+            work.c.kind.in_(("incoming", "proposal", mail_own.ASK)),  # An answered question may have a day of its own, and counts no more.
+            (work.c.kind != mail_own.ASK) & (work.c.due_at > now) | mail_own.open_question())
         return dict(waiting=conn.scalar(waiting))
     result = dict(cannot_check=False, friends=[], requests=[], proposals=[], sent=[], blocked=[])
     names = _partners(conn)

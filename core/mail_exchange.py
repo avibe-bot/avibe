@@ -935,7 +935,8 @@ class MailExchange:
         scope = self._scope[0]
         with self.engine.connect() as conn:
             binding = Binding(scope.backend_origin, scope.instance_id)
-            return revision(conn, binding).dirty or mail_own.waits(conn, asdict(binding))
+            return revision(conn, binding).dirty or any(
+                not _future(self.own_rests.get(item, (0, ""))[0]) for item in mail_own.waits(conn, asdict(binding)))
 
     def key_notice(self):
         """What the person is still to be told. A round never fails over it."""

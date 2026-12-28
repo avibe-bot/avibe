@@ -520,6 +520,34 @@ def test_his_answer_is_carried_out_without_waiting_for_the_next_regular_round(hi
     assert _group(his, "Two")[0] and not service.friends_dirty()
 
 
+def test_an_answered_question_counts_no_more_and_what_cannot_go_out_wakes_nobody(his):
+    his.open = {"One"}
+    his.rounds(3)
+    ask, = _group(his, "Two")[1]
+    his.relay.owned["One"] = "nobody"  # It is being paired again while he answers.
+    _api(his, "Two", "own", id=ask["id"], answer="mine")
+    his.rounds(2, "Two")
+    assert _api(his, "Two", "count") == {"waiting": 0} and _group(his, "Two") == ([], [])
+    # He puts one out. The others are to hear it, and one of them is away.
+    his.relay.owned["One"] = "he"
+    his.open = {"One", "Two"}
+    _others(his, "Three")
+    _others(his, "Four")
+    his.rounds(6)
+    entries = {entry["avibe"]: entry["id"] for entry in _group(his, "Two")[0]}
+    assert set(entries) == {"one", "three", "four"}
+    his.relay.owned["Three"] = "nobody"
+    his.rounds(1, "Two")
+    _api(his, "Two", "own", id=entries["four"], answer="not_mine")
+    service = his.services["Two"]
+    assert service.friends_dirty() and ("own_owed", "Three Four") in _kinds(his, "Two")
+    his.rounds(3)
+    assert not service.friends_dirty() and ("own_owed", "One Four") not in _kinds(his, "Two")
+    his.rounds(1, "Two", seconds=25 * 3600)
+    his.rounds(1, "Two")
+    assert "own_owed" not in {kind for kind, _ in _kinds(his, "Two")}  # It has left, and what it was to hear with it.
+
+
 @pytest.mark.parametrize("state, text", [("new", "ownAsk"), ("said", "ownAskAgain"), ("friend", "ownAskFriend")])
 def test_the_notice_says_what_it_is(homes, his, state, text):  # noqa: F811
     if state == "friend":
@@ -609,6 +637,9 @@ def test_not_mine_takes_what_it_once_wrote_as_a_stranger_along(his):
         seal = conn.execute(select(models.mail_peer_refs)).mappings().one()
         conn.execute(models.mail_peer_refs.insert().values({**seal, "row_id": "OLD", "wire_id": "old"}))
         mail_quiet.keep(conn, "OLD", his.relay.now)
+    # It cannot be blocked by way of that old letter either: the group would hold one that is silently shut out.
+    assert _api(his, "Two", "block", 409, id="OLD") == {"error": "changed"}
+    assert _group(his, "Two")[0] and _api(his, "Two")["blocked"] == []
     _api(his, "Two", "own", id=_group(his, "Two")[0][0]["id"], answer="not_mine")
     with his.use("Two").engine.connect() as conn:
         assert set(conn.scalars(select(L.c.quiet))) == {"blocked"}
@@ -624,6 +655,9 @@ def test_what_is_older_is_of_the_same_partner_there(his):
     assert [row["first"] for row in rows] == ["second", "first"] and rows[0]["who"]["own"]
     newest = _api(his, "Two", "read", id=entry["id"], bot="bob", at=rows[0]["id"])
     assert (newest["more"], newest["older"]) == (1, rows[1]["id"])
+    with his.use("Two").engine.begin() as conn:  # Written before that Avibe was renamed.
+        conn.execute(L.update().filter_by(id=rows[1]["id"]).values(from_addr="alice@one-before.avibe.email"))
+    assert _api(his, "Two", "read", id=entry["id"], bot="bob", at=rows[0]["id"])["more"] == 1
     assert _api(his, "Two", "read", id=entry["id"], bot="bob", at=rows[1]["id"])["more"] == 0
 
 

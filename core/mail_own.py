@@ -64,9 +64,16 @@ def _agreed(conn, scope) -> list[str]:
     return [row.slot for row in conn.execute(select(work).filter_by(**scope, kind=ASK).where(work.c.slot.not_in(rest))) if _data(row).get("yes")]
 
 
-def waits(conn, scope) -> bool:
-    """His answer is to go out, or to be carried out: that is not for the next regular round."""
-    return bool(conn.scalar(select(work.c.id).filter_by(**scope, kind=OWED).limit(1)) or _agreed(conn, scope))
+def waits(conn, scope) -> list[str]:
+    """His answers that can go out or be carried out now, each by its item: they are not for the next regular round."""
+    rest = select(work.c.slot).filter_by(**scope, kind=AWAY)
+    there = set(conn.scalars(_own(scope).with_only_columns(friends.c.instance_id).where(friends.c.state == "friend", friends.c.instance_id.not_in(rest))))
+    owed = conn.execute(select(work.c.slot, work.c.id).filter_by(**scope, kind=OWED)).all()
+    return _agreed(conn, scope) + [f"{to} {row.id}" for row in owed if (to := row.slot.split(" ")[0]) in there]
+
+
+def _drop_owed(conn, scope, instance) -> None:
+    conn.execute(work.delete().filter_by(**scope, kind=OWED).where(work.c.slot.startswith(instance + " ", autoescape=True)))
 
 
 class OwnAvibes:
@@ -149,7 +156,8 @@ class OwnAvibes:
 
     def _forget(self, conn, row) -> None:
         self.book.remove_in(conn, row)
-        _drop(conn, self.scope, row.instance_id, AWAY, NAMES, TOLD, OWED)
+        _drop(conn, self.scope, row.instance_id, AWAY, NAMES, TOLD)
+        _drop_owed(conn, self.scope, row.instance_id)
         mail_key_notices.settle(conn, self.scope, "own:" + row.instance_id)
 
     def _move_in(self, conn, row, now, *, told: bool) -> None:
@@ -169,7 +177,8 @@ class OwnAvibes:
         before = _data(grants._entry(conn, self.scope, HAND, row.instance_id))
         conn.execute(friends.update().filter_by(**self.scope, instance_id=row.instance_id).values(
             added_by=before.get("added_by"), same_owner=False, name=row.name or before.get("name"), display_name=row.display_name or before.get("display_name")))
-        _drop(conn, self.scope, row.instance_id, AWAY, NAMES, TOLD, OWED, HAND)
+        _drop(conn, self.scope, row.instance_id, AWAY, NAMES, TOLD, HAND)
+        _drop_owed(conn, self.scope, row.instance_id)
         mail_key_notices.settle(conn, self.scope, "own:" + row.instance_id)
         grants.changed(conn)
 
