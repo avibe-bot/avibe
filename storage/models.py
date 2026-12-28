@@ -1288,6 +1288,27 @@ message_search_state = Table(
     Column("cursor", Text, nullable=True),
     Column("ready", Integer, nullable=False, server_default="0"),
 )
+message_todos = Table(
+    "message_todos", metadata,
+    Column("message_id", Text(), primary_key=True), Column("n", Integer(), primary_key=True),
+    Column("session_id", Text(), nullable=False), Column("words_json", Text()),
+    Column("line", Text()), Column("hurry", Text()),
+    Column("put_by", Text(), nullable=False), Column("put_at", Text(), nullable=False),
+    Column("struck_at", Text()), Column("struck_by", Text()), Column("why", Text()),
+    Column("ends_topic", Integer(), nullable=False, server_default="0"), Column("note", Text()),
+    Column("answered_delivery_id", Text()), Column("earlier_answers_json", Text()),
+)
+Index("ix_todos_open", message_todos.c.session_id, sqlite_where=text("struck_at IS NULL"))
+Index("ix_todos_struck", message_todos.c.struck_at, sqlite_where=text("struck_at IS NOT NULL"))
+message_keeps = Table(
+    "message_keeps", metadata,
+    Column("person", Text(), primary_key=True), Column("message_id", Text(), primary_key=True),
+    Column("place", Text(), primary_key=True), Column("words_json", Text()),
+    Column("kept_at", Text(), nullable=False),
+)
+Index("ix_keeps_person", message_keeps.c.person, message_keeps.c.kept_at)
+
+
 # What messages say, and nothing else of them (``storage.message_search_words``). Triggers on ``messages`` keep it in step.
 message_search_words = Table(
     "message_search_words", metadata,
