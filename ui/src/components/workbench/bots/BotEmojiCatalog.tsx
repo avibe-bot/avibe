@@ -1,16 +1,15 @@
 // Every emoji a Bot's avatar can be (docs/plans/bots.md D5), behind the avatar
-// picker's "More". Loaded on demand (`React.lazy` in BotAvatarPicker), together
+// picker's "More", and every one that can be put on a message, behind its menu's. Loaded on demand (`React.lazy` in BotAvatarPicker), together
 // with its data, so neither the dialog nor the main bundle carries either.
 //
 // Frimousse (unstyled, about 10 kB gzipped) draws the virtualized grid and owns
 // search and keyboard movement; the data is the build-time catalog
 // (`virtual:emoji-catalog`), never a CDN. Emoji newer than this system draws are
 // left out, as are flags where the system spells them as letters.
-import { createContext, useCallback, useContext, useMemo, useState } from 'react';
+import { createContext, useCallback, useContext, useMemo, useRef, useState } from 'react';
 import type { ComponentProps } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronLeft, Loader2, Search } from 'lucide-react';
-import { Drawing } from '../EmojiDrawing';
 import clsx from 'clsx';
 import {
   EmojiPicker,
@@ -21,6 +20,10 @@ import {
   type SkinTone,
 } from 'frimousse';
 import catalog, { type EmojiCatalogEntry } from 'virtual:emoji-catalog';
+import { leavesFrom } from '../../../lib/emojiMotion';
+import { stillOf } from '../../../lib/emojiStills';
+import { emojiPen, systemDraws } from '../../../lib/systemEmoji';
+import { Drawing } from '../EmojiDrawing';
 
 const RECENTS_STORAGE_KEY = 'avibe.bots.emoji-recents.v1';
 const SKIN_TONE_STORAGE_KEY = 'avibe.bots.emoji-skin-tone.v1';
@@ -42,32 +45,6 @@ const GROUPS = [
 
 // --- what this system draws -------------------------------------------------
 
-const EMOJI_FONT = "'Apple Color Emoji', 'Noto Color Emoji', 'Twemoji Mozilla', 'Android Emoji', 'Segoe UI Emoji', 'Segoe UI Symbol', EmojiSymbols, sans-serif";
-
-/** Whether `emoji` is drawn as one color glyph: a sequence the font lacks comes
- *  out as several glyphs (wider), and a missing glyph as a monochrome fallback
- *  (it takes the fill color, which a color emoji ignores). */
-function drawsAsOneColorGlyph(context: CanvasRenderingContext2D, emoji: string): boolean {
-  const size = 2;
-  context.canvas.width = size;
-  context.canvas.height = size;
-  context.font = `${size}px ${EMOJI_FONT}`;
-  context.textBaseline = 'middle';
-  if (context.measureText(emoji).width >= size * 2) return false;
-  const pixels = (fill: string) => {
-    context.clearRect(0, 0, size, size);
-    context.fillStyle = fill;
-    context.fillText(emoji, 0, 0);
-    return context.getImageData(0, 0, size, size).data;
-  };
-  const blue = pixels('#00f');
-  const red = pixels('#f00');
-  for (let index = 0; index < blue.length; index += 4) {
-    if (blue[index] !== red[index] || blue[index + 1] !== red[index + 1] || blue[index + 2] !== red[index + 2]) return false;
-  }
-  return true;
-}
-
 type SystemSupport = { version: number; flags: boolean } | null;
 let systemSupport: SystemSupport | undefined;
 
@@ -75,20 +52,18 @@ let systemSupport: SystemSupport | undefined;
  *  version, newest first; `null` when it cannot tell, and then nothing is left out. */
 function emojiSupport(entries: readonly EmojiCatalogEntry[]): SystemSupport {
   if (systemSupport !== undefined) return systemSupport;
-  let context: CanvasRenderingContext2D | null = null;
-  try {
-    context = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
-  } catch {
-    context = null;
-  }
-  if (!context) return (systemSupport = null);
+  if (!emojiPen()) return (systemSupport = null);
   const firstOfVersion = new Map<number, string>();
   for (const [emoji, , version] of entries) if (!firstOfVersion.has(version)) firstOfVersion.set(version, emoji);
   const newestFirst = [...firstOfVersion.keys()].sort((a, b) => b - a);
-  const version = newestFirst.find((candidate) => drawsAsOneColorGlyph(context, firstOfVersion.get(candidate)!));
-  systemSupport = version === undefined ? null : { version, flags: drawsAsOneColorGlyph(context, '🇪🇺') };
+  const version = newestFirst.find((candidate) => systemDraws(firstOfVersion.get(candidate)!));
+  systemSupport = version === undefined ? null : { version, flags: systemDraws('🇪🇺') };
   return systemSupport;
 }
+
+const onMessages = new Set(catalog.filter(([, , , , message]) => message).map(([emoji]) => emoji));
+/** Whether it can be put on a message here. Where the system draws no emoji at all, those there are pictures of. */
+const offered = (emoji: string) => onMessages.has(emoji) && (emojiSupport(catalog) !== null || !emojiPen() || stillOf(emoji) !== undefined);
 
 // --- remembered picks -------------------------------------------------------
 
@@ -130,8 +105,8 @@ function rememberSkinTone(tone: SkinTone): void {
 // --- the list ---------------------------------------------------------------
 
 const CurrentEmoji = createContext<string | null>(null);
-/** Shown as the set draws them (`EmojiDrawing`), not as this system does. */
-const Drawn = createContext(false);
+/** The full set for a message: each stands there as it will on it (`EmojiDrawing`). */
+const ForMessages = createContext(false);
 
 const capitalized = (text: string) => text.charAt(0).toLocaleUpperCase() + text.slice(1);
 
@@ -151,13 +126,17 @@ const cellClass = 'grid aspect-square shrink-0 basis-[calc(100%/var(--frimousse-
 
 function Emoji({ emoji, className, ...props }: EmojiPickerListEmojiProps) {
   const selected = useContext(CurrentEmoji) === emoji.emoji;
-  const drawn = useContext(Drawn);
+  const forMessages = useContext(ForMessages);
   return (
     <button
       {...props}
       type="button"
       // The list cancels every pointerdown, so that the search field keeps the cursor. A touch loses its click by that in
       // WebKit, and no emoji could be tapped on an iPhone.
+      onClick={(event) => {
+        if (forMessages) leavesFrom(event.currentTarget, emoji.emoji);
+        props.onClick?.(event);
+      }}
       onPointerDown={(event) => { if (event.pointerType === 'mouse') props.onPointerDown?.(event); }}
       // A grid cell, so "the avatar's emoji" rather than a toggle state.
       aria-current={selected || undefined}
@@ -167,7 +146,7 @@ function Emoji({ emoji, className, ...props }: EmojiPickerListEmojiProps) {
         className,
       )}
     >
-      {drawn ? <Drawing emoji={emoji.emoji} size={26} /> : emoji.emoji}
+      {forMessages ? <Drawing emoji={emoji.emoji} size={26} /> : emoji.emoji}
     </button>
   );
 }
@@ -209,15 +188,16 @@ export interface BotEmojiCatalogProps {
   onBack?: () => void;
   columns: number;
   autoFocus?: boolean;
-  /** Offer these alone, as they are: no skin tones. */
-  only?: ReadonlySet<string>;
+  /** Offer those that can be put on a message, without skin tones. */
+  forMessages?: boolean;
 }
 
-export default function BotEmojiCatalog({ current, onPick, onBack, columns, autoFocus, only }: BotEmojiCatalogProps) {
+export default function BotEmojiCatalog({ current, onPick, onBack, columns, autoFocus, forMessages = false }: BotEmojiCatalogProps) {
   const { t, i18n } = useTranslation();
   const locale = i18n.language?.toLowerCase().startsWith('zh') ? 'zh' : 'en';
   const [search, setSearch] = useState('');
-  const [recents] = useState(() => readRecents().filter((emoji) => !only || only.has(emoji)));
+  const searched = useRef('');
+  const [recents] = useState(() => readRecents().filter((emoji) => !forMessages || offered(emoji)));
   const [initialSkinTone] = useState(readSkinTone);
 
   const toneLabels = useMemo<Record<SkinTone, string>>(() => ({
@@ -234,24 +214,38 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
   const resolveEmojiData = useCallback((): EmojiData => {
     const support = emojiSupport(catalog);
     const emojis: EmojiData['emojis'] = [];
-    for (const [emoji, group, version, flag, en, zh, skins] of catalog) {
-      if (only ? !only.has(emoji) : support && (version > support.version || (flag === 1 && !support.flags))) continue;
+    const byName = new Map<string, EmojiData['emojis'][number]>();
+    for (const [emoji, group, version, flag, , en, zh, skins] of catalog) {
+      if (forMessages && !offered(emoji)) continue;
+      if (support && (version > support.version || (flag === 1 && !support.flags))) continue;
       const [own, other] = locale === 'zh' && zh.length > 0 ? [zh, en] : [en, zh];
-      emojis.push({
+      const entry = {
         emoji,
         category: group,
         version,
         label: capitalized(own[0] ?? emoji),
         tags: [...own.slice(1), ...other],
-        skins: skins && !only
+        skins: skins && !forMessages
           ? Object.fromEntries(SKIN_TONES.map((tone, index) => [tone, skins[index]])) as Record<(typeof SKIN_TONES)[number], string>
           : undefined,
-      });
+      };
+      emojis.push(entry);
+      for (const [name] of [other, own]) if (name && !byName.has(name.toLowerCase())) byName.set(name.toLowerCase(), entry);
     }
+    const categories = GROUPS.map(([index, key]) => ({ index, label: t(`bots.emojiPicker.groups.${key}`) }));
+    // The list keeps the groups in their order and reads both anew at each search: the one that is called just so goes
+    // first with its group, before the many that only have the word among theirs.
+    const named = () => byName.get(searched.current);
     return {
       locale,
-      emojis,
-      categories: GROUPS.map(([index, key]) => ({ index, label: t(`bots.emojiPicker.groups.${key}`) })),
+      get emojis() {
+        const first = named();
+        return first ? [{ ...first, tags: Array.from({ length: 50 }, () => searched.current) }, ...emojis.filter((each) => each !== first)] : emojis;
+      },
+      get categories() {
+        const first = named();
+        return first ? [...categories].sort((a, b) => Number(b.index === first.category) - Number(a.index === first.category)) : categories;
+      },
       skinTones: {
         light: toneLabels.light,
         'medium-light': toneLabels['medium-light'],
@@ -260,7 +254,7 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
         dark: toneLabels.dark,
       },
     };
-  }, [locale, t, toneLabels, only]);
+  }, [locale, t, toneLabels, forMessages]);
 
   const pick = (emoji: string) => {
     rememberRecent(emoji);
@@ -269,12 +263,12 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
 
   return (
     <CurrentEmoji.Provider value={current}>
-      <Drawn.Provider value={Boolean(only)}>
+      <ForMessages.Provider value={forMessages}>
       <EmojiPicker.Root
         locale={locale}
         resolveEmojiData={resolveEmojiData}
         columns={columns}
-        skinTone={only ? 'none' : initialSkinTone}
+        skinTone={forMessages ? 'none' : initialSkinTone}
         onEmojiSelect={({ emoji }) => pick(emoji)}
         className="flex min-h-0 flex-1 flex-col gap-2"
       >
@@ -294,14 +288,17 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
             <Search className="pointer-events-none absolute left-2.5 size-3.5 text-muted" aria-hidden="true" />
             <EmojiPicker.Search
               value={search}
-              onChange={(event) => setSearch(event.target.value)}
+              onChange={(event) => {
+                searched.current = event.target.value.trim().toLowerCase();
+                setSearch(event.target.value);
+              }}
               autoFocus={autoFocus}
               placeholder={t('bots.emojiPicker.search')}
               aria-label={t('bots.emojiPicker.search')}
               className="h-8 w-full min-w-0 rounded-lg border border-field-edge bg-field pl-8 pr-2.5 text-[13px] text-foreground outline-none transition placeholder:text-muted focus-visible:border-mint/60 focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-search-cancel-button]:hidden"
             />
           </label>
-          {!only && <SkinToneButton toneLabels={toneLabels} />}
+          {!forMessages && <SkinToneButton toneLabels={toneLabels} />}
         </div>
         {search.trim() === '' && recents.length > 0 && (
           <div className="flex flex-col">
@@ -312,13 +309,16 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
                   key={emoji}
                   type="button"
                   aria-pressed={emoji === current}
-                  onClick={() => pick(emoji)}
+                  onClick={(event) => {
+                    if (forMessages) leavesFrom(event.currentTarget, emoji);
+                    pick(emoji);
+                  }}
                   className={clsx(
                     cellClass,
                     emoji === current ? 'bg-mint-soft ring-[1.5px] ring-inset ring-mint' : 'hover:bg-wash',
                   )}
                 >
-                  {only ? <Drawing emoji={emoji} size={26} /> : emoji}
+                  {forMessages ? <Drawing emoji={emoji} size={26} /> : emoji}
                 </button>
               ))}
             </div>
@@ -335,7 +335,7 @@ export default function BotEmojiCatalog({ current, onPick, onBack, columns, auto
           <EmojiPicker.List components={LIST_COMPONENTS} className="select-none pb-1" />
         </EmojiPicker.Viewport>
       </EmojiPicker.Root>
-      </Drawn.Provider>
+      </ForMessages.Provider>
     </CurrentEmoji.Provider>
   );
 }

@@ -23,7 +23,7 @@ from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerR
 from core.session_turns import SessionTurnManager
 from core.speech import spoken
 from core.speech_route import ENV, send_room, shell_call
-from modules.agents.vibey.prompt import FINAL_REPLY_RULE, ROOMS_FINAL_RULE
+from modules.agents.vibey.prompt import APP_ROOMS
 from modules.im import MessageContext
 from modules.im.base import RoomNotBound, SendRejected
 from storage import message_deliveries
@@ -622,7 +622,8 @@ def in_the_shell(controller, room, words="room answer"):
 
 @pytest.mark.parametrize("asked", ["on the page, answered with silence", "on the page, answered", "in the room"])
 async def test_a_word_there_is_no_answer_on_the_page(engine, bot, tmp_path, published, continuation_policy, monkeypatch, asked):
-    """In a Turn whose final message is what he reads, so without the way of speaking of a topic."""
+    """In a Turn whose final message is what he reads: one a script has begun, which has no address to answer."""
+    monkeypatch.setattr("storage.turn_speech.snapshot", lambda *_, **__: "{}")
     research, store = bot
     continuation_policy(initial_delay_s=0)
     room = "discord::channel::C"
@@ -728,8 +729,7 @@ async def test_reply_prefix_changes_only_on_first_and_last_binding(engine, bot, 
     assert await run() == off
     assert await run() == off
     for sent, enabled in zip(h.provider.requests, (False, False, True, True, True, False, False), strict=True):
-        rule = ROOMS_FINAL_RULE if enabled else FINAL_REPLY_RULE
-        assert f"- {rule}" in sent.system.splitlines()
+        assert (f"- {APP_ROOMS}" in sent.system.splitlines()) is enabled
     with engine.connect() as conn:
         events = conn.scalars(select(agent_events.c.content_json).where(
             agent_events.c.session_id == sid, agent_events.c.event_type == "prompt.applied",
@@ -799,7 +799,7 @@ async def test_only_a_room_needs_a_turn_whose_prompt_knows_them(engine, bot, tmp
     queued.working_path = str(research.directory)
     await h.agent.handle_message(queued)
     first, second, fresh = h.provider.requests
-    assert all(ROOMS_FINAL_RULE not in req.system for req in (first, second)) and ROOMS_FINAL_RULE in fresh.system
+    assert all(APP_ROOMS not in req.system for req in (first, second)) and APP_ROOMS in fresh.system
     assert [row.row_id for row in await h.context_rows() if row.kind == "input"].count(delivery) == 1
 
 
@@ -809,7 +809,7 @@ async def test_ordinary_session_knows_of_no_rooms(engine, session, bot, publishe
     delegated = _as_agent(h.request("question"), bot[0].agent)
     await h.agent.handle_message(delegated)
     [request] = h.provider.requests
-    assert ROOMS_FINAL_RULE not in request.system
+    assert APP_ROOMS not in request.system
 
 
 @pytest.mark.parametrize("parent", [None, "999"])

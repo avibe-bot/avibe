@@ -12,7 +12,7 @@ import {
   type DesktopNotificationsActions,
 } from '@/lib/desktopShell';
 import { Button } from '@/components/ui/button';
-import { hasNativeCapability } from '@/lib/native';
+import { hasNativeCapability, isAndroidNativeShell } from '@/lib/native';
 import { WebPushControl } from '../workbench/WebPushControl';
 import { LiveActivitySettingRow } from './LiveActivitySettingRow';
 import { SettingsPageShell } from './SettingsPageShell';
@@ -30,6 +30,7 @@ export const SettingsNotificationsPage: React.FC = () => {
   const { capabilities } = useInstanceAuthorization();
   const off = !preferences.enabled;
   const desktop = isDesktopShell();
+  const android = isAndroidNativeShell();
   const nativePush = hasNativeCapability('push');
   const lockScreenProgress = hasNativeCapability('lockScreenProgress');
   const [desktopActions, setDesktopActions] = useState<DesktopNotificationsActions | null>(null);
@@ -151,14 +152,18 @@ export const SettingsNotificationsPage: React.FC = () => {
           {capabilities.can_read_instance && !desktop && (
             <SettingsRow
               title={t(
-                nativePush
-                  ? 'settings.notifications.nativePushTitle'
-                  : 'settings.notifications.pushTitle',
+                android
+                  ? 'settings.notifications.androidPushTitle'
+                  : nativePush
+                    ? 'settings.notifications.nativePushTitle'
+                    : 'settings.notifications.pushTitle',
               )}
               description={t(
-                nativePush
-                  ? 'settings.notifications.nativePushHint'
-                  : 'settings.notifications.pushHint',
+                android
+                  ? 'settings.notifications.androidPushHint'
+                  : nativePush
+                    ? 'settings.notifications.nativePushHint'
+                    : 'settings.notifications.pushHint',
               )}
               control={<WebPushControl />}
             />
