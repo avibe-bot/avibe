@@ -5471,7 +5471,7 @@ export const ChatPage: React.FC = () => {
           (stillHere() ? composerRef.current?.readText() : undefined)
           ?? readPendingTopic(pendingId)?.draftText
           ?? '';
-        if (liveNextDraft.trim().length > 0 && stillHere()) {
+        if (liveNextDraft.trim().length > 0 && liveNextDraft !== text) {
           api.cacheSessionDraft(created.id, liveNextDraft);
           void api.setSessionDraft(created.id, liveNextDraft).catch(() => undefined);
         }
