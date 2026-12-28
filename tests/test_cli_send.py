@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta, timezone
 import errno
 import io
+import json
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -47,6 +48,47 @@ def test_stdin_materialized_with_only_send_fields(invoke):
     request = submit.call_args.args[0]
     assert request["operation"] == "message.send"
     assert request["arguments"] == dict(address="product/50414", queue=True, no_reply=True, message="brief\n")
+
+
+def test_json_success_prints_the_followable_run_identity(invoke):
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "run": {"id": "run_abc123", "number": 50415}})
+    code, output = run("product/50414", "--json")
+    assert code == 0
+    assert json.loads(output) == {
+        "address": "product",
+        "number": 50415,
+        "run_id": "run_abc123",
+    }
+    assert output.count("\n") == 1
+
+
+def test_json_success_uses_null_when_the_message_has_no_run_yet(invoke):
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "kept": True, "number": 50415})
+    code, output = run("product", "--when", "later", "--json")
+    assert code == 0
+    assert json.loads(output) == {
+        "address": "product",
+        "number": 50415,
+        "run_id": None,
+    }
+    assert output.count("\n") == 1
+
+
+def test_json_failure_uses_the_cli_error_envelope(invoke):
+    run, submit = invoke
+    submit.return_value = failure("unknown_address", "")
+    code, output = run("prodcut", "--json")
+    assert code == 1
+    assert json.loads(output) == {
+        "schema_version": 1,
+        "ok": False,
+        "kind": "error",
+        "code": "unknown_address",
+        "error": 'Not sent: there is no Bot or Session "prodcut" here. A Session goes by its id.',
+        "help_command": "vibe send --help",
+    }
 
 
 def test_utf8_file_is_not_a_service_path(invoke, tmp_path):
@@ -402,7 +444,7 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
     assert cli._CLI_COMMAND_FLOORS[("send",)] == "member"
     parser = cli.build_parser()
     send_parser = next(a.choices["send"] for a in parser._actions if isinstance(a.choices, dict) and "send" in a.choices)
-    assert send_parser.format_usage().strip() == "usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]"
+    assert send_parser.format_usage().strip() == "usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen] [--json]"
 
     with pytest.raises(SystemExit) as help_exit:
         parser.parse_args(["send", "--help"])
@@ -410,7 +452,7 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
     out, err = capsys.readouterr()
     assert err == ""
     assert out == (
-        "usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]\n"
+        "usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen] [--json]\n"
         "Send a message to a Bot or a Session of this Avibe. The text comes from standard input.\n"
         "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), or product/50414 to answer that message\n"
         "  --react EMOJI     put 👍 or another emoji on message N of the user, where a word would say no more; takes no text and notifies nobody. A question needs words\n"
@@ -422,6 +464,7 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
         "  --when next       waits until the running Turn has ended\n"
         "  --when later      kept up to 30 days, until the other one reads its inbox; wakes nobody\n"
         "  --reopen          into a topic that was ended: it comes back to the user, unread\n"
+        "  --json            print one JSON line with address, number, and run_id (null when no Run is created)\n"
         "example:\n"
         "  vibe send product <<'MSG_END'\n"
         "  The build is done.\n"
@@ -444,6 +487,15 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
         assert out == ""
         assert err.startswith("Not sent: ") and err.endswith(". See `vibe send --help`.\n")
         assert len(err.splitlines()) == 1 and not err.lstrip().startswith("{")
+
+    with pytest.raises(SystemExit) as json_error:
+        parser.parse_args(["send", "--json"])
+    assert json_error.value.code == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    payload = json.loads(err)
+    assert payload["code"] == "invalid_arguments"
+    assert payload["help_command"] == "vibe send --help"
 
     called = Mock(return_value=0)
     monkeypatch.setattr("vibe.cli_send.cmd_send", called)
@@ -693,7 +745,7 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys, monkeypatch):
     assert expected["parse_unknown_flag"] == "Not sent: unrecognized arguments: --bot. See `vibe send --help`."
     assert expected["parse_bad_when"].startswith("Not sent: argument --when: invalid choice: 'soon'")
     assert expected["parse_bad_when"].endswith(". See `vibe send --help`.")
-    assert expected["help"].startswith("usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]\n")
+    assert expected["help"].startswith("usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen] [--json]\n")
     for name, text in captured:
         print(f"=== {name} ===\n{text}")
 

@@ -954,7 +954,10 @@ Avibe-injected Agent run and defaults to `AVIBE_RUN_ID`. It prints the full
 record once: status and timing, `error`, the callback fields, the text sent to
 the Agent as `message`, the reply as `result_text`, and where the Run ran and
 came from (Agent, Session, `source_kind`, `source_session_id`,
-`parent_run_id`). Reply text delivered beside the final reply, such as a
+`parent_run_id`). `result_withheld_reason` is `person_input` when a person's
+accepted input makes the reply private, `unknown` when the CLI cannot yet prove
+the reply safe to show, and `null` when no result is withheld. Reply text
+delivered beside the final reply, such as a
 message sent mid-turn, is `other_outputs`; delivery bookkeeping, turn and
 process ids, and copies of other fields are not printed. `--brief` prints the
 same compact row as `vibe runs list`, for status checks.
@@ -1241,6 +1244,11 @@ MSG_END
   an Agent Session, and is refused while the receiver is waiting for your answer
   or when answering an unread message).
 - `--no-reply` marks informational messages: no answer is wanted.
+- `--json` prints exactly one JSON line with `address`, `number`, and `run_id`.
+  `run_id` is `null` when the command creates no Run: a message kept with
+  `--when later`, a letter to another Avibe, a message spoken directly into a
+  room, or an edit, withdrawal, or reaction. Failures use the CLI's standard
+  JSON error envelope.
 - On success, stdout prints `Sent as product/50415.` (or `Kept for product
   as 50415, until it reads its inbox.` for `--when later`, with `, answering
   50414` when answering). If the receiver has set a `--when` card (shown once

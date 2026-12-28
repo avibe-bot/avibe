@@ -1032,7 +1032,7 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
 
     expected_helps = {
         ("send", "--help"): (
-            "usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]\n"
+            "usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen] [--json]\n"
             "Send a message to a Bot or a Session of this Avibe. The text comes from standard input.\n"
             "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), or product/50414 to answer that message\n"
             "  --react EMOJI     put 👍 or another emoji on message N of the user, where a word would say no more; takes no text and notifies nobody. A question needs words\n"
@@ -1044,6 +1044,7 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
             "  --when next       waits until the running Turn has ended\n"
             "  --when later      kept up to 30 days, until the other one reads its inbox; wakes nobody\n"
             "  --reopen          into a topic that was ended: it comes back to the user, unread\n"
+            "  --json            print one JSON line with address, number, and run_id (null when no Run is created)\n"
             "example:\n"
             "  vibe send product <<'MSG_END'\n"
             "  The build is done.\n"

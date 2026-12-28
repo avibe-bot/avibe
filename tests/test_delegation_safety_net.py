@@ -1353,9 +1353,14 @@ def test_an_inherited_mark_withholds_the_text_without_claiming_a_message(harness
     said = h.requests.get_run(h.requests.get_run(run.id)["callback_run_id"])["message"]
     held = "also held" if own else "may also hold"
     assert said == f"The run was canceled. The Turn {held} a message from the user, so its text is not shown here."
-    shown = _cli_run_result_payload(h.requests, h.requests.get_run(run.id))
+    shown = _cli_run_result_payload(
+        h.requests,
+        h.requests.get_run(run.id),
+        include_withheld_reason=True,
+    )
     assert "Private reply" not in json.dumps(shown)
     assert shown.get("result_withheld", False) is not own
+    assert shown["result_withheld_reason"] == ("person_input" if own else "unknown")
 
 
 @pytest.mark.parametrize("binding", ["terminal-metadata", "foreign-metadata"])
@@ -1603,6 +1608,7 @@ def test_runs_show_withholds_reply_while_native_steer_is_unresolved(harness, mon
     assert payload["status"] == "succeeded"
     assert "result_text" not in payload and "other_outputs" not in payload
     assert payload["result_withheld"] is True
+    assert payload["result_withheld_reason"] == "unknown"
     assert h.requests.get_run(run.id)["result_text"] == reply
 
     with h.engine.begin() as conn:
@@ -1613,6 +1619,7 @@ def test_runs_show_withholds_reply_while_native_steer_is_unresolved(harness, mon
     assert cli.cmd_runs_show(SimpleNamespace(run_id=run.id)) == 0
     payload = json.loads(capsys.readouterr().out)["run"]
     assert payload["result_text"] == _private_return("succeeded")
+    assert payload["result_withheld_reason"] == "person_input"
 
 
 def test_notice_marker_and_outbox_roll_back_together(harness, monkeypatch):
