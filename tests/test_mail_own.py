@@ -8,7 +8,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import select
 
-from core import mail_box, mail_friends as grants, mail_key_notices, mail_names, mail_own, mail_own_exchange, mail_quiet
+from core import mail, mail_box, mail_friends as grants, mail_key_notices, mail_names, mail_own, mail_own_exchange, mail_quiet
 from core.mail import Address
 from core.mail_content import Content
 from core.mail_exchange import Outcome, State
@@ -989,3 +989,83 @@ def test_a_key_that_changes_while_he_is_asked_is_asked_about_on_the_card(homes, 
     his.rounds(2, "Two")
     card, = _api(his, "Two")["own"]
     assert card["state"] == "friend" and his.relay.keys["One"].key_id in {key for _, key in his.relay.marks["Two"]}
+
+
+def _to_and_fro(his, count, sender="One"):
+    """One letter and its answers, each naming the one before. The outcome of the last."""
+    who = {"One": ("ses_alice", "alice", "one", "Two"), "Two": ("ses_bob", "bob", "two", "One")}
+    number, result = None, None
+    for _ in range(count):
+        session, _, _, other = who[sender]
+        result = his.use(sender).send(session, Address(who[other][1], who[other][2]), "subject", "word", reply_to=number)
+        his.rounds(1, other, seconds=130)
+        number = _read_letters(his.store(other).store, who[other][1])[0].id
+        sender = other
+    return result
+
+
+def test_two_of_his_own_at_work_meet_neither_the_end_of_a_thread_nor_the_small_day(his, monkeypatch):
+    monkeypatch.setattr(mail, "PAIR_DAILY", 2)
+    his.rounds(5)
+    assert _to_and_fro(his, 12).outcome == Outcome.ACCEPTED
+    with his.use("Two").engine.connect() as conn:
+        assert conn.scalar(select(L.c.hops).order_by(L.c.date.desc()).limit(1)) == mail.MAX_HOPS  # No other Avibe has to learn a new number.
+    monkeypatch.setattr(mail, "SENDER_DAILY", 6)
+    with pytest.raises(mail.MailError) as full:
+        his.use("One").send("ses_alice", Address("bob", "two"), "subject", "one more")
+    assert full.value.code == "rate_limited" and full.value.details == {"day": 6} and "mail.notice.dayFull" in _notices(his, "One")
+
+
+def test_two_that_are_not_his_have_a_day_and_he_hears_once_that_it_is_full(homes, monkeypatch):  # noqa: F811
+    """A friend and a stranger alike. The partner reads what to do, its user where to look."""
+    from vibe.cli_send import _letter_refusal
+    from core.handlers.mail import _error_response
+    from vibe.i18n import t
+
+    monkeypatch.setattr(mail, "PAIR_DAILY", 3)
+    homes.start()
+    _open(homes)
+    for n in range(3):
+        assert homes.send().outcome == Outcome.ACCEPTED
+        homes.relay.advance(3600)
+    assert homes.send("carol").outcome == Outcome.ACCEPTED  # Another partner there has a day of its own.
+
+    def refused():
+        with pytest.raises(mail.MailError) as full:
+            homes.send()
+        return full.value
+
+    assert refused().details == {"day": 3} and refused().retry_after == 21 * 3600
+    # An answer is refused before anybody is asked for the other side, and told like a new letter.
+    homes.tick("Two")
+    first = _read_letters(homes.store("Two").store, "bob")[0]
+    assert homes.use("Two").send("ses_bob", Address("alice", "one"), "subject", "back", reply_to=first.id).outcome == Outcome.ACCEPTED
+    homes.tick("One")
+    back, = _read_letters(homes.store("One").store, "alice")
+    with homes.use("One").engine.begin() as conn:
+        conn.execute(W.delete().filter_by(kind="key_notice"))
+        conn.execute(models.mail_open_limits.delete().filter_by(kind="told"))
+    asked = homes.relay.calls["lookup"]
+    with pytest.raises(mail.MailError, match="rate_limited"):
+        homes.use("One").send("ses_alice", None, "subject", "an answer", reply_to=back.id)
+    assert homes.relay.calls["lookup"] == asked
+    store = homes.store("One")
+    with homes.use("One").engine.connect() as conn:
+        said, = [json.loads(raw) for raw in conn.scalars(select(W.c.payload_json).filter_by(kind="key_notice"))]
+    assert (said["address"], said["count"]) == ("bob@two", 3) and mail_key_notices.owed(homes.use("One").engine, store.binding).said["text"] == "mail.notice.dayFull"
+    with homes.use("One").engine.begin() as conn:
+        conn.execute(W.delete().filter_by(kind="key_notice"))
+    refused()
+    assert _notices(homes, "One") == []  # Once a day.
+    homes.relay.advance(24 * 3600)
+    for _ in range(3):
+        assert homes.send().outcome == Outcome.ACCEPTED
+    refused()
+    assert _notices(homes, "One") == ["mail.notice.dayFull"]
+
+    printed = []
+    monkeypatch.setattr("vibe.cli_send._error", lambda text: printed.append(text) or 1)
+    _letter_refusal(_error_response(refused()), "bob@two")
+    assert printed[0].startswith("Not sent: 3 letters to bob@two in one day is the limit. The next one can go at ") and printed[0].endswith("tell them.")
+    for lang, words in (("zh", "\u6b6a\u6bd4\u4eca\u5929\u7ed9 bob@two \u5199\u6ee1\u4e86 3 \u5c01\u4fe1\uff0c\u8981\u5230 14:20 \u624d\u80fd\u518d\u5199\u3002"), ("en", "\u6b6a\u6bd4 has written 3 letters to bob@two today and can write again at 14:20.")):
+        assert t("mail.notice.dayFull", lang, name="\u6b6a\u6bd4", address="bob@two", count=3, time="14:20").startswith(words)

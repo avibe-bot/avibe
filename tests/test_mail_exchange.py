@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -2004,3 +2005,51 @@ def test_unexpected_failure_reports_only_type_and_place(homes, monkeypatch, capl
     assert homes.tick("One") == State.RETRY
     assert "holds: TypeError" in caplog.text and "do not log" not in caplog.text
     assert homes.relay.calls["pull"] == 3
+
+
+def test_ten_loud_friends_do_not_hold_up_the_letter_of_a_quiet_one(homes, monkeypatch):
+    """Theirs lie at avibe.bot before it, more than can be opened in many minutes. None of them costs an opening."""
+    from core import mail_peer
+
+    homes.start()
+    sent = homes.send()
+    assert sent.outcome == Outcome.ACCEPTED
+    quiet, = homes.relay.rows.values()
+    homes.relay.rows.clear()
+    now, loud = homes.relay.now, [f"Loud{n}" for n in range(10)]
+    for name in loud:
+        for _ in range(30):
+            key = uid()
+            homes.relay.rows[key] = SimpleNamespace(**{**vars(quiet), "sender": name, "account": name, "row": dict(
+                quiet.row, id=key, letter_id=uid(), sender=dict(instance_id=name, key_id=quiet.row["sender"]["key_id"]))})
+    homes.relay.rows[quiet.row["id"]] = quiet
+    with homes.use("Two").engine.begin() as conn:
+        conn.execute(models.mail_decisions.insert(), [dict(
+            backend_origin="https://backend.test", local_instance_id="Two", recipient_key_id="k", kind=1, sender_id=name, letter_id=uid(),
+            sender_key_id="k", action="refused", charged_at=now.isoformat()) for name in loud for _ in range(mail_peer.THEN_DAILY)])
+        conn.execute(models.mail_open_limits.insert(), [dict(
+            backend_origin="https://backend.test", local_instance_id="Two", kind="day", entry_id=uid(), expires_at=(now + timedelta(days=1)).isoformat())
+            for _ in range(10 * mail_peer.THEN_DAILY)])
+    monkeypatch.setattr(mail_peer, "WHOLE_DAILY", 10 * mail_peer.THEN_DAILY)
+    opened = homes.pipes.calls["open"]
+    for _ in range(301 // homes.relay.pull_cap + 1):  # One page after the other, without a pause: no minute goes by.
+        assert homes.tick("Two") == State.READY
+    assert [letter.body for letter in homes.received()] == ["private message"] and homes.pipes.calls["open"] == opened + 1
+    assert len(homes.relay.rows) == 300  # They wait. Nothing is refused, nothing is lost.
+
+
+def test_a_letter_that_only_lacks_its_answer_waits_for_no_limit(homes, monkeypatch):
+    """Stored, and then the answer to avibe.bot was lost. The day of its writer may be full by now: it is no new letter."""
+    from core import mail_peer
+
+    homes.start()
+    sent = homes.send()
+    homes.relay.override["ack"] = (503, {"error": "unavailable"})
+    homes.tick("Two")
+    assert len(homes.received()) == 1 and homes.relay.rows
+    del homes.relay.override["ack"]
+    monkeypatch.setattr(mail_peer, "PEER_HOURLY", 1)
+    homes.relay.advance(130)
+    assert homes.tick("Two", restart=True) == State.READY
+    assert not homes.relay.rows and homes.tick("One") == State.READY and homes.outcome("One", sent.letter_id) == "taken"
+    assert len(homes.received()) == 1
