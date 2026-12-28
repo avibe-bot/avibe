@@ -110,12 +110,18 @@ def _send_ordinary(exchange, store, config, sid, address, answer, args, *, queue
         if answer and reply["code"] == "not_found":
             reply["code"] = "wrong_answer"
         return {**reply, "address": address, **(dict(number=answer) if answer else {})}
-    until = _monotonic() + _ORDINARY_WAIT
-    while True:
-        with store._connection(history=True) as conn:
-            number, state, reason, attempted, bot = conn.execute(mail_sending.standing(uid)).one()
-        if state != "waiting" or _monotonic() >= until or exchange.stop.wait(.25):
-            break
+    # Two at a time wait, as for a friend's receipt: the letters between Avibes go through the same few workers.
+    slot = exchange._receipt_waits.acquire(blocking=False)
+    until = _monotonic() + (_ORDINARY_WAIT if slot else 0)
+    try:
+        while True:
+            with store._connection(history=True) as conn:
+                number, state, reason, attempted, bot = conn.execute(mail_sending.standing(uid)).one()
+            if state != "waiting" or _monotonic() >= until or exchange.stop.wait(.25):
+                break
+    finally:
+        if slot:
+            exchange._receipt_waits.release()
     fields = dict(address=address, number=number, ordinary=True)
     if state == "failed":
         store.acknowledge_failure(bot, sid, uid)  # He reads it right here.

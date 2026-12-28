@@ -99,6 +99,18 @@ def test_the_command_waits_a_moment_and_tells_what_became_of_it(out, monkeypatch
     assert FAILED not in _notices(out.homes)  # He has read it right there.
 
 
+def test_no_more_than_two_commands_wait_so_that_letters_still_go(out, monkeypatch):
+    monkeypatch.setattr(handler, "_ORDINARY_WAIT", 60)
+    service = out.homes.use("Two")
+    monkeypatch.setattr(service.stop, "wait", lambda seconds: pytest.fail("It waits"))
+    assert service._receipt_waits.acquire(blocking=False) and service._receipt_waits.acquire(blocking=False)
+    assert out.send(go=False)[1].startswith("Kept as")
+    service._receipt_waits.release(), service._receipt_waits.release()
+    monkeypatch.setattr(service.stop, "wait", lambda seconds: out.run() and False)
+    assert out.send(go=False)[1].startswith("Sent as")
+    assert service._receipt_waits.acquire(blocking=False) and service._receipt_waits.acquire(blocking=False)  # Given back.
+
+
 def _notices(homes):  # noqa: F811
     with homes.use("Two").engine.connect() as conn:
         return {row.record_type for row in conn.execute(models.runtime_records.select())}
