@@ -103,7 +103,7 @@ def find(conn, scope: dict, letter, who: str, bot: str, known: bool, now: dateti
         return None
     # `who` is the person whatever the tag, and has the index. The matter is with this very address.
     recent = select(c.subject, c.thread_id, c.message_id, c.route, c.from_addr, c.to_addr).where(c.peer_instance_id == who, c.date > (now - _FOR).isoformat(), _here(scope, bot), c.quiet.is_(None))
-    for row in conn.execute(recent.order_by(c.date.desc(), c.id.desc()).limit(200)):
+    for row in conn.execute(recent.order_by(c.date.desc(), c.id.desc()).limit(200)).all():
         if _other(row) == address and matter(row.subject) == subject:
             return (row.thread_id, row.message_id) if _joins(conn, scope, bot, row.thread_id, address, letter.proof, known) else None
     return None
