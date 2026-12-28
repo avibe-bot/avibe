@@ -116,3 +116,24 @@ Validation of the review corrections:
   passes. Each reviewed defect fails for its intended reason.
 - Ruff 0.4.9 on all changed Python files, `check_sqlite_results.py` on the
   changed core module, and `git diff --check` passed.
+
+Windows path comparisons also normalize ordinary, extended-length (`\\?\`)
+and device-prefixed (`\\.\`) drive/UNC spellings on both candidates and roots.
+Case and separator normalization applies to protected homes, Vault, state/media
+exceptions and credential components. Other device namespaces are refused
+because they have no safe lexical filesystem equivalent. Stat and upload keep
+the original path and its filesystem traversal semantics.
+
+The owning-boundary regression is
+`test_windows_attachment_policy_compares_equivalent_namespaces`: it uses
+`ntpath` and `PureWindowsPath` behind module-local OS facades on Linux. Previous
+coverage used only host-native POSIX spellings, missing Windows namespace
+aliases. The test checks both protection and allowed media/ordinary files for
+drive and UNC paths, with prefixes on either side, mixed separators and case,
+and non-filesystem device namespaces.
+
+The Windows correction passed the same 15-file isolated validation set (601
+tests). All 18 new cases fail against `e795a9d0d` for the intended namespace or
+device-path reason. Changed-file Ruff 0.4.9, the core SQLite result check and
+the whitespace check passed. Native Windows host execution remains outside
+this Linux validation.

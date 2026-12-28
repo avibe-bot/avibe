@@ -13,7 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import stat
 import sys
@@ -68,6 +68,14 @@ class AdmittedFile:
 
 
 def _fold(value: str) -> str:
+    if sys.platform == "win32":
+        value = os.path.normpath(value)
+        if value.startswith(("\\\\?\\", "\\\\.\\")):
+            tail = value[4:]
+            if tail[:4].casefold() == "unc\\":
+                value = "\\\\" + tail[4:]
+            elif re.match(r"^[a-zA-Z]:\\", tail):
+                value = tail
     return value.casefold() if sys.platform in ("darwin", "win32") else value
 
 
@@ -101,13 +109,17 @@ def _inside(path: str, roots: list[str]) -> bool:
 def protected_reason(path: str) -> str | None:
     """Why an absolute path must never be sent, from its name alone (no access)."""
     folded = _fold(os.path.normpath(path))
+    # Drive/UNC aliases compare like their ordinary spelling on both sides.
+    # Other device namespaces have no safe lexical filesystem equivalent.
+    if sys.platform == "win32" and folded.startswith(("\\\\?\\", "\\\\.\\")):
+        return "protected_path"
     # Resolve the protected state root, never the media exception itself: a
     # replaced media directory must not whitelist its protected symlink target.
     states = _roots(("state",))
     media = [os.path.normpath(os.path.join(root, name)) for root in states for name in _MEDIA_DIRS]
     if _inside(folded, _protected_roots()) or (_inside(folded, states) and not _inside(folded, media)):
         return "protected_path"
-    parts = Path(folded).parts
+    parts = (PureWindowsPath(folded) if sys.platform == "win32" else Path(folded)).parts
     if any(part.casefold() in _SECRET_DIRS for part in parts[:-1]):
         return "protected_path"
     name = parts[-1].casefold() if parts else ""

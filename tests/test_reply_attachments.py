@@ -6,6 +6,8 @@ refused file is never opened.
 """
 
 import os
+import ntpath
+from pathlib import PureWindowsPath
 from types import SimpleNamespace
 
 import pytest
@@ -221,3 +223,48 @@ def test_saved_upload_limit_survives_the_startup_controller_projection(home, con
     runtime = controller_config(V2Config.load())
     slack = object.__new__(SlackBot)
     assert upload_limit(slack, None, runtime) == expected
+
+
+@pytest.mark.parametrize("root", [r"C:\Users\Alice\.avibe", r"\\server\share\Alice\.avibe"])
+@pytest.mark.parametrize("home_style,candidate_style", [
+    ("plain", "extended"), ("extended", "plain"), ("plain", "device"),
+    ("device", "plain"), ("extended", "mixed"), ("plain", "mixed"),
+    ("plain", "extended-mixed"), ("plain", "device-mixed"), ("plain", "plain"),
+])
+def test_windows_attachment_policy_compares_equivalent_namespaces(monkeypatch, root, home_style, candidate_style):
+    """Namespace aliases must preserve protection and the media exceptions on both checks."""
+    from core import avault_verification, reply_attachments as attachments
+
+    def spelling(value, style):
+        if style.endswith("-mixed"):
+            return spelling(value, style.removesuffix("-mixed")).swapcase().replace("\\", "/")
+        if style in {"extended", "device"}:
+            prefix = "\\\\?\\" if style == "extended" else "\\\\.\\"
+            return prefix + ("UNC\\" + value[2:] if value.startswith("\\\\") else value)
+        if style == "mixed":
+            return value.swapcase().replace("\\", "/")
+        return value
+
+    # Substitute only this module's OS facade, never the test runner's host OS.
+    monkeypatch.setattr(attachments, "os", SimpleNamespace(path=ntpath, sep="\\", environ={
+        "AVAULT_HOME": spelling(ntpath.join(root, "vault-store"), home_style),
+    }))
+    monkeypatch.setattr(attachments, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(attachments, "Path", PureWindowsPath)
+    monkeypatch.setattr(avault_verification, "os", SimpleNamespace(name="nt", path=ntpath))
+    monkeypatch.setattr(attachments, "paths", SimpleNamespace(**{
+        name: lambda: spelling(root, home_style)
+        for name in ("get_vibe_remote_dir", "_default_avibe_dir", "_legacy_vibe_remote_dir")
+    }))
+    for relative, reason in [
+        (r"config\config.json", "protected_path"), (r"state\settings.json", "protected_path"),
+        (r"vault-store\records.bin", "protected_path"), (r"work\.ssh\config", "protected_path"),
+        (r"work\.gnupg\pubring.kbx", "protected_path"), (r"work\.env", "secret_file"),
+        (r"work\server.pem", "secret_file"), (r"state\media\generated-images\chart.png", None),
+        (r"state\agent_core\media\chart.png", None), (r"attachments\report.pdf", None),
+        (r"config-backup\report.pdf", None),
+    ]:
+        candidate = spelling(ntpath.join(root, relative), candidate_style)
+        assert attachments.protected_reason(candidate) == reason, candidate
+    for device in (r"\\?\GLOBALROOT\Device\HarddiskVolume1\private.txt", r"\\.\PhysicalDrive0", r"\\?\Volume{123}\private.txt"):
+        assert attachments.protected_reason(device) == "protected_path"
