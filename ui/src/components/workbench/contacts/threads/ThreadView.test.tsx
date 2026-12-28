@@ -2,7 +2,7 @@
 // One thread, open. What it must hold: a sentence above the letters is true in every state, a long thread is
 // one screen, the answer to a tap stands where the finger is, nobody proved a name gets nothing of that name, and a
 // letter of ours that waits offers each thing once and hands his answer over as he left it.
-import { cleanup, fireEvent, render } from '@testing-library/react';
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import i18n from '@/i18n';
@@ -67,16 +67,26 @@ describe('a mail thread, open', () => {
     expect(onUnfold).toHaveBeenCalledTimes(1);
   });
 
-  it('answers the tap that adds the person in the place of the button, when the thread is no stranger\'s any more', () => {
+  it('answers the tap that adds the person in the place of the button, when the thread is no stranger\'s any more', async () => {
     const onAddPerson = vi.fn();
     const thread = strange([letter(false, zhou)]);
     const shown = render(view(thread, { onAddPerson }));
     fireEvent.click(document.querySelector<HTMLElement>('[data-thread-act="add"]')!);
     expect(onAddPerson).toHaveBeenCalledWith('zhouqi@night.example');
     shown.rerender(view({ ...thread, box: 'all', reason: null, deleteOn: null }, { onAddPerson }));
-    expect(document.querySelector('[data-thread-added]')?.textContent).toBe('已在通讯录');
+    await waitFor(() => expect(document.querySelector('[data-thread-added]')?.textContent).toBe('已在通讯录'));
     expect(document.querySelector('[data-thread-act]')).toBeNull();
     expect(status()).toBe('');
+  });
+
+  it('says that somebody stands in Contacts only when he does: a dialog opened, or the address was refused', async () => {
+    const onAddPerson = vi.fn().mockResolvedValue(false);
+    const thread = strange([letter(false, zhou)]);
+    render(view(thread, { onAddPerson }));
+    fireEvent.click(document.querySelector<HTMLElement>('[data-thread-act="add"]')!);
+    await Promise.resolve();
+    expect(document.querySelector('[data-thread-added]')).toBeNull();
+    expect(document.querySelector('[data-thread-act="add"]')).toBeTruthy();
   });
 
   it('does not offer the letters of a name on a letter nobody proved, and says that it is not proven', () => {
