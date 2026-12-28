@@ -1295,7 +1295,10 @@ def stage_partner_turn_and_waiting_message(
         )
         prior_results = int(
             conn.execute(
-                "SELECT count(*) FROM messages WHERE session_id = 'ses_main' AND type = 'result'"
+                "SELECT count(*) FROM messages WHERE session_id = 'ses_main' "
+                "AND context_seq IS NOT NULL AND author = 'agent' "
+                "AND (coalesce(content_text, '') LIKE 'ROW6_ANSWER:%' "
+                "OR coalesce(json_extract(content_json, '$.model.message.content[0].text'), '') LIKE 'ROW6_ANSWER:%')"
             ).fetchone()[0]
         )
 
@@ -1417,8 +1420,13 @@ def verify_partner_workload_completed_once(
             "FROM session_turns WHERE session_id = 'ses_main' ORDER BY created_at, id"
         ).fetchall()
         results = conn.execute(
-            "SELECT id, json_extract(metadata_json, '$.turn_id') AS turn_id, content_text "
-            "FROM messages WHERE session_id = 'ses_main' AND type = 'result' ORDER BY context_seq, id"
+            "SELECT id, type, json_extract(metadata_json, '$.turn_id') AS turn_id, "
+            "coalesce(nullif(trim(content_text), ''), trim(json_extract(content_json, '$.model.message.content[0].text'))) AS answer_text "
+            "FROM messages WHERE session_id = 'ses_main' "
+            "AND context_seq IS NOT NULL AND author = 'agent' "
+            "AND (coalesce(content_text, '') LIKE 'ROW6_ANSWER:%' "
+            "OR coalesce(json_extract(content_json, '$.model.message.content[0].text'), '') LIKE 'ROW6_ANSWER:%') "
+            "ORDER BY context_seq, id"
         ).fetchall()
 
     exp_turns = workload.prior_turn_count + 2
@@ -1445,12 +1453,12 @@ def verify_partner_workload_completed_once(
     res_queued = results[-1]
     if (
         res_turn["turn_id"] != workload.turn_id
-        or (res_turn["content_text"] or "").strip() != workload.turn_plan.answer
+        or (res_turn["answer_text"] or "").strip() != workload.turn_plan.answer
     ):
         raise Row6Error(f"{lbl}:resumed_result_mismatch:{dict(res_turn)}")
     if (
         res_queued["turn_id"] != queued_turn["id"]
-        or (res_queued["content_text"] or "").strip() != workload.queued_plan.answer
+        or (res_queued["answer_text"] or "").strip() != workload.queued_plan.answer
     ):
         raise Row6Error(f"{lbl}:queued_result_mismatch:{dict(res_queued)}")
     if workload.turn_plan.hits != 2:
@@ -1980,10 +1988,14 @@ def main() -> int:
         # Final end-to-end history check across all 4 stations on ses_main.
         with ro_sqlite(avibe_home) as conn:
             all_res = [
-                (r["content_text"] or "").strip()
+                (r["answer_text"] or "").strip()
                 for r in conn.execute(
-                    "SELECT content_text FROM messages WHERE session_id = 'ses_main' "
-                    "AND type = 'result' ORDER BY context_seq, id"
+                    "SELECT coalesce(nullif(trim(content_text), ''), trim(json_extract(content_json, '$.model.message.content[0].text'))) AS answer_text "
+                    "FROM messages WHERE session_id = 'ses_main' "
+                    "AND context_seq IS NOT NULL AND author = 'agent' "
+                    "AND (coalesce(content_text, '') LIKE 'ROW6_ANSWER:%' "
+                    "OR coalesce(json_extract(content_json, '$.model.message.content[0].text'), '') LIKE 'ROW6_ANSWER:%') "
+                    "ORDER BY context_seq, id"
                 ).fetchall()
             ]
         expected_answers = [
