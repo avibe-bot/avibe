@@ -1,7 +1,7 @@
 import type { CDPSession, Page } from '@playwright/test';
 
 import { expect, test } from '../support/browserTest';
-import { NARROW, open, serveProduct } from './support';
+import { DESKTOP, NARROW, open, serveProduct } from './support';
 
 // Phone topic-row swipe (ui/design: topics/swipe/*), one button on each side:
 // - Pull a partner topic right -> stays open showing 「End」; tap End -> row leaves with 「Topic ended」 + 「Undo」;
@@ -24,7 +24,27 @@ interface SwipeFixture {
   server: { leaveMs: number };
 }
 
-async function mountTopicSwipeFixture(page: Page): Promise<SwipeFixture> {
+interface MountFixtureOptions {
+  viewport?: typeof NARROW | typeof DESKTOP;
+  path?: string;
+  fillCount?: number;
+  projectCount?: number;
+  archivedBase?: number;
+  emitArchivedSse?: boolean;
+}
+
+async function mountTopicSwipeFixture(
+  page: Page,
+  options: MountFixtureOptions = {},
+): Promise<SwipeFixture> {
+  const {
+    viewport = NARROW,
+    path = '/projects',
+    fillCount = 16,
+    projectCount = 12,
+    archivedBase = 0,
+    emitArchivedSse = false,
+  } = options;
   // Keep the page's EventSource open (as a real server does) so Undo's `restored` event
   // arrives immediately instead of hitting reconnect backoff after a closed mock stream.
   await page.addInitScript(() => {
@@ -101,7 +121,7 @@ async function mountTopicSwipeFixture(page: Page): Promise<SwipeFixture> {
   const allRows = [
     makeRow('top_end_1', 'Friday release check', { visibility: 'topic', partner: 'main', minutesAgo: 1 }),
     makeRow('top_chat_1', 'Fix swipe gesture', { visibility: 'foreground', projectId: null, minutesAgo: 2 }),
-    ...Array.from({ length: 16 }, (_, idx) =>
+    ...Array.from({ length: fillCount }, (_, idx) =>
       makeRow(`top_fill_${idx}`, `Follow-up topic ${idx + 1}`, {
         visibility: 'topic',
         partner: 'main',
@@ -144,7 +164,7 @@ async function mountTopicSwipeFixture(page: Page): Promise<SwipeFixture> {
           total: visible.length,
           unread: 0,
         },
-        projects: Array.from({ length: 12 }, (_, idx) => ({
+        projects: Array.from({ length: projectCount }, (_, idx) => ({
           id: `proj-${idx + 1}`,
           scope_id: `avibe::project::proj-${idx + 1}`,
           display_name: `project-${idx + 1}`,
@@ -212,6 +232,12 @@ async function mountTopicSwipeFixture(page: Page): Promise<SwipeFixture> {
     );
   });
 
+  await page.route('**/api/archived-chats**', (route) =>
+    route.fulfill({
+      json: { total: archivedBase + archived.size, rows: [], next: null },
+    }),
+  );
+
   const server = { leaveMs: 0 };
   await page.route('**/api/sessions/*', async (route) => {
     if (route.request().method() === 'DELETE') {
@@ -220,14 +246,31 @@ async function mountTopicSwipeFixture(page: Page): Promise<SwipeFixture> {
       await new Promise((resolve) => setTimeout(resolve, server.leaveMs));
       archived.add(id);
       const row = byId.get(id)!;
-      return route.fulfill({ json: { ...row, status: 'archived' } });
+      await route.fulfill({ json: { ...row, status: 'archived' } });
+      if (emitArchivedSse) {
+        await page.evaluate(
+          (payload) => {
+            (window as unknown as { __emitSse?: (type: string, data: object) => void }).__emitSse?.(
+              'session.activity',
+              payload,
+            );
+          },
+          {
+            session_id: id,
+            scope_id: row.scope_id,
+            project_id: row.project_id,
+            event: 'archived',
+          },
+        );
+      }
+      return;
     }
     return route.fallback();
   });
 
-  await page.setViewportSize(NARROW);
-  await open(page, '/projects', { lang: 'en', theme: 'light' });
-  await expect(page.locator('a[data-topic="top_end_1"]')).toBeVisible();
+  await page.setViewportSize(viewport);
+  await open(page, path, { lang: 'en', theme: 'light' });
+  await expect(page.locator('[data-topic="top_end_1"]')).toBeVisible();
   return { denied, archiveCalls, restoreCalls, markCalls, server };
 }
 
@@ -529,3 +572,96 @@ test('a topic ended from its open row never opens again on its way out, whenever
   expect(copiesSeen).toBeGreaterThanOrEqual(5);
   expect(archiveCalls).toHaveLength(6);
 });
+
+for (const surface of ['desktop', 'phone'] as const) {
+  test(`ArchivedChatsRow glides with the list and never overlaps its neighbour when a topic ends (${surface})`, async ({
+    page,
+    browserName,
+  }) => {
+    const isDesktop = surface === 'desktop';
+    const { denied, archiveCalls } = await mountTopicSwipeFixture(page, {
+      viewport: isDesktop ? DESKTOP : NARROW,
+      path: isDesktop ? '/inbox' : '/projects',
+      fillCount: 1,
+      projectCount: 1,
+      archivedBase: 0,
+      emitArchivedSse: true,
+    });
+    const cdp = browserName === 'chromium' ? await page.context().newCDPSession(page) : null;
+
+    const triggerEndAndMeasureOverlap = async (rowId: string) => {
+      const rowSelector = isDesktop ? `[data-topic="${rowId}"] > button` : `a[data-topic="${rowId}"]`;
+      const target = page.locator(rowSelector);
+      await expect(target).toBeVisible();
+      if (cdp && !isDesktop) {
+        const box = (await target.boundingBox())!;
+        await cdpDrag(cdp, page, { x: Math.round(box.x + 60), y: Math.round(box.y + box.height / 2) }, 96, 0);
+      } else {
+        await pointerTouchDrag(page, rowSelector, 96, 0);
+      }
+      await expect.poll(() => settledTx(page, rowId)).toBeGreaterThanOrEqual(76);
+
+      // Read every frame from the tap on (and whenever FlipList mounts a ghost or ArchivedChatsRow mounts,
+      // so even slow headless WebKit frames catch transient overlap).
+      const result = await page.evaluate(async (id) => {
+        const samples: { t: number; lastBottom: number; archivedTop: number; overlap: number; cause: string }[] = [];
+        const sample = (cause: string) => {
+          const last = document.querySelector<HTMLElement>('[data-flip-id="project:proj-1"]');
+          const archived = document.querySelector<HTMLElement>('[data-archived-entry]');
+          if (!last || !archived) return;
+          const lastBottom = last.getBoundingClientRect().bottom;
+          const archivedTop = archived.getBoundingClientRect().top;
+          samples.push({
+            t: Math.round(performance.now() - started),
+            lastBottom: Math.round(lastBottom * 10) / 10,
+            archivedTop: Math.round(archivedTop * 10) / 10,
+            overlap: Math.round((lastBottom - archivedTop) * 10) / 10,
+            cause,
+          });
+        };
+        const started = performance.now();
+        let ghostsSeen = 0;
+        const observer = new MutationObserver((records) => {
+          for (const node of records.flatMap((record) => [...record.addedNodes])) {
+            if (node instanceof HTMLElement && node.hasAttribute('data-flip-ghost')) ghostsSeen += 1;
+          }
+          sample('mutation');
+        });
+        observer.observe(document.body, { childList: true, subtree: true });
+
+        document.querySelector<HTMLElement>(`[data-flip-id="${id}"] [data-topic-swipe-action="end"]`)!.click();
+        let gone = 0;
+        while (performance.now() - started < 3_000 && (gone === 0 || performance.now() - gone < 800)) {
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+          if (!document.querySelector(`[data-flip-id="${id}"]`) && gone === 0) gone = performance.now();
+          sample('raf');
+        }
+        observer.disconnect();
+        return { samples, ghostsSeen };
+      }, rowId);
+
+      await expect(page.locator(`[data-flip-id="${rowId}"]`)).toHaveCount(0);
+      await expect(page.locator('[data-flip-ghost]')).toHaveCount(0);
+      return result;
+    };
+
+    // 1. First ended topic (count 0 -> 1): ArchivedChatsRow appears for the first time while proj-1 glides up.
+    await expect(page.locator('[data-archived-entry]')).toHaveCount(0);
+    const first = await triggerEndAndMeasureOverlap('top_end_1');
+    await expect(page.locator('[data-archived-entry]')).toBeVisible();
+    expect(first.samples.length).toBeGreaterThan(0);
+    for (const frame of first.samples) {
+      expect(frame.overlap, `${surface} 0->1 overlap at ${frame.t}ms (${frame.cause}): ${JSON.stringify(frame)}`).toBeLessThanOrEqual(2);
+    }
+
+    // 2. Second ended topic (count 1 -> 2): ArchivedChatsRow is already visible and glides in lockstep with proj-1.
+    await page.waitForTimeout(1100);
+    const second = await triggerEndAndMeasureOverlap('top_fill_0');
+    expect(second.samples.length).toBeGreaterThan(0);
+    for (const frame of second.samples) {
+      expect(frame.overlap, `${surface} 1->2 overlap at ${frame.t}ms (${frame.cause}): ${JSON.stringify(frame)}`).toBeLessThanOrEqual(2);
+    }
+    expect(archiveCalls).toEqual(['top_end_1', 'top_fill_0']);
+    expect(denied).toEqual([]);
+  });
+}

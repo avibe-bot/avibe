@@ -55,7 +55,7 @@ import { TopicRowLeaveHost } from './TopicRowLeaveHost';
 import { TopicRowMenu } from './TopicRowMenu';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
-import { topicsTreeMotion } from './topicsTreeMotion';
+import { ARCHIVED_FLIP_ID, topicsTreeMotion } from './topicsTreeMotion';
 import { useMarkTopic, type TopicMark } from './useMarkTopic';
 import { useTopicPaging } from './useTopicPaging';
 
@@ -732,21 +732,22 @@ export function SidebarTopics({
                   }}
                 </SortableProjectList>
               )}
+              {(showProjectsError || showRootError) && (
+                <button
+                  type="button"
+                  onClick={() => topicList.reload(null)}
+                  className="flex items-center gap-1.5 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-left text-[11px] text-destructive-ink transition hover:bg-destructive/[0.1]"
+                >
+                  <RotateCw className="size-3 shrink-0" />
+                  {showProjectsError ? t('workbench.projectsLoadError') : t('projects.loadFailed')}
+                </button>
+              )}
+
+              <ArchivedChatsRow variant="sidebar" flipId={ARCHIVED_FLIP_ID} />
             </FlipList>
           )}
 
-          {hasVisibleList && (showProjectsError || showRootError) && (
-            <button
-              type="button"
-              onClick={() => topicList.reload(null)}
-              className="flex items-center gap-1.5 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-left text-[11px] text-destructive-ink transition hover:bg-destructive/[0.1]"
-            >
-              <RotateCw className="size-3 shrink-0" />
-              {showProjectsError ? t('workbench.projectsLoadError') : t('projects.loadFailed')}
-            </button>
-          )}
-
-          <ArchivedChatsRow variant="sidebar" />
+          {!hasVisibleList && <ArchivedChatsRow variant="sidebar" />}
         </div>
 
         <NewTopicPicker ref={pickerRef} presentation="popover" onOpenChange={setNewTopicPlace} />

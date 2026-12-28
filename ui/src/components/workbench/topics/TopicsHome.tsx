@@ -47,7 +47,7 @@ import { TopicRowsSkeleton } from './TopicRowsSkeleton';
 import { TopicRowMenu } from './TopicRowMenu';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
-import { topicsTreeMotion } from './topicsTreeMotion';
+import { ARCHIVED_FLIP_ID, topicsTreeMotion } from './topicsTreeMotion';
 import { useMarkTopic } from './useMarkTopic';
 import { useTopicPaging } from './useTopicPaging';
 
@@ -389,21 +389,22 @@ export function TopicsHome({
                 }}
               </SortableProjectList>
             )}
+            {(showProjectsError || showRootError) && (
+              <button
+                type="button"
+                onClick={() => topicList.reload(null)}
+                className="mt-1 flex items-center justify-center gap-2 rounded-xl border border-edge bg-surface px-4 py-4 text-[13px] text-muted shadow-elevation-0 transition hover:text-foreground"
+              >
+                <RotateCw className="size-3.5" />
+                {t('projects.loadFailed')}
+              </button>
+            )}
+
+            <ArchivedChatsRow variant="phone" flipId={ARCHIVED_FLIP_ID} onOpen={captureListForReturn} />
           </FlipList>
         )}
 
-        {hasVisibleList && (showProjectsError || showRootError) && (
-          <button
-            type="button"
-            onClick={() => topicList.reload(null)}
-            className="flex items-center justify-center gap-2 rounded-xl border border-edge bg-surface px-4 py-4 text-[13px] text-muted shadow-elevation-0 transition hover:text-foreground"
-          >
-            <RotateCw className="size-3.5" />
-            {t('projects.loadFailed')}
-          </button>
-        )}
-
-        <ArchivedChatsRow variant="phone" onOpen={captureListForReturn} />
+        {!hasVisibleList && <ArchivedChatsRow variant="phone" onOpen={captureListForReturn} />}
 
         <NewTopicPicker ref={pickerRef} presentation="sheet" onLeave={captureListForReturn} />
 
