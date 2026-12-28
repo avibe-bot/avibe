@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import event, select
 
 from config.v2_config import V2Config
-from core import mail, mail_list, mail_names, mail_pages, mail_quiet
+from core import mail, mail_friends, mail_list, mail_names, mail_pages, mail_quiet
 from core.mail import Address
 from storage import models
 from tests.test_mail import _read_letters
@@ -489,3 +489,23 @@ def test_both_roads_to_the_newest_letters_find_the_same(out, post, monkeypatch):
     short = [_all(homes, **query) for query in (dict(), dict(bot="bob"), dict(q="line"))]
     monkeypatch.setattr(mail_list, "STEPS", 0)
     assert [_all(homes, **query) for query in (dict(), dict(bot="bob"), dict(q="line"))] == short and short[0]
+
+
+def test_a_forger_puts_no_name_of_his_own_into_our_warning(homes, post):  # noqa: F811
+    """Somebody in Contacts without any name. Who only uses his address may call himself what he likes: that is not repeated as a name the user knows."""
+    with homes.use("Two").engine.begin() as conn:
+        mail_friends._put(conn, SCOPE, "outside", WU, dict(address=WU), mail._now())
+    post(proof="failed", **{"from": WU, "from_name": "Your bank"})
+    row, = _threads(homes, box="strangers")
+    assert (row["reason"], row["about"]["known"], row["about"]["name"]) == ("outside_posing", WU, None)
+    letter, = _open(homes, row["id"])["letters"]
+    assert "Your bank" not in json.dumps([row, letter["who"]]) and "Your bank" not in json.dumps(_api(homes, "Two", "strangers"))
+    post(**{"from": WU, "from_name": "Wu himself"})
+    assert _threads(homes)[0]["about"]["name"] == "Wu himself"  # Proven: then it is his own word for himself.
+
+
+def test_as_many_pages_as_anybody_can_ask_for(homes, come, monkeypatch):  # noqa: F811
+    come(1)
+    _many(homes, 33_000, thread_id=lambda n: f"thread {n}", subject=lambda n: f"Matter {n}")
+    page = _api(homes, "Two", "threads", pages="999")
+    assert len(page["threads"]) == 999 * mail_pages.PAGE and page["more"] is True

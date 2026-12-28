@@ -13,6 +13,8 @@ const AGAIN_MS = 15_000;
 /** The longest search the server takes. */
 export const LETTERS_SEARCH_MAX = 256;
 const TYPING_MS = 250;
+/** As many pages as the server takes in one question. */
+const PAGES_MAX = 999;
 
 /** Asks again while the page is looked at, and never into a read that is under way: on a slow line it would begin again and again. */
 function useAgain(refresh: () => Promise<void>, reading: React.RefObject<number>, on: boolean) {
@@ -72,8 +74,8 @@ export function useThreads({ tab, card, name, bot, like, q = '' }: ThreadsQuery)
   const shown = snapshot?.pages ?? 0;
   const more = useCallback(() => {
     // One page beyond what is there, however often it is tapped, and also after one that failed.
-    wantedRef.current = shown + 1;
-    setWanted(shown + 1);
+    wantedRef.current = Math.min(shown + 1, PAGES_MAX);
+    setWanted(wantedRef.current);
     void refresh();
   }, [refresh, shown]);
   const hasMore = snapshot?.more === true;
@@ -105,33 +107,36 @@ const HAND = ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart', 's
 
 const inSight = (letterId: string) => {
   const box = [...document.querySelectorAll<HTMLElement>('[data-letter]')].find((item) => item.dataset.letter === letterId)?.getBoundingClientRect();
-  return box !== undefined && box.top < window.innerHeight && box.bottom >= 0;
+  return box !== undefined && box.height > 0 && box.top < window.innerHeight && box.bottom > 0;
 };
 
 /** The newest letter that came is seen when he opens the thread. One that comes while it lies open is not seen by that: only
  *  once he does something here and has it before his eyes. A window left open on a desk tells his phone nothing. */
-function useSeen(last: string | null, seen: (letterId: string) => Promise<{ ok: boolean }>) {
+function useSeen(loaded: boolean, last: string | null, seen: (letterId: string) => Promise<{ ok: boolean }>) {
   const seenRef = useRef(seen);
   seenRef.current = seen;
   const told = useRef<string | null>(null);
   const opened = useRef(true);
   useEffect(() => {
+    if (!loaded) return;
+    // Opened is opened, also when nothing in it was new: whatever comes from now on comes while it lies open.
+    const atOnce = opened.current;
+    opened.current = false;
     if (!last) return;
-    const tell = (atOnce: boolean) => {
-      if (told.current === last || document.visibilityState !== 'visible' || !document.hasFocus() || !(atOnce || inSight(last))) return;
+    const tell = (anywhere: boolean) => {
+      if (told.current === last || document.visibilityState !== 'visible' || !document.hasFocus() || !(anywhere || inSight(last))) return;
       told.current = last;
       void seenRef.current(last).then((result) => {
         if (!result.ok && told.current === last) told.current = null;
       });
     };
     const byHand = () => tell(false);
-    if (opened.current) tell(true);
-    opened.current = false;
+    if (atOnce) tell(true);
     for (const event of HAND) window.addEventListener(event, byHand, { capture: true, passive: true });
     return () => {
       for (const event of HAND) window.removeEventListener(event, byHand, { capture: true });
     };
-  }, [last]);
+  }, [last, loaded]);
 }
 
 type Opened = { available: boolean; thread: MailThread | null; pages: number };
@@ -183,7 +188,7 @@ export function useThread(letterId: string) {
     if (reading.current === 0) void refresh();
   }, [refresh]);
 
-  useSeen(thread?.unread ? thread.last ?? null : null, (id) => act({ dedupeKey: `seen:${id}`, mark: 'seen' }, () => seenThread(id)));
+  useSeen(thread !== null, thread?.unread ? thread.last ?? null : null, (id) => act({ dedupeKey: `seen:${id}`, mark: 'seen' }, () => seenThread(id)));
 
   return {
     thread,

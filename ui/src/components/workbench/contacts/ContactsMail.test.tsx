@@ -125,10 +125,12 @@ beforeEach(async () => {
   Object.assign(state, { pages: {}, asked: [], strangers: true, blocked: [], threads: {}, seen: [] });
   desktop.is = false;
   vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  sight = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue({ top: 10, bottom: 90, height: 80 } as DOMRect);
   apiFetchMock.mockImplementation(async (path, init) => serve(path, init));
   await i18n.changeLanguage('zh');
 });
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.clearAllMocks(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.clearAllMocks(); vi.restoreAllMocks(); });
+let sight: ReturnType<typeof vi.spyOn<Element, 'getBoundingClientRect'>>;
 
 describe('「邮件」 in 通讯录', () => {
   it('is reached by one door, and every kind of letter opens where it belongs', async () => {
@@ -181,6 +183,28 @@ describe('「邮件」 in 通讯录', () => {
     focus.mockReturnValue(true);
     fireEvent.pointerMove(window);
     await waitFor(() => expect(state.seen).toEqual(['a', 'b']));
+  });
+
+  it('does not take the first new letter for seen in a thread that had nothing new when he opened it', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const letter = (id: string) => ({ ...row(id).newest, who: LETTER, text: `whole text of ${id}`, files: [], later: [], missing: [], more_missing: 0, cut: false });
+    const thread = (unread: boolean, last: string, ...ids: string[]) => ({ ...row('a', { unread }), letters: ids.map(letter), earlier: null, last, blockable: false });
+    state.pages['box=all'] = { threads: [row('a')], more: false };
+    state.threads.a = thread(false, 'a', 'a');
+    open('/contacts?view=mail&open=a');
+    await screen.findByText('whole text of a');
+    state.threads.a = thread(true, 'b', 'a', 'b');
+    await vi.advanceTimersByTimeAsync(15_000);
+    await screen.findByText('whole text of b');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(state.seen).toEqual([]);
+    // He is back, but the letter is folded away or above the screen: then he has not seen it either.
+    sight.mockReturnValue({ top: 0, bottom: 0, height: 0 } as DOMRect);
+    fireEvent.pointerMove(window);
+    expect(state.seen).toEqual([]);
+    sight.mockReturnValue({ top: 10, bottom: 90, height: 80 } as DOMRect);
+    fireEvent.pointerMove(window);
+    await waitFor(() => expect(state.seen).toEqual(['b']));
   });
 
   it('hands over what stands in this thread, and a whole address only against a judgement that can be wrong', async () => {

@@ -15,6 +15,7 @@ from sqlalchemy.dialects.sqlite import insert
 
 from core import mail, mail_files, mail_list, mail_names, mail_people, mail_quiet, mail_threads
 from core.mail import MailError
+from core.mail_list import _among
 from core.mail_outside import NOBODY
 from storage.models import mail_friend_work as work, mail_letters as letters, mail_outbox as outbox, mail_sending as sending, state_meta
 
@@ -32,11 +33,6 @@ def _key(c):
     ordinary = func.instr(c.peer_instance_id, "@") > 0
     return func.json_array(c.thread_id, case((c.route == "outgoing", c.from_bot), else_=c.to_bot),
                            case((ordinary, ""), else_=func.coalesce(c.peer_instance_id, "")), func.coalesce(c.quiet, ""))
-
-
-def _among(column, values):
-    """However many: a list of its own would end at some thousands."""
-    return column.in_(select(func.json_each(json.dumps(sorted(values))).table_valued("value").c.value))
 
 
 def _count(facts, path):

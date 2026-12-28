@@ -213,7 +213,8 @@ describe('ordinary mail in 通讯录', () => {
   it('offers nothing about a mail that names no sender, and says what became of a virus', async () => {
     letter('unknown@unknown.invalid', 'outside', { proof: 'none', known: false }, { text: '', cut: true, missing: [{ name: '大图.png', size: null }], blockable: false });
     const view = open('/contacts?stranger=st_unknown@unknown.invalid');
-    expect((await screen.findByText(/^信里没有能用的寄信地址，没有叫醒发布负责人。/)).textContent).toContain('自动删除');
+    expect(await screen.findByText(/^信里没有能用的寄信地址，没有叫醒发布负责人。/)).toBeTruthy();
+    expect(screen.getByText(/自动删除$/)).toBeTruthy();
     expect(screen.queryByText(/打不开/)).toBeNull();
     for (const name of ['拉黑', '加进通讯录']) expect(screen.queryByRole('button', { name })).toBeNull();
     view.unmount();
@@ -224,7 +225,7 @@ describe('ordinary mail in 通讯录', () => {
     beside.unmount();
     letter('v@bad.example', 'virus', { proof: 'none', known: false }, { to: { bot: null, name: 'hr@studio' } });
     open('/contacts?letter=st_v@bad.example');
-    expect(await screen.findByText(/^信里有病毒，附件已经去掉/)).toBeTruthy();
+    expect(await screen.findByText('信里查出了病毒，附件已经去掉。也没有 hr 这个地址，可能写错了。')).toBeTruthy();
     cleanup();
     // In Contacts, but its domain proves nothing and it has woken him enough for today: never told as somebody unknown.
     letter('li@acme.example', 'outside_waits', { proof: 'no_rule', known: false }, { blockable: false });

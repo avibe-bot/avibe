@@ -95,10 +95,14 @@ def counts(conn, book):
 
 
 def _sender(row):
+    from core.mail_people import SOUND
+
     facts = json.loads(row.outside) if row.outside else {}
-    # Whom he knows by this address, before what the writer calls himself.
+    # Whom he knows by this address, before what the writer calls himself. Who only uses the address says nothing here at all:
+    # the warning names somebody, and that would be a name of the forger's own.
     contact = json.loads(row.contact) if row.contact else {}
-    name = row.nickname or row.display_name or contact.get("nickname") or contact.get("name") or facts.get("name")
+    claimed = facts.get("name") if not contact or facts["proof"] in SOUND else None
+    name = row.nickname or row.display_name or contact.get("nickname") or contact.get("name") or claimed
     outside = dict(outside=dict(proof=facts["proof"], known=bool(contact))) if facts else {}
     return dict(address=row.from_addr.removesuffix(mail._SUFFIX), name=name, **outside)
 

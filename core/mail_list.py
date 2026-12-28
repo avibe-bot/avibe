@@ -26,6 +26,11 @@ BOXES = ("all", "strangers", "junk")
 _FIRST = 140
 
 
+def _among(column, values):
+    """However many: a list of its own would end at some thousands."""
+    return column.in_(select(func.json_each(json.dumps(sorted(values))).table_valued("value").c.value))
+
+
 def _of(table, scope):
     return [table.c[k] == v for k, v in scope.items()]
 
@@ -94,7 +99,8 @@ def _written_with(conn, scope) -> list[str]:
 def _correspondents(conn, scope, bot, before):
     """Everybody with a card who had a letter by then, and whoever a partner here writes with though he has none, whose last one is
     newest first. One question for all of them."""
-    people, shut = (set(map(mail_people.person, conn.scalars(select(work.c.slot).filter_by(**scope, kind=kind)))) for kind in (mail_people.KIND, "blocked"))
+    people, shut = ({mail_people.person(slot) if "@" in slot else slot for slot in conn.scalars(select(work.c.slot).filter_by(**scope, kind=kind))}
+                    for kind in (mail_people.KIND, "blocked"))
     ids = {*people - shut, *conn.scalars(select(friends.c.instance_id).where(
         *_of(friends, scope), friends.c.blocked_at.is_(None), _live(friends.c))), *conn.scalars(select(known.c.who).filter_by(**scope).distinct()),
         *(who.split("#")[0] for who in _written_with(conn, scope) if "#" in who or "@" in who)} - shut
@@ -250,7 +256,7 @@ def quoted(conn, refs, reader=None) -> dict:
     scope = dict(backend_origin=cloud.backend_url.rstrip("/"), local_instance_id=cloud.instance_id)
     ids = [ref["id"] for ref in refs if scope.items() <= ref.items()]
     there = {row.id for _, query in _sources(scope, "all", None, None, mail_names.strangers_released(conn))
-             for row in conn.execute(query.where(letters.c.id.in_(ids)))}
+             for row in conn.execute(query.where(_among(letters.c.id, ids)))}
     return {row["id"]: row for row in _rows(conn, scope, settings._partners(conn), there)}
 
 
@@ -270,7 +276,7 @@ def _rows(conn, scope, names, ids, first=_FIRST) -> list[dict]:
         b.id.table, (b.kind == "blocked") & (b.slot == c.peer_instance_id)
         & (b.backend_origin == scope["backend_origin"]) & (b.local_instance_id == scope["local_instance_id"]))
     his = mail_own.called(conn, scope)
-    return [_row(row, names, his, first) for row in conn.execute(query.where(c.id.in_(ids)).order_by(c.date.desc(), c.id.desc())).all()]
+    return [_row(row, names, his, first) for row in conn.execute(query.where(_among(c.id, ids)).order_by(c.date.desc(), c.id.desc())).all()]
 
 
 def _whole(conn, book, uid, strangers) -> dict:
