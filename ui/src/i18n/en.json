@@ -11264,5 +11264,38 @@
         "fetchUntil_other": "Can be fetched for {{count}} more days."
       }
     }
+  },
+  "todo": {
+    "tab": "To-do",
+    "empty": "All done.",
+    "urgent": "Urgent",
+    "later": "No rush",
+    "plain": "Normal",
+    "cross": "Cross off",
+    "crossedToday": "Crossed off today",
+    "putBack": "Put back",
+    "byYou": "Crossed off by you",
+    "byOwner": "Crossed off by the owner",
+    "byOther": "Crossed off by somebody else",
+    "byPartner": "Crossed off by {{name}}",
+    "byEnding": "Topic ended",
+    "crossedWithReason": "{{who}}: {{why}}",
+    "answered": "You answered",
+    "answeredByOwner": "The owner answered",
+    "answeredByOther": "Somebody else answered",
+    "answeredByPerson": "{{name}} answered",
+    "add": "To-do",
+    "keep": "Save",
+    "unkeep": "Unsave",
+    "keptHeading": "Saved",
+    "unsaved": "Removed from Saved",
+    "hurryTitle": "How urgent",
+    "more": "More",
+    "mainChat": "Main chat",
+    "loadError": "Couldn't load to-dos.",
+    "keepLoadError": "Couldn't load saved items.",
+    "saveFailed": "Couldn't save the to-do. Try again.",
+    "keepSaveFailed": "Couldn't save that. Try again.",
+    "topicEnded": "This topic has ended."
   }
 }
