@@ -109,14 +109,14 @@ def test_where_our_partner_has_written_nothing_is_deleted_by_itself(out, come):
 
 
 def test_what_a_stranger_wrote_before_we_answered_stays_from_then_on(out, come):
-    come(1)
+    come(1, sender=WU)
     first = _last(out.homes).id
     assert first in _goes(out.homes)
-    _contact(out.homes, LI)
+    _contact(out.homes, WU)
     out.shell("Two", "inbox", "read")
     with out.homes.use("Two").engine.connect() as conn:
         number = conn.scalar(models.mail_numbers.select().with_only_columns(models.mail_numbers.c.number).filter_by(row_id=first))
-    code, said = out.send(to=f"{LI}/{number}", subject=None, go=False)  # Also while it still waits.
+    code, said = out.send(to=f"{WU}/{number}", subject=None, go=False)  # Also while it still waits.
     assert code == 0 and first not in _goes(out.homes), said
 
 
