@@ -405,6 +405,11 @@ def _outside(conn, uid, item, facts, quiet):
     else:
         facts["whole"] = None
     item["outside"] = {key: facts[key] for key in ("proof", "known", "name", "cut", "files", "whole", "missing", "more")}
+    if not quiet and mail_names.sending_released(conn, item["address"]):
+        from core.mail_sending import asked_lately
+
+        # Whether his user sees the answer first. When it is written all of this is asked again.
+        item["outside"]["answer"] = "goes" if facts["known"] and not facts.get("auto") and not asked_lately(conn) else "asks"
     if later := mail_fetch.states(conn, uid, facts):
         item["outside"].update(later=later, until=facts["later"]["until"])
     if quiet:

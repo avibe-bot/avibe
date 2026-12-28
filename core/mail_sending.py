@@ -114,7 +114,12 @@ def asks(conn, scope: dict, to: str, automatic: bool) -> str | None:
         return "stranger"
     if automatic:  # A partner and an answering machine would use up the day.
         return "automatic"
-    return "complained" if (word(conn).get("ask_until") or "") > mail._now().isoformat() else None
+    return "complained" if asked_lately(conn) else None
+
+
+def asked_lately(conn) -> bool:
+    """Somebody has complained, and his user sees each mail first until that is over."""
+    return (word(conn).get("ask_until") or "") > mail._now().isoformat()
 
 
 def _clean(text: str, limit: int, without: str = "") -> str:

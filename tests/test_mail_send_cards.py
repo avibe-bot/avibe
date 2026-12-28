@@ -400,3 +400,27 @@ def test_a_partner_is_asked_once_to_tell_of_a_stop(out):
     out.relay.said = [refusal]
     out.send("Another stop.")
     assert out.standing()[1] == "stopped"
+
+
+def _read_all(out):
+    """Each mail as the partner reads it, by its subject. Strangers come after everybody else, in a reading of their own."""
+    said = out.shell("Two", "inbox", "read")[1] + out.shell("Two", "inbox", "read")[1]
+    return {part.split('subject: "')[1].split('"')[0]: part for part in said.split("Ordinary mail")[1:]}
+
+
+def test_a_mail_that_came_says_how_it_can_be_answered(out, cards, come):
+    """A partner that reads that no answer can go out will not try."""
+    come(1, subject="From Li"), come(2, sender=WU, subject="From Wu"), out.post(auto=True, message_id="<3@m.example>", subject="Away", **{"from": LI})
+    said = _read_all(out)
+    assert not [part for part in said.values() if "No answer can go out" in part]
+    assert {name: "Your user sees the answer first and presses Send, or does not." in part for name, part in said.items()} == {"From Li": False, "From Wu": True, "Away": True}
+    address = said["From Wu"].split("`vibe send ")[1].split("`")[0]  # Just as it stands there.
+    assert out.send(to=address, subject=None)[0] == 0 and len(cards) == 1
+
+
+def test_while_it_is_tried_only_who_is_on_the_list_is_offered_an_answer(out, come):
+    with out.homes.use("Two").engine.begin() as conn:
+        conn.execute(models.state_meta.update().filter_by(key="letters.sending").values(value_json=json.dumps([LI])))
+    come(1, subject="From Li"), come(2, sender=WU, subject="From Wu")
+    said = _read_all(out)
+    assert "You can answer it: `vibe send " in said["From Li"] and "No answer can go out to this address from here yet." in said["From Wu"]
