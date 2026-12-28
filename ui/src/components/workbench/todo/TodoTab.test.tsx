@@ -1,0 +1,607 @@
+/* @vitest-environment jsdom */
+import { StrictMode } from 'react';
+import { createInstance } from 'i18next';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { I18nextProvider, initReactI18next } from 'react-i18next';
+import { MemoryRouter } from 'react-router-dom';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import en from '../../../i18n/en.json';
+import zh from '../../../i18n/zh.json';
+import { ApiContext } from '../../../context/apiContextInstance';
+import type { ApiContextType, KeepItem, StruckTodoItem, TodoItem, WorkbenchEventHandlers, WorkbenchMessage } from '../../../context/ApiContext';
+import { BotsContext, type BotsState } from '../../../context/BotsContext';
+import { InstanceAuthorizationContext } from '../../../context/InstanceAuthorizationContext';
+import { ToastProvider } from '../../../context/ToastProvider';
+import { DENIED_INSTANCE_CAPABILITIES, OWNER_INSTANCE_CAPABILITIES } from '../../../lib/sessionInfo';
+import { InboxPage } from '../InboxPage';
+import { writeInboxFilter } from '../../../lib/inboxFilterMemory';
+import { TodoBarItems, TodoMarks, type TodoChatPlace } from './TodoMarks';
+import { KeptList, TodoTab } from './TodoTab';
+import { TodosContext, type TodosContextValue } from './TodosContext';
+import { TodosProvider } from './TodosProvider';
+import { TodoStore } from './todoStore';
+
+const inboxFeed = vi.hoisted(() => ({
+  inboxSessions: [],
+  unreadBySession: {},
+  categoryBySession: {},
+  markedUnread: new Set<string>(),
+  unreadLoaded: true,
+  totalUnread: 0,
+  unreadSessions: 0,
+  nextCursor: null,
+  loading: false,
+  loadingMore: false,
+  feedStatus: 'loaded' as const,
+  refresh: vi.fn(),
+  loadMore: vi.fn(),
+  markRead: vi.fn(),
+  markUnread: vi.fn(),
+  markAllRead: vi.fn(),
+}));
+
+vi.mock('../../../context/WorkbenchInboxContext', () => ({
+  useWorkbenchInbox: () => inboxFeed,
+}));
+
+function makeI18n(lng: 'en' | 'zh' = 'zh') {
+  const inst = createInstance();
+  void inst.use(initReactI18next).init({
+    lng,
+    resources: { en: { translation: en }, zh: { translation: zh } },
+    interpolation: { escapeValue: false },
+  });
+  return inst;
+}
+
+const botsState: BotsState = {
+  bots: [
+    {
+      handle: 'main',
+      display_name: '奶酪包',
+      role: 'Main',
+      avatar: { kind: 'mascot' },
+      agent_name: 'main',
+      session_id: 'ses_main',
+      builtin: true,
+    },
+    {
+      handle: 'planner',
+      display_name: '计划伙伴',
+      role: 'Planner',
+      avatar: { kind: 'emoji', emoji: '🧭', hue: 42 },
+      agent_name: 'planner',
+      session_id: 'ses_planner',
+      builtin: false,
+    },
+  ],
+  enabled: true,
+  listed: true,
+  loading: false,
+  statusBySession: {},
+  limit: { used: 1, max: 8 },
+  mainBotUnavailable: null,
+  refresh: vi.fn(),
+  botForHandle: (handle) => botsState.bots.find((b) => b.handle === handle),
+  botForSession: (sid) => botsState.bots.find((b) => b.session_id === sid),
+  displayName: (b) => b.display_name || b.handle,
+};
+
+function contextFor(store: TodoStore, overrides: Partial<TodosContextValue> = {}): TodosContextValue {
+  return {
+    store,
+    canManageTodos: true,
+    addTodo: (input) => store.addTodo(input),
+    strikeTodo: (todo) => store.strikeTodo(todo),
+    putBackTodo: (crossed) => store.putBackTodo(crossed),
+    setTodoHurry: (todo, hurry) => store.setTodoHurry(todo, hurry),
+    setKeep: (input) => store.setKeep(input),
+    unkeepWithUndo: vi.fn((keep) => store.setKeep({ sessionId: keep.session_id, messageId: keep.message_id, kept: false })),
+    refreshTodos: vi.fn(),
+    refreshKeeps: vi.fn(),
+    ...overrides,
+  };
+}
+
+const sampleTodo = (overrides: Partial<TodoItem> = {}): TodoItem => ({
+  id: 'm1:0',
+  message_id: 'm1',
+  n: 0,
+  session_id: 'top_1',
+  partner: 'planner',
+  topic: '登录：两步验证',
+  kind: 'message',
+  line: '定下两步验证方案',
+  words: null,
+  hurry: 'urgent',
+  by: { kind: 'partner' },
+  at: new Date().toISOString(),
+  answered_at: null,
+  answered_by: null,
+  ...overrides,
+});
+
+const sampleStruck = (overrides: Partial<StruckTodoItem> = {}): StruckTodoItem => ({
+  ...sampleTodo(),
+  struck_by: { kind: 'me' },
+  struck_at: new Date().toISOString(),
+  why: null,
+  ...overrides,
+});
+
+const sampleKeep = (overrides: Partial<KeepItem> = {}): KeepItem => ({
+  id: 'm_k1',
+  message_id: 'm_k1',
+  session_id: 'ses_ord',
+  partner: null,
+  topic: null,
+  title: '构建脚本',
+  agent_backend: 'codex',
+  line: '保留最近两份安装包',
+  words: null,
+  at: new Date().toISOString(),
+  ...overrides,
+});
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  writeInboxFilter('unread');
+});
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+describe('TodoTab and CrossedRow', () => {
+  it('shows skeleton on initial load, error + Retry (never empty) on failure, and 都办完了。 only after loaded empty', () => {
+    const store = new TodoStore();
+    store.seed({ todosStatus: 'loading', todosLoadedOnce: false });
+    const ctx = contextFor(store);
+    const i18n = makeI18n('zh');
+
+    const { rerender } = render(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter>
+          <BotsContext.Provider value={botsState}>
+            <TodosContext.Provider value={ctx}>
+              <TodoTab finePointer />
+            </TodosContext.Provider>
+          </BotsContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+    expect(screen.queryByText('都办完了。')).toBeNull();
+    expect(document.querySelector('[data-todo-load-error]')).toBeNull();
+
+    // Initial load failed -> inline alert + Retry, NEVER "都办完了。".
+    act(() => store.seed({ todosStatus: 'failed', todosLoadedOnce: false }));
+    expect(screen.getByRole('alert').textContent).toContain('读不到待办。');
+    expect(screen.queryByText('都办完了。')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    expect(ctx.refreshTodos).toHaveBeenCalledOnce();
+
+    // Server answers empty -> now shows "都办完了。".
+    act(() => store.seed({ todos: [], todosStatus: 'loaded', todosLoadedOnce: true, todosRefreshFailed: false }));
+    expect(screen.getByText('都办完了。')).toBeTruthy();
+
+    // Refresh failed while loaded -> keeps rows visible and shows alert above them.
+    act(() => store.seed({
+      todos: [sampleTodo()],
+      todosStatus: 'loaded',
+      todosLoadedOnce: true,
+      todosRefreshFailed: true,
+    }));
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter>
+          <BotsContext.Provider value={botsState}>
+            <TodosContext.Provider value={ctx}>
+              <TodoTab finePointer />
+            </TodosContext.Provider>
+          </BotsContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+    expect(screen.getByRole('alert').textContent).toContain('读不到待办。');
+    expect(screen.getByText('定下两步验证方案')).toBeTruthy();
+  });
+
+  it('renders urgent word alone, answered-by labels (you / person / owner), and crossed rows (no 放回来 on ended)', () => {
+    const store = new TodoStore();
+    store.seed({
+      todos: [
+        sampleTodo({ id: 't_urgent:0', hurry: 'urgent', line: '急件' }),
+        sampleTodo({ id: 't_me:0', hurry: null, line: '确认发布时间', answered_at: new Date().toISOString(), answered_by: { kind: 'me' } }),
+        sampleTodo({ id: 't_sam:0', hurry: null, line: '确认域名方案', answered_at: new Date().toISOString(), answered_by: { kind: 'person', name: 'Sam' } }),
+        sampleTodo({ id: 't_owner:0', hurry: null, line: '确认备份策略', answered_at: new Date().toISOString(), answered_by: { kind: 'owner' } }),
+      ],
+      struckToday: [
+        sampleStruck({ id: 'x_partner:0', line: '伙伴划掉的事项', struck_by: { kind: 'partner' }, why: '已有空机器' }),
+        sampleStruck({ id: 'x_person:1', n: 1, line: '他人划掉的事项', struck_by: { kind: 'person', name: 'Alex' }, why: 'ignored' }),
+        sampleStruck({ id: 'x_owner:1', n: 1, line: '所有者划掉的事项', struck_by: { kind: 'owner' }, why: null }),
+        sampleStruck({ id: 'x_ended:0', line: '结束话题的事项', struck_by: { kind: 'ended' }, why: null }),
+      ],
+      todosStatus: 'loaded',
+      todosLoadedOnce: true,
+    });
+    const ctx = contextFor(store);
+    render(
+      <I18nextProvider i18n={makeI18n('zh')}>
+        <MemoryRouter>
+          <BotsContext.Provider value={botsState}>
+            <TodosContext.Provider value={ctx}>
+              <TodoTab finePointer />
+            </TodosContext.Provider>
+          </BotsContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    // 急 is a plain word, not a chip/border.
+    const urgent = document.querySelector('[data-hurry="urgent"]')!;
+    expect(urgent.textContent).toBe('急');
+    expect(urgent.className).not.toContain('border');
+
+    // Pale answered rows show the right actor.
+    expect(document.querySelector('[data-todo="t_me:0"] [data-todo-answered-word]')?.textContent).toBe('你回过了');
+    expect(document.querySelector('[data-todo="t_sam:0"] [data-todo-answered-word]')?.textContent).toBe('Sam回过了');
+    expect(document.querySelector('[data-todo="t_owner:0"] [data-todo-answered-word]')?.textContent).toBe('所有者回过了');
+
+    // Open 今天划掉的 fold.
+    fireEvent.click(screen.getByRole('button', { name: /今天划掉的/ }));
+    expect(document.querySelector('[data-crossed="x_partner:0"] [data-crossed-why]')?.textContent).toBe('计划伙伴划掉的：已有空机器');
+    expect(document.querySelector('[data-crossed="x_partner:0"] [data-put-back]')).toBeTruthy();
+
+    // Another person: name only, never a reason behind it.
+    expect(document.querySelector('[data-crossed="x_person:1"] [data-crossed-why]')?.textContent).toBe('Alex划掉的');
+    expect(document.querySelector('[data-crossed="x_person:1"] [data-put-back]')).toBeTruthy();
+
+    // Owner fallback when chat has no name.
+    expect(document.querySelector('[data-crossed="x_owner:1"] [data-crossed-why]')?.textContent).toBe('所有者划掉的');
+
+    // Ended topic: reason 「话题结束了」, NO 「放回来」 button!
+    expect(document.querySelector('[data-crossed="x_ended:0"] [data-crossed-why]')?.textContent).toBe('话题结束了');
+    expect(document.querySelector('[data-crossed="x_ended:0"] [data-put-back]')).toBeNull();
+  });
+});
+
+describe('KeptList', () => {
+  it('hides during first load, shows heading + alert on first failure, and triggers unkeepWithUndo on click', () => {
+    const store = new TodoStore();
+    store.seed({ keepsStatus: 'loading', keepsLoadedOnce: false });
+    const ctx = contextFor(store);
+    const i18n = makeI18n('zh');
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter>
+          <BotsContext.Provider value={botsState}>
+            <TodosContext.Provider value={ctx}>
+              <KeptList finePointer />
+            </TodosContext.Provider>
+          </BotsContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+    // First read in flight: draw nothing (no heading, no skeleton).
+    expect(document.querySelector('[data-kept-list]')).toBeNull();
+
+    // First read failed: heading + inline alert + retry.
+    act(() => store.seed({ keepsStatus: 'failed', keepsLoadedOnce: false }));
+    expect(screen.getByText('收藏')).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toContain('读不到收藏。');
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    expect(ctx.refreshKeeps).toHaveBeenCalledOnce();
+
+    // Loaded with one item -> desktop hover unkeep button triggers unkeepWithUndo.
+    const item = sampleKeep();
+    act(() => store.seed({ keeps: [item], keepsStatus: 'loaded', keepsLoadedOnce: true }));
+    expect(screen.getByText('保留最近两份安装包')).toBeTruthy();
+    fireEvent.click(document.querySelector('[data-kept-unkeep]')!);
+    expect(ctx.unkeepWithUndo).toHaveBeenCalledWith(item);
+  });
+});
+
+describe('InboxPage third tab and bar permissions', () => {
+  it('shows the third tab with waiting count for managers, and hides it for viewers', () => {
+    writeInboxFilter('todo');
+    const store = new TodoStore();
+    store.seed({
+      todos: [
+        sampleTodo({ id: 't1:0', answered_at: null }),
+        sampleTodo({ id: 't2:0', answered_at: new Date().toISOString() }),
+      ],
+      todosStatus: 'loaded',
+      todosLoadedOnce: true,
+    });
+    const i18n = makeI18n('en');
+
+    const { rerender } = render(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter initialEntries={['/inbox']}>
+          <InstanceAuthorizationContext.Provider
+            value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+          >
+            <BotsContext.Provider value={botsState}>
+              <TodosContext.Provider value={contextFor(store, { canManageTodos: true })}>
+                <InboxPage onOpenSearch={() => {}} />
+              </TodosContext.Provider>
+            </BotsContext.Provider>
+          </InstanceAuthorizationContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    expect(document.querySelector('[data-inbox-filter="todo"]')).toBeTruthy();
+    // Waiting count is 1 (pale row not counted).
+    expect(document.querySelector('[data-todo-count]')?.textContent).toBe('1');
+
+    // Viewer: no third tab even when localStorage remembered 'todo'.
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter initialEntries={['/inbox']}>
+          <InstanceAuthorizationContext.Provider
+            value={{
+              remote: true,
+              instanceKind: 'organization',
+              instanceRole: 'viewer',
+              capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_read_instance: true },
+            }}
+          >
+            <BotsContext.Provider value={botsState}>
+              <TodosContext.Provider value={contextFor(store, { canManageTodos: false })}>
+                <InboxPage onOpenSearch={() => {}} />
+              </TodosContext.Provider>
+            </BotsContext.Provider>
+          </InstanceAuthorizationContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    expect(document.querySelector('[data-inbox-filter="todo"]')).toBeNull();
+    expect(document.querySelector('[data-todo-tab]')).toBeNull();
+  });
+
+  it('draws 待办 only in active partner chats for managers, while 收藏 is drawn everywhere', () => {
+    const store = new TodoStore();
+    store.seed({ todosStatus: 'loaded', todosLoadedOnce: true, keepsStatus: 'loaded', keepsLoadedOnce: true });
+    const msg = {
+      id: 'm_bar',
+      session_id: 'ses_ord',
+      text: 'Some text',
+      created_at: new Date().toISOString(),
+    } as WorkbenchMessage;
+    const i18n = makeI18n('en');
+
+    const renderBar = (place: TodoChatPlace, canManageTodos: boolean) => render(
+      <I18nextProvider i18n={i18n}>
+        <TodosContext.Provider value={contextFor(store, { canManageTodos })}>
+          <TodoBarItems message={msg} place={place} itemClass="" onDone={() => {}} />
+        </TodosContext.Provider>
+      </I18nextProvider>,
+    );
+
+    // 1. Ordinary (non-partner) chat for owner: NO 待办, HAS 收藏.
+    const ordinary = renderBar({ sessionId: 'ses_ord', partner: null, topic: null, title: 'Build', readOnly: false }, true);
+    expect(document.querySelector('[data-bar-todo]')).toBeNull();
+    expect(document.querySelector('[data-bar-keep]')?.textContent).toContain('Save');
+    ordinary.unmount();
+
+    // 2. Partner chat for Viewer: NO 待办, HAS 收藏.
+    const viewerBar = renderBar({ sessionId: 'top_1', partner: 'planner', topic: 'Login', title: 'Login', readOnly: true }, false);
+    expect(document.querySelector('[data-bar-todo]')).toBeNull();
+    expect(document.querySelector('[data-bar-keep]')?.textContent).toContain('Save');
+    viewerBar.unmount();
+
+    // 3. Active partner chat for manager: HAS BOTH 待办 and 收藏.
+    const managerBar = renderBar({ sessionId: 'top_1', partner: 'planner', topic: 'Login', title: 'Login', readOnly: false }, true);
+    expect(document.querySelector('[data-bar-todo]')?.textContent).toContain('To-do');
+    expect(document.querySelector('[data-bar-keep]')?.textContent).toContain('Save');
+    managerBar.unmount();
+  });
+
+  it('shows active 待办 mark if any passage on a message still waits, and hides 待办 marks for viewers', () => {
+    const store = new TodoStore();
+    store.seed({
+      todos: [
+        sampleTodo({ id: 'm1:1', message_id: 'm1', n: 1, answered_at: new Date().toISOString() }),
+        sampleTodo({ id: 'm1:2', message_id: 'm1', n: 2, answered_at: null }),
+      ],
+      keeps: [sampleKeep({ message_id: 'm1' })],
+      todosStatus: 'loaded',
+      todosLoadedOnce: true,
+    });
+    const i18n = makeI18n('zh');
+
+    const { rerender } = render(
+      <I18nextProvider i18n={i18n}>
+        <TodosContext.Provider value={contextFor(store, { canManageTodos: true })}>
+          <TodoMarks messageId="m1" />
+        </TodosContext.Provider>
+      </I18nextProvider>,
+    );
+    expect(document.querySelector('[data-todo-mark]')?.textContent).toContain('待办');
+    expect(document.querySelector('[data-kept-mark]')).toBeTruthy();
+
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <TodosContext.Provider value={contextFor(store, { canManageTodos: false })}>
+          <TodoMarks messageId="m1" />
+        </TodosContext.Provider>
+      </I18nextProvider>,
+    );
+    expect(document.querySelector('[data-todo-mark]')).toBeNull();
+    expect(document.querySelector('[data-kept-mark]')).toBeTruthy();
+  });
+});
+
+describe('TodosProvider live SSE and Undo toast', () => {
+  it('coalesces message.updated / message.new for known rooms within 300ms and refreshes on todos.changed / reconnect', async () => {
+    vi.useFakeTimers();
+    let handlers: WorkbenchEventHandlers | null = null;
+    const getTodos = vi.fn(async () => ({
+      todos: [sampleTodo({ session_id: 'top_known' })],
+      struck_today: [],
+      server_time: '2026-12-28T12:00:00.000Z',
+    }));
+    const getKeeps = vi.fn(async () => ({ keeps: [sampleKeep({ session_id: 'ses_kept' })] }));
+    const mockApi = {
+      getTodos,
+      putMessageTodo: vi.fn(async () => ({ todo: null, changed: true })),
+      getKeeps,
+      putMessageKeep: vi.fn(async () => ({ kept: false })),
+      connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
+        handlers = h;
+        return () => {};
+      }),
+    } as unknown as ApiContextType;
+
+    render(
+      <I18nextProvider i18n={makeI18n('en')}>
+        <ToastProvider>
+          <ApiContext.Provider value={mockApi}>
+            <InstanceAuthorizationContext.Provider
+              value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+            >
+              <TodosProvider>
+                <div />
+              </TodosProvider>
+            </InstanceAuthorizationContext.Provider>
+          </ApiContext.Provider>
+        </ToastProvider>
+      </I18nextProvider>,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(getTodos).toHaveBeenCalledTimes(1);
+    expect(getKeeps).toHaveBeenCalledTimes(1);
+
+    // Unrelated room message.new does NOT trigger refresh.
+    act(() => {
+      handlers?.onMessageNew?.({ id: 'm_other', session_id: 'top_other' } as WorkbenchMessage);
+      vi.advanceTimersByTime(400);
+    });
+    expect(getTodos).toHaveBeenCalledTimes(1);
+
+    // Multiple events on known room coalesce into ONE GET within 300ms.
+    act(() => {
+      handlers?.onMessageNew?.({ id: 'm_a', session_id: 'top_known' } as WorkbenchMessage);
+      handlers?.onMessageUpdated?.({ id: 'm_b', session_id: 'top_known' } as WorkbenchMessage);
+      vi.advanceTimersByTime(299);
+    });
+    expect(getTodos).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      vi.advanceTimersByTime(2);
+      await Promise.resolve();
+    });
+    expect(getTodos).toHaveBeenCalledTimes(2);
+
+    // todos.changed refreshes immediately.
+    await act(async () => {
+      handlers?.onTodosChanged?.({ session_id: 'top_known' });
+      await Promise.resolve();
+    });
+    expect(getTodos).toHaveBeenCalledTimes(3);
+
+    // Reconnect (second onConnected) refreshes both lists.
+    await act(async () => {
+      handlers?.onConnected?.();
+      await Promise.resolve();
+    });
+    const beforeReconnectTodos = getTodos.mock.calls.length;
+    const beforeReconnectKeeps = getKeeps.mock.calls.length;
+    await act(async () => {
+      handlers?.onConnected?.();
+      await Promise.resolve();
+    });
+    expect(getTodos.mock.calls.length).toBe(beforeReconnectTodos + 1);
+    expect(getKeeps.mock.calls.length).toBe(beforeReconnectKeeps + 1);
+  });
+
+  it('shows Removed from Saved toast with Undo that restores the kept item', async () => {
+    const keepItem = sampleKeep({ id: 'm_k1', message_id: 'm_k1', line: 'Keep me' });
+    const putMessageKeep = vi.fn(async (_s, _m, body: { kept: boolean }) => ({ kept: body.kept }));
+    const mockApi = {
+      getTodos: vi.fn(async () => ({ todos: [], struck_today: [], server_time: '2026-12-28T12:00:00.000Z' })),
+      putMessageTodo: vi.fn(async () => ({ todo: null, changed: true })),
+      getKeeps: vi.fn(async () => ({ keeps: [keepItem] })),
+      putMessageKeep,
+      connectWorkbenchEvents: vi.fn(() => () => {}),
+    } as unknown as ApiContextType;
+
+    render(
+      <I18nextProvider i18n={makeI18n('en')}>
+        <MemoryRouter>
+          <ToastProvider>
+            <ApiContext.Provider value={mockApi}>
+              <InstanceAuthorizationContext.Provider
+                value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+              >
+                <BotsContext.Provider value={botsState}>
+                  <TodosProvider>
+                    <KeptList finePointer />
+                  </TodosProvider>
+                </BotsContext.Provider>
+              </InstanceAuthorizationContext.Provider>
+            </ApiContext.Provider>
+          </ToastProvider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    await screen.findByText('Keep me');
+    fireEvent.click(document.querySelector('[data-kept-unkeep]')!);
+
+    await screen.findByText('Removed from Saved');
+    expect(screen.queryByText('Keep me')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+    await waitFor(() => expect(screen.getByText('Keep me')).toBeTruthy());
+    await waitFor(() => expect(putMessageKeep).toHaveBeenCalledWith('ses_ord', 'm_k1', { kept: true }));
+  });
+
+  it('survives React StrictMode effect remount and still loads GET /api/todos', async () => {
+    const getTodos = vi.fn(async () => ({
+      todos: [sampleTodo({ id: 'm_strict:0', line: 'Loaded under StrictMode' })],
+      struck_today: [],
+      server_time: '2026-12-28T12:00:00.000Z',
+    }));
+    const mockApi = {
+      getTodos,
+      putMessageTodo: vi.fn(async () => ({ todo: null, changed: true })),
+      getKeeps: vi.fn(async () => ({ keeps: [] })),
+      putMessageKeep: vi.fn(async () => ({ kept: true })),
+      connectWorkbenchEvents: vi.fn(() => () => {}),
+    } as unknown as ApiContextType;
+
+    render(
+      <StrictMode>
+        <I18nextProvider i18n={makeI18n('en')}>
+          <MemoryRouter>
+            <ToastProvider>
+              <ApiContext.Provider value={mockApi}>
+                <InstanceAuthorizationContext.Provider
+                  value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+                >
+                  <BotsContext.Provider value={botsState}>
+                    <TodosProvider>
+                      <TodoTab finePointer />
+                    </TodosProvider>
+                  </BotsContext.Provider>
+                </InstanceAuthorizationContext.Provider>
+              </ApiContext.Provider>
+            </ToastProvider>
+          </MemoryRouter>
+        </I18nextProvider>
+      </StrictMode>,
+    );
+
+    await screen.findByText('Loaded under StrictMode');
+  });
+});

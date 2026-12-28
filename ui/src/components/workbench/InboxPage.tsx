@@ -37,6 +37,9 @@ import { useNotificationMode } from './useNotificationMode';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { Presence } from '../ui/presence';
 import { useInboxScrollRestoration } from './useInboxScrollRestoration';
+import { TodoTab } from './todo/TodoTab';
+import { useTodos } from './todo/TodosContext';
+import { listedTodoCount } from './todo/todoStore';
 import { useChatPrefetch } from './useChatPrefetch';
 import { Skeleton } from '../ui/skeleton';
 import { useSkeletonHandover } from '../ui/skeleton-handover';
@@ -50,7 +53,8 @@ import {
 const EMPTY_VAULT_REQUESTS: ReturnType<typeof liveVaultRequests> = [];
 const EMPTY_DEVICE_REQUESTS: ReturnType<typeof livePendingDeviceRequests> = [];
 const PANEL_CLASS = 'overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0';
-const FILTER_TABS = ['unread', 'all'] as const;
+const BASE_FILTER_TABS = ['unread', 'all'] as const;
+const MANAGER_FILTER_TABS = ['unread', 'all', 'todo'] as const;
 
 const MemoVaultPendingRequests = memo(VaultPendingRequests);
 
@@ -110,6 +114,8 @@ const InboxBellPopover = memo(function InboxBellPopover({ word }: { word: boolea
 const InboxControlsRow = memo(function InboxControlsRow({
   filter,
   unreadSessions,
+  todoCount,
+  showTodoTab,
   totalUnread,
   canChat,
   onFilter,
@@ -117,6 +123,8 @@ const InboxControlsRow = memo(function InboxControlsRow({
 }: {
   filter: FilterMode;
   unreadSessions: number;
+  todoCount: number | null;
+  showTodoTab: boolean;
   totalUnread: number;
   canChat: boolean;
   onFilter: (next: FilterMode) => void;
@@ -132,7 +140,9 @@ const InboxControlsRow = memo(function InboxControlsRow({
   const [roomy, setRoomy] = useState(true);
   const unreadLabel = t('workbench.inbox.filterUnread');
   const allLabel = t('workbench.inbox.filterAll');
-  const labels: Record<FilterMode, string> = { unread: unreadLabel, all: allLabel };
+  const todoLabel = t('todo.tab');
+  const labels: Record<FilterMode, string> = { unread: unreadLabel, all: allLabel, todo: todoLabel };
+  const tabs: readonly FilterMode[] = showTodoTab ? MANAGER_FILTER_TABS : BASE_FILTER_TABS;
 
   useLayoutEffect(() => {
     if (mode === 'all') return undefined;
@@ -155,22 +165,22 @@ const InboxControlsRow = memo(function InboxControlsRow({
     const observer = new ResizeObserver(measure);
     for (const each of [whole, words, acts]) observer.observe(each);
     return () => observer.disconnect();
-  }, [mode, totalUnread, unreadSessions, unreadLabel, allLabel]);
+  }, [mode, totalUnread, unreadSessions, todoCount, showTodoTab, unreadLabel, allLabel, todoLabel]);
 
   const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     let nextIndex: number | null = null;
     if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
-      nextIndex = (index + 1) % FILTER_TABS.length;
+      nextIndex = (index + 1) % tabs.length;
     } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
-      nextIndex = (index - 1 + FILTER_TABS.length) % FILTER_TABS.length;
+      nextIndex = (index - 1 + tabs.length) % tabs.length;
     } else if (event.key === 'Home') {
       nextIndex = 0;
     } else if (event.key === 'End') {
-      nextIndex = FILTER_TABS.length - 1;
+      nextIndex = tabs.length - 1;
     }
     if (nextIndex === null) return;
     event.preventDefault();
-    const nextTab = FILTER_TABS[nextIndex];
+    const nextTab = tabs[nextIndex];
     onFilter(nextTab);
     tabRefs.current[nextIndex]?.focus();
   };
@@ -183,7 +193,7 @@ const InboxControlsRow = memo(function InboxControlsRow({
         aria-label={t('workbench.inbox.filterLabel')}
         className="flex shrink-0 items-center gap-5"
       >
-        {FILTER_TABS.map((id, index) => {
+        {tabs.map((id, index) => {
           const active = filter === id;
           return (
             <button
@@ -208,13 +218,18 @@ const InboxControlsRow = memo(function InboxControlsRow({
                   {formatInboxTabCount(unreadSessions)}
                 </span>
               ) : null}
+              {id === 'todo' && todoCount !== null && todoCount > 0 ? (
+                <span data-todo-count="" className="text-scope-body font-medium tabular-nums text-muted">
+                  {formatInboxTabCount(todoCount)}
+                </span>
+              ) : null}
             </button>
           );
         })}
       </div>
       <span className="min-w-3 flex-1" />
       <div ref={rightRef} className="flex shrink-0 items-center gap-1.5">
-        <Presence show={canChat && totalUnread > 0} kind="fade">
+        <Presence show={canChat && totalUnread > 0 && filter !== 'todo'} kind="fade">
           {() => (
             <button
               type="button"
@@ -291,14 +306,20 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     setFilterState(readInboxFilter());
   }, [location.key]);
 
+  const { todos, todosStatus, todosLoadedOnce } = useTodos();
+  const showTodoTab = Boolean(capabilities.can_manage_instance) && todosStatus !== 'forbidden';
+  const activeFilter: FilterMode = filter === 'todo' && !showTodoTab ? 'unread' : filter;
+  // Tab count is shown only once the server has answered (never 0 while unknown).
+  const todoCount = todosLoadedOnce ? listedTodoCount(todos) : null;
+
   const unreadOf = (s: InboxSession) => unreadBySession[s.session_id] ?? 0;
 
   const visible = useMemo(() => {
-    if (filter === 'all') return inboxSessions;
+    if (activeFilter === 'all') return inboxSessions;
     return inboxSessions.filter((s) => (unreadBySession[s.session_id] ?? 0) > 0);
-  }, [filter, inboxSessions, unreadBySession]);
+  }, [activeFilter, inboxSessions, unreadBySession]);
 
-  const capturePosition = useInboxScrollRestoration(listRef, location.key, filter, visible);
+  const capturePosition = useInboxScrollRestoration(listRef, location.key, activeFilter, visible);
 
   const leavingRef = useRef<{ id: string; next: string[] } | null>(null);
   const onListClickCapture = (event: ReactMouseEvent<HTMLDivElement>) => {
@@ -471,15 +492,19 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
 
       <div className="flex flex-col gap-1.5">
         <InboxControlsRow
-          filter={filter}
+          filter={activeFilter}
           unreadSessions={unreadSessions}
+          todoCount={todoCount}
+          showTodoTab={showTodoTab}
           totalUnread={totalUnread}
           canChat={capabilities.can_chat}
           onFilter={setFilter}
           onMarkAllRead={onMarkAllRead}
         />
 
-        {showSkeleton ? (
+        {activeFilter === 'todo' ? (
+          <TodoTab finePointer={finePointer} />
+        ) : showSkeleton ? (
           <div className={PANEL_CLASS}>
             <div className="px-2 py-2">
               <TopicRowsSkeleton rows={8} />

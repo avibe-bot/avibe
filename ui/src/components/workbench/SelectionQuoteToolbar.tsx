@@ -1,14 +1,18 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { Check, Copy, GitFork, MessageSquarePlus, SmilePlus, TextQuote, TextSelect } from 'lucide-react';
+import { Bookmark, Check, CircleDashed, Copy, GitFork, MessageSquarePlus, SmilePlus, TextQuote, TextSelect } from 'lucide-react';
 
+import type { WorkbenchMessage } from '../../context/ApiContext';
 import { Button } from '../ui/button';
 import { passageOf, writtenOf, type Passage } from '../../lib/letters';
 import { selectedMarkdown, wholeMarkdownRange } from '../../lib/markdownSource';
+import { canBeQuoted } from '../../lib/messageQuotes';
 import { useAtHand } from '../../lib/atHand';
 import { copyTextToClipboard } from '../../lib/utils';
 import { Drawing } from './EmojiDrawing';
+import type { TodoChatPlace } from './todo/TodoMarks';
+import { useTodos, useTodosContext } from './todo/TodosContext';
 
 type SelectionRect = {
   top: number;
@@ -135,8 +139,14 @@ export const SelectionQuoteToolbar: React.FC<{
   onAskInNew?: (text: string) => void;
   /** With a partner it begins a new topic; an ordinary chat is forked into a new session. */
   newTopic?: boolean;
-}> = ({ containerRef, onQuote, onReact, onAskInNew, newTopic = false }) => {
+  /** Room metadata for adding chosen words to 待办 / 收藏. */
+  todoPlace?: TodoChatPlace | null;
+  /** Transcript messages for checking quotability and revision on chosen words. */
+  messageById?: ReadonlyMap<string, WorkbenchMessage>;
+}> = ({ containerRef, onQuote, onReact, onAskInNew, newTopic = false, todoPlace, messageById }) => {
   const { t } = useTranslation();
+  const { todosStatus } = useTodos();
+  const { store, canManageTodos, addTodo, setKeep } = useTodosContext();
   const [sel, setSel] = useState<SelectionState | null>(null);
   const [copied, setCopied] = useState(false);
   // Counts selection changes, so work finishing later (the clipboard write, the
@@ -278,6 +288,8 @@ export const SelectionQuoteToolbar: React.FC<{
     };
   }, [armPressExpiry, clearPress, containerRef, recompute]);
 
+  const canTodo = Boolean(canManageTodos && todosStatus !== 'forbidden' && todoPlace?.partner && !todoPlace.readOnly);
+
   // Measure the rendered toolbar so we can clamp it on-screen by its real width
   // and height (label widths vary by locale + which actions are shown).
   useLayoutEffect(() => {
@@ -285,7 +297,7 @@ export const SelectionQuoteToolbar: React.FC<{
       setWidth(toolbarRef.current.offsetWidth);
       setHeight(toolbarRef.current.offsetHeight || TOOLBAR_H);
     }
-  }, [sel, onQuote, onReact, onAskInNew, isTouch]);
+  }, [sel, onQuote, onReact, onAskInNew, isTouch, todoPlace, canTodo]);
 
   if (!sel) return null;
   // Quote and Ask in a new session carry text, so an image or a rule alone offers neither.
@@ -469,6 +481,43 @@ export const SelectionQuoteToolbar: React.FC<{
     if (from) onReact?.(from, emoji, sel.passage);
     dismiss();
   };
+  const selectedMessage = sel.from && messageById ? messageById.get(sel.from) : undefined;
+  const messageEligible = !messageById || canBeQuoted(selectedMessage);
+  const canKeepSelection = Boolean(sel.text && sel.from && sel.passage && todoPlace && messageEligible);
+  const wordsText = sel.text.replace(/\s+/g, ' ').trim();
+  const keptAlready = canKeepSelection && sel.from ? store.keepOfWords(sel.from, sel.passage) : undefined;
+  const runTodo = () => {
+    if (canKeepSelection && canTodo && sel.from && sel.passage && todoPlace?.partner) {
+      addTodo({
+        sessionId: todoPlace.sessionId,
+        messageId: sel.from,
+        partner: todoPlace.partner,
+        topic: todoPlace.topic,
+        line: wordsText,
+        words: sel.passage,
+      });
+    }
+    dismiss();
+  };
+  const runKeep = () => {
+    if (canKeepSelection && sel.from && sel.passage && todoPlace) {
+      setKeep({
+        sessionId: todoPlace.sessionId,
+        messageId: sel.from,
+        kept: !keptAlready,
+        words: sel.passage,
+        optimistic: {
+          partner: todoPlace.partner,
+          topic: todoPlace.topic,
+          title: todoPlace.title,
+          agent_backend: todoPlace.agentBackend ?? null,
+          line: wordsText,
+          at: selectedMessage?.created_at ?? new Date().toISOString(),
+        },
+      });
+    }
+    dismiss();
+  };
   const itemClass = 'h-9 gap-1.5 rounded-none px-3 text-[13px] font-medium';
 
   return createPortal(
@@ -497,7 +546,7 @@ export const SelectionQuoteToolbar: React.FC<{
           )}
         </Hand>
       )}
-      <div className="flex items-center overflow-x-auto">
+      <div data-selection-items="" className="flex items-center overflow-x-auto">
       {/* Separators sit BEFORE each item after the first, so a hidden action
           never leaves a dangling divider at the edge of the bar. */}
       {quote && (
@@ -558,6 +607,41 @@ export const SelectionQuoteToolbar: React.FC<{
         </>
       )}
       </div>
+      {/* Second row for 待办 / 收藏 so today's selection row never moves and each is one tap away. */}
+      {canKeepSelection && (
+        <div data-selection-keep="" className="flex items-center border-t border-border">
+          {canTodo ? (
+            <>
+              <Button
+                variant="ghost"
+                data-selection-todo=""
+                className={itemClass}
+                onPointerDown={handlePointerDown}
+                onPointerUp={(e) => handlePointerUp(e, runTodo)}
+                onKeyDown={(e) => handleKeyDown(e, runTodo)}
+                onClick={(e) => handleClick(e, runTodo)}
+              >
+                <CircleDashed className="size-3.5 text-muted" />
+                {t('todo.add')}
+              </Button>
+              <span className="h-5 w-px bg-border" />
+            </>
+          ) : null}
+          <Button
+            variant="ghost"
+            data-selection-kept=""
+            aria-pressed={Boolean(keptAlready)}
+            className={itemClass}
+            onPointerDown={handlePointerDown}
+            onPointerUp={(e) => handlePointerUp(e, runKeep)}
+            onKeyDown={(e) => handleKeyDown(e, runKeep)}
+            onClick={(e) => handleClick(e, runKeep)}
+          >
+            <Bookmark className={keptAlready ? 'size-3.5 fill-current text-mint-ink' : 'size-3.5 text-muted'} />
+            {keptAlready ? t('todo.unkeep') : t('todo.keep')}
+          </Button>
+        </div>
+      )}
     </div>,
     document.body,
   );
