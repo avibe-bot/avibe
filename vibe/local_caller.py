@@ -97,6 +97,8 @@ def _hides(client: tuple, server: tuple) -> bool:
 
 def _is_his_ssh(process: psutil.Process) -> bool:
     """Logged in from elsewhere: his own sshd, which root's has started."""
+    if os.name != "posix":
+        return False  # Windows has neither these numbers nor the two marks that would refuse him.
     try:
         parent = process.parent()
         return (process.name().startswith("sshd") and process.uids().real == os.getuid()

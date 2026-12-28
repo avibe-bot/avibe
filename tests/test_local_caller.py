@@ -269,6 +269,7 @@ def test_linux_looks_at_the_address_and_at_who_hides(door, monkeypatch):
             child.wait()
 
 
+@posix
 @pytest.mark.parametrize("name, uid, parent, his", [
     ("sshd-session", 0, ("sshd-session", 0), True), ("sshd", 0, ("sshd", 0), True),
     ("sshd", 0, ("bash", 1), False), ("sshd", 0, ("sshd", 1), False), ("sshd", 1, ("sshd", 0), False), ("python3", 0, ("sshd", 0), False), ("sshd", 0, None, False)])
@@ -280,6 +281,14 @@ def test_his_own_sshd_is_the_one_that_root_has_started(monkeypatch, name, uid, p
     monkeypatch.setattr(callers.os, "getuid", lambda: 1000, raising=False)
     above = Seen(parent[0], 0 if parent[1] == 0 else 1000) if parent else None
     assert callers._is_his_ssh(Seen(name, 1000 if uid == 0 else 1001, above)) is his
+
+
+def test_windows_has_no_numbers_to_ask_for(monkeypatch):
+    """Through OpenSSH there too somebody comes as `sshd.exe`, and `uids` does not exist."""
+    monkeypatch.setattr(callers.os, "name", "nt")
+    his = callers._is_his_ssh(SimpleNamespace(name=lambda: "sshd.exe", parent=lambda: SimpleNamespace(name=lambda: "sshd.exe")))
+    monkeypatch.undo()  # Before pytest makes a path again.
+    assert his is False
 
 
 def test_the_service_and_the_pages_are_the_roots(tmp_path, monkeypatch):
