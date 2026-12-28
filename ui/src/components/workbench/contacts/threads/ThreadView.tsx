@@ -575,6 +575,12 @@ export function ThreadView({
             <p data-thread-status="" className="text-xs leading-relaxed text-muted">
               {status.join(' · ')}
             </p>
+          ) : headAdded ? (
+            // The line above the button he has just tapped is no longer true; its room stays, so that the button's
+            // answer stands exactly where the finger is.
+            <p aria-hidden="true" className="text-xs leading-relaxed">
+              {'\u00a0'}
+            </p>
           ) : null}
         </div>
         {acts.length > 0 ? (

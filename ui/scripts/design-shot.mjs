@@ -262,6 +262,8 @@ async function mailWalk(base) {
     status: [...document.querySelectorAll('[data-thread-status]')].map((each) => each.textContent),
     acts: [...document.querySelectorAll('[data-thread-acts] button')].map((each) => each.textContent || each.getAttribute('aria-label')),
     headAdded: document.querySelector('[data-thread-added]')?.textContent ?? null,
+    // Where 加进通讯录 stands in the head, and where its answer stands afterwards: the same place.
+    addAt: (() => { const box = (document.querySelector('[data-thread-act="add"]') ?? document.querySelector('[data-thread-added]'))?.getBoundingClientRect(); return box ? { left: Math.round(box.left), top: Math.round(box.top + window.scrollY), height: Math.round(box.height) } : null; })(),
     // 加进通讯录 stands once: how often it (or its mark) stands beside 发送.
     addBeside: document.querySelectorAll('[data-send-decision] [data-send="add"], [data-send-decision] [data-send-added]').length,
     // One row: every act's middle on one height.
@@ -353,6 +355,7 @@ async function mailWalk(base) {
     seen.added = seen.afterAdd.headAdded;
     if (seen.added !== '已在通讯录') notes.push(`after 加进通讯录 the head says ${JSON.stringify(seen.added)}`);
     if (seen.afterAdd.addBeside !== 0) notes.push('after 加进通讯录 a mark stands beside 发送 too');
+    if (Math.abs((seen.afterAdd.addAt?.top ?? -99) - (seen.waiting.addAt?.top ?? 99)) > 1) notes.push(`the answer to 加进通讯录 moved: ${JSON.stringify(seen.waiting.addAt)} -> ${JSON.stringify(seen.afterAdd.addAt)}`);
     await snap('3-added');
     await page.locator('[data-send-decision]').scrollIntoViewIfNeeded({ timeout: 5_000 });
     await click('[data-send="send"]');

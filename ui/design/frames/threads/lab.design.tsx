@@ -2,10 +2,11 @@
 // the list of threads, a thread open with its letters, the letter of a partner's that waits for 发送, and the same
 // letter as a card in that partner's chat. What a server would keep is kept by the page.
 // Every name, address and sentence here is made up.
-import { lazy, Suspense, useEffect, useSyncExternalStore } from 'react';
+import { useSyncExternalStore } from 'react';
 import { Navigate, Route, Routes, useNavigate } from 'react-router-dom';
 
 import { AppShell } from '@/components/AppShell';
+import { ChatPage } from '@/components/workbench/ChatPage';
 import { sendCardSlot } from '@/components/workbench/contacts/threads/sendCardSlot';
 import { ThreadsPageView } from '@/components/workbench/contacts/threads/ThreadsPageView';
 import { SendLetterCard, ThreadView } from '@/components/workbench/contacts/threads/ThreadView';
@@ -362,33 +363,15 @@ function LabSendCard({ letterId }: { letterId: string }) {
   );
 }
 
-// The chat page comes when it is wanted, as in the product: the mailbox opens without waiting for it, and it is
-// fetched right after, so that a tap into a chat finds it there.
-const chatPage = () => import('@/components/workbench/ChatPage');
-const ChatPage = lazy(() => chatPage().then((module) => ({ default: module.ChatPage })));
-
-function App() {
-  useEffect(() => {
-    const timer = window.setTimeout(() => void chatPage(), 400);
-    return () => window.clearTimeout(timer);
-  }, []);
-  return (
-    <Routes>
-      <Route element={<AppShell />}>
-        <Route path="/contacts" element={<MailLab />} />
-        <Route
-          path="/chat/:sessionId"
-          element={
-            <Suspense fallback={null}>
-              <ChatPage />
-            </Suspense>
-          }
-        />
-        <Route path="*" element={<Navigate to="/contacts" replace />} />
-      </Route>
-    </Routes>
-  );
-}
+const App = () => (
+  <Routes>
+    <Route element={<AppShell />}>
+      <Route path="/contacts" element={<MailLab />} />
+      <Route path="/chat/:sessionId" element={<ChatPage />} />
+      <Route path="*" element={<Navigate to="/contacts" replace />} />
+    </Route>
+  </Routes>
+);
 
 // ----- The two chats, as the lab's small server holds them -----
 
@@ -569,7 +552,7 @@ const designFrames = frames([
   scene('phone-search', '手机 · 搜索', PHONE, { search: '账单' }),
   scene('phone-search-none', '手机 · 搜不到', PHONE, { search: '发票' }),
   scene('phone-empty', '手机 · 没有信', PHONE, { empty: true }),
-  scene('phone-card', '手机 · 伙伴的聊天里：两封等你发送，各一张卡片', { width: 390, height: 1400 }, {}, { route: '/chat/ses_coo', wait: 900 }),
+  scene('phone-card', '手机 · 伙伴的聊天里：两封等你发送，各一张卡片', { width: 390, height: 1400 }, {}, { route: '/chat/ses_coo' }),
   scene('desk', '桌面 · 还没点开：列表在左，宽度不变', DESK),
   scene('desk-thread', '桌面 · 三封，有附件，有一个没带过来', DESK, { select: 't_chen' }),
   scene('desk-thread-open', '桌面 · 点开第一封：附件和没带过来的那个', { width: 1440, height: 1200 }, { select: 't_chen' }, { click: ['[data-letter-folded] >> nth=0'] }),
@@ -586,7 +569,7 @@ const designFrames = frames([
   scene('desk-complained', '桌面 · 有人标成了垃圾：通讯录里的人也先问', { width: 1440, height: 1100 }, { select: 't_editor', why: 'complained' }),
   scene('desk-uncertain', '桌面 · 发到一半断了', { width: 1440, height: 1100 }, { select: 't_editor', state: 'uncertain' }),
   scene('desk-junk', '桌面 · 垃圾箱', DESK, { tab: 'junk', select: 't_prize' }),
-  scene('desk-card', '桌面 · 伙伴的聊天里的卡片', { width: 1440, height: 1300 }, {}, { route: '/chat/ses_coo', wait: 900 }),
+  scene('desk-card', '桌面 · 伙伴的聊天里的卡片', { width: 1440, height: 1300 }, {}, { route: '/chat/ses_coo' }),
 ]);
 
 export default designFrames;
