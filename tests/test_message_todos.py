@@ -29,6 +29,24 @@ async def test_older_press_leaves_one_open_mark_on_the_newer_question(question, 
         assert (row['message_id'], row['n'], row['state'], row['line'], row['hurry']) == (successor, 0, 'waits', 'New decision', 'urgent')
 
 
+@pytest.mark.parametrize('struck', [False, True])
+async def test_what_is_to_be_told_of_it_goes_only_where_it_went(question, queue, struck):  # noqa: F811
+    from storage import todo_telling
+
+    engine, mid = question
+    with engine.begin() as conn:
+        assert todos.put(conn, SID, mid, 0, by=AGENT, line='New decision')
+        if struck:
+            assert todos.strike(conn, mid, 0, by='owner')
+        at = datetime.now(timezone.utc).isoformat()
+        todo_telling.write(conn, SID, mid, todo_telling.key(0), {'emoji': 'struck', 'heard': 'waits/', 'at': at, 'owed': {}, 'quiet': True}, at)
+    assert (await asyncio.to_thread(_post, mid, tap=True)).status_code == 202
+    with engine.begin() as conn:
+        _accept(conn, queue)
+        successor = conn.exec_driver_sql('SELECT successor_id FROM message_revision_splits WHERE delivery_id=?', tuple(queue)).scalar_one()
+        assert bool(todo_telling.held(conn, mid, 'todo:0')) is struck and bool(todo_telling.held(conn, successor, 'todo:0')) is not struck
+
+
 async def test_mark_a_message_and_its_second_passage(talk, here):  # noqa: F811
     engine, owner, wakes = talk
     mid = (await _spoken(engine, owner, wakes, here, '**Choose this** or this? Two options.'))['id']

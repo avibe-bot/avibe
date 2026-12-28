@@ -15831,6 +15831,18 @@ def _person_input_metadata(conn, person: str, given: dict, web_push_user_key: st
     return metadata, resolved_input
 
 
+def _publish_updated(engine, session_id: str, message_ids) -> None:
+    from storage import messages_service
+    from vibe.sse_broker import broker
+
+    with engine.connect() as conn:
+        rows = [messages_service.get_message(conn, each, session_id=session_id, include_local_error_detail=True) for each in message_ids]
+    for row in rows:
+        # A board answer can target a private reply-tool mirror, never a chat update.
+        if row is not None and row.get('type') in messages_service.TRANSCRIPT_TYPES:
+            broker.publish('message.updated', row)
+
+
 @app.route('/api/todos', methods=['GET'])
 @app.route('/api/keeps', methods=['GET'])
 def message_marks():
@@ -15855,17 +15867,36 @@ def sessions_message_mark(session_id: str, message_id: str):
     todo = request.path.endswith('/todo')
     if todo and not manages(context):
         return jsonify({'error': 'forbidden'}), 403
+    web_push_user_key, author_id, settled = _web_push_user_key(), _workbench_author_id(), []
+
+    def tell(n, before):
+        from core import todos
+        from storage.rooms import place
+
+        where = place(conn, session_id)
+        metadata, _ = _person_input_metadata(conn, where.person, {}, web_push_user_key)
+        scope_id = conn.exec_driver_sql('SELECT scope_id FROM agent_sessions WHERE id=?', (where.person,)).scalar()
+        speaker = {'scope_id': scope_id, 'author_id': author_id, 'metadata': metadata, 'steer': _steer_session_messages_enabled()}
+        if before and before['kind'] == 'ending':
+            from core.topic_ending import on_the_list
+
+            if (done := on_the_list(conn, context, session_id, message_id, request.json.get('waits'), lambda *_: speaker)) is not None:
+                return settled.extend(done)
+        todos.changed(conn, where, session_id, message_id, n, todos.state(before, n), message_reactions.person(context), speaker)
+
     try:
         with engine.begin() as conn:
-            result, changed = message_todos.change(conn, context, session_id, message_id, request.json, todo=todo)
+            result, changed = message_todos.change(conn, context, session_id, message_id, request.json, todo=todo, tell=tell if todo else None)
     except LookupError:
         return jsonify({'error': 'not_found'}), 404
     except ValueError as exc:
         code = str(exc)
-        return jsonify({'error': {'code': code}}), 409 if code in ('message_changed', 'topic_ended') else 400
+        return jsonify({'error': {'code': code}}), 409 if code in ('message_changed', 'topic_ended', 'already_handled') else 400
     if changed:
         if todo:
             message_todos.publish(engine, session_id)
+            _reaction_teller.wake()
+            _publish_updated(engine, session_id, settled)
         else:
             broker.publish('keeps.changed', {'person': message_reactions.person(context)})
     return jsonify(result)
@@ -16140,17 +16171,8 @@ async def sessions_messages_create(session_id: str):
     from storage.background import run_update_event_transaction
 
     def _publish_answered_message() -> None:
-        if reserved_answer is None:
-            return
-        with engine.connect() as conn:
-            answered = messages_service.get_message(
-                conn, reserved_answer.request_id, session_id=session_id, include_local_error_detail=True,
-            )
-        # A board answer can target a private reply-tool mirror, never a chat update.
-        if answered is not None and answered.get('type') in messages_service.TRANSCRIPT_TYPES:
-            from vibe.sse_broker import broker
-
-            broker.publish("message.updated", answered)
+        if reserved_answer is not None:
+            _publish_updated(engine, session_id, [reserved_answer.request_id])
 
     def _delivery_response_payload(row: dict, conn) -> dict:
         from storage import message_deliveries
@@ -16233,6 +16255,18 @@ async def sessions_messages_create(session_id: str):
                 if authorization is not None and not _session_can_chat(conn, authorization, session_id):
                     raise PermissionError("session chat access denied")
                 _require_workbench_send_target(conn, answers if where.topic else current_session, user_context)
+            if answer is not None and answer.quick and where.topic:
+                from core.topic_ending import press
+
+                def speaker(conn, where):
+                    metadata, _ = _person_input_metadata(conn, where.person, {}, web_push_user_key)
+                    return {"scope_id": answers["scope_id"], "author_id": workbench_author_id, "metadata": metadata,
+                            "steer": steer_user_input}
+
+                if (pressed := press(conn, authorization, session_id, answer.request_id, answer.choice, speaker)) is not None:
+                    done = pressed["outcome"] == "accepted"  # No input for the partner, and no Turn.
+                    return {"_response": {"status": 200 if done else 409, "settled": pressed.get("settled"), "ended": pressed.get("session"),
+                                          "body": {"answer": {**answer.receipt(pressed["outcome"]), "choice": pressed.get("choice")}}}}
             if answer is not None:
                 refused = message_answers.prepare(
                     conn, session_id, web_push_user_key, answer, context=authorization, reply=reply, person=where.person,
@@ -16469,6 +16503,17 @@ async def sessions_messages_create(session_id: str):
                 await asyncio.to_thread(_publish_answered_message)
             except Exception:
                 logger.warning("Could not publish replayed answer", exc_info=True)
+        if result.get("settled"):
+            from storage import message_todos
+            from vibe.sse_broker import broker
+
+            message_todos.publish(engine, session_id)
+            try:
+                await asyncio.to_thread(_publish_updated, engine, session_id, result["settled"])
+            except Exception:
+                logger.warning("Could not publish a decided question", exc_info=True)
+            if result["ended"]:
+                broker.publish("session.activity", {"session_id": session_id, "scope_id": result["ended"]["scope_id"], "event": "archived"})
         return jsonify(result["body"]), result["status"]
     if message is None:
         # Archived between the pre-flight check and the reservation — stay terminal.
