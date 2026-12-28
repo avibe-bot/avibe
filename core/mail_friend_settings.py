@@ -196,7 +196,6 @@ def _entry(row, names, dates, history):
     changed = dict(on=row.key_changed, ask_at=None) if row.key_changed else None
     people = history.get(row.instance_id, [])
     return dict(**base, since=row.since, added_by=by, state=row.state, key_changed=changed, same_owner=row.same_owner,
-                **(dict(maybe_own=True) if row.same_owner and row.state == "friend" and row.added_by != mail_own.OWN else {}),
                 key_since=dates.get(row.instance_id), remark=row.remark, last=people[0]["last"] if people else None,
                 **{"with": people})
 

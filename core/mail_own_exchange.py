@@ -31,7 +31,7 @@ class OwnExchange:
                     raise
                 service.own_at = _now() + _ABSENT  # An older avibe.bot. Friends' letters go on, and nobody leaves over it.
             else:
-                for instance in turn.commit(self.store.compare, ids):
+                for instance in turn.commit(self.store.compare, ids, open_door=connector_requested()):
                     self._meet(instance)
         else:
             for instance in self.store.agreed():  # He has just said that it is his.
