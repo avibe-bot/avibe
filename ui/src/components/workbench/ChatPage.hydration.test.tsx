@@ -34,6 +34,7 @@ const mocks = vi.hoisted(() => ({
   served: null as unknown,
   // The real Inbox provider, for the tests that hold ChatPage to its unread state.
   realInbox: false,
+  showToast: vi.fn(),
   events: null as null | {
     onSessionActivity: (data: { session_id: string; event: string }) => void;
     onConnected: () => void;
@@ -67,7 +68,7 @@ vi.mock('../../context/ApiContext', () => ({
 
 vi.mock('../../context/ToastContext', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../context/ToastContext')>()),
-  useToast: () => ({ showToast: vi.fn() }),
+  useToast: () => ({ showToast: mocks.showToast }),
 }));
 
 vi.mock('../../context/WorkbenchInboxContext', async () => {
@@ -3162,6 +3163,90 @@ describeInRooms('ChatPage transcript hydration', ['ordinary', 'topic'], 'ses_cso
         await Promise.resolve();
       });
       expect(mocks.api.getTurnState).toHaveBeenCalledTimes(4);
+    });
+
+    it('keeps grace-timer and turn.end turn-state checks quiet on 504 or lost connection, retries a failed grace check once, and settles on the next answer', async () => {
+      const unknownTurnState = { ...idleTurnState, in_flight: null, foreground: 'unknown' as const, connection: 'unknown' as const };
+      await mountIdleWithActivity(idleTurnState);
+      mocks.showToast.mockClear();
+      mocks.api.getTurnState.mockClear();
+
+      // 1. Grace timer receives 504 (unknown): asked quietly, Stop stays up, retries once after 4s and settles idle.
+      mocks.api.getTurnState
+        .mockResolvedValueOnce(idleTurnState) // inside grace -> arms grace timer
+        .mockResolvedValueOnce(unknownTurnState) // grace timer hits 504 -> arms single retry
+        .mockResolvedValueOnce(idleTurnState); // single retry settles idle
+      act(() => mocks.events?.onTurnStart({ session_id: 'session-new' }));
+      await act(async () => { vi.advanceTimersByTime(800); await Promise.resolve(); });
+      act(() => mocks.events?.onConnected());
+      await flushPromises();
+      expect(atWork()).toBe(true);
+
+      await act(async () => { vi.advanceTimersByTime(3_300); await Promise.resolve(); await Promise.resolve(); });
+      expect(mocks.api.getTurnState).toHaveBeenCalledTimes(2);
+      expect(mocks.api.getTurnState).toHaveBeenNthCalledWith(2, 'session-new', { handleError: false });
+      expect(mocks.showToast).not.toHaveBeenCalled();
+      expect(atWork()).toBe(true);
+
+      await act(async () => { vi.advanceTimersByTime(4_050); await Promise.resolve(); await Promise.resolve(); });
+      expect(mocks.api.getTurnState).toHaveBeenCalledTimes(3);
+      expect(mocks.api.getTurnState).toHaveBeenNthCalledWith(3, 'session-new', { handleError: false });
+      expect(mocks.showToast).not.toHaveBeenCalled();
+      expect(atWork()).toBe(false);
+
+      // 2. Grace timer loses connection twice: retries strictly once (no loop), no notice, next answer settles it.
+      mocks.api.getTurnState.mockClear();
+      mocks.api.getTurnState
+        .mockResolvedValueOnce(idleTurnState) // inside grace -> arms grace timer
+        .mockRejectedValueOnce(new TypeError('Failed to fetch')) // grace timer fails -> arms single retry
+        .mockRejectedValueOnce(new TypeError('Failed to fetch')) // single retry also fails -> stops retrying
+        .mockResolvedValueOnce(idleTurnState); // next reconnect settles idle
+      act(() => mocks.events?.onTurnStart({ session_id: 'session-new' }));
+      await act(async () => { vi.advanceTimersByTime(800); await Promise.resolve(); });
+      act(() => mocks.events?.onConnected());
+      await flushPromises();
+      await act(async () => { vi.advanceTimersByTime(3_300); await Promise.resolve(); await Promise.resolve(); });
+      expect(mocks.api.getTurnState).toHaveBeenCalledTimes(2);
+      expect(mocks.api.getTurnState).toHaveBeenNthCalledWith(2, 'session-new', { handleError: false });
+      expect(atWork()).toBe(true);
+
+      await act(async () => { vi.advanceTimersByTime(4_050); await Promise.resolve(); await Promise.resolve(); });
+      expect(mocks.api.getTurnState).toHaveBeenCalledTimes(3);
+      expect(atWork()).toBe(true);
+
+      // No third grace retry after another 4s.
+      await act(async () => { vi.advanceTimersByTime(4_500); await Promise.resolve(); await Promise.resolve(); });
+      expect(mocks.api.getTurnState).toHaveBeenCalledTimes(3);
+      expect(mocks.showToast).not.toHaveBeenCalled();
+
+      act(() => mocks.events?.onConnected());
+      await flushPromises();
+      expect(mocks.api.getTurnState).toHaveBeenCalledTimes(4);
+      expect(atWork()).toBe(false);
+
+      // 3. turn.end event caller on 504 and lost connection: asked quietly, no notice, state unchanged until next answer.
+      mocks.api.getTurnState.mockClear();
+      mocks.api.getTurnState
+        .mockResolvedValueOnce(unknownTurnState)
+        .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+        .mockResolvedValueOnce({ ...idleTurnState, in_flight: true, foreground: 'running' as const });
+
+      act(() => mocks.events?.onTurnEnd({ session_id: 'session-new' }));
+      await flushPromises();
+      expect(mocks.api.getTurnState).toHaveBeenNthCalledWith(1, 'session-new', { handleError: false });
+      expect(mocks.showToast).not.toHaveBeenCalled();
+      expect(atWork()).toBe(false);
+
+      act(() => mocks.events?.onTurnEnd({ session_id: 'session-new' }));
+      await flushPromises();
+      expect(mocks.api.getTurnState).toHaveBeenNthCalledWith(2, 'session-new', { handleError: false });
+      expect(mocks.showToast).not.toHaveBeenCalled();
+      expect(atWork()).toBe(false);
+
+      act(() => mocks.events?.onConnected());
+      await flushPromises();
+      expect(mocks.showToast).not.toHaveBeenCalled();
+      expect(atWork()).toBe(true);
     });
   });
 
