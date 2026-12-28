@@ -142,7 +142,9 @@ jobs:
                   pathlib.Path(f"{label}/vibe/model_hub_runtime/cliproxyapi_manifest.json").read_text()
               )
               (asset,) = [item for item in manifest["assets"] if item["platform"] == "linux-amd64"]
-              archive = root / f"{asset['sha256']}-{asset['url'].rsplit('/', 1)[1]}"
+              archive_dir = root / asset["sha256"]
+              archive_dir.mkdir(parents=True, exist_ok=True)
+              archive = archive_dir / asset["url"].rsplit("/", 1)[1]
               if not archive.is_file():
                   download_to_path(asset["url"], archive, max_bytes=asset["size_bytes"])
               digest = hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -152,6 +154,28 @@ jobs:
               out = root / f"offline-manifest-{label}.json"
               out.write_text(json.dumps(manifest))
               print(f"{label}: {manifest['asset_release_tag']} linux-amd64 verified ({asset['size_bytes']} B)")
+          EOF
+
+      - name: Provision verified avault binary offline
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          stage="$RUNNER_TEMP/avault-stage"
+          mkdir -p "$stage/.avibe"
+          HOME="$stage" AVIBE_HOME="$stage/.avibe" PYTHONPATH="$PWD/candidate" \
+            candidate/.venv/bin/python - <<'EOF'
+          import os, pathlib, sys
+          from vibe.api import install_avault
+
+          res = install_avault(force=True)
+          if not res.get("ok") or not res.get("path"):
+              sys.exit(f"install_avault failed: {res}")
+          avault_path = pathlib.Path(res["path"])
+          if not avault_path.is_file():
+              sys.exit(f"avault missing after install: {avault_path}")
+          print(f"verified avault {res.get('version')} staged at {avault_path}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"AVAULT_VERIFIED_BIN={avault_path}\n")
           EOF
 
       - name: Run baseline restart gate (master)
@@ -165,6 +189,7 @@ jobs:
             candidate/.venv/bin/python harness/scripts/smoke_restart_prewarm_gate.py \
             --repo-root "$PWD/baseline" \
             --python "$PWD/baseline/.venv/bin/python" \
+            --avault-bin "$AVAULT_VERIFIED_BIN" \
             --label baseline \
             --no-expect-prewarm \
             --runs "$RUNS" \
@@ -189,6 +214,7 @@ jobs:
             candidate/.venv/bin/python harness/scripts/smoke_restart_prewarm_gate.py \
             --repo-root "$PWD/candidate" \
             --python "$PWD/candidate/.venv/bin/python" \
+            --avault-bin "$AVAULT_VERIFIED_BIN" \
             --label candidate \
             --expect-prewarm \
             --runs "$RUNS" \
@@ -284,7 +310,7 @@ jobs:
           sys.path.insert(0, str(pathlib.Path("harness").resolve()))
           from scripts.release_asset_download import download_to_path
 
-          plat = "darwin-arm64" if platform.machine() == "arm64" else "darwin-amd64"
+          plat = "darwin-arm64" if platform.machine() == "arm64" else "darwin-x64"
           root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "model-hub-engine"
           root.mkdir(parents=True, exist_ok=True)
           for label in ("baseline", "candidate"):
@@ -292,7 +318,9 @@ jobs:
                   pathlib.Path(f"{label}/vibe/model_hub_runtime/cliproxyapi_manifest.json").read_text()
               )
               (asset,) = [item for item in manifest["assets"] if item["platform"] == plat]
-              archive = root / f"{asset['sha256']}-{asset['url'].rsplit('/', 1)[1]}"
+              archive_dir = root / asset["sha256"]
+              archive_dir.mkdir(parents=True, exist_ok=True)
+              archive = archive_dir / asset["url"].rsplit("/", 1)[1]
               if not archive.is_file():
                   download_to_path(asset["url"], archive, max_bytes=asset["size_bytes"])
               digest = hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -302,6 +330,28 @@ jobs:
               out = root / f"offline-manifest-{label}.json"
               out.write_text(json.dumps(manifest))
               print(f"{label}: {manifest['asset_release_tag']} {plat} verified ({asset['size_bytes']} B)")
+          EOF
+
+      - name: Provision verified avault binary offline
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          stage="$RUNNER_TEMP/avault-stage"
+          mkdir -p "$stage/.avibe"
+          HOME="$stage" AVIBE_HOME="$stage/.avibe" PYTHONPATH="$PWD/candidate" \
+            candidate/.venv/bin/python - <<'EOF'
+          import os, pathlib, sys
+          from vibe.api import install_avault
+
+          res = install_avault(force=True)
+          if not res.get("ok") or not res.get("path"):
+              sys.exit(f"install_avault failed: {res}")
+          avault_path = pathlib.Path(res["path"])
+          if not avault_path.is_file():
+              sys.exit(f"avault missing after install: {avault_path}")
+          print(f"verified avault {res.get('version')} staged at {avault_path}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"AVAULT_VERIFIED_BIN={avault_path}\n")
           EOF
 
       - name: Run baseline restart gate (master)
@@ -314,6 +364,7 @@ jobs:
           candidate/.venv/bin/python harness/scripts/smoke_restart_prewarm_gate.py \
             --repo-root "$PWD/baseline" \
             --python "$PWD/baseline/.venv/bin/python" \
+            --avault-bin "$AVAULT_VERIFIED_BIN" \
             --label baseline \
             --no-expect-prewarm \
             --runs "$RUNS" \
@@ -337,6 +388,7 @@ jobs:
           candidate/.venv/bin/python harness/scripts/smoke_restart_prewarm_gate.py \
             --repo-root "$PWD/candidate" \
             --python "$PWD/candidate/.venv/bin/python" \
+            --avault-bin "$AVAULT_VERIFIED_BIN" \
             --label candidate \
             --expect-prewarm \
             --runs "$RUNS" \

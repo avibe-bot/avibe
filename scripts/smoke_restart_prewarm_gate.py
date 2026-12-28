@@ -35,11 +35,13 @@ import argparse
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 import fcntl
+import hashlib
 import http.cookiejar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import select
 import shutil
@@ -62,6 +64,7 @@ import psutil
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MID = "c-loopback-fixture"
+SERVICE_PHASE_RUNNING = "running"
 TOKEN_RE = re.compile(r"RGATE_TOKEN:([A-Za-z0-9_-]+)")
 PREWARM_LOG_RE = re.compile(
     r"Startup phase=prewarm_released prewarm_ms=(\d+) wait_ms=(\d+)"
@@ -397,6 +400,11 @@ def allocate_loopback_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def normalize_python_path(raw: str) -> Path:
+    """Return an absolute interpreter path without resolving virtualenv symlinks."""
+    return Path(os.path.abspath(raw))
+
+
 def build_isolated_env(
     *,
     avibe_home: Path,
@@ -413,7 +421,9 @@ def build_isolated_env(
         if val:
             env[key] = val
     env.setdefault("LC_ALL", "C")
-    env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    local_bin = str(runner_home / ".local" / "bin")
+    base_path = env.get("PATH") or "/usr/local/bin:/usr/bin:/bin"
+    env["PATH"] = f"{local_bin}:{base_path}"
     env.update(
         {
             "HOME": str(runner_home),
@@ -437,6 +447,56 @@ def build_isolated_env(
     return env
 
 
+def stage_avault_binary(*, avault_bin: Path, runner_home: Path) -> Path:
+    """Copy a pre-verified avault executable into the isolated runner_home."""
+    if not avault_bin.is_file():
+        raise GateError(f"avault_binary_missing:{avault_bin}")
+    dest_dir = runner_home / ".local" / "bin"
+    dest_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    dest = dest_dir / avault_bin.name
+    shutil.copy2(avault_bin, dest)
+    os.chmod(dest, 0o700)
+    return dest
+
+
+def _engine_platform_key() -> str:
+    if sys.platform == "darwin":
+        return "darwin-arm64" if platform.machine().lower() in {"arm64", "aarch64"} else "darwin-x64"
+    return "linux-arm64" if platform.machine().lower() in {"arm64", "aarch64"} else "linux-amd64"
+
+
+def seed_engine_archive_cache(*, avibe_home: Path, manifest_path: Path) -> Path:
+    """Populate AVIBE_HOME's engine downloads cache before enabling offline mode."""
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    plat = _engine_platform_key()
+    assets = [item for item in manifest.get("assets", []) if item.get("platform") == plat]
+    if len(assets) != 1:
+        raise GateError(f"engine_manifest_missing_platform:{plat}")
+    asset = assets[0]
+    url = str(asset.get("url") or "")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "file":
+        raise GateError(f"engine_manifest_url_not_file:{url}")
+    src = Path(urllib.request.url2pathname(parsed.path))
+    if not src.is_file():
+        raise GateError(f"engine_archive_missing:{src}")
+    expected_sha = str(asset.get("sha256") or "")
+    expected_size = int(asset.get("size_bytes") or 0)
+    raw = src.read_bytes()
+    actual_sha = hashlib.sha256(raw).hexdigest()
+    if actual_sha != expected_sha or (expected_size and len(raw) != expected_size):
+        raise GateError(f"engine_archive_digest_mismatch:{actual_sha}!={expected_sha}")
+    downloads_dir = avibe_home / "runtime" / "model-hub" / "engine" / "downloads"
+    downloads_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cache_name = f"{expected_sha}-{src.name}"
+    dest = downloads_dir / cache_name
+    tmp = downloads_dir / f".{cache_name}.tmp"
+    tmp.write_bytes(raw)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, dest)
+    return dest
+
+
 def seed_home_config(
     *,
     python_exe: Path,
@@ -446,8 +506,12 @@ def seed_home_config(
     tmp_dir: Path,
     ui_port: int,
     manifest_path: str | None,
+    avault_path: Path | None = None,
 ) -> None:
     """Seed an isolated V2Config with Model Hub enabled offline and auto-update off."""
+    avault_line = (
+        f"cfg.agents.avault.cli_path = {str(avault_path)!r}\n" if avault_path is not None else ""
+    )
     code = (
         "import os\n"
         "from pathlib import Path\n"
@@ -462,6 +526,7 @@ def seed_home_config(
         "cfg.update.auto_update = False\n"
         "cfg.update.check_interval_minutes = 0\n"
         "cfg.update.model_hub_engine_auto_update = False\n"
+        f"{avault_line}"
         "cfg.save(home / 'config' / 'config.json')\n"
     )
     env = build_isolated_env(
@@ -540,6 +605,33 @@ class ProcessCensus:
     zombie_pids: tuple[int, ...]
 
 
+@dataclass
+class HomeProcessTracker:
+    """Retain (pid, create_time) of home-owned processes so zombies stay identifiable after /proc/environ disappears."""
+
+    observed: dict[int, float] = field(default_factory=dict)
+
+    def observe(self, pid: int, create_time: float | None) -> None:
+        if pid > 0 and create_time is not None:
+            self.observed[pid] = float(create_time)
+
+    def observe_pid(self, pid: int | None) -> None:
+        if pid is None or pid <= 0:
+            return
+        try:
+            self.observe(pid, psutil.Process(pid).create_time())
+        except (psutil.Error, OSError):
+            pass
+
+    def matches(self, pid: int, create_time: float | None) -> bool:
+        prev = self.observed.get(pid)
+        if prev is None:
+            return False
+        if create_time is None:
+            return True
+        return abs(prev - float(create_time)) < 0.1
+
+
 def classify_home_process(cmdline: list[str], status: str) -> str | None:
     """Classify one AVIBE_HOME-scoped process into service, ui, supervisor, or ignore."""
     if status == psutil.STATUS_ZOMBIE:
@@ -547,7 +639,11 @@ def classify_home_process(cmdline: list[str], status: str) -> str | None:
     joined = " ".join(cmdline)
     if not joined:
         return None
-    if "vibe.restart_supervisor" in joined or "restart_supervisor.py" in joined:
+    if (
+        "__restart-supervisor" in cmdline
+        or "vibe.restart_supervisor" in joined
+        or "restart_supervisor.py" in joined
+    ):
         return "supervisor"
     if "vibe.ui_server" in joined or "ui_server.py" in joined:
         return "ui"
@@ -566,18 +662,23 @@ def classify_home_process(cmdline: list[str], status: str) -> str | None:
 
 
 def inspect_home_processes(
-    avibe_home: Path, *, exclude_pids: frozenset[int] = frozenset()
+    avibe_home: Path,
+    *,
+    tracker: HomeProcessTracker | None = None,
+    exclude_pids: frozenset[int] = frozenset(),
 ) -> ProcessCensus:
-    """Scan all processes of this UID tagged with AVIBE_HOME==avibe_home."""
+    """Scan all processes of this UID tagged with AVIBE_HOME==avibe_home, including tracked zombies."""
     uid = os.getuid()
     target = str(avibe_home)
     service_pids: list[int] = []
     ui_pids: list[int] = []
     supervisor_pids: list[int] = []
     zombie_pids: list[int] = []
+    live_home_pids: set[int] = set()
+    zombie_candidates: list[tuple[int, int | None, float | None, dict[str, str]]] = []
     skip = set(exclude_pids) | {os.getpid()}
 
-    for proc in psutil.process_iter(["pid", "uids", "status", "cmdline"]):
+    for proc in psutil.process_iter(["pid", "ppid", "uids", "status", "cmdline", "create_time"]):
         try:
             pid = proc.info["pid"]
             if pid in skip:
@@ -586,14 +687,14 @@ def inspect_home_processes(
             if uids is not None and uids.real != uid:
                 continue
             status = proc.info.get("status") or ""
+            ctime = proc.info.get("create_time")
+            ppid = proc.info.get("ppid")
             if status == psutil.STATUS_ZOMBIE:
-                # Zombie environ may be unreadable; check ppid belongs to our home or track via cmdline.
                 try:
-                    env = proc.environ()
+                    z_env = proc.environ()
                 except (psutil.Error, OSError):
-                    env = {}
-                if env.get("AVIBE_HOME") == target:
-                    zombie_pids.append(pid)
+                    z_env = {}
+                zombie_candidates.append((pid, ppid, ctime, z_env))
                 continue
             try:
                 env = proc.environ()
@@ -601,6 +702,9 @@ def inspect_home_processes(
                 continue
             if env.get("AVIBE_HOME") != target:
                 continue
+            live_home_pids.add(pid)
+            if tracker is not None:
+                tracker.observe(pid, ctime)
             cmdline = list(proc.info.get("cmdline") or [])
             kind = classify_home_process(cmdline, status)
             if kind == "service":
@@ -611,6 +715,16 @@ def inspect_home_processes(
                 supervisor_pids.append(pid)
         except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
             continue
+
+    for pid, ppid, ctime, z_env in zombie_candidates:
+        owned_by_env = z_env.get("AVIBE_HOME") == target
+        owned_by_tracker = tracker is not None and tracker.matches(pid, ctime)
+        owned_by_parent = (
+            ppid is not None
+            and (ppid in live_home_pids or (tracker is not None and ppid in tracker.observed))
+        )
+        if owned_by_env or owned_by_tracker or owned_by_parent:
+            zombie_pids.append(pid)
 
     return ProcessCensus(
         service_pids=tuple(sorted(service_pids)),
@@ -710,6 +824,7 @@ def verify_post_step_invariants(
     api: LoopbackApiClient,
     expected_version: str,
     expected_repo_root: Path,
+    tracker: HomeProcessTracker | None = None,
     old_service_pid: int | None = None,
     forbidden_pids: frozenset[int] = frozenset(),
     settle_timeout: float = 15.0,
@@ -718,7 +833,7 @@ def verify_post_step_invariants(
     http = wait_http_ready(api, timeout=60.0)
 
     def _settled() -> tuple[ProcessCensus, dict[str, Any], int | None, int | None] | None:
-        census = inspect_home_processes(avibe_home)
+        census = inspect_home_processes(avibe_home, tracker=tracker)
         lock = inspect_service_lock(avibe_home)
         svc_pid = read_pid_file(avibe_home / "runtime" / "vibe.pid")
         ui_pid = read_pid_file(avibe_home / "runtime" / "vibe-ui.pid")
@@ -729,7 +844,7 @@ def verify_post_step_invariants(
             and len(census.zombie_pids) == 0
             and lock["locked"] is True
             and lock["pid"] == svc_pid == census.service_pids[0]
-            and lock["phase"] == "started"
+            and lock["phase"] == SERVICE_PHASE_RUNNING
             and ui_pid == census.ui_pids[0]
         ):
             return census, lock, svc_pid, ui_pid
@@ -740,7 +855,7 @@ def verify_post_step_invariants(
             _settled, timeout=settle_timeout, interval=0.15, label="post_step_process_settle"
         )
     except GateError:
-        census = inspect_home_processes(avibe_home)
+        census = inspect_home_processes(avibe_home, tracker=tracker)
         lock = inspect_service_lock(avibe_home)
         svc_pid = read_pid_file(avibe_home / "runtime" / "vibe.pid")
         ui_pid = read_pid_file(avibe_home / "runtime" / "vibe-ui.pid")
@@ -790,10 +905,15 @@ def verify_post_step_invariants(
     }
 
 
-def verify_zero_leftovers(avibe_home: Path, *, timeout: float = 20.0) -> dict[str, Any]:
+def verify_zero_leftovers(
+    avibe_home: Path,
+    *,
+    tracker: HomeProcessTracker | None = None,
+    timeout: float = 20.0,
+) -> dict[str, Any]:
     """Assert zero service, UI, supervisor, or zombie processes and unlocked service.lock."""
     def _clean() -> bool:
-        census = inspect_home_processes(avibe_home)
+        census = inspect_home_processes(avibe_home, tracker=tracker)
         lock = inspect_service_lock(avibe_home)
         return (
             len(census.service_pids) == 0
@@ -806,7 +926,7 @@ def verify_zero_leftovers(avibe_home: Path, *, timeout: float = 20.0) -> dict[st
     try:
         wait_until(_clean, timeout=timeout, interval=0.15, label="zero_leftovers")
     except GateError:
-        census = inspect_home_processes(avibe_home)
+        census = inspect_home_processes(avibe_home, tracker=tracker)
         lock = inspect_service_lock(avibe_home)
         raise GateError(
             f"leftovers_present:services={census.service_pids} ui={census.ui_pids} "
@@ -1349,7 +1469,7 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
         raise GateError(f"invalid_drain_seconds:{args.drain_seconds}")
 
     repo_root = Path(args.repo_root).resolve()
-    python_exe = Path(args.python).resolve()
+    python_exe = normalize_python_path(args.python)
     manifest_path = os.environ.get("VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH")
     expected_version = read_target_version(python_exe=python_exe, repo_root=repo_root)
 
@@ -1363,6 +1483,7 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
     for d in (runner_home, avibe_home, tmp_dir, project_dir):
         d.mkdir(mode=0o700, parents=True, exist_ok=True)
 
+    tracker = HomeProcessTracker()
     dummy_key = f"rgate-dummy-{uuid.uuid4().hex}"
     upstream = MultiTurnMockUpstream(dummy_key=dummy_key)
     ui_port = allocate_loopback_port()
@@ -1388,6 +1509,13 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
 
     try:
         upstream_port = upstream.start()
+        staged_avault: Path | None = None
+        if args.avault_bin:
+            staged_avault = stage_avault_binary(
+                avault_bin=Path(args.avault_bin).resolve(), runner_home=runner_home
+            )
+        if manifest_path:
+            seed_engine_archive_cache(avibe_home=avibe_home, manifest_path=Path(manifest_path))
         seed_home_config(
             python_exe=python_exe,
             repo_root=repo_root,
@@ -1396,6 +1524,7 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
             tmp_dir=tmp_dir,
             ui_port=ui_port,
             manifest_path=manifest_path,
+            avault_path=staged_avault,
         )
 
         # Cold start + route wiring
@@ -1417,6 +1546,7 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
             api=api,
             expected_version=expected_version,
             expected_repo_root=repo_root,
+            tracker=tracker,
         )
         configure_loopback_route(api, upstream_port=upstream_port, dummy_key=dummy_key)
         project_id = api.call(
@@ -1464,6 +1594,7 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
                 api=api,
                 expected_version=expected_version,
                 expected_repo_root=repo_root,
+                tracker=tracker,
                 old_service_pid=old_pid,
             )
             restart_to_ready_s = round(time.monotonic() - t0, 3)
@@ -1560,15 +1691,17 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
                 manifest_path=manifest_path,
             )
             sup_pid = wait_supervisor_pid(avibe_home, job_id=job_id, timeout=15.0)
+            tracker.observe_pid(sup_pid)
             if args.expect_prewarm:
                 parked_pid = wait_parked_prewarm_child(
                     sup_pid, old_service_pid=old_pid, timeout=15.0
                 )
+                tracker.observe_pid(parked_pid)
                 # Wait briefly so the prewarmed child finishes imports and parks on select(),
                 # while keeping total old_pid pause under stop_pid's 5s SIGTERM grace.
                 time.sleep(1.2)
                 wait_until(
-                    lambda: len(inspect_home_processes(avibe_home).ui_pids) == 0,
+                    lambda: len(inspect_home_processes(avibe_home, tracker=tracker).ui_pids) == 0,
                     timeout=2.5,
                     interval=0.05,
                     label="ui_stopped_before_supervisor_sigkill",
@@ -1581,7 +1714,7 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
                     raise GateError(f"parked_child_touched_service_lock:{lock_mid}")
             else:
                 wait_until(
-                    lambda: len(inspect_home_processes(avibe_home).ui_pids) == 0,
+                    lambda: len(inspect_home_processes(avibe_home, tracker=tracker).ui_pids) == 0,
                     timeout=2.5,
                     interval=0.05,
                     label="ui_stopped_before_supervisor_sigkill_baseline",
@@ -1605,7 +1738,7 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
             )
             parked_exited_s = round(time.monotonic() - kill_t0, 3)
 
-        zero_after_kill = verify_zero_leftovers(avibe_home, timeout=25.0)
+        zero_after_kill = verify_zero_leftovers(avibe_home, tracker=tracker, timeout=25.0)
 
         t_rec = time.monotonic()
         cp_rec = run_vibe_cli(
@@ -1625,6 +1758,7 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
             api=api,
             expected_version=expected_version,
             expected_repo_root=repo_root,
+            tracker=tracker,
             old_service_pid=old_pid,
             forbidden_pids=frozenset({parked_pid}) if parked_pid is not None else frozenset(),
         )
@@ -1692,10 +1826,12 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
                 manifest_path=manifest_path,
             )
             sup_pid_drain = wait_supervisor_pid(avibe_home, job_id=job_id, timeout=15.0)
+            tracker.observe_pid(sup_pid_drain)
             if args.expect_prewarm:
                 drain_parked_pid = wait_parked_prewarm_child(
                     sup_pid_drain, old_service_pid=old_pid, timeout=15.0
                 )
+                tracker.observe_pid(drain_parked_pid)
                 time.sleep(1.2)
             else:
                 time.sleep(0.5)
@@ -1756,6 +1892,7 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
             api=api,
             expected_version=expected_version,
             expected_repo_root=repo_root,
+            tracker=tracker,
             old_service_pid=old_pid,
             forbidden_pids=frozenset({drain_parked_pid}) if drain_parked_pid is not None else frozenset(),
         )
@@ -1796,7 +1933,7 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
         # ------------------------------------------------------------------
         if args.upgrade_from_repo and args.upgrade_from_python:
             prev_repo = Path(args.upgrade_from_repo).resolve()
-            prev_py = Path(args.upgrade_from_python).resolve()
+            prev_py = normalize_python_path(args.upgrade_from_python)
             prev_version = read_target_version(python_exe=prev_py, repo_root=prev_repo)
 
             # Roll back to previous build (way back), then update forward to candidate again.
@@ -1833,6 +1970,7 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
                     api=api,
                     expected_version=tgt_ver,
                     expected_repo_root=tgt_repo,
+                    tracker=tracker,
                     old_service_pid=prev_pid,
                 )
                 sw_s = round(time.monotonic() - t_sw, 3)
@@ -1963,6 +2101,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-expect-prewarm", dest="expect_prewarm", action="store_false")
     parser.add_argument("--upgrade-from-repo", default=None)
     parser.add_argument("--upgrade-from-python", default=None)
+    parser.add_argument("--avault-bin", default=None, help="Path to pre-verified avault executable")
     parser.add_argument("--compare-baseline", default=None)
     parser.add_argument("--work-root", default=None)
     parser.add_argument(
