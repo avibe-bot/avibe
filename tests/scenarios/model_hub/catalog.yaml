@@ -6,6 +6,7 @@ capability:
     - tests/test_model_hub_api.py
     - tests/test_model_hub_balance.py
     - tests/test_model_hub_vibey_consumer.py
+    - tests/test_model_hub_needs_person_launch.py
     - tests/test_model_hub_hosted_pinning.py
     - tests/test_model_hub_hosted_tools_resolution.py
     - tests/test_model_hub_hosted_tools_config.py
@@ -716,6 +717,16 @@ scenarios:
     test: tests/test_model_hub_vibey_consumer.py::test_sequential_vibey_retry_replaces_route_and_retains_served_provenance
     related_tests:
       - tests/test_model_hub_vibey_consumer.py::test_vibey_route_replacement_refuses_overlap_without_poisoning_current_request
+  - id: MH-VIBEY-013
+    name: A chat whose only providers need the person hears it once per message and stays free for the next one
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_model_hub_needs_person_launch.py::test_a_chat_whose_only_provider_needs_the_person_hears_it_once_and_stays_free
+    related_tests:
+      - tests/test_model_hub_needs_person_launch.py::test_a_topic_gives_the_message_back_after_one_try
+      - tests/test_model_hub_needs_person_launch.py::test_work_nobody_watches_fails_once_for_its_sender
+      - tests/test_model_hub_needs_person_launch.py::test_every_client_starts_and_gets_the_sentence_with_a_status_it_does_not_replay
   - id: MH-VIBEY-011
     name: A Vibey Turn that follows its Session to another model is routed and recorded under the model it asked for last
     status: covered

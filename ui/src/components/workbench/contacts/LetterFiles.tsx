@@ -78,6 +78,9 @@ function metaLine({ name, size }: LargeFile) {
   return [kind, formatBytes(size)].filter(Boolean).join(' · ');
 }
 
+/** How much of it is here, in hundredths. Never all of it before it stands there. */
+const fetched = ({ here = 0, size }: LargeFile) => Math.min(99, Math.floor((here / Math.max(size, 1)) * 100));
+
 const DAY = 86_400_000;
 const LOOK_AGAIN = 3000;
 
@@ -131,7 +134,7 @@ function Later({ later, until, letterId, onChanged }: Required<Pick<LetterFilesP
             </Button>
           ) : (
             <span role="status" className="shrink-0 text-xs text-muted">
-              {t(file.state === 'gone' ? 'contacts.mailFriends.paper.fetchGone' : 'contacts.mailFriends.paper.fetching')}
+              {file.state === 'gone' ? t('contacts.mailFriends.paper.fetchGone') : fetched(file) ? t('contacts.mailFriends.paper.fetchingPart', { part: fetched(file) }) : t('contacts.mailFriends.paper.fetching')}
             </span>
           )}
         </div>

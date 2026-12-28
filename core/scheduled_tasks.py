@@ -2894,13 +2894,6 @@ class ScheduledTaskService:
             return
         if due and self._recovery.before_activation(due):
             return
-        if expected_run_at is not None and expected_job_id is not None:
-            scheduled = resolve_run_at(expected_run_at, expected_timezone)
-            if self._recovery.before_activation(scheduled) and not self._recovery.is_plan(self.store.get_task(task_id)):
-                # APS can submit a pre-install date inside its ordinary grace.
-                await self._handle_scheduler_event(JobExecutionEvent(
-                    EVENT_JOB_MISSED, expected_job_id, 'default', scheduled))
-                return
         with track_read_op("scheduler_tick"):
             task = await self._run_runtime_sync(self.store.refresh_task, task_id)
         if self._running is False:
@@ -5954,7 +5947,8 @@ class ScheduledTaskService:
                 self.request_store.requeue(request.id, metadata=metadata)
                 self._schedule_runtime_work_wake(RuntimeWorkLane.REQUESTS, _RESTART_RECHECK_SECONDS)
                 return False
-            if _clock_fire(request) and not command_snapshot_of_run({'metadata': request.metadata}):
+            sent = request.request_type == 'agent_run' and request.source_kind in ('agent', 'cli') and request.session_id
+            if (sent or _clock_fire(request)) and not command_snapshot_of_run({'metadata': request.metadata}):
                 return self.request_store.mark_execution_started(request.id, awaiting_delivery=True)
             return self.request_store.mark_execution_started(request.id)
 

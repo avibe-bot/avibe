@@ -15,7 +15,7 @@ import { ApiError, useApi } from '@/context/ApiContext';
 import { useBots } from '@/context/BotsContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import type { HarnessWaitsCounts } from '@/lib/apiClient/types';
-import { nextBotActivityReadOrder } from '@/lib/bots';
+import { botSessionPath, nextBotActivityReadOrder } from '@/lib/bots';
 import { APP_SHELL_SCROLL_ID, writeAppShellScrollTop } from '@/lib/mobileProjectsListMemory';
 import { isSettingsEntryPath, settingsOverlayContinuationState } from '@/lib/settingsOverlay';
 import { usePartnerTopics } from '@/lib/topicList/usePartnerTopics';
@@ -25,6 +25,8 @@ import { useMinute } from '@/lib/useMinute';
 
 import { CapabilityTabs } from '../CapabilityTabs';
 import type { FriendKnownKind, LetterSentRequest } from '../letters/friendsApi';
+import { hangLetter } from '../letters/hangLetter';
+import type { ListedLetter } from '../letters/lettersListApi';
 import { PartnerMailbox } from '../letters/PartnerMailbox';
 import { useFriends } from '../letters/useFriends';
 import { useFriendsCount } from '../letters/useFriendsCount';
@@ -522,6 +524,13 @@ export function ContactsPage({
     return undefined;
   }, [currentListDepth, detailOpen]);
 
+  const talkAboutLetter = useCallback(
+    (handle: string, id: string, row?: ListedLetter) => {
+      const partner = botForHandle(handle);
+      if (partner) void hangLetter(api, partner.session_id, id, row).then(() => navigate(`${botSessionPath(partner)}?view=chat`));
+    },
+    [api, botForHandle, navigate],
+  );
   const handleSelectPartner = useCallback(
     (handle: string) => {
       if (handle === effectiveHandle) {
@@ -1072,6 +1081,7 @@ export function ContactsPage({
           onOpenCard={(id) => openFriendsDetail({ kind: 'friend', id })}
           onOpenPartner={handleSelectPartner}
           onAddFriend={openAddDialog}
+          onTalk={talkAboutLetter}
         />
       ) : (
       <ContactsPageView

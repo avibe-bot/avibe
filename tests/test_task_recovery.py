@@ -121,25 +121,59 @@ async def test_first_start_ignores_old_clock_and_preserves_later_debt(service, m
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('age', [10, 601])
-async def test_first_start_excludes_pre_update_dates_even_within_grace(service, monkeypatch, age):
-    from apscheduler.events import EVENT_JOB_MISSED, JobExecutionEvent
+@pytest.mark.parametrize('age', [1, 240, 299, 300, 301])
+@pytest.mark.parametrize('busy', [False, True])
+async def test_first_start_preserves_one_shot_grace(service, tmp_path, monkeypatch, age, busy):
+    from apscheduler.events import EVENT_JOB_EXECUTED, EVENT_JOB_MISSED
+    from apscheduler.executors import base as executor
+    from core.bots import BotService
+    from tests.test_ui_session_stream import _make_session
 
-    task = _add(service, cron=None)
+    with BotService() as bots:
+        partner = bots.ensure_main_bot().session_id
+    _, session = _make_session(tmp_path, agent_backend='vibey')
+    tasks = [_add(service, cron=None, session=partner), _add(service, cron=None, session=session),
+             _add(service, cron=None, policy='agent')]
     activation = FIRST + timedelta(seconds=age)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return activation.astimezone(tz)
+
+    monkeypatch.setattr(executor, 'datetime', Clock)
     monkeypatch.setattr(task_clock, 'utc_now_iso', lambda: activation.isoformat())
+    backend = service.request_store.sqlite_backend
+    if busy:
+        with backend.engine.connect() as writer:
+            writer.exec_driver_sql('BEGIN IMMEDIATE')
+            await service.prepare_cron_clocks()
+            service.reconcile_jobs()
+            assert not service._job_ids and service._recovery.seed_pending
     await service.prepare_cron_clocks()
-    service.reconcile_jobs()
+    assert service._recovery.baseline == activation
     await service._recovery.poll(activation)
-    assert not service.request_store.list_pending()
-    job = service._job_ids[task.id]
-    if age <= 300:
-        await service._run_task(task.id, task.run_at, task.timezone, task.updated_at, job)
-    else:
-        await service._handle_scheduler_event(JobExecutionEvent(EVENT_JOB_MISSED, job, 'default', FIRST))
-    row, = service.request_store.sqlite_backend.list_runs()
-    assert row['status'] == 'failed' and row['started_at'] is None
-    assert service.store.refresh_task(task.id).retirement_reason == 'schedule_missed'
+    assert not backend.list_runs()  # No catch-up for a date before first activation.
+    for task in tasks:
+        job = service.scheduler.get_job(service._job_ids[task.id])
+        service.scheduler.remove_job(job.id)
+        event, = await executor.run_coroutine_job(job, 'default', [job.trigger.run_date], 'test.first-start')
+        assert event.code == (EVENT_JOB_EXECUTED if age <= 300 else EVENT_JOB_MISSED)
+        if event.code == EVENT_JOB_MISSED:
+            await service._handle_scheduler_event(event)
+        row, = [run for run in backend.list_runs() if run['definition_id'] == task.id]
+        current = service.store.refresh_task(task.id)
+        assert not current.enabled and row['started_at'] is None
+        if age <= 300:
+            assert current.retirement_reason == 'schedule_consumed' and row['status'] == 'queued'
+            assert not backend.owed_failure_notice(row['id']) and not row['metadata'].get('cron_fire')
+        else:
+            assert current.retirement_reason == 'schedule_missed' and row['status'] == 'failed'
+
+    owner = _restart(service)
+    await owner.prepare_cron_clocks()
+    await owner._recovery.poll(LATE)
+    assert not owner._job_ids and len(backend.list_runs()) == len(tasks)
 
 
 @pytest.mark.asyncio
