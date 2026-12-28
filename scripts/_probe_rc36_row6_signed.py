@@ -1518,47 +1518,30 @@ def _invoke_back_from_agent_shell(
         raise Row6Error(f"back_invoke_failed({args}) rc={cp.returncode} err={cp.stderr[-300:]}")
 
 
-def _setup_ephemeral_runner_keychain(home: Path) -> Path:
-    """Create and unlock an ephemeral keychain on the GitHub-hosted macOS runner.
+def _seed_isolated_avault_machine_key(avibe_home: Path) -> Path:
+    """Seed a 32-byte synthetic `machine.key` at `$HOME/.avibe/state/vault/machine.key`.
 
-    Uses a distinct filename (`avibe-row6.keychain-db`, never `login.keychain-db`,
-    which macOS securityd aliases to the runner user's login keychain) and sets it as
-    default/search keychain for both the runner session and isolated `HOME`, so
-    `avault`'s `SecKeychain::default()` works across all 4 stations (including after
-    `scripts/back.sh`'s `env -i`). Guarded so it can never run outside GitHub Actions.
+    On macOS, `avault`'s default `auto` store checks `default_master_key_path()`
+    (`$HOME/.avibe/state/vault/machine.key` when `AVAULT_HOME` is unset) and cleanly
+    falls back to that file key when macOS Keychain is unavailable in an isolated
+    runner `$HOME`. Because `scripts/back.sh` runs with `env -i` preserving `HOME`
+    (and stripping `AVAULT_STORE`/`AVAULT_HOME`), all 4 stations share this exact
+    isolated custody file with zero host Keychain access.
     """
-    if os.environ.get("GITHUB_ACTIONS") != "true":
-        raise Row6Error("refusing_keychain_setup_outside_github_actions")
-    kc = home / "Library" / "Keychains" / "avibe-row6.keychain-db"
-    kc.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    pw = f"row6-{uuid.uuid4().hex}"
-    for args in (
-        ["/usr/bin/security", "create-keychain", "-p", pw, str(kc)],
-        ["/usr/bin/security", "set-keychain-settings", "-lut", "21600", str(kc)],
-        ["/usr/bin/security", "unlock-keychain", "-p", pw, str(kc)],
-        ["/usr/bin/security", "list-keychains", "-d", "user", "-s", str(kc)],
-        ["/usr/bin/security", "default-keychain", "-d", "user", "-s", str(kc)],
-    ):
-        cp = subprocess.run(args, capture_output=True, text=True, timeout=30, check=False)
-        if cp.returncode != 0:
-            raise Row6Error(f"keychain_cmd_failed({args[1]}): rc={cp.returncode} err={cp.stderr.strip()[:200]}")
-    # Also mirror user keychain search/default preference under isolated HOME.
-    iso_env = {**os.environ, "HOME": str(home)}
-    for args in (
-        ["/usr/bin/security", "list-keychains", "-d", "user", "-s", str(kc)],
-        ["/usr/bin/security", "default-keychain", "-d", "user", "-s", str(kc)],
-    ):
-        subprocess.run(args, env=iso_env, capture_output=True, text=True, timeout=30, check=False)
-    chk = subprocess.run(
-        ["/usr/bin/security", "default-keychain", "-d", "user"],
-        env=iso_env,
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
-    _log(f"Ephemeral runner keychain ready: {chk.stdout.strip() or kc}")
-    return kc
+    vault_dir = avibe_home / "state" / "vault"
+    avibe_home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (avibe_home / "state").mkdir(parents=True, exist_ok=True, mode=0o700)
+    vault_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(vault_dir, 0o700)
+    key_path = vault_dir / "machine.key"
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, os.urandom(32))
+    finally:
+        os.close(fd)
+    os.chmod(key_path, 0o600)
+    _log(f"Seeded isolated synthetic avault machine.key ({key_path.stat().st_size}B, mode=0600)")
+    return key_path
 
 
 def main() -> int:
@@ -1573,9 +1556,9 @@ def main() -> int:
     plan = gate.plan_self_update(V1_TAG, V2_TAG)
     v1_spec, v2_spec = plan["previous"], plan["target"]
     home, avibe_home, desktop_env = gate._prepare_env(case_root, seed_workbench=False)
-    # Run with macOS runner's ephemeral login keychain (NO AVAULT_STORE=file),
-    # matching the real signed macOS press so `back.sh`'s `env -i` uses the exact same store.
-    _setup_ephemeral_runner_keychain(home)
+    # Seed `$HOME/.avibe/state/vault/machine.key` so `avault`'s default `auto` store
+    # works across all 4 stations even after `back.sh`'s `env -i` strips `AVAULT_*`.
+    _seed_isolated_avault_machine_key(avibe_home)
     desktop_env["AVIBE_PORT"] = str(PORT)
 
     trampoline_meta = _seed_taken_over_cli_state(home, avibe_home)
