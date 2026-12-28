@@ -1219,7 +1219,7 @@ async def test_the_restart_reads_of_a_turns_context_tail_stay_bounded(engine) ->
     turn_keys = ("(turn_id=?)", "(current_target_turn_id=?)")
     bounded = re.compile(
         r"SEARCH \w+ USING (?:COVERING )?INDEX \w+ \((?:id=\?|delivery_id=\?|turn_id=\?|current_target_turn_id=\?"
-        r"|session_id=\? AND context_seq>\?)\)"
+        r"|session_id=\? AND context_seq>\?|record_type=\? AND record_key=\?)\)"
     )
     for (sql, _params), plan in zip(statements, plans):
         if sql.lstrip().upper() in {"BEGIN", "COMMIT"}:
