@@ -517,3 +517,34 @@ def test_ours_is_found_by_the_name_it_shows(out):
     row, = _threads(out.homes)
     assert row["people"][0]["name"] == "Lee"
     assert [len(_threads(out.homes, q=word)) for word in ("lee", "Lee", "Leeds")] == [1, 1, 0]
+
+
+def test_seen_takes_what_the_list_has_and_never_its_whole_thread(out, post, monkeypatch):
+    """It writes, so everybody else who writes waits for it: the letter he names is looked at and no other."""
+    homes = out.homes  # noqa: F811
+    _mixed(homes, post)
+    out.send("One of ours.")
+    listed = {row["id"] for row in _all(homes) if not row["mine"]}
+    with homes.use("Two").engine.connect() as conn:
+        every = conn.scalars(select(c.id)).all()
+    monkeypatch.setattr(mail_pages, "_heads", lambda *args: pytest.fail("the whole thread"))
+    for uid in every:
+        _api(homes, "Two", "seen", 200 if uid in listed else 409, id=uid)
+    assert listed and listed < set(every)
+
+
+def test_a_letter_deleted_meanwhile_costs_no_page(homes, come, monkeypatch):  # noqa: F811
+    come(1)
+    found = mail_list._found
+    monkeypatch.setattr(mail_list, "_found", lambda *args, **more: [("9999", "deleted-meanwhile"), *found(*args, **more)])
+    assert [row["count"] for row in _threads(homes)] == [1]
+
+
+def test_each_of_ours_says_the_address_it_went_out_from(out, come):
+    """A partner may have several names, and the thread shows its newest."""
+    out.send("The first."), out.relay.advance(60)
+    ours, = _rows(out.homes, "Two", "outgoing")
+    come(1, ours.peer_message_id)
+    _write(out.homes, models.mail_letters.update().where(c.id == _last(out.homes).id).values(to_addr="office@two"))
+    thread = _open(out.homes, ours.id)
+    assert thread["partner"]["address"] == "office@two" and [letter.get("from") for letter in thread["letters"]] == ["bob@two", None]

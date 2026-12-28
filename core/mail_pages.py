@@ -177,7 +177,7 @@ def page(conn, book, names, *, box="all", card=None, bot=None, pages=1, like=Non
         found = mail_list._found(conn, scope, sources, who, bot, at, lambda c: [
             ~_among(_key(c), passed), *(mail_list._saying(c, word, shown) for word in words)], size=size)
         keys = dict(conn.execute(select(letters.c.id, _key(letters.c)).where(_among(letters.c.id, {uid for _, uid in found}))).all())
-        new = dict.fromkeys(keys[uid] for _, uid in found)
+        new = dict.fromkeys(keys[uid] for _, uid in found if uid in keys)  # One may have been deleted a moment ago.
         there = _heads(conn, whole, new) if new else {}
         # Among the strangers only what is between him and strangers alone.
         threads |= {key: there[key] for key in new if key in there and (box != "strangers" or _box(there[key]) == box)}
@@ -281,10 +281,13 @@ def thread(conn, book, names, uid, *, before=None, alone=False, strangers=True) 
 
 def look(conn, book, uid, *, strangers=True) -> dict:
     """He has it open and has seen everything up to this letter. What comes after it is new again."""
-    key, rows = _find(conn, book.scope, uid, strangers)
-    row = next(row for row in rows if row.id == uid)
-    if row.route != "incoming" or row.quiet:
+    # This one letter and never its thread, however long that is: here everybody else who writes has to wait.
+    at = letters.alias("at").c
+    row = conn.execute(select(_key(at).label("key"), at.id, at.date).where(at.id == uid, at.route == "incoming", at.quiet.is_(None), or_(
+        *(query.where(letters.c.id == uid).exists() for _, query in mail_list._sources(book.scope, "all", None, None, strangers))))).first()
+    if not row:
         raise MailError("changed")  # Only what came can be new, and junk never is.
+    key = row.key
     if (row.date, row.id) > _seen(conn, [key])[key]:
         c, now = state_meta.c, mail._now()
         values = dict(value_json=json.dumps([row.date, row.id]), updated_at=now.isoformat())
