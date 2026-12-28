@@ -465,7 +465,7 @@ class PeerMailStore:
             conn.execute(limits.delete().filter_by(**scope, kind="told").where((until <= now.isoformat()) | (until > tomorrow)))
             if conn.execute(insert(limits).values(**scope, kind="told", entry_id=pair, expires_at=tomorrow).on_conflict_do_nothing()).rowcount:
                 mail_key_notices.tell(conn, scope, "day:" + pair, "mail.notice.dayFull", str(address).removesuffix(mail._SUFFIX), now,
-                                      name=mail_names._bots(conn).get(bot) or bot, count=count, until=(now + timedelta(seconds=wait)).isoformat())
+                                      name=mail_names._bots(conn).get(bot) or (None if bot == "main" else bot), count=count, until=(now + timedelta(seconds=wait)).isoformat())
                 mail_friends.changed(conn)
 
     def _own(self, conn: Connection, instance_id: str | None) -> bool:

@@ -2,8 +2,10 @@
 
 import asyncio
 import http.client
+import inspect
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -16,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import event
 
 from config.v2_config import V2Config
 from core import mail, mail_exchange, mail_exchange_work, mail_failures, mail_peer, mail_relay
@@ -129,7 +132,19 @@ class Homes:
 
 @pytest.fixture
 def homes(tmp_path, monkeypatch):
-    return Homes(tmp_path, monkeypatch)
+    """Whatever arrives in any test, by whatever road: no letter is kept sealed today. Another key stops a friend, and his letters wait
+    at avibe.bot. Whoever brings back one that lies here sealed owes with it a bound for the whole Avibe and a way to be rid of it."""
+    made, sealed = Homes(tmp_path, monkeypatch), []
+
+    def watch(conn, cursor, statement, *_):
+        # The one hand that may: a test that lays down what an older version left behind.
+        if re.match(r"INSERT\b.*\bmail_held\b", statement, re.I | re.S) and not any(frame.function == "_legacy_hold" for frame in inspect.stack(0)):
+            sealed.append(statement)
+
+    for service in made.services.values():
+        event.listen(service.engine, "before_cursor_execute", watch)
+    yield made
+    assert not sealed
 
 
 def _round_trip(homes):

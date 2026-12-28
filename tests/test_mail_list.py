@@ -305,7 +305,9 @@ def test_every_word_is_looked_for_where_the_row_and_the_letter_say_it(homes, pos
 
 def _found_by_eye(row, letter, words):
     """What somebody finds who reads every row and every letter."""
-    said = [row["title"], letter["text"], row["who"]["address"], row["who"]["name"] or "", row["partner"]["name"] or "", *(file["name"] for file in letter.get("files") or ())]
+    # The page has its own word for the main partner while nobody has named it.
+    partner = "Vibey \u6b6a\u6bd4" if row["partner"] == dict(bot="main", name="main") else row["partner"]["name"] or ""
+    said = [row["title"], letter["text"], row["who"]["address"], row["who"]["name"] or "", partner, *(file["name"] for file in letter.get("files") or ())]
     return all(any(word.lower() in text.lower() for text in said) for word in words)
 
 
@@ -316,7 +318,7 @@ def test_a_search_finds_what_the_rows_say_and_nothing_else(homes, post, seed):  
     _mixed(homes, post)
     _contact(homes, "nameless@else.example")
     for address, name, proof in (("li@acme.example", "Lee", "failed"), ("li@acme.example", "Lee", "no_rule"), ("nameless@else.example", "\u00c9lodie", "domain"),
-                                 ("nameless@else.example", "\u00c9lodie", "failed"), ("else@third.example", "Desk", "domain")):
+                                 ("nameless@else.example", "\u00c9lodie", "failed"), ("else@third.example", "Desk", "domain"), ("qa@team.avibe.email.example", "Desk", "domain")):
         post(**{"from": address, "from_name": name, "proof": proof})
         homes.relay.advance(1)
     with homes.use("Two").engine.begin() as conn:
@@ -335,6 +337,8 @@ def test_a_search_finds_what_the_rows_say_and_nothing_else(homes, post, seed):  
             if draw.random() < 0.5:  # To a name nobody has here, and to a partner that is gone.
                 conn.execute(models.mail_letters.update().where(c.id == uid, c.route == "incoming", c.quiet.is_not(None)).values(to_bot="", quiet="no_name", to_addr="nobody@two.avibe.email"))
                 conn.execute(models.mail_letters.update().where(c.id == uid, c.to_bot == "carol").values(to_bot="former"))
+            if draw.random() < 0.2:
+                conn.execute(models.mail_letters.update().where(c.id == uid, c.to_bot == "bob").values(to_bot="main"))
             if draw.random() < 0.3:  # Written with that Avibe when it was no friend. An ordinary mail has neither.
                 conn.execute(refs.update().where(refs.c.row_id == uid, refs.c.peer_instance_id == "One").values(peer_instance_id="One#k"))
                 conn.execute(models.mail_outbox.update().where(models.mail_outbox.c.row_id == uid).values(stranger=True))
@@ -343,7 +347,7 @@ def test_a_search_finds_what_the_rows_say_and_nothing_else(homes, post, seed):  
     assert all(letters.values()) and len(rows) > 8
     texts = " ".join(" ".join((row["title"], letters[row["id"]]["text"][:60], row["who"]["address"], row["who"]["name"] or "", row["partner"]["name"] or "")) for row in rows).split()
     words = {*texts, *(word.upper() for word in texts), *(word.lower() for word in texts), "email", "avibe", "Alice", "Desk", "Lee", "Claimed", "\u00fcber", "\u00c9LODIE",
-             "acme", "bob", "two", "nobody", "former", "Bob from", "\u043e\u0442\u0447\u0451\u0442", "\u041e\u0422\u0427\u0401\u0422", "%", "_", "'", '"', "\\", "e", "x" * 200}
+             "acme", "bob", "two", "main", "vibey", "\u6b6a\u6bd4", "nobody", "former", "Bob from", "\u043e\u0442\u0447\u0451\u0442", "\u041e\u0422\u0427\u0401\u0422", "%", "_", "'", '"', "\\", "e", "x" * 200}
     queries = [[word] for word in sorted(words)] + [draw.sample(sorted(words), 2) for _ in range(20)]
     for asked in queries:
         for box in ("all", "junk"):
