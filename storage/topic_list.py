@@ -188,7 +188,7 @@ def _places(context, project_ids):
 
 
 def listed_topics(conn: Connection, context: AuthorizationContext):
-    """Partner rooms in the same places as the topic list, before a CLI page is cut."""
+    """Active partner rooms visible on this reader's topic list, before pagination."""
     if not topic_list_setting.enabled(conn):
         return False
     projects = projects_service.list_projects(conn, authorization_context=context)
@@ -243,6 +243,35 @@ def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), plac
         project.update(total=len(keys[pid]), unread=totals[pid])
     root = dict(pages.pop("root"), total=len(keys["root"]), unread=totals["root"])
     return {"root": root, "projects": projects, "open": pages, "unread_projects": unread_projects}
+
+
+def partner_page(conn: Connection, context: AuthorizationContext, handle: str, *, limit="3", cursor=None) -> dict:
+    """One partner's newest readable topics, across places. Pins belong to the places."""
+    from core.bots import bot_session_id, is_valid_handle
+
+    require_enabled(conn)
+    size = _limit(limit)
+    place = f"partner:{handle}"
+    boundary = _cursor(place, cursor)
+    agent = visible_bot_session_agent_id(conn, bot_session_id(handle)) if is_valid_handle(handle) else None
+    if not agent:
+        return {"rows": [], "next": None}
+
+    c = agent_sessions.c
+    partner = case((func.json_valid(c.metadata_json), func.json_extract(c.metadata_json, "$.partner_agent_id")))
+    query = select(c.id, _sorted_at()).where(listed_topics(conn, context), partner == agent)
+    stamps = {sid: at for sid, at in conn.execute(query)}
+    if not stamps:
+        return {"rows": [], "next": None}
+
+    keys = [(0, at, sid) for sid, at in stamps.items()]
+    page = _page(keys, {}, place, size, boundary)
+    ids = page["rows"]
+    counts = messages_service.unread_counts_by_session(
+        conn, platform="avibe", include_marks=True, topics=access.manages(context), session_ids=ids,
+    )
+    rows = _rows(conn, ids, counts, context, stamps)
+    return {"rows": [rows[sid] for sid in ids], "next": page["next"], "total": len(stamps)}
 
 
 def search(
