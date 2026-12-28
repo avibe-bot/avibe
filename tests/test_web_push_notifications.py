@@ -4128,6 +4128,10 @@ def test_send_to_enabled_subscriptions_ignores_queued_owner(monkeypatch, tmp_pat
 
 def test_send_to_enabled_subscriptions_skips_messages_marked_read_during_delay(monkeypatch, tmp_path):
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    from tests.ui_server_test_helpers import csrf_headers
+    from vibe.ui_server import app
+
+    V2Config.default().save()
     ensure_sqlite_state()
     engine = create_sqlite_engine()
     now = "2026-06-04T00:00:00Z"
@@ -4159,7 +4163,10 @@ def test_send_to_enabled_subscriptions_skips_messages_marked_read_during_delay(m
             message_type="result",
             text="Done",
         )
-        messages_service.mark_session_read(conn, "ses_read", until_message_id=message["id"])
+        native = f"https://avibe.bot/api/push/apns/{'A' * 43}"
+        web_push_service.upsert_subscription(conn, user_key="local", payload={
+            "endpoint": native, "keys": {"p256dh": "native-key", "auth": "native-auth"},
+        })
         web_push_service.upsert_subscription(
             conn,
             user_key="local",
@@ -4169,6 +4176,15 @@ def test_send_to_enabled_subscriptions_skips_messages_marked_read_during_delay(m
             },
         )
 
+    client = app.test_client()
+    badges = []
+    monkeypatch.setattr('core.web_push.send_badge_update', lambda *, subscription, badge, **kw:
+                        badges.append((subscription['endpoint'], badge)))
+    monkeypatch.setattr(web_push_notifications, 'schedule_badge_reconciliation', web_push_notifications._reconcile_badge_for_owner)
+    for action in ('mark-read', 'mark-unread'):
+        response = client.post('/api/sessions/ses_read/' + action, headers=csrf_headers(client))
+        assert response.get_json()['updated'] == 1
+    assert badges == [(native, 0), (native, 1)]
     sends = []
     monkeypatch.setattr(web_push_notifications.time, "sleep", lambda _seconds: None)
     monkeypatch.setattr(
