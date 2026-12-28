@@ -497,7 +497,7 @@ final class WebViewFactory {
         deviceLinkAdmission: @escaping (WKWebView, WebOrigin) -> DeviceLinkAdmission? = { _, _ in nil },
         deviceLinkEnabled: Bool = DeviceChannelRelease.shipsV1,
         pushCoordinator: NativePushCoordinator? = nil,
-        selectionTouchForwarder: SelectionEndGuard.TouchForwarder = .init()
+        selectionTouchForwarder: SelectionEndGuard.TouchForwarder? = nil
     ) {
         self.instanceOrigin = instanceOrigin
         self.websiteDataStore = websiteDataStore
@@ -529,7 +529,7 @@ final class WebViewFactory {
         self.deviceLinkAdmission = deviceLinkAdmission
         self.deviceLinkEnabled = deviceLinkEnabled
         self.pushCoordinator = pushCoordinator
-        self.selectionTouchForwarder = selectionTouchForwarder
+        self.selectionTouchForwarder = selectionTouchForwarder ?? SelectionEndGuard.TouchForwarder()
     }
 
     func makeWebView<Delegate: WKNavigationDelegate & WKUIDelegate>(

@@ -2774,8 +2774,8 @@ final class NativeHoldTouchObserver: UIGestureRecognizer, UIGestureRecognizerDel
     /// A touch was handed to the capture and its end not yet.
     private var following = false
 
-    init(capture: NativeHoldCapture = .shared, onTouch: TouchPointHandler? = nil) {
-        self.capture = capture
+    init(capture: NativeHoldCapture? = nil, onTouch: TouchPointHandler? = nil) {
+        self.capture = capture ?? .shared
         self.onTouch = onTouch
         super.init(target: nil, action: nil)
         cancelsTouchesInView = false
