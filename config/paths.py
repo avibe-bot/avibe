@@ -7,6 +7,7 @@ AVIBE_HOME_ENV = "AVIBE_HOME"
 AVIBE_HOME_DIRNAME = ".avibe"
 LEGACY_HOME_DIRNAME = ".vibe_remote"
 HOME_MIGRATION_NOTICE_PATH = "state/home_migration_notice"
+_service_home = None
 
 
 def _expand_path(value: str | Path) -> Path:
@@ -69,7 +70,23 @@ def _write_migration_notice(root: Path, message: str) -> bool:
     return True
 
 
+def _home_key():
+    return os.getpid(), os.environ.get(AVIBE_HOME_ENV), os.environ.get('HOME'), os.environ.get('USERPROFILE')
+
+
+def pin_service_home(root: Path | None) -> None:
+    global _service_home
+    _service_home = (_home_key(), root) if root is not None else None
+
+
+def pinned_service_home() -> Path | None:
+    pinned = _service_home
+    return pinned[1] if pinned is not None and pinned[0] == _home_key() else None
+
+
 def get_vibe_remote_dir() -> Path:
+    if (root := pinned_service_home()) is not None:
+        return root
     custom = os.environ.get(AVIBE_HOME_ENV)
     if custom:
         return _expand_path(custom)

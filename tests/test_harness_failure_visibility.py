@@ -3850,7 +3850,7 @@ def _drain_service(tmp_path: Path, controller, sqlite, requests):
     service._pending_terminal_writes = {}
     service._pending_terminal_snapshot = ()
     service.controller = controller
-    service._owns_service_instance = lambda: True
+    service._requires_service_lease = False
     service.validate_platform = lambda platform: None
     service._t = lambda key, **kwargs: key
     return service

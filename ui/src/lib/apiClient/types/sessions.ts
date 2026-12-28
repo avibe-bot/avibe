@@ -402,6 +402,7 @@ export type WorkbenchMessage = {
   /** On an `unconfirmed` row: the server refused it for certain, so it did not go out. In a partner's topic,
    *  on his own message: he stopped before the partner had it, and it never goes by itself. */
   unsent?: boolean;
+  unsent_reason?: string | null;
   /** Why, on an `unsent` row, in the reader's language, where a person can do something about it. */
   error?: { message?: string } | null;
   text: string;

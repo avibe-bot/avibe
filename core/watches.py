@@ -1750,6 +1750,8 @@ class ManagedWatchService:
             raise
 
     async def _start_after_recovery(self) -> None:
+        if self._requires_service_lease and not await self._admit():
+            return
         try:
             recovery = await self._run_runtime_sync(self._inspect_stale_workers)
             self._apply_stale_worker_recovery(recovery)
@@ -2397,6 +2399,12 @@ class ManagedWatchService:
         self._runtime_state_dirty = True
         self._write_runtime_state()
 
+    async def _admit(self) -> bool:
+        if not self._requires_service_lease or getattr(self.controller, 'shutdown_requested', False):
+            return self._owns_service_instance()
+        held = await runtime.check_service_lease(lambda: self._running)
+        return self._running and self._owns_service_instance(lease_held=held)
+
     def _owns_service_instance(self, *, lease_held: Optional[bool] = None) -> bool:
         # Shutdown keeps the service lease while other runtime owners drain, before
         # stop() cancels our tasks. A service-wide SIGTERM can already have ended a
@@ -2408,7 +2416,7 @@ class ManagedWatchService:
             return False
         if not self._requires_service_lease:
             return True
-        if lease_held if lease_held is not None else runtime.current_process_owns_service_instance():
+        if lease_held if lease_held is not None else runtime.current_process_owns_service_instance(cached=True):
             return True
         # Says what was established, not what was inferred from it: the check
         # re-opens the lock file and looks for a record naming this pid, so a
@@ -2697,12 +2705,7 @@ class ManagedWatchService:
             # stat and, below, the job host's path resolution each took 2 s on the
             # owner's controller when the disk was slow. A cancel (restart) during
             # either only abandons a read; the next start re-attaches to the job.
-            lease_held = (
-                await asyncio.to_thread(runtime.current_process_owns_service_instance)
-                if self._requires_service_lease and not getattr(self.controller, "shutdown_requested", False)
-                else None
-            )
-            if not self._owns_service_instance(lease_held=lease_held):
+            if not await self._admit():
                 return
             current = self.store.get_watch(watch.id)
             if current is None or not current.enabled or current.job_target is None:
@@ -2857,7 +2860,7 @@ class ManagedWatchService:
         rather than at each of those doorways.
         """
 
-        if not self._owns_service_instance():
+        if not await self._admit():
             return
         try:
             rows = await self._run_runtime_sync(self.store.list_job_watch_targets)
@@ -2942,7 +2945,7 @@ class ManagedWatchService:
         self._write_runtime_state()
 
         while self._running:
-            if not self._owns_service_instance():
+            if not await self._admit():
                 return
             if self._watch_store_retry_in(watch_id) > 0:
                 return
@@ -2976,6 +2979,9 @@ class ManagedWatchService:
                 lifetime_started=lifetime_started,
             )
             if follow_up_slot.state == FOLLOW_UP_SLOT_STOPPED:
+                return
+            # Waiting for a previous Run can take arbitrarily long.
+            if self._requires_service_lease and not await self._admit():
                 return
             watch = self.store.get_watch(watch_id)
             if watch is None or not watch.enabled:
