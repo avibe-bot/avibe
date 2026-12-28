@@ -198,6 +198,7 @@
       "ownAskFriend": "Your friend {address} is also in your account. Is this Avibe yours? Answer in Contacts, under friend requests. Until then it stays your friend.",
       "ownKey": "Your other Avibe {address} has a new key, and letters with it have stopped. If you reinstalled it, choose “It is mine” in Contacts; if not, choose “Not mine”.",
       "newPair": "This Avibe ({address}) has a new owner, so its mailboxes have a new key. Ask your friends to add you again, then letters go on. Letters that had not gone out yet were not sent.",
+      "startedAnew": "The mailboxes of this Avibe ({address}) have a new key: the old one was on another computer, or was cleared here. Ask your friends to add you again, then letters go on. Letters that still waited for the old key cannot be read any more. Friends who wrote them see that they did not arrive; nobody else is told.",
       "dayFull": "{name} has written {count} letters to {address} today and can write again at {time}. See in Mail what they are talking about."
     }
   },
