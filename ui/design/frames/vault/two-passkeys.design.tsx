@@ -77,11 +77,11 @@ const settings = (keys: ReactNode) => dialog(
   </>,
 );
 
-const onePasskey = <VaultKeyNotice state={{ kind: 'one', protectedCount: N }} />;
-const stopped = <VaultKeyNotice state={{ kind: 'stopped', failed: firstDead, other: secondInUse, protectedCount: N }} />;
+const onePasskey = <VaultKeyNotice state={{ kind: 'one' }} />;
+const stopped = <VaultKeyNotice state={{ kind: 'stopped', failed: firstDead, other: secondInUse }} />;
 const drifted = <VaultKeyNotice state={{ kind: 'drifted', failed: firstDrifted, other: second }} />;
 
-const REPLACED = `${N} 个条目已重新加密，旧通行密钥已停用。先在你的其他设备上试开一次保险库，再删掉旧的。`;
+const REPLACED = '已重新加密，旧通行密钥已停用。先在你的其他设备上试开一次保险库，再删掉旧的。';
 const onlyOne: VaultPasskeyStatus = {
   configured: true, protected_count: N, can_reset: false, reset_blocked_reason: 'protected_items_exist',
   can_change: true, change_blocked_reason: null, staged_change_state: null, is_owner: true, legacy: false,
@@ -108,6 +108,11 @@ const setupCopy: WorkbenchFixtures['copy'] = {
     en: 'I understand that with only one, if it fails or is lost, Protected entries cannot be recovered.',
   },
   'vaults.protectedUnlock.addPasskey': { zh: '添加通行密钥', en: 'Add a passkey' },
+};
+const LOST_ONE = { zh: '保护档条目只能用这个通行密钥打开，也只能用它更换。', en: 'Protected entries open only with this passkey, and only it can change them.' };
+const lostCopy: WorkbenchFixtures['copy'] = {
+  'vaults.settings.passkey.lostDialog.protectedFactOnlyKey_one': LOST_ONE,
+  'vaults.settings.passkey.lostDialog.protectedFactOnlyKey_other': LOST_ONE,
 };
 const setup = (name: string, title: string, click?: FrameSpec['click']): FrameSpec[] => {
   const base = {
@@ -146,9 +151,9 @@ const designFrames = frames([
     />,
   ))),
 
-  ...both('lost-one', '通行密钥丢了 · 一把（今天的样子）', quiet, page(null, dialog(
+  ...both('lost-one', '通行密钥丢了 · 一把（今天的样子，不说条数）', { ...quiet, copy: lostCopy }, page(null, dialog(
     <VaultPasskeyLostView passkey={onlyOne} onClose={noop} onProceedReset={noop} />,
-  )), { status: 'shipped' }),
+  ))),
 
   // 2. Two passkeys
   ...both('settings-added', '保护档设置 · 刚加好第二把', quiet, page(null, settings(
@@ -170,8 +175,8 @@ const designFrames = frames([
   ...both('settings-member', '保护档设置 · 不是所有者：只看到有几把', quiet, page(null, settings(
     <VaultKeysStatus keyCount={2} protectedCount={N} />,
   ))),
-  ...both('lost-two', '通行密钥丢了 · 两把（从解锁面板打开）', quiet, page(null, dialog(<VaultKeyLostView protectedCount={N} toSettings />))),
-  ...both('lost-two-in-settings', '通行密钥丢了 · 两把（从设置里打开）', quiet, page(null, dialog(<VaultKeyLostView protectedCount={N} toSettings={false} />))),
+  ...both('lost-two', '通行密钥丢了 · 两把（从解锁面板打开）', quiet, page(null, dialog(<VaultKeyLostView toSettings />))),
+  ...both('lost-two-in-settings', '通行密钥丢了 · 两把（从设置里打开）', quiet, page(null, dialog(<VaultKeyLostView toSettings={false} />))),
 
   // 3. One of the two has changed
   ...both('asked', '保险库 · Agent 在等一次批准（今天的样子）', asked, page(null), { status: 'shipped' }),
@@ -196,7 +201,7 @@ const designFrames = frames([
   ...both('settings-revoked', '保护档设置 · 旧的已作废，暂时只剩一把', quiet, page(null, settings(
     <VaultKeysSection
       keys={[secondInUse]} protectedCount={N}
-      note={{ done: `${N} 个条目已重新加密，旧的那把已作废。` }}
+      note={{ done: '已重新加密，旧的那把已作废。' }}
     />,
   ))),
 ]);

@@ -19,32 +19,37 @@ import {
 } from '@/components/ui/vault-passkey-views';
 import { cn } from '@/lib/utils';
 
+import { useDraft } from './draft';
 import { keyFact, vaultKeyInText, vaultKeyName, type VaultKey } from './vault-keys';
 
 /** What the line at the top of the Vaults page has to say. The passkeys are named from their own data. */
 export type VaultKeyNoticeState =
   /** There is one passkey. Said once and closed for good: closing it is remembered for the person, on every
    *  device, and adding a second one ends it too. It covers and blocks nothing. */
-  | { kind: 'one'; protectedCount: number }
+  | { kind: 'one' }
   /** `failed` no longer opens the vault. Stands until it is changed. */
-  | { kind: 'stopped'; failed: VaultKey; other: VaultKey; protectedCount: number }
+  | { kind: 'stopped'; failed: VaultKey; other: VaultKey }
   /** A Standard-tier check found that `failed` had changed, before it was needed. */
   | { kind: 'drifted'; failed: VaultKey; other: VaultKey };
 
 export function VaultKeyNotice({ state }: { state: VaultKeyNoticeState }) {
   const { i18n } = useTranslation();
+  const draft = useDraft();
   const language = i18n.language;
   const closable = state.kind === 'one';
   const tone = closable ? 'plain' : 'gold';
-  const action = { one: '添加第二把', stopped: '去更换', drifted: '去保护档设置' }[state.kind];
+  const action = { one: draft('添加第二把', 'Add a second one'), stopped: '去更换', drifted: '去保护档设置' }[state.kind];
   let text: string;
   if (state.kind === 'one') {
-    text = `目前只有 1 把通行密钥。如果它所在的位置出故障，${state.protectedCount} 个保护档条目会打不开。`;
+    text = draft(
+      '建议再加一把通行密钥作备份。万一现在这把用不了，还能打开保护档。',
+      'We suggest a second passkey as a backup. If this one ever stops working, you can still open your Protected secrets.',
+    );
   } else {
     const failed = `「${vaultKeyName(state.failed, language, state.other)}」`;
     const other = vaultKeyInText(state.other, language, state.failed);
     text = state.kind === 'stopped'
-      ? `${failed}已打不开保护档，目前由${other}保护你的 ${state.protectedCount} 个条目。`
+      ? `${failed}已打不开保护档，现在用${other}打开。`
       : `${failed}给的钥匙变了，它可能已经打不开保护档。建议现在用${other}试开并更换它。`;
   }
   const Icon = tone === 'gold' ? TriangleAlert : KeyRound;
@@ -207,7 +212,7 @@ export function VaultKeysSection({
 
 /** 「通行密钥丢了？」 with two passkeys. `toSettings`: opened from the Protected unlock panel, so the way to
  *  the list is a button; opened from the list itself, closing it is already the way back. */
-export function VaultKeyLostView({ protectedCount, toSettings }: { protectedCount: number; toSettings: boolean }) {
+export function VaultKeyLostView({ toSettings }: { toSettings: boolean }) {
   return (
     <>
       <DialogTitle className="sr-only">通行密钥丢了</DialogTitle>
@@ -215,7 +220,7 @@ export function VaultKeyLostView({ protectedCount, toSettings }: { protectedCoun
       <VaultPasskeySection>
         <VaultPasskeyFacts
           lines={[
-            `${protectedCount} 个保护档条目由两把通行密钥保护，只要另一把还能用，条目就没有丢。`,
+            '保护档条目由两把通行密钥保护，只要另一把还能用，条目就没有丢。',
             '回到设置，点丢了那一把旁边的「更换」，用还活着的那一把确认，就能换上新的，或先把丢掉的那把作废。',
             '如果两把都丢了，保护档条目无法找回；标准档条目不受影响。',
           ]}

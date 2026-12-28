@@ -26,7 +26,6 @@ import {
   first,
   firstSameDay,
   firstToday,
-  PROTECTED_COUNT as N,
   second,
   SECRET_NAME,
   secondUnplaced,
@@ -41,9 +40,9 @@ const both = (name: string, title: string, render: (phone: boolean) => ReactNode
 
 const designFrames = frames([
   // 添加第二把
-  ...both('add-1', '添加第二把 · 第 1 步：用现有的确认', () => <AddConfirmWindow first={first} protectedCount={N} />),
-  ...both('add-1-places', '添加第二把 · 没有 1Password，还能存到哪里', () => <AddConfirmWindow first={first} protectedCount={N} placesOpen />),
-  ...both('add-1-first-in-1password', '添加第二把 · 第一把在 1Password：第 1 步', () => <AddConfirmWindow first={second} protectedCount={N} />),
+  ...both('add-1', '添加第二把 · 第 1 步：用现有的确认', () => <AddConfirmWindow first={first} />),
+  ...both('add-1-places', '添加第二把 · 没有 1Password，还能存到哪里', () => <AddConfirmWindow first={first} placesOpen />),
+  ...both('add-1-first-in-1password', '添加第二把 · 第一把在 1Password：第 1 步', () => <AddConfirmWindow first={second} />),
   ...both('add-2', '添加第二把 · 第 2 步：在另一个位置创建', (phone) => <AddCreateWindow first={first} phone={phone} />),
   ...both('add-2-same-place', '添加第二把 · 又存进了苹果「密码」：不收', (phone) => <AddCreateWindow first={first} phone={phone} refused="same-place" />),
   ...both('add-2-same-place-same-day', '添加第二把 · 又存进同一个位置，而第一把也是今天建的：不叫他删', (phone) => (
@@ -59,24 +58,24 @@ const designFrames = frames([
   // 一把变了
   ...both('approve', '批准（今天的样子）', () => <ApproveWindow secretName={SECRET_NAME} session={SESSION_TITLE} command={COMMAND} />),
   ...both('other-key', '一把变了 · 当场改用另一把', () => (
-    <OpenWithOtherWindow failed={first} other={second} secretName={SECRET_NAME} protectedCount={N} />
+    <OpenWithOtherWindow failed={first} other={second} secretName={SECRET_NAME} />
   )),
-  ...both('none-open', '两把都打不开', () => <NothingOpensWindow secretName={SECRET_NAME} protectedCount={N} />),
-  ...both('none-open-only', '只有一把，也打不开', () => <NothingOpensWindow only secretName={SECRET_NAME} protectedCount={N} />),
+  ...both('none-open', '两把都打不开', () => <NothingOpensWindow secretName={SECRET_NAME} />),
+  ...both('none-open-only', '只有一把，也打不开', () => <NothingOpensWindow only secretName={SECRET_NAME} />),
 
   // 更换
-  ...both('replace-1', '更换 · 第 1 步：用另一把确认', () => <ReplaceConfirmWindow old={first} other={second} protectedCount={N} />),
-  ...both('replace-1-swapped', '更换 · 第 1 步：换掉 1Password 里的那把', () => <ReplaceConfirmWindow old={second} other={first} protectedCount={N} />),
+  ...both('replace-1', '更换 · 第 1 步：用另一把确认', () => <ReplaceConfirmWindow old={first} other={second} />),
+  ...both('replace-1-swapped', '更换 · 第 1 步：换掉 1Password 里的那把', () => <ReplaceConfirmWindow old={second} other={first} />),
   ...both('replace-1-same-day', '更换 · 第 1 步：两把是同一天建的', () => (
-    <ReplaceConfirmWindow old={firstSameDay} other={secondUnplaced} protectedCount={N} />
+    <ReplaceConfirmWindow old={firstSameDay} other={secondUnplaced} />
   )),
-  ...both('replace-1-only', '更换 · 第 1 步：只有一把', () => <ReplaceConfirmWindow old={first} other={null} protectedCount={N} />),
+  ...both('replace-1-only', '更换 · 第 1 步：只有一把', () => <ReplaceConfirmWindow old={first} other={null} />),
   ...both('replace-2', '更换 · 第 2 步：创建新的，或先让旧的作废', (phone) => <ReplaceCreateWindow other={second} phone={phone} />),
   ...both('replace-2-same-place', '更换 · 又存进了 1Password：不收', (phone) => <ReplaceCreateWindow other={second} phone={phone} refused />),
   ...both('replace-2-only', '更换 · 第 2 步：只有一把', (phone) => <ReplaceCreateWindow other={null} phone={phone} />),
-  ...both('replace-2-revoke', '更换 · 先让旧的作废', () => <RevokeWindow old={first} other={second} protectedCount={N} />),
-  ...both('replace-3', '更换 · 第 3 步：试开', () => <ReplaceTryWindow protectedCount={N} />),
-  ...both('replace-working', '更换 · 正在重新加密', () => <ReencryptingWindow protectedCount={N} />),
+  ...both('replace-2-revoke', '更换 · 先让旧的作废', () => <RevokeWindow old={first} other={second} />),
+  ...both('replace-3', '更换 · 第 3 步：试开', () => <ReplaceTryWindow />),
+  ...both('replace-working', '更换 · 正在重新加密', () => <ReencryptingWindow />),
 ]);
 
 export default designFrames;

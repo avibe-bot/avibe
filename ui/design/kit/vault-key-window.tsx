@@ -131,12 +131,12 @@ function putElsewhere(stays: VaultKey, phone?: boolean): string {
 }
 
 /** A second passkey, step 1: say what will happen, and confirm with the one there is. */
-export function AddConfirmWindow({ first, protectedCount, placesOpen }: { first: VaultKey; protectedCount: number; placesOpen?: boolean }) {
+export function AddConfirmWindow({ first, placesOpen }: { first: VaultKey; placesOpen?: boolean }) {
   const taken = vaultKeyTakes(first);
   const apple = taken === APPLE_PASSWORDS;
   return (
     <KeyWindow step={1} title="添加第二把通行密钥" action={{ label: '用现有通行密钥确认' }}>
-      <p>先用现有的通行密钥确认，再在另一个位置创建第二把。{protectedCount} 个保护档条目原样不变。</p>
+      <p>先用现有的通行密钥确认，再在另一个位置创建第二把。现有的条目不受影响。</p>
       <p>
         {taken
           ? `请存到${apple ? ' 1Password ' : APPLE_PASSWORDS}等与现有钥匙分开的地方；两把都在${taken}里不算备份。`
@@ -215,12 +215,12 @@ export function AddTryWindow({ place, failed }: { place: string | null; failed?:
 
 /** 更换, step 1. With two, the other one confirms and the one being changed is never asked for. The last
  *  sentence, about an old backup, is said here and nowhere else. */
-export function ReplaceConfirmWindow({ old, other, protectedCount }: { old: VaultKey; other: VaultKey | null; protectedCount: number }) {
+export function ReplaceConfirmWindow({ old, other }: { old: VaultKey; other: VaultKey | null }) {
   const { i18n } = useTranslation();
   const short = other ? vaultKeyShort(other, i18n.language, old) : null;
   return (
     <KeyWindow step={1} title="更换通行密钥" action={{ label: short ? `用${short}确认` : '用现有通行密钥确认' }}>
-      <p className="font-medium">将换掉{vaultKeyItself(old, i18n.language, other)}，{protectedCount} 个条目会重新加密。</p>
+      <p className="font-medium">将换掉{vaultKeyItself(old, i18n.language, other)}，保护档会重新加密。</p>
       <p>
         先用{short ? `另一把（${short.trim()}）` : '它'}确认，再创建新的；新的试开成功后，旧的立刻停用，中途取消不会改动现有保险库。
       </p>
@@ -249,30 +249,30 @@ export function ReplaceCreateWindow({ other, refused, phone }: { other: VaultKey
 }
 
 /** 更换, step 2, the other way: end the old one now. It takes effect on this press; one passkey is left. */
-export function RevokeWindow({ old, other, protectedCount }: { old: VaultKey; other: VaultKey; protectedCount: number }) {
+export function RevokeWindow({ old, other }: { old: VaultKey; other: VaultKey }) {
   const { i18n } = useTranslation();
   return (
     <KeyWindow title="先让旧的作废" cancel="返回" action={{ label: '确认作废旧钥匙', icon: false }}>
-      <p className="font-medium">确认后，{protectedCount} 个条目会重新加密，{vaultKeyItself(old, i18n.language, other)}立刻作废。</p>
+      <p className="font-medium">确认后保护档会重新加密，{vaultKeyItself(old, i18n.language, other)}立刻作废。</p>
       <p>
-        之后只剩{vaultKeyInText(other, i18n.language, old)}这一把；如果它也出故障或丢失，{protectedCount} 个条目会找不回来，建议尽快再加第二把。
+        之后只剩{vaultKeyInText(other, i18n.language, old)}这一把，建议尽快再加一把作备份。
       </p>
     </KeyWindow>
   );
 }
 
 /** 更换, step 3. */
-export function ReplaceTryWindow({ protectedCount }: { protectedCount: number }) {
+export function ReplaceTryWindow() {
   return (
     <KeyWindow step={3} title="用新通行密钥试开" action={{ label: '用新通行密钥试开' }}>
-      <p>试开一次确认新钥匙能打开；通过后 {protectedCount} 个条目会重新加密，旧的立刻停用。</p>
+      <p>试开一次确认新钥匙能打开；通过后保护档会重新加密，旧的立刻停用。</p>
     </KeyWindow>
   );
 }
 
 /** The re-encryption itself, all of it or none of it. */
-export function ReencryptingWindow({ protectedCount }: { protectedCount: number }) {
-  return <KeyWindow title="更换通行密钥" busy={`正在重新加密 ${protectedCount} 个条目，请保持这个窗口打开。`} />;
+export function ReencryptingWindow() {
+  return <KeyWindow title="更换通行密钥" busy="正在重新加密保护档，请保持这个窗口打开。" />;
 }
 
 /** The approval this window asks for today, before anything goes wrong: shown as the way in, not proposed. */
@@ -298,12 +298,10 @@ export function OpenWithOtherWindow({
   failed,
   other,
   secretName,
-  protectedCount,
 }: {
   failed: VaultKey;
   other: VaultKey;
   secretName: string;
-  protectedCount: number;
 }) {
   const { i18n } = useTranslation();
   return (
@@ -312,21 +310,21 @@ export function OpenWithOtherWindow({
       subject={secretName}
       action={{ label: `改用${vaultKeyShort(other, i18n.language, failed)}继续` }}
     >
-      <p>验证通过了，但它打不开保护档了：它给的钥匙和原来不一样。{protectedCount} 个条目都在，用另一把就能打开。</p>
+      <p>验证通过了，但它打不开保护档了：它给的钥匙和原来不一样。条目都在，用另一把就能打开。</p>
     </KeyWindow>
   );
 }
 
 /** The end of the way: the other one gave a changed key too, or there is only the one. The entries are intact
  *  and a device that opened the vault before may still open them, so nothing is to be deleted meanwhile. */
-export function NothingOpensWindow({ only, secretName, protectedCount }: { only?: boolean; secretName: string; protectedCount: number }) {
+export function NothingOpensWindow({ only, secretName }: { only?: boolean; secretName: string }) {
   return (
     <KeyWindow
       title={only ? '这把通行密钥打不开保护档了' : '两把通行密钥都打不开保护档'}
       subject={secretName}
       action={{ label: '再试一次' }}
     >
-      <p>{protectedCount} 个条目都还在。换一台以前用过的设备再试：它可能还打得开。</p>
+      <p>条目都还在。换一台以前用过的设备再试：它可能还打得开。</p>
       <p className="font-medium">先别删任何一把通行密钥。</p>
     </KeyWindow>
   );
