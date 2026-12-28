@@ -1,12 +1,14 @@
+import { readFileSync } from 'node:fs';
+
 import type { Page } from '@playwright/test';
 
 import { expect, test } from '../support/browserTest';
 
-import { AT_HAND } from '../../src/lib/reactionEmojis';
+const { at_hand: AT_HAND } = JSON.parse(readFileSync(new URL('../../../vibe/data/reaction_emojis.json', import.meta.url), 'utf8')) as { at_hand: string[] };
 
 /**
- * A drawing plays once, when it is put there, and stands still before and after. Only a browser can say so: the
- * player, the moving file and the picture are loaded one after the other, and the motion is the player's own.
+ * An emoji plays once, when it is put there, and stands still before and after. Only a browser can say so: the glyph is
+ * the system's own, and what moves it are animations of the browser, one handing over to the next.
  */
 const open = async (page: Page) => {
   const errors: string[] = [];
@@ -14,77 +16,96 @@ const open = async (page: Page) => {
   const asked: string[] = [];
   page.on('request', (request) => asked.push(request.url()));
   await page.goto('/e2e/chat-interactions/reactions-fixture.html');
-  await expect(page.locator('[data-reaction] img')).toHaveCount(1);
+  await expect(page.locator('[data-reaction]')).toHaveCount(1);
   return { errors, asked };
 };
-const put = (page: Page, emoji: string) => page.getByTestId('hand').getByRole('button', { name: emoji, exact: true }).click();
-const moving = (page: Page) => page.locator('[data-drawing][data-playing] svg');
-/** The shortest drawing is over in less than half a second, so the page itself keeps what happened. */
-type Played = { times: number; moved: boolean; pictureHidden: boolean };
-const keepWhatPlays = (page: Page) => page.evaluate(() => {
-  const played = { times: 0, moved: false, pictureHidden: false };
-  (window as unknown as { played: typeof played }).played = played;
-  let now: Element | null = null;
-  let first = '';
-  new MutationObserver(() => {
-    const svg = document.querySelector('[data-drawing][data-playing] svg');
-    if (svg !== now) {
-      now = svg;
-      if (svg) {
-        played.times += 1;
-        first = svg.innerHTML;
-      }
-    }
-    if (!svg) return;
-    if (!played.moved) played.moved = svg.innerHTML !== first;
-    const picture = svg.closest('[data-drawing]')!.querySelector('img');
-    if (picture && getComputedStyle(picture).visibility === 'hidden') played.pictureHidden = true;
-  }).observe(document.body, { subtree: true, childList: true, attributes: true });
-});
-const played = (page: Page) => page.evaluate(() => (window as unknown as { played: Played }).played);
+const button = (page: Page, emoji: string) => page.getByTestId('hand').getByRole('button', { name: emoji, exact: true });
+/** What is seen of the emoji in every frame, from the tap until it has long been still: where its middle is, how large. */
+type Seen = { x: number; y: number; size: number; flies: boolean };
+const watch = (page: Page, emoji: string, ms = 2_200) => page.evaluate(async ([emoji, ms]) => {
+  const at = (el: Element) => { const box = el.getBoundingClientRect(); return { x: box.x + box.width / 2, y: box.y + box.height / 2, size: box.width }; };
+  const frames: (Seen | null)[] = [];
+  const until = performance.now() + Number(ms);
+  while (performance.now() < until) {
+    await new Promise((next) => { requestAnimationFrame(next); });
+    const home = Array.from(document.querySelectorAll<HTMLElement>('[data-reaction] [data-drawing]')).find((each) => each.dataset.drawing === emoji);
+    if (!home) continue;
+    const flying = document.querySelector('[data-emoji-sky] > span > [data-glyph]');
+    frames.push(flying ? { ...at(flying), flies: true } : getComputedStyle(home).opacity === '0' ? null : { ...at(home.querySelector('[data-glyph]')!), flies: false });
+  }
+  return frames;
+}, [emoji, ms] as const);
+const still = (page: Page) => page.evaluate(() => document.getAnimations().filter((each) => !(each instanceof CSSTransition)).length + document.querySelectorAll('[data-emoji-sky], [data-playing]').length);
 
-for (const emoji of AT_HAND.slice(1)) {
-  test(`${emoji} plays once and stands`, async ({ page }) => {
+for (const emoji of [...AT_HAND.slice(1), '🚀', '🥂', '🐢']) {
+  test(`${emoji} comes from under the finger, plays once and stands`, async ({ page }) => {
     const { errors, asked } = await open(page);
-    // What stood there already does not move, and brings no player.
-    await expect(moving(page)).toHaveCount(0);
-    expect(asked.filter((url) => /lottie|noto\/[^/]*\.json|drawingFiles/.test(url))).toEqual([]);
-
-    await keepWhatPlays(page);
-    await put(page, emoji);
-    const drawing = page.locator(`[data-drawing="${emoji}"]`).first();
-    await expect.poll(() => played(page), { timeout: 15_000 }).toEqual({ times: 1, moved: true, pictureHidden: true });
-    await expect(moving(page)).toHaveCount(0, { timeout: 15_000 });
-    await expect(drawing.locator('img')).toHaveCSS('visibility', 'visible');
-    await expect(drawing).not.toHaveAttribute('data-playing', '');
-    await page.waitForTimeout(500);
-    expect((await played(page)).times).toBe(1);
+    expect(await still(page)).toBe(0);
+    const from = (await button(page, emoji).boundingBox())!;
+    const seen = watch(page, emoji);
+    await button(page, emoji).click();
+    const frames = await seen;
+    // In every frame it is somewhere, and there is one of it.
+    expect(frames.filter((each) => !each)).toEqual([]);
+    const all = frames as Seen[];
+    expect(all[0].flies).toBe(true);
+    expect(Math.hypot(all[0].x - from.x - from.width / 2, all[0].y - from.y - from.height / 2)).toBeLessThan(60);
+    // Once there, it plays larger than it stands, and never flies again.
+    const there = all.findIndex((each) => !each.flies);
+    expect(all.slice(there).some((each) => each.flies)).toBe(false);
+    expect(Math.max(...all.slice(there).map((each) => each.size))).toBeGreaterThan(24);
+    const last = all.at(-1)!;
+    expect(last.size).toBeCloseTo(18, 0);
+    const place = (await page.locator(`[data-reaction="${emoji}"]`).boundingBox())!;
+    expect(Math.abs(last.x - place.x - place.width / 2)).toBeLessThan(1);
+    expect(await still(page)).toBe(0);
     expect(errors).toEqual([]);
-    // Everything comes from the page's own address.
+    // The drawing is the system's: no picture, and nothing from anywhere else.
+    expect(asked.filter((url) => /assets\/noto\//.test(url))).toEqual([]);
     expect(asked.filter((url) => !url.startsWith(new URL(page.url()).origin) && !/^(data|blob):/.test(url))).toEqual([]);
   });
 }
 
+test('one the partner puts there comes where it stands, and what flies from it goes along when the page is scrolled', async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => { document.body.style.height = '3000px'; });
+  await page.getByTestId('partner').click();
+  const apart = () => page.evaluate(() => {
+    const home = Array.from(document.querySelectorAll<HTMLElement>('[data-reaction] [data-drawing]')).at(-1)!.getBoundingClientRect();
+    const paper = document.querySelector('[data-emoji-sky] > span')?.getBoundingClientRect();
+    return paper ? Math.hypot(paper.x - home.x - home.width / 2, paper.y - home.y - home.height / 2) : null;
+  });
+  expect(await page.locator('[data-emoji-sky] > span > [data-glyph]').count()).toBe(0);
+  expect(await apart()).toBeLessThan(1);
+  await page.evaluate(async () => {
+    document.documentElement.scrollTop = 60;
+    await new Promise((next) => { requestAnimationFrame(() => requestAnimationFrame(next)); });
+  });
+  expect(await apart()).toBeLessThan(1);
+  await expect.poll(() => still(page)).toBe(0);
+});
+
 test('for who wants less motion it stands there at once', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' });
-  const { asked } = await open(page);
-  await put(page, AT_HAND[3]);
-  await expect(page.locator('[data-reaction]')).toHaveCount(2);
-  await page.waitForTimeout(800);
-  await expect(moving(page)).toHaveCount(0);
-  expect(asked.filter((url) => /lottie|drawingFiles/.test(url))).toEqual([]);
+  await open(page);
+  const seen = watch(page, AT_HAND[3], 800);
+  await button(page, AT_HAND[3]).click();
+  const frames = await seen;
+  expect(new Set(frames.map((each) => each && `${each.x} ${each.y} ${each.size} ${each.flies}`)).size).toBe(1);
+  expect(await still(page)).toBe(0);
 });
 
 test('on some words it stands over the end of the last line, and no letter moves for it', async ({ page }) => {
   const { errors } = await open(page);
   const bubble = page.locator('[data-message-id="two"] [data-message-bubble]');
-  /** Where every letter stands, and how large the bubble is. */
+  /** Where every letter of the message stands, and how large the bubble is. */
   const letters = () => bubble.evaluate((node) => {
     const home = node.getBoundingClientRect();
     const all = [`${home.width} ${home.height}`];
     const one = document.createRange();
     const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
     for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {
+      if (text.parentElement!.closest('[data-word-marks]')) continue;
       for (let at = 0; at < text.data.length; at += 1) {
         one.setStart(text, at);
         one.setEnd(text, at + 1);

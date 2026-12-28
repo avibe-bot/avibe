@@ -6,13 +6,15 @@ import { hasFace } from '../../lib/seenChats';
 import { canAnimate, prefersReducedMotion } from '../../lib/motion';
 import { HEAD_ATTRIBUTE, WORKING_ATTRIBUTE } from '../../lib/transcriptMotion';
 import { timestampOrderTimeMs } from '../../lib/transcriptOrder';
+import { cn } from '../../lib/utils';
 
 const SIZE = 24;
 const SLIDE_MS = 390;
 const LEAVE_MS = 380;
 export const SEEN_EYES = '👀';
-/** What the sign stands in, on its bubble and on its way. */
-export const SEEN_PILL = 'flex h-6 min-w-6 items-center justify-center rounded-full border border-edge bg-surface px-1 shadow-elevation-0';
+/** The room the sign takes, on its bubble and on its way, and what it stands on there. */
+export const SEEN_PLACE = 'flex h-6 min-w-6 items-center justify-center border border-transparent px-1';
+export const SEEN_CAPSULE = 'rounded-full border border-edge bg-surface shadow-elevation-0';
 
 /** The last message that went out, and the first words that came after it did. Words that stand below it but were
  *  written before it went out answer something else: the partner was still at them when it was sent. */
@@ -42,7 +44,7 @@ function placeIn(el: HTMLElement, home: HTMLElement): { x: number; y: number } |
 /** The eyes as they were, on their own inside the column. */
 function ghostOf(sign: HTMLElement, from: { x: number; y: number }): HTMLElement {
   const ghost = document.createElement('span');
-  ghost.className = `pointer-events-none absolute z-20 ${SEEN_PILL}`;
+  ghost.className = cn('pointer-events-none absolute z-20', SEEN_PLACE, SEEN_CAPSULE);
   ghost.setAttribute('aria-hidden', 'true');
   ghost.style.left = `${from.x - SIZE / 2}px`;
   ghost.style.top = `${from.y - SIZE / 2}px`;

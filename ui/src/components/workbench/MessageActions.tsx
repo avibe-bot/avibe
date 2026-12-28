@@ -11,7 +11,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '../ui/dialog';
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import { canBeQuoted } from '../../lib/messageQuotes';
 import { useAtHand } from '../../lib/atHand';
-import { REACTION_EMOJIS } from '../../lib/reactionEmojis';
+import { leavesFrom } from '../../lib/emojiMotion';
 import type { Passage } from '../../lib/letters';
 import { lightLines } from '../../lib/lightUp';
 import { keyOf, myReaction } from '../../lib/reactions';
@@ -147,7 +147,7 @@ function EmojiRow({ message, words, onReact, onMore }: { message: WorkbenchMessa
   return (
     <div className="flex items-center justify-between px-1">
       {hand.map((emoji) => (
-        <button key={emoji} type="button" className={EMOJI_BUTTON} aria-pressed={emoji === mine} aria-label={emoji} onClick={() => onReact(emoji)}>
+        <button key={emoji} type="button" className={EMOJI_BUTTON} aria-pressed={emoji === mine} aria-label={emoji} onClick={(event) => { leavesFrom(event.currentTarget, emoji); onReact(emoji); }}>
           <Drawing emoji={emoji} size={26} />
         </button>
       ))}
@@ -172,7 +172,7 @@ function EmojiPicker({ message, words, onReact, onClose }: { message?: Workbench
               <EmojiCatalog
                 current={myReaction(message, words)}
                 columns={8}
-                only={REACTION_EMOJIS}
+                forMessages
                 onPick={(emoji) => {
                   onReact(message, emoji, words);
                   onClose();

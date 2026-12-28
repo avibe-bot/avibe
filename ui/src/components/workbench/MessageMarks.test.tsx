@@ -1,16 +1,21 @@
 /** @vitest-environment jsdom */
-import { cleanup, fireEvent, render } from '@testing-library/react';
+import { cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { MessageReaction } from '../../context/ApiContext';
 import type { Passage } from '../../lib/letters';
 import { afterMyTap, counted, withTapped } from '../../lib/reactions';
-import { stillOf } from '../../lib/drawings';
-import { REACTION_EMOJIS } from '../../lib/reactionEmojis';
+import { stillOf } from '../../lib/emojiStills';
+import { systemDraws } from '../../lib/systemEmoji';
 import { MessageMarks } from './MessageMarks';
 
 const drawn = vi.hoisted(() => [] as string[]);
-vi.mock('../../lib/drawings', async (real) => ({ ...(await real<typeof import('../../lib/drawings')>()), playDrawing: (_: HTMLElement, emoji: string) => { drawn.push(emoji); } }));
+vi.mock('../../lib/emojiMotion', async (real) => ({
+  ...(await real<typeof import('../../lib/emojiMotion')>()),
+  playEmoji: (_: HTMLElement, emoji: string) => { drawn.push(emoji); },
+  leaveEmoji: (_: HTMLElement, glyph: HTMLElement) => { drawn.push(`-${glyph.parentElement!.dataset.drawing}`); },
+}));
+vi.mock('../../lib/systemEmoji', async (real) => ({ ...(await real<typeof import('../../lib/systemEmoji')>()), systemDraws: vi.fn(() => true) }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
 const his: MessageReaction = { emoji: '👍', by: 'user', mine: true };
@@ -42,17 +47,10 @@ describe('what a tap does', () => {
 });
 
 describe('what stands on the corner', () => {
-  const played: string[] = [];
   beforeEach(() => {
-    played.length = 0;
     drawn.length = 0;
     vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
-    Object.assign(Element.prototype, {
-      animate(this: Element) {
-        played.push(this.getAttribute('data-reaction') ?? 'all');
-        return { finished: Promise.resolve() };
-      },
-    });
+    Object.assign(Element.prototype, { animate: () => ({ finished: Promise.resolve() }) });
   });
   afterEach(() => {
     cleanup();
@@ -73,25 +71,24 @@ describe('what stands on the corner', () => {
 
   it('moves only when something comes while it stands there', () => {
     const page = open([his]);
-    expect(played).toEqual([]);
+    expect(drawn).toEqual([]);
     page.now([his, its]);
-    expect(played).toEqual(['🎉']);
+    expect(drawn).toEqual(['🎉']);
     page.now([his, other, its]);
     expect(page.text()).toBe('👍2🎉');
-    expect(played).toEqual(['🎉', '👍']);
-    page.now([its]);
-    page.now([its]);
-    expect(played).toEqual(['🎉', '👍']);
     expect(drawn).toEqual(['🎉', '👍']);
+    page.now([its]);
+    page.now([its]);
+    expect(drawn).toEqual(['🎉', '👍', '-👍']);
   });
 
   it('gives the place of the eyes to an emoji of the partner, and keeps them beside his own', () => {
     const page = open(undefined, 'live');
-    expect([page.text(), played]).toEqual(['👀', ['all']]);
+    expect([page.text(), drawn]).toEqual(['👀', ['👀']]);
     page.now([his], 'still');
     expect(page.text()).toBe('👍👀');
     page.now([his, its], 'still');
-    expect(page.text()).toBe('👍🎉');
+    expect([page.text(), drawn]).toEqual(['👍🎉', ['👀', '👍', '-👀', '🎉']]);
     expect(document.querySelector('[data-seen-sign]')).toBeNull();
   });
 
@@ -105,9 +102,17 @@ describe('what stands on the corner', () => {
   });
 });
 
-describe('the set', () => {
-  it('has a picture of every one that can be put on a message, and of the eyes', () => {
-    expect([...REACTION_EMOJIS, '👀'].filter((emoji) => !stillOf(emoji))).toEqual([]);
-    expect(stillOf('🧭')).toBeUndefined();
+describe('on a device that draws no emoji', () => {
+  afterEach(() => {
+    cleanup();
+    vi.mocked(systemDraws).mockReturnValue(true);
+  });
+
+  it('is a picture where there is one, and else stays the character', async () => {
+    vi.mocked(systemDraws).mockReturnValue(false);
+    const view = render(<MessageMarks own reactions={[his, { emoji: '🧭', by: 'agent' }]} />);
+    const shown = (emoji: string) => Array.from(view.container.querySelectorAll<HTMLElement>('[data-drawing]')).find((each) => each.dataset.drawing === emoji)!;
+    await waitFor(() => expect(shown('👍').querySelector('img')?.getAttribute('src')).toBe(stillOf('👍')));
+    expect([shown('👍').textContent, shown('🧭').textContent]).toEqual(['', '🧭']);
   });
 });
