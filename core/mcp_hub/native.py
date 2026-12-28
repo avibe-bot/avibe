@@ -315,6 +315,12 @@ def _from_opencode(entry: dict[str, Any]) -> dict[str, Any]:
             server["env"] = server.pop("environment")
     elif kind == "remote":
         server["type"] = "http"
+        if isinstance(server.get("oauth"), dict) and "scope" in server["oauth"] and "scopes" not in server["oauth"]:
+            oauth = dict(server["oauth"])
+            scope = oauth.pop("scope")
+            if isinstance(scope, str):
+                oauth["scopes"] = scope
+            server["oauth"] = oauth
     else:
         raise McpHubError("invalid_definition", f"Unsupported OpenCode MCP type {kind!r}.", field="type")
     return server
