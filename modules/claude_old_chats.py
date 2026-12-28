@@ -14,35 +14,42 @@ from collections.abc import Collection, Mapping
 from pathlib import Path
 
 from core.folder_health import FolderTimeout, read_folder
+from modules.agents.vibey.instructions import _git_paths  # Here, not in the look: loading it takes part of its second.
 
 SETTING = "cleanupPeriodDays"
 KEEP_DAYS = 3650  # Claude Code refuses 0; its documentation names this number for long keeping.
 _LOOK_SECONDS = 1.0
+_UNKNOWN = 0
 
 
 def _own_days(path: str) -> int | None:
-    """The time in one settings file, None if it has none. What cannot be told could be longer: ``KEEP_DAYS``."""
+    """The time in one settings file: None if it has none, ``_UNKNOWN`` if that cannot be told."""
     try:
         with open(path, encoding="utf-8") as file:
-            settings = json.load(file)
-        days = settings.get(SETTING)
+            days = json.load(file).get(SETTING)
     except (FileNotFoundError, NotADirectoryError):
         return None
     except (OSError, ValueError, AttributeError, RecursionError):
-        return KEEP_DAYS
+        return _UNKNOWN
     if days is None:
         return None
-    return days if type(days) is int and days >= 1 else KEEP_DAYS
+    whole = type(days) in (int, float) and days >= 1 and days == days // 1
+    return int(days) if whole else _UNKNOWN
 
 
-def _first_own_days(paths: list[str]) -> int | None:
-    return next((days for path in paths if (days := _own_days(path)) is not None), None)
+def _first_own_days(paths: list[str]) -> list[int]:
+    """What the files say, the highest first, up to the first that names a time."""
+    said = []
+    for path in paths:
+        if (days := _own_days(path)) is not None:
+            said.append(days)
+            if days != _UNKNOWN:
+                break
+    return said
 
 
 def _project_files(cwd: str, sources: Collection[str], home: str) -> list[str]:
     """The settings files that Claude Code reads for ``cwd``, the one that ranks highest first."""
-    from modules.agents.vibey.instructions import _git_paths
-
     files = []
     if "local" in sources:
         # In a git repository the local file lies at the root of the main checkout, but never in the home folder.
@@ -62,16 +69,20 @@ async def days_to_keep(cwd: str | os.PathLike[str] | None, env: Mapping[str, str
     env = {**os.environ, **env}
     home = env.get("USERPROFILE" if os.name == "nt" else "HOME") or str(Path.home())
     folder = os.path.abspath(cwd or os.getcwd())
-    config = os.path.expanduser(env.get("CLAUDE_CONFIG_DIR") or os.path.join(home, ".claude"))
+    config = env.get("CLAUDE_CONFIG_DIR") or os.path.join(home, ".claude")
 
-    async def look(root: str, operation) -> int | None:
+    async def look(root: str, files) -> list[int]:
         try:
-            return await read_folder(root, operation, timeout=_LOOK_SECONDS)
+            return await read_folder(root, lambda: _first_own_days(files()), timeout=_LOOK_SECONDS)
         except (FolderTimeout, OSError):
-            return KEEP_DAYS
+            return [_UNKNOWN]
 
-    project, user = await asyncio.gather(
-        look(folder, lambda: _first_own_days(_project_files(folder, sources, home))),
-        look(config, lambda: _own_days(os.path.join(config, "settings.json")) if "user" in sources else None),
-    )
-    return project or user or KEEP_DAYS
+    looks = []
+    if "local" in sources or "project" in sources:
+        looks.append(look(folder, lambda: _project_files(folder, sources, home)))
+    if "user" in sources:
+        looks.append(look(config, lambda: [os.path.join(config, "settings.json")]))
+    said = [days for found in await asyncio.gather(*looks) for days in found]
+    own = next((days for days in said if days != _UNKNOWN), KEEP_DAYS)
+    # Below a file that cannot be told, his time still counts if it is the longer one.
+    return max(own, KEEP_DAYS) if said[:1] == [_UNKNOWN] else own

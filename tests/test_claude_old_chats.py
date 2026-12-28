@@ -5,7 +5,9 @@ from __future__ import annotations
 import ast
 import json
 import os
+import re
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -74,6 +76,11 @@ def _days(value):
     ({"user": _days(0)}, "repo", KEEP_DAYS),
     ({"user": _days("7")}, "repo", KEEP_DAYS),
     ({"user": _days(True)}, "repo", KEEP_DAYS),
+    ({"user": _days(90.0)}, "repo", 90),
+    # Claude Code skips such a file and takes the next: a longer time there is not shortened.
+    ({"user": _days(9999), "project": "{broken"}, "repo", 9999),
+    ({"user": _days(9999), "local": _days(0)}, "repo", 9999),
+    ({"project": _days(9999), "local": "{broken", "user": _days(7)}, "repo", 9999),
 ], ids=str)
 async def test_the_time_a_person_set_stands_and_else_a_long_one(person, files, folder, expected):
     for name, content in files.items():
@@ -149,33 +156,61 @@ async def test_every_start_is_told_and_the_next_one_looks_again(person, monkeypa
     assert told == [KEEP_DAYS, 7]
 
 
+def test_the_first_look_of_a_process_loads_nothing_inside_its_second():
+    code = ("import sys, asyncio, modules.claude_sdk_runtime\n"
+            "from modules.claude_old_chats import days_to_keep\n"
+            "before = set(sys.modules)\n"
+            "asyncio.run(days_to_keep('.', {}, None))\n"
+            "print(sorted(m for m in set(sys.modules) - before if m.startswith(('core', 'modules', 'storage', 'vibe'))))")
+    done = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=60)
+    assert done.stdout.strip() == "[]", done.stderr
+
+
 def _python_files():
     for folder in ("core", "modules", "vibe", "storage", "config"):
         yield from (ROOT / folder).rglob("*.py")
 
 
+# Words after a program that is no Claude Code, or not only: each was looked at. A new one is a start to look at.
+OTHER_PROGRAMS = {"bash", "brew_path", "str(brew)", "curl", "powershell", "npm", "npm_path", "str(npm_path)", "uv_path",
+                  "python_exe", "vibe_path", "executable", "codex_path", "candidate"}
+
+
 def test_no_start_of_claude_code_goes_past_the_one_place():
     """A conversation starts only through ``modules.claude_sdk_compat``. The bare command is run only for what begins
-    none, and so clears nothing (measured with 2.1.285): its version, its sign-in state and signing out."""
-    clients, commands, binary = set(), set(), "self._get_cli_binary('claude')"
+    none, and so clears nothing: measured with 2.1.285 and 2.1.350."""
+    clients, commands = set(), set()
     for path in _python_files():
         source = path.read_text(encoding="utf-8")
         if "claude" not in source:
             continue
         name = path.relative_to(ROOT).as_posix()
+        clients |= {(name, word) for word in ("import claude_agent_sdk", "SubprocessCLITransport(") if word in source}
         for node in ast.walk(ast.parse(source)):
+            words = []
             if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("claude_agent_sdk"):
                 clients |= {(name, item.name) for item in node.names if item.name in {"ClaudeSDKClient", "query"}}
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and binary in ast.unparse(node):
-                for call in (item for item in ast.walk(node) if isinstance(item, ast.Call)):
-                    arguments = [ast.unparse(item) for item in call.args]
-                    if len(arguments) > 1 and arguments[0] in {binary, "binary"}:
-                        commands.add((name, *arguments[1:3]))
-    assert clients == {("modules/claude_sdk_runtime.py", "ClaudeSDKClient")}
+            elif isinstance(node, ast.List):
+                words = node.elts
+            elif isinstance(node, ast.Call) and ast.unparse(node.func).endswith(("create_subprocess_exec", "_run_utility_command")):
+                words = node.args
+            if len(words) > 1 and isinstance(words[1], ast.Constant) and re.fullmatch(r"-{0,2}[a-z][a-z-]*", str(words[1].value)):
+                if not isinstance(words[0], (ast.Constant, ast.Starred)) and ast.unparse(words[0]) not in OTHER_PROGRAMS:
+                    commands.add((name, words[1].value))
+    assert clients == {
+        ("modules/claude_sdk_runtime.py", "ClaudeSDKClient"),
+        ("core/native_inventory_refresh.py", "SubprocessCLITransport("),  # Only to find the binary; it starts nothing.
+    }
     assert commands == {
-        ("core/agent_auth_service.py", "'auth'", "'status'"),
-        ("core/agent_auth_service.py", "'auth'", "'logout'"),
-        # Codex and OpenCode, in the same function.
-        ("core/agent_auth_service.py", "'login'", "'status'"),
-        ("core/agent_auth_service.py", "'auth'", "'list'"),
+        ("core/agent_auth_service.py", "auth"),  # ``status`` and ``logout``
+        ("vibe/api.py", "update"),
+        ("vibe/api.py", "--version"),
+        ("vibe/cli_health.py", "--version"),
+        ("vibe/desktop_backends.py", "--version"),
+        # Codex and OpenCode.
+        ("core/agent_auth_service.py", "login"),
+        ("core/agent_auth_service.py", "logout"),
+        ("modules/agents/direct_inventory.py", "debug"),
+        ("vibe/backend_model_catalog.py", "debug"),
+        ("vibe/api.py", "upgrade"),
     }
