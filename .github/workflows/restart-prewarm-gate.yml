@@ -133,7 +133,7 @@ jobs:
             unset CI_LOOPBACK_ONLY_HOME
             mount --make-rprivate /
             if [ -d "/run/user/$uid/systemd" ]; then
-              mount -t tmpfs -o size=1m,mode=0700 tmpfs "/run/user/$uid/systemd"
+              mount -t tmpfs -o "size=1m,mode=0700,uid=$uid,gid=$gid" tmpfs "/run/user/$uid/systemd"
             fi
             ip link set lo up
             if probe=$(curl -sS --max-time 5 -o /dev/null https://1.1.1.1 2>&1); then
