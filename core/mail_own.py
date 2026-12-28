@@ -220,7 +220,7 @@ class OwnAvibes:
 
     def _wary(self, conn) -> bool:
         """After one "not mine" everything new is asked about, until he lets that one go."""
-        return any(_data(row).get("wary") for row in conn.execute(select(work).filter_by(**self.scope, kind=NO)))
+        return any(_data(row).get("wary") for row in conn.execute(select(work).filter_by(**self.scope, kind=NO)).all())
 
     def _ask(self, conn, instance, label, key_id, now, *, new_key=False, said_by=None, friend=False) -> None:
         grants._put(conn, self.scope, ASK, instance, dict(label=label, key_id=key_id, new_key=new_key, said_by=said_by, friend=friend), now)
