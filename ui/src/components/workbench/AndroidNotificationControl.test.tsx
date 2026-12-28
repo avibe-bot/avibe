@@ -53,10 +53,7 @@ describe('Android notification controls', () => {
     expect(native.enableNativeLocalNotifications).toHaveBeenCalledOnce();
 
     fireEvent.click(screen.getByText('workbench.inbox.notifications.test'));
-    await waitFor(() => expect(native.testNativeLocalNotifications).toHaveBeenCalledWith(
-      'workbench.inbox.notifications.testTitle',
-      'workbench.inbox.notifications.testBody',
-    ));
+    await waitFor(() => expect(native.testNativeLocalNotifications).toHaveBeenCalledWith());
     expect(toast.showToast).toHaveBeenCalledWith(
       'workbench.inbox.notifications.testSent',
       'success',

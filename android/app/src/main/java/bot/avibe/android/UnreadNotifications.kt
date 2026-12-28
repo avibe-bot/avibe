@@ -71,8 +71,13 @@ internal class UnreadNotifications(private val activity: Activity) {
         manager.cancel(TEST_NOTIFICATION_ID)
     }
 
-    fun test(title: String, body: String): Boolean =
-        post(TEST_NOTIFICATION_ID, title, body, null)
+    fun test(): Boolean =
+        post(
+            TEST_NOTIFICATION_ID,
+            activity.getString(R.string.test_notification_title),
+            activity.getString(R.string.test_notification_body),
+            null,
+        )
 
     fun reset() {
         state.reset()

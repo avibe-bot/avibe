@@ -17,11 +17,12 @@ released Workbench instances and advertises `localNotificationSettings: 1`
 for notification settings owned by this App installation. The Workbench reads
 `localNotifications.status()`, asks for `POST_NOTIFICATIONS` through
 `localNotifications.enable()`, posts a device-local test through
-`localNotifications.test({title, body})`, and persists the local opt-out through
-`localNotifications.disable()`. These methods are also available on the
-compatibility bridge. They control notifications on this Android device only;
-background delivery after the App process exits requires a separate provider
-push channel.
+`localNotifications.test()`, and persists the local opt-out through
+`localNotifications.disable()`. The App owns the test notification text; the
+page cannot supply notification content. These methods are also available on
+the compatibility bridge. They control notifications on this Android device
+only; background delivery after the App process exits requires a separate
+provider push channel.
 
 The build uses Android SDK platform 36 and Build Tools 35.0.0. The wrapper
 pins Gradle 8.13 for Android Gradle Plugin 8.13.2 and Kotlin Gradle Plugin

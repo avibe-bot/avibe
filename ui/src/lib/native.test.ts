@@ -186,14 +186,14 @@ describe('native shell bridge', () => {
       expect(hasAndroidNotificationSettings()).toBe(true);
       await expect(nativeLocalNotificationStatus()).resolves.toMatchObject({ state: 'on' });
       await expect(enableNativeLocalNotifications()).resolves.toMatchObject({ state: 'on' });
-      await expect(testNativeLocalNotifications('Ready', 'Notifications are ready.')).resolves.toMatchObject({
+      await expect(testNativeLocalNotifications()).resolves.toMatchObject({
         state: 'on',
       });
       await expect(disableNativeLocalNotifications()).resolves.toMatchObject({ state: 'off' });
       expect(call.mock.calls).toEqual([
         ['localNotifications.status', {}],
         ['localNotifications.enable', {}],
-        ['localNotifications.test', { title: 'Ready', body: 'Notifications are ready.' }],
+        ['localNotifications.test', {}],
         ['localNotifications.disable', {}],
       ]);
 

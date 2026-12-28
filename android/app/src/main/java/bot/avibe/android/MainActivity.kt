@@ -270,9 +270,9 @@ open class MainActivity : Activity() {
         requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERMISSION)
     }
 
-    private fun testLocalNotifications(title: String, body: String): LocalNotificationTestResult {
+    private fun testLocalNotifications(): LocalNotificationTestResult {
         val status = localNotificationStatus()
-        val posted = status.state == "on" && unreadNotifications.test(title, body)
+        val posted = status.state == "on" && unreadNotifications.test()
         return LocalNotificationTestResult(localNotificationStatus(), posted)
     }
 

@@ -33,7 +33,7 @@ internal class InstanceWebView(
     private val resetUnreadCount: () -> Unit,
     localNotificationStatus: () -> LocalNotificationStatus,
     enableLocalNotifications: ((LocalNotificationStatus) -> Unit) -> Unit,
-    testLocalNotifications: (String, String) -> LocalNotificationTestResult,
+    testLocalNotifications: () -> LocalNotificationTestResult,
     disableLocalNotifications: () -> LocalNotificationStatus,
     profileName: String? = null,
     showAccount: ((String) -> Boolean)? = null,

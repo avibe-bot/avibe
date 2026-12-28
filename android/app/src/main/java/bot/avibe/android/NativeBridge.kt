@@ -26,7 +26,7 @@ internal class NativeBridge(
     private val setUnreadSessions: (Map<String, Int>) -> Unit,
     private val localNotificationStatus: () -> LocalNotificationStatus,
     private val enableLocalNotifications: ((LocalNotificationStatus) -> Unit) -> Unit,
-    private val testLocalNotifications: (String, String) -> LocalNotificationTestResult,
+    private val testLocalNotifications: () -> LocalNotificationTestResult,
     private val disableLocalNotifications: () -> LocalNotificationStatus,
     private val showAccount: ((String) -> Boolean)? = null,
     private val setAccountActionAvailable: (Boolean) -> Unit = {},
@@ -230,13 +230,10 @@ internal class NativeBridge(
             else -> success(localNotificationStatus().toJson())
         }
         "localNotifications.test" -> {
-            val title = (params.opt("title") as? String)?.takeIf { it.length in 1..100 }
-            val body = (params.opt("body") as? String)?.takeIf { it.length in 1..300 }
             when {
-                params.length() != 2 || title == null || body == null ->
-                    error("invalid_argument", "Expected a notification title and body.")
+                params.length() != 0 -> error("invalid_argument", "Expected no parameters.")
                 !isForegroundInstance() -> inactive()
-                else -> success(testLocalNotifications(title, body).toJson())
+                else -> success(testLocalNotifications().toJson())
             }
         }
         "localNotifications.disable" -> when {

@@ -67,10 +67,7 @@ export const AndroidNotificationControl: React.FC = () => {
   const test = async () => {
     setTesting(true);
     try {
-      const result = await testNativeLocalNotifications(
-        t('workbench.inbox.notifications.testTitle'),
-        t('workbench.inbox.notifications.testBody'),
-      );
+      const result = await testNativeLocalNotifications();
       if (result) {
         setStatus(result.state);
         showToast(

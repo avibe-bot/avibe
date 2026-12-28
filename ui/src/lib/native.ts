@@ -771,11 +771,8 @@ export function enableNativeLocalNotifications(): Promise<NativeLocalNotificatio
   return callAndroidNotificationSettings('localNotifications.enable');
 }
 
-export function testNativeLocalNotifications(
-  title: string,
-  body: string,
-): Promise<NativeLocalNotificationTestResult | null> {
-  return callAndroidNotificationSettings('localNotifications.test', { title, body })
+export function testNativeLocalNotifications(): Promise<NativeLocalNotificationTestResult | null> {
+  return callAndroidNotificationSettings('localNotifications.test')
     .then((result) => {
       if (result === null) return null;
       const posted = (result as NativeLocalNotificationTestResult).posted;
