@@ -146,12 +146,17 @@ def test_another_partner_has_threads_of_his_own(homes, come):  # noqa: F811
     assert come(2, "<1@m.example>") != first and come(3) != first
 
 
-@pytest.mark.parametrize("change", [dict(refs=["no"]), dict(refs="<a@b.example>"), dict(refs=["<a@b.example>"] * 21), dict(refs=[5]), dict(reply_to="not one"), dict(reply_to="a@two.avibe.email"), dict(reply_to=5)])
+@pytest.mark.parametrize("change", [dict(refs="<a@b.example>"), dict(refs=["<a@b.example>"] * 21), dict(refs=[5]), dict(reply_to=5)])
 def test_a_field_that_breaks_the_format_drops_the_letter(change):
     with pytest.raises(ValueError):
         mail_outside.parse_outside(_change(LETTERS["plain"], **dict(refs=[], reply_to=None) | change))
     with pytest.raises(ValueError):
         mail_outside.parse_outside(_change(LETTERS["plain"], refs=[]))  # Both, or none.
+
+
+def test_a_hint_that_is_none_costs_the_hint_and_not_the_letter():
+    letter = mail_outside.parse_outside(_change(LETTERS["plain"], refs=["no", "<a@b.example>", f"<{'n' * 128}@{'m' * 125}>"], reply_to="a@two.avibe.email"))
+    assert (letter.refs, letter.reply_to) == (("<a@b.example>",), None)
 
 
 def test_where_he_would_like_the_answer_is_kept_and_not_followed(out, come):

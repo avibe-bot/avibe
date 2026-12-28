@@ -39,7 +39,7 @@ LARGE, PIECE = 25_165_824, 983_040  # Of all files of one mail that do not fit i
 _FIELDS = frozenset(("v type name label from from_name proof spam virus auto subject date message_id text cut "
                      "files missing more").split())
 _THREADS = frozenset({"refs", "reply_to"})  # What the mail answers, and where he would like the answer. Only from an avibe.bot that knows we know them.
-REFERENCE = re.compile(r"<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,128}@[A-Za-z0-9.-]{1,128}>\Z", re.A)
+REFERENCE = re.compile(r"(?=.{1,255}\Z)<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,128}@[A-Za-z0-9.-]{1,128}>\Z", re.A)
 _LATER = frozenset({"later", "place", "left_at"})  # Large files that wait at avibe.bot (C4b). A letter without them has none of these.
 _ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 _DIGEST = re.compile(r"[A-Za-z0-9_-]{43}")
@@ -158,9 +158,10 @@ def parse_outside(data: bytes) -> OutsideLetter:
             raise ValueError
         missing.append((_line(item["name"], 100) or "file", None if item["size"] is None else _count(item["size"], 2**53)))
     refs, reply_to = head.get("refs", []), head.get("reply_to")
-    if (type(refs) is not list or len(refs) > 20 or not all(isinstance(ref, str) and REFERENCE.match(ref) for ref in refs)
-            or reply_to is not None and (not isinstance(reply_to, str) or not domain_address(reply_to))):
+    if type(refs) is not list or len(refs) > 20 or not all(isinstance(ref, str) for ref in refs) or reply_to is not None and not isinstance(reply_to, str):
         raise ValueError
+    # Hints, both of them. One that is none costs the hint and never the letter.
+    refs, reply_to = [ref for ref in refs if REFERENCE.match(ref)], reply_to if reply_to and domain_address(reply_to) else None
     later = _later(head["later"], head["place"], head["left_at"], files) if "later" in head else ()
     return OutsideLetter(
         head["name"].lower(), head["label"], sender, None if head["from_name"] is None else _line(head["from_name"], 64) or None,
