@@ -986,7 +986,7 @@ class ModelHubRuntimeRouter:
         *,
         supply_channel: Literal["hub"] | None = None,
         reasoning_effort: str | None = None,
-        in_topic: bool = False,
+        launch_needs_person: bool = True,
     ) -> tuple[ModelHubConfig, ModelHubTurnResolution]:
         now = self.service.now()
         unavailable_source_ids = self._unavailable_native_source_ids(config, backend)
@@ -1004,9 +1004,10 @@ class ModelHubRuntimeRouter:
             )
         )
         # What needs the person is said once, by the gateway: refused here, the input would be tried again and held.
-        # A topic shows no failure of a Turn, so there the message comes back as not sent instead.
+        # Not while a program's own sign-in heals: launched on the Hub, the program could never go back to it.
+        launch_needs_person = launch_needs_person and not resolution.self_healing_hops(None)
         waitable = resolution.self_healing_hops("hub") or tuple(
-            hop for hop in resolution.inspected_hops if not in_topic
+            hop for hop in resolution.inspected_hops if launch_needs_person
             and hop.source is not None and hop.source.supply_channel == "hub" and not hop.structural_blocker
             and hop.source.state_for(hop.model_id).status in {"needs_action", "error"}
         )
@@ -1512,7 +1513,8 @@ class ModelHubRuntimeRouter:
             backend,
             requested_model,
             reasoning_effort=reasoning_effort,
-            in_topic=in_topic,
+            # A topic shows no failure of a Turn, so there the message comes back as not sent instead.
+            launch_needs_person=not in_topic,
         )
         if resolution.channel == "direct":
             launch = self._direct_launch(backend, requested_model)
@@ -1689,6 +1691,7 @@ class ModelHubRuntimeRouter:
                 "opencode",
                 requested_model,
                 supply_channel="hub",
+                launch_needs_person=False,
             )
             if resolution.source is None:
                 raise self._no_candidate_error(

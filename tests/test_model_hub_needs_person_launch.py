@@ -341,19 +341,46 @@ def test_what_only_a_models_change_can_run_is_still_refused_before_the_launch(tm
     asyncio.run(scenario())
 
 
-def test_a_programs_own_sign_in_that_needs_the_person_is_still_refused_before_the_launch(tmp_path):
-    source = _needs(_source("src_native001", "Own sign-in", channel="native_cli"), "oauth_expired")
-    service = _service(tmp_path, sources=[source])
+@pytest.mark.parametrize("own_sign_in", ["needs_the_person", "cools_first", "cools_last"])
+def test_a_programs_own_sign_in_is_never_passed_over_for_a_hub_provider_that_needs_the_person(tmp_path, own_sign_in):
+    """Launched on the Hub provider, the program could not use its own sign-in once that has cooled down."""
+    cools = own_sign_in != "needs_the_person"
+    own = _source("src_native001", "Own sign-in", channel="native_cli", status="cooldown" if cools else "standby",
+                  retry_at=(NOW + timedelta(seconds=30)).isoformat().replace("+00:00", "Z") if cools else None)
+    broken = _needs(_source("src_needsyou1", "Work account"), "oauth_expired")
+    sources = {"needs_the_person": [own], "cools_first": [own, broken], "cools_last": [broken, own]}[own_sign_in]
+    if not cools:
+        _needs(own, "oauth_expired")
+    service = _service(tmp_path, sources=sources)
+    service.now = lambda: NOW
     model = _canonicalize_fixed_test_routes(service)["codex"]
 
     async def scenario():
-        gateway = ModelHubTurnGateway(service)
-        router = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
+        gateway = ModelHubTurnGateway(service, now=lambda: NOW)
+        router = ModelHubRuntimeRouter(service=service, turn_gateway=gateway, native_cli_ready=lambda _backend: True)
         try:
             with pytest.raises(ModelHubError):
                 await router.resolve("codex", model, process_scope="fixture", turn_id="turn-one")
         finally:
             await gateway.close()
+
+    asyncio.run(scenario())
+
+
+def test_an_opencode_model_outside_the_running_overlay_keeps_its_sentence(tmp_path):
+    source = _needs(_source("src_needsyou1", "Work account", protocol="openai_chat"), "oauth_expired")
+    service = _service(tmp_path, sources=[source])
+    service.store.config.agents["opencode"].menu.checked = []
+
+    async def scenario():
+        gateway = ModelHubTurnGateway(service)
+        router = ModelHubRuntimeRouter(service=service, turn_gateway=gateway)
+        try:
+            with pytest.raises(ModelHubError) as refused:
+                await router.resolve_opencode_overlay_launch(SimpleNamespace(launches=()), "shared-model")
+        finally:
+            await gateway.close()
+        assert [blocker.reason for blocker in refused.value.turn_outcome.supply_facts.blockers] == ["credential_expired"]
 
     asyncio.run(scenario())
 
