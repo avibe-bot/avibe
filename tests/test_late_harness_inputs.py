@@ -50,7 +50,7 @@ def _input(engine, key, trigger, source, at, facts=None):
     return _row(engine, key)
 
 
-def _render(manager, rows, *, steer=False):
+def _render(manager, rows, *, steer=False, with_time=False):
     text = _segment_dispatch_text(rows)
     if steer:
         manager.controller.message_handler = object.__new__(MessageHandler)
@@ -59,7 +59,7 @@ def _render(manager, rows, *, steer=False):
         context = _context()
         manager._prepare_turn_dispatch(context, dict(id="turn", start_attempt_id="try", dispatch_text=text), rows)
         meta = asyncio.run(MessageHandler.prepare_input_metadata(None, context, human=False))
-    return meta.render(text, SimpleNamespace(include_time_info=False))
+    return meta.render(text, SimpleNamespace(include_time_info=with_time))
 
 
 @pytest.mark.parametrize("trigger,source", [("watch", "watch"), ("agent_run", "agent"), ("agent_run", "cli")])
@@ -335,6 +335,45 @@ def test_one_shot_uses_due_time_and_does_not_lose_short_restart_warning(managers
     assert old.splitlines()[0].endswith(", due 17:45, 10 minutes late]") and old.splitlines()[1] == LATE_HOW
     warning = _render(manager, [held])
     assert " late]" in warning.splitlines()[0] and LATE_HOW in warning
+
+
+def test_catch_up_stays_with_its_author_in_the_header_at_start_and_steer(managers, clock):
+    """A timing fact must survive the Delivery-to-header join, without a second general late warning."""
+    first, restarted, engine, _, _ = managers
+    due = '2026-11-29T12:00:15+00:00'
+    row = _input(engine, 'missed', 'scheduled', 'scheduler', '2026-11-29T12:10:14Z', {
+        'words': {'by': SID, 'at': due},
+        'cron_fire': dict(first_due=due, latest_due=due, missed_count=1, live_due=None, timezone='UTC', notice=True),
+    })
+    line = 'Scheduled for 2026-11-29T12:00:15+00:00. It did not run then and Avibe told nobody; this run replaces it, 10 minutes late'
+    for rendered in (_render(first, [row]), _render(restarted, [row], steer=True)):
+        assert rendered.count(line) == 1 and rendered.splitlines()[0].endswith('not by the user, ' + line + ']')
+        assert LATE_HOW not in rendered and rendered.endswith('same event')
+    second = _input(engine, 'second', 'scheduled', 'scheduler', '2026-11-29T12:10:14Z')
+    for rows in ([row], [row, second], [second, row]):
+        timed = _render(first, rows, with_time=True)
+        assert line in timed and '., ' not in timed and '.; ' not in timed and LATE_HOW not in timed
+
+
+@pytest.mark.parametrize('live', [False, True])
+@pytest.mark.parametrize('several', [False, True])
+@pytest.mark.parametrize('period', [False, True])
+def test_catch_up_fact_never_adds_the_ordinary_late_instruction(managers, clock, monkeypatch, live, several, period):
+    from storage import missed_task_lines as lines
+
+    first, restarted, engine, _, _ = managers
+    due = '2026-11-29T11:00:15+00:00'
+    latest = '2026-11-29T11:30:15+00:00' if several else due
+    timing = dict(first_due=due, latest_due=latest, missed_count=2 if several else 1, timezone='UTC',
+                  live_due='2026-11-29T12:10:00+00:00' if live else None, notice=True)
+    name = ('AGENT_ON_TIME_' if live else 'AGENT_MISSED_') + ('SEVERAL' if several else 'ONE')
+    monkeypatch.setattr(lines, name, getattr(lines, name).removesuffix('.') + ('.' if period else ''))
+    row = _input(engine, 'catchup', 'scheduled', 'scheduler', due, {'cron_fire': timing})
+    for rendered in (_render(first, [row], with_time=True), _render(restarted, [row], steer=True)):
+        assert ('This run is on time.' if live else 'Avibe told nobody') in rendered
+        assert LATE_HOW not in rendered
+    ordinary = _input(engine, 'ordinary', 'scheduled', 'scheduler', due)
+    assert _render(first, [row, ordinary]).count(LATE_HOW) == 1
 
 
 def test_cron_keeps_the_existing_enqueue_minute(store, clock):

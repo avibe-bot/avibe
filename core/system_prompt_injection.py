@@ -395,10 +395,10 @@ def _without_own_status(block: RenderedPromptBlock) -> RenderedPromptBlock:
     return RenderedPromptBlock(block.module_id, block.text.replace(_OWN_STATUS, ""))
 
 
-def _apply_speaks_by_send_capabilities(block: RenderedPromptBlock, handle: str | None, topics: bool, slip: bool) -> RenderedPromptBlock:
+def _apply_speaks_by_send_capabilities(block: RenderedPromptBlock, handle: str | None, topics: bool, slip: bool, backend: str) -> RenderedPromptBlock:
     from core.speaking_texts import speaking_section
 
-    updated, count = _SILENT_REPLIES_RE.subn(lambda _match: speaking_section(handle, topics=topics, slip=slip), block.text, count=1)
+    updated, count = _SILENT_REPLIES_RE.subn(lambda _match: speaking_section(handle, topics=topics, slip=slip, backend=backend), block.text, count=1)
     if count != 1:
         raise ValueError("base-capabilities-body missing expected '## Silent replies' section")
     return RenderedPromptBlock(block.module_id, updated)
@@ -479,7 +479,7 @@ def build_system_prompt_blocks(
             blocks.append(RenderedPromptBlock("forked-session-prompt", correction))
     capabilities_block = render_prompt_block("base-capabilities-body")
     if speaks_by_send:
-        capabilities_block = _apply_speaks_by_send_capabilities(capabilities_block, speaks_as, topics, slip)
+        capabilities_block = _apply_speaks_by_send_capabilities(capabilities_block, speaks_as, topics, slip, backend)
     blocks.append(capabilities_block)
     blocks.append(render_prompt_block("show-pages-prompt"))
     if include_quick_replies:

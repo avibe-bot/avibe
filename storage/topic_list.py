@@ -188,7 +188,7 @@ def _places(context, project_ids):
 
 
 def listed_topics(conn: Connection, context: AuthorizationContext):
-    """Partner rooms in the same places as the topic list, before a CLI page is cut."""
+    """Active partner rooms visible on this reader's topic list, before pagination."""
     if not topic_list_setting.enabled(conn):
         return False
     projects = projects_service.list_projects(conn, authorization_context=context)
@@ -245,6 +245,35 @@ def snapshot(conn: Connection, context: AuthorizationContext, *, opened=(), plac
     return {"root": root, "projects": projects, "open": pages, "unread_projects": unread_projects}
 
 
+def partner_page(conn: Connection, context: AuthorizationContext, handle: str, *, limit="3", cursor=None) -> dict:
+    """One partner's newest readable topics, across places. Pins belong to the places."""
+    from core.bots import bot_session_id, is_valid_handle
+
+    require_enabled(conn)
+    size = _limit(limit)
+    place = f"partner:{handle}"
+    boundary = _cursor(place, cursor)
+    agent = visible_bot_session_agent_id(conn, bot_session_id(handle)) if is_valid_handle(handle) else None
+    if not agent:
+        return {"rows": [], "next": None}
+
+    c = agent_sessions.c
+    partner = case((func.json_valid(c.metadata_json), func.json_extract(c.metadata_json, "$.partner_agent_id")))
+    query = select(c.id, _sorted_at()).where(listed_topics(conn, context), partner == agent)
+    stamps = {sid: at for sid, at in conn.execute(query)}
+    if not stamps:
+        return {"rows": [], "next": None}
+
+    keys = [(0, at, sid) for sid, at in stamps.items()]
+    page = _page(keys, {}, place, size, boundary)
+    ids = page["rows"]
+    counts = messages_service.unread_counts_by_session(
+        conn, platform="avibe", include_marks=True, topics=access.manages(context), session_ids=ids,
+    )
+    rows = _rows(conn, ids, counts, context, stamps)
+    return {"rows": [rows[sid] for sid in ids], "next": page["next"], "total": len(stamps)}
+
+
 def search(
     conn: Connection,
     context: AuthorizationContext,
@@ -268,11 +297,36 @@ def search(
         like = escape_sql_like(query_text)
         if like:
             filters.append(c.title.ilike(f"%{like}%", escape="\\"))
-    rows = conn.execute(select(c.id, c.title, c.pinned, _sorted_at()).where(*filters)).all()
+    rows = conn.execute(
+        select(c.id, c.title, c.pinned, _sorted_at(), c.visibility, c.agent_backend).where(*filters)
+    ).all()
     ranked = sorted(rows, key=lambda row: (int(row.pinned or 0), row.sorted_at or "", row.id), reverse=True)[:size]
+    topic_ids = [row.id for row in ranked if row.visibility == "topic"]
+    partners: dict[str, str | None] = {}
+    if topic_ids:
+        metas = {
+            sid: sessions._load_metadata(raw)
+            for sid, raw in conn.execute(select(c.id, c.metadata_json).where(c.id.in_(topic_ids))).all()
+        }
+        handles = sessions.partner_handles(
+            conn,
+            {aid for meta in metas.values() if isinstance((aid := meta.get("partner_agent_id")), str) and aid},
+        )
+        for sid, meta in metas.items():
+            aid = meta.get("partner_agent_id")
+            live = handles.get(aid) if isinstance(aid, str) and aid else None
+            fallback = meta.get("partner")
+            partners[sid] = live or (fallback if isinstance(fallback, str) and fallback else None)
     return {
         "rows": [
-            {"id": row.id, "title": row.title, "pinned": bool(row.pinned), "sorted_at": row.sorted_at}
+            {
+                "id": row.id,
+                "title": row.title,
+                "pinned": bool(row.pinned),
+                "sorted_at": row.sorted_at,
+                "partner": partners.get(row.id) if row.visibility == "topic" else None,
+                "agent_backend": None if row.visibility == "topic" else row.agent_backend,
+            }
             for row in ranked
         ]
     }

@@ -18,6 +18,13 @@ T02_IM_REPLY_RULE = (
 
 _FINAL_IS_LOST = "Nobody sees your final message: an answer you write there is lost. "
 
+#: Behind that sentence in Claude Code, whose own prompt says the opposite. Without it Sonnet 5.5 left 9 of 20 long answers in
+#: its final message, with it none (probe, 2026-12-28).
+_CLAUDE_SHOWS_NOTHING = (
+    "Elsewhere this prompt says that text you output is displayed to the user. "
+    "In Avibe it is not: the user reads only what `vibe send` sent. "
+)
+
 #: In place of that sentence where the final message is a slip for the system (``core.closing_slip``), behind the section.
 CLOSING_SLIP = (
     "Nobody sees your final message. It is your closing slip for the system: one JSON object and nothing else. "
@@ -98,12 +105,14 @@ T22_QUOTA_CONTINUATION_DONE = "If that work is done by now, send nothing."
 T23_HOSTED_IMAGE_LINE = "   Not sent automatically; to show it, include ![caption]({uri}) in the words you send."
 
 
-def speaking_section(handle: str | None, *, topics: bool = False, slip: bool = False) -> str:
+def speaking_section(handle: str | None, *, topics: bool = False, slip: bool = False, backend: str = "") -> str:
     """Render Row 3 with the partner's own handle in the example; without one, for any other Session."""
     if handle is None:
         section = T03_SESSION_SECTION + ("\n" + _WHAT_STANDS if topics else "")
     else:
         section = T03_TOPICS_SECTION if topics else T03_SPEAKING_SECTION
+    if backend == "claude":
+        section = section.replace(_FINAL_IS_LOST, _FINAL_IS_LOST + _CLAUDE_SHOWS_NOTHING)
     if slip:
         section = section.replace(_FINAL_IS_LOST, "") + "\n" + CLOSING_SLIP
     return section.format(handle=str(handle or "sesabc1234567").strip())

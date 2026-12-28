@@ -442,6 +442,47 @@ def test_list_movement_edit_status_only_archive_and_switch_round_trip(topic, man
     assert owner("POST", session + "/messages", payload={"text": "no"}).status_code == 409
 
 
+def test_partner_card_pages_only_live_topics_by_visible_words(topic, partner, management_http):
+    """A place page would promote pins and a search would mix partners or cut a tie at the boundary."""
+    from storage.agent_session_rows import visible_bot_session_agent_id
+
+    shared, pid = topic
+    with get_cached_sqlite_engine().begin() as conn:
+        pinned, a, b, ended = [_topic(conn, partner[0]) for _ in range(4)]
+        sessions.set_partner_topic_archived(conn, ended, True, authorization_context=instance_owner_context())
+        sessions.create_partner_topic(conn, agent_id=visible_bot_session_agent_id(conn, 'ses_main'),
+                                      title='Another partner', project_id=pid, opened_from=None)
+        for sid, at in [(pinned, '2026-01-01'), (a, '2026-02-01'), (b, '2026-02-01'), (shared, '2026-03-01')]:
+            mid = _answer(conn, sid)
+            conn.execute(messages.update().where(messages.c.id == mid).values(created_at=at))
+        conn.execute(agent_sessions.update().where(agent_sessions.c.id == pinned).values(pinned=1, last_active_at='2099-01-01'))
+
+    owner = management_http('owner')
+    url = '/api/topic-list/page?partner=research'
+    assert owner('GET', url + '&place=root').status_code == 400
+    assert owner('GET', url + '&limit=0').status_code == 400
+    first = owner('GET', url).get_json()
+    assert first['total'] == 4 and first['next']
+    assert [r['id'] for r in first['rows']] == [shared, max(a, b), min(a, b)]
+    assert first['rows'][0] == owner('GET', f'/api/topic-list/row/{shared}').get_json()['row']
+    assert first['rows'][0]['unread'] == 1
+    cursor = owner('GET', url + '&limit=2').get_json()['next']
+    tail = owner('GET', f'{url}&cursor={cursor}').get_json()
+    assert [r['id'] for r in tail['rows']] == [min(a, b), pinned]
+    assert tail['next'] is None and tail['total'] == 4
+    assert owner('GET', f'/api/topic-list/page?partner=main&cursor={cursor}').status_code == 400
+
+    reader = management_http('viewer')
+    row = reader('GET', f'/api/topic-list/row/{shared}').get_json()['row']
+    assert reader('GET', url).get_json() == {'rows': [row], 'next': None, 'total': 1}
+    assert owner('PATCH', f'/api/sessions/{shared}', payload={'project_id': None}).status_code == 200
+    empty = {'rows': [], 'next': None}
+    assert reader('GET', url).get_json() == reader('GET', '/api/topic-list/page?partner=unknown').get_json() == empty
+    assert reader('GET', f'{url}&cursor={cursor}').get_json() == empty
+    assert owner('PUT', '/api/settings/experimental/topic-list', payload={'enabled': False}).status_code == 200
+    assert owner('GET', url).status_code == 409
+
+
 def test_shared_project_grants_read_only_without_inbox_or_controls(topic, management_http):
     from vibe.authorization import AuthorizationContext, invocation_authority
     from core.web_push_notifications import _badge_count_for_user_key, _owners_hidden_from_session

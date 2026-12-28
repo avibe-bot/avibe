@@ -81,17 +81,17 @@ def lines(text="…", *, config=BOTH, **facts):
                  [f'[Harness: message from main/10555, answers your 10498 "Next…", {TIME}]'], id="a-report-to-who-had-asked"),
     pytest.param(dict(harness_source="message from main/10555", harness_hints=(QUIET,)),
                  [f"[Harness: message from main/10555, {TIME}, no reply needed]", NO_REPLY_HOW], id="letter-no-reply"),
-    pytest.param(dict(harness_source="message from a/1", harness_hints=(QUIET,), harness_members=(("message from a/1", QUIET, LATE),)),
+    pytest.param(dict(harness_source="message from a/1", harness_hints=(QUIET,), harness_late_warning=True, harness_members=(("message from a/1", QUIET, LATE),)),
                  [f"[Harness: message from a/1, written 09:52, 24 minutes late, {TIME}, no reply needed]", NO_REPLY_HOW, LATE_HOW], id="late"),
     pytest.param(dict(harness_source="message from a/1", harness_members=(
                      ("message from a/1", "", "written 12-26 09:52, before 1 newer message from this sender that you already have"),)),
                  [f"[Harness: message from a/1, written 12-26 09:52, before 1 newer message from this sender that you already have, {TIME}]"],
                  id="overtaken"),
-    pytest.param(dict(harness_source='Task ab12 "daily"', harness_members=(('Task ab12 "daily"', "", "due 09:00, 76 minutes late"),)),
+    pytest.param(dict(harness_source='Task ab12 "daily"', harness_late_warning=True, harness_members=(('Task ab12 "daily"', "", "due 09:00, 76 minutes late"),)),
                  [f'[Harness: Task ab12 "daily", due 09:00, 76 minutes late, {TIME}]', LATE_HOW], id="task-late"),
     pytest.param(dict(room=RoomInputEntry(TOPIC, 6202, "话题列表"), source="iphone_app; surface=main", place='now in Project "avibe" (/work/avibe)'),
                  [f'[Topic {TOPIC}/6202 "话题列表", now in Project "avibe" (/work/avibe), {TIME}, iphone_app]'], id="topic-moved"),
-    pytest.param(dict(harness_source="message from a/1", harness_hints=(QUIET,), place="now in no Project", harness_members=(("message from a/1", QUIET, LATE),)),
+    pytest.param(dict(harness_source="message from a/1", harness_hints=(QUIET,), place="now in no Project", harness_late_warning=True, harness_members=(("message from a/1", QUIET, LATE),)),
                  [f"[Harness: message from a/1, now in no Project, {LATE}, {TIME}, no reply needed]", NO_REPLY_HOW, LATE_HOW], id="letter-after-a-move"),
     pytest.param(dict(harness_source="a; b", place="now in no Project", harness_members=(("a", "", ""), ("b", "", ""))),
                  [f"[Harness: a; b, now in no Project, {TIME}]"], id="batch-after-a-move"),
@@ -101,7 +101,7 @@ def lines(text="…", *, config=BOTH, **facts):
     pytest.param(dict(harness_source='Watch 3f82 "PR 6595 review"'), [f'[Harness: Watch 3f82 "PR 6595 review", {TIME}]'], id="watch"),
     pytest.param(dict(harness_source="Next, written by you 12-27 09:30, no answer came"),
                  [f"[Next, written by you 12-27 09:30, no answer came, {TIME}]"], id="own-plan"),
-    pytest.param(dict(harness_source="Next, written by you 12-27 09:30", harness_members=(
+    pytest.param(dict(harness_source="Next, written by you 12-27 09:30", harness_late_warning=True, harness_members=(
                      ("Next, written by you 12-27 09:30", "", "due 09:40, 36 minutes late"),)),
                  [f"[Next, written by you 12-27 09:30, due 09:40, 36 minutes late, {TIME}]", LATE_HOW], id="own-plan-late"),
     pytest.param(dict(source="browser; surface=main", voice=True, workbench_owner=True), [f"[Now: {TIME}, browser, voice]", VOICE_HOW],
@@ -115,7 +115,7 @@ def test_the_line_word_for_word(facts, header):
 
 def test_a_merged_batch_says_of_each_letter_what_is_so_for_it():
     members = (("message from a/1", QUIET, ""), ("message from a/2", WRITE_BACK, LATE))
-    assert lines(harness_source="message from a/1; message from a/2", harness_members=members, harness_hints=(QUIET, WRITE_BACK), unread_others=3) == [
+    assert lines(harness_source="message from a/1; message from a/2", harness_late_warning=True, harness_members=members, harness_hints=(QUIET, WRITE_BACK), unread_others=3) == [
         f"[Harness: message from a/1, no reply needed; message from a/2, {LATE}, write back when done, {TIME}, 3 unread]",
         NO_REPLY_HOW, WRITE_BACK_HOW, LATE_HOW, UNREAD_HOW, "…"]
     twice = (('Watch 3f82 "PR"', "", ""),) * 2
@@ -344,7 +344,7 @@ def test_what_is_left_of_a_batch_has_the_line_of_its_own_letters(engine, time, q
     with engine.begin() as conn:
         _batch(conn, IDS, [[], []], specs=specs)
     whole = asyncio.run(VibeyAgent._render_input(agent, SID, "left\n\n---\n\nright", [], AgentInputMetadata(
-        harness_source="; ".join(label for label, _, _ in members), harness_members=members, unread_others=unread, plans=plans,
+        harness_source="; ".join(label for label, _, _ in members), harness_late_warning=True, harness_members=members, unread_others=unread, plans=plans,
         harness_hints=tuple(dict.fromkeys(hint for _, hint, _ in members)))))
     assert whole.content[-1].text.splitlines() == [*above, f"[Harness: {'; '.join(pieces)}{rest}", *how, *"left\n\n---\n\nright".splitlines()]
     asyncio.run(SQLiteTranscriptStore(engine).consume_input(SID, "left", whole))

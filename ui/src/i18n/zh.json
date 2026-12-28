@@ -10870,7 +10870,8 @@
   },
   "contacts": {
     "title": "通讯录",
-    "friends": "好友",
+    "partnersHere": "本机伙伴",
+    "myFriends": "我的好友",
     "none": "没有",
     "list": {
       "loadFailed": "暂时读不到名单，稍后会再试。"
@@ -10916,7 +10917,8 @@
       "files_one": "{{count}} 个附件",
       "files_other": "{{count}} 个附件",
       "more": "加载更多",
-      "notJunkAll": "这个地址的都不是垃圾"
+      "notJunkAll": "这个地址的都不是垃圾",
+      "searchEmpty": "没有匹配的信。"
     },
     "mailFriends": {
       "addButton": "添加",

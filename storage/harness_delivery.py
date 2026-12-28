@@ -239,7 +239,9 @@ def whose_note(conn: Connection, run_ids: list[str], receiver: str) -> dict[str,
     return result
 
 
-def late_facts(conn: Connection, run_ids: list[str], *, trigger: str = "scheduled") -> dict[str, str]:
+def late_facts(
+    conn: Connection, run_ids: list[str], *, trigger: str = "scheduled", warn_for: set[str] | None = None,
+) -> dict[str, str]:
     """What the line of an input says of each Run that comes late, or after newer ones: its time here, and how late.
 
     A Task keeps its due time; a Watch or dispatch keeps its original Run time.
@@ -296,6 +298,13 @@ def late_facts(conn: Connection, run_ids: list[str], *, trigger: str = "schedule
     for run_id, metadata, created_at in rows:
         try:
             facts = json.loads(metadata) if scheduled else {}
+            if scheduled:
+                from storage.missed_task_lines import render_agent_missed_line
+
+                missed_line = render_agent_missed_line(facts, now=now, on_time_limit=TASK_IDLE_LIMIT)
+                if missed_line is not None:
+                    result[run_id] = missed_line
+                    continue
             due = due_time(facts, created_at) if scheduled else _parse_iso_instant(created_at)
             if due is None:
                 continue
@@ -322,4 +331,6 @@ def late_facts(conn: Connection, run_ids: list[str], *, trigger: str = "schedule
             seconds = max(0, int(delay.total_seconds()))
             elapsed = f"{seconds // 60} minutes" if seconds >= 120 else ("1 second" if seconds == 1 else f"{seconds} seconds")
             result[run_id] = f"{when}, {elapsed} late"
+            if warn_for is not None:
+                warn_for.add(run_id)  # Only an ordinary delay warrants the separate late instruction.
     return result

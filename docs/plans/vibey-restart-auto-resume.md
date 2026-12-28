@@ -73,6 +73,10 @@ exists; "handled" names where the in-place design still owns it.
 
 ## Contract
 
+For a scheduled Task, the original Run covers its due time even if the Turn
+cannot continue. See [restart ownership](cron-coverage.md#restart-ownership)
+for the handoff before admission and the treatment of later missed times.
+
 1. **Who is continued.** At startup, recovery continues every Vibey Turn whose
    accepted work a restart cut, whichever writer recorded the cut, when all of
    these hold:

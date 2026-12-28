@@ -37,9 +37,16 @@ import { WorkbenchProjectsContext, type WorkbenchProjectsTree } from '@/context/
 import { UNSCOPED_SESSIONS_KEY } from '@/lib/unscopedSessionsKey';
 import { seenChats } from '@/lib/seenChats';
 import { ROOT, type TopicState } from '@/lib/topicList/state';
-import type { TopicGroup, TopicPlace, TopicUnread } from '@/lib/topicList/types';
+import type { TopicGroup, TopicPlace, TopicRowData, TopicUnread } from '@/lib/topicList/types';
 import { countTopicUnread } from '@/lib/topicList/unread';
-import { NO_TOPIC_LIST, TopicListContext, type TopicListStore } from '@/lib/topicList/useTopicList';
+import {
+  NO_TOPIC_LIST,
+  NO_TOPIC_SEARCH,
+  TopicListContext,
+  TopicListSearchContext,
+  type TopicListStore,
+  type TopicSearchFn,
+} from '@/lib/topicList/useTopicList';
 import { NOTHING_UNREAD, TopicUnreadContext } from '@/lib/topicList/useTopicUnread';
 import { MacShowAppActionsContext } from '@/lib/macShowApp';
 import { DesktopNotificationActionsContext } from '@/context/DesktopNotificationActionsContext';
@@ -235,7 +242,11 @@ function projectsValue(fixtures: WorkbenchFixtures): WorkbenchProjectsTree {
   });
 }
 
-function useTopicListFixture(fixtures: WorkbenchFixtures): { list: TopicListStore; unread: TopicUnread } {
+function useTopicListFixture(fixtures: WorkbenchFixtures): {
+  list: TopicListStore;
+  search: TopicSearchFn;
+  unread: TopicUnread;
+} {
   const spec = fixtures.topicList && typeof fixtures.topicList === 'object' ? fixtures.topicList : null;
   const enabled = Boolean(fixtures.topicList);
   const initialOpen = useMemo(
@@ -263,7 +274,7 @@ function useTopicListFixture(fixtures: WorkbenchFixtures): { list: TopicListStor
   );
 
   return useMemo(() => {
-    if (!enabled) return { list: NO_TOPIC_LIST, unread: NOTHING_UNREAD };
+    if (!enabled) return { list: NO_TOPIC_LIST, search: NO_TOPIC_SEARCH, unread: NOTHING_UNREAD };
     const projects = fixtures.projectsLoading ? null : (fixtures.projects ?? []);
     const rootRows = spec?.root ?? [];
     const rootTotal = Math.max(spec?.rootTotal ?? rootRows.length, rootRows.length);
@@ -332,6 +343,32 @@ function useTopicListFixture(fixtures: WorkbenchFixtures): { list: TopicListStor
       live: true,
     };
 
+    const allRows: TopicRowData[] = [
+      ...rootRows,
+      ...Object.values(byProject).flat(),
+    ];
+    const search: TopicSearchFn = async ({ q = '', limit = 12, exclude } = {}) => {
+      const needle = q.trim().toLowerCase();
+      return allRows
+        .filter((row) => row.id !== exclude)
+        .filter((row) => !needle || (row.title ?? '').toLowerCase().includes(needle))
+        .sort((a, b) => {
+          const pin = Number(b.pinned) - Number(a.pinned);
+          if (pin !== 0) return pin;
+          if (a.sorted_at !== b.sorted_at) return a.sorted_at < b.sorted_at ? 1 : -1;
+          return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+        })
+        .slice(0, limit)
+        .map((row) => ({
+          id: row.id,
+          title: row.title,
+          pinned: row.pinned,
+          sorted_at: row.sorted_at,
+          partner: row.partner,
+          agent_backend: row.partner ? null : row.agent_backend,
+        }));
+    };
+
     const list: TopicListStore = {
       projects,
       projectsLoaded: !fixtures.projectsLoading,
@@ -345,8 +382,9 @@ function useTopicListFixture(fixtures: WorkbenchFixtures): { list: TopicListStor
         if (to !== null && shared.has(to) && !options?.confirmShared) return 'ask-shared';
         return 'moved';
       },
+      search,
     };
-    return { list, unread: countTopicUnread(state, fixtures.unreadBySession ?? {}) };
+    return { list, search, unread: countTopicUnread(state, fixtures.unreadBySession ?? {}) };
   }, [enabled, fixtures.projects, fixtures.projectsLoading, fixtures.unreadBySession, openSet, spec, toggle]);
 }
 
@@ -396,7 +434,7 @@ export function DesignShell({
   const pendingVaultRequests = useMemo(() => pendingVaultRequestsValue(fixtures), [fixtures]);
   const pendingDeviceRequests = useMemo(() => pendingDeviceRequestsValue(fixtures), [fixtures]);
   const projects = useMemo(() => projectsValue(fixtures), [fixtures]);
-  const { list: topicList, unread: topicUnread } = useTopicListFixture(fixtures);
+  const { list: topicList, search: topicSearch, unread: topicUnread } = useTopicListFixture(fixtures);
   const status = useMemo(() => statusValue(fixtures), [fixtures]);
   const desktopNotifications = useMemo(() => notificationActions(fixtures.desktopNotifications), [fixtures.desktopNotifications]);
   const themeValue = useMemo(() => ({ mode: theme, resolvedTheme: theme, setMode: () => {}, cycleMode: () => {} }), [theme]);
@@ -429,6 +467,7 @@ export function DesignShell({
                   <PendingDeviceRequestsContext.Provider value={pendingDeviceRequests}>
                   <WorkbenchProjectsContext.Provider value={projects}>
                   <TopicListContext.Provider value={topicList}>
+                  <TopicListSearchContext.Provider value={topicSearch}>
                   <TopicUnreadContext.Provider value={topicUnread}>
                     <DockContext.Provider value={dock}>
                       <ShowPageDragContext.Provider value={showPageDrag}>
@@ -444,6 +483,7 @@ export function DesignShell({
                       </ShowPageDragContext.Provider>
                     </DockContext.Provider>
                   </TopicUnreadContext.Provider>
+                  </TopicListSearchContext.Provider>
                   </TopicListContext.Provider>
                   </WorkbenchProjectsContext.Provider>
                   </PendingDeviceRequestsContext.Provider>
