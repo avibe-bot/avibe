@@ -233,7 +233,7 @@ function TodoRow({
       className={clsx('relative', !finePointer && 'touch-pan-y touch-pinch-zoom')}
     >
       {(!finePointer || settling) && (
-        <div ref={actionRef} aria-hidden="true" className="swipe-action pointer-events-none absolute inset-0 overflow-hidden rounded-lg">
+        <div ref={actionRef} aria-hidden="true" className="swipe-action pointer-events-none absolute inset-0 overflow-clip rounded-lg">
           <div
             data-swipe-side="end"
             className="swipe-action-face absolute inset-y-0 -right-2 flex w-full items-center justify-start rounded-lg [transform:translateX(100%)]"
@@ -615,7 +615,7 @@ function KeptRow({
       className={clsx('relative', !finePointer && 'touch-pan-y touch-pinch-zoom')}
     >
       {(!finePointer || settling) && (
-        <div ref={actionRef} aria-hidden="true" className="swipe-action pointer-events-none absolute inset-0 overflow-hidden rounded-lg">
+        <div ref={actionRef} aria-hidden="true" className="swipe-action pointer-events-none absolute inset-0 overflow-clip rounded-lg">
           <div
             data-swipe-side="end"
             className="swipe-action-face absolute inset-y-0 -right-2 flex w-full items-center justify-start rounded-lg [transform:translateX(100%)]"

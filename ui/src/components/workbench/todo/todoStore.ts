@@ -152,7 +152,7 @@ type TodoOverlay =
   | { kind: 'add'; tap: number; todo: TodoItem }
   | { kind: 'strike'; tap: number; todoId: string; messageId: string; wordsKey: string; struck: StruckTodoItem }
   | { kind: 'putBack'; tap: number; todo: TodoItem }
-  | { kind: 'hurry'; tap: number; todoId: string; hurry: TodoHurry };
+  | { kind: 'hurry'; tap: number; todo: TodoItem; hurry: TodoHurry };
 
 type KeepOverlay =
   | { kind: 'add'; tap: number; messageId: string; wordsKey: string; keep: KeepItem; restoreAtIndex?: number }
@@ -161,6 +161,8 @@ type KeepOverlay =
 type QueueEntry<O> = {
   taps: number;
   latestTap: number;
+  latestWaitsTap?: number;
+  latestHurryTap?: number;
   overlay: O | null;
   /** Resolved server todo from an earlier queued add on this same key (e.g. add -> strike). */
   resolvedTodo?: TodoItem | null;
@@ -199,6 +201,7 @@ export class TodoStore {
   private todosReadSeq = 0;
   private todosMutationEpoch = 0;
   private todosInFlight = false;
+  private todosReadDiscarded = false;
   private todosRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
   private serverKeeps: KeepItem[] = [];
@@ -208,6 +211,7 @@ export class TodoStore {
   private keepsReadSeq = 0;
   private keepsMutationEpoch = 0;
   private keepsInFlight = false;
+  private keepsReadDiscarded = false;
   private keepsRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
   private readonly todoQueues = new Map<string, QueueEntry<TodoOverlay>>();
@@ -288,6 +292,7 @@ export class TodoStore {
     this.todosReadSeq += 1;
     this.todosMutationEpoch += 1;
     this.todosInFlight = false;
+    this.todosReadDiscarded = false;
     this.todoQueues.clear();
     this.serverTodos = [];
     this.serverStruckToday = [];
@@ -310,9 +315,11 @@ export class TodoStore {
     this.todosReadSeq += 1;
     this.todosMutationEpoch += 1;
     this.todosInFlight = false;
+    this.todosReadDiscarded = false;
     this.keepsReadSeq += 1;
     this.keepsMutationEpoch += 1;
     this.keepsInFlight = false;
+    this.keepsReadDiscarded = false;
     this.todoQueues.clear();
     this.keepQueues.clear();
     this.serverTodos = [];
@@ -409,9 +416,11 @@ export class TodoStore {
       this.todosInFlight = false;
       // A mutation started or settled while this read was in flight: do not overwrite newer state.
       if (startEpoch !== this.todosMutationEpoch) {
+        this.todosReadDiscarded = true;
         if (this.todoQueues.size === 0) this.scheduleTodosRefresh(0);
         return;
       }
+      this.todosReadDiscarded = false;
       this.serverTodos = result.todos;
       this.serverStruckToday = result.struck_today;
       this.todosStatus = 'loaded';
@@ -454,9 +463,11 @@ export class TodoStore {
       if (this.disposed || seq !== this.keepsReadSeq) return;
       this.keepsInFlight = false;
       if (startEpoch !== this.keepsMutationEpoch) {
+        this.keepsReadDiscarded = true;
         if (this.keepQueues.size === 0) this.scheduleKeepsRefresh(0);
         return;
       }
+      this.keepsReadDiscarded = false;
       this.serverKeeps = result.keeps;
       this.keepsStatus = 'loaded';
       this.keepsLoadedOnce = true;
@@ -610,7 +621,7 @@ export class TodoStore {
 
     this.enqueueTodo(
       queueKey,
-      (tap) => ({ kind: 'hurry', tap, todoId: todo.id, hurry }),
+      (tap) => ({ kind: 'hurry', tap, todo, hurry }),
       async (entry) => {
         const n = todo.n >= 0 ? todo.n : entry.resolvedTodo?.n;
         const body: PutTodoRequest = {
@@ -726,6 +737,10 @@ export class TodoStore {
       this.recompute();
       if (failedError) {
         this.hooks.onKeepError?.(failedError, keepId);
+        // Retry any read that was discarded while this mutation was in flight so initial load never stalls.
+        if (this.keepQueues.size === 0 && (this.keepsReadDiscarded || (!this.keepsLoadedOnce && this.keepsStatus === 'loading'))) {
+          this.scheduleKeepsRefresh(0);
+        }
       } else {
         // Reconcile server-assigned id, line, and ordering once writes settle.
         if (this.keepQueues.size === 0) this.scheduleKeepsRefresh(0);
@@ -750,15 +765,19 @@ export class TodoStore {
     const tap = (entry.taps += 1);
     const op = makeOverlay(tap);
     entry.latestTap = tap;
+    if (op.kind === 'hurry') entry.latestHurryTap = tap;
+    if (op.kind === 'strike' || op.kind === 'putBack') entry.latestWaitsTap = tap;
     entry.overlay = op;
     this.todosMutationEpoch += 1;
     this.recompute();
 
     entry.line = entry.line.then(async () => {
       if (this.disposed || gen !== this.authGen || this.todoQueues.get(queueKey) !== entry) return;
-      // Superseded before sending (e.g. rapid urgent -> later): skip sending the older intent,
-      // unless this was an `add` needed so a following `strike` or `putBack` knows the server's `n`.
-      if (entry.latestTap !== tap && op.kind !== 'add') return;
+      // Coalesce superseded taps only within the same state dimension (`hurry` vs `waits`),
+      // so a queued `putBack` is never skipped by a following `hurry`, and `add` always runs
+      // to resolve the server-assigned `n`.
+      if (op.kind === 'hurry' && entry.latestHurryTap !== tap) return;
+      if ((op.kind === 'strike' || op.kind === 'putBack') && entry.latestWaitsTap !== tap) return;
 
       let failedError: unknown = null;
       try {
@@ -780,7 +799,10 @@ export class TodoStore {
       this.recompute();
       if (failedError) {
         this.hooks.onTodoError?.(failedError);
-        if (failedError instanceof ApiError && failedError.status === 409) {
+        const shouldReconcile =
+          (failedError instanceof ApiError && failedError.status === 409)
+          || (this.todoQueues.size === 0 && (this.todosReadDiscarded || (!this.todosLoadedOnce && this.todosStatus === 'loading')));
+        if (shouldReconcile) {
           this.scheduleTodosRefresh(0);
         }
       } else if (this.todoQueues.size === 0) {
@@ -844,10 +866,15 @@ export class TodoStore {
             todos = insertOptimisticTodo(todos, op.todo);
           }
         } else if (op.kind === 'hurry') {
-          const current = todos.find((each) => each.id === op.todoId);
-          if (current) {
-            todos = insertOptimisticTodo(todos, { ...current, hurry: op.hurry });
-          }
+          const pKey = wordsKey(op.todo.words);
+          const isOptimistic = op.todo.id.startsWith('optimistic:');
+          struckToday = struckToday.filter(
+            (each) => !(each.id === op.todo.id || (isOptimistic && each.message_id === op.todo.message_id && wordsKey(each.words) === pKey)),
+          );
+          const current = todos.find(
+            (each) => each.id === op.todo.id || (isOptimistic && each.message_id === op.todo.message_id && wordsKey(each.words) === pKey),
+          );
+          todos = insertOptimisticTodo(todos, { ...(current ?? op.todo), hurry: op.hurry });
         }
       }
     }
