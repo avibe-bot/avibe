@@ -1,0 +1,220 @@
+name: Scratch Linux SQLite scale proof back (refusal-memory)
+
+on:
+  push:
+    branches: [scratch/refusal-memory-scale-back]
+
+permissions:
+  contents: read
+
+env:
+  BASELINE_REVISION: 67081ef7bf42b670e6281a6e2a77691c5fcdc50a
+  BASELINE_TREE: 74588dd0b776f9e02a4d53348077902a62767d9a
+  BASELINE_PARENT: 90c2810c57a55bdbdfd525e25a324b281103ff63
+  CANDIDATE_REVISION: 073a330e75e749a364d2fcf38cc06538ad5fc42e
+  CANDIDATE_TREE: 6a449086ec98d4d038ee8f383fee2f557fe637c1
+  CANDIDATE_PARENT: 567bd9c7d26e2d408b8044261dbfa607c6d324fb
+
+jobs:
+  scale:
+    if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/scratch/refusal-memory-scale-back'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout scratch benchmark harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 2
+          path: harness
+          persist-credentials: false
+
+      - name: Checkout pinned baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: avibe-bot/avibe
+          ref: ${{ env.BASELINE_REVISION }}
+          fetch-depth: 0
+          path: baseline
+          persist-credentials: false
+
+      - name: Checkout pinned candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: avibe-bot/avibe
+          ref: ${{ env.CANDIDATE_REVISION }}
+          fetch-depth: 0
+          path: candidate
+          persist-credentials: false
+
+      - name: Verify exact pins, scratch commit shape, lock parity, and baseline vs candidate distinction
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          from pathlib import Path
+
+          hex40 = re.compile(r"^[0-9a-f]{40}$")
+          for key in (
+              "BASELINE_REVISION",
+              "BASELINE_TREE",
+              "BASELINE_PARENT",
+              "CANDIDATE_REVISION",
+              "CANDIDATE_TREE",
+              "CANDIDATE_PARENT",
+          ):
+              assert hex40.fullmatch(os.environ[key]), f"{key} is not a pinned 40-hex SHA: {os.environ[key]!r}"
+
+          root = Path(os.environ["GITHUB_WORKSPACE"])
+          harness = root / "harness"
+          baseline = root / "baseline"
+          candidate = root / "candidate"
+          stage = Path(os.environ["RUNNER_TEMP"]) / "scale-harness"
+          stage.mkdir(parents=True, exist_ok=True)
+
+          def git(cwd: Path, *args: str) -> str:
+              return subprocess.check_output(["git", *args], text=True, cwd=cwd).strip()
+
+          def sha256(path: Path) -> dict[str, object]:
+              h = hashlib.sha256()
+              size = 0
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                      h.update(chunk)
+                      size += len(chunk)
+              return {"bytes": size, "sha256": h.hexdigest()}
+
+          def verify_tree(cwd: Path, rev_key: str, tree_key: str, parent_key: str) -> dict[str, object]:
+              commit = git(cwd, "rev-parse", "HEAD")
+              tree = git(cwd, "rev-parse", "HEAD^{tree}")
+              parents = git(cwd, "show", "-s", "--format=%P", "HEAD").split()
+              assert commit == os.environ[rev_key], f"{cwd.name} commit mismatch: {commit}"
+              assert tree == os.environ[tree_key], f"{cwd.name} tree mismatch: {tree}"
+              assert parents == os.environ[parent_key].split(), f"{cwd.name} parent mismatch: {parents}"
+              assert git(cwd, "status", "--porcelain") == "", f"{cwd.name} is dirty before run"
+              return {"commit": commit, "tree": tree, "parents": parents}
+
+          # Scratch branch must be a single commit parented by CANDIDATE_REVISION adding only workflow + scale.py.
+          harness_parents = git(harness, "show", "-s", "--format=%P", "HEAD").split()
+          assert harness_parents == [os.environ["CANDIDATE_REVISION"]], (
+              f"scratch branch parent mismatch: {harness_parents}"
+          )
+          changed = sorted(git(harness, "diff", "--name-only", "HEAD^1", "HEAD").splitlines())
+          assert changed == [
+              ".github/workflows/scratch-refusal-memory-scale-back.yml",
+              "scale.py",
+          ], f"scratch commit touched unexpected paths: {changed}"
+
+          base_info = verify_tree(baseline, "BASELINE_REVISION", "BASELINE_TREE", "BASELINE_PARENT")
+          cand_info = verify_tree(candidate, "CANDIDATE_REVISION", "CANDIDATE_TREE", "CANDIDATE_PARENT")
+          subprocess.run(
+              ["git", "merge-base", "--is-ancestor", base_info["commit"], "HEAD"],
+              cwd=candidate,
+              check=True,
+          )
+
+          # Confirm identical dependency locks and loopback helper between baseline and candidate.
+          shared_files = (
+              "pyproject.toml",
+              "uv.lock",
+              "vibe/dependency_constraints.txt",
+              "scripts/ci_loopback_only.sh",
+          )
+          locks: dict[str, dict[str, object]] = {}
+          for rel in shared_files:
+              b_dig = sha256(baseline / rel)
+              c_dig = sha256(candidate / rel)
+              assert b_dig == c_dig, f"{rel} differs between baseline and candidate"
+              locks[rel] = c_dig
+
+          # Confirm genuine baseline (pre-refusal-memory) vs candidate (refusal-memory).
+          assert not (baseline / "core/agent_core/harness/refused.py").exists(), "baseline unexpectedly contains refused.py"
+          assert not (baseline / "storage/refusal_notices.py").exists(), "baseline unexpectedly contains refusal_notices.py"
+          assert (candidate / "core/agent_core/harness/refused.py").is_file(), "candidate missing refused.py"
+          assert (candidate / "storage/refusal_notices.py").is_file(), "candidate missing refusal_notices.py"
+
+          # Stage scale.py in an empty directory so its sys.path[0] contains no repo packages.
+          staged_script = stage / "scale.py"
+          shutil.copy2(harness / "scale.py", staged_script)
+
+          print(
+              json.dumps(
+                  {
+                      "ok": True,
+                      "repository": os.environ["GITHUB_REPOSITORY"],
+                      "ref": os.environ["GITHUB_REF"],
+                      "head_sha": os.environ["GITHUB_SHA"],
+                      "run_id": int(os.environ["GITHUB_RUN_ID"]),
+                      "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                      "baseline": base_info,
+                      "candidate": cand_info,
+                      "scale_script": sha256(staged_script),
+                      "locks": locks,
+                  },
+                  indent=2,
+                  sort_keys=True,
+              )
+          )
+          PY
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned uv and repo locked dependencies (no cache, no project editable install)
+        working-directory: candidate
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/scale-venv
+          UV_CACHE_DIR: ${{ runner.temp }}/uv-cache
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --no-deps uv==0.13.7
+          uv sync --locked --no-install-project --no-python-downloads --python "$(command -v python3)"
+          "${UV_PROJECT_ENVIRONMENT}/bin/python" --version
+
+      - name: Run scale.py under loopback-only and isolated HOME/XDG/AVIBE_HOME
+        working-directory: ${{ runner.temp }}/scale-harness
+        env:
+          HOME: ${{ runner.temp }}/scale-home
+          AVIBE_HOME: ${{ runner.temp }}/scale-home/.avibe
+          XDG_CONFIG_HOME: ${{ runner.temp }}/scale-home/config
+          XDG_CACHE_HOME: ${{ runner.temp }}/scale-home/cache
+          XDG_DATA_HOME: ${{ runner.temp }}/scale-home/data
+          TMPDIR: ${{ runner.temp }}/scale-tmp
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONNOUSERSITE: "1"
+        run: |
+          mkdir -p "${HOME}" "${AVIBE_HOME}" "${XDG_CONFIG_HOME}" "${XDG_CACHE_HOME}" "${XDG_DATA_HOME}" "${TMPDIR}" "${RUNNER_TEMP}/scale-out"
+          bash "${GITHUB_WORKSPACE}/candidate/scripts/ci_loopback_only.sh" \
+            "${RUNNER_TEMP}/scale-venv/bin/python" \
+            "${RUNNER_TEMP}/scale-harness/scale.py" \
+            "${GITHUB_WORKSPACE}/baseline" \
+            "${GITHUB_WORKSPACE}/candidate" \
+            "${RUNNER_TEMP}/scale-out"
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          root = Path(os.environ["GITHUB_WORKSPACE"])
+          for name in ("baseline", "candidate"):
+              assert subprocess.check_output(["git", "status", "--porcelain"], text=True, cwd=root / name) == "", (
+                  f"{name} was mutated during scale.py run"
+              )
+          out_dir = Path(os.environ["RUNNER_TEMP"]) / "scale-out"
+          outputs = {}
+          for item in sorted(p for p in out_dir.rglob("*") if p.is_file()):
+              h = hashlib.sha256()
+              size = 0
+              with item.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                      h.update(chunk)
+                      size += len(chunk)
+              outputs[item.relative_to(out_dir).as_posix()] = {"bytes": size, "sha256": h.hexdigest()}
+          print(json.dumps({"post_run_clean": True, "output_files": outputs}, indent=2, sort_keys=True))
+          PY
