@@ -81,12 +81,13 @@ function popstate(hasUAVisualTransition: boolean | undefined) {
 }
 
 let cleanup: (() => void) | null = null;
+let transitions: FakeTransition[] = [];
 
 beforeEach(() => {
   media.phone = true;
   media.reduced = false;
   stubMatchMedia();
-  stubViewTransitions();
+  transitions = stubViewTransitions();
 });
 
 afterEach(() => {
@@ -215,9 +216,9 @@ describe('navigation motion', () => {
   it('finishes a running transition when the system steps away from it', async () => {
     const { router, system } = setup('/inbox');
     await router.navigate('/chat/ses_a');
-    const transition = document.startViewTransition(() => {}) as unknown as FakeTransition;
+    document.startViewTransition(() => {});
     await system(-1);
-    expect(transition.skipTransition).toHaveBeenCalledTimes(1);
+    expect(transitions[0]!.skipTransition).toHaveBeenCalledTimes(1);
   });
 
   it('cuts a transition the router replays between pages that do not move', async () => {
@@ -243,8 +244,8 @@ describe('navigation motion', () => {
     expect(document.documentElement.dataset.navMotion).toBe('push');
     window.dispatchEvent(new Event('pointerdown'));
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a' }));
-    expect(transition.skipTransition).toHaveBeenCalledTimes(2);
-    transition.finish();
+    expect(transitions[0]!.skipTransition).toHaveBeenCalledTimes(2);
+    transitions[0]!.finish();
     await transition.finished;
     await Promise.resolve();
     expect(document.documentElement.dataset.navMotion).toBeUndefined();
@@ -265,21 +266,28 @@ describe('navigation motion', () => {
     const finished = new Promise<void>((_, reject) => { rejectFinished = reject; });
     const ready = new Promise<void>((_, reject) => { rejectReady = reject; });
     const skipErr = new DOMException('Transition was skipped. skipTransition() called', 'AbortError');
-    const customStart = () => ({
+    let getterThis: unknown;
+    const raw = {
       finished,
-      ready,
+      get ready() {
+        getterThis = this;
+        return ready;
+      },
       updateCallbackDone: Promise.resolve(),
       skipTransition: vi.fn(() => {
         rejectReady(skipErr);
         rejectFinished(skipErr);
       }),
-    });
+    };
+    const customStart = () => raw;
     // Reinstall wrapper over a startViewTransition whose skipTransition rejects finished & ready.
     cleanup?.();
     Object.defineProperty(document, 'startViewTransition', { configurable: true, writable: true, value: customStart });
     cleanup = installNavigationMotion(router, window);
 
     const wrapped = document.startViewTransition(() => {});
+    expect(wrapped.ready).toBe(ready);
+    expect(getterThis).toBe(raw);
     const routerStyleChain = wrapped.finished.finally(() => {});
     wrapped.skipTransition();
     await expect(routerStyleChain).resolves.toBeUndefined();

@@ -1559,10 +1559,14 @@ class Roster:
         caller = self.session(self.caller) if self.caller else None
         if self.caller and caller:
             if caller["project_id"]:
+                viewer_key = self._viewer_empty_key()
                 for r in self.query(
                     "SELECT id,last_active_at FROM agent_sessions WHERE scope_id=? AND status='active' AND visibility!='topic' "
+                    "AND (NOT json_valid(metadata_json) OR json_extract(metadata_json,'$.opened_empty_by') IS NULL "
+                    "OR json_extract(metadata_json,'$.opened_empty_by')=?) "
                     "AND last_active_at>=? ORDER BY last_active_at DESC LIMIT ?",
                     caller["project_id"],
+                    viewer_key,
                     _stamp(self.now - timedelta(hours=1)),
                     ALL_LIMIT + len(self.bots) + 1,
                 ):
@@ -1630,6 +1634,13 @@ class Roster:
         winner_sids = [sid for group in ("yours", "live", "recent_6h", "recent") for sid in section_ids[group]]
         bot_sids = [b.session_id for b in self.bots.values()]
         self._prefetch_sessions([*winner_sids, *bot_sids])
+        # Leave out any row that is private to another principal or disappeared since ranking,
+        # never raising WhoNotFound while building another caller's roster.
+        section_ids = {
+            group: [sid for sid in sids if self._sessions.get(sid) is not None]
+            for group, sids in section_ids.items()
+        }
+        winner_sids = [sid for group in ("yours", "live", "recent_6h", "recent") for sid in section_ids[group]]
         self._prefetch_states(
             [sid for sid in [*winner_sids, *bot_sids] if not self.hidden(sid) and self._sessions.get(sid)],
             batch,

@@ -446,6 +446,14 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
       seedSessionUnread: vi.fn(),
     } as unknown as InboxState;
     let latestCompose: ComposeTarget | null = null;
+    let latestApi: ApiContextType | null = null;
+    function CaptureApi() {
+      const api = useApi();
+      React.useEffect(() => {
+        latestApi = api;
+      }, [api]);
+      return null;
+    }
     const bridge = {
       target: null,
       setTarget: vi.fn(),
@@ -457,6 +465,7 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
     const rendered = render(
       <ToastProvider>
         <ApiProvider>
+          <CaptureApi />
           <ShowPageDragProvider>
             <DockProvider>
               <WindowManagerProvider>
@@ -475,7 +484,7 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
         </ApiProvider>
       </ToastProvider>,
     );
-    return { router, rendered, getCompose: () => latestCompose };
+    return { router, rendered, getCompose: () => latestCompose, getApi: () => latestApi };
   }
 
   it('keeps the exact same Composer textbox DOM node and staged file across pending -> real adoption and uploads on Send', async () => {
@@ -1035,6 +1044,8 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
     });
     await waitFor(() => expect(sentMessages.length).toBe(1));
     expect(router.state.location.pathname).toBe('/inbox');
+    // Off-page send must clear the adopted snapshot so reopening fetches live history instead of an empty adopted row.
+    expect(peekAdoptedSession('ses_sent_after_leave')).toBeNull();
     expect(sentMessages[0].body.text).toBe('deliver even after I leave');
     const content = sentMessages[0].body.content as { attachments?: Array<{ token: string }> } | undefined;
     expect(content?.attachments?.[0]?.token).toBe('att_leave_1');
@@ -1164,5 +1175,164 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
     expect(sentMessages).toEqual([]);
     expect(savedDrafts).toEqual([]);
     expect(window.sessionStorage.getItem('avibe:new-topic-draft:v1:remote:reader_b')).toBeNull();
+  });
+
+  it('never leaks an open chat saved draft into a + new topic, including pressing + twice in a row', async () => {
+    const existingB = makeSession('top_existing_b', {
+      visibility: 'topic',
+      partner: 'alpha',
+      metadata: { partner: 'alpha' },
+    });
+    const createdByPartner: Record<string, WorkbenchSession> = {
+      beta: makeSession('top_partner_beta', {
+        visibility: 'topic',
+        partner: 'beta',
+        metadata: { partner: 'beta', opened_empty_by: 'local', opened_empty_token: 'tok_beta' },
+      }),
+      gamma: makeSession('top_partner_gamma', {
+        visibility: 'topic',
+        partner: 'gamma',
+        metadata: { partner: 'gamma', opened_empty_by: 'local', opened_empty_token: 'tok_gamma' },
+      }),
+      delta: makeSession('top_partner_delta', {
+        visibility: 'topic',
+        partner: 'delta',
+        metadata: { partner: 'delta', opened_empty_by: 'local', opened_empty_token: 'tok_delta' },
+      }),
+    };
+    const draftPuts: Array<{ url: string; text: string }> = [];
+    const sentMessages: Array<{ url: string; text: string }> = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith('/api/sessions') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { partner?: string };
+        const row = createdByPartner[body.partner ?? 'beta']!;
+        return new Response(JSON.stringify(row), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/sessions/top_existing_b/bootstrap')) {
+        return new Response(
+          JSON.stringify({
+            session: existingB,
+            capabilities: { can_chat: true },
+            agents: [],
+            default_agent_name: null,
+            config: { ui: {} },
+            messages: [],
+            next_after_id: null,
+            next_before_id: null,
+            turn_state: { foreground: 'idle', background_activities: [] },
+            queued: [],
+            draft: { text: 'private words for partner B', updated_at: '2026-12-28T05:00:00Z' },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      for (const row of Object.values(createdByPartner)) {
+        if (url.includes(`/api/sessions/${row.id}/bootstrap`)) {
+          return new Response(
+            JSON.stringify({
+              session: row,
+              capabilities: { can_chat: true },
+              agents: [],
+              default_agent_name: null,
+              config: { ui: {} },
+              messages: [],
+              next_after_id: null,
+              next_before_id: null,
+              turn_state: { foreground: 'idle', background_activities: [] },
+              queued: [],
+              draft: { text: '', updated_at: null },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+      }
+      if (url.includes('/draft') && method === 'PUT') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { text?: string };
+        draftPuts.push({ url, text: body.text ?? '' });
+        return new Response(JSON.stringify({ ok: true, draft: { text: body.text ?? '', updated_at: '2026-12-28T05:01:00Z' } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/messages') && method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { text?: string };
+        sentMessages.push({ url, text: body.text ?? '' });
+        return new Response(JSON.stringify({ ok: true, id: 'msg_c_1', text: body.text ?? '' }), {
+          status: 202,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/turn-state')) {
+        return new Response(JSON.stringify({ in_flight: false, foreground: 'idle', background_activities: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, deleted: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const { router, getCompose, getApi } = mountRealChat('/chat/top_existing_b');
+    await waitFor(() => expect(getApi()).not.toBeNull());
+    await waitFor(() => expect(screen.getByRole('textbox').textContent ?? '').toContain('private words for partner B'));
+    expect(getApi()!.getCachedSessionDraft('top_existing_b')).toBe('private words for partner B');
+
+    // Press + for another partner inside the same mounted ChatPage instance.
+    await act(async () => {
+      const entry = startPendingTopicCreate({ api: getApi()!, partner: 'beta', projectId: null });
+      await router.navigate(`/chat/${entry.id}`);
+    });
+    expect((screen.getByRole('textbox').textContent ?? '').trim()).toBe('');
+
+    await waitFor(() => expect(router.state.location.pathname).toBe('/chat/top_partner_beta'));
+    expect((screen.getByRole('textbox').textContent ?? '').trim()).toBe('');
+    expect(getApi()!.getCachedSessionDraft('top_existing_b')).toBe('private words for partner B');
+    expect(getApi()!.getCachedSessionDraft('top_partner_beta')).toBeNull();
+    expect(draftPuts.filter((d) => d.url.includes('top_partner_beta'))).toEqual([]);
+
+    // Sending from the new topic carries only its own freshly typed message, never B's draft.
+    act(() => {
+      expect(getCompose()!.appendLine('fresh words for beta')).toBe(true);
+    });
+    await waitFor(() => expect(screen.getByRole('textbox').textContent ?? '').toContain('fresh words for beta'));
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(sentMessages.length).toBe(1));
+    expect(sentMessages[0]).toEqual({
+      url: expect.stringContaining('/api/sessions/top_partner_beta/messages'),
+      text: 'fresh words for beta',
+    });
+
+    // Return to open chat B (saved draft intact) and press + TWICE in a row.
+    await act(async () => {
+      await router.navigate('/chat/top_existing_b');
+    });
+    await waitFor(() => expect(screen.getByRole('textbox').textContent ?? '').toContain('private words for partner B'));
+
+    await act(async () => {
+      const first = startPendingTopicCreate({ api: getApi()!, partner: 'gamma', projectId: null });
+      await router.navigate(`/chat/${first.id}`);
+    });
+    expect((screen.getByRole('textbox').textContent ?? '').trim()).toBe('');
+
+    await act(async () => {
+      const second = startPendingTopicCreate({ api: getApi()!, partner: 'delta', projectId: null });
+      await router.navigate(`/chat/${second.id}`);
+    });
+    expect((screen.getByRole('textbox').textContent ?? '').trim()).toBe('');
+
+    await waitFor(() => expect(router.state.location.pathname).toBe('/chat/top_partner_delta'));
+    expect((screen.getByRole('textbox').textContent ?? '').trim()).toBe('');
+    expect(getApi()!.getCachedSessionDraft('top_existing_b')).toBe('private words for partner B');
+    expect(getApi()!.getCachedSessionDraft('top_partner_gamma')).toBeNull();
+    expect(getApi()!.getCachedSessionDraft('top_partner_delta')).toBeNull();
+    expect(draftPuts.filter((d) => d.url.includes('top_partner_gamma') || d.url.includes('top_partner_delta'))).toEqual([]);
   });
 });

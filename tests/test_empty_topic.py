@@ -649,3 +649,76 @@ def test_round2_roster_show_ensure_sse_fallback_project_default_archive_and_patc
     assert m_cleared.get_json()["id"] != m_b.get_json()["id"]
     assert m_cleared.get_json()["model"] is None
     assert m_cleared.get_json()["reasoning_effort"] is None
+
+
+def test_extra_round_session_activity_row_privacy_and_who_cache_emptied(management_http, tmp_path):
+    """Deputy extra-round #5 & #6:
+    - #5: _workbench_event_visible_to_context enforces private empty-row visibility once for every
+      session.activity event before the manager fast path, and opens up after the first message lands.
+    - #6: same-Project Roster excludes private empty rows even after state_meta candidate cache is emptied."""
+    from datetime import datetime, timezone
+    from sqlalchemy import delete
+    from core.services.who import Roster
+    from storage.models import state_meta
+
+    owner = management_http("owner")
+    member = management_http("member")
+    owner_ctx = AuthorizationContext(is_instance_owner=True, role="owner", authenticated=True)
+    member_ctx = AuthorizationContext(is_instance_owner=False, role="member", user_id="member", authenticated=True)
+
+    proj = tmp_path / "extra_round_proj"
+    proj.mkdir()
+    p_res = owner("POST", "/api/projects", payload={"folder_path": str(proj), "display_name": "ExtraRound"})
+    assert p_res.status_code == 201
+    pid = p_res.get_json()["project"]["id"]
+
+    # #5: Private empty chat created by Member; second manager (Owner) listens across every session.activity act.
+    priv_res = member("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True})
+    assert priv_res.status_code == 201
+    priv_sid = priv_res.get_json()["id"]
+
+    for act in ("created", "updated", "title", "model", "pin", "archived", "restored", "show_page", "setting"):
+        payload = json.dumps({"session_id": priv_sid, "scope_id": f"avibe::project::{pid}", "project_id": pid, "event": act})
+        assert _workbench_event_visible_to_context(owner_ctx, "session.activity", payload) is False
+        assert _workbench_event_visible_to_context(member_ctx, "session.activity", payload) is True
+
+    # Real archive + restore keeps opened_empty_by, so the restored SSE stays invisible to the other manager.
+    arch_res = member("DELETE", f"/api/sessions/{priv_sid}")
+    assert arch_res.status_code == 200
+    rest_res = member("POST", f"/api/sessions/{priv_sid}/restore")
+    assert rest_res.status_code == 200
+    restored_payload = json.dumps({
+        "session_id": priv_sid, "scope_id": f"avibe::project::{pid}", "project_id": pid, "event": "restored",
+    })
+    assert _workbench_event_visible_to_context(owner_ctx, "session.activity", restored_payload) is False
+    assert _workbench_event_visible_to_context(member_ctx, "session.activity", restored_payload) is True
+
+    # After the first message lands (promoting the session), the second manager hears every session.activity event.
+    with get_cached_sqlite_engine().begin() as conn:
+        assert empty_topic.mark_non_empty(conn, priv_sid) is True
+    for act in ("updated", "title", "model", "pin", "archived", "restored", "show_page", "setting"):
+        payload = json.dumps({"session_id": priv_sid, "scope_id": f"avibe::project::{pid}", "project_id": pid, "event": act})
+        assert _workbench_event_visible_to_context(owner_ctx, "session.activity", payload) is True
+
+    # #6: Another private empty chat in the same Project; empty state_meta candidate cache in between,
+    # then run Roster.everyone(all_rows=True) as another caller in the same Project.
+    peer_res = owner("POST", "/api/sessions", payload={"project_id": pid, "title": "Peer caller"})
+    assert peer_res.status_code == 201
+    peer_sid = peer_res.get_json()["id"]
+
+    priv2_res = member("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True})
+    assert priv2_res.status_code == 201
+    priv2_sid = priv2_res.get_json()["id"]
+
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(delete(state_meta).where(state_meta.c.key.like("empty_topic.candidates:%")))
+
+    with get_cached_sqlite_engine().connect() as conn:
+        roster = Roster(conn, now=datetime.now(timezone.utc), caller=peer_sid)
+        result = roster.everyone(all_rows=True)
+    listed_ids = {
+        row["id"]
+        for rows in result["sessions"].values()
+        for row in rows
+    }
+    assert priv2_sid not in listed_ids

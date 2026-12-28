@@ -1548,7 +1548,18 @@ export const ChatPage: React.FC = () => {
       return true;
     };
   }, []);
-  const [initialDraft, setInitialDraft] = useState<string | null>(null);
+  // Scope initialDraft to the session it belongs to so reusing ChatPage across
+  // /chat/:sessionId (e.g. pressing + from an open chat with a saved draft) can
+  // never hand another conversation's draft into a freshly mounted Composer.
+  const [initialDraftEntry, setInitialDraftEntry] = useState<{
+    sessionId: string | null;
+    text: string | null;
+  }>({ sessionId: null, text: null });
+  const initialDraft = isPendingCreate
+    ? (pendingTopic?.initialDraft ?? null)
+    : (initialDraftEntry.sessionId === (sessionId ?? null)
+      ? initialDraftEntry.text
+      : (adoptedOnRender ? api.getCachedSessionDraft(adoptedOnRender.id) : null));
   const draftTimerRef = useRef<number | null>(null);
   // The debounced draft save still owed to the server, tagged with the session
   // it belongs to — so a fast session switch flushes it instead of dropping it.
@@ -2897,7 +2908,7 @@ export const ChatPage: React.FC = () => {
         setQueue(bootstrap.queued ?? []);
         showQueuedSends(sessionId, queueRead, bootstrap.queued ?? []);
       }
-      setInitialDraft(bootstrap.draft?.text ?? '');
+      setInitialDraftEntry({ sessionId, text: bootstrap.draft?.text ?? '' });
       // Restore Stop for a turn that is still running (e.g. opened in another tab
       // or reloaded mid-turn). markWorking on the live branch so a racing
       // syncTurnState idle response can't clear it; an idle load is authoritative
@@ -3077,7 +3088,7 @@ export const ChatPage: React.FC = () => {
     setSendingQueueNow(false);
     const adoptedSession = sessionId && !isPendingTopicId(sessionId) ? peekAdoptedSession(sessionId) : null;
     if (!adoptedSession) {
-      setInitialDraft(sessionId ? api.getCachedSessionDraft(sessionId) : null);
+      setInitialDraftEntry({ sessionId: sessionId ?? null, text: sessionId ? api.getCachedSessionDraft(sessionId) : null });
     }
     // Clear all Agent Activity state so the previous session's groups / live buffer
     // never leak into the new chat (refresh re-reads the toggle + summary).
@@ -3102,7 +3113,7 @@ export const ChatPage: React.FC = () => {
     clearGraceResync();
     if (sessionId && isPendingTopicId(sessionId)) {
       const pending = readPendingTopic(sessionId);
-      if (pending?.initialDraft) setInitialDraft(pending.initialDraft);
+      setInitialDraftEntry({ sessionId, text: pending?.initialDraft ?? null });
       return;
     }
     if (adoptedSession) {
@@ -3198,7 +3209,7 @@ export const ChatPage: React.FC = () => {
     onRestored: (restored) => {
       cancelPendingDraftSave(restored.id);
       const retainedDraft = api.getCachedSessionDraft(restored.id) ?? '';
-      setInitialDraft(retainedDraft);
+      setInitialDraftEntry({ sessionId: restored.id, text: retainedDraft });
       setError(null);
       sessionRowRefreshGateRef.current.invalidate();
       installServerSession(restored);
@@ -3449,13 +3460,13 @@ export const ChatPage: React.FC = () => {
           if (wasArchived) {
             cb.cancelPendingDraftSave(data.session_id);
             const retainedDraft = api.getCachedSessionDraft(data.session_id) ?? '';
-            setInitialDraft(retainedDraft);
+            setInitialDraftEntry({ sessionId: data.session_id, text: retainedDraft });
             if (cb.canChat) {
               void api
                 .getSessionDraft(data.session_id)
                 .then((draft) => {
                   if (sessionIdRef.current === data.session_id && draft?.text) {
-                    setInitialDraft(draft.text);
+                    setInitialDraftEntry({ sessionId: data.session_id, text: draft.text });
                   }
                 })
                 .catch(() => undefined);
@@ -5630,6 +5641,10 @@ export const ChatPage: React.FC = () => {
         markPendingTopicAdopted(pendingId, adoptedRow);
         setPendingTopicSending(pendingId, false);
         if (!stillHere()) {
+          // Drop the adopted snapshot so reopening this chat later in the same document
+          // fetches the live transcript (including this off-page send) instead of painting
+          // an empty pre-send adopted row.
+          clearAdoptedSession(created.id);
           if (!sameReader()) return false;
           // User already left for Inbox, another route, or another chat after pressing Send:
           // never pull them back; finish the begun submission with the standard client_message_id

@@ -139,13 +139,10 @@ export function installNavigationMotion(router: DataRouter, win: Window = window
     void transition.ready?.catch(() => {});
     void transition.updateCallbackDone?.catch(() => {});
     return new Proxy(transition, {
-      get(target, prop, receiver) {
+      get(target, prop) {
         if (prop === 'finished') return safeFinished;
-        const value = Reflect.get(target, prop, receiver);
-        if (typeof value === 'function' && !('mock' in value)) {
-          return value.bind(target);
-        }
-        return value;
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
       },
     });
   } as Document['startViewTransition'];
