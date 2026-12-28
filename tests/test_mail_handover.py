@@ -108,13 +108,15 @@ def test_who_pairs_his_own_avibe_again_keeps_the_pair(two):
     assert _fact(two)["epoch"] != before["epoch"] and _fact(two)["owner"] == before["owner"]
 
 
-@pytest.mark.parametrize("case", ["the same owner", "no fact", "another key", "a fact of another pair"])
+@pytest.mark.parametrize("case", ["the same owner", "no fact", "another key", "a fact of another pair", "half a fact"])
 def test_it_stands_still_where_no_new_owner_has_paired_it(two, case):
     made = two.made()
     _hand_over(two, to="first" if case == "the same owner" else "second")
     with two.use("Two").engine.begin() as conn:
         if case == "no fact":
             conn.execute(W.delete().filter_by(kind=mail_handover.KIND))
+        elif case == "half a fact":
+            conn.execute(W.update().filter_by(kind=mail_handover.KIND).values(payload_json=json.dumps({"key_id": two.first.key_id})))
         elif case == "a fact of another pair":
             conn.execute(W.update().filter_by(kind=mail_handover.KIND).values(payload_json=json.dumps({**_fact(two), "key_id": "x"})))
     if case == "another key":

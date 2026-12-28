@@ -19,7 +19,7 @@ from storage.models import mail_outbox
 
 logger = logging.getLogger(__name__)
 #: In ``mail_friend_work``: which pair avibe.bot took, under which pairing, for whom. Written only once it has taken it.
-KIND = "own_pair"
+KIND = "key_pair"
 
 
 def _owner(config) -> str:
@@ -65,8 +65,9 @@ def remember(round_) -> None:
 def owed(round_, current) -> bool:
     """avibe.bot has no key of ours and refuses this pair for good. May we make another?"""
     fact = _fact(round_)
-    return (fact.get("key_id") == current.key_id and fact["epoch"] != round_.scope.pairing_epoch
-            and not round_.commit(round_.store.has_held, current.key_id) and _owner(round_.config) != fact["owner"])
+    epoch, owner = fact.get("epoch"), fact.get("owner")
+    return bool(epoch and owner and fact.get("key_id") == current.key_id and epoch != round_.scope.pairing_epoch
+                and not round_.commit(round_.store.has_held, current.key_id) and _owner(round_.config) != owner)
 
 
 def taken(round_, old, new) -> None:
