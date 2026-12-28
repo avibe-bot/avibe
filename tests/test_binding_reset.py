@@ -83,8 +83,8 @@ def test_confirmed_reset_retires_a1_without_loading_its_private_key(paired_reset
     # A damaged mail slot must not obstruct reset or lead to a lock-inode replacement.
     mail_key_path().write_bytes(b"damaged")
     lists = [mail_key_path().with_name("mail-key-list-0" + end) for end in (".db", ".db-wal")]
-    for path in lists:
-        path.write_bytes(b"public, and large")
+    for each in lists:
+        each.write_bytes(b"public, and large")
     lock = mail_key_path().with_suffix(".lock")
     lock.touch(mode=0o600)
     lock_inode = lock.stat().st_ino
@@ -101,7 +101,7 @@ def test_confirmed_reset_retires_a1_without_loading_its_private_key(paired_reset
         reset._seal(config)
     assert reset.resume() == {"state": "unpaired"}
     assert not path.exists()
-    assert not mail_key_path().exists() and not any(path.exists() for path in lists)
+    assert not mail_key_path().exists() and not any(each.exists() for each in lists)
     assert lock.stat().st_ino == lock_inode
     assert identity._pairing_retired(epoch=epoch)
     from vibe.browser_channel_setting import read_choice
