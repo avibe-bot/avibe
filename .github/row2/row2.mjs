@@ -69,6 +69,18 @@ async function waitForCondition(fn, timeoutMs = 20_000, label = 'condition') {
   throw new Error(`Timed out waiting for ${label} (last=${JSON.stringify(lastVal)})`);
 }
 
+async function pageFetch(page, pathStr) {
+  return page.evaluate(async (p) => {
+    const resp = await fetch(p, { credentials: 'include' });
+    const text = await resp.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {}
+    return { status: resp.status, text, json };
+  }, pathStr);
+}
+
 async function signInViaOidc(page, origin) {
   await page.goto(`${origin}/auth/login?next=%2Fprojects`, { waitUntil: 'domcontentloaded' });
   // LoopbackOIDCProvider defaults to _consent_ui=False (auto-302 callback into /projects),
@@ -221,9 +233,13 @@ async function run() {
     });
     await signInViaOidc(mgr2Page, origin);
 
-    // Verify roles via real /api/session
-    const ownerSess = await (await ownerCtx.request.get(`${origin}/api/session`)).json();
-    const mgr2Sess = await (await mgr2Ctx.request.get(`${origin}/api/session`)).json();
+    // Verify roles via real /api/session (through browser fetch so *.localhost resolves inside Docker)
+    const ownerSessResp = await pageFetch(ownerPage, '/api/session');
+    const mgr2SessResp = await pageFetch(mgr2Page, '/api/session');
+    assert.equal(ownerSessResp.status, 200, `owner /api/session status ${ownerSessResp.status}`);
+    assert.equal(mgr2SessResp.status, 200, `mgr2 /api/session status ${mgr2SessResp.status}`);
+    const ownerSess = ownerSessResp.json;
+    const mgr2Sess = mgr2SessResp.json;
     assert.equal(ownerSess.instance_role, 'owner');
     assert.equal(ownerSess.topic_list, true);
     assert.equal(mgr2Sess.instance_role, 'member');
@@ -243,7 +259,7 @@ async function run() {
     await draftSaveResp;
     const dbAfterDraft = await ctrlGet(controlUrl, `/control/db-inspect?sid=${draftChatId}`);
     assert.equal(dbAfterDraft.saved_draft, DRAFT_TEXT, 'Prior chat draft must be saved in SQLite');
-    await clickBack(ownerPage);
+    await ownerPage.goto(`${origin}/projects`, { waitUntil: 'domcontentloaded' });
     await ownerPage.locator('[data-topics-plus]').waitFor({ state: 'visible', timeout: 15_000 });
 
     // ------------------------------------------------------------------
@@ -333,7 +349,7 @@ async function run() {
       draftText: DRAFT_TEXT,
     };
 
-    await clickBack(ownerPage);
+    await ownerPage.goto(`${origin}/projects`, { waitUntil: 'domcontentloaded' });
     await ownerPage.locator('[data-topics-plus]').waitFor({ state: 'visible', timeout: 15_000 });
 
     // ------------------------------------------------------------------
@@ -355,12 +371,13 @@ async function run() {
     await clickBack(ownerPage);
     const deleteResp = await deletePromise;
     assert.equal(deleteResp.status(), 200, `Empty discard DELETE returned ${deleteResp.status()}`);
+    await ownerPage.locator('[data-topics-plus]').waitFor({ state: 'visible', timeout: 15_000 });
 
     const emptyDb = await ctrlGet(controlUrl, `/control/db-inspect?sid=${emptySid}`);
     assert.equal(emptyDb.session_exists, false, 'Untouched empty chat must be deleted from SQLite');
-    const topicListText = await (await ownerCtx.request.get(`${origin}/api/topic-list`)).text();
-    const sessionsText = await (await ownerCtx.request.get(`${origin}/api/sessions`)).text();
-    const archivedText = await (await ownerCtx.request.get(`${origin}/api/archived-chats`)).text();
+    const topicListText = (await pageFetch(ownerPage, '/api/topic-list')).text;
+    const sessionsText = (await pageFetch(ownerPage, '/api/sessions')).text;
+    const archivedText = (await pageFetch(ownerPage, '/api/archived-chats')).text;
     assert.ok(!topicListText.includes(emptySid), 'emptySid must not appear in /api/topic-list');
     assert.ok(!sessionsText.includes(emptySid), 'emptySid must not appear in /api/sessions');
     assert.ok(!archivedText.includes(emptySid), 'emptySid must not appear in /api/archived-chats');
@@ -409,24 +426,24 @@ async function run() {
     const leakyFrames = mgr2FramesBefore.filter((f) => f.data.includes(privSid));
     assert.equal(leakyFrames.length, 0, `Second manager received SSE frame for private empty chat: ${JSON.stringify(leakyFrames)}`);
 
-    const mgr2TopicList = await (await mgr2Ctx.request.get(`${origin}/api/topic-list`)).text();
-    const mgr2Sessions = await (await mgr2Ctx.request.get(`${origin}/api/sessions`)).text();
-    const mgr2Inbox = await (await mgr2Ctx.request.get(`${origin}/api/inbox`)).text();
-    const mgr2Direct = await mgr2Ctx.request.get(`${origin}/api/sessions/${privSid}`, { failOnStatusCode: false });
+    const mgr2TopicList = (await pageFetch(mgr2Page, '/api/topic-list')).text;
+    const mgr2Sessions = (await pageFetch(mgr2Page, '/api/sessions')).text;
+    const mgr2Inbox = (await pageFetch(mgr2Page, '/api/inbox')).text;
+    const mgr2Direct = await pageFetch(mgr2Page, `/api/sessions/${privSid}`);
     assert.ok(!mgr2TopicList.includes(privSid), 'Second manager must not see privSid in /api/topic-list');
     assert.ok(!mgr2Sessions.includes(privSid), 'Second manager must not see privSid in /api/sessions');
     assert.ok(!mgr2Inbox.includes(privSid), 'Second manager must not see privSid in /api/inbox');
-    assert.equal(mgr2Direct.status(), 404, `Second manager direct GET expected 404, got ${mgr2Direct.status()}`);
+    assert.equal(mgr2Direct.status, 404, `Second manager direct GET expected 404, got ${mgr2Direct.status}`);
 
     // Now Owner sends first word -> Second manager sees it!
     const FIRST_PUBLIC_WORD = 'First word promotes chat';
     await typeIntoComposer(ownerPage, FIRST_PUBLIC_WORD);
     await clickSend(ownerPage);
     await waitForCondition(async () => {
-      const r = await mgr2Ctx.request.get(`${origin}/api/sessions/${privSid}`, { failOnStatusCode: false });
-      return r.status() === 200;
+      const r = await pageFetch(mgr2Page, `/api/sessions/${privSid}`);
+      return r.status === 200;
     }, 15_000, 'second manager sees promoted chat');
-    const mgr2ListAfter = await (await mgr2Ctx.request.get(`${origin}/api/topic-list`)).text();
+    const mgr2ListAfter = (await pageFetch(mgr2Page, '/api/topic-list')).text;
     assert.ok(mgr2ListAfter.includes(privSid), 'Second manager must see promoted chat in /api/topic-list');
     await mgr2Page.evaluate(() => {
       window.__row2Es?.close();
@@ -436,7 +453,7 @@ async function run() {
       privSid,
       sseFramesCapturedTotal: mgr2FramesBefore.length,
       sseLeakyFrames: leakyFrames.length,
-      directGetBeforeStatus: mgr2Direct.status(),
+      directGetBeforeStatus: mgr2Direct.status,
       visibleAfterFirstWord: true,
     };
 
@@ -462,9 +479,9 @@ async function run() {
     // Reload the open empty chat on real rc34
     await ownerPage.goto(`${origin}/chat/${rollbackSid}`, { waitUntil: 'domcontentloaded' });
     await ownerPage.getByRole('textbox').first().waitFor({ state: 'visible', timeout: 20_000 });
-    const rbGet = await ownerCtx.request.get(`${origin}/api/sessions/${rollbackSid}`);
-    assert.equal(rbGet.status(), 200, `rc34 GET /api/sessions/${rollbackSid} returned ${rbGet.status()}`);
-    const rbTopicList = await (await ownerCtx.request.get(`${origin}/api/topic-list`)).text();
+    const rbGet = await pageFetch(ownerPage, `/api/sessions/${rollbackSid}`);
+    assert.equal(rbGet.status, 200, `rc34 GET /api/sessions/${rollbackSid} returned ${rbGet.status}`);
+    const rbTopicList = (await pageFetch(ownerPage, '/api/topic-list')).text;
     assert.ok(rbTopicList.includes(rollbackSid), 'Open empty chat should appear as an ordinary chat on rc34');
 
     // Send a real message in that chat on rc34 to prove nothing is broken
@@ -477,17 +494,17 @@ async function run() {
     }, 15_000, 'rc34 message persisted in rollback chat');
 
     // Verify second manager also loads rc34 /api/topic-list cleanly
-    const mgr2Rc34 = await mgr2Ctx.request.get(`${origin}/api/topic-list`);
-    assert.equal(mgr2Rc34.status(), 200);
     await mgr2Page.goto(`${origin}/projects`, { waitUntil: 'domcontentloaded' });
     await mgr2Page.locator('[data-topics-plus]').waitFor({ state: 'visible', timeout: 15_000 });
+    const mgr2Rc34 = await pageFetch(mgr2Page, '/api/topic-list');
+    assert.equal(mgr2Rc34.status, 200);
 
     report.checks.rollback_to_rc34_with_empty_chat_open = {
       passed: true,
       rollbackSid,
-      rc34GetStatus: rbGet.status(),
+      rc34GetStatus: rbGet.status,
       rc34MessagePersisted: true,
-      mgr2Rc34ListStatus: mgr2Rc34.status(),
+      mgr2Rc34ListStatus: mgr2Rc34.status,
     };
 
     assert.equal(report.pageErrors.length, 0, `Unexpected page errors: ${JSON.stringify(report.pageErrors)}`);
