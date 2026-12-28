@@ -35,7 +35,7 @@ jobs:
           version: "0.13.7"
           python-version: "3.12"
 
-      - name: Run Row 6 signed macOS App press gate (rehearsal rc33 <-> rc34)
+      - name: Run Row 6 signed macOS App press gate (rc33 <-> rc36)
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
@@ -43,11 +43,11 @@ jobs:
           ROW6_V1_TAG: gh-v3.2.15rc33
           ROW6_V1_DMG: Avibe_3.2.15-rc.33_aarch64-apple-darwin.dmg
           ROW6_V1_SHA256: 73e6c1f0069c4d77023ede3998b33fb8a281f6c893ff4397f4d653f7d484ba52
-          ROW6_V2_LABEL: rc34
-          ROW6_V2_TAG: gh-v3.2.15rc34
-          ROW6_V2_DMG: Avibe_3.2.15-rc.34_aarch64-apple-darwin.dmg
-          ROW6_V2_SHA256: a740ce2f741c5e83b2e0884abbc3a4b460ddfd39df800f3deb3a9e98070fee39
-          ROW6_EXPECT_DB_SUBSTR: "0154"
+          ROW6_V2_LABEL: rc36
+          ROW6_V2_TAG: gh-v3.2.15rc36
+          ROW6_V2_DMG: Avibe_3.2.15-rc.36_aarch64-apple-darwin.dmg
+          ROW6_V2_SHA256: 4c784b67e91f081896280a02b2efc9b353d06d7ee902efe6d8a341ccdbd5e5d3
+          ROW6_EXPECT_DB_SUBSTR: "0157"
           ROW6_BACK_SH_SHA256: 510faf29972c43a997571e198346cd6fae49da043fe7f87ad55767044fc18300
           ROW6_EVIDENCE_DIR: ${{ runner.temp }}/row6-evidence
         run: |

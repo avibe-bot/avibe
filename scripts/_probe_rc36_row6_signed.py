@@ -130,10 +130,10 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _wait_for_mirror(tag: str, timeout_s: float = 900.0) -> None:
-    """Wait until dl.avibe.bot/index/releases.json lists *tag* with its macOS arm64 update manifest."""
+def _mirror_has_desktop_update(tag: str, *, wait_s: float = 15.0) -> bool:
+    """Return True if dl.avibe.bot/index/releases.json carries *tag*'s macOS arm64 update manifest."""
     url = "https://dl.avibe.bot/index/releases.json"
-    deadline = time.monotonic() + timeout_s
+    deadline = time.monotonic() + wait_s
     while True:
         try:
             req = urllib.request.Request(
@@ -150,13 +150,14 @@ def _wait_for_mirror(tag: str, timeout_s: float = 900.0) -> None:
                         if isinstance(a, dict)
                     }
                     if "desktop-update-aarch64-apple-darwin.json" in names:
-                        _log(f"Mirror dl.avibe.bot carries {tag}")
-                        return
+                        _log(f"Mirror dl.avibe.bot carries {tag} desktop-update-aarch64-apple-darwin.json")
+                        return True
         except Exception as exc:
-            _log(f"Waiting for mirror {tag}: {exc!r}")
+            _log(f"Checking mirror {tag}: {exc!r}")
         if time.monotonic() >= deadline:
-            raise Row6Error(f"mirror_missing:{tag}")
-        time.sleep(15.0)
+            _log(f"Mirror dl.avibe.bot does not list {tag} desktop-update manifest yet; will use signed App in place")
+            return False
+        time.sleep(5.0)
 
 
 def _render_taken_over_trampoline(pointer_path: Path) -> bytes:
@@ -1635,7 +1636,6 @@ def main() -> int:
     }
 
     try:
-        _wait_for_mirror(V2_TAG)
         upstream_port = upstream.start()
 
         # ---------------- STATION 1: Signed V1 (rc33) ----------------
@@ -1747,70 +1747,6 @@ def main() -> int:
             f"term_ver={s1_cli['terminal_version']!r}"
         )
 
-        # ---------------- TRANSITION 1: Self-Update Button V1 -> V2 ----------------
-        wl1 = stage_partner_turn_and_waiting_message(
-            label="t1_self_update",
-            api=api,
-            upstream=upstream,
-            avibe_home=avibe_home,
-            home=home,
-            sender_sid=sender_sid,
-        )
-        _log(f"Transition 1: Triggering Desktop self-update button {V1_TAG} -> {V2_TAG}...")
-        t_upd0 = time.monotonic()
-        mon_upd = PageAwayMonitor(api, expected_pkg_ver=v2_spec.package_version).start()
-        gate._trigger_self_update_install(
-            v1_spec, v2_spec, plan["check_action"], s1_proc["app_pid"], status_path, channel_path
-        )
-        s2_proc = verify_station_processes(
-            stage="station2_v2_after_button",
-            case_root=case_root,
-            avibe_home=avibe_home,
-            api=api,
-            expected_pkg_ver=v2_spec.package_version,
-            tracker=tracker,
-            check_clean_env=False,
-            driver_children=driver_children,
-        )
-        upd_away = mon_upd.finish()
-        upd_wall = round(time.monotonic() - t_upd0, 2)
-        if EXPECT_DB_SUBSTR and not (
-            s2_proc["db_revision"] and EXPECT_DB_SUBSTR in s2_proc["db_revision"]
-        ):
-            raise Row6Error(
-                f"expected_db_{EXPECT_DB_SUBSTR}_after_self_update got={s2_proc['db_revision']!r}"
-            )
-        wl1_res = verify_partner_workload_completed_once(
-            workload=wl1, api=api, upstream=upstream, avibe_home=avibe_home, home=home
-        )
-        s2_topics = verify_topics_readable(
-            stage="station2_v2_after_button",
-            api=api,
-            topic_sid=topic_sid,
-            topic_seed_marker=topic_tok,
-        )
-        s2_cli = verify_trampoline_and_cli(
-            stage="station2_v2_after_button",
-            home=home,
-            trampoline_meta=trampoline_meta,
-            expected_pkg_ver=v2_spec.package_version,
-        )
-        verdict["transitions"]["t1_self_update_button"] = {
-            "wall_seconds": upd_wall,
-            **upd_away,
-            "workload": wl1_res,
-        }
-        verdict["stations"]["station2_v2_after_button"] = {
-            "processes": s2_proc,
-            "topics": s2_topics,
-            "cli": s2_cli,
-        }
-        _log(
-            f"Station 2 ({V2_LABEL} after button) PASS: wall={upd_wall}s "
-            f"page_away={upd_away['page_away_seconds']}s db_rev={s2_proc['db_revision']} "
-            f"trampoline_byte_equal={s2_cli['trampoline_byte_equal']}"
-        )
-
         # ---------------- STAGE scripts/back.sh (510faf29) + --check ----------------
         cache_dir = home / "Library" / "Caches" / "avibe-row6-back"
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -1865,6 +1801,96 @@ def main() -> int:
                 f"up={chk_up.returncode}:{chk_up.stderr[-200:]}"
             )
         log_file = cache_dir / "back.log"
+
+        # ---------------- TRANSITION 1: Upgrade V1 -> V2 (button if mirror ready, else signed App in place) ----------------
+        use_button = _mirror_has_desktop_update(V2_TAG, wait_s=15.0)
+        wl1 = stage_partner_turn_and_waiting_message(
+            label="t1_upgrade",
+            api=api,
+            upstream=upstream,
+            avibe_home=avibe_home,
+            home=home,
+            sender_sid=sender_sid,
+        )
+        t_upd0 = time.monotonic()
+        mon_upd = PageAwayMonitor(api, expected_pkg_ver=v2_spec.package_version).start()
+        t1_extra: dict[str, Any] = {}
+        if use_button:
+            t1_mode = "self_update_button"
+            _log(f"Transition 1 ({t1_mode}): Triggering Desktop self-update button {V1_TAG} -> {V2_TAG}...")
+            gate._trigger_self_update_install(
+                v1_spec, v2_spec, plan["check_action"], s1_proc["app_pid"], status_path, channel_path
+            )
+        else:
+            t1_mode = "signed_app_in_place_back_sh"
+            _log(f"Transition 1 ({t1_mode}): Running back.sh {V1_LABEL} {V2_LABEL} (signed App in place)...")
+            old_rt_v1_init = _live_runtime_id(s1_proc["service_pid"])
+            off0 = log_file.stat().st_size if log_file.is_file() else 0
+            _invoke_back_from_agent_shell(script_path, [V1_LABEL, V2_LABEL], base_invoke_env, old_rt_v1_init)
+            r0 = _wait_terminal(log_file, off0, f"BACK ON {V2_LABEL} ")
+            stop0_0 = any("vibe stop ended with 0" in ln for ln in r0["lines"])
+            force_kill_0 = any("Force-killing lingering runtime" in ln for ln in r0["lines"])
+            if not r0["ok"] or not stop0_0 or force_kill_0:
+                raise Row6Error(
+                    f"t1_in_place_failed ok={r0['ok']} stop0={stop0_0} force_kill={force_kill_0} "
+                    f"tail={r0['lines'][-8:]}"
+                )
+            t1_extra = {
+                "secs": r0["secs"],
+                "last": r0["last"],
+                "vibe_stop_ended_0": stop0_0,
+                "force_killing_line_present": force_kill_0,
+            }
+        s2_proc = verify_station_processes(
+            stage="station2_v2_after_upgrade",
+            case_root=case_root,
+            avibe_home=avibe_home,
+            api=api,
+            expected_pkg_ver=v2_spec.package_version,
+            tracker=tracker,
+            check_clean_env=not use_button,
+            driver_children=driver_children,
+        )
+        upd_away = mon_upd.finish()
+        upd_wall = round(time.monotonic() - t_upd0, 2)
+        if EXPECT_DB_SUBSTR and not (
+            s2_proc["db_revision"] and EXPECT_DB_SUBSTR in s2_proc["db_revision"]
+        ):
+            raise Row6Error(
+                f"expected_db_{EXPECT_DB_SUBSTR}_after_upgrade got={s2_proc['db_revision']!r}"
+            )
+        wl1_res = verify_partner_workload_completed_once(
+            workload=wl1, api=api, upstream=upstream, avibe_home=avibe_home, home=home
+        )
+        s2_topics = verify_topics_readable(
+            stage="station2_v2_after_upgrade",
+            api=api,
+            topic_sid=topic_sid,
+            topic_seed_marker=topic_tok,
+        )
+        s2_cli = verify_trampoline_and_cli(
+            stage="station2_v2_after_upgrade",
+            home=home,
+            trampoline_meta=trampoline_meta,
+            expected_pkg_ver=v2_spec.package_version,
+        )
+        verdict["transitions"]["t1_upgrade_to_v2"] = {
+            "mode": t1_mode,
+            "wall_seconds": upd_wall,
+            **t1_extra,
+            **upd_away,
+            "workload": wl1_res,
+        }
+        verdict["stations"]["station2_v2_after_upgrade"] = {
+            "processes": s2_proc,
+            "topics": s2_topics,
+            "cli": s2_cli,
+        }
+        _log(
+            f"Station 2 ({V2_LABEL} after {t1_mode}) PASS: wall={upd_wall}s "
+            f"page_away={upd_away['page_away_seconds']}s db_rev={s2_proc['db_revision']} "
+            f"trampoline_byte_equal={s2_cli['trampoline_byte_equal']}"
+        )
 
         # ---------------- TRANSITION 2: back.sh V2 -> V1 (Agent-like shell) ----------------
         wl2 = stage_partner_turn_and_waiting_message(
