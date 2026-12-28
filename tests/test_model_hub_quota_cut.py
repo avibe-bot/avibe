@@ -474,7 +474,7 @@ async def test_a_launch_onto_a_quota_blocked_route_reaches_its_cut_through_the_g
     )
 
 
-async def test_a_later_launch_refusal_replaces_an_earlier_streamed_cut(tmp_path):
+async def test_a_later_refusal_replaces_an_earlier_streamed_cut(tmp_path):
     service, gateway, router = _vibey_router(
         tmp_path, [InvokeHandle(_quota(TEAM, http_status=200, stream_started=True))],
     )
@@ -486,8 +486,7 @@ async def test_a_later_launch_refusal_replaces_an_earlier_streamed_cut(tmp_path)
         service.store.config.sources[0].state = ModelHubSourceStateConfig(
             status="needs_action", detail_key="models.source.needs_action.credential_revoked",
         )
-        with pytest.raises(ModelHubError):
-            await router.resolve_hop("menu-alias", process_scope="vibey:quota", turn_id="turn-relaunch")
+        await _vibey_post(router, "turn-relaunch")
         assert registry.quota_cut_facts("turn-relaunch", backend="vibey") is None
     finally:
         await gateway.close()
