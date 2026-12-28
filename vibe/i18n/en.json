@@ -1659,6 +1659,7 @@
     },
     "recovery": {
       "waiting": "Waiting to retry the model request in about {seconds}s",
+      "waiting_minutes": "Waiting to retry the model request in about {minutes} minutes",
       "attempting": "Retrying the model request…",
       "pending": "Waiting for the next model attempt…",
       "quota": "{source} quota used up.",
@@ -2459,6 +2460,7 @@
       "no": "Not yet"
     },
     "opened": "Opened a new topic",
+    "ended": "Ended a topic",
     "notSent": "A message in a topic was not sent.",
     "startFailed": "Couldn't start. A message in a topic was not sent."
   },

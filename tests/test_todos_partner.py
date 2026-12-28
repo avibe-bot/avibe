@@ -182,7 +182,7 @@ async def test_that_he_struck_it_wakes_the_partner_and_the_rest_waits_for_his_wo
     change(owner, here, row, n=0, waits=True)
     clock(6)
     await teller()
-    assert await lines(engine, wakes[-1]) == [f"The user put your to-do {ref} back on their list."]
+    assert await lines(engine, wakes[-1]) == [f"The user put your to-do {ref} back on their list (urgent)."]
 
 
 async def test_words_he_chose_are_named_and_get_a_clearer_line(talk, here, turn, clock, teller):  # noqa: F811
@@ -363,3 +363,39 @@ async def test_a_session_whose_words_are_not_its_own_strikes_nothing(talk, turn,
             other.setattr("core.handlers.room_revisions.revisions.author_session", lambda *_: None)
             assert (await vibe("send", "--done", ref, words="Settled.")).startswith("Not struck: ")
     assert todo(engine, row)["state"] == "waits"
+
+
+async def test_put_back_and_made_urgent_in_one_go_still_wakes(talk, here, turn, clock, teller):  # noqa: F811
+    """It believes that its to-do was struck. How much of a hurry it has now does not make that wait for his next words."""
+    engine, owner, wakes = talk
+    row, ref = await _one(talk, here, turn)
+    change(owner, here, row, n=0, waits=False)
+    clock(6)
+    await teller()
+    assert end(engine, await begin(engine, wakes[-1], "turn_struck"))
+    since = len(wakes)
+    change(owner, here, row, n=0, waits=True)
+    change(owner, here, row, n=0, hurry="urgent")
+    clock(6)
+    await teller()
+    assert len(wakes) == since + 1 and await lines(engine, wakes[-1]) == [f"The user put your to-do {ref} back on their list (urgent)."]
+
+
+async def test_once_it_has_read_that_it_stands_again_a_hurry_wakes_nobody(talk, here, turn, clock, teller):  # noqa: F811
+    """It has read so above his words, and the teller has not looked since: what it believes is what it has read."""
+    engine, owner, wakes = talk
+    row, ref = await _one(talk, here, turn)
+    change(owner, here, row, n=0, waits=False)
+    clock(6)
+    await teller()
+    assert end(engine, await begin(engine, wakes[-1], "turn_struck"))
+    change(owner, here, row, n=0, waits=True)
+    _say(owner, here, "By the way", "way")
+    assert await lines(engine, wakes[-1]) == [f"The user put your to-do {ref} back on their list."]
+    assert end(engine, await begin(engine, wakes[-1], "turn_way"))
+    since = len(wakes)
+    change(owner, here, row, n=0, hurry="urgent")
+    clock(600)
+    assert await teller() is None and len(wakes) == since
+    _say(owner, here, "And this", "this")
+    assert await lines(engine, wakes[-1]) == [f"The user marked the to-do {ref} as urgent."]

@@ -1281,7 +1281,7 @@ scenarios:
       - tests/test_vault_policy_authorization.py
       - tests/test_vault_policy_context.py
   - id: AUTH-SETUP-960
-    name: Owner replaces a live Vault Passkey and only the new key can authorize a policy change
+    name: Only retained and newly added Vault passkeys authorize policy changes after a custody change
     status: covered
     kind: happy_path
     layer: scenario
@@ -1289,11 +1289,12 @@ scenarios:
     test: tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_vault_passkey_change_replaces_live_policy_authority
     reason: >-
       Real management HTTP, SQLite and synthetic WebAuthn proofs carry a live
-      Protected record through replacement. The first subsequent policy challenge
-      rejects the old credential and accepts the replacement. Hardware, PRF and
-      browser custody remain separate acceptance checks.
+      Protected record through add, targeted replace, revoke and legacy replacement.
+      Fresh policy challenges accept each retained or new credential independently
+      and reject removed credentials. Hardware, PRF and browser custody are separate checks.
     supporting_tests:
       - tests/test_vault_passkey_change.py
+      - tests/test_vault_two_passkeys.py
   - id: AUTH-SETUP-950
     name: Owner replaces a forgotten Vault Passkey after the last Protected item is removed
     status: covered

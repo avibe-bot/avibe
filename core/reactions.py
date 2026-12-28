@@ -26,6 +26,7 @@ from storage.agent_session_rows import is_bot_session
 from storage.messages_service import canonical_message_timestamp
 from storage.room_numbers import number_for
 from storage.rooms import Place, heard_id, place
+from storage.workbench_sessions_service import is_session_archived
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +54,10 @@ def _all_owed(conn: Connection, chat: str | None = None) -> list[tuple[str, str,
 
 
 def _about_target(conn: Connection, chat: str, message_id: str, entry: dict) -> dict | None:
-    return target(conn, entry.get("room") or chat, message_id)  # That a topic has ended is told in the main chat.
+    room = entry.get("room") or chat  # That a topic has ended is told in the main chat, and only while it is so.
+    if entry.get("emoji") == "ended" and not is_session_archived(conn, room):
+        return None
+    return target(conn, room, message_id)
 
 
 def _whose(key: str, entry: dict) -> str:

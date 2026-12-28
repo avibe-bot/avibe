@@ -327,9 +327,9 @@ def _successor(conn, split, at, user_id=None, ordinal=0):
 
     try:
         with optional_step(conn):
-            conn.exec_driver_sql('''UPDATE message_todos SET message_id=?, answered_delivery_id=NULL, earlier_answers_json=NULL
-                WHERE message_id=? AND n=0 AND struck_at IS NULL''', (successor_id, mid))
-            todo_telling.follow(conn, mid, successor_id)
+            if conn.exec_driver_sql('''UPDATE message_todos SET message_id=?, answered_delivery_id=NULL, earlier_answers_json=NULL
+                    WHERE message_id=? AND n=0 AND struck_at IS NULL''', (successor_id, mid)).rowcount:
+                todo_telling.follow(conn, mid, successor_id)
     except StepFailed:
         logging.getLogger(__name__).warning('Could not move a to-do to its newer question', exc_info=True)
     _one(conn.exec_driver_sql("UPDATE message_revision_splits SET state=?,successor_id=? WHERE delivery_id=? AND state='pending'",

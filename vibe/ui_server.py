@@ -7417,6 +7417,10 @@ def vault_settings_get():
 def vault_settings_patch():
     from vibe import api
 
+    if isinstance(request.json, dict) and "single_key_notice_dismissed" in request.json:
+        _, session_binding = _vault_owner_session_binding()
+        if session_binding is None:
+            return _vault_owner_only_response()
     try:
         return jsonify(api.save_vault_settings(
             request.json or {},
@@ -7497,6 +7501,9 @@ async def vault_setup_post(starlette_request: FastAPIRequest):
 @app.post("/api/vault/passkey/change/stage", include_in_schema=False)
 @app.post("/api/vault/passkey/change/commit", include_in_schema=False)
 @app.post("/api/vault/passkey/change/cancel", include_in_schema=False)
+@app.post("/api/vault/passkey/change/revoke", include_in_schema=False)
+@app.post("/api/vault/passkey/verified", include_in_schema=False)
+@app.post("/api/vault/passkey/drifted", include_in_schema=False)
 async def vault_passkey_change_post(starlette_request: FastAPIRequest):
     async def handler():
         from vibe import api
@@ -7505,8 +7512,11 @@ async def vault_passkey_change_post(starlette_request: FastAPIRequest):
         if session_binding is None:
             return _vault_owner_only_response()
         try:
+            action = request.path.rsplit("/", 1)[-1]
+            if action in ("verified", "drifted"):
+                return jsonify(await asyncio.to_thread(api.record_vault_passkey_status, action, request.json, user_context=context))
             return jsonify(await asyncio.to_thread(
-                api.change_vault_passkey, request.path.rsplit("/", 1)[-1], request.json,
+                api.change_vault_passkey, action, request.json,
                 origin=_vault_sandbox_webauthn_origin(), vault_host=_effective_normalized_host(), user_context=context,
             ))
         except ValueError as exc:
@@ -13542,6 +13552,12 @@ def _session_runtime_projection(
     backend = str(payload.get("backend") or "").strip()
     if backend:
         projection["backend"] = backend
+    waits = payload.get("model_recovery")
+    if foreground == "running" and isinstance(waits, list) and not shared_bot:
+        # The page draws neither the provider nor the reason, so neither leaves this computer.
+        projection["model_recovery"] = [
+            {**wait, "source_id": None, "reason": None} for wait in waits if isinstance(wait, dict)
+        ]
     return projection
 
 
@@ -14417,12 +14433,16 @@ def _publish_restored(session: dict) -> None:
 
 async def _restore_session(session_id: str, *, wrapped: bool):
     from storage import workbench_sessions_service as sessions
+    from storage.background import run_update_event_transaction
 
+    payload = request.get_json(silent=True) if hasattr(request, "get_json") else request.json
+    undo = bool(isinstance(payload, dict) and payload.get("undo") is True)
     engine = await asyncio.to_thread(_projects_engine)
     try:
         session = await _session_db(
-            engine.begin, sessions.restore_session, session_id,
+            lambda: run_update_event_transaction(engine), sessions.restore_session, session_id,
             authorization_context=getattr(g, "authorization_context", None),
+            undo=undo,
         )
     except sessions.RestoreError as err:
         return jsonify({"code": err.code}), err.status
@@ -14558,13 +14578,14 @@ async def _archive_publish_run_updates(
 
 
 async def _partner_topic_archive(session_id: str):
+    from storage.background import run_update_event_transaction
     from storage.workbench_sessions_service import set_partner_topic_archived
     from vibe.sse_broker import broker
 
     context = _request_authorization_context()
 
     def commit():
-        with _projects_engine().begin() as conn:
+        with run_update_event_transaction(_projects_engine()) as conn:
             return set_partner_topic_archived(conn, session_id, True, authorization_context=context)
 
     try:
@@ -16403,6 +16424,10 @@ async def sessions_messages_create(session_id: str):
                 if where.topic and topic_list.title_from_first_words(conn, current_session, dispatch_text, attachment_specs):
                     # Every list that shows it hears its first name.
                     switched["session"] = workbench_sessions_service.get_session(conn, session_id, authorization_context=authorization)
+                if where.topic and ((dispatch_text or "").strip() or attachment_specs):
+                    workbench_sessions_service.emit_person_topic_opened_line(
+                        conn, session_id, authorization_context=authorization,
+                    )
                 witnessed = reply is not None and (reply.head is not None or reply.target is not None or bool(reply.older))
                 ticked, bind = [], None
                 try:
@@ -17533,6 +17558,8 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
             extract_mention_candidates,
         )
         from storage.message_deliveries import public_message_metadata
+        from storage.messages_service import TOPIC_LIFECYCLE_EVENTS
+        from storage.sender_identity import attach_topic_actors
 
         try:
             envelope = json.loads(payload)
@@ -17542,6 +17569,9 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
             return None
         data = dict(envelope["data"])
         changed = False
+        had_topic_actor = data.pop("topic_actor", None) is not None
+        if had_topic_actor:
+            changed = True
         if data.pop('quote', None) is not None:
             with _projects_engine().connect() as conn:
                 message_quotes.saved(conn, [(data.get('session_id'), data)], context)
@@ -17590,12 +17620,17 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
                 )
             )
         ) or has_refs
-        if needs_resolve:
+        event_name = (data.get("metadata") or {}).get("event") if isinstance(data.get("metadata"), dict) else None
+        is_topic_lifecycle = author == "system" and data.get("type") == "notify" and event_name in TOPIC_LIFECYCLE_EVENTS
+        if needs_resolve or is_topic_lifecycle:
             try:
                 with _projects_engine().connect() as conn:
-                    enrich_message_rows_in_conn(
-                        conn, [data], authorization_context=context
-                    )
+                    if needs_resolve:
+                        enrich_message_rows_in_conn(
+                            conn, [data], authorization_context=context
+                        )
+                    if is_topic_lifecycle:
+                        attach_topic_actors(conn, [data], authorization_context=context)
                 changed = True
             except Exception:
                 logger.debug("workbench event: mention enrichment failed", exc_info=True)

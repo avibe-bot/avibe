@@ -12,7 +12,7 @@ import math
 import re
 from typing import Any
 
-from storage import vault_bitcoin, vault_hd, vault_policy, vault_setup, vault_signatures, vault_solana
+from storage import vault_bitcoin, vault_hd, vault_setup, vault_signatures, vault_solana
 from storage.vault_crypto import Sealed, is_valid_secret_name
 
 MAX_WRAP_BYTES = 65_536
@@ -82,17 +82,7 @@ def root_meta(raw: Any) -> dict[str, Any]:
     wrap = parse_wrap(raw)
     if type(wrap.get("v")) is not int or wrap["v"] != 1:
         raise ValueError("invalid protected HD root version")
-    copies = wrap.get("copies")
-    if not isinstance(copies, list) or not copies:
-        raise ValueError("protected HD requires an existing Passkey root")
-    for copy in copies:
-        if (not isinstance(copy, dict) or copy.get("kind") != "passkey"
-                or copy.get("kdf") != "webauthn-prf-hkdf-sha256"):
-            raise ValueError("invalid protected HD root copy")
-        for field, length in (("prf_salt", 32), ("nonce", 12), ("wrapped", 48)):
-            _base64(copy.get(field), (length,))
-        if "credential_id" in copy:
-            vault_policy.credential_bytes(copy["credential_id"])
+    vault_setup.validate_copies(wrap.get("copies"))
     return {key: child for key, child in wrap.items() if key not in vault_setup.RECORD_FIELDS}
 
 

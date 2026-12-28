@@ -15,7 +15,7 @@ from core.agent_core.tools.base import CallInstance
 from core.citations import without_citation_markers
 from core.im_reply import Refused, room_message_id
 from core.message_output import DEFAULT_RESULT_MAX_CHARS
-from core.reply_enhancer import process_reply, strip_silent_blocks
+from core.reply_enhancer import QuickReplyButton, process_reply, strip_silent_blocks
 from modules.im.one_try import ONE_TRY, OneTry
 from storage import context_visibility, message_deliveries as deliveries, messages_service, rooms, topic_list_setting
 from storage.agent_session_rows import is_bot_session, reserve_write_lock, visible_bot_session_agent_id
@@ -295,15 +295,21 @@ def publish(engine, row) -> None:
 
     if row.get(TO_CARRY):
         return  # The dispatcher shows it, once it is there.
+    if row.get('removed') is True:
+        message_mirror._publish_event('message.updated', {
+            'id': row['id'], 'session_id': row['session_id'], 'removed': True,
+        })
+        return
     if 'reopened' in row:
         message_mirror._publish_event('session.activity', row['reopened'])
         return
     sid, on_the_list = row['session_id'], row.pop(ON_THE_LIST, False)
     message_mirror._publish_session_message(row)
-    if row['metadata'].get('event') == messages_service.TOPIC_OPENED_EVENT:
-        # The line about a new topic. The topic's row in the list comes before its words.
-        topic = row['content']['references'][0]['session_id']
-        message_mirror._publish_event('session.activity', {'session_id': topic, 'event': 'created'})
+    if (row.get('metadata') or {}).get('event') in messages_service.TOPIC_LIFECYCLE_EVENTS:
+        if row['metadata'].get('event') == messages_service.TOPIC_OPENED_EVENT and row.pop('_announce_created', False):
+            # The line about a new topic. The topic's row in the list comes before its words.
+            topic = row['content']['references'][0]['session_id']
+            message_mirror._publish_event('session.activity', {'session_id': topic, 'event': 'created'})
         return
     message_mirror._publish_event('session.activity', {'session_id': sid, 'event': 'agent_activity'})
     try:
@@ -350,13 +356,15 @@ def open_topic(conn: Connection, caller: CallInstance, title: str, project_id: s
     if saved := opened(conn, caller, text, key):
         return saved
     sid = create_partner_topic(conn, agent_id=visible_bot_session_agent_id(conn, caller.session_id), title=title,
-                               project_id=project_id, opened_from=None, title_source='agent')
+                               project_id=project_id, opened_from=None, title_source='agent',
+                               opened_line_emitted=True)
     # Its main chat says so in one quiet line. Which topic it is stands in the reference alone, which only who may
     # read the topic is given: not everybody who reads that chat may.
     line = messages_service.append(
         conn, scope_id=None, session_id=caller.session_id, platform='avibe', author='system', message_type='notify',
         text=t('partnerTopic.opened', language), content={'references': [{'kind': 'session', 'session_id': sid}]},
-        read_on_insert=True, metadata={'event': messages_service.TOPIC_OPENED_EVENT})
+        read_on_insert=True, metadata={'event': messages_service.TOPIC_OPENED_EVENT, 'actor_kind': 'partner'})
+    line['_announce_created'] = True
     conn.info[SPOKEN].append(line)
     return speak(conn, caller, sid, None, text, key, **words)
 
@@ -470,6 +478,8 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
             raise RoomRefused('room_not_found', address=address)
     parent, answers = _reference(conn, sid, number)
     parsed = _read(text, prepared, quick_replies=quick_replies)
+    if todo and 'buttons' in todo:
+        parsed = replace(parsed, buttons=[QuickReplyButton(text=each) for each in todo['buttons']])
     if not main and parsed.secret_requests:
         raise RoomRefused('room_secret_request', address=address, handle=handle)
     row = (_keep(conn, sid, agent, text, turn, name, there[1]) if app else

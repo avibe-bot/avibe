@@ -84,6 +84,7 @@ logger = logging.getLogger(__name__)
 
 SKILL_TAG_PREFIX = "skill:"
 VAULT_SETTINGS_META_KEY = "vault_settings"
+PASSKEY_SETTINGS_KEY = "vault.settings.v1"
 WAL_CLEANUP_OWED_META_KEY = "vault.wal_cleanup_owed.v1"
 WAL_CLEANUP_GENERATION_META_KEY = "vault.wal_cleanup_generation.v1"
 PROTECTED_VAULT_ESTABLISHMENT_LOCK_META_KEY = "vault_protected_establishment_lock"
@@ -684,6 +685,11 @@ def save_vault_settings(conn: Connection, payload: dict[str, Any], *, user_conte
         context = resolve_resource_access_context(user_context)
         if not context.can_manage_instance:
             raise VaultSecretAccessError("Vault settings access is not permitted.")
+    if "single_key_notice_dismissed" in payload:
+        require_instance_owner_access(user_context=user_context)
+        if not isinstance(payload["single_key_notice_dismissed"], bool):
+            raise VaultServiceError("invalid single_key_notice_dismissed")
+        _reserve_vault_setup(conn)
     current = get_vault_settings(conn)
     updates: dict[str, Any] = {}
     if "unlock_window_seconds" in payload:
@@ -692,6 +698,11 @@ def save_vault_settings(conn: Connection, payload: dict[str, Any], *, user_conte
         updates["strict_approvals"] = _normalize_strict_approvals(payload["strict_approvals"])
     if "last_grant_ttl" in payload:
         updates["last_grant_ttl"] = _normalize_last_grant_ttl(payload["last_grant_ttl"])
+    if "single_key_notice_dismissed" in payload:
+        value = {**_passkey_settings(conn), "single_key_notice_dismissed": payload["single_key_notice_dismissed"]}
+        _save_rotation_meta(conn, PASSKEY_SETTINGS_KEY, value)
+        if not updates:
+            return current
     next_settings = {**current, **updates}
     value_json = json.dumps(_stored_vault_settings(next_settings), sort_keys=True)
     now = _now()
@@ -4136,8 +4147,9 @@ def _establish_vault_setup(
         raise ProtectedAuthzSetupRequiredError("shared Vault setup requires a Passkey registration")
     credential = registration.get("credential")
     try:
+        vault_setup.validate_copies(base["copies"])
         credential_id = vault_webauthn.b64decode(credential["rawId"]) if isinstance(credential, dict) else b""
-        if not credential_id or credential_id not in vault_setup.credential_ids(base):
+        if len(base["copies"]) != 1 or not credential_id or credential_id not in vault_setup.credential_ids(base):
             raise InvalidProtectedAuthzError("Passkey wrap copy does not match the registration credential")
         registration_sha256 = vault_setup.registration_digest(registration)
     except (ValueError, TypeError, KeyError) as exc:
@@ -4157,7 +4169,10 @@ def complete_vault_setup(
     require_instance_owner_access(user_context=user_context)
     _reserve_vault_setup(conn)
     with conn.begin_nested():
+        new_setup = _vault_setup_row(conn) is None
         stored = _establish_vault_setup(conn, payload["wrap_meta"], payload["authz_factor_registration"], rp_id=rp_id, origin=origin)
+        if new_setup:
+            _save_rotation_meta(conn, PASSKEY_SETTINGS_KEY, {**_passkey_settings(conn), "single_key_notice_dismissed": True})
         return {"ok": True, "exists": True, "wrap_meta": stored["wrap_meta"]}
 
 
@@ -4214,26 +4229,75 @@ def _reserve_upgrade_target(conn: Connection, name: str) -> None:
         raise StandardUpgradeError("passkey_change_in_flight", "passkey_change_in_flight")
 
 
-def _rotation_root(conn: Connection, rp_id: str, count: int) -> _StandardUpgradeRootState:
+def _paired_setup(conn: Connection) -> dict | None:
+    """Only a durable custody map can identify a discarded slot whose label is gone."""
+    row = _vault_setup_row(conn)
+    stored = _loads(row.value_json) if row else None
+    if not isinstance(stored, dict) or "custody_factor_ids" not in stored:
+        return None
+    ids = stored["custody_factor_ids"]
+    if (type(stored.get("v")) is not int or stored["v"] != 1 or stored.get("source") != "setup"
+            or not isinstance(ids, list) or len(ids) != 2 or not all(isinstance(i, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", i) for i in ids)
+            or ids[0] == ids[1] or stored.get("factor_id") not in ids or not isinstance(stored.get("wrap_meta"), str)
+            or not isinstance(stored.get("registration_sha256"), str) or not stored["registration_sha256"]):
+        raise ValueError("invalid paired setup")
+    return stored
+
+
+def _paired_rotation_root(conn: Connection, setup: dict, rp_id: str, count: int, target: str | None) -> _StandardUpgradeRootState:
+    ids = setup["custody_factor_ids"]
+    raw = setup["wrap_meta"]
+    base = _parse_json_no_duplicate_keys(raw)
+    if not isinstance(base, dict) or vault_setup.RECORD_FIELDS.intersection(base):
+        raise ValueError("invalid paired base")
+    active = {row["id"]: row for row in _usable_webauthn_factor_rows(conn, rp_id=rp_id)}
+    if not all(fid in active for fid in ids):
+        raise ValueError("missing custody factor")
+    factors = [{"factorId": fid, "credentialId": active[fid]["credential_id"]} for fid in ids]
+    # Status can offer a change if either direction works. A named target must
+    # never authorize its own removal. The entire old base still binds Tap 1.
+    for index, fid in enumerate(ids):
+        if fid == target:
+            continue
+        try:
+            surviving = rotation.surviving_base(base, index)
+            rotation.validate_base(surviving, rp_id)
+            if surviving["copies"][0]["credential_id"] != active[fid]["credential_id"]:
+                continue
+            vault_webauthn.validate_stored_public_key(active[fid]["public_key"], active[fid]["alg"])
+            unanimous = _collect_unanimous_protected_root(conn, rp_id=rp_id, survivor_index=index)
+            if count and (not unanimous or unanimous[1] != vault_policy.canonical_json(surviving)):
+                continue
+        except (ValueError, TypeError, StandardUpgradeError):
+            continue
+        return _StandardUpgradeRootState(raw, factors, False, vault_policy.canonical_json(base), vault_policy.identity_hash(base))
+    raise ValueError("no usable surviving copy")
+
+
+def _rotation_root(conn: Connection, rp_id: str, count: int, target: str | None = None) -> _StandardUpgradeRootState:
     from vibe import vault_sandbox_release
 
     if not vault_sandbox_release.supports_passkey_change():
         raise VaultPasskeyChangeError("sandbox_unsupported")
     if _conversion_in_flight(conn, _standard_upgrade_now_iso()):
         raise VaultPasskeyChangeError("conversion_in_flight")
-    if not count:
-        raise VaultPasskeyChangeError("no_protected_items")
     try:
+        paired = _paired_setup(conn)
+        if paired:
+            return _paired_rotation_root(conn, paired, rp_id, count, target)
         root = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id)
-        rotation.validate_base(json.loads(root.canonical_base_json), rp_id)
-        if len(root.factors) != 1 or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", root.factors[0]["factorId"]):
+        base = json.loads(root.canonical_base_json)
+        rotation.validate_base(base, rp_id)
+        if len(root.factors) != len(base["copies"]) or any(
+            not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", f["factorId"]) for f in root.factors
+        ):
             raise VaultPasskeyChangeError("factor_unavailable")
         if not root.requires_root_attestation:
             # The conversion resolver checks unanimity only for unproven roots.
             stored = _read_vault_setup(conn)
             unanimous = _collect_unanimous_protected_root(conn, rp_id=rp_id)
-            if (not unanimous or unanimous[1] != root.canonical_base_json
-                    or stored["factor_id"] != root.factors[0]["factorId"]):
+            if ((count and (not unanimous or unanimous[1] != root.canonical_base_json))
+                    or stored["factor_id"] not in {f["factorId"] for f in root.factors}):
                 raise VaultPasskeyChangeError("factor_unavailable")
         return root
     except StandardUpgradeError as exc:
@@ -4244,57 +4308,181 @@ def _rotation_root(conn: Connection, rp_id: str, count: int) -> _StandardUpgrade
         raise VaultPasskeyChangeError("factor_unavailable") from exc
 
 
+def _passkey_settings(conn: Connection) -> dict:
+    value = _loads(conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == PASSKEY_SETTINGS_KEY)))
+    return value if isinstance(value, dict) else {}
+
+
+def _verified_surface(value: Any) -> bool:
+    fields = {"device_class": _PASSKEY_DIAGNOSTIC_DEVICE_CLASSES, "source_surface": _PASSKEY_DIAGNOSTIC_SOURCE_SURFACES,
+              "browser_family": _PASSKEY_DIAGNOSTIC_BROWSER_FAMILIES}
+    return (isinstance(value, dict) and value.keys() == fields.keys()
+            and all(isinstance(value[k], str) and value[k] in choices for k, choices in fields.items()))
+
+
+def _verified_surfaces(row) -> list[dict]:
+    saved = _loads(row["verified_surfaces_json"])
+    return [s for s in saved[-32:] if _verified_surface(s)] if isinstance(saved, list) else []
+
+
+def _passkey_summary(row) -> dict:
+    surfaces = _verified_surfaces(row)
+    provider = row["provider_id"] if row["aaguid"] else None
+    return {
+        "id": row["id"], "created_at": row["created_at"], "last_verified_at": row["last_verified_at"],
+        "provider_id": provider, "independence": "unverified" if provider in (None, "unknown") else "verified",
+        "status": row["status"] or "active", "is_legacy": row["aaguid"] is None,
+        "verified_browser_count": len({s["browser_family"] for s in surfaces}),
+        "verified_device_count": len({s["device_class"] for s in surfaces}),
+    }
+
+
+def _rollback_pending(conn: Connection) -> bool:
+    return conn.scalar(select(state_meta.c.key).where(state_meta.c.key == rotation.REVOKE_ROLLBACK)) is not None
+
+
+def _clear_revoke_rollback(conn: Connection) -> bool:
+    deleted = conn.execute(state_meta.delete().where(state_meta.c.key == rotation.REVOKE_ROLLBACK))
+    if deleted.rowcount:
+        audit(conn, "vault-passkey-revoke-rollback-cleared", delivery={})
+    return bool(deleted.rowcount)
+
+
+def _verify_revoke_open(conn: Connection, payload: dict) -> None:
+    raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == rotation.REVOKE_ROLLBACK))
+    if raw is None:
+        return  # Another tab already confirmed the opened root.
+    try:
+        backup = json.loads(raw)
+        setup = _read_vault_setup(conn)
+        if not setup or not isinstance(backup, dict):
+            raise ValueError("unavailable root")
+        active = vault_policy.identity_hash(vault_setup.base_wrap_meta(setup["wrap_meta"]))
+        commitment = hashlib.sha256(bytes.fromhex(payload["rollback_clear_proof"])).hexdigest()
+        if (payload["factor_id"] != backup["surviving_factor_id"] or setup.get("factor_id") != payload["factor_id"]
+                or active != backup["new_root_sha256"] or active != payload.get("root_sha256", active)
+                or not hmac.compare_digest(commitment, backup["clear_token_sha256"])):
+            raise ValueError("invalid rollback proof")
+    except (KeyError, ValueError, TypeError, SigningPolicyError) as exc:
+        raise VaultPasskeyChangeError("proof_mismatch", 403) from exc
+    _clear_revoke_rollback(conn)
+
+
+def _prune_revoke_headers(conn: Connection, secret_id: str, fields: list[str] | None = None) -> None:
+    raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == rotation.REVOKE_ROLLBACK))
+    if raw is None:
+        return
+    backup = json.loads(raw)
+    headers = backup["old_dek_headers"]
+    prefix = secret_id + ":"
+    keys = [prefix + field for field in fields] if fields is not None else [k for k in headers if k.startswith(prefix)]
+    previous = len(headers)
+    for key in keys:
+        headers.pop(key, None)
+    if len(headers) != previous:
+        _save_rotation_meta(conn, rotation.REVOKE_ROLLBACK, backup)
+
+
+def record_passkey_status(conn: Connection, action: str, payload: Any, *, user_context: Any = None) -> dict:
+    require_instance_owner_access(user_context=user_context)
+    if not isinstance(payload, dict) or not isinstance(payload.get("factor_id"), str) or not payload["factor_id"]:
+        raise VaultPasskeyChangeError("invalid_request", 400)
+    surface = {k: v for k, v in payload.items() if k not in ("factor_id", "probe_fp", "root_sha256", "rollback_clear_proof")}
+    if action == "verified":
+        if not _verified_surface(surface) or any(
+            k in payload and (not isinstance(payload[k], str) or not rotation.TAG.fullmatch(payload[k]))
+            for k in ("probe_fp", "root_sha256", "rollback_clear_proof")
+        ):
+            raise VaultPasskeyChangeError("invalid_request", 400)
+    elif action != "drifted" or set(payload) != {"factor_id"}:
+        raise VaultPasskeyChangeError("invalid_request", 400)
+    _reserve_vault_setup(conn)
+    c = vault_auth_factors.c
+    factor = conn.execute(select(vault_auth_factors).where(
+        c.id == payload["factor_id"], c.kind == "webauthn", c.disabled_at.is_(None),
+    )).mappings().first()
+    if not factor:
+        if "rollback_clear_proof" in payload and _rollback_pending(conn):
+            raise VaultPasskeyChangeError("proof_mismatch", 403)
+        raise VaultPasskeyChangeError("factor_unavailable", 404)
+    now = _now()
+    changes = {"updated_at": now, "status": "drifted"}
+    if action == "verified":
+        surfaces = [s for s in _verified_surfaces(factor) if s != surface] + [surface]
+        changes.update(status="active", last_verified_at=now, verified_surfaces_json=json.dumps(surfaces[-32:]))
+        if "probe_fp" in payload:
+            changes["probe_fp"] = payload["probe_fp"]
+        if "rollback_clear_proof" in payload:
+            _verify_revoke_open(conn, payload)
+    conn.execute(vault_auth_factors.update().where(c.id == factor["id"]).values(**changes))
+    return {"ok": True, "key": _passkey_summary({**factor, **changes})}
+
+
 def get_vault_passkey_status(
     conn: Connection, *, user_context: Any = None, owner_session_ok: bool | None = None,
 ) -> dict[str, Any]:
-    if owner_session_ok is not None:
-        is_owner = bool(owner_session_ok)
-    else:
-        is_owner = user_context is None or bool(getattr(user_context, "is_instance_owner", False))
-    purge_expired_passkey_change(conn)
+    context = resolve_resource_access_context(user_context)
+    if not context.can_manage_instance:
+        raise VaultSecretAccessError("Vault settings access is not permitted.")
+    is_owner = context.is_instance_owner and (owner_session_ok is None or owner_session_ok is True)
+    if is_owner:
+        purge_expired_passkey_change(conn)
     # Pin one read snapshot even on SQLite connections where SELECT alone doesn't begin a transaction.
     with conn.begin_nested():
-        staged = _read_rotation(conn)
         protected_count = _protected_item_count(conn)
-        change_reason = None
+        setup = _vault_setup_row(conn)
+        configured = setup is not None or protected_count > 0 or _has_any_webauthn_factor(conn)
+        factors = _usable_webauthn_factor_rows(conn, rp_id="sandbox.avibe.bot")
+        active_count = len(factors)
+        # An older registration-only factor does not necessarily have a VMK copy.
+        legacy = configured
+        try:
+            paired = _paired_setup(conn)
+            stored = paired or (_parse_vault_setup(setup.value_json) if setup else None)
+            if stored:
+                legacy = stored.get("source") != "setup"
+            raw = stored["wrap_meta"] if stored else _legacy_protected_vmk_wrap_meta(conn)
+            if paired:
+                ids = paired["custody_factor_ids"]
+                factors = sorted((f for f in factors if f["id"] in ids), key=lambda f: ids.index(f["id"]))
+            elif raw:
+                copies = vault_setup.base_wrap_meta(raw)["copies"]
+                ids = [item.get("credential_id") for item in copies]
+                factors = sorted((f for f in factors if f["credential_id"] in ids), key=lambda f: ids.index(f["credential_id"]))
+            else:
+                factors = []
+        except (SigningPolicyError, ValueError, TypeError):
+            factors = []
+        status = {"configured": configured, "protected_count": protected_count, "key_count": len(factors),
+                  "is_owner": is_owner, "can_change": False, "can_add": False, "can_reset": False}
         if not is_owner:
-            change_reason = "not_owner"
-        else:
+            return status
+        staged = _read_rotation(conn)
+        pending = _rollback_pending(conn)
+        change_reason = "revoke_rollback_pending" if pending else None
+        if not pending:
             try:
                 _rotation_root(conn, "sandbox.avibe.bot", protected_count)
             except VaultPasskeyChangeError as exc:
-                change_reason = exc.reason
-        setup = _vault_setup_row(conn)
-        configured = setup is not None or protected_count > 0 or _has_any_webauthn_factor(conn)
+                change_reason = exc.reason if configured else "no_protected_items"
+        add_reason = change_reason or ("max_keys" if len(factors) == 2 else None)
         reason = None
         if configured:
-            if not is_owner:
-                reason = "not_owner"
-            elif protected_count:
+            if protected_count:
                 reason = "protected_items_exist"
             elif staged:
                 reason = "passkey_change_in_flight"
             elif _conversion_in_flight(conn, _standard_upgrade_now_iso()):
                 reason = "conversion_in_flight"
-
-    legacy = configured
-    if setup is not None:
-        try:
-            legacy = _parse_vault_setup(setup.value_json).get("source") != "setup"
-        except SigningPolicyError:
-            # Unusable metadata is still an enrollment artifact, never a fresh vault.
-            legacy = True
-    return {
-        "configured": configured,
-        "protected_count": protected_count,
-        "can_reset": configured and reason is None,
-        "reset_blocked_reason": reason,
-        "can_change": change_reason is None,
-        "change_blocked_reason": change_reason,
-        "staged_change_state": staged["state"] if staged else None,
-        "is_owner": is_owner,
-        "legacy": legacy,
-    }
+        return {
+            **status, "keys": [_passkey_summary(f) for f in factors], "max_keys": 2,
+            "extra_authz_factor_count": active_count - len(factors), "revoke_rollback_pending": pending,
+            "can_add": add_reason is None, "add_blocked_reason": add_reason,
+            "single_key_notice_dismissed": configured and _passkey_settings(conn).get("single_key_notice_dismissed") is True,
+            "can_reset": configured and reason is None, "reset_blocked_reason": reason,
+            "can_change": change_reason is None, "change_blocked_reason": change_reason,
+            "staged_change_state": staged["state"] if staged else None, "legacy": legacy,
+        }
 
 
 def reset_vault_passkey(conn: Connection, *, user_context: Any = None) -> dict[str, Any]:
@@ -4318,6 +4506,7 @@ def reset_vault_passkey(conn: Connection, *, user_context: Any = None) -> dict[s
         if _vault_setup_row(conn) is None and not _has_any_webauthn_factor(conn):
             raise VaultPasskeyResetError("not_configured", "No passkey is set up for this vault.")
 
+        cleared_rollback = _clear_revoke_rollback(conn)
         setup = conn.execute(state_meta.delete().where(state_meta.c.key == vault_setup.META_KEY))
         factors = conn.execute(vault_auth_factors.delete().where(vault_auth_factors.c.kind == "webauthn"))
         challenges = conn.execute(
@@ -4328,7 +4517,7 @@ def reset_vault_passkey(conn: Connection, *, user_context: Any = None) -> dict[s
             "had_setup_row": setup.rowcount > 0,
             "removed_factor_count": factors.rowcount,
             "cleared_open_challenge_count": challenges.rowcount,
-            "cleared_user_handle": handle.rowcount > 0,
+            "cleared_user_handle": handle.rowcount > 0, "cleared_revoke_rollback": cleared_rollback,
         })
         return {
             "ok": True, "reset": True,
@@ -4437,7 +4626,9 @@ def _webauthn_user_name(user_handle: bytes) -> str:
     return f"{WEBAUTHN_USER_NAME_PREFIX}-{tag}"
 
 
-def _webauthn_assertion_user_handle_aliases(conn: Connection, payload: dict[str, Any]) -> tuple[bytes, ...]:
+def _webauthn_assertion_user_handle_aliases(conn: Connection, payload: dict[str, Any], factor) -> tuple[bytes, ...]:
+    if factor["user_handle"] is not None:
+        return (_parse_persisted_webauthn_user_handle(json.dumps(factor["user_handle"])),)
     # Released sandbox clients serialized AuthenticatorAssertionResponse.userHandle with
     # bytesToBase64; pre-3.2.6 registration options therefore used these legacy bytes.
     aliases = [vault_webauthn.LEGACY_WEBAUTHN_USER_HANDLE]
@@ -4590,7 +4781,7 @@ def _verify_webauthn_operation_authz(
     if factor.get("rp_id") != challenge.get("rp_id"):
         raise InvalidProtectedAuthzError("protected operation authorization factor RP mismatch")
     assertion = payload.get("assertion")
-    expected_user_handles = _webauthn_assertion_user_handle_aliases(conn, payload)
+    expected_user_handles = _webauthn_assertion_user_handle_aliases(conn, payload, factor)
     try:
         result = vault_webauthn.verify_assertion(
             assertion if isinstance(assertion, dict) else {},
@@ -5119,6 +5310,7 @@ def _collect_unanimous_protected_root(
     conn: Connection,
     *,
     rp_id: str,
+    survivor_index: int | None = None,
 ) -> tuple[str, str, dict[str, Any]] | None:
     """Return the single unanimous Protected root across all Protected records, or None if none exist.
 
@@ -5170,8 +5362,11 @@ def _collect_unanimous_protected_root(
                     status=409,
                 )
             try:
-                base = vault_setup.base_wrap_meta(raw_meta)
-                vault_protected_hd.root_meta(raw_meta)
+                if survivor_index is None:
+                    base = vault_setup.base_wrap_meta(raw_meta)
+                    vault_protected_hd.root_meta(raw_meta)
+                else:
+                    base = rotation.surviving_base(_parse_json_no_duplicate_keys(raw_meta), survivor_index)
                 if base.get("rp_id", rp_id) != rp_id:
                     raise vault_setup.SetupMetadataError("shared root RP does not match active RP")
                 canonical = vault_policy.canonical_json(base)
@@ -7546,19 +7741,23 @@ def _rotation_context(conn: Connection, state: dict, count: int, load_binding_ke
     purpose = rotation.VERIFY if verify else rotation.AUTHORIZE
     now = datetime.now(timezone.utc)
     expires = (now + timedelta(minutes=5)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-    challenge_id = _id("vop")
+    challenge_id = _id("vop" if state["legacy_wire"] else "vfy")
     context = {
         "v": 1, "purpose": purpose, "rotationId": state["rotation_id"], "challengeId": challenge_id,
         "nonce": secrets.token_urlsafe(32), "expiresAt": expires, "protectedCount": count,
         "rpId": state["rp_id"], "origin": state["origin"], "vaultHost": state["vault_host"],
         "oldRootSha256": state["old_root_sha256"],
     }
+    if not state["legacy_wire"]:
+        context["mode"] = state["mode"]
+        if verify and state["mode"] == "replace":
+            context["rewrappedDigest"] = state["rewrapped_digest"]
     if verify:
         factor = state["new_factor"]
         context.update(serverNonce=state["server_nonce"], newRootSha256=state["new_root_sha256"],
                        factor={"factorId": factor["id"], "credentialId": factor["credential_id"]})
     else:
-        context["factors"] = state["factors"]
+        context["factors"] = [state["authorizer"]]
     digest = rotation.challenge_hash(context)
     if state["had_root_meta"]:
         context["daemonSignature"] = rotation.sign_context(context, load_binding_key(conn))
@@ -7580,35 +7779,75 @@ def _rotation_challenge(conn: Connection, state: dict, operation: str, challenge
     return challenge
 
 
+def _rotation_headers(conn: Connection) -> list[dict]:
+    c = vault_secrets.c
+    headers = []
+    for row in conn.execute(select(c.id, c.name, c.kind, c.public_meta, c.fields, c.updated_at, c.wrap_meta).where(
+        c.protection == "protected",
+    )).mappings():
+        extras = _extra_field_rows(dict(row), strict=True)
+        for field, raw in [(None, row["wrap_meta"]), *((f["name"], f["wrap_meta"]) for f in extras)]:
+            meta = _parse_json_no_duplicate_keys(raw)
+            if not all(isinstance(meta.get(k), str) for k in ("dek_nonce", "wrapped_dek")):
+                raise VaultPasskeyChangeError("invalid_record")
+            headers.append({"record_key": f"{row['id']}:{field or ''}", "name": row["name"], "field": field,
+                            "dek_nonce": meta["dek_nonce"], "wrapped_dek": meta["wrapped_dek"],
+                            "record_meta": meta.get("record_meta")})
+    return sorted(headers, key=lambda h: h["record_key"])
+
+
+def _rotation_rewraps(conn: Connection, state: dict, payload: dict) -> list[dict]:
+    if state["mode"] != "replace" or state["legacy_wire"]:
+        if "rewrapped_records" in payload:
+            raise VaultPasskeyChangeError("invalid_request", 400)
+        return []
+    headers = _rotation_headers(conn)
+    if rotation.records_digest(headers) != state["headers_digest"]:
+        raise VaultPasskeyChangeError("state_changed")
+    try:
+        return rotation.checked_rewraps(headers, payload.get("rewrapped_records"))
+    except (ValueError, TypeError) as exc:
+        raise VaultPasskeyChangeError("invalid_rewrapped_records") from exc
+
+
 def _authorize_rotation(conn: Connection, state: dict, payload: dict, base: dict) -> dict:
     # Challenge consumption is the only Tap 1 write outside the slot. Keep the
     # existing enrollment byte-identical until the final cutover.
-    descriptor, = state["factors"]
+    descriptor = state["authorizer"]
     factor = conn.execute(select(vault_auth_factors).where(
         vault_auth_factors.c.id == descriptor["factorId"], vault_auth_factors.c.disabled_at.is_(None),
     )).mappings().one()
-    _verify_rotation_assertion(conn, state, payload, rotation.AUTHORIZE, factor,
-                               _webauthn_assertion_user_handle_aliases(conn, payload))
-    handle = rotation.fresh_handle(base.get("vault_user_handle"), _read_persisted_webauthn_user_handle(conn))
+    state["authorizing_count"] = _verify_rotation_assertion(
+        conn, state, payload, rotation.AUTHORIZE, factor, _webauthn_assertion_user_handle_aliases(conn, payload, factor),
+    )
+    current = _read_persisted_webauthn_user_handle(conn)
+    state["authorizing_handle"] = factor["user_handle"] or (vault_webauthn.b64encode(current) if current else None)
+    active = _usable_webauthn_factor_rows(conn, rp_id=state["rp_id"])
+    handle = rotation.fresh_handle(base.get("vault_user_handle"), current, [f["user_handle"] for f in active if f["user_handle"]])
     options = _registration_options(
         conn, operation=rotation.REGISTER, webauthn_user_handle=handle, rp_id=state["rp_id"], origin=state["origin"],
         expires_at=state["expires_at"], requires_existing_factor=False,
     )
-    # Omit excludeCredentials on replacement: the user typically changes keys on a device
-    # whose keychain still holds the old passkey (which WebAuthn rejects with InvalidStateError
-    # when excluded). The fresh 32-byte user.id keeps the old passkey intact, and _stage_rotation
-    # still rejects any reused old credential_id.
+    result = {}
+    if not state["legacy_wire"]:
+        # Excluding the outgoing credential would prevent a fresh key in its store.
+        # Stage still checks the registered id against every previous credential.
+        if descriptor["factorId"] != state["target_factor_id"]:
+            options["webauthn"]["excludeCredentials"] = [{"type": "public-key", "id": descriptor["credentialId"]}]
+        if state["mode"] == "replace":
+            result["records"] = _rotation_headers(conn)
+            state["headers_digest"] = rotation.records_digest(result["records"])
     state.update(state="authorized", server_nonce=secrets.token_urlsafe(32),
                  new_user_handle=options["webauthn"]["user"]["id"], registration_challenge_id=options["challenge_id"])
     _save_rotation_meta(conn, rotation.META_KEY, state)
-    return {"server_nonce": state["server_nonce"], "vault_user_handle": state["new_user_handle"],
+    return {**result, "server_nonce": state["server_nonce"], "vault_user_handle": state["new_user_handle"],
             "authz_registration_options": options}
 
 
-def _stage_rotation(conn: Connection, state: dict, payload: dict, count: int, load_binding_key) -> dict:
+def _stage_rotation(conn: Connection, state: dict, payload: dict, count: int, old: dict, load_binding_key) -> dict:
     raw = payload["new_wrap_meta"]
     try:
-        base = rotation.replacement_base(raw, _parse_json_no_duplicate_keys(raw), state)
+        base = rotation.replacement_base(raw, _parse_json_no_duplicate_keys(raw), state, old)
     except (ValueError, TypeError, RecursionError) as exc:
         raise VaultPasskeyChangeError("root_mismatch") from exc
     registration = payload["registration"]
@@ -7622,45 +7861,66 @@ def _stage_rotation(conn: Connection, state: dict, payload: dict, count: int, lo
     verified = vault_webauthn.verify_registration(
         credential, expected_challenge_hash=challenge["challenge_hash"], expected_origin=state["origin"], rp_id=state["rp_id"],
     )
-    if (verified.credential_id != base["copies"][0]["credential_id"]
+    if (verified.credential_id not in {c["credential_id"] for c in base["copies"]}
             or verified.credential_id in state["old_credentials"]):
         raise VaultPasskeyChangeError("root_mismatch")
     vault_webauthn.validate_stored_public_key(verified.public_key, verified.alg)
     transports = credential["response"].get("transports", [])
     if not isinstance(transports, list) or not all(isinstance(t, str) for t in transports):
         raise VaultPasskeyChangeError("invalid_request", 400)
+    provider = vault_webauthn.passkey_provider(verified, transports)
+    if len(base["copies"]) == 2:
+        try:
+            vault_webauthn.assert_independent_passkey_provider(
+                state["surviving_provider_id"], provider,
+                confirm_legacy_not_apple=payload.get("confirm_legacy_not_apple", False),
+            )
+        except ValueError as exc:
+            raise VaultPasskeyChangeError(str(exc)) from exc
+    rewraps = _rotation_rewraps(conn, state, payload)
+    if not state["legacy_wire"] and state["mode"] == "replace":
+        state.update(rewrapped_records=rewraps, rewrapped_digest=rotation.records_digest(rewraps))
     factor = {
         "id": _id("vaf"), "kind": "webauthn", "rp_id": state["rp_id"], "credential_id": verified.credential_id,
         "public_key": verified.public_key, "alg": verified.alg, "sign_count": verified.sign_count,
+        "aaguid": verified.aaguid, "provider_id": provider, "user_handle": state["new_user_handle"],
+        "status": "active", "verified_surfaces_json": "[]", "probe_salt": vault_webauthn.b64encode(secrets.token_bytes(32)),
         "transports": json.dumps(transports) if transports else None,
     }
     _consume_challenge(conn, registration["challenge_id"], factor_id=factor["id"])
     c = vault_secrets.c
-    sample = dict(conn.execute(select(c.name, c.ciphertext, c.nonce, c.wrap_meta).where(
-        c.protection == "protected",
-    ).order_by(c.name).limit(1)).mappings().one())
-    if vault_policy.identity_hash(vault_setup.base_wrap_meta(sample["wrap_meta"])) != state["old_root_sha256"]:
-        raise VaultPasskeyChangeError("root_mismatch")
+    sample = None
+    if count:
+        sample = dict(conn.execute(select(c.id, c.name, c.ciphertext, c.nonce, c.wrap_meta).where(
+            c.protection == "protected",
+        ).order_by(c.name).limit(1)).mappings().one())
+        key = sample.pop("id") + ":"
+        # Add proves the unchanged VMK against the original one-copy record.
+        # Only renewal needs a sample carrying a staged DEK header.
+        if rewraps:
+            header = next(r for r in rewraps if r["record_key"] == key)
+            sample["wrap_meta"] = rotation.splice(sample["wrap_meta"], base, header)
     state.update(state="staged", new_factor=factor, registration_sha256=vault_setup.registration_digest(registration),
                  new_wrap_meta=raw, new_root_sha256=vault_policy.identity_hash(base), tag1=payload["tag1"])
     context = _rotation_context(conn, state, count, load_binding_key)
     return {"verify_context": context, "staged_new_wrap_meta": raw, "sample_record": sample}
 
 
-def _rotate_protected_rows(conn: Connection, state: dict) -> int:
+def _rotate_protected_rows(conn: Connection, state: dict, rewraps: list[dict]) -> int:
     new_base = json.loads(state["new_wrap_meta"])
+    by_key = {r["record_key"]: r for r in rewraps}
 
-    def splice(raw: str) -> str:
+    def splice(raw: str, key: str) -> str:
         meta = _parse_json_no_duplicate_keys(raw)
-        if vault_policy.identity_hash(vault_setup.base_wrap_meta(meta)) != state["old_root_sha256"]:
+        if "survivor_index" in state:
+            current = rotation.surviving_base(meta, state["survivor_index"])
+            expected = state["surviving_root_sha256"]
+        else:
+            current = vault_setup.base_wrap_meta(meta)
+            expected = state["old_root_sha256"]
+        if vault_policy.identity_hash(current) != expected:
             raise VaultPasskeyChangeError("root_mismatch")
-        # Batch reads compare serialized roots. Pack the replacement in its own
-        # order, including any scope keys absent from the legacy root, before scheme.
-        packed = dict(new_base)
-        packed.update((key, value) for key, value in meta.items() if key in vault_setup.RECORD_FIELDS)
-        result = json.dumps(packed, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-        vault_protected_hd.parse_wrap(result)  # A larger replacement must not strand a near-limit envelope.
-        return result
+        return rotation.splice(raw, new_base, by_key[key] if rewraps else None)
 
     c = vault_secrets.c
     updated = 0
@@ -7669,10 +7929,10 @@ def _rotate_protected_rows(conn: Connection, state: dict) -> int:
     )).mappings().all()
     for row in rows:
         extras = _extra_field_rows(dict(row), strict=True)
-        values = {"wrap_meta": splice(row["wrap_meta"]), "updated_at": _next_updated_at(row["updated_at"])}
+        values = {"wrap_meta": splice(row["wrap_meta"], row["id"] + ":"), "updated_at": _next_updated_at(row["updated_at"])}
         if extras:
             for field in extras:
-                field["wrap_meta"] = splice(field["wrap_meta"])
+                field["wrap_meta"] = splice(field["wrap_meta"], row["id"] + ":" + field["name"])
             values["fields"] = json.dumps(extras, ensure_ascii=False)
         conn.execute(vault_secrets.update().where(c.id == row["id"]).values(**values))
         updated += 1 + len(extras)
@@ -7711,33 +7971,112 @@ def _verify_rotation_assertion(
     return proof.sign_count
 
 
-def _commit_rotation(conn: Connection, state: dict, payload: dict, count: int) -> dict:
-    factor = state["new_factor"]
-    sign_count = _verify_rotation_assertion(
-        conn, state, payload, rotation.VERIFY, factor, (vault_webauthn.decode_user_handle(state["new_user_handle"]),),
-    )
-    # Only the two sandbox instances derive the VMK-bound HKDF/HMAC proofs.
-    if not hmac.compare_digest(state["tag1"], payload["tag2"]):
-        raise VaultPasskeyChangeError("proof_mismatch")
-    updated = _rotate_protected_rows(conn, state)
+def _save_revoke_rollback(conn: Connection, state: dict, old: dict, payload: dict) -> None:
+    # Only the retained copy and its freshly re-sealed metadata may accompany
+    # the old DEKs. Neither the discarded slot nor a record payload is copied.
+    new = json.loads(state["new_wrap_meta"])
+    try:
+        retained = rotation.rollback_base(state, old, new, payload)
+    except (TypeError, ValueError) as exc:
+        raise VaultPasskeyChangeError("invalid_request", 400) from exc
+    backup = {
+        "clear_token_sha256": payload["rollback_clear_commitment"],
+        "surviving_factor_id": state["authorizer"]["factorId"], "old_root_sha256": state["old_root_sha256"],
+        "new_root_sha256": vault_policy.identity_hash(new),
+        "old_surviving_copy": retained["copies"][0], "rp_id": state["rp_id"],
+        "old_dek_headers": {h["record_key"]: {k: h[k] for k in ("dek_nonce", "wrapped_dek")}
+                            for h in _rotation_headers(conn)},
+        "created_at": _now(),
+    }
+    if "root_meta" in retained:
+        if retained["root_meta"]["nonce"] in {h["dek_nonce"] for h in backup["old_dek_headers"].values()}:
+            raise VaultPasskeyChangeError("invalid_request", 400)
+        backup["old_root_meta"] = retained["root_meta"]
+    if "vault_user_handle" in old:
+        backup["vault_user_handle"] = old["vault_user_handle"]
+    if len(json.dumps(backup).encode()) > rotation.MAX_ROLLBACK_BYTES:
+        raise VaultPasskeyChangeError("rollback_too_large")
+    _save_rotation_meta(conn, rotation.REVOKE_ROLLBACK, backup)
+
+
+def _commit_rotation(conn: Connection, state: dict, payload: dict, count: int, old: dict, *, revoke: bool) -> dict:
+    if revoke:
+        if state["mode"] != "replace" or len(old["copies"]) != 2:
+            raise VaultPasskeyChangeError("state_changed")
+        raw = payload["new_wrap_meta"]
+        try:
+            rotation.replacement_base(raw, _parse_json_no_duplicate_keys(raw), state, old, revoke=True)
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise VaultPasskeyChangeError("root_mismatch") from exc
+        state["new_wrap_meta"] = raw
+    else:
+        factor = state["new_factor"]
+        factor["sign_count"] = _verify_rotation_assertion(
+            conn, state, payload, rotation.VERIFY, factor, (vault_webauthn.decode_user_handle(state["new_user_handle"]),),
+        )
+        # Only the two sandbox instances derive the VMK-bound HKDF/HMAC proofs.
+        if not hmac.compare_digest(state["tag1"], payload["tag2"]):
+            raise VaultPasskeyChangeError("proof_mismatch")
+    pending = payload if revoke else state
+    rewraps = _rotation_rewraps(conn, state, pending)
+    if not state["legacy_wire"] and state["mode"] == "replace":
+        if not hmac.compare_digest(rotation.records_digest(rewraps), pending["rewrapped_digest"]):
+            raise VaultPasskeyChangeError("proof_mismatch")
+    if revoke:
+        _save_revoke_rollback(conn, state, old, payload)
+    updated = _rotate_protected_rows(conn, state, rewraps)
     now = _now()
-    conn.execute(vault_auth_factors.delete().where(vault_auth_factors.c.kind == "webauthn"))
-    conn.execute(vault_auth_factors.insert().values(**{
-        **factor, "sign_count": sign_count, "created_at": now, "updated_at": now, "last_used_at": now,
-    }))
-    _save_rotation_meta(conn, vault_setup.META_KEY, {
-        "v": 1, "source": "setup", "wrap_meta": state["new_wrap_meta"], "factor_id": factor["id"],
-        "registration_sha256": state["registration_sha256"], "created_at": now,
-    })
-    _save_rotation_meta(conn, WEBAUTHN_USER_HANDLE_META_KEY, state["new_user_handle"])
+    target = state["target_factor_id"]
+    survivor = state["authorizer"]["factorId"]
+    prior = _paired_setup(conn) or _read_vault_setup(conn) or {}
+    registrations = dict(prior.get("registrations", {}))
+    if prior.get("registration_sha256"):
+        registrations[prior["factor_id"]] = prior["registration_sha256"]
+    if target:
+        # Replacement/revocation retires authorization-only credentials too.
+        # Delete rather than set status: older writers do not know that column.
+        c = vault_auth_factors.c
+        retire = vault_auth_factors.delete().where(c.kind == "webauthn")
+        if survivor != target:
+            retire = retire.where(c.id != survivor)
+        removed = conn.execute(retire)
+        if not removed.rowcount:
+            raise VaultPasskeyChangeError("state_changed")
+        registrations = {survivor: registrations[survivor]} if survivor != target and survivor in registrations else {}
+    if survivor != target:
+        c = vault_auth_factors.c
+        conn.execute(vault_auth_factors.update().where(c.id == survivor).values(
+            sign_count=func.max(c.sign_count, state["authorizing_count"]), last_used_at=now, updated_at=now,
+        ))
+    if not revoke:
+        conn.execute(vault_auth_factors.insert().values(**factor, created_at=now, updated_at=now,
+                                                         last_used_at=now, last_verified_at=now))
+        registrations[factor["id"]] = state["registration_sha256"]
+    primary = survivor if revoke else factor["id"]
+    setup = {"v": 1, "source": "setup", "wrap_meta": state["new_wrap_meta"], "factor_id": primary,
+             "registration_sha256": registrations.get(primary), "registrations": registrations, "created_at": now}
+    if not revoke and survivor != target:
+        # A damaged outgoing credential label must not hide the target or turn a
+        # registration-only factor into custody. Persist the verified slot order.
+        by_credential = {state["authorizer"]["credentialId"]: survivor, factor["credential_id"]: factor["id"]}
+        setup["custody_factor_ids"] = [by_credential[c["credential_id"]] for c in json.loads(state["new_wrap_meta"])["copies"]]
+    if not setup["registration_sha256"]:
+        # A legacy survivor has no registration digest. Preserve its actual Tap 1 evidence.
+        setup.update(source="legacy-attested", attested_challenge_id=state["challenge_id"], attested_from="legacy-record")
+    _save_rotation_meta(conn, vault_setup.META_KEY, setup)
+    if len(old["copies"]) == 1 and target:
+        _save_rotation_meta(conn, WEBAUTHN_USER_HANDLE_META_KEY, state["new_user_handle"])
+    elif revoke and state["authorizing_handle"]:
+        _save_rotation_meta(conn, WEBAUTHN_USER_HANDLE_META_KEY, state["authorizing_handle"])
     conn.execute(state_meta.delete().where(state_meta.c.key == rotation.META_KEY))
     conn.execute(vault_operation_challenges.delete().where(vault_operation_challenges.c.consumed_at.is_(None)))
-    expired = _expire_rotated_requests(conn)
-    audit(conn, "vault-passkey-rotated", delivery={
+    expired = _expire_rotated_requests(conn) if target else 0
+    event = "revoked" if revoke else "replaced" if target else "added"
+    audit(conn, "vault-passkey-rotated" if state["legacy_wire"] else f"vault-passkey-{event}", delivery={
         "protected_row_count": count, "updated_field_count": updated, "had_root_meta": state["had_root_meta"],
         "from_legacy": state["from_legacy"], "expired_request_count": expired,
     })
-    return {"changed": True, "wrap_meta": state["new_wrap_meta"], "passkey": get_vault_passkey_status(conn)}
+    return {"changed": True, "wrap_meta": state["new_wrap_meta"]}
 
 
 def change_vault_passkey(
@@ -7745,7 +8084,7 @@ def change_vault_passkey(
     load_binding_key, user_context: Any = None,
 ) -> dict:
     """Single-slot transitions. No setup or envelope writes until the verified cutover."""
-    require_instance_owner_access(user_context=user_context)
+    owner = require_instance_owner_access(user_context=user_context)
     _reserve_vault_setup(conn)
     purge_expired_passkey_change(conn)
     if not rotation.valid_payload(action, payload):
@@ -7758,28 +8097,67 @@ def change_vault_passkey(
             matched = state is not None and payload.get("rotation_id", state["rotation_id"]) == state["rotation_id"]
             if matched or not state:
                 _clear_rotation(conn)
-            return {"ok": True, "cancelled": matched, "passkey": get_vault_passkey_status(conn)}
+            status = get_vault_passkey_status(conn, user_context=owner, owner_session_ok=True)
+            return {"ok": True, "cancelled": matched, "passkey": status}
+        if _rollback_pending(conn):
+            raise VaultPasskeyChangeError("revoke_rollback_pending")
         count = _protected_item_count(conn)
-        root = _rotation_root(conn, rp_id, count)
+        target_id = payload.get("target_factor_id") if action == "begin" else (state or {}).get("target_factor_id")
+        root = _rotation_root(conn, rp_id, count, target_id)
         base = json.loads(root.canonical_base_json)
         old_credentials = sorted(conn.scalars(select(vault_auth_factors.c.credential_id).where(
             vault_auth_factors.c.kind == "webauthn",
         )))
         if action == "begin":
+            mode = payload.get("mode", "replace")
+            if not payload and not count:
+                raise VaultPasskeyChangeError("no_protected_items")
+            factors = {f["factorId"]: f for f in root.factors}
+            target = payload.get("target_factor_id")
+            if mode == "add":
+                if len(factors) != 1:
+                    raise VaultPasskeyChangeError("max_keys")
+            else:
+                if len(factors) == 1 and target is None:
+                    target = root.factors[0]["factorId"]
+                if target not in factors:
+                    raise VaultPasskeyChangeError("target_factor_required")
+            authorizer = next((f for fid, f in factors.items() if fid != target), root.factors[0])
+            authorizing_id = authorizer["factorId"]
+            provider = conn.scalar(select(vault_auth_factors.c.provider_id).where(vault_auth_factors.c.id == authorizing_id))
             _clear_rotation(conn)
+            paired = _paired_setup(conn)
             state = {
                 "state": "pending", "rotation_id": secrets.token_urlsafe(32), "rp_id": rp_id, "origin": origin,
-                "vault_host": vault_host, "old_root_sha256": root.root_sha256, "factors": root.factors,
+                "vault_host": vault_host, "old_root_sha256": root.root_sha256, "authorizer": authorizer,
+                # A predecessor compares factors with its sole root factor. Never let it
+                # commit an explicit staged change without also switching DEK headers.
+                "factors": [] if payload else root.factors,
+                "all_factors": root.factors, "mode": mode, "legacy_wire": not payload, "target_factor_id": target,
+                "surviving_provider_id": provider if authorizing_id != target else None,
                 "had_root_meta": "root_meta" in base, "old_credentials": old_credentials,
-                "from_legacy": (_read_vault_setup(conn) or {}).get("source") != "setup",
+                "from_legacy": (paired or _read_vault_setup(conn) or {}).get("source") != "setup",
             }
+            if len(base["copies"]) == 2:
+                index = (paired["custody_factor_ids"].index(authorizing_id) if paired else
+                         next(i for i, copy in enumerate(base["copies"]) if copy["credential_id"] == authorizer["credentialId"]))
+                state.update(survivor_index=index, surviving_root_sha256=vault_policy.identity_hash(rotation.surviving_base(base, index)))
             context = _rotation_context(conn, state, count, load_binding_key)
-            return {"ok": True, "rotation_id": state["rotation_id"], "context": context, "wrap_meta": root.canonical_base_json}
-        expected = {"authorize": "pending", "stage": "authorized", "commit": "staged"}
+            result = {"ok": True, "rotation_id": state["rotation_id"], "context": context, "wrap_meta": root.canonical_base_json}
+            if payload:
+                result["mode"] = mode
+                if mode == "add":
+                    result["existing_provider_id"] = provider
+                else:
+                    result.update(target_factor_id=target, authorizing_factor_id=authorizing_id,
+                                  surviving_provider_id=state["surviving_provider_id"])
+            return result
+        expected = {"authorize": "pending", "stage": "authorized", "commit": "staged", "revoke": "authorized"}
         if (not state or state["state"] != expected[action] or state["rotation_id"] != payload["rotation_id"]
                 or state["rp_id"] != rp_id or state["origin"] != origin or state["vault_host"] != vault_host
-                or state["old_root_sha256"] != root.root_sha256 or state["factors"] != root.factors
+                or state["old_root_sha256"] != root.root_sha256 or state.get("all_factors") != root.factors
                 or state["old_credentials"] != old_credentials or state["expires_at"] <= _standard_upgrade_now_iso()
+                or (state["legacy_wire"] and not count)
                 or (action == "authorize" and state["challenge_id"] != payload["challenge_id"])
                 or (action == "commit" and state["verify_challenge_id"] != payload["challenge_id"])):
             raise VaultPasskeyChangeError("state_changed")
@@ -7787,9 +8165,11 @@ def change_vault_passkey(
             if action == "authorize":
                 result = _authorize_rotation(conn, state, payload, base)
             elif action == "stage":
-                result = _stage_rotation(conn, state, payload, count, load_binding_key)
+                result = _stage_rotation(conn, state, payload, count, base, load_binding_key)
             else:
-                return {"ok": True, **_commit_rotation(conn, state, payload, count)}
+                result = _commit_rotation(conn, state, payload, count, base, revoke=action == "revoke")
+                status = get_vault_passkey_status(conn, user_context=owner, owner_session_ok=True)
+                return {"ok": True, **result, "passkey": status}
         except (InvalidProtectedAuthzError, vault_webauthn.WebAuthnVerificationError) as exc:
             raise VaultPasskeyChangeError("authz_invalid", 403) from exc
         except (TypeError, ValueError, RecursionError, FieldsCorruptError) as exc:
@@ -7830,6 +8210,9 @@ def register_webauthn_factor(
             "first WebAuthn factor must be registered through shared Vault setup; existing Vault data is unchanged"
         )
     else:
+        setup = _read_vault_setup(conn)
+        if setup and len(vault_setup.base_wrap_meta(setup["wrap_meta"])["copies"]) == 2:
+            raise InvalidProtectedAuthzError("Use a targeted change for a two-key Vault")
         _verify_webauthn_operation_authz(
             conn,
             payload.get("authz") if isinstance(payload.get("authz"), dict) else None,
@@ -7852,6 +8235,10 @@ def register_webauthn_factor(
     response = credential.get("response") if isinstance(credential.get("response"), dict) else {}
     transports = _string_list(response.get("transports"), field="transports") if "transports" in response else []
     label = _optional_string(payload.get("label"), field="label") if "label" in payload else None
+    current = _read_persisted_webauthn_user_handle(conn)
+    if current is None:
+        raise InvalidProtectedAuthzError("WebAuthn registration user handle is missing")
+    registration_handle = vault_webauthn.b64encode(current)
     factor_id = _id("vaf")
     now = _now()
     try:
@@ -7865,6 +8252,12 @@ def register_webauthn_factor(
                 public_key=registration.public_key,
                 alg=registration.alg,
                 sign_count=registration.sign_count,
+                user_handle=registration_handle,
+                last_verified_at=now,
+                aaguid=registration.aaguid,
+                provider_id=vault_webauthn.passkey_provider(registration, transports),
+                probe_salt=vault_webauthn.b64encode(secrets.token_bytes(32)),
+                status="active", verified_surfaces_json="[]",
                 transports=json.dumps(transports) if transports else None,
                 created_at=now,
                 updated_at=now,
@@ -9102,6 +9495,8 @@ def update_secret_fields(
             if current is not None and _default_field_name(dict(current)) != old_default:
                 raise RecordMismatchError(f"default field changed on {secret_name}")
             raise SecretConflictError(f"secret {secret_name!r} changed while fields were being updated")
+        if remove and row["protection"] == "protected":
+            _prune_revoke_headers(conn, row["id"], remove)
         if final_default != old_default:
             audit(conn, "metadata-updated", secret_name=secret_name, delivery={"fields": ["default_field"]})
         if field_types_changed:
@@ -9158,6 +9553,8 @@ def remove_secret_field(
     if result.rowcount != 1:
         raise SecretConflictError(f"secret {secret_name!r} changed while the field was being removed")
     _expire_envelope_change(conn, secret_name, cache=cache, release_scopes=release_scopes)
+    if row["protection"] == "protected":
+        _prune_revoke_headers(conn, row["id"], [field_name])
     audit(conn, "updated", secret_name=secret_name, delivery={"field": field_name, "op": "remove"})
     return _meta_payload(_require_row(conn, secret_name))
 
@@ -9223,6 +9620,8 @@ def _delete_secret_row(
         conn.exec_driver_sql("PRAGMA secure_delete=ON")
     try:
         conn.execute(vault_secrets.delete().where(vault_secrets.c.id == row["id"]))
+        if row.get("protection") == "protected":
+            _prune_revoke_headers(conn, row["id"])
         if _is_temporary(row):
             conn.execute(vault_temporary_lifetimes.delete().where(vault_temporary_lifetimes.c.secret_id == row["id"]))
         # Remove any orphaned staged Standard->Protected candidate under secure_delete=ON.

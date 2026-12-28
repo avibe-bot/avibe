@@ -364,6 +364,94 @@ describe('InboxPage third tab and bar permissions', () => {
     expect(document.querySelector('[data-todo-tab]')).toBeNull();
   });
 
+  it('shows waiting to-dos under Unread when caught up, keeps them anchored when new unread arrives, and resets on leaving the tab', () => {
+    writeInboxFilter('unread');
+    const store = new TodoStore();
+    store.seed({
+      todos: [
+        sampleTodo({ id: 't_wait:0', line: '等老板拍板', answered_at: null }),
+        sampleTodo({ id: 't_pale:0', line: '已回过的行', answered_at: new Date().toISOString() }),
+      ],
+      struckToday: [sampleStruck({ id: 't_struck:0', line: '今天划掉的' })],
+      todosStatus: 'loaded',
+      todosLoadedOnce: true,
+    });
+    const i18n = makeI18n('zh');
+    const unreadSession = {
+      session_id: 'ses_new',
+      scope_id: null,
+      project_id: null,
+      project_name: null,
+      title: '刚到的新消息',
+      last_activity_at: new Date().toISOString(),
+      last_message_author: 'agent',
+      preview_text: '新回复',
+      preview_at: new Date().toISOString(),
+      unread_count: 1,
+      unread: true,
+    };
+
+    const renderInbox = () => (
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter initialEntries={['/inbox']}>
+          <InstanceAuthorizationContext.Provider
+            value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+          >
+            <BotsContext.Provider value={botsState}>
+              <TodosContext.Provider value={contextFor(store, { canManageTodos: true })}>
+                <InboxPage onOpenSearch={() => {}} />
+              </TodosContext.Provider>
+            </BotsContext.Provider>
+          </InstanceAuthorizationContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>
+    );
+
+    // 1. Open on Unread with 0 unread -> shows "都看完了，还有这些在等你" + ONLY waiting row (no pale, no crossed).
+    inboxFeed.inboxSessions = [];
+    inboxFeed.unreadBySession = {};
+    inboxFeed.unreadSessions = 0;
+    inboxFeed.totalUnread = 0;
+    const { rerender } = render(renderInbox());
+
+    expect(screen.getByText('都看完了，还有这些在等你')).toBeTruthy();
+    expect(screen.getByText('等老板拍板')).toBeTruthy();
+    expect(screen.queryByText('已回过的行')).toBeNull();
+    expect(screen.queryByText('今天划掉的')).toBeNull();
+    // Unread tab count stays absent (never counts waiting todos).
+    expect(document.querySelector('[data-inbox-filter="unread"]')?.textContent?.trim()).toBe('未读');
+
+    // 2. While staying on Unread, a new unread message arrives -> unread card enters ABOVE, waiting to-dos stay BELOW.
+    inboxFeed.inboxSessions = [unreadSession] as never;
+    inboxFeed.unreadBySession = { ses_new: 1 };
+    inboxFeed.unreadSessions = 1;
+    inboxFeed.totalUnread = 1;
+    rerender(renderInbox());
+
+    expect(screen.getByText('刚到的新消息')).toBeTruthy();
+    expect(document.querySelector('[data-inbox-unread-waiting]')).toBeTruthy();
+    expect(screen.getByText('等老板拍板')).toBeTruthy();
+
+    // 3. Switch away to All and back to Unread while unread > 0 -> waiting to-dos block is gone.
+    fireEvent.click(document.querySelector('[data-inbox-filter="all"]')!);
+    fireEvent.click(document.querySelector('[data-inbox-filter="unread"]')!);
+    expect(document.querySelector('[data-inbox-unread-waiting]')).toBeNull();
+
+    // 4. Mark last unread read on the same page -> waiting to-dos connect in place.
+    inboxFeed.inboxSessions = [];
+    inboxFeed.unreadBySession = {};
+    inboxFeed.unreadSessions = 0;
+    inboxFeed.totalUnread = 0;
+    rerender(renderInbox());
+    expect(screen.getByText('都看完了，还有这些在等你')).toBeTruthy();
+    expect(screen.getByText('等老板拍板')).toBeTruthy();
+
+    // 5. While todos failed / not loaded -> only "都看完了。", never "还有这些".
+    act(() => store.seed({ todos: [], todosStatus: 'failed', todosLoadedOnce: false }));
+    expect(screen.getByText('都看完了。')).toBeTruthy();
+    expect(screen.queryByText('都看完了，还有这些在等你')).toBeNull();
+  });
+
   it('draws 待办 only in active partner chats for managers, while 收藏 is drawn everywhere', () => {
     const store = new TodoStore();
     store.seed({ todosStatus: 'loaded', todosLoadedOnce: true, keepsStatus: 'loaded', keepsLoadedOnce: true });

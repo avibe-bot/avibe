@@ -9,6 +9,9 @@ on:
       - 'config/atomic_io.py'
       - 'core/agent_core/tools/windows_files.py'
       - 'tests/test_config_snapshots.py'
+      - 'tests/test_atomic_io.py'
+      - 'tests/test_browser_channel_identity.py'
+      - 'tests/test_browser_publication_windows.py'
       - 'storage/device_cutover.py'
       - 'storage/mobile_store_file.py'
       - 'storage/device_evidence_*.py'
@@ -42,6 +45,13 @@ jobs:
           uv sync --python 3.11 --frozen --no-install-project --group dev
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .venv\Scripts\python.exe -m pytest -v tests/test_config_snapshots.py -k hot_config_revision
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .venv\Scripts\python.exe -m pytest -v tests/test_atomic_io.py -k required_directory_sync
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .venv\Scripts\python.exe -m pytest -v tests/test_browser_publication_windows.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .venv\Scripts\python.exe -m pytest -v tests/test_browser_channel_identity.py::test_visible_but_unsynced_intent_cannot_be_retried_without_sync
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: ./.github/actions/device-test-seed
       - name: Verify exclusive device publication and replay on Windows
         shell: pwsh
