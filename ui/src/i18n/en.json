@@ -11111,20 +11111,9 @@
       },
       "quiet": {
         "rowLabel": "Junk",
-        "title": "Junk",
-        "subtitle": "No Bot was told about these. Kept for 30 days, then deleted.",
-        "empty": "No letters here.",
-        "filteredEmpty": "No kept letters from this sender.",
-        "showAll": "Show all",
-        "loadMore": "Load more",
         "loadFailed": "Could not read Junk right now; try again in a moment.",
         "retry": "Try again",
         "reasonBlocked": "Blocked by you",
-        "senderLineWithTime_one": "To {{partners}} · {{count}} letter · {{time}}",
-        "senderLineWithTime_other": "To {{partners}} · {{count}} letters · {{time}}",
-        "senderLine_one": "To {{partners}} · {{count}} letter",
-        "senderLine_other": "To {{partners}} · {{count}} letters",
-        "partnerJoin": "{{first}}, {{second}}",
         "letter": {
           "backToQuiet": "Junk",
           "writtenTo": "To {{partner}}",
@@ -11160,8 +11149,6 @@
         },
         "nobody": "{{address}}",
         "reasonNoName": "There is no {{name}} here, perhaps a typo",
-        "notJunk": "Not junk",
-        "notJunkDoing": "Handing over…",
         "reasonVirus": "Has a virus; its files were removed",
         "reasonSpam": "Looks like spam",
         "reasonAdvertising": "Looks like advertising",
@@ -11169,7 +11156,6 @@
       },
       "strangers": {
         "title": "Letters from strangers",
-        "subtitle": "They wake no Bot; it reads them when it has time.",
         "empty": "No letters here.",
         "loadFailed": "Could not read these letters right now; try again in a moment.",
         "reason": {
