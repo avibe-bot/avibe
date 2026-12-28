@@ -98,7 +98,7 @@ class _NativeCli:
             async def get_server_info(self):
                 return {"account": cli_answer.account, "models": json.loads(cli_answer.answer.read_text())["models"]}
 
-        monkeypatch.setattr("claude_agent_sdk.ClaudeSDKClient", Client)
+        monkeypatch.setattr("modules.claude_sdk_compat.ClaudeSDKClient", Client, raising=False)
 
     def lists(self, *names, **stated):
         # What the CLIs say today; unless ``stated``, with no word about what the model can do.

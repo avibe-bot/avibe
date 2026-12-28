@@ -104,6 +104,7 @@ def _setup_recovery(monkeypatch, tmp_path, candidate_quality: dict):
     monkeypatch.setattr(remote_access, "_wait_candidate_ready", lambda pid, url: True)
     monkeypatch.setattr(remote_access, "_candidate_average_snapshot", lambda url: candidate_quality)
     monkeypatch.setattr(remote_access.tunnel_quality, "scrape_metrics", lambda url: _metrics_sample())
+    monkeypatch.setattr(remote_access, "pid_belongs_to_another_home", lambda pid: False)
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid in alive)
     monkeypatch.setattr(runtime, "get_process_command", lambda pid: f"{binary} tunnel run")
 
@@ -112,7 +113,7 @@ def _setup_recovery(monkeypatch, tmp_path, candidate_quality: dict):
 
     monkeypatch.setattr(remote_access.requests, "get", lambda *args, **kwargs: ReadyResponse())
 
-    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None):
+    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None, *, bind_process_home):
         pid_path.write_text(str(candidate_pid), encoding="utf-8")
         return candidate_pid
 
@@ -471,7 +472,7 @@ def test_ra_tq_012_tail_recovery_keeps_better_alternate_protocol(monkeypatch, tm
     spawned_pids = iter([alternate_pid])
     results = []
 
-    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None):
+    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None, *, bind_process_home):
         spawned_protocols.append(env["TUNNEL_TRANSPORT_PROTOCOL"])
         pid = next(spawned_pids)
         pid_path.write_text(str(pid), encoding="utf-8")
@@ -524,7 +525,7 @@ def test_ra_tq_013_tail_recovery_rolls_back_protocol(monkeypatch, tmp_path) -> N
     drained = []
     results = []
 
-    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None):
+    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None, *, bind_process_home):
         pid = next(spawned_pids)
         spawned_protocols.append(env["TUNNEL_TRANSPORT_PROTOCOL"])
         pid_path.write_text(str(pid), encoding="utf-8")
@@ -580,7 +581,7 @@ def test_ra_tq_021_tail_rollback_stays_pending_if_replacement_loses_readiness(
     rollback_lost_readiness = False
     results = []
 
-    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None):
+    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None, *, bind_process_home):
         pid = next(spawned_pids)
         pid_path.write_text(str(pid), encoding="utf-8")
         return pid
@@ -650,7 +651,7 @@ def test_ra_tq_018_tail_candidate_must_pass_connector_error_gates(
     spawned_pids = iter([first_candidate_pid, rollback_pid])
     results = []
 
-    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None):
+    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None, *, bind_process_home):
         pid = next(spawned_pids)
         pid_path.write_text(str(pid), encoding="utf-8")
         return pid
@@ -710,7 +711,7 @@ def test_tail_latency_promotes_quic_over_http2_despite_live_client_request_error
     spawned_protocols = []
     results = []
 
-    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None):
+    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None, *, bind_process_home):
         spawned_protocols.append(env["TUNNEL_TRANSPORT_PROTOCOL"])
         pid_path.write_text(str(candidate_pid), encoding="utf-8")
         return candidate_pid
@@ -740,7 +741,7 @@ def test_tail_recovery_rechecks_cancellation_before_next_protocol(monkeypatch, t
     spawned_protocols = []
     results = []
 
-    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None):
+    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None, *, bind_process_home):
         spawned_protocols.append(env["TUNNEL_TRANSPORT_PROTOCOL"])
         pid_path.write_text(str(candidate_pid), encoding="utf-8")
         return candidate_pid
@@ -828,7 +829,7 @@ def test_ra_tq_033_availability_recovery_protocol_follows_route_outage(
     results = []
     drain_preferences = []
 
-    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None):
+    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None, *, bind_process_home):
         spawned_protocols.append(env["TUNNEL_TRANSPORT_PROTOCOL"])
         pid_path.write_text(str(candidate_pid), encoding="utf-8")
         return candidate_pid
@@ -1732,7 +1733,7 @@ def test_ra_tq_017_restart_rolls_back_unverified_tail_candidate(monkeypatch, tmp
     stopped = []
     results = []
 
-    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None):
+    def spawn_background(args, pid_path, stdout_name, stderr_name, env=None, *, bind_process_home):
         assert env["TUNNEL_TRANSPORT_PROTOCOL"] == "quic"
         alive.add(rollback_pid)
         pid_path.write_text(str(rollback_pid), encoding="utf-8")

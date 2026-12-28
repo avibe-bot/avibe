@@ -1046,6 +1046,28 @@ async def test_a_failed_checkpoint_attempt_keeps_every_partial_in_its_audit():
     assert audit["usage"] == {"input_tokens": 120, "output_tokens": 9, "cache_read_tokens": 0, "cache_write_tokens": 0}
 
 
+@pytest.mark.parametrize("last", ["recovered", "refused"])
+async def test_checkpoint_refused_after_read_changes_only_its_new_results(tmp_path, last):
+    # The first request has an answered conversation prefix. Only the private
+    # checkpoint tool's result has arrived since that request was answered.
+    read = reader("private result text" + tokens(3_000))
+    model = Model(after_checkpoint(), [call("read", "side", path="notes.md"), REFUSED, REFUSED,
+                                       REFUSED if last == "refused" else [Done(assistant(CHECKPOINT))]])
+    agent = make_agent(model, tools=[read], selection=ROOMY, cwd=str(tmp_path))
+    await run(agent)
+    before = project(await agent.store.load("session")).messages
+    await cross(agent)
+    first, refused, repeat, changed = model.checkpoint_requests
+    assert refused.messages == repeat.messages
+    assert refused.messages[:-1] == changed.messages[:-1]
+    assert first.messages[:len(before)] == before
+    assert changed.messages[-1].tool_call_id == "side"
+    assert changed.messages[-1].content == (text("[A result was left out here: the provider refused to answer it.]"),)
+    assert "private result text" in repr(refused.messages[-1])
+    assert [ctx.tool_call_id for _, ctx in read.calls].count("side") == 1
+    assert agent.store.audits[-1][2]["outcome"] == ("failed" if last == "refused" else "completed")
+
+
 async def test_a_checkpoint_turn_measures_each_request_on_the_route_resolved_for_it():
     # The route resolves again for the turn's second request and lands on a 35,000-token window with 2,048 output:
     # the fork still fits there, but with under 4,000 tokens of room.
@@ -2976,6 +2998,23 @@ async def test_only_a_message_a_person_typed_is_a_memo_candidate(tmp_path):
     model = Model([[Done(assistant("after"))]], [[Done(assistant(CHECKPOINT))]])
     await run(make_agent(model, store=store, selection=ROOMY, context=context), tokens(29_000), row="cross")
     assert _request(model).endswith("Current memo.md:\n- [ ] (#1) keep the public API\n</context-checkpoint-request>")
+
+
+async def test_refusal_cannot_reenter_checkpoint_through_memo_or_history(tmp_path):
+    store = InMemoryTranscriptStore()
+    host = Host(typed={"input": "original not for the memo", "safe": "keep this one"})
+    context = _v5(tmp_path, host)
+    heal = Model([REFUSED, REFUSED, [Done(assistant("back"))]])
+    await run(make_agent(heal, store=store, selection=ROOMY, context=context), "not for history")
+    assert len(heal.conversation_requests) == 3
+    await run(make_agent(Model([[Done(assistant("ok"))]]), store=store, selection=ROOMY, context=context), "safe", "safe")
+    model = Model([[Done(assistant("after"))]], [[Done(assistant(CHECKPOINT))]])
+    await run(make_agent(model, store=store, selection=ROOMY, context=context), tokens(29_000), row="cross")
+    assert model.checkpoint_requests and model.conversation_requests
+    assert "keep this one" in _request(model)
+    assert "input" not in host.asked[-1]
+    assert "not for" not in repr(model.requests)
+    assert "not for" not in repr([r.payload for r in await store.load("session") if r.kind == "compaction"])
 
 
 async def test_the_first_v5_checkpoint_after_a_v4_row_starts_from_the_template_and_offers_what_v4_summarized(tmp_path):

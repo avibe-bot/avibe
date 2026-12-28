@@ -56,6 +56,7 @@ PYTHON_DECLARATIONS = {
     ("core/handlers/model_hub/service.py", "Tuple", frozenset({"claude", "codex"})): (3, "native_subset", "Backends with bundled model lists."),
     ("core/handlers/model_hub/provenance.py", "Set", frozenset({"codex", "opencode"})): (2, "native_subset", "Request-scoped native gateway attribution for Codex and OpenCode multiplexing."),
     ("core/services/session_fork.py", "Set", frozenset({"codex", "opencode"})): (1, "native_subset", "Native forks that can trim a running turn."),
+    ("modules/agents/vibey/errors.py", "Dict", frozenset({"claude", "codex"})): (1, "native_subset", "Provider names shown in a refusal notice, not a backend selector."),
     ("modules/agents/native_quota.py", "Tuple", frozenset({"claude", "codex"})): (1, "native_subset", "Typed native subscription refusals with per-launch sign-in evidence."),
     ("modules/agents/model_hub.py", "Set", frozenset({"codex", "opencode"})): (2, "native_subset", "Request-scoped native gateway attribution for Codex and OpenCode multiplexing."),
     ("core/services/skills.py", "Dict", NATIVE): (1, "native", "askill native CLI ids."),

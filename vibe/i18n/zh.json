@@ -2210,6 +2210,11 @@
       "modelHubRoute": "Model Hub 没能为 {backend} 的这一步选定模型路由。可以重试；如果再次出现，服务日志里记录了原因。",
       "historyUnreadable": "这个对话的历史记录加载不出来，{backend} 没法接着聊。请新开一个对话（在聊天应用里发送 /new）。",
       "generic": "{backend} 运行失败。"
+    },
+    "refusalNotice": {
+      "other": "{provider}拒绝回答{who}的这句话，已经跳过，不影响后面的对话。",
+      "own": "{provider}拒绝回答这句话，已经跳过。换个说法再发，或者换个模型。",
+      "mixed": "{provider}拒绝回答这几句话，已经一起跳过。换个说法再发，或者换个模型。"
     }
   },
   "desktopMini": {

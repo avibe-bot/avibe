@@ -60,12 +60,22 @@ function extractErrorCode(err: unknown): string | null {
   return null;
 }
 
-function extractMatchedCopyIndex(err: unknown): number | undefined {
-  if (typeof err !== 'object' || err === null || !('diagnostics' in err)) return undefined;
-  const diag = (err as { diagnostics?: unknown }).diagnostics;
-  if (typeof diag !== 'object' || diag === null) return undefined;
-  const idx = (diag as { copy_index?: unknown }).copy_index;
-  return typeof idx === 'number' && Number.isInteger(idx) && idx >= 0 ? idx : undefined;
+function extractMatchedCopyIndices(err: unknown): number[] {
+  if (typeof err !== 'object' || err === null) return [];
+  const seen = new Set<number>();
+  if ('driftedCopyIndices' in err && Array.isArray((err as { driftedCopyIndices?: unknown }).driftedCopyIndices)) {
+    for (const item of (err as { driftedCopyIndices: unknown[] }).driftedCopyIndices) {
+      if (typeof item === 'number' && Number.isInteger(item) && item >= 0) seen.add(item);
+    }
+  }
+  if ('diagnostics' in err) {
+    const diag = (err as { diagnostics?: unknown }).diagnostics;
+    if (typeof diag === 'object' && diag !== null) {
+      const idx = (diag as { copy_index?: unknown }).copy_index;
+      if (typeof idx === 'number' && Number.isInteger(idx) && idx >= 0) seen.add(idx);
+    }
+  }
+  return Array.from(seen).sort((a, b) => a - b);
 }
 
 /** Map thrown codes / WebAuthn DOMExceptions to a friendly localized message. `setup`: the panel is
@@ -261,16 +271,18 @@ export const VaultProtectedUnlock: React.FC<{
     } catch (err) {
       if (isVaultPasskeyFallback(err)) return;
       const code = extractErrorCode(err);
-      const matchedIndex = extractMatchedCopyIndex(err);
-      if (code === 'passkey_prf_mismatch' && matchedIndex !== undefined && api) {
-        void reportProtectedPasskeyDrifted(api, matchedIndex, attemptedWrapMeta);
+      const matchedIndices = extractMatchedCopyIndices(err).filter((idx) => idx < copies.length);
+      if (code === 'passkey_prf_mismatch' && matchedIndices.length > 0 && api) {
+        for (const idx of matchedIndices) {
+          void reportProtectedPasskeyDrifted(api, idx, attemptedWrapMeta);
+        }
       }
 
       if (copies.length >= 2) {
         loadKnownKeysBestEffort();
         const triedIndex =
-          matchedIndex !== undefined && matchedIndex < copies.length
-            ? matchedIndex
+          matchedIndices.length > 0
+            ? matchedIndices[0]
             : options?.preferredCredentialId
               ? copies.findIndex((copy) => copy.credentialId === options.preferredCredentialId)
               : failedCopyIndicesRef.current.has(0)
@@ -283,14 +295,26 @@ export const VaultProtectedUnlock: React.FC<{
         // NEVER marks a key as failed — it keeps the normal Unlock button and offers the other key
         // as a secondary option.
         if (code === 'passkey_prf_mismatch') {
-          failedCopyIndicesRef.current.add(currentIdx);
+          // Steward guard: when `passkey_prf_mismatch` omits `copy_index` (e.g. `factor_match !== 'matched'`),
+          // NEVER guess from `preferredCredentialId` or index `0` to blame a named key — show an
+          // unnamed error and keep BOTH keys selectable!
+          if (matchedIndices.length === 0) {
+            if (failedCopyIndicesRef.current.size === 0) {
+              setFailover(null);
+            }
+            vault.setError(friendlyError(t, vaultErrorMessage(t, err, String(err), i18n?.language), false));
+            return;
+          }
+          for (const idx of matchedIndices) {
+            failedCopyIndicesRef.current.add(idx);
+          }
           const otherCopy = copies.find(
-            (copy) => copy.index !== currentIdx && !failedCopyIndicesRef.current.has(copy.index) && copy.credentialId,
+            (copy) => !failedCopyIndicesRef.current.has(copy.index) && copy.credentialId,
           );
           if (otherCopy?.credentialId) {
             setFailover({
               kind: 'prf-mismatch-other',
-              failedIndex: currentIdx,
+              failedIndex: matchedIndices[matchedIndices.length - 1],
               otherIndex: otherCopy.index,
               otherCredentialId: otherCopy.credentialId,
             });
@@ -327,7 +351,7 @@ export const VaultProtectedUnlock: React.FC<{
             || code === 'authorization_window_closed'
             || (code === 'unlock_failed' && rawMessage.includes('operation-cancelled'));
           if (!isCancel) {
-            vault.setError(friendlyError(t, vaultErrorMessage(t, err, String(err)), false));
+            vault.setError(friendlyError(t, vaultErrorMessage(t, err, String(err), i18n?.language), false));
           }
           return;
         }
@@ -340,7 +364,7 @@ export const VaultProtectedUnlock: React.FC<{
             otherCredentialId: otherCopy.credentialId,
           });
         }
-        vault.setError(friendlyError(t, vaultErrorMessage(t, err, String(err)), false));
+        vault.setError(friendlyError(t, vaultErrorMessage(t, err, String(err), i18n?.language), false));
         return;
       }
 
@@ -349,7 +373,7 @@ export const VaultProtectedUnlock: React.FC<{
         return;
       }
 
-      vault.setError(friendlyError(t, vaultErrorMessage(t, err, String(err)), false));
+      vault.setError(friendlyError(t, vaultErrorMessage(t, err, String(err), i18n?.language), false));
     } finally {
       setBusy(false);
     }
@@ -502,15 +526,21 @@ export const VaultProtectedUnlock: React.FC<{
   // ---- Unlock (locked): ui/design: vault/protected-unlock/unlock, vault/two-passkeys-window/other-key & none-open ----
   const showUnlockPasskey = !inBrowser && vault.hasPasskey() && vault.passkeyUsableHere();
   const language = i18n?.language ?? 'en';
+  // Length guard: only map `failover.failedIndex` / `otherIndex` onto `knownKeys[]` when the
+  // server's ordered key list matches the current root's passkey copy count; otherwise fall back
+  // to unnamed labels so a disabled/missing factor can never shift indices onto the wrong key!
+  const rootCopyCount = getProtectedVaultCopies().length;
+  const alignedKnownKeys =
+    knownKeys && rootCopyCount > 0 && knownKeys.length === rootCopyCount ? knownKeys : null;
   const failedKey =
-    failover?.kind === 'prf-mismatch-other' && knownKeys && knownKeys[failover.failedIndex]
-      ? knownKeys[failover.failedIndex]
+    failover?.kind === 'prf-mismatch-other' && alignedKnownKeys && alignedKnownKeys[failover.failedIndex]
+      ? alignedKnownKeys[failover.failedIndex]
       : null;
   const otherKey =
     (failover?.kind === 'prf-mismatch-other' || failover?.kind === 'secondary-other')
-      && knownKeys
-      && knownKeys[failover.otherIndex]
-      ? knownKeys[failover.otherIndex]
+      && alignedKnownKeys
+      && alignedKnownKeys[failover.otherIndex]
+      ? alignedKnownKeys[failover.otherIndex]
       : null;
   const failedKeyName = failedKey ? formatVaultPasskeyName(failedKey, t, language, otherKey) : null;
   const otherKeyShort = otherKey

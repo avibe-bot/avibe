@@ -641,4 +641,113 @@ describe('Two Independent Passkeys unlock failover & none-open screens', () => {
     expect(screen.getByText(zh.vaults.protectedUnlock.passkeyUnrecoverableWarningTwoKeys)).toBeTruthy();
     vi.unstubAllEnvs();
   });
+
+  it('never guesses a named key when passkey_prf_mismatch omits copy_index (keeps both keys selectable) and transitions to both-fail when driftedCopyIndices names both', async () => {
+    vi.stubGlobal('location', new URL('http://127.0.0.1:5123'));
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('crypto', webcrypto);
+    const i18n = createInstance();
+    await i18n.use(initReactI18next).init({ lng: 'zh', resources: { zh: { translation: zh } } });
+
+    mockProtectedCopies.current = [
+      { index: 0, credentialId: 'cred-0' },
+      { index: 1, credentialId: 'cred-1' },
+    ];
+    optionalApiState.current = {
+      getVaultSettings: vi.fn().mockResolvedValue({
+        ok: true,
+        passkey: {
+          configured: true,
+          protected_count: 2,
+          key_count: 2,
+          is_owner: true,
+          keys: [
+            { id: 'vaf_0', provider_id: null, created_at: '2026-12-27T06:00:00.000Z', is_legacy: true },
+            { id: 'vaf_1', provider_id: '1password', created_at: '2026-12-28T08:00:00.000Z', is_legacy: false },
+          ],
+        },
+      }),
+    };
+
+    const setError = vi.fn();
+    const unlockPasskey = vi
+      .fn()
+      // 1. Unnamed PRF mismatch (`factor_match !== 'matched'`, no `copy_index`): MUST NOT blame copy 0!
+      .mockRejectedValueOnce(
+        Object.assign(new Error('unnamed mismatch'), {
+          code: 'passkey_prf_mismatch',
+          diagnostics: { factor_match: 'unmatched' },
+        }),
+      )
+      // 2. Multi-failed error carrying `driftedCopyIndices: [0, 1]`: MUST report both & show both-fail!
+      .mockRejectedValueOnce(
+        Object.assign(new Error('both failed'), {
+          code: 'passkey_prf_mismatch',
+          driftedCopyIndices: [0, 1],
+        }),
+      );
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultProtectedUnlock vault={{ ...lockedVault('locked'), unlockPasskey, setError }} />
+      </I18nextProvider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: zh.vaults.protectedUnlock.unlockWithPasskey }));
+    await waitFor(() => expect(setError).toHaveBeenCalledWith(zh.errors.passkey_prf_mismatch));
+    expect(mockReportDrifted).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: /改用 1Password 继续/ })).toBeNull();
+    expect(screen.getByRole('button', { name: zh.vaults.protectedUnlock.unlockWithPasskey })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: zh.vaults.protectedUnlock.unlockWithPasskey }));
+    expect(await screen.findByText('两把通行密钥都打不开保护档')).toBeTruthy();
+    expect(mockReportDrifted).toHaveBeenCalledWith(optionalApiState.current, 0, expect.any(String));
+    expect(mockReportDrifted).toHaveBeenCalledWith(optionalApiState.current, 1, expect.any(String));
+  });
+
+  it('falls back to unnamed labels when server keys.length does not match root copy count (length guard)', async () => {
+    vi.stubGlobal('location', new URL('http://127.0.0.1:5123'));
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('crypto', webcrypto);
+    const i18n = createInstance();
+    await i18n.use(initReactI18next).init({ lng: 'zh', resources: { zh: { translation: zh } } });
+
+    mockProtectedCopies.current = [
+      { index: 0, credentialId: 'cred-0' },
+      { index: 1, credentialId: 'cred-1' },
+    ];
+    // Root has 2 copies, server returns ONLY 1 key (copy 1 shifted into keys[0]):
+    // MUST NOT name 1Password as the failed key!
+    optionalApiState.current = {
+      getVaultSettings: vi.fn().mockResolvedValue({
+        ok: true,
+        passkey: {
+          configured: true,
+          protected_count: 2,
+          key_count: 1,
+          is_owner: true,
+          keys: [
+            { id: 'vaf_only_copy1', provider_id: '1password', created_at: '2026-12-28T08:00:00.000Z', is_legacy: false },
+          ],
+        },
+      }),
+    };
+
+    const unlockPasskey = vi.fn().mockRejectedValueOnce(
+      Object.assign(new Error('copy 0 drifted'), {
+        code: 'passkey_prf_mismatch',
+        diagnostics: { factor_match: 'matched', copy_index: 0 },
+      }),
+    );
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultProtectedUnlock vault={{ ...lockedVault('locked'), unlockPasskey }} />
+      </I18nextProvider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: zh.vaults.protectedUnlock.unlockWithPasskey }));
+    expect(await screen.findByRole('button', { name: '改用另一把继续' })).toBeTruthy();
+    expect(screen.queryByText(/1Password/)).toBeNull();
+  });
 });

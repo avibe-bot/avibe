@@ -3377,6 +3377,7 @@ def _new_vault_daemon_binding_key() -> dict[str, str]:
 
 
 def _load_or_create_vault_daemon_binding_key(conn) -> dict[str, str]:
+    from storage import vault_service
     from storage.models import state_meta
 
     raw = conn.execute(
@@ -3392,19 +3393,20 @@ def _load_or_create_vault_daemon_binding_key(conn) -> dict[str, str]:
         value_json=json.dumps(payload, sort_keys=True),
         updated_at=_utc_now_iso(),
     )
-    conn.execute(stmt.on_conflict_do_nothing(index_elements=[state_meta.c.key]))
-    raw = conn.execute(
-        select(state_meta.c.value_json).where(state_meta.c.key == _VAULT_DAEMON_AGENT_BINDING_KEY)
-    ).scalar_one_or_none()
-    existing = _parse_vault_daemon_binding_key(raw)
-    if existing is not None:
-        return existing
+    with vault_service._secure_delete(conn):
+        conn.execute(stmt.on_conflict_do_nothing(index_elements=[state_meta.c.key]))
+        raw = conn.execute(
+            select(state_meta.c.value_json).where(state_meta.c.key == _VAULT_DAEMON_AGENT_BINDING_KEY)
+        ).scalar_one_or_none()
+        existing = _parse_vault_daemon_binding_key(raw)
+        if existing is not None:
+            return existing
 
-    conn.execute(
-        state_meta.update()
-        .where(state_meta.c.key == _VAULT_DAEMON_AGENT_BINDING_KEY)
-        .values(value_json=json.dumps(payload, sort_keys=True), updated_at=_utc_now_iso())
-    )
+        conn.execute(
+            state_meta.update()
+            .where(state_meta.c.key == _VAULT_DAEMON_AGENT_BINDING_KEY)
+            .values(value_json=json.dumps(payload, sort_keys=True), updated_at=_utc_now_iso())
+        )
     return payload
 
 

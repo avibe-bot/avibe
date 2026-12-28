@@ -447,6 +447,9 @@ def test_a_process_avibe_owns_is_not_told_it_is_the_watch_that_started_it():
     The service inherited it and handed it on, so a waiter script run by hand
     refused to seed its state: it took itself for a managed Watch.
     """
-    waiter_environment = {WATCH_ID_ENV: "wat_1", LAST_DELIVERY_ENV: "3", "AVIBE_HOME": "/home/avibe"}
+    waiter_environment = {
+        WATCH_ID_ENV: "wat_1", LAST_DELIVERY_ENV: "3", "AVIBE_HOME": "/home/avibe",
+        process_isolation.PROCESS_HOME_ENV: "/caller", process_isolation.PROCESS_IDENTITY_ENV: "parent",
+    }
 
     assert runtime.independent_process_env(waiter_environment) == {"AVIBE_HOME": "/home/avibe"}

@@ -314,7 +314,7 @@ def test_reaping_an_orphan_keeps_a_group_it_cannot_identify() -> None:
         return True
 
     with pytest.MonkeyPatch.context() as patched:
-        patched.setattr("core.process_isolation.probe_process_liveness", lambda _pid: "gone")
+        patched.setattr("core.process_isolation.probe_process_liveness", lambda _pid, **kw: "gone")
         patched.setattr("core.process_isolation.process_group_exists", lambda *_a, **_k: True)
         patched.setattr(
             "core.process_isolation.process_group_identity_status",
@@ -579,6 +579,17 @@ def test_terminate_process_tree_by_pid_revalidates_before_group_signal(
         )
         is False
     )
+
+
+@pytest.mark.parametrize(("birth", "outcome"), [(456.0, "reaped"), (123.0, "unconfirmed")])
+def test_a_different_worker_in_another_home_does_not_silence_a_local_loss(monkeypatch, birth, outcome):
+    expected = _persisted_identity()
+    stranger = ProcessIdentity(
+        pid=expected.pid, create_time=birth, worker_fingerprint=fingerprint_process_marker("other-tree"), other_home=True,
+    )
+    monkeypatch.setattr("core.process_isolation._open_process_identity", lambda pid: (None, stranger))
+    assert reap_orphaned_process_tree(logging.getLogger(__name__), "task", expected_identity=expected) == outcome
+    assert probe_process_liveness(expected.pid) == "alive"  # A bare pid says nothing about a copy.
 
 
 def test_terminate_process_tree_by_pid_does_not_signal_reused_pid(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { treeMotion } from './treeMotion';
+import { ARCHIVED_FLIP_ID, topicsTreeMotion } from './topics/topicsTreeMotion';
 
 // The project tree as its motion follows it (docs/plans/web-ui-motion.md M7).
 
@@ -27,5 +28,15 @@ describe('treeMotion', () => {
     expect(reordered).not.toBe(open(['s1']));
     // A session moving, arriving or leaving inside an open project is the same tree: it moves.
     expect(open(['s2', 's1'])).toBe(open(['s1']));
+  });
+
+  it('places ARCHIVED_FLIP_ID last in topicsTreeMotion ids so ArchivedChatsRow glides with the list', () => {
+    const motion = topicsTreeMotion(
+      rows('r1', 'r2'),
+      true,
+      rows('p1'),
+      () => ({ open: true, rows: rows('s1'), more: false }),
+    );
+    expect(motion.ids).toEqual(['r1', 'r2', 'more:root', 'project:p1', 's1', ARCHIVED_FLIP_ID]);
   });
 });

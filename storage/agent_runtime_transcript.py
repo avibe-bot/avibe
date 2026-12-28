@@ -20,6 +20,7 @@ from sqlalchemy.engine import Connection
 from core.read_attribution import track_read_op
 from core.agent_core.harness.cache_metrics import valid_record
 from core.agent_core.harness.projection import ProjectionError, _index_results
+from core.agent_core.harness.refused import answered
 from core.agent_core.harness.runtime import RunTranscript, compact_runtime, is_anchor_response
 from core.agent_core.harness.store import ContextEntry
 from storage.carry_projection import CarryProjection, read_projection
@@ -27,7 +28,8 @@ from storage.models import agent_events, messages
 from storage.payload_blobs import PayloadBlobError, hydrate_event_rows
 
 CAPSULE_KEY = "vibey_runtime"
-CAPSULE_VERSION = 1
+CAPSULE_VERSION = 1  # Rollback must still accept the exact v1 envelope.
+_REFUSAL_DIGEST = "vibey_refusal_digest"
 Publication = tuple[str, str | None, str]
 Chain = Sequence[tuple[str, int | None]]
 
@@ -138,15 +140,42 @@ def _metadata(checkpoint: Mapping[str, Any]) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _can_adopt(conn: Connection, chain: Chain, entries: Sequence[ContextEntry], checkpoint_id: str) -> bool:
+    """A v1 writer could discard evidence about a pinned input before the cut.
+
+    The contiguous tail contains every response from first_kept_seq on. An
+    answer there settles all earlier pending inputs, results and unbound
+    refusals. Only explicit bindings (including recovery decisions) survive
+    that answer. Check for those once, even across a downgrade and fork.
+    """
+    from storage.agent_transcript import first_omission_key
+
+    floor = next(row.payload["first_kept_seq"] for row in entries if row.row_id == checkpoint_id)
+    if not any(row.kind == "response" and row.context_seq >= floor and answered(row.message) for row in entries):
+        return False
+    # Even a metadata-only scan of old messages touches their body pages.
+    # Each physical writer instead records its first binding transactionally.
+    for member, bound in chain:
+        first = conn.exec_driver_sql(
+            "SELECT value_json FROM state_meta WHERE key=?", (first_omission_key(member),),
+        ).scalar()
+        if first is not None:
+            seq = json.loads(first)
+            if type(seq) is not int or (seq < floor and (bound is None or seq <= bound)):
+                return False
+    return True
+
+
 def _cached(
     conn: Connection, checkpoint: Mapping[str, Any], chain: Chain, suffix: Sequence[ContextEntry], *,
-    include_anchor: bool = True, projection: CarryProjection,
+    include_anchor: bool = True, projection: CarryProjection, upgrades: list[Publication] | None = None,
 ) -> RunTranscript | None:
     """Validate envelope/provenance; repair can explicitly load only base refs."""
     from storage.agent_transcript import TranscriptError, _event_entry, _message_entry
 
     try:
-        capsule = _metadata(checkpoint)[CAPSULE_KEY]
+        metadata = _metadata(checkpoint)
+        capsule = metadata[CAPSULE_KEY]
         if not isinstance(capsule, dict):
             return None
         data = {key: value for key, value in capsule.items() if key != "digest"}
@@ -235,7 +264,16 @@ def _cached(
             if entry.kind != kind:
                 return None
             entries.append(entry)
-        return RunTranscript(tuple(projection.apply(_ordered(entries))), clocks, tuple(records), changes)
+        runtime = RunTranscript(tuple(projection.apply(_ordered(entries))), clocks, tuple(records), changes)
+        if metadata.get(_REFUSAL_DIGEST) != capsule["digest"]:
+            if projection.boundary or not _can_adopt(conn, chain, runtime.entries, checkpoint["id"]):
+                return None
+            if upgrades is not None:
+                # Stamp the untouched certificate, including any unloaded anchor
+                # and sibling repairs. An older writer replacing it changes the digest.
+                metadata[_REFUSAL_DIGEST] = capsule["digest"]
+                upgrades.append((checkpoint["id"], checkpoint["metadata_json"], _json(metadata)))
+        return runtime
     except PayloadBlobError:
         raise
     except (KeyError, TypeError, ValueError, OverflowError, TranscriptError):
@@ -261,7 +299,8 @@ def _capsule(
         "cache_records": list(full.cache_records),
         "change_seqs": dict(full.change_seqs),
     }
-    metadata = {**_metadata(checkpoint), CAPSULE_KEY: {**data, "digest": _digest(data)}}
+    digest = _digest(data)
+    metadata = {**_metadata(checkpoint), CAPSULE_KEY: {**data, "digest": digest}, _REFUSAL_DIGEST: digest}
     expanded = {row.context_seq: row for row in (*full.entries, *extra)}
     return replace(full, entries=tuple(expanded[seq] for seq in sorted(expanded))), (
         checkpoint["id"], checkpoint["metadata_json"], _json(metadata)
@@ -315,8 +354,8 @@ def _load_transcript(conn: Connection, chain: Chain, projection: CarryProjection
                        carry_projection=projection.identity), []
     prefix_chain = _prefix_chain(conn, checkpoint)
     suffix = _range(conn, chain, checkpoint["context_seq"], projection=projection)
-    prefix = _cached(conn, checkpoint, prefix_chain, suffix, projection=projection)
-    publications = []
+    publications: list[Publication] = []
+    prefix = _cached(conn, checkpoint, prefix_chain, suffix, projection=projection, upgrades=publications)
     if prefix is None:
         previous = _checkpoint(conn, prefix_chain, checkpoint["context_seq"], projection=projection)
         prior = None

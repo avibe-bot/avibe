@@ -115,7 +115,11 @@ function writeRoot(
   durableSetupPending = false,
 ): void {
   const completedPendingSetup = sessionVault.durableSetupPending && !durableSetupPending && Boolean(wrapMeta);
-  if (!sameRoot(sessionVault.wrapMeta, wrapMeta)) {
+  // Only clear cached failover key names when a previously known root changes to a different root
+  // (never on initial `null -> root` discovery, which commonly races AFTER VaultApprovalCard has
+  // already fetched & cached key names in a freshly opened chat!). The length guard in
+  // `getCachedProtectedPasskeyKeys` still protects against mismatched key lists.
+  if (sessionVault.wrapMeta !== null && !sameRoot(sessionVault.wrapMeta, wrapMeta)) {
     clearCachedProtectedPasskeyKeys();
   }
   if (
@@ -196,14 +200,51 @@ export function vaultFreshSetup(): boolean {
   return sessionVault.freshSetup;
 }
 
-function extractPrfMismatchCopyIndex(error: unknown): number | undefined {
-  if (typeof error !== 'object' || error === null) return undefined;
+function extractPrfMismatchCopyIndices(error: unknown): number[] {
+  if (typeof error !== 'object' || error === null) return [];
   const code = 'code' in error ? (error as { code?: unknown }).code : undefined;
-  if (code !== 'passkey_prf_mismatch') return undefined;
+  if (code !== 'passkey_prf_mismatch') return [];
+  const seen = new Set<number>();
+  if ('driftedCopyIndices' in error && Array.isArray((error as { driftedCopyIndices?: unknown }).driftedCopyIndices)) {
+    for (const item of (error as { driftedCopyIndices: unknown[] }).driftedCopyIndices) {
+      if (typeof item === 'number' && Number.isInteger(item) && item >= 0) seen.add(item);
+    }
+  }
   const diag = 'diagnostics' in error ? (error as { diagnostics?: unknown }).diagnostics : undefined;
-  if (typeof diag !== 'object' || diag === null) return undefined;
-  const idx = (diag as { copy_index?: unknown }).copy_index;
-  return typeof idx === 'number' && Number.isInteger(idx) && idx >= 0 ? idx : undefined;
+  if (typeof diag === 'object' && diag !== null) {
+    const idx = (diag as { copy_index?: unknown }).copy_index;
+    if (typeof idx === 'number' && Number.isInteger(idx) && idx >= 0) seen.add(idx);
+  }
+  return Array.from(seen).sort((a, b) => a - b);
+}
+
+function reportPrfMismatchError(
+  api: Partial<Pick<ApiContextType, 'getVaultSettings' | 'getVaultVmk' | 'recordVaultPasskeyDrifted'>>,
+  error: unknown,
+  attemptedRoot: string | null,
+  expectedRootEpoch: number,
+  flow: VaultPasskeyDiagnosticFlow,
+): void {
+  const failedIndices = extractPrfMismatchCopyIndices(error);
+  for (const idx of failedIndices) {
+    void reportProtectedPasskeyDrifted(api, idx, attemptedRoot, expectedRootEpoch);
+  }
+  // When a non-VaultSandboxError error carries `driftedDiagnostics` directly (e.g. from a test or
+  // synthetic caller bypassing `VaultSandboxClient.request`), still forward every entry to vault_audit.
+  if (
+    !(error instanceof VaultSandboxError)
+    && typeof error === 'object'
+    && error !== null
+    && 'driftedDiagnostics' in error
+    && Array.isArray((error as { driftedDiagnostics?: unknown }).driftedDiagnostics)
+  ) {
+    for (const entry of (error as { driftedDiagnostics: unknown[] }).driftedDiagnostics) {
+      const clean = parseVaultPasskeySandboxDiagnostics(entry);
+      if (clean) {
+        reportVaultPasskeyUnlockFailure('passkey_prf_mismatch', { flow, diagnostics: clean });
+      }
+    }
+  }
 }
 
 function getFailoverPasskeyKeys(attemptedRoot: string | null) {
@@ -247,20 +288,28 @@ function reportDriftedFailover(
 }
 
 /**
- * Best-effort Owner-only telemetry after a real Protected unlock: records verified surface counts,
- * optional `probe_fp`, and clears any pending 2->1 revoke rollback slot when `rootUnlockProof` is
- * returned by the sandbox. Bound to the unlocked root so a concurrent replace/revoke cannot map
- * an old `copyIndex` onto a different factor.
+ * Best-effort Owner-only telemetry after a real Protected unlock (inline unlock OR in-window
+ * approval/reveal/sign unlock): records verified surface counts, optional `probe_fp`, clears any
+ * stale `drifted` badge on the opening copy, and clears any pending 2->1 revoke rollback slot when
+ * `rootUnlockProof` is returned by the sandbox. Bound to the unlocked root so a concurrent
+ * replace/revoke cannot map an old `copyIndex` onto a different factor.
  */
 async function reportProtectedPasskeyVerified(
   api: Partial<Pick<ApiContextType, 'getVaultSettings' | 'getVaultVmk' | 'recordVaultPasskeyVerified'>>,
-  activeWrapMeta: string,
-  result: VaultSandboxUnlockResult,
+  activeWrapMeta: string | null,
+  result: Pick<VaultSandboxUnlockResult, 'copyIndex' | 'probeFp' | 'rootUnlockProof' | 'rootSha256'>,
   expectedRootEpoch: number,
+  allowSingleKeyFallback = true,
 ): Promise<void> {
-  if (typeof api.recordVaultPasskeyVerified !== 'function') return;
+  if (!activeWrapMeta || typeof api.recordVaultPasskeyVerified !== 'function') return;
   try {
-    const factorId = await resolveBoundProtectedFactorId(api, activeWrapMeta, result.copyIndex, expectedRootEpoch, true);
+    const factorId = await resolveBoundProtectedFactorId(
+      api,
+      activeWrapMeta,
+      result.copyIndex,
+      expectedRootEpoch,
+      allowSingleKeyFallback,
+    );
     if (!factorId) return;
     const surface = detectVaultPasskeySurface();
     const rootSha = result.rootUnlockProof
@@ -280,6 +329,36 @@ async function reportProtectedPasskeyVerified(
     notifyVaultPasskeyStatusChanged();
   } catch {
     // Best-effort telemetry must never interfere with a completed unlock.
+  }
+}
+
+function reportProtectedOpUnlockTelemetry(
+  api: Partial<
+    Pick<
+      ApiContextType,
+      'getVaultSettings' | 'getVaultVmk' | 'recordVaultPasskeyVerified' | 'recordVaultPasskeyDrifted'
+    >
+  >,
+  result:
+    | {
+        copyIndex?: number;
+        probeFp?: string;
+        rootUnlockProof?: string;
+        rootSha256?: string;
+        driftedCopyIndices?: number[];
+        driftedDiagnostics?: VaultPasskeySandboxDiagnostics[];
+      }
+    | null
+    | undefined,
+  attemptedRoot: string | null,
+  expectedRootEpoch: number,
+  flow: VaultPasskeyDiagnosticFlow,
+): void {
+  reportDriftedFailover(api, result, attemptedRoot, expectedRootEpoch, flow);
+  // Only report verified on approval/reveal/sign when the sandbox explicitly names the opening
+  // `copyIndex` (proving a real passkey unlock happened during this op, not a cached-VMK hit).
+  if (typeof result?.copyIndex === 'number' && Number.isInteger(result.copyIndex) && result.copyIndex >= 0) {
+    void reportProtectedPasskeyVerified(api, attemptedRoot, result, expectedRootEpoch, false);
   }
 }
 
@@ -941,11 +1020,21 @@ export function useProtectedVault() {
           scheme, signingContext, context,
           ...(passkeyKeys ? { passkeyKeys } : {}),
         }, authorizationWindow);
-        reportDriftedFailover(api, signed, attemptedRoot, epochAt, 'sign');
-        return signed;
+        reportProtectedOpUnlockTelemetry(api, signed, attemptedRoot, epochAt, 'sign');
+        // Strip unlock telemetry & rollback proofs before returning to callers so no caller can
+        // accidentally forward `rootUnlockProof`, `rootSha256`, or diagnostics to another endpoint.
+        const {
+          copyIndex: _copyIndex,
+          probeFp: _probeFp,
+          rootUnlockProof: _rootUnlockProof,
+          rootSha256: _rootSha256,
+          driftedCopyIndices: _driftedCopyIndices,
+          driftedDiagnostics: _driftedDiagnostics,
+          ...signatureOnly
+        } = signed;
+        return signatureOnly;
       } catch (err) {
-        const failedIdx = extractPrfMismatchCopyIndex(err);
-        if (failedIdx !== undefined) void reportProtectedPasskeyDrifted(api, failedIdx, attemptedRoot, epochAt);
+        reportPrfMismatchError(api, err, attemptedRoot, epochAt, 'sign');
         throw err;
       } finally {
         void syncProtectedOperationStatus(material.envelope.wrap_meta).catch(() => undefined);
@@ -972,11 +1061,10 @@ export function useProtectedVault() {
           { items, ...(passkeyKeys ? { passkeyKeys } : {}) },
           authorizationWindow,
         );
-        reportDriftedFailover(api, result, attemptedRoot, epochAt, 'approve_release');
+        reportProtectedOpUnlockTelemetry(api, result, attemptedRoot, epochAt, 'approve_release');
         return result.blindBoxes;
       } catch (err) {
-        const failedIdx = extractPrfMismatchCopyIndex(err);
-        if (failedIdx !== undefined) void reportProtectedPasskeyDrifted(api, failedIdx, attemptedRoot, epochAt);
+        reportPrfMismatchError(api, err, attemptedRoot, epochAt, 'approve_release');
         throw err;
       } finally {
         const wrapMeta = items[0]?.material.envelope.wrap_meta;
@@ -1010,11 +1098,11 @@ export function useProtectedVault() {
             : { items, defaultFieldLabel, ...(passkeyKeys ? { passkeyKeys } : {}) },
           authorizationWindow,
         );
-        reportDriftedFailover(api, revealed, attemptedRoot, epochAt, 'reveal');
-        return revealed;
+        reportProtectedOpUnlockTelemetry(api, revealed, attemptedRoot, epochAt, 'reveal');
+        // Strip unlock telemetry & rollback proofs so callers receive only `{ completed }`.
+        return { completed: Boolean(revealed.completed) };
       } catch (err) {
-        const failedIdx = extractPrfMismatchCopyIndex(err);
-        if (failedIdx !== undefined) void reportProtectedPasskeyDrifted(api, failedIdx, attemptedRoot, epochAt);
+        reportPrfMismatchError(api, err, attemptedRoot, epochAt, 'reveal');
         throw err;
       } finally {
         void syncProtectedOperationStatus(items[0].material.envelope.wrap_meta).catch(() => undefined);

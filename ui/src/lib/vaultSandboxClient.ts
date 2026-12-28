@@ -281,6 +281,8 @@ type TerminalMessage =
         retryable?: boolean;
         diagnostics?: unknown;
         madePasskey?: boolean;
+        driftedCopyIndices?: unknown;
+        driftedDiagnostics?: unknown;
       } | string;
     };
 
@@ -386,20 +388,52 @@ export type VaultSandboxUnlockResult = {
   driftedDiagnostics?: VaultPasskeySandboxDiagnostics[];
 };
 
-/**
- * Strip untrusted keys from optional `driftedDiagnostics` entries returned by `vault-sandbox#72`
- * on successful in-window failover so callers forward only closed, allowlisted diagnostic fields.
- */
-function sanitizeDriftedFailoverResult<T extends { driftedDiagnostics?: unknown }>(result: T): T {
-  if (!result || typeof result !== 'object' || !Array.isArray(result.driftedDiagnostics)) return result;
+export type VaultSandboxProtectedOpUnlockMeta = {
+  copyIndex?: number;
+  probeFp?: string;
+  rootUnlockProof?: string;
+  rootSha256?: string;
+  driftedCopyIndices?: number[];
+  driftedDiagnostics?: VaultPasskeySandboxDiagnostics[];
+};
+
+function parseDriftedCopyIndices(value: unknown): number[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const seen = new Set<number>();
+  for (const item of value) {
+    if (typeof item === 'number' && Number.isInteger(item) && item >= 0 && item < 16) {
+      seen.add(item);
+    }
+  }
+  return seen.size > 0 ? Array.from(seen).sort((a, b) => a - b) : undefined;
+}
+
+function parseDriftedDiagnosticsList(value: unknown): VaultPasskeySandboxDiagnostics[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
   const parsed: VaultPasskeySandboxDiagnostics[] = [];
-  for (const entry of result.driftedDiagnostics) {
+  for (const entry of value) {
     const clean = parseVaultPasskeySandboxDiagnostics(entry);
     if (clean) parsed.push(clean);
   }
+  return parsed.length > 0 ? parsed : undefined;
+}
+
+/**
+ * Strip untrusted keys from optional `driftedCopyIndices` and `driftedDiagnostics` entries
+ * returned by `vault-sandbox#72/#73` on successful in-window failover so callers forward only
+ * closed, allowlisted fields.
+ */
+function sanitizeDriftedFailoverResult<
+  T extends { driftedCopyIndices?: unknown; driftedDiagnostics?: unknown },
+>(result: T): T {
+  if (!result || typeof result !== 'object') return result;
+  const hasIndices = 'driftedCopyIndices' in result && result.driftedCopyIndices !== undefined;
+  const hasDiagnostics = 'driftedDiagnostics' in result && result.driftedDiagnostics !== undefined;
+  if (!hasIndices && !hasDiagnostics) return result;
   return {
     ...result,
-    driftedDiagnostics: parsed.length > 0 ? parsed : undefined,
+    ...(hasIndices ? { driftedCopyIndices: parseDriftedCopyIndices(result.driftedCopyIndices) } : {}),
+    ...(hasDiagnostics ? { driftedDiagnostics: parseDriftedDiagnosticsList(result.driftedDiagnostics) } : {}),
   };
 }
 
@@ -423,6 +457,8 @@ export class VaultSandboxError extends Error {
   readonly retryable: boolean;
   readonly diagnostics?: VaultPasskeySandboxDiagnostics;
   readonly madePasskey?: boolean;
+  readonly driftedCopyIndices?: number[];
+  readonly driftedDiagnostics?: VaultPasskeySandboxDiagnostics[];
 
   constructor(
     code: string,
@@ -430,6 +466,8 @@ export class VaultSandboxError extends Error {
     retryable = false,
     diagnostics?: VaultPasskeySandboxDiagnostics,
     madePasskey?: boolean,
+    driftedCopyIndices?: number[],
+    driftedDiagnostics?: VaultPasskeySandboxDiagnostics[],
   ) {
     super(message);
     this.name = 'VaultSandboxError';
@@ -437,6 +475,8 @@ export class VaultSandboxError extends Error {
     this.retryable = retryable;
     if (diagnostics) this.diagnostics = diagnostics;
     if (typeof madePasskey === 'boolean') this.madePasskey = madePasskey;
+    if (driftedCopyIndices?.length) this.driftedCopyIndices = driftedCopyIndices;
+    if (driftedDiagnostics?.length) this.driftedDiagnostics = driftedDiagnostics;
   }
 }
 
@@ -708,7 +748,15 @@ export async function verifyVaultSandboxIntegrity(signal?: AbortSignal): Promise
 
 function serializeSandboxError(
   error:
-    | { code?: string; message?: string; retryable?: boolean; diagnostics?: unknown; madePasskey?: boolean }
+    | {
+        code?: string;
+        message?: string;
+        retryable?: boolean;
+        diagnostics?: unknown;
+        madePasskey?: boolean;
+        driftedCopyIndices?: unknown;
+        driftedDiagnostics?: unknown;
+      }
     | string,
 ): VaultSandboxError {
   if (typeof error === 'string') return new VaultSandboxError('sandbox_error', error);
@@ -718,6 +766,8 @@ function serializeSandboxError(
     Boolean(error?.retryable),
     parseVaultPasskeySandboxDiagnostics(error?.diagnostics),
     typeof error?.madePasskey === 'boolean' ? error.madePasskey : undefined,
+    parseDriftedCopyIndices(error?.driftedCopyIndices),
+    parseDriftedDiagnosticsList(error?.driftedDiagnostics),
   );
 }
 
@@ -1115,10 +1165,17 @@ export class VaultSandboxClient {
     } catch (error) {
       const code = error instanceof VaultSandboxError ? error.code : undefined;
       if (op !== 'setup' && op !== PASSKEY_ROTATE_CREATE_OP) {
-        reportVaultPasskeyUnlockFailure(code, {
-          flow: diagnosticFlowForSandboxOp(op),
-          diagnostics: error instanceof VaultSandboxError ? error.diagnostics : undefined,
-        });
+        const flow = diagnosticFlowForSandboxOp(op);
+        if (error instanceof VaultSandboxError && error.driftedDiagnostics?.length) {
+          for (const entry of error.driftedDiagnostics) {
+            reportVaultPasskeyUnlockFailure(code, { flow, diagnostics: entry });
+          }
+        } else {
+          reportVaultPasskeyUnlockFailure(code, {
+            flow,
+            diagnostics: error instanceof VaultSandboxError ? error.diagnostics : undefined,
+          });
+        }
       }
       if (op === 'setup' && code === 'setup_window_closed' && canRunDesktopVaultPasskey()) {
         reportVaultPasskeyHandoff('setup', 'present', code);
@@ -1340,18 +1397,10 @@ export class VaultSandboxClient {
           passkeyKeys?: VaultSandboxFailoverKeyInfo[];
         },
     authorizationWindow?: string,
-  ): Promise<{
-    completed: boolean;
-    driftedCopyIndices?: number[];
-    driftedDiagnostics?: VaultPasskeySandboxDiagnostics[];
-  }> {
+  ): Promise<{ completed: boolean } & VaultSandboxProtectedOpUnlockMeta> {
     const { passkeyKeys, ...rest } = payload;
     const uiContext = passkeyKeys?.length ? await this.resolveUnlockUiContext(passkeyKeys) : undefined;
-    const result = await this.request<{
-      completed: boolean;
-      driftedCopyIndices?: number[];
-      driftedDiagnostics?: VaultPasskeySandboxDiagnostics[];
-    }>(
+    const result = await this.request<{ completed: boolean } & VaultSandboxProtectedOpUnlockMeta>(
       'reveal',
       { ...rest, ...(uiContext ? { uiContext } : {}) },
       {
@@ -1369,20 +1418,10 @@ export class VaultSandboxClient {
     signingContext: VaultSandboxSigningContext;
     context: VaultSignedOperationContext;
     passkeyKeys?: VaultSandboxFailoverKeyInfo[];
-  }, authorizationWindow?: string): Promise<
-    SignatureResult & {
-      driftedCopyIndices?: number[];
-      driftedDiagnostics?: VaultPasskeySandboxDiagnostics[];
-    }
-  > {
+  }, authorizationWindow?: string): Promise<SignatureResult & VaultSandboxProtectedOpUnlockMeta> {
     const { passkeyKeys, ...rest } = payload;
     const uiContext = passkeyKeys?.length ? await this.resolveUnlockUiContext(passkeyKeys) : undefined;
-    const result = await this.request<
-      SignatureResult & {
-        driftedCopyIndices?: number[];
-        driftedDiagnostics?: VaultPasskeySandboxDiagnostics[];
-      }
-    >(
+    const result = await this.request<SignatureResult & VaultSandboxProtectedOpUnlockMeta>(
       'sign',
       { ...rest, ...(uiContext ? { uiContext } : {}) },
       { timeoutMs: INTERACTIVE_TIMEOUT_MS, interactive: true, authorizationWindow },
@@ -1397,18 +1436,10 @@ export class VaultSandboxClient {
   async approveRelease(
     payload: { items: ApproveReleaseItem[]; passkeyKeys?: VaultSandboxFailoverKeyInfo[] },
     authorizationWindow?: string,
-  ): Promise<{
-    blindBoxes: BlindBox[];
-    driftedCopyIndices?: number[];
-    driftedDiagnostics?: VaultPasskeySandboxDiagnostics[];
-  }> {
+  ): Promise<{ blindBoxes: BlindBox[] } & VaultSandboxProtectedOpUnlockMeta> {
     const { passkeyKeys, ...rest } = payload;
     const uiContext = passkeyKeys?.length ? await this.resolveUnlockUiContext(passkeyKeys) : undefined;
-    const result = await this.request<{
-      blindBoxes: BlindBox[];
-      driftedCopyIndices?: number[];
-      driftedDiagnostics?: VaultPasskeySandboxDiagnostics[];
-    }>(
+    const result = await this.request<{ blindBoxes: BlindBox[] } & VaultSandboxProtectedOpUnlockMeta>(
       'approveRelease',
       { ...rest, ...(uiContext ? { uiContext } : {}) },
       {

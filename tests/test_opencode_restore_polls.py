@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from config.v2_sessions import ActivePollInfo  # noqa: E402
 from core.services.agent_steering import SteerOutcome, SteerRequest, active_steer_identity, steer_active_turn  # noqa: E402
 from modules.agents.opencode.agent import OpenCodeAgent  # noqa: E402
+from tests.fake_pid_helpers import fake_pid  # noqa: E402
 from tests.opencode_generation_fakes import FakeBinding, serve_opencode_agent  # noqa: E402
 
 
@@ -1700,7 +1701,7 @@ def test_restore_leaves_every_poll_whose_run_another_desktop_runtimes_live_serve
     from modules.agents.opencode import server as opencode_server
 
     other_runtime, this_runtime = "a" * 64, "b" * 64
-    live_pid, gone_pid = 4_100_001, 4_100_002
+    live_pid, gone_pid = fake_pid(1), fake_pid(2)
     records = tmp_path / "generations"
     records.mkdir()
     for generation_id, pid, port, runs in (
