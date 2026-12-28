@@ -73,14 +73,21 @@ def _with(at, bot):
     return [(at.to_bot == bot) | (at.from_bot == bot)] if bot else []
 
 
+def _written_with(conn, scope) -> list[str]:
+    """Each once, from one to the next in the index: what it costs is their number, not that of their letters."""
+    at = refs.c.peer_instance_id
+    each = select(func.min(at).label("who")).filter_by(**scope).cte(recursive=True)
+    each = each.union_all(select(select(func.min(at)).filter_by(**scope).where(at > each.c.who).scalar_subquery()).where(each.c.who.is_not(None)))
+    return conn.scalars(select(each.c.who).where(each.c.who.is_not(None))).all()
+
+
 def _correspondents(conn, scope, bot, before):
     """Everybody with a card who had a letter by then, and every Avibe that a partner here writes with though it is no friend,
     whose last one is newest first. One question for all of them."""
     people, shut = (set(map(mail_people.person, conn.scalars(select(work.c.slot).filter_by(**scope, kind=kind)))) for kind in (mail_people.KIND, "blocked"))
     ids = {*people - shut, *conn.scalars(select(friends.c.instance_id).where(
         *_of(friends, scope), friends.c.blocked_at.is_(None), _live(friends.c))), *conn.scalars(select(known.c.who).filter_by(**scope).distinct()),
-        *(who.split("#")[0] for who in conn.scalars(select(refs.c.peer_instance_id).filter_by(**scope).where(
-            refs.c.peer_instance_id.contains("#")).distinct()))}
+        *(who.split("#")[0] for who in _written_with(conn, scope) if "#" in who)}
     who, c = func.json_each(json.dumps(sorted(ids))).table_valued("value").c.value, letters.c
     last = select(c.date).where(c.peer_instance_id == who, *([c.date <= before[0]] if before else []), *_with(c, bot)).order_by(
         c.date.desc(), c.id.desc()).limit(1).scalar_subquery()
