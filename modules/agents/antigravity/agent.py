@@ -1462,7 +1462,8 @@ class AntigravityAgent(AcpRuntimeBase):
             mark_backend_dispatch_attempted(request.context)
             self.record_run_route(request.context, applied.model, applied.effort)
             payload = request.context.platform_specific or {}
-            if "run_route" in payload and not request.subagent_name and not payload.get("routing_subagent"):
+            if ("run_route" in payload and request.vibe_agent_id and request.working_path and session.native_session_id
+                    and not request.subagent_name and not payload.get("routing_subagent")):
                 payload["run_route"].update(thread_id=session.native_session_id, cwd=request.working_path,
                     agent_id=request.vibe_agent_id, selection=request.vibe_agent_model, auth_scope=spec.auth_fingerprint)
             self.mark_runtime_turn_started(request.context, activation_identity=session.activation)
