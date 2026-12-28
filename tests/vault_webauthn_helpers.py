@@ -139,6 +139,7 @@ class WebAuthnTestCredential:
         challenge_b64: str,
         sign_count: int = 1,
         public_key_cose: bytes | None = None,
+        aaguid: bytes = bytes(16),
         cross_origin: bool = False,
         top_origin: str | None = None,
     ) -> dict:
@@ -154,7 +155,7 @@ class WebAuthnTestCredential:
             hashlib.sha256(self.rp_id.encode("utf-8")).digest()
             + bytes([flags])
             + sign_count.to_bytes(4, "big")
-            + (b"\x00" * 16)
+            + aaguid
             + len(self.credential_id).to_bytes(2, "big")
             + self.credential_id
             + (public_key_cose or self.public_key_cose())
