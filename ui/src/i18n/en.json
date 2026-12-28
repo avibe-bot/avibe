@@ -11269,6 +11269,8 @@
     "tab": "To-do",
     "empty": "All done.",
     "unreadWaiting": "All caught up. These are still waiting.",
+    "unreadNewArrived_one": "{{count}} new message",
+    "unreadNewArrived_other": "{{count}} new messages",
     "urgent": "Urgent",
     "later": "No rush",
     "plain": "Normal",
