@@ -24,10 +24,27 @@ send with no local acknowledgement cannot be distinguished from a lost send.
 Never ask the model to recover an answer. No new schema or state file is needed;
 an older service retains its existing interruption policy.
 
-This step does not infer a Claude Code final from assistant JSONL text, an
-Antigravity final from ACP session metadata, or an OpenCode final from an idle
-server. Those lack a proven independent association with the exact interrupted
-Turn here. OpenCode's existing live poll owner remains responsible.
+## Claude Code: bind the original input before accepting its answer
+
+In two cuts after a successful SDK result but before Avibe consumed it, Claude
+Code left a primary `end_turn` answer and Avibe recorded failure. In three
+other cuts an assistant tail was an API error. The runtime receiver id does
+not identify a JSONL user message. Assign a fresh UUID on the existing human
+input frame and keep it in the accepted route. Never match by prompt text,
+wall time, or the most recent assistant alone. Read a bounded project tail
+off the loop. Require that exact user entry in the original session and
+folder, a single primary chain, paired tools and a clean final. No matching
+UUID, later input, accepted steer, fork, incomplete file, synthetic error or
+ambiguous response: retain the existing interruption path. Use the same
+terminal dispatcher and Run handling as Codex, with no model call.
+
+Check both service shutdown and loss, the exact outgoing frame, old receipts,
+repeated prompts, a held final and a real error tail. Synthetic fixtures cannot
+prove that an installed CLI preserves the supplied UUID: verify that on the
+changed build before shipping. Older builds ignore this extra route field.
+
+Do not infer an Antigravity final from ACP session metadata or an OpenCode
+final from an idle server. OpenCode's existing live poll owner remains responsible.
 
 ## Remaining seams
 

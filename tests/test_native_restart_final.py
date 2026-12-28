@@ -105,27 +105,91 @@ def test_failed_final_delivery_releases_session(isolated_state, tmp_path, monkey
     asyncio.run(recover())
 
 
+def claude_history(monkeypatch, tmp_path, engine, session_id, turn_id, case="final"):
+    """Two identical prompts on one receiver; only the second UUID belongs to this Turn."""
+    from uuid import uuid4
+
+    from modules.agents.native_sessions.claude import encode_project_path
+
+    home = tmp_path / "claude"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
+    thread, anchor = str(uuid4()), str(uuid4())
+    route = {"claude_input": anchor, "cwd": str(tmp_path)}
+    with engine.begin() as conn:
+        conn.execute(update(agent_sessions).where(agent_sessions.c.id == session_id).values(native_session_id=thread))
+        turn = message_deliveries.get_turn(conn, turn_id)
+        assert message_deliveries.bind_native_start(
+            conn,
+            turn_id,
+            expected_version=turn["version"],
+            runtime_key=None,
+            runtime_turn_id=None,
+            native_turn_id=turn["native_turn_id"],
+            execution=None if case == "old" else route,
+        )
+    file = home / "projects" / encode_project_path(str(tmp_path)) / f"{thread}.jsonl"
+    file.parent.mkdir(parents=True)
+    events = []
+
+    def add(role, content, stop=None, uid=None):
+        events.append(
+            dict(
+                type=role,
+                uuid=uid or str(uuid4()),
+                sessionId=thread,
+                cwd=str(tmp_path),
+                parentUuid=events[-1]["uuid"] if events else None,
+                message=dict(role=role, content=content, stop_reason=stop),
+            )
+        )
+
+    add("user", "same prompt")
+    add("assistant", [dict(type="text", text="old answer")], "end_turn")
+    add("user", "same prompt", uid=None if case == "wrong_turn" else anchor)
+    if case in {"tool", "open", "wrong_call"}:
+        add("assistant", [dict(type="tool_use", id="call")], "tool_use")
+        if case != "open":
+            add("user", [dict(type="tool_result", tool_use_id="other" if case == "wrong_call" else "call")])
+    if case == "later":
+        add("user", "a different request")
+    stop = {"error": "stop_sequence", "partial": None, "abort": "max_tokens"}.get(case, "end_turn")
+    add("assistant", [dict(type="text", text="the answer")], stop)
+    events[-1].update(
+        {
+            "wrong_thread": dict(sessionId=str(uuid4())),
+            "wrong_folder": dict(cwd="elsewhere"),
+            "branch": dict(parentUuid=events[0]["uuid"]),
+            "side": dict(isSidechain=True),
+            "error": dict(isApiErrorMessage=True),
+            "synthetic": dict(error="api_error"),
+        }.get(case, {})
+    )
+    data = "".join(json.dumps(event) + "\n" for event in events)
+    file.write_text(data[:-3] if case == "torn" else data)
+
+
+@pytest.mark.parametrize("backend,history", [("codex", rollout), ("claude", claude_history)])
 @pytest.mark.parametrize("cut", ["shutdown", "crash"])
-def test_completed_codex_run_survives_restart(isolated_state, tmp_path, monkeypatch, cut):
+def test_completed_native_run_survives_restart(isolated_state, tmp_path, monkeypatch, cut, backend, history):
     from core.controller import Controller
     from core.scheduled_tasks import TaskExecutionStore
     from core.session_turns import Turn
     from storage.background import attach_agent_run_delivery_in_connection
     from tests.test_harness_failure_visibility import _drain_service
 
-    original = _accepted_turn(tmp_path, backend="codex")
+    original = _accepted_turn(tmp_path, backend=backend)
     manager, sid, tid = original.manager, original.session_id, original.turn_id
     manager.controller._session_id_from_context = Controller._session_id_from_context
     store = TaskExecutionStore()
     manager.controller.scheduled_task_service = _drain_service(
         tmp_path, manager.controller, store.sqlite_backend, store
     )
-    run = store.enqueue_agent_run(message="work", session_id=sid, agent_name="worker", agent_backend="codex")
+    run = store.enqueue_agent_run(message="work", session_id=sid, agent_name="worker", agent_backend=backend)
     assert store.claim(run.id)
     with original.engine.begin() as conn:
         first = message_deliveries.delivery_for_turn(conn, tid)
         assert attach_agent_run_delivery_in_connection(conn, run.id, session_id=sid, delivery_id=first["id"])
-    rollout(monkeypatch, tmp_path, original.engine, sid, tid)
+    history(monkeypatch, tmp_path, original.engine, sid, tid)
 
     async def restart():
         if cut == "shutdown":
@@ -163,9 +227,10 @@ def test_completed_codex_run_survives_restart(isolated_state, tmp_path, monkeypa
         "torn",
     ],
 )
-def test_recover_exact_completed_codex_turn(isolated_state, tmp_path, monkeypatch, case):
-    cut = _accepted_turn(tmp_path, backend="codex")
-    rollout(monkeypatch, tmp_path, cut.engine, cut.session_id, cut.turn_id, case)
+@pytest.mark.parametrize("backend,history", [("codex", rollout), ("claude", claude_history)])
+def test_recover_exact_completed_native_turn(isolated_state, tmp_path, monkeypatch, case, backend, history):
+    cut = _accepted_turn(tmp_path, backend=backend)
+    history(monkeypatch, tmp_path, cut.engine, cut.session_id, cut.turn_id, case)
     manager = cut.manager
     from core.controller import Controller
 
@@ -211,3 +276,16 @@ def test_recover_exact_completed_codex_turn(isolated_state, tmp_path, monkeypatc
     else:
         assert turn["terminal_outcome"] != "completed"
         assert not results
+
+
+@pytest.mark.parametrize(
+    "case", ["old", "wrong_folder", "tool", "open", "wrong_call", "later", "branch", "side", "synthetic"]
+)
+def test_claude_final_requires_a_single_closed_primary_chain(isolated_state, tmp_path, monkeypatch, case):
+    cut = _accepted_turn(tmp_path, backend="claude")
+    claude_history(monkeypatch, tmp_path, cut.engine, cut.session_id, cut.turn_id, case)
+    answer = cut.manager._native_final(cut.turn_id)
+    if case == "tool":
+        assert answer and answer[2] == "the answer"
+    else:
+        assert answer is None
