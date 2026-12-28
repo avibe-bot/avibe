@@ -46,10 +46,10 @@ function makeRectDOM({ bubbles, scrollY = 0 }) {
     b.el = bubbleEl;
     b.nodes = [];
     for (const seg of b.segments) {
-      if (seg.br) {
-        const brEl = { nodeType: 1, tagName: 'BR', parentElement: seg.blockEl || bubbleEl, _bubble: bubbleEl };
-        if (seg.blockEl && seg.blockEl.childNodes) seg.blockEl.childNodes.push(brEl);
-        allWalkerNodes.push(brEl);
+      if (seg.br || seg.replacedTag) {
+        const el = { nodeType: 1, tagName: seg.br ? 'BR' : seg.replacedTag, parentElement: seg.blockEl || bubbleEl, _bubble: bubbleEl };
+        if (seg.blockEl && seg.blockEl.childNodes) seg.blockEl.childNodes.push(el);
+        allWalkerNodes.push(el);
         continue;
       }
       const blockEl = seg.blockEl || {
@@ -1111,5 +1111,32 @@ test('Round 3 uncovered mutation guards (rule b, wrapped y end & start, start ou
     const markRect = { left: 80, right: 94, top: 200, bottom: 222, width: 14, height: 22 };
     const wordRect = { left: 100, right: 114, top: 200, bottom: 222, width: 14, height: 22 };
     assert.equal(shouldTakeCandidateByRects({ side: 'start', markRect, wordRect, edgeRect: wordRect, isOneWord: true, fingerX: 107.5, fingerY: 211 }), false, 'RTL start side rejected');
+  }
+});
+
+test('inline replaced elements (<img>, <svg>) between mark and word stop the candidate walk', () => {
+  for (const tag of ['IMG', 'svg']) {
+    const blockEl = { nodeType: 1, tagName: 'P', isContentEditable: false, parentElement: null, childNodes: [], closest: () => null };
+    const env = makeRectDOM({
+      bubbles: [{
+        id: 'b1',
+        segments: [
+          { text: '回程哪天？', rects: lineRects('回程哪天？', 30, 200), blockEl },
+          { br: false, replacedTag: tag, blockEl },
+          { text: '晚', rects: lineRects('晚', 112, 200), blockEl },
+        ],
+      }],
+    });
+    blockEl.parentElement = env.bubbles[0].el;
+    blockEl.closest = env.bubbles[0].el.closest;
+    const [n0, n1] = env.bubbles[0].nodes;
+    env.touchStart(37, 211);
+    env.setRange(n0, 0, n0, 2); env.controller.onSelectionChange(env.sel);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'start', 37, 211, 37, 211);
+    env.controller.onNativeTouch(env.sel, env.lastFollowSeq, 'move', 106, 211);
+    // System selects across the inline image through 「晚」: must NOT truncate before the image!
+    env.setRange(n0, 0, n1, 1); env.controller.onSelectionChange(env.sel);
+    assert.equal(env.getNodes()[1], n1, `${tag} must stop walk and keep selection across image`);
+    assert.deepEqual(env.getOffsets(), [0, 1], `${tag} keeps end at n1[1]`);
   }
 });

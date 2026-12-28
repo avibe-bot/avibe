@@ -7,6 +7,11 @@
     "H1", "H2", "H3", "H4", "H5", "H6",
     "LI", "P", "PRE", "TD", "TH", "TR",
   ]);
+  const WALK_STOP_TAGS = new Set([
+    "BR", "IMG", "SVG", "VIDEO", "CANVAS", "IFRAME", "AUDIO", "OBJECT", "EMBED", "HR",
+  ]);
+  const isWalkStopElement = (node) =>
+    Boolean(node && node.nodeType === 1 && node.tagName && WALK_STOP_TAGS.has(String(node.tagName).toUpperCase()));
   const SPACE_RE = /\s/;
   const PUNCT_RE = /\p{P}/u;
   const CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
@@ -184,7 +189,7 @@
       const cur = dir < 0 ? walker.previousNode() : walker.nextNode();
       if (!cur) return null;
       if (cur.nodeType === 1) {
-        if (cur.tagName === "BR") return null;
+        if (isWalkStopElement(cur)) return null;
         continue;
       }
       if (blockOf(cur, bubble) !== block) return null;
@@ -200,11 +205,12 @@
     const dir = side === "end" ? -1 : 1;
     for (let i = dir < 0 ? Math.min(offset, children.length) - 1 : Math.max(0, offset); i >= 0 && i < children.length; i += dir) {
       let cur = children[i];
-      if (!cur || cur.tagName === "BR") return null;
+      if (!cur || isWalkStopElement(cur)) return null;
       while (cur && cur.nodeType === 1 && cur.childNodes && cur.childNodes.length) {
-        if (cur.tagName === "BR" || BLOCK_TAGS.has(cur.tagName)) return null;
+        if (isWalkStopElement(cur) || BLOCK_TAGS.has(cur.tagName)) return null;
         cur = dir < 0 ? cur.childNodes[cur.childNodes.length - 1] : cur.childNodes[0];
       }
+      if (!cur || isWalkStopElement(cur)) return null;
       if (cur && cur.nodeType === 3 && cur.data && cur.data.length > 0 && bubbleOf(cur) === bubble) {
         return { node: cur, offset: dir < 0 ? cur.data.length : 0 };
       }
