@@ -1950,14 +1950,10 @@ def acp_result_recorded(conn: Connection, turn: dict[str, Any]) -> bool:
     ), {'turn': turn['id'], 'session': turn['session_id']}))
 
 
-def interrupted_acp_owner(turn: dict[str, Any], thread: str):
-    from core.process_isolation import process_identity_from_payload
-
+def interrupted_acp_owner(turn: dict[str, Any], thread: str) -> dict | None:
     owner = _start_receipt(turn).get("acp_owner")
     if isinstance(owner, dict) and str(turn["native_turn_id"]).startswith(f"antigravity:{thread}:"):
-        identity = process_identity_from_payload(owner, owner.get("pid"))
-        if identity and identity.pid > 0:
-            return identity
+        return owner
     return None
 
 
@@ -1975,7 +1971,7 @@ def recorded_execution(turn: dict[str, Any]) -> dict[str, Any]:
 
 def _carried_receipt(turn: dict[str, Any]) -> dict[str, Any]:
     receipt = _start_receipt(turn)
-    return {key: receipt[key] for key in (*RESTART_STREAK_KEYS, "vibey_execution", "run_route") if key in receipt}
+    return {key: receipt[key] for key in (*RESTART_STREAK_KEYS, "vibey_execution", "run_route", "acp_owner") if key in receipt}
 
 
 def restart_word(conn: Connection, turn: dict[str, Any]) -> dict[str, Any] | None:

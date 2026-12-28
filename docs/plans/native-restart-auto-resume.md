@@ -73,11 +73,21 @@ lose a finished answer. A recorded result independently bars a continuation.
 There is no atomic boundary between a return at the pipe and a committed
 receipt. Buffered writing alone is not a delivered final.
 
-Reopen only the same conversation with matching launch authority. Check the
-old writer and marked helpers read-only, including those outside its group.
-An unknown survivor forbids reopening. A positively identified background
-server need not be dead; never signal it to prove a writer is gone. A service
-shutdown leaves the Turn and its Runs for recovery, not a backend refresh.
+Reopen only the same conversation with matching launch authority. A live
+reconciliation can rebind the same generation; preserve both its evidence
+and its closed receipt. Clear them only when rotating generations.
+
+Check the prior writer read-only. Record the resolved launch path and check
+for the same executable name among marked survivors, including outside the
+old group. For an interpreter, compare its script, not the interpreter alone.
+A reused leader PID, an unreadable executable or an uncertain probe forbids
+reopening. The ACP integration launches one program; no separately named
+conversation-writing helper is known. This assumes another copy retains the
+launch marker. An identifiable command or server may still be running, even
+when macOS hides a protected command's environment. Do not signal commands
+to prove a writer is gone or assume that their effects were rolled back.
+
+A service shutdown leaves the Turn and its Runs for recovery, not a backend refresh.
 Never resend a refused continuation. A fresh native generation must supply
 its own evidence before it can continue again. Earlier builds' activity can
 prove receipt, not the old writer's identity or the dispatch boundary. An

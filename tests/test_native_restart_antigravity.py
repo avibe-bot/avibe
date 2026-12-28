@@ -5,6 +5,7 @@ no initial prompt, no replay on refusal and no continuation past a result.
 """
 
 import asyncio
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -25,7 +26,15 @@ from tests.test_ui_session_stream import isolated_state  # noqa: F401
         "stale",
         "server",
         "helper",
-        "unclassified",
+        "node",
+        "curl",
+        "build",
+        "updated_writer",
+        "script_writer",
+        "script_server",
+        "no_exe",
+        "rebind",
+        "closed_rebind",
         "old_birth",
         "unreadable",
         "recorded_result",
@@ -39,7 +48,8 @@ def test_interrupted_acp_requires_current_evidence_and_no_writer(isolated_state,
 
     cut = _accepted_turn(tmp_path, backend="antigravity")
     native = "antigravity:sess-1:original"
-    owner = dict(pid=85001, create_time=10.0, worker_fingerprint="sha256:" + "a" * 64)
+    writer = "/install/agy.js" if case.startswith("script_") else "/install/agy"
+    owner = dict(pid=85001, create_time=10.0, worker_fingerprint="sha256:" + "a" * 64, writer=writer)
     with cut.engine.begin() as conn:
         conn.execute(
             update(agent_sessions)
@@ -75,26 +85,45 @@ def test_interrupted_acp_requires_current_evidence_and_no_writer(isolated_state,
 
     def survivors(marker, *, unreadable_may_match):
         assert marker == owner["worker_fingerprint"]
-        if case == "unreadable" and unreadable_may_match(SimpleNamespace(create_time=lambda: 12)):
-            raise PermissionError("unknown owner")
-        exe = {"helper": "agy", "server": "python3", "old_birth": "python3", "unclassified": "unclassified"}.get(case)
-        return (
-            [
-                SimpleNamespace(
-                    exe=lambda: "/bin/" + exe,
-                    create_time=lambda: 8 if case == "old_birth" else 12,
-                    is_running=lambda: True,
-                    cmdline=lambda: [exe, "-m", "http.server"],
-                )
-            ]
-            if exe
-            else []
+        exe = {
+            "helper": "agy",
+            "server": "python3",
+            "old_birth": "python3",
+            "node": "node",
+            "curl": "curl",
+            "build": "make",
+            "updated_writer": "agy (deleted)",
+            "script_writer": "node",
+            "script_server": "node",
+            "no_exe": "",
+            "unreadable": "",
+        }.get(case)
+        if exe is None:
+            return []
+        child = SimpleNamespace(
+            exe=lambda: "/bin/" + exe if exe else "",
+            create_time=lambda: 8 if case == "old_birth" else 12,
+            is_running=lambda: True,
+            cmdline=lambda: [exe, writer, "acp"] if case == "script_writer" else [exe, "/other/vite.js", "serve"],
         )
+        if case == "unreadable" and unreadable_may_match(child):
+            raise PermissionError("unknown owner")
+        return [child]
 
     monkeypatch.setattr(process_isolation, "probe_process_liveness", probe)
     monkeypatch.setattr(process_isolation, "processes_carrying_marker", survivors)
     if case != "no_evidence":
         asyncio.run(cut.manager.record_acp_evidence(cut.turn_id, "earlier" if case == "stale" else native, owner))
+    if case in {"rebind", "closed_rebind"}:
+        # Reconciliation of a live identity rebinds the same generation. It must
+        # preserve both a first response and a close that prevents late reopening.
+        if case == "closed_rebind":
+            asyncio.run(cut.manager.record_acp_evidence(cut.turn_id, native, None))
+        cut.manager._active_identity = lambda *_: (cut.turn_id, native)
+        asyncio.run(cut.manager.recover_durable_delivery_state(service_restart=True))
+        assert not cut.starts
+        if case == "closed_rebind":
+            asyncio.run(cut.manager.record_acp_evidence(cut.turn_id, native, owner))
     if case == "recorded_result":
         # A crash after dispatch but before the terminal commit, with a failed close mark.
         from core.agent_output import Reply, emit_output
@@ -107,7 +136,7 @@ def test_interrupted_acp_requires_current_evidence_and_no_writer(isolated_state,
             assert turn["state"] == "active" and deliveries.interrupted_acp_owner(turn, "sess-1")
             assert deliveries.acp_result_recorded(conn, turn)
     _restart(cut)
-    assert len(cut.starts) == int(case == "server")
+    assert len(cut.starts) == int(case in {"server", "node", "curl", "build", "script_server", "rebind"})
 
 
 @pytest.mark.parametrize(
@@ -207,7 +236,8 @@ def test_real_prompt_witness_expires_before_dispatch(isolated_state, tmp_path, m
                 await h.wait_for_signal(h.controller.token_noted, task)
                 session = next(iter(h.agent._sessions.values()))
                 await session.active_turn.evidence
-                assert seen == [True] and witness().pid == session.client.pid
+                assert seen == [True] and witness()["pid"] == session.client.pid
+                assert witness()["writer"] == str(Path(session.spec.command[0]).resolve())
                 if mode in {"shutdown", "rollback", "rollback_chat"}:
                     manager.in_flight[sid] = Turn(task=task, context=req.context, logical_turn_id=tid)
                     assert await manager.release_for_service_shutdown() == 0

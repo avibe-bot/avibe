@@ -388,6 +388,7 @@ class _RuntimeSession:
     workdir: str
     spec: AntigravityLaunchSpec
     client: AcpClient
+    writer: str = ""
     pinned_agent_session_id: str | None = None
     native_session_id: str | None = None
     config_options: tuple[dict[str, Any], ...] = ()
@@ -445,25 +446,26 @@ def _pinned_agent_session_id(request: AgentRequest) -> str | None:
     return str(pinned).strip() or None if pinned else None
 
 
-def prior_writer_gone(owner) -> bool:
-    """A surviving command is not a writer. Only exempt positively identified servers."""
-    import re
-    from core.process_isolation import probe_process_liveness, processes_carrying_marker
+def prior_writer_gone(payload: dict) -> bool:
+    """Exclude another copy of the launched ACP writer, not commands it started."""
+    from core.process_isolation import probe_process_liveness, processes_carrying_marker, process_identity_from_payload
 
-    if probe_process_liveness(owner.pid) != "gone":
+    owner = process_identity_from_payload(payload, payload.get("pid"))
+    writer = Path(payload.get("writer") or "").name.casefold()
+    if not writer or not owner or owner.pid <= 0 or probe_process_liveness(owner.pid) != "gone":
         return False
-    for child in processes_carrying_marker(
-        owner.worker_fingerprint, unreadable_may_match=lambda p: p.create_time() >= owner.create_time,
-    ):
-        exe = Path(child.exe()).name.lower().removesuffix(".exe")
-        if child.create_time() < owner.create_time or not child.is_running():
-            return False
-        if exe in {"nginx", "httpd", "caddy", "redis-server"}:
-            continue
-        if re.fullmatch(r"python(?:3(?:\.\d+)?)?", exe) and child.cmdline()[1:3] == ["-m", "http.server"]:
-            continue
-        return False  # agy, its helpers, or an unclassified survivor
-    return True
+
+    def possible_writer(child):
+        image = Path(child.exe().removesuffix(" (deleted)")).name.casefold()
+        if not image or image == writer:
+            return True
+        if image.removesuffix(".exe") in {"node", "nodejs", "bash", "sh"} or image.startswith("python"):
+            script = next((a for a in child.cmdline()[1:] if not a.startswith("-")), "")
+            return not script or Path(script).name.casefold() in {writer, "agy"}
+        return False
+
+    children = processes_carrying_marker(owner.worker_fingerprint, unreadable_may_match=possible_writer)
+    return all(c.create_time() >= owner.create_time and not possible_writer(c) and c.is_running() for c in children)
 
 
 class AntigravityAgent(AcpRuntimeBase):
@@ -724,6 +726,7 @@ class AntigravityAgent(AcpRuntimeBase):
                 workdir=request.working_path,
                 spec=spec,
                 client=client,
+                writer=await asyncio.to_thread(os.path.realpath, spec.command[0]),
             )
 
             async def _notify(method: str, params: dict[str, Any]) -> None:
@@ -1022,7 +1025,8 @@ class AntigravityAgent(AcpRuntimeBase):
 
             identity = getattr(session.client, "process_identity", None)
             if identity and (turn.request.context.platform_specific or {}).get("turn_token"):
-                turn.evidence = asyncio.create_task(self._record_evidence(turn, serialize_process_identity(identity)))
+                owner = dict(serialize_process_identity(identity), writer=session.writer)
+                turn.evidence = asyncio.create_task(self._record_evidence(turn, owner))
         await self._emit_turn_update(session, turn, update)
 
     async def _record_evidence(self, turn, owner):
