@@ -11,7 +11,7 @@ import re
 
 from sqlalchemy.engine import Connection
 
-from storage import message_reactions, message_todos, todo_telling
+from storage import message_deliveries, message_reactions, message_todos, todo_telling
 from storage.room_numbers import number_for
 from storage.rooms import Place, address_of
 
@@ -42,9 +42,14 @@ def changed(conn: Connection, where: Place, chat: str, message_id: str, n: int, 
 
     key = todo_telling.key(n)
     now = state(message_todos.of(conn, message_id, n), n)
-    known = {} if todo_telling.held(conn, message_id, key) else {"emoji": before, "heard": before}
-    # That its own was struck lets it stop waiting, or go on; so does that it stands again. The rest can wait for his words.
-    loud = n == 0 and "struck" in (now, before)
+    held = todo_telling.held(conn, message_id, key)
+    known = {} if held else {"emoji": before, "heard": before}
+    believes, ride = (held or known).get("heard"), held.get("rides")
+    if ride and message_deliveries.words_of_his(conn, ride["on"]) in ("read", "away"):
+        believes = ride["emoji"]  # It has read that, or is about to.
+    # That its own was struck lets it stop waiting, or go on; so does that it stands again, where it believes that it was struck.
+    # The rest can wait for his words.
+    loud = n == 0 and "struck" in (now, believes)
     return reactions.put(conn, where, chat, message_id, key, now, speaker=speaker, words={**known, "who": who, "quiet": not loud})
 
 
@@ -58,13 +63,14 @@ def line(conn: Connection, chat: str, row: dict, n: int, now: str | None, heard:
     if now in ("struck", None):
         return f"The user struck {'their' if n else 'your'} to-do {it}{words}."
     hurry = now.partition("/")[2]
+    how = f" ({_HURRY[hurry]})" if hurry in (URGENT, NO_RUSH) else ""
     if heard == "struck":
-        return f"The user put your to-do {it} back on their list."
+        return f"The user put your to-do {it} back on their list{how}."
     if heard is not None:
         return f"The user marked the to-do {it} as {_HURRY.get(hurry, hurry)}."
     whose = ("your" if row["author"] == "agent" else "the user's") + " message " + named(chat, number, 0)
     what = f'"{_quoted(todo["words"]["text"])}" in {whose}' if todo.get("words") else whose
-    return (f"The user put {what} on their to-do list, as {it}{f' ({_HURRY[hurry]})' if hurry in (URGENT, NO_RUSH) else ''}. "
+    return (f"The user put {what} on their to-do list, as {it}{how}. "
             f"Settled: `vibe send --done {it}`, why on stdin. A clearer line: `vibe send --edit {it} --todo '...'`.")
 
 
@@ -115,7 +121,6 @@ def _locked(conn: Connection, sid: str, args) -> dict:
     from core.send_address import AddressError, parse_todo
     from core.speech import stopped
     from core.vibe_agents import VibeAgentAccessError
-    from storage import message_deliveries
     from storage.agent_session_rows import is_bot_session
     from storage.rooms import as_called, person_of, spoken_in
     from vibe.authorization import InstanceAuthorizationError

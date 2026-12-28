@@ -7310,6 +7310,7 @@
     "thinking": "Thinking…",
     "modelRecovery": {
       "waitingSeconds": "Waiting to retry in about {{seconds}}s",
+      "waitingMinutes": "Waiting to retry in about {{minutes}} minutes",
       "waiting": "Waiting to retry…",
       "attempting": "Trying again…"
     },

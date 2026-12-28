@@ -45,7 +45,7 @@ _DENIED_TABLES = frozenset({"agent_messages", "message_search_words", "message_s
                             "mail_numbers", "mail_names", "mail_friends", "mail_friend_work", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
                             "mail_outbox", "mail_held", "mail_open_limits", "mail_decisions", "mail_changes", "mail_known",
                             "message_revision_heads", "message_revisions", "message_revision_splits",
-                            "state_meta", "vault_secrets", "vault_standard_upgrade_staged",
+                            "state_meta", "vault_secrets", "vault_auth_factors", "vault_standard_upgrade_staged",
                             "vault_audit_access_snapshots", "remote_account_refs", "remote_device_proofs",
                             "remote_account_revocations", "remote_account_pairings", "device_health_owner_checks",
                             "remote_signout_receipts", "remote_signout_items",

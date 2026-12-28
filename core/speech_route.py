@@ -257,7 +257,7 @@ def ask_to_end(engine, sid, handle, args, *, room, sentence, language) -> dict:
     """``vibe topic end``: the question to the user, on his to-do list, or nothing."""
     from core import topic_ending
 
-    text, line = topic_ending.question(sentence, language)
+    text, todo = topic_ending.question(sentence, language)
     token, call = _call_of(engine, args.speech_call, sid, args.operation_key)
     if not call or call.session_id != sid:
         with engine.connect() as conn:
@@ -267,8 +267,7 @@ def ask_to_end(engine, sid, handle, args, *, room, sentence, language) -> dict:
         if saved := speech.prior(conn, call, room, None, text, args.operation_key):
             return saved
         topic_ending.make_way(conn, room)
-        return speech.speak(conn, call, room, None, text, args.operation_key, prepared=prepared,
-                            todo={'line': line, 'hurry': None, 'ends': sentence})
+        return speech.speak(conn, call, room, None, text, args.operation_key, prepared=prepared, quick_replies=False, todo=todo)
 
     try:
         return _spoken(engine, handle, token, call, text, ask,
