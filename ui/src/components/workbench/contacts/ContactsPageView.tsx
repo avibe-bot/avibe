@@ -39,17 +39,18 @@ export interface ContactsPageViewProps {
   } | null;
   /** Partners of this Avibe in the Workbench's order. */
   partners: readonly PartnerListRowModel[];
-  /** Outside friends and pending outgoing requests shown below local partners when `letters` is on. */
+  /** Outside friends and pending outgoing requests, a kind of their own under 「我的好友」, when `letters` is on. */
   outsideFriends?: readonly FriendListRowModel[];
   /** Blocked request entries shown in a separate grey section 「已拉黑」 when non-empty. */
   blocked?: readonly BlockedListRowModel[];
-  /** Hint below the friends list when `letters` is on and no outside friends or sent requests exist yet. */
+  /** How one gets a first friend, when `letters` is on and there is none yet: under the last list that is drawn
+   *  (then this Avibe's partners). */
   inviteHint?: string | null;
   /** Quiet status line when outside friends could not be read (`letters` on). */
   friendsLoadError?: string | null;
   /** True while the first partner list read is still in flight. */
   partnersLoading?: boolean;
-  /** Shown in place of the partners list when the roster cannot be read yet. */
+  /** Shown in the place of this Avibe's partners when the roster cannot be read yet, friends or no friends. */
   listError?: string | null;
   /** Bottom "定时和等待" row, or `null` when the reader may not read waits. */
   waitsRow: WaitsRowModel | null;
@@ -147,9 +148,13 @@ export function ContactsPageView({
     };
   }, []);
 
-  const hasFriendsRows = partners.length > 0 || outsideFriends.length > 0;
   const hasOutside = outsideFriends.length > 0;
-  const twoKinds = partners.length > 0 && hasOutside;
+  // This Avibe's own list is never empty once it was read (the main partner is always there). So with no
+  // partner in hand the section still answers for itself: it is being read, or could not be read. It is not
+  // "nobody", and the friends below must not stand there as if they were the whole page.
+  const partnersUnread = partners.length === 0 && (partnersLoading || Boolean(listError));
+  const drawHere = partners.length > 0 || partnersUnread || !hasOutside;
+  const twoKinds = hasOutside && (partners.length > 0 || partnersUnread);
   /** What could not be read of the friends, or how one gets a first friend: under the last list that is drawn. */
   const friendsNote = friendsLoadError ? (
     <p role="status" className="px-1 pt-1 text-xs leading-relaxed text-muted">
@@ -228,12 +233,12 @@ export function ContactsPageView({
               syncHold();
             }}
           >
-            {partners.length > 0 || !hasOutside ? (
+            {drawHere ? (
               <section data-contacts-kind="here" className="flex flex-col gap-1.5">
                 {twoKinds ? <PageSectionTitle title={t('contacts.partnersHere')} /> : null}
-                {partnersLoading && !hasFriendsRows ? (
+                {partnersLoading && partners.length === 0 ? (
                   <ContactsListSkeleton label={t('common.loading')} />
-                ) : listError && !hasFriendsRows ? (
+                ) : listError && partners.length === 0 ? (
                   <div
                     role="status"
                     className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted"
