@@ -494,7 +494,7 @@ export const SelectionQuoteToolbar: React.FC<{
               onKeyDown={(e) => handleKeyDown(e, reactWith(emoji, e))}
               onClick={(e) => handleClick(e, reactWith(emoji, e))}
             >
-              {emoji ? <Drawing emoji={emoji} size={26} /> : <SmilePlus className="size-4" />}
+              {emoji ? <Drawing emoji={emoji} size={22} /> : <SmilePlus className="size-4" />}
             </Button>
           )}
         </Hand>

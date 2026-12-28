@@ -148,7 +148,7 @@ function EmojiRow({ message, words, onReact, onMore }: { message: WorkbenchMessa
     <div className="flex items-center justify-between px-1">
       {hand.map((emoji) => (
         <button key={emoji} type="button" className={EMOJI_BUTTON} aria-pressed={emoji === mine} aria-label={emoji} onClick={(event) => { if (emoji !== mine) leavesFrom(event.currentTarget, emoji); onReact(emoji); }}>
-          <Drawing emoji={emoji} size={26} />
+          <Drawing emoji={emoji} size={22} />
         </button>
       ))}
       <button type="button" className={`${EMOJI_BUTTON} text-muted`} aria-label={t('chat.react.more')} onClick={onMore}>

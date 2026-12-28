@@ -30,7 +30,7 @@ type Motion = {
   pupils?: (t: number) => { x: number; y: number };
 };
 
-/** How much larger it plays than it stands: the size it had under the finger. */
+/** How much larger it plays than it stands: a little more than it had under the finger. */
 const PLAYS = 1.5;
 const TURN = 2 * Math.PI;
 const clamp = (v: number) => Math.min(1, Math.max(0, v));
