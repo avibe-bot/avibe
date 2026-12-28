@@ -34,6 +34,7 @@ STREAM_BUFFER_LIMIT = 128 * 1024 * 1024  # 128 MB
 # Enough of a launcher's last words to say why it exited before ``initialize``.
 _STDERR_TAIL_LINES = 64
 _LAUNCH_EXIT_GRACE_SECONDS = 2.0
+_LOG_TIME_RE = re.compile(r"\d{4}-\d\d-\d\dT")
 # What a parser quotes of the file: the line it draws (``2 | key = ...``), a string, and a value in backticks. Kept are
 # the backticks around what it expected, where it stands, and a provider's name.
 _QUOTED_LINE_RE = re.compile(r"\s*\d*\s*\|")
@@ -788,6 +789,7 @@ class CodexTransport:
     async def _stderr_reader(self) -> None:
         """Drain stderr and log it."""
         assert self._process and self._process.stderr
+        about_configuration = False
         try:
             while True:
                 line = await self._process.stderr.readline()
@@ -797,8 +799,9 @@ class CodexTransport:
                 self._stderr_tail.append(decoded[:2000])
                 if _QUOTED_LINE_RE.match(decoded):
                     continue  # A line of its configuration, drawn under an error.
-                shown = codex_words(decoded) if "config" in decoded.lower() else decoded[:2000]
-                logger.info("Codex stderr: %s", shown)
+                # An error can go on over several lines, up to the next one that begins with a time.
+                about_configuration = "config" in decoded.lower() or (about_configuration and not _LOG_TIME_RE.match(decoded))
+                logger.info("Codex stderr: %s", codex_words(decoded) if about_configuration else decoded[:2000])
         except asyncio.CancelledError:
             return
         except Exception:

@@ -168,10 +168,11 @@ def test_what_codex_writes_on_its_own_error_output_keeps_no_quoted_value(caplog)
     """As the real Codex 0.180.0 writes it when it starts, and as its parser draws the line."""
     transport = CodexTransport("codex", "/tmp")
     output = (
-        b'ERROR codex_app_server: Invalid configuration; using defaults. /home/x/.codex/config.toml:5:16: '
+        b'2026-12-28T18:45:26.9Z ERROR codex_app_server: Invalid configuration; using defaults. /home/x/.codex/config.toml:5:16: '
         b'invalid type: string "correct-horse-battery", expected a map\n'
         b'5 | http_headers = "correct-horse-battery"\n'
-        b'ERROR stream: "connection reset"\n'
+        b'unknown variant `correct-horse-battery`, expected one of `untrusted`, `never`\n'
+        b'2026-12-28T18:45:27.1Z ERROR stream: "connection reset"\n'
     )
 
     async def read():
