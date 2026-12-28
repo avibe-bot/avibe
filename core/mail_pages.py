@@ -118,7 +118,7 @@ def _alike(mine: str, there: str) -> int:
 def _lookalike(conn, scope, address: str) -> dict | None:
     """Somebody in his Contacts whose address this could be taken for, and is not."""
     mine, best = address.lower(), (0, None)
-    for entry in conn.execute(select(work.c.slot, work.c.payload_json).filter_by(**scope, kind=mail_people.KIND).order_by(work.c.slot)):
+    for entry in conn.execute(select(work.c.slot, work.c.payload_json).filter_by(**scope, kind=mail_people.KIND).order_by(work.c.slot)).all():
         if entry.slot == mine:
             return None  # It is he himself.
         if (alike := _alike(mine, entry.slot)) > best[0]:
