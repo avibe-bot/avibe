@@ -2753,13 +2753,17 @@ class CLIProxyEngineAdapter:
             headers.update(extra_headers)
         timeout = aiohttp.ClientTimeout(total=timeout_total, connect=connect_timeout)
         callback_called = False
+        request_sent = False
         response_status: int | None = None
         response_headers: dict[str, str] = {}
         response_received_at: datetime | None = None
 
         class SearchRequest(aiohttp.ClientRequest):
             async def send(self, conn):
-                nonlocal callback_called
+                nonlocal callback_called, request_sent
+                if request_sent:
+                    # aiohttp repeats a GET whose connection dropped; the first may already be charged.
+                    raise aiohttp.ClientConnectionError("search request already sent")
                 # At send(), aiohttp owns the Connection and closes it if
                 # admission fails. Raising from connection-create trace hooks
                 # can instead orphan the not-yet-owned transport.
@@ -2768,6 +2772,7 @@ class CLIProxyEngineAdapter:
                     if inspect.isawaitable(admission):
                         await admission
                     callback_called = True
+                request_sent = True
                 return await super().send(conn)
         try:
             async with aiohttp.ClientSession(

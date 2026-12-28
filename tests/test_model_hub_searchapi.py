@@ -249,6 +249,28 @@ async def test_searchapi_redirect_does_not_carry_the_key_away(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
+async def test_searchapi_dropped_connection_is_one_request_with_an_uncertain_cost(tmp_path, monkeypatch):
+    """The HTTP client would repeat a GET by itself, and a search may be charged each time."""
+    paths = []
+
+    async def peer(request):
+        paths.append(request.path)
+        if len(paths) == 1:
+            request.transport.close()
+        return web.json_response(_body(ROW))
+
+    adapter, ref = _adapter(tmp_path)
+    async with _peer(monkeypatch, peer):
+        response = await adapter.search(
+            "src_searchapi", "searchapi", "searchapi/search", ref, {"q": "x"}, on_sent=lambda: None,
+        )
+    assert paths == ["/api/v1/search"]
+    assert (response.http_status, response.error, response.on_sent_fired) == (None, "connection", True)
+    mapped = map_response(_service(), response, sent=True, results=5, say=_say)
+    assert (mapped.billable, mapped.uncertain, mapped.cost) == (False, True, None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("secret", ["line\nbreak", "carriage\rreturn", "nul\0byte"])
 async def test_searchapi_key_that_cannot_be_a_header_sends_nothing(tmp_path, monkeypatch, caplog, secret):
     calls = []
