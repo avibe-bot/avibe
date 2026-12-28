@@ -160,7 +160,7 @@ def _facts(reason, source_id="src_refused01"):
 
 
 @pytest.mark.parametrize("change", [
-    None, "a_third_request", "another_account", "another_reason", "a_malformed_request", "a_missing_model", "no_account",
+    None, "a_third_request", "another_account", "another_reason", "a_malformed_request", "a_missing_model", "no_account", "another_model",
 ])
 def test_the_words_kept_are_only_those_about_this_refusal(change):
     said = TurnUpstreamFailure(source="Work account", http_status=401, detail="its own words",
@@ -174,6 +174,8 @@ def test_the_words_kept_are_only_those_about_this_refusal(change):
         after = replace(after, supply_facts=_facts("credential_revoked", "src_second001"))
     elif change == "another_reason":  # Of another model of this account, for one.
         after = replace(after, supply_facts=_facts("balance_exhausted"))
+    elif change == "another_model":
+        after = replace(after, supply_facts=replace(after.supply_facts, model="other"))
     elif change == "a_malformed_request":
         earlier = replace(produce_turn_outcome("turn.request_nonfallback", upstream_detail="max_tokens is too large"),
                           last_upstream_failure=said)
