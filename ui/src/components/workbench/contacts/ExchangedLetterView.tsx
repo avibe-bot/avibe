@@ -143,7 +143,7 @@ export function ExchangedLetterView({
         address={letter.address}
         name={letter.mine ? partner : friend}
         face={letter.mine ? <BotAvatar avatar={resolveBotAvatar?.(letter.partner.bot) ?? null} name={partner} size={40} /> : undefined}
-        onOpenAddress={letter.mine ? onOpenPartner : onOpenFriend && (() => onOpenFriend(letter.friend.address))}
+        onOpenAddress={letter.mine ? onOpenPartner : letter.stranger ? undefined : onOpenFriend && (() => onOpenFriend(letter.friend.address))}
         time={formatRelativeTimestamp(letter.at, t, now)}
         to={letter.mine ? friend : partner}
         facts={
@@ -156,7 +156,9 @@ export function ExchangedLetterView({
                     : 'contacts.mailFriends.exchanged.fromOutsideNoRule',
                   { domain: letter.address.split('@').pop() ?? '' },
                 )
-              : t('contacts.mailFriends.exchanged.fromFriend')
+              : letter.stranger
+                ? t('contacts.mailFriends.exchanged.fromStranger', { avibe: letter.address.split('@').pop() ?? '' })
+                : t('contacts.mailFriends.exchanged.fromFriend')
         }
         actions={talk ? <TalkButton partner={partner} onTalk={talk} /> : null}
         subject={letter.subject}

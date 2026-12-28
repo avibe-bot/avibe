@@ -72,10 +72,12 @@ export interface ExchangedLetter {
   more: number;
   /** Ordinary mail: what is proven, and its files. */
   outside?: { proof: OutsideProof } & LetterAttachments;
+  /** With an Avibe that is no friend: there is no card, and whether a letter of ours came is never told. */
+  stranger?: true;
 }
 
 export type ExchangedLetterState =
-  | 'waiting' | 'uncertain' | 'accepted' | 'taken' | 'noMailbox' | 'full' | 'refused' | 'unreadable'
+  | 'left' | 'waiting' | 'uncertain' | 'accepted' | 'taken' | 'noMailbox' | 'full' | 'refused' | 'unreadable'
   | 'keyReplaced' | 'keyChanged' | 'expired' | 'notSent' | 'unknown';
 
 /** What the newest letter from an ordinary address proved: its domain, that the domain offers no proof, or no letter yet. */
@@ -627,7 +629,7 @@ const LETTER_FAILURES: Readonly<Record<string, ExchangedLetterState>> = {
 
 /** A state or reason of a version this one does not know is said to be unknown, never delivered. */
 export function exchangedLetterState(state: unknown, reason: unknown, uncertain: boolean): ExchangedLetterState {
-  if (state === 'accepted' || state === 'taken') return state;
+  if (state === 'accepted' || state === 'taken' || state === 'left') return state;
   if (state === 'waiting') return uncertain ? 'uncertain' : 'waiting';
   if (state === 'held') return 'keyChanged';
   return (state === 'failed' && typeof reason === 'string' && Object.hasOwn(LETTER_FAILURES, reason) && LETTER_FAILURES[reason]) || 'unknown';
@@ -653,6 +655,7 @@ export function parseExchangedLetter(raw: unknown): ExchangedLetter | null {
     state: raw.mine ? exchangedLetterState(raw.state, raw.reason, raw.uncertain === true) : null,
     older: nullableStr(raw.older),
     more,
+    ...(raw.stranger === true ? { stranger: true as const } : {}),
     ...(raw.proof === undefined ? {} : { outside: { proof: parseOutsideProof(raw.proof), ...parseLetterAttachments(raw) } }),
   };
 }

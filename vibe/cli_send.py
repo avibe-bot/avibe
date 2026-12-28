@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import os
 from pathlib import Path
 import sys
@@ -428,6 +428,14 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
             f"Not sent: this letter exceeds the chain limit; {max_hops} answers are allowed. "
             "A new letter without a number starts afresh."
         )
+    if code == "rate_limited" and type(payload.get("day")) is int and type(payload.get("retry_after")) is int:
+        now = datetime.now(timezone.utc)
+        # The whole minute after it, in the time of that moment: the clock may be changed until then.
+        until = (now + timedelta(seconds=payload["retry_after"] + 59)).astimezone()
+        ahead = (until.date() - now.astimezone().date()).days
+        when = f"{until:%H:%M}" + ("" if not ahead else " tomorrow" if ahead == 1 else f" on {until:%Y-%m-%d}")
+        return _error(f"Not sent: {payload['day']} letters to {shown} in one day is the limit. The next one can go at {when}. "
+                      "If this goes back and forth without your user, tell them.")
     if code == "rate_limited" and payload.get("stranger") is not True:
         retry = payload.get("retry_after")
         if type(retry) is int and retry >= 0:
