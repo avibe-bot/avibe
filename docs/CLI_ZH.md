@@ -897,7 +897,9 @@ vibe topic title topk7m2x9qf4c 'Voice cards'
 vibe topic title topk7m2x9qf4c 'Voice cards' --if-untitled
 vibe topic move topk7m2x9qf4c --project avibe
 vibe topic move topk7m2x9qf4c --no-project
-vibe topic archive topk7m2x9qf4c
+vibe topic end topk7m2x9qf4c <<'MSG_END'
+两份草稿都合并了。
+MSG_END
 vibe topic restore topk7m2x9qf4c
 ```
 
@@ -910,7 +912,10 @@ vibe topic restore topk7m2x9qf4c
   其他人能阅读的项目，他们也能读到这个话题，回答里会说明。
 - `title` 给伙伴自己的话题起名。加上 `--if-untitled` 时，只在用户和伙伴都尚未起名时写入；
   否则报告未修改并显示保留的原标题。
-- `archive` 结束一个话题：它离开列表，消息都保留；`restore` 把它放回来。伙伴往已结束的话题里写消息，或在消息里链接到它时，
+- `end` 问用户这个话题能不能结束：用户在话题里或待办里按按钮决定，并看到从标准输入给的那一句理由。只有用户能结束话题。
+  话题里还有没划掉的待办时不能问；用户选了「还要聊」之后，要等用户在那里又写了新的话才能再问。第二次问会顶替第一次。
+  两个按钮都不会让伙伴开工，伙伴在用户下一次说话时读到结果。以前用来结束话题的 `archive` 现在只提示这条新命令，什么都不做。
+- 结束的话题离开列表，消息都保留；`restore` 把它放回来。伙伴往已结束的话题里写消息，或在消息里链接到它时，
   命令会说明是谁在什么时候结束的。
 - 消息里的 `#<topk7m2x9qf4c>` 会显示为通往这个话题的链接。
 - 伙伴请求密钥、审批或浏览器标签页时，卡片出现在用户在当前 Turn 里最后对它说话的地方；用户没有说话时在主聊天。

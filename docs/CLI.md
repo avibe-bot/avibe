@@ -1331,7 +1331,9 @@ vibe topic title topk7m2x9qf4c 'Voice cards'
 vibe topic title topk7m2x9qf4c 'Voice cards' --if-untitled
 vibe topic move topk7m2x9qf4c --project avibe
 vibe topic move topk7m2x9qf4c --no-project
-vibe topic archive topk7m2x9qf4c
+vibe topic end topk7m2x9qf4c <<'MSG_END'
+Both drafts are merged.
+MSG_END
 vibe topic restore topk7m2x9qf4c
 ```
 
@@ -1349,7 +1351,12 @@ vibe topic restore topk7m2x9qf4c
 - `title` names one of the Bot's topics. With `--if-untitled`, it writes only
   when neither the user nor the Bot has given the topic a title; otherwise it
   reports no change and shows the preserved title.
-- `archive` ends a topic: it leaves the list and keeps its messages; `restore`
+- `end` asks the user whether a topic can end; they decide with a button in the topic or on their to-do list, and read the
+  one sentence from standard input. Only the user ends a topic. It is not asked while a to-do of that topic is not struck,
+  nor again after they wanted to go on, until they have written something new there. A second question takes the place of
+  the first. Neither button starts a Turn; the Bot reads what became of it with the user's next words. `archive`, which ended
+  a topic, now names this command and does nothing.
+- An ended topic leaves the list and keeps its messages; `restore`
   brings it back. A Bot that writes to an ended topic, or links to one in a
   message, is told who ended it and when.
 - `#<topk7m2x9qf4c>` in a message is shown as a link to that topic.
