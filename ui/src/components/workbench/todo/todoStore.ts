@@ -26,8 +26,8 @@ export interface Todo {
 }
 
 export interface Crossed extends Todo {
-  /** `answered`: he pressed its button or answered it, and it left by itself. */
-  crossedBy: 'you' | 'partner' | 'answered';
+  /** `answered`: he pressed its button or answered it, and it left by itself. `ended`: its topic was ended. */
+  crossedBy: 'you' | 'partner' | 'answered' | 'ended';
   crossedAt: string;
   /** The partner's reason, in its words. */
   why?: string;
@@ -141,18 +141,25 @@ export const todoStore = {
         : [{ ...kept }, ...state.kept],
     });
   },
-  /** His answer to the card 「结束这个话题？」: either way the proposal is settled and leaves the list. */
+  /** His answer to the card 「结束这个话题？」: either way the proposal is settled and leaves the list.
+   *  Ending the topic takes along what still waited in it. */
   answerEnding(messageId: string, answer: 'end' | 'stay') {
-    const todo = state.todos.find((each) => each.messageId === messageId && each.kind === 'ending');
+    const isProposal = (each: Todo) => each.messageId === messageId && each.kind === 'ending';
+    const proposal = state.todos.find(isProposal) ?? state.crossed.find(isProposal);
     set({ endings: { ...state.endings, [messageId]: answer } });
-    if (todo) todoStore.cross(todo.id, 'you');
+    if (!proposal) return;
+    todoStore.cross(proposal.id, 'you');
+    if (answer !== 'end') return;
+    for (const each of state.todos.filter((todo) => todo.sessionId === proposal.sessionId)) todoStore.cross(each.id, 'ended');
   },
-  /** 「撤销」 after 结束: the topic is back, and so is the proposal. */
+  /** 「撤销」 after 结束: the topic is back, with the proposal and with what waited in it. */
   undoEnding(messageId: string) {
     const { [messageId]: _gone, ...rest } = state.endings;
-    const crossed = state.crossed.find((each) => each.messageId === messageId && each.kind === 'ending');
+    const proposal = state.crossed.find((each) => each.messageId === messageId && each.kind === 'ending');
     set({ endings: rest });
-    if (crossed) todoStore.putBack(crossed.id);
+    if (!proposal) return;
+    for (const each of state.crossed.filter((gone) => gone.sessionId === proposal.sessionId && gone.crossedBy === 'ended')) todoStore.putBack(each.id);
+    todoStore.putBack(proposal.id);
   },
 };
 
@@ -172,6 +179,7 @@ export const WORDS = {
   putBack: '放回来',
   byYou: '你划掉的',
   answered: '你回过了',
+  byEnding: '话题结束了',
   byPartner: (name: string) => `${name}划掉的`,
   endTopic: '结束这个话题？',
   endCard: '这件办完了，结束这个话题？',
@@ -182,6 +190,7 @@ export const WORDS = {
   endings: (count: number) => `${count} 个话题可以结束`,
   add: '待办',
   keep: '收藏',
+  unkeep: '取消收藏',
   kept: '收藏',
   hurryTitle: '着急程度',
   twoForms: '「急」的两种样子',

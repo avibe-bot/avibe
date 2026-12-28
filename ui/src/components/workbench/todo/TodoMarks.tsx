@@ -57,7 +57,7 @@ export function WithTodoMarks({ messageId, children }: { messageId: string; chil
   );
 }
 
-/** The two items after 引用 and 复制 in the bar over a bubble. Each is on or off: the same tap takes it back. */
+/** The two items after 引用 and 复制 in the bar over a bubble. Each is on or off, and its word names the tap. */
 export function TodoBarItems({ message, itemClass, onDone }: { message: WorkbenchMessage; itemClass: string; onDone: () => void }) {
   const waits = todoStore.of(message.id);
   const keeps = todoStore.keptOf(message.id);
@@ -79,7 +79,8 @@ export function TodoBarItems({ message, itemClass, onDone }: { message: Workbenc
         }}
       >
         <CircleDashed className={clsx('size-3.5', waits ? 'text-mint-ink' : 'text-muted')} />
-        {WORDS.add}
+        {/* The word says what the tap does: a message that waits is crossed out here as in the list. */}
+        {waits ? WORDS.cross : WORDS.add}
       </Button>
       <span className="h-5 w-px bg-border" />
       <Button
@@ -93,7 +94,7 @@ export function TodoBarItems({ message, itemClass, onDone }: { message: Workbenc
         }}
       >
         <Bookmark className={clsx('size-3.5', keeps ? 'fill-current text-mint-ink' : 'text-muted')} />
-        {WORDS.keep}
+        {keeps ? WORDS.unkeep : WORDS.keep}
       </Button>
     </>
   );

@@ -226,9 +226,9 @@ async function todoWalk() {
     up: () => cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }),
     cancel: () => cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] }),
   };
-  const open = async (extra = '', size = { width: 390, height: 844 }) => {
+  const open = async (extra = '', size = { width: 390, height: 844 }, frame = 'todo/lab/try') => {
     await page.setViewportSize(size);
-    await page.goto(`${base}design.html?frame=${encodeURIComponent('todo/lab/try')}&theme=${walkTheme}&lang=zh${extra}`);
+    await page.goto(`${base}design.html?frame=${encodeURIComponent(frame)}&theme=${walkTheme}&lang=zh${extra}`);
     await page.waitForSelector('body[data-design-ready]', { timeout: 20_000 });
     await page.waitForTimeout(500);
   };
@@ -400,12 +400,33 @@ async function todoWalk() {
     await page.waitForTimeout(500);
     seen.marksAfterAdd = await page.evaluate(() => [...document.querySelectorAll('[data-todo-marks]')].map((each) => each.textContent));
     await snap('2-added');
+    // The bar again on the same message: its words now name what the tap does, and it must still fit.
+    const bar = () => page.evaluate(() => {
+      const found = document.querySelector('[data-message-bar]');
+      const box = found?.getBoundingClientRect();
+      return found && box ? { left: Math.round(box.left), right: Math.round(box.right), view: window.innerWidth, items: [...found.querySelectorAll('[data-bar-todo], [data-bar-keep]')].map((each) => each.textContent) } : null;
+    });
+    await page.mouse.click(bubble.x + 40, bubble.y + 16);
+    await page.waitForTimeout(450);
+    seen.barOn = await bar();
+    await click('[data-bar-keep]');
+    await page.waitForTimeout(400);
+    await page.mouse.click(bubble.x + 40, bubble.y + 16);
+    await page.waitForTimeout(450);
+    seen.barBothOn = await bar();
+    await snap('2-bar-both-on');
+    await click('[data-bar-keep]');
+    await page.waitForTimeout(400);
     await click('[data-end-topic="end"]');
     await page.waitForTimeout(500);
     await snap('6-ended-toast');
     await page.waitForTimeout(1200);
     seen.afterEnd = await list();
     await snap('6-after-end');
+    await click('[data-folded="crossed"] button');
+    await page.waitForTimeout(400);
+    seen.crossedAfterEnd = await page.evaluate(() => [...document.querySelectorAll('[data-crossed]')].map((row) => row.textContent));
+    await snap('6-crossed-after-end');
   });
   await step('an approval that waits', async () => {
     await open();
@@ -455,7 +476,7 @@ async function todoWalk() {
   page = await context.newPage();
   watch(page);
   await step('desktop', async () => {
-    await open('', { width: 1280, height: 800 });
+    await open('', { width: 1280, height: 800 }, 'todo/lab/try-desk');
     seen.desk = await page.evaluate(() => ({ fine: matchMedia('(hover: hover) and (pointer: fine)').matches, rows: document.querySelectorAll('[data-todo]').length, sidebar: Boolean(document.querySelector('aside')) }));
     await snap('9-desk');
     const row = await box('[data-todo] >> nth=0');

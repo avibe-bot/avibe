@@ -159,7 +159,8 @@ function TodoChoices({ todo, sheet, onDone }: { todo: Todo; sheet: boolean; onDo
   );
 }
 
-function TodoRow({ todo, form, finePointer, onOpen }: { todo: Todo; form: HurryForm; finePointer: boolean; onOpen: (todo: Todo) => void }) {
+/** `folded`: a row under 「N 个话题可以结束」. The line above asks the question once; the row names the topic and who proposes. */
+function TodoRow({ todo, form, finePointer, folded, onOpen }: { todo: Todo; form: HurryForm; finePointer: boolean; folded?: boolean; onOpen: (todo: Todo) => void }) {
   const { t } = useTranslation();
   const { bot, name, place } = useWho(todo);
   const [menu, setMenu] = useState<'sheet' | 'popover' | null>(null);
@@ -252,7 +253,7 @@ function TodoRow({ todo, form, finePointer, onOpen }: { todo: Todo; form: HurryF
                 draggable={false}
                 className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground focus-visible:outline-none"
               >
-                {todo.what}
+                {folded ? place : todo.what}
               </Link>
             )}
             line1End={(
@@ -260,7 +261,7 @@ function TodoRow({ todo, form, finePointer, onOpen }: { todo: Todo; form: HurryF
                 {todo.staged ? <StagedLabel /> : null}
                 {/* Under the pointer the ⋯ takes the word's place, as it takes the count's on a topic's row. */}
                 <span className={clsx('flex shrink-0 items-center', finePointer && (menu === 'popover' ? 'hidden' : 'group-hover/entry:hidden group-focus-within/entry:hidden'))}>
-                  <HurryWord hurry={todo.hurry} form={form} />
+                  {folded ? null : <HurryWord hurry={todo.hurry} form={form} />}
                 </span>
                 {finePointer ? (
                   <Popover open={menu === 'popover'} onOpenChange={(next) => setMenu(next ? 'popover' : null)}>
@@ -284,7 +285,7 @@ function TodoRow({ todo, form, finePointer, onOpen }: { todo: Todo; form: HurryF
                 ) : null}
               </>
             )}
-            summary={place}
+            summary={folded ? name : place}
             time={(
               <span
                 data-todo-time=""
@@ -317,7 +318,13 @@ function TodoRow({ todo, form, finePointer, onOpen }: { todo: Todo; form: HurryF
 }
 
 const whoCrossed = (crossed: Crossed, name: string) =>
-  crossed.crossedBy === 'partner' ? WORDS.byPartner(name) : crossed.crossedBy === 'answered' ? WORDS.answered : WORDS.byYou;
+  crossed.crossedBy === 'partner'
+    ? WORDS.byPartner(name)
+    : crossed.crossedBy === 'answered'
+      ? WORDS.answered
+      : crossed.crossedBy === 'ended'
+        ? WORDS.byEnding
+        : WORDS.byYou;
 
 function CrossedRow({ crossed }: { crossed: Crossed }) {
   const { t } = useTranslation();
@@ -401,7 +408,9 @@ function FormChooser({ form }: { form: HurryForm }) {
 
 export function TodoTab({ finePointer }: { finePointer: boolean }) {
   const navigate = useNavigate();
-  const { todos, crossed, form, chooser } = useTodos();
+  const { todos, crossed: everyCrossed, form, chooser } = useTodos();
+  // An answered proposal to end a topic was no thing to do: it is not among what was crossed out.
+  const crossed = useMemo(() => everyCrossed.filter((each) => each.kind !== 'ending'), [everyCrossed]);
   const rows = useMemo(() => waiting(todos), [todos]);
   const proposals = useMemo(() => endings(todos), [todos]);
   const open = (todo: Todo) => navigate(hrefOf(todo));
@@ -427,7 +436,7 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
       {proposals.length > 1 ? (
         <Folded name="endings" label={WORDS.endings(proposals.length)}>
           {proposals.map((todo) => (
-            <TodoRow key={todo.id} todo={todo} form={form} finePointer={finePointer} onOpen={open} />
+            <TodoRow key={todo.id} todo={todo} form={form} finePointer={finePointer} folded onOpen={open} />
           ))}
         </Folded>
       ) : null}
