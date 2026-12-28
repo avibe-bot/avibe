@@ -150,4 +150,44 @@ describe('OpencodeProviderConfig destructive action buttons', () => {
       expect(screen.queryByRole('button', { name: 'settings.backends.opencodeCustomProviderRemove' })).toBeNull(),
     );
   });
+
+  it('shows an error toast when removing auth or deleting a custom provider fails', async () => {
+    const customProvider: OpencodeProvider = {
+      id: 'my-relay',
+      name: 'My Relay',
+      description: '',
+      configured: true,
+      has_auth: true,
+      active_auth_type: 'api',
+      api_key_masked: 'sk-1234•••9999',
+      custom: true,
+      local: false,
+      oauth_available: false,
+      models: [],
+    };
+    mocks.getOpencodeProviders.mockResolvedValue({
+      ok: true,
+      permission_allowed: true,
+      providers: [customProvider],
+    });
+    const refusal = 'Your OpenCode configuration uses opencode.jsonc.';
+    mocks.deleteOpencodeProviderAuth.mockResolvedValue({ ok: false, message: refusal });
+    mocks.deleteOpencodeCustomProvider.mockResolvedValue({ ok: false, message: refusal });
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+
+    render(<OpencodeProviderConfig />);
+    fireEvent.click(await screen.findByRole('button', { name: /My Relay/ }));
+
+    const removeAuthButton = screen.getByRole('button', { name: 'settings.backends.opencodeProviderRemove' });
+    const deleteProviderButton = screen.getByRole('button', { name: 'settings.backends.opencodeCustomProviderRemove' });
+
+    fireEvent.click(removeAuthButton);
+    await waitFor(() => expect(mocks.showToast).toHaveBeenCalledWith(refusal, 'error'));
+    expect((removeAuthButton as HTMLButtonElement).disabled).toBe(false);
+
+    mocks.showToast.mockClear();
+    fireEvent.click(deleteProviderButton);
+    await waitFor(() => expect(mocks.showToast).toHaveBeenCalledWith(refusal, 'error'));
+    expect((deleteProviderButton as HTMLButtonElement).disabled).toBe(false);
+  });
 });

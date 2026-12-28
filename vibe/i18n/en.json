@@ -1195,6 +1195,7 @@
       "opencodeUnavailable": "OpenCode is currently unavailable. Check that OpenCode is running and try again.",
       "opencodeDisconnectUnconfirmed": "OpenCode login removal not confirmed. Check the provider and try again.",
       "opencodePoliciesManualUpdate": "Existing OpenCode policies are invalid or explicitly restrict tool.use. Update 'policies' in opencode.json to allow tool calls.",
+      "opencodeJsoncManualUpdate": "Your OpenCode configuration uses opencode.jsonc. Edit opencode.jsonc directly so your comments stay intact.",
       "failed": "{backend} setup failed: {detail}",
       "unknownFailure": "Unknown login failure."
     },
@@ -1956,6 +1957,7 @@
       "logLevel": "Log level: {level}",
       "logFile": "Log file: {path}",
       "logFilePending": "Log file will be created on first run",
+      "desktopTerminalPath": "To use vibe in this terminal, run the command below. Add it to your shell startup file to keep it for future terminals.",
       "cliMissing": "No vibe executable found on PATH",
       "cliPathPrecedence": "PATH resolves vibe to {active} before {preferred}",
       "cliPath": "PATH resolves vibe to {path}",
@@ -2052,6 +2054,7 @@
       "agentCliMissing": "Install {agent} or update CLI path",
       "workingDirectoryMissing": "Update default_cwd in settings",
       "cronNumericWeekday": "Confirm each intended day, then rewrite the weekday with names, for example vibe task update <id> --cron '0 9 * * mon-fri'",
+      "desktopTerminalPath": "export PATH=\"$PATH:$HOME/.local/bin\"",
       "cliMissing": "Install Avibe with uv tool or add the intended vibe executable to PATH.",
       "cliPathPrecedence": "Put ~/.local/bin before system Python bin directories when using the uv tool installation.",
       "splitLaunchers": "Run `{repairCommand}` to point every launcher at Avibe {version}.",

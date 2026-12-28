@@ -1195,6 +1195,7 @@
       "opencodeUnavailable": "OpenCode 当前不可用，请确认 OpenCode 已启动后重试。",
       "opencodeDisconnectUnconfirmed": "OpenCode 登录未确认移除，请检查供应商状态后重试。",
       "opencodePoliciesManualUpdate": "现有 OpenCode 的 policies 配置无效或明确限制了 tool.use，请在 opencode.json 中手动更新 policies 以允许工具调用。",
+      "opencodeJsoncManualUpdate": "当前 OpenCode 配置使用 opencode.jsonc。请直接编辑 opencode.jsonc，以保留文件中的注释。",
       "failed": "{backend} 登录修复失败：{detail}",
       "unknownFailure": "未知登录失败。"
     },
@@ -1956,6 +1957,7 @@
       "logLevel": "日志级别：{level}",
       "logFile": "日志文件：{path}",
       "logFilePending": "日志文件将在首次运行时创建",
+      "desktopTerminalPath": "在终端执行下方命令即可使用 vibe。要让新终端也能使用，请将同一行加入 shell 启动文件。",
       "cliMissing": "PATH 中找不到 vibe 可执行文件",
       "cliPathPrecedence": "PATH 先解析到 {active}，而不是 {preferred}",
       "cliPath": "PATH 解析到 vibe：{path}",
@@ -2052,6 +2054,7 @@
       "agentCliMissing": "安装 {agent} 或更新 CLI 路径",
       "workingDirectoryMissing": "在设置中更新 default_cwd",
       "cronNumericWeekday": "确认每个任务原本想要的日期后，改用星期英文名，例如 vibe task update <id> --cron '0 9 * * mon-fri'",
+      "desktopTerminalPath": "export PATH=\"$PATH:$HOME/.local/bin\"",
       "cliMissing": "使用 uv tool 安装 Avibe，或将预期的 vibe 可执行文件加入 PATH。",
       "cliPathPrecedence": "使用 uv tool 安装时，将 ~/.local/bin 放在系统 Python bin 目录之前。",
       "splitLaunchers": "运行 `{repairCommand}`，让所有启动器都指向 Avibe {version}。",
