@@ -624,52 +624,36 @@ class OpenCodeServerClient:
             return "openai-compatible"
         return None
 
-    @staticmethod
-    def _extract_diagnostic_credentials(entry: Any, settings_key: str) -> tuple[str, str]:
-        if not isinstance(entry, dict):
-            return "", ""
-        options = entry.get(settings_key)
-        if not isinstance(options, dict):
-            return "", ""
-        raw_url = options.get("baseURL")
-        raw_key = options.get("apiKey")
-        base_url = raw_url.strip() if isinstance(raw_url, str) else ""
-        api_key = raw_key if isinstance(raw_key, str) else ""
-        return base_url, api_key
-
     def _provider_api_diagnostic_sync(self, provider_id: str, model_id: str) -> Optional[str]:
         probe = load_first_opencode_user_config(logger_instance=logger)
         is_v2 = getattr(self, "protocol", PROTOCOL_V1) == PROTOCOL_V2
-        raw_v1_providers = probe.config.get("provider")
-        v1_entry = raw_v1_providers.get(provider_id) if isinstance(raw_v1_providers, dict) else None
+        raw_v1 = probe.config.get("provider")
+        v1_entry = raw_v1.get(provider_id) if isinstance(raw_v1, dict) else None
         if not is_v2:
             if not isinstance(v1_entry, dict):
                 return None
             provider_config = v1_entry
-            base_url, api_key = self._extract_diagnostic_credentials(v1_entry, "options")
-            if not api_key:
-                api_key = self._auth_json_api_key(provider_id) or ""
+            options = v1_entry.get("options")
+            base_url = options.get("baseURL") if isinstance(options, dict) else None
+            api_key = options.get("apiKey") if isinstance(options, dict) else None
+            if not isinstance(api_key, str) or not api_key:
+                api_key = self._auth_json_api_key(provider_id)
         else:
-            raw_v2_providers = probe.config.get("providers")
-            v2_entry = raw_v2_providers.get(provider_id) if isinstance(raw_v2_providers, dict) else None
-            has_v1 = isinstance(v1_entry, dict)
-            has_v2 = isinstance(v2_entry, dict)
-            if has_v1 and has_v2:
-                v1_creds = self._extract_diagnostic_credentials(v1_entry, "options")
-                v2_creds = self._extract_diagnostic_credentials(v2_entry, "settings")
-                if v1_creds != v2_creds:
-                    return None
+            raw_v2 = probe.config.get("providers")
+            v2_entry = raw_v2.get(provider_id) if isinstance(raw_v2, dict) else None
+            if isinstance(v1_entry, dict) and isinstance(v2_entry, dict):
+                return None
+            if isinstance(v2_entry, dict):
                 provider_config = v2_entry
-                base_url, api_key = v2_creds
-            elif has_v2:
-                provider_config = v2_entry
-                base_url, api_key = self._extract_diagnostic_credentials(v2_entry, "settings")
-            elif has_v1:
+                options = v2_entry.get("settings")
+            elif isinstance(v1_entry, dict):
                 provider_config = v1_entry
-                base_url, api_key = self._extract_diagnostic_credentials(v1_entry, "options")
+                options = v1_entry.get("options")
             else:
                 return None
-        if not base_url or not api_key:
+            base_url = options.get("baseURL") if isinstance(options, dict) else None
+            api_key = options.get("apiKey") if isinstance(options, dict) else None
+        if not isinstance(base_url, str) or not base_url.strip() or not isinstance(api_key, str) or not api_key:
             return None
 
         base_url = base_url.rstrip("/")

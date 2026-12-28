@@ -206,42 +206,29 @@ def test_model_id_does_not_guess_ambiguous_case_match() -> None:
 
 
 def test_v2_providers_config_map_does_not_hide_oauth_connected_providers_in_allowed_list() -> None:
-    """Contract: V2 dict config['providers'] prefers those providers first without excluding OAuth/SQLite-connected providers or surfacing disconnected ones."""
+    """Contract: V2 dict config['providers'] prefers those providers first without excluding OAuth/SQLite-connected providers."""
     catalog = {
         "providers": [
-            {"id": "my-custom", "connected": True, "models": {"custom-1": {"name": "Custom 1"}}},
-            {"id": "keyless-custom", "connected": False, "models": {"keyless-1": {"name": "Keyless 1"}}},
-            {"id": "anthropic", "connected": True, "models": {"claude-sonnet": {"name": "Claude Sonnet"}}},
-            {"id": "deepseek", "connected": False, "models": {"deepseek-chat": {"name": "DeepSeek Chat"}}},
-            {
-                "id": "avibe-hub",
-                "connected": False,
-                "models": {
-                    "hub-1": {
-                        "name": "Hub Model",
-                        "vibe_remote": {"model_hub_projected": True},
-                    }
-                },
-            },
+            {"id": "my-custom", "models": {"custom-1": {"name": "Custom 1"}}},
+            {"id": "anthropic", "models": {"claude-sonnet": {"name": "Claude Sonnet"}}},
         ]
     }
     default_config = {
         "providers": {
             "my-custom": {"settings": {"baseURL": "https://relay.example/v1"}},
-            "keyless-custom": {"settings": {"baseURL": "https://keyless.example/v1"}},
         }
     }
 
     assert resolve_opencode_allowed_providers(default_config, catalog) == []
     preferred = resolve_opencode_provider_preferences(default_config, None)
-    assert preferred == ["my-custom", "keyless-custom"]
+    assert preferred == ["my-custom"]
     items = build_opencode_model_option_items(
         catalog,
         max_total=25,
         preferred_providers=preferred,
         allowed_providers=resolve_opencode_allowed_providers(default_config, catalog),
     )
-    assert [item["value"] for item in items] == ["my-custom/custom-1", "anthropic/claude-sonnet", "hub-1"]
+    assert [item["value"] for item in items] == ["my-custom/custom-1", "anthropic/claude-sonnet"]
 
     restricted = {**default_config, "enabled_providers": ["anthropic"]}
     assert resolve_opencode_allowed_providers(restricted, catalog) == ["anthropic"]

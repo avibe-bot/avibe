@@ -469,57 +469,26 @@ class OpenCodeSessionManager:
     ) -> None:
         deadline = time.monotonic() + timeout_seconds
         poll_interval = 0.25
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
+        while time.monotonic() < deadline:
             try:
                 get_status = getattr(server, "get_session_status", None)
                 if callable(get_status):
-                    status = await asyncio.wait_for(
-                        get_status(session_id, directory),
-                        timeout=remaining,
-                    )
+                    status = await get_status(session_id, directory)
                     if isinstance(status, dict) and status.get("type") not in (None, "idle"):
-                        sleep_for = min(poll_interval, max(0.0, deadline - time.monotonic()))
-                        if sleep_for > 0:
-                            await asyncio.sleep(sleep_for)
+                        await asyncio.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
                         continue
 
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
                 list_inbox = getattr(server, "list_pending_inbox_items", None)
                 if callable(list_inbox):
-                    pending_inbox = await asyncio.wait_for(
-                        list_inbox(session_id, directory),
-                        timeout=remaining,
-                    )
+                    pending_inbox = await list_inbox(session_id, directory)
                     if pending_inbox:
-                        sleep_for = min(poll_interval, max(0.0, deadline - time.monotonic()))
-                        if sleep_for > 0:
-                            await asyncio.sleep(sleep_for)
+                        await asyncio.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
                         continue
 
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                messages = await asyncio.wait_for(
-                    list_session_messages(server, session_id, directory, tail_only=True),
-                    timeout=remaining,
-                )
-            except asyncio.TimeoutError:
-                if deadline - time.monotonic() <= 0:
-                    break
-                sleep_for = min(0.5, max(0.0, deadline - time.monotonic()))
-                if sleep_for > 0:
-                    await asyncio.sleep(sleep_for)
-                continue
+                messages = await list_session_messages(server, session_id, directory, tail_only=True)
             except Exception as err:
                 logger.debug(f"Failed to poll OpenCode session {session_id} for idle: {err}")
-                sleep_for = min(0.5, max(0.0, deadline - time.monotonic()))
-                if sleep_for > 0:
-                    await asyncio.sleep(sleep_for)
+                await asyncio.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
                 continue
 
             in_progress = False
@@ -534,9 +503,7 @@ class OpenCodeSessionManager:
             if not in_progress:
                 return
 
-            sleep_for = min(poll_interval, max(0.0, deadline - time.monotonic()))
-            if sleep_for > 0:
-                await asyncio.sleep(sleep_for)
+            await asyncio.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
 
         logger.warning(
             "OpenCode session %s did not reach idle state within %.1fs",

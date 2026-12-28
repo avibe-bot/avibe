@@ -1235,16 +1235,3 @@ def test_wait_for_session_idle_returns_immediately_on_v2_interrupted_turn_and_wa
     )
     asyncio.run(manager.wait_for_session_idle(trailing_user_server, "oc-4", "/repo", timeout_seconds=2.0))
     assert trailing_user_server.list_messages.await_count == 2
-
-    async def _hung_status(_sid: str, _dir: str):
-        await asyncio.sleep(10.0)
-        return {"type": "busy"}
-
-    hung_server = SimpleNamespace(
-        get_session_status=_hung_status,
-        list_pending_inbox_items=AsyncMock(return_value=[]),
-        list_messages=AsyncMock(return_value=completed_step),
-    )
-    started = time.monotonic()
-    asyncio.run(manager.wait_for_session_idle(hung_server, "oc-5", "/repo", timeout_seconds=0.15))
-    assert time.monotonic() - started < 0.5

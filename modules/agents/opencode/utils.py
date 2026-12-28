@@ -414,17 +414,6 @@ def _model_sort_key(model_item: Tuple[str, Any]) -> Tuple[int, int, str]:
     return (utility_penalty, date_int, model_id or "")
 
 
-def _is_disconnected_opencode_provider(provider: Any) -> bool:
-    if not isinstance(provider, dict) or provider.get("connected") is not False:
-        return False
-    models = provider.get("models")
-    if isinstance(models, dict):
-        return not any(opencode_model_is_hub_projected(model_info) for model_info in models.values())
-    if isinstance(models, list):
-        return not any(opencode_model_is_hub_projected(model_info) for model_info in models)
-    return True
-
-
 def build_opencode_model_option_items(
     opencode_models: dict,
     max_total: int,
@@ -444,8 +433,6 @@ def build_opencode_model_option_items(
 
     providers: List[Tuple[str, dict]] = []
     for provider in providers_data:
-        if _is_disconnected_opencode_provider(provider):
-            continue
         provider_id = get_opencode_provider_id(provider)
         if not provider_id:
             continue
@@ -459,8 +446,6 @@ def build_opencode_model_option_items(
         providers_data = visible_models.get("providers", [])
         providers = []
         for provider in providers_data:
-            if _is_disconnected_opencode_provider(provider):
-                continue
             provider_id = get_opencode_provider_id(provider)
             if provider_id:
                 providers.append((provider_id, provider))

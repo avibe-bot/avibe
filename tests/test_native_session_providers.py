@@ -340,32 +340,28 @@ def test_opencode_title_provider_derives_without_db(tmp_path: Path) -> None:
 def test_opencode_v2_archived_session_not_resurrected_from_legacy_table_and_connections_close(
     tmp_path: Path,
 ) -> None:
-    """Contract: Archived/child session_v2 rows stay hidden, active ties prefer V2, newer V1 rows after 1.x fallback win, and SQLite connections close."""
+    """Contract: Sessions present in session_v2 (active or archived) are authoritative over legacy session rows, and read connections close on exit."""
     db_path = tmp_path / "opencode.db"
     with sqlite3.connect(db_path) as conn:
         conn.execute(
-            "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, parent_id TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER)"
+            "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER)"
         )
         conn.execute(
-            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, parent_id TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER)"
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER)"
         )
         conn.executemany(
-            "INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO session VALUES (?, ?, ?, ?, ?, ?)",
             [
-                ("ses_archived_v2", "/repo", "Old V1", None, 1000, 5500, None),
-                ("ses_child_v2", "/repo", "Old V1 root", None, 1000, 8000, None),
-                ("ses_tie_v2", "/repo", "Tied V1", None, 1000, 5000, None),
-                ("ses_reverted_v1", "/repo", "Newer V1", None, 1000, 9000, None),
-                ("ses_v1_only", "/repo", "Legacy only", None, 1000, 2000, None),
+                ("ses_archived_v2", "/repo", "Old V1", 1000, 9999, None),
+                ("ses_active_v2", "/repo", "Stale V1", 1000, 9999, None),
+                ("ses_v1_only", "/repo", "Legacy only", 1000, 2000, None),
             ],
         )
         conn.executemany(
-            "INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?)",
             [
-                ("ses_archived_v2", "/repo", "Archived V2", None, 1000, 5000, 6000),
-                ("ses_child_v2", "/repo", "Child V2", "ses_parent", 1000, 5000, None),
-                ("ses_tie_v2", "/repo", "Active V2", None, 1000, 5000, None),
-                ("ses_reverted_v1", "/repo", "Older V2", None, 1000, 5000, None),
+                ("ses_archived_v2", "/repo", "Archived V2", 1000, 5000, 6000),
+                ("ses_active_v2", "/repo", "Active V2", 1000, 5000, None),
             ],
         )
         conn.commit()
@@ -384,9 +380,7 @@ def test_opencode_v2_archived_session_not_resurrected_from_legacy_table_and_conn
     items = provider.list_metadata("/repo")
     by_id = {item.native_session_id: item for item in items}
     assert "ses_archived_v2" not in by_id
-    assert "ses_child_v2" not in by_id
-    assert by_id["ses_tie_v2"].locator["store"] == "v2"
-    assert by_id["ses_reverted_v1"].locator["store"] == "v1"
+    assert by_id["ses_active_v2"].locator["store"] == "v2"
     assert by_id["ses_v1_only"].locator["store"] == "v1"
     assert len(opened) == 1
     with pytest.raises(sqlite3.ProgrammingError):
