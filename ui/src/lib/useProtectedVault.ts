@@ -1021,7 +1021,18 @@ export function useProtectedVault() {
           ...(passkeyKeys ? { passkeyKeys } : {}),
         }, authorizationWindow);
         reportProtectedOpUnlockTelemetry(api, signed, attemptedRoot, epochAt, 'sign');
-        return signed;
+        // Strip unlock telemetry & rollback proofs before returning to callers so no caller can
+        // accidentally forward `rootUnlockProof`, `rootSha256`, or diagnostics to another endpoint.
+        const {
+          copyIndex: _copyIndex,
+          probeFp: _probeFp,
+          rootUnlockProof: _rootUnlockProof,
+          rootSha256: _rootSha256,
+          driftedCopyIndices: _driftedCopyIndices,
+          driftedDiagnostics: _driftedDiagnostics,
+          ...signatureOnly
+        } = signed;
+        return signatureOnly;
       } catch (err) {
         reportPrfMismatchError(api, err, attemptedRoot, epochAt, 'sign');
         throw err;
@@ -1088,7 +1099,8 @@ export function useProtectedVault() {
           authorizationWindow,
         );
         reportProtectedOpUnlockTelemetry(api, revealed, attemptedRoot, epochAt, 'reveal');
-        return revealed;
+        // Strip unlock telemetry & rollback proofs so callers receive only `{ completed }`.
+        return { completed: Boolean(revealed.completed) };
       } catch (err) {
         reportPrfMismatchError(api, err, attemptedRoot, epochAt, 'reveal');
         throw err;

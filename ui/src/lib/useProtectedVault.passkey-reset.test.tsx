@@ -37,6 +37,8 @@ const sandbox = vi.hoisted(() => ({
   unlock: vi.fn(),
   seal: vi.fn(),
   approveRelease: vi.fn(),
+  sign: vi.fn(),
+  reveal: vi.fn(),
   resetCount: 0,
 }));
 
@@ -52,6 +54,8 @@ vi.mock('./vaultSandboxClient', async (original) => ({
     unlock: sandbox.unlock,
     seal: sandbox.seal,
     approveRelease: sandbox.approveRelease,
+    sign: sandbox.sign,
+    reveal: sandbox.reveal,
   }),
   resetVaultSandboxClient: () => {
     sandbox.active = false;
@@ -778,5 +782,57 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
     // Changing from an already-known root to a different root MUST clear the old cached names!
     act(() => applyPasskeyChangedState(NEW_WRAP_META));
     expect(getCachedProtectedPasskeyKeys(2)).toBeUndefined();
+  });
+
+  it('strips rootUnlockProof, rootSha256, copyIndex, probeFp, and drifted metadata from sign/reveal return values', async () => {
+    const { useProtectedVault } = await import('./useProtectedVault');
+    api.getVaultVmk.mockResolvedValue({ ok: true, exists: true, wrap_meta: TWO_COPY_WRAP_META });
+    const { result } = renderHook(() => useProtectedVault());
+    await act(async () => {
+      await result.current.refresh();
+    });
+
+    const telemetry = {
+      copyIndex: 1,
+      probeFp: 'fp_1',
+      rootUnlockProof: 'proof_secret',
+      rootSha256: 'a'.repeat(64),
+      driftedCopyIndices: [0],
+      driftedDiagnostics: [{ factor_match: 'matched', copy_index: 0 }],
+    };
+
+    sandbox.sign.mockResolvedValueOnce({
+      signature: '0xsig',
+      recovery_id: 1,
+      ...telemetry,
+    });
+    const signed = await result.current.signProtectedRequest(
+      { name: 'SIGN_KEY', envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: TWO_COPY_WRAP_META } },
+      {},
+      'secp256k1',
+      {} as never,
+    );
+    expect(signed).toEqual({ signature: '0xsig', recovery_id: 1 });
+    expect(signed).not.toHaveProperty('rootUnlockProof');
+    expect(signed).not.toHaveProperty('rootSha256');
+    expect(signed).not.toHaveProperty('copyIndex');
+
+    sandbox.reveal.mockResolvedValueOnce({
+      completed: true,
+      ...telemetry,
+    });
+    const revealed = await result.current.revealProtectedSecret(
+      [
+        {
+          material: { name: 'STRIPE_LIVE_KEY', envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: TWO_COPY_WRAP_META } },
+          context: {} as never,
+        },
+      ],
+      'Secret',
+    );
+    expect(revealed).toEqual({ completed: true });
+    expect(revealed).not.toHaveProperty('rootUnlockProof');
+    expect(revealed).not.toHaveProperty('rootSha256');
+    expect(revealed).not.toHaveProperty('copyIndex');
   });
 });
