@@ -2,8 +2,11 @@
 // with each read of the Inbox and with the answer to a tap.
 import { useState } from 'react';
 
+import { at_hand as AT_HAND } from '../../../vibe/data/reaction_emojis.json';
 import { getLocalSnapshotEpoch, registerLocalSnapshotClearHook } from './localSnapshots';
-import { AT_HAND, REACTION_EMOJIS } from './reactionEmojis';
+
+/** For somebody who has used none yet. */
+export { AT_HAND };
 
 let row: readonly string[] = AT_HAND;
 /** By this device's clock: from when on the row counts. A read that went out before it is older. */
@@ -18,8 +21,8 @@ export const atHand = {
     if (!Array.isArray(told) || taken.has(told)) return;
     taken.add(told); // Also one that comes too late: handed out again, it would look new.
     if (asked < since || epoch !== getLocalSnapshotEpoch()) return;
-    const drawn = told.filter((each): each is string => REACTION_EMOJIS.has(each));
-    row = [...new Set([...drawn, ...AT_HAND])].slice(0, AT_HAND.length);
+    const used = told.filter((each): each is string => typeof each === 'string' && Boolean(each));
+    row = [...new Set([...used, ...AT_HAND])].slice(0, AT_HAND.length);
     since = asked;
   },
   clear() {

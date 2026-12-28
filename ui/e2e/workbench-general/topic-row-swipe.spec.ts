@@ -3,11 +3,14 @@ import type { CDPSession, Page } from '@playwright/test';
 import { expect, test } from '../support/browserTest';
 import { NARROW, open, serveProduct } from './support';
 
-// Phone topic-row left swipe (ui/design: topics/swipe/*):
-// - Pull a partner topic left -> stays open showing 「End」; tap End -> row leaves with 「Topic ended」 + 「Undo」;
+// Phone topic-row swipe (ui/design: topics/swipe/*), one button on each side:
+// - Pull a partner topic right -> stays open showing 「End」; tap End -> row leaves with 「Topic ended」 + 「Undo」;
 //   tap Undo -> restores the row back into the list.
-// - Pull an ordinary chat left -> stays open showing 「Archive」; tap Archive -> opens the Archive confirmation
-//   dialog (Cancel keeps the row; Confirm archives it).
+// - Pull an ordinary chat right -> stays open showing 「Archive」; tap Archive -> opens the Archive confirmation
+//   dialog (Cancel keeps the row and gives it the focus; Confirm archives it).
+// - Pull any row left -> stays open showing 「Mark unread」; tapping it only brings the count, and one more
+//   pull left offers 「Read」 and takes it back.
+// - A pull to the right that starts at the left edge of the screen is the system's Back and moves nothing.
 // - Tap on an open row closes it without opening the chat.
 // - Downward touch drag scrolls the list while keeping the row closed.
 // Chromium exercises real touch via CDP `Input.dispatchTouchEvent`; WebKit exercises touch pointer events.
@@ -16,6 +19,7 @@ interface SwipeFixture {
   denied: string[];
   archiveCalls: string[];
   restoreCalls: string[];
+  markCalls: string[];
 }
 
 async function mountTopicSwipeFixture(page: Page): Promise<SwipeFixture> {
@@ -53,6 +57,7 @@ async function mountTopicSwipeFixture(page: Page): Promise<SwipeFixture> {
   const now = new Date().toISOString();
   const archiveCalls: string[] = [];
   const restoreCalls: string[] = [];
+  const markCalls: string[] = [];
   const archived = new Set<string>();
 
   const makeRow = (
@@ -170,6 +175,18 @@ async function mountTopicSwipeFixture(page: Page): Promise<SwipeFixture> {
     }),
   );
 
+  await page.route(/\/api\/sessions\/[^/]+\/mark-(un)?read$/, (route) => {
+    const [, id, mark] = /\/api\/sessions\/([^/]+)\/mark-(read|unread)$/.exec(route.request().url())!;
+    markCalls.push(`${mark} ${id}`);
+    return route.fulfill({
+      json: {
+        updated: 1,
+        unread_by_session: mark === 'unread' ? { [id]: 1 } : {},
+        marked_unread: mark === 'unread' ? [id] : [],
+      },
+    });
+  });
+
   await page.route('**/api/sessions/*/restore', async (route) => {
     const match = /\/api\/sessions\/([^/]+)\/restore/.exec(route.request().url());
     const id = match ? decodeURIComponent(match[1]!) : '';
@@ -207,7 +224,7 @@ async function mountTopicSwipeFixture(page: Page): Promise<SwipeFixture> {
   await page.setViewportSize(NARROW);
   await open(page, '/projects', { lang: 'en', theme: 'light' });
   await expect(page.locator('a[data-topic="top_end_1"]')).toBeVisible();
-  return { denied, archiveCalls, restoreCalls };
+  return { denied, archiveCalls, restoreCalls, markCalls };
 }
 
 async function cdpDrag(
@@ -241,7 +258,7 @@ async function pointerTouchDrag(page: Page, selector: string, dx: number, dy: nu
     ({ sel, deltaX, deltaY }) => {
       const target = document.querySelector<HTMLElement>(sel)!;
       const rect = target.getBoundingClientRect();
-      const startX = Math.round(rect.right - 40);
+      const startX = Math.round(deltaX < 0 ? rect.right - 40 : rect.left + 60);
       const startY = Math.round(rect.top + rect.height / 2);
       const fire = (type: string, x: number, y: number) => {
         target.dispatchEvent(
@@ -284,27 +301,28 @@ const settledTx = async (page: Page, id: string): Promise<number> => {
   });
 };
 
-test('phone topic row swipe opens and stays, End + Undo works, Archive opens confirm dialog, tap closes without navigating, and down still scrolls', async ({
+test('phone topic row swipe opens and stays on either side, End + Undo works, Archive opens confirm dialog, marking goes there and back, tap closes without navigating, and down still scrolls', async ({
   page,
   browserName,
 }) => {
-  const { denied, archiveCalls, restoreCalls } = await mountTopicSwipeFixture(page);
+  const { denied, archiveCalls, restoreCalls, markCalls } = await mountTopicSwipeFixture(page);
   const cdp = browserName === 'chromium' ? await page.context().newCDPSession(page) : null;
 
-  const pullRowLeft = async (id: string) => {
+  const pullRow = async (id: string, dx: number) => {
     const link = page.locator(`a[data-topic="${id}"]`);
     await link.scrollIntoViewIfNeeded();
     if (cdp) {
       const box = (await link.boundingBox())!;
-      await cdpDrag(cdp, page, { x: Math.round(box.x + box.width - 36), y: Math.round(box.y + box.height / 2) }, -96, 0);
+      const x = dx < 0 ? box.x + box.width - 36 : box.x + 60;
+      await cdpDrag(cdp, page, { x: Math.round(x), y: Math.round(box.y + box.height / 2) }, dx, 0);
     } else {
-      await pointerTouchDrag(page, `a[data-topic="${id}"]`, -96, 0);
+      await pointerTouchDrag(page, `a[data-topic="${id}"]`, dx, 0);
     }
   };
 
-  // 1. Pull partner topic left, let go -> stays open at -78px and causes no horizontal overflow.
-  await pullRowLeft('top_end_1');
-  await expect.poll(() => settledTx(page, 'top_end_1')).toBeLessThanOrEqual(-76);
+  // 1. Pull partner topic right, let go -> stays open at 78px and causes no horizontal overflow.
+  await pullRow('top_end_1', 96);
+  await expect.poll(() => settledTx(page, 'top_end_1')).toBeGreaterThanOrEqual(76);
   const noHorizontalOverflow = await page.evaluate(() => {
     const scroller = document.querySelector<HTMLElement>('#app-shell-scroll');
     return (
@@ -321,9 +339,9 @@ test('phone topic row swipe opens and stays, End + Undo works, Archive opens con
   await expect.poll(() => settledTx(page, 'top_end_1')).toBe(0);
   expect(page.url()).toContain('/projects');
 
-  // 3. Pull partner topic left again, tap End -> row leaves, toast shows 「Topic ended」 + 「Undo」, Undo brings it back.
-  await pullRowLeft('top_end_1');
-  await expect.poll(() => settledTx(page, 'top_end_1')).toBeLessThanOrEqual(-76);
+  // 3. Pull partner topic right again, tap End -> row leaves, toast shows 「Topic ended」 + 「Undo」, Undo brings it back.
+  await pullRow('top_end_1', 96);
+  await expect.poll(() => settledTx(page, 'top_end_1')).toBeGreaterThanOrEqual(76);
   const endBtn = page.locator('[data-flip-id="top_end_1"] [data-topic-swipe-action="end"]');
   await expect(endBtn).toBeVisible();
   await endBtn.click();
@@ -337,9 +355,10 @@ test('phone topic row swipe opens and stays, End + Undo works, Archive opens con
   await expect.poll(() => restoreCalls).toEqual(['top_end_1']);
   await expect(page.locator('a[data-topic="top_end_1"]')).toBeVisible({ timeout: 5_000 });
 
-  // 4. Ordinary chat pulls left to reveal Archive; tapping opens ArchiveSessionDialog; Cancel keeps it closed in place.
-  await pullRowLeft('top_chat_1');
-  await expect.poll(() => settledTx(page, 'top_chat_1')).toBeLessThanOrEqual(-76);
+  // 4. Ordinary chat pulls right to reveal Archive; tapping opens ArchiveSessionDialog; Cancel keeps it closed in place
+  //    and leaves the focus on the row.
+  await pullRow('top_chat_1', 96);
+  await expect.poll(() => settledTx(page, 'top_chat_1')).toBeGreaterThanOrEqual(76);
   const archiveBtn = page.locator('[data-flip-id="top_chat_1"] [data-topic-swipe-action="archive"]');
   await expect(archiveBtn).toBeVisible();
   await archiveBtn.click();
@@ -350,7 +369,8 @@ test('phone topic row swipe opens and stays, End + Undo works, Archive opens con
   await expect(dialog).toHaveCount(0);
   await expect(page.locator('a[data-topic="top_chat_1"]')).toBeVisible();
   await expect.poll(() => settledTx(page, 'top_chat_1')).toBe(0);
-  // The dialog gives the focus back to the covered button; its holder must not scroll to show it.
+  await expect(page.locator('a[data-topic="top_chat_1"]')).toBeFocused();
+  // Focus on the covered button must not scroll its holder to show it.
   const holderScroll = await archiveBtn.evaluate((button: HTMLElement) => {
     button.focus();
     return button.closest('[data-swipe-side]')!.parentElement!.scrollLeft;
@@ -358,10 +378,28 @@ test('phone topic row swipe opens and stays, End + Undo works, Archive opens con
   expect(holderScroll).toBe(0);
   expect(archiveCalls).toEqual(['top_end_1']);
 
-  // 5. Real touch drag in Chromium: 30 deg & 45 deg left-down open the row without scrolling the list,
+  // 5. Pull left -> Mark unread: the count comes, nothing leaves; one more pull offers Read and takes it back.
+  const chatRow = page.locator('[data-flip-id="top_chat_1"]');
+  for (const [action, count] of [['unread', 1], ['read', 0]] as const) {
+    await pullRow('top_chat_1', -96);
+    await expect.poll(() => settledTx(page, 'top_chat_1')).toBeLessThanOrEqual(-76);
+    await chatRow.locator(`[data-topic-swipe-action="${action}"]`).click();
+    await expect(chatRow.locator('[data-unread-count]')).toHaveCount(count);
+    await expect.poll(() => settledTx(page, 'top_chat_1')).toBe(0);
+  }
+  expect(markCalls).toEqual(['unread top_chat_1', 'read top_chat_1']);
+  expect(archiveCalls).toEqual(['top_end_1']);
+  expect(page.url()).toContain('/projects');
+
+  // 6. Real touch drag in Chromium: 30 deg & 45 deg left-down open the row without scrolling the list,
   //    while a 70 deg steep drag scrolls the list without moving the row.
   if (cdp) {
     const scroller = page.locator('#app-shell-scroll');
+
+    // From the left edge of the screen, a pull to the right is the system's Back: the row stays.
+    const edgeBox = (await chatRow.boundingBox())!;
+    await cdpDrag(cdp, page, { x: 12, y: Math.round(edgeBox.y + edgeBox.height / 2) }, 96, 0);
+    expect(await settledTx(page, 'top_chat_1')).toBe(0);
 
     // Scroll down partway first so a left-down (+dy) drag WOULD scroll the list back up unless prevented.
     await scroller.evaluate((el) => {

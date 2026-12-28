@@ -1,7 +1,9 @@
-// Topic row left swipe (ui/design: topics/swipe/*), drawn by the shipped `ProjectsPage` (phone)
-// and `WorkbenchSidebar` (iPad sidebar):
-// - Partner topic (`visibility: 'topic'`) pulled left uncovers mint CircleCheck + 「结束」 / "End".
-// - Ordinary chat (`visibility: 'foreground'`) pulled left uncovers pink Archive + 「归档」 / "Archive".
+// Topic row swipe (ui/design: topics/swipe/*), one button on each side, drawn by the shipped `ProjectsPage`
+// (phone) and `WorkbenchSidebar` (iPad sidebar):
+// - Pulled right, a partner topic (`visibility: 'topic'`) uncovers mint CircleCheck + 「结束」 / "End".
+// - Pulled right, an ordinary chat (`visibility: 'foreground'`) uncovers pink Archive + 「归档」 / "Archive".
+// - Pulled left, either uncovers the Inbox's quiet grey: Mail + 「标为未读」 / "Mark unread", or CheckCheck +
+//   「已读」 / "Read" while something is unread.
 // - Resting phone frame beside them confirms zero layout shift on title, time, and marks.
 import { ProjectsPage } from '@/components/workbench/ProjectsPage';
 import { WorkbenchSidebar } from '@/components/workbench/WorkbenchSidebar';
@@ -112,6 +114,7 @@ const chatTopic = (
 
 const PARTNER_ID = 'ses_swipe_partner';
 const CHAT_ID = 'ses_swipe_chat';
+const READ_ID = 'ses_swipe_pricing';
 
 const rootTopics: TopicSeed[] = [
   partnerTopic(
@@ -123,7 +126,7 @@ const rootTopics: TopicSeed[] = [
     true,
   ),
   partnerTopic(
-    'ses_swipe_pricing',
+    READ_ID,
     pm,
     18,
     pick('定价页：先出三版', 'Pricing page: three versions first'),
@@ -144,8 +147,8 @@ const projectChats: TopicSeed[] = [
     'proj_avibe',
     'vibey',
     12,
-    pick('话题行左滑手势', 'Topic row swipe gesture'),
-    pick('左滑露出结束或归档按钮，松手停住', 'Swipe left reveals End or Archive and stays open'),
+    pick('话题行左右滑动', 'Topic row swipe gesture'),
+    pick('左滑标为未读，右滑结束或归档，松手停住', 'Left marks unread, right ends or archives, and it stays open'),
   ),
   chatTopic(
     'ses_swipe_tests',
@@ -202,10 +205,11 @@ function swipeFixtures(): WorkbenchFixtures {
   );
 }
 
-/** Pose one shipped row open at `-offset` px, matching the exact transforms `useCardSwipe` writes. */
+/** Pose one shipped row open, `offset` px to the right or (negative) to the left, matching the exact transforms
+ *  `useCardSwipe` writes. */
 const openRowStyle = (id: string, offset: number) => `
-  [data-flip-id="${id}"] [data-swipe-slider] { transform: translateX(-${offset}px); }
-  [data-flip-id="${id}"] [data-swipe-side="end"] { transform: translateX(calc(100% - ${offset}px)); }
+  [data-flip-id="${id}"] [data-swipe-slider] { transform: translateX(${offset}px); }
+  [data-flip-id="${id}"] [data-swipe-side="${offset > 0 ? 'start' : 'end'}"] { transform: translateX(calc(${offset}px ${offset > 0 ? '-' : '+'} 100%)); }
 `;
 
 const phonePage = phoneShell('/projects', <ProjectsPage />);
@@ -214,6 +218,7 @@ const phoneFrame = (
   name: string,
   title: string,
   posedId: string | null,
+  offset = TOPIC_ROW_SWIPE_WIDTH,
 ): FrameSpec => ({
   name,
   title,
@@ -225,7 +230,7 @@ const phoneFrame = (
   render: () => (
     <>
       {phonePage()}
-      {posedId ? <style>{openRowStyle(posedId, TOPIC_ROW_SWIPE_WIDTH)}</style> : null}
+      {posedId ? <style>{openRowStyle(posedId, offset)}</style> : null}
     </>
   ),
 });
@@ -234,6 +239,7 @@ const sidebarFrame = (
   name: string,
   title: string,
   posedId: string,
+  offset = SIDEBAR_TOPIC_ROW_SWIPE_WIDTH,
 ): FrameSpec => ({
   name,
   title,
@@ -247,17 +253,20 @@ const sidebarFrame = (
       <SidebarColumn>
         <WorkbenchSidebar />
       </SidebarColumn>
-      <style>{openRowStyle(posedId, SIDEBAR_TOPIC_ROW_SWIPE_WIDTH)}</style>
+      <style>{openRowStyle(posedId, offset)}</style>
     </>
   ),
 });
 
 const designFrames = frames([
   phoneFrame('phone-rest', '话题列表 · 静止状态 · 手机', null),
-  phoneFrame('phone-end', '话题列表 · 伙伴话题左滑露出「结束」 · 手机', PARTNER_ID),
-  phoneFrame('phone-archive', '话题列表 · 普通对话左滑露出「归档」 · 手机', CHAT_ID),
-  sidebarFrame('sidebar-end', '侧边栏 · 伙伴话题左滑露出「结束」 · iPad', PARTNER_ID),
-  sidebarFrame('sidebar-archive', '侧边栏 · 普通对话左滑露出「归档」 · iPad', CHAT_ID),
+  phoneFrame('phone-end', '话题列表 · 伙伴话题右滑露出「结束」 · 手机', PARTNER_ID),
+  phoneFrame('phone-archive', '话题列表 · 普通对话右滑露出「归档」 · 手机', CHAT_ID),
+  phoneFrame('phone-unread', '话题列表 · 已读的话题左滑露出「标为未读」 · 手机', READ_ID, -TOPIC_ROW_SWIPE_WIDTH),
+  phoneFrame('phone-read', '话题列表 · 未读的话题左滑露出「已读」 · 手机', PARTNER_ID, -TOPIC_ROW_SWIPE_WIDTH),
+  sidebarFrame('sidebar-end', '侧边栏 · 伙伴话题右滑露出「结束」 · iPad', PARTNER_ID),
+  sidebarFrame('sidebar-archive', '侧边栏 · 普通对话右滑露出「归档」 · iPad', CHAT_ID),
+  sidebarFrame('sidebar-unread', '侧边栏 · 已读的话题左滑露出「标为未读」 · iPad', READ_ID, -SIDEBAR_TOPIC_ROW_SWIPE_WIDTH),
 ]);
 
 export default designFrames;

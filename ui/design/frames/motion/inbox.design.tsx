@@ -67,10 +67,10 @@ const swiped = (card: keyof typeof CARDS, offset: number, armed: boolean) => {
 const designFrames = frames([
   { ...phone, wait: 1800, name: 'phone-move', title: '收件箱 · 新回复把会话移到最上面 · 手机', render: move(false) },
   { ...phone, wait: 1800, name: 'phone-move-reduced', title: '收件箱 · 移到最上面 · 减少动态效果 · 手机', render: move(true) },
-  { ...phone, name: 'phone-swipe-left', title: '收件箱 · 左滑标记已读 · 未过 30%，松手回弹 · 手机', render: swiped('cache', -SHORT, false) },
-  { ...phone, name: 'phone-swipe-left-armed', title: '收件箱 · 左滑标记已读 · 已过 30%，松手即已读 · 手机', render: swiped('cache', -PAST, true) },
-  { ...phone, name: 'phone-swipe-right', title: '收件箱 · 右滑标记已读 · 未过 30%，松手回弹 · 手机', render: swiped('pr', SHORT, false) },
-  { ...phone, name: 'phone-swipe-right-armed', title: '收件箱 · 右滑标记已读 · 已过 30%，松手即已读 · 手机', render: swiped('pr', PAST, true) },
+  { ...phone, name: 'phone-swipe-left', title: '收件箱 · 左滑标为已读 · 未过 30%，松手回弹 · 手机', render: swiped('cache', -SHORT, false) },
+  { ...phone, name: 'phone-swipe-left-armed', title: '收件箱 · 左滑标为已读 · 已过 30%，松手即已读 · 手机', render: swiped('cache', -PAST, true) },
+  { ...phone, name: 'phone-swipe-right', title: '收件箱 · 右滑标为已读 · 未过 30%，松手回弹 · 手机', render: swiped('pr', SHORT, false) },
+  { ...phone, name: 'phone-swipe-right-armed', title: '收件箱 · 右滑标为已读 · 已过 30%，松手即已读 · 手机', render: swiped('pr', PAST, true) },
 ]);
 
 export default designFrames;
