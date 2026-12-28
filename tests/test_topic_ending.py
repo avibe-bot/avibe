@@ -71,7 +71,8 @@ async def test_he_decides_and_nobody_is_woken(talk, topic, turn, clock, teller, 
 async def test_what_keeps_it_from_asking(talk, topic, turn):  # noqa: F811
     engine, owner, _ = talk
     async with turn(topic) as vibe:  # noqa: F811
-        assert await vibe("topic", "end", topic) == "Not asked: say in one sentence why, on standard input. The user reads it."
+        for nothing in ("", " \n", "…"):
+            assert await vibe("topic", "end", topic, words=nothing) == "Not asked: say in one sentence why, on standard input. The user reads it."
         assert (await vibe("topic", "end", "main", words=WHY)).startswith("Not asked: main is your main topic.")
         await vibe("send", topic, "--todo", "choose A or B", words="A or B?")
         row = said(owner, topic)[-1]

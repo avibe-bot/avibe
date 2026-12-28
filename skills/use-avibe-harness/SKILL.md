@@ -31,7 +31,7 @@ Each trigger creates a Run. People see all three in the app under Timers & waits
 | Fresh Session | `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` |
 | Fork a Session | `vibe agent run --fork-self --title '<job>' --message-file - <<'MSG_END'`, or `--fork-session <id>` |
 | See / update active work | `vibe who` (`--all`, `--session-id <id>`), `vibe who set - <<'MSG_END'` |
-| Topics of a Bot | `vibe topic` (`--bot HANDLE`, `read`, `new`, `title`, `move`, `end` asks the user, `restore`); `vibe send top...` |
+| Topics of a Bot | `vibe topic` (`--bot HANDLE`, `read`, `new`, `title`, `move`, `end`, `restore`); `vibe send top...` |
 | Bring a Session to the user | `vibe session update --session-id <id> --visible` |
 | Time trigger | `vibe task add --cron "<expr>" --message-file - <<'MSG_END'` (or `--at "<ISO-8601>"`) |
 | Scheduled command, no Agent turn | `vibe task add --cron "<expr>" --shell '<cmd>'` |

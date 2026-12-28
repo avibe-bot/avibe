@@ -165,8 +165,11 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
 
     last = (await vibe('send', speaking, words='not seen')).split()[2].rstrip('.')
     assert await vibe('topic', 'archive', speaking) == (
-        f'Ended {speaking} "Voice cards". 1 of your messages there was not seen yet. '
-        f'Its messages stay; `vibe topic restore {speaking}` brings it back.')
+        f'Not ended: only the user ends a topic. `vibe topic end {speaking}` asks them, with one sentence on standard input.')
+    assert speaking in await vibe('topic')
+    with engine.begin() as conn:  # As an earlier version let its partner do.
+        workbench_sessions_service.set_partner_topic_archived(
+            conn, speaking, True, authorization_context=instance_owner_context(), by_partner=True)
     assert speaking not in await vibe('topic') and '1 ended: vibe topic --archived' in await vibe('topic')
     # Whoever names it or writes to it is told once who put it away and when; what follows is its own decision.
     when = r'on \d\d-\d\d \d\d:\d\d'
@@ -447,7 +450,7 @@ async def test_old_ways_name_the_new_command(talk, vibe, speaking):  # noqa: F81
     for argv, answer in (
         (['--title', 'Voice cards', '--if-untitled'], f"This is now: vibe topic title {speaking} 'Voice cards' --if-untitled"),
         (['--visible'], f'This is now: vibe topic restore {speaking}'),
-        (['--hidden'], f'This is now: vibe topic archive {speaking}'),
+        (['--hidden'], f'This is now: vibe topic end {speaking}'),
         (['--scope-id', 'none'], f'This is now: vibe topic move {speaking} --no-project'),
         (['--model', 'claude-opus-5-6'], 'those of the Bot who answers there count in all its topics.'),
     ):
