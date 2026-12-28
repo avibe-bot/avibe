@@ -51,6 +51,8 @@ export interface ThreadsPageViewProps {
   /** The open thread. */
   detail?: ReactNode | null;
   backTo?: string | null;
+  /** Back by the history, to exactly where he came from. Instead of `backTo`. */
+  onBack?: () => void;
   backLabel?: string | null;
   search?: string;
   onSearch?: (value: string) => void;
@@ -214,6 +216,7 @@ export function ThreadsPageView({
   selectedId = null,
   detail = null,
   backTo = '/contacts',
+  onBack,
   backLabel = null,
   search = '',
   onSearch,
@@ -235,7 +238,16 @@ export function ThreadsPageView({
   return (
     <div data-mail-page="" className="mx-auto flex w-full max-w-6xl flex-col gap-4 py-2 md:h-full md:min-h-0 md:gap-5">
       <div className={clsx('flex flex-col gap-3', detailOpen && 'max-md:hidden')}>
-        {backTo ? (
+        {onBack ? (
+          <button
+            type="button"
+            onClick={onBack}
+            className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground"
+          >
+            <ChevronLeft aria-hidden="true" className="size-4 shrink-0" />
+            <span>{backLabel ?? t('contacts.title')}</span>
+          </button>
+        ) : backTo ? (
           <Link
             to={backTo}
             className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground"

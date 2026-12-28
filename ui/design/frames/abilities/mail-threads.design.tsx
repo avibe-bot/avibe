@@ -50,6 +50,8 @@ const designFrames = frames([
   phone('phone-waiting', '邮件 · 手机 · 陌生人的来信，伙伴的回信等你发送', { open: 't_zhou' }, { height: 1100 }),
   phone('phone-waiting-first', '邮件 · 手机 · 第一次写给这个地址：等你发送', { open: 't_editor' }, { height: 1400 }),
   phone('phone-posing', '邮件 · 手机 · 用了李工的地址，没通过验证', { open: 't_posing' }),
+  phone('phone-strange-avibe', '邮件 · 手机 · 另一台 Avibe 上的陌生人：还不是好友', { open: 't_shu' }),
+  phone('phone-new-key', '邮件 · 手机 · 写过信，但它的钥匙换了', { open: 't_hang' }),
   phone('phone-strangers', '邮件 · 手机 · 陌生人', { which: 'strangers' }),
   phone('phone-junk', '邮件 · 手机 · 垃圾箱', { which: 'junk' }),
   phone('phone-junk-thread', '邮件 · 手机 · 垃圾箱里的一封', { which: 'junk', open: 't_prize' }),

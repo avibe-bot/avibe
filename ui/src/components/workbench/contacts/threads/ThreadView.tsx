@@ -53,9 +53,12 @@ export interface ThreadViewProps {
   onBack?: () => void;
   /** Talking to the partner about a letter: always one letter. */
   onTalk?: (letterId: string) => void;
-  onAddPerson?: (address: string) => void;
+  /** `false`: he is not in Contacts by this alone. */
+  onAddPerson?: (address: string) => void | Promise<boolean>;
   onBlock?: () => void;
   onNotJunk?: () => void;
+  /** Everything of this sender that lies there for the same reason. */
+  onNotJunkAll?: () => void;
   /** A tap on a name: all letters of that one. */
   onOpenPerson?: (who: MailParty) => void;
   /** Older letters than the ones here exist: read them. */
@@ -537,6 +540,7 @@ export function ThreadView({
   onAddPerson,
   onBlock,
   onNotJunk,
+  onNotJunkAll,
   onOpenPerson,
   onEarlier,
   loadingEarlier = false,
@@ -555,6 +559,10 @@ export function ThreadView({
   const strange = thread.box === 'strangers';
   const junk = thread.box === 'junk';
   const posing = thread.reason === 'outside_posing' || thread.reason === 'outside_unchecked';
+  // A warning stands under the subject: it uses a name he knows without proof, or its key is another than before.
+  const warned = posing || thread.reason === 'new_key';
+  // He knows the address, but its domain offers no proof: it lies with the strangers and is in Contacts all the same.
+  const waits = thread.reason === 'outside_waits';
   const outside = first.kind === 'address' || first.kind === 'person';
   const last = thread.letters.length - 1;
   // Of a long thread the middle is one line: the first, that line, the two before the newest, the newest.
@@ -566,11 +574,17 @@ export function ThreadView({
   const oursIn = thread.letters.some((letter) => letter.mine);
   // He added the person from this head: the button says so in its place, and nothing moves under the finger.
   const [addedHere, setAddedHere] = useState<string | null>(null);
-  const headAdds = strange && !posing && Boolean(onAddPerson);
+  const headAdds = strange && !posing && !waits && Boolean(onAddPerson);
   const headAdded = addedHere === thread.id;
 
   const status: string[] = [];
-  if (strange && !posing) status.push(oursIn ? t('contacts.mail.thread.notInContacts') : t('contacts.mail.thread.notWoken', { partner }));
+  // What is said of a stranger is true of this one: an ordinary address is not in Contacts, another Avibe is no
+  // friend yet, and one that waits for proof is in Contacts and says why it lies here.
+  if (strange && !warned) {
+    if (waits) status.push(t('contacts.mailFriends.strangers.outside.facts.waits', { partner }));
+    else if (outside) status.push(oursIn ? t('contacts.mail.thread.notInContacts') : t('contacts.mail.thread.notWoken', { partner }));
+    else status.push(oursIn ? t('contacts.mail.thread.notFriend') : t('contacts.mail.thread.notFriendNotWoken', { partner }));
+  }
   if (junk && thread.reason) status.push(t(senderReasonKey(thread.reason), { name: first.address, domain: first.address.split('@').pop() ?? '' }));
   if (thread.deleteOn && !(strange && oursIn)) status.push(t('contacts.mail.thread.deletedOn', { day: dayOf(thread.deleteOn, now, t) }));
   // The parts of the line under the subject, joined as the language joins them.
@@ -592,8 +606,10 @@ export function ThreadView({
           className={CARD_BUTTON}
           data-thread-act="add"
           onClick={() => {
-            setAddedHere(thread.id);
-            onAddPerson(first.address);
+            // The answer first: to another Avibe a dialog opens, and an address can be refused.
+            void Promise.resolve(onAddPerson(first.address)).then((added) => {
+              if (added !== false) setAddedHere(thread.id);
+            });
           }}
         >
           <UserPlus aria-hidden="true" />
@@ -628,7 +644,7 @@ export function ThreadView({
         <Forward aria-hidden="true" />
         {t('contacts.mailFriends.quiet.letter.notJunkHandOver', { partner })}
       </Button>,
-      <Button key="notjunkall" type="button" variant="ghost" size="sm" className={clsx('text-muted', CARD_BUTTON)} data-thread-act="notjunkall" onClick={onNotJunk}>
+      <Button key="notjunkall" type="button" variant="ghost" size="sm" className={clsx('text-muted', CARD_BUTTON)} data-thread-act="notjunkall" onClick={onNotJunkAll ?? onNotJunk}>
         <MailCheck aria-hidden="true" />
         {t('contacts.mail.notJunkAll')}
       </Button>,
@@ -655,15 +671,17 @@ export function ThreadView({
           <h2 data-thread-subject="" className="break-words text-xl font-semibold leading-snug text-foreground">
             <bdi>{subject || t('contacts.mail.thread.between', { people: nameList(people.map(partyName), language), partner })}</bdi>
           </h2>
-          {posing ? (
-            <p data-thread-status="posing" className="flex items-start gap-2 text-xs leading-relaxed text-gold-ink">
+          {warned ? (
+            <p data-thread-status={posing ? 'posing' : 'new_key'} className="flex items-start gap-2 text-xs leading-relaxed text-gold-ink">
               <TriangleAlert aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
               <span>
-                {t(thread.reason === 'outside_unchecked' ? 'contacts.mailFriends.strangers.outside.facts.unchecked' : 'contacts.mailFriends.strangers.outside.facts.posing', {
-                  name: first.known ?? '',
-                  domain: first.address.split('@').pop() ?? '',
-                  partner,
-                })}
+                {posing
+                  ? t(thread.reason === 'outside_unchecked' ? 'contacts.mailFriends.strangers.outside.facts.unchecked' : 'contacts.mailFriends.strangers.outside.facts.posing', {
+                      name: first.known ?? '',
+                      domain: first.address.split('@').pop() ?? '',
+                      partner,
+                    })
+                  : t('contacts.mailFriends.strangers.facts.new_key', { partner })}
               </span>
             </p>
           ) : null}

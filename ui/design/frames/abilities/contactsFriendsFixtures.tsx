@@ -1,6 +1,5 @@
 // Pure scene fixtures for the Friends slice of 通讯录 (Contacts), public cast only.
 // Kept separate from `contacts-friends.design.tsx` so react-refresh stays clean.
-import { DESIGN_NOW } from '../../shell/clock';
 import { useTranslation } from 'react-i18next';
 import { AddFriendDialog } from '@/components/workbench/contacts/AddFriendDialog';
 import { EditFriendDialog } from '@/components/workbench/contacts/EditFriendDialog';
@@ -15,12 +14,10 @@ import {
   buildFriendAndSentRows,
   buildPartnerListRows,
   ContactsPageView,
-  ExchangedLetterView,
   FriendCardView,
   FriendRequestsView,
   PartnerAddressesReadOnly,
   PartnerCardView,
-  QuietLetterView,
   resolveContactsHeaderState,
   resolvePartnerCardModel,
   resolveWaitsRowSummary,
@@ -33,7 +30,6 @@ import type {
   LetterIncomingRequest,
   LetterSentRequest,
 } from '@/components/workbench/letters/friendsApi';
-import type { QuietLetter } from '@/components/workbench/letters/quietMailApi';
 import type { Bot } from '@/lib/bots';
 
 import { bot } from '../../shell/fixtures';
@@ -210,95 +206,6 @@ function buildBlockedEntries(en: boolean): LetterBlockedEntry[] {
 }
 
 type Draft = (zh: string, en: string) => string;
-const outsideTo = (d: Draft, who: 'main' | 'release' | 'pm') => ({
-  bot: who,
-  name: who === 'main' ? '' : who === 'release' ? d('发布负责人', 'Release lead') : d('产品经理', 'Product manager'),
-});
-
-export type OutsideLetterKind = 'stranger' | 'unproven' | 'junk' | 'long';
-
-function buildOutsideLetter(kind: OutsideLetterKind, d: Draft): QuietLetter {
-  const none = { cut: false, files: [], later: [], laterUntil: null, missing: [], moreMissing: 0 };
-  const base = {
-    name: null, friend: false, verified: true, first: false, more: 0, older: null, gone_at: '2027-01-23T14:00:00Z', gone_on: '2027-01-23',
-    to: outsideTo(d, 'release'), outside: { proven: true, known: false, ...none },
-  };
-  if (kind === 'unproven') {
-    return {
-      ...base, id: 'ol_li', address: 'li@acme.example', name: d('李工', 'Lee'), at: '2026-12-24T13:00:00Z', reason: 'outside_posing',
-      outside: { proven: false, known: true, ...none }, subject: d('付款账号换了', 'Our bank account has changed'),
-      text: d('这个月起请打到新账号，明细见：\n账号说明 (https://acme-pay.example/new)',
-        'From this month please pay into the new account. Details:\nAccount notice (https://acme-pay.example/new)'),
-    };
-  }
-  if (kind === 'junk') {
-    return {
-      ...base, id: 'ol_login', address: 'help@avibe-login.example', at: '2026-12-24T10:00:00Z', reason: 'scam',
-      // A picture in the junk box is not drawn: it stands as a row, and he opens it when he asks for it.
-      outside: {
-        proven: true, known: false, cut: false, missing: [], moreMissing: 0,
-        later: [], laterUntil: null,
-        files: [{ name: d('登录页.png', 'sign-in-page.png'), size: 86_412, id: 'letter_00000000000000000000000002_0', picture: { width: 960, height: 540 } }],
-      },
-      subject: d('你的账号将在今天停用', 'Your account will be closed today'),
-      text: d('请立即登录确认：\navibe.bot/login (≠ https://avibe-login.example/a7)', 'Sign in now to confirm:\navibe.bot/login (≠ https://avibe-login.example/a7)'),
-    };
-  }
-  const long = kind === 'long';
-  return {
-    ...base, id: 'ol_wang', address: 'wang@harbor.example', to: outsideTo(d, 'pm'), at: '2026-12-24T14:00:00Z', reason: 'outside',
-    more: 1, older: 'ol_older', subject: d('想对一下周五的验收', 'About Friday\u2019s sign-off'),
-    outside: {
-      proven: true, known: false, cut: long, files: [{ name: d('验收清单.pdf', 'sign-off.pdf'), size: 188416, id: 'letter_00000000000000000000000001_0', picture: null }],
-      later: [{ n: 0, name: d('现场照片.jpg', 'site.jpg'), size: 6_291_456, state: 'waits' as const }], laterUntil: new Date(DESIGN_NOW + 5 * 86_400_000).toISOString(),
-      missing: long ? [{ name: d('现场照片.zip', 'site-photos.zip'), size: 9437184 }] : [], moreMissing: 0,
-    },
-    text: d('你好，我是 Harbor 的王工。周五的验收我来对接，清单在这里：\n验收清单 (https://harbor.example/list/12)\n\n看完回我一声就行。',
-      'Hello, I am Wang from Harbor. I will handle Friday\u2019s sign-off. The list is here:\nSign-off list (https://harbor.example/list/12)\n\nA short answer is enough.'),
-  };
-}
-
-function buildStrangerLetter(en: boolean, reason: 'avibe' | 'new_key'): QuietLetter {
-  return {
-    ...buildQuietLetter(en),
-    id: 'st_2',
-    address: reason === 'avibe' ? 'wang@harbor' : 'li@acme',
-    name: null,
-    to: { bot: 'pm', name: en ? 'Product manager' : '产品经理' },
-    at: '2026-12-24T14:00:00Z',
-    reason,
-    friend: false,
-    subject: '',
-    text: en
-      ? 'Hello, this is the Bot of Wang at Harbor. I will handle Friday’s sign-off. A short answer is enough.'
-      : '你好，我是 Harbor 王工的伙伴。周五的验收我来对接，看完回我一声就行。',
-    older: 'st_1',
-    more: 1,
-  };
-}
-
-function buildQuietLetter(en: boolean, withSubject = true): QuietLetter {
-  return {
-    id: withSubject ? 'ql_1' : 'ql_2',
-    address: 'ops@cedar',
-    name: en ? 'Cedar Ops' : 'Cedar 运维',
-    to: { bot: 'release', name: en ? 'Release lead' : '发布负责人' },
-    at: '2026-12-24T14:40:00Z',
-    reason: 'blocked',
-    friend: true,
-    verified: true,
-    first: false,
-    subject: withSubject ? (en ? 'Build verification notes for Friday' : '周五发版核对记录') : '',
-    text: en
-      ? 'Here is the plain-text note from Cedar Ops. Links such as https://example.com stay plain text and are not clickable.'
-      : '这里是 Cedar 运维发来的纯文本说明。像 https://example.com 这样的网址不会变成可点的链接。',
-    more: withSubject ? 1 : 0,
-    older: withSubject ? 'ql_0' : null,
-    gone_at: '2027-01-23T14:40:00Z',
-    gone_on: '2027-01-23',
-  };
-}
-
 export function FriendsBookScene({ desktop = false }: { desktop?: boolean }) {
   const { t, i18n } = useTranslation();
   const en = i18n.language.startsWith('en');
@@ -439,53 +346,6 @@ export function BlockedCardScene({ variant = 'friend' }: { variant?: 'friend' | 
   );
 }
 
-export function QuietLetterScene({ withSubject = true }: { withSubject?: boolean }) {
-  const { t, i18n } = useTranslation();
-  const en = i18n.language.startsWith('en');
-  const bots = buildPublicBots(en);
-  const letter = buildQuietLetter(en, withSubject);
-  return (
-    <div className="px-4 py-3">
-      <QuietLetterView
-        letterId={letter.id}
-        initialLetter={letter}
-        now={NOW}
-        botsListed
-        isPartnerActive={(h) => bots.some((b) => b.handle === h)}
-        resolveBotName={(h) => bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : '')}
-        onHandOver={noopAsync}
-        onOpenSender={() => {}}
-        onOpenQuietBox={() => {}}
-        onBack={() => {}}
-      />
-    </div>
-  );
-}
-
-export function StrangerLetterScene({ reason }: { reason: 'avibe' | 'new_key' }) {
-  const { t, i18n } = useTranslation();
-  const en = i18n.language.startsWith('en');
-  const bots = buildPublicBots(en);
-  const letter = buildStrangerLetter(en, reason);
-  return (
-    <div className="px-4 py-3">
-      <QuietLetterView
-        box="strangers"
-        letterId={letter.id}
-        initialLetter={letter}
-        now={NOW}
-        botsListed
-        isPartnerActive={(h) => bots.some((b) => b.handle === h)}
-        resolveBotName={(h) => bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : '')}
-        onAddFriend={() => {}}
-        onBlockStranger={noopAsync}
-        onOpenQuietBox={() => {}}
-        onBack={() => {}}
-      />
-    </div>
-  );
-}
-
 const useDraftWords = () => {
   const { t, i18n } = useTranslation();
   const en = i18n.language.startsWith('en');
@@ -496,30 +356,6 @@ const useDraftWords = () => {
     botFor: (h: string) => bots.find((b) => b.handle === h),
   };
 };
-
-export function OutsideLetterScene({ kind }: { kind: OutsideLetterKind }) {
-  const { d, called } = useDraftWords();
-  const letter = buildOutsideLetter(kind, d);
-  return (
-    <div className="px-4 py-3">
-      <QuietLetterView
-        box={kind === 'junk' ? 'quiet' : 'strangers'}
-        letterId={letter.id}
-        initialLetter={letter}
-        now={NOW}
-        botsListed
-        isPartnerActive={() => true}
-        resolveBotName={called}
-        onHandOver={noopAsync}
-        onAddPerson={noopAsync}
-        onBlockStranger={noopAsync}
-        onOpenSame={() => {}}
-        onOpenQuietBox={() => {}}
-        onBack={() => {}}
-      />
-    </div>
-  );
-}
 
 export function OutsidePersonScene({ proof = 'domain' }: { proof?: 'domain' | 'no_rule' }) {
   const { d, called, botFor } = useDraftWords();
@@ -579,26 +415,6 @@ export function EditFriendScene() {
   const { i18n } = useTranslation();
   const friend = buildFriends(i18n.language.startsWith('en'))[0];
   return <EditFriendDialog open onOpenChange={() => {}} friend={friend} onSave={noopAsync} />;
-}
-
-export function ExchangedLetterScene({ at }: { at?: string }) {
-  const { t, i18n } = useTranslation();
-  const bots = buildPublicBots(i18n.language.startsWith('en'));
-  return (
-    <div className="px-4 py-3">
-      <ExchangedLetterView
-        friendId="fr_cedar"
-        bot="release"
-        at={at}
-        now={NOW}
-        resolveBotName={(h) => bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : '')}
-        onOpenFriend={() => {}}
-        onOpenPartner={() => {}}
-        onOpenOlder={() => {}}
-        onBack={() => {}}
-      />
-    </div>
-  );
 }
 
 export function PartnerReadOnlyAddressesScene() {
