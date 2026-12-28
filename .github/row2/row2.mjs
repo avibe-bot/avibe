@@ -70,13 +70,10 @@ async function waitForCondition(fn, timeoutMs = 20_000, label = 'condition') {
 
 async function signInViaOidc(page, origin) {
   await page.goto(`${origin}/auth/login?next=%2F`, { waitUntil: 'domcontentloaded' });
-  const approve = page.locator('#approve-login');
-  await approve.waitFor({ state: 'visible', timeout: 20_000 });
-  await Promise.all([
-    page.waitForURL((u) => u.origin === origin && !u.pathname.startsWith('/auth/'), { timeout: 20_000 }),
-    approve.click(),
-  ]);
-  await page.locator('[data-topics-plus]').waitFor({ state: 'visible', timeout: 20_000 });
+  // LoopbackOIDCProvider defaults to _consent_ui=False (auto-302 callback into /),
+  // so the real OIDC PKCE exchange completes automatically and lands in the app.
+  await page.waitForURL((u) => u.origin === origin && !u.pathname.startsWith('/auth/'), { timeout: 25_000 });
+  await page.locator('[data-topics-plus]').waitFor({ state: 'visible', timeout: 25_000 });
 }
 
 async function openPlusTemporaryAgent(page) {
