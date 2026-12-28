@@ -710,12 +710,13 @@ def test_wait_view_failure_preserves_bot_access_checks(installed_state, monkeypa
     assert "Quota wait view unavailable" in caplog.text and "private view failure" not in caplog.text
 
 
-def _paired_config(config, kind="personal"):
+def _paired_config(config, kind="personal", *, bootstrap=True):
     cloud = config.remote_access.vibe_cloud
     cloud.instance_secret, cloud.backend_url, cloud.instance_kind = "instance-secret", "https://backend.test", kind
     config.save()
     config = remote_access.V2Config.load()
-    assert remote_access.binding_is_ready(config)
+    if bootstrap:
+        assert remote_access.binding_is_ready(config)
     remote_access._replace_authorization_revision(config, 41)
     return config
 
@@ -998,7 +999,6 @@ def test_web_bot_input_never_carries_a_lost_right(kind):
     ("member", "reset", False, 1),
 ])
 def test_queued_bot_delivery_rechecks_revision_drift(installed_state, monkeypatch, tmp_path, path, role, change, allowed, requests):
-    from core.services.agent_steering import SteerOutcome, result
     from core.session_turns import SessionTurnManager
     from storage import message_deliveries as store
     from storage.models import remote_access_authorizations as authorizations
@@ -1145,27 +1145,9 @@ def test_queued_bot_delivery_rechecks_revision_drift(installed_state, monkeypatc
     issuer = Mock(side_effect=backend)
     monkeypatch.setattr(remote_access, "_device_json_request", issuer)
     manager = SessionTurnManager(build_context=_bot_context)
-    monkeypatch.setattr(manager, "_sqlite_engine", lambda: engine)
-    native = AsyncMock(return_value=result(SteerOutcome.ACCEPTED))
-    turn_id, attempt = store.new_turn_id(), store.new_attempt_id()
-    with engine.begin() as conn:
-        if path == "start":
-            store.claim_start_batch(conn, turn_id=turn_id, session_id=sid, backend="vibey", deliveries=[queued],
-                                    dispatch_text=queued["dispatch_text"])
-        else:
-            initial = store.enqueue_queued(conn, scope_id=None, session_id=sid, text="active")
-            store.insert_turn(conn, turn_id=turn_id, session_id=sid, initial_delivery_id=initial["id"],
-                              state="active", backend="vibey")
-            claimed = store.open_steer_attempt_batch(conn, deliveries=[queued], turn_id=turn_id, attempt_id=attempt,
-                                                    expected_native_turn_id="native-1")
-    if path == "start":
-        monkeypatch.setattr(manager, "_run", native)
-        asyncio.run(manager._start_persisted_turn(turn_id))
-    else:
-        monkeypatch.setattr(manager, "_steer", native)
-        asyncio.run(manager._dispatch_steer_batch(
-            "vibey", claimed, logical_turn_id=turn_id, native_turn_id="native-1", attempt_id=attempt, context=None,
-        ))
+    turn_id = store.new_turn_id()
+    native = _dispatch_bot_input(monkeypatch, manager, engine, path, queued, turn_id)
+
     assert native.await_count == int(allowed)
     rejected_locally = {"signed_out", "repaired", "email_changed", "expired", "reclassified", "legacy_reclassified_expired"}
     assert writer_checks == ([] if change in rejected_locally else [True])
@@ -1204,6 +1186,166 @@ def test_queued_bot_delivery_rechecks_revision_drift(installed_state, monkeypatc
             if membership:
                 assert authority["vibe_organization_role"] == "admin"
                 assert authority["vibe_group_ids"] == ["first", "second"]
+
+
+def _dispatch_bot_input(monkeypatch, manager, engine, path, queued, turn_id):
+    from core.services.agent_steering import SteerOutcome, result
+    from storage import message_deliveries as store
+
+    monkeypatch.setattr(manager, "_sqlite_engine", lambda: engine)
+    native = AsyncMock(return_value=result(SteerOutcome.ACCEPTED))
+    sid, attempt = queued["session_id"], store.new_attempt_id()
+    with engine.begin() as conn:
+        if path == "start":
+            store.claim_start_batch(conn, turn_id=turn_id, session_id=sid, backend="vibey", deliveries=[queued],
+                                    dispatch_text=queued["dispatch_text"])
+        else:
+            initial = store.enqueue_queued(conn, scope_id=None, session_id=sid, text="active")
+            store.insert_turn(conn, turn_id=turn_id, session_id=sid, initial_delivery_id=initial["id"],
+                              state="active", backend="vibey")
+            claimed = store.open_steer_attempt_batch(conn, deliveries=[queued], turn_id=turn_id, attempt_id=attempt,
+                                                    expected_native_turn_id="native-1")
+    if path == "start":
+        monkeypatch.setattr(manager, "_run", native)
+        asyncio.run(manager._start_persisted_turn(turn_id))
+    else:
+        monkeypatch.setattr(manager, "_steer", native)
+        asyncio.run(manager._dispatch_steer_batch(
+            "vibey", claimed, logical_turn_id=turn_id, native_turn_id="native-1", attempt_id=attempt, context=None,
+        ))
+    return native
+
+
+@pytest.mark.parametrize("path", ["start", "steer"])
+@pytest.mark.parametrize("room", ["main", "topic"])
+@pytest.mark.parametrize("change", ["bootstrap", "stale", "offline", "sign_out", "revoke", "viewer",
+                                    "pair", "pair_at_bootstrap", "generation", "kind", "subject", "replaced",
+                                    "guest_offline", "guest_ok"])
+def test_legacy_bot_sign_in_at_dispatch(installed_state, monkeypatch, room, path, change):
+    from core.session_turns import SessionTurnManager
+    from storage import message_deliveries as store, remote_access_authorization_service as auth
+    from storage.models import remote_access_authorizations as rows
+    from tests.two_rooms import open_topic
+
+    config = _paired_config(installed_state, bootstrap=False)
+    cloud = config.remote_access.vibe_cloud
+    guest = change.startswith("guest_")
+    role = "member" if guest else "owner"
+    engine = create_sqlite_engine()
+    dispatch_thread = threading.get_ident()
+    workers = []
+    called = threading.Event()
+    if change == "generation":
+        # Only the binding changes, not even the second of the row's last write.
+        now = time.time()
+        monkeypatch.setattr(time, "time", lambda: now)
+
+    def backend(_config, method, suffix, payload, *, timeout):
+        if guest:
+            with engine.connect() as conn:
+                conn.exec_driver_sql("PRAGMA busy_timeout=0")
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+        workers.append(threading.current_thread())
+        called.set()
+        if change == "guest_ok":
+            return {**payload, "instance_kind": "personal", "vibe_instance_id": cloud.instance_id,
+                    "vibe_instance_authorization_revision": 41, "vibe_instance_role": "member",
+                    "vibe_instance_access_source": "email"}
+        raise remote_access.BackendRequestError(503, {})
+
+    dispatch = AsyncMock(return_value={"status_code": 202, "body": {}})
+    monkeypatch.setattr(internal_client, "dispatch_async", dispatch)
+    monkeypatch.setattr(remote_access, "_AUTHORIZATION_REFRESH_FAILURES", {})
+    monkeypatch.setattr(remote_access, "_AUTHORIZATION_REFRESH_RESULTS", {})
+    monkeypatch.setattr(remote_access, "_device_json_request", backend)
+    # Hold the optional repair until after dispatch, except for a real outage.
+    scheduled = Mock()
+    if change != "offline":
+        monkeypatch.setattr(remote_access, "_schedule_authorization_refresh", scheduled)
+    client = signed_client(config, role)
+    assert auth.load_instance_binding_state() is None
+    if change not in {"bootstrap", "pair_at_bootstrap"} and not guest:
+        # A previous version already invalidated this row on binding.
+        assert auth.reconcile_instance_binding(instance_id=cloud.instance_id, instance_kind="personal")["ready"]
+    address = "ses_visible" if room == "main" else open_topic("ses_visible")
+    assert call(client, "POST", f"/api/sessions/{address}/messages", json={"text": "hello"}).status_code == 202
+    key = dispatch.await_args.args[0]["user_message_id"]
+    with engine.begin() as conn:
+        row = store.get_delivery(conn, key)
+        queued = store.cas_delivery(conn, key, expected_version=row["version"], expected_states=("reserved",),
+                                    values={"state": "queued"})
+        identity = store.web_bot_conversation_identity(queued)
+        record = conn.execute(select(rows).where(rows.c.subject == role)).one()
+    if change == "pair_at_bootstrap":
+        # Queued by a release without the binding row. The pairing key changed
+        # before upgrade, not the instance name, kind or scoped grant.
+        from storage.models import state_meta
+        with engine.begin() as conn:
+            conn.execute(state_meta.delete().where(state_meta.c.key == auth.INSTANCE_BINDING_STATE_META_KEY))
+        cloud.session_secret = "new-pairing-secret"
+        config.save()
+        assert remote_access.binding_is_ready(config)
+        assert identity["_device_binding"] != remote_access.device_binding(config)
+        with engine.connect() as conn:
+            assert conn.execute(select(rows).where(rows.c.id == record.id)).one() == record
+    elif guest:
+        auth.invalidate_instance_binding_authorizations(instance_id=cloud.instance_id)
+    elif change != "bootstrap":
+        assert record.authorization_state == "stale"
+
+    resolver = remote_access.resolve_current_authorization
+    decisions = []
+
+    def resolve(*args, **kwargs):
+        answer = resolver(*args, **kwargs)
+        if change == "sign_out":
+            assert remote_access.revoke_browser_session(identity)
+        elif change == "pair":
+            before = auth.load_instance_binding_state()
+            cloud.session_secret = "replacement-secret"
+            config.save()
+            assert before == auth.load_instance_binding_state()
+        elif change == "generation":
+            before = auth.current_instance_binding_generation()
+            for kind in ("organization", "personal"):
+                assert auth.reconcile_instance_binding(instance_id=cloud.instance_id, instance_kind=kind)["ready"]
+            assert auth.current_instance_binding_generation() > before
+            with engine.connect() as conn:
+                assert conn.execute(select(rows).where(rows.c.id == record.id)).one() == record
+        elif change in ("revoke", "viewer", "kind", "subject", "replaced"):
+            claims = json.loads(record.claims_json)
+            values = {
+                "revoke": {"authorization_state": "revoked"}, "subject": {"subject": "someone-else"},
+                "viewer": {"claims_json": json.dumps({**claims, "vibe_instance_role": "viewer"})},
+                "kind": {"claims_json": json.dumps({**claims, "vibe_instance_kind": "organization"})},
+                "replaced": {"id": "different-record"},
+            }[change]
+            with engine.begin() as conn:
+                assert conn.execute(update(rows).where(rows.c.id == record.id).values(**values)).rowcount == 1
+        decisions.append(answer.state)
+        return answer
+
+    monkeypatch.setattr(remote_access, "resolve_current_authorization", resolve)
+    native = _dispatch_bot_input(monkeypatch, SessionTurnManager(build_context=_bot_context), engine, path, queued,
+                                 store.new_turn_id())
+    expected = "unavailable" if change == "guest_offline" else "current"
+    assert decisions == ([] if change == "pair_at_bootstrap" else [expected])
+    allowed = change in ("bootstrap", "stale", "offline", "guest_ok")
+    assert native.await_count == int(allowed)
+    if not allowed:
+        with engine.connect() as conn:
+            item = next(item for item in store.list_queued(conn, "ses_visible", include_steering=True) if item["id"] == key)
+            assert item["text"] == "hello" and item["unsent"]
+            if guest:
+                assert not item.get("unsent_reason")
+    if change == "offline":
+        assert called.wait(timeout=3) and len(workers) == 1
+        workers[0].join(timeout=3)
+        assert not workers[0].is_alive()
+    elif guest:
+        assert len(workers) == 1 and workers[0].ident != dispatch_thread
+    elif change == "stale":
+        assert scheduled.called
 
 
 def _finish_bot_start(engine, turn_id):

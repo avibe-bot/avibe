@@ -315,12 +315,12 @@ async def run_supervised_command(
     """
 
     worker_marker = new_process_identity_marker()
-    spawn_env = dict(env) if env is not None else process_identity_subprocess_env(worker_marker)
+    spawn_env = dict(os.environ if env is None else env)
     if extra_env:
         spawn_env.update(extra_env)
     for key in remove_env:
         spawn_env.pop(key, None)
-    spawn_env[watch_worker.PROCESS_IDENTITY_ENV] = worker_marker
+    spawn_env = process_identity_subprocess_env(worker_marker, spawn_env)
     # A GUI's short metadata probes must hide both the supervisor and its
     # command on Windows; the worker consumes this private launch instruction.
     spawn_env.pop(watch_worker.HIDE_CONSOLE_ENV, None)

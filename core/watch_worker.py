@@ -13,6 +13,7 @@ import time
 from typing import Any, BinaryIO, Mapping
 
 PROCESS_IDENTITY_ENV = "AVIBE_PROCESS_IDENTITY"
+PROCESS_HOME_ENV = "AVIBE_PROCESS_HOME"
 HIDE_CONSOLE_ENV = "AVIBE_SUPERVISOR_HIDE_CONSOLE"
 WATCH_WORKER_PROTOCOL_VERSION = 1
 WATCH_WORKER_ERROR_PREFIX = "AVIBE_WATCH_WORKER_ERROR:"
@@ -422,6 +423,8 @@ def _start_posix_identity_anchor() -> subprocess.Popen[bytes] | None:
     if os.name == "nt" or not marker:
         return None
     anchor_env = {PROCESS_IDENTITY_ENV: marker}
+    if home := os.environ.get(PROCESS_HOME_ENV):
+        anchor_env[PROCESS_HOME_ENV] = home
 
     # Prefer a tiny native non-SIP sleep binary (~1 MB RSS vs ~20 MB for a full
     # Python process). Inheriting SIG_IGN for SIGTERM across execve ensures the
@@ -603,6 +606,7 @@ def _run_watch_worker() -> int:
             raise _CommandSpawnError(exc) from exc
     child_env = dict(os.environ)
     child_env.pop(PROCESS_IDENTITY_ENV, None)
+    child_env.pop(PROCESS_HOME_ENV, None)
     hide_console = child_env.pop(HIDE_CONSOLE_ENV, None) == "1"
     creation_options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" and hide_console else {}
     command, shell_command = _maybe_unwrap_stdlib_uv_waiter(

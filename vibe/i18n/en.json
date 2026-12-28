@@ -2187,7 +2187,7 @@
       "safety": "The model stopped this reply for safety reasons.",
       "emptyResponse": "The model returned an empty reply. Try again or rephrase the request.",
       "interrupted": "{backend}'s run was interrupted before it finished.",
-      "contextExhausted": "This conversation has grown too long to continue reliably. Start a new session with /new.",
+      "contextExhausted": "This chat has grown too long to continue reliably. Start a new chat (in a chat app, send /new).",
       "toolOutputTooLarge": "The latest tool output does not fit this model's context, even shortened. Ask for a smaller part (a narrower command, or a file range with offset and limit), or switch to a model with a larger context.",
       "inputTooLarge": "This message does not fit this model's context. Send a shorter message, or switch to a model with a larger context.",
       "stepTooLarge": "The latest step is too large for this model's context window. Ask for the work in smaller steps, or switch to a model with a larger context.",
@@ -2207,7 +2207,7 @@
       "outputLimit": "The model reached its output limit before producing a usable answer or tool call. Ask for smaller steps, or choose a model with a larger output limit.",
       "internal": "{backend} stopped because of an internal error. Try again; if it happens again, the service log names the cause.",
       "modelHubRoute": "Model Hub could not route this step of {backend} to a model. Try again; if it happens again, the service log names the cause.",
-      "historyUnreadable": "This session's history can't be loaded, so {backend} can't continue it. Start a new session with /new.",
+      "historyUnreadable": "This chat's history can't be loaded, so {backend} can't continue it. Start a new chat (in a chat app, send /new).",
       "generic": "{backend}'s run failed."
     }
   },
