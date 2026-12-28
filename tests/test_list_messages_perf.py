@@ -164,7 +164,8 @@ def test_activity_covers_keys_and_refills_filtered_pages(engine, session, monkey
                 elif "sqlite_autoindex_messages_1" in sql:
                     assert any("sqlite_autoindex_messages_1 (id=?)" in p for p in plan), plan
                     hydrations += 1
-            assert merges == hydrations >= 8
+            # The index leaves the Stop lines out by itself. Each of the two reads still refills after the mirrors.
+            assert merges == hydrations >= 6
         conn.exec_driver_sql("DROP INDEX ix_who_messages_legacy")
         assert read() == result
 
