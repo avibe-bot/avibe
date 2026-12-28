@@ -409,6 +409,33 @@ def test_invalid_or_inconsistent_root_never_supersedes_revoke():
     assert not any(r["event"] == "vault-passkey-revoke-rollback-superseded" for r in rows(vault_audit))
 
 
+@pytest.mark.parametrize("raw", [
+    "{", "[]", "{}", '{"old_dek_headers":5}', '{"old_dek_headers":[]}', "[" * 2000 + "]" * 2000,
+], ids=["broken", "list", "missing", "number", "headers-list", "too-deep"])
+def test_unreadable_rollback_never_blocks_protected_edits_or_deletes(raw):
+    flow = Custody()
+    _, target = flow.add()
+    populate(flow, 2)
+    flow.start("replace", target["id"])
+    flow.post("revoke", flow.candidate(revoke=True))
+    sealed = Sealed(**{**envelope(flow.replacement), "ciphertext": b64(b"j" * 48)})
+    with api._vault_engine().begin() as conn:
+        conn.execute(state_meta.update().where(state_meta.c.key == ROLLBACK).values(value_json=raw))
+        vs.rotate_secret(conn, "ACCOUNT", sealed)
+        updated = vs.update_secret_field(conn, "ROW1", "other", sealed, record="ROW1.other")
+        vs.update_secret_fields(conn, "ROW1", expected_updated_at=updated["updated_at"], values=[
+            {"field": "value", "record": "ROW1", "sealed": sealed},
+        ])
+        vs.remove_secret_field(conn, "ROW1", "other")
+        vs.delete_secret(conn, "ACCOUNT")
+    remaining, = rows(vault_secrets)
+    assert remaining["name"] == "ROW1" and remaining["ciphertext"] == sealed.ciphertext and not remaining["fields"]
+    assert next(r for r in rows(state_meta) if r["key"] == ROLLBACK)["value_json"] == raw
+    assert flow.status()["revoke_rollback_pending"]
+    events = [r for r in rows(vault_audit) if r["event"] == "vault-passkey-revoke-rollback-unreadable"]
+    assert len(events) == 5 and all(json.loads(r["delivery"]) == {} for r in events)
+
+
 def test_pending_revoke_prunes_only_overwritten_headers_in_edit_transaction():
     flow = Custody()
     _, target = flow.add()
