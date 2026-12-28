@@ -665,6 +665,9 @@ vibe doctor repair show-runtime --yes
 vibe doctor repair tmux --yes
 ```
 
+Repairing Git Runtime also enables Show Page checkpointing in the running
+service for subsequent turns.
+
 **Checks:**
 - Configuration file validity
 - Slack token configuration

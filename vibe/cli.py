@@ -13162,9 +13162,19 @@ def _repair_tmux(*, dry_run: bool = False) -> dict:
 
 
 def _repair_git_runtime(*, dry_run: bool = False) -> dict:
+    from core.control_requests import new_request
     from core.git_runtime import GitRuntimeManager
+    from vibe import internal_client, runtime
 
-    return _repair_managed_dependency("git-runtime", GitRuntimeManager().ensure, dry_run=dry_run)
+    result = _repair_managed_dependency("git-runtime", GitRuntimeManager().ensure, dry_run=dry_run)
+    if result["status"] in {"repaired", "skipped"} and runtime.resolve_service_owner_pid(include_starting=False):
+        try:
+            request = new_request("show-git.refresh", {})
+            response = internal_client.control_request_sync(request.to_payload(), timeout=10.0)
+            result["checkpointing_active"] = response["payload"]["ok"]
+        except (internal_client.InternalServerUnavailable, internal_client.InternalServerTimeout):
+            logger.debug("Could not refresh Show Git in the running service", exc_info=True)
+    return result
 
 
 def _repair_show_runtime(*, dry_run: bool = False) -> dict:
