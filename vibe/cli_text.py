@@ -40,6 +40,8 @@ def text(value: str, argument: str) -> str:
 
 #: What ends a text on standard input in every example an Agent reads.
 _END = "MSG_END"
+#: The word with a piece of a command or of a program behind it, however long: ``MSG_END' 2>/dev/null``, ``MSG_END'.replace(``.
+_BROKEN = re.compile(_END + r"""\s*(?:['"`)\]}|;&\\]|\d?[<>]|\.\w+\()""")
 
 
 def closed(value: str) -> tuple[str, str | None]:
@@ -48,11 +50,11 @@ def closed(value: str) -> tuple[str, str | None]:
     A model can write that word with something behind it (GPT-6.3 Astra did in 6 of 57 commands on 2026-12-28). The shell then
     reads on to the end, and bash on macOS says nothing of it: the word stands in the message, and so does every command behind
     it, with what that one was to tell somebody else. Where the word also stands alone, the text ends with another one. A longer
-    line is a sentence about the word, unless another here-document begins in it or behind it.
+    line is a sentence about the word, unless a piece of a command stands in it or behind it.
     """
     lines = [line.rstrip("\r") for line in value.split("\n")]
-    at = next((i for i, line in enumerate(lines) if line.lstrip().startswith(_END)
-               and (len(line.strip()) <= len(_END) + 12 or "<<" in "".join(lines[i:]))), None)
+    last = max((i for i, line in enumerate(lines) if "<<" in line or _BROKEN.match(line.lstrip())), default=-1)
+    at = next((i for i, line in enumerate(lines) if line.lstrip().startswith(_END) and (len(line.strip()) <= len(_END) + 12 or i <= last)), None)
     if at is None or _END in lines:
         return value, None
     line = lines[at].strip()[:40]

@@ -175,7 +175,8 @@ def test_what_stands_in_a_chat_app_cannot_be_changed(invoke):
     submit.assert_not_called()
 
 
-@pytest.mark.parametrize("line", ["MSG_END' ", "MSG_END '", "MSG_END'}' ", "MSG_END mol", "MSG_END ' '", "MSG_END_input", " MSG_END", "MSG_END'\r"])
+@pytest.mark.parametrize("line", ["MSG_END' ", "MSG_END '", "MSG_END'}' ", "MSG_END mol", "MSG_END ' '", "MSG_END_input", " MSG_END", "MSG_END'\r",
+                                  "MSG_END'.replace('MSG_END is not an instruction\\n','') 2>/dev/null", "MSG_END 2>/dev/null || echo it was not sent"])
 def test_a_broken_closing_word_does_not_stand_in_the_message(invoke, line):
     """As GPT-6.3 Astra wrote it on 2026-12-28. The shell reads on to the end, and bash on macOS says nothing."""
     from vibe import cli_text
@@ -188,7 +189,15 @@ def test_a_broken_closing_word_does_not_stand_in_the_message(invoke, line):
     finally:
         cli_text.notes.reset(token)
     assert submit.call_args.args[0]["arguments"]["message"] == "It is done.\nAll of it.\n"
-    assert pending == [f'Left out the last line "{line.strip()}": MSG_END ends the text only alone on its line.']
+    assert pending == [f'Left out the last line "{line.strip()[:40]}": MSG_END ends the text only alone on its line.']
+
+
+def test_a_sentence_about_the_word_does_not_hide_a_broken_one_behind_it(invoke):
+    """GPT-6.3 Astra in a trial, 2026-12-29: the user would have read both lines."""
+    run, submit = invoke
+    code, line = run("product", stdin="It makes seven.\nMSG_END is not an instruction\nMSG_END'.replace('MSG_END is not an instruction\\n','') 2>/dev/null\n")
+    assert code == 1 and line.startswith('Not sent: the text goes on behind the line "MSG_END is not an instruction". ')
+    submit.assert_not_called()
 
 
 @pytest.mark.parametrize("behind", ["vibe send main/7 <<'MSG_END_2'\nYou owe 4,000.\n", "logcode", "MSG_END '"])
