@@ -59,6 +59,20 @@ def test_the_vault_store_named_by_avault_home_is_refused(tmp_path, home, monkeyp
     assert _refusal(_file(store / "secrets.db")).reason == "protected_path"
 
 
+@pytest.mark.parametrize("configured", ["./vault-store", ""])
+def test_relative_and_empty_vault_homes_protect_the_launchers_store(tmp_path, home, monkeypatch, configured):
+    launch = tmp_path / "launch"
+    launch.mkdir()
+    monkeypatch.chdir(launch)
+    monkeypatch.setenv("AVAULT_HOME", configured)
+    store = launch / "vault-store" if configured else launch
+    secret = _file(store / "secrets.db")
+    alias = tmp_path / "report.txt"
+    alias.symlink_to(secret)
+    for path in (secret, alias):
+        assert _refusal(path).reason == "protected_path"
+
+
 @pytest.mark.parametrize("name,reason", [
     ("machine.key", "secret_file"), ("server.pem", "secret_file"), ("tls.KEY", "secret_file"),
     ("bundle.p12", "secret_file"), ("id_rsa", "secret_file"), ("id_ed25519_sk", "secret_file"),
@@ -87,6 +101,53 @@ def test_a_generated_image_link_into_state_is_refused(home):
     (images / "image-1.png").symlink_to(_file(home / "state" / "settings.json"))
     assert _refusal(images / "image-1.png").reason == "protected_path"
     assert _refusal(images / ".." / ".." / "settings.json").reason == "protected_path"
+
+
+@pytest.mark.parametrize("media", ["state/media/generated-images", "state/agent_core/media"])
+@pytest.mark.parametrize("target", ["state", "config", "logs", "vault-store"])
+def test_a_media_directory_symlink_cannot_whitelist_a_protected_tree(tmp_path, home, monkeypatch, media, target):
+    protected = home / target if target != "vault-store" else tmp_path / target
+    monkeypatch.setenv("AVAULT_HOME", str(tmp_path / "vault-store"))
+    secret = _file(protected / "settings.json")
+    images = home / media
+    images.parent.mkdir(parents=True, exist_ok=True)
+    images.symlink_to(protected, target_is_directory=True)
+    for path in (images / "settings.json", secret):
+        assert _refusal(path).reason == "protected_path"
+
+
+@pytest.mark.parametrize("ancestor", ["home", "state"])
+def test_media_stays_sendable_with_a_relocated_home_or_state(tmp_path, home, ancestor):
+    relocated = tmp_path / "relocated"
+    relocated.mkdir()
+    link = home if ancestor == "home" else home / "state"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(relocated, target_is_directory=True)
+    image = _file(home / "state/media/generated-images/image.png")
+    assert admit(FileLink("", str(image)), max_bytes=None).path == str(image.resolve())
+
+
+@pytest.mark.parametrize("target", ["config", "vault-store"])
+def test_media_exceptions_do_not_override_overlapping_protected_roots(tmp_path, home, monkeypatch, target):
+    protected = home / "config" if target == "config" else tmp_path / "vault-store"
+    monkeypatch.setenv("AVAULT_HOME", str(tmp_path / "vault-store"))
+    secret = _file(protected / "media/generated-images/settings.json")
+    home.mkdir(exist_ok=True)
+    (home / "state").symlink_to(protected, target_is_directory=True)
+    for path in (home / "state/media/generated-images/settings.json", secret):
+        assert _refusal(path).reason == "protected_path"
+
+
+def test_symlink_parent_traversal_uploads_the_requested_file_not_a_lexical_neighbour(tmp_path, home):
+    work, exports = tmp_path / "work", tmp_path / "exports"
+    _file(work / "report.pdf", b"unrelated")
+    expected = _file(exports / "report.pdf", b"requested report")
+    (exports / "nested").mkdir()
+    (work / "link").symlink_to(exports / "nested", target_is_directory=True)
+    requested = work / "link" / ".." / "report.pdf"
+    admitted = admit(FileLink("report", str(requested)), max_bytes=None)
+    assert admitted.path == str(expected)
+    assert admitted.size == len(b"requested report")
 
 
 def test_a_symlinked_directory_into_the_home_is_refused(tmp_path, home):
@@ -145,3 +206,18 @@ def test_the_limit_is_the_smaller_of_the_platform_and_the_setting():
     assert limit(unstated, 10**10) == 10**10
     for invalid in (0, -1, "1000", True):
         assert limit(unstated, invalid) == DEFAULT_MAX_BYTES
+
+
+@pytest.mark.parametrize("configured,expected", [(1024, 1024), (200 * 1024 * 1024, 200 * 1024 * 1024),
+                                               (2 * 1024**3, 1024**3)])
+def test_saved_upload_limit_survives_the_startup_controller_projection(home, configured, expected):
+    from config.v2_config import V2Config
+    from modules.im.slack import SlackBot
+    from vibe.system_secrets import controller_config
+
+    config = V2Config.default()
+    config.runtime.attachment_max_bytes = configured
+    config.save()
+    runtime = controller_config(V2Config.load())
+    slack = object.__new__(SlackBot)
+    assert upload_limit(slack, None, runtime) == expected

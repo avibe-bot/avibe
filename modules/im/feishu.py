@@ -1202,7 +1202,8 @@ class FeishuBot(BaseIMClient):
                 ) as resp:
                     result = await resp.json()
                     if result.get("code") != 0:
-                        raise SendRejected(f"Feishu file upload failed: {result.get('msg')}")
+                        error = SendRejected if isinstance(result.get("code"), int) else RuntimeError
+                        raise error(f"Feishu file upload failed: {result.get('msg')}")
                     file_key = result.get("data", {}).get("file_key", "")
 
             file_content = json.dumps({"file_key": file_key})
@@ -1212,7 +1213,8 @@ class FeishuBot(BaseIMClient):
                 response = await self._api.create_message("chat_id", context.channel_id, "file", file_content)
 
             if not response.success():
-                raise SendRejected(f"Feishu file message failed: {response.msg}")
+                error = SendRejected if isinstance(response.code, int) else RuntimeError
+                raise error(f"Feishu file message failed: {response.msg}")
             return response.data.get("message_id")
         except Exception as exc:
             logger.error("Error uploading file to Feishu: %s", exc)
@@ -1251,7 +1253,8 @@ class FeishuBot(BaseIMClient):
                 ) as resp:
                     result = await resp.json()
                     if result.get("code") != 0:
-                        raise SendRejected(f"Feishu image upload failed: {result.get('msg')}")
+                        error = SendRejected if isinstance(result.get("code"), int) else RuntimeError
+                        raise error(f"Feishu image upload failed: {result.get('msg')}")
                     image_key = result.get("data", {}).get("image_key", "")
 
             image_content = json.dumps({"image_key": image_key})
@@ -1261,7 +1264,8 @@ class FeishuBot(BaseIMClient):
                 response = await self._api.create_message("chat_id", context.channel_id, "image", image_content)
 
             if not response.success():
-                raise SendRejected(f"Feishu image message failed: {response.msg}")
+                error = SendRejected if isinstance(response.code, int) else RuntimeError
+                raise error(f"Feishu image message failed: {response.msg}")
             return response.data.get("message_id")
         except Exception as exc:
             logger.error("Error uploading image to Feishu: %s", exc)

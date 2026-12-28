@@ -78,3 +78,41 @@ Scenario: `MESSAGE-DELIVERY-348` (`tests/scenarios/message_delivery/catalog.yaml
 - [x] Reply tool files, receipt, docs (en/zh)
 - [x] Tests: `tests/test_reply_attachments.py`, Discord and Slack reply cases in
   `tests/test_vibey_bot_reply.py`, dispatcher admission case
+
+## Review correction contract
+
+The review corrections stay within attachment admission, the controller's
+upload-limit projection, and native attachment delivery:
+
+- A media directory symlink must never make another protected tree sendable,
+  through either the link or its target. The existing symlink tests covered
+  files inside a real media directory, not replacement of the directory itself.
+  Relocated Avibe homes and state directories must still permit ordinary media.
+- Relative and explicitly empty `AVAULT_HOME` values protect the store selected
+  by the Vault launcher's cwd anchoring. Existing coverage used an absolute path.
+- A saved upload limit survives V2 loading and controller projection, whether
+  below or above the default, while respecting the transport cap. Existing tests
+  supplied a synthetic `.runtime` that the controller does not receive.
+- Filesystem traversal through a directory symlink followed by `..` must upload
+  the requested file, with its actual size, rather than a lexical neighbour.
+  Existing symlink tests did not include parent traversal.
+- Telegram attachment-only replies carry both the requested message and topic
+  in native multipart payloads, including image and video/file paths. Existing
+  reply-target coverage exercised text and Slack attachments.
+- Explicit Lark image/file upload and message API rejections are definite;
+  image rejection permits file fallback, while transport failures stay uncertain
+  and never retry. Existing fallback coverage used Discord HTTP exceptions.
+
+The regressions live at shared admission/limit ownership and the reply tool's
+real adapter boundary. The dispatcher test uses the real controller projection.
+
+Validation of the review corrections:
+
+- The final isolated-home run of the attachment/reply/system-block suites,
+  related Telegram/Lark/config/controller suites, and service database reads
+  passed all 583 tests.
+- Against the original production modules from `dcd3c2300`, the regression
+  selection produced 27 expected failures and 5 compatibility/uncertainty
+  passes. Each reviewed defect fails for its intended reason.
+- Ruff 0.4.9 on all changed Python files, `check_sqlite_results.py` on the
+  changed core module, and `git diff --check` passed.

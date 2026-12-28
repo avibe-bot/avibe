@@ -283,7 +283,12 @@ class MessageDispatcherFileUploadTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             controller = _StubController()
-            controller.config.runtime = SimpleNamespace(attachment_max_bytes=10)
+            from config.v2_compat import to_app_config
+            from config.v2_config import V2Config
+
+            config = V2Config.default()
+            config.runtime.attachment_max_bytes = 10
+            controller.config = to_app_config(config)
             dispatcher = ConsolidatedMessageDispatcher(controller)
             for relative, data in (("avibe/state/settings.json", b"{}"), ("work/machine.key", b"k"),
                                    ("work/big.bin", b"x" * 11), ("work/report.txt", b"hello")):

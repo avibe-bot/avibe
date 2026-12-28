@@ -139,6 +139,8 @@ class ReplyTool:
             raise Refused("platform_unavailable")
         # Files go where the text goes: into the thread a Slack or Lark reply opens.
         file_target = replace(target, thread_id=parent) if threaded and parent else target
+        if platform == "telegram" and parent:
+            file_target = replace(target, platform_specific={**(target.platform_specific or {}), "reply_to": parent})
         admitted = await self._admit(parsed.files, client, file_target, files)
 
         async def still_open() -> None:

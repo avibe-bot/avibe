@@ -1595,7 +1595,7 @@ class TelegramBot(BaseIMClient):
         file_path: str,
         title: Optional[str] = None,
     ) -> str:
-        payload = self._build_payload(context)
+        payload = self._build_payload(context, reply_to=(context.platform_specific or {}).get("reply_to"))
         if title:
             payload["caption"] = title
         result = await telegram_api.send_multipart_file(
@@ -1614,7 +1614,7 @@ class TelegramBot(BaseIMClient):
         file_path: str,
         title: Optional[str] = None,
     ) -> str:
-        payload = self._build_payload(context)
+        payload = self._build_payload(context, reply_to=(context.platform_specific or {}).get("reply_to"))
         if title:
             payload["caption"] = title
         result = await telegram_api.send_multipart_file(

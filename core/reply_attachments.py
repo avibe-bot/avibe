@@ -32,7 +32,7 @@ VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"})
 # content in the home (``attachments``, ``bots``, ``show``, skills) stays sendable.
 _INTERNAL_DIRS = ("config", "state", "run", "runtime", "logs", "show-git")
 # Generated and snapshotted images inside ``state``: what an Agent most often sends.
-_MEDIA_DIRS = ("state/media/generated-images", "state/agent_core/media")
+_MEDIA_DIRS = ("media/generated-images", "agent_core/media")
 # Directories that hold credentials wherever they are.
 _SECRET_DIRS = frozenset({".ssh", ".gnupg"})
 _SECRET_NAMES = frozenset({
@@ -82,9 +82,14 @@ def _roots(names) -> list[str]:
 
 
 def _protected_roots() -> list[str]:
-    roots = _roots(_INTERNAL_DIRS)
+    # Media exceptions apply only to state, never to overlapping config/Vault
+    # roots, even when a state directory is itself a symlink.
+    roots = _roots(tuple(name for name in _INTERNAL_DIRS if name != "state"))
     vault = os.environ.get("AVAULT_HOME")
-    if vault and os.path.isabs(vault):
+    if vault is not None:
+        from core.avault_verification import build_avault_subprocess_env
+
+        vault = build_avault_subprocess_env(base_env={"AVAULT_HOME": vault}, deliver_run=True)["AVAULT_HOME"]
         roots.extend(_fold(root) for root in (os.path.normpath(vault), os.path.realpath(vault)))
     return roots
 
@@ -96,7 +101,11 @@ def _inside(path: str, roots: list[str]) -> bool:
 def protected_reason(path: str) -> str | None:
     """Why an absolute path must never be sent, from its name alone (no access)."""
     folded = _fold(os.path.normpath(path))
-    if _inside(folded, _protected_roots()) and not _inside(folded, _roots(_MEDIA_DIRS)):
+    # Resolve the protected state root, never the media exception itself: a
+    # replaced media directory must not whitelist its protected symlink target.
+    states = _roots(("state",))
+    media = [os.path.normpath(os.path.join(root, name)) for root in states for name in _MEDIA_DIRS]
+    if _inside(folded, _protected_roots()) or (_inside(folded, states) and not _inside(folded, media)):
         return "protected_path"
     parts = Path(folded).parts
     if any(part.casefold() in _SECRET_DIRS for part in parts[:-1]):
@@ -121,7 +130,9 @@ def admit(link: FileLink, *, max_bytes: int | None) -> AdmittedFile:
     """Worker only (stats the path). Raises ``AttachmentRefused`` or ``DatabaseReadDenied``."""
     from core.live_database_files import DatabaseReadDenied, require_non_database_file
 
-    requested = os.path.abspath(link.path)
+    # Keep symlink/.. traversal intact for stat and realpath. protected_reason
+    # normalizes its own lexical copy without changing the file we open.
+    requested = link.path if os.path.isabs(link.path) else os.path.join(os.getcwd(), link.path)
     reason = protected_reason(requested)
     if reason:
         raise AttachmentRefused(reason)
@@ -157,7 +168,8 @@ async def admit_file(link: FileLink, *, max_bytes: int | None) -> AdmittedFile:
 
 def upload_limit(im_client, context, config) -> int:
     """The smaller of the platform's own limit and ``runtime.attachment_max_bytes``."""
-    configured = getattr(getattr(config, "runtime", None), "attachment_max_bytes", None)
+    configured = getattr(config, "attachment_max_bytes",
+                         getattr(getattr(config, "runtime", None), "attachment_max_bytes", None))
     if not isinstance(configured, int) or isinstance(configured, bool) or configured <= 0:
         configured = DEFAULT_MAX_BYTES
     limit_for = getattr(im_client, "upload_limit_bytes", None)

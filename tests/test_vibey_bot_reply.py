@@ -3,7 +3,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
@@ -1011,3 +1011,91 @@ async def test_slack_reply_files_go_into_the_thread_the_reply_opens(send, engine
         "channel": "C", "thread_ts": "123", "file": None, "filename": "report.txt", "title": "report.txt",
     }
     assert receipt["files"] == [{"file": str(report), "status": "sent", "id": "F1"}]
+
+
+@pytest.mark.parametrize("thread", [None, "7"])
+@pytest.mark.parametrize("kind,method,field", [("file", "sendDocument", "document"),
+                                             ("image", "sendPhoto", "photo"), ("video", "sendDocument", "document")])
+async def test_telegram_attachment_reply_keeps_the_requested_message_and_topic(
+    send, engine, bot, tmp_path, monkeypatch, thread, kind, method, field,
+):
+    from config.v2_config import TelegramConfig
+    from modules.im.telegram import TelegramBot
+
+    invoke, _, controller = send
+    controller.im_clients["telegram"] = TelegramBot(TelegramConfig(bot_token="123:fixture"))
+    multipart = AsyncMock(return_value={"result": {"message_id": 456}})
+    monkeypatch.setattr("modules.im.telegram.telegram_api.send_multipart_file", multipart)
+    room = "telegram::channel::C" + (f"::thread::{thread}" if thread else "")
+    bind(engine, f"telegram::thread::C/{thread}" if thread else "telegram::channel::C")
+    with engine.begin() as conn:
+        admit_bot_im_input(conn, MessageContext("A", "C", "telegram", thread, "123"),
+                           session_id=bot[0].session_id, sender_name="A", text="hello")
+    suffix = {"file": ".pdf", "image": ".png", "video": ".mp4"}[kind]
+    report = _write(tmp_path / ("report" + suffix), b"content")
+    receipt = await invoke(room, f"{'!' if kind == 'image' else ''}[]({report.as_uri()})", reply_to="123")
+    assert receipt["ok"] and receipt["reply_to_applied"]
+    payload = {"chat_id": "C", "caption": report.name, "reply_parameters": {"message_id": 123}}
+    if thread:
+        payload["message_thread_id"] = 7
+    assert multipart.await_args.args[1:] == (method, payload, str(report), field)
+    assert receipt["files"] == [{"file": str(report), "status": "sent", "id": "456"}]
+
+
+@pytest.mark.parametrize("rejection,image,status", [
+    ("image_upload", True, "sent"), ("image_message", True, "sent"),
+    ("file_upload", False, "failed"), ("file_message", False, "failed"),
+    ("timeout", True, "uncertain"), ("malformed_upload", True, "uncertain"), ("malformed_message", True, "uncertain"),
+])
+async def test_lark_attachment_rejections_allow_fallback_but_transport_failures_do_not(
+    send, engine, tmp_path, monkeypatch, rejection, image, status,
+):
+    from config.v2_config import LarkConfig
+    from modules.im.feishu import FeishuBot
+    from modules.im.feishu_api import FeishuApiResponse
+
+    invoke, _, controller = send
+    client = FeishuBot(LarkConfig(app_id="fixture", app_secret="fixture"))
+    client._get_tenant_token = AsyncMock(return_value="fixture-token")
+    controller.im_clients["lark"] = client
+    bind(engine, "lark::channel::C")
+    posted = []
+
+    def post(url, **kwargs):
+        endpoint = url.rsplit("/", 1)[-1]
+        posted.append(endpoint)
+        response = MagicMock()
+        if rejection == "timeout":
+            response.__aenter__.side_effect = TimeoutError()
+        elif rejection == "malformed_upload":
+            response.__aenter__.return_value.json = AsyncMock(return_value={})
+        else:
+            response.__aenter__.return_value.json = AsyncMock(return_value=(
+                {"code": 234001, "msg": "fixture rejection"}
+                if rejection == ("image_upload" if endpoint == "images" else "file_upload")
+                else {"code": 0, "data": {"image_key": "img", "file_key": "file"}}
+            ))
+        return response
+
+    http = MagicMock()
+    http.return_value.__aenter__.return_value = SimpleNamespace(post=post)
+    monkeypatch.setattr("modules.im.feishu.aiohttp.ClientSession", http)
+
+    async def create_message(receive_id_type, receive_id, msg_type, content):
+        if rejection == "malformed_message":
+            return FeishuApiResponse()
+        rejected = rejection == f"{msg_type}_message"
+        return FeishuApiResponse(code=230001 if rejected else 0, msg="fixture rejection" if rejected else "ok",
+                                 data={} if rejected else {"message_id": "out"})
+
+    client._api = SimpleNamespace(create_message=AsyncMock(side_effect=create_message))
+    report = _write(tmp_path / ("report.png" if image else "report.pdf"), b"content")
+    receipt = await invoke("lark::channel::C", f"{'!' if image else ''}[]({report.as_uri()})")
+    assert receipt["files"][0]["status"] == status
+    assert receipt["ok"] == (status == "sent")
+    assert posted == (["images", "files"] if status == "sent" else ["images" if image else "files"])
+    if status == "failed":
+        assert receipt["code"] == "failed" and "fixture rejection" in receipt["files"][0]["reason"]
+    elif status == "uncertain":
+        assert receipt["code"] == "uncertain"
+        assert client._api.create_message.await_count == int(rejection == "malformed_message")
