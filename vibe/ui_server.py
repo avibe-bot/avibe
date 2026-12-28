@@ -6858,6 +6858,7 @@ def _letter_to_quote(session_id: str, quote) -> dict | None:
 @app.post("/api/mail/friends/find", include_in_schema=False)
 @app.post("/api/mail/friends/edit", include_in_schema=False)
 @app.post("/api/mail/friends/unblock", include_in_schema=False)
+@app.post("/api/mail/friends/own", include_in_schema=False)
 @app.get("/api/mail/mailboxes", include_in_schema=False)
 @app.get("/api/mail/mailboxes/suggest", include_in_schema=False)
 @app.post("/api/mail/mailboxes/open", include_in_schema=False)
@@ -6876,7 +6877,7 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
             action = path.rsplit("/", 1)[-1]
             query = starlette_request.query_params
             if fields := {"suggest": {"bot"}, "letter": {"id"}, "stranger": {"id"}, "read": {"id", "bot", "at"},
-                          "letters": {"box", "card", "bot", "before", "like"}}.get(action):
+                          "letters": {"box", "card", "bot", "before", "like", "name"}}.get(action):
                 # `at`, and all of the list's, are optional. Never let a repeated one hide another.
                 needed = set() if action == "letters" else fields - {"at"}
                 if len(query.multi_items()) != len(query) or not needed <= query.keys() <= fields:

@@ -19,7 +19,7 @@ const letterOf = (quote: Quoted | null) => (quote?.kind === 'letter' && quote.le
 /** Whom a letter's line names, as its row in the list does: the other side. A name a stranger gave itself is
  *  its own claim, so there the address stands, which is the fact. */
 function otherSide(letter: ListedLetter): string {
-  const claimed = letter.who.kind === 'stranger' || letter.who.kind === 'address';
+  const claimed = letter.who.kind === 'stranger' || letter.who.kind === 'address' || letter.who.own === true; // As in the list.
   const name = letter.who.name ? sanitizeStrangerName(letter.who.name).trim() : '';
   return claimed || !name ? letter.who.address : name;
 }

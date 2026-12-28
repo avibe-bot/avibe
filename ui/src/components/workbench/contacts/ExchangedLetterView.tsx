@@ -32,7 +32,8 @@ export interface ExchangedLetterViewProps {
   resolveBotAvatar?: (handle: string) => BotAvatarSpec | null;
   /** Where Back leads, by name (the list 「邮件」, a card). Without it, the plain word. */
   backLabel?: string | null;
-  onOpenFriend?: () => void;
+  /** Of 「我的实例」 a card has several partners: the address says which. */
+  onOpenFriend?: (address: string) => void;
   onOpenPartner?: () => void;
   onOpenOlder?: (id: string) => void;
   /** Whom he may talk with about this letter, or nothing: then no button. */
@@ -142,7 +143,7 @@ export function ExchangedLetterView({
         address={letter.address}
         name={letter.mine ? partner : friend}
         face={letter.mine ? <BotAvatar avatar={resolveBotAvatar?.(letter.partner.bot) ?? null} name={partner} size={40} /> : undefined}
-        onOpenAddress={letter.mine ? onOpenPartner : onOpenFriend}
+        onOpenAddress={letter.mine ? onOpenPartner : onOpenFriend && (() => onOpenFriend(letter.friend.address))}
         time={formatRelativeTimestamp(letter.at, t, now)}
         to={letter.mine ? friend : partner}
         facts={

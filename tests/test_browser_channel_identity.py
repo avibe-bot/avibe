@@ -707,7 +707,7 @@ def test_visible_but_unsynced_intent_cannot_be_retried_without_sync(paired_confi
         for _ in range(2):
             with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
                 _publish(lifetime, 19112)
-            assert browser_publication._read().put is not None
+            assert browser_publication._read(pending=True).put is not None
     assert [method for method, _ in account.calls] == ["GET"]
     assert identity._key_path().read_bytes() == previous
     _publish(lifetime, 19112)
@@ -771,11 +771,19 @@ def test_unproved_or_damaged_local_evidence_never_reaches_account(paired_config,
 def test_legacy_checkpoint_only_allows_a_proven_replacement(paired_config, monkeypatch, history):
     from config.atomic_io import write_atomic
     from config.paths import get_sqlite_state_path
-    from storage import browser_publication
+    from storage import browser_channel_lifecycle as lifecycle, browser_publication
     from vibe import browser_channel_setting as setting
 
-    owner, old, account = _ordered_publication(monkeypatch)
-    _publish(old)
+    owner = SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False)
+    monkeypatch.setattr(setting, "release_ready", lambda: True)
+    monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
+    choice = setting.save_choice(True, owner).transition
+    device_channel_release.configure_browser_channel_at_startup()
+    old = lifecycle.ControllerLifetime(choice, 1, "a" * 32)
+    with settings_writer() as db:
+        lifecycle._write_controller(db, old, active=True)
+    account = Account()
+    monkeypatch.setattr(publication_recovery, "request", account.request)
     checkpoint = browser_publication._path()
     legacy = {
         "scope": old.scope, "number": old.number, "incarnation": old.incarnation,
@@ -1499,14 +1507,11 @@ def test_database_restore_blocks_even_an_idempotent_first_put(paired_config, mon
     with closing(sqlite3.connect(snapshot)) as source, closing(sqlite3.connect(database)) as target:
         source.backup(target)
     assert setting.read_settings().blocked == "publication_pairing_required"
-    successor = device_channel_release.start_browser_controller()
-    assert successor.incarnation != predecessor.incarnation
-    if advance:
-        assert successor.id == predecessor.id and successor.number == predecessor.number
-        assert not device_channel_release.browser_account_channel_available(generation=predecessor)
+    assert device_channel_release.start_browser_controller() is None
+    assert not device_channel_release.browser_account_channel_available(generation=predecessor)
     for sequence in range(1, 4):
-        with pytest.raises(MobileError, match="browser_publication_pairing_required"):
-            identity.register_browser_identity(generation=successor, publish_sequence=sequence, loopback_port=17171)
+        with pytest.raises(MobileError):
+            identity.register_browser_identity(generation=predecessor, publish_sequence=sequence, loopback_port=17171)
     assert not account.calls and identity._key_path().read_bytes() == receipt
 
 

@@ -10,7 +10,7 @@ import json
 from sqlalchemy import func, or_, select, tuple_
 
 from config.v2_config import V2Config
-from core import mail, mail_fetch, mail_files, mail_friend_settings as settings, mail_names, mail_people, mail_quiet
+from core import mail, mail_fetch, mail_files, mail_friend_settings as settings, mail_names, mail_own, mail_people, mail_quiet
 from core.mail import MailError
 from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_outbox as outbox
 from vibe.authorization import InstanceAuthorizationError, instance_owner_context
@@ -38,7 +38,7 @@ def _live(f):
     return f.state.in_(("friend", "stopped"))  # Blocked ones too: they have a card, and junk.
 
 
-def _sources(scope, box, whose, bot, strangers):
+def _sources(scope, box, whose, bot, strangers, name=None):
     """The conditions of the pages that open such a letter; first those under a card, each with True, then those of a box."""
     c = letters.c
     kind, who = whose or (None, None)
@@ -47,6 +47,8 @@ def _sources(scope, box, whose, bot, strangers):
             for route, side in (("incoming", c.to_bot), ("outgoing", c.from_bot)):
                 query = settings._between(scope, route, c.date, c.id).join(friends, friends.c.instance_id == c.peer_instance_id).where(
                     *_of(friends, scope), friends.c.blocked_at.is_(None), _live(friends.c), side == bot if bot else side != "")
+                if name:  # One partner of that Avibe.
+                    query = query.where((c.from_addr if route == "incoming" else c.to_addr).startswith(name + "@", autoescape=True))
                 yield True, query.where(friends.c.instance_id == who) if who else query
         if kind in (None, mail_people.KIND):
             query = mail_people.everybody(scope, c.date, c.id)
@@ -107,13 +109,13 @@ def _like(conn, scope, box, uid, strangers):
     return conn.execute(select(c.peer_instance_id, c.from_addr).where(c.id == uid)).one()
 
 
-def page(conn, book, names, *, box="all", card=None, bot=None, before=None, like=None, strangers=True) -> dict:
+def page(conn, book, names, *, box="all", card=None, bot=None, before=None, like=None, name=None, strangers=True) -> dict:
     """`next` is where the following page begins. It names a place in the order, so a letter that is gone does no harm."""
     scope = book.scope
     writer = _like(conn, scope, box, like, strangers) if like else None
     whose = _whose(conn, scope, card) if card else ("writer", writer.peer_instance_id) if writer else None
     who = whose and (mail_people.person(whose[1]) if whose[0] == mail_people.KIND else whose[1])
-    found = _found(conn, scope, list(_sources(scope, box, whose, bot, strangers)), who, bot, tuple(before.split("|", 1)) if before else None)
+    found = _found(conn, scope, list(_sources(scope, box, whose, bot, strangers, name)), who, bot, tuple(before.split("|", 1)) if before else None)
     return dict(letters=_rows(conn, scope, names, [uid for _, uid in found[:PAGE]]), next="|".join(found[PAGE - 1]) if len(found) > PAGE else None,
                 **(dict(of=writer.from_addr.removesuffix(mail._SUFFIX)) if writer else {}))
 
@@ -158,7 +160,8 @@ def _rows(conn, scope, names, ids) -> list[dict]:
         & (p.backend_origin == scope["backend_origin"]) & (p.local_instance_id == scope["local_instance_id"])).outerjoin(
         b.id.table, (b.kind == "blocked") & (b.slot == c.peer_instance_id)
         & (b.backend_origin == scope["backend_origin"]) & (b.local_instance_id == scope["local_instance_id"]))
-    return [_row(row, names) for row in conn.execute(query.where(c.id.in_(ids)).order_by(c.date.desc(), c.id.desc())).all()]
+    his = mail_own.called(conn, scope)
+    return [_row(row, names, his) for row in conn.execute(query.where(c.id.in_(ids)).order_by(c.date.desc(), c.id.desc())).all()]
 
 
 def _whole(conn, book, uid, strangers) -> dict:
@@ -187,7 +190,7 @@ def fetch(conn, book, uid, n, *, strangers=True) -> dict:
     return dict(later=mail_fetch.states(conn, uid, facts))
 
 
-def _row(row, names) -> dict:
+def _row(row, names, his) -> dict:
     mine, facts = row.route == "outgoing", json.loads(row.outside) if row.outside else None
     place = "letters" if mine or not row.quiet and not row.stranger else "junk" if row.quiet else "strangers"
     if mine:
@@ -195,6 +198,8 @@ def _row(row, names) -> dict:
         partner = settings._bot(names, row.from_bot)
     else:
         who, partner = mail_quiet._sender(row), mail_quiet._receiver(row, names)
+    if row.entry_id in his and not row.stranger:
+        who["name"], who["own"] = his[row.entry_id].get(who["address"].split("@")[0]), True
     # Only a letter that counts as his is shown under his card. Whoever merely uses the address of somebody known is an address.
     if place == "letters":
         who["kind"], who["id"] = ("person", row.person_id) if facts else ("friend", row.entry_id)

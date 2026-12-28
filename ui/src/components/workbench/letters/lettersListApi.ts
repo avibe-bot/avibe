@@ -23,6 +23,8 @@ export interface LettersQuery {
   tab: LettersTab;
   /** A card: only letters with that friend, person or blocked sender. */
   card: string | null;
+  /** With a card of 「我的实例」: that partner of it alone. */
+  name?: string | null;
   bot: string | null;
   /** A letter in one of the two boxes: only what its writer wrote there. */
   like: string | null;
@@ -59,6 +61,7 @@ export function parseListedLetter(raw: unknown): ListedLetter | null {
     who: {
       kind: raw.who.kind as LetterRow['who']['kind'], id: nonEmptyStr(raw.who.id), name: nullableStr(raw.who.name), address,
       known: nullableStr(raw.who.known),
+      ...(raw.who.own === true ? { own: true as const } : {}),
     },
     partner: { bot, name },
     title: strOrEmpty(raw.title),
@@ -81,8 +84,8 @@ export function parseLettersPage(raw: unknown): LettersPage | null {
     : null;
 }
 
-export async function getLetters({ tab, card, bot, like }: LettersQuery, before: string | null, signal?: AbortSignal): Promise<LettersPage> {
-  const query = new URLSearchParams({ box: tab, ...(card ? { card } : {}), ...(bot ? { bot } : {}), ...(like ? { like } : {}), ...(before ? { before } : {}) });
+export async function getLetters({ tab, card, name, bot, like }: LettersQuery, before: string | null, signal?: AbortSignal): Promise<LettersPage> {
+  const query = new URLSearchParams({ box: tab, ...(card ? { card } : {}), ...(card && name ? { name } : {}), ...(bot ? { bot } : {}), ...(like ? { like } : {}), ...(before ? { before } : {}) });
   const makeError = (status: number, refusal: ReturnType<typeof parseFriendsRefusal>, message?: string, noServerAnswer = false) =>
     new FriendsApiError(status, refusal, message, noServerAnswer);
   const { status, body } = await fetchLettersJson(`/api/mail/letters?${query}`, signal ? { signal } : undefined, makeError, parseFriendsRefusal);

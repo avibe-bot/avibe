@@ -350,7 +350,8 @@ def test_complete_registered_api_management_inventory():
     # + 1 Member reaction on a message of a chat he may write in.
     # + 1 list of the letters he may read (Owner in his own browser; the same check and the same letters as the pages that open them).
     # + 1 owner's wish for a large file of a letter, under the same check.
-    assert len(endpoints) == 533
+    # + 1 the owner's word whether an Avibe in his account is his, under the check of the friends.
+    assert len(endpoints) == 534
     assert ("GET", "/api/topic-list/search") in endpoints
     assert http_authorization_policy("GET", "/api/topic-list/search").minimum_role == "viewer"
     assert ("GET", "/api/sessions/{session_id}/messages/{message_id}/versions") in endpoints
