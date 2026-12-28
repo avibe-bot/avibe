@@ -69,7 +69,7 @@ TOKEN_RE = re.compile(r"RGATE_TOKEN:([A-Za-z0-9_-]+)")
 PREWARM_LOG_RE = re.compile(
     r"Startup phase=prewarm_released prewarm_ms=(\d+) wait_ms=(\d+)"
 )
-SENT_NUMBER_RE = re.compile(r"Sent as [^/\s]+/(\d+)")
+SENT_NUMBER_RE = re.compile(r"(?:Sent as [^/\s]+/|Kept for \S+ as )(\d+)")
 ALLOWED_LABELS = frozenset({"baseline", "candidate"})
 ALLOWED_PLATFORMS = frozenset({"linux", "darwin"})
 
