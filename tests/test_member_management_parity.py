@@ -352,7 +352,8 @@ def test_complete_registered_api_management_inventory():
     # + 1 owner's wish for a large file of a letter, under the same check.
     # + 1 the owner's word whether an Avibe in his account is his, under the check of the friends.
     # + 1 Scoped empty-topic silent discard (DELETE /api/sessions/{session_id}/empty).
-    assert len(endpoints) == 535
+    # + 4 shared to-do and private keep reads and writes.
+    assert len(endpoints) == 539
     assert ("DELETE", "/api/sessions/{session_id}/empty") in endpoints
     assert http_authorization_policy("DELETE", "/api/sessions/ses_test/empty").minimum_role == "member"
     assert ("GET", "/api/topic-list/search") in endpoints
@@ -545,6 +546,10 @@ def test_complete_registered_api_management_inventory():
         "GET /api/topic-list/page": "viewer",
         "GET /api/topic-list/search": "viewer",
         "GET /api/topic-list/row/example": "viewer",
+        "GET /api/todos": "member",
+        "PUT /api/sessions/example/messages/example/todo": "member",
+        "GET /api/keeps": "viewer",
+        "PUT /api/sessions/example/messages/example/keep": "viewer",
         "GET /api/sessions/example/messages/find": "viewer",
         "GET /api/sessions/example/messages/example/versions": "viewer",
         "GET /api/media/example/thumb": "viewer",
