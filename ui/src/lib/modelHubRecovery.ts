@@ -3,6 +3,8 @@ import { useTranslation } from 'react-i18next';
 import { startVisibleTicker } from './useVisibleNow';
 
 const REVEAL_AFTER_MS = 5000;
+/** As core/model_hub_progress.py says it in a chat app. */
+const MINUTES_FROM_SECONDS = 90;
 
 type RecoveryProgress = {
   requestId: string;
@@ -75,10 +77,12 @@ export function useModelHubRecovery(snapshot: unknown, working: boolean): {
     return { active: true, label: t('chat.modelRecovery.attempting') };
   }
   const seconds = recovery.nextEligibleAt === null ? 0 : Math.ceil((recovery.nextEligibleAt - now) / 1000);
+  if (seconds <= 0) return { active: true, label: t('chat.modelRecovery.waiting') };
   return {
     active: true,
-    label: seconds > 0
+    // Rounded up, so that it never promises too early.
+    label: seconds < MINUTES_FROM_SECONDS
       ? t('chat.modelRecovery.waitingSeconds', { seconds })
-      : t('chat.modelRecovery.waiting'),
+      : t('chat.modelRecovery.waitingMinutes', { minutes: Math.ceil(seconds / 60) }),
   };
 }
