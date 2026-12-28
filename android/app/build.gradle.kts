@@ -59,11 +59,16 @@ val mobileUiDir = rootProject.file("../ui")
 val mobileAssets = layout.buildDirectory.dir("generated/mobileOnboarding/assets")
 val appLicensesScript = rootProject.file("scripts/generate_app_licenses.py")
 val appLicensesHelpers = rootProject.file("../ios/scripts/app_licenses.py")
+val appLicenseSources = rootProject.files(
+    fileTree(rootProject.file("licenses")),
+    rootProject.file("../packaging/iroh-apple/license-sources.json"),
+    rootProject.file("../scripts/cargo_notices.py"),
+)
 val buildMobileOnboarding by tasks.registering(Exec::class) {
     workingDir(mobileUiDir)
     commandLine("npm", "run", "build:mobile", "--", "--mode", "android")
     inputs.files(fileTree(mobileUiDir) { exclude("node_modules/**", "dist/**", "*.tsbuildinfo") })
-    inputs.files(appLicensesScript, appLicensesHelpers)
+    inputs.files(appLicensesScript, appLicensesHelpers, appLicenseSources)
     outputs.dir(mobileAssets)
     doLast {
         providers.exec {
