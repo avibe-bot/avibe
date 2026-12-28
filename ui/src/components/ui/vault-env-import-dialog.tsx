@@ -1192,6 +1192,11 @@ export function VaultEnvImportDialog({
         { handleError: false },
       );
       if (!res?.ok) {
+        if (targetTier === 'protected' && res?.code === 'vault_already_initialized') {
+          await protectedVault.discardAndRefresh();
+          setError(t('vaults.protectedUnlock.errors.alreadyInitialized'));
+          return;
+        }
         if (res?.code === 'avault_authorization_required') {
           setNeedsAvaultAuthorization(true);
           return;
@@ -1219,6 +1224,16 @@ export function VaultEnvImportDialog({
       setStep(3);
       onImported(target.name);
     } catch (err: unknown) {
+      if (
+        typeof err === 'object' &&
+        err !== null &&
+        'code' in err &&
+        err.code === 'vault_already_initialized'
+      ) {
+        await protectedVault.discardAndRefresh();
+        setError(t('vaults.protectedUnlock.errors.alreadyInitialized'));
+        return;
+      }
       if (typeof err === 'object' && err !== null && 'code' in err && err.code === 'avault_authorization_required') {
         setNeedsAvaultAuthorization(true);
         return;

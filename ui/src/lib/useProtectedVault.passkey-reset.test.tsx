@@ -28,6 +28,7 @@ const sandbox = vi.hoisted(() => ({
   setup: vi.fn(),
   unlock: vi.fn(),
   seal: vi.fn(),
+  approveRelease: vi.fn(),
   resetCount: 0,
 }));
 
@@ -42,6 +43,7 @@ vi.mock('./vaultSandboxClient', async (original) => ({
     setup: sandbox.setup,
     unlock: sandbox.unlock,
     seal: sandbox.seal,
+    approveRelease: sandbox.approveRelease,
   }),
   resetVaultSandboxClient: () => {
     sandbox.active = false;
@@ -382,5 +384,268 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
     expect(errored.result.current.error).toBeNull();
     expect(vaultUnlocked()).toBe(false);
     expect(sandbox.resetCount).toBeGreaterThanOrEqual(1);
+  });
+
+  it('forwards preferredCredentialId on unlockPasskey and reports /passkey/verified with probe_fp and rollback_clear_proof for Owner', async () => {
+    const { useProtectedVault } = await import('./useProtectedVault');
+    const recordVaultPasskeyVerified = vi.fn().mockResolvedValue({ ok: true });
+    const getVaultSettings = vi.fn().mockResolvedValue({
+      ok: true,
+      passkey: {
+        configured: true,
+        protected_count: 2,
+        key_count: 2,
+        is_owner: true,
+        can_reset: false,
+        keys: [
+          {
+            id: 'vaf_key_0',
+            provider_id: 'apple_passwords',
+            independence: 'verified',
+            created_at: '2026-12-27T06:00:00.000Z',
+            last_verified_at: '2026-12-28T06:00:00.000Z',
+            status: 'active',
+            verified_browser_count: 1,
+            verified_device_count: 1,
+            is_legacy: false,
+          },
+          {
+            id: 'vaf_key_1',
+            provider_id: '1password',
+            independence: 'verified',
+            created_at: '2026-12-28T06:00:00.000Z',
+            last_verified_at: '2026-12-28T06:00:00.000Z',
+            status: 'active',
+            verified_browser_count: 1,
+            verified_device_count: 1,
+            is_legacy: false,
+          },
+        ],
+      },
+    });
+    Object.assign(api, { getVaultSettings, recordVaultPasskeyVerified });
+
+    const { result } = renderHook(() => useProtectedVault());
+    await act(async () => {
+      await result.current.refresh();
+    });
+
+    const proof = 'a'.repeat(64);
+    const rootSha = 'b'.repeat(64);
+    const probeFp = 'c'.repeat(64);
+    sandbox.unlock.mockResolvedValueOnce({
+      state: 'unlocked',
+      wrapMeta: WRAP_META,
+      expiresAt: Date.now() + 60_000,
+      copyIndex: 1,
+      credentialId: 'cred-1',
+      otherCopyCorrupt: false,
+      probeFp,
+      rootUnlockProof: proof,
+      rootSha256: rootSha,
+    });
+
+    await act(async () => {
+      await result.current.unlockPasskey({ preferredCredentialId: 'cred-1' });
+    });
+
+    expect(sandbox.unlock).toHaveBeenCalledWith({ wrapMeta: WRAP_META, preferredCredentialId: 'cred-1' });
+    await vi.waitFor(() => expect(recordVaultPasskeyVerified).toHaveBeenCalledTimes(1));
+    expect(recordVaultPasskeyVerified).toHaveBeenCalledWith(
+      expect.objectContaining({
+        factor_id: 'vaf_key_1',
+        probe_fp: probeFp,
+        rollback_clear_proof: proof,
+        root_sha256: rootSha,
+        device_class: expect.any(String),
+        source_surface: expect.any(String),
+        browser_family: expect.any(String),
+      }),
+    );
+
+    delete (api as Record<string, unknown>).getVaultSettings;
+    delete (api as Record<string, unknown>).recordVaultPasskeyVerified;
+  });
+
+  it('reports /passkey/drifted when approveProtectedRelease fails with passkey_prf_mismatch in the security window', async () => {
+    const { useProtectedVault } = await import('./useProtectedVault');
+    const recordVaultPasskeyDrifted = vi.fn().mockResolvedValue({ ok: true });
+    const getVaultSettings = vi.fn().mockResolvedValue({
+      ok: true,
+      passkey: {
+        configured: true,
+        protected_count: 2,
+        key_count: 2,
+        is_owner: true,
+        can_reset: false,
+        keys: [
+          {
+            id: 'vaf_key_0',
+            provider_id: null,
+            independence: 'unverified',
+            created_at: '2026-12-27T06:00:00.000Z',
+            last_verified_at: '2026-12-28T06:00:00.000Z',
+            status: 'active',
+            verified_browser_count: 1,
+            verified_device_count: 1,
+            is_legacy: true,
+          },
+          {
+            id: 'vaf_key_1',
+            provider_id: '1password',
+            independence: 'verified',
+            created_at: '2026-12-28T08:00:00.000Z',
+            last_verified_at: '2026-12-28T08:00:00.000Z',
+            status: 'active',
+            verified_browser_count: 1,
+            verified_device_count: 1,
+            is_legacy: false,
+          },
+        ],
+      },
+    });
+    Object.assign(api, { getVaultSettings, recordVaultPasskeyDrifted });
+
+    const { result } = renderHook(() => useProtectedVault());
+    await act(async () => {
+      await result.current.refresh();
+    });
+
+    sandbox.approveRelease.mockRejectedValueOnce(
+      Object.assign(new Error('prf mismatch'), {
+        code: 'passkey_prf_mismatch',
+        diagnostics: { factor_match: 'matched', copy_index: 0 },
+      }),
+    );
+
+    await expect(
+      result.current.approveProtectedRelease([
+        {
+          material: {
+            name: 'STRIPE_LIVE_KEY',
+            envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: WRAP_META },
+          },
+          context: {} as never,
+        },
+      ]),
+    ).rejects.toMatchObject({ code: 'passkey_prf_mismatch' });
+
+    await vi.waitFor(() => expect(recordVaultPasskeyDrifted).toHaveBeenCalledWith({ factor_id: 'vaf_key_0' }));
+
+    // If the live server root rotated before getVaultSettings resolved, MUST discard the stale drift report!
+    recordVaultPasskeyDrifted.mockClear();
+    api.getVaultVmk.mockResolvedValueOnce({ ok: true, exists: true, wrap_meta: NEW_WRAP_META });
+    sandbox.approveRelease.mockRejectedValueOnce(
+      Object.assign(new Error('prf mismatch stale'), {
+        code: 'passkey_prf_mismatch',
+        diagnostics: { factor_match: 'matched', copy_index: 0 },
+      }),
+    );
+    await expect(
+      result.current.approveProtectedRelease([
+        {
+          material: {
+            name: 'STRIPE_LIVE_KEY',
+            envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: WRAP_META },
+          },
+          context: {} as never,
+        },
+      ]),
+    ).rejects.toMatchObject({ code: 'passkey_prf_mismatch' });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(recordVaultPasskeyDrifted).not.toHaveBeenCalled();
+
+    // When in-window failover succeeds and returns `driftedCopyIndices: [0, 1]` with `copyIndex: 1`
+    // + `driftedDiagnostics`, Avibe filters out `copyIndex: 1` (the key that just opened!) before
+    // calling `POST /api/vault/passkey/drifted`, while STILL logging ALL entries of
+    // `driftedDiagnostics` into `vault_audit`.
+    const diagMod = await import('./vaultPasskeyDiagnostics');
+    const reportFailureSpy = vi.spyOn(diagMod, 'reportVaultPasskeyUnlockFailure').mockImplementation(() => {});
+    recordVaultPasskeyDrifted.mockClear();
+    api.getVaultVmk.mockResolvedValueOnce({ ok: true, exists: true, wrap_meta: WRAP_META });
+    sandbox.approveRelease.mockResolvedValueOnce({
+      blindBoxes: [{ ciphertext: 'bb', nonce: 'n', ephemeralPublicKey: 'pk' } as never],
+      copyIndex: 1,
+      driftedCopyIndices: [0, 1],
+      driftedDiagnostics: [
+        {
+          factor_match: 'matched',
+          copy_index: 0,
+          auth_flags: { up: true, uv: true, be: true, bs: true },
+        },
+      ],
+    });
+    try {
+      await expect(
+        result.current.approveProtectedRelease([
+          {
+            material: {
+              name: 'STRIPE_LIVE_KEY',
+              envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: WRAP_META },
+            },
+            context: {} as never,
+          },
+        ]),
+      ).resolves.toHaveLength(1);
+      await vi.waitFor(() => expect(recordVaultPasskeyDrifted).toHaveBeenCalledWith({ factor_id: 'vaf_key_0' }));
+      expect(recordVaultPasskeyDrifted).toHaveBeenCalledTimes(1);
+      expect(recordVaultPasskeyDrifted).not.toHaveBeenCalledWith({ factor_id: 'vaf_key_1' });
+      expect(reportFailureSpy).toHaveBeenCalledWith('passkey_prf_mismatch', {
+        flow: 'approve_release',
+        diagnostics: {
+          factor_match: 'matched',
+          copy_index: 0,
+          auth_flags: { up: true, uv: true, be: true, bs: true },
+        },
+      });
+    } finally {
+      reportFailureSpy.mockRestore();
+    }
+
+    delete (api as Record<string, unknown>).getVaultSettings;
+    delete (api as Record<string, unknown>).recordVaultPasskeyDrifted;
+  });
+
+  it('notifies passkey status subscribers when durable first-time setup finishes via afterCreated', async () => {
+    const { useProtectedVault } = await import('./useProtectedVault');
+    const { subscribeVaultPasskeyStatusChanged } = await import('./vaultPasskeys');
+    const listener = vi.fn();
+    const unsub = subscribeVaultPasskeyStatusChanged(listener);
+    try {
+      sandbox.setup.mockResolvedValueOnce({
+        wrapMeta: WRAP_META,
+        expiresAt: Date.now() + 60_000,
+        authzRegistration: {
+          challenge_id: 'ch-first',
+          credential: { id: 'cred', rawId: 'cred', type: 'public-key', response: {} },
+        },
+      });
+      api.completeVaultSetup.mockResolvedValueOnce({ ok: true, wrap_meta: WRAP_META });
+      const { result } = renderHook(() => useProtectedVault());
+      await act(async () => {
+        await result.current.setupPasskey();
+      });
+      expect(listener).toHaveBeenCalled();
+      listener.mockClear();
+      act(() => result.current.afterCreated());
+      expect(listener).toHaveBeenCalledTimes(1);
+
+      // Cross-tab passkey-changed and passkey-reset broadcasts also refresh passkey notices in sibling tabs.
+      const otherTab = new FakeBroadcastChannel('avibe-vault-lock');
+      listener.mockClear();
+      act(() => {
+        otherTab.postMessage({ type: 'passkey-changed', wrapMeta: NEW_WRAP_META });
+      });
+      expect(listener).toHaveBeenCalled();
+
+      listener.mockClear();
+      act(() => {
+        otherTab.postMessage('passkey-reset');
+      });
+      expect(listener).toHaveBeenCalled();
+      otherTab.close();
+    } finally {
+      unsub();
+    }
   });
 });

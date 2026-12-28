@@ -248,7 +248,8 @@ export const ToastProvider: React.FC<{ children: React.ReactNode; initial?: Init
           so a toast raised from inside a modal painted behind the overlay. */}
       <div
         data-settings-interaction-owner="true"
-        className="fixed bottom-(--mobile-nav-clearance) right-4 z-[100] flex flex-col gap-2 md:bottom-4"
+        data-toast-region="true"
+        className="pointer-events-none fixed bottom-(--mobile-nav-clearance) right-4 z-[100] flex flex-col gap-2 md:bottom-4"
       >
         {toasts.map((toast) => (
           <ToastCard key={toast.id} toast={toast} joins={toasts.some((other) => other.id < toast.id && !other.leaving)} onDismiss={dismissToast} onGone={remove} register={register}>
@@ -430,14 +431,16 @@ function ToastCard({
       role="status"
       aria-live="polite"
       aria-atomic="true"
+      data-toast-region="true"
       data-leaving={toast.leaving || undefined}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerEnd}
       onPointerCancel={onPointerEnd}
       // Floating over whatever is under it, so opaque: the popover fill with its tone washed over it,
-      // level 2, no outline (ui/design: system/elevation/scale).
-      className={`flex touch-pan-y items-center gap-3 px-4 py-3 rounded-lg border border-edge bg-popover shadow-elevation-2 ${
+      // level 2, no outline (ui/design: system/elevation/scale). pointer-events-auto keeps toast actions
+      // clickable even while a modal Radix dialog sets pointer-events:none on document.body.
+      className={`pointer-events-auto flex touch-pan-y items-center gap-3 px-4 py-3 rounded-lg border border-edge bg-popover shadow-elevation-2 ${
         toast.type === 'success'
           ? 'bg-linear-to-r from-mint/10 to-mint/10 text-mint-ink'
           : toast.type === 'warning'

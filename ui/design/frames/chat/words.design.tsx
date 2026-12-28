@@ -1,7 +1,7 @@
 // An emoji on some words of a partner's message: a pale line under them, the emoji on their upper right corner, nothing
 // moves. A tap on either brings the emojis under the words. Every sentence is made up.
 import type { MessageMark } from '@/context/ApiContext';
-import { AT_HAND } from '@/lib/reactionEmojis';
+import { AT_HAND } from '@/lib/atHand';
 
 import { frames } from '../../frame';
 import { demoBots, demoProjects } from '../../shell/fixtures';

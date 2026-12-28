@@ -147,6 +147,15 @@ def _put(value: dict, path: str, item: Any) -> None:
     value[keys[-1]] = item
 
 
+def _finished(rule: Mapping[str, Any], body: Any) -> bool:
+    """Whether a 200 body says the search finished: its success status, or the provider's "no results" sentence."""
+    state = _path(body, f"{rule['metadata']}.{rule['status']}")
+    error = _path(body, rule["error"])
+    if error is None:
+        return state == rule["success"]
+    return error == rule["no_results"] and state in (None, rule["success"])
+
+
 def search_request(service: Mapping[str, Any], query: str, results: int) -> dict[str, Any]:
     mapping = service["request"]
     request = dict(mapping.get("defaults", {}))
@@ -196,6 +205,11 @@ def map_response(
     if keyless_mcp and isinstance(body, Mapping):
         body, mcp_result = _keyless_mcp_content(body, mapping["results"])
     rows = _path(body, mapping["results"])
+    completion = mapping.get("completion")
+    unfinished = bool(completion) and status == 200 and not _finished(completion, body)
+    if completion and status == 200 and not unfinished and rows is None:
+        # A finished search without the results field found nothing.
+        rows = []
     sources: list[dict[str, str]] = []
     if isinstance(rows, list):
         for row in rows:
@@ -243,6 +257,8 @@ def map_response(
         # keyless path, only the explicit content-filter tags above are a
         # refusal; an unrecognized HTTP error is an unavailable service.
         code = "service_unavailable"
+    elif unfinished:
+        code = "service_unreadable"
     elif status == 200:
         if not isinstance(rows, list) or (rows and not sources):
             code = "service_unreadable"
@@ -258,7 +274,7 @@ def map_response(
         record = {"status": "completed", "sources": sources}
     else:
         text = say(f"hostedTools.errorCode.{code}")
-        if code == "service_refused":
+        if code == "service_refused" and not completion:
             # Keep only bounded/redacted provider diagnostics, never a raw response body.
             error = body.get("error") if isinstance(body, dict) else None
             if error is None and mcp_result is not None:
@@ -291,7 +307,9 @@ def map_response(
         # but never become billable or carry a provider cost estimate.
         billable, uncertain = False, False
     elif sent:
-        if status == 200:
+        if unfinished:
+            uncertain = True
+        elif status == 200:
             if not billing["nonempty_only"]:
                 billable = True
             elif isinstance(rows, list):
@@ -318,7 +336,7 @@ def map_response(
         )
     return ServiceResult(
         record, cost, billable, uncertain,
-        authenticated=status == 200 or code in {"service_balance", "service_limit"},
+        authenticated=(status == 200 and not unfinished) or code in {"service_balance", "service_limit"},
         blocker=BLOCKERS.get(code), cooling=code in {"service_unavailable", "service_unreadable", "service_rate_limited"},
         reported_usd=reported,
     )

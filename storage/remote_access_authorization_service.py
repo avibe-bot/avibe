@@ -8,7 +8,7 @@ import time
 from contextlib import contextmanager, nullcontext
 from typing import Any, Callable, Iterator, Mapping
 
-from sqlalchemy import and_, delete, or_, select, update
+from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import OperationalError
 
@@ -733,6 +733,7 @@ def _invalidate_instance_binding_authorizations_locked(
     instance_id: str,
     previous_instance_id: str | None = None,
     keep_reference_for_revalidation: bool = True,
+    bootstrap_kind: str | None = None,
 ) -> int:
     ids = {
         value.strip()
@@ -743,6 +744,13 @@ def _invalidate_instance_binding_authorizations_locked(
         return 0
     predicate = remote_access_authorizations.c.instance_id.in_(ids)
     if keep_reference_for_revalidation:
+        auth = remote_access_authorizations.c
+        predicate = and_(predicate, auth.authorization_state.is_not("revoked"))
+        if bootstrap_kind is not None:
+            # The first local witness of the existing pairing isn't a new pairing.
+            # Leave a matching current grant (including its check time) untouched.
+            kind = case((func.json_valid(auth.claims_json), func.json_extract(auth.claims_json, "$.vibe_instance_kind")))
+            predicate = and_(predicate, or_(auth.authorization_state.is_not("current"), kind.is_not(bootstrap_kind)))
         result = conn.execute(
             update(remote_access_authorizations)
             .where(predicate)
@@ -839,6 +847,7 @@ def reconcile_instance_binding(
     reconcile: Callable[[], Any] | None = None,
     previous_instance_id: str | None = None,
     hold_config_lock: bool = True,
+    bootstrap: bool = False,
 ) -> dict[str, Any]:
     """Run one serialized identity transition and publish ``ready`` last.
 
@@ -865,6 +874,7 @@ def reconcile_instance_binding(
                 instance_kind=instance_kind,
                 reconcile=reconcile,
                 previous_instance_id=previous_instance_id,
+                bootstrap=bootstrap,
             )
 
     if not hold_config_lock:
@@ -882,6 +892,7 @@ def _reconcile_instance_binding_locked(
     instance_kind: str | None,
     reconcile: Callable[[], Any] | None,
     previous_instance_id: str | None,
+    bootstrap: bool,
 ) -> dict[str, Any]:
     def _begin_and_invalidate() -> tuple[dict[str, Any], int]:
         with _begin_immediate_transaction(engine) as conn:
@@ -899,6 +910,7 @@ def _reconcile_instance_binding_locked(
                     conn,
                     instance_id=instance_id,
                     previous_instance_id=previous_id,
+                    bootstrap_kind=instance_kind if bootstrap and previous is None and not previous_id else None,
                 )
                 if transition["changed"]
                 else 0
@@ -1074,6 +1086,7 @@ def binding_is_ready_for_pairing(
                 instance_id=current_id,
                 instance_kind=current_kind,
                 reconcile=_bootstrap_deferred_migration,
+                bootstrap=True,
             )
         except Exception:
             return False

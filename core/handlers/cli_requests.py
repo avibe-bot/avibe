@@ -152,7 +152,10 @@ def _checked_value(dest: str, actions: list, value: Any) -> Any:
 def _command_arguments(operation: str, path: tuple[str, ...], arguments: dict[str, Any]) -> Namespace:
     if operation in ('letter.send', 'letter.retract', 'mail.propose'):
         required = {'letter.send': {'address', 'message'}, 'mail.propose': {'address', 'note'}, 'letter.retract': {'address'}}
-        if arguments.keys() != required[operation] or not all(isinstance(v, str) for v in arguments.values()):
+        words, files = {k: v for k, v in arguments.items() if k != 'files'}, arguments.get('files')
+        more = {'subject', 'files'} if operation == 'letter.send' else set()  # An ordinary mail's.
+        if (not required[operation] <= arguments.keys() <= required[operation] | more or not all(isinstance(v, str) for v in words.values())
+                or files is not None and not _is_strings(files)):
             raise ValueError('invalid_request')
         return Namespace(mail_command=operation.split('.')[1] if operation != 'letter.send' else 'letter', **arguments)
     if path[0] in ('inbox', 'outbox'):
@@ -164,7 +167,7 @@ def _command_arguments(operation: str, path: tuple[str, ...], arguments: dict[st
     if path[0] == 'room':
         # The caller already read the file. A controller never receives a path.
         required = {'command', 'room_command', 'ref'}
-        required |= {'room.rewrite': {'text'}, 'room.react': {'emoji'}}.get(operation, set())
+        required |= {'room.rewrite': {'text'}, 'room.react': {'emoji'}, 'room.strike': {'text'}, 'room.line': {'line'}}.get(operation, set())
         if (arguments.keys() != required or not all(isinstance(v, str) for v in arguments.values())
                 or (arguments['command'], arguments['room_command']) != path):
             raise ValueError('invalid_request')
@@ -442,6 +445,13 @@ async def handle_control_request(
             from core.handlers.vault_requests import handle_vault_control_request
 
             return await handle_vault_control_request(request, run_sync=run_sync)
+        if request.operation == "show-git.refresh":
+            if request.arguments:
+                raise ValueError("Show Git refresh takes no arguments")
+            if request.expired:
+                return failure("deadline_expired", "Control request expired before execution")
+            active = await controller.show_git_checkpoint_service.refresh_managed_git()
+            return result({"ok": active})
         path = OPERATIONS.get(request.operation)
         if path is None:
             return failure("unsupported_operation", "This service does not support the requested operation")
@@ -631,6 +641,8 @@ async def _agent_run(controller, request: ControlRequest, args, run_sync) -> dic
                     except Exception:
                         # A commit may already have landed. Never serialize SQL parameters or tool text.
                         return failure('execution_unknown', 'execution_unknown', execution='execution_unknown')
+                    if room is None and request.arguments.get('todo'):
+                        room = {'ok': False, 'code': 'todo_elsewhere'}  # A letter is on nobody's list.
                     if room is not None:
                         return room if OUTWARD in room else result(room)
                 elif line := old_form(args, request.caller_env):

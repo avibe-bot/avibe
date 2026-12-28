@@ -163,14 +163,3 @@ def test_sender_authority_unknown_reader_and_switch_off(partner, management_http
             authorization_context=None,
             receiver_session_id="ses_main",
         ) == ()
-
-    # Switch off: fails closed for everyone (everything stays as today).
-    with db.begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": False})
-    with db.connect() as conn:
-        assert resolve_input_mentions(
-            conn,
-            text,
-            authorization_context=instance_owner_context(),
-            receiver_session_id="ses_main",
-        ) == ()

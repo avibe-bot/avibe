@@ -44,32 +44,31 @@ def test_one_topic_switch_for_existing_homes_and_new_activations(management_http
     owner = management_http('owner')
     path = '/api/settings/experimental/topic-list'
     engine = get_cached_sqlite_engine()
+    # Retired toggle route returns 404.
+    assert owner('GET', path).status_code == 404
+    assert owner('PUT', path, payload={'enabled': False}).status_code == 404
     with engine.begin() as conn:
-        conn.exec_driver_sql('INSERT INTO state_meta VALUES(?,?,?)', (topic_list_setting.KEY, '{"enabled":true,"future":4}', 'now'))
-        assert message_revisions.writer_generation(conn) == 'initial'
-    assert owner('GET', '/api/session').get_json()['revise_latest']
-    with engine.begin() as conn:
+        conn.exec_driver_sql('INSERT INTO state_meta VALUES(?,?,?)', (topic_list_setting.KEY, '{"enabled":false,"future":4}', 'now'))
         conn.exec_driver_sql('INSERT INTO state_meta VALUES(?,?,?)', ('experimental.revise-latest', '{"enabled":true}', 'now'))
-    previous = None
-    for enabled in (False, True, True):
-        assert owner('PUT', path, payload={'enabled': enabled}).get_json() == {'enabled': enabled}
-        for role in ('owner', 'member', 'viewer'):
-            flags = management_http(role)('GET', '/api/session').get_json()
-            assert flags.get('topic_list', False) is enabled
-            assert flags['revise_latest'] is (enabled and role != 'viewer')
-        with engine.connect() as conn:
-            assert message_revisions.enabled(conn) is enabled
-            assert conn.exec_driver_sql("SELECT value_json FROM state_meta WHERE key='experimental.revise-latest'").scalar() == '{"enabled":true}'
-            assert topic_list_setting.settings(conn)['future'] == 4
-            if enabled:
-                generation = message_revisions.writer_generation(conn)
-                assert generation and generation != 'initial'
-                if previous:
-                    assert previous == generation
-                previous = generation
+    # Startup migration stamps enabled=true, preserves unknown fields, and establishes a fresh generation.
+    topic_list_setting.ensure_migrated(engine)
+    for role in ('owner', 'member', 'viewer'):
+        flags = management_http(role)('GET', '/api/session').get_json()
+        assert flags.get('topic_list', False) is True
+        assert flags['revise_latest'] is (role != 'viewer')
+    with engine.connect() as conn:
+        assert message_revisions.enabled(conn) is True
+        assert conn.exec_driver_sql("SELECT value_json FROM state_meta WHERE key='experimental.revise-latest'").scalar() == '{"enabled":true}'
+        assert topic_list_setting.settings(conn)['future'] == 4
+        generation = message_revisions.writer_generation(conn)
+        assert generation and generation != 'initial'
+    # Re-running ensure_migrated is idempotent and keeps the same generation.
+    topic_list_setting.ensure_migrated(engine)
+    with engine.connect() as conn:
+        assert message_revisions.writer_generation(conn) == generation
 
 
-async def test_off_costs_one_keyed_read_per_bot_writer_and_none_for_ordinary(bot, tmp_path):
+async def test_ordinary_chat_has_zero_revision_head_overhead(bot, tmp_path):
     from tests.test_ui_session_stream import _make_session
 
     engine = get_cached_sqlite_engine()
@@ -87,22 +86,9 @@ async def test_off_costs_one_keyed_read_per_bot_writer_and_none_for_ordinary(bot
     try:
         await persist_agent_message_async(ordinary, 'result', 'ordinary', final_reply=True)
         assert not trace
-        for text in ('cold', 'warm'):
-            item = await store.append_response('ses_main', _assistant(text), final=True)
-            assert len(trace) == 1
-            row = await persist_agent_message_async(bot, 'result', text, existing_row_id=item.row_id)
-            assert row['content']['text'] == text
-            assert len(trace) == 2 and all('state_meta' in sql and args == ('experimental.topic-list',) for sql, args in trace)
-            trace.clear()
     finally:
         event.remove(engine, 'before_cursor_execute', record)
-    assert not _head(engine)
-    _put(engine, True)
     item = await store.append_response('ses_main', _assistant('new'), final=True)
-    assert _head(engine)['message_id'] == item.row_id
-    _put(engine, False)
-    await store.append_response('ses_main', _assistant('disabled'), final=True)
-    await persist_agent_message_async(bot, 'result', 'disabled again', final_reply=True)
     assert _head(engine)['message_id'] == item.row_id
 
 
@@ -131,7 +117,6 @@ async def test_visible_before_mirror_is_not_editable_and_freeze_survives_promoti
                         'revised_at': None, 'quick_replies': ['Yes', 'No']}
         snapshot = conn.exec_driver_sql('SELECT display_json FROM message_revisions').scalar_one()
         assert json.loads(snapshot) == {**body, 'text': 'display'}
-    _put(engine, False)
     published = []
     monkeypatch.setattr('core.message_mirror._publish_event', lambda topic, *_: published.append(topic))
     assert await persist_agent_message_async(bot, 'result', 'replay', existing_row_id=item.row_id) is None
@@ -139,7 +124,7 @@ async def test_visible_before_mirror_is_not_editable_and_freeze_survives_promoti
     with engine.connect() as conn:
         visible = messages_service.get_message(conn, item.row_id)
         assert visible['text'] == 'display'
-        assert 'revision' not in visible['content']
+        assert visible['revision'] == 1
         assert conn.exec_driver_sql('SELECT count(*) FROM message_revisions').scalar_one() == 1
 
 
@@ -169,15 +154,14 @@ async def test_unsupported_speech_closes_without_falling_back_or_editing_an_im_r
 
 
 @pytest.mark.parametrize('path', ['append', 'committed', 'promote'])
-@pytest.mark.parametrize('enabled', [False, True])
-async def test_mirror_never_announces_a_lost_write_at_any_later_statement(bot, monkeypatch, path, enabled):
+async def test_mirror_never_announces_a_lost_write_at_any_later_statement(bot, monkeypatch, path):
     """An optional read can lose the entire transaction before a later statement starts another."""
     from itertools import count
     import sqlite3
     from core.inbox_events import bus
 
     engine = get_cached_sqlite_engine()
-    _put(engine, enabled)
+    _put(engine, True)
     options = {}
     if path == 'committed':
         item = await SQLiteTranscriptStore(engine).append_response('ses_main', _assistant('model'), final=True)
@@ -214,7 +198,7 @@ async def test_mirror_never_announces_a_lost_write_at_any_later_statement(bot, m
         # target past the last statement must really commit, publish and push.
         for target in count(1):
             writer, position, hit, errors = None, 0, None, []
-            _put(engine, enabled)
+            _put(engine, True)
             row = await persist_agent_message_async(bot, 'result', text, final_reply=True, quick_replies=['Yes'],
                 metadata={'turn_id': 'turn-x'}, error_sink=errors, **options)
             with engine.connect() as conn:
@@ -267,8 +251,15 @@ async def test_a_chat_held_back_has_no_head_and_reenable_never_reopens_pending(b
         assert not conn.exec_driver_sql('SELECT 1 FROM message_revision_heads').first()
     item = await SQLiteTranscriptStore(engine).append_response('ses_main', _assistant('one'), final=True)
     old = _head(engine)
-    _put(engine, False)
-    _put(engine, True)
+    # Simulate an older version's pre-migration disabled state followed by Step 1a startup migration
+    # advancing the generation so a stale pending row from before migration is never reopened.
+    from storage import topic_list_setting
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "INSERT OR REPLACE INTO state_meta(key, value_json, updated_at) VALUES (?, ?, 'now')",
+            (topic_list_setting.KEY, json.dumps({'enabled': False})),
+        )
+    topic_list_setting.ensure_migrated(engine)
     await persist_agent_message_async(bot, 'result', 'one', existing_row_id=item.row_id, final_reply=True)
     assert _head(engine) == old
     # What a Session says is its own to change, whatever Agent it has at the time (Product, 2026-12-27).

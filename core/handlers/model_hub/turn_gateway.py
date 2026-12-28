@@ -2165,6 +2165,10 @@ class ModelHubTurnGateway:
         delay = self._cooldown_retry_delay(turn_outcome)
         if delay is not None and status == 409:
             status = 503
+        facts = turn_outcome.supply_facts if turn_outcome is not None else None
+        if status == 409 and facts is not None and facts.supply_state == "interrupted" and not facts.source:
+            # No hop is cooling, so nothing clears this unattended, and every client replays a 409.
+            status = 400 if facts.backend == "codex" else 424
         return self._error_response(
             status=status,
             code=code,

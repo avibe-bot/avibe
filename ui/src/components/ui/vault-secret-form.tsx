@@ -1324,6 +1324,9 @@ export const VaultSecretForm: React.FC<{
         setError(t('vaults.dialog.errors.aadFieldTooLarge'));
       } else if (err instanceof Error && (err.message.includes('public key') || err.message.includes('blind-box'))) {
         setError(t('vaults.dialog.errors.invalidPublicKey'));
+      } else if (err instanceof ApiError && err.code === 'vault_already_initialized') {
+        await protectedVault.discardAndRefresh();
+        setError(t('vaults.protectedUnlock.errors.alreadyInitialized'));
       } else if (err instanceof ApiError && err.code === 'secret_exists') {
         handleExistingSecret();
       } else if (err instanceof ApiError && err.code === 'secret_name_case_conflict') {

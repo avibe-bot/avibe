@@ -3,9 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderHook } from '@testing-library/react';
 
 import { createSessionsApi } from './apiClient/domains/sessionsApi';
-import { atHand, useAtHand } from './atHand';
+import { AT_HAND, atHand, useAtHand } from './atHand';
 import { clearLocalSnapshots } from './localSnapshots';
-import { AT_HAND } from './reactionEmojis';
 
 describe('the five at hand', () => {
   afterEach(() => atHand.clear());
@@ -27,8 +26,8 @@ describe('the five at hand', () => {
     expect(opened()[0]).toBe('🔥');
   });
 
-  it('are five that can be drawn, whatever comes', () => {
-    atHand.take(['🧭', '🔥', '🔥', 7], 1);
+  it('are five different ones, whatever comes', () => {
+    atHand.take(['', '🔥', '🔥', 7], 1);
     expect(opened()).toEqual(['🔥', '👍', '❤️', '😂', '🎉']);
   });
 

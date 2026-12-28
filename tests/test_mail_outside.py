@@ -3,6 +3,7 @@
 `fixtures/mail_outside.json` was written by avibe-backend's own code (lib/mail/outside/letter.ts), so both halves meet here.
 """
 import base64
+import hashlib
 import json
 import os
 import time
@@ -254,7 +255,10 @@ def test_a_wait_ends_with_a_code_also_in_junk(homes, shell, post, monkeypatch): 
 
 
 def test_the_two_keys_of_the_gateway():
-    assert len(mail_outside.GATEWAY_KEYS) == 2 and all(len(custody.decode_field(key, 32)) == 32 for key in mail_outside.GATEWAY_KEYS)
+    """Their numbers as their keeper wrote them down when he made them: the one in use, and the spare."""
+    number = lambda key: custody.encode_field(hashlib.sha256(b"avibe-mail:gateway-key:v1\0" + custody.decode_field(key, 32)).digest())  # noqa: E731
+    assert {number(key) for key in mail_outside.GATEWAY_KEYS} == {
+        "L6r0kRb3D3kEgPXO642C-r_EHzyUA5f4ds4sIM6VUBA", "WL5b6-5vgI5FUrMv4H6EP2b8q5PLqlHM2Y5z8-l8G5g"}
 
 
 def test_only_the_gateway_and_only_on_its_own_rows(homes, post):  # noqa: F811

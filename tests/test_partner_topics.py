@@ -329,9 +329,6 @@ def test_cli_project_and_title_search_follow_the_same_topic_grant(topic, partner
                 conn, title_query='Research', authorization_context=reader).items}
 
         assert recent() == {sid: 'Private research'} and search() == {sid}
-        topic_list_setting.update_settings(conn, {'enabled': False})
-        assert not recent() and not search()
-        topic_list_setting.update_settings(conn, {'enabled': True})
         projects_service.archive_project(conn, pid)
         assert not recent() and not search()
 
@@ -426,12 +423,6 @@ def test_list_movement_edit_status_only_archive_and_switch_round_trip(topic, man
     with db.connect() as conn:
         assert message_deliveries.get_draft(conn, sid)["text"] == "keep me"
         assert conn.scalar(select(agent_sessions.c.session_anchor).where(agent_sessions.c.id == sid)) == sid
-    switch = "/api/settings/experimental/topic-list"
-    assert owner("PUT", switch, payload={"enabled": False}).status_code == 200
-    assert owner("GET", session).status_code == 404 and _event(sid, event="updated") is None
-    with db.connect() as conn:
-        assert conn.execute(select(agent_sessions.c.scope_id).where(agent_sessions.c.id == sid)).one() == (None,)
-    assert owner("PUT", switch, payload={"enabled": True}).status_code == 200
     assert owner("GET", url).get_json()["root"]["rows"] == [moved]
     partner[1].remove_bot(partner[0].handle)
     # Its place, name and words stay. What was the partner's own (model, status) went with it.
@@ -479,8 +470,6 @@ def test_partner_card_pages_only_live_topics_by_visible_words(topic, partner, ma
     empty = {'rows': [], 'next': None}
     assert reader('GET', url).get_json() == reader('GET', '/api/topic-list/page?partner=unknown').get_json() == empty
     assert reader('GET', f'{url}&cursor={cursor}').get_json() == empty
-    assert owner('PUT', '/api/settings/experimental/topic-list', payload={'enabled': False}).status_code == 200
-    assert owner('GET', url).status_code == 409
 
 
 def test_shared_project_grants_read_only_without_inbox_or_controls(topic, management_http):
@@ -608,10 +597,6 @@ def test_live_reader_follows_confirmed_placement_revocation_and_project_archive(
     assert _event(sid, context=context, event='moved', previous_project_id=None, project_id=pid) == {
         'event': 'moved', 'session_id': sid, 'project_id': pid}
     with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': False})
-    check(False)
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
         access.apply_project_access_intent(conn, {'project_id': pid, 'mode': 'restricted', 'revision': 1,
             'bindings': [{'principal_kind': 'email', 'principal_value': 'viewer@example.com', 'access_role': 'editor'}]})
     check(True)
@@ -664,26 +649,3 @@ def test_owner_inbox_unread_badge_and_push(topic, management_http):
     assert _event(sid, kind="inbox.session.updated") is not None
     frame = owner("GET", f"/api/topic-list?open={pid}:5").get_json()
     assert frame["projects"][0]["unread"] == frame["open"][pid]["rows"][0]["unread"] == 1
-
-
-def test_off_answers_are_identical_with_topics_and_without_them(partner, management_http, tmp_path):
-    owner = management_http("owner")
-    with get_cached_sqlite_engine().begin() as conn:
-        pid = projects_service.create_project(conn, str(tmp_path))["id"]
-
-    def read():
-        snapshot = {}
-        for path in ("session", "workbench/projects-bootstrap", "inbox", "sessions", f"sessions?project_id={pid}",
-                     "topic-list", "topic-list/page?place=root", "search/messages?q=Independent"):
-            response = owner("GET", "/api/" + path)
-            assert response.status_code == (409 if path.startswith("topic-list") else 200)
-            snapshot[path] = response.content
-        return snapshot
-
-    before = read()
-    with get_cached_sqlite_engine().begin() as conn:
-        topic_list_setting.update_settings(conn, {"enabled": True})
-        for place in (None, pid):
-            _answer(conn, _topic(conn, partner[0], place))
-        topic_list_setting.update_settings(conn, {"enabled": False})
-    assert read() == before

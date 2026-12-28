@@ -13,7 +13,7 @@ import { VoiceMark } from '../voice/VoiceMark';
 import { isVoiceMessage } from '../../lib/voiceMessage';
 import type { QuotedSentence, VaultRequest, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
-import { isBackendFailureNotice, isBotProfileChangedNotice, isContextReturnedNotice, isConversationResetNotice, isTopicOpenedNotice, offersContinueOnVibey, pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
+import { isBackendFailureNotice, isBotProfileChangedNotice, isContextReturnedNotice, isConversationResetNotice, isTopicLifecycleNotice, offersContinueOnVibey, pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
 import { TopicOpenedLine } from './TopicOpenedLine';
 import { chatRowKind, drawsEmptyBodyPlaceholder, isAgentAuthored } from '../../lib/chatRowKind';
 import { readMessageAttachments } from '../../lib/messageAttachments';
@@ -55,6 +55,9 @@ import type { Passage } from '../../lib/letters';
 import { markedPassages, type MarkedPassage } from '../../lib/passages';
 import { QuickReplies } from './QuickReplies';
 import { BubbleRevisionFooter, ChangedMark, HeadStamp, RewrittenMark } from './RewrittenParts';
+import { EndTopicCard } from './todo/EndTopicCard';
+import { parseEndTopicContent } from './todo/endTopic';
+import { TodoMarks, WithTodoMarks } from './todo/TodoMarks';
 import {
   createVisitRevisionTracker,
   formatWithdrawnStamp,
@@ -235,11 +238,14 @@ export type MessageRowProps = {
   retryDisabled?: boolean;
   vaultRequests?: VaultRequest[];
   onVaultRequestResolved?: () => void;
+  onRefreshMessages?: () => void | Promise<void>;
   onOpenLocalFile?: (target: LocalFileLinkTarget) => void | Promise<void>;
   // Archived session: the row still renders in full — including the quick-reply
   // group and which option was chosen, which is part of the transcript — but the
   // group is frozen, so an old quick reply can no longer POST a doomed message.
   readOnly?: boolean;
+  /** True when the room itself is archived/system (even if composer stays open to restore an ended topic). */
+  endTopicReadOnly?: boolean;
   // When true, this row was the deep-link jump target — wrap it in a brief mint
   // fade (``msg-highlight``). Drives the only visual difference for the matched
   // message; included in the memo's shallow compare so the highlight on/off
@@ -411,8 +417,10 @@ const MessageRowInner = memo(function MessageRowInner({
   retryDisabled,
   vaultRequests,
   onVaultRequestResolved,
+  onRefreshMessages,
   onOpenLocalFile,
   readOnly,
+  endTopicReadOnly,
   highlighted,
   findQuery,
   findActiveOccurrence = null,
@@ -576,12 +584,15 @@ const MessageRowInner = memo(function MessageRowInner({
     </div>
   ) : null;
 
+  const endTopic = !isWithdrawn && isAgent ? parseEndTopicContent(message.content) : null;
+
   // Agent quick-reply buttons: the options AND the chosen answer both live on
   // THIS message's ``content`` (parsed server-side; the chosen answer recorded on
   // the same message is the single source of truth for the lock — no correlating
   // a separate user reply). IM channels render native buttons from the same parse.
+  // Suppressed on `content.end_topic` cards, which render those two buttons themselves.
   const quickRepliesNode =
-    !isWithdrawn && quickReplyOptions.length > 0 && onQuickReply ? (
+    !isWithdrawn && !endTopic && quickReplyOptions.length > 0 && onQuickReply ? (
       <QuickReplies
         messageId={message.id}
         revision={revisionOf(message)}
@@ -771,8 +782,8 @@ const MessageRowInner = memo(function MessageRowInner({
     );
   }
 
-  // ----- The partner opened a topic: one quiet line that leads into it -----
-  if (isTopicOpenedNotice(message)) {
+  // ----- A topic was opened or ended in this partner's main chat: one quiet line -----
+  if (isTopicLifecycleNotice(message)) {
     return <TopicOpenedLine message={message} className={rowClass('my-1 justify-center')} />;
   }
 
@@ -950,11 +961,12 @@ const MessageRowInner = memo(function MessageRowInner({
         {/* A spoken or context-edited message says so under its bubble. */}
         {isVoiceMessage(message.metadata) || message.edited === true ? (
           <div className="flex items-center gap-1.5">
+            <TodoMarks messageId={message.id} className="pr-1" />
             {senderHead ? null : time}
             {isVoiceMessage(message.metadata) && <VoiceMark />}
             {message.edited === true && <ChangedMark kind="edited" className="pr-1" />}
           </div>
-        ) : senderHead ? null : time}
+        ) : <WithTodoMarks messageId={message.id}>{senderHead ? null : time}</WithTodoMarks>}
         {message.unsent ? <UnsentMark />
           : message.delivery_pending ? <UndeliveredMark /> : null}
       </div>
@@ -1094,7 +1106,10 @@ const MessageRowInner = memo(function MessageRowInner({
   const agentInner = (
     <div
       data-message-withdrawn={isWithdrawn ? '' : undefined}
-      className="group/message relative flex max-w-[min(92%,860px)] flex-col items-start gap-1"
+      className={clsx(
+        'group/message relative flex max-w-[min(92%,860px)] flex-col items-start gap-1',
+        endTopic && 'w-full',
+      )}
     >
       {/* The working bubble draws the same head: a reply that takes its place keeps it still. */}
       <div
@@ -1118,7 +1133,14 @@ const MessageRowInner = memo(function MessageRowInner({
         )}
         {headStamp ? <HeadStamp title={changedAt}>{headStamp}</HeadStamp> : null}
       </div>
-      {!isWithdrawn && (bodyNode || attachmentsNode) ? (
+      {endTopic ? (
+        <EndTopicCard
+          message={message}
+          endTopic={endTopic}
+          readOnly={Boolean(endTopicReadOnly ?? readOnly)}
+          onRefreshMessages={onRefreshMessages}
+        />
+      ) : !isWithdrawn && (bodyNode || attachmentsNode) ? (
         <div
           data-message-bubble=""
           className={clsx(isAgent ? AGENT_BUBBLE : SYSTEM_BUBBLE, 'relative')}
@@ -1157,6 +1179,7 @@ const MessageRowInner = memo(function MessageRowInner({
           />
         )}
         {!isWithdrawn && message.edited === true && <ChangedMark kind="edited" className="pl-1" />}
+        <TodoMarks messageId={message.id} className="pl-1" />
         {time}
       </div>
     </div>

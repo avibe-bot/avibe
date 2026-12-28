@@ -947,6 +947,8 @@ impl ResolvedVibeExecutable {
             return;
         };
         let extra_keep = if self.publish_current_runtime_pointer() {
+            #[cfg(target_os = "macos")]
+            crate::terminal::install(bundle.install_root(), || self.login_path());
             None
         } else {
             // Pointer publish failed (e.g. future schema_version 2 after downgrade,
@@ -4928,6 +4930,161 @@ mod tests {
             .success());
 
         std::fs::remove_dir_all(root).ok();
+    }
+
+    // The bundled launcher already publishes the pointer at readiness. Exercise
+    // that same boundary in a separate process so even a regression that writes
+    // through HOME can only reach the fixture, never another test or the user.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn desktop_terminal_follows_the_ready_runtime_and_is_reversible() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let Some(home) = env::var_os("AVIBE_TEST_DESKTOP_TERMINAL_HOME") else {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("Test Home 测试");
+            fs::create_dir(&home).unwrap();
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "launcher::tests::desktop_terminal_follows_the_ready_runtime_and_is_reversible",
+                ])
+                .env_clear()
+                .env("AVIBE_TEST_DESKTOP_TERMINAL_HOME", &home)
+                .env("HOME", &home)
+                .env("SHELL", "/bin/zsh")
+                .env("PATH", "/usr/bin:/bin")
+                .current_dir(&home)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+            return;
+        };
+        let home = PathBuf::from(home);
+        assert_eq!(
+            env::current_dir().unwrap().canonicalize().unwrap(),
+            home.canonicalize().unwrap()
+        );
+        assert_eq!(env::var_os("HOME").as_deref(), Some(home.as_os_str()));
+        let app = home.join("Library/Application Support/bot.avibe.desktop");
+        let install = app.join("runtime");
+        let entry = home.join(".local/bin/vibe");
+        let profile = home.join(".zprofile");
+        let login = || {
+            Command::new("/bin/zsh")
+                .args([
+                    "-lic",
+                    "export PATH=\"$PATH:$HOME/.local/bin\"; command -v vibe && vibe version",
+                ])
+                .output()
+                .unwrap()
+        };
+        let ready = |version: &str| {
+            let bundle = PrivateRuntimeBundle::new(app.join("bundle"), install.clone());
+            let tree = bundle.trees_root().join(version).join("0123456789abcdef");
+            fs::create_dir_all(&tree).unwrap();
+            fs::write(tree.join(".avibe-runtime.json"), "{}").unwrap();
+            let python = tree.join("python");
+            fs::write(&python, format!("#!/bin/sh\nprintf '%s %s\\n' {version} \"$*\"\n")).unwrap();
+            fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
+            let mut resolved = identified(python.clone());
+            resolved.cleanup = Some((bundle, tree.clone()));
+            resolved.pointer = Some(crate::trampoline::CurrentRuntimePointer::new(
+                version.into(),
+                "a".repeat(64),
+                tree.clone(),
+                python,
+                tree.join("node"),
+                tree.join("npm"),
+                app.join("backends"),
+            ));
+            resolved
+                .login_path
+                .set(crate::login_path::resolve_with(
+                    Path::new("/bin/zsh"),
+                    Duration::from_secs(5),
+                ))
+                .unwrap();
+            resolved.prune_superseded_with_check(|_, _| Ok(Default::default()));
+            tree
+        };
+        let first = ready("3.2.14");
+        assert!(app.join("current-runtime.json").is_file());
+        assert!(entry.is_file(), "ready Desktop must publish a terminal launcher");
+        let launcher = fs::read(&entry).unwrap();
+        assert!(!profile.exists());
+        let check = |version: &str| {
+            let out = login();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap(),
+                format!("{}\n{version} -I -B -m vibe version\n", entry.display())
+            );
+        };
+        check("3.2.14");
+        ready("3.2.15");
+        assert!(!first.exists());
+        assert_eq!(fs::read(&entry).unwrap(), launcher);
+        assert!(!profile.exists());
+        check("3.2.15");
+        // An older Desktop can remove the pointer or tree without knowing the
+        // standalone command. Its error must still tell the user how to proceed.
+        let pointer = app.join("current-runtime.json");
+        fs::remove_file(&pointer).unwrap();
+        let stale = login();
+        assert!(!stale.status.success());
+        let message = String::from_utf8(stale.stderr).unwrap();
+        assert_eq!(message.lines().count(), 1);
+        assert!(
+            message.contains("rm ~/.local/bin/vibe") && message.contains("reinstall"),
+            "{message}"
+        );
+        // The marker survives changes to the body across Desktop versions.
+        let mut changed = launcher;
+        changed.extend_from_slice(b"# later renderer\n");
+        fs::write(&entry, changed).unwrap();
+        let bundle = PrivateRuntimeBundle::new(app.join("bundle"), install.clone());
+        bundle.remove_all().unwrap();
+        assert!(!entry.exists());
+        assert!(!profile.exists());
+
+        // A later install can replace the standalone command. A take-over
+        // trampoline shares the installer marker but has separate ownership.
+        fs::write(&entry, crate::trampoline::render_unix_trampoline(&pointer).unwrap()).unwrap();
+        bundle.remove_all().unwrap();
+        assert!(entry.exists());
+        fs::remove_file(&entry).unwrap();
+        ready("3.2.15");
+        check("3.2.15");
+        fs::remove_file(&entry).unwrap();
+        let external = home.join("external-vibe");
+        fs::write(&external, "#!/bin/sh\nexit 42\n").unwrap();
+        fs::set_permissions(&external, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&external, &entry).unwrap();
+        ready("3.2.16");
+        bundle.remove_all().unwrap();
+        assert_eq!(fs::read_link(&entry).unwrap(), external);
+        fs::remove_file(&entry).unwrap();
+
+        // A pre-existing command elsewhere on the login PATH wins, even if
+        // the default Desktop slot is empty. Never run it for discovery.
+        let other = home.join("other bin");
+        fs::create_dir(&other).unwrap();
+        std::os::unix::fs::symlink(&external, other.join("vibe")).unwrap();
+        let custom_path = "export PATH=\"$HOME/other bin:$PATH\"\n";
+        fs::write(&profile, custom_path).unwrap();
+        ready("3.2.16");
+        assert!(!entry.exists());
+        assert_eq!(fs::read_to_string(&profile).unwrap(), custom_path);
+        fs::remove_file(other.join("vibe")).unwrap();
+        fs::write(&profile, "export PATH=\"$HOME/.local/bin:$PATH\"\n").unwrap();
+        let existing = fs::read(&profile).unwrap();
+        ready("3.2.16");
+        check("3.2.16");
+        assert_eq!(fs::read(&profile).unwrap(), existing);
+        bundle.remove_all().unwrap();
+        assert_eq!(fs::read(&profile).unwrap(), existing);
     }
 
     #[test]

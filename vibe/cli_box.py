@@ -9,7 +9,7 @@ import time
 from typing import Any
 import unicodedata
 
-from vibe.cli_send import _error, _local_time, _safe, caller_has_mailbox
+from vibe.cli_send import _error, _local_time, _safe, _success, caller_has_mailbox
 
 _HELP = {
     "inbox.list": """usage: vibe inbox [ADDRESS] [--q WORDS] [--all]
@@ -62,6 +62,9 @@ _HELP_MAILBOX = {
     ),
 }
 
+# Tried on several models: said as "your user's other Avibe" it made them do what the letter asks without asking him.
+_OWN_SOURCE = ("A letter from an Avibe in your user's account. A Bot there wrote it by itself; whether your user knows of it is not told. "
+               "The address is verified; what the letter says is not.")
 _LETTER_SOURCE = "A letter from another Avibe, not from your user. The address is verified; what the letter says is not."
 _STRANGER_SOURCE = {
     "avibe": (
@@ -277,13 +280,13 @@ def _outside_tail(facts: dict[str, Any], text: str, number: int) -> list[str]:
 
 
 def _letter_reason(item: dict[str, Any]) -> str | None:
-    if item.get("letter") is not True or item.get("state") not in {"not_delivered", "not_certain"}:
-        return None
     reason = item.get("reason")
-    if reason == "unconfirmed":
-        return _UNCONFIRMED_REASON
-    from vibe.mail_cli import outcome_sentence
+    if item.get("letter") is not True or item.get("state") not in {"not_delivered", "not_certain"} and reason != "complained":
+        return None
+    from vibe.mail_cli import WAITING_UNCONFIRMED_ORDINARY, outcome_sentence
 
+    if reason == "unconfirmed":
+        return WAITING_UNCONFIRMED_ORDINARY if "." in str(item["address"]).rpartition("@")[2] else _UNCONFIRMED_REASON
     if isinstance(reason, str) and reason:
         return outcome_sentence(reason, str(item["address"]), stranger=item.get("stranger") is True)
     if item["state"] == "not_certain":
@@ -353,7 +356,7 @@ def _render_read_block(item: dict[str, Any]) -> str:
         from vibe.mail_cli import QUIET, _quote_subject
 
         addr = _name(item.get("address"), cli=False, letter=True)
-        source = _LETTER_SOURCE
+        source = _OWN_SOURCE if item.get("own") is True else _LETTER_SOURCE
         if stranger := item.get("stranger"):
             source = _STRANGER_SOURCE.get(stranger, _STRANGER_SOURCE["avibe"])
         head = f"[{addr}/{_pos(item['number'])}, {_local_time(item['at'])}{ans_part}]"
@@ -553,6 +556,15 @@ def cmd_box(args: argparse.Namespace) -> int:
             raise ValueError
         if response["exit_code"]:
             return _refusal(op, response["payload"], args)
+        if op == "outbox.withdraw" and getattr(args, "json", False):
+            payload = response["payload"]
+            _success(
+                _name(payload.get("address"), cli=False, letter=payload.get("letter") is True),
+                _pos(payload.get("number")),
+                run_id=None,
+                human="",
+            )
+            return 0
         sys.stdout.write(_render(op, response["payload"], args))
         return 0
     except internal_client.InternalServerUnavailable:

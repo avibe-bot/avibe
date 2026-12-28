@@ -107,6 +107,11 @@ export const DoctorPanel: React.FC<DoctorPanelProps> = ({
     }
   };
 
+  const copyAction = async (command: string) => {
+    const copied = await copyTextToClipboard(command);
+    showToast(copied ? t('common.copied') : t('common.copyFailed'), copied ? 'success' : 'error');
+  };
+
   const summary = results?.summary || { pass: 0, warn: 0, fail: 0 };
   const totalChecks = (summary.pass || 0) + (summary.warn || 0) + (summary.fail || 0);
 
@@ -270,7 +275,14 @@ export const DoctorPanel: React.FC<DoctorPanelProps> = ({
                         <div className={clsx('mt-0.5 shrink-0', tone.icon)}>{tone.iconNode}</div>
                         <div className="flex min-w-0 flex-1 flex-col gap-1">
                           <div className={clsx('text-[12px]', tone.text)}>{item.message}</div>
-                          {item.action && (
+                          {item.action && item.copy_action ? (
+                            <div className="flex items-center gap-2">
+                              <code className="break-all text-xs text-cyan-ink">{item.action}</code>
+                              <Button variant="ghost" size="2xs" aria-label={t('common.copy')} onClick={() => void copyAction(item.action)}>
+                                <Copy />
+                              </Button>
+                            </div>
+                          ) : item.action && (
                             <div className="cursor-pointer text-[11px] text-cyan-ink underline-offset-2 hover:underline">
                               {item.action}
                             </div>

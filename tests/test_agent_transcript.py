@@ -1039,7 +1039,9 @@ async def test_promoting_a_silent_assistant_starts_a_fresh_final_read_state(engi
         assert messages_service.mark_session_read(conn, "ses_main") == 1
         assert _message_still_unread(conn, step.row_id) == (final_type == "error")
     replay = persist_agent_message(context, final_type, "final", existing_row_id=step.row_id)
-    assert replay["read_at"] is not None
+    assert replay is None
+    with engine.connect() as conn:
+        assert messages_service.get_message(conn, step.row_id)["read_at"] is not None
 
 
 async def test_the_display_copy_commits_with_its_row_and_never_reaches_the_context(engine) -> None:

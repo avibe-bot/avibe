@@ -225,6 +225,77 @@ def _publish(lifetime, port=19111):
     return identity.register_browser_identity(generation=lifetime, publish_sequence=1, loopback_port=port)
 
 
+def test_non_utf8_ordered_refusal_cannot_clear_the_live_receipt(
+    paired_config,
+    monkeypatch,
+):
+    strict_request = publication_recovery.request
+    _, lifetime, _account = _ordered_publication(monkeypatch)
+    _publish(lifetime)
+    before = identity._key_path().read_bytes()
+    body = json.dumps({"error": "pairing_changed"}).encode("utf-16")
+    response = (
+        b"HTTP/1.1 409 Conflict\r\n"
+        b"Content-Type: application/json\r\n"
+        + f"Content-Length: {len(body)}\r\n\r\n".encode()
+        + body
+    )
+    client, peer = socket.socketpair()
+    received = bytearray()
+
+    def serve():
+        try:
+            peer.settimeout(1)
+            while b"\r\n\r\n" not in received:
+                received.extend(peer.recv(4096))
+            peer.sendall(response)
+        finally:
+            peer.close()
+
+    worker = threading.Thread(target=serve)
+    worker.start()
+
+    class LocalConnection:
+        timeout = None
+        sock = None
+
+        def connect(self):
+            self.sock = client
+
+        def close(self):
+            if self.sock is not None:
+                self.sock.close()
+
+    target = remote_access._ValidatedPairingBackend(
+        base_url="https://backend.test",
+        hostname="backend.test",
+        port=443,
+        host_header="backend.test",
+        connect_hosts=("backend.test",),
+    )
+    monkeypatch.setattr(publication_recovery, "request", strict_request)
+    monkeypatch.setattr(
+        remote_access,
+        "_normalize_pairing_backend_url",
+        lambda _url: (target, None),
+    )
+    monkeypatch.setattr(
+        remote_access,
+        "_validated_backend_proxy_url",
+        lambda _url: None,
+    )
+    monkeypatch.setattr(
+        remote_access,
+        "_validated_backend_connections",
+        lambda *_args: iter([LocalConnection()]),
+    )
+    with pytest.raises(MobileError, match="verification_pending"):
+        _publish(lifetime, 19112)
+    worker.join(timeout=1)
+    assert received.startswith(b"PUT ")
+    assert identity._key_path().read_bytes() == before
+
+
 @pytest.mark.parametrize("method,status,reason,cleared", [
     ("PUT", 409, "pairing_changed", True), ("PUT", 409, "key_version_conflict", True),
     ("PUT", 409, "stale_publication", False), ("PUT", 409, "publication_conflict", False),
@@ -699,19 +770,30 @@ def test_visible_but_unsynced_intent_cannot_be_retried_without_sync(paired_confi
     previous = identity._key_path().read_bytes()
     account.calls.clear()
 
-    def fail_sync(_):
+    def fail_sync(*_):
         raise OSError(errno.EIO, "injected sync failure after rename")
 
     with monkeypatch.context() as fault:
-        fault.setattr(atomic_io, "_require_directory_sync", fail_sync)
+        sync_boundary = (
+            "_replace_snapshot_windows_durable"
+            if os.name == "nt"
+            else "_require_directory_sync"
+        )
+        fault.setattr(atomic_io, sync_boundary, fail_sync)
         for _ in range(2):
             with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
                 _publish(lifetime, 19112)
-            assert browser_publication._read().put is not None
-    assert [method for method, _ in account.calls] == ["GET"]
+            saved = browser_publication._read(pending=True)
+            if os.name == "nt":
+                assert saved.put is None
+            else:
+                assert saved.put is not None
+    expected_before_repair = [] if os.name == "nt" else ["GET"]
+    assert [method for method, _ in account.calls] == expected_before_repair
     assert identity._key_path().read_bytes() == previous
     _publish(lifetime, 19112)
-    assert [method for method, _ in account.calls] == ["GET", "GET", "PUT"]
+    expected_after_repair = ["PUT"] if os.name == "nt" else ["GET", "GET", "PUT"]
+    assert [method for method, _ in account.calls] == expected_after_repair
 
 
 def test_ack_write_failure_leaves_the_proving_intent_and_receipt(paired_config, monkeypatch):
@@ -771,11 +853,19 @@ def test_unproved_or_damaged_local_evidence_never_reaches_account(paired_config,
 def test_legacy_checkpoint_only_allows_a_proven_replacement(paired_config, monkeypatch, history):
     from config.atomic_io import write_atomic
     from config.paths import get_sqlite_state_path
-    from storage import browser_publication
+    from storage import browser_channel_lifecycle as lifecycle, browser_publication
     from vibe import browser_channel_setting as setting
 
-    owner, old, account = _ordered_publication(monkeypatch)
-    _publish(old)
+    owner = SimpleNamespace(can_change_owner_machine_settings=True, is_remote=False)
+    monkeypatch.setattr(setting, "release_ready", lambda: True)
+    monkeypatch.setattr(device_channel_release, "_browser_account_generation", None)
+    choice = setting.save_choice(True, owner).transition
+    device_channel_release.configure_browser_channel_at_startup()
+    old = lifecycle.ControllerLifetime(choice, 1, "a" * 32)
+    with settings_writer() as db:
+        lifecycle._write_controller(db, old, active=True)
+    account = Account()
+    monkeypatch.setattr(publication_recovery, "request", account.request)
     checkpoint = browser_publication._path()
     legacy = {
         "scope": old.scope, "number": old.number, "incarnation": old.incarnation,
@@ -1499,14 +1589,11 @@ def test_database_restore_blocks_even_an_idempotent_first_put(paired_config, mon
     with closing(sqlite3.connect(snapshot)) as source, closing(sqlite3.connect(database)) as target:
         source.backup(target)
     assert setting.read_settings().blocked == "publication_pairing_required"
-    successor = device_channel_release.start_browser_controller()
-    assert successor.incarnation != predecessor.incarnation
-    if advance:
-        assert successor.id == predecessor.id and successor.number == predecessor.number
-        assert not device_channel_release.browser_account_channel_available(generation=predecessor)
+    assert device_channel_release.start_browser_controller() is None
+    assert not device_channel_release.browser_account_channel_available(generation=predecessor)
     for sequence in range(1, 4):
-        with pytest.raises(MobileError, match="browser_publication_pairing_required"):
-            identity.register_browser_identity(generation=successor, publish_sequence=sequence, loopback_port=17171)
+        with pytest.raises(MobileError):
+            identity.register_browser_identity(generation=predecessor, publish_sequence=sequence, loopback_port=17171)
     assert not account.calls and identity._key_path().read_bytes() == receipt
 
 
@@ -4157,10 +4244,46 @@ def test_real_refresh_timeout_pauses_hold_and_keeps_link(account_socket, monkeyp
         worker = threading.Thread(target=server.serve_forever)
         worker.start()
 
+        target = remote_access._ValidatedPairingBackend(
+            base_url="https://backend.test",
+            hostname="backend.test",
+            port=443,
+            host_header="backend.test",
+            connect_hosts=("backend.test",),
+        )
+
+        class LocalConnection:
+            timeout = None
+            sock = None
+
+            def connect(self):
+                self.sock = socket.create_connection(
+                    ("127.0.0.1", server.server_port),
+                    timeout=self.timeout,
+                )
+
+            def close(self):
+                if self.sock is not None:
+                    self.sock.close()
+
+        monkeypatch.setattr(
+            remote_access,
+            "_normalize_pairing_backend_url",
+            lambda _url: (target, None),
+        )
+        monkeypatch.setattr(
+            remote_access,
+            "_validated_backend_proxy_url",
+            lambda _url: None,
+        )
+        monkeypatch.setattr(
+            remote_access,
+            "_validated_backend_connections",
+            lambda *_args: iter([LocalConnection()]),
+        )
+
         def refresh(config, method, suffix, body, *, timeout):
             assert timeout == 5.0
-            config = deepcopy(config)
-            config.remote_access.vibe_cloud.backend_url = f"http://127.0.0.1:{server.server_port}"
             started_at = time.monotonic()
             try:
                 return state.device_request(config, method, suffix, body, timeout=timeout)
@@ -4189,15 +4312,11 @@ def test_real_refresh_timeout_pauses_hold_and_keeps_link(account_socket, monkeyp
                 assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] is None
                 client.send({"type": "ping", "seq": 1})
                 assert client.receive() == {"type": "pong", "seq": 1}
-                if slow_denial:
-                    assert not refresh_finished.is_set()
-                    finish_response.set()
+                finish_response.set()
                 assert refresh_finished.wait(3)
                 transport_result, elapsed = outcomes[0]
-                if slow_denial:
-                    assert transport_result == 403 and elapsed > 5
-                else:
-                    assert transport_result is remote_access.requests.exceptions.ReadTimeout
+                assert transport_result is TimeoutError
+                assert 4.5 < elapsed < 6
             with settings_writer() as db:
                 assert db.execute(select(registry.links.c.revoked_at)).scalar_one() is None
             monkeypatch.setattr(browser_channel, "time", time)

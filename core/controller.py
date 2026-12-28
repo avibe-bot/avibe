@@ -39,6 +39,7 @@ from core.handlers import (
     MessageHandler,
 )
 from core.agent_auth_service import AgentAuthService
+from core.agent_core.ai.image_limits import prune_expired_downscales
 from core.audio_asr import AudioAsrService
 from core.citations import CitationBundle
 from core.message_context import build_context_session_key
@@ -484,6 +485,7 @@ class Controller:
         from core.mail_fetch import LargeFiles
         from core.mail_junk import JunkJudge
         from core.mail_notice import MailNoticeHandler
+        from core.mail_sending_lane import OutgoingMail
         from core.session_turns import SessionTurnManager
 
         self.runtime_activation = RuntimeActivationRegistry()
@@ -511,6 +513,7 @@ class Controller:
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_EXCHANGE, self.mail_exchange),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_JUNK, JunkJudge(self)),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_FILES, LargeFiles(self.mail_exchange)),
+            self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_SENDING, OutgoingMail(self.mail_exchange)),
         ]
         # The internal server publishes the Session gate before waiting on this
         # event. Controller startup owns backend restoration, durable owner
@@ -1559,6 +1562,14 @@ class Controller:
         owner = await self._startup_owner()
         if self.shutdown_requested or getattr(self, '_cleanup_owns_loop', False):
             return
+        if owner:
+            from storage import topic_list_setting
+            from storage.db import get_cached_sqlite_engine
+
+            try:
+                await asyncio.to_thread(topic_list_setting.ensure_migrated, get_cached_sqlite_engine())
+            except Exception:
+                logger.warning("Topic list startup migration deferred; will retry on next start", exc_info=True)
         if owner and not getattr(self, 'folder_monitor', None):
             from core.folder_monitor import FolderMonitor
 
@@ -2412,6 +2423,7 @@ class Controller:
         self,
         raw_session_id: str,
         *,
+        authorization_context: Any = None,
         deadline_seconds: float = 5.0,
     ) -> dict[str, Any]:
         """Archive one Workbench session through its serialized lifecycle."""
@@ -2466,6 +2478,7 @@ class Controller:
                     return workbench_sessions_service.get_session(
                         conn,
                         raw_session_id,
+                        authorization_context=authorization_context,
                     )
 
         existing = await asyncio.to_thread(read_session)
@@ -2488,6 +2501,7 @@ class Controller:
                     return workbench_sessions_service.archive_session(
                         conn,
                         raw_session_id,
+                        authorization_context=authorization_context,
                     )
 
         async def archive_operation() -> dict[str, Any]:
@@ -3531,6 +3545,13 @@ class Controller:
                     await self.agent_service.retry_pending()
                 except Exception as e:
                     logger.error("Teardown retry sweep failed: %s", e, exc_info=True)
+
+                # Process-wide, even if Vibey was disabled after the last image.
+                # A large expired batch can hold the cache lock while it drains.
+                try:
+                    await asyncio.to_thread(prune_expired_downscales)
+                except Exception:
+                    logger.exception("Image cache sweep failed")
 
                 # Retiring runtime generations stop once drained, whatever the
                 # idle timeouts say.

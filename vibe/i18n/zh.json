@@ -25,7 +25,7 @@
     },
     "coding-rules": {
       "title": "运行与工具指南",
-      "hint": "简明的工具使用、并发调用、会话标识说明，以及只有最终回复（启用 reply 工具时还包括用它发出的内容）一定会展示给你。"
+      "hint": "简明的工具使用、并发调用、会话标识说明，以及它的哪些话会到你或聊天软件的房间那里。"
     },
     "instruction-contract": {
       "title": "指令文件的使用方式",
@@ -191,7 +191,15 @@
   },
   "mail": {
     "notice": {
-      "keyChanged": "{address} 的钥匙换了，和它的信停了。可能是对方换了电脑，也可能是有人在冒充。先用别的办法问问它的主人；是他，就在通讯录里打开它，点「不再是好友」，再加一次。"
+      "keyChanged": "{address} 的钥匙换了，和它的信停了。可能是对方换了电脑，也可能是有人在冒充。先用别的办法问问它的主人；是他，就在通讯录里打开它，点「不再是好友」，再加一次。",
+      "ownJoined": "你账号里的 {address} 进了通讯录的「我的实例」，它的伙伴能和这里的伙伴互相写信了。不是你的？打开它的名片，点「不是我的」。",
+      "ownAsk": "你账号里出现了一台新的 Avibe：{address}。是你的吗？到通讯录的「好友申请」里回答。回答之前它算陌生人。",
+      "ownAskAgain": "你账号里的 {address} 是你的吗？到通讯录的「好友申请」里回答。回答之前它算陌生人。",
+      "ownAskFriend": "你的好友 {address} 也在你的账号里。这台是你的吗？到通讯录的「好友申请」里回答。回答之前它还是你的好友。",
+      "ownKey": "你的另一台 Avibe {address} 换了钥匙，和它的信停了。是你重装过它，就在通讯录里点「是我的」；不是，就点「不是我的」。",
+      "newPair": "这台 Avibe（{address}）换了主人，信箱跟着换了新钥匙。请好友重新加你一次，信才会接着通。之前没寄出的信，不会再寄了。",
+      "startedAnew": "这台 Avibe（{address}）换过电脑或清空过，信箱换了新钥匙。请好友重新加你一次，信才会接着通。还没收到的信读不了了：好友寄的，他会看到没送到；别人寄的，对方不会知道。",
+      "dayFull": "{name}今天给 {address} 写满了 {count} 封信，要到 {time} 才能再写。去「邮件」看看它们在聊什么。"
     }
   },
   "mcp": {
@@ -860,7 +868,7 @@
     "agentPidsLimitUnavailable": "未知或不限",
     "agentMemoryLimit": "共享 Agent cgroup 记录到内存上限事件；并发 Agent 进程可能受到影响。",
     "claudeCredentialTypeInvalid": "Claude Code 凭据类型只能选择 API Key 或 Auth Token。",
-    "claudeSessionNotFound": "Claude Code 在当前工作目录下找不到历史会话 `{sessionId}`：\n`{path}`\n\nClaude Code 的会话和工作目录相关。通常是恢复会话后切换了工作目录，或本地 Claude Code 会话数据发生变化。请在原工作目录恢复原会话，再手动重试待发送的输入；也可以在当前目录开始一个新会话。",
+    "claudeSessionNotFound": "Claude Code 现在打不开这个对话，这条消息没有发出去。可以再发一次试试。",
     "claudeInputRuntimeChanged": "这条消息尚未发送，因为 Claude 连接在本地写入前发生了变化。会话和后台任务均已保留，请在准备好后重试待发送的消息。",
     "claudeInterruptFailed": "没能打断 Claude，它还在做前一件事。",
     "sessionGeneric": "发生错误：{error}",
@@ -1187,6 +1195,7 @@
       "opencodeUnavailable": "OpenCode 当前不可用，请确认 OpenCode 已启动后重试。",
       "opencodeDisconnectUnconfirmed": "OpenCode 登录未确认移除，请检查供应商状态后重试。",
       "opencodePoliciesManualUpdate": "现有 OpenCode 的 policies 配置无效或明确限制了 tool.use，请在 opencode.json 中手动更新 policies 以允许工具调用。",
+      "opencodeJsoncManualUpdate": "当前 OpenCode 配置使用 opencode.jsonc。请直接编辑 opencode.jsonc，以保留文件中的注释。",
       "failed": "{backend} 登录修复失败：{detail}",
       "unknownFailure": "未知登录失败。"
     },
@@ -1650,6 +1659,7 @@
     },
     "recovery": {
       "waiting": "正在等待重试模型请求，预计 {seconds} 秒后再次尝试",
+      "waiting_minutes": "正在等待重试模型请求，预计 {minutes} 分钟后再次尝试",
       "attempting": "正在重试模型请求…",
       "pending": "正在等待下一次模型请求…",
       "quota": "{source} 额度已用完。",
@@ -1948,6 +1958,7 @@
       "logLevel": "日志级别：{level}",
       "logFile": "日志文件：{path}",
       "logFilePending": "日志文件将在首次运行时创建",
+      "desktopTerminalPath": "在终端执行下方命令即可使用 vibe。要让新终端也能使用，请将同一行加入 shell 启动文件。",
       "cliMissing": "PATH 中找不到 vibe 可执行文件",
       "cliPathPrecedence": "PATH 先解析到 {active}，而不是 {preferred}",
       "cliPath": "PATH 解析到 vibe：{path}",
@@ -2044,6 +2055,7 @@
       "agentCliMissing": "安装 {agent} 或更新 CLI 路径",
       "workingDirectoryMissing": "在设置中更新 default_cwd",
       "cronNumericWeekday": "确认每个任务原本想要的日期后，改用星期英文名，例如 vibe task update <id> --cron '0 9 * * mon-fri'",
+      "desktopTerminalPath": "export PATH=\"$PATH:$HOME/.local/bin\"",
       "cliMissing": "使用 uv tool 安装 Avibe，或将预期的 vibe 可执行文件加入 PATH。",
       "cliPathPrecedence": "使用 uv tool 安装时，将 ~/.local/bin 放在系统 Python bin 目录之前。",
       "splitLaunchers": "运行 `{repairCommand}`，让所有启动器都指向 Avibe {version}。",
@@ -2174,7 +2186,7 @@
       "safety": "模型出于安全原因停止了这次回复。",
       "emptyResponse": "模型返回了空回复。请重试，或换一种说法。",
       "interrupted": "{backend} 的运行在完成前被中断。",
-      "contextExhausted": "本次对话已经太长，无法可靠地继续。请发送 /new 开始一个新会话。",
+      "contextExhausted": "这个对话太长了，没法可靠地接着聊。请新开一个对话（在聊天应用里发送 /new）。",
       "toolOutputTooLarge": "最新的工具输出即使截短也放不进当前模型的上下文。请只取其中一部分（用更窄的命令，或用 offset/limit 读取文件的一段），或换用上下文更大的模型。",
       "inputTooLarge": "这条消息放不进当前模型的上下文。请发送更短的消息，或换用上下文更大的模型。",
       "stepTooLarge": "最新的一步对当前模型的上下文窗口来说太大。请让它分成更小的步骤来做，或换用上下文更大的模型。",
@@ -2194,7 +2206,7 @@
       "outputLimit": "模型在生成可用的答案或工具调用前达到了输出上限。请让它分成更小的步骤，或换用输出上限更大的模型。",
       "internal": "{backend} 因内部错误而停止。可以重试；如果再次出现，服务日志里记录了原因。",
       "modelHubRoute": "Model Hub 没能为 {backend} 的这一步选定模型路由。可以重试；如果再次出现，服务日志里记录了原因。",
-      "historyUnreadable": "这个会话的历史记录无法加载，{backend} 无法继续它。请发送 /new 开始一个新会话。",
+      "historyUnreadable": "这个对话的历史记录加载不出来，{backend} 没法接着聊。请新开一个对话（在聊天应用里发送 /new）。",
       "generic": "{backend} 运行失败。"
     }
   },
@@ -2442,7 +2454,13 @@
     "topic": "{name}回到了 {time} 的存档点，这之后在这里聊的，它不记得了。"
   },
   "partnerTopic": {
+    "end": {
+      "title": "结束这个话题？",
+      "yes": "结束",
+      "no": "还要聊"
+    },
     "opened": "开了新话题",
+    "ended": "结束了话题",
     "notSent": "话题里有消息没有发出。",
     "startFailed": "没能启动，话题里有消息没有发出。"
   },

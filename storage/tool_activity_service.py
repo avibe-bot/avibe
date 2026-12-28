@@ -15,6 +15,7 @@ from sqlalchemy import bindparam, literal, select, text, union_all
 
 from core.bots import bot_handle_for_session_id
 from core.tool_activity import PROJECTION_KEY, capability, linked_step, object_value, project_response
+from storage import media_service
 from storage.agent_session_rows import is_bot_session_id
 from storage.agent_transcript import RESPONSE_TYPES
 from storage.db import try_read_index
@@ -109,7 +110,7 @@ def _media_urls(event: dict, media_by_token: Mapping[str, Any]) -> dict:
         token = event.get("_media_tokens", {}).get(image.get("path"))
         media = media_by_token.get(token) if isinstance(token, str) else None
         if (media is None or media["session_id"] != event["session_id"]
-                or media["scope_id"] != event.get("scope_id") or media["revoked_at"] is not None):
+                or media["scope_id"] != event.get("scope_id") or media_service.is_closed(media)):
             images.append(image)
             continue
         url = f"/api/media/{media['token']}"

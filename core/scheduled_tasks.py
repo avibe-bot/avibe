@@ -881,7 +881,7 @@ class ScheduledTaskService:
         if not stamped:
             raise RuntimeError(self._t("harness.command.workerNotRecorded"))
 
-    def _clear_command_worker(self, execution_id: str) -> None:
+    def _clear_command_worker(self, execution_id: str, *, foreign: bool = False) -> None:
         """Drop a fire's worker record, never failing the fire.
 
         Best-effort on purpose, and the opposite trade from the stamp: this runs when
@@ -892,7 +892,10 @@ class ScheduledTaskService:
         """
 
         try:
-            self.request_store.record_command_worker(execution_id, None)
+            if foreign:
+                self.request_store.forget_copied_command_worker(execution_id)
+            else:
+                self.request_store.record_command_worker(execution_id, None)
         except Exception:
             logger.debug(
                 "failed to clear command worker for %s", execution_id, exc_info=True
@@ -916,7 +919,7 @@ class ScheduledTaskService:
         it the same way.
 
         THE PASS COMMUNICATES BY WRITING, and that is why it returns nothing. Only a
-        proven death retires the record; every maybe keeps it, and ``recover_processing``
+        proven death or a live worker in another home retires the record; every maybe keeps it, and ``recover_processing``
         -- which runs next -- leaves any fire still carrying one ``running``. Clearing
         on a maybe throws away the ONLY durable handle on a backup or deployment that is
         still writing, and it is unrecoverable: that row is where the identity lives, so
@@ -978,7 +981,7 @@ class ScheduledTaskService:
             if outcome == "unconfirmed" and run_id and self._retain_unreaped_command_worker(run_id, payload):
                 continue
             if run_id:
-                self._clear_command_worker(run_id)
+                self._clear_command_worker(run_id, foreign=outcome == "foreign")
 
     def _retain_unreaped_command_worker(
         self,
@@ -2894,13 +2897,6 @@ class ScheduledTaskService:
             return
         if due and self._recovery.before_activation(due):
             return
-        if expected_run_at is not None and expected_job_id is not None:
-            scheduled = resolve_run_at(expected_run_at, expected_timezone)
-            if self._recovery.before_activation(scheduled) and not self._recovery.is_plan(self.store.get_task(task_id)):
-                # APS can submit a pre-install date inside its ordinary grace.
-                await self._handle_scheduler_event(JobExecutionEvent(
-                    EVENT_JOB_MISSED, expected_job_id, 'default', scheduled))
-                return
         with track_read_op("scheduler_tick"):
             task = await self._run_runtime_sync(self.store.refresh_task, task_id)
         if self._running is False:

@@ -1,0 +1,61 @@
+// The synthetic vault behind vault/two-passkeys: its 19 Protected entries, and an Agent's request for one.
+import type { VaultRequest, VaultSecret } from '@/context/ApiContext';
+
+import { DESIGN_NOW } from '../../shell/clock';
+import { accessRequest, grant, secret, vaultApi, vaultFixtures, vaultSecrets } from './fixtures';
+import { COMMAND, SECRET_NAME, SESSION_TITLE } from './two-passkeys-keys';
+
+const daysAgo = (days: number) => new Date(DESIGN_NOW - days * 86_400_000).toISOString();
+
+const PROTECTED = [
+  'STRIPE_LIVE_KEY', 'PAYPAL_LIVE_SECRET', 'APP_STORE_CONNECT_KEY', 'BACKUP_ENCRYPTION_KEY', 'BANK_EXPORT_LOGIN',
+  'CLOUDFLARE_ADMIN', 'DOMAIN_REGISTRAR', 'EMAIL_LOGIN', 'GOLD_IMAGE_SIGNING', 'HOME_ROUTER_ADMIN', 'INVOICE_PORTAL',
+  'KUBE_PROD_ADMIN', 'MONGO_PROD_URI', 'NAS_ADMIN', 'NOTARY_PASSWORD', 'PAYROLL_LOGIN', 'POSTGRES_PROD_URL',
+  'SSH_JUMP_HOST', 'TAX_PORTAL_LOGIN',
+];
+
+const secrets: VaultSecret[] = [
+  ...vaultSecrets.filter((s) => s.protection === 'standard'),
+  ...PROTECTED.map((name, index) => (
+    vaultSecrets.find((s) => s.name === name)
+    ?? secret(name, { protection: 'protected', use_count: index % 4, last_used_at: index % 4 ? daysAgo(index + 1) : null })
+  )),
+];
+
+/** An Agent asks to use a Protected secret: the approval the changed passkey interrupts. */
+const request: VaultRequest = {
+  ...accessRequest,
+  id: 'vrq_payouts',
+  secret_name: SECRET_NAME,
+  session: { id: 'ses_payouts', title: SESSION_TITLE, label: null, platform: 'avibe', scope_kind: 'project', is_workbench: true },
+  card: {
+    ...accessRequest.card,
+    secret_name: SECRET_NAME,
+    secret_names: [SECRET_NAME],
+    protected_secret_names: [SECRET_NAME],
+    protection: 'protected',
+    reason: '核对 10 月的打款和退款',
+    command: COMMAND,
+    egress: 'api.stripe.com',
+    source_selector: { env: [SECRET_NAME] },
+    grant_options: [{
+      grant_id: 'grt_payouts',
+      default_ttl_seconds: 300,
+      session_binding_default: true,
+      member_count: 1,
+      member_snapshot: [SECRET_NAME],
+      unlock_material: [{ name: SECRET_NAME, kind: 'static', envelope: { ciphertext: 'c2VhbGVk', nonce: 'bm9uY2U=', wrap_meta: '{}' } }],
+    }],
+  },
+};
+
+/** The vault with nothing waiting. */
+export const quiet = vaultFixtures(vaultApi({ secrets, grants: [], requests: [] }));
+/** The vault with that request waiting. */
+export const asked = vaultFixtures(vaultApi({ secrets, grants: [], requests: [request] }));
+/** The same request, answered: the Agent has its five minutes. */
+export const answered = vaultFixtures(vaultApi({
+  secrets,
+  grants: [grant('grt_payouts', { env: [SECRET_NAME] }, [SECRET_NAME], 4 * 60 + 52, { session_id: 'ses_payouts' })],
+  requests: [],
+}));

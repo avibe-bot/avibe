@@ -183,7 +183,8 @@ def set_line(conn: Connection, session_id: str, line: str | None, now: datetime)
 
 
 _SESSION_PREFIX = """SELECT s.id, s.status, s.agent_status, s.agent_backend backend, s.scope_id, substr(s.title,1,200) title, s.created_at,
- s.last_active_at, w.line who_line, w.set_at who_set_at, p.display_name project, p.id project_id
+ s.last_active_at, CASE WHEN json_valid(s.metadata_json) THEN json_extract(s.metadata_json,'$.opened_empty_by') END opened_empty_by,
+ w.line who_line, w.set_at who_set_at, p.display_name project, p.id project_id
  FROM agent_sessions s LEFT JOIN session_who_lines w ON w.session_id=s.id
  LEFT JOIN scopes p ON p.id=s.scope_id AND p.platform='avibe' AND p.scope_type='project'"""
 _SESSION = f"{_SESSION_PREFIX} WHERE s.id=?"
@@ -234,6 +235,14 @@ class Roster:
         self._task_owners: dict[str, list[str]] | None = None
         self._bodies: dict[str, dict] = {}
         self._hidden_bots = None
+        self._hidden_empty: set[str] | None = None
+
+    @staticmethod
+    def _viewer_empty_key() -> str:
+        from storage import empty_topic
+        from vibe.authorization import default_authorization_context
+
+        return empty_topic.creator_key(default_authorization_context())
 
     def hidden(self, sid):
         if is_partner_topic(sid):
@@ -241,6 +250,33 @@ class Roster:
             from vibe.authorization import default_authorization_context
 
             return not can_read_partner_history(self.conn, default_authorization_context(), sid)
+        # Hide untouched empty foreground sessions belonging to another principal in O(1) SQL
+        # via the bounded state_meta empty-candidate index (never N+1 per session).
+        loaded = self._sessions.get(sid)
+        if loaded is not None:
+            owner = loaded["opened_empty_by"]
+            if owner is not None and owner != self._viewer_empty_key():
+                return True
+        if self._hidden_empty is None:
+            viewer_key = self._viewer_empty_key()
+            hidden_ids: set[str] = set()
+            for row in self.query(
+                "SELECT key, value_json FROM state_meta "
+                "WHERE key >= 'empty_topic.candidates:' AND key < 'empty_topic.candidates;'"
+            ):
+                if row["key"] == f"empty_topic.candidates:{viewer_key}":
+                    continue
+                try:
+                    items = json.loads(row["value_json"] or "[]")
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict) and isinstance(item.get("id"), str):
+                            hidden_ids.add(item["id"])
+            self._hidden_empty = hidden_ids
+        if sid in self._hidden_empty:
+            return True
         # A retained Bot conversation is hidden, not an ordinary background lane.
         # Only Bot-namespace candidates outside the current catalog need this lookup.
         if not is_bot_session_id(sid) or sid in self.bots:
@@ -254,9 +290,14 @@ class Roster:
 
     def _prefetch_sessions(self, sids) -> None:
         wanted = [sid for sid in dict.fromkeys(sids) if sid and sid not in self._sessions and not self.hidden(sid)]
+        viewer_key = self._viewer_empty_key() if wanted else None
         for chunk in _chunks(wanted, _IN_BATCH_SIZE):
             for row in self.query(f"{_SESSION_PREFIX} WHERE s.id IN ({_placeholders(len(chunk))})", *chunk):
-                self._sessions[row["id"]] = row
+                owner = row["opened_empty_by"]
+                if owner is not None and owner != viewer_key:
+                    self._sessions[row["id"]] = None
+                else:
+                    self._sessions[row["id"]] = row
             for sid in chunk:
                 self._sessions.setdefault(sid, None)
 
@@ -797,7 +838,10 @@ class Roster:
         if self.hidden(sid):
             return None
         if sid not in self._sessions:
-            self._sessions[sid] = self.query(_SESSION, sid).first()
+            row = self.query(_SESSION, sid).first()
+            if row is not None and row["opened_empty_by"] is not None and row["opened_empty_by"] != self._viewer_empty_key():
+                row = None
+            self._sessions[sid] = row
         return self._sessions[sid]
 
     def ref(self, sid):
@@ -1133,13 +1177,20 @@ class Roster:
 
     def _activity_sets(self, cutoff: str):
         """``(activity, recent, live)``: lightweight ids only, never a history scan."""
+        from storage import empty_topic
+        from vibe.authorization import default_authorization_context
+
         # Rank only lightweight identities. A full Session (including its own
         # line and Project) is needed only for the caller or for a displayed row.
+        viewer_key = empty_topic.creator_key(default_authorization_context())
         activity = {
             r["id"]: r["last_active_at"]
             for r in self.query(
-                "SELECT id,last_active_at FROM agent_sessions WHERE status='active' AND visibility!='topic' AND last_active_at>=? "
-                "ORDER BY last_active_at DESC LIMIT ?",
+                "SELECT id,last_active_at FROM agent_sessions WHERE status='active' AND visibility!='topic' "
+                "AND (NOT json_valid(metadata_json) OR json_extract(metadata_json,'$.opened_empty_by') IS NULL "
+                "OR json_extract(metadata_json,'$.opened_empty_by')=?) "
+                "AND last_active_at>=? ORDER BY last_active_at DESC LIMIT ?",
+                viewer_key,
                 cutoff,
                 COUNT_WINDOW + 1,
             )
@@ -1272,16 +1323,23 @@ class Roster:
 
     def search(self, query: str, *, all_rows: bool = False) -> dict:
         """Search strictly the caller's visible projection across all Sessions active in the last 24h (or live)."""
+        from storage import empty_topic
+        from vibe.authorization import default_authorization_context
+
         words = [word.casefold() for word in query.split() if word]
         if not words:
             return self._snapshot(session_id=None, handle=None, address=None, query=None, all_rows=all_rows)
         cutoff = _stamp(self.now - timedelta(hours=24))
+        viewer_key = empty_topic.creator_key(default_authorization_context())
         activity = {
             r["id"]: r["last_active_at"] or r["created_at"]
             for r in self.query(
                 "SELECT id, last_active_at, created_at FROM agent_sessions "
-                "WHERE status='active' AND visibility!='topic' AND last_active_at>=? "
-                "ORDER BY last_active_at DESC",
+                "WHERE status='active' AND visibility!='topic' "
+                "AND (NOT json_valid(metadata_json) OR json_extract(metadata_json,'$.opened_empty_by') IS NULL "
+                "OR json_extract(metadata_json,'$.opened_empty_by')=?) "
+                "AND last_active_at>=? ORDER BY last_active_at DESC",
+                viewer_key,
                 cutoff,
             )
         }
@@ -1501,10 +1559,14 @@ class Roster:
         caller = self.session(self.caller) if self.caller else None
         if self.caller and caller:
             if caller["project_id"]:
+                viewer_key = self._viewer_empty_key()
                 for r in self.query(
                     "SELECT id,last_active_at FROM agent_sessions WHERE scope_id=? AND status='active' AND visibility!='topic' "
+                    "AND (NOT json_valid(metadata_json) OR json_extract(metadata_json,'$.opened_empty_by') IS NULL "
+                    "OR json_extract(metadata_json,'$.opened_empty_by')=?) "
                     "AND last_active_at>=? ORDER BY last_active_at DESC LIMIT ?",
                     caller["project_id"],
+                    viewer_key,
                     _stamp(self.now - timedelta(hours=1)),
                     ALL_LIMIT + len(self.bots) + 1,
                 ):
@@ -1572,6 +1634,13 @@ class Roster:
         winner_sids = [sid for group in ("yours", "live", "recent_6h", "recent") for sid in section_ids[group]]
         bot_sids = [b.session_id for b in self.bots.values()]
         self._prefetch_sessions([*winner_sids, *bot_sids])
+        # Leave out any row that is private to another principal or disappeared since ranking,
+        # never raising WhoNotFound while building another caller's roster.
+        section_ids = {
+            group: [sid for sid in sids if self._sessions.get(sid) is not None]
+            for group, sids in section_ids.items()
+        }
+        winner_sids = [sid for group in ("yours", "live", "recent_6h", "recent") for sid in section_ids[group]]
         self._prefetch_states(
             [sid for sid in [*winner_sids, *bot_sids] if not self.hidden(sid) and self._sessions.get(sid)],
             batch,

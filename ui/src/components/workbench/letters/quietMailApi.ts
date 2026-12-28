@@ -9,14 +9,12 @@ import {
   nonEmptyStr,
   nullableStr,
   parseItems,
-  parseLetterAttachments,
   parseLettersRefusal,
   parseUnavailableReason,
   postLettersJson,
   strOrEmpty,
   wholeNonNegInt,
   type CommonLettersRefusalCode,
-  type LetterAttachments,
   type LettersUnavailableReason,
   type SimpleRefusal,
 } from './lettersWire';
@@ -66,29 +64,6 @@ export interface QuietSnapshot {
   reason?: LettersUnavailableReason;
   count: number;
   senders: QuietSender[];
-}
-
-export interface QuietLetter {
-  id: string;
-  address: string;
-  name: string | null;
-  to: QuietPartnerRef;
-  at: string;
-  reason: QuietSenderReason;
-  /** True when the writer is a friend here. */
-  friend: boolean;
-  verified: boolean;
-  first: boolean;
-  subject: string;
-  text: string;
-  more: number;
-  /** Next older kept letter from the same sender (by `(date, id)`), or `null` at the last one. */
-  older: string | null;
-  /** Exact UTC ISO deletion timestamp (`due_at`), when provided by the server. */
-  gone_at: string | null;
-  gone_on: string;
-  /** `blockable` false: a block would also block somebody he knows, whose address this is but for its tag. */
-  outside?: OutsideFacts & LetterAttachments & { blockable?: boolean };
 }
 
 const QUIET_SIMPLE_REFUSAL_CODES = [
@@ -188,37 +163,6 @@ export function parseQuietSnapshot(raw: unknown): QuietSnapshot | null {
   };
 }
 
-export function parseQuietLetter(raw: unknown): QuietLetter | null {
-  if (!isRecord(raw)) return null;
-  if (raw.available === false) return null;
-  const id = nonEmptyStr(raw.id);
-  const address = nonEmptyStr(raw.address);
-  const to = parseQuietPartnerRef(raw.to);
-  const more = wholeNonNegInt(raw.more);
-  const goneOn = nonEmptyStr(raw.gone_on);
-  const reason = parseQuietReason(raw.reason);
-  if (!id || !address || !to || more === null || !goneOn || !reason) return null;
-  const outside = parseOutside(raw.outside);
-  return {
-    ...(outside ? { outside: { ...outside, ...parseLetterAttachments(raw), blockable: raw.blockable !== false } } : {}),
-    id,
-    address,
-    name: nullableStr(raw.name),
-    to,
-    at: strOrEmpty(raw.at),
-    reason,
-    friend: raw.friend === true,
-    verified: raw.verified === true,
-    first: raw.first === true,
-    subject: strOrEmpty(raw.subject),
-    text: strOrEmpty(raw.text),
-    more,
-    older: nullableStr(raw.older),
-    gone_at: nullableStr(raw.gone_at),
-    gone_on: goneOn,
-  };
-}
-
 export function parseQuietRefusal(status: number, body: unknown): QuietRefusal {
   return parseLettersRefusal<QuietRefusal>(status, body, QUIET_SIMPLE_SET);
 }
@@ -246,15 +190,9 @@ export function createQuietMailClient() {
   return {
     getQuiet: (signal?: AbortSignal) => getParsed('/api/mail/quiet', parseQuietSnapshot, signal),
     getStrangers: (signal?: AbortSignal) => getParsed('/api/mail/strangers', parseQuietSnapshot, signal),
-    getLetter: (id: string, signal?: AbortSignal, box: QuietBoxKind = 'quiet') =>
-      getParsed(
-        `/api/mail/${box === 'quiet' ? 'quiet/letter' : 'strangers/stranger'}?id=${encodeURIComponent(id)}`,
-        parseQuietLetter,
-        signal,
-      ),
-    /** `all`: every letter of the same sender that lies there for the same reason. */
-    handOver: async (id: string, all = false) => {
-      await postParsed('/api/mail/quiet/hand_over', { id, ...(all ? { all } : {}) }, (raw) => (isRecord(raw) ? true : null));
+    /** `thread`: what of this sender stands in the same thread. `all`: everything of his that lies there for the same reason. */
+    handOver: async (id: string, more?: 'thread' | 'all') => {
+      await postParsed('/api/mail/quiet/hand_over', { id, ...(more ? { [more]: true } : {}) }, (raw) => (isRecord(raw) ? true : null));
     },
   };
 }

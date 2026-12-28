@@ -1374,6 +1374,11 @@ def insert_delivery(
         "retired_at": None,
     }
     conn.execute(message_deliveries.insert().values(**values))
+    target_room = values.get("room_id") or values.get("session_id")
+    if target_room:
+        from storage import empty_topic
+
+        empty_topic.mark_non_empty(conn, str(target_room))
     return values
 
 

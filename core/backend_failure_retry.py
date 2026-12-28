@@ -64,6 +64,8 @@ def notice_retryable(notice: dict[str, Any] | None) -> bool:
         or not metadata.get("failure_id")
         or not metadata.get("turn_id")
         or metadata.get("detached")
+        # The message itself stands in the chat as not sent, and is sent again from there.
+        or metadata.get("input_unsent")
         # The Turn's running commands continue as Watches: a retry would run them twice.
         or metadata.get("watch_ids")
     )

@@ -35,6 +35,7 @@ capabilities:
       - tests/e2e/test_model_hub_migration_persisted.py
       - tests/e2e/test_model_hub_mock_upstream.py
       - tests/e2e/test_model_hub_routing.py
+      - tests/e2e/test_model_hub_refused_key.py
       - tests/e2e/test_model_hub_backend_settings.py
       - tests/e2e/test_model_hub_catalog_consumer.py
       - tests/e2e/test_codex_request_metadata.py
@@ -77,6 +78,13 @@ capabilities:
       - tests/test_model_hub_evidence_rules.py
       - tests/test_model_hub_admission.py
       - tests/test_model_hub_vibey_consumer.py
+      - tests/test_model_hub_needs_person_launch.py
+      - tests/test_codex_provider_change.py
+      - tests/test_codex_chat_stays_on_hub.py
+      - tests/test_model_hub_compacted_past.py
+      - tests/e2e/test_model_hub_foreign_history.py
+      - tests/test_model_hub_sign_in_cooling.py
+      - tests/test_model_hub_final_refusal.py
       - tests/test_model_hub_hosted_pinning.py
       - tests/test_model_hub_config.py
       - tests/test_model_hub_legacy_opencode_migration.py
@@ -118,6 +126,7 @@ capabilities:
       - tests/test_model_hub_hosted_executor.py
       - tests/test_model_hub_keenable.py
       - tests/test_model_hub_youcom.py
+      - tests/test_model_hub_searchapi.py
       - tests/test_model_hub_parallel.py
       - tests/test_model_hub_keyless_catalog.py
       - tests/test_model_hub_search_chain.py
@@ -284,3 +293,13 @@ capabilities:
       - tests/test_sqlite_settings_store.py
       - tests/test_message_context_helpers.py
       - tests/test_chat_discovery.py
+  - id: surface_v1
+    name: Local Surface enrollment and empty v1 transport
+    status: active
+    catalog: tests/scenarios/surface_v1/catalog.yaml
+    observations: tests/scenarios/surface_v1/observations.yaml
+    scenario_tests:
+      - tests/scenarios/surface_v1/test_surface_v1_scenarios.py
+    unit_or_contract_tests:
+      - tests/test_sqlite_state_migration.py
+      - tests/test_service_logging.py

@@ -42,7 +42,7 @@ from fastapi.responses import PlainTextResponse, Response, StreamingResponse
 from starlette.datastructures import Headers, MutableHeaders
 
 from config import paths
-from core import control_ipc
+from core import control_ipc, surface_v1
 from config.atomic_io import write_atomic
 from core.json_response import JSONResponse
 from core.delivery_target import normalize_message_kind
@@ -184,11 +184,13 @@ def _control_auth(instance_id: str, bearer_token: str):
 
     def middleware(app):
         async def authenticate(scope, receive, send):
-            if scope["type"] != "http":
+            websocket = scope["type"] == "websocket"
+            surface_route = scope.get("path", "").startswith(surface_v1.IPC_PREFIX + "/")
+            if scope["type"] != "http" and not (websocket and surface_route):
                 return await app(scope, receive, send)
             values = Headers(scope=scope).getlist("authorization")
             earlier = scope.get("state", {}).get("avibe_earlier_caller")
-            if not values and earlier is not None and earlier():
+            if not surface_route and not values and earlier is not None and earlier():
                 return await app(scope, receive, send)
             scheme, separator, credential = (values[0] if len(values) == 1 else "").partition(" ")
             if not (
@@ -197,14 +199,18 @@ def _control_auth(instance_id: str, bearer_token: str):
                 and credential.isascii()
                 and hmac.compare_digest(credential, bearer_token)
             ):
-                refused.note(scope, "a wrong token" if values else "no token")
+                if websocket:
+                    await send({"type": "websocket.close", "code": 1008})
+                    return
+                if not surface_route:
+                    refused.note(scope, "a wrong token" if values else "no token")
                 refusal = JSONResponse(
                     status_code=401, content={"detail": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"}
                 )
                 return await refusal(scope, receive, send)
 
             async def stamped(message):
-                if message["type"] == "http.response.start":
+                if message["type"] in {"http.response.start", "websocket.accept"}:
                     MutableHeaders(scope=message)[control_ipc.CONTROL_IPC_INSTANCE_HEADER] = instance_id
                 await send(message)
 
@@ -2289,11 +2295,45 @@ def create_app(
     async def _archive_session(request: Request) -> Any:
         body = await _safe_json(request)
         session_id = body.get("session_id") if isinstance(body, dict) else None
-        if (not isinstance(body, dict) or set(body) != {"session_id"} or
+        if (not isinstance(body, dict) or not set(body) <= {"session_id", "authorization_context"} or
+                "session_id" not in body or
                 not isinstance(session_id, str) or not session_id or session_id != session_id.strip()):
             return JSONResponse(status_code=400, content={"ok": False, "error": "invalid_session_id"})
+        auth_ctx = None
+        raw_auth = body.get("authorization_context")
+        if raw_auth is not None:
+            if not isinstance(raw_auth, dict):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "invalid_session_id"})
+            from vibe.authorization import AuthorizationContext
+
+            group_ids = raw_auth.get("group_ids")
+            auth_ctx = AuthorizationContext(
+                instance_role=raw_auth.get("instance_role") if isinstance(raw_auth.get("instance_role"), str) else None,
+                subject=raw_auth.get("subject") if isinstance(raw_auth.get("subject"), str) else None,
+                email=raw_auth.get("email") if isinstance(raw_auth.get("email"), str) else None,
+                instance_id=raw_auth.get("instance_id") if isinstance(raw_auth.get("instance_id"), str) else None,
+                instance_access_source=(
+                    raw_auth.get("instance_access_source")
+                    if isinstance(raw_auth.get("instance_access_source"), str)
+                    else None
+                ),
+                organization_id=(
+                    raw_auth.get("organization_id") if isinstance(raw_auth.get("organization_id"), str) else None
+                ),
+                organization_member_id=(
+                    raw_auth.get("organization_member_id")
+                    if isinstance(raw_auth.get("organization_member_id"), str)
+                    else None
+                ),
+                organization_role=(
+                    raw_auth.get("organization_role") if isinstance(raw_auth.get("organization_role"), str) else None
+                ),
+                group_ids=frozenset(g for g in group_ids if isinstance(g, str)) if isinstance(group_ids, list) else frozenset(),
+                is_remote=bool(raw_auth.get("is_remote")),
+                instance_kind=raw_auth.get("instance_kind") if isinstance(raw_auth.get("instance_kind"), str) else None,
+            )
         try:
-            session = await controller.archive_session(session_id)
+            session = await controller.archive_session(session_id, authorization_context=auth_ctx)
         except LookupError:
             return JSONResponse(status_code=404, content={"ok": False, "error": "session_not_found"})
         except PermissionError as exc:
@@ -2639,6 +2679,9 @@ def create_app(
 
     # Last registered is outermost, including the browser channel's AccountOutput.
     if instance_id is not None and bearer_token is not None:
+        from core.handlers.surfaces import register_ipc_routes
+
+        register_ipc_routes(app)
         app.add_middleware(_control_auth(instance_id, bearer_token))
     return app
 
@@ -2711,6 +2754,9 @@ async def serve(
             loop="asyncio",
             http=_unix_http_protocol() if isinstance(host, control_ipc.PosixUnixSocketHost) else "auto",
             lifespan="off",
+            ws_max_size=surface_v1.MAX_FRAME_BYTES,
+            ws_max_queue=1,
+            ws_per_message_deflate=False,
         )
         server = _create_controller_loop_server(config)
         server.listening = getattr(controller, "_internal_server_listening", None)

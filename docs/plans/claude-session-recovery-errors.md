@@ -52,20 +52,19 @@ by the orchestrator and are outside this implementation lane.
 
 - The authentication classifier recognizes contextual HTTP/CLI status forms
   while retaining backend-specific authentication messages.
-- Claude's typed missing-session failure bypasses OAuth recovery. Its localized
-  notification includes the existing `MessageOutput` Turn provenance so the
-  failed-notice Retry action can resolve the original input.
-- Before native write, Claude records `failure.reason=native_session_not_found`
-  and `failure.requires_explicit_retry=true` in the shared dispatch evidence.
-  The existing terminal owner copies this evidence to the `not_written` start
-  receipt in each affected Delivery's history. No schema or lifecycle is added.
-- Automatic start claims respect that receipt until the existing failed-notice
-  Retry action or explicit Send Now authorizes a new attempt. Input snapshots
-  remain unchanged. Other startup failures and unknown acceptance keep their
-  existing policy; a repeated missing-session failure requires another explicit
-  retry.
-- MESSAGE-DELIVERY-029 covers Claude's consuming error path, durable input
-  retention, periodic/restart recovery, and both explicit retry paths.
+- Claude's typed missing-session failure bypasses OAuth recovery and is told by
+  the shared `emit_backend_failure`, once on every surface.
+- Since #6809 the input is not held: Claude Code answers the same every time, and
+  a held input blocks every later one. Before native write the adapter records
+  `failure.reason=native_session_not_found` with `retire_input` and `unsent`. A
+  message written in the Workbench then stands in the chat as not sent and can be
+  sent again; nothing replays it. Antigravity and OpenCode do the same.
+- Claude Code deletes a transcript that was not used for 30 days. The chat is told
+  that its history is gone only if a completed look through every project folder
+  finds no transcript. A transcript that is there, or a look that fails or takes
+  more than 3 seconds, is told as "can't open this chat right now".
+- MESSAGE-DELIVERY-029 covers the three programs' failure roads, the page's queue,
+  periodic and restart recovery, and a letter's one answer to its sender.
 
 ## Operational recovery
 

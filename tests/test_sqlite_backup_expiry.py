@@ -298,7 +298,7 @@ def test_symlink_backup_root_is_not_traversed(tmp_path):
     assert (actual_root / backup.name).exists()
 
 
-@pytest.mark.parametrize("publication_evidence", [None, "browser-publication.json", "browser-channel-key.json"])
+@pytest.mark.parametrize("publication_evidence", [None, "browser-publication.json", "browser-publication-v2.json", "browser-channel-key.json"])
 def test_restore_revokes_all_prior_expiry_and_preserves_displaced_writes(restore_state_dir, publication_evidence):
     from storage import browser_publication
 

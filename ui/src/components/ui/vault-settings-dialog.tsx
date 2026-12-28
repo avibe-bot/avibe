@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { useApi, type VaultPasskeyStatus, type VaultSettings } from '@/context/ApiContext';
+import {
+  useApi,
+  type VaultPasskeyKeySummary,
+  type VaultPasskeyStatus,
+  type VaultSettings,
+} from '@/context/ApiContext';
 import { isDesktopShell } from '@/lib/desktopShell';
 import { useLatestRef } from '@/lib/useLatestRef';
 import { applyPasskeyChangedState, useProtectedVault } from '@/lib/useProtectedVault';
@@ -16,11 +21,18 @@ import {
   reconcilePasskeyChangeCommit,
   runPasskeyChangeStep1,
   runPasskeyChangeStep2,
+  runTwoPasskeysSingleWindowFlow,
   shouldRefreshPasskeyAfterChangeError,
+  type PendingPasskeyReconcile,
   type StagedPasskeyChange,
+  type TwoPasskeysSingleWindowOutcome,
+  type VaultSettingsInitialFlowOutcome,
 } from '@/lib/vaultPasskeyChange';
+import type { PasskeyRotateUiContext, PasskeyRotateUiKeyInfo } from '@/lib/vaultPasskeyChangeWire';
+import { setCachedProtectedPasskeyKeys } from '@/lib/vaultPasskeys';
 import { passkeyResetFailureMessage, shouldRefreshPasskeyAfterResetError } from '@/lib/vaultPasskeyReset';
 import { isValidVaultSessionPolicyShape, setVaultSandboxPolicy } from '@/lib/vaultSandboxPolicy';
+import { isTwoPasskeysManagementEnabled } from '@/lib/vaultTwoPasskeysGate';
 import { Dialog, DialogContent } from './dialog';
 import {
   VaultPasskeyChangeConfirmingView,
@@ -47,10 +59,6 @@ function unlockWindowChoice(seconds: number | undefined): VaultUnlockWindowChoic
   return '600';
 }
 
-// A response's `policy` must be a complete, well-formed policy before we confirm it into the
-// sandbox mirror. An `ok:true` payload that omits/malforms `policy` (skewed deploy, partial
-// failure) must be treated as a load/save failure — never confirmed — so it can't bypass the
-// fail-closed handshake path (a policy object with missing fields would normalize to relaxed).
 function hasValidPolicy(res: { policy?: unknown } | null | undefined): boolean {
   return isValidVaultSessionPolicyShape(res?.policy);
 }
@@ -58,39 +66,70 @@ function hasValidPolicy(res: { policy?: unknown } | null | undefined): boolean {
 const RESET_DONE_FALLBACK: VaultPasskeyStatus = {
   configured: false,
   protected_count: 0,
+  key_count: 0,
+  keys: [],
   can_reset: false,
   reset_blocked_reason: null,
   can_change: false,
   change_blocked_reason: 'no_protected_items',
+  can_add: false,
+  add_blocked_reason: 'no_protected_items',
   staged_change_state: null,
   is_owner: true,
   legacy: false,
 };
 
+function findNewKeyIdByIds(
+  beforeKeyIds: readonly string[],
+  afterKeys: readonly VaultPasskeyKeySummary[] | undefined,
+): string | null {
+  if (!afterKeys || afterKeys.length === 0) return null;
+  const priorIds = new Set(beforeKeyIds);
+  const added = afterKeys.find((key) => !priorIds.has(key.id));
+  return added?.id ?? afterKeys[afterKeys.length - 1]?.id ?? null;
+}
+
+function toUiKeyInfo(key: VaultPasskeyKeySummary): PasskeyRotateUiKeyInfo {
+  return {
+    providerId: key.is_legacy ? undefined : key.provider_id,
+    createdAt: key.created_at,
+  };
+}
+
 /**
- * Vault session settings (protocol v2 §8; ui/design: vault/passkey/settings-none,
- * vault/passkey/settings-protected, vault/passkey/settings-empty, vault/passkey/settings-legacy,
- * vault/passkey/settings-member, vault/passkey/reset-done, vault/passkey/change-*): the unlock-window
- * length, the Strict-approvals toggle, and the Vault's passkey status, 1-for-1 change, and reset
- * flows, persisted daemon-side via `GET/PATCH /api/vault/settings`, `POST /api/vault/passkey/reset`,
- * and `POST /api/vault/passkey/change/*`. Saving also refreshes the parent's policy mirror so the
- * next sandbox handshake/unlock runs under the new values (the sandbox is the enforcer; this mirror
- * is display + unlock-hint only).
+ * Vault session settings (protocol v2 §8; ui/design: vault/passkey/*, vault/two-passkeys/settings-*):
+ *
+ * - Stage 1 (`isTwoPasskeysManagementEnabled() === false`): preserves the legacy 1-for-1 passkey
+ *   change dialog (`change-intro` -> `change-verify` -> `change-confirming`) with truthful legacy copy.
+ * - Stage 2 (`isTwoPasskeysManagementEnabled() === true`): `[添加第二把]` and `[更换]` open the
+ *   single top-level `sandbox.avibe.bot` security window directly (carrying Steps 1 -> 2 -> reload
+ *   -> 3 and halfway revoke in 4 clicks total, zero redundant Avibe dialogs; only `change-confirming`
+ *   remains for uncertain network outcomes).
  */
-export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open: boolean) => void }> = ({
+export const VaultSettingsDialog: React.FC<{
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  initialFlowOutcome?: VaultSettingsInitialFlowOutcome | null;
+  onPasskeyStatusChange?: (passkey: VaultPasskeyStatus | null) => void;
+}> = ({
   open,
   onOpenChange,
+  initialFlowOutcome,
+  onPasskeyStatusChange,
 }) => {
   const { t } = useTranslation();
   const api = useApi();
   const vault = useProtectedVault();
   useVaultPasskeyHandoff();
+  const twoPasskeysEnabled = isTwoPasskeysManagementEnabled();
+
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [changing, setChanging] = useState(false);
   const [reconciling, setReconciling] = useState(false);
   const [confirmUncertain, setConfirmUncertain] = useState(false);
+  const [confirmMode, setConfirmMode] = useState<'add' | 'replace'>('replace');
   const [error, setError] = useState<string | null>(null);
   const [resetError, setResetError] = useState<string | null>(null);
   const [changeError, setChangeError] = useState<string | null>(null);
@@ -99,16 +138,18 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
   const [passkey, setPasskey] = useState<VaultPasskeyStatus | null>(null);
   const [view, setView] = useState<DialogView>('settings');
   const [rowNote, setRowNote] = useState<VaultPasskeyRowNote>(null);
+  const [highlightedKeyId, setHighlightedKeyId] = useState<string | null>(null);
   const [stagedChange, setStagedChange] = useState<StagedPasskeyChange | null>(null);
-  // Serialize autosaves: only one PATCH in flight at a time. The controls are `disabled` while
-  // saving, but this synchronous ref also blocks the sub-frame race (two changes fired before the
-  // disable renders), so responses never interleave — a stale failure can't leave an optimistic
-  // value displayed, and a slow response can't overwrite a newer one.
+  const [pendingReconcile, setPendingReconcile] = useState<PendingPasskeyReconcile | null>(null);
+
   const saveInFlightRef = useRef(false);
-  // Tracks a staged rotation sitting idle in `change-verify` so dismissing/closing the dialog
-  // fires a single scoped `/cancel` without waiting 5 minutes for TTL expiry.
   const verifyStagedIdRef = useRef<string | null>(null);
+  const pendingHighlightBeforeIdsRef = useRef<string[] | null>(null);
+  const pendingReconcileBeforeIdsRef = useRef<string[] | null>(null);
+  const lastConsumedOutcomeIdRef = useRef<number | null>(null);
   const openRef = useLatestRef(open);
+  const initialFlowOutcomeRef = useLatestRef(initialFlowOutcome);
+  const onPasskeyStatusChangeRef = useLatestRef(onPasskeyStatusChange);
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -117,13 +158,22 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
     };
   }, []);
 
+  const updatePasskeyState = useCallback(
+    (next: VaultPasskeyStatus | null) => {
+      setPasskey(next);
+      setCachedProtectedPasskeyKeys(next?.keys);
+      onPasskeyStatusChangeRef.current?.(next);
+    },
+    [onPasskeyStatusChangeRef],
+  );
+
   const cancelStagedRotation = useCallback(
     async (rotationId: string | null | undefined): Promise<boolean> => {
       if (!rotationId) return false;
       try {
         const res = await api.cancelVaultPasskeyChange({ rotation_id: rotationId });
         if (res?.ok) {
-          if (openRef.current && res.passkey) setPasskey(res.passkey);
+          if (openRef.current && res.passkey) updatePasskeyState(res.passkey);
           return true;
         }
         return false;
@@ -131,24 +181,28 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
         return false;
       }
     },
-    [api, openRef],
+    [api, openRef, updatePasskeyState],
   );
 
   const applyLoadedSettings = useCallback(
     (res: Awaited<ReturnType<typeof api.getVaultSettings>>, { silent }: { silent: boolean }) => {
       if (res?.ok && hasValidPolicy(res)) {
-        // Derive the controls from the validated `policy`, not the unvalidated `settings` — a
-        // skewed deploy could return a valid policy with a missing/malformed `settings` block,
-        // and reading `settings` would default the controls to relaxed values.
         setUnlockWindow(unlockWindowChoice(res.policy.windowSeconds));
         setStrict(res.policy.strictApprovals);
         setVaultSandboxPolicy(res.policy);
-        setPasskey(res.passkey ?? null);
-      } else if (!silent) {
+        if (pendingHighlightBeforeIdsRef.current && res.passkey?.keys) {
+          setHighlightedKeyId(findNewKeyIdByIds(pendingHighlightBeforeIdsRef.current, res.passkey.keys));
+          pendingHighlightBeforeIdsRef.current = null;
+        }
+        updatePasskeyState(res.passkey ?? null);
+        return res.passkey ?? null;
+      }
+      if (!silent) {
         setError(res?.message || t('vaults.settings.loadFailed'));
       }
+      return null;
     },
-    [t],
+    [t, updatePasskeyState],
   );
 
   const refreshSettingsSilently = useCallback(async () => {
@@ -156,32 +210,137 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
       const res = await api.getVaultSettings();
       if (openRef.current) applyLoadedSettings(res, { silent: true });
     } catch {
-      // Keep the inline error visible; silent refresh is best-effort.
+      // Keep inline error visible; silent refresh is best-effort.
     }
   }, [api, applyLoadedSettings, openRef]);
+
+  /**
+   * Shared finish handler for Stage-2 single-window flows (add, replace, halfway revoke),
+   * used identically whether the flow started inside Settings or from the VaultsPage top notice.
+   */
+  const applyTwoPasskeysOutcome = useCallback(
+    (
+      outcome: TwoPasskeysSingleWindowOutcome,
+      opts: {
+        mode: 'add' | 'replace';
+        beforeKeyIds: readonly string[];
+        skipOpenCheck?: boolean;
+        skipRefresh?: boolean;
+      },
+    ) => {
+      if (outcome.ok) {
+        // Always adopt & broadcast the committed root across all tabs even if Settings closed while in flight.
+        applyPasskeyChangedState(outcome.wrapMeta);
+        if (!opts.skipOpenCheck && !openRef.current) return;
+        setPendingReconcile(null);
+        setConfirmUncertain(false);
+        if (outcome.passkey) {
+          pendingHighlightBeforeIdsRef.current = null;
+          setHighlightedKeyId(
+            outcome.action === 'revoked' ? null : findNewKeyIdByIds(opts.beforeKeyIds, outcome.passkey.keys),
+          );
+          updatePasskeyState(outcome.passkey);
+        } else {
+          pendingHighlightBeforeIdsRef.current = outcome.action === 'revoked' ? null : [...opts.beforeKeyIds];
+          if (!opts.skipRefresh) void refreshSettingsSilently();
+        }
+        setRowNote(outcome.action === 'added' ? 'added' : outcome.action === 'revoked' ? 'revoked' : 'changed');
+        setView('settings');
+        return;
+      }
+      if (!opts.skipOpenCheck && !openRef.current) return;
+      if (outcome.reason === 'browser_fallback') return;
+      if (outcome.reason === 'commit_uncertain' && outcome.reconcile) {
+        pendingReconcileBeforeIdsRef.current = [...opts.beforeKeyIds];
+        setConfirmMode(opts.mode);
+        setPendingReconcile(outcome.reconcile);
+        setConfirmUncertain(true);
+        setView('change-confirming');
+        return;
+      }
+      if (outcome.reason === 'commit_uncertain_unchanged') {
+        if (outcome.passkey) updatePasskeyState(outcome.passkey);
+        else if (!opts.skipRefresh) void refreshSettingsSilently();
+        setRowNote(
+          opts.mode === 'add'
+            ? (outcome.stage === 'after-create' ? 'add-interrupted-created' : 'add-interrupted')
+            : (outcome.stage === 'after-create' ? 'interrupted-created' : 'interrupted'),
+        );
+        setView('settings');
+        return;
+      }
+      // The sandbox window already showed the time-over card for `passkey_rotate_expired`, so
+      // Settings treats it like a cancel: silent before a key was created, and shows the
+      // "留着不碍事，先别去删" note when a passkey had already been created.
+      if (outcome.reason === 'cancelled' || outcome.code === 'passkey_rotate_expired') {
+        setRowNote(
+          opts.mode === 'add'
+            ? (outcome.stage === 'after-create' ? 'add-interrupted-created' : 'add-interrupted')
+            : (outcome.stage === 'after-create' ? 'interrupted-created' : 'interrupted'),
+        );
+        setView('settings');
+        if (!opts.skipRefresh) void refreshSettingsSilently();
+        return;
+      }
+      if (outcome.stage === 'after-create') {
+        setRowNote(opts.mode === 'add' ? 'add-interrupted-created' : 'interrupted-created');
+      }
+      setError(passkeyChangeFailureMessage(t, outcome));
+      setView('settings');
+      if (!opts.skipRefresh && (shouldRefreshPasskeyAfterChangeError(outcome.code) || outcome.stage === 'after-create')) {
+        void refreshSettingsSilently();
+      }
+    },
+    [openRef, refreshSettingsSilently, t, updatePasskeyState],
+  );
+  const applyTwoPasskeysOutcomeRef = useLatestRef(applyTwoPasskeysOutcome);
 
   useEffect(() => {
     if (!open) {
       const pendingVerifyId = verifyStagedIdRef.current;
       verifyStagedIdRef.current = null;
       if (pendingVerifyId) void cancelStagedRotation(pendingVerifyId);
+      pendingHighlightBeforeIdsRef.current = null;
+      pendingReconcileBeforeIdsRef.current = null;
       setView('settings');
       setRowNote(null);
+      setHighlightedKeyId(null);
       setResetError(null);
       setChangeError(null);
       setConfirmUncertain(false);
+      setConfirmMode('replace');
       setStagedChange(null);
+      setPendingReconcile(null);
       return;
     }
     let alive = true;
+    pendingHighlightBeforeIdsRef.current = null;
+    pendingReconcileBeforeIdsRef.current = null;
     setLoading(true);
     setError(null);
     setResetError(null);
     setChangeError(null);
     setConfirmUncertain(false);
+    setConfirmMode('replace');
     setView('settings');
     setRowNote(null);
+    setHighlightedKeyId(null);
     setStagedChange(null);
+    setPendingReconcile(null);
+
+    // Apply any handoff outcome from the VaultsPage top notice AFTER the open resets above so they
+    // never wipe the badge, post-create guidance, or uncertain-confirm view.
+    const handoff = initialFlowOutcomeRef.current;
+    if (handoff && lastConsumedOutcomeIdRef.current !== handoff.id) {
+      lastConsumedOutcomeIdRef.current = handoff.id;
+      applyTwoPasskeysOutcomeRef.current(handoff.outcome, {
+        mode: handoff.mode,
+        beforeKeyIds: handoff.beforeKeyIds,
+        skipOpenCheck: true,
+        skipRefresh: true,
+      });
+    }
+
     api
       .getVaultSettings()
       .then((res) => {
@@ -199,10 +358,6 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
     };
   }, [open, api, applyLoadedSettings, cancelStagedRotation]);
 
-  // Auto-save on change — a settings dialog with immediate controls reads best without a Save button.
-  // The control is updated optimistically for instant feedback, so `revert` restores the prior value
-  // if the daemon rejects the change (otherwise the control would show a value that wasn't saved).
-  // The daemon returns the normalized settings + policy, so mirror both back on success.
   const save = useCallback(
     async (patch: Partial<VaultSettings>, revert: () => void): Promise<boolean> => {
       saveInFlightRef.current = true;
@@ -218,7 +373,7 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
         setUnlockWindow(unlockWindowChoice(res.settings?.unlock_window_seconds));
         setStrict(Boolean(res.settings?.strict_approvals));
         setVaultSandboxPolicy(res.policy);
-        if (res.passkey !== undefined) setPasskey(res.passkey);
+        if (res.passkey !== undefined) updatePasskeyState(res.passkey);
         return true;
       } catch (err: unknown) {
         setError(err instanceof Error ? err.message : String(err));
@@ -229,19 +384,14 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
         saveInFlightRef.current = false;
       }
     },
-    [api, t],
+    [api, t, updatePasskeyState],
   );
 
   const onUnlockWindowChange = (next: VaultUnlockWindowChoice) => {
-    // Ignore a change that races an in-flight save (controls are also `disabled` while saving); the
-    // controlled value stays put, so nothing optimistic is left unsaved.
     if (saveInFlightRef.current) return;
     const prev = unlockWindow;
     setUnlockWindow(next);
     void save({ unlock_window_seconds: Number(next) }, () => setUnlockWindow(prev)).then((ok) => {
-      // Shortening the window is a tightening (the vault locks sooner) — force the same cross-tab
-      // re-handshake as enabling Strict so it applies on every unlock path immediately, not just on
-      // the next explicit unlock. Lengthening is a relaxation and safely waits for the next unlock.
       if (ok && Number(next) < Number(prev)) vault.lockAndResetForPolicyChange();
     });
   };
@@ -252,11 +402,6 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
     setStrict(next);
     void save({ strict_approvals: next }, () => setStrict(prev)).then((ok) => {
       if (!(ok && next && !prev)) return;
-      // Enabling Strict must bite immediately, in every tab — not only on the next explicit unlock.
-      // The sandbox pins its enforced policy at handshake and its internal auto-unlock reuses that
-      // pin, so `lockAndResetForPolicyChange` broadcasts a reset that makes every tab drop its
-      // sandbox client and re-handshake under the new Strict policy (a plain lock would leave
-      // siblings re-unlocking stale). Disabling is a relaxation and safely waits for the next unlock.
       vault.lockAndResetForPolicyChange();
     });
   };
@@ -274,8 +419,9 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
         if (shouldRefreshPasskeyAfterResetError(res?.code)) void refreshSettingsSilently();
         return;
       }
-      setPasskey(res.passkey ?? RESET_DONE_FALLBACK);
+      updatePasskeyState(res.passkey ?? RESET_DONE_FALLBACK);
       setRowNote('reset');
+      setHighlightedKeyId(null);
       setView('settings');
     } catch (err: unknown) {
       if (!openRef.current) return;
@@ -292,7 +438,67 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
   const nonDesktopEntryIssue =
     rawEntryIssue === 'address' || rawEntryIssue === 'browser' ? rawEntryIssue : null;
 
+  const ownerKeys = passkey?.is_owner && Array.isArray(passkey.keys) ? passkey.keys : [];
+
+  /**
+   * Stage-2 direct single-window launcher (ui/design: vault/two-passkeys/* & vault/two-passkeys-window/*):
+   * clicking `[添加第二把]` or `[更换]` opens the security window AT ONCE with zero intermediate
+   * Avibe dialogs, carrying Steps 1 -> 2 -> reload -> 3 and halfway revoke in 4 clicks total.
+   */
+  const runDirectTwoPasskeysFlow = async (mode: 'add' | 'replace', targetFactorId?: string) => {
+    if (changing) return;
+    if (needsBrowserForChange) {
+      openVaultsInBrowser({ kind: mode === 'add' ? 'passkey-add' : 'passkey-change' });
+      return;
+    }
+    const beforeKeyIds = (passkey?.keys ?? []).map((key) => key.id);
+    let uiContext: PasskeyRotateUiContext | undefined;
+    if (mode === 'add') {
+      const firstKey = ownerKeys[0];
+      if (firstKey) uiContext = { firstKey: toUiKeyInfo(firstKey) };
+    } else {
+      const targetKey = targetFactorId
+        ? ownerKeys.find((key) => key.id === targetFactorId)
+        : ownerKeys[0];
+      const otherKey = targetKey ? ownerKeys.find((key) => key.id !== targetKey.id) ?? null : null;
+      if (targetKey) {
+        uiContext = {
+          targetKey: toUiKeyInfo(targetKey),
+          otherKey: otherKey ? toUiKeyInfo(otherKey) : null,
+        };
+      }
+    }
+
+    setChanging(true);
+    setError(null);
+    setChangeError(null);
+    try {
+      const outcome = await runTwoPasskeysSingleWindowFlow(
+        { api },
+        {
+          mode,
+          ...(targetFactorId ? { targetFactorId } : {}),
+          ...(uiContext ? { uiContext } : {}),
+          onConfirming: () => {
+            if (openRef.current) {
+              setConfirmMode(mode);
+              setConfirmUncertain(false);
+              setView('change-confirming');
+            }
+          },
+        },
+      );
+      applyTwoPasskeysOutcome(outcome, { mode, beforeKeyIds });
+    } finally {
+      if (mountedRef.current) setChanging(false);
+    }
+  };
+
   const onClickStartChange = () => {
+    if (twoPasskeysEnabled) {
+      void runDirectTwoPasskeysFlow('replace', ownerKeys[0]?.id);
+      return;
+    }
     if (needsBrowserForChange) {
       openVaultsInBrowser({ kind: 'passkey-change' });
       return;
@@ -302,6 +508,19 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
     setView('change-intro');
   };
 
+  const onClickStartChangeKey = (factorId: string) => {
+    if (twoPasskeysEnabled) {
+      void runDirectTwoPasskeysFlow('replace', factorId);
+      return;
+    }
+    onClickStartChange();
+  };
+
+  const onClickStartAdd = () => {
+    void runDirectTwoPasskeysFlow('add');
+  };
+
+  // ---- Stage 1 legacy 1-for-1 passkey change handlers ----
   const onStartPasskeyChangeStep1 = async () => {
     if (changing) return;
     if (needsBrowserForChange) {
@@ -312,14 +531,12 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
     setChangeError(null);
     setError(null);
     try {
-      // Do NOT await anything before runPasskeyChangeStep1: it synchronously opens the
-      // top-level sandbox authorization window inside this click's user activation.
       const outcome = await runPasskeyChangeStep1({ api });
       if (!openRef.current) {
-        if (outcome.ok) void cancelStagedRotation(outcome.staged.rotationId);
+        if (outcome.ok && 'staged' in outcome) void cancelStagedRotation(outcome.staged.rotationId);
         return;
       }
-      if (outcome.ok) {
+      if (outcome.ok && 'staged' in outcome) {
         verifyStagedIdRef.current = outcome.staged.rotationId;
         setStagedChange(outcome.staged);
         setConfirmUncertain(false);
@@ -327,25 +544,27 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
         setView('change-verify');
         return;
       }
-      if (outcome.reason === 'browser_fallback') {
-        setChangeError(null);
-        return;
+      if (!outcome.ok) {
+        if (outcome.reason === 'browser_fallback') {
+          setChangeError(null);
+          return;
+        }
+        if (outcome.reason === 'cancelled') {
+          setRowNote(outcome.stage === 'after-create' ? 'interrupted-created' : 'interrupted');
+          setView('settings');
+          void refreshSettingsSilently();
+          return;
+        }
+        if (outcome.stage === 'after-create') {
+          setRowNote('interrupted-created');
+          setError(passkeyChangeFailureMessage(t, outcome));
+          setView('settings');
+          void refreshSettingsSilently();
+          return;
+        }
+        setChangeError(passkeyChangeFailureMessage(t, outcome));
+        if (shouldRefreshPasskeyAfterChangeError(outcome.code)) void refreshSettingsSilently();
       }
-      if (outcome.reason === 'cancelled') {
-        setRowNote(outcome.stage === 'after-create' ? 'interrupted-created' : 'interrupted');
-        setView('settings');
-        void refreshSettingsSilently();
-        return;
-      }
-      if (outcome.stage === 'after-create') {
-        setRowNote('interrupted-created');
-        setError(passkeyChangeFailureMessage(t, outcome));
-        setView('settings');
-        void refreshSettingsSilently();
-        return;
-      }
-      setChangeError(passkeyChangeFailureMessage(t, outcome));
-      if (shouldRefreshPasskeyAfterChangeError(outcome.code)) void refreshSettingsSilently();
     } finally {
       if (mountedRef.current) setChanging(false);
     }
@@ -362,7 +581,8 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
       setStagedChange(null);
       setConfirmUncertain(false);
       setChangeError(null);
-      // Only advise removing the unused replacement passkey when `/cancel` confirmed the slot is gone.
+      // Only mention the unused passkey created in Step 1 (with the keep-it / don't-delete warning)
+      // once `/cancel` confirms the server slot is gone; never mention it while the slot may still commit.
       setRowNote(fenced ? 'interrupted-created' : 'interrupted');
       setView('settings');
     } finally {
@@ -382,8 +602,6 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
     setChangeError(null);
     setError(null);
     try {
-      // Do NOT await anything before runPasskeyChangeStep2: it synchronously opens a fresh
-      // top-level sandbox authorization window inside this click's user activation.
       const outcome = await runPasskeyChangeStep2(
         { api },
         active,
@@ -397,33 +615,29 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
         },
       );
       if (outcome.ok) {
-        // Always sync local + sibling tabs even if the dialog closed while /commit was in flight.
         applyPasskeyChangedState(outcome.wrapMeta);
         if (!openRef.current) return;
         setStagedChange(null);
         setConfirmUncertain(false);
         setChangeError(null);
-        if (outcome.passkey) setPasskey(outcome.passkey);
+        if (outcome.passkey) updatePasskeyState(outcome.passkey);
         else void refreshSettingsSilently();
         setRowNote('changed');
         setView('settings');
         return;
       }
       if (outcome.reason === 'commit_uncertain') {
-        // Indeterminate: keep `stagedChange` in state and stay in Confirming with neutral warning
-        // (keep both passkeys) + Check again. NEVER navigate to Settings with delete advice.
         if (!openRef.current) return;
         setConfirmUncertain(true);
         setView('change-confirming');
         return;
       }
       if (outcome.reason === 'commit_uncertain_unchanged') {
-        // Fenced reconciliation already called /cancel and confirmed oldWrapMeta is still active.
         if (!openRef.current) return;
         setStagedChange(null);
         setConfirmUncertain(false);
         setChangeError(null);
-        if (outcome.passkey) setPasskey(outcome.passkey);
+        if (outcome.passkey) updatePasskeyState(outcome.passkey);
         else void refreshSettingsSilently();
         setRowNote('interrupted-created');
         setView('settings');
@@ -439,9 +653,6 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
         setChangeError(passkeyChangeFailureMessage(t, outcome));
         return;
       }
-      // Terminal non-uncertain Step 2 failure (Tap 3 cancelled, proof mismatch, authz_invalid,
-      // expired, etc.): clear the server staged slot immediately with scoped rotation_id so
-      // Standard->Protected conversion and Passkey Reset are not blocked for 5 minutes.
       const fenced = await cancelStagedRotation(active.rotationId);
       if (!openRef.current) return;
       setStagedChange(null);
@@ -459,8 +670,17 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
   };
 
   const onRetryConfirmPasskeyChange = async () => {
-    if (reconciling || !stagedChange) return;
-    const active = stagedChange;
+    const active: PendingPasskeyReconcile | null = pendingReconcile ?? (stagedChange
+      ? {
+          kind: 'commit',
+          rotationId: stagedChange.rotationId,
+          oldWrapMeta: stagedChange.oldWrapMeta,
+          stagedNewWrapMeta: stagedChange.stagedNewWrapMeta,
+          mode: stagedChange.mode,
+        }
+      : null);
+    if (reconciling || !active) return;
+    const beforeKeyIds = pendingReconcileBeforeIdsRef.current ?? (passkey?.keys ?? []).map((key) => key.id);
     setReconciling(true);
     try {
       const reconciled = await reconcilePasskeyChangeCommit({
@@ -472,23 +692,40 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
       if (reconciled.ok) {
         applyPasskeyChangedState(reconciled.wrapMeta);
         if (!openRef.current) return;
+        pendingReconcileBeforeIdsRef.current = null;
         setStagedChange(null);
+        setPendingReconcile(null);
         setConfirmUncertain(false);
         setChangeError(null);
-        if (reconciled.passkey) setPasskey(reconciled.passkey);
-        else void refreshSettingsSilently();
-        setRowNote('changed');
+        if (reconciled.passkey) {
+          setHighlightedKeyId(
+            active.kind === 'revoke' ? null : findNewKeyIdByIds(beforeKeyIds, reconciled.passkey.keys),
+          );
+          updatePasskeyState(reconciled.passkey);
+        } else {
+          pendingHighlightBeforeIdsRef.current = active.kind === 'revoke' ? null : [...beforeKeyIds];
+          void refreshSettingsSilently();
+        }
+        setRowNote(active.kind === 'revoke' ? 'revoked' : active.mode === 'add' ? 'added' : 'changed');
         setView('settings');
         return;
       }
       if (reconciled.outcome === 'unchanged') {
         if (!openRef.current) return;
+        pendingReconcileBeforeIdsRef.current = null;
         setStagedChange(null);
+        setPendingReconcile(null);
         setConfirmUncertain(false);
         setChangeError(null);
-        if (reconciled.passkey) setPasskey(reconciled.passkey);
+        if (reconciled.passkey) updatePasskeyState(reconciled.passkey);
         else void refreshSettingsSilently();
-        setRowNote('interrupted-created');
+        setRowNote(
+          active.kind === 'revoke'
+            ? 'interrupted'
+            : active.mode === 'add'
+              ? 'add-interrupted-created'
+              : 'interrupted-created',
+        );
         setView('settings');
         return;
       }
@@ -510,9 +747,6 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
     onOpenChange(nextOpen);
   };
 
-  // Never derive unused-passkey deletion advice (`interrupted-created`) from an un-fenced server
-  // `staged_change_state`: another tab may still be completing Step 2, or an uncertain commit may
-  // still be resolving. Only local fenced exits set `interrupted-created`.
   const effectiveRowNote: VaultPasskeyRowNote =
     rowNote ?? (passkey?.staged_change_state ? 'interrupted' : null);
 
@@ -561,6 +795,7 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
           />
         ) : view === 'change-confirming' ? (
           <VaultPasskeyChangeConfirmingView
+            mode={confirmMode}
             uncertain={confirmUncertain}
             checking={reconciling}
             onClose={() => handleDialogOpenChange(false)}
@@ -574,10 +809,17 @@ export const VaultSettingsDialog: React.FC<{ open: boolean; onOpenChange: (open:
             strict={strict}
             passkey={passkey}
             rowNote={effectiveRowNote}
+            highlightedKeyId={highlightedKeyId}
             error={error}
+            twoPasskeysEnabled={twoPasskeysEnabled}
+            needsBrowserForAdd={needsBrowserForChange}
+            entryIssue={nonDesktopEntryIssue}
+            actionBusy={changing}
             onUnlockWindowChange={onUnlockWindowChange}
             onStrictChange={onStrictChange}
             onStartChange={onClickStartChange}
+            onStartChangeKey={onClickStartChangeKey}
+            onStartAdd={onClickStartAdd}
             onStartReset={() => {
               setResetError(null);
               setView('reset-confirm');

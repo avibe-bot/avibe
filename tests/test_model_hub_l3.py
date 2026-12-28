@@ -3018,6 +3018,7 @@ def test_runtime_no_candidate_projects_live_exact_hop_blockers(
                 "shared-model",
                 process_scope="/repo",
                 turn_id="turn_runtime_blocked",
+                in_topic=True,  # Elsewhere the program starts and the gateway refuses, as below.
             )
         )
 
@@ -3218,7 +3219,7 @@ def test_gateway_no_candidate_projects_live_exact_hop_blockers(
                     json={"model": "removed-model", "input": "ping", "stream": False},
                     headers={"Authorization": f"Bearer {token}"},
                 )
-                assert response.status == 409
+                assert response.status == 400
                 await response.read()
         finally:
             await gateway.close()
@@ -3443,7 +3444,7 @@ def test_gateway_cooldown_uses_one_cancellable_recovery_window(
                             await response.read()
                             assert response.status == {
                                 "recover": 200, "fail": 400 if backend == "codex" else 424,
-                                "config_change": 409, "extend_recover": 200,
+                                "config_change": 400 if backend == "codex" else 424, "extend_recover": 200,
                             }[ending]
                             if ending == "fail":
                                 assert await response.json() == {
@@ -11768,7 +11769,7 @@ def test_gateway_meters_nothing_for_a_turn_that_never_reached_the_model(
 
         result = await gateway._handle_request(request)
 
-        assert result.status == 409
+        assert result.status == 400
         summary = service.usage_summary(days=30)
         assert summary["sources"] == []
         assert summary["totals"]["requests"] == 0

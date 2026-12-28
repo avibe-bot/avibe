@@ -364,10 +364,38 @@ def resolve_opencode_allowed_providers(
     opencode_models: Optional[dict] = None,
 ) -> List[str]:
     """Return provider IDs to include when listing models."""
-    providers = _extract_provider_ids_from_config(opencode_default_config)
-    if providers:
-        return providers
-    return []
+    if not isinstance(opencode_default_config, dict):
+        return []
+
+    providers: List[str] = []
+    enabled_providers = opencode_default_config.get("enabled_providers")
+    if isinstance(enabled_providers, list):
+        for entry in enabled_providers:
+            if isinstance(entry, str):
+                _append_unique(providers, entry)
+
+    provider_value = opencode_default_config.get("provider")
+    if isinstance(provider_value, str):
+        _append_unique(providers, provider_value)
+
+    config_providers = opencode_default_config.get("providers")
+    if isinstance(config_providers, list):
+        for entry in config_providers:
+            if isinstance(entry, str):
+                _append_unique(providers, entry)
+                continue
+            if isinstance(entry, dict):
+                value = entry.get("id") or entry.get("provider") or entry.get("name")
+                if isinstance(value, str):
+                    _append_unique(providers, value)
+
+    disabled_providers = opencode_default_config.get("disabled_providers")
+    if providers and isinstance(disabled_providers, list):
+        disabled = {entry.strip() for entry in disabled_providers if isinstance(entry, str) and entry.strip()}
+        if disabled:
+            providers = [pid for pid in providers if pid not in disabled]
+
+    return providers
 
 
 def _model_sort_key(model_item: Tuple[str, Any]) -> Tuple[int, int, str]:

@@ -1,4 +1,4 @@
-import { forwardRef, useCallback, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { forwardRef, useCallback, useContext, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
@@ -9,10 +9,12 @@ import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover';
 import type { WorkbenchProject } from '@/context/ApiContext';
+import { ApiContext } from '@/context/apiContextInstance';
 import { useBots } from '@/context/BotsContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { useUnsavedChangesActionGuard } from '@/context/useUnsavedChangesActionGuard';
 import { botsInFixedOrder, type Bot } from '@/lib/bots';
+import { startPendingTopicCreate } from '@/lib/pendingTopicCreate';
 import { canCreateLocalProject } from '@/lib/sessionInfo';
 import { carrySoftKeyboard } from '@/lib/softKeyboard';
 import { useCommitOwnTopicAction, useHoldTopicList } from '@/lib/topicList/heldOrder';
@@ -57,6 +59,7 @@ export const NewTopicPicker = forwardRef<NewTopicPickerHandle, NewTopicPickerPro
   ref,
 ) {
   const { t } = useTranslation();
+  const api = useContext(ApiContext);
   const navigate = useNavigate();
   const { capabilities } = useInstanceAuthorization();
   const { bots, loaded, canManage, mainBotUnavailable, displayName } = useBots();
@@ -94,13 +97,22 @@ export const NewTopicPicker = forwardRef<NewTopicPickerHandle, NewTopicPickerPro
       if (!authorization) return;
       leavingRef.current = true;
       // The sheet lets go of focus first, then the keyboard is up within the tap itself: iOS
-      // raises it at no other time, and the page's own input is not there yet.
+      // raises it at no other time, and the chat page's own input is not there yet.
       flushSync(() => setOpen(null));
       carrySoftKeyboard();
       onLeave?.();
-      authorization.runNavigation(() => navigate(newTopicPath({ partner, projectId: project?.id ?? null })));
+      const target = api
+        ? `/chat/${encodeURIComponent(startPendingTopicCreate({
+            api,
+            partner,
+            projectId: project?.id ?? null,
+            fallbackError: t('newSession.createFailed'),
+            partnerGoneError: t('topics.new.partnerGone'),
+          }).id)}`
+        : newTopicPath({ partner, projectId: project?.id ?? null });
+      authorization.runNavigation(() => navigate(target));
     },
-    [authorizeRouteAction, navigate, onLeave, setOpen],
+    [api, authorizeRouteAction, navigate, onLeave, setOpen, t],
   );
 
   useImperativeHandle(
@@ -113,8 +125,8 @@ export const NewTopicPicker = forwardRef<NewTopicPickerHandle, NewTopicPickerPro
         }
         leavingRef.current = false;
         anchorRef.current = next.anchor ?? null;
-        // The page behind the faces is there by the time one is tapped.
-        void import('./NewTopicPage').catch(() => undefined);
+        // Preload the ordinary ChatPage ahead of the tap.
+        void import('../ChatPage').catch(() => undefined);
         const offersProject = canNewProject && next.project === null;
         if (offersProject) void LazyNewProjectDialog.preload().catch(() => undefined);
         if (partners.length === 0 && !partnersUnknown && !offersProject) enter(null, next.project);

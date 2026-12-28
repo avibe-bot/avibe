@@ -141,6 +141,20 @@ class ModelHubTurnResolution:
         )
 
     @property
+    def needs_person(self) -> bool:
+        """Every hop is a Hub Source in a saved state that only the person clears.
+
+        Stricter than ``interrupted``: one hop that is ready, untried or cooling, or a program's own sign-in, and
+        the route may serve again without anybody.
+        """
+
+        return bool(self.inspected_hops) and all(
+            hop.source is not None and hop.source.supply_channel == "hub" and hop.model_id is not None
+            and hop.source.state_for(hop.model_id).status in {"needs_action", "error"}
+            for hop in self.inspected_hops
+        )
+
+    @property
     def structural_blocker_reason(self) -> str | None:
         if self.route_reason == "route_unconfigured":
             return self.route_reason

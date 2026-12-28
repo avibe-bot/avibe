@@ -1329,6 +1329,10 @@ def test_protected_vault_establishment_is_atomic_under_concurrency(vault):
         return "FROM VAULT_SECRETS" in normalized and "WHERE VAULT_SECRETS.PROTECTION =" in normalized
 
     def synchronize_before_guard(_conn, _cursor, statement, parameters, _context, _executemany):
+        # These connection settings must precede even the lock-row write. They
+        # read no application data and cannot establish a stale Vault snapshot.
+        if statement in ("PRAGMA secure_delete", "PRAGMA secure_delete = ON"):
+            return
         if is_init_lock(statement, parameters):
             first_lock = not getattr(thread_state, "init_lock_seen", False)
             thread_state.init_lock_seen = True
@@ -1770,6 +1774,8 @@ def test_webauthn_user_handle_decoder_rejects_long_input_before_base64_decode(mo
 def test_webauthn_selected_factor_accepts_legacy_new_null_and_missing_user_handles(vault):
     with vault.begin() as conn:
         first, first_factor = _establish_protected_secret(conn, "HANDLE_ALIASES")
+        # Released factors lack their own handle and accept both historical aliases.
+        conn.execute(vault_auth_factors.update().values(user_handle=None))
 
     with vault.connect() as conn:
         stored = conn.execute(

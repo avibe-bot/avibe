@@ -12,7 +12,7 @@ from core.mail import MailStore
 from core.mail_peer import PeerMailStore
 from storage.db import get_cached_sqlite_engine
 from storage.importer import ensure_sqlite_state
-from storage.models import mail_decisions, mail_friend_work, mail_friends, mail_known, mail_letters, mail_outbox, state_meta
+from storage.models import mail_decisions, mail_friend_work, mail_friends, mail_known, mail_letters, mail_outbox, mail_sending, state_meta
 from storage.workbench_sessions_service import ensure_bot_session
 from tests.test_mail import _history, _read_letters, _unread
 from tests.test_binding_reset import paired_reset_base as paired_reset_base, pairing_host as pairing_host
@@ -112,7 +112,7 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
         # Owner block, another pairing, deadline and failure note all use the same unseen set.
         assert mail_failures.count(conn, "main") == 6
         for table in [*PRIVATE, mail_friends]:
-            assert conn.execute(select(table)).first(), table.name
+            assert table is mail_sending or conn.execute(select(table)).first(), table.name
     slot = mail_key_path()
     slot.write_bytes(b"synthetic")
     with engine.begin() as conn:
@@ -123,6 +123,9 @@ def test_reset_retires_mail_key_and_decisions_together_but_keeps_local_history(p
         assert row.receipt and row.request
         conn.execute(state_meta.insert().values(key="mail.exchange", value_json='{"withdraw":true}', updated_at="t"))
         conn.execute(state_meta.insert().values(key="letters.outside_word", value_json='"open"', updated_at="t"))
+        conn.execute(state_meta.insert().values(key="letters.sending_word", value_json='{"ask_until":null,"after":3}', updated_at="t"))
+        conn.execute(mail_sending.insert().values(row_id=stored.row_id, letter_id="ordinary", **asdict(BINDING), pairing_epoch="epoch", name="desk", label="home", display="", refs_json="[]",
+                                                  files_json="[]", digest="", state="ready", tries=0, due_at="t", until="t"))
         # A quiet letter is local history, but its pairing reference is not.
         then = mail._now()
         conn.execute(mail_letters.update().filter_by(id=stored.row_id).values(quiet="blocked"))

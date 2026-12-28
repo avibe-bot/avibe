@@ -3613,7 +3613,8 @@ class SessionTurnManager:
                         and identity["_device_binding"] == remote_access.device_binding(config) and not revoked
                         and remote_access.session_identity_is_current(identity, now=now)):
                     return "remote_chat_access_forbidden"
-                if answer.state == "revoked" or not record or record["authorization_state"] != "current" or record["id"] != answer.payload["authorization_ref"]:
+                if not (answer.current and record and record["id"] == answer.payload["authorization_ref"]
+                        and (record["authorization_state"] == "current" or record == answer.admitted_stale_record)):
                     lost = record and record["authorization_state"] == "revoked" and (answer.state == "revoked" or record["id"] == answer.payload["authorization_ref"])
                     return _RemoteDenial("remote_chat_access_forbidden", "sender_access_lost") if lost else "remote_chat_access_forbidden"
                 resolved = context_from_session_payload(answer.payload)
@@ -4095,6 +4096,17 @@ class SessionTurnManager:
             has_attachments=bool(specs),
         )
 
+    def _answered_todos(self, deliveries) -> tuple[str, ...]:
+        """What stands above an input in which the user answers to-dos of the partner. Only a look, and no fault keeps his words back."""
+        from core import todos
+
+        try:
+            with self._sqlite_engine().connect() as conn:
+                return todos.answers(conn, [str(row['id']) for row in deliveries])
+        except Exception:
+            logger.warning('Could not say which to-do an input answers', exc_info=True)
+            return ()
+
     @staticmethod
     def _plan_lines(conn, session_id, deliveries) -> tuple[str, ...]:
         """What stands before an input: once what of the last slip was not kept, and a plan it answers. Only a look."""
@@ -4196,7 +4208,8 @@ class SessionTurnManager:
         context.platform_specific.pop('input_mentions', None)
         context.platform_specific.pop('ticked_lines', None)
         if first.get('source') == 'user' and first.get('platform') == 'avibe':
-            context.platform_specific['ticked_lines'] = (first.get('metadata') or {}).get(message_reactions.TICKED)
+            context.platform_specific['ticked_lines'] = [*((first.get('metadata') or {}).get(message_reactions.TICKED) or ()),
+                                                         *self._answered_todos(deliveries)]
         whole, inside = ((first.get('content') or {}).get(key) for key in (message_quotes.KEY, message_quotes.PASSAGES))
         if first.get('source') == 'user' and first.get('platform') == 'avibe' and (whole or inside):
             with self._sqlite_engine().connect() as conn:
@@ -9522,7 +9535,7 @@ class SessionTurnManager:
                                 conn,
                                 str(initial["id"]),
                                 user_canceled=retire_unwritten and attempt_outcome == "canceled",
-                                unsent=unsent or topic_exhausted,
+                                unsent=unsent or topic_exhausted or receipt.get("unsent") is True,
                                 expected_version=int(initial["version"]),
                                 expected_states=("claimed",),
                                 outcome=attempt_outcome if retire_unwritten else "not_written",

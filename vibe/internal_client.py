@@ -856,10 +856,30 @@ async def dispatch_async(
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
 
 
-async def archive_session(session_id: str, *, socket_path: Optional[Path] = None) -> dict[str, Any]:
+async def archive_session(
+    session_id: str,
+    *,
+    authorization_context: Any = None,
+    socket_path: Optional[Path] = None,
+) -> dict[str, Any]:
     """Await accepted archive completion, without a transport reporting deadline."""
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
+    payload: dict[str, Any] = {"session_id": session_id}
+    if authorization_context is not None:
+        payload["authorization_context"] = {
+            "instance_role": getattr(authorization_context, "instance_role", None),
+            "subject": getattr(authorization_context, "subject", None),
+            "email": getattr(authorization_context, "email", None),
+            "instance_id": getattr(authorization_context, "instance_id", None),
+            "instance_access_source": getattr(authorization_context, "instance_access_source", None),
+            "organization_id": getattr(authorization_context, "organization_id", None),
+            "organization_member_id": getattr(authorization_context, "organization_member_id", None),
+            "organization_role": getattr(authorization_context, "organization_role", None),
+            "group_ids": sorted(getattr(authorization_context, "group_ids", ()) or ()),
+            "is_remote": bool(getattr(authorization_context, "is_remote", False)),
+            "instance_kind": getattr(authorization_context, "instance_kind", None),
+        }
     try:
         async with httpx.AsyncClient(
             transport=transport,
@@ -867,7 +887,7 @@ async def archive_session(session_id: str, *, socket_path: Optional[Path] = None
             headers=endpoint.headers,
             timeout=httpx.Timeout(None, connect=5.0),
         ) as client:
-            resp = await client.post("/internal/sessions/archive", json={"session_id": session_id})
+            resp = await client.post("/internal/sessions/archive", json=payload)
             _validate_response(resp, endpoint)
     except _SOCKET_CONNECT_ERRORS as exc:
         raise InternalServerUnavailable(str(exc)) from exc
@@ -1910,3 +1930,50 @@ def _browser_channel_response(response, endpoint):
         # The owner closed between the authenticated headers and body.
         raise MobileError("authorization_unavailable", 503)
     return response.json()
+
+
+async def surface_request(path: str, data: dict[str, Any]) -> tuple[int, dict]:
+    """Submit a Surface operation through authenticated local Controller IPC."""
+    from core import surface_v1 as wire
+
+    endpoint = await _resolve_endpoint_async(None)
+    if endpoint.descriptor is None:
+        raise InternalServerUnavailable("Surface control endpoint unavailable")
+    try:
+        async with httpx.AsyncClient(
+            transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,
+            timeout=httpx.Timeout(15, connect=3), trust_env=False,
+        ) as client:
+            response = await client.post(wire.IPC_PREFIX + path, json=data)
+            _validate_response(response, endpoint)
+            payload = response.json()
+            if (response.status_code == 404 and payload == {"detail": "Not Found"}) or not isinstance(payload, dict):
+                raise InternalServerUnavailable("Surface control endpoint unavailable")
+            return response.status_code, payload
+    except (httpx.TransportError, ValueError) as exc:
+        raise InternalServerUnavailable("Surface control endpoint unavailable") from exc
+
+
+@asynccontextmanager
+async def surface_socket(credential: str):
+    """Use the current owner-private control endpoint and its generation proof."""
+    from websockets.asyncio.client import connect, unix_connect
+
+    from core import surface_v1 as wire
+
+    endpoint = await _resolve_endpoint_async(None)
+    if endpoint.descriptor is None:
+        raise InternalServerUnavailable("Surface control endpoint unavailable")
+    uri = endpoint.base_url.replace("http://", "ws://", 1) + wire.IPC_CONVERSATIONS
+    options = {"additional_headers": {**endpoint.headers, wire.IPC_SURFACE_AUTH: "Bearer " + credential},
+               "max_size": wire.MAX_FRAME_BYTES, "max_queue": 1, "compression": None, "proxy": None,
+               "open_timeout": 3, "close_timeout": 2, "ping_interval": None}
+    if endpoint.socket_path is not None:
+        connection = unix_connect(path=str(endpoint.socket_path), uri=uri, **options)
+    else:
+        connection = connect(uri, **options)
+    async with connection as websocket:
+        instance_headers = websocket.response.headers.get_all(control_ipc.CONTROL_IPC_INSTANCE_HEADER)
+        if len(instance_headers) != 1 or not control_ipc.response_instance_matches(endpoint.descriptor, instance_headers[0]):
+            raise InternalServerUnavailable("Surface control response came from a stale instance")
+        yield websocket
