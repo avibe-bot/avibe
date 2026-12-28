@@ -10110,6 +10110,7 @@
       "turnOffBodyFrom": "{{from}}{{locked}}{{kept}}",
       "turnOffBodyPlain": "{{locked}}{{kept}}",
       "turnOffAction": "关闭远程访问",
+      "turnOffOwnStay": "通讯录里你的其他 Avibe（{{avibes}}）会留着，照样和这里的伙伴通信。有不是你的，就在它的名片上点「不是我的」。",
       "healthOffTitle": "关闭健康？",
       "healthOffBody": "同步会停止，已同步的健康数据会保留。要再同步，在 iPhone 上重新连接健康。",
       "healthOffAction": "关闭健康",

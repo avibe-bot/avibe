@@ -147,6 +147,8 @@ export type DevicesPageViewProps = DevicesPageActions & {
   deviceStorage?: DeviceStorageState;
   /** Clear control authorized by the instance (`device_clear_action` of `GET /api/devices`). */
   deviceClearAction?: DeviceClearAction | null;
+  /** His other Avibes in 「我的实例」, named in one text: they came in while remote access was on, and stay when it goes off. */
+  ownAvibes?: string;
   /** The device whose detail is open. */
   detail?: string;
   /** A way out was pressed and something would be lost: the confirmation. */
@@ -704,7 +706,7 @@ function liveConnectionFromRoute(route: ThisDeviceRoute, measured?: DirectMeasur
 
 export function DevicesPageView({
   reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, devices, list, activity = [], activityRead, moreActivity, viewer = 'owner', operate = false, optimize, viewerAccount, bulk = null, unlinkedHealth = [],
-  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, detail, confirm, busy, view = 'page', add, proposal, ...actions
+  healthHistory, unrecognizedChange, unbind, rebindOffered = true, problem, proxyAccess, deviceChannelWait, deviceChannelRestart = false, deviceStorage, deviceClearAction, ownAvibes, detail, confirm, busy, view = 'page', add, proposal, ...actions
 }: DevicesPageViewProps) {
   const { t, i18n } = useTranslation();
   // The notice about an address changed elsewhere sends the owner to binding again (and then
@@ -791,7 +793,9 @@ export function DevicesPageView({
   // The domain is the owner's: only they are told it is kept for them.
   const kept = t(owner ? 'devices.confirm.turnOffKept' : 'devices.confirm.turnOffKeptMember');
   // Who is turning it off is said only when this device is known, and by its name.
-  const turnOffBody = selfName
+  const turnOffBody = self?.kind === 'host'
+    ? kept // At the computer itself nothing is locked out.
+    : selfName
     ? t('devices.confirm.turnOffBodyFrom', { from: t('devices.confirm.turnOffFrom', { device: selfName }), locked: lockedText, kept })
     : t('devices.confirm.turnOffBodyPlain', { locked: lockedText, kept });
   const unlinkedOpen = typeof confirm === 'object' ? unlinkedHealth.find((each) => each.id === confirm.unlinkedHealth) : undefined;
@@ -1040,7 +1044,9 @@ export function DevicesPageView({
         <Confirm title={t('devices.confirm.storageClearTitle')} body={t('devices.confirm.storageClearBody')} action={t('devices.confirm.storageClearAction')} {...confirmProps} />
       )}
       {activeConfirm === 'turn-off' && (
-        <Confirm title={t('devices.confirm.turnOffTitle')} body={turnOffBody} action={t('devices.confirm.turnOffAction')} {...confirmProps} />
+        <Confirm title={t('devices.confirm.turnOffTitle')} body={turnOffBody} action={t('devices.confirm.turnOffAction')} {...confirmProps}>
+          {ownAvibes ? <p className="text-sm leading-relaxed text-muted">{t('devices.confirm.turnOffOwnStay', { avibes: ownAvibes })}</p> : null}
+        </Confirm>
       )}
       {activeConfirm === 'this-computer-only' && (
         <Confirm title={t('devices.networkOpen.confirmTitle')} body={t('devices.networkOpen.confirmBody')} action={t('devices.networkOpen.action')} {...confirmProps} />

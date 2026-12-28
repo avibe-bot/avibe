@@ -18,6 +18,7 @@ import { awayOnClaim, readClaimMarker, writeClaimMarker } from './claimFlow';
 import { DevicesPage } from './DevicesPage';
 import { DevicesPageView } from './DevicesPageView';
 import { functionControl, lockedOutCount } from './rules';
+import { defaultFriendsClient } from '../workbench/letters/friendsApi';
 import { said } from './testText';
 import type { Device, Reach } from './types';
 import { activityFromWire, devicesFromWire, type DevicesSnapshot } from './wire';
@@ -50,12 +51,12 @@ function Where() {
   return <div data-testid="where">{`${location.pathname}${location.search}`}</div>;
 }
 
-function mount(path = '/settings/remote-access', who: 'owner' | 'member' | 'guest' = 'owner', away?: boolean) {
+function mount(path = '/settings/remote-access', who: 'owner' | 'member' | 'guest' = 'owner', away?: boolean, letters?: boolean) {
   const owner = who === 'owner';
   // A Member may operate the instance (`can_manage_instance`) without being its owner.
   const capabilities = { ...DENIED_INSTANCE_CAPABILITIES, can_manage_instance: who !== 'guest', is_instance_owner: owner };
   return render(
-    <InstanceAuthorizationContext.Provider value={{ remote: away ?? !owner, instanceKind: 'personal', instanceRole: owner ? 'owner' : 'member', capabilities }}>
+    <InstanceAuthorizationContext.Provider value={{ remote: away ?? !owner, instanceKind: 'personal', instanceRole: owner ? 'owner' : 'member', capabilities, letters }}>
       <MemoryRouter initialEntries={[path]}>
         <Routes>
           <Route path="/settings/remote-access" element={<><DevicesPage /><Where /></>} />
@@ -739,6 +740,35 @@ describe('DevicesPage · devices', () => {
     expect(screen.queryByText(said('这正是关闭成功时的样子'))).toBeNull();
     expect(screen.getByRole('switch', { name: '远程访问' }).getAttribute('aria-checked')).toBe('true');
     expect(screen.getAllByText('Cloudflare 隧道').length).toBeGreaterThan(0);
+  });
+
+  it('says before it goes off that his other Avibes stay in 通讯录, at the computer itself too', async () => {
+    const avibe = (name: string) => ({ id: name, avibe: name, since: '', last: null, state: 'friend' as const, key_changed: null, friend: false, names: [] });
+    const friends = vi.spyOn(defaultFriendsClient, 'getFriends').mockResolvedValue({
+      available: true, cannot_check: false, friends: [], requests: [], proposals: [], sent: [], blocked: [], own: [avibe('studio'), avibe('attic')],
+    });
+    const stop = vi.spyOn(devicesApi, 'stop').mockResolvedValue(undefined as never);
+    vi.spyOn(devicesApi, 'status').mockResolvedValue(paired as never);
+    mount('/settings/remote-access', 'owner', false, true);
+    await waitFor(() => expect(friends).toHaveBeenCalled());
+    fireEvent.click(await screen.findByRole('switch', { name: '远程访问' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog.textContent).toContain('通讯录里你的其他 Avibe（studio和attic）会留着');
+    expect(dialog.textContent).toContain('域名会为你保留。');
+    expect(dialog.textContent).not.toContain('打不开');
+    expect(stop).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole('button', { name: '关闭远程访问' }));
+    await waitFor(() => expect(stop).toHaveBeenCalledOnce());
+  });
+
+  it('reads no friends where letters are not on, and asks nothing at the computer itself', async () => {
+    const friends = vi.spyOn(defaultFriendsClient, 'getFriends');
+    const stop = vi.spyOn(devicesApi, 'stop').mockResolvedValue(undefined as never);
+    vi.spyOn(devicesApi, 'status').mockResolvedValue(paired as never);
+    mount('/settings/remote-access', 'owner', false);
+    fireEvent.click(await screen.findByRole('switch', { name: '远程访问' }));
+    await waitFor(() => expect(stop).toHaveBeenCalledOnce());
+    expect(friends).not.toHaveBeenCalled();
   });
 
   it('does not call a device list it could not read empty', async () => {

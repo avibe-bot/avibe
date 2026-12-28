@@ -10110,6 +10110,7 @@
       "turnOffBodyFrom": "{{from}} {{locked}} {{kept}}",
       "turnOffBodyPlain": "{{locked}} {{kept}}",
       "turnOffAction": "Turn off remote access",
+      "turnOffOwnStay": "Your other Avibes in Contacts ({{avibes}}) stay and can still write to Bots here. If one is not yours, choose “Not mine” on its card.",
       "healthOffTitle": "Turn off Health?",
       "healthOffBody": "Sync stops; Health data already synced stays. To sync again, connect Health on the iPhone.",
       "healthOffAction": "Turn off Health",

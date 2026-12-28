@@ -21,6 +21,7 @@ import { useLatestRef } from '@/lib/useLatestRef';
 import { isAuthorizationRefusal } from '@/lib/apiClient/authRefusal';
 import { copyTextToClipboard } from '@/lib/utils';
 import { useNativeDirectPathState } from '../remoteAccess/useNativeDirectPath';
+import { useFriends } from '../workbench/letters/useFriends';
 import { DevicesApiError, LostAnswer, devicesApi as api } from './api';
 import { awayOnClaim, returnRefusal } from './claimFlow';
 import { DevicesPageView, type DevicesPageViewProps } from './DevicesPageView';
@@ -134,6 +135,9 @@ export function DevicesPage() {
   const go = useCallback((to: string, replace = false) => navigate(to, { state: location.state, replace }), [location.state, navigate]);
 
   const language = i18n.resolvedLanguage || i18n.language;
+  // Nothing is read while letters are not on here.
+  const { own } = useFriends();
+  const ownAvibes = useMemo(() => new Intl.ListFormat(language, { type: 'conjunction' }).format(own.map((each) => each.avibe)), [language, own]);
 
   /** Reads the page again. Says whether remote access's state could be read, and what it was. */
   const load = useCallback(async (): Promise<{ readable: boolean; status: RemoteAccessStatus | null }> => {
@@ -713,9 +717,9 @@ export function DevicesPage() {
   }, [claimRequestRef, flowRef]);
   const handleCancelClaim = useCallback((id?: string) => { setClaimIssue(undefined); void flowRef.current.cancel(id); }, [flowRef]);
   const handleRemoteAccessChange = useCallback((on: boolean) => {
-    if (!on && turnOffNeedsConfirm(devicesRef.current)) setConfirm('turn-off');
+    if (!on && (turnOffNeedsConfirm(devicesRef.current) || ownAvibes)) setConfirm('turn-off');
     else void switchRemoteAccess(on);
-  }, [devicesRef, switchRemoteAccess]);
+  }, [devicesRef, ownAvibes, switchRemoteAccess]);
   const activityReadRef = useLatestRef(activityRead);
   const handleRetry = useCallback(() => {
     if (readsRef.current && statusReadRef.current !== 'known') setStatusRead('loading');
@@ -789,6 +793,7 @@ export function DevicesPage() {
     <MemoDevicesPageView
       timeDisplayKey={timeDisplayKey}
       reach={reach}
+      ownAvibes={ownAvibes}
       thisDeviceRoute={thisDeviceRoute}
       thisDeviceRoutePending={thisDeviceRoutePending}
       thisDeviceMeasure={thisDeviceMeasure}
