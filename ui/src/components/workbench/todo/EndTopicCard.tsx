@@ -76,7 +76,10 @@ export function EndTopicCard({
       statusRef.current?.focus();
     } else if (wasDecided && !isDecided) {
       keyboardAnswerRef.current = null;
-      (keyboardAnswer === 'end' ? endBtnRef.current : stayBtnRef.current)?.focus();
+      // Restore focus to the button only if the user hasn't already moved focus elsewhere (e.g. composer).
+      if (!document.activeElement || document.activeElement === document.body) {
+        (keyboardAnswer === 'end' ? endBtnRef.current : stayBtnRef.current)?.focus();
+      }
     }
   }, [isDecided]);
 
