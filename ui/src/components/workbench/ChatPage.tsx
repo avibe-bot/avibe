@@ -122,7 +122,7 @@ import {
   updatePendingTopicStagedFiles,
 } from '../../lib/pendingTopicCreate';
 import { useLatestRef } from '../../lib/useLatestRef';
-import { readVoiceTakes } from '../../lib/voiceTakeStore';
+import { readVoiceTakesOrNull } from '../../lib/voiceTakeStore';
 import type { MentionSearchResult } from './MentionEditor';
 import { archiveSessionShortcutLabel, isArchiveSessionChord, isArchiveSessionKeydown } from './chatShortcuts';
 import { ChatFindBar, ChatFindLoadingPill } from './ChatFindBar';
@@ -478,7 +478,7 @@ export const ChatPage: React.FC = () => {
   const [pendingAgentsLoading, setPendingAgentsLoading] = useState(false);
   const [pendingAgentsRetryTick, setPendingAgentsRetryTick] = useState(0);
   const mountedRef = useRef(true);
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -5999,16 +5999,19 @@ export const ChatPage: React.FC = () => {
           pendingTopicReaderEpoch() !== leavingEpoch
           || emptyTopicDiscardGeneration.get(targetId) !== discardGen
         );
-        void readVoiceTakes(targetId)
+        void readVoiceTakesOrNull(targetId)
           .then((keptTakes) => {
-            if (keptTakes.length > 0 || stillCanceled()) return;
+            if (keptTakes === null || keptTakes.length > 0 || stillCanceled()) {
+              if (!stillCanceled()) emptyTopicDiscardGeneration.delete(targetId);
+              return;
+            }
             emptyTopicDiscardGeneration.delete(targetId);
             void api.discardEmptySession(targetId, { keepalive: true, token });
           })
           .catch(() => {
-            if (stillCanceled()) return;
-            emptyTopicDiscardGeneration.delete(targetId);
-            void api.discardEmptySession(targetId, { keepalive: true, token });
+            // Fail safe: if kept voice takes cannot be read, leave the empty chat intact
+            // rather than risking discarding a session that still holds a recording.
+            if (!stillCanceled()) emptyTopicDiscardGeneration.delete(targetId);
           });
       };
       const timer = window.setTimeout(() => {

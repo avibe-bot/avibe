@@ -40,6 +40,7 @@ import { WorkbenchProjectsProvider } from '@/context/WorkbenchProjectsProvider';
 import { ApiError } from '@/lib/apiClient/transport';
 import { forgetLocalSnapshots, setLocalSnapshotPrincipal } from '@/lib/localSnapshots';
 import { sessionDraftAttachmentsCache } from '@/lib/sessionDraftAttachmentsCache';
+import * as voiceTakeStore from '@/lib/voiceTakeStore';
 import {
   buildPendingUpdatePayload,
   clearAdoptedSession,
@@ -1532,5 +1533,74 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
     expect(sentMessages[0].body.text).toBe('send then back at once');
     const content = sentMessages[0].body.content as { attachments?: Array<{ token: string }> } | undefined;
     expect(content?.attachments?.[0]?.token).toBe('att_fb_1');
+  });
+
+  it('keeps an untouched empty topic instead of discarding when reading kept voice takes fails', async () => {
+    const discardUrls: string[] = [];
+    const createdRow = makeSession('ses_voice_read_fail', {
+      visibility: 'foreground',
+      partner: undefined,
+      metadata: { opened_empty_by: 'local', opened_empty_token: 'tok_vrf' },
+    });
+
+    vi.spyOn(voiceTakeStore, 'readVoiceTakesOrNull').mockResolvedValue(null);
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith('/api/sessions') && method === 'POST') {
+        return new Response(JSON.stringify(createdRow), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/sessions/ses_voice_read_fail/bootstrap')) {
+        return new Response(
+          JSON.stringify({
+            session: createdRow,
+            capabilities: { can_chat: true },
+            agents: [],
+            default_agent_name: null,
+            config: { ui: {} },
+            messages: [],
+            next_after_id: null,
+            next_before_id: null,
+            turn_state: { foreground: 'idle', background_activities: [] },
+            queued: [],
+            draft: { text: '', updated_at: null },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/api/sessions/ses_voice_read_fail/empty') && method === 'DELETE') {
+        discardUrls.push(url);
+        return new Response(JSON.stringify({ ok: true, deleted: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/turn-state')) {
+        return new Response(JSON.stringify({ in_flight: false, foreground: 'idle', background_activities: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const { router } = mountRealChat();
+    await waitFor(() => expect(router.state.location.pathname).toBe('/chat/ses_voice_read_fail'));
+    await screen.findByRole('textbox');
+
+    await act(async () => {
+      await router.navigate('/projects');
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    expect(discardUrls).toEqual([]);
   });
 });
