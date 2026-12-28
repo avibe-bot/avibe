@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
   type KeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
 } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
@@ -45,11 +46,58 @@ import {
   writeInboxFilter,
   type InboxFilter as FilterMode,
 } from '../../lib/inboxFilterMemory';
+import { APP_SHELL_SCROLL_ID } from '../../lib/mobileProjectsListMemory';
 
 const EMPTY_VAULT_REQUESTS: ReturnType<typeof liveVaultRequests> = [];
 const EMPTY_DEVICE_REQUESTS: ReturnType<typeof livePendingDeviceRequests> = [];
 const PANEL_CLASS = 'overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0';
 const FILTER_TABS = ['unread', 'all'] as const;
+const LIVE_INBOX_CARDS = '[data-inbox-session-id]:not([data-flip-ghost] *)';
+
+function isKeyboardMarkClick(event: ReactMouseEvent): boolean {
+  const native = event.nativeEvent as MouseEvent & { pointerType?: string };
+  return (
+    event.detail === 0
+    && native.pointerType !== 'mouse'
+    && native.pointerType !== 'touch'
+    && native.pointerType !== 'pen'
+  );
+}
+
+function focusPreservingSight(root: HTMLElement, target: HTMLElement): void {
+  const rect = target.getBoundingClientRect();
+  let outOfSight = false;
+  if (rect.width > 0 || rect.height > 0) {
+    const shell = root.closest<HTMLElement>(`#${APP_SHELL_SCROLL_ID}`);
+    const owner = shell && getComputedStyle(shell).overflowY !== 'visible' ? shell : null;
+    const ownerRect = owner?.getBoundingClientRect();
+    const top = ownerRect && ownerRect.height > 0 ? Math.max(0, ownerRect.top) : 0;
+    const bottom = ownerRect && ownerRect.height > 0
+      ? (window.innerHeight > 0 ? Math.min(window.innerHeight, ownerRect.bottom) : ownerRect.bottom)
+      : window.innerHeight;
+    if (bottom > top) {
+      outOfSight = rect.bottom <= top || rect.top >= bottom;
+    }
+  }
+  target.focus({ preventScroll: !outOfSight });
+}
+
+function focusNextUnreadTarget(root: HTMLElement, candidates: readonly string[]): void {
+  const rows = new Map<string, HTMLElement>();
+  for (const card of root.querySelectorAll<HTMLElement>(LIVE_INBOX_CARDS)) {
+    const id = card.dataset.inboxSessionId;
+    if (id) rows.set(id, card);
+  }
+  for (const id of candidates) {
+    const link = rows.get(id)?.querySelector<HTMLElement>('a[href]');
+    if (link) {
+      focusPreservingSight(root, link);
+      return;
+    }
+  }
+  const unreadTab = root.querySelector<HTMLElement>('[data-inbox-filter="unread"]');
+  if (unreadTab) focusPreservingSight(root, unreadTab);
+}
 
 const MemoVaultPendingRequests = memo(VaultPendingRequests);
 
@@ -299,6 +347,55 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
 
   const capturePosition = useInboxScrollRestoration(listRef, location.key, filter, visible);
 
+  const filterRef = useRef<FilterMode>(filter);
+  const visibleRef = useRef<readonly InboxSession[]>(visible);
+  const keyboardMarkSessionRef = useRef<string | null>(null);
+  const pendingFocusRef = useRef<{ leavingId: string; candidates: string[] } | null>(null);
+
+  useLayoutEffect(() => {
+    filterRef.current = filter;
+    visibleRef.current = visible;
+    const pending = pendingFocusRef.current;
+    if (!pending) return;
+    if (filter !== 'unread') {
+      pendingFocusRef.current = null;
+      return;
+    }
+    const root = listRef.current;
+    if (visible.some((s) => s.session_id === pending.leavingId)) {
+      const rowEl = root
+        ? Array.from(root.querySelectorAll<HTMLElement>('[data-flip-id]:not([data-flip-ghost])'))
+            .find((el) => el.dataset.flipId === pending.leavingId)
+        : null;
+      const active = document.activeElement;
+      if (!rowEl || !active || !rowEl.contains(active)) pendingFocusRef.current = null;
+      return;
+    }
+    pendingFocusRef.current = null;
+    if (!root) return;
+    const active = document.activeElement;
+    const focusLost =
+      !active
+      || active === document.body
+      || active === document.documentElement
+      || !active.isConnected;
+    if (!focusLost) return;
+    focusNextUnreadTarget(root, pending.candidates);
+  }, [filter, visible]);
+
+  const onListClickCapture = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
+    keyboardMarkSessionRef.current = null;
+    pendingFocusRef.current = null;
+    if (filterRef.current !== 'unread') return;
+    const markButton = (event.target as Element | null)?.closest<HTMLElement>('[data-inbox-mark]');
+    if (!markButton || !isKeyboardMarkClick(event)) return;
+    const rowEl = markButton.closest<HTMLElement>('[data-flip-id]:not([data-flip-ghost])');
+    const sessionId = rowEl?.dataset.flipId;
+    const active = document.activeElement;
+    if (!rowEl || !sessionId || !active || !rowEl.contains(active)) return;
+    keyboardMarkSessionRef.current = sessionId;
+  }, []);
+
   const unsavedChanges = useContext(UnsavedChangesContext);
   const openSession = useCallback((s: InboxSession) => {
     const authorization = unsavedChanges ? unsavedChanges.authorizeRouteAction() : { runNavigation: (go: () => void) => go() };
@@ -312,10 +409,26 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   }, [markAllRead]);
 
   const onMarkSingleRead = useCallback((sessionId: string) => {
+    const fromKeyboard = keyboardMarkSessionRef.current === sessionId;
+    keyboardMarkSessionRef.current = null;
+    if (fromKeyboard && filterRef.current === 'unread') {
+      const current = visibleRef.current;
+      const idx = current.findIndex((s) => s.session_id === sessionId);
+      if (idx !== -1) {
+        pendingFocusRef.current = {
+          leavingId: sessionId,
+          candidates: [
+            ...current.slice(idx + 1).map((s) => s.session_id),
+            ...current.slice(0, idx).reverse().map((s) => s.session_id),
+          ],
+        };
+      }
+    }
     void markRead(sessionId);
   }, [markRead]);
 
   const onMarkSingleUnread = useCallback((sessionId: string) => {
+    keyboardMarkSessionRef.current = null;
     void markUnread?.(sessionId);
   }, [markUnread]);
 
@@ -386,6 +499,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   return (
     <div
       ref={listRef}
+      onClickCapture={onListClickCapture}
       className="mx-auto flex w-full max-w-2xl flex-col gap-4 pb-2 sm:gap-6 md:pt-2"
     >
       {/* Desktop header: title and counts, without Refresh (live feed + reconnect catch-up). */}
