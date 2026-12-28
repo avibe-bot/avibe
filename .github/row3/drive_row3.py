@@ -234,7 +234,8 @@ WRITE_BACK_HOW = (
     "[write back when done: also when you need a decision or when a problem changes the plan; "
     "not for progress. vibe send with the address in its line.]"
 )
-SPEAKING_TRANSITION_LINE = "From now on you speak with `vibe send`. Your earlier final messages were shown."
+SPEAKING_AGAIN_LINE = "From now on you speak with `vibe send`."
+SPEAKING_TRANSITION_LINE = f"{SPEAKING_AGAIN_LINE} Your earlier final messages were shown."
 TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC[+-]\d{2}:\d{2}")
 
 
@@ -379,6 +380,10 @@ def check_input(
     expected_words: str,
     sender_sid: str | None = None,
     letter_number: int | None = None,
+    answers_number: int | None = None,
+    answers_words_prefix: str | None = None,
+    expected_mention_fragment: str | None = None,
+    forbidden_mention_fragment: str | None = None,
     task_name: str | None = None,
     page_user_bubbles: list[str] | None = None,
     session_title: str | None = None,
@@ -392,16 +397,20 @@ def check_input(
     if not lines:
         return {"ok": False, "failures": ["empty rendered input"], "fact_line": "", "lines": []}
 
-    # Deputy ruling (sesdsyh9bmz5f/14152): right after a bare CLI --sync run on #6672,
-    # the next topic input (`topic_words_2`) may carry SPEAKING_TRANSITION_LINE on line 0
-    # above the fact line (stated limit for rc32; anywhere else it stays RED).
+    # Right after a bare CLI run on the final-message road, the next topic input
+    # (`topic_words_2`) carries SPEAKING_AGAIN_LINE (#6674+) or SPEAKING_TRANSITION_LINE (rc32)
+    # on line 0 above the fact line; anywhere else either line is RED.
     transition_line_present = False
+    transition_line_text: str | None = None
     check_lines = lines
-    if input_kind == "topic_words_2" and lines[0] == SPEAKING_TRANSITION_LINE:
+    if input_kind == "topic_words_2" and lines[0] in (SPEAKING_AGAIN_LINE, SPEAKING_TRANSITION_LINE):
         transition_line_present = True
+        transition_line_text = lines[0]
         check_lines = lines[1:]
         if not check_lines:
             return {"ok": False, "failures": ["only transition line, missing fact line"], "fact_line": "", "lines": lines}
+    elif lines[0] in (SPEAKING_AGAIN_LINE, SPEAKING_TRANSITION_LINE):
+        failures.append(f"unexpected speaking transition line on {input_kind}: {lines[0]!r}")
 
     fact_line = check_lines[0]
     # Point 1: begins with exactly ONE line of facts, with its time, and behind it words unchanged.
@@ -433,13 +442,22 @@ def check_input(
 
     has_write_back_how = WRITE_BACK_HOW in check_lines[1:]
 
-    if input_kind in ("first_words", "topic_words_1", "topic_words_2"):
+    if input_kind in ("first_words", "mention_topic", "topic_words_1", "topic_words_2"):
         # An untitled topic may carry a one-line bracketed title hint between fact line and words.
         tail = check_lines[1:]
         if expected_topic_addr is not None and len(tail) == 2 and tail[0].startswith("[") and tail[0].endswith("]"):
             tail = tail[1:]
         if tail != [expected_words]:
             failures.append(f"expected [fact_line, words], got lines={lines!r}")
+        if input_kind == "mention_topic":
+            if expected_mention_fragment and expected_mention_fragment not in fact_line:
+                failures.append(
+                    f"mention_topic fact line missing {expected_mention_fragment!r}: {fact_line!r}"
+                )
+            if forbidden_mention_fragment and forbidden_mention_fragment in fact_line:
+                failures.append(
+                    f"mention_topic fact line must not contain {forbidden_mention_fragment!r}: {fact_line!r}"
+                )
         if page_user_bubbles is not None:
             if expected_words not in page_user_bubbles:
                 failures.append(f"page user bubbles missing exact words: {page_user_bubbles!r}")
@@ -458,6 +476,8 @@ def check_input(
     elif input_kind == "cli_run":
         if not fact_line.startswith("[Harness: "):
             failures.append(f"CLI run fact line should start with '[Harness: ': {fact_line!r}")
+        if "from the CLI" not in fact_line:
+            failures.append(f"CLI run fact line missing 'from the CLI': {fact_line!r}")
         tail = [ln for ln in lines[1:] if not (ln.startswith("[") and ln.endswith("]"))]
         if tail != [expected_words]:
             failures.append(f"CLI run words mismatch: got {lines!r}")
@@ -477,6 +497,23 @@ def check_input(
         expected_tail = ([WRITE_BACK_HOW, expected_words] if expect_how else [expected_words])
         if lines[1:] != expected_tail:
             failures.append(f"unexpected lines after fact_line: got {lines[1:]!r}, expected {expected_tail!r}")
+
+    elif input_kind == "letter_answer":
+        expected_addr = f"message from {sender_sid}/{letter_number}, answers your {answers_number} "
+        if expected_addr not in fact_line:
+            failures.append(f"letter_answer fact line missing {expected_addr!r}: {fact_line!r}")
+        if answers_words_prefix and answers_words_prefix not in fact_line:
+            failures.append(f"letter_answer fact line missing quoted opening words {answers_words_prefix!r}: {fact_line!r}")
+        if "write back if something is asked or still open" not in fact_line:
+            failures.append(
+                f"letter_answer fact line missing 'write back if something is asked or still open': {fact_line!r}"
+            )
+        if "write back when done" in fact_line:
+            failures.append(f"letter_answer must not say 'write back when done': {fact_line!r}")
+        if has_write_back_how:
+            failures.append(f"letter_answer must not carry WRITE_BACK_HOW: {lines!r}")
+        if lines[1:] != [expected_words]:
+            failures.append(f"letter_answer expected [fact_line, words], got {lines!r}")
 
     elif input_kind == "emoji_then_words":
         # Point 2: emoji on its own line just above his words.
@@ -511,6 +548,7 @@ def check_input(
         "fact_line": fact_line,
         "has_write_back_how": has_write_back_how,
         "transition_line_present": transition_line_present,
+        "transition_line_text": transition_line_text,
         "lines": lines,
     }
 
@@ -721,6 +759,13 @@ def main() -> int:
             })["id"]
             log(f"Created sender session {sender_sid}")
 
+            # Enable topic-list up front so `#<topic_id>` mention facts (#6688) resolve in all 4 chats,
+            # and create one titled partner topic ("Deploy Plan") to mention across all 4 chats.
+            api("PUT", "/api/settings/experimental/topic-list", {"enabled": True})
+            ref_topic_sid = api("POST", "/api/sessions", {"partner": "main", "project_id": project_id})["id"]
+            api("PATCH", f"/api/sessions/{ref_topic_sid}", {"title": "Deploy Plan"})
+            log(f"Enabled topic-list and created reference topic {ref_topic_sid} ('Deploy Plan')")
+
             chat_specs = [
                 ("vibey_claude", "row3-vibey-claude", ANTH_MODEL, anth),
                 ("vibey_gpt", "row3-vibey-gpt", GPT_MODEL, resp),
@@ -776,7 +821,36 @@ def main() -> int:
                 })
                 log(f"  {chat_kind} first_words: ok={res1['ok']} fact={res1['fact_line']!r} title={sess_row.get('title')!r}")
 
-                # --- Input 2: letter #1 from another Session wanting an answer ---
+                # --- Input 1b: user words mentioning a partner topic with `#` (#6688) ---
+                upstream.reset_requests()
+                w_mention = f"Please check #<{ref_topic_sid}> before shipping {chat_kind}."
+                before = count_results(sid)
+                api("POST", f"/api/sessions/{sid}/messages", {"text": w_mention})
+                wait_next_result(before, "mention_topic")
+                raw_m, text_m = find_matching_request(upstream.requests(), w_mention)
+                bubbles_m = [m.get("text", "") for m in list_messages(sid) if m.get("type") == "user"]
+                res_m = check_input(
+                    chat_kind=chat_kind,
+                    input_kind="mention_topic",
+                    rendered_text=text_m,
+                    expected_words=w_mention,
+                    page_user_bubbles=bubbles_m,
+                    require_title=False,
+                    expected_mention_fragment=f'mentions {ref_topic_sid} "Deploy Plan" of main',
+                )
+                chat_records.append({
+                    "input_kind": "mention_topic",
+                    "session_id": sid,
+                    "mentioned_topic_id": ref_topic_sid,
+                    "expected_words": w_mention,
+                    "page_user_bubbles": bubbles_m,
+                    "rendered_user_text": text_m,
+                    "raw_request": raw_m,
+                    "check": res_m,
+                })
+                log(f"  {chat_kind} mention_topic: ok={res_m['ok']} fact={res_m['fact_line']!r}")
+
+                # --- Input 2: letter #1 from another Session opening a matter ---
                 upstream.reset_requests()
                 w2 = f"Letter one to {chat_kind}: please confirm item #1."
                 before = count_results(sid)
@@ -844,6 +918,52 @@ def main() -> int:
                 })
                 log(f"  {chat_kind} letter_2: ok={res3['ok']} fact={res3['fact_line']!r} how={res3['has_write_back_how']}")
 
+                # --- Input 3b: letter answering the reader's own earlier letter (#6674) ---
+                q_words = f"Need your go on step 4 for {chat_kind}."
+                q_sent = run_cli(
+                    cli_bin,
+                    ["send", sender_sid, "--when", "later"],
+                    env=caller_env_for(env, sid),
+                    cwd=root / "work",
+                    stdin_text=q_words,
+                )
+                q_num = parse_sent_number(q_sent.stdout)
+                upstream.reset_requests()
+                w_ans = f"Step 4 is approved for {chat_kind}; check the metrics too."
+                before = count_results(sid)
+                ans_sent = run_cli(
+                    cli_bin,
+                    ["send", f"{sid}/{q_num}"],
+                    env=caller_env_for(env, sender_sid),
+                    cwd=root / "work",
+                    stdin_text=w_ans,
+                )
+                a_num = parse_sent_number(ans_sent.stdout)
+                wait_next_result(before, "letter_answer")
+                raw_a, text_a = find_matching_request(upstream.requests(), w_ans)
+                res_a = check_input(
+                    chat_kind=chat_kind,
+                    input_kind="letter_answer",
+                    rendered_text=text_a,
+                    expected_words=w_ans,
+                    sender_sid=sender_sid,
+                    letter_number=a_num,
+                    answers_number=q_num,
+                    answers_words_prefix='"Need your go on step 4',
+                )
+                chat_records.append({
+                    "input_kind": "letter_answer",
+                    "session_id": sid,
+                    "sender_sid": sender_sid,
+                    "letter_number": a_num,
+                    "answers_number": q_num,
+                    "expected_words": w_ans,
+                    "rendered_user_text": text_a,
+                    "raw_request": raw_a,
+                    "check": res_a,
+                })
+                log(f"  {chat_kind} letter_answer: ok={res_a['ok']} fact={res_a['fact_line']!r} how={res_a['has_write_back_how']}")
+
                 # --- Input 4: emoji right before user words ---
                 upstream.reset_requests()
                 target_msg = latest_result_message(sid)
@@ -907,7 +1027,7 @@ def main() -> int:
 
                 # Final Point 4 check across all user-visible bubbles in the chat.
                 all_user_bubbles = [m.get("text", "") for m in list_messages(sid) if m.get("type") == "user"]
-                assert all_user_bubbles == [w1, w4], (
+                assert all_user_bubbles == [w1, w_mention, w4], (
                     f"{chat_kind} unexpected user bubbles on page: {all_user_bubbles!r}"
                 )
                 for rec in chat_records:
@@ -916,8 +1036,7 @@ def main() -> int:
                 report["chats"][chat_kind] = chat_records
 
             # === Chat 4: Partner (`main` Bot), topics ON, Vibey Claude ===
-            log("=== Enabling topic-list and starting Chat 4: partner_main (topics ON, Vibey Claude) ===")
-            api("PUT", "/api/settings/experimental/topic-list", {"enabled": True})
+            log("=== Starting Chat 4: partner_main (topics ON, Vibey Claude) ===")
             bots_resp = api("GET", "/api/bots")
             main_bot = next((b for b in (bots_resp.get("bots") or []) if b.get("handle") == "main"), None)
             assert main_bot is not None, f"main Bot missing from /api/bots: {bots_resp}"
@@ -981,7 +1100,38 @@ def main() -> int:
             })
             log(f"  partner_main first_words: ok={pres1['ok']} fact={pres1['fact_line']!r}")
 
-            # 4.2 main chat letter #1
+            # 4.1b main chat mentioning own partner topic with `#` (#6688, no `of main`)
+            anth.reset_requests()
+            pw_mention = f"Please check #<{ref_topic_sid}> before shipping partner_main."
+            before_main = count_results(main_sid)
+            api("POST", f"/api/sessions/{main_sid}/messages", {"text": pw_mention})
+            wait_result_in(main_sid, before_main, "mention_topic")
+            praw_m, ptext_m = find_matching_request(anth.requests(), pw_mention)
+            pbubbles_m = [m.get("text", "") for m in list_messages(main_sid) if m.get("type") == "user"]
+            pres_m = check_input(
+                chat_kind="partner_main",
+                input_kind="mention_topic",
+                rendered_text=ptext_m,
+                expected_words=pw_mention,
+                page_user_bubbles=pbubbles_m,
+                require_title=False,
+                expected_topic_addr="main",
+                expected_mention_fragment=f'mentions {ref_topic_sid} "Deploy Plan"',
+                forbidden_mention_fragment=f'{ref_topic_sid} "Deploy Plan" of main',
+            )
+            partner_records.append({
+                "input_kind": "mention_topic",
+                "session_id": main_sid,
+                "mentioned_topic_id": ref_topic_sid,
+                "expected_words": pw_mention,
+                "page_user_bubbles": pbubbles_m,
+                "rendered_user_text": ptext_m,
+                "raw_request": praw_m,
+                "check": pres_m,
+            })
+            log(f"  partner_main mention_topic: ok={pres_m['ok']} fact={pres_m['fact_line']!r}")
+
+            # 4.2 main chat letter #1 (opening a matter)
             anth.reset_requests()
             pw2 = "Letter one to partner_main: please confirm item #1."
             psent2 = run_cli(
@@ -1036,6 +1186,50 @@ def main() -> int:
                 "check": pres3,
             })
             log(f"  partner_main letter_2: ok={pres3['ok']} fact={pres3['fact_line']!r} how={pres3['has_write_back_how']}")
+
+            # 4.3b main chat letter answering partner's own earlier letter (#6674)
+            pq_words = "Need your go on step 4 for partner_main."
+            pq_sent = run_cli(
+                cli_bin,
+                ["send", sender_sid, "--when", "later"],
+                env=caller_env_for(env, main_sid),
+                cwd=root / "work",
+                stdin_text=pq_words,
+            )
+            pq_num = parse_sent_number(pq_sent.stdout)
+            anth.reset_requests()
+            pw_ans = "Step 4 is approved for partner_main; check the metrics too."
+            pans_sent = run_cli(
+                cli_bin,
+                ["send", f"main/{pq_num}"],
+                env=caller_env_for(env, sender_sid),
+                cwd=root / "work",
+                stdin_text=pw_ans,
+            )
+            pa_num = parse_sent_number(pans_sent.stdout)
+            praw_a, ptext_a = wait_partner_harness_turn(pw_ans, "letter_answer")
+            pres_a = check_input(
+                chat_kind="partner_main",
+                input_kind="letter_answer",
+                rendered_text=ptext_a,
+                expected_words=pw_ans,
+                sender_sid=sender_sid,
+                letter_number=pa_num,
+                answers_number=pq_num,
+                answers_words_prefix='"Need your go on step 4',
+            )
+            partner_records.append({
+                "input_kind": "letter_answer",
+                "session_id": main_sid,
+                "sender_sid": sender_sid,
+                "letter_number": pa_num,
+                "answers_number": pq_num,
+                "expected_words": pw_ans,
+                "rendered_user_text": ptext_a,
+                "raw_request": praw_a,
+                "check": pres_a,
+            })
+            log(f"  partner_main letter_answer: ok={pres_a['ok']} fact={pres_a['fact_line']!r} how={pres_a['has_write_back_how']}")
 
             # 4.4 main chat emoji then words
             anth.reset_requests()
@@ -1131,11 +1325,12 @@ def main() -> int:
             })
             log(f"  partner_main topic_words_1: ok={pres6['ok']} fact={pres6['fact_line']!r} title={top_row.get('title')!r}")
 
-            # 4.7 CLI `vibe agent run --bot main --sync` into the partner -> gets final message back
+            # 4.7 Bare CLI `vibe send main` (replaces removed `agent run --bot main --sync` after #6696)
             anth.reset_requests()
-            pw7 = "CLI run into partner_main: return the final reply text."
+            pw7 = "CLI send into partner_main: bare CLI input without caller session."
             cli_proc = subprocess.run(
-                [str(cli_bin), "agent", "run", "--bot", "main", "--sync", "--wait-timeout", "60", "--message", pw7],
+                [str(cli_bin), "send", "main"],
+                input=pw7,
                 capture_output=True,
                 text=True,
                 env=env,
@@ -1143,11 +1338,7 @@ def main() -> int:
                 timeout=90,
             )
             cli_raw = cli_proc.stdout.strip() or cli_proc.stderr.strip()
-            try:
-                cli_json = json.loads(cli_raw) if cli_raw else {}
-            except ValueError:
-                cli_json = {"raw": cli_raw[:500]}
-            praw7, ptext7 = find_matching_request(anth.requests(), pw7)
+            praw7, ptext7 = wait_partner_harness_turn(pw7, "cli_run")
             pres7 = check_input(
                 chat_kind="partner_main",
                 input_kind="cli_run",
@@ -1156,16 +1347,13 @@ def main() -> int:
             )
             if cli_proc.returncode != 0:
                 pres7["ok"] = False
-                pres7["failures"].append(f"CLI --sync exited {cli_proc.returncode}: {cli_raw[:300]!r}")
-            elif "mock response" not in cli_proc.stdout:
-                pres7["ok"] = False
-                pres7["failures"].append(f"CLI --sync output missing final reply 'mock response': {cli_proc.stdout[:300]!r}")
+                pres7["failures"].append(f"CLI vibe send main exited {cli_proc.returncode}: {cli_raw[:300]!r}")
             partner_records.append({
                 "input_kind": "cli_run",
                 "session_id": main_sid,
                 "expected_words": pw7,
                 "cli_exit_code": cli_proc.returncode,
-                "cli_sync_output": cli_json,
+                "cli_output": cli_raw[:500],
                 "rendered_user_text": ptext7,
                 "raw_request": praw7,
                 "check": pres7,
@@ -1204,7 +1392,7 @@ def main() -> int:
             # Final Point 4 check across all user-visible bubbles in main_sid and top_sid.
             main_bubbles = [m.get("text", "") for m in list_messages(main_sid) if m.get("type") == "user"]
             top_bubbles = [m.get("text", "") for m in list_messages(top_sid) if m.get("type") == "user"]
-            assert main_bubbles == [pw1, pw4], f"partner_main main bubbles mismatch: {main_bubbles!r}"
+            assert main_bubbles == [pw1, pw_mention, pw4], f"partner_main main bubbles mismatch: {main_bubbles!r}"
             assert top_bubbles == [pw6, pw8], f"partner_main topic bubbles mismatch: {top_bubbles!r}"
 
             for rec in partner_records:
