@@ -112,6 +112,11 @@ export interface MailLetter {
   moreLeft?: number;
   /** The mail was longer than what is taken in: only its beginning is here. */
   cut?: boolean;
+  /** Only for `mine`: the address it is written from, and its own subject. Neither need be the thread's, and he says yes to these. */
+  from?: string | null;
+  subject?: string | null;
+  /** Its subject is another matter than the thread's, not only an answer to it. */
+  otherSubject?: boolean;
   /** Only for `mine`, to an ordinary address. */
   state?: SendState | null;
   stateAt?: string | null;

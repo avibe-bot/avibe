@@ -223,7 +223,7 @@ function LetterHead({
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted">
           {letter.mine ? (
             <>
-              <bdi className="break-all font-mono">{partner.address}</bdi>
+              <bdi className="break-all font-mono">{letter.from ?? partner.address}</bdi>
               {/* To whom, whole and never a name alone: while it waits, that is what he checks, so it is ink. */}
               <span className={clsx('inline-flex min-w-0 max-w-full items-center gap-1.5', letter.state === 'asks' && '[&_bdi]:text-foreground')}>
                 <span className="shrink-0">{t('contacts.mail.to')}</span>
@@ -486,6 +486,12 @@ function OpenLetter({
         <LetterHead letter={letter} partner={thread.partner} box={thread.box} now={now} onOpenPerson={onOpenPerson} onFold={onFold} />
       </div>
       {state === 'asks' ? <AsksWhy letter={letter} partner={thread.partner.name} inContacts={inContacts} /> : null}
+      {letter.mine && letter.otherSubject && letter.subject ? (
+        // The thread's subject stands on top. This one goes out under another, and that is part of what he says yes to.
+        <h3 data-letter-subject="" className="break-words text-sm font-semibold leading-snug text-foreground">
+          <bdi>{sanitizeDisplayText(letter.subject).trim()}</bdi>
+        </h3>
+      ) : null}
       {state && !waits && state !== 'sent' ? (
         <p data-letter-state={state} role="status" className={clsx('text-xs font-medium', tone ?? 'text-muted')}>
           {t(SEND_STATE_KEYS[state], { partner: thread.partner.name })}

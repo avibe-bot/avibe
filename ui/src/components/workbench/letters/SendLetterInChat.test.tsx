@@ -196,6 +196,15 @@ describe('a letter that waits, in the chat', () => {
     expect(state.posts).toHaveLength(1);
   });
 
+  it('shows the subject and the address the letter itself goes out with, not those of its thread', async () => {
+    state.letter = waits({ subject: '另一件事', otherSubject: true, from: 'office@studio' });
+    show();
+    expect(await screen.findByText('另一件事')).toBeTruthy();
+    expect(screen.getByText('office@studio')).toBeTruthy();
+    expect(screen.queryByText('照片')).toBeNull();
+    expect(screen.queryByText('bot@studio')).toBeNull();
+  });
+
   it('stands where the message that names it stands', () => {
     const message = { id: 'm1', type: 'result', author: 'agent', source: 'agent', text: LINE, metadata: { mail_send: 'L' }, content: {}, created_at: '2026-12-28T10:00:00Z' } as unknown as WorkbenchMessage;
     render(<ToastProvider><MemoryRouter><MessageRow message={message} agentDisplayName="歪比" messageFontSize={14} /></MemoryRouter></ToastProvider>);

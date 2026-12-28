@@ -100,6 +100,7 @@ function parseLetter(raw: unknown): MailLetter | null {
     ...(why ? { asksWhy: why, first: raw.first === true, digest: nullableStr(raw.digest) } : {}),
     ...(isRecord(raw.lookalike) && like ? { lookalike: { address: like, name: nonEmptyStr(raw.lookalike.name) ?? like } } : {}),
     ...(nonEmptyStr(raw.signature) ? { signature: nonEmptyStr(raw.signature), signed: raw.signed === true } : {}),
+    ...(raw.mine ? { from: nonEmptyStr(raw.from), subject: nonEmptyStr(raw.subject), otherSubject: raw.otherSubject === true } : {}),
     id, who, at: strOrEmpty(raw.at), mine: raw.mine, text: strOrEmpty(raw.text), files, later, laterUntil, left: missing, moreLeft: moreMissing, cut,
     replyTo: nullableStr(raw.replyTo), ...sent(raw),
   };

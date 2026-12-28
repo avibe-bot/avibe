@@ -39,7 +39,7 @@ export default function SendLetterInChat({ letterId, line, readOnly = false }: {
   };
   const at = thread?.letters.findIndex((item) => item.id === letterId) ?? -1;
   const letter = at < 0 ? undefined : thread?.letters[at];
-  // What it answers: the newest one before it that came.
+  // What it answers: beside it nothing else is read.
   const answers = useMemo(() => {
     const before = at < 0 ? undefined : thread?.letters.slice(0, at).reverse().find((item) => !item.mine);
     return before ? { name: before.who.name || before.who.address, at: before.at } : null;
@@ -56,7 +56,7 @@ export default function SendLetterInChat({ letterId, line, readOnly = false }: {
       <SendLetterCard
         letter={letter}
         partner={{ ...thread.partner, name: bot ? resolvePartnerDisplayName(bot, thread.partner.name, () => (found ? displayName(found) : '')) : thread.partner.name, avatar: found?.avatar ?? null }}
-        subject={thread.subject}
+        subject={letter.subject ?? thread.subject}
         answers={answers}
         now={now}
         inContacts={Boolean(letter.who.id)}

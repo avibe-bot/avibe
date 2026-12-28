@@ -252,12 +252,12 @@ def thread(conn, book, names, uid, *, before=None, alone=False, strangers=True) 
         raise MailError("changed")
     place = next((n for n, row in enumerate(rows) if row.id == before), 0) if before else len(rows)
     some = [row.id for row in rows[max(0, place - SHOWN):place]]
-    if alone:
-        above = [row.id for row in rows[:next(n for n, row in enumerate(rows) if row.id == uid)] if row.route == "incoming"]
-        some = [*above[-1:], uid]
+    if alone:  # What it answers is written on it. That need not be the newest that came before it.
+        answered = select(c.in_reply_to).where(c.id == uid).scalar_subquery()
+        some = [*conn.scalars(select(c.id).where(c.message_id == answered, _among(c.id, {row.id for row in rows}))), uid]
     full = {row["id"]: row for row in mail_list._rows(conn, scope, names, some)}
     result = []
-    for row in conn.execute(select(c.id, c.body, c.outside, c.to_addr, c.peer_instance_id, s.files_json, s.signature, s.signed, s.digest, s.reason.label("why"),
+    for row in conn.execute(select(c.id, c.body, c.outside, c.subject, c.from_addr, c.to_addr, c.peer_instance_id, s.files_json, s.signature, s.signed, s.digest, s.reason.label("why"),
                                    (s.approved_at.is_not(None)).label("approved")).outerjoin(
             sending, s.row_id == c.id).where(c.id.in_(some)).order_by(c.date, c.id)):
         if not (head := full.get(row.id)):
@@ -268,7 +268,9 @@ def thread(conn, book, names, uid, *, before=None, alone=False, strangers=True) 
             id=row.id, at=head["at"], mine=head["mine"], who=_party(head), text=row.body, files=files, later=facts.get("later", []),
             later_until=facts.get("later_until"), missing=facts.get("missing", []), more_missing=facts.get("more_missing", 0), cut=facts.get("cut", False), **_sent(head),
             **(dict(signature=row.signature, signed=bool(row.signed)) if row.signature else {}), **(_question(conn, scope, row) if head["state"] == "asks" else {}),
-            **({} if head["mine"] else dict(reason=head["reason"], replyTo=json.loads(row.outside).get("reply_to") if row.outside else None))))
+            # Of ours, under which address and which subject it goes: neither need be that of the thread.
+            **({"from": row.from_addr.removesuffix(mail._SUFFIX), "subject": row.subject,
+                "otherSubject": mail_threads.matter(row.subject) != mail_threads.matter(summary[0]["subject"])} if head["mine"] else dict(reason=head["reason"], replyTo=json.loads(row.outside).get("reply_to") if row.outside else None))))
     last = next((row for row in reversed(rows) if row.route == "incoming"), None)
     ordinary = bool(last) and "@" in (last.peer_instance_id or "")
     blockable = bool(last) and summary[0]["box"] == "strangers" and not (

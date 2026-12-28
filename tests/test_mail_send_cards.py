@@ -450,3 +450,28 @@ def test_what_it_reads_about_an_answer_is_what_happens_when_it_writes_one(out, c
     if what in ("failed", "none"):
         assert "It cannot be answered, because nothing proves who wrote it." in said and "nothing proves that li@acme.example wrote that mail" in answered
         assert out.send("Did you write to us?")[0] == 0 and len(out.relay.amazon) == 1  # To Li himself, about something of its own.
+
+
+def test_he_says_yes_to_the_subject_and_the_address_it_goes_out_with(out, cards, come):
+    """Neither need be the thread's. And what it answers is the letter it names, not the newest one before it."""
+    come(1, sender=WU, subject="The offer"), come(2, "<1@m.example>", sender=WU, subject="Re: The offer")
+    older = _rows(out.homes, "Two")[-2].id
+    out.shell("Two", "inbox", "read")
+    assert out.send(to=f"{WU}/{_number(out.homes, older)}", subject="Something quite different")[0] == 0
+    uid = cards[0][1]
+    parent, letter = _open(out.homes, uid, alone="1")["letters"]
+    assert parent["id"] == older and (letter["subject"], letter["otherSubject"], letter["from"]) == ("Something quite different", True, "bob@two")
+    assert _open(out.homes, uid)["subject"] == "The offer"
+    _ask(out, uid)
+    call, = out.relay.amazon
+    assert (call["subject"], f'{call["name"]}@{call["label"]}') == (letter["subject"], letter["from"])
+    out.relay.advance(60)
+    assert out.send(to=f"{WU}/{_number(out.homes, older)}", subject=None)[0] == 0
+    answer = next(one for one in _open(out.homes, uid)["letters"] if one["mine"] and one["id"] != uid)
+    assert (answer["subject"], answer["otherSubject"]) == ("Re: The offer", False)  # The same matter: it says nothing new.
+
+
+def test_a_mail_that_answers_nothing_names_no_other(out, cards):
+    out.send(to=WU)
+    letter, = _open(out.homes, cards[0][1], alone="1")["letters"]
+    assert (letter["subject"], letter["otherSubject"]) == ("The meeting", False)
