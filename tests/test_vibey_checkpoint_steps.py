@@ -13,7 +13,7 @@ from core.agent_core.harness.context import MIND_FILE, MIND_PLACEHOLDERS
 from core.agent_core.messages import ThinkingBlock, ToolCallBlock, ToolResultMessage, UserMessage, text
 from core.agent_core.tools.base import ToolResult
 from core.agent_core.tools.read import ReadTool
-from tests.agent_core.agent.test_compaction import CHECKPOINT
+from tests.agent_core.agent.test_compaction import CHECKPOINT, CHECKPOINT_BODY, block
 from tests.agent_core.fakes import FakeTool, assistant
 from tests.test_vibey_agent import SESSION, _Harness, _SCOPES, _insert_session, _owner_settled, engine, session  # noqa: F401
 from tests.test_vibey_agent_context import _texts, _turn, tokens
@@ -109,6 +109,85 @@ async def test_stopped_after_the_final_step_resumes_publication_not_the_model(en
     assert _texts(harness, "result") == ["noted", "answered"]
     assert await harness.agent._transcript.checkpoint_work(SESSION) is None
     assert len([row for row in await harness.context_rows() if row.kind == "compaction"]) == 1
+
+
+def wide_checkpoint(engine, tmp_path, *steps, maximum=64_000):
+    harness = setup_checkpoint(engine, tmp_path, *steps)
+    harness.controller.hub_limits = {"context_window": 256_000, "max_output_tokens": maximum}
+    return harness
+
+
+async def test_one_answer_restarts_after_the_results_without_another_request(engine, session, tmp_path, monkeypatch):
+    boundary = Barrier()
+    edit = mind_edit(tmp_path)
+    second = ToolCallBlock("more", "edit", {
+        "path": edit.arguments["path"], "edits": [{"oldText": "blue umbrella", "newText": "green umbrella"}],
+    })
+    harness = wide_checkpoint(engine, tmp_path, [Done(assistant(CHECKPOINT, calls=[edit, second]))],
+                              [Done(assistant(block("unwanted follow-up " + CHECKPOINT_BODY)))])
+
+    async def before_fold(_request):
+        await boundary.hold()
+        return ()
+
+    monkeypatch.setattr(harness.agent.context_host, "render_state", before_fold)
+    await _turn(harness, tokens(80_000))
+    request = harness.request(tokens(82_000))
+    await boundary.stop(harness, request, asyncio.create_task(harness.agent.handle_message(request)))
+    assert len(harness.provider.requests) == 2
+    prompt = harness.provider.requests[-1].messages[-1].content[0].text
+    assert "Write your now in the same response as any edits" in prompt and "decided is not done or deployed" in prompt
+    assert "edit them by full path, with all edit calls in one response" in prompt
+    saved = Step.decode(await harness.agent._transcript.checkpoint_work(SESSION), SESSION)
+    assert saved.complete and "green umbrella" in saved.files[MIND_FILE]
+    answer, first, last = saved.messages
+    assert answer.stop_reason == "tool_use" and (first.tool_call_id, last.tool_call_id) == ("revise", "more")
+    assert not first.is_error and not last.is_error
+    harness.new_agent()
+    harness.provider.scripts.clear()
+    harness.provider.scripts.append([Done(assistant("answered"))])
+    await _turn(harness, "after publication")
+    (row,) = [row for row in await harness.context_rows() if row.kind == "compaction"]
+    assert row.payload["checkpoint"] == CHECKPOINT_BODY and "green umbrella" in row.payload["mind"]
+    assert row.payload["summarizer"]["prompt_version"] == "checkpoint-v5.3"
+    assert len(harness.provider.requests) == 3 and _texts(harness, "result") == ["noted", "answered"]
+    assert await harness.agent._transcript.checkpoint_work(SESSION) is None
+
+
+@pytest.mark.parametrize("case", ["refused", "mind", "block", "mixed", "save", "short", "disabled"])
+async def test_rejected_edit_answer_still_has_the_follow_up_and_its_repair(engine, session, tmp_path, monkeypatch, case):
+    edit = mind_edit(tmp_path)
+    calls = [edit]
+    if case == "refused":
+        calls.append(replace(edit, id="again"))  # oldText no longer matches
+    elif case == "mind":
+        edit.arguments["edits"][0]["newText"] = "## Mission\n- duplicate heading"
+    elif case == "mixed":
+        calls.append(ToolCallBlock("read", "read", {"path": edit.arguments["path"]}))
+    early = block("short") if case == "block" else block("unverified " + CHECKPOINT_BODY)
+    harness = wide_checkpoint(engine, tmp_path, [Done(assistant(early, calls=calls))],
+                              [Done(assistant("missing block"))], [Done(assistant(CHECKPOINT))],
+                              [Done(assistant("answered"))], maximum=63_999 if case == "short" else 64_000)
+    if case == "mixed":
+        harness.tools.append(ReadTool())
+    elif case == "save":
+        async def unavailable(*args):
+            raise OSError("unavailable")
+
+        monkeypatch.setattr(harness.agent._transcript, "save_checkpoint_work", unavailable)
+    elif case == "disabled":
+        (tmp_path / "disable-checkpoint-work").touch()
+    await _turn(harness, tokens(80_000))
+    await _turn(harness, tokens(82_000))
+    _, initial, follow, repair, _ = harness.provider.requests
+    assert ("in your final reply" in initial.messages[-1].content[0].text) == (case in {"short", "disabled"})
+    results = follow.messages[-len(calls):]
+    assert [r.tool_call_id for r in results] == [call.id for call in calls]
+    assert not results[0].is_error and results[-1].is_error == (case == "refused")
+    assert "no <checkpoint> block" in repair.messages[-1].content[0].text
+    (row,) = [row for row in await harness.context_rows() if row.kind == "compaction"]
+    assert row.payload["checkpoint"] == CHECKPOINT_BODY
+    assert _texts(harness, "result") == ["noted", "answered"]
 
 
 async def test_stop_between_tools_rolls_back_the_whole_unfinished_step(engine, session, tmp_path, monkeypatch):

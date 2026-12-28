@@ -215,7 +215,7 @@ Files = Optional[Mapping[str, Optional[str]]]
 
 @dataclass(frozen=True)
 class SideReply:
-    """A side turn's reply: a response that stopped with ``stop`` and called no tool, and its purpose's files."""
+    """The accepted answer (a plain stop or C-9's verified edit answer) and its purpose's files."""
 
     message: AssistantMessage
     rounds: int
@@ -271,6 +271,9 @@ class SideTurn:
     length_key: Optional[str] = None
     freeze: Freeze | None = None
     resume: Step | None = None
+    #: Only a checkpoint with the full output reserve asks for the block alongside edits.
+    #: If the first send moves to a smaller route, use its ordinary two-stage form.
+    separate: Callable[[], SideTurn] | None = None
 
     def __post_init__(self) -> None:
         expected = _DETAILS.get(self.purpose)

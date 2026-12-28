@@ -339,7 +339,8 @@ turn runs inside the caller's run, in these steps:
 
    The policy's fixed texts are never cut. A response's calls take this pipeline one at a time, in call order, never
    in the run's concurrent groups (C-3 §2): each call's `room` depends on the results before it.
-4. **End.** A response that stops with `stop` and calls no tool is the reply. Anything else fails the turn: an
+4. **End.** A response that stops with `stop` and calls no tool is the ordinary reply. C-9 §6 can also accept the
+   first response after successfully running and saving its edit batch. Errors still fail the turn: an
    overflow, an error, a response refused at admission, a length stop, or calls after the budget closed.
    - **Files.** A purpose may supply `files`, scratch files the turn starts with: written through the root's
      descriptor when it opens, before the first call, and read back the same way whenever a reply is checked, both
@@ -623,7 +624,7 @@ DREAMING: ForkPolicy              # C-9 section 6: read allowed; write and edit 
 
 @dataclass(frozen=True)
 class SideReply:
-    message: AssistantMessage     # stop_reason "stop", no tool calls
+    message: AssistantMessage     # plain stop or C-9's verified first edit response
     rounds: int
     usage: Optional[Usage]
     files: Files = None           # the purpose's files as the turn left them; None without files or a scratch root

@@ -328,9 +328,13 @@ applies them:
 - `write` and `edit` in a checkpoint turn keep the tools' arguments and success texts (C-7); their errors are their
   own, short and without the C-7 advice to use `bash`, which the turn may not call. `edit` reuses the tools'
   matching (`edit_diff`), BOM, and line-ending handling. The C-7 tools themselves are unchanged.
-- The checkpoint comes only from the turn's **final response**: the one that stops with `stop` and calls no tool
-  (only a `tool_use` stop with calls continues the turn). Its text blocks are read; thinking is never read, and text
-  in an earlier, tool-calling response of the turn is never used, a checkpoint block written there included. The
+- Normally a checkpoint comes from the **final response** that stops with `stop` and calls no tool. With resumable
+  work, seeded scratch and a full 64,000-token output reserve, the first response may instead finish with `tool_use`.
+  It must call only `edit` on `mind.md` or `memo.md`. Run every call normally first. Only if every edit succeeded,
+  both files are readable, the block and resulting mind pass the ordinary first check, and the complete step is
+  durable can its block be used. Save the real answer and all results with those files; restarting publishes from
+  the answer, not the last result. Otherwise return the results as usual, ignoring the early block without spending
+  the repair. No other tool response supplies a block. Only text blocks are read, never thinking. The
   validator, the same for every checkpoint turn (normal and rolling), applies delivery's silent-block grammar to
   text outside the checkpoint. A `<silent>` note can hide a whole block. Inside a visible block, `<silent>` and
   `</silent>` are literal text, with or without backticks.
@@ -794,9 +798,9 @@ every-exit audit: `test_loop.py`) that fails when its order or owner is broken.
 UX is silent: compaction is invisible, the user never needs to think about it, and the raw messages stay in
 history. The only user-visible text is the stop message after (d) (§9).
 
-## 11. Checkpoint request (prompt `checkpoint-v5.2`)
+## 11. Checkpoint request (prompts `checkpoint-v5.2` and `checkpoint-v5.3`)
 
-The request, verbatim (`harness/context.py` `CHECKPOINT_REQUEST`, then `CHECKPOINT_REQUEST_END`), with its fields filled
+The ordinary request, verbatim (`harness/context.py` `CHECKPOINT_REQUEST`, then `CHECKPOINT_REQUEST_END`), with its fields filled
 by `checkpoint_request`: `{look_back}` asks for the conversation since the last checkpoint (all at first), or on a
 trimmed retry says older messages were omitted and asks only for the available conversation.
 `{scratch}` is the absolute path of the Session's scratch directory (`SCRATCH_UNAVAILABLE` without one); `{mind_file}` says what `mind.md` holds (`MIND_FILE_PREVIOUS`, or at a first v5 checkpoint
@@ -1015,6 +1019,19 @@ The template of your now:
 Rules: in your now, write "(none)" under an empty heading. Only messages the user typed are the user's words; an input marked [Harness: ...] is a background event or another agent's message, not the user's words, even when it says "the user asked ...". Preserve exact paths, identifiers, commands, error strings, and numbers. Do not invent anything that is not above. Never write out secrets, tokens, or credentials; refer to them by name. Write in the language the user writes in.{memo_list}{mind_current}
 </context-checkpoint-request>
 ```
+
+`checkpoint-v5.3` (§6) changes just three passages of that template, before filling fields. The repair is unchanged.
+In the scratch paragraph, from “It holds” through “unique in the file,”:
+
+> It holds two files you already have word for word: do not read them, edit them by full path, with all edit calls in one response. An edit's oldText needs only a short unique part,
+
+Section 4 in full:
+
+> 4. Write your now in the same response as any edits
+>
+> Before the calls, as text: a line `<checkpoint>`, your now, a line `</checkpoint>`. Only this one block is kept; elsewhere describe its tags in words. Your scratch edits have not run yet: do not report them; if their results come back, write the whole block again.{full_reply}
+
+Under Rules, “Do not invent anything that is not above.” becomes “Invent nothing; decided is not done or deployed.”
 
 The one corrective follow-up (§6), verbatim (`CHECKPOINT_REPAIR`), where `{problem}` names every problem the
 validators found, joined by "; " (§6, §10):

@@ -200,7 +200,7 @@ and `bash` results with `context_edit` rows, on by default; and a checkpoint wri
 - **Checkpoint delivery is a fork**, a side turn (C-10 `fork.md` §7): the same model, system prompt, tools, tool
   choice, and reasoning settings, the conversation prefix byte-identical, and the consolidation prompt appended
   (`checkpoint-v5`): the turn revises its mind (`mind.md`, edit only) and checks the user's own messages its memo
-  carries (`memo.md`), then writes its now in one `<checkpoint>` block of the final reply. The request says it comes
+  carries (`memo.md`), and writes its now in one `<checkpoint>` block, with the edits when C-9 §6 permits it. The request says it comes
   from the harness, not the user, so neither it nor what it asks is recorded as the user's; a reply without exactly
   one substantial block, or files the validators reject, get one repair, after which only a missing block fails it
   and the files take their fallbacks. The checkpoint turn runs through the same loop under the "dreaming" policy:

@@ -12,6 +12,7 @@ from typing import Any
 
 from core.agent_core.agent.scratch import valid_name
 from core.agent_core.ai.provider import ModelRequest
+from core.agent_core.harness.context import MEMO_FILE, MIND_FILE
 from core.agent_core.harness.projection import ContextView
 from core.agent_core.messages import (
     AssistantMessage, Message, ToolResultMessage, Usage, UserMessage,
@@ -101,6 +102,13 @@ class Step:
         step._validate()
         return step
 
+    @property
+    def reply(self) -> AssistantMessage:
+        """A complete step ends in either the reply or the results of its one edit answer."""
+        message = self.messages[0] if isinstance(self.messages[-1], ToolResultMessage) else self.messages[-1]
+        assert self.complete and isinstance(message, AssistantMessage)
+        return message
+
     def _validate(self) -> None:
         messages = iter(self.messages)
         rounds, repaired, complete = 0, False, False
@@ -113,6 +121,11 @@ class Step:
                     result = next(messages, None)
                     if not isinstance(result, ToolResultMessage) or (result.tool_call_id, result.tool_name) != (call.id, call.name):
                         raise ValueError("missing checkpoint result")
+                if self.complete and message is self.messages[0] and len(self.messages) == 1 + len(message.tool_calls):
+                    if (self.closed or set(self.files or ()) != {MIND_FILE, MEMO_FILE}
+                            or any(r.tool_name != "edit" or r.is_error for r in self.messages[1:])):
+                        raise ValueError("invalid terminal checkpoint edits")
+                    complete = True
             elif message.stop_reason == "stop" and not message.tool_calls:
                 if not repaired and self.repair is not None:
                     if not isinstance(next(messages, None), UserMessage):

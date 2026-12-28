@@ -111,6 +111,7 @@ from core.agent_core.harness.context import (
     UNPRODUCTIVE_CHECKPOINTS,
     MAX_OVERFLOWS,
     MAX_ROLLS,
+    ONE_ANSWER_VERSION,
     PROMPT_VERSION,
     MEMO_FILE,
     MIND_CUT,
@@ -2864,7 +2865,7 @@ class Agent:
 
     def _checkpoint_turn(
         self, request: ModelRequest, selected: ModelSelection, view: ContextView, plan: Budget, cut: int,
-        *, mode: str, reason: str, skip_units: int = 0, resume: Step | None = None,
+        *, mode: str, reason: str, skip_units: int = 0, resume: Step | None = None, separate: bool = False,
     ) -> SideTurn:
         """The checkpoint turn for ``cut`` (C-10 section 12): a whole view, a rolling prefix or a trimmed retry,
         then the checkpoint request, under ``DREAMING``. It starts with the previous mind (the template at a
@@ -2889,8 +2890,13 @@ class Agent:
             refused = f"The checkpoint could not be prepared: the host failed: {type(failure).__name__}: {failure}"
         lines = memo.lines()
         listed = "".join(f"{line}\n" for line in lines)  # memo.md as the turn starts
+        one_answer = (
+            not separate and self.context.checkpoint_store is not None and bool(self.context.scratch_dir)
+            and checkpoint_max_tokens(selected.capabilities, self.max_tokens) == CHECKPOINT_MAX_TOKENS
+        )
         prompt = checkpoint_request(
             lines,
+            one_answer=one_answer,
             mind=prior,
             scratch=os.path.abspath(self.context.scratch_dir) if self.context and self.context.scratch_dir else None,
             window=window,
@@ -2913,7 +2919,7 @@ class Agent:
             origin = reply.message.origin
             summarizer = {
                 "origin": {"provider": origin.provider, "api": origin.api, "model": origin.model},
-                "prompt_version": PROMPT_VERSION,
+                "prompt_version": ONE_ANSWER_VERSION if one_answer else PROMPT_VERSION,
                 "rounds": reply.rounds,
             }
             left = reply.files
@@ -2965,6 +2971,9 @@ class Agent:
             length_key=key,
             freeze=freeze,
             resume=resume,
+            separate=(lambda: self._checkpoint_turn(
+                request, selected, view, plan, cut, mode=mode, reason=reason, skip_units=skip_units, separate=True,
+            )) if one_answer else None,
             detail=CheckpointDetail(reason=reason, mode=mode),
             units=None if mode == "normal" or skip_units else cut,
             skip_units=skip_units,
@@ -3168,8 +3177,8 @@ class Agent:
         """``turn`` inside the caller's run, first on ``route``, with the run's ``system`` (section 7).
 
         It goes through the run's model call, silently, and its calls through ``_side_tool``. A response that stops
-        with ``stop`` and calls no tool is its reply, which ``turn.fold`` folds into the context; anything else fails
-        it. A reply ``turn.check`` rejects gets one corrective follow-up, ``turn.repair``, in this turn; a second
+        with ``stop`` and calls no tool, or a verified first checkpoint edit batch, can supply its reply.
+        A reply ``turn.check`` rejects gets one corrective follow-up, ``turn.repair``, in this turn; a second
         rejected reply fails it. One ``fork_turn`` audit on every exit but an abort (F7). v1 runs it only while a run
         is active, the Session's one writer; a side turn while idle is reserved.
         """
@@ -3203,7 +3212,12 @@ class Agent:
         length_stop = False
 
         async def compose(selected: ModelSelection) -> tuple[ModelRequest, dict[str, Tool], int | None]:
-            nonlocal follow_up_output, can_lower, can_grow
+            nonlocal follow_up_output, can_lower, can_grow, turn
+            if not so_far and turn.separate and (
+                not seeded or turn.max_tokens(selected.capabilities) < CHECKPOINT_MAX_TOKENS
+            ):
+                # A transient retry may resolve a smaller route before the first answer.
+                turn = turn.separate()
             request, tools, plan = self._side_request(system, selected, turn, view, so_far, anchor)
             follow_up_output = self._follow_up_output(turn, selected)
             if turn.length_key:
@@ -3240,9 +3254,10 @@ class Agent:
         def total_usage() -> Usage | None:
             return add_usage(saved.usage if saved else None, self._turn_usage(start))
 
-        async def save_step(*, checked: Files = None, complete: bool = False) -> None:
+        async def save_step(*, checked: Files = None, complete: bool = False) -> bool:
             if not turn.freeze:
-                return
+                return False
+            durable = False
 
             def encode():
                 nonlocal stamp
@@ -3254,13 +3269,18 @@ class Agent:
                     scratch.update(checked)  # publish precisely the mind and memo the validator read
                 if scratch and None in scratch.values():
                     raise ValueError("incomplete checkpoint scratch")
-                return Step(turn.freeze, stamp, tuple(so_far), rounds, repaired, closed, scratch, total_usage(), complete).encode()
+                data = Step(turn.freeze, stamp, tuple(so_far), rounds, repaired, closed, scratch, total_usage(), complete).encode()
+                if complete and isinstance(so_far[-1], ToolResultMessage):
+                    # Do not skip the follow-up unless the actual saved suffix can be taken up again.
+                    Step.decode(data, self.session_id)
+                return data
 
             try:
                 data = await self._scope.call(lambda: to_thread_joined(encode), interruptible=False)
                 await self._scope.call(
                     lambda: self.context.checkpoint_store.save_checkpoint_work(self.session_id, data), interruptible=False,
                 )
+                durable = True  # A later failure refreshing the scratch copies cannot undo this commit.
                 if gate.written:
                     await self._scope.call(lambda: to_thread_joined(gate.publish_step), interruptible=False)
             except (_Aborted, asyncio.CancelledError):
@@ -3268,6 +3288,7 @@ class Agent:
             except Exception as exc:
                 # Persistence is optional. A failed save cannot lose the synchronous checkpoint.
                 logger.warning("Cannot save checkpoint step: %s", type(exc).__name__)
+            return durable
 
         # Only a fresh, full checkpoint halts on the chat's actual prefix. A resumed or rolling turn
         # always starts a private thread from scratch, even if its text happens to match an older parent.
@@ -3286,7 +3307,7 @@ class Agent:
                 if turn.freeze:
                     gate.stage_writes()
                 if saved and saved.complete:
-                    reply = SideReply(so_far[-1], rounds, saved.usage, saved.files, closed)
+                    reply = SideReply(saved.reply, rounds, saved.usage, saved.files, closed)
                 elif saved and seeds and not seeded:
                     raise _ResumeUnavailable("cannot restore checkpoint scratch")
                 while turn.refused is None and reply is None and error is None:
@@ -3339,7 +3360,7 @@ class Agent:
                         await save_step(checked=left)
                         continue
                     if message.stop_reason != "tool_use" or not message.tool_calls:
-                        # Only a stop with no call is a reply, and only a tool-use stop carries calls. The provider's
+                        # Only a tool-use stop carries calls. The provider's
                         # word on why it stopped (a refusal's category, say) is the audit's to keep.
                         if message.stop_reason == "length" and turn.length_key:
                             length_stop = True
@@ -3380,6 +3401,16 @@ class Agent:
                         so_far.append(result)
                         produced.append(result)
                         grown += message_tokens(result, extra=sent.extra)
+                    # Only the first answer can finish alongside edits. An ignored block is not a
+                    # rejected final reply: show the real results and keep the whole repair allowance.
+                    if (turn.separate and turn.check and len(so_far) == 1 + len(calls) and not closed
+                            and gate.written and gate.written <= turn.files.keys()
+                            and all(r.tool_name == "edit" and not r.is_error for r in so_far[1:])):
+                        left = await files()
+                        if left and None not in left.values() and turn.check(message, left, False) is None:
+                            if await save_step(checked=left, complete=True):
+                                reply = SideReply(message, rounds, total_usage(), left)
+                            continue
                     await save_step()
             finally:
                 if turn.freeze:
