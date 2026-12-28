@@ -30,11 +30,13 @@ class CallerGone(Exception):
     """Nobody is at the other end any more. A page waits for its answer."""
 
 
-def local_caller(port: int, own_port: int) -> Caller:
-    """``port``: the other end of a direct loopback connection to ``own_port``. Reads processes, so never on an event loop."""
+def local_caller(client: tuple, server: tuple) -> Caller:
+    """The two ends (address, port) of a direct loopback connection, ``server`` ours. Reads processes, so never on an event loop."""
     try:
-        pid = _at_the_other_end(port, own_port)
+        pid = _at_the_other_end(client, server)
         if pid is None:
+            if _hides(client, server):
+                return Caller("a program that hides", "hides from us")
             return Caller("another user's program")  # Our Agents run as we do.
         process = psutil.Process(pid)
         name, line = process.name(), [process, *process.parents()]
@@ -53,10 +55,16 @@ def local_caller(port: int, own_port: int) -> Caller:
     return Caller(name)
 
 
-def _at_the_other_end(port: int, own_port: int) -> int | None:
-    """None: it belongs to another user of this computer, as far as the system says so."""
+def _end(address) -> tuple[str, int]:
+    return address[0].removeprefix("::ffff:"), address[1]
+
+
+def _at_the_other_end(client: tuple, server: tuple) -> int | None:
+    """None: the system shows the connection, but not whose it is. Only an open one counts: of one that was hung up it names nobody either."""
+    ends = _end(client), _end(server)  # Whole addresses: the same port can be in use once more on ::1 or 127.0.0.2.
+
     def is_it(each) -> bool:
-        return bool(each.laddr and each.raddr) and (each.laddr.port, each.raddr.port) == (port, own_port)
+        return bool(each.laddr and each.raddr) and each.status == psutil.CONN_ESTABLISHED and (_end(each.laddr), _end(each.raddr)) == ends
 
     if sys.platform != "darwin":
         for each in psutil.net_connections(kind="tcp"):
@@ -71,6 +79,30 @@ def _at_the_other_end(port: int, own_port: int) -> int | None:
         except psutil.Error:
             continue
     raise CallerGone
+
+
+def _hides(client: tuple, server: tuple) -> bool:
+    """Linux: a program of our own user that does not let us look. So does sshd, and through it the user himself comes with ``ssh -L``."""
+    if sys.platform != "linux":
+        return False
+    ports, ours = (f":{client[1]:04X}", f":{server[1]:04X}"), False
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            rows = [line.split() for line in Path(table).read_text(encoding="utf-8").splitlines()[1:]]
+        except OSError:
+            continue
+        ours = ours or any(row[1].endswith(ports[0]) and row[2].endswith(ports[1]) and int(row[7]) == os.getuid() for row in rows)
+    return ours and not any(map(_is_his_ssh, psutil.process_iter()))
+
+
+def _is_his_ssh(process: psutil.Process) -> bool:
+    """Logged in from elsewhere: his own sshd, which root's has started."""
+    try:
+        parent = process.parent()
+        return (process.name().startswith("sshd") and process.uids().real == os.getuid()
+                and parent is not None and parent.name().startswith("sshd") and parent.uids().real == 0)
+    except psutil.Error:
+        return False
 
 
 def _roots() -> set[int]:
@@ -103,6 +135,8 @@ def _leader_is_ours(pid: int, roots: set[int]) -> bool:
 
 def _kept_with_ours(process: psutil.Process, roots: set[int]) -> bool:
     """No parent, no mark and no terminal session left. The system still knows with whom such a program belongs."""
+    if _is_his_ssh(process):
+        return False  # He logged in, started Avibe there and opened its page through the same login.
     if sys.platform == "darwin":
         responsible = _responsible(process.pid)
         if responsible is None or responsible not in {_responsible(root) for root in roots}:

@@ -5,6 +5,7 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import psutil
 import pytest
@@ -17,6 +18,7 @@ from vibe import local_caller as callers, ui_server
 from vibe.local_caller import CallerGone
 
 posix = pytest.mark.skipif(os.name != "posix", reason="sessions of a terminal")
+ENDS = ("127.0.0.1", 1), ("127.0.0.1", 2)
 ASK = "import time, urllib.request as r; time.sleep({wait}); r.urlopen('http://127.0.0.1:{port}/', timeout=20).read()"
 
 
@@ -28,13 +30,19 @@ def door(monkeypatch):
     class Door(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             try:
-                seen.append(callers.local_caller(self.client_address[1], self.server.server_address[1]))
+                seen.append(callers.local_caller(self.client_address, self.connection.getsockname()))
             except Exception as exc:  # Said in the test, not in this thread.
                 seen.append(exc)
+            came.set()  # Before the answer: he may have hung up.
             self.send_response(200)
             self.send_header("Content-Length", "0")
             self.end_headers()
-            came.set()
+
+        def handle(self):
+            try:
+                super().handle()
+            except ConnectionError:
+                pass
 
         def log_message(self, *args):
             pass
@@ -142,13 +150,27 @@ def test_the_window_of_our_own_app_is_the_user(monkeypatch, process, his):
     """Everything here is kept with Avibe by the system, since the App has started the service. Seen on a real Mac, 2026-12-28."""
     monkeypatch.setattr(callers.sys, "platform", "darwin")
     monkeypatch.setattr(callers, "_responsible", lambda pid: APP.pid)
+    monkeypatch.setattr(callers, "_is_his_ssh", lambda process: False)
     monkeypatch.setattr(callers.psutil, "Process", lambda pid: APP)
     assert callers._kept_with_ours(process, {20}) is not his
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_his_login_by_ssh_is_the_user_though_avibe_was_started_in_it(monkeypatch, platform):
+    """Seen on a hosted Mac, 2026-12-28: his sshd shows its connection there, and is kept with whatever was started through it."""
+    monkeypatch.setattr(callers.sys, "platform", platform)
+    monkeypatch.setattr(callers, "_responsible", lambda pid: 10)
+    monkeypatch.setattr(callers, "_unit", lambda pid: "/system.slice/ssh.service")
+    monkeypatch.setattr(callers, "_is_our_window", lambda *args: False)
+    for ssh in (True, False):
+        monkeypatch.setattr(callers, "_is_his_ssh", lambda process, ssh=ssh: ssh)
+        assert callers._kept_with_ours(_Process(30, "sshd-session", "/usr/libexec/sshd-session"), {20}) is not ssh
 
 
 def test_who_is_kept_with_somebody_else_is_none_of_ours(monkeypatch):
     monkeypatch.setattr(callers.sys, "platform", "darwin")
     monkeypatch.setattr(callers, "_responsible", {20: 10, 30: 30, 40: None}.get)
+    monkeypatch.setattr(callers, "_is_his_ssh", lambda process: False)
     assert not callers._kept_with_ours(_Process(30, "Google Chrome Helper", "/x"), {20}) and not callers._kept_with_ours(_Process(40, "x", "/x"), {20})
 
 
@@ -175,19 +197,89 @@ def test_the_known_limit_and_a_person(door, monkeypatch):
 
 def test_nobody_there_is_nobody(door):
     with pytest.raises(CallerGone):
-        callers.local_caller(1, door.port)
+        callers.local_caller(("127.0.0.1", 1), ("127.0.0.1", door.port))
 
 
 def test_a_process_that_ends_while_it_is_looked_at_is_nobody(door, monkeypatch):
     monkeypatch.setattr(callers, "_at_the_other_end", lambda *args: 2 ** 22 + 5)
     monkeypatch.setattr(callers.psutil, "Process", lambda pid: (_ for _ in ()).throw(psutil.NoSuchProcess(pid)))
     with pytest.raises(CallerGone):
-        callers.local_caller(1, door.port)
+        callers.local_caller(*ENDS)
 
 
 def test_a_program_of_another_user_is_none_of_ours(monkeypatch):
     monkeypatch.setattr(callers, "_at_the_other_end", lambda *args: None)
-    assert callers.local_caller(1, 2).agent is None
+    monkeypatch.setattr(callers, "_hides", lambda *args: False)
+    assert callers.local_caller(*ENDS).agent is None
+
+
+def _knock(door, *, before="pass", bind=None, after="time.sleep(5)"):
+    """A child that speaks only as much as it has to. ``after``: what it does once the page has its question."""
+    code = (f"import ctypes, socket, time; {before}; s = socket.socket(); {f's.bind({bind!r}); ' if bind else ''}"
+            f"s.connect(('127.0.0.1', {door.port})); s.sendall(b'GET / HTTP/1.0\\r\\n\\r\\n'); {after}")
+    return subprocess.Popen([sys.executable, "-c", code], env=_env())
+
+
+@pytest.fixture
+def slow(monkeypatch):
+    """The look begins when the caller has had time for his trick."""
+    look = callers._at_the_other_end
+    monkeypatch.setattr(callers, "_at_the_other_end", lambda *ends: time.sleep(1) or look(*ends))
+
+
+def test_who_has_hung_up_is_nobody(door, slow):
+    """Linux still lists the connection then, without an owner, just as it does for a program of another user."""
+    child = _knock(door, after="s.close(); time.sleep(5)")
+    try:
+        assert isinstance(door.one(), CallerGone)
+    finally:
+        child.kill()
+        child.wait()
+
+
+@pytest.mark.parametrize("ours_first", [True, False])
+def test_the_same_port_on_another_address_is_somebody_else(monkeypatch, ours_first):
+    """An open page and an Agent, with one port number between them. Not by the order in which the system lists the two."""
+    def Row(local, remote, pid):
+        return SimpleNamespace(laddr=local, raddr=remote, pid=pid, status=psutil.CONN_ESTABLISHED)
+
+    page, agent = Row(("::1", 50000), ("::1", 5123), 71), Row(("::ffff:127.0.0.1", 50000), ("::ffff:127.0.0.1", 5123), 72)
+    others = [Row(("127.0.0.2", 50000), ("127.0.0.1", 5123), 73), Row(("127.0.0.1", 5123), ("127.0.0.1", 50000), 74), Row(("127.0.0.1", 50000), None, 75)]
+    monkeypatch.setattr(callers.sys, "platform", "linux")
+    monkeypatch.setattr(callers.psutil, "net_connections", lambda kind: others + ([agent, page] if ours_first else [page, agent]))
+    assert callers._at_the_other_end(("127.0.0.1", 50000), ("127.0.0.1", 5123)) == 72
+    assert callers._at_the_other_end(("::1", 50000, 0, 0), ("::1", 5123, 0, 0)) == 71
+    with pytest.raises(CallerGone):
+        callers._at_the_other_end(("127.0.0.3", 50000), ("127.0.0.1", 5123))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="another loopback address without asking for it; a program that hides")
+def test_linux_looks_at_the_address_and_at_who_hides(door, monkeypatch):
+    child = _knock(door, bind=("127.0.0.2", 0))
+    assert door.one().agent == "started by Avibe"
+    child.kill()
+    child.wait()
+    hide = "ctypes.CDLL(None).prctl(4, 0)"
+    if os.getuid():  # Nobody hides from root.
+        for ssh, agent in ((False, "hides from us"), (True, None)):
+            monkeypatch.setattr(callers, "_is_his_ssh", lambda process, ssh=ssh: ssh)
+            child = _knock(door, before=hide)
+            assert door.one().agent == agent
+            child.kill()
+            child.wait()
+
+
+@pytest.mark.parametrize("name, uid, parent, his", [
+    ("sshd-session", 0, ("sshd-session", 0), True), ("sshd", 0, ("sshd", 0), True),
+    ("sshd", 0, ("bash", 1), False), ("sshd", 0, ("sshd", 1), False), ("sshd", 1, ("sshd", 0), False), ("python3", 0, ("sshd", 0), False), ("sshd", 0, None, False)])
+def test_his_own_sshd_is_the_one_that_root_has_started(monkeypatch, name, uid, parent, his):
+    """``uid``: 0 is right (for him: ours; for the parent: root), 1 is somebody else."""
+    def Seen(name, uid, parent=None):
+        return SimpleNamespace(name=lambda: name, uids=lambda: SimpleNamespace(real=uid), parent=lambda: parent)
+
+    monkeypatch.setattr(callers.os, "getuid", lambda: 1000, raising=False)
+    above = Seen(parent[0], 0 if parent[1] == 0 else 1000) if parent else None
+    assert callers._is_his_ssh(Seen(name, 1000 if uid == 0 else 1001, above)) is his
 
 
 def test_the_service_and_the_pages_are_the_roots(tmp_path, monkeypatch):
@@ -208,7 +300,7 @@ def test_it_is_quick(door):
 
 
 #: What a partner may ask of the page: it lets nobody write to anybody who could not before, and sends nothing.
-NOT_HIS_ALONE = {"letters/fetch", "quiet/hand_over", "friends/block", "friends/withdraw", "friends/remove", "friends/find", "friends/edit", "mailboxes/close"}
+NOT_HIS_ALONE = {"letters/fetch", "friends/block", "friends/withdraw", "friends/remove", "friends/find", "friends/edit", "mailboxes/close"}
 
 
 def test_every_act_of_the_mail_pages_is_one_or_the_other():
@@ -233,7 +325,7 @@ def pages(homes, post, monkeypatch):  # noqa: F811
 
 
 def test_only_the_user_puts_somebody_into_his_contacts(homes, pages, monkeypatch, caplog):  # noqa: F811
-    monkeypatch.setattr(callers, "local_caller", lambda port, own: callers.Caller("curl", "started by Avibe", "ses_bob"))
+    monkeypatch.setattr(callers, "local_caller", lambda *ends: callers.Caller("curl", "started by Avibe", "ses_bob"))
     with caplog.at_level("INFO"):
         answer = pages("evil@acme.example")
     assert answer.status_code == 403 and _people(homes) == []

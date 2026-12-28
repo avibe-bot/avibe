@@ -6832,19 +6832,20 @@ def _mail_owner(context) -> None:
     authorize(context, _is_direct_loopback_connection() or _is_trusted_docker_loopback_request(), request.headers)
 
 
-#: Who may write to whom without being asked: only the user himself decides that, at this computer too.
+#: Who may write to whom without being asked, and which letter a partner gets in the user's name: only he himself decides that,
+#: at this computer too.
 _HIS_OWN_HAND = frozenset("/api/mail/" + act for act in (
-    "friends/add", "friends/answer", "friends/again", "friends/own", "friends/unblock", "mailboxes/open", "mailboxes/add", "mailboxes/change"))
+    "friends/add", "friends/answer", "friends/again", "friends/own", "friends/unblock", "mailboxes/open", "mailboxes/add", "mailboxes/change", "quiet/hand_over"))
 
 
 def _by_his_own_hand(context, path: str, client, server) -> str:
-    """By which road he comes, for the log. Off the loop. A call from elsewhere has his sign-in, and one through Docker comes from outside."""
+    """By which road he comes, for the log. Off the loop. A call from elsewhere has his sign-in. Through Docker we cannot look: it hides who came."""
     from vibe.authorization import InstanceAuthorizationError
     from vibe.local_caller import local_caller
 
     if context.is_remote or not _is_direct_loopback_connection():
         return "signed in" if context.is_remote else "Docker"
-    caller = local_caller(client[1], server[1])
+    caller = local_caller(client, server)
     if caller.agent:
         logger.warning("Mail: %s refused, only the user does this: %s, %s, Session %s", path, caller.name, caller.agent, caller.session or "unknown")
         raise InstanceAuthorizationError("owner")
