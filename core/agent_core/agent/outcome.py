@@ -11,6 +11,7 @@ class OutcomeOwner:
         self._reason: Optional[RunEndReason] = None
         #: The error that decided the outcome (``RunEnded.cause``); a diagnostic never does.
         self.cause: Optional[AgentError] = None
+        self.overflow_relieved = False
         self.diagnostics: deque[tuple[str, str]] = deque()
 
     def primary(self, reason: RunEndReason) -> bool:

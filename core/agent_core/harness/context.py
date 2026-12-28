@@ -138,7 +138,8 @@ TOOL_TRUNCATED = (
     "[Output truncated to fit the context window; re-run with offset/limit or a narrower command to see more.]"
 )
 MAX_ROLLS = 2
-MAX_OVERFLOWS = 4
+#: Only once nothing older can move out: halve the newest tool batch at most this many times.
+MAX_BATCH_HALVINGS = 3
 #: Unproductive checkpoint attempts (failed, or normal with a result still at least ``INEFFECTIVE_RATIO * T``) a run
 #: makes before it takes no more checkpoints for the rest of the run; the drop, which calls no model, still makes room.
 #: Held in memory, never persisted (section 10).

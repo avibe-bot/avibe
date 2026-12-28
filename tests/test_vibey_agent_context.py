@@ -385,7 +385,7 @@ async def test_a_request_the_provider_keeps_refusing_as_too_long_ends_the_turn_w
     harness = _Harness(engine, tmp_path, "avibe", [[Done(assistant("hi"))], *[overflow] * 20], language="zh")
     await _turn(harness, "hello")
     await _turn(harness, "and now?")
-    # Checkpoints and drops cannot make room the provider accepts: its fourth refusal ends the Turn.
+    # Checkpoints and drops have left only the live input, which the provider still refuses.
     assert _texts(harness, "notify") == [f"❌ {i18n_t('vibeyAgent.error.contextExhausted', 'zh')}"]
 
 

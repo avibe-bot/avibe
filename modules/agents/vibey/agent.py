@@ -268,6 +268,8 @@ class _Run:
     reason: Optional[str] = None
     # The error that decided ``reason`` (``RunEnded.cause``): the failure's kind, text, and Model Hub attribution.
     cause: Optional[AgentError] = None
+    # Whether core committed an overflow cut for the next request (``RunEnded.overflow_relieved``).
+    overflow_relieved: bool = False
     # Model Hub's copy for a route it refused during the run (``_preflight``), and the refusal itself:
     # the failure notice reads its next step (and the Source it names) from the refusal, not the copy.
     refusal: Optional[str] = None
@@ -604,6 +606,7 @@ class VibeyAgent(BaseAgent):
                     turn.continuations += 1
                     turn.reason = None
                     turn.cause = None
+                    turn.overflow_relieved = False
                     turn.final_row = None
                     transcript_resume = True
                     continue
@@ -620,6 +623,7 @@ class VibeyAgent(BaseAgent):
                         self.controller, context, Notice(error_text(turn.cause.kind, self._language()))
                     )
                     turn.reason = turn.cause = None
+                    turn.overflow_relieved = False
                     transcript_resume = True
                     continue
             agent_input = await self._continuing_input(turn)
@@ -1859,6 +1863,7 @@ class VibeyAgent(BaseAgent):
             run.errors.append(event)
         elif isinstance(event, RunEnded):
             run.reason, run.cause = event.reason, event.cause
+            run.overflow_relieved = bool(getattr(event, "overflow_relieved", False))
             if event.refusal_notice is not None and not self._service_stopping(run):
                 decision_row_id, refusal_notice = event.refusal_notice
                 await self._emit_refusal_notice(run, decision_row_id, refusal_notice)
@@ -1919,7 +1924,8 @@ class VibeyAgent(BaseAgent):
                 terminal_notice = _terminal_refusal_notice(final) if not run.came_back else None
                 notice_copy = refusal_notice_text(terminal_notice, self._language()) if terminal_notice is not None else None
                 return await self._fail(request, kind, diagnostic, reason=reason, refusal=run.refusal or notice_copy,
-                                        source=source, lost=lost, cause=run.refusal_cause if run.refusal else None)
+                                        source=source, lost=lost, cause=run.refusal_cause if run.refusal else None,
+                                        overflow_relieved=run.overflow_relieved)
             if quiet_refusal and run.final_row and getattr(final, "refusal_notice", None) is not None:
                 await self._emit_refusal_notice(run, run.final_row, final.refusal_notice)
             if run.slip and run.final_row and not quiet_refusal:
@@ -1945,7 +1951,9 @@ class VibeyAgent(BaseAgent):
             if failed and not body.strip():
                 # A silent final whose run failed after the commit: like a final without text
                 # of its own (``_display_source``), its row carries the explanation.
-                body = await self._failure_copy(context, kind or "empty_response", reason)
+                body = await self._failure_copy(
+                    context, kind or "empty_response", reason, overflow_relieved=run.overflow_relieved
+                )
             if failed and source:
                 await self.record_model_hub_native_failure(
                     context, diagnostic or (kind or "failed final"), error_kind=_hub_error_kind(kind)
@@ -1965,7 +1973,9 @@ class VibeyAgent(BaseAgent):
                     elif run.committed_display and error_kind == "refusal" and not has_reply(final):
                         terminal_error = run.committed_display
                     else:
-                        terminal_error = await self._failure_copy(context, error_kind, reason)
+                        terminal_error = await self._failure_copy(
+                            context, error_kind, reason, overflow_relieved=run.overflow_relieved
+                        )
                 await self.emit_result_message(
                     context,
                     body,
@@ -2006,7 +2016,7 @@ class VibeyAgent(BaseAgent):
         self._log_failure(run, reason, kind, origin, diagnostic)
         await self._fail(
             request, kind, diagnostic, reason=reason, refusal=run.refusal, source=source, lost=lost,
-            cause=run.refusal_cause if run.refusal else None,
+            cause=run.refusal_cause if run.refusal else None, overflow_relieved=run.overflow_relieved,
         )
 
     @staticmethod
@@ -2056,6 +2066,7 @@ class VibeyAgent(BaseAgent):
         for item in pending[:-1]:
             await self.store.consume_input(run.session_id, item.message_id, item.message)
         run.reason = None
+        run.overflow_relieved = False
         return pending[-1]
 
     async def _can_redeliver_pending(self, run: _Run) -> bool:
@@ -3262,10 +3273,12 @@ class VibeyAgent(BaseAgent):
         except Exception:
             logger.debug("Vibey token note failed", exc_info=True)
 
-    async def _failure_copy(self, context: Any, kind: Optional[str], reason: Optional[str]) -> str:
+    async def _failure_copy(
+        self, context: Any, kind: Optional[str], reason: Optional[str], *, overflow_relieved: bool = False
+    ) -> str:
         """The failure's words. Whether the chat is a partner's is only looked up where a reset would help it."""
         partner = False
-        if error_key(kind, reason=reason) in RESET_HELPS:
+        if error_key(kind, reason=reason, overflow_relieved=overflow_relieved) in RESET_HELPS:
             def look() -> bool:
                 with self._engine.connect() as conn:
                     return is_bot_session(conn, self._session_id(context))
@@ -3274,7 +3287,7 @@ class VibeyAgent(BaseAgent):
                 partner = await asyncio.to_thread(look)
             except Exception:
                 logger.warning("Could not tell whether a failed chat is a partner's", exc_info=True)
-        return error_text(kind, self._language(), reason=reason, partner=partner)
+        return error_text(kind, self._language(), reason=reason, partner=partner, overflow_relieved=overflow_relieved)
 
     async def _fail(
         self,
@@ -3287,6 +3300,7 @@ class VibeyAgent(BaseAgent):
         refusal: Optional[str] = None,
         source: bool = False,
         lost: bool = False,
+        overflow_relieved: bool = False,
     ) -> None:
         """A failed Turn's notice; a Model Hub ``refusal`` copy takes precedence, as at preflight.
 
@@ -3304,7 +3318,9 @@ class VibeyAgent(BaseAgent):
         if lost:
             output = replace(output, metadata={**output.metadata, "connection_lost": True})
         context = request.context
-        user_copy = refusal or await self._failure_copy(context, kind, reason)
+        user_copy = refusal or await self._failure_copy(
+            context, kind, reason, overflow_relieved=overflow_relieved
+        )
         if kind == "TranscriptError":
             from modules.agents.model_hub import said_in_a_topic
 

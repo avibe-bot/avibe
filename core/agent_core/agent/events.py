@@ -178,6 +178,8 @@ class RunEnded:
     cause: Optional[AgentError] = None
     #: In-process handoff if no response carried the notice for a committed omission.
     refusal_notice: tuple[str, RefusalNotice] | None = None
+    #: A terminal overflow made room for the next request without replaying this one.
+    overflow_relieved: bool = False
 
 
 @dataclass(frozen=True)
