@@ -1819,6 +1819,42 @@ def test_start_service_marks_every_existing_return_as_reused(monkeypatch, start_
     assert start_runtime.spawned == []
 
 
+@pytest.mark.parametrize("home", ["other", "same", "unknown"])
+def test_fresh_service_reservation_in_a_copy(monkeypatch, start_runtime, tmp_path, home):
+    """The same live service command and a fresh file, but no lock here."""
+    original = tmp_path / "original"
+    original.mkdir()
+    start_runtime.service_path.write_text("9012", encoding="utf-8")
+    monkeypatch.setattr(runtime, "service_pid_recorded", lambda pid: False)
+    proc = runtime.psutil.Process(9012)
+    if home != "unknown":
+        directory = original if home == "other" else paths.get_vibe_remote_dir()
+        proc.environ = lambda: {"AVIBE_HOME": str(directory)}
+    process = runtime.psutil.Process
+    monkeypatch.setattr(runtime.psutil, "Process", lambda pid: proc if pid == 9012 else process(pid))
+    info = runtime.ProcessStartInfo()
+
+    pid = runtime.start_service(wait_for_ready=False, start_info=info)
+
+    assert pid == (1234 if home == "other" else 9012)
+    assert int(start_runtime.service_path.read_text()) == pid
+    assert info.reused is (home != "other")
+    assert start_runtime.spawned == (["service"] if home == "other" else [])
+    assert not start_runtime.stopped
+
+
+@pytest.mark.parametrize("owner", [None, 9012])
+def test_reused_service_timeout_needs_a_local_owner(monkeypatch, start_runtime, owner):
+    start_runtime.service_path.write_text("9012", encoding="utf-8")
+    monkeypatch.setattr(runtime, "service_pid_recorded", lambda pid: False)
+    monkeypatch.setattr(runtime, "wait_for_service_ready", lambda pid, timeout: None)
+    monkeypatch.setattr(runtime, "resolve_service_owner_pid", lambda **kwargs: owner)
+
+    assert cli._start_from_cli(open_browser=False) == (1 if owner is None else 0)
+    assert start_runtime.spawned == ["ui"]
+    assert start_runtime.stopped == (["stop_ui"] if owner is None else [])
+
+
 def test_start_service_adopts_scoped_owner(monkeypatch, start_runtime):
     monkeypatch.setattr(runtime, "maybe_systemd_scope_prefix", lambda: ["systemd-run", "--scope"])
     monkeypatch.setattr(runtime, "_start_scoped_service_result", lambda *args, **kwargs: 9012)
