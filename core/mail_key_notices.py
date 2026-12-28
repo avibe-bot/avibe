@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict
+from datetime import datetime
 import json
 import logging
 from typing import NamedTuple
 
 from sqlalchemy import select
 
+from core import mail
 from core.mail import transaction
 from storage.agent_session_rows import reserve_write_lock
 from storage.db import retry_sqlite_write
@@ -38,11 +40,11 @@ def owe(conn, scope, friend, now) -> None:
         _put(conn, scope, KIND, friend.instance_id, dict(address=address, **own), now, due=now)
 
 
-def tell(conn, scope, slot, text, address, now) -> None:
+def tell(conn, scope, slot, text, address, now, **more) -> None:
     """Something else about an Avibe that he is to hear once, in the same place."""
     from core.mail_friends import _put
 
-    _put(conn, scope, KIND, slot, dict(address=address, text=text), now, due=now)
+    _put(conn, scope, KIND, slot, dict(address=address, text=text, **more), now, due=now)
 
 
 def settle(conn, scope, instance) -> None:
@@ -76,9 +78,11 @@ async def deliver(engine, row, translate) -> None:
     from modules.im.base import MessageContext
 
     def prepare():
-        said = row.said
-        return (_workspace_session(translate("harness.notice.workspaceSession")),
-                translate(said["text"], address=said["address"]))
+        said = dict(row.said)
+        if "until" in said:  # In the time of this computer, which is his.
+            until, today = datetime.fromisoformat(said.pop("until")).astimezone(), mail._now().astimezone().date()
+            said["time"] = until.strftime("%H:%M" if until.date() == today else "%m-%d %H:%M")
+        return _workspace_session(translate("harness.notice.workspaceSession")), translate(said.pop("text"), **said)
 
     try:
         session, text = await asyncio.to_thread(prepare)

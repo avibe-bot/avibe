@@ -180,7 +180,7 @@ def test_sender_hour_and_day_are_rolling_across_restarts(store, monkeypatch):
     for hour in range(7):
         _at(monkeypatch, hours=hour)
         for i in range(30 if hour < 6 else 20):
-            _queue(store, ("bob", "carol", "dave")[i % 3])
+            _queue(store, ("bob", "carol", "dave", "erin")[i % 4])  # No one of them so many that his own day is full.
         restarted = MailStore(store.engine, store.config)
         with pytest.raises(MailError, match="rate_limited") as exc:
             _queue(restarted, "main")
