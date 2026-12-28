@@ -15,7 +15,7 @@ from core.agent_core.tools.base import CallInstance
 from core.citations import without_citation_markers
 from core.im_reply import Refused, room_message_id
 from core.message_output import DEFAULT_RESULT_MAX_CHARS
-from core.reply_enhancer import process_reply, strip_silent_blocks
+from core.reply_enhancer import QuickReplyButton, process_reply, strip_silent_blocks
 from modules.im.one_try import ONE_TRY, OneTry
 from storage import context_visibility, message_deliveries as deliveries, messages_service, rooms, topic_list_setting
 from storage.agent_session_rows import is_bot_session, reserve_write_lock, visible_bot_session_agent_id
@@ -470,6 +470,8 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
             raise RoomRefused('room_not_found', address=address)
     parent, answers = _reference(conn, sid, number)
     parsed = _read(text, prepared, quick_replies=quick_replies)
+    if todo and 'buttons' in todo:
+        parsed = replace(parsed, buttons=[QuickReplyButton(text=each) for each in todo['buttons']])
     if not main and parsed.secret_requests:
         raise RoomRefused('room_secret_request', address=address, handle=handle)
     row = (_keep(conn, sid, agent, text, turn, name, there[1]) if app else

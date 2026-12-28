@@ -254,3 +254,28 @@ async def test_its_questions_are_found_by_their_index(talk, topic, turn):  # noq
     found = _capture_plans(engine, lambda conn: topic_ending.asked(conn, topic, 1))
     plan = str(found)
     assert "ix_todos_endings" in plan and "SCAN" not in plan and "TEMP B-TREE" not in plan, plan
+
+
+async def test_that_it_ended_is_told_only_while_it_is_so(talk, topic, turn, clock, teller):  # noqa: F811
+    """Undo brings it back before his next words: nothing is said of an end. Ended again by the menu, it is said once."""
+    engine, owner, wakes = talk
+    _, row = await ask(talk, topic, turn)
+    assert press(owner, topic, row, 0).status_code == 200
+    assert owner("POST", f"/api/sessions/{topic}/restore").status_code == 200 and topic in listed(owner)
+    for room in (PERSON, topic):
+        _say(owner, room, "Well then", f"then{room}")
+        assert await lines(engine, wakes[-1]) == []
+    assert owner("DELETE", f"/api/sessions/{topic}").status_code == 200
+    _say(owner, PERSON, "And this?", "this")
+    assert await lines(engine, wakes[-1]) == [f"The user ended the topic {topic}."]
+
+
+async def test_ended_twice_by_two_cards_it_is_told_once(talk, topic, turn, clock, teller):  # noqa: F811
+    engine, owner, wakes = talk
+    _, row = await ask(talk, topic, turn)
+    assert press(owner, topic, row, 0).status_code == 200
+    assert owner("POST", f"/api/sessions/{topic}/restore").status_code == 200
+    _, row = await ask(talk, topic, turn, "Now the third one too.")
+    assert press(owner, topic, row, 0).status_code == 200
+    _say(owner, PERSON, "Well then", "then")
+    assert await lines(engine, wakes[-1]) == [f"The user ended the topic {topic}."]
