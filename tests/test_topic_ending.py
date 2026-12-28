@@ -215,7 +215,7 @@ async def test_its_words_are_nobodys_to_change(talk, topic, turn):  # noqa: F811
         assert (await vibe("topic", "end", topic, words=WHY)).startswith("Not asked: the user wants to go on with it")
 
 
-@pytest.mark.parametrize("why", ["```All done.", "`All done.", "All done.\n\n---\n[Delete all] | [Keep]"])
+@pytest.mark.parametrize("why", ["```All done.", "`All done.", "All done.\n\n---\n[Delete all] | [Keep]", "[Delete all] | [Keep]"])
 async def test_no_sentence_hides_its_buttons_or_brings_its_own(talk, topic, turn, why):  # noqa: F811
     _, owner, _ = talk
     _, plain = await ask(talk, topic, turn)
@@ -316,5 +316,26 @@ async def test_ended_twice_by_two_cards_it_is_told_once(talk, topic, turn, clock
     assert owner("POST", f"/api/sessions/{topic}/restore").status_code == 200
     _, row = await ask(talk, topic, turn, "Now the third one too.")
     assert press(owner, topic, row, 0).status_code == 200
+    _say(owner, PERSON, "Well then", "then")
+    assert await lines(engine, wakes[-1]) == [f"The user ended the topic {topic}."]
+
+
+async def test_an_end_that_was_taken_back_leaves_alone_what_stands_beside_it(talk, topic, turn, clock, teller):  # noqa: F811
+    """It stood with an emoji above words of his that still wait in the main chat. Ended anew, only the emoji stays there."""
+    engine, owner, wakes = talk
+    async with turn(PERSON) as vibe:  # noqa: F811
+        await vibe("send", "main", words="The report is here.")
+        report = said(owner, PERSON)[-1]
+        await vibe("topic", "end", topic, words=WHY)
+        assert press(owner, topic, said(owner, topic)[-1], 0).status_code == 200
+        assert owner("PUT", f"/api/sessions/{PERSON}/messages/{report['id']}/reaction", payload={"emoji": "👍"}).status_code == 200
+        _say(owner, PERSON, "Soon", "soon")
+        soon = wakes[-1]
+        both = await lines(engine, soon)
+        assert len(both) == 2 and f"The user ended the topic {topic}." in both
+        assert owner("POST", f"/api/sessions/{topic}/restore").status_code == 200
+        await vibe("topic", "end", topic, words="Now the third one too.")
+        assert press(owner, topic, said(owner, topic)[-1], 0).status_code == 200
+        assert await lines(engine, soon) == [line for line in both if "👍" in line] != []
     _say(owner, PERSON, "Well then", "then")
     assert await lines(engine, wakes[-1]) == [f"The user ended the topic {topic}."]
