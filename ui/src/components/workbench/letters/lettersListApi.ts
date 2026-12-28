@@ -61,6 +61,7 @@ export function parseListedLetter(raw: unknown): ListedLetter | null {
     who: {
       kind: raw.who.kind as LetterRow['who']['kind'], id: nonEmptyStr(raw.who.id), name: nullableStr(raw.who.name), address,
       known: nullableStr(raw.who.known),
+      ...(raw.who.own === true ? { own: true as const } : {}),
     },
     partner: { bot, name },
     title: strOrEmpty(raw.title),

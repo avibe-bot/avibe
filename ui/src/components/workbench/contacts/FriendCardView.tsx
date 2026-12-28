@@ -435,7 +435,7 @@ export function FriendCardView({
         </div>
       ) : null}
 
-      {actionError && !own ? (
+      {actionError && (!own || friend.state === 'stopped') ? (
         <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">
           {actionError}
         </p>

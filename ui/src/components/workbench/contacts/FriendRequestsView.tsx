@@ -154,7 +154,7 @@ export function FriendRequestsView({
     if (!res.ok) {
       setItemError((prev) => ({
         ...prev,
-        [id]: formatFriendsRefusal(res.refusal, t, { context: 'agree', timedOut: res.timedOut }),
+        [id]: formatFriendsRefusal(res.refusal, t, { context: answer === 'mine' ? 'agree' : 'decline', timedOut: res.timedOut }),
       }));
     }
   };

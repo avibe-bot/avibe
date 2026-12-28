@@ -62,6 +62,7 @@ def describe(conn, out, bot, *, own=False, group=None):
             UNION ALL
             SELECT CASE WHEN blocked_at IS NOT NULL THEN 'blocked' ELSE state END, name || '@' || label
               FROM mail_friends WHERE backend_origin=? AND local_instance_id=? AND state<>'ended' AND name IS NOT NULL
+                AND added_by IS NOT '@own'
             UNION ALL
             SELECT 'waiting_for_user', json_extract(payload_json, '$.address') FROM mail_friend_work
               WHERE backend_origin=? AND local_instance_id=? AND kind='proposal' AND due_at>?

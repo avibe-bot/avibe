@@ -137,7 +137,7 @@ export function DevicesPage() {
   const language = i18n.resolvedLanguage || i18n.language;
   // Nothing is read while letters are not on here.
   const { own } = useFriends();
-  const ownAvibes = useMemo(() => own.map((each) => each.avibe), [own]);
+  const ownAvibes = useMemo(() => own.filter((each) => each.state === 'friend').map((each) => each.avibe), [own]);
 
   /** Reads the page again. Says whether remote access's state could be read, and what it was. */
   const load = useCallback(async (): Promise<{ readable: boolean; status: RemoteAccessStatus | null }> => {

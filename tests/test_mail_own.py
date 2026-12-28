@@ -1,11 +1,12 @@
 """「我的实例」: his other Avibes stand in Contacts by themselves. Both machines run here, against the double of avibe.bot."""
+from dataclasses import replace
 import json
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
 
-from core import mail_box, mail_friends as grants, mail_names, mail_own, mail_own_exchange
+from core import mail_box, mail_friends as grants, mail_names, mail_own, mail_own_exchange, mail_quiet
 from core.mail import Address
 from core.mail_content import Content
 from core.mail_exchange import Outcome, State
@@ -276,7 +277,8 @@ def test_an_answer_that_is_not_whole_changes_nothing(his, wrong):
 @pytest.mark.parametrize("body", [
     "[]", "{}", '{"names":[],"yours":true}x', '{"names":[]}', '{"names":[],"yours":1}', '{"names":[{"name":"qa"}],"yours":true}',
     '{"names":[{"name":"Q A","display":null}],"yours":true}', '{"names":[{"name":"qa","display":"a\\nb"}],"yours":true}',
-    json.dumps(dict(names=[dict(name=f"n{i}", display=None) for i in range(101)], yours=True)), '{"names":[{"name":"qa","display":null,"more":1}],"yours":true}'])
+    json.dumps(dict(names=[dict(name=f"n{i}", display=None) for i in range(101)], yours=True)), '{"names":[{"name":"qa","display":null,"more":1}],"yours":true}',
+    "[" * 30000, '{"names":' + "[" * 20000, "1" * 5000])
 def test_a_list_of_names_that_is_not_one_is_thrown_away(his, body, monkeypatch):
     his.rounds(5)
     before = _group(his, "Two")[0][0]["names"]
@@ -432,6 +434,243 @@ def test_after_another_avibes_word_it_does_not_move_in_again_before_he_answers(h
     assert [entry["avibe"] for entry in page["friends"]] == ["one"] and [ask["avibe"] for ask in page["own_asks"]] == ["one"]
     _api(his, "Two", "own", id=page["own_asks"][0]["id"], answer="mine")
     assert ("one", True) in _friend(his, "Two")[1]
+
+
+def test_the_same_word_from_the_same_sender_counts_once_until_he_puts_one_of_them_out(his):
+    for name in ("Three", "Four"):
+        _others(his, name)
+    his.rounds(5)
+
+    def group():
+        page = _api(his, "Two")
+        return sorted(entry["avibe"] for entry in page.get("own", [])), page.get("own_asks", [])
+
+    def mine():
+        _api(his, "Two", "own", id=group()[1][0]["id"], answer="mine")
+        his.rounds(3, "Two")
+
+    everybody = ["four", "one", "three"]
+    assert group() == (everybody, [])
+    _say_not_mine(his, "Three", "One")
+    left, (ask,) = group()
+    assert left == ["four", "three"] and ask["said_by"] == "three"
+    mine()
+    marks = len(his.relay.marks["Two"])
+    for _ in range(3):
+        _say_not_mine(his, "Three", "One")
+        assert group() == (everybody, []) and len(his.relay.marks["Two"]) == marks
+    _say_not_mine(his, "Four", "One")  # Somebody else's word is another one.
+    assert group()[1][0]["said_by"] == "four"
+    mine()
+    # He puts the sender out, and takes it back: what it says from then on counts anew.
+    three = next(entry for entry in _api(his, "Two")["own"] if entry["avibe"] == "three")
+    out = _api(his, "Two", "own", id=three["id"], answer="not_mine")
+    assert {slot for kind, slot in _words(his, "Two")} == {"Four One"}
+    _api(his, "Two", "own", id=out["id"], answer="mine")
+    his.rounds(3, "Two")
+    _say_not_mine(his, "Three", "One")
+    assert group()[1][0]["said_by"] == "three"
+
+
+def test_an_answer_full_of_strange_numbers_makes_neither_entries_nor_questions_without_end(his):
+    from tests.mail_relay_double import uid
+
+    his.rounds(5)
+    for open_door in (False, True):
+        his.open = {"One", "Two"} if open_door else {"One"}
+        looked = his.relay.calls["lookup"]
+        for _ in range(4):  # Others each time, and every one of them has a mailbox.
+            names = [uid() for _ in range(300)]
+            for name in names:
+                _others(his, name)
+                his.relay.keys[name] = replace(his.relay.keys[name], label="n" + name[-12:].replace("-", ""))
+            his.rounds(1, "Two")
+            for name in names:
+                del his.relay.owned[name]
+        assert his.relay.calls["lookup"] - looked <= 4 * mail_own.AT_ONCE + 8
+        page = _api(his, "Two")
+        assert len(page.get("own_asks", [])) <= mail_own.OPEN and len(page.get("own", [])) + len(page.get("own_asks", [])) <= mail_own.MOST
+
+
+def test_a_question_about_one_that_is_gone_ends_after_a_day(his):
+    his.open = {"One"}
+    his.rounds(3)
+    ask, = _group(his, "Two")[1]
+    his.relay.owned["One"] = "nobody"
+    his.rounds(2, "Two")
+    assert _group(his, "Two")[1] == [ask]  # Perhaps it is only being paired again.
+    his.relay.owned["One"] = "he"
+    his.rounds(1, "Two")
+    his.rounds(1, "Two", seconds=25 * 3600)
+    assert _group(his, "Two")[1] == [ask]
+    his.relay.owned["One"] = "nobody"
+    his.rounds(1, "Two")
+    his.rounds(1, "Two", seconds=25 * 3600)
+    assert _group(his, "Two") == ([], []) and _notices(his, "Two") == [] and _kinds(his, "Two") == set()
+
+
+def test_his_answer_is_carried_out_without_waiting_for_the_next_regular_round(his):
+    his.open = {"One"}
+    his.rounds(3)
+    service = his.services["Two"]
+    assert not service.friends_dirty()
+    _api(his, "Two", "own", id=_group(his, "Two")[1][0]["id"], answer="mine")
+    assert service.friends_dirty()
+    his.rounds(4, seconds=10)
+    assert _group(his, "Two")[0] and not service.friends_dirty()
+
+
+@pytest.mark.parametrize("state, text", [("new", "ownAsk"), ("said", "ownAskAgain"), ("friend", "ownAskFriend")])
+def test_the_notice_says_what_it_is(homes, his, state, text):  # noqa: F811
+    if state == "friend":
+        his.open = set()
+        _friends_of_old(his, homes)
+        his.rounds(2, "Two")
+    elif state == "new":
+        his.open = {"One"}
+        his.rounds(3)
+    else:
+        _others(his, "Three")
+        his.rounds(5)
+        with his.use("Two").engine.begin() as conn:
+            conn.execute(W.delete().filter_by(kind="key_notice"))
+        _say_not_mine(his, "Three", "One")
+    assert _notices(his, "Two") == ["mail.notice." + text]
+
+
+def test_a_name_that_still_means_a_friend_stays_his(his):
+    """One has the name that Two knows as somebody else's. A letter to it would reach that one."""
+    his.open = {"One", "Two"}
+    from tests.mail_relay_double import uid
+
+    _others(his, "Three")
+    his.relay.owned["Three"] = "somebody"
+    peer, now = his.relay.keys["Three"], his.relay.now
+    with his.use("Two").engine.begin() as conn:
+        book = grants.Friends(his.store("Two"))
+        conn.execute(F.insert().values(**book.scope, instance_id="Three", label="one", seal_key=peer.seal_key, sign_key=peer.sign_key, key_id=peer.key_id,
+                                       request=uid(), state="friend", since=now.isoformat(), entry_id="old", name="old"))
+        conn.execute(models.mail_addresses.insert().values(**book.scope, label="one", instance_id="Three"))
+    his.rounds(5)
+    assert _group_of(his) == ([], []) and ("own_none", "One") in _kinds(his, "Two")
+    # That friend is gone: the name may go to another, by his own yes alone.
+    _api(his, "Two", "remove", id="old")
+    his.rounds(1, "Two", seconds=3700)
+    group, (ask,) = _group_of(his)
+    assert group == [] and ask["avibe"] == "one"
+    _api(his, "Two", "own", id=ask["id"], answer="mine")
+    his.rounds(5)
+    assert _group_of(his) == (["one"], [])
+    _write(his, "Two", "ses_bob", "alice", "one", "to his own")
+    assert [letter.body for letter in _read_letters(his.store("One").store, "alice")] == ["to his own"]
+
+
+def _group_of(his):
+    page = _api(his, "Two")
+    return [entry["avibe"] for entry in page.get("own", [])], page.get("own_asks", [])
+
+
+def test_what_he_called_a_friend_outlives_a_changed_key(homes, his):  # noqa: F811
+    _friends_of_old(his, homes)
+    his.rounds(5)
+    with his.use("Two").engine.begin() as conn:  # Its key changed, and he says that it is his.
+        conn.execute(F.update().filter_by(instance_id="One").values(state="stopped", key_changed="2026-12-28"))
+        row = conn.execute(select(F).filter_by(instance_id="One")).one()
+        mail_own.another_key(conn, dict(backend_origin=row.backend_origin, local_instance_id=row.local_instance_id), row, his.relay.keys["One"], his.relay.now)
+    _api(his, "Two", "own", id="entry", answer="mine")
+    his.rounds(3)
+    assert _friend(his, "Two") == ([], [("one", True)])
+    his.relay.owned["One"] = "nobody"
+    his.rounds(1, "Two")
+    with his.use("Two").engine.connect() as conn:
+        assert conn.execute(select(F.c.name, F.c.nickname, F.c.added_by).filter_by(instance_id="One")).one() == ("somebody", "Harbor", None)
+
+
+def test_one_that_was_in_comes_back_without_a_word_also_when_the_door_is_shut(his):
+    his.rounds(5)
+    his.relay.owned["One"] = "nobody"
+    his.rounds(1, "Two")
+    his.rounds(1, "Two", seconds=25 * 3600)
+    his.rounds(1, "Two")
+    assert _group(his, "Two") == ([], []) and ("own_left", "One") in _kinds(his, "Two")
+    his.open = {"One"}
+    his.relay.owned["One"] = "he"
+    his.rounds(2, "Two")
+    group, asks = _group(his, "Two")
+    assert [entry["avibe"] for entry in group] == ["one"] and asks == [] and _notices(his, "Two") == []
+
+
+def test_not_mine_takes_what_it_once_wrote_as_a_stranger_along(his):
+    his.rounds(5)
+    _write(his, "One", "ses_alice", "bob", "two", "of today")
+    with his.use("Two").engine.begin() as conn:  # Under an earlier key. It lies with the strangers and has its day already.
+        old = conn.execute(select(L)).mappings().one()
+        conn.execute(L.insert().values({**old, "id": "OLD", "message_id": "old", "thread_id": "old", "stranger": "unknown"}))
+        seal = conn.execute(select(models.mail_peer_refs)).mappings().one()
+        conn.execute(models.mail_peer_refs.insert().values({**seal, "row_id": "OLD", "wire_id": "old"}))
+        mail_quiet.keep(conn, "OLD", his.relay.now)
+    _api(his, "Two", "own", id=_group(his, "Two")[0][0]["id"], answer="not_mine")
+    with his.use("Two").engine.connect() as conn:
+        assert set(conn.scalars(select(L.c.quiet))) == {"blocked"}
+        assert len(conn.scalars(select(W.c.slot).filter_by(kind="quiet")).all()) == 2
+
+
+def test_what_is_older_is_of_the_same_partner_there(his):
+    his.rounds(5)
+    for sender, text in (("ses_alice", "first"), ("ses_bob", "between"), ("ses_alice", "second")):
+        _write(his, "One", sender, "bob", "two", text)
+    entry = _group(his, "Two")[0][0]
+    rows = _api(his, "Two", "letters", card=entry["id"], name="alice")["letters"]
+    assert [row["first"] for row in rows] == ["second", "first"] and rows[0]["who"]["own"]
+    newest = _api(his, "Two", "read", id=entry["id"], bot="bob", at=rows[0]["id"])
+    assert (newest["more"], newest["older"]) == (1, rows[1]["id"])
+    assert _api(his, "Two", "read", id=entry["id"], bot="bob", at=rows[1]["id"])["more"] == 0
+
+
+def test_a_friend_that_moved_in_stands_once_in_the_partners_list(homes, his):  # noqa: F811
+    _friends_of_old(his, homes)
+    his.rounds(5)
+    with his.use("Two").engine.connect() as conn:
+        group = {}
+        mail_box.describe(conn, {}, "bob", group=group)
+    items = group["friends"]["items"]
+    assert {item["state"] for item in items} == {"own"} and len({item["address"] for item in items}) == len(items)
+
+
+def test_a_bot_without_a_name_to_show_does_not_cost_the_names_of_all_others(his, monkeypatch):
+    monkeypatch.setattr(mail_names, "_bots", lambda conn, real=mail_names._bots: {bot: "  " if bot == "bob" else name for bot, name in real(conn).items()})
+    his.rounds(5)
+    assert {each["name"]: each["display"] for each in _group(his, "Two")[0][0]["names"]}["bob"] is None
+
+
+def _words(homes, name):  # noqa: F811
+    with homes.use(name).engine.connect() as conn:
+        return {(row.kind, row.slot) for row in conn.execute(select(W.c.kind, W.c.slot).filter_by(kind="own_word"))}
+
+
+def test_letters_to_one_that_rests_do_not_stand_before_those_to_all_others(his):
+    _others(his, "Three")
+    his.rounds(6)
+    del his.relay.owned["Three"]
+    his.rounds(1, "Two")
+    assert ("own_away", "Three") in _kinds(his, "Two")
+    for n in range(3):
+        his.use("Two").send("ses_bob", Address("qa", "three"), "subject", f"{n}")
+    two, sent = his.store("Two"), models.mail_outbox
+
+    def waiting():
+        with two.store.engine.connect() as conn:
+            return sorted(conn.scalars(select(sent.c.target_id).filter_by(state="waiting")))
+
+    his.relay.override["send"] = (503, {"error": "unavailable"})
+    his.use("Two").send("ses_bob", Address("alice", "one"), "subject", "to one that is there")
+    assert waiting() == ["One"] + ["Three"] * 3 and [peer.instance_id for _, peer, _ in two.pending(limit=2)] == ["One"]
+    del his.relay.override["send"]
+    his.rounds(3, seconds=120)
+    assert [letter.body for letter in _read_letters(his.store("One").store, "alice")] == ["to one that is there"] and waiting() == ["Three"] * 3
+    his.relay.owned["Three"] = "he"  # Back: what waited is still there, and goes.
+    his.rounds(1, "Two")
+    assert waiting() == [] and ("own_away", "Three") not in _kinds(his, "Two")
 
 
 def test_he_hears_of_each_once_however_often_it_is_missing(homes, his):  # noqa: F811

@@ -168,7 +168,7 @@ def _row(row, names, his) -> dict:
     else:
         who, partner = mail_quiet._sender(row), mail_quiet._receiver(row, names)
     if row.entry_id in his and not row.stranger:
-        who["name"] = his[row.entry_id].get(who["address"].split("@")[0])
+        who["name"], who["own"] = his[row.entry_id].get(who["address"].split("@")[0]), True
     # Only a letter that counts as his is shown under his card. Whoever merely uses the address of somebody known is an address.
     if place == "letters":
         who["kind"], who["id"] = ("person", row.person_id) if facts else ("friend", row.entry_id)

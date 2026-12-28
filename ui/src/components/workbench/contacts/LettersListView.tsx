@@ -42,6 +42,8 @@ export type LetterRow = {
     address: string;
     /** For a letter that uses the address of somebody he knows without proof: that one's name, to say whose. */
     known?: string | null;
+    /** A partner on another Avibe of his. `name` is what it is called there. */
+    own?: true;
   };
   partner: { bot: string | null; name: string; avatar?: BotAvatarSpec | null };
   /** Empty when the letter has none, as most letters between Avibes. */
@@ -103,7 +105,8 @@ function sidesOf(row: LetterRow, narrowed: LettersListViewProps['narrowed']) {
   const other = (row.who.name && sanitizeStrangerName(row.who.name).trim()) || row.who.address;
   const partner = row.partner.name;
   // A name a stranger gave itself is its own claim: its address stands beside it.
-  const claimed = row.who.kind === 'stranger' || row.who.kind === 'address';
+  // So is what a partner on another Avibe of his is called there: he never agreed to that name, and two may have the same.
+  const claimed = row.who.kind === 'stranger' || row.who.kind === 'address' || row.who.own === true;
   const address = claimed && other !== row.who.address ? row.who.address : null;
   if (row.mine) {
     const toHere = narrowed !== null && narrowed.kind !== 'partner';

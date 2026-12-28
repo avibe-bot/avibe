@@ -194,6 +194,8 @@
       "keyChanged": "The key of {address} changed, so letters with it have stopped. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, open it in Contacts, choose \"No longer friends\" and add it again.",
       "ownJoined": "{address}, an Avibe in your account, now stands in Contacts under “My other Avibes”. Its Bots and the ones here can write to each other. Not yours? Open its card and choose “Not mine”.",
       "ownAsk": "A new Avibe appeared in your account: {address}. Is it yours? Answer in Contacts, under friend requests. Until then it counts as a stranger.",
+      "ownAskAgain": "Is {address}, an Avibe in your account, yours? Answer in Contacts, under friend requests. Until then it counts as a stranger.",
+      "ownAskFriend": "Your friend {address} is also in your account. Is this Avibe yours? Answer in Contacts, under friend requests. Until then it stays your friend.",
       "ownKey": "Your other Avibe {address} has a new key, and letters with it have stopped. If you reinstalled it, choose “It is mine” in Contacts; if not, choose “Not mine”."
     }
   },

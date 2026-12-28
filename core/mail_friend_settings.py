@@ -6,7 +6,7 @@ from datetime import timedelta
 import json
 import re
 
-from sqlalchemy import func, select, tuple_, union_all
+from sqlalchemy import case, func, select, tuple_, union_all
 
 from core import mail, mail_friends as grants, mail_names, mail_own, mail_people, mail_pins, mail_quiet
 from core.mail import MailError
@@ -188,6 +188,9 @@ def letter(conn, book: Friends, uid: str, bot: str, at: str | None) -> dict:
     if not row:
         raise MailError("changed")
     before = tuple_(c.date, c.id) < (row.date, row.id)
+    if friend and friend.added_by == mail_own.OWN:  # A card there is one partner's, and so is what is older.
+        theirs = case((c.route == "incoming", c.from_addr), else_=c.to_addr)
+        before &= theirs == conn.scalar(select(theirs).where(c.id == row.id))
     older = newest(before)
     more = sum(conn.scalar(query.where(before)) for query in sides(func.count())) if older else 0
     full = conn.execute(select(c.id, c.from_addr, c.to_addr, c.route, c.outside, c.subject, c.body, o.state, o.reason, o.attempted_at,

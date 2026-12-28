@@ -744,7 +744,10 @@ describe('DevicesPage · devices', () => {
 
   const withOwn = (...names: string[]) => vi.spyOn(defaultFriendsClient, 'getFriends').mockResolvedValue({
     available: true, cannot_check: false, friends: [], requests: [], proposals: [], sent: [], blocked: [],
-    own: names.map((name) => ({ id: name, avibe: name, since: '', last: null, state: 'friend' as const, key_changed: null, friend: false, names: [] })),
+    // One with a changed key writes to nobody: it is not among those that stay.
+    own: [...names, 'changed'].map((name) => ({
+      id: name, avibe: name, since: '', last: null, state: name === 'changed' ? ('stopped' as const) : ('friend' as const), key_changed: null, friend: false, names: [],
+    })),
   });
 
   it('says before it goes off from afar that his other Avibes stay in 通讯录', async () => {

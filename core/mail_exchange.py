@@ -686,6 +686,9 @@ class _Round:
             status = self.store.status(letter_id)
             if not status or status.state != "waiting":
                 return
+        with self.engine.connect() as conn:
+            if mail_own.missing(conn, asdict(self.binding), expected.instance_id):
+                return  # Kept. It goes when avibe.bot names that Avibe again.
         deadline = retry_deadline(status.queued_at, status.waiting_since)
         dispatch = None
 
@@ -832,13 +835,11 @@ class _Round:
         service.address_until = _now() + 3600
 
     def outbox(self) -> None:
-        with self.engine.connect() as conn:
-            resting = mail_own.resting(conn, asdict(self.binding))
         # Skip paused letters, not just a fixed prefix of the oldest page.
         for letter_id, peer, stranger in self.store.pending(limit=min(1024, 16 + len(self.exchange.delays))):
             if self.network_failed or self.exchange.submitting.is_set():
                 break
-            if peer.instance_id in resting or not self.relay.available("strangers/send" if stranger else "send"):
+            if not self.relay.available("strangers/send" if stranger else "send"):
                 continue
             self.work("send", self.attempt, letter_id, peer, item=letter_id)
 
@@ -933,7 +934,8 @@ class MailExchange:
             return False
         scope = self._scope[0]
         with self.engine.connect() as conn:
-            return revision(conn, Binding(scope.backend_origin, scope.instance_id)).dirty
+            binding = Binding(scope.backend_origin, scope.instance_id)
+            return revision(conn, binding).dirty or mail_own.waits(conn, asdict(binding))
 
     def key_notice(self):
         """What the person is still to be told. A round never fails over it."""
