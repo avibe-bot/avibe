@@ -31,12 +31,12 @@ def letters(talk, monkeypatch):  # noqa: F811
     scope = dict(backend_origin=cloud.backend_url.rstrip("/"), local_instance_id=cloud.instance_id)
     engine = get_cached_sqlite_engine()
 
-    def put(uid, number=None, *, sent=False, other=False, bot="main", address="wang@harbor", scope=scope, **more):
+    def put(uid, number=None, *, sent=False, words=None, bot="main", address="wang@harbor", scope=scope, **more):
         mine, theirs = f"{bot}@here.avibe.email", address + ("" if "." in address else ".avibe.email")
         with engine.begin() as conn:
             conn.execute(L.insert().values(
                 id=uid, message_id=uid, thread_id=uid, from_addr=mine if sent else theirs, to_addr=theirs if sent else mine, from_bot=bot if sent else "",
-                to_bot="" if sent else bot, subject=TITLE, date=now.isoformat(), hops=0, size_bytes=1, content_type="text/plain", body=WORDS, headers_json="{}",
+                to_bot="" if sent else bot, subject="" if words else TITLE, date=now.isoformat(), hops=0, size_bytes=1, content_type="text/plain", body=words or WORDS, headers_json="{}",
                 route="outgoing" if sent else "incoming", verified="", created_at=now.isoformat(), peer_instance_id="harbor", **more))
             if number:
                 conn.execute(models.mail_numbers.insert().values(number=number, row_id=uid))
@@ -80,21 +80,27 @@ async def test_it_hangs_above_the_box_goes_with_his_words_and_the_partner_hears_
     _say(owner, "ses_main", "Is this one serious?", "k", quote)
     turn = await begin(engine, wakes[-1])
     lines = await asyncio.to_thread(_read, engine, wakes[-1:], turn)
-    assert lines[0].endswith("quotes the letter 57 from wang@harbor (`vibe inbox read 57`)]") and lines[-1] == "Is this one serious?"
+    assert lines[0].endswith("quotes the letter wang@harbor/57 (`vibe inbox read 57`)]") and lines[-1] == "Is this one serious?"
     assert not any(TITLE in line or WORDS in line or line.startswith(">") for line in lines)
     assert _last(owner)["quote"] == held["quote"]
 
 
+OUTSIDE = '{"proof": "%s", "name": "Li", "files": []}'
+
+
 @pytest.mark.parametrize("kind, told", [
-    (dict(sent=True), "quotes your letter 57 to wang@harbor]"),
-    (dict(stranger="outside", address="li@acme.example", outside='{"proof": "none", "name": "Li", "files": []}'), "quotes the letter 57 from li@acme.example (`vibe inbox read 57`)]"),
-    (dict(stranger="outside", address="unknown@unknown.invalid", outside='{"proof": "none", "name": "Li", "files": []}'), "quotes the letter 57 (`vibe inbox read 57`)]"),
+    (dict(sent=True, words="Thank you, Tuesday suits us and the others as well, so let us meet at ten"), 'quotes your letter wang@harbor/57 "Thank you, Tuesday suits us…"]'),
+    (dict(address="li@acme.example", stranger="outside", outside=OUTSIDE % "domain"), "quotes the letter li@acme.example/57 (`vibe inbox read 57`)]"),
+    # What a mail calls itself is not said as if we knew it, however well it looks.
+    (dict(address="boss@acme.example", stranger="outside", outside=OUTSIDE % "none"), "quotes the letter 57 (`vibe inbox read 57`)]"),
+    (dict(address="unknown@unknown.invalid", stranger="outside", outside=OUTSIDE % "none"), "quotes the letter 57 (`vibe inbox read 57`)]"),
 ])
 async def test_one_it_wrote_itself_and_a_strangers(talk, letters, kind, told):  # noqa: F811
     engine, owner, wakes = talk[0], letters.people("owner"), talk[2]
     _say(owner, "ses_main", "Look", "k", letters("L1", 57, **kind))
     lines = await asyncio.to_thread(_read, engine, wakes[-1:])
-    assert lines[0].endswith(told) and not any(TITLE in line or WORDS in line for line in lines)
+    assert lines[0].endswith(told), lines[0]
+    assert not any(TITLE in line or WORDS in line for line in lines)
 
 
 async def test_junk_another_partners_and_one_from_before_this_pairing_are_not_taken(talk, letters):  # noqa: F811
@@ -133,4 +139,4 @@ async def test_a_letter_that_is_gone_says_so(talk, letters):  # noqa: F811
     assert {k: _last(owner)["quote"].get(k) for k in ("kind", "state", "letter")} == dict(kind="letter", state="withdrawn", letter=None)
     with engine.begin() as conn:
         conn.execute(L.delete())
-    assert (await asyncio.to_thread(_read, engine, wakes[-1:]))[0].endswith("quotes a letter that is gone since]")
+    assert (await asyncio.to_thread(_read, engine, wakes[-1:]))[0].endswith("quotes a letter that is no longer there]")

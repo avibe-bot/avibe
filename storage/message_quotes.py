@@ -381,7 +381,7 @@ def line(sid, quote):
     from core.bots import bot_handle_for_session_id
 
     if quote.get('kind') == 'letter':
-        return '> [a letter]' if quote['state'] == 'ok' else '> [a letter that is gone since]'
+        return '> [a letter]' if quote['state'] == 'ok' else '> [a letter that is no longer there]'
     where = f"{bot_handle_for_session_id(sid) or sid}/{quote['number']}" if quote.get('number') else None
     if quote['state'] == 'ok' and quote['text']:
         words = '> ' + quote['text']
@@ -587,21 +587,27 @@ def _letters_shown(conn, quotes, context):
 
 
 def _letter_told(conn, ref):
-    """What the partner hears of it: which one, and how to read it. Its title and its words are its writer's, and stay there."""
+    """What the partner hears of it: which one, and how to read it. Title and words of one it got are its writer's, and stay
+    in the letter. An address stands here only where it is proven; what a mail merely calls itself is said when it is read."""
+    from core.first_prompt import first_words
     from core.mail import _SUFFIX
-    from core.mail_outside import NOBODY
     from storage.models import mail_letters as letters, mail_numbers
 
     c = letters.c
-    row = conn.execute(select(c.route, c.from_addr, c.to_addr, mail_numbers.c.number).select_from(letters).outerjoin(
+    row = conn.execute(select(c.route, c.from_addr, c.to_addr, c.subject, func.substr(c.body, 1, 600).label('body'), mail_numbers.c.number,
+                              func.json_extract(c.outside, '$.proof').label('proof'), c.outside.is_not(None).label('ordinary')).select_from(letters).outerjoin(
         mail_numbers, mail_numbers.c.row_id == c.id).where(c.id == ref['letter']['id'])).first()
     if not row:
-        return 'a letter that is gone since'
-    mine = row.route == 'outgoing'
+        return 'a letter that is no longer there'
+    mine, number = row.route == 'outgoing', row.number
     address = (row.to_addr if mine else row.from_addr).removesuffix(_SUFFIX)
-    where = f" {'to' if mine else 'from'} {address}" if re.fullmatch(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+", address) and address != NOBODY else ''
-    read = f' (`vibe inbox read {row.number}`)' if row.number and not mine else ''
-    return f"{'your' if mine else 'the'} letter{f' {row.number}' if row.number else ''}{where}{read}"
+    if row.ordinary and row.proof != 'domain' or len(address) > 80 or not re.fullmatch(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+", address):
+        address = None
+    which = '/'.join(str(each) for each in (address, number) if each)
+    if mine:  # It can look this one up nowhere once it has forgotten it. These words are its own.
+        words = first_words(row.subject or row.body)
+        return ' '.join(filter(None, ('your letter', which, words and f'"{words}"')))
+    return ' '.join(filter(None, ('the letter', which, number and f'(`vibe inbox read {number}`)')))
 
 
 def _shown_place(conn, sid, text, ref, row):
