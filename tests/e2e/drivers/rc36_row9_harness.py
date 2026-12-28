@@ -318,7 +318,7 @@ class Rc36Row9Instance(Rc35Row6Instance):
     def _want_partner_standin(self) -> bool:
         return (
             self.profile in (
-                "r9_c_todos", "r9_d_ending", "r9_e_lifecycle", "r9_f_wayback",
+                "r9_c_todos", "r9_d_ending", "r9_e_lifecycle", "r9_f_wayback", "r9_auth_repro",
                 "r9_g_intel_fonts", "r9_h_searchapi",
                 "r6_chat_on", "r6_media16", "r6_withdraw", "partner_topics",
             )
@@ -371,7 +371,7 @@ class Rc36Row9Instance(Rc35Row6Instance):
                 self.seed_meta = {"reused_avibe_home": str(self.avibe_home), "preserve_state": True}
                 return
 
-        if self.profile in ("r9_b_topics", "r9_c_todos", "r9_d_ending", "r9_e_lifecycle", "r9_f_wayback", "r9_g_intel_fonts", "r9_h_searchapi"):
+        if self.profile in ("r9_b_topics", "r9_c_todos", "r9_d_ending", "r9_e_lifecycle", "r9_f_wayback", "r9_auth_repro", "r9_g_intel_fonts", "r9_h_searchapi"):
             IsolatedAvibeInstance._seed_config_and_state(self)
             self._install_vibe_shim()
             staged = self._staged_engine_dir() if self._want_partner_standin() else None
@@ -398,7 +398,7 @@ class Rc36Row9Instance(Rc35Row6Instance):
 
             if self.profile == "r9_b_topics":
                 self.seed_meta = _seed_r9_b_topics(self)
-            elif self.profile in ("r9_c_todos", "r9_f_wayback"):
+            elif self.profile in ("r9_c_todos", "r9_f_wayback", "r9_auth_repro"):
                 self.seed_meta = _seed_r9_partner_base(self, extra_topics=2)
             elif self.profile == "r9_d_ending":
                 self.seed_meta = _seed_r9_partner_base(self, extra_topics=2)
@@ -419,6 +419,20 @@ class Rc36Row9Instance(Rc35Row6Instance):
                 code, _out, err = _run_in_instance(self, [sys.executable, "-c", py_model], tag="set_r9_partner_model")
                 if code != 0:
                     raise RuntimeError(f"set_r9_partner_model failed: {err}")
+            if self.profile in ("r9_e_lifecycle", "r9_f_wayback"):
+                # Match a paired Mac BEFORE the first sign-in by calling the real binding reconciliation
+                # function (never writing any DB row by hand!).
+                py_bind = "\n".join([
+                    "import json",
+                    "from storage.remote_access_authorization_service import reconcile_instance_binding, _bootstrap_deferred_migration",
+                    f"res = reconcile_instance_binding(instance_id={self.instance_id!r}, instance_kind='personal', reconcile=_bootstrap_deferred_migration)",
+                    "print(json.dumps(res))",
+                    "assert res.get('ok') and res.get('ready'), f'reconcile_instance_binding failed: {res}'",
+                ])
+                code, out, err = _run_in_instance(self, [sys.executable, "-c", py_bind], tag="reconcile_binding_paired")
+                if code != 0:
+                    raise RuntimeError(f"reconcile_instance_binding failed (code={code}): out={out!r} err={err!r}")
+                self.seed_meta["instance_binding_bootstrapped"] = True
         else:
             super()._seed_config_and_state()
 
@@ -431,7 +445,7 @@ class Rc36Row9Instance(Rc35Row6Instance):
             _write_searchapi_site_wrapper(site_dir)
             self._site_wrapper_dir = site_dir
 
-        if self.profile in ("r9_b_topics", "r9_c_todos", "r9_d_ending", "r9_e_lifecycle", "r9_f_wayback", "r9_g_intel_fonts", "r9_h_searchapi"):
+        if self.profile in ("r9_b_topics", "r9_c_todos", "r9_d_ending", "r9_e_lifecycle", "r9_f_wayback", "r9_auth_repro", "r9_g_intel_fonts", "r9_h_searchapi"):
             if self._want_partner_standin():
                 standin = Row6AnthropicStandin()
                 standin.start()
@@ -532,7 +546,7 @@ class Rc36Row9Harness(Rc35Row6Harness):
                                 ("message_deliveries", "SELECT * FROM message_deliveries ORDER BY rowid DESC LIMIT 30"),
                                 ("session_turns", "SELECT * FROM session_turns ORDER BY rowid DESC LIMIT 30"),
                                 ("agent_sessions", "SELECT id, title, visibility, status, agent_status, agent_name, model, created_at, metadata_json FROM agent_sessions ORDER BY rowid DESC LIMIT 30"),
-                                ("main_messages", "SELECT id, session_id, author, message_type, substr(text,1,160) AS text_head, metadata_json, created_at FROM messages WHERE session_id='ses_main' ORDER BY rowid DESC LIMIT 25"),
+                                ("main_messages", "SELECT id, session_id, author, type, substr(content_text,1,160) AS text_head, metadata_json, created_at FROM messages WHERE session_id='ses_main' ORDER BY rowid DESC LIMIT 25"),
                             ]:
                                 try:
                                     dump[tbl] = [dict(r) for r in con.execute(sql).fetchall()]
@@ -623,6 +637,11 @@ class Rc36Row9Harness(Rc35Row6Harness):
                         if cand.exists():
                             shutil.copy2(cand, dest / cand.name)
                             copied.append(cand.name)
+                            for suf in ("-wal", "-shm"):
+                                side = Path(str(cand) + suf)
+                                if side.exists():
+                                    shutil.copy2(side, dest / side.name)
+                                    copied.append(side.name)
                             break
                     self._send_json(200, {"ok": True, "copied": copied})
                     return
@@ -640,7 +659,7 @@ def main(argv: list[str] | None = None) -> int:
         default="r9_b_topics",
         choices=(
             "r9_b_topics", "r9_c_todos", "r9_d_ending", "r9_e_lifecycle",
-            "r9_f_wayback", "r9_g_intel_fonts", "r9_h_searchapi",
+            "r9_f_wayback", "r9_auth_repro", "r9_g_intel_fonts", "r9_h_searchapi",
             "r6_chat_on", "r6_media16", "r6_withdraw",
         ),
     )

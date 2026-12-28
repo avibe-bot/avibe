@@ -82,7 +82,15 @@ test('Row 9 Point F: Way back and up (rc36 -> rc33 -> rc36)', async ({ browser }
       await page.locator('[contenteditable="true"]').first().click();
       await page.keyboard.type(`R9_F_SEED_TODO_${engine}`, { delay: 8 });
       await page.locator(SEND_SEL).last().click();
+      await expect(page.locator('[contenteditable="true"]').first()).toHaveText(/^\s*$/, { timeout: 6_000 });
       await expect(page.locator('body')).toContainText('Wayback partner todo body', { timeout: 30_000 });
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await expect(page.locator('[contenteditable="true"]').first()).toBeVisible({ timeout: 15_000 });
+      const composerAfterReloadF = (await page.locator('[contenteditable="true"]').first().innerText()).trim();
+      observations['f-composer-after-reload'] = composerAfterReloadF;
+      if (composerAfterReloadF !== '') {
+        faults.push(`R9 F [draft after reload]: sent words came back into composer: ${JSON.stringify(composerAfterReloadF)}`);
+      }
 
       // Step 2: Seed 2 EndTopicCards (1 decided 还要聊, 1 open) from topDecided (same proven Turn as D)
       await gotoWithRetry(page, `${origin}/chat/${topDecided.id}`, 25_000, issues);

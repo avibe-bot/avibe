@@ -70,10 +70,25 @@ test('Row 9 Point E (#6834): Quiet opened/ended lines in main chat (+, empty dis
     await page.locator('main').getByRole('link', { name: '新话题' }).first().click();
     await page.waitForURL((u) => u.pathname.startsWith('/chat/top'), { timeout: 10_000 });
     const userTopicId = new URL(page.url()).pathname.replace('/chat/', '');
+    const reqsBeforeE1 = (await harness.controlGet<{ requests: unknown[] }>('/__control/standin-requests')).requests.length;
     await page.locator('[contenteditable="true"]').first().click();
     await page.keyboard.type(`R9_E_FIRST_WORDS_${engine}`, { delay: 10 });
     await page.locator(SEND_SEL).last().click();
     await expect(page.locator('[data-own-bubble], [data-message-bubble]').filter({ hasText: `R9_E_FIRST_WORDS_${engine}` }).first()).toBeVisible({ timeout: 25_000 });
+    await expect(page.locator('[contenteditable="true"]').first()).toHaveText(/^\s*$/, { timeout: 6_000 });
+    await expect.poll(
+      async () => (await harness.controlGet<{ requests: unknown[] }>('/__control/standin-requests')).requests.length,
+      { timeout: 25_000 },
+    ).toBeGreaterThan(reqsBeforeE1);
+    await page.waitForTimeout(600);
+    // Gate deputy check: composer MUST stay empty after reload!
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(page.locator('[contenteditable="true"]').first()).toBeVisible({ timeout: 15_000 });
+    const composerAfterReloadE = (await page.locator('[contenteditable="true"]').first().innerText()).trim();
+    observations['e-composer-after-reload'] = composerAfterReloadE;
+    if (composerAfterReloadE !== '') {
+      faults.push(`R9 E [draft after reload]: sent words came back into composer: ${JSON.stringify(composerAfterReloadE)}`);
+    }
 
     await gotoWithRetry(page, `${origin}/chat/ses_main`, 25_000, issues);
     await expect(page.locator('[data-topic-opened]').first()).toBeVisible({ timeout: 12_000 });
