@@ -99,20 +99,20 @@ export function OwnQuestionScene({ kind = 'plain' }: { kind?: 'plain' | 'said' |
 }
 
 /** A partner on another Avibe of his: no 「不再是好友」, no 「拉黑」, one way out that is about the whole Avibe. */
-export function OwnCardScene() {
+export function OwnCardScene({ stopped = false }: { stopped?: boolean }) {
   const { t, pick, bots } = useWords();
   const friend: LetterFriend = {
     id: 'ow_mini',
     avibe: 'harbor-mini',
     address: 'main@harbor-mini',
     name: pick('实验室伙伴', 'Lab Helper'),
-    named: true,
+    named: false,
     remark: null,
     since: '2026-12-24T01:12:00Z',
     key_since: '2026-12-24T01:12:00Z',
     added_by: { kind: 'them', bot: null },
-    state: 'friend',
-    key_changed: null,
+    state: stopped ? 'stopped' : 'friend',
+    key_changed: stopped ? { on: '2026-12-24', ask_at: null } : null,
     same_owner: true,
     same_owner_claim: true,
     with: [{ bot: 'main', name: '', letters: 3, last: '2026-12-24T12:00:00Z' }],
@@ -126,8 +126,7 @@ export function OwnCardScene() {
         resolveBotName={(h) => bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : '')}
         botForHandle={(h) => bots.find((b) => b.handle === h)}
         onOpenAllLetters={() => {}}
-        onEditFriend={noopAsync}
-        own={{ avibe: 'harbor-mini', onNotMine: noopAsync }}
+        own={{ avibe: 'harbor-mini', onNotMine: noopAsync, onMine: noopAsync }}
         onBack={() => {}}
       />
     </div>
