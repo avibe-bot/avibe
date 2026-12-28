@@ -65,10 +65,15 @@ def fingerprint_process_marker(marker: str) -> str:
     return f"sha256:{hashlib.sha256(marker.encode('ascii')).hexdigest()}"
 
 
+def stamp_process_home(env: dict[str, str]) -> None:
+    """Bind a managed child to the launcher's physical home, not an inherited override."""
+    env[PROCESS_HOME_ENV] = str(paths.physical_home(paths.get_vibe_remote_dir()))
+
+
 def process_identity_subprocess_env(marker: str, base: Mapping[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ if base is None else base)
     env[PROCESS_IDENTITY_ENV] = marker
-    env[PROCESS_HOME_ENV] = str(paths.physical_home(paths.get_vibe_remote_dir()))
+    stamp_process_home(env)
     return env
 
 
@@ -90,6 +95,15 @@ def process_belongs_to_another_home(env: Mapping[str, str]) -> bool:
         owner.st_ino and here.st_ino and stat.S_ISDIR(owner.st_mode) and stat.S_ISDIR(here.st_mode)
         and not os.path.samestat(owner, here)
     )
+
+
+def pid_belongs_to_another_home(pid: int) -> bool:
+    """For recorded servers with their own identity proofs, apply just the live-home veto."""
+    try:
+        env = psutil.Process(pid).environ()
+    except (psutil.Error, OSError, ValueError):
+        return False
+    return process_belongs_to_another_home(env)
 
 
 def capture_spawned_process_identity(

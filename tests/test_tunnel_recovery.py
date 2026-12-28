@@ -104,6 +104,7 @@ def _setup_recovery(monkeypatch, tmp_path, candidate_quality: dict):
     monkeypatch.setattr(remote_access, "_wait_candidate_ready", lambda pid, url: True)
     monkeypatch.setattr(remote_access, "_candidate_average_snapshot", lambda url: candidate_quality)
     monkeypatch.setattr(remote_access.tunnel_quality, "scrape_metrics", lambda url: _metrics_sample())
+    monkeypatch.setattr(remote_access, "pid_belongs_to_another_home", lambda pid: False)
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid in alive)
     monkeypatch.setattr(runtime, "get_process_command", lambda pid: f"{binary} tunnel run")
 

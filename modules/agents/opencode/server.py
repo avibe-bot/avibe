@@ -28,7 +28,7 @@ from core.folder_health import read_folder
 from config import paths
 from config.atomic_io import write_atomic
 from core.mcp_hub.native import opencode_disabled_mcp
-from core.process_isolation import isolated_subprocess_kwargs
+from core.process_isolation import isolated_subprocess_kwargs, pid_belongs_to_another_home, stamp_process_home
 from modules.agents.opencode import v2_client as _v2_client
 from modules.agents.opencode.caller_context import ensure_plugin_installed, server_environment
 from modules.agents.opencode.client import (
@@ -655,6 +655,7 @@ async def _launch_environment(
     env["OPENCODE_ENABLE_EXA"] = "1"
     env["OPENCODE_DISABLE_EXTERNAL_SKILLS"] = "1"
     env.update(server_environment())
+    stamp_process_home(env)
     hub = spec.overlay_inline_content is not None
     env["AVIBE_OPENCODE_MODEL_HUB"] = "1" if hub else "0"
     if spec.protocol == PROTOCOL_V2:
@@ -1072,6 +1073,9 @@ def _record_proves_process(info: Mapping[str, Any], *, require_port: bool = True
         return False
     # A command line alone can belong to a reused pid.
     if _ProcessIdentity.from_record(info, pid).names_live_process() is not True:
+        return False
+    # A copied record can prove this exact process without making it ours.
+    if pid_belongs_to_another_home(pid):
         return False
     command = _get_pid_command(pid)
     if command:

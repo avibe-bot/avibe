@@ -3,7 +3,11 @@ from __future__ import annotations
 import hmac
 import ipaddress
 import json
+import os
 import re
+import shutil
+import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -14,6 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from sqlalchemy import func, select
 
 import vibe
+from tests.fake_pid_helpers import fake_pid
 from config import paths
 from config.v2_config import AgentsConfig, PlatformsConfig, RemoteAccessConfig, RuntimeConfig, SlackConfig, UiConfig, V2Config
 from storage.db import create_sqlite_engine
@@ -2920,55 +2925,55 @@ def test_stop_ui_can_skip_remote_access_stop(monkeypatch, tmp_path) -> None:
 
 
 def test_cloudflared_pid_detection_handles_quoted_paths_with_spaces(monkeypatch) -> None:
-    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 123)
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == fake_pid(123))
     monkeypatch.setattr(
         runtime,
         "get_process_command",
         lambda pid: '"C:\\Program Files\\Cloudflare\\cloudflared.exe" tunnel --no-autoupdate run',
     )
 
-    assert remote_access._is_cloudflared_pid(123) is True
+    assert remote_access._is_cloudflared_pid(fake_pid(123)) is True
 
 
 def test_cloudflared_pid_detection_handles_posix_quoted_paths_with_single_quotes(monkeypatch) -> None:
-    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 123)
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == fake_pid(123))
     monkeypatch.setattr(
         runtime,
         "get_process_command",
         lambda pid: "'/tmp/O'\"'\"'Reilly/cloudflared' tunnel --no-autoupdate run",
     )
 
-    assert remote_access._is_cloudflared_pid(123) is True
+    assert remote_access._is_cloudflared_pid(fake_pid(123)) is True
 
 
 def test_cloudflared_pid_detection_handles_unquoted_paths_with_spaces(monkeypatch) -> None:
-    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 123)
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == fake_pid(123))
     monkeypatch.setattr(
         runtime,
         "get_process_command",
         lambda pid: "/tmp/Vibe Tools/cloudflared tunnel --no-autoupdate run",
     )
 
-    assert remote_access._is_cloudflared_pid(123) is True
+    assert remote_access._is_cloudflared_pid(fake_pid(123)) is True
 
 
 def test_cloudflared_pid_detection_rejects_non_cloudflared_paths(monkeypatch) -> None:
-    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == 123)
+    monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid == fake_pid(123))
     monkeypatch.setattr(
         runtime,
         "get_process_command",
         lambda pid: "/tmp/Vibe Tools/not-cloudflared tunnel --no-autoupdate run",
     )
 
-    assert remote_access._cloudflared_pid_state(123) == "other"
+    assert remote_access._cloudflared_pid_state(fake_pid(123)) == "other"
 
 
 def test_stop_preserves_pid_file_when_process_stop_fails(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    pid = 123
+    pid = fake_pid(123)
     remote_access._pid_path().parent.mkdir(parents=True, exist_ok=True)
     remote_access._pid_path().write_text(str(pid), encoding="utf-8")
-    remote_access._state_path().write_text('{"pid": 123}', encoding="utf-8")
+    remote_access._state_path().write_text(json.dumps({"pid": pid}), encoding="utf-8")
 
     monkeypatch.setattr(runtime, "pid_alive", lambda candidate: candidate == pid)
     monkeypatch.setattr(runtime, "get_process_command", lambda candidate: "cloudflared tunnel run")
@@ -2985,10 +2990,10 @@ def test_stop_preserves_pid_file_when_process_stop_fails(monkeypatch, tmp_path) 
 
 def test_stop_preserves_pid_file_when_stop_reports_success_but_process_survives(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    pid = 123
+    pid = fake_pid(123)
     remote_access._pid_path().parent.mkdir(parents=True, exist_ok=True)
     remote_access._pid_path().write_text(str(pid), encoding="utf-8")
-    remote_access._state_path().write_text('{"pid": 123}', encoding="utf-8")
+    remote_access._state_path().write_text(json.dumps({"pid": pid}), encoding="utf-8")
 
     monkeypatch.setattr(runtime, "pid_alive", lambda candidate: candidate == pid)
     monkeypatch.setattr(runtime, "get_process_command", lambda candidate: "cloudflared tunnel run")
@@ -3012,10 +3017,10 @@ def test_stop_preserves_pid_file_when_stop_reports_success_but_process_survives(
 
 def test_status_preserves_pid_file_when_process_command_is_unknown(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    pid = 123
+    pid = fake_pid(123)
     remote_access._pid_path().parent.mkdir(parents=True, exist_ok=True)
     remote_access._pid_path().write_text(str(pid), encoding="utf-8")
-    remote_access._state_path().write_text('{"pid": 123}', encoding="utf-8")
+    remote_access._state_path().write_text(json.dumps({"pid": pid}), encoding="utf-8")
 
     monkeypatch.setattr(runtime, "pid_alive", lambda candidate: candidate == pid)
     monkeypatch.setattr(runtime, "get_process_command", lambda candidate: None)
@@ -3032,7 +3037,7 @@ def test_status_preserves_pid_file_when_process_command_is_unknown(monkeypatch, 
 def test_ra_tq_025_status_computes_network_path_only_for_local_api(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config = _config()
-    pid = 123
+    pid = fake_pid(123)
     remote_access._pid_path().parent.mkdir(parents=True, exist_ok=True)
     remote_access._pid_path().write_text(str(pid), encoding="utf-8")
     runtime.write_json(
@@ -3080,7 +3085,7 @@ def test_ra_tq_025_status_computes_network_path_only_for_local_api(monkeypatch, 
 def test_ra_tq_025_status_rejects_edge_locations_when_live_scrape_fails(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     config = _config()
-    pid = 123
+    pid = fake_pid(123)
     remote_access._pid_path().parent.mkdir(parents=True, exist_ok=True)
     remote_access._pid_path().write_text(str(pid), encoding="utf-8")
     runtime.write_json(
@@ -3118,13 +3123,13 @@ def test_ra_tq_025_status_rejects_edge_locations_when_live_scrape_fails(monkeypa
 
 def test_start_refuses_duplicate_connector_when_process_command_is_unknown(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    pid = 123
+    pid = fake_pid(123)
     config = _config()
     config.remote_access.vibe_cloud.tunnel_token = "tunnel-token"
     config.save()
     remote_access._pid_path().parent.mkdir(parents=True, exist_ok=True)
     remote_access._pid_path().write_text(str(pid), encoding="utf-8")
-    remote_access._state_path().write_text('{"pid": 123}', encoding="utf-8")
+    remote_access._state_path().write_text(json.dumps({"pid": pid}), encoding="utf-8")
     spawn_calls = []
 
     monkeypatch.setattr(runtime, "pid_alive", lambda candidate: candidate == pid)
@@ -3252,8 +3257,8 @@ def test_start_restarts_when_runtime_signature_changes(monkeypatch, tmp_path) ->
     config.remote_access.vibe_cloud.tunnel_token = "new-token"
     config.save()
     binary = "/usr/local/bin/cloudflared"
-    old_pid = 111
-    new_pid = 222
+    old_pid = fake_pid(111)
+    new_pid = fake_pid(222)
     remote_access._pid_path().parent.mkdir(parents=True, exist_ok=True)
     remote_access._pid_path().write_text(str(old_pid), encoding="utf-8")
     remote_access._state_path().write_text(
@@ -3302,8 +3307,8 @@ def test_start_restarts_matching_legacy_connector_without_metrics(monkeypatch, t
     config.remote_access.vibe_cloud.tunnel_token = "tunnel-token"
     config.save()
     binary = "/usr/local/bin/cloudflared"
-    old_pid = 111
-    new_pid = 222
+    old_pid = fake_pid(111)
+    new_pid = fake_pid(222)
     remote_access._pid_path().parent.mkdir(parents=True, exist_ok=True)
     remote_access._pid_path().write_text(str(old_pid), encoding="utf-8")
     runtime.write_json(
@@ -3349,7 +3354,7 @@ def test_start_keeps_matching_connector_with_metrics(monkeypatch, tmp_path) -> N
     config.remote_access.vibe_cloud.tunnel_token = "tunnel-token"
     config.save()
     binary = "/usr/local/bin/cloudflared"
-    pid = 111
+    pid = fake_pid(111)
     metrics_url = "http://127.0.0.1:29999"
     remote_access._pid_path().parent.mkdir(parents=True, exist_ok=True)
     remote_access._pid_path().write_text(str(pid), encoding="utf-8")
@@ -3382,7 +3387,7 @@ def test_start_clears_previous_cloudflared_logs_before_spawn(monkeypatch, tmp_pa
     config.remote_access.vibe_cloud.tunnel_token = "tunnel-token"
     config.save()
     binary = "/usr/local/bin/cloudflared"
-    new_pid = 222
+    new_pid = fake_pid(222)
     remote_access._cloudflared_stdout_path().parent.mkdir(parents=True, exist_ok=True)
     remote_access._cloudflared_stdout_path().write_text("old stdout", encoding="utf-8")
     remote_access._cloudflared_stderr_path().write_text("originService=http://old.local:5123\n", encoding="utf-8")
@@ -3416,8 +3421,8 @@ def test_start_falls_back_to_auto_when_preferred_protocol_is_not_ready(monkeypat
     config.remote_access.vibe_cloud.tunnel_token = "tunnel-token"
     config.save()
     binary = "/usr/local/bin/cloudflared"
-    preferred_pid = 222
-    fallback_pid = 333
+    preferred_pid = fake_pid(222)
+    fallback_pid = fake_pid(333)
     alive = {preferred_pid, fallback_pid}
     spawned_protocols = []
     spawned_pids = iter([preferred_pid, fallback_pid])
@@ -4065,6 +4070,38 @@ def test_cloud_token_endpoint_mints_no_voice_token_without_the_accounts_yes(
         assert response.status_code == 403
         assert response.get_json() == {"ok": False, "error": "voice_consent_required"}
     assert minted == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX argv[0] sleeper")
+def test_copied_connector_stop_forgets_but_does_not_stop_the_original(tmp_path, monkeypatch):
+    config = _config()
+    config.remote_access.vibe_cloud.tunnel_token = "test-only"
+    monkeypatch.setattr(remote_access, "status", lambda *_: {})
+    monkeypatch.setattr(remote_access, "_report_runtime_status_async", lambda *args, **kwargs: None)
+    home = tmp_path / "original"
+    monkeypatch.setenv("AVIBE_HOME", str(home))
+    pid_path = remote_access._pid_path()
+    pid_path.parent.mkdir(parents=True, exist_ok=True)
+    with subprocess.Popen(
+        ["cloudflared", "-c", "import time; time.sleep(60)"], executable=sys.executable,
+        env=remote_access._connector_environment(config, "http2"), start_new_session=True,
+    ) as process:
+        waiter = threading.Thread(target=process.wait)
+        waiter.start()
+        try:
+            pid_path.write_text(str(process.pid))
+            assert remote_access._is_cloudflared_pid(process.pid)
+            with monkeypatch.context() as m:
+                m.setenv("AVIBE_HOME", str(shutil.copytree(home, tmp_path / "copy")))
+                result = remote_access._stop_connector(config)
+                assert process.returncode is None
+                assert not result["stopped"] and not remote_access._pid_path().exists()
+            assert remote_access._stop_connector(config)["stopped"]
+            waiter.join(5)
+            assert process.returncode is not None
+        finally:
+            process.kill()
+            waiter.join()
 
 
 def test_ra_tq_029_connector_environment_applies_ip_and_interface_controls() -> None:

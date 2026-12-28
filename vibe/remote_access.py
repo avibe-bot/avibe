@@ -37,6 +37,7 @@ from config import paths
 from config.atomic_io import write_atomic
 from config.home_record import rebase_into_home
 from config.v2_config import CONFIG_LOCK, V2Config, config_recovery_refusal
+from core.process_isolation import pid_belongs_to_another_home, stamp_process_home
 from vibe.system_secrets import remote_config_lock as config_file_lock, require_remote_access, resolve_remote_access
 from vibe import api, cloudflare_network, desktop_redeem_evidence, runtime
 from vibe import instance_address, tunnel_quality
@@ -593,7 +594,7 @@ def _cloudflared_pid_state(pid: int | None) -> str:
         return "unknown"
     if not command:
         return "unknown"
-    if _command_starts_with_cloudflared(command):
+    if _command_starts_with_cloudflared(command) and not pid_belongs_to_another_home(pid):
         return "cloudflared"
     return "other"
 
@@ -721,6 +722,7 @@ def _connector_environment(config: V2Config, protocol: str) -> dict[str, str]:
         environment["TUNNEL_EDGE_BIND_ADDRESS"] = bind_address
     else:
         environment.pop("TUNNEL_EDGE_BIND_ADDRESS", None)
+    stamp_process_home(environment)
     return environment
 
 
