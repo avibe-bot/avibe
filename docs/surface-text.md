@@ -153,7 +153,8 @@ playback acknowledgment protocol.
 Controller management classifies the real calling process before reading the
 request body. POSIX uses kernel UDS peer UID/PID/executable identity from the
 Controller transport; Windows uses the actual loopback TCP endpoints. Both use
-one process ancestry classifier. Agent callers, absent identity and failed
+one process ancestry classifier, including both Controller and UI runtime PID
+roots even when those processes are independent. Agent callers, absent identity and failed
 identity resolution receive fixed `surface_unauthorized` (403). Headers and body
 fields cannot supply this authority. The existing #6810 classifier is a process
 fence, not an operating-system sandbox.

@@ -120,10 +120,11 @@ def _is_his_ssh(process: psutil.Process) -> bool:
 def _roots() -> set[int]:
     """Whatever Avibe starts descends from one of these: the service with its Agents, and the pages with their terminal."""
     found = {os.getpid()}
-    try:
-        found.add(int(paths.get_runtime_pid_path().read_text(encoding="utf-8").strip()))
-    except (OSError, ValueError):
-        pass
+    for path in (paths.get_runtime_pid_path(), paths.get_runtime_ui_pid_path()):
+        try:
+            found.add(int(path.read_text(encoding="utf-8").strip()))
+        except (OSError, ValueError):
+            pass
     return found
 
 

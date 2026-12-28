@@ -1,6 +1,7 @@
 # Process tests from origin/master ff34b87f4299a1f6b51c5f734a216bcc4c305563 (#6810).
 """Who is at the other end of a loopback connection, asked of real processes."""
 import http.server
+import json
 import os
 import subprocess
 import sys
@@ -290,13 +291,18 @@ def test_windows_has_no_numbers_to_ask_for(monkeypatch):
 
 
 def test_the_service_and_the_pages_are_the_roots(tmp_path, monkeypatch):
-    path = tmp_path / "vibe.pid"
-    monkeypatch.setattr(callers.paths, "get_runtime_pid_path", lambda: path)
+    service, ui = tmp_path / "vibe.pid", tmp_path / "ui.pid"
+    monkeypatch.setattr(callers.paths, "get_runtime_pid_path", lambda: service)
+    monkeypatch.setattr(callers.paths, "get_runtime_ui_pid_path", lambda: ui)
     assert callers._roots() == {os.getpid()}
-    path.write_text("4711\n")
-    assert callers._roots() == {os.getpid(), 4711}
-    path.write_text("half")
-    assert callers._roots() == {os.getpid()}
+    service.write_text("4711\n")
+    ui.write_text("4712\n")
+    assert callers._roots() == {os.getpid(), 4711, 4712}
+    for unreadable, other in ((service, 4712), (ui, 4711)):
+        previous = unreadable.read_text()
+        unreadable.write_text("half")
+        assert callers._roots() == {os.getpid(), other}
+        unreadable.write_text(previous)
 
 
 def test_it_is_quick(door):
@@ -306,3 +312,46 @@ def test_it_is_quick(door):
     assert time.monotonic() - began < 10
 
 
+@posix
+def test_controller_classifies_independent_ui_descendants_and_owner(tmp_path):
+    """Sibling Controller/UI processes retain both roots, without OS grouping."""
+    ui_code = """
+import subprocess, sys
+child = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'], stdin=subprocess.PIPE)
+try:
+    print(child.pid, flush=True)
+    sys.stdin.read()
+finally:
+    child.stdin.close()
+    child.wait(timeout=5)
+"""
+    controller_code = """
+import json, os, sys
+from pathlib import Path
+from vibe import local_caller as callers
+service, ui = Path(sys.argv[1]), Path(sys.argv[2])
+service.write_text(str(os.getpid()))
+callers.paths.get_runtime_pid_path = lambda: service
+callers.paths.get_runtime_ui_pid_path = lambda: ui
+# Isolate the root invariant from ancestor session marks and OS grouping in
+# the test runner's environment. No PID or process ancestry is mocked.
+callers._session = lambda process: None
+callers._kept_with_ours = lambda process, roots: False
+print(json.dumps([callers.caller_for_pid(int(pid)).agent for pid in sys.argv[3:]]))
+"""
+    ui = subprocess.Popen([sys.executable, "-c", ui_code], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True, env=_env(), start_new_session=True)
+    owner = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                             stdin=subprocess.PIPE, env=_env(), start_new_session=True)
+    try:
+        child_pid = int(ui.stdout.readline())
+        service_path, ui_path = tmp_path / "vibe.pid", tmp_path / "ui.pid"
+        ui_path.write_text(str(ui.pid))
+        result = subprocess.run([sys.executable, "-c", controller_code,
+                                 str(service_path), str(ui_path), str(child_pid), str(owner.pid)],
+                                env=_env(), start_new_session=True, capture_output=True,
+                                text=True, check=True, timeout=15)
+        assert json.loads(result.stdout) == ["started by Avibe", None]
+    finally:
+        ui.communicate(input="", timeout=10)
+        owner.communicate(input=b"", timeout=10)
