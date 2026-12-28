@@ -621,12 +621,20 @@ class OpenCodePollLoop:
                 )
                 poll_failures = 0
                 if checkpoint_owner is not None:
-                    projected = await run_owned_in_thread(
-                        project_resume_checkpoint,
-                        checkpoint_owner,
-                        messages,
-                        baseline_message_ids=baseline_message_ids,
-                    )
+                    try:
+                        projected = await run_owned_in_thread(
+                            project_resume_checkpoint,
+                            checkpoint_owner,
+                            messages,
+                            baseline_message_ids=baseline_message_ids,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Failed to project OpenCode resume progress for %s",
+                            session_id,
+                            exc_info=True,
+                        )
+                        projected = None
                     progress_mark = (
                         str(projected.get("progress_mark") or "")
                         if projected is not None
@@ -732,6 +740,11 @@ class OpenCodePollLoop:
                             await self.remove_restored_ack(poll_info)
                         return None, []
 
+                    if not isinstance(tool_input, dict):
+                        # OpenCode 2 streams a partial JSON string while a tool
+                        # call is still being written. Wait for the normalized
+                        # object so the complete activity can be emitted once.
+                        continue
                     seen_tool_calls.add(call_key)
                     await self._emit_tool_activity(
                         context=context,

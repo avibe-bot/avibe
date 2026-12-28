@@ -54,7 +54,9 @@ def _identity(value: Any) -> str | None:
     return f"sha256:{hashlib.sha256(text.encode('utf-8')).hexdigest()}"
 
 
-def _effect(effect: dict[str, Any]) -> dict[str, Any] | None:
+def _effect(effect: Any) -> dict[str, Any] | None:
+    if not isinstance(effect, dict):
+        return None
     effect_id = str(_identity(effect.get("effect_id")) or "").strip()
     state = str(effect.get("state") or "").strip()
     if not effect_id or state not in _EFFECT_STATES:
@@ -139,7 +141,7 @@ def compact(checkpoint: dict[str, Any]) -> dict[str, Any]:
         if key in payload:
             try:
                 payload[key] = max(0, int(payload[key]))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 payload.pop(key, None)
     return payload
 
@@ -160,11 +162,7 @@ def _decode(payload_json: Any) -> dict[str, Any] | None:
     effects = payload.get("effects")
     if not isinstance(effects, list):
         return None
-    payload = dict(payload)
-    payload["effects"] = _merge_effects([], effects)
-    for key in _OBSOLETE_RESTART_KEYS:
-        payload.pop(key, None)
-    return payload
+    return compact(payload)
 
 
 def get_in_connection(conn: Connection, turn_id: str) -> dict[str, Any] | None:

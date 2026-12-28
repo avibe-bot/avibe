@@ -53,7 +53,12 @@ def _risk(tool: str, state: dict[str, Any]) -> str:
     if lowered in _LOCAL_CHANGE_TOOLS:
         return "local_change"
     if lowered in {"bash", "shell"}:
-        command = str((state.get("input") or {}).get("command") or "")
+        tool_input = state.get("input")
+        command = str(
+            tool_input.get("command") or ""
+            if isinstance(tool_input, dict)
+            else tool_input or ""
+        )
         return "external_high" if _HIGH_RISK_SHELL.search(command) else "local_change"
     return "unknown"
 

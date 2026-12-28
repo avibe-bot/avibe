@@ -498,7 +498,7 @@ async def test_resume_checkpoint_projection_does_not_occupy_controller_loop(
             asyncio.get_running_loop()
         assert kwargs["baseline_message_ids"] == {"msg_prev"}
         projected.set()
-        return None
+        raise ValueError("malformed checkpoint projection")
 
     monkeypatch.setattr(
         poll_loop_mod,
@@ -521,6 +521,9 @@ async def test_resume_checkpoint_projection_does_not_occupy_controller_loop(
         await asyncio.gather(*h.agent._active_requests.values())
 
     assert projected.is_set()
+    assert [text for text, _ in h.results_emitted] == ["Offline completed reply"]
+    assert h.removed == ["oc_projection_worker"]
+    assert h.fail_turn_calls == []
 
 
 @pytest.mark.parametrize(
@@ -2516,7 +2519,16 @@ def test_v2_tool_name_flows_through_live_restored_poll_and_question_guard(
                     "id": "call_1",
                     "name": "shell",
                     "state": {"status": "complete", "input": {"command": "echo hi"}},
-                }
+                },
+                {
+                    "type": "tool",
+                    "id": "call_streaming",
+                    "name": "shell",
+                    "state": {
+                        "status": "running",
+                        "input": '{"command":"git push origin fea',
+                    },
+                },
             ],
         },
     ]

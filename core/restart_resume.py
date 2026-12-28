@@ -8,6 +8,7 @@ native execution is safe to reattach or continue.
 
 from __future__ import annotations
 
+import logging
 import secrets
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -19,6 +20,8 @@ from storage import agent_transcript, message_deliveries as deliveries
 from storage.background import normalize_run_status
 from storage.models import agent_runs, agent_sessions
 from storage.turn_resume_checkpoints import get_in_connection, upsert_in_connection
+
+logger = logging.getLogger(__name__)
 
 #: The restart that would be the third in a row to cut a Turn with no committed model
 #: response in between falls back to the restart notice.
@@ -56,20 +59,28 @@ class RestartResumeCoordinator:
         backend = str(turn.get("backend") or "")
         if backend != "opencode":
             return
-        checkpoint = get_in_connection(conn, str(turn["id"]))
-        upsert_in_connection(
-            conn,
-            {
-                **(checkpoint or {}),
-                "turn_id": str(turn["id"]),
-                "session_id": str(turn["session_id"]),
-                "backend": backend,
-                "resume_kind": "attach_existing_poll",
-                "native_session_id": native_session_id,
-                "native_turn_id": native_turn_id,
-                "effects": (checkpoint or {}).get("effects", []),
-            },
-        )
+        try:
+            with conn.begin_nested():
+                checkpoint = get_in_connection(conn, str(turn["id"]))
+                upsert_in_connection(
+                    conn,
+                    {
+                        **(checkpoint or {}),
+                        "turn_id": str(turn["id"]),
+                        "session_id": str(turn["session_id"]),
+                        "backend": backend,
+                        "resume_kind": "attach_existing_poll",
+                        "native_session_id": native_session_id,
+                        "native_turn_id": native_turn_id,
+                        "effects": (checkpoint or {}).get("effects", []),
+                    },
+                )
+        except Exception:
+            logger.warning(
+                "Failed to record optional restart-resume evidence for Turn %s",
+                turn["id"],
+                exc_info=True,
+            )
 
     def lost_runtime(
         self,
