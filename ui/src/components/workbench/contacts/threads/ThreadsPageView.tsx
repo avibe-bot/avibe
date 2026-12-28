@@ -16,7 +16,7 @@ import { CONVERSATION_ROW_SURFACE_CLASS } from '@/lib/conversationRowSummary';
 import { ConversationRowBody } from '../../ConversationRowContent';
 import { ContactsListSkeleton } from '../contactsPrimitives';
 import { monogramInitial, sanitizeStrangerName, senderReasonKey } from '../friendsModel';
-import { LETTERS_TAB_KEYS } from '../lettersListModel';
+import { EXCHANGED_STATE_KEYS, LETTERS_TAB_KEYS, NOT_DELIVERED, ON_ITS_WAY } from '../lettersListModel';
 import {
   CAME_BACK,
   NOT_GONE,
@@ -112,8 +112,15 @@ function ThreadRowItem({
   const posing = thread.reason === 'outside_posing' || thread.reason === 'outside_unchecked';
   // A letter of ours waits for him; else how far the newest of ours got, when it is not simply gone out.
   const state = thread.asks ? 'asks' : last.mine ? last.state ?? null : null;
-  const stateWords = state && state !== 'sent' && state !== 'sending' ? t(SEND_STATE_KEYS[state]) : null;
-  const failed = state !== null && (NOT_GONE.has(state) || CAME_BACK.has(state));
+  // To another Avibe: what a single letter says of it today, when it did not arrive or is not known yet.
+  const delivery = state === null && last.mine ? last.delivery ?? null : null;
+  const stateWords =
+    state && state !== 'sent' && state !== 'sending'
+      ? t(SEND_STATE_KEYS[state], { partner: thread.partner.name })
+      : delivery !== null && (NOT_DELIVERED.has(delivery) || ON_ITS_WAY.has(delivery))
+        ? t(EXCHANGED_STATE_KEYS[delivery]).replace(/[。.]\s*$/, '')
+        : null;
+  const failed = (state !== null && (NOT_GONE.has(state) || CAME_BACK.has(state))) || (delivery !== null && NOT_DELIVERED.has(delivery));
   const reasonWords =
     thread.reason && (posing || thread.reason === 'new_key' || tab === 'junk')
       ? t(senderReasonKey(thread.reason), {
@@ -161,7 +168,7 @@ function ThreadRowItem({
         summary={
           <>
             {stateWords ? (
-              <span data-thread-state={state ?? undefined} className={clsx('font-medium', failed ? 'text-destructive-ink' : state === 'asks' ? 'text-mint-ink' : undefined)}>
+              <span data-thread-state={state ?? delivery ?? undefined} className={clsx('font-medium', failed ? 'text-destructive-ink' : state === 'asks' ? 'text-mint-ink' : undefined)}>
                 {stateWords}
                 <span aria-hidden="true" className="mx-1.5 inline-block size-[2.5px] rounded-full bg-muted align-middle" />
               </span>

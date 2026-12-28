@@ -10981,11 +10981,14 @@
         "sent": "已发出",
         "declined": "你没让发",
         "undecided": "七天没有人决定，没有发",
+        "takenBack": "{{partner}}收回了，没有发",
         "dayFull": "没发：今天的 50 封用完了",
+        "addressFull": "没发：今天给这个地址的信够多了",
         "stopped": "没发：这台 Avibe 的发信停了",
         "knownDead": "没发：这个地址上次就不存在",
         "virus": "没发：亚马逊在附件里查出了病毒",
         "labelChanged": "没发：这台 Avibe 改过名字，要重写一封",
+        "notSent": "没发出去",
         "noSuchAddress": "退回来了：没有这个地址",
         "notTaken": "退回来了：对方的服务器两天都没有收下",
         "rejected": "退回来了：对方的服务器当成不想要的信拒收了",
@@ -11009,6 +11012,24 @@
         "leftWhy": "附件太多或太大，放不下了。",
         "moreLeft_one": "还有 {{count}} 个没带过来",
         "moreLeft_other": "还有 {{count}} 个没带过来"
+      },
+      "send": {
+        "send": "发送",
+        "dontSend": "不发",
+        "addHint": "加进通讯录以后，给这个地址的信不用再问你。这一封还是等你点。",
+        "cannotEdit": "要改内容，告诉{{partner}}。",
+        "signature": "署名",
+        "why": {
+          "stranger": "这个地址不在通讯录里。",
+          "strangerFirst": "这个地址不在通讯录里，以前也没有通过信。",
+          "automatic": "这是给一封自动邮件的回信。",
+          "complained": "有人把{{partner}}的信标成了垃圾，30 天内每封都先问你。"
+        },
+        "lookalike": "很像通讯录里的{{name}}（{{address}}），但这是另一个地址。",
+        "answersTo": "回的是{{name}} {{day}}的信",
+        "wholeText_one": "展开全文（还有 {{count}} 行）",
+        "wholeText_other": "展开全文（还有 {{count}} 行）",
+        "changed": "这封信刚才改过了，没有发出。再看一遍。"
       }
     },
     "mailFriends": {

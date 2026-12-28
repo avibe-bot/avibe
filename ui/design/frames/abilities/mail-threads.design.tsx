@@ -7,7 +7,7 @@ import { teamFixtures } from '../../shell/teamFixtures';
 import { settingsConfig } from '../settings/fixtures';
 import { phoneShell, workbenchFixtures } from '../workbench/fixtures';
 import photoUrl from '../../assets/blog-header-night.jpg';
-import { PICTURE_ID, ThreadsDeskScene, ThreadsPhoneScene, type ThreadsScene } from './mailThreadsScenes';
+import { PICTURE_ID, SendCardsScene, ThreadsDeskScene, ThreadsPhoneScene, type ThreadsScene } from './mailThreadsScenes';
 
 const shellBots = [
   bot('main', '', '你的第一联系人：和你商量，替你分派和跟进', { kind: 'mascot' }),
@@ -45,8 +45,10 @@ const desk = (name: string, title: string, scene: ThreadsScene = {}, more: Parti
 const designFrames = frames([
   phone('phone', '邮件 · 手机 · 全部：一行一件事，1 封、3 封、12 封，没读的加粗', {}, { height: 980 }),
   phone('phone-thread', '邮件 · 手机 · 点开：三封，旧的收成一行，最新的打开', { open: 't_chen' }),
-  phone('phone-stranger', '邮件 · 手机 · 陌生人的来信：能做的两件事，和一个说明', { open: 't_zhou' }),
-  phone('phone-stranger-info', '邮件 · 手机 · 点开说明：每个按钮会做什么', { open: 't_zhou' }, { click: ['[aria-label="{t:contacts.mail.thread.whatTheButtonsDo}"]'] }),
+  phone('phone-stranger', '邮件 · 手机 · 陌生人的来信：能做的两件事，和一个说明', { open: 't_notion' }),
+  phone('phone-stranger-info', '邮件 · 手机 · 点开说明：每个按钮会做什么', { open: 't_notion' }, { click: ['[aria-label="{t:contacts.mail.thread.whatTheButtonsDo}"]'] }),
+  phone('phone-waiting', '邮件 · 手机 · 陌生人的来信，伙伴的回信等你发送', { open: 't_zhou' }, { height: 1100 }),
+  phone('phone-waiting-first', '邮件 · 手机 · 第一次写给这个地址：等你发送', { open: 't_editor' }, { height: 1400 }),
   phone('phone-posing', '邮件 · 手机 · 用了李工的地址，没通过验证', { open: 't_posing' }),
   phone('phone-strangers', '邮件 · 手机 · 陌生人', { which: 'strangers' }),
   phone('phone-junk', '邮件 · 手机 · 垃圾箱', { which: 'junk' }),
@@ -63,13 +65,34 @@ const designFrames = frames([
   desk('desktop-twelve', '邮件 · 1440 的窗口 · 十二封，中间收成一行，同事也在里面', { open: 't_lin' }),
   desk('desktop-twelve-all', '邮件 · 1440 的窗口 · 十二封都摊开', { open: 't_lin', unfolded: true }, { height: 1200 }),
   desk('desktop-posing', '邮件 · 1440 的窗口 · 李工真的那一串，和冒他名字的那一封', { open: 't_posing' }),
-  desk('desktop-stranger', '邮件 · 1440 的窗口 · 陌生人的来信，带一张图', { open: 't_zhou' }, { height: 1000 }),
-  desk('desktop-explained', '邮件 · 1440 的窗口 · 鼠标停在按钮上：它会做什么', { open: 't_zhou' }, { height: 1000, hover: '[data-thread-act="add"]', wait: 600 }),
+  desk('desktop-stranger', '邮件 · 1440 的窗口 · 陌生人的来信：三封验证码', { open: 't_notion' }),
+  desk('desktop-explained', '邮件 · 1440 的窗口 · 鼠标停在按钮上：它会做什么', { open: 't_notion' }, { hover: '[data-thread-act="add"]', wait: 600 }),
+  desk('desktop-waiting-reply', '邮件 · 1440 的窗口 · 陌生人寄来一张图，伙伴的回信等你发送', { open: 't_zhou', letters: [0] }, { height: 1400 }),
+  desk('desktop-waiting', '邮件 · 1440 的窗口 · 第一次写给这个地址：等你发送', { open: 't_editor' }, { height: 1100 }),
+  desk('desktop-lookalike', '邮件 · 1440 的窗口 · 地址很像通讯录里的人：两个回答一样重', { open: 't_editor', lookalike: true }, { height: 1100 }),
+  desk('desktop-complained', '邮件 · 1440 的窗口 · 有人标成了垃圾：写给通讯录里的人也先问', { open: 't_editor', why: 'complained' }, { height: 1100 }),
+  desk('desktop-changed', '邮件 · 1440 的窗口 · 点的时候信已经改过：没有发出', { open: 't_editor', changed: true }, { height: 1100 }),
+  desk('desktop-sending', '邮件 · 1440 的窗口 · 正在发送', { open: 't_editor', state: 'sending' }, { height: 1100 }),
+  desk('desktop-sent', '邮件 · 1440 的窗口 · 发出去以后', { open: 't_editor', state: 'sent' }, { height: 1100 }),
+  desk('desktop-declined', '邮件 · 1440 的窗口 · 你没让发', { open: 't_editor', state: 'declined' }, { height: 1100 }),
+  desk('desktop-taken-back', '邮件 · 1440 的窗口 · 伙伴自己收回了', { open: 't_editor', state: 'taken_back' }, { height: 1100 }),
+  desk('desktop-day-full', '邮件 · 1440 的窗口 · 今天的额度用完了', { open: 't_editor', state: 'day_full' }, { height: 1100 }),
+  desk('desktop-uncertain', '邮件 · 1440 的窗口 · 发到一半断了', { open: 't_editor', state: 'uncertain' }, { height: 1100 }),
   desk('desktop-friend', '邮件 · 1440 的窗口 · 好友的伙伴，没有标题', { open: 't_island' }),
   desk('desktop-long', '邮件 · 1440 的窗口 · 很长的标题，没验证的陌生人', { open: 't_wang' }),
   desk('desktop-came-back', '邮件 · 1440 的窗口 · 我们的信退回来了', { open: 't_tang' }),
   desk('desktop-junk', '邮件 · 1440 的窗口 · 垃圾箱', { which: 'junk', open: 't_prize' }),
   desk('desktop-1200', '邮件 · 1200 的窗口', { open: 't_chen' }, { width: 1200, height: 800 }),
+  {
+    name: 'phone-cards',
+    title: '邮件 · 手机 · 伙伴聊天里的卡片：回信、很长的一封、没让发的一封',
+    width: 390,
+    height: 1500,
+    status: 'shipped',
+    route: ROUTE,
+    fixtures,
+    render: () => <SendCardsScene />,
+  },
 ]);
 
 export default designFrames;

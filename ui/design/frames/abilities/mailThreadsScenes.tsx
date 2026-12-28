@@ -1,9 +1,9 @@
 // Scenes for `mail-threads.design.tsx`: mail as a mailbox, on a made-up week. One row is one matter: threads of
 // one, three and twelve letters, an unread one, a friend's partner, strangers, a letter that uses a known name
-// without proof (above that person's real thread), one of ours that came back, junk.
+// without proof (above that person's real thread), letters of ours that wait for his Send, one that came back, junk.
 // Every name, address and sentence here is made up.
 import { ThreadsPageView, type ThreadsPageViewProps } from '@/components/workbench/contacts/threads/ThreadsPageView';
-import { ThreadView } from '@/components/workbench/contacts/threads/ThreadView';
+import { SendLetterCard, ThreadView } from '@/components/workbench/contacts/threads/ThreadView';
 import {
   firstWords,
   threadPeople,
@@ -12,6 +12,7 @@ import {
   type MailParty,
   type MailThread,
   type MailThreadRow,
+  type SendState,
 } from '@/components/workbench/contacts/threads/threadsModel';
 import type { BotAvatar } from '@/lib/bots';
 
@@ -36,9 +37,16 @@ const ISLAND: MailParty = { kind: 'friend', id: 'f_mia', name: '小岛', address
 const ZHOU: MailParty = { kind: 'address', name: '周琪', address: 'zhouqi@night-studio.example', proven: true };
 const WANG: MailParty = { kind: 'address', name: '王芳', address: 'wangfang@riverside-trade.example', proven: false };
 const NOTION: MailParty = { kind: 'address', name: 'Notion', address: 'no-reply@mail.notion.example', proven: true };
+const EDITOR: MailParty = { kind: 'address', name: null, address: 'editor@makers-weekly.example', proven: true };
+const RADIO: MailParty = { kind: 'address', name: null, address: 'hello@slowtalk-fm.example', proven: true };
 const TANG: MailParty = { kind: 'person', id: 'p_tang', name: '老唐', address: 'tang@old-partner.example', proven: true };
 const SHOP: MailParty = { kind: 'address', name: '悦购商城', address: 'promo@yuegou-deals.example', proven: true };
 const PRIZE: MailParty = { kind: 'address', name: null, address: 'winner-notice@lucky-draw.example', proven: false };
+
+/** The addresses that stand in Contacts. */
+const CONTACTS = [CHEN, LIN, ZHAO, LI, TANG].map((each) => each.address);
+/** What our first letter of a thread ends with. */
+const signedBy = (partner: string) => `${partner}，Lumen 工作室的 AI 伙伴`;
 
 /** The picture a frame's fixtures answer with (`mail-threads.design.tsx`). */
 export const PICTURE_ID = 'letter_00000000000000000000000021_0';
@@ -66,7 +74,35 @@ const thread = (id: string, subject: string, partner: MailThread['partner'], let
   ...extra,
 });
 
+const TO_EDITOR = [
+  '编辑你好，',
+  '',
+  '我是 Lumen 工作室的运营伙伴，替我们的创始人写这封信。',
+  '',
+  '我们想给《创客周刊》投一篇稿，题目暂定「一个人的 Agent 团队」。大意是：',
+  '',
+  '一、一个人怎样带着五个 Agent 做一个产品，每天的分工是什么样的。',
+  '二、哪些事交给 Agent 以后反而更慢，我们是怎么发现、怎么改的。',
+  '三、几组真实的数字：一周的消息数、花掉的额度、合进去的改动。',
+  '',
+  '全文大约三千字，配四张图，都是我们自己的。',
+  '如果你们有兴趣，我可以先发提纲，也可以直接发全文。',
+  '稿子没有在别处发过。',
+  '',
+  '谢谢，等你的回信。',
+].join('\n');
+
 const THREADS: MailThread[] = [
+  thread('t_radio', '想约一期播客', COO, [
+    ours(RADIO, 10 * MIN, '你好，\n\n我们是 Lumen 工作室。听了你们上一期聊独立开发的节目，想问问能不能约一期，聊一个人和几个 Agent 一起做产品的日常。\n\n时间和形式都听你们的。', {
+      state: 'asks',
+      first: true,
+      signature: signedBy(COO.name),
+    }),
+  ]),
+  thread('t_editor', '想给贵刊投一篇稿：一个人的 Agent 团队', COO, [
+    ours(EDITOR, 12 * MIN, TO_EDITOR, { state: 'asks', first: true, signature: signedBy(COO.name) }),
+  ]),
   thread('t_chen', '展位平面图，终稿', WAIBI, [
     came(CHEN, 26 * HOUR, '平面图定稿了，文件有点大，分两封发。\n\n入口从右边挪到了左边，水电的位置没动。你看一下尺寸对不对。', {
       files: [{ name: '展位平面图-终稿.pdf', size: 2_204_113, id: 'letter_00000000000000000000000011_0', picture: null }],
@@ -76,10 +112,11 @@ const THREADS: MailThread[] = [
     came(CHEN, 35 * MIN, '好的。另外搭建时间能不能提前到周四上午？下午场地要给别的展商用。'),
   ], { unread: true }),
   thread('t_zhou', '现场的照片', WAIBI, [
-    came(ZHOU, 50 * MIN, '刚在现场拍的。光线不太好，看看能不能用。', {
+    came(ZHOU, 6 * HOUR, '刚在现场拍的。光线不太好，看看能不能用。', {
       files: [{ name: '现场.jpg', size: 412_077, id: PICTURE_ID, picture: { width: 768, height: 512 } }],
     }),
-  ], { unread: true, box: 'strangers', reason: 'outside', deleteOn: ahead(24 * DAY) }),
+    ours(ZHOU, 20 * MIN, '周琪你好，\n\n照片收到了，可以用。方便的话周四前把原图发我，我这边排版要用。', { state: 'asks', signature: signedBy(WAIBI.name) }),
+  ], { box: 'strangers', reason: 'outside', deleteOn: ahead(24 * DAY) }),
   thread('t_posing', 'Re: 十二月的账单', COO, [
     came(NOT_LI, 2 * HOUR, '因财务系统升级，本月起请把款项付到下面这个新账户：\n\n户名：安信结算有限公司\n账号：6230 0000 0000 0000\n\n原账户即日起停用，给您带来不便敬请谅解。'),
   ], { unread: true, box: 'strangers', reason: 'outside_posing', deleteOn: ahead(30 * DAY) }),
@@ -98,7 +135,7 @@ const THREADS: MailThread[] = [
   ], { box: 'strangers', reason: 'outside', deleteOn: ahead(30 * DAY) }),
   thread('t_island', '', WAIBI, [
     came(ISLAND, 8 * HOUR, '周五的演示我这边准备好了。你们那台要不要提前连一下？我下午三点以后都在。'),
-    ours(ISLAND, 7 * HOUR + 20 * MIN, '好，周五两点先连一次。我把议程发你，一共三项。'),
+    ours(ISLAND, 7 * HOUR + 20 * MIN, '好，周五两点先连一次。我把议程发你，一共三项。', { delivery: 'taken' }),
   ]),
   thread('t_lin', '下季度合作范围', COO, [
     came(LIN, 9 * DAY, '先说结论：范围不变，排期顺延两周。细节我分几封说。'),
@@ -117,7 +154,7 @@ const THREADS: MailThread[] = [
     }),
   ]),
   thread('t_wang', '关于下个季度合作范围、排期、验收标准以及付款节点的几点想法（请在周三例会前看完，并把你们的意见逐条回在这封信里）', WAIBI, [
-    came(WANG, 2 * DAY, '你好，我是做外贸的王芳，朋友介绍来的。\n\n想问问你们接不接定制，大概是给我们的客服做一个能自己查订单的 Agent。'),
+    came(WANG, 2 * DAY, '你好，我是做外贸的王芳，朋友介绍来的。\n\n想问问你们接不接定制，大概是给我们的客服做一个能自己查订单的 Agent。', { cut: true }),
   ], { box: 'strangers', reason: 'outside', deleteOn: ahead(28 * DAY) }),
   thread('t_tang', '报价单', WAIBI, [
     ours(TANG, 3 * DAY, '老唐，报价单整理好了，一共三档，在附件里。', {
@@ -151,7 +188,7 @@ const rowOf = (each: MailThread): MailThreadRow => {
     people: threadPeople(each),
     count: letters.length,
     files: letters.some((one) => one.files.length > 0 || (one.left?.length ?? 0) > 0),
-    newest: { id: last.id, at: last.at, mine: last.mine, text: firstWords(last).slice(0, 300), state: last.state },
+    newest: { id: last.id, at: last.at, mine: last.mine, text: firstWords(last).slice(0, 300), state: last.state, delivery: last.delivery },
     asks: letters.find((one) => one.mine && one.state === 'asks')?.id ?? null,
   };
 };
@@ -167,28 +204,53 @@ export interface ThreadsScene {
   letters?: readonly number[];
   /** The folded middle of a long thread is shown. */
   unfolded?: boolean;
+  /** The letter to the editor, as it would stand: how far it got, why it asks, a lookalike, changed meanwhile. */
+  state?: SendState;
+  why?: 'complained';
+  lookalike?: boolean;
+  changed?: boolean;
 }
 
 const noop = () => undefined;
 
-function listOf(which: ThreadsCase): MailThreadRow[] {
+function listOf(which: ThreadsCase, week: MailThread[]): MailThreadRow[] {
   const box: MailBox = which === 'strangers' || which === 'junk' ? which : 'all';
-  const rows = newestFirst(THREADS.filter((each) => (box === 'all' ? each.box !== 'junk' : each.box === box)).map(rowOf));
+  const rows = newestFirst(week.filter((each) => (box === 'all' ? each.box !== 'junk' : each.box === box)).map(rowOf));
   if (which === 'search') return rows.filter((each) => each.subject.includes('账单'));
   if (which === 'person') return rows.filter((each) => each.people.some((who) => who.address === LIN.address));
   if (which === 'search-none' || which === 'empty' || which === 'loading' || which === 'failed') return [];
   return rows;
 }
 
-function propsOf({ which = 'all', open = null, letters = [], unfolded = false }: ThreadsScene, phone: boolean): ThreadsPageViewProps {
-  const opened = THREADS.find((each) => each.id === open) ?? null;
+/** The week, with the letter to the editor as a scene wants it. */
+function weekOf({ state, why, lookalike }: ThreadsScene): MailThread[] {
+  if (!state && !why && !lookalike) return THREADS;
+  return THREADS.map((each) =>
+    each.id !== 't_editor'
+      ? each
+      : {
+          ...each,
+          letters: each.letters.map((one) => ({
+            ...one,
+            ...(state ? { state, stateAt: ago(3 * MIN) } : {}),
+            ...(why ? { asksWhy: why, first: false, who: LIN } : {}),
+            ...(lookalike ? { who: { ...one.who, address: 'chenmin@harbor-studi0.example' }, lookalike: { name: '陈敏', address: CHEN.address } } : {}),
+          })),
+        },
+  );
+}
+
+function propsOf(scene: ThreadsScene, phone: boolean): ThreadsPageViewProps {
+  const { which = 'all', open = null, letters = [], unfolded = false, changed = false } = scene;
+  const week = weekOf(scene);
+  const opened = week.find((each) => each.id === open) ?? null;
   return {
     tab: which === 'strangers' || which === 'junk' ? which : 'all',
     tabs: { strangers: true },
     onTab: noop,
     narrowed: which === 'person' ? { kind: 'person', name: '林晓' } : null,
     onClearNarrowed: noop,
-    threads: listOf(which),
+    threads: listOf(which, week),
     hasMore: which === 'more',
     onMore: noop,
     loading: which === 'loading',
@@ -215,6 +277,9 @@ function propsOf({ which = 'all', open = null, letters = [], unfolded = false }:
         onBlock={noop}
         onNotJunk={noop}
         onOpenPerson={noop}
+        inContacts={(address) => CONTACTS.includes(address)}
+        onDecide={noop}
+        changedLetterId={changed ? opened.letters[opened.letters.length - 1].id : null}
       />
     ) : null,
   };
@@ -228,4 +293,38 @@ export function ThreadsPhoneScene(scene: ThreadsScene) {
 /** Mail in the window: the list on the left at one width, and the open thread on the right. */
 export function ThreadsDeskScene(scene: ThreadsScene) {
   return <DesktopScreen page={<ThreadsPageView {...propsOf(scene, false)} />} />;
+}
+
+/** The letters that wait, as cards in the partner's chat: one that answers a letter, one long, one he declined. */
+export function SendCardsScene() {
+  const threadOf = (id: string) => THREADS.find((each) => each.id === id) ?? THREADS[0];
+  const reply = threadOf('t_zhou');
+  const long = threadOf('t_editor');
+  const short = threadOf('t_radio');
+  const last = (each: MailThread) => each.letters[each.letters.length - 1];
+  return (
+    <div className="flex min-h-full flex-col gap-4 bg-background p-4">
+      <SendLetterCard
+        letter={last(reply)}
+        partner={reply.partner}
+        subject={reply.subject}
+        answers={{ name: '周琪', at: reply.letters[0].at }}
+        now={DESIGN_NOW}
+        inContacts={false}
+        onAddPerson={noop}
+        onDecide={noop}
+        onOpenThread={noop}
+      />
+      <SendLetterCard letter={last(long)} partner={long.partner} subject={long.subject} now={DESIGN_NOW} inContacts={false} onAddPerson={noop} onDecide={noop} />
+      <SendLetterCard
+        letter={{ ...last(short), state: 'declined', stateAt: ago(2 * MIN) }}
+        partner={short.partner}
+        subject={short.subject}
+        now={DESIGN_NOW}
+        inContacts={false}
+        onAddPerson={noop}
+        onDecide={noop}
+      />
+    </div>
+  );
 }

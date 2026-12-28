@@ -10981,11 +10981,14 @@
         "sent": "Sent",
         "declined": "You said not to send it",
         "undecided": "Nobody decided in seven days, so it was not sent",
+        "takenBack": "{{partner}} took it back, so it was not sent",
         "dayFull": "Not sent: today’s 50 letters are used up",
+        "addressFull": "Not sent: this address has had its letters for today",
         "stopped": "Not sent: sending is stopped on this Avibe",
         "knownDead": "Not sent: this address did not exist last time",
         "virus": "Not sent: Amazon found a virus in an attachment",
         "labelChanged": "Not sent: this Avibe was renamed since. It has to be written again",
+        "notSent": "Not sent",
         "noSuchAddress": "Came back: no such address",
         "notTaken": "Came back: their server did not take it for two days",
         "rejected": "Came back: their server refused it as unwanted mail",
@@ -11009,6 +11012,24 @@
         "leftWhy": "There were too many files, or they were too large.",
         "moreLeft_one": "{{count}} more left behind",
         "moreLeft_other": "{{count}} more left behind"
+      },
+      "send": {
+        "send": "Send",
+        "dontSend": "Don’t send",
+        "addHint": "Once it is in Contacts, letters to this address no longer ask you first. This one still waits for you.",
+        "cannotEdit": "To change the words, tell {{partner}}.",
+        "signature": "Signature",
+        "why": {
+          "stranger": "This address is not in Contacts.",
+          "strangerFirst": "This address is not in Contacts, and no mail was ever exchanged with it.",
+          "automatic": "This answers an automatic mail.",
+          "complained": "Somebody marked a letter of {{partner}}’s as spam. For 30 days every letter asks you first."
+        },
+        "lookalike": "It looks like {{name}} in Contacts ({{address}}), but this is another address.",
+        "answersTo": "Answers {{name}}’s letter of {{day}}",
+        "wholeText_one": "Show all ({{count}} more line)",
+        "wholeText_other": "Show all ({{count}} more lines)",
+        "changed": "This letter was changed just now, and nothing was sent. Read it again."
       }
     },
     "mailFriends": {

@@ -2,6 +2,7 @@
 // between somebody outside and one partner here, with the letters of both, oldest first.
 import type { TFunction } from 'i18next';
 
+import type { ExchangedLetterState } from '@/components/workbench/letters/friendsApi';
 import type { LargeFile, LetterFile } from '@/components/workbench/letters/lettersWire';
 import type { QuietSenderReason } from '@/components/workbench/letters/quietMailApi';
 import type { BotAvatar as BotAvatarSpec } from '@/lib/bots';
@@ -22,6 +23,8 @@ export interface MailParty {
   proven: boolean;
   /** It uses the address of somebody he knows, without proof: that one's name. */
   known?: string | null;
+  /** One of his own Avibes. */
+  own?: boolean;
 }
 
 /** How far a letter of ours to an ordinary address got. */
@@ -37,12 +40,18 @@ export type SendState =
   | 'declined'
   /** Seven days, and nobody decided. */
   | 'undecided'
+  /** The partner took it back before it left. */
+  | 'taken_back'
   // Refused before it went.
   | 'day_full'
+  /** This address got its number of letters for today. */
+  | 'address_full'
   | 'stopped'
   | 'known_dead'
   | 'virus'
   | 'label_changed'
+  /** Everything else that did not leave. */
+  | 'not_sent'
   // It came back.
   | 'no_such_address'
   | 'not_taken'
@@ -57,19 +66,23 @@ export const SEND_STATE_KEYS = {
   sent: 'contacts.mail.state.sent',
   declined: 'contacts.mail.state.declined',
   undecided: 'contacts.mail.state.undecided',
+  taken_back: 'contacts.mail.state.takenBack',
   day_full: 'contacts.mail.state.dayFull',
+  address_full: 'contacts.mail.state.addressFull',
   stopped: 'contacts.mail.state.stopped',
   known_dead: 'contacts.mail.state.knownDead',
   virus: 'contacts.mail.state.virus',
   label_changed: 'contacts.mail.state.labelChanged',
+  not_sent: 'contacts.mail.state.notSent',
   no_such_address: 'contacts.mail.state.noSuchAddress',
   not_taken: 'contacts.mail.state.notTaken',
   rejected: 'contacts.mail.state.rejected',
   complained: 'contacts.mail.state.complained',
 } as const satisfies Record<SendState, string>;
 
-/** Refused before it went. */
-export const NOT_GONE: ReadonlySet<SendState> = new Set<SendState>(['day_full', 'stopped', 'known_dead', 'virus', 'label_changed']);
+/** Refused before it went: something is wrong, and it stands in red. What somebody decided (he said no, nobody
+ *  decided, the partner took it back) did not go either, and stands in grey. */
+export const NOT_GONE: ReadonlySet<SendState> = new Set<SendState>(['day_full', 'address_full', 'stopped', 'known_dead', 'virus', 'label_changed', 'not_sent']);
 /** It went, and came back or was marked as spam. */
 export const CAME_BACK: ReadonlySet<SendState> = new Set<SendState>(['no_such_address', 'not_taken', 'rejected', 'complained']);
 
@@ -94,9 +107,13 @@ export interface MailLetter {
   /** Files that stayed behind, and how many more than these. */
   left?: LeftFile[];
   moreLeft?: number;
+  /** The mail was longer than what is taken in: only its beginning is here. */
+  cut?: boolean;
   /** Only for `mine`, to an ordinary address. */
   state?: SendState | null;
   stateAt?: string | null;
+  /** Only for `mine`, to another Avibe: how far it got, in the words a single letter has for it today. */
+  delivery?: ExchangedLetterState | null;
   /** Why a letter of ours asks him first: the address is not in Contacts; it answers an automatic mail; somebody
    *  marked this partner's mail as spam, and for thirty days every one asks. */
   asksWhy?: 'stranger' | 'automatic' | 'complained' | null;
@@ -111,6 +128,8 @@ export interface MailLetter {
   digest?: string | null;
   /** A letter that came and wants its answers elsewhere. Ours goes to the sender all the same. */
   replyTo?: string | null;
+  /** Why this one letter lies where it lies. */
+  reason?: QuietSenderReason | null;
 }
 
 /** The words of a letter as they go out: with the signature while he leaves it in. */
@@ -142,7 +161,7 @@ export interface MailThreadRow extends ThreadFacts {
   /** One of them has a file, or one that stayed behind. */
   files: boolean;
   /** Its newest letter: the first words only. */
-  newest: { id: string; at: string; mine: boolean; text: string; state?: SendState | null };
+  newest: { id: string; at: string; mine: boolean; text: string; state?: SendState | null; delivery?: ExchangedLetterState | null };
   /** The letter of ours that waits for him. */
   asks: string | null;
 }
@@ -153,6 +172,10 @@ export interface MailThread extends ThreadFacts {
   letters: MailLetter[];
   /** Older letters than these exist and were not read yet. */
   earlier?: string | null;
+  /** The newest letter that came in: blocking and "not junk" are said of that one. */
+  last?: string | null;
+  /** Its sender can be blocked. */
+  blockable?: boolean;
 }
 
 const oneLine = (raw: string) => sanitizeDisplayText(raw).replace(/\s+/g, ' ').trim();
