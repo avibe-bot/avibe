@@ -72,6 +72,9 @@ async def test_mark_a_message_and_its_second_passage(talk, here):  # noqa: F811
         conn.exec_driver_sql("UPDATE messages SET content_text='this this this' WHERE id=?", (mid,))
     stale = owner('GET', '/api/todos').get_json()['todos'][1]
     assert not stale['words']['stands']
+    # A delayed Undo must not refresh an existing selection after the message changes.
+    assert owner('PUT', path+'keep', payload={'words': saved[0]['words'], 'kept': True, 'at': saved[0]['at']}).status_code == 200
+    assert not owner('GET', '/api/keeps').get_json()['keeps'][0]['words']['stands']
     for route, key in [('todo', 'waits'), ('keep', 'kept')]:
         assert owner('PUT', path+route, payload={'words': stale['words'], key: True}).status_code == 200
     renewed = owner('GET', '/api/todos').get_json()['todos'][1]
@@ -92,7 +95,42 @@ async def test_mark_a_message_and_its_second_passage(talk, here):  # noqa: F811
     assert len(owner('GET', '/api/todos').get_json()['todos']) == 1
 
 
-async def test_only_the_quoted_mark_turns_pale_and_a_new_mark_starts_fresh(talk, here, management_http):  # noqa: F811
+async def test_undo_keep_restores_exact_order_without_retiming_a_new_save(talk, here, monkeypatch):  # noqa: F811
+    engine, owner, wakes = talk
+    mid = (await _spoken(engine, owner, wakes, here, 'First or second?'))['id']
+    path = f'/api/sessions/{here}/messages/{mid}/keep'
+    now = datetime.now(timezone.utc).replace(microsecond=100001)
+    monkeypatch.setattr(todos, '_now', lambda: now)
+
+    def put(words, kept, **extra):
+        payload = dict(words=words, kept=kept, **extra)
+        assert owner('PUT', path, payload=payload).get_json() == {'kept': kept}
+
+    def saved():
+        return owner('GET', '/api/keeps').get_json()['keeps']
+
+    first, second = ({'text': text, 'nth': 0} for text in ('First', 'second'))
+    for words in (first, None, second):
+        put(words, True)
+        now += timedelta(microseconds=1)
+    original = saved()
+    assert [row['line'] for row in original] == ['second', 'First or second', 'First']
+    for row in original[1:]:
+        put(row['words'], False)
+        put(row['words'], True, at=row['at'])
+        assert saved() == original
+    put(None, False)
+    put(None, True)
+    put(None, True, at=original[1]['at'])
+    assert saved()[0]['at'] == now.isoformat()
+    for invalid in ((now + timedelta(days=1)).isoformat(), now.replace(tzinfo=None).isoformat(), 'wrong', None, 42):
+        now += timedelta(seconds=1)
+        put(first, False)
+        put(first, True, at=invalid)
+        assert saved()[0]['at'] == now.isoformat()
+
+
+async def test_a_quote_answers_the_card_and_only_matching_reader_marks(talk, here, management_http):  # noqa: F811
     engine, owner, wakes = talk
     said = await _spoken(engine, owner, wakes, here, 'Choose this or this?')
     mid = said['id']
@@ -127,11 +165,16 @@ async def test_only_the_quoted_mark_turns_pale_and_a_new_mark_starts_fresh(talk,
                   'passages': [{'message_id': mid, 'nth': 1, 'text': 'this', 'revision': said.get('revision')}]})
     assert reply.status_code == 202, reply.text
     assert pale() == {0, 3}
+    passage_id = wakes[-1]['id']
     with engine.begin() as conn:
+        assert todos.answered_in(conn, [passage_id]) == [mid]
         conn.exec_driver_sql("UPDATE message_deliveries SET state='retired' WHERE id=?", (did,))
-    assert pale() == {3}
+    assert pale() == {0, 3}
+    with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE message_deliveries SET state='retired' WHERE id=?", (passage_id,))
+    assert not pale()
     _say(owner, here, 'Resent', 'another', {'message_id': mid})
-    assert pale() == {0, 1, 3}
+    assert pale() == {0, 1}
 
 
 async def test_viewer_keeps_only_for_himself_in_both_rooms(talk, management_http, tmp_path):  # noqa: F811
@@ -275,6 +318,8 @@ async def test_today_answer_to_old_question_goes_pale_for_three_days(live, queue
         todos.put(conn, SID, mid, 0, by=AGENT)
     path = f'/api/sessions/{SID}/messages/{mid}/todo'
     assert owner('PUT', path, payload={'waits': True}).get_json()['todo']['n'] == 1
+    part = {'text': 'original', 'nth': 0}
+    assert owner('PUT', path, payload={'waits': True, 'words': part}).get_json()['todo']['n'] == 2
     if kind == 'im':
         with engine.begin() as conn:
             assert set_quick_reply_chosen(conn, SID, mid, 'old')
@@ -284,15 +329,52 @@ async def test_today_answer_to_old_question_goes_pale_for_three_days(live, queue
         assert response.status_code == 202, response.text
     else:
         assert _post(mid, tap='legacy' if kind == 'legacy' else True, held=1, text='old').status_code == 202
-    # Answering the card is not a quote of the reader's independent whole-message mark.
-    own, row = owner('GET', '/api/todos').get_json()['todos']
-    assert own['n'] == 1 and not own['answered_at']
-    assert row['n'] == 0 and row['answered_at'] and row['answered_by'] == {'kind': 'me'}
+    rows = {r['n']: r for r in owner('GET', '/api/todos').get_json()['todos']}
+    assert rows[0]['answered_at'] and rows[0]['answered_by'] == {'kind': 'me'}
+    assert not rows[2]['answered_at']
+    if kind == 'text':
+        assert not rows[1]['answered_at']
+    else:
+        assert rows[1]['answered_at'] == rows[0]['answered_at'] and rows[1]['answered_by'] == {'kind': 'me'}
     now = datetime.now(timezone.utc)
     monkeypatch.setattr(todos, '_now', lambda: now + timedelta(days=4))
-    assert owner('GET', '/api/todos').get_json()['todos'] == [own]
+    waiting = owner('GET', '/api/todos').get_json()['todos']
+    assert [r['n'] for r in waiting] == ([1, 2] if kind == 'text' else [2])
+    if kind != 'text':
+        fresh = owner('PUT', path, payload={'waits': True}).get_json()
+        assert fresh['changed'] and not fresh['todo']['answered_at']
     with engine.connect() as conn:
         assert todos.of(conn, mid, 0)['state'] == 'answered'
+
+
+@pytest.mark.parametrize('kind', ['page', 'im'])
+async def test_a_mark_added_after_a_press_waits_even_on_replay(live, queue, kind):  # noqa: F811
+    from storage.messages_service import set_quick_reply_chosen
+
+    engine, mid = live
+    owner = local_owner()
+    path = f'/api/sessions/{SID}/messages/{mid}/todo'
+    if kind == 'im':
+        with engine.begin() as conn:
+            assert set_quick_reply_chosen(conn, SID, mid, 'old')
+    else:
+        assert _post(mid, tap=True, held=1, text='old').status_code == 202
+    assert owner('PUT', path, payload={'waits': True}).get_json()['changed']
+    if kind == 'page':
+        assert _post(mid, tap=True, held=1, text='old').get_json()['answer']['outcome'] == 'duplicate'
+        assert len(queue) == 1
+    row, = owner('GET', '/api/todos').get_json()['todos']
+    assert row['n'] == 1 and not row['answered_at']
+
+
+async def test_unverified_press_is_not_an_answer_to_a_reader_mark(question, queue):  # noqa: F811
+    _, mid = question
+    owner = local_owner()
+    path = f'/api/sessions/{SID}/messages/{mid}/todo'
+    assert owner('PUT', path, payload={'waits': True}).get_json()['changed']
+    assert _post(mid, held=None, tap=True).get_json()['answer']['choice_unverified']
+    row, = owner('GET', '/api/todos').get_json()['todos']
+    assert row['n'] == 1 and not row['answered_at']
 
 
 async def test_a_press_and_a_swipe_cannot_undo_each_other(live, queue):  # noqa: F811
