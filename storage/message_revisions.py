@@ -285,16 +285,28 @@ def _agent_of(row: dict) -> str | None:
     return metadata.get('author_agent_id')
 
 
-def _unsupported(row: dict, *, files: bool, secrets: bool) -> str | None:
-    content, metadata, text = row['content'], row['metadata'], row['text']
-    if files or content.get('attachments') or metadata.get('attachments') or 'file://' in text:
+def held_in(text: str) -> str | None:
+    """What stands in a text beside words. Those decide who send it and show it, so the syntax as an example is none."""
+    from core.reply_enhancer import process_reply
+    from storage.shown_words import shows_media
+
+    parsed = process_reply(text, include_quick_replies=False) if 'file:' in text.casefold() or '$<' in text else None
+    if parsed and parsed.files:
         return 'attachment'
-    if (content.get('media') or content.get('images') or metadata.get('hosted_media')
-            or '/api/media/' in text or '![' in text):
+    if shows_media(parsed.text if parsed else text):
+        return 'media'
+    return 'vault_marker' if parsed and parsed.secret_requests else None
+
+
+def _unsupported(row: dict, *, files: bool, secrets: bool) -> str | None:
+    content, metadata, held = row['content'], row['metadata'], held_in(row['text'])
+    if files or content.get('attachments') or metadata.get('attachments') or held == 'attachment':
+        return 'attachment'
+    if content.get('media') or content.get('images') or metadata.get('hosted_media') or held == 'media':
         return 'media'
     if any(key in content or key in metadata for key in ('card', 'cards', 'hosted')):
         return 'card'
-    if secrets or '$<' in text or metadata.get('vault_request_type') or content.get('secret_requests'):
+    if secrets or metadata.get('vault_request_type') or content.get('secret_requests') or held:
         return 'vault_marker'
     return None
 

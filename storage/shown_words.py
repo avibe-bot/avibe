@@ -100,6 +100,14 @@ def _line(children):
     return ''.join(parts)
 
 
+def shows_media(text):
+    """Whether its bubble shows a picture or a file: an example in code, or the bare address, is none."""
+    if '![' not in text and '/api/media/' not in text:
+        return False
+    return any(token.type == 'image' or token.type == 'link_open' and str(token.attrs.get('href') or '').startswith('/api/media/')
+               for block in _parser().parse(text, {'asks': False}) for token in block.children or ())
+
+
 @lru_cache(maxsize=256)
 def shown_words(text, asks=False):
     """``asks``: in a partner's words ``$<NAME>`` is a card, and no text."""
