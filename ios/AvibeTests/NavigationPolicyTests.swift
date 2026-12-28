@@ -5468,6 +5468,32 @@ private extension Result where Failure == NativeBridgeError {
 @MainActor
 private final class WebViewDelegateProbe: NSObject, WKNavigationDelegate, WKUIDelegate {}
 
+final class ShakeToUndoTests: XCTestCase {
+    @MainActor
+    func testAShakeOffersUndoOnlyWhileTheKeyboardIsUp() {
+        let center = NotificationCenter()
+        let shakeToUndo = ShakeToUndo()
+        var enabled: [Bool] = []
+        shakeToUndo.start(center: center) { enabled.append($0) }
+        XCTAssertEqual(enabled, [false])
+        center.post(name: UIResponder.keyboardWillShowNotification, object: nil)
+        center.post(name: UIResponder.keyboardWillHideNotification, object: nil)
+        XCTAssertEqual(enabled, [false, true, false])
+    }
+
+    /// The App itself starts it at launch, on UIKit's own switch.
+    @MainActor
+    func testTheAppAnswersNoShakeUntilTheKeyboardComesUp() {
+        let application = UIApplication.shared
+        NotificationCenter.default.post(name: UIResponder.keyboardWillHideNotification, object: nil)
+        XCTAssertFalse(application.applicationSupportsShakeToEdit)
+        NotificationCenter.default.post(name: UIResponder.keyboardWillShowNotification, object: nil)
+        XCTAssertTrue(application.applicationSupportsShakeToEdit)
+        NotificationCenter.default.post(name: UIResponder.keyboardWillHideNotification, object: nil)
+        XCTAssertFalse(application.applicationSupportsShakeToEdit)
+    }
+}
+
 final class FormAccessoryBarTests: XCTestCase {
     private let instance = WebOrigin.parseConfigured("https://alice-app.avibe.bot")!
 
