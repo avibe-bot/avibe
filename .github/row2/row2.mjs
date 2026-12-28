@@ -139,8 +139,30 @@ async function run() {
     ],
     { stdio: ['ignore', 'pipe', 'pipe'] },
   );
+  let childExited = null;
+  child.on('exit', (code, sig) => {
+    childExited = `code=${code} signal=${sig}`;
+  });
+  child.on('error', (err) => {
+    childExited = `spawn error: ${err}`;
+  });
   child.stderr.on('data', (d) => stderrChunks.push(d.toString()));
   child.stdout.on('data', (d) => stderrChunks.push(d.toString()));
+
+  const waitForReady = async (timeoutMs = 75_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (childExited) {
+        throw new Error(`Harness exited early (${childExited}):\n${stderrChunks.join('')}`);
+      }
+      try {
+        const txt = await fs.readFile(readyFile, 'utf-8');
+        if (txt.trim()) return JSON.parse(txt);
+      } catch {}
+      await sleep(200);
+    }
+    throw new Error(`Timed out waiting for ${readyFile}:\n${stderrChunks.join('')}`);
+  };
 
   const report = {
     browser: BROWSER_NAME,
@@ -155,7 +177,7 @@ async function run() {
 
   let browser;
   try {
-    const info = await waitForFile(readyFile, 75_000);
+    const info = await waitForReady(75_000);
     const { control_url: controlUrl, origin, draft_chat_id: draftChatId } = info;
     console.log(`[row2:${BROWSER_NAME}] harness ready at ${origin}, draftChatId=${draftChatId}`);
 

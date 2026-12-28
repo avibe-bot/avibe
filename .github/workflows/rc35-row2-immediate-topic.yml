@@ -100,15 +100,15 @@ jobs:
       - name: Run Row 2 real-service phone-width walk (${{ matrix.browser }})
         env:
           ROW2_BROWSER: ${{ matrix.browser }}
-          ROW2_RC35_ROOT: ${{ github.workspace }}/rc35
-          ROW2_RC34_ROOT: ${{ github.workspace }}/rc34
-          ROW2_RC35_PYTHON: ${{ github.workspace }}/rc35/.venv/bin/python
-          ROW2_RC34_PYTHON: ${{ github.workspace }}/rc34/.venv/bin/python
-          ROW2_HARNESS_PY: ${{ github.workspace }}/driver/.github/row2/harness.py
           ROW2_RC35_SHA: ${{ steps.shas.outputs.rc35 }}
           ROW2_RC34_SHA: ${{ steps.shas.outputs.rc34 }}
-          ROW2_REPORT_PATH: ${{ runner.temp }}/row2-report-${{ matrix.browser }}.json
         run: |
+          export ROW2_RC35_ROOT="$PWD/rc35"
+          export ROW2_RC34_ROOT="$PWD/rc34"
+          export ROW2_RC35_PYTHON="$PWD/rc35/.venv/bin/python"
+          export ROW2_RC34_PYTHON="$PWD/rc34/.venv/bin/python"
+          export ROW2_HARNESS_PY="$PWD/driver/.github/row2/harness.py"
+          export ROW2_REPORT_PATH="$RUNNER_TEMP/row2-report-${ROW2_BROWSER}.json"
           node driver/.github/row2/row2.mjs
           cat "$ROW2_REPORT_PATH"
 
