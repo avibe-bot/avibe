@@ -115,11 +115,14 @@ def test_vault_passkey_reset_requires_owner_before_dispatch(management_http):
     assert settings.status_code == 200
     passkey = settings.get_json()["passkey"]
     assert passkey["is_owner"] is False and passkey["can_reset"] is False
-    assert passkey["reset_blocked_reason"] == "not_owner"
-    for request in (member, management_http("viewer")):
-        denied = request("POST", "/api/vault/passkey/reset", payload={})
-        assert denied.status_code == 403 and denied.get_json()["required_role"] == "owner"
-        assert denied.headers["Cache-Control"] == "no-store"
+    assert "keys" not in passkey and "single_key_notice_dismissed" not in passkey
+    for request in (member, management_http("viewer"), management_http("editor")):
+        for suffix in ("reset", "verified", "drifted", "change/begin", "change/authorize", "change/stage",
+                       "change/commit", "change/revoke", "change/cancel"):
+            denied = request("POST", "/api/vault/passkey/" + suffix, payload={})
+            assert denied.status_code == 403 and denied.get_json()["required_role"] == "owner"
+            assert denied.headers["Cache-Control"] == "no-store"
+        assert request("PATCH", "/api/vault/settings", payload={"single_key_notice_dismissed": True}).status_code == 403
     assert management_http("owner")("POST", "/api/vault/passkey/reset", payload={}).status_code == 200
 
 
@@ -354,8 +357,9 @@ def test_complete_registered_api_management_inventory():
     # + 1 owner's wish for a large file of a letter, under the same check.
     # + 1 the owner's word whether an Avibe in his account is his, under the check of the friends.
     # + 1 Scoped empty-topic silent discard (DELETE /api/sessions/{session_id}/empty).
+    # Three Owner-only custody actions: revoke, verified, drifted.
     # - 2 Retired experimental.topic-list toggle (GET/PUT /api/settings/experimental/topic-list; Step 1a always ON).
-    assert len(endpoints) == 533
+    assert len(endpoints) == 536
     assert ("GET", "/api/settings/experimental/topic-list") not in endpoints
     assert ("PUT", "/api/settings/experimental/topic-list") not in endpoints
     assert ("DELETE", "/api/sessions/{session_id}/empty") in endpoints
@@ -489,6 +493,9 @@ def test_complete_registered_api_management_inventory():
         ("POST", "/api/vault/passkey/change/stage"),
         ("POST", "/api/vault/passkey/change/commit"),
         ("POST", "/api/vault/passkey/change/cancel"),
+        ("POST", "/api/vault/passkey/change/revoke"),
+        ("POST", "/api/vault/passkey/verified"),
+        ("POST", "/api/vault/passkey/drifted"),
         ("POST", "/api/vault/authz/factors/webauthn/options"),
         ("POST", "/api/vault/authz/factors/webauthn"),
         ("POST", "/api/vault/secrets/{name}/upgrade-protection/challenge"),

@@ -7310,6 +7310,7 @@
     "thinking": "思考中…",
     "modelRecovery": {
       "waitingSeconds": "等待重试，预计 {{seconds}} 秒",
+      "waitingMinutes": "等待重试，预计 {{minutes}} 分钟",
       "waiting": "等待重试…",
       "attempting": "正在重试…"
     },
