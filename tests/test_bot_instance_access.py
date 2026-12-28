@@ -134,6 +134,7 @@ def test_signed_conversation_surface(installed_state, role, can_chat, monkeypatc
     assert call(client, "GET", data["bots"][1]["avatar"]["url"]).status_code == 200
     for hidden in ("removed", "ops"):
         assert call(client, "GET", f"/api/bots/{hidden}/avatar").status_code == 404
+        assert call(client, "POST", f"/api/sessions/ses_{hidden}/mark-unread").status_code == 404
         for suffix in ("", "/bootstrap", "/messages", "/messages/find?q=bot", "/activity", "/turn-state"):
             assert call(client, "GET", f"/api/sessions/ses_{hidden}{suffix}").status_code == 404
     assert call(client, "GET", "/api/sessions/ses_main").status_code == 200
@@ -159,6 +160,8 @@ def test_signed_conversation_surface(installed_state, role, can_chat, monkeypatc
     assert [row["session_id"] for row in hits["sessions"]] == ["ses_visible"]
     assert call(client, "POST", base + "/mark-read", json={}).status_code == 200
     assert call(client, "GET", "/api/inbox").get_json()["unread_by_session"] == {}
+    assert call(client, "POST", base + "/mark-unread").get_json()["marked_unread"] == ["ses_visible"]
+    assert call(client, "POST", base + "/mark-read").get_json()["marked_unread"] == []
 
     uploaded = call(client, "POST", base + "/attachments", files={"file": ("sample.txt", b"shared attachment", "text/plain")})
     assert uploaded.status_code == (201 if can_chat else 403), uploaded.get_json()

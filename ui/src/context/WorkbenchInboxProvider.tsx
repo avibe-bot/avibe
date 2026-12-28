@@ -40,6 +40,7 @@ import {
   reconcileHoldWithServer,
   startOrJoinMarkAllHold,
   type HeldMarkAll,
+  type PendingUnreadProjection,
 } from '../lib/inboxMarkAllHold';
 import {
   getLocalSnapshotPrincipal,
@@ -105,6 +106,37 @@ function sameUnreadMap(a: Record<string, number>, b: Record<string, number>): bo
   return true;
 }
 
+function sameMarkedSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const id of a) {
+    if (!b.has(id)) return false;
+  }
+  return true;
+}
+
+/** Exclude sessions explicitly marked unread (the server lists a chat in `marked_unread`
+ *  only when no real message in it is unread, so `count <= 1` never drops a real notification)
+ *  so the native App never retains or brings back delivered notifications for them. */
+function unreadMapForNativeReconcile(
+  map: Record<string, number> | undefined,
+  marked?: readonly string[] | ReadonlySet<string>,
+): Record<string, number> | undefined {
+  if (!map || !marked) return map;
+  const markedSet = marked instanceof Set ? marked : new Set(marked);
+  if (markedSet.size === 0) return map;
+  let changed = false;
+  const next: Record<string, number> = {};
+  for (const [sessionId, count] of Object.entries(map)) {
+    if (markedSet.has(sessionId) && (count || 0) <= 1) {
+      changed = true;
+      continue;
+    }
+    next[sessionId] = count;
+  }
+  return changed ? next : map;
+}
+
 const parseInboxSnapshot = (value: unknown): InboxSnapshot | null => {
   if (!value || typeof value !== 'object') return null;
   const { sessions, unread, categories } = value as Partial<InboxSnapshot>;
@@ -154,14 +186,16 @@ type TargetedInboxSnapshot = {
   row: InboxSession | null;
 };
 
-// A mark-read the server has not answered yet. ``restore`` is the count a
-// failed write puts back: the one it cleared, or the newest the server reported
-// for the session while the write was out. ``cleared`` is set for bounded
-// commits (with ``untilMessageId``) so the row stays at ``serverCount - cleared``
-// instead of flickering to 0 while the write is in flight.
+// A mark-read or mark-unread the server has not answered yet. ``restore`` is the
+// count a failed write puts back (and ``restoreMarked`` its manual mark state).
+// ``cleared`` is set for bounded mark-read commits (with ``untilMessageId``) so
+// the row stays at ``serverCount - cleared`` instead of flickering to 0 while
+// the write is in flight.
 type PendingRead = {
+  kind: 'read' | 'unread';
   operation: WorkbenchSessionReadStamp;
   restore: number;
+  restoreMarked: boolean;
   cleared?: number;
 };
 
@@ -187,14 +221,25 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     useConsumerActivation();
   const [inboxSessions, setInboxSessions] = useState<InboxSession[]>([]);
   const [unreadBySession, setUnreadBySession] = useState<Record<string, number>>({});
+  const [markedUnread, setMarkedUnread] = useState<ReadonlySet<string>>(() => new Set());
   // Unread map for the OS app-icon badge (PWA setAppBadge / native badge):
   // excludes any held "Mark all read" clear until its writes actually go, so
   // closing the app during the 6 s undo window never leaves the app icon at 0.
   const [appBadgeUnreadBySession, setAppBadgeUnreadBySession] = useState<Record<string, number>>({});
+  // Manual-mark set projected consistently with `appBadgeUnreadBySession` (retaining held
+  // manual marks during the 6 s undo window) so Android local notifications never receive
+  // synthetic counts for held manual marks.
+  const [appBadgeMarkedUnread, setAppBadgeMarkedUnread] = useState<ReadonlySet<string>>(() => new Set());
   const [categoryBySession, setCategoryBySession] = useState<Record<string, InboxCategory>>({});
   // Raw server unread counts (before pending single-session clears or the 6 s mark-all hold).
   const serverUnreadRef = useRef<Record<string, number>>({});
   const serverCategoriesRef = useRef<Record<string, InboxCategory>>({});
+  // Raw server marked_unread ids (before pending single-session writes or the 6 s mark-all hold).
+  const serverMarkedUnreadRef = useRef<Set<string>>(new Set());
+  const markedUnreadRef = useRef<ReadonlySet<string>>(markedUnread);
+  useLayoutEffect(() => {
+    markedUnreadRef.current = markedUnread;
+  }, [markedUnread]);
   // Active "Mark all read" 6 s hold; writes fire on toast leave/replace or in-app navigation.
   const heldAllRef = useRef<HeldMarkAll | null>(null);
   const holdTokenRef = useRef(0);
@@ -342,6 +387,12 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
   // for the session, so an event or a later write about the session takes over
   // without telling it (see ``pendingReadOwns``).
   const pendingReadsRef = useRef<Map<string, PendingRead>>(new Map());
+  // Tracks in-flight network mutations per session AND kind so every write waits for any
+  // still-in-flight write of the OPPOSITE kind (mark-read <-> mark-unread), regardless of
+  // how many same-kind writes arrived in between, while same-kind mark-reads stay concurrent.
+  const inFlightSessionWriteRef = useRef<
+    Map<string, { read?: Promise<void>; unread?: Promise<void> }>
+  >(new Map());
   const pendingReadOwns = useCallback(
     (sessionId: string, pending: PendingRead) =>
       readOwnershipRef.current.isMutationCurrent(pending.operation, [
@@ -350,10 +401,11 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       ]),
     [],
   );
-  const ownedPendingReads = useCallback((): Map<string, number | null> => {
-    const owned = new Map<string, number | null>();
+  const ownedPendingReads = useCallback((): Map<string, PendingUnreadProjection> => {
+    const owned = new Map<string, PendingUnreadProjection>();
     for (const [sessionId, pending] of pendingReadsRef.current) {
-      if (pendingReadOwns(sessionId, pending)) owned.set(sessionId, pending.cleared ?? null);
+      if (!pendingReadOwns(sessionId, pending)) continue;
+      owned.set(sessionId, pending.kind === 'unread' ? 'unread' : (pending.cleared ?? null));
     }
     return owned;
   }, [pendingReadOwns]);
@@ -373,15 +425,30 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     const pending = ownedPendingReads();
     const nextDisplayed = projectDisplayedUnread(serverUnreadRef.current, heldAllRef.current, pending);
     const nextApp = projectDisplayedUnread(serverUnreadRef.current, null, pending);
+    const nextAppMarked = new Set<string>(serverMarkedUnreadRef.current);
+    for (const [sessionId, op] of pending) {
+      if (op === 'unread') nextAppMarked.add(sessionId);
+      else if (op === null) nextAppMarked.delete(sessionId);
+    }
+    const nextMarked = new Set<string>(nextAppMarked);
+    if (heldAllRef.current) {
+      for (const sessionId of heldAllRef.current.entries.keys()) nextMarked.delete(sessionId);
+    }
     unreadBySessionRef.current = nextDisplayed;
+    markedUnreadRef.current = nextMarked;
     setUnreadBySession((prev) => (sameUnreadMap(prev, nextDisplayed) ? prev : nextDisplayed));
+    setMarkedUnread((prev) => (sameMarkedSet(prev, nextMarked) ? prev : nextMarked));
     setAppBadgeUnreadBySession((prev) => (sameUnreadMap(prev, nextApp) ? prev : nextApp));
+    setAppBadgeMarkedUnread((prev) => (sameMarkedSet(prev, nextAppMarked) ? prev : nextAppMarked));
   }, [ownedPendingReads]);
   // Keep owned pending reads' restore counts synced with the newest server map.
-  const syncPendingRestores = useCallback((map: Record<string, number>) => {
+  const syncPendingRestores = useCallback((map: Record<string, number>, markedList?: readonly string[]) => {
+    const markedSet = Array.isArray(markedList) ? new Set(markedList) : null;
     for (const [sessionId, pending] of pendingReadsRef.current) {
       if (!pendingReadOwns(sessionId, pending)) continue;
-      pendingReadsRef.current.set(sessionId, { ...pending, restore: map[sessionId] ?? 0 });
+      const restore = map[sessionId] ?? 0;
+      const restoreMarked = markedSet ? markedSet.has(sessionId) : (restore > 0 && pending.restoreMarked);
+      pendingReadsRef.current.set(sessionId, { ...pending, restore, restoreMarked });
     }
   }, [pendingReadOwns]);
 
@@ -553,14 +620,29 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     commitCategories({ ...serverCategoriesRef.current, ...incoming });
   }, [commitCategories]);
 
+  const mergeSessionCategory = useCallback(
+    (sessionId: string, categories?: Record<string, InboxCategory>) => {
+      const category = categories?.[sessionId];
+      if (category === 'bot' || category === 'session') {
+        commitCategories({ ...serverCategoriesRef.current, [sessionId]: category });
+      }
+    },
+    [commitCategories],
+  );
+
   const applyUnreadMap = useCallback((
     map: Record<string, number>,
-    categories?: Record<string, InboxCategory>,
+    options?: {
+      categories?: Record<string, InboxCategory>;
+      marked?: readonly string[];
+    },
   ) => {
+    const categories = options?.categories;
+    const markedList = options?.marked;
     wholeUnreadAppliedRef.current = true;
     // Rows go down only with counts the server reported, never with a clear a write still owes.
     lowerRowCounts((sessionId) => map[sessionId] ?? 0);
-    syncPendingRestores(map);
+    syncPendingRestores(map, markedList);
     const normalized: Record<string, number> = {};
     for (const [sessionId, count] of Object.entries(map)) {
       if ((count || 0) > 0) normalized[sessionId] = count;
@@ -573,30 +655,49 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         ...normalizedCategories,
       });
     }
+    if (Array.isArray(markedList)) {
+      const nextMarked = new Set<string>();
+      for (const id of markedList) {
+        if ((normalized[id] ?? 0) > 0) nextMarked.add(id);
+      }
+      serverMarkedUnreadRef.current = nextMarked;
+    } else {
+      for (const id of Array.from(serverMarkedUnreadRef.current)) {
+        if (!(id in normalized)) serverMarkedUnreadRef.current.delete(id);
+      }
+    }
     const hadHold = heldAllRef.current !== null;
-    heldAllRef.current = reconcileHoldWithServer(heldAllRef.current, normalized);
+    heldAllRef.current = reconcileHoldWithServer(
+      heldAllRef.current,
+      normalized,
+      ownedPendingReads(),
+      serverMarkedUnreadRef.current,
+    );
     if (hadHold && heldAllRef.current === null) dismissHoldToast();
     syncProjectedUnread();
     setUnreadReassertEpoch((epoch) => epoch + 1);
     setUnreadLoaded(true);
     wholeUnreadOwedRef.current = false;
-  }, [commitCategories, dismissHoldToast, lowerRowCounts, syncPendingRestores, syncProjectedUnread]);
+  }, [commitCategories, dismissHoldToast, lowerRowCounts, ownedPendingReads, syncPendingRestores, syncProjectedUnread]);
 
   const applyWholeUnreadRead = useCallback((
     read: WorkbenchSessionReadStamp,
     map: Record<string, number>,
-    categories?: Record<string, InboxCategory>,
+    options?: {
+      categories?: Record<string, InboxCategory>;
+      marked?: readonly string[];
+    },
   ) => {
     committedWholeUnreadGenerationRef.current = Math.max(
       committedWholeUnreadGenerationRef.current,
       read.generation,
     );
-    applyUnreadMap(map, categories);
+    applyUnreadMap(map, options);
   }, [applyUnreadMap]);
 
-  /** ``reported`` is false for mark-read's instant clear: a write the server may still
+  /** ``reported`` is false for optimistic clears/marks: a write the server may still
    *  refuse does not move the row's own count (``lowerRowCounts``) or ``serverUnreadRef``. */
-  const applySessionUnread = useCallback((sessionId: string, count: number, reported = true) => {
+  const applySessionUnread = useCallback((sessionId: string, count: number, reported = true, marked?: boolean) => {
     if (reported) {
       lowerRowCounts((id) => (id === sessionId ? count : undefined));
       if (count > 0) serverUnreadRef.current = { ...serverUnreadRef.current, [sessionId]: count };
@@ -605,12 +706,22 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         delete next[sessionId];
         serverUnreadRef.current = next;
       }
+      if (marked === true && count > 0) {
+        serverMarkedUnreadRef.current.add(sessionId);
+      } else if (marked === false || count <= 0) {
+        serverMarkedUnreadRef.current.delete(sessionId);
+      }
       const hadHold = heldAllRef.current !== null;
-      heldAllRef.current = reconcileHoldWithServer(heldAllRef.current, serverUnreadRef.current);
+      heldAllRef.current = reconcileHoldWithServer(
+        heldAllRef.current,
+        serverUnreadRef.current,
+        ownedPendingReads(),
+        serverMarkedUnreadRef.current,
+      );
       if (hadHold && heldAllRef.current === null) dismissHoldToast();
     }
     syncProjectedUnread();
-  }, [dismissHoldToast, lowerRowCounts, syncProjectedUnread]);
+  }, [dismissHoldToast, lowerRowCounts, ownedPendingReads, syncProjectedUnread]);
 
   const mergeTargetedSnapshots = useCallback((rows: InboxSession[]): InboxSession[] => {
     let next = rows;
@@ -687,7 +798,10 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       if (!result || !Array.isArray(result.sessions)) {
         throw new Error('Invalid Inbox response');
       }
-      reconcileNativeNotifications(result.unread_by_session, asOf);
+      reconcileNativeNotifications(
+        unreadMapForNativeReconcile(result.unread_by_session, result.marked_unread),
+        asOf,
+      );
       const feedCurrent = readOwnershipRef.current.isCurrent(read, 'inbox-feed');
       if (!feedCurrent) {
         retryAfterInvalidation();
@@ -700,7 +814,10 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         for (const sessionId of snapshotsToRevalidate) reconcileSessionRef.current(sessionId);
       }
       if (readOwnershipRef.current.isCurrent(read, 'inbox-unread')) {
-        applyWholeUnreadRead(read, result.unread_by_session ?? {}, result.category_by_session);
+        applyWholeUnreadRead(read, result.unread_by_session ?? {}, {
+          categories: result.category_by_session,
+          marked: result.marked_unread,
+        });
       }
     } catch (err) {
       if (!retryAfterInvalidation()) {
@@ -750,7 +867,10 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       if (!result || !Array.isArray(result.sessions)) {
         throw new Error('Invalid Inbox page response');
       }
-      reconcileNativeNotifications(result.unread_by_session, asOf);
+      reconcileNativeNotifications(
+        unreadMapForNativeReconcile(result.unread_by_session, result.marked_unread),
+        asOf,
+      );
       if (!readOwnershipRef.current.isCurrent(read, 'inbox-feed')) {
         readAgain = readOwnershipRef.current.isLatestRead(read);
         return;
@@ -812,16 +932,41 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       // count the first one cleared. Read from ``serverUnreadRef`` so committing
       // a held session still knows the real count to restore on failure.
       const earlier = pendingReadsRef.current.get(sessionId);
-      const restore = earlier && pendingReadOwns(sessionId, earlier)
-        ? earlier.restore
+      const ownedEarlier = earlier && pendingReadOwns(sessionId, earlier) ? earlier : null;
+      const restore = ownedEarlier
+        ? ownedEarlier.restore
         : serverUnreadRef.current[sessionId] ?? unreadBySessionRef.current[sessionId] ?? 0;
+      const restoreMarked = ownedEarlier
+        ? ownedEarlier.restoreMarked
+        : serverMarkedUnreadRef.current.has(sessionId);
       readOwnershipRef.current.acceptMutation(`inbox-unread-session:${sessionId}`);
       const operation = readOwnershipRef.current.beginRead(`inbox-mark-read:${sessionId}`);
-      const pending: PendingRead = cleared !== undefined ? { operation, restore, cleared } : { operation, restore };
+      const pending: PendingRead = cleared !== undefined
+        ? { kind: 'read', operation, restore, restoreMarked, cleared }
+        : { kind: 'read', operation, restore, restoreMarked };
       pendingReadsRef.current.set(sessionId, pending);
       return pending;
     },
     [dismissHoldToast, pendingReadOwns],
+  );
+
+  const registerPendingUnread = useCallback(
+    (sessionId: string): PendingRead => {
+      const earlier = pendingReadsRef.current.get(sessionId);
+      const ownedEarlier = earlier && pendingReadOwns(sessionId, earlier) ? earlier : null;
+      const restore = ownedEarlier
+        ? ownedEarlier.restore
+        : serverUnreadRef.current[sessionId] ?? unreadBySessionRef.current[sessionId] ?? 0;
+      const restoreMarked = ownedEarlier
+        ? ownedEarlier.restoreMarked
+        : serverMarkedUnreadRef.current.has(sessionId);
+      readOwnershipRef.current.acceptMutation(`inbox-unread-session:${sessionId}`);
+      const operation = readOwnershipRef.current.beginRead(`inbox-mark-unread:${sessionId}`);
+      const pending: PendingRead = { kind: 'unread', operation, restore, restoreMarked };
+      pendingReadsRef.current.set(sessionId, pending);
+      return pending;
+    },
+    [pendingReadOwns],
   );
 
   const settlePendingRead = useCallback(
@@ -831,65 +976,223 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       untilMessageId?: string,
       seenRevisions?: readonly ShownRevisionEntry[],
     ): Promise<boolean> => {
-      // Clearing unread is best-effort, so a failure must not raise an error
-      // toast. Reading a permitted session and mutating its unread state are
-      // independent capabilities.
-      const asOf = Date.now();
-      const markOpts =
-        seenRevisions && seenRevisions.length > 0
-          ? { handleError: false, seenRevisions }
-          : { handleError: false };
-      const result = await api
-        .markSessionRead(sessionId, untilMessageId, markOpts)
-        .catch(() => null);
-      // With handleError off, a 4xx/5xx resolves with the error body rather
-      // than throwing; only the endpoint's success shape is an applied write.
-      const applied = typeof result?.updated === 'number' || Boolean(result?.unread_by_session);
-      // The response's map is the server's after this write, whatever this page
-      // adopts of it below: the native App retires what it shows as read.
-      if (applied) reconcileNativeNotifications(result?.unread_by_session, asOf);
-      // A later *started* write for this session (a second mark-read, or a
-      // read-changing event) took the count over when it started. Match by the
-      // unique ``operation`` stamp (not object identity, since ``syncPendingRestores``
-      // replaces the record immutably) and read ``current.restore`` for the latest count.
-      const current = pendingReadsRef.current.get(sessionId);
-      const latest = current?.operation === pending.operation;
-      if (latest) pendingReadsRef.current.delete(sessionId);
-      const owned = latest && pendingReadOwns(sessionId, current);
-      if (!applied) {
-        // Nothing was written, so the count this write cleared is still the
-        // server's. Anything about the session since (an event, a later write)
-        // already owns the count and stays.
-        if (owned) applySessionUnread(sessionId, current.restore);
-        return false;
+      // Wait for any in-flight opposite-kind write (`unread`) on this session, even if
+      // another `read` already arrived ahead of us, so the server never persists an earlier
+      // mark-unread after a later mark-read. Same-kind reads without an unread stay concurrent.
+      let slot = inFlightSessionWriteRef.current.get(sessionId);
+      if (!slot) {
+        slot = {};
+        inFlightSessionWriteRef.current.set(sessionId, slot);
       }
-      if (!owned || !result) return true;
-      // The response carries the whole account map, but it describes the other
-      // sessions only as of this write. It is adopted whole only if nothing has
-      // changed or committed the whole map since this write began; otherwise
-      // only this session's count, which nothing newer has touched, is merged.
-      const wholeMapCurrent =
-        readOwnershipRef.current.isMutationCurrent(pending.operation, 'inbox-unread')
-        && committedWholeUnreadGenerationRef.current <= pending.operation.generation;
-      // A successful write commits after every read that was already in flight,
-      // even when one of those reads started later and returns last.
-      readOwnershipRef.current.acceptMutation([
-        'inbox-unread',
-        `inbox-unread-session:${sessionId}`,
-      ]);
-      // The unread map is authoritative for badges; the card's unread styling
-      // derives from it, so clearing here clears the dot without touching the
-      // feed order (a read doesn't change last activity).
-      const map = result.unread_by_session;
-      if (map && wholeMapCurrent) applyUnreadMap(map, result.category_by_session);
-      else if (map) applySessionUnread(sessionId, map[sessionId] ?? 0);
-      else {
-        const remaining = current.cleared !== undefined ? Math.max(0, current.restore - current.cleared) : 0;
-        applySessionUnread(sessionId, remaining);
+      const priorOpposite = slot.unread;
+      const prevSame = slot.read;
+      let releaseWrite!: () => void;
+      const done = new Promise<void>((resolve) => {
+        releaseWrite = resolve;
+      });
+      const combined = prevSame ? Promise.all([prevSame, done]).then(() => undefined) : done;
+      slot.read = combined;
+      try {
+        if (priorOpposite) {
+          await priorOpposite;
+          // If another write already superseded this one while waiting, skip the obsolete POST.
+          if (pendingReadsRef.current.get(sessionId)?.operation !== pending.operation) {
+            return false;
+          }
+        }
+        // Clearing unread is best-effort, so a failure must not raise an error
+        // toast. Reading a permitted session and mutating its unread state are
+        // independent capabilities.
+        const asOf = Date.now();
+        const markOpts =
+          seenRevisions && seenRevisions.length > 0
+            ? { handleError: false, seenRevisions }
+            : { handleError: false };
+        const result = await api
+          .markSessionRead(sessionId, untilMessageId, markOpts)
+          .catch(() => null);
+        // With handleError off, a 4xx/5xx resolves with the error body rather
+        // than throwing; only the endpoint's success shape is an applied write.
+        const applied = typeof result?.updated === 'number' || Boolean(result?.unread_by_session);
+        // The response's map is the server's after this write, whatever this page
+        // adopts of it below: the native App retires what it shows as read.
+        if (applied) {
+          reconcileNativeNotifications(
+            unreadMapForNativeReconcile(result?.unread_by_session, result?.marked_unread),
+            asOf,
+          );
+        }
+        // A later *started* write for this session (a second mark-read, mark-unread, or a
+        // read-changing event) took the count over when it started. Match by the
+        // unique ``operation`` stamp (not object identity, since ``syncPendingRestores``
+        // replaces the record immutably) and read ``current.restore`` for the latest count.
+        const current = pendingReadsRef.current.get(sessionId);
+        const latest = current?.operation === pending.operation;
+        if (latest) pendingReadsRef.current.delete(sessionId);
+        const owned = latest && pendingReadOwns(sessionId, current);
+        if (!applied) {
+          // Nothing was written, so the count this write cleared is still the
+          // server's. Anything about the session since (an event, a later write)
+          // already owns the count and stays.
+          if (owned) applySessionUnread(sessionId, current.restore, true, current.restoreMarked);
+          return false;
+        }
+        if (!owned || !result) {
+          // If this serialized opposite-kind predecessor succeeded before a queued successor
+          // sent its POST, update the successor's rollback baseline to match the persisted state.
+          if (result && current && current.kind !== pending.kind && pendingReadOwns(sessionId, current)) {
+            const nextRestore = result.unread_by_session
+              ? (result.unread_by_session[sessionId] ?? 0)
+              : 0;
+            const nextRestoreMarked = Array.isArray(result.marked_unread)
+              ? result.marked_unread.includes(sessionId)
+              : false;
+            pendingReadsRef.current.set(sessionId, {
+              ...current,
+              restore: nextRestore,
+              restoreMarked: nextRestoreMarked,
+            });
+          }
+          return true;
+        }
+        // The response carries the whole account map, but it describes the other
+        // sessions only as of this write. It is adopted whole only if nothing has
+        // changed or committed the whole map since this write began; otherwise
+        // only this session's count, which nothing newer has touched, is merged.
+        const wholeMapCurrent =
+          readOwnershipRef.current.isMutationCurrent(pending.operation, 'inbox-unread')
+          && committedWholeUnreadGenerationRef.current <= pending.operation.generation;
+        // A successful write commits after every read that was already in flight,
+        // even when one of those reads started later and returns last.
+        readOwnershipRef.current.acceptMutation([
+          'inbox-unread',
+          `inbox-unread-session:${sessionId}`,
+        ]);
+        // The unread map is authoritative for badges; the card's unread styling
+        // derives from it, so clearing here clears the dot without touching the
+        // feed order (a read doesn't change last activity).
+        const map = result.unread_by_session;
+        if (map && wholeMapCurrent) {
+          applyUnreadMap(map, {
+            categories: result.category_by_session,
+            marked: result.marked_unread,
+          });
+        } else if (map) {
+          mergeSessionCategory(sessionId, result.category_by_session);
+          const nextMarked = Array.isArray(result.marked_unread) ? result.marked_unread.includes(sessionId) : false;
+          applySessionUnread(sessionId, map[sessionId] ?? 0, true, nextMarked);
+        } else {
+          mergeSessionCategory(sessionId, result.category_by_session);
+          const remaining = current.cleared !== undefined ? Math.max(0, current.restore - current.cleared) : 0;
+          applySessionUnread(sessionId, remaining, true, false);
+        }
+        return true;
+      } finally {
+        releaseWrite();
+        const curSlot = inFlightSessionWriteRef.current.get(sessionId);
+        if (curSlot && curSlot.read === combined) {
+          delete curSlot.read;
+          if (!curSlot.unread) inFlightSessionWriteRef.current.delete(sessionId);
+        }
       }
-      return true;
     },
-    [api, applySessionUnread, applyUnreadMap, pendingReadOwns],
+    [api, applySessionUnread, applyUnreadMap, mergeSessionCategory, pendingReadOwns],
+  );
+
+  const settlePendingUnread = useCallback(
+    async (sessionId: string, pending: PendingRead): Promise<boolean> => {
+      // Wait for any in-flight opposite-kind write (`read`) on this session, even if
+      // another `unread` arrived ahead of us, so the server never persists an earlier
+      // mark-read after a later mark-unread.
+      let slot = inFlightSessionWriteRef.current.get(sessionId);
+      if (!slot) {
+        slot = {};
+        inFlightSessionWriteRef.current.set(sessionId, slot);
+      }
+      const priorOpposite = slot.read;
+      const prevSame = slot.unread;
+      let releaseWrite!: () => void;
+      const done = new Promise<void>((resolve) => {
+        releaseWrite = resolve;
+      });
+      const combined = prevSame ? Promise.all([prevSame, done]).then(() => undefined) : done;
+      slot.unread = combined;
+      try {
+        if (priorOpposite) {
+          await priorOpposite;
+          if (pendingReadsRef.current.get(sessionId)?.operation !== pending.operation) {
+            return false;
+          }
+        }
+        // Best-effort without error toast so an older instance returning 404 (or a
+        // transient network fault) rolls back silently.
+        const result = await api
+          .markSessionUnread(sessionId, { handleError: false })
+          .catch(() => null);
+        const applied = typeof result?.updated === 'number' || Boolean(result?.unread_by_session);
+        // Do NOT call reconcileNativeNotifications here: a marked-unread chat must never
+        // keep or bring back a native notification.
+        const current = pendingReadsRef.current.get(sessionId);
+        const latest = current?.operation === pending.operation;
+        if (latest) pendingReadsRef.current.delete(sessionId);
+        const owned = latest && pendingReadOwns(sessionId, current);
+        if (!applied) {
+          if (owned) applySessionUnread(sessionId, current.restore, true, current.restoreMarked);
+          return false;
+        }
+        if (!owned || !result) {
+          // Mirror for unread -> read: update the queued successor's rollback baseline from
+          // this predecessor's persisted response so a later failure restores the real state.
+          if (result && current && current.kind !== pending.kind && pendingReadOwns(sessionId, current)) {
+            const nextRestore = result.unread_by_session
+              ? (result.unread_by_session[sessionId] ?? 0)
+              : Math.max(current.restore, 1);
+            const nextRestoreMarked = Array.isArray(result.marked_unread)
+              ? result.marked_unread.includes(sessionId)
+              : nextRestore > 0;
+            pendingReadsRef.current.set(sessionId, {
+              ...current,
+              restore: nextRestore,
+              restoreMarked: nextRestoreMarked,
+            });
+          }
+          return true;
+        }
+        const wholeMapCurrent =
+          readOwnershipRef.current.isMutationCurrent(pending.operation, 'inbox-unread')
+          && committedWholeUnreadGenerationRef.current <= pending.operation.generation;
+        readOwnershipRef.current.acceptMutation([
+          'inbox-unread',
+          `inbox-unread-session:${sessionId}`,
+        ]);
+        const map = result.unread_by_session;
+        if (map && wholeMapCurrent) {
+          applyUnreadMap(map, {
+            categories: result.category_by_session,
+            marked: result.marked_unread,
+          });
+        } else if (map) {
+          mergeSessionCategory(sessionId, result.category_by_session);
+          const nextCount = map[sessionId] ?? 0;
+          const nextMarked = Array.isArray(result.marked_unread)
+            ? result.marked_unread.includes(sessionId)
+            : nextCount > 0;
+          applySessionUnread(sessionId, nextCount, true, nextMarked);
+        } else {
+          mergeSessionCategory(sessionId, result.category_by_session);
+          applySessionUnread(sessionId, Math.max(current.restore, 1), true, true);
+        }
+        return true;
+      } finally {
+        releaseWrite();
+        const curSlot = inFlightSessionWriteRef.current.get(sessionId);
+        if (curSlot && curSlot.unread === combined) {
+          delete curSlot.unread;
+          if (!curSlot.read) inFlightSessionWriteRef.current.delete(sessionId);
+        }
+      }
+    },
+    [api, applySessionUnread, applyUnreadMap, mergeSessionCategory, pendingReadOwns],
   );
 
   const markRead = useCallback(
@@ -903,6 +1206,23 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       return settlePendingRead(sessionId, pending, untilMessageId, seenRevisions);
     },
     [applySessionUnread, registerPendingRead, settlePendingRead],
+  );
+
+  const markUnread = useCallback(
+    async (sessionId: string): Promise<boolean> => {
+      // Trap 1: during the 6 s "Mark all read" hold, a chat that is in the hold is
+      // still unread on the server — drop it from the hold without writing.
+      if (heldAllRef.current?.entries.has(sessionId)) {
+        heldAllRef.current = dropFromHold(heldAllRef.current, sessionId);
+        if (heldAllRef.current === null) dismissHoldToast();
+        syncProjectedUnread();
+        return true;
+      }
+      const pending = registerPendingUnread(sessionId);
+      syncProjectedUnread();
+      return settlePendingUnread(sessionId, pending);
+    },
+    [dismissHoldToast, registerPendingUnread, settlePendingUnread, syncProjectedUnread],
   );
 
   const undoMarkAllRead = useCallback((token: number) => {
@@ -937,9 +1257,10 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     const previewMessageIds = new Map<string, string | undefined>();
     for (const row of inboxSessionsRef.current) {
       const serverCount = serverUnreadRef.current[row.session_id] ?? 0;
+      const isMarked = serverMarkedUnreadRef.current.has(row.session_id) || markedUnreadRef.current.has(row.session_id);
       // A stale row's preview_message_id predates the newest unread reply; treat
       // it as unloaded so Mark all read never leaves that newer reply behind.
-      const untilId = inboxRowStale(row, serverCount) ? undefined : (row.preview_message_id || undefined);
+      const untilId = inboxRowStale(row, serverCount, isMarked) ? undefined : (row.preview_message_id || undefined);
       previewMessageIds.set(row.session_id, untilId);
     }
     const nextToken = holdTokenRef.current + 1;
@@ -949,6 +1270,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       serverUnreadRef.current,
       previewMessageIds,
       ownedPendingReads(),
+      serverMarkedUnreadRef.current,
     );
     if (!nextHold) return;
     holdTokenRef.current = nextToken;
@@ -1036,7 +1358,10 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       if (!result || !Array.isArray(result.sessions)) {
         throw new Error('Invalid Inbox reconcile response');
       }
-      reconcileNativeNotifications(result.unread_by_session, asOf);
+      reconcileNativeNotifications(
+        unreadMapForNativeReconcile(result.unread_by_session, result.marked_unread),
+        asOf,
+      );
       const feedCurrent = readOwnershipRef.current.isCurrent(read, 'inbox-feed');
       const supersededByCursorRead =
         (readOwnershipRef.current.latestGeneration('inbox-feed-cursor') ?? 0) > read.generation;
@@ -1087,7 +1412,10 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         if (!overlap || !hadLiveWindow) applyNextCursor(result.next_cursor);
       }
       if (readOwnershipRef.current.isCurrent(read, 'inbox-unread')) {
-        applyWholeUnreadRead(read, result.unread_by_session ?? {}, result.category_by_session);
+        applyWholeUnreadRead(read, result.unread_by_session ?? {}, {
+          categories: result.category_by_session,
+          marked: result.marked_unread,
+        });
       }
     } catch (err) {
       if (!retryAfterInvalidation()) {
@@ -1151,9 +1479,15 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
           ) {
             throw new Error('Invalid Inbox unread response');
           }
-          reconcileNativeNotifications(result.unread_by_session, asOf);
+          reconcileNativeNotifications(
+            unreadMapForNativeReconcile(result.unread_by_session, result.marked_unread),
+            asOf,
+          );
           if (readOwnershipRef.current.isCurrent(read, 'inbox-unread')) {
-            applyWholeUnreadRead(read, result.unread_by_session, result.category_by_session);
+            applyWholeUnreadRead(read, result.unread_by_session, {
+              categories: result.category_by_session,
+              marked: result.marked_unread,
+            });
           } else if (staleReadNeedsReread(read)) {
             unreadReadPendingRef.current = true;
           }
@@ -1217,7 +1551,9 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
   const discardRevokedInbox = useCallback(() => {
     heldAllRef.current = null;
     dismissHoldToast();
+    pendingReadsRef.current.clear();
     serverUnreadRef.current = {};
+    serverMarkedUnreadRef.current = new Set();
     commitCategories({});
     syncProjectedUnread();
     setUnreadLoaded(false);
@@ -1277,7 +1613,10 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
             if (!result || !Array.isArray(result.sessions)) {
               throw new Error('Invalid Inbox session response');
             }
-            reconcileNativeNotifications(result.unread_by_session, asOf);
+            reconcileNativeNotifications(
+              unreadMapForNativeReconcile(result.unread_by_session, result.marked_unread),
+              asOf,
+            );
             const supersededByPendingIntent = targetedReadPendingRef.current.has(sessionId);
             const row = result.sessions.find((s) => s.session_id === sessionId);
             if (
@@ -1300,7 +1639,11 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
               readOwnershipRef.current.isMutationCurrent(read, 'inbox-unread-all') &&
               !newerCommittedWholeUnread
             ) {
-              applySessionUnread(sessionId, result.unread_by_session?.[sessionId] ?? 0);
+              mergeSessionCategory(sessionId, result.category_by_session);
+              const marked = Array.isArray(result.marked_unread)
+                ? result.marked_unread.includes(sessionId)
+                : undefined;
+              applySessionUnread(sessionId, result.unread_by_session?.[sessionId] ?? 0, true, marked);
             }
             landed = true;
           } catch (err) {
@@ -1317,7 +1660,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         targetedReadInFlightRef.current.delete(sessionId);
       }
     },
-    [api, applySessionUnread, isFeedActive, mergeRowCategories, oweWholeUnread],
+    [api, applySessionUnread, isFeedActive, mergeRowCategories, mergeSessionCategory, oweWholeUnread],
   );
   useLayoutEffect(() => {
     discardRevokedInboxRef.current = discardRevokedInbox;
@@ -1368,7 +1711,8 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     if (!feedActive) return;
     for (const row of inboxSessions) {
       const count = serverUnreadRef.current[row.session_id] ?? unreadBySession[row.session_id] ?? 0;
-      if (!inboxRowStale(row, count)) {
+      const marked = serverMarkedUnreadRef.current.has(row.session_id) || markedUnreadRef.current.has(row.session_id);
+      if (!inboxRowStale(row, count, marked)) {
         staleRereadRef.current.delete(row.session_id);
         continue;
       }
@@ -1449,13 +1793,21 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
         mergeRowCategories([row]);
         if (row.unread_count > 0) {
           serverUnreadRef.current = { ...serverUnreadRef.current, [row.session_id]: row.unread_count };
+          // A real unread reply arrived in this session, replacing any manual mark-unread.
+          serverMarkedUnreadRef.current.delete(row.session_id);
         } else if (row.session_id in serverUnreadRef.current) {
           const next = { ...serverUnreadRef.current };
           delete next[row.session_id];
           serverUnreadRef.current = next;
+          serverMarkedUnreadRef.current.delete(row.session_id);
         }
         const hadHold = heldAllRef.current !== null;
-        heldAllRef.current = reconcileHoldWithServer(heldAllRef.current, serverUnreadRef.current);
+        heldAllRef.current = reconcileHoldWithServer(
+          heldAllRef.current,
+          serverUnreadRef.current,
+          ownedPendingReads(),
+          serverMarkedUnreadRef.current,
+        );
         if (hadHold && heldAllRef.current === null) dismissHoldToast();
         syncProjectedUnread();
       },
@@ -1475,7 +1827,10 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
           } else {
             acceptUnreadMutation();
           }
-          applyUnreadMap(data.unread_by_session, data.category_by_session);
+          applyUnreadMap(data.unread_by_session, {
+            categories: data.category_by_session,
+            marked: data.marked_unread,
+          });
           return;
         }
         // The counts changed and the event did not say how, so nothing here can
@@ -1507,6 +1862,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
           delete next[data.session_id];
           serverUnreadRef.current = next;
         }
+        serverMarkedUnreadRef.current.delete(data.session_id);
         const hadHold = heldAllRef.current !== null;
         heldAllRef.current = dropFromHold(heldAllRef.current, data.session_id);
         if (hadHold && heldAllRef.current === null) dismissHoldToast();
@@ -1541,6 +1897,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     isFeedActive,
     mergeRowCategories,
     oweWholeUnread,
+    ownedPendingReads,
     readFeedForActiveConsumer,
     reconcile,
     reconcileSession,
@@ -1573,9 +1930,13 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       }
       if (seededUnread && !wholeUnreadAppliedRef.current) {
         serverUnreadRef.current = {};
+        serverMarkedUnreadRef.current = new Set();
+        markedUnreadRef.current = new Set();
         commitCategories({});
         setUnreadBySession({});
+        setMarkedUnread(new Set());
         setAppBadgeUnreadBySession({});
+        setAppBadgeMarkedUnread(new Set());
       }
       seededUnread = false;
     };
@@ -1722,10 +2083,13 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
     return watchNativeCompatibilityReady(() => {
       if (!hasAndroidLocalNotifications()) return;
       syncAndroidLocalNotifications(Object.fromEntries(Object.entries(appBadgeUnreadBySession).filter(
-        ([sessionId, count]) => count > 0 && isCategoryLoud(preferences, inboxCategory(sessionId, roster.sessionIds, categoryBySession)),
+        ([sessionId, count]) =>
+          count > 0 &&
+          !(appBadgeMarkedUnread.has(sessionId) && count <= 1) &&
+          isCategoryLoud(preferences, inboxCategory(sessionId, roster.sessionIds, categoryBySession)),
       )));
     });
-  }, [badgeKnown, preferences, roster.sessionIds, appBadgeUnreadBySession, categoryBySession, unreadReassertEpoch]);
+  }, [badgeKnown, preferences, roster.sessionIds, appBadgeUnreadBySession, appBadgeMarkedUnread, categoryBySession, unreadReassertEpoch]);
 
   // A worker can finish a background badge write after this page's last
   // unread update. Revalidate on its completion signal and whenever the page
@@ -1774,11 +2138,12 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       refresh,
       loadMore,
       markRead,
+      markUnread,
       markAllRead,
       commitMarkAllRead: commitAll,
       activateFeed,
     }),
-    [activateFeed, commitAll, loadMore, markAllRead, markRead, refresh],
+    [activateFeed, commitAll, loadMore, markAllRead, markRead, markUnread, refresh],
   );
 
   const value = useMemo<InboxState>(
@@ -1786,6 +2151,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       inboxSessions,
       unreadBySession,
       categoryBySession,
+      markedUnread,
       unreadLoaded,
       totalUnread,
       unreadSessions,
@@ -1801,6 +2167,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       categoryBySession,
       inboxSessions,
       unreadBySession,
+      markedUnread,
       unreadLoaded,
       totalUnread,
       unreadSessions,
@@ -1817,6 +2184,7 @@ export const WorkbenchInboxProvider = ({ children }: { children: ReactNode }) =>
       inboxSessions,
       unreadBySession,
       categoryBySession,
+      markedUnread,
       unreadLoaded,
       totalUnread,
       unreadSessions,

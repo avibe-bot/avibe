@@ -588,4 +588,10 @@ def caller_env_for_platform_payload(
         return {}
     if session_stable_only:
         context = context.session_stable()
-    return context.to_env()
+    env = context.to_env()
+    if (payload or {}).get("speaks_by_send") is True and context.backend != "vibey":
+        # Vibey gives each command its own. Elsewhere a command speaks in the Turn its Session has running.
+        from core.speech_route import TURN
+
+        env[AVIBE_SPEECH_CALL_ENV] = TURN
+    return env

@@ -602,7 +602,7 @@ _VIEWER_HTTP_MUTATION_RULES = (
     ("POST", re.compile(r"^/api/devices/(?:self|sign-out-others|[^/]+/sign-out)$")),
     ("PUT", re.compile(r"^/api/notifications/preferences$")),
     ("PUT", re.compile(r"^/api/home/preferences$")),
-    ("POST", re.compile(r"^/api/sessions/[^/]+/mark-read$")),
+    ("POST", re.compile(r"^/api/sessions/[^/]+/mark-(?:un)?read$")),
     ("DELETE", re.compile(r"^/api/terminal/[^/]+$")),
     # Transport bootstrap for any signed-in remote user; it grants no access.
     ("POST", re.compile(r"^/api/direct/rendezvous$")),
