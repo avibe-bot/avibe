@@ -106,15 +106,17 @@ class KeyFile:
             for each in wrong:
                 if each.head.n <= reach:
                     raise TwoLists(next(other for other in ours if other.head.n >= each.head.n), each)
-            if wrong:
+            lie = bool(wrong) and max(each.head.n for each in good) <= n  # As long as a longer head is still to be reached, it may be the proof of two lists.
+            if lie:
                 db.execute("DELETE FROM lines WHERE n>?", (reach,))
             for time, at, value, key, sig in sorted((each.head.time, each.head.n, each.head.value, each.key, each.sig) for each in ours[len(had):]):
                 # The job never signs a shorter list later. Such a head proves nothing, and nothing is said against ours.
-                if not db.execute("SELECT 1 FROM heads WHERE time<=? AND n>? OR time>=? AND n<? LIMIT 1", (time, at, time, at)).fetchone():
-                    db.execute("INSERT OR IGNORE INTO heads VALUES (?,?,?,?,?)", (time, at, value, key, sig))
+                if not db.execute("SELECT 1 FROM heads WHERE time<? AND n>? OR time>? AND n<? LIMIT 1", (time, at, time, at)).fetchone():
+                    db.execute("INSERT INTO heads VALUES (?,?,?,?,?) ON CONFLICT(time) DO UPDATE SET n=excluded.n, value=excluded.value, key=excluded.key,"
+                               " sig=excluded.sig WHERE excluded.n>n", (time, at, value, key, sig))
             # Of the hours in which nothing was added only the first and the last say something.
             db.execute("DELETE FROM heads WHERE time NOT IN (SELECT min(time) FROM heads GROUP BY n UNION SELECT max(time) FROM heads GROUP BY n)")
-            return not wrong
+            return not lie
 
     def newest(self) -> Signed | None:
         with self._open() as db:

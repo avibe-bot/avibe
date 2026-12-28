@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import sqlite3
+import time
 
 from core import mail, mail_friends as grants, mail_key_file, mail_key_list
 from core.mail_key_file import KeyFile, NotThis, Signed, TwoLists
@@ -17,6 +18,7 @@ from vibe.mail_custody import decode_field, encode_field
 logger = logging.getLogger(__name__)
 KIND = "key_list"  # In ``mail_friend_work``: the newest head we ever had, and the proof of two lists.
 _EVERY, _SOON = 3600, 300
+_PAGES = 200  # At once, then the hour is over. An honest list of 400,000 lines, and the end of one that comes line by line.
 
 
 class KeyListExchange:
@@ -27,20 +29,26 @@ class KeyListExchange:
         """Whatever goes wrong here, letters are fine without it: it changes neither their state nor their turn."""
         from core.mail_exchange import _future, _now
 
-        service = self.turn.exchange
+        service, began, rest = self.turn.exchange, time.monotonic(), _EVERY
         if not mail_key_file.WITNESSES or _future(service.list_at):
             return
-        service.list_at = _now() + _EVERY
+        service.list_pages += 1
         try:
             if self._page():
-                service.list_at, service.resume = 0, True
+                # Three times as long for everybody else as this page has taken: a slow answer does not hold the lane.
+                spent = time.monotonic() - began
+                rest = 3 * spent if spent > 1 else 0
         except RelayError as exc:
             if exc.code in (Failure.NETWORK, Failure.LIMIT, Failure.UNAVAILABLE):
-                service.list_at = _now() + max(_SOON, exc.retry_after)
+                rest = max(_SOON, exc.retry_after)
             # Else an avibe.bot without the list, or with a shorter one than ours.
         except (sqlite3.Error, OSError) as exc:
-            service.list_at = _now() + _SOON
+            rest = _SOON
             logger.warning("Mail key list: %s", type(exc).__name__)
+        if rest >= _EVERY or service.list_pages >= _PAGES:
+            rest, service.list_pages = _EVERY, 0  # Only an hour of rest begins the count anew.
+        service.list_at = _now() + rest if rest else 0
+        service.resume |= not rest
 
     def _file(self) -> KeyFile | None:
         turn, service = self.turn, self.turn.exchange
@@ -52,7 +60,7 @@ class KeyListExchange:
         self.slot = hashlib.sha256(turn.scope.backend_origin.encode() + b"\0" + mark).hexdigest()[:16]
         file = KeyFile(identity.mail_key_path().with_name(f"mail-key-list-{self.slot}.db"), mark)
         try:
-            file.newest()
+            file.newest(), file.tip()
         except sqlite3.OperationalError as exc:
             if "no such table" not in str(exc):
                 raise  # Busy, or a full disk.
@@ -84,7 +92,7 @@ class KeyListExchange:
             turn.commit(self._two_lists, two)
             return False
         newest = file.newest()
-        if newest and (not known or newest.head.n >= known.head.n and newest.head.time > known.head.time):
+        if newest and newest != known and (not known or newest.head.n >= known.head.n and newest.head.time >= known.head.time):
             turn.commit(self._put, self.slot, _wire(newest))
         return true and page.more and file.tip() > tip
 

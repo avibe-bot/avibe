@@ -121,6 +121,62 @@ def test_no_avibe_bot_fills_the_disk_or_keeps_us_busy(listed, promise):
     assert (file.tip() <= 7) if promise else file is None
 
 
+def test_a_list_that_comes_line_by_line_ends_the_hour_too(listed, monkeypatch):
+    """Under a true head of a long list, one false line to each question."""
+    from tests.test_mail_key_file import _head
+
+    monkeypatch.setattr(mail_key_exchange, "_PAGES", 5)
+    long = _head(300_000, b"v" * 32, 5000)
+
+    def answer(start):
+        listed.relay.calls["list"] += 1
+        text = mail_key_exchange.encode_field
+        return 200, dict(lines=[text(_lines(f"inst_{start}")[0])], more=True, heads=[dict(n=300_000, head=text(long.head.value), time=5000, key=1, sig=text(long.sig))])
+
+    listed.relay.key_list = answer
+    for hour in range(1, 4):
+        listed.relay.advance(3601)
+        for _ in range(30):
+            assert listed.tick("One") == State.READY
+            listed.relay.advance(60)
+        assert listed.relay.calls["list"] == 5 * hour and _file(listed).tip() == 5 * hour
+
+
+def test_a_small_fault_now_and_then_does_not_begin_the_count_anew(listed, monkeypatch):
+    monkeypatch.setattr(mail_key_exchange, "_PAGES", 4)
+    true, count = listed.relay.key_list, [0]
+    listed.relay.listed[2] = 1
+
+    def now_and_then(start):
+        count[0] += 1
+        return (503, {"error": "unavailable"}) if count[0] % 2 else true(start)
+
+    listed.relay.key_list = now_and_then
+    listed.relay.advance(3601)
+    for _ in range(50):
+        listed.tick("One")
+        listed.relay.advance(60)
+    assert count[0] == 4  # Two faults and two pages, and then the hour.
+
+
+def test_a_slow_answer_leaves_the_lane_to_everybody_else(listed, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(mail_key_exchange.time, "monotonic", lambda: clock[0])
+    true = listed.relay.key_list
+
+    def slow(start):
+        clock[0] += 19
+        return true(start)
+
+    listed.relay.key_list = slow
+    listed.relay.advance(3601)
+    listed.tick("One")
+    for seconds, asked in ((50, 1), (10, 2)):
+        listed.relay.advance(seconds)
+        listed.tick("One")
+        assert listed.relay.calls["list"] == asked
+
+
 def test_a_list_key_that_the_job_has_not_signed_leaves_nothing_behind(listed):
     for n in range(4):
         listed.relay.list_key = bytes([n]) * 32

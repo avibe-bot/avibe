@@ -98,6 +98,32 @@ def test_two_lists_of_the_job_are_said_with_both_its_words(copy, n, far, order):
         assert (two.value.ours, two.value.theirs) == (ours, theirs) and twice.heads().newest == 2000
 
 
+@pytest.mark.parametrize("size", [1, 2, 3, 4])
+def test_a_list_that_forks_over_several_pages_is_followed_to_its_proof(copy, size):
+    """Our newest head speaks of line 5, the file is lost, and another list comes that the job has signed up to line 7."""
+    true, false = _lines(*"ABCDEFG"), _lines(*"ABVWXYZ")
+    known, fork = _head(5, _values(true)[5], 1000), _head(7, _values(false)[7], 2000)
+    with pytest.raises(TwoLists) as two:
+        for _ in range(8):
+            assert copy.take(copy.tip(), false[copy.tip():copy.tip() + size], [fork, known])
+    assert {two.value.ours, two.value.theirs} == {known, fork}
+    # The same lines without that word are a lie, and it ends where our head is.
+    lie, taken = KeyFile(copy.path.with_name("lie.db"), PRINT, copy.witnesses), []
+    for _ in range(8):
+        taken.append(lie.take(lie.tip(), false[lie.tip():lie.tip() + size], [known]))
+    assert not all(taken) and lie.newest() is None
+
+
+@pytest.mark.parametrize("pages", [1, 2])
+@pytest.mark.parametrize("order", [1, -1])
+def test_of_two_heads_of_one_moment_the_longer_one_counts(copy, pages, order):
+    lines = _lines("A", "B", "C")
+    heads = [_head(2, _values(lines)[2], 1000), _head(3, _values(lines)[3], 1000)][::order]
+    for some in ([heads] if pages == 1 else [[each] for each in heads]):
+        copy.take(copy.tip(), lines[copy.tip():], some)
+    assert copy.heads().since(3) == 1000 and copy.newest().head.n == 3
+
+
 def test_a_shorter_list_later_moves_no_clock(copy):
     lines = _lines("A", "B")
     values = _values(lines)
