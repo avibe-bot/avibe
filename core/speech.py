@@ -169,7 +169,7 @@ def _say(conn, sid, person, agent, parsed, native, prepared, parent, turn, name=
 def _became_of(conn, row, word) -> dict:
     """The answer about a word that was carried, once and for all. Its display is written only where it stands; one that is
     kept here alone has one too (``delivery_suppressed``)."""
-    app = row['metadata']['carried']['app']
+    app = row['platform']
     out = conn.exec_driver_sql("SELECT json_type(content_json,'$.kind') IS NOT NULL AND json_extract(metadata_json,'$.delivery_suppressed') IS NOT 1 "
                                "FROM messages WHERE id=?", (row['id'],)).scalar()
     if out:
@@ -230,11 +230,11 @@ def _became_of_a_room(word, app, there, parts) -> dict:
     return {'ok': False, 'code': stopped, 'app': app} if stopped else {'ok': False, 'code': 'room_refused', 'app': app, 'reason': word.refused}
 
 
-async def send_to_room(controller, engine, row, room, reply_to) -> dict:
+async def send_to_room(controller, engine, row, turn, room, reply_to) -> dict:
     """Say a committed word in a room of a chat app, once. Whether it may go there is asked again before every part."""
     from core.im_reply import destination
 
-    sid, turn, app = row['session_id'], row['metadata']['turn_id'], room.platform
+    sid, app = row['session_id'], room.platform
     client, word = controller.im_clients.get(app), OneTry()
 
     def connected():
@@ -401,7 +401,7 @@ def speak_in_app(conn: Connection, caller: CallInstance, room, number: int | Non
     row = _keep(conn, source, agent, text, turn, name, room.platform, app_room=room)
     if not row.get('number'):
         raise RoomRefused('room_unavailable')
-    row[TO_CARRY] = (room, native)
+    row[TO_CARRY] = (turn, room, native)
     _stamp(conn, caller, turn, row, source, key, _fingerprint(caller, address, number, text), number)
     return _word(source, row['id'], row['number'], number, address)
 

@@ -165,6 +165,12 @@ async def test_words_a_picture_and_a_file_go_where_he_asked(app, files):
     assert app.seen == [("text", app.place), (app.picture, app.place), ("document", app.place)]
 
 
+async def test_a_picture_without_a_name_goes_alone(app, tmp_path):
+    (tmp_path / "plot.png").write_bytes(PNG)
+    assert (await app.say(f"![](file://{tmp_path}/plot.png)"))["ok"]
+    assert app.seen == [(app.picture, app.place)]
+
+
 async def test_what_the_app_refuses_is_named_with_its_reason_and_the_rest_arrives(app, files):
     app.broken["document" if app.picture == "photo" else "photo"] = SendRejected("too big")
     said = await app.say(files)
