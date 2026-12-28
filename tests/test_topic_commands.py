@@ -241,11 +241,11 @@ async def test_only_its_own_topics_change_and_those_of_other_partners_are_read(t
     send(owner, other, 'For research', key='other')
     assert await vibe('send', other, words='hi') == (
         f'Not sent: {other} is a topic of research, and only research speaks there. To reach research: vibe send research')
-    for verb, not_done in (('title', 'Not changed'), ('move', 'Not moved'), ('archive', 'Not ended')):
+    for verb, not_done in (('title', 'Not changed'), ('move', 'Not moved'), ('end', 'Not asked')):
         rest = {'title': ['x'], 'move': ['--no-project']}.get(verb, [])
-        assert await vibe('topic', verb, other, *rest) == (
+        assert await vibe('topic', verb, other, *rest, words='Done.') == (
             f'{not_done}: {other} is a topic of research, and only research changes it.')
-        assert await vibe('topic', verb, 'main', *rest) == (
+        assert await vibe('topic', verb, 'main', *rest, words='Done.') == (
             f'{not_done}: main is your main topic. It carries your name and stays where it is.')
     assert other in await vibe('topic --bot research') and other not in await vibe('topic')
     assert (await vibe('topic', 'read', other)).startswith(f'{other} no title yet')
