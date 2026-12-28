@@ -52,6 +52,10 @@ def _all_owed(conn: Connection, chat: str | None = None) -> list[tuple[str, str,
     return [*reactions.owed(conn, chat), *todo_telling.owed(conn, chat)]
 
 
+def _about_target(conn: Connection, chat: str, message_id: str, entry: dict) -> dict | None:
+    return target(conn, entry.get("room") or chat, message_id)  # That a topic has ended is told in the main chat.
+
+
 def _whose(key: str, entry: dict) -> str:
     return entry.get("who") or reactions.whose(key)  # A to-do is everybody's: the entry says who changed it last.
 
@@ -139,7 +143,7 @@ def _retell(conn: Connection, chat: str, delivery_id: str) -> None:
     """The lines above this message of his, as things stand now."""
     riding = [each[1:] for each in _all_owed(conn, chat) if (each[3].get("rides") or {}).get("on") == delivery_id]
     lines = [_about(conn, chat, row, key, entry, entry["rides"]["emoji"]) for message_id, key, entry in sorted(riding, key=lambda one: one[2]["at"])
-             if (row := target(conn, chat, message_id))]
+             if (row := _about_target(conn, chat, message_id, entry))]
     deliveries.tell_above(conn, delivery_id, lines)
 
 
@@ -151,7 +155,7 @@ def along(conn: Connection, chat: str, who: str) -> tuple[list[str], Callable[[s
         if _whose(key, entry) != who:
             continue
         entry["heard"] = _arrived(conn, now, key, entry)  # What is on its way he will have read before this.
-        ride, row = entry.get("rides"), target(conn, chat, message_id)
+        ride, row = entry.get("rides"), _about_target(conn, chat, message_id, entry)
         unsent = bool(ride) and deliveries.words_of_his(conn, ride["on"]) == "unsent"
         if row and (entry.get("owed") or unsent):
             lines.append(_about(conn, chat, row, key, entry, entry.get("emoji")))
@@ -261,7 +265,7 @@ def tell_due(conn: Connection) -> tuple[list[dict], float | None]:
         where, lines, heard = place(conn, chat), [], []
         for message_id, key, entry in entries:
             speaker = entry.pop("owed")["speaker"]
-            row = target(conn, chat, message_id)
+            row = _about_target(conn, chat, message_id, entry)
             if row and where.person:
                 lines.append(_about(conn, chat, row, key, entry, entry.get("emoji")))
                 entry["before"] = entry.get("heard")

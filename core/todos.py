@@ -53,6 +53,8 @@ def line(conn: Connection, chat: str, row: dict, n: int, now: str | None, heard:
     number = number_for(conn, chat, row["id"])
     todo = message_todos.of(conn, row["id"], n) or {}
     it, words = named(chat, number, n), f': "{_quoted(todo.get("line"))}"' if todo.get("line") else ""
+    if now in ("ended", "goes on"):  # ``core.topic_ending``
+        return f"The user {'ended the topic' if now == 'ended' else 'wants to go on with the topic'} {named(row['session_id'], None, 0)}."
     if now in ("struck", None):
         return f"The user struck {'their' if n else 'your'} to-do {it}{words}."
     hurry = now.partition("/")[2]
@@ -85,6 +87,9 @@ def put_with(conn: Connection, room: str, message_id: str, parent: str | None, t
     """The message the partner has just said is a to-do. One of its own that it names and that is not struck gives way: its number."""
     from core import reactions
 
+    if "ends" in todo:
+        message_todos.put(conn, room, message_id, 0, by=message_reactions.AGENT, line=todo["line"], ends_topic=True, note=todo["ends"])
+        return None
     old = message_todos.of(conn, parent, 0) if parent else None
     old = old if old and old["state"] in ("waits", "answered") else None
     # Without a word about it, what the user has said of the hurry holds.

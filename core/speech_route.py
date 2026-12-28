@@ -253,6 +253,30 @@ async def carry(controller, answer: dict) -> dict:
     return {**answer, **became} if became['ok'] else became
 
 
+def ask_to_end(engine, sid, handle, args, *, room, sentence, language) -> dict:
+    """``vibe topic end``: the question to the user, on his to-do list, or nothing."""
+    from core import topic_ending
+
+    text, line = topic_ending.question(sentence, language)
+    token, call = _call_of(engine, args.speech_call, sid, args.operation_key)
+    if not call or call.session_id != sid:
+        with engine.connect() as conn:
+            return _denial(conn, sid, handle) or {'ok': False, 'code': 'room_no_live_turn', 'handle': handle}
+
+    def ask(speech, conn, prepared):
+        if saved := speech.prior(conn, call, room, None, text, args.operation_key):
+            return saved
+        topic_ending.make_way(conn, room)
+        return speech.speak(conn, call, room, None, text, args.operation_key, prepared=prepared,
+                            todo={'line': line, 'hurry': None, 'ends': sentence})
+
+    try:
+        return _spoken(engine, handle, token, call, text, ask,
+                       lambda speech, conn: speech.prior(conn, call, room, None, text, args.operation_key))
+    except topic_ending.NotNow as exc:
+        return {'ok': False, 'code': str(exc), **exc.fields}
+
+
 def open_topic(engine, sid, handle, args, *, project_id, quick_replies, language) -> dict:
     """``vibe topic new``: the topic and its first words, or neither."""
     token, call = _call_of(engine, args.speech_call, sid, args.operation_key)

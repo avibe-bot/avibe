@@ -19526,7 +19526,7 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     # Bots are the instance Owner's (docs/plans/bots.md D1); ``vibe send`` asks the same of its address.
     # ``vibe topic`` answers in its own words who may not (core/handlers/topic_directory.py).
     ("topic",): None,
-    **{("topic", verb): None for verb in ("list", "read", "new", "title", "move", "archive", "restore")},
+    **{("topic", verb): None for verb in ("list", "read", "new", "title", "move", "end", "archive", "restore")},
     ("mail", "log"): "owner",
     ("mail", "purge"): "owner",
     ("room",): None,

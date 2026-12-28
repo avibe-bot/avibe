@@ -16223,6 +16223,18 @@ async def sessions_messages_create(session_id: str):
                 if authorization is not None and not _session_can_chat(conn, authorization, session_id):
                     raise PermissionError("session chat access denied")
                 _require_workbench_send_target(conn, answers if where.topic else current_session, user_context)
+            if answer is not None and answer.quick and where.topic:
+                from core.topic_ending import press
+
+                def speaker(conn, where):
+                    metadata, _ = _person_input_metadata(conn, where.person, {}, web_push_user_key)
+                    return {"scope_id": answers["scope_id"], "author_id": workbench_author_id, "metadata": metadata,
+                            "steer": steer_user_input}
+
+                if (pressed := press(conn, authorization, session_id, answer.request_id, answer.choice, speaker)) is not None:
+                    done = pressed["outcome"] == "accepted"  # No input for the partner, and no Turn.
+                    return {"_response": {"status": 200 if done else 409, "publish_answer": done, "ended": pressed.get("session"),
+                                          "body": {"answer": {**answer.receipt(pressed["outcome"]), "choice": pressed.get("choice")}}}}
             if answer is not None:
                 refused = message_answers.prepare(
                     conn, session_id, web_push_user_key, answer, context=authorization, reply=reply, person=where.person,
@@ -16449,6 +16461,13 @@ async def sessions_messages_create(session_id: str):
                 await asyncio.to_thread(_publish_answered_message)
             except Exception:
                 logger.warning("Could not publish replayed answer", exc_info=True)
+        if "ended" in result and result["status"] == 200:
+            from storage import message_todos
+            from vibe.sse_broker import broker
+
+            message_todos.publish(engine, session_id)
+            if result["ended"]:
+                broker.publish("session.activity", {"session_id": session_id, "scope_id": result["ended"]["scope_id"], "event": "archived"})
         return jsonify(result["body"]), result["status"]
     if message is None:
         # Archived between the pre-flight check and the reservation — stay terminal.

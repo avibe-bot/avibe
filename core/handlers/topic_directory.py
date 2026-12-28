@@ -30,6 +30,7 @@ _FIELDS = {
     'topic.new': {'title', 'project', 'message', 'operation_key', 'speech_call'},
     'topic.title': {'address', 'title', 'if_untitled'},
     'topic.move': {'address', 'project'},
+    'topic.end': {'address', 'message', 'operation_key', 'speech_call'},
     'topic.archive': {'address'},
     'topic.restore': {'address'},
 }
@@ -286,23 +287,43 @@ def _active(conn, session) -> None:
         raise TopicRefused('topic_archived', **topic_list.put_away(conn, [session['id']])[0])
 
 
-def _shelve(engine, caller, args, invocation, *, archived: bool) -> dict:
+def _end(engine, caller, args, invocation) -> dict:
+    """The user is asked whether the topic can end, and decides (``core.topic_ending``)."""
+    from core.mention_resolution import _configured_language
+    from core.speech_route import ask_to_end
+
+    sentence = ' '.join(args.message.split())
+    if not re.search(r'\w', sentence):
+        raise TopicRefused('no_sentence')
+    language = _configured_language()  # Read the configuration before any write lock.
+    with engine.connect() as conn:
+        session = _own(conn, caller, args)
+        _active(conn, session)
+    outcome = ask_to_end(engine, caller.sid, caller.handle, args, room=session['id'], sentence=sentence, language=language)
+    if not outcome.pop('ok'):
+        raise TopicRefused(outcome.pop('code'), **{'address': session['id'], **outcome})
+    return {**outcome, 'title': session['title']}
+
+
+def _only_the_user(engine, caller, args, invocation) -> dict:
+    with engine.connect() as conn:
+        raise TopicRefused('ask_the_user', address=_own(conn, caller, args)['id'])
+
+
+def _restore(engine, caller, args, invocation) -> dict:
     with engine.begin() as conn:
         reserve_write_lock(conn)
         session = _own(conn, caller, args)
         facts = _facts(conn, session)
-        unseen = messages_service.unread_counts_by_session(
-            conn, platform='avibe', topics=True, session_ids=[session['id']]).get(session['id'], 0) if archived else 0
         try:
-            if (session['status'] == 'archived') != archived:
-                sessions.set_partner_topic_archived(
-                    conn, session['id'], archived, authorization_context=caller.authority, by_partner=True)
+            if session['status'] == 'archived':
+                sessions.set_partner_topic_archived(conn, session['id'], False, authorization_context=caller.authority, by_partner=True)
         except sessions.RestoreError:
             raise TopicRefused('project_archived', address=session['id'], project=facts['project']) from None
     _publish_event('session.activity', {
-        'session_id': session['id'], 'scope_id': session['scope_id'], 'event': 'archived' if archived else 'restored',
-        **({} if archived else {'visibility': session['visibility'], 'project_id': session['project_id']})})
-    return {'address': session['id'], 'title': session['title'], 'unseen': unseen}
+        'session_id': session['id'], 'scope_id': session['scope_id'], 'event': 'restored',
+        'visibility': session['visibility'], 'project_id': session['project_id']})
+    return {'address': session['id'], 'title': session['title']}
 
 
 _VERBS = {
@@ -311,6 +332,7 @@ _VERBS = {
     'topic.new': _new,
     'topic.title': _rename,
     'topic.move': _move,
-    'topic.archive': lambda *given: _shelve(*given, archived=True),
-    'topic.restore': lambda *given: _shelve(*given, archived=False),
+    'topic.end': _end,
+    'topic.archive': _only_the_user,
+    'topic.restore': _restore,
 }
