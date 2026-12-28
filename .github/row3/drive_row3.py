@@ -937,6 +937,12 @@ def main() -> int:
                     stdin_text=q_words,
                 )
                 q_num = parse_sent_number(q_sent.stdout)
+                run_cli(
+                    cli_bin,
+                    ["inbox", "read"],
+                    env=caller_env_for(env, peer_sid),
+                    cwd=root / "work",
+                )
                 upstream.reset_requests()
                 w_ans = f"Step 4 is approved for {chat_kind}; check the metrics too."
                 before = count_results(sid)
@@ -1206,6 +1212,12 @@ def main() -> int:
                 stdin_text=pq_words,
             )
             pq_num = parse_sent_number(pq_sent.stdout)
+            run_cli(
+                cli_bin,
+                ["inbox", "read"],
+                env=caller_env_for(env, peer_sid),
+                cwd=root / "work",
+            )
             anth.reset_requests()
             pw_ans = "Step 4 is approved for partner_main; check the metrics too."
             pans_sent = run_cli(
