@@ -26,7 +26,7 @@ Each trigger creates a Run. People see all three in the app under Timers & waits
 | Need | Use |
 | --- | --- |
 | Write to a Session or a Bot, answer a message | `vibe send sesabc1234567 <<'MSG_END'`; `main`; `main/50414` |
-| As a Bot: only the user can decide or do it, and you stand still | `vibe send main --todo 'choose A or B' <<'MSG_END'`; settled: `--done main/50414` |
+| As a Bot: keep a message on the user's to-do list | `vibe send main --todo 'choose A or B' <<'MSG_END'`; settled: `--done main/50414` |
 | Read what could wait; your own | `vibe inbox read`; `vibe outbox` |
 | Fresh Session | `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` |
 | Fork a Session | `vibe agent run --fork-self --title '<job>' --message-file - <<'MSG_END'`, or `--fork-session <id>` |

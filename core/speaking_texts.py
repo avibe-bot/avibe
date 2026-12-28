@@ -56,10 +56,11 @@ _WHAT_STANDS = (
     "What came out differently than asked needs words."
 )
 
-#: The user's to-do list, a partner's alone. Words of Product.
+#: The user's to-do list, a partner's alone. The sentence on what belongs there was compared on three model families
+#: (probe, 2026-12-28): without the noting one kept such a thing to itself, without the card one asked for the same twice.
 _TODOS = (
     "`vibe send {handle} --todo 'choose A or B' <<'MSG_END'` keeps your message on the user's to-do list until it is settled. "
-    "For what only they can do or decide and you stand still without. `--urgent`: something goes wrong if it is not done today.\n"
+    "For what they ask you to note, or only they can do or decide and you stand still without, and that has no card of its own. `--urgent`: something goes wrong if it is not done today.\n"
     "`vibe send --done {handle}/50434` strikes your to-do off the list; the user can read why, which you give on stdin."
 )
 
