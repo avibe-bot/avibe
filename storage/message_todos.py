@@ -191,7 +191,8 @@ def keeps(conn, context) -> dict:
     return {'keeps': result}
 
 
-def change(conn, context, room, mid, data, *, todo):
+def change(conn, context, room, mid, data, *, todo, tell=None):
+    """``tell``: says to the partner what a person has done here, given what it was before (``core.todos.changed``)."""
     from core.reactions import target
 
     sessions.reserve_write_lock(conn)
@@ -230,6 +231,7 @@ def change(conn, context, room, mid, data, *, todo):
             if not data.get('waits'):
                 return {'todo': None, 'changed': False}, False
             n = rows[-1].n+1 if rows else 1
+    before = of(conn, mid, n) if tell else None
     if 'hurry' in data:
         changed = bool(conn.execute(message_todos.update().where(_key(mid, n), message_todos.c.hurry.is_not(data['hurry']))
                                     .values(hurry=data['hurry'])).rowcount)
@@ -237,6 +239,8 @@ def change(conn, context, room, mid, data, *, todo):
         changed = put(conn, room, mid, n, by=who, words=words)
     else:
         changed = strike(conn, mid, n, by=who)
+    if changed and tell:
+        tell(n, before)
     return {'todo': _public(conn, of(conn, mid, n, context), context), 'changed': changed}, changed
 
 

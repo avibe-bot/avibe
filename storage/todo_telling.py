@@ -48,6 +48,14 @@ def write(conn: Connection, chat: str, message_id: str, name: str, entry: dict, 
         (_KEY + message_id, "todo_owed" if owes else "todo_told", f"{chat}/{message_id}", json.dumps(entries, ensure_ascii=False), at, at))
 
 
+def follow(conn: Connection, message_id: str, successor: str) -> None:
+    """The partner's own to-do has moved to the newer words of its message, and what is to be told of it goes along."""
+    chat = conn.scalar(select(runtime_records.c.record_key).where(runtime_records.c.id == _KEY + message_id))
+    if chat and (entry := held(conn, message_id, key(0))):
+        write(conn, chat.partition("/")[0], successor, key(0), entry, entry["at"])
+        write(conn, chat.partition("/")[0], message_id, key(0), {}, entry["at"])
+
+
 def owed(conn: Connection, chat: str | None = None) -> Iterator[tuple[str, str, str, dict]]:
     """(chat, message, entry's name, entry), as ``message_reactions.owed``."""
     r = runtime_records.c

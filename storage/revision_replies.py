@@ -319,12 +319,13 @@ def _successor(conn, split, at, user_id=None, ordinal=0):
             created_at,updated_at,delivered_at,read_at) VALUES(?,?,'avibe','agent','output','agent',?,?,'{}',?,?,?,?)
     ''', (successor_id, sid, text, json.dumps(body), at, at, at, at)))
     stamp_message(conn, sid, successor_id)
-    from storage import room_numbers
+    from storage import room_numbers, todo_telling
 
     room_numbers.promoted(conn, successor_id)
     # The partner's question follows its newer wording. A reader's marks stay where they were put.
     conn.exec_driver_sql('''UPDATE message_todos SET message_id=?, answered_delivery_id=NULL, earlier_answers_json=NULL
         WHERE message_id=? AND n=0 AND struck_at IS NULL''', (successor_id, mid))
+    todo_telling.follow(conn, mid, successor_id)
     _one(conn.exec_driver_sql("UPDATE message_revision_splits SET state=?,successor_id=? WHERE delivery_id=? AND state='pending'",
                               ('materialized' if user_id else 'retired', successor_id, did)))
     return successor_id

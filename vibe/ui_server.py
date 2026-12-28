@@ -15832,9 +15832,21 @@ def sessions_message_mark(session_id: str, message_id: str):
     todo = request.path.endswith('/todo')
     if todo and not manages(context):
         return jsonify({'error': 'forbidden'}), 403
+    web_push_user_key, author_id = _web_push_user_key(), _workbench_author_id()
+
+    def tell(n, before):
+        from core import todos
+        from storage.rooms import place
+
+        where = place(conn, session_id)
+        metadata, _ = _person_input_metadata(conn, where.person, {}, web_push_user_key)
+        scope_id = conn.exec_driver_sql('SELECT scope_id FROM agent_sessions WHERE id=?', (where.person,)).scalar()
+        speaker = {'scope_id': scope_id, 'author_id': author_id, 'metadata': metadata, 'steer': _steer_session_messages_enabled()}
+        todos.changed(conn, where, session_id, message_id, n, todos.state(before, n), message_reactions.person(context), speaker)
+
     try:
         with engine.begin() as conn:
-            result, changed = message_todos.change(conn, context, session_id, message_id, request.json, todo=todo)
+            result, changed = message_todos.change(conn, context, session_id, message_id, request.json, todo=todo, tell=tell if todo else None)
     except LookupError:
         return jsonify({'error': 'not_found'}), 404
     except ValueError as exc:
@@ -15843,6 +15855,7 @@ def sessions_message_mark(session_id: str, message_id: str):
     if changed:
         if todo:
             message_todos.publish(engine, session_id)
+            _reaction_teller.wake()
         else:
             broker.publish('keeps.changed', {'person': message_reactions.person(context)})
     return jsonify(result)

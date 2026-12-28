@@ -27,6 +27,7 @@ Each trigger creates a Run. People see all three in the app under Timers & waits
 | --- | --- |
 | Write to a Session or a Bot | `vibe send sesabc1234567 <<'MSG_END'`, or `main` |
 | Answer a message | `vibe send main/50414 <<'MSG_END'` |
+| Put a message on the user's to-do list, strike it | `vibe send main --todo 'choose A or B' <<'MSG_END'`, `vibe send --done main/50414 <<'MSG_END'` (why) |
 | Read what could wait; your own | `vibe inbox read`; `vibe outbox` |
 | Fresh Session | `vibe agent run --agent <agent> --title '<job>' --message-file - <<'MSG_END'` |
 | Fork a Session | `vibe agent run --fork-self --title '<job>' --message-file - <<'MSG_END'`, or `--fork-session <id>` |
@@ -46,6 +47,8 @@ Title every new Session; `delegate-work` picks Agent, model, effort. Put text un
 A result comes as a letter; nothing waits inline. Failures report at once. Who owes you an answer and is idle is named once: `product is idle, your 50412 "…" has no answer`, never while it works or waits (`vibe who`).
 
 `vibe send main --no-reply`: no answer is owed.
+
+A to-do (`--todo '<what they have to do>'`) needs the user's decision or hand, and you cannot go on or finish without it. A message with buttons is not one by itself, news never is. `--urgent`: goes wrong if the user does not do it today. `--no-rush`: can lie for a week.
 
 ### Tasks and Watches
 Use `--at` only for real clock constraints (a user-chosen time, low-traffic window, timeout check)—not to guess when upstream work or shared resources finish, nor to look at intervals (let the upstream Session hand off on completion, or use a `Watch`).

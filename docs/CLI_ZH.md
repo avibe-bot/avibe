@@ -825,6 +825,12 @@ vibe send --withdraw product/50415
 vibe send --edit topk7m2x9qf4c/50441 <<'MSG_END'
 The second draft is ready.
 MSG_END
+vibe send product --todo '选 A 还是 B' <<'MSG_END'
+A 便宜，B 明天就能到。选哪个？
+MSG_END
+vibe send --done product/50414 <<'MSG_END'
+你选了 A。
+MSG_END
 ```
 
 - `ADDRESS` 可以是伙伴的 handle（`product`）、Session id（`sesr3l8q5w2n7`），或
@@ -862,6 +868,13 @@ MSG_END
 - `--edit ADDRESS/NUMBER` 用标准输入里的文字就地替换伙伴对用户说的最新一条消息，编号不变，不通知
   任何人。用户在它下面写了新消息之后就不能再改；带文件、图片或卡片的消息不能改。发给伙伴或 Session
   的消息不能改。改掉的旧内容仍能从消息下面的「改过」里看到，要去掉就用 `--withdraw`。
+- `--todo LINE` 把这条消息放进用户的待办，直到事情办完；`LINE` 用一行说清用户要做什么，最多 200 个字符。只用在
+  只有用户能做、能定，而伙伴没有它就走不下去的事上；带按钮的消息本身不算待办，通报一律不算。`--urgent` 表示今天不办会
+  出问题，`--no-rush` 表示放一周也没关系。只有伙伴自己在页面上的对话里的消息能进待办。写成 `ADDRESS/NUMBER`，而这个
+  编号是伙伴自己一条还没划掉的待办时，新的一条顶替旧的。
+- `--done ADDRESS/NUMBER` 把一条待办划掉，理由从标准输入给，用户能看到。用户回答了并不会自动划掉。用户自己放进待办的，
+  编号是 `ADDRESS/NUMBER-1`、`-2`，依次往后：伙伴可以划掉，也可以用 `--edit ADDRESS/NUMBER-1 --todo LINE`
+  给它一行更清楚的话，消息本身不变。`vibe topic` 列出还没划掉的。
 - `--withdraw ADDRESS/NUMBER` 撤回一条消息：在话题里是伙伴自己的最新一条，条件同上；在别处是对方
   尚未收到的一条，并清除其正文。重复撤回会提示已经撤回，无法撤回时会区分对方已收到、正在投递中或投递结果
   不明确三种情况。信件只能在离开本机 Avibe 前撤回。
