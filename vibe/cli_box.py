@@ -9,7 +9,7 @@ import time
 from typing import Any
 import unicodedata
 
-from vibe.cli_send import _error, _local_time, _safe, caller_has_mailbox
+from vibe.cli_send import _error, _local_time, _safe, _success, caller_has_mailbox
 
 _HELP = {
     "inbox.list": """usage: vibe inbox [ADDRESS] [--q WORDS] [--all]
@@ -556,6 +556,15 @@ def cmd_box(args: argparse.Namespace) -> int:
             raise ValueError
         if response["exit_code"]:
             return _refusal(op, response["payload"], args)
+        if op == "outbox.withdraw" and getattr(args, "json", False):
+            payload = response["payload"]
+            _success(
+                _name(payload.get("address"), cli=False, letter=payload.get("letter") is True),
+                _pos(payload.get("number")),
+                run_id=None,
+                human="",
+            )
+            return 0
         sys.stdout.write(_render(op, response["payload"], args))
         return 0
     except internal_client.InternalServerUnavailable:

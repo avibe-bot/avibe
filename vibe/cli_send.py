@@ -503,7 +503,12 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
         if sentence.startswith(("Not confirmed", "It is not known")):
             number = payload.get("number")
             if type(number) is int and number > 0:
-                print(f"Not certain: {shown}/{number} may have been sent. `vibe outbox` shows what is known.")
+                _success(
+                    shown,
+                    number,
+                    run_id=None,
+                    human=f"Not certain: {shown}/{number} may have been sent. `vibe outbox` shows what is known.",
+                )
                 return 0
             return _uncertain()
         if sentence.startswith("Not delivered:"):
@@ -845,7 +850,12 @@ def _change(args: argparse.Namespace) -> int:
                 address, message = parse_withdraw_target(ref)
             except argparse.ArgumentTypeError as exc:
                 return _error(f"{refused}: {exc}.")
-            return cmd_box(argparse.Namespace(box_op="outbox.withdraw", address=address, number=message))
+            return cmd_box(argparse.Namespace(
+                box_op="outbox.withdraw",
+                address=address,
+                number=message,
+                json=_JSON_OUTPUT.get(),
+            ))
         return _error(f"{refused}: a message to a Bot or a Session cannot be changed. "
                       f"While it is unread, vibe send --withdraw {_safe(ref)} takes it back.")
     operation = "room.withdraw" if args.withdraw else "room.rewrite"

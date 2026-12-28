@@ -284,6 +284,22 @@ def test_send_letter_all_outcome_refusals_never_double_prefix_or_claim_not_sent_
             assert rc == 1 and text.startswith("Not sent: ")
 
 
+@pytest.mark.parametrize("code", ["not_confirmed", "missing_receipt"])
+def test_send_letter_uncertain_outcome_json_is_structured_success(send_invoke, code):
+    run, submit, _ = send_invoke
+    submit.return_value = result({
+        "ok": False,
+        "code": code,
+        "number": 50433,
+        "address": "qa@harbor",
+    })
+
+    assert run("qa@harbor", "--json") == (
+        0,
+        '{"address":"qa@harbor","number":50433,"run_id":null}\n',
+    )
+
+
 def test_send_letter_flags_refused_locally_and_never_retries_on_loss(send_invoke, monkeypatch, tmp_path):
     run, submit, _ = send_invoke
     monkeypatch.setattr("vibe.cli_send.caller_has_mailbox", lambda: True)
@@ -566,6 +582,14 @@ def test_box_6383_features_with_letters(box_invoke):
     # ADDRESS/NUMBER with @ on send --withdraw passes both address and number.
     submit.return_value = result({"ok": True, "number": 50433, "address": "qa@harbor", "already": False, "letter": True})
     assert run("send", "--withdraw", "qa@harbor/50433") == (0, "Withdrawn: 50433 to qa@harbor. It was not sent.\n")
+    assert submit.call_args.args[0]["arguments"] == {"number": 50433, "address": "qa@harbor"}
+
+    submit.reset_mock()
+    submit.return_value = result({"ok": True, "number": 50433, "address": "qa@harbor", "already": False, "letter": True})
+    assert run("send", "--withdraw", "qa@harbor/50433", "--json") == (
+        0,
+        '{"address":"qa@harbor","number":50433,"run_id":null}\n',
+    )
     assert submit.call_args.args[0]["arguments"] == {"number": 50433, "address": "qa@harbor"}
 
     # Bare NUMBER on inbox read quotes EVERY line of a letter (never _quote_forged_headers only),
@@ -1134,6 +1158,13 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
     submit.return_value = result({"ok": True, "number": 50415, "address": "product", "already": False})
     assert cmd_send(parser.parse_args(["send", "--withdraw", "product/50415"])) == 0
     assert capsys.readouterr() == ("Withdrawn: 50415 to product. It was not read.\n", "")
+
+    submit.return_value = result({"ok": True, "number": 50415, "address": "product", "already": False})
+    assert cmd_send(parser.parse_args(["send", "--withdraw", "product/50415", "--json"])) == 0
+    assert capsys.readouterr() == (
+        '{"address":"product","number":50415,"run_id":null}\n',
+        "",
+    )
 
     you = _base_who_you()
     assert render_who(you) == (
