@@ -56,4 +56,8 @@ def test_only_open_and_recent_rows_reach_message_history(talk):  # noqa: F811
     answered, lookup = _capture_plans(engine, lambda conn: message_todos.answered_in(conn, ['answer_'+ids[0]]))
     assert answered == ['msg_'+ids[0]]
     assert len(lookup) == 1 and any('SEARCH message_todos USING INDEX ix_todos_answered' in part for part in lookup[0][1])
+    _, press = _capture_plans(engine, lambda conn: message_todos.remember(
+        conn, ids[0], 'answer_'+ids[0], 'msg_'+ids[0], None, [], button=True))
+    assert press and all(any('SEARCH message_todos' in part and 'message_id=?' in part for part in plan)
+                         for _, plan in press)
     print(f'GET /api/todos {elapsed:.2f} ms; Inbox {before:.2f} -> {after:.2f} ms; {marks}; {history[1]}')

@@ -690,6 +690,7 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/keep`;
       const payload: Record<string, unknown> = { kept: body.kept };
       if (body.words !== undefined) payload.words = body.words;
+      if (body.kept && typeof body.at === 'string' && body.at) payload.at = body.at;
       const { res, payloadJson } = await requestJson<PutKeepResult>(
         path,
         {
