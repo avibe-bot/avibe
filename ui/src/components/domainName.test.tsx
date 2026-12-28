@@ -107,9 +107,11 @@ describe('DomainField', () => {
     );
   });
 
-  it.each(['en', 'zh'] as const)('shows the new name rules before typing in %s without announcing an error', (lng) => {
+  it.each<['en' | 'zh', string]>([
+    ['en', '3 to 46 characters: lowercase letters, digits or hyphens.'],
+    ['zh', '3 到 46 个字符，用小写字母、数字或连字符。'],
+  ])('shows the new name rules before typing in %s without announcing an error', (lng, rules) => {
     field(lng, '');
-    const rules = (lng === 'en' ? en : zh).domainField.rules;
     expect(screen.getByText(rules).hidden).toBe(false);
     expect(screen.getByRole('textbox', { description: rules })).toBeTruthy();
     expect(screen.getByRole('status').textContent).toBe('');
