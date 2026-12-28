@@ -1094,7 +1094,7 @@ async def test_runtime_lane_poll_and_stop(homes):
     try:
         await supervisor.activate()
         await asyncio.wait_for(pulled.wait(), 5)
-        assert homes.relay.calls == {"get": 1, "put": 1, "self": 1, "pull": 1}
+        assert homes.relay.calls == {"get": 2, "put": 1, "self": 1, "pull": 1}  # The second GET: whether it is still ours, before the owner is written down.
         await supervisor.unregister(token)
         assert work.service.state == State.READY
     finally:
@@ -1888,7 +1888,7 @@ def test_header_deadline_rate_limit_and_post_connect_fence(homes, monkeypatch):
     relay = homes.relay
     relay.chunked = True
     homes.start()
-    checks = []
+    checks, asked = [], relay.calls["get"]
 
     def fence():
         checks.append(1)
@@ -1898,7 +1898,7 @@ def test_header_deadline_rate_limit_and_post_connect_fence(homes, monkeypatch):
     conn = Relay(("https://backend.test", "One", relay.devices["One"]), fence)
     with pytest.raises(identity.MailStateConflictError):
         conn.get()
-    assert relay.calls["get"] == 2
+    assert relay.calls["get"] == asked  # It never went out.
     relay.override["send"] = (429, {"error": "rate_limited"})
     for delay, expected in ((None, 0), (999999, 3600)):
         relay.retry = delay
