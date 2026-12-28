@@ -204,7 +204,11 @@ const bindingsIssued = (reply: VaultAgentBindingsBatchResult) => reply.ok;
 const ROW = 'flex items-start gap-2.5 text-sm';
 const ROW_LABEL = 'w-[74px] shrink-0 pt-0.5 text-[12px] text-muted';
 
-/** One labeled row of the approval's detail list. */
+// A name a person or an Agent wrote can be any length: it breaks onto more lines, never cut or past the edge.
+const WRITTEN_NAME = 'min-w-0 [overflow-wrap:anywhere] font-mono text-[13px] font-semibold';
+const WRITTEN_CHIP = 'max-w-full whitespace-normal [overflow-wrap:anywhere] font-mono';
+
+/** One labeled row of the approval's detail list. The label is our own short word, never a written name. */
 export const DetailRow: React.FC<{ label: string; children: React.ReactNode }> = ({ label, children }) => (
   <div className={ROW}>
     <span className={ROW_LABEL}>{label}</span>
@@ -747,6 +751,22 @@ export const VaultApprovalCard: React.FC<{
     );
   }
 
+  // The named fields each secret of an access request hands over; a one-value secret has none to name.
+  const fieldGroups = isSign || isDelete || isTotp || isKeypair ? [] : memberNames.flatMap((name) => {
+    const metadata = option?.member_fields?.find((member) => member.name === name);
+    const labels = metadata?.fields ?? materials
+      .filter((material) => material.name === name || material.name.startsWith(`${name}.`))
+      .map((material) => material.field ?? material.name.split('.')[1] ?? 'value');
+    const shape = metadata ?? { kind: 'static', default_field: labels[0] ?? 'value', fields: labels };
+    return vaultHasNamedFieldShape(shape) ? [{ name, labels, defaultField: metadata?.default_field }] : [];
+  });
+
+  const fieldChips = ({ labels, defaultField }: { labels: string[]; defaultField?: string }) => labels.map((field) => (
+    <Badge key={field} variant="outline" className={WRITTEN_CHIP}>
+      {field}{field === defaultField ? ` · ${t('vaults.fields.default')}` : ''}
+    </Badge>
+  ));
+
   // A pending Solana signature may wait longer than its transaction stays valid (a minute or two,
   // unless it uses a durable nonce). The card does not parse the message, so the hint is shown for
   // every pending `ed25519` request (ui/design: vault/solana/approval); once this card or the daemon
@@ -832,12 +852,12 @@ export const VaultApprovalCard: React.FC<{
         <DetailRow label={isSign ? t('vaults.approval.key') : t('vaults.approval.secret')}>
           {memberNames.length > 1 ? (
             memberNames.map((name) => (
-              <Badge key={name} variant="outline" className="font-mono">
+              <Badge key={name} variant="outline" className={WRITTEN_CHIP}>
                 {name}
               </Badge>
             ))
           ) : (
-            <span className="truncate font-mono text-[13px] font-semibold">{memberNames[0] ?? card?.secret_name ?? ''}</span>
+            <span className={WRITTEN_NAME}>{memberNames[0] ?? card?.secret_name ?? ''}</span>
           )}
           {isTotp ? (
             <Badge variant="info" className="gap-1">
@@ -870,32 +890,26 @@ export const VaultApprovalCard: React.FC<{
         ) : null}
         {totpTargetLabel ? (
           <DetailRow label={t('vaults.totp.approvalFieldLabel')}>
-            <span className="font-mono text-[13px] font-semibold text-foreground">
+            <span className={cn(WRITTEN_NAME, 'text-foreground')}>
               {totpTargetLabel}
             </span>
           </DetailRow>
         ) : null}
-        {!isSign && !isDelete && !isTotp && memberNames.map((name) => {
-          const metadata = option?.member_fields?.find((member) => member.name === name);
-          const labels = metadata?.fields ?? materials
-            .filter((material) => material.name === name || material.name.startsWith(`${name}.`))
-            .map((material) => material.field ?? material.name.split('.')[1] ?? 'value');
-          const shape = metadata ?? {
-            kind: isKeypair ? 'keypair' : 'static',
-            default_field: labels[0] ?? 'value',
-            fields: labels,
-          };
-          if (isKeypair || !vaultHasNamedFieldShape(shape)) return null;
-          return (
-            <DetailRow key={name} label={name}>
-              {labels.map((field) => (
-                <Badge key={field} variant="outline" className="font-mono">
-                  {field}{field === metadata?.default_field ? ` · ${t('vaults.fields.default')}` : ''}
-                </Badge>
-              ))}
-            </DetailRow>
-          );
-        })}
+        {fieldGroups.length ? (
+          <DetailRow label={t('vaults.fields.title')}>
+            {/* One secret is already named in the row above; several each stand over their own fields. */}
+            {memberNames.length === 1 ? fieldChips(fieldGroups[0]) : (
+              <div className="flex w-full min-w-0 flex-col gap-3">
+                {fieldGroups.map((group) => (
+                  <div key={group.name} className="flex min-w-0 flex-col gap-1.5">
+                    <span className={WRITTEN_NAME}>{group.name}</span>
+                    <div className="flex flex-wrap items-center gap-1.5">{fieldChips(group)}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </DetailRow>
+        ) : null}
         {walletBlocked ? <span role="alert" className="text-xs font-semibold text-destructive-ink">{t('vaults.hd.blocked')}</span> : null}
         {isSign && hdDerivation ? (
           <DetailRow label={t('vaults.approval.account')}>
@@ -989,7 +1003,7 @@ export const VaultApprovalCard: React.FC<{
               {sourceChips.map((chip) => {
                 const Icon = chip.icon;
                 return (
-                  <Badge key={chip.key} variant="outline" className={cn('gap-1', chip.mono && 'font-mono')}>
+                  <Badge key={chip.key} variant="outline" className={cn('gap-1', chip.mono && WRITTEN_CHIP)}>
                     <Icon className="size-3 shrink-0 text-muted" />
                     {chip.label}
                   </Badge>
@@ -1000,7 +1014,7 @@ export const VaultApprovalCard: React.FC<{
           {protectedNames.length > 0 ? (
             <DetailRow label={t('vaults.approval.protectedSecrets')}>
               {protectedNames.map((name) => (
-                <Badge key={name} variant="warning" className="font-mono">
+                <Badge key={name} variant="warning" className={WRITTEN_CHIP}>
                   {name}
                 </Badge>
               ))}
