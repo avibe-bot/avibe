@@ -53,8 +53,9 @@ async function ctrlPost(controlUrl, p, body) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  assert.equal(r.status, 200, `POST ${p} failed: ${r.status} ${await r.text()}`);
-  return r.json();
+  const txt = await r.text();
+  assert.equal(r.status, 200, `POST ${p} failed: ${r.status} ${txt}`);
+  return JSON.parse(txt);
 }
 
 async function waitForCondition(fn, timeoutMs = 20_000, label = 'condition') {
