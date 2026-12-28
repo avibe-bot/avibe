@@ -29,9 +29,40 @@ Antigravity final from ACP session metadata, or an OpenCode final from an idle
 server. Those lack a proven independent association with the exact interrupted
 Turn here. OpenCode's existing live poll owner remains responsible.
 
+## Second boundary: Codex stopped before it answered
+
+Only the latest native Turn with its own start, input and explicit abort is
+eligible. The terminal reader runs first. No completion, no proof of an abort,
+a later start, a trailing answer fragment, a yielded process or a changed
+binding are not permission to send. Use a bounded read; no search for another
+conversation. Unpaired calls and interrupted outputs name the steps, not their
+effects. Avibe executes none of the commands itself.
+
+Keep the accepted logical Turn. Reconcile accepted steers before rotating the
+runtime generation. Keep the initial Delivery and attached Runs: #6278 owns
+claims **without** a Delivery, not these. No new scheduler admission. Ordinary
+unknown starts keep their existing policy. A continuation never enters that
+policy: even with its runtime ids cleared its original start remains accepted.
+A third consecutive interruption without a committed response takes the
+existing failure path. A live owner, Stop, replacement or cancellation wins.
+
+* Record the stable Agent, model selection and effective model/effort, working
+  folder and thread at native start. Older records without that proof retain
+  the existing interruption behavior. No new conversation or fallback write.
+* The recovered input is a local-time Harness fact. Never include the original
+  prompt. Claim the first eligible plain immediate Web reservation in the same
+  transaction as generation rotation. Only combine compatible message identities;
+  keep explicit next, quotes, attachments and other rooms separate. A definitive
+  pre-write failure releases the pending word. At the native write fence it
+  becomes uncertain, not replayable. A successful native start accepts that
+  steer atomically; otherwise it remains available as an unconfirmed input.
+* Bound reopening at 30 seconds, not execution. Keep the ordinary runner as the
+  Stop target. Refusal or timeout must settle and release the queue. A rollback
+  can read the same Turn and Delivery states; no migration or new queue.
+
 ## Remaining seams
 
-1. Reopen only the original conversation with the original Agent, folder, model
+1. Validate reopening on installed builds. Reopen only the original conversation with the original Agent, folder, model
    and rights. Bound the open, allow Stop throughout, and release the queue on
    refusal. The accepted Turn stays in place, subject to the same restart limit
    as [Vibey](vibey-restart-auto-resume.md). No prompt for a final, a live owner,
@@ -39,7 +70,7 @@ Turn here. OpenCode's existing live poll owner remains responsible.
 2. Reconcile accepted but unanswered inputs; one immediate new user input can
    carry the interruption facts. Preserve explicit next-Turn ordering. Verify
    completed work and external effects separately from answer delivery.
-3. Cover Codex continuation, then Antigravity, Claude Code and OpenCode, retaining
+3. Cover Antigravity, Claude Code and OpenCode, retaining
    OpenCode's poll-first recovery. Verify a refused or hung reopen and interruption
    of the recovery itself at each boundary.
 

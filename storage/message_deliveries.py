@@ -1933,15 +1933,42 @@ def restart_receipt(turn: dict[str, Any]) -> dict[str, Any]:
 
 
 def recorded_execution(turn: dict[str, Any]) -> dict[str, Any]:
-    """The request a Vibey Turn's native start recorded (its Agent, model, effort, and
-    instructions), or ``{}``."""
-    execution = _start_receipt(turn).get("vibey_execution")
+    """Selection at acceptance; Vibey records its full request, native adapters their route."""
+    execution = _start_receipt(turn).get("vibey_execution" if turn.get("backend") == "vibey" else "run_route")
     return dict(execution) if isinstance(execution, dict) else {}
 
 
 def _carried_receipt(turn: dict[str, Any]) -> dict[str, Any]:
     receipt = _start_receipt(turn)
     return {key: receipt[key] for key in (*RESTART_STREAK_KEYS, "vibey_execution", "run_route") if key in receipt}
+
+
+def restart_word(conn: Connection, turn: dict[str, Any]) -> dict[str, Any] | None:
+    """One combined input, owned by this generation, never by a separate steer RPC."""
+    process = restart_receipt(turn).get("restart_process")
+    if process and turn["backend"] != "vibey":
+        rows = attempt_deliveries(conn, f"restart:{process}:{turn['id']}")
+        if rows and rows[0]["current_target_turn_id"] == turn["id"]:
+            return rows[0]
+    return None
+
+
+def _claim_restart_word(conn, turn, process):
+    """Only the first immediate plain Web word. Keep other inputs on their own routes."""
+    rows = recoverable_reservations(conn, turn["session_id"])
+    if not rows or pending_steer_for_turn(conn, turn["id"]):
+        return
+    row = rows[0]
+    if row["priority"] != "p1" or not is_web_composer_input(row):
+        return
+    word = delivery_payload(row)
+    first = execution_delivery_payload(conn, initial_deliveries_for_turn(conn, turn["id"])[0])
+    if (word["source"] != "user" or word["author"] != "user" or word["platform"] != "avibe"
+            or not word["text"].strip() or word["dispatch_text"] != word["text"]
+            or set(word["content"]) - {"text"} or delivery_has_remote_resource_context(row)
+            or message_merge_identity(first) != message_merge_identity(word)):
+        return
+    open_pending_steer_batch(conn, deliveries=[row], turn_id=turn["id"], attempt_id=f"restart:{process}:{turn['id']}")
 
 
 def rotate_restart_generation(
@@ -1968,6 +1995,8 @@ def rotate_restart_generation(
     ):
         return None
     receipt = _start_receipt(turn)
+    if turn["backend"] != "vibey" and process:
+        _claim_restart_word(conn, turn, process)
     receipt.update({"restart_streak": streak, "restart_response_seq": response_seq, "restart_process": process})
     return cas_turn(
         conn,
@@ -3626,7 +3655,7 @@ def _carry_context(conn, turn, row, prior, snapshot, metadata):
     return [mid, seq] if seq else None
 
 
-def _last_carry_response(conn: Connection, turn: dict[str, Any]) -> int:
+def last_turn_response_seq(conn: Connection, turn: dict[str, Any]) -> int:
     # A tool call is part of its assistant response. Its result alone may
     # follow a later steer that the model never saw. Seek the Turn once;
     # unary + keeps Session-wide indexes out of the max() query.
@@ -3644,7 +3673,7 @@ def _unread(conn: Connection, turn: dict[str, Any], row: Mapping[str, Any], prov
     the last response decides. In doubt it is unread: an answer too many costs less than none.
     """
     seq = conn.scalar(select(messages.c.context_seq).where(messages.c.id == row["message_id"]))
-    return seq is None or seq > max(provenance.get(READ_THROUGH_KEY) or 0, _last_carry_response(conn, turn))
+    return seq is None or seq > max(provenance.get(READ_THROUGH_KEY) or 0, last_turn_response_seq(conn, turn))
 
 
 def carry_accepted_inputs(
@@ -3798,7 +3827,7 @@ def carry_accepted_inputs(
             if (reason in ('failed', 'failed_user') and turn['backend'] == 'vibey'
                     and row['message_id'] and not continues_context(row)):
                 if last_response is None:
-                    last_response = _last_carry_response(conn, turn)
+                    last_response = last_turn_response_seq(conn, turn)
                 if last_response:
                     seq = retained[1] if retained else conn.scalar(select(messages.c.context_seq).where(
                         messages.c.id == row['message_id'], messages.c.session_id == turn['session_id'],

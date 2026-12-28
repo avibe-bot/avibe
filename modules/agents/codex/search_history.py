@@ -115,38 +115,114 @@ def thread_history_path(thread_id: str) -> Path | None:
         return None
 
 
-def completed_answer(thread_id: str, turn_id: str) -> str | None:
-    """Read only Codex's terminal evidence, never the last assistant item.
+def _rollout_tail(thread_id: str):
+    """Read a bounded tail off-loop, after verifying the indexed file's owner."""
+    path = thread_history_path(thread_id)
+    if not path:
+        return
+    with path.open("rb") as stream:
+        meta = json.loads(stream.readline(4 << 20))
+        if meta.get("type") != "session_meta" or meta["payload"]["id"] != thread_id:
+            return
+        offset = max(0, stream.seek(0, 2) - (4 << 20))
+        stream.seek(offset)
+        if offset:
+            stream.readline(4 << 20)
+        for line in stream.read(4 << 20).splitlines():
+            row = json.loads(line)
+            yield row["type"], row["payload"]
 
-    The app-server writes a task_complete before notifying Avibe. A bounded
-    tail suffices for a freshly cut Turn; older/malformed history is not proof.
-    """
-    if not thread_id or not turn_id or not (path := thread_history_path(thread_id)):
+
+def completed_answer(thread_id: str, turn_id: str) -> str | None:
+    """Read only Codex's terminal evidence, never the last assistant item."""
+    if not thread_id or not turn_id:
         return None
     try:
-        with path.open('rb') as stream:
-            meta = json.loads(stream.readline(4 << 20))
-            if meta.get('type') != 'session_meta' or meta['payload']['id'] != thread_id:
+        answer = None
+        for kind, event in _rollout_tail(thread_id):
+            if kind != "event_msg" or event.get("turn_id") != turn_id:
+                continue
+            if event.get("type") in ("turn_aborted", "error"):
                 return None
-            offset = max(0, stream.seek(0, 2) - (4 << 20))
-            stream.seek(offset)
-            if offset:
-                stream.readline(4 << 20)
-            answer = None
-            for line in stream.read(4 << 20).splitlines():
-                row = json.loads(line)
-                if row.get('type') != 'event_msg':
-                    continue
-                event = row['payload']
-                if event.get('turn_id') != turn_id:
-                    continue
-                if event.get('type') in ('turn_aborted', 'error'):
+            if event.get("type") in ("task_complete", "turn_complete"):
+                if event.get("error") is not None or answer is not None:
                     return None
-                if event.get('type') in ('task_complete', 'turn_complete'):
-                    if event.get('error') is not None or answer is not None:
+                answer = event.get("last_agent_message")
+        return answer if isinstance(answer, str) and answer.strip() else None
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return None
+
+
+def _step_name(item) -> str:
+    """No shell fragments, URLs, option values or paths in the Harness line."""
+    name = item["name"]
+    if name != "exec_command":
+        return name if re.fullmatch(r"[a-zA-Z_][\w.-]{0,63}", name) else "tool"
+    words = []
+    for word in json.loads(item["arguments"])["cmd"].split()[:3]:
+        if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,23}", word):
+            break
+        words.append(word)
+    return " ".join(words) or name
+
+
+def interrupted_steps(thread_id: str, turn_id: str) -> tuple[str, ...] | None:
+    """Only the last, positively aborted Turn with its original input may continue.
+
+    Codex pairs even interrupted calls. A yielded process, unlike an interrupted
+    one, might still be working; an absent end is not proof of death either.
+    """
+    started = received = aborted = assistant_tail = False
+    calls = {}
+    paired = set()
+    try:
+        for kind, item in _rollout_tail(thread_id):
+            event = item.get("type")
+            if kind == "event_msg" and event in ("task_started", "turn_started"):
+                if started:
+                    return None
+                started = item.get("turn_id") == turn_id
+            if not started:
+                continue
+            if item.get("turn_id", turn_id) != turn_id or kind == "compacted":
+                return None
+            if kind == "event_msg":
+                if event in ("error", "task_complete", "turn_complete"):
+                    return None
+                if event == "turn_aborted":
+                    if aborted or item.get("turn_id") != turn_id:
                         return None
-                    answer = event.get('last_agent_message')
-            return answer if isinstance(answer, str) and answer.strip() else None
+                    aborted = True
+            if kind != "response_item":
+                continue
+            if event == "message" and item.get("role") == "user":
+                text = "".join(part.get("text", "") for part in item["content"]).strip()
+                if text.startswith("<turn_aborted>"):
+                    continue
+                if text and not text.startswith(("<", "# AGENTS.md instructions")):
+                    received = True
+            if aborted:
+                return None
+            if event == "message" and item.get("role") == "assistant":
+                if item.get("phase") == "final_answer":
+                    return None
+                assistant_tail = True
+            if event in ("function_call", "custom_tool_call"):
+                if not received or item["call_id"] in calls or item["call_id"] in paired:
+                    return None
+                assistant_tail = False
+                calls[item["call_id"]] = (_step_name(item), item["name"])
+            if event in ("function_call_output", "custom_tool_call_output"):
+                key, result = item["call_id"], item["output"]
+                if key in paired or key not in calls or not isinstance(result, str):
+                    return None
+                paired.add(key)
+                if re.search(r"(?im)^(?:aborted(?: by user)?|interrupted|cancelled|canceled)\b", result):
+                    continue
+                if calls[key][1] == "exec_command" and not re.search(r"(?m)^Process exited with code -?\d+\b", result):
+                    return None
+                del calls[key]
+        return tuple(label for label, _ in calls.values()) if received and aborted and not assistant_tail else None
     except (OSError, ValueError, KeyError, AttributeError, TypeError):
         return None
 

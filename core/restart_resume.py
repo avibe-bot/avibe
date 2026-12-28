@@ -1,4 +1,4 @@
-"""How startup recovery settles a Vibey Turn an Avibe restart cut.
+"""How startup recovery settles an accepted Turn an Avibe restart cut.
 
 The Turn reruns in place (``docs/plans/vibey-restart-auto-resume.md``): it keeps its
 identity, accepted start, Deliveries, and Runs. This module only decides; the Turn
@@ -9,6 +9,7 @@ Session's context tail, since recovery runs it on the controller loop.
 from __future__ import annotations
 
 import secrets
+from datetime import datetime
 from typing import Any, Literal
 
 from sqlalchemy import select
@@ -26,6 +27,22 @@ PROCESS_TOKEN = secrets.token_hex(8)
 _PENDING_CONTROL_STATES = frozenset({"pending", "interrupting", "waiting_terminal", "reconciling"})
 
 Plan = Literal["wait", "rerun", "unavailable"]
+RESTARTED_AT = datetime.now().astimezone()
+
+
+def restart_line(steps: tuple[str, ...], at: datetime = RESTARTED_AT) -> str:
+    """The only new input to a native conversation. Never replay the request."""
+    from core.agent_input import format_harness_time
+
+    start = f"[Harness: Avibe restarted at {format_harness_time(at)} and cut this work off"
+    if not steps:
+        fact = " between two steps."
+    elif len(steps) == 1:
+        fact = f". {steps[0]} was running then; it may have taken effect even if it is marked as aborted."
+    else:
+        names = ", ".join(steps[:-1]) + " and " + steps[-1]
+        fact = f". {names} were running then; they may have taken effect even if they are marked as aborted."
+    return start + fact + " This is not a new request: the work goes on from here]"
 
 
 def restart_streak(conn: Connection, turn: dict[str, Any]) -> tuple[int, int | None]:
@@ -39,8 +56,11 @@ def restart_streak(conn: Connection, turn: dict[str, Any]) -> tuple[int, int | N
     if streak and previous.get("restart_process") == PROCESS_TOKEN:
         # This process already counted this restart (its recovery is being retried).
         return streak, previous.get("restart_response_seq")
-    responded = agent_transcript.last_response(conn, str(turn["session_id"]))
-    response_seq = responded.context_seq if responded is not None else None
+    if turn["backend"] == "vibey":
+        responded = agent_transcript.last_response(conn, str(turn["session_id"]))
+        response_seq = responded.context_seq if responded is not None else None
+    else:
+        response_seq = deliveries.last_turn_response_seq(conn, turn)
     if streak and previous.get("restart_response_seq") != response_seq:
         streak = 0
     return streak + 1, response_seq
@@ -92,11 +112,11 @@ def _initial_run_ended(conn: Connection, turn_id: str) -> bool:
 
 
 def restart_resume_plan(conn: Connection, turn: dict[str, Any]) -> Plan:
-    """How recovery settles an accepted Vibey Turn a restart cut.
+    """How recovery settles an accepted Turn a restart cut.
 
     ``"unavailable"``: it keeps the restart notice (start not accepted, Stop or
     replacement requested, a Run cancelled or already ended, Session archived or
-    system, Agent off Vibey, or the loop bound reached). Decided first: a steer still
+    system, Agent backend changed, or the loop bound reached). Decided first: a steer still
     unsettled then settles against the ended Turn, as before a rerun existed.
     ``"wait"``: a Turn that would rerun has a steer still unsettled (its receipt could
     not be materialized yet); it stays open and recovery retries, so the steer joins
@@ -107,8 +127,9 @@ def restart_resume_plan(conn: Connection, turn: dict[str, Any]) -> Plan:
     """
     from core.closing_slip import came_back
 
+    backend = turn.get("backend")
     if (
-        turn.get("backend") != "vibey"
+        backend not in ("vibey", "codex")
         or turn.get("state") != "active"
         or turn.get("start_receipt_outcome") != "accepted"
     ):
@@ -122,8 +143,8 @@ def restart_resume_plan(conn: Connection, turn: dict[str, Any]) -> Plan:
         session is None
         or session["status"] != "active"
         or session["visibility"] == "system"
-        or session["agent_backend"] != "vibey"
-        or (stop_requested(conn, turn) and came_back(conn, str(turn["session_id"]), str(turn["id"])) is None)
+        or session["agent_backend"] != backend
+        or (stop_requested(conn, turn) and (backend != "vibey" or came_back(conn, str(turn["session_id"]), str(turn["id"])) is None))
         or _initial_run_ended(conn, str(turn["id"]))
         or restart_streak(conn, turn)[0] >= RESTART_RESUME_LIMIT
     ):

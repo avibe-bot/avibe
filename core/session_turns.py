@@ -6840,7 +6840,10 @@ class SessionTurnManager:
                         raise RuntimeError("P0 control-slot claim lost")
                     projected = self.in_flight.get(request.session_id)
                     should_cancel_prewrite = bool(
-                        current["state"] == "starting"
+                        (current["state"] == "starting" or (
+                            current["backend"] == "codex" and delivery_store.restart_receipt(current)
+                            and not current["native_turn_id"]
+                        ))
                         and projected is not None
                         and projected.logical_turn_id == current_id
                         and not projected.task.done()
@@ -6851,7 +6854,7 @@ class SessionTurnManager:
                             conn,
                             current_id,
                             expected_version=int(claimed_control["version"]),
-                            expected_states=("starting",),
+                            expected_states=(current["state"],),
                             values={"control_state": "interrupting"},
                         )
                         if claimed_control is None:
@@ -6972,7 +6975,7 @@ class SessionTurnManager:
 
         terminal = await self._terminalize_durable_turn_async(
             logical_turn_id,
-            "not_written",
+            "canceled" if turn["state"] == "active" else "not_written",
             settled_by=SETTLED_BY_STOPPED,
             evidence_kind="user_stop_before_native_write",
             evidence={"reason": "prewrite_canceled"},
@@ -7790,8 +7793,8 @@ class SessionTurnManager:
             self._restore_scheduled_dispatch_context(resolved, delivery)
         return source, text
 
-    async def _rerun_turn(self, turn_id: str) -> bool:
-        """Rerun an accepted Vibey Turn in place, as a transcript resume of itself.
+    async def _rerun_turn(self, turn_id: str, *, restart_input: str = "") -> bool:
+        """Rerun an accepted Turn in place. Only an external conversation needs a cut fact.
 
         The ordinary runner holds it, so Stop, steers, and its terminal result address
         this Turn as they would any live one (``docs/plans/vibey-restart-auto-resume.md``
@@ -7826,16 +7829,26 @@ class SessionTurnManager:
             resolved.platform_specific, self.accepted_agent_run_ids_for_turn(turn_id)
         )
         execution = delivery_store.recorded_execution(turn)
-        known, agent = self._turn_vibe_agent(session_id, turn_id, execution)
+        known, agent = self._turn_vibe_agent(session_id, turn_id, execution, turn["backend"])
+        if restart_input:
+            resolved.platform_specific.pop("vibey_resume")
+            resolved.platform_specific.pop("vibey_source_turn_id")
+            resolved.platform_specific["native_restart"] = {
+                **execution, "backend": turn["backend"], "attempt": delivery_store.restart_receipt(turn)["restart_process"],
+            }
+            with self._sqlite_engine().connect() as conn:
+                word = delivery_store.restart_word(conn, turn)
+            if word:
+                restart_input += "\n" + _segment_dispatch_text([word])
+                resolved.platform_specific["native_restart"]["word"] = word["id"]
         if known is not None and agent is None:
-            # The Agent that ran the Turn no longer runs on Vibey, or nothing names it: no
-            # other Agent continues its work. It takes the restart notice instead.
+            # The original Agent is gone, disabled or on another backend.
             return False
         if agent is not None:
             # The Turn keeps the Agent and request it was accepted with, as a live Turn
             # does when the Session's Agent or its settings change: they reach the next Turn.
             resolved.platform_specific.update({"vibe_agent_name": agent.name, "vibe_agent_id": agent.id})
-            if execution:
+            if execution and not restart_input:
                 resolved.platform_specific["vibey_execution"] = execution
         async with self._session_launch_lock(session_id):
             projected = self.in_flight.get(session_id)
@@ -7844,7 +7857,7 @@ class SessionTurnManager:
             await self._run(
                 session_id,
                 resolved,
-                "",
+                restart_input,
                 source=source,
                 logical_turn_id=turn_id,
                 delivery_id=str(deliveries[0]["id"]),
@@ -7852,7 +7865,7 @@ class SessionTurnManager:
                 lifecycle_snapshot=lifecycle_snapshot if source == SOURCE_HUMAN else None,
             )
         projected = self.in_flight.get(session_id)
-        if projected is not None and projected.logical_turn_id == turn_id:
+        if not restart_input and projected is not None and projected.logical_turn_id == turn_id:
             projected.task.add_done_callback(partial(self._after_rerun, session_id))
         return True
 
@@ -7871,8 +7884,8 @@ class SessionTurnManager:
             return
         loop.create_task(self._settle_vibey_session(session_id), name=f"vibey-rerun-ended:{session_id}")
 
-    def _turn_vibe_agent(self, session_id: str, turn_id: str, execution: dict[str, Any]) -> tuple[Optional[bool], Any]:
-        """``(known, agent)``: the Agent that ran a Turn, while it still runs on Vibey.
+    def _turn_vibe_agent(self, session_id: str, turn_id: str, execution: dict[str, Any], backend: str) -> tuple[Optional[bool], Any]:
+        """``(known, agent)``: the Agent that ran a Turn, while it still uses that backend.
 
         Its native start records it with the rest of its request (``execution``); a Turn
         an older release accepted names it only as the author of its committed responses,
@@ -7893,7 +7906,7 @@ class SessionTurnManager:
             return False, None
         # By its stable id, which survives a rename; the name only where no id was recorded.
         agent = store.get_by_id(agent_id) if agent_id else store.get(name)
-        if agent is None or agent.backend != "vibey" or not agent.enabled or agent.archived_at:
+        if agent is None or agent.backend != backend or not agent.enabled or agent.archived_at:
             return True, None
         return True, agent
 
@@ -9554,6 +9567,14 @@ class SessionTurnManager:
                                     next_state="retired", receipt=evidence,
                                 ) is None:
                                     raise RuntimeError("Lost unresolved steer ownership")
+                    word = delivery_store.restart_word(conn, turn)
+                    if word and word["state"] == "steering":
+                        # The combined input crossed the write fence but no receipt came back.
+                        if not self._record_definitive_delivery_attempt(
+                            conn, word["id"], expected_version=word["version"], expected_states=("steering",),
+                            outcome=delivery_store.STEER_UNCONFIRMED, next_state="retired", receipt=evidence,
+                        ):
+                            raise RuntimeError("lost restart input")
                     # A never-called steer has definitive negative evidence once
                     # its exact target Turn settles. In-flight and unknown attempts
                     # remain untouched because they may already have written.
@@ -10553,7 +10574,7 @@ class SessionTurnManager:
         if (
             turn is None
             or turn["state"] != "active"
-            or turn.get("backend") != "vibey"
+            or turn.get("backend") not in ("vibey", "codex")
             or not delivery_store.restart_receipt(turn)
         ):
             return result
@@ -10776,7 +10797,7 @@ class SessionTurnManager:
         if (
             turn is None
             or turn["state"] != "active"
-            or turn.get("backend") != "vibey"
+            or turn.get("backend") not in ("vibey", "codex")
             or not delivery_store.restart_receipt(turn)
         ):
             return result
@@ -11260,6 +11281,31 @@ class SessionTurnManager:
             )
 
     @track_read_op("delivery_tx")
+    async def fence_native_restart(self, context: MessageContext) -> None:
+        """Recheck Stop and ownership just before the one native write."""
+        from core.restart_resume import stop_requested
+
+        spec = context.platform_specific
+        resume = spec["native_restart"]
+
+        def fence():
+            with self._sqlite_engine().begin() as conn:
+                reserve_write_lock(conn)
+                turn = delivery_store.get_turn(conn, spec["turn_token"])
+                if (not turn or turn["state"] != "active" or turn["native_turn_id"] or stop_requested(conn, turn)
+                        or delivery_store.restart_receipt(turn).get("restart_process") != resume["attempt"]):
+                    raise RuntimeError("restart no longer owns Turn")
+                if resume.get("word"):
+                    word = delivery_store.restart_word(conn, turn)
+                    if (not word or word["id"] != resume["word"] or word["state"] != "pending_steer"
+                            or not delivery_store.open_steer_attempt(
+                                conn, word["id"], expected_version=word["version"], turn_id=turn["id"],
+                                attempt_id=word["current_attempt_id"], expected_native_turn_id=resume["attempt"],
+                            )):
+                        raise RuntimeError("restart input no longer pending")
+
+        await self._run_off_loop(fence)
+
     def _commit_native_start_db(
         self,
         *,
@@ -11307,6 +11353,14 @@ class SessionTurnManager:
                 )
                 if not materialized:
                     raise RuntimeError("native start could not materialize initial Delivery batch")
+                word = delivery_store.restart_word(conn, bound)
+                if word:
+                    materialized = delivery_store.materialize_steer_acceptance(
+                        conn, leader_delivery_id=word["id"], expected_attempt_id=word["current_attempt_id"],
+                        turn_id=logical_turn_id, evidence={"kind": "native_start", "native_turn_id": native_turn_id},
+                    )
+                    if not materialized:
+                        raise RuntimeError("native start lost restart input")
             has_pending_interrupt = bool(
                 bound is not None
                 and delivery_store.pending_control_for_turn(conn, logical_turn_id)
@@ -13115,6 +13169,7 @@ class SessionTurnManager:
                 )
                 if (
                     not attempt_id
+                    or attempt_id.startswith("restart:")  # acknowledged with native start, not a steer RPC
                     or attempt_id in seen_attempt_ids
                     or self._steer_is_live(str(attempt["session_id"]), attempt_id)
                     or not attempt_target
@@ -13320,8 +13375,8 @@ class SessionTurnManager:
         self._retry_restart_recovery(session_id, turn_id)
         return True
 
-    async def _recover_restart_cut_vibey_turn(self, turn_id: str, attempt_id: str) -> str:
-        """Settle a Vibey Turn a restart cut: ``rerun``, ``held``, ``wait``, or ``unavailable``.
+    async def _recover_restart_cut_turn(self, turn_id: str, attempt_id: str) -> str:
+        """Settle a Turn a restart cut: ``rerun``, ``held``, ``wait``, or ``unavailable``.
 
         T2 has already given every open call a result. An eligible Turn reruns in place,
         with its restart streak written in the same transaction that releases the dead
@@ -13332,12 +13387,17 @@ class SessionTurnManager:
         else keeps today's notice.
         """
 
-        from core.restart_resume import restart_resume_plan
+        from core.restart_resume import PROCESS_TOKEN, restart_resume_plan
 
         with self._sqlite_engine().connect() as conn:
             turn = delivery_store.get_turn(conn, turn_id)
             if turn is None or str(turn.get("start_attempt_id") or "") != attempt_id:
                 return "unavailable"
+            if turn["backend"] != "vibey":
+                if delivery_store.restart_receipt(turn).get("restart_process") == PROCESS_TOKEN:
+                    return "wait"  # another pass already took this generation
+                if not turn["native_turn_id"]:
+                    return "unavailable"  # lost before acceptance; never retry an uncertain write
             plan = restart_resume_plan(conn, turn)
         if plan != "rerun":
             return plan
@@ -13353,14 +13413,29 @@ class SessionTurnManager:
             if (session_id, turn_id) not in held:
                 held.append((session_id, turn_id))
             return "held"
+        restart_input = ""
+        if turn["backend"] == "codex":
+            from core.restart_resume import restart_line
+            from modules.agents.codex.search_history import interrupted_steps
+
+            route = delivery_store.recorded_execution(turn)
+            with self._sqlite_engine().connect() as conn:
+                thread = self._codex_thread(conn, session_id)
+            if (not thread or route.get("thread_id") != thread or not turn["native_turn_id"]
+                    or not all(route.get(k) for k in ("agent_id", "model", "cwd")) or turn_id in self._early_stops):
+                return "unavailable"
+            steps = await asyncio.to_thread(interrupted_steps, thread, turn["native_turn_id"])
+            if steps is None:
+                return "unavailable"
+            restart_input = restart_line(steps)
         if not await asyncio.to_thread(self._rotate_for_rerun, turn_id, attempt_id, int(turn["version"])):
             return "wait"  # it changed meanwhile: the retry decides again
         try:
-            started = await self._rerun_turn(turn_id)
+            started = await self._rerun_turn(turn_id, restart_input=restart_input)
         except Exception:
-            # Setting up the rerun failed, not the Turn: it stays open and recovery retries.
-            logger.exception("restart rerun could not start Turn=%s; retrying", turn_id)
-            return "wait"
+            # No native generation remains to identify a second reopen. Only Vibey retries setup.
+            logger.exception("restart rerun could not start Turn=%s", turn_id)
+            return "unavailable" if restart_input else "wait"
         return "rerun" if started else "unavailable"
 
     def _rotate_for_rerun(self, turn_id: str, attempt_id: str, decided_version: int) -> bool:
@@ -13591,13 +13666,13 @@ class SessionTurnManager:
                     and await self._recover_codex_final(target_session, turn_id, attempt_id)):
                 recovered.append(target_session)
                 continue
-            if backend == "vibey" and not is_outage_trial:
-                # Vibey continues its own work: a steer the dead run accepted joins the
+            if backend in ("vibey", "codex") and not is_outage_trial:
+                # A steer the dead run accepted joins the
                 # Turn first; only a Turn that no longer qualifies takes the notice below.
                 recovered.extend(
                     await self._recover_steer_attempts(target_session, target_turn_id=turn_id)
                 )
-                outcome = await self._recover_restart_cut_vibey_turn(turn_id, attempt_id)
+                outcome = await self._recover_restart_cut_turn(turn_id, attempt_id)
                 if outcome in ("wait", "held"):
                     # A steer the dead run may have accepted is not settled yet, so it joins
                     # the Turn before the Turn reruns; or its surface cannot deliver yet, and
@@ -15144,8 +15219,13 @@ class SessionTurnManager:
             )
             if not user_stopped and owner["backend"] == "vibey":
                 continue
-            if not user_stopped and owner["backend"] == "codex" and await asyncio.to_thread(self._codex_final, turn_id):
-                continue  # Preserve the accepted Turn and its Runs for startup delivery.
+            if not user_stopped and owner["backend"] == "codex":
+                with self._sqlite_engine().connect() as conn:
+                    cut = delivery_store.get_turn(conn, turn_id)
+                if (cut and cut["state"] == "active" and delivery_store.recorded_execution(cut).get("thread_id")):
+                    continue  # The accepted Run, not a new Task tick, owns the continued work.
+                if await asyncio.to_thread(self._codex_final, turn_id):
+                    continue  # A final from an older build without a recorded route.
             settled_by = SETTLED_BY_STOPPED if user_stopped else SETTLED_BY_RESTARTED
             try:
                 terminal = await self._terminalize_durable_turn_async(
