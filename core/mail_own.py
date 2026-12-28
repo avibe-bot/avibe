@@ -381,6 +381,12 @@ def _names(said) -> list[dict]:
     return list(found.values())
 
 
+def called(conn, scope) -> dict[str, dict]:
+    """By the entry of each Avibe in the group: what its partners are called there. What he once called a friend was one of them, not all."""
+    names = {row.slot: _data(row)["names"] for row in conn.execute(select(work).filter_by(**scope, kind=NAMES))}
+    return {row.entry_id: {each["name"]: each["display"] for each in names.get(row.instance_id, [])} for row in conn.execute(_own(scope))}
+
+
 def listed(conn, scope, dealings) -> tuple[list[dict], list[dict]]:
     """For the page: the group, and the questions. ``dealings``: with whom here each partner there has written."""
     rest, hand = resting(conn, scope), set(conn.scalars(select(work.c.slot).filter_by(**scope, kind=HAND)))

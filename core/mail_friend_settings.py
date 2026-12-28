@@ -193,9 +193,14 @@ def letter(conn, book: Friends, uid: str, bot: str, at: str | None) -> dict:
     full = conn.execute(select(c.id, c.from_addr, c.to_addr, c.route, c.outside, c.subject, c.body, o.state, o.reason, o.attempted_at,
                                o.accepted_at).outerjoin(mail_outbox, o.row_id == c.id).where(c.id == row.id)).one()
     mine = full.route == "outgoing"
-    return dict(id=row.id, mine=mine, partner=_bot(_partners(conn), bot),
-                friend=dict(address=(full.to_addr if mine else full.from_addr).removesuffix(mail._SUFFIX),
-                            name=data.get("nickname") or data.get("name") if contact else friend.nickname or friend.display_name),
+    address = (full.to_addr if mine else full.from_addr).removesuffix(mail._SUFFIX)
+    if contact:
+        name = data.get("nickname") or data.get("name")
+    elif friend.added_by == mail_own.OWN:
+        name = mail_own.called(conn, book.scope)[friend.entry_id].get(address.split("@")[0])
+    else:
+        name = friend.nickname or friend.display_name
+    return dict(id=row.id, mine=mine, partner=_bot(_partners(conn), bot), friend=dict(address=address, name=name),
                 address=full.from_addr.removesuffix(mail._SUFFIX), at=row.date, subject=full.subject, text=full.body,
                 **(sent_state(full) if mine else dict(state=None, reason=None, uncertain=False)),
                 older=older.id if older else None, more=more,
@@ -222,6 +227,11 @@ def _one(conn, book, instance):
     date = conn.scalar(select(pins.c.key_since).filter_by(**book.scope, instance_id=instance))
     # No history aggregation under the writer: the settings read fills it in.
     return _entry(row, _partners(conn), {instance: date}, {})
+
+
+def _put_out(row, was):
+    data = json.loads(row.payload_json)
+    return dict(id=row.id, at=row.created_at, was=was, avibe=data["label"], name=data["name"] or None, address=f"{data['address']}@{data['label']}")
 
 
 def _incoming(conn, book, row, data, names):
@@ -279,9 +289,7 @@ def read(conn, book: Friends, *, count: bool) -> dict:
         elif row.kind == "proposal":
             result["proposals"].append(dict(id=row.id, at=row.created_at, name=names.get(data["bot"]) or data["bot"], **data))
         else:
-            result["blocked"].append(dict(id=row.id, at=row.created_at, was="own" if row.slot in refused else "request", quiet=quiet.get(row.slot, 0),
-                                          avibe=data["label"], name=data["name"] or None,
-                                          address=f"{data['address']}@{data['label']}"))
+            result["blocked"].append(dict(_put_out(row, "own" if row.slot in refused else "request"), quiet=quiet.get(row.slot, 0)))
     return result
 
 
@@ -423,7 +431,14 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
         else:
             raise MailError("invalid_request")
     elif action == "own":
+        instance = (conn.scalar(select(friends.c.instance_id).filter_by(**book.scope, entry_id=uid))
+                    or conn.scalar(select(work.c.slot).filter_by(**book.scope, id=uid)))
         mail_own.OwnAvibes(book).answer(conn, uid, data["answer"] == "mine")
+        if data["answer"] == "not_mine":  # What became of it, for the page that asked: out, or his friend as before.
+            if held := grants._entry(conn, book.scope, "blocked", instance):
+                return _put_out(held, "own")
+            if not grants._friend(conn, book.scope, instance).blocked_at:
+                return _one(conn, book, instance)
     elif conn.scalar(select(friends.c.instance_id).filter_by(**book.scope, entry_id=uid, added_by=mail_own.OWN)) and action in ("block", "remove"):
         raise MailError("invalid_request")  # It is his. There is one way out, 「不是我的」.
     elif action in ("block", "unblock", "hand_over"):

@@ -17,6 +17,9 @@ import {
   type LetterFriendProposal,
   type LetterIncomingRequest,
   type LetterSentRequest,
+  type OwnAnswer,
+  type OwnAvibe,
+  type OwnAvibeAsk,
 } from './friendsApi';
 import { useLettersResource, type LettersActionResult } from './useLettersResource';
 
@@ -36,6 +39,8 @@ const EMPTY_REQUESTS: LetterIncomingRequest[] = [];
 const EMPTY_PROPOSALS: LetterFriendProposal[] = [];
 const EMPTY_SENT: LetterSentRequest[] = [];
 const EMPTY_BLOCKED: LetterBlockedEntry[] = [];
+const EMPTY_OWN: OwnAvibe[] = [];
+const EMPTY_OWN_ASKS: OwnAvibeAsk[] = [];
 const REFETCH_REFUSALS: ReadonlySet<string> = new Set([
   'changed', 'already_friend', 'already_asked', 'no_own_mailbox',
   'not_paired', 'pair_again', 'not_offered', 'forbidden', 'unknown',
@@ -216,6 +221,23 @@ export function useFriends() {
       ),
     [actWithTimeout],
   );
+  const answerOwn = useCallback(
+    (input: { id: string; answer: OwnAnswer }) =>
+      actWithTimeout(
+        { dedupeKey: `own:${JSON.stringify(input)}`, mark: idMark(input.id), serialize: true },
+        () => defaultFriendsClient.answerOwn(input),
+        // 「是我的」 brings it in with the next exchange: it stands nowhere until then.
+        (prev, outcome) => ({
+          ...prev,
+          available: true,
+          own: removeById(prev.own ?? EMPTY_OWN, input.id),
+          own_asks: removeById(prev.own_asks ?? EMPTY_OWN_ASKS, input.id),
+          friends: outcome.kind === 'friend' ? upsertById(prev.friends, outcome.entry) : prev.friends,
+          blocked: outcome.kind === 'blocked' ? upsertById(prev.blocked, outcome.entry) : removeById(prev.blocked, input.id),
+        }),
+      ),
+    [actWithTimeout],
+  );
   const withdrawSent = useCallback(
     (id: string) =>
       actWithTimeout(
@@ -320,6 +342,8 @@ export function useFriends() {
     proposals: live ? live.proposals : EMPTY_PROPOSALS,
     sent: live ? live.sent : EMPTY_SENT,
     blocked: blockedList,
+    own: live?.own ?? EMPTY_OWN,
+    ownAsks: live?.own_asks ?? EMPTY_OWN_ASKS,
     loaded: resource.loaded,
     loading: resource.loading,
     loadError: resource.loadError,
@@ -335,6 +359,7 @@ export function useFriends() {
     editFriend,
     answerRequest,
     answerProposal,
+    answerOwn,
     withdrawSent,
     againSent,
     removeFriend,

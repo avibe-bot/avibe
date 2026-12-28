@@ -9,7 +9,7 @@ import json
 
 from sqlalchemy import func, or_, select, tuple_
 
-from core import mail, mail_fetch, mail_files, mail_friend_settings as settings, mail_names, mail_people, mail_quiet
+from core import mail, mail_fetch, mail_files, mail_friend_settings as settings, mail_names, mail_own, mail_people, mail_quiet
 from core.mail import MailError
 from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_outbox as outbox
 
@@ -127,7 +127,8 @@ def page(conn, book, names, *, box="all", card=None, bot=None, before=None, like
         & (p.backend_origin == scope["backend_origin"]) & (p.local_instance_id == scope["local_instance_id"])).outerjoin(
         b.id.table, (b.kind == "blocked") & (b.slot == c.peer_instance_id)
         & (b.backend_origin == scope["backend_origin"]) & (b.local_instance_id == scope["local_instance_id"]))
-    rows = [_row(row, names) for row in conn.execute(query.where(c.id.in_(shown)).order_by(c.date.desc(), c.id.desc())).all()]
+    his = mail_own.called(conn, scope)
+    rows = [_row(row, names, his) for row in conn.execute(query.where(c.id.in_(shown)).order_by(c.date.desc(), c.id.desc())).all()]
     return dict(letters=rows, next="|".join(found[PAGE - 1]) if len(found) > PAGE else None,
                 **(dict(of=writer.from_addr.removesuffix(mail._SUFFIX)) if writer else {}))
 
@@ -158,7 +159,7 @@ def fetch(conn, book, uid, n, *, strangers=True) -> dict:
     return dict(later=mail_fetch.states(conn, uid, facts))
 
 
-def _row(row, names) -> dict:
+def _row(row, names, his) -> dict:
     mine, facts = row.route == "outgoing", json.loads(row.outside) if row.outside else None
     place = "letters" if mine or not row.quiet and not row.stranger else "junk" if row.quiet else "strangers"
     if mine:
@@ -166,6 +167,8 @@ def _row(row, names) -> dict:
         partner = settings._bot(names, row.from_bot)
     else:
         who, partner = mail_quiet._sender(row), mail_quiet._receiver(row, names)
+    if row.entry_id in his and not row.stranger:
+        who["name"] = his[row.entry_id].get(who["address"].split("@")[0])
     # Only a letter that counts as his is shown under his card. Whoever merely uses the address of somebody known is an address.
     if place == "letters":
         who["kind"], who["id"] = ("person", row.person_id) if facts else ("friend", row.entry_id)

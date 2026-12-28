@@ -10928,6 +10928,7 @@
         "sinceLabel": "Added",
         "notMine": "{{avibe}} is not mine",
         "notMineHint": "All partners of that Avibe leave, and their letters go to Junk.",
+        "notMineFriendHint": "It stays your friend and goes back to My friends.",
         "keyChanged": "This Avibe has another key, and letters with it have stopped. You may have reinstalled it, or somebody may be posing as it."
       },
       "gone": {

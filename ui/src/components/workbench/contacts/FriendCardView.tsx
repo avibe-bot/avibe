@@ -63,6 +63,8 @@ export interface FriendCardViewProps {
    *  Where that Avibe's key changed (`state: "stopped"`), the card asks again: 「是我的」 goes by `onMine`. */
   own?: {
     avibe: string;
+    /** He had added it himself: 「不是我的」 makes it that friend again, and nothing leaves. */
+    friend?: boolean;
     onNotMine: () => Promise<FriendsActionResult<void>>;
     onMine?: () => Promise<FriendsActionResult<void>>;
   } | null;
@@ -638,7 +640,7 @@ export function FriendCardView({
             <UserMinus aria-hidden="true" />
             {t('contacts.own.card.notMine', { avibe: own.avibe })}
           </Button>
-          <p className="px-1 text-xs leading-relaxed text-muted">{t('contacts.own.card.notMineHint')}</p>
+          <p className="px-1 text-xs leading-relaxed text-muted">{t(own.friend ? 'contacts.own.card.notMineFriendHint' : 'contacts.own.card.notMineHint')}</p>
           {actionError ? (
             <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">
               {actionError}

@@ -138,8 +138,9 @@ def test_not_mine_puts_it_out_for_good_with_its_letters_and_tells_who_read_one(h
     entry, = _group(his, "Two")[0]
     for action in ("remove", "block"):
         assert _api(his, "Two", action, 422, id=entry["id"]) == {"error": "invalid_request"}
-    _api(his, "Two", "own", id=entry["id"], answer="not_mine")
+    out = _api(his, "Two", "own", id=entry["id"], answer="not_mine")
     page = _api(his, "Two")
+    assert [out] == [{key: value for key, value in each.items() if key != "quiet"} for each in page["blocked"]] and out["was"] == "own"
     assert not page.keys() & {"own", "own_asks"} and not page["friends"] and [(b["avibe"], b["was"], b["quiet"]) for b in page["blocked"]] == [("one", "own", 2)]
     assert not _read_letters(store, "bob")
     with his.use("Two").engine.connect() as conn:
@@ -334,11 +335,17 @@ def test_a_friend_he_had_added_moves_in_and_every_way_out_leads_back(homes, his)
     assert _friend(his, "Two") == (friend, []) and _kinds(his, "Two") == set() and len(his.relay.marks["Two"]) == 1
     _write(his, "One", "ses_alice", "bob", "two", "still here")
     assert [letter.body for letter in _read_letters(his.store("Two").store, "bob")] == ["still here"]
+    called = lambda: [(row["who"]["name"], row["who"]["address"]) for row in _api(his, "Two", "letters")["letters"]]  # noqa: E731
+    assert called() == [("Harbor", "alice@one")] and _api(his, "Two", "read", id="entry", bot="bob")["friend"]["name"] == "Harbor"
     his.relay.owned["One"] = "he"
     his.rounds(5)
     assert _friend(his, "Two") == ([], own) and _api(his, "Two")["own"][0]["names"]  # Told again, though One had told them before.
+    # What he called his friend was one of them: each partner there stands under the name it has there.
+    told = {each["name"]: each["display"] for each in _api(his, "Two")["own"][0]["names"]}["alice"]
+    assert called() == [(told, "alice@one")] and _api(his, "Two", "read", id="entry", bot="bob")["friend"]["name"] == told != "Harbor"
     # His own "not mine", said truly: the friend stays, its letters too, and nobody is told anything about it.
-    _api(his, "Two", "own", id="entry", answer="not_mine")
+    again = _api(his, "Two", "own", id="entry", answer="not_mine")
+    assert (again["id"], again["name"], again["state"]) == ("entry", "Harbor", "friend")
     his.rounds(4)
     page = _api(his, "Two")
     assert _friend(his, "Two") == (friend, []) and page["blocked"] == [] and "own_asks" not in page and page["friends"][0]["last"]

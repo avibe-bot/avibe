@@ -10928,6 +10928,7 @@
         "sinceLabel": "加入",
         "notMine": "{{avibe}} 不是我的",
         "notMineHint": "这台上的伙伴会一起离开，它们的信进垃圾箱。",
+        "notMineFriendHint": "它还是你的好友，回到「我的好友」里。",
         "keyChanged": "这台的钥匙换了，和它的信停了。可能是你重装过它，也可能是有人在冒充。"
       },
       "gone": {

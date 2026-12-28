@@ -22,19 +22,10 @@ import {
   monogramInitial,
   type BlockedListRowModel,
   type FriendListRowModel,
+  type OwnListRowModel,
 } from './friendsModel';
 
-/** A partner on another Avibe of his, in 「我的实例」: one row for each name of each such Avibe. */
-export type OwnListRowModel = {
-  /** Unique in the list, and what `selectedOutsideKey` names when its card is open. */
-  key: string;
-  /** How he calls it, or its own name. */
-  title: string;
-  /** The Avibe it lives on. */
-  avibe: string;
-  line?: string | null;
-  tone?: 'default' | 'warning' | 'failed';
-};
+export type { OwnListRowModel };
 
 export interface ContactsPageViewProps {
   /** Mobile sub-tab strip rendered above the page header when viewing the list. */
