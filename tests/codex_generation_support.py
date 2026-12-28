@@ -37,6 +37,7 @@ def init_generation_state(agent: Any) -> Any:
     agent._instance_serial = next(codex_agent_module._AGENT_INSTANCE_SERIALS)
     agent._runtime_epoch = 0
     agent._reap_tasks = set()
+    agent._hub_only_threads = set()
     agent._model_hub_catalogs = OrderedDict()
     agent._model_hub_catalog_lock = asyncio.Lock()
     if not hasattr(agent, "_session_last_activity"):
