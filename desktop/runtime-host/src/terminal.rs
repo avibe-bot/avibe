@@ -178,9 +178,14 @@ fn edit_profile(path: &Path, install: bool) -> io::Result<()> {
         }
     } else if let Some((prefix, suffix)) = text.split_once(PROFILE_BLOCK) {
         if !prefix.contains(PROFILE_MARKER) && !suffix.contains(PROFILE_MARKER) {
-            file.seek(SeekFrom::Start(prefix.len() as u64))?;
+            // Keep the block's leading newline if a later edit now needs it
+            // to separate two user lines. With no later edit, restore the
+            // original bytes exactly, even if the last line was unterminated.
+            let separator = !prefix.is_empty() && !prefix.ends_with('\n') && !suffix.is_empty();
+            let offset = prefix.len() + usize::from(separator);
+            file.seek(SeekFrom::Start(offset as u64))?;
             file.write_all(suffix.as_bytes())?;
-            file.set_len((prefix.len() + suffix.len()) as u64)?;
+            file.set_len((offset + suffix.len()) as u64)?;
         }
     }
     Ok(())

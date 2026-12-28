@@ -5030,15 +5030,21 @@ mod tests {
         assert_eq!(fs::read(&profile).unwrap(), configured);
         check("3.2.15");
         let mut edited = configured;
-        edited.extend_from_slice(b"# user edit\n");
+        edited.extend_from_slice(b"export ADDED=2\n");
         fs::write(&profile, edited).unwrap();
         let bundle = PrivateRuntimeBundle::new(app.join("bundle"), install.clone());
         bundle.remove_all().unwrap();
         assert!(!entry.exists());
         assert_eq!(
             fs::read(&profile).unwrap(),
-            [original.as_slice(), b"# user edit\n"].concat()
+            [original.as_slice(), b"\nexport ADDED=2\n"].concat()
         );
+
+        let restored = Command::new("/bin/zsh")
+            .args(["-lic", "test \"$EXAMPLE\" = 1 && test \"$ADDED\" = 2"])
+            .status()
+            .unwrap();
+        assert!(restored.success());
 
         // A fresh account has no profile. A subsequent script install can
         // replace the trampoline and keeps its launcher on Desktop uninstall.
