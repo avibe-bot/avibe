@@ -1050,5 +1050,30 @@ describe('VaultSandboxClient authorizeStandardReveal', () => {
       expect(call[1]).not.toHaveProperty('uiContext');
       expect(call[1]).not.toHaveProperty('passkeyKeys');
     }
+
+    // Strips unknown/untrusted fields from `driftedDiagnostics` on successful failover responses.
+    const diagClient = client(
+      ['status', 'approveRelease', 'resolvePasskeyRotateExpired'],
+      {
+        blindBoxes: [],
+        driftedCopyIndices: [0],
+        driftedDiagnostics: [
+          {
+            factor_match: 'matched',
+            copy_index: 0,
+            auth_flags: { up: true, uv: true, be: true, bs: true, raw_secret: 'drop-me' },
+            prf_output: 'deadbeef',
+          },
+        ],
+      },
+    );
+    const res = await diagClient.instance.approveRelease({ items: [] }, 'win-diag');
+    expect(res.driftedDiagnostics).toEqual([
+      {
+        factor_match: 'matched',
+        copy_index: 0,
+        auth_flags: { up: true, uv: true, be: true, bs: true },
+      },
+    ]);
   });
 });

@@ -555,25 +555,47 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
     await new Promise((r) => setTimeout(r, 20));
     expect(recordVaultPasskeyDrifted).not.toHaveBeenCalled();
 
-    // When in-window failover succeeds and returns `driftedCopyIndices: [0]` on the same root,
-    // Avibe reports drift for copy 0 and notifies the top notice banner even though the RPC succeeded.
+    // When in-window failover succeeds and returns `driftedCopyIndices: [0]` + `driftedDiagnostics`
+    // on the same root, Avibe BOTH calls `POST /api/vault/passkey/drifted` AND logs the
+    // `passkey_prf_mismatch` diagnostic into `vault_audit` even though the RPC succeeded.
+    const diagMod = await import('./vaultPasskeyDiagnostics');
+    const reportFailureSpy = vi.spyOn(diagMod, 'reportVaultPasskeyUnlockFailure').mockImplementation(() => {});
     api.getVaultVmk.mockResolvedValueOnce({ ok: true, exists: true, wrap_meta: WRAP_META });
     sandbox.approveRelease.mockResolvedValueOnce({
       blindBoxes: [{ ciphertext: 'bb', nonce: 'n', ephemeralPublicKey: 'pk' } as never],
       driftedCopyIndices: [0],
-    });
-    await expect(
-      result.current.approveProtectedRelease([
+      driftedDiagnostics: [
         {
-          material: {
-            name: 'STRIPE_LIVE_KEY',
-            envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: WRAP_META },
-          },
-          context: {} as never,
+          factor_match: 'matched',
+          copy_index: 0,
+          auth_flags: { up: true, uv: true, be: true, bs: true },
         },
-      ]),
-    ).resolves.toHaveLength(1);
-    await vi.waitFor(() => expect(recordVaultPasskeyDrifted).toHaveBeenCalledWith({ factor_id: 'vaf_key_0' }));
+      ],
+    });
+    try {
+      await expect(
+        result.current.approveProtectedRelease([
+          {
+            material: {
+              name: 'STRIPE_LIVE_KEY',
+              envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: WRAP_META },
+            },
+            context: {} as never,
+          },
+        ]),
+      ).resolves.toHaveLength(1);
+      await vi.waitFor(() => expect(recordVaultPasskeyDrifted).toHaveBeenCalledWith({ factor_id: 'vaf_key_0' }));
+      expect(reportFailureSpy).toHaveBeenCalledWith('passkey_prf_mismatch', {
+        flow: 'approve_release',
+        diagnostics: {
+          factor_match: 'matched',
+          copy_index: 0,
+          auth_flags: { up: true, uv: true, be: true, bs: true },
+        },
+      });
+    } finally {
+      reportFailureSpy.mockRestore();
+    }
 
     delete (api as Record<string, unknown>).getVaultSettings;
     delete (api as Record<string, unknown>).recordVaultPasskeyDrifted;
@@ -602,6 +624,21 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
       listener.mockClear();
       act(() => result.current.afterCreated());
       expect(listener).toHaveBeenCalledTimes(1);
+
+      // Cross-tab passkey-changed and passkey-reset broadcasts also refresh passkey notices in sibling tabs.
+      const otherTab = new FakeBroadcastChannel('avibe-vault-lock');
+      listener.mockClear();
+      act(() => {
+        otherTab.postMessage({ type: 'passkey-changed', wrapMeta: NEW_WRAP_META });
+      });
+      expect(listener).toHaveBeenCalled();
+
+      listener.mockClear();
+      act(() => {
+        otherTab.postMessage('passkey-reset');
+      });
+      expect(listener).toHaveBeenCalled();
+      otherTab.close();
     } finally {
       unsub();
     }

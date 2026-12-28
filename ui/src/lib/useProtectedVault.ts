@@ -26,7 +26,13 @@ import {
 } from './vaultSandboxClient';
 import { type BlindBox, type ProtectedRecordEnvelope, type SignatureResult } from './vaultCrypto';
 import { assertVaultEntryAvailable, vaultEntryIssue } from './vaultEntry';
-import { detectVaultPasskeySurface } from './vaultPasskeyDiagnostics';
+import {
+  detectVaultPasskeySurface,
+  parseVaultPasskeySandboxDiagnostics,
+  reportVaultPasskeyUnlockFailure,
+  type VaultPasskeyDiagnosticFlow,
+  type VaultPasskeySandboxDiagnostics,
+} from './vaultPasskeyDiagnostics';
 import {
   clearCachedProtectedPasskeyKeys,
   computeVaultRootSha256,
@@ -205,20 +211,31 @@ function getFailoverPasskeyKeys(attemptedRoot: string | null) {
   return getCachedProtectedPasskeyKeys(copies.length);
 }
 
-function reportDriftedCopyIndices(
+function reportDriftedFailover(
   api: Partial<Pick<ApiContextType, 'getVaultSettings' | 'getVaultVmk' | 'recordVaultPasskeyDrifted'>>,
-  result: { driftedCopyIndices?: number[] } | null | undefined,
+  result: { driftedCopyIndices?: number[]; driftedDiagnostics?: VaultPasskeySandboxDiagnostics[] } | null | undefined,
   attemptedRoot: string | null,
   expectedRootEpoch: number,
+  flow: VaultPasskeyDiagnosticFlow,
 ): void {
   const indices = result?.driftedCopyIndices;
-  if (!Array.isArray(indices) || indices.length === 0) return;
-  const unique = new Set<number>();
-  for (const idx of indices) {
-    if (typeof idx === 'number' && Number.isInteger(idx) && idx >= 0) unique.add(idx);
+  if (Array.isArray(indices) && indices.length > 0) {
+    const unique = new Set<number>();
+    for (const idx of indices) {
+      if (typeof idx === 'number' && Number.isInteger(idx) && idx >= 0) unique.add(idx);
+    }
+    for (const idx of unique) {
+      void reportProtectedPasskeyDrifted(api, idx, attemptedRoot, expectedRootEpoch);
+    }
   }
-  for (const idx of unique) {
-    void reportProtectedPasskeyDrifted(api, idx, attemptedRoot, expectedRootEpoch);
+  const diagnostics = result?.driftedDiagnostics;
+  if (Array.isArray(diagnostics) && diagnostics.length > 0) {
+    for (const entry of diagnostics) {
+      const clean = parseVaultPasskeySandboxDiagnostics(entry);
+      if (clean) {
+        reportVaultPasskeyUnlockFailure('passkey_prf_mismatch', { flow, diagnostics: clean });
+      }
+    }
   }
 }
 
@@ -366,6 +383,7 @@ function applyPasskeyResetState(): void {
   void getActiveVaultSandboxClient()?.lock().catch(() => undefined);
   dropSandboxClient();
   notifyVaultLockChange();
+  notifyVaultPasskeyStatusChanged();
 }
 
 function clearPasskeyResetAllTabs(): void {
@@ -393,6 +411,7 @@ function applyPasskeyChangedLocal(newWrapMeta: string): void {
   void getActiveVaultSandboxClient()?.lock().catch(() => undefined);
   dropSandboxClient();
   notifyVaultLockChange();
+  notifyVaultPasskeyStatusChanged();
 }
 
 /**
@@ -777,7 +796,7 @@ export function useProtectedVault() {
     setStatus('unlocked');
     setError(null);
     void reportProtectedPasskeyVerified(api, activeWrapMeta, result, verifiedRootEpoch);
-    reportDriftedCopyIndices(api, result, activeWrapMeta, verifiedRootEpoch);
+    reportDriftedFailover(api, result, activeWrapMeta, verifiedRootEpoch, 'unlock');
   }, [api]);
 
   const sealValue = useCallback(
@@ -915,7 +934,7 @@ export function useProtectedVault() {
           scheme, signingContext, context,
           ...(passkeyKeys ? { passkeyKeys } : {}),
         }, authorizationWindow);
-        reportDriftedCopyIndices(api, signed, attemptedRoot, epochAt);
+        reportDriftedFailover(api, signed, attemptedRoot, epochAt, 'sign');
         return signed;
       } catch (err) {
         const failedIdx = extractPrfMismatchCopyIndex(err);
@@ -946,7 +965,7 @@ export function useProtectedVault() {
           { items, ...(passkeyKeys ? { passkeyKeys } : {}) },
           authorizationWindow,
         );
-        reportDriftedCopyIndices(api, result, attemptedRoot, epochAt);
+        reportDriftedFailover(api, result, attemptedRoot, epochAt, 'approve_release');
         return result.blindBoxes;
       } catch (err) {
         const failedIdx = extractPrfMismatchCopyIndex(err);
@@ -984,7 +1003,7 @@ export function useProtectedVault() {
             : { items, defaultFieldLabel, ...(passkeyKeys ? { passkeyKeys } : {}) },
           authorizationWindow,
         );
-        reportDriftedCopyIndices(api, revealed, attemptedRoot, epochAt);
+        reportDriftedFailover(api, revealed, attemptedRoot, epochAt, 'reveal');
         return revealed;
       } catch (err) {
         const failedIdx = extractPrfMismatchCopyIndex(err);

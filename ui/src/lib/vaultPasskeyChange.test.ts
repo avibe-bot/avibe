@@ -7,9 +7,6 @@ import {
   passkeyChangeFailureMessage,
   reconcilePasskeyChangeCommit,
   resolvePasskeyRotateExpiry,
-  runPasskeyChangeAuthorize,
-  runPasskeyChangeCreateAndStage,
-  runPasskeyChangeRevoke,
   runPasskeyChangeStep1,
   runPasskeyChangeStep2,
   runTwoPasskeysSingleWindowFlow,
@@ -948,50 +945,48 @@ describe('Two Independent Passkeys wire & orchestrator (add, confirmLegacyNotApp
     };
     const resetSandbox = vi.fn();
 
-    // Path A: explicit halfway revoke after Tap 1 authorize
-    const auth = await runPasskeyChangeAuthorize(
+    // Path A: sandbox returns `{ kind: 'revoke-chosen' }` -> host calls `revokePasskeyRotate` -> `/change/revoke`
+    vi.mocked(sandbox.createReplacementPasskey).mockResolvedValueOnce({
+      kind: 'revoke-chosen',
+      rotationId: 'rot_rev_1',
+    });
+    const revokedA = await runTwoPasskeysSingleWindowFlow(
       {
         api,
         getSandbox: async () => sandbox,
+        resetSandbox,
         openAuthWindow: () => ({ id: 'win_rev_1', close: vi.fn() }),
       },
       { mode: 'replace', targetFactorId: 'vaf_target' },
     );
-    expect(auth.ok).toBe(true);
-    if (auth.ok) {
-      const revoked = await runPasskeyChangeRevoke({ api, resetSandbox }, auth.session);
-      expect(revoked).toEqual({
-        ok: true,
-        revoked: true,
-        wrapMeta: NEW_WRAP_META,
-        passkey: PASSKEY_AFTER,
-      });
-      expect(revokeVaultPasskeyChange).toHaveBeenCalledWith(revokePayload);
-      expect(resetSandbox).toHaveBeenCalledTimes(1);
-    }
+    expect(revokedA).toEqual({
+      ok: true,
+      action: 'revoked',
+      wrapMeta: NEW_WRAP_META,
+      passkey: PASSKEY_AFTER,
+    });
+    expect(revokeVaultPasskeyChange).toHaveBeenCalledWith(revokePayload);
+    expect(resetSandbox).toHaveBeenCalledTimes(1);
 
-    // Path B: sandbox-initiated halfway revoke returned inside createReplacementPasskey
+    // Path B: sandbox-initiated halfway revoke returned inline inside `createReplacementPasskey` (`{ kind: 'revoke', ... }`)
     revokeVaultPasskeyChange.mockClear();
-    const auth2 = await runPasskeyChangeAuthorize(
+    const outcomeB = await runTwoPasskeysSingleWindowFlow(
       {
         api,
         getSandbox: async () => sandbox,
+        resetSandbox,
         openAuthWindow: () => ({ id: 'win_rev_2', close: vi.fn() }),
       },
       { mode: 'replace', targetFactorId: 'vaf_target' },
     );
-    expect(auth2.ok).toBe(true);
-    if (auth2.ok) {
-      const outcome = await runPasskeyChangeCreateAndStage({ api, resetSandbox }, auth2.session);
-      expect(outcome).toEqual({
-        ok: true,
-        revoked: true,
-        wrapMeta: NEW_WRAP_META,
-        passkey: PASSKEY_AFTER,
-      });
-      expect(revokeVaultPasskeyChange).toHaveBeenCalledWith(revokePayload);
-      expect(api.stageVaultPasskeyChange).not.toHaveBeenCalled();
-    }
+    expect(outcomeB).toEqual({
+      ok: true,
+      action: 'revoked',
+      wrapMeta: NEW_WRAP_META,
+      passkey: PASSKEY_AFTER,
+    });
+    expect(revokeVaultPasskeyChange).toHaveBeenCalledWith(revokePayload);
+    expect(api.stageVaultPasskeyChange).not.toHaveBeenCalled();
   });
 
   it('on passkey_rotate_expired, ONLY tells sandbox unchanged/unchanged-made after /cancel confirms ok:true; NEVER tells unchanged when /cancel fails or times out', async () => {
@@ -1132,49 +1127,43 @@ describe('Two Independent Passkeys wire & orchestrator (add, confirmLegacyNotApp
       return { api, sandbox, resetSandbox };
     };
 
-    // Case 1: /change/revoke committed on server before response dropped -> reconciles to ok:true, revoked:true
+    // Case 1: /change/revoke committed on server before response dropped -> reconciles to ok:true, action:'revoked'
     const committed = makeDeps(NEW_WRAP_META, true);
-    const auth1 = await runPasskeyChangeAuthorize(
+    const outcome1 = await runTwoPasskeysSingleWindowFlow(
       {
         api: committed.api,
         getSandbox: async () => committed.sandbox,
+        resetSandbox: committed.resetSandbox,
         openAuthWindow: () => ({ id: 'win_lost_1', close: vi.fn() }),
       },
       { mode: 'replace', targetFactorId: 'vaf_target' },
     );
-    expect(auth1.ok).toBe(true);
-    if (auth1.ok) {
-      const outcome = await runPasskeyChangeRevoke({ api: committed.api, resetSandbox: committed.resetSandbox }, auth1.session);
-      expect(outcome).toEqual({ ok: true, revoked: true, wrapMeta: NEW_WRAP_META, passkey: PASSKEY_AFTER });
-      expect(committed.resetSandbox).toHaveBeenCalledTimes(1);
-    }
+    expect(outcome1).toEqual({ ok: true, action: 'revoked', wrapMeta: NEW_WRAP_META, passkey: PASSKEY_AFTER });
+    expect(committed.resetSandbox).toHaveBeenCalledTimes(1);
 
     // Case 2: sandbox-initiated revoke response lost and reconciliation cannot confirm -> returns commit_uncertain
     const uncertain = makeDeps(null, false);
-    const auth2 = await runPasskeyChangeAuthorize(
+    const outcome2 = await runTwoPasskeysSingleWindowFlow(
       {
         api: uncertain.api,
         getSandbox: async () => uncertain.sandbox,
+        resetSandbox: uncertain.resetSandbox,
         openAuthWindow: () => ({ id: 'win_lost_2', close: vi.fn() }),
       },
       { mode: 'replace', targetFactorId: 'vaf_target' },
     );
-    expect(auth2.ok).toBe(true);
-    if (auth2.ok) {
-      const outcome = await runPasskeyChangeCreateAndStage({ api: uncertain.api, resetSandbox: uncertain.resetSandbox }, auth2.session);
-      expect(outcome.ok).toBe(false);
-      if (!outcome.ok) {
-        expect(outcome.reason).toBe('commit_uncertain');
-        expect(outcome.reconcile).toEqual({
-          kind: 'revoke',
-          rotationId: 'rot_rev_lost',
-          oldWrapMeta: OLD_WRAP_META,
-          stagedNewWrapMeta: NEW_WRAP_META,
-        });
-      }
-      // Must NOT issue a stray extra /cancel after uncertain reconciliation.
-      expect(uncertain.api.cancelVaultPasskeyChange).toHaveBeenCalledTimes(1);
+    expect(outcome2.ok).toBe(false);
+    if (!outcome2.ok) {
+      expect(outcome2.reason).toBe('commit_uncertain');
+      expect(outcome2.reconcile).toEqual({
+        kind: 'revoke',
+        rotationId: 'rot_rev_lost',
+        oldWrapMeta: OLD_WRAP_META,
+        stagedNewWrapMeta: NEW_WRAP_META,
+      });
     }
+    // Must NOT issue a stray extra /cancel after uncertain reconciliation.
+    expect(uncertain.api.cancelVaultPasskeyChange).toHaveBeenCalledTimes(1);
   });
 
   it('runTwoPasskeysSingleWindowFlow runs 4-click add in ONE window (cold reload for Step 3) and closes popup if /stage fails', async () => {

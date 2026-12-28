@@ -846,7 +846,7 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
     expect(screen.getByText('已失效')).toBeTruthy();
     expect(screen.getByText('已打不开保护档')).toBeTruthy();
     expect(screen.getByText(zh.vaults.settings.passkey.noteUnplaced)).toBeTruthy();
-    expect(screen.getByText('另有 1 把仅用于批准操作的通行密钥（不保护保险库数据）。')).toBeTruthy();
+    expect(screen.getByText('另有 1 把通行密钥只用来批准操作，打不开保护档。')).toBeTruthy();
     expect(screen.getByText(zh.vaults.settings.passkey.noteRevokeRollbackPending)).toBeTruthy();
     expect(screen.getAllByRole('button', { name: '更换' })).toHaveLength(2);
     expect(screen.queryByRole('button', { name: '移除' })).toBeNull();
