@@ -436,8 +436,8 @@ class Relay:
             self.stop.on_stop(None)
 
     def _request(self, action: str, payload, before_write):
-        method = action.upper() if action in ("get", "put", "delete") else "POST"
-        path = self.prefix + ("key" if method != "POST" else action)
+        method = action.upper() if action in ("get", "put", "delete") else "GET" if action == "own" else "POST"
+        path = self.prefix + ("key" if action in ("get", "put", "delete") else action)
         if action == "friends":
             method = "PUT"
         data = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("ascii")
@@ -535,6 +535,17 @@ class Relay:
             raise RelayError(Failure.PROTOCOL) from None
         _require(x != a and hashlib.sha256(b"avibe-mail:key:v1\0" + x + a).digest() == key)
         return Peer(**obj), claim
+
+    def own(self) -> set[str]:
+        """The other Avibes of the same person that have letters on. Their numbers: a key comes by the look-up alone."""
+        _, obj = self._call("own")
+        _exact(obj, "avibes")
+        ids = obj["avibes"]
+        _require(isinstance(ids, list) and all(type(each) is str for each in ids) and len(ids) == len(set(ids)))
+        try:
+            return {custody.validate_instance_id(each) for each in ids}
+        except ValueError:
+            raise RelayError(Failure.PROTOCOL) from None
 
     def lookup_stranger(self, *, label: str | None = None, instance_id: str | None = None) -> Peer:
         """On a budget of its own: checking strangers must not use up what writing to friends needs."""

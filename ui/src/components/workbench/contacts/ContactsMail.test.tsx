@@ -430,6 +430,12 @@ describe('addresses of 「邮件」', () => {
     expect(read(now.split('?')[1])).toEqual(selection);
   });
 
+  it('names one partner of another Avibe of his only with its card', () => {
+    const one = '/contacts?view=mail&friend=o1&name=ops&with=main';
+    expect(mailPath(read('?view=mail&friend=o1&name=ops&with=main')!)).toBe(one);
+    expect(mailPath(read('?view=mail&name=ops')!)).toBe('/contacts?view=mail');
+  });
+
   it('narrows by a letter only where there is no card', () => {
     expect(mailPath(read('?view=mail&tab=junk&like=L&letter=M')!)).toBe('/contacts?view=mail&tab=junk&like=L&letter=M');
     expect(mailPath(read('?view=mail&like=L')!)).toBe('/contacts?view=mail');

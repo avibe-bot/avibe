@@ -118,6 +118,8 @@ class Connection:
             action = method.lower()
         elif action == "friends":
             assert method == "PUT"
+        elif action == "own":
+            assert method == "GET"
         else:
             assert method == "POST"
         status, body = self.server.dispatch(caller, action, json.loads(data) if data else {})
@@ -169,6 +171,7 @@ class RelayDouble:
         self.pieces = {}  # Of large files, by their place: (whose, place, letter_id).
         self.taking = set()
         self.older = False  # A build that knows nothing of strangers.
+        self.owned = None  # Whose they are: {Avibe: person}. None: a build that cannot say which are his.
         self.outside = None  # Or what it says of ordinary mail: open, closed, taken.
         self.calls = Counter()
         self.losses = {}
@@ -191,7 +194,8 @@ class RelayDouble:
             key = "kept"
         if key == "lookup" and body.get("instance_id") == name:
             key = "self"
-        self.calls[key] += 1
+        if key != "own" or self.owned is not None:
+            self.calls[key] += 1
         loss = self.losses.pop(key, None)
         if loss == "before":
             raise OSError
@@ -394,6 +398,10 @@ class RelayDouble:
             self.marks[name] = updated
             self.friends_state[name] = uuid4().hex
             return 200, dict(state=self.friends_state[name])
+        if action == "own":  # Rules of avibe-backend's lib/mail/own.ts.
+            if self.owned is None:
+                return 404, {"error": "not_found"}
+            return 200, {"avibes": sorted(other for other in self.keys if other != name and self.live(other) and self.owned.get(other) == self.owned[name])}
         if action == "lookup":
             return self.apply_lookup(body)
         if action == "notes":

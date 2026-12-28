@@ -11,6 +11,8 @@ export type OpenLetter =
 export interface MailSelection {
   tab: LettersTab;
   card: string | null;
+  /** With a card of 「我的实例」: one partner of that Avibe. */
+  name?: string | null;
   bot: string | null;
   /** Narrowed to whoever wrote this letter of the tab. Strangers have no card to narrow it by. */
   like?: string | null;
@@ -36,6 +38,7 @@ export function readMailSelection(params: URLSearchParams): MailSelection | null
     return {
       tab: tab === 'strangers' || tab === 'junk' ? tab : 'all',
       card: get('friend'),
+      ...(get('friend') && get('name') ? { name: get('name') } : {}),
       bot: get('with'),
       ...(like && !get('friend') && (tab === 'strangers' || tab === 'junk') ? { like } : {}),
       open: stranger
@@ -62,10 +65,11 @@ export function readMailSelection(params: URLSearchParams): MailSelection | null
     : null;
 }
 
-export function mailPath({ tab, card, bot, like, open }: MailSelection): string {
+export function mailPath({ tab, card, name, bot, like, open }: MailSelection): string {
   const query = new URLSearchParams({ view: 'mail' });
   if (tab !== 'all') query.set('tab', tab);
   if (card) query.set('friend', card);
+  if (card && name) query.set('name', name);
   if (bot) query.set('with', bot);
   if (like) query.set('like', like);
   if (open?.box === 'strangers') query.set('stranger', open.id);

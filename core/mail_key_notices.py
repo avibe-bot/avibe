@@ -28,7 +28,15 @@ def owe(conn, scope, friend, now) -> None:
     # A friend that is blocked is silent already; its owner asked for that.
     if not friend.blocked_at:
         address = f"{friend.name}@{friend.label}" if friend.name else friend.label
-        _put(conn, scope, KIND, friend.instance_id, dict(address=address), now, due=now)
+        own = dict(text="mail.notice.ownKey") if friend.added_by == "@own" else {}
+        _put(conn, scope, KIND, friend.instance_id, dict(address=address, **own), now, due=now)
+
+
+def tell(conn, scope, slot, text, address, now) -> None:
+    """Something else about an Avibe that he is to hear once, in the same place."""
+    from core.mail_friends import _put
+
+    _put(conn, scope, KIND, slot, dict(address=address, text=text), now, due=now)
 
 
 def settle(conn, scope, instance) -> None:
@@ -58,9 +66,9 @@ async def deliver(engine, row, translate) -> None:
     from modules.im.base import MessageContext
 
     def prepare():
-        address = json.loads(row.payload_json)["address"]
+        said = json.loads(row.payload_json)
         return (_workspace_session(translate("harness.notice.workspaceSession")),
-                translate("mail.notice.keyChanged", address=address))
+                translate(said.get("text", "mail.notice.keyChanged"), address=said["address"]))
 
     try:
         session, text = await asyncio.to_thread(prepare)

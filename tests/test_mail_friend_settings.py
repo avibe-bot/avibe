@@ -24,7 +24,7 @@ from vibe.authorization import AuthorizationContext, can_receive_workbench_event
 from vibe.mail_friends import request_friends
 
 ROOT = "/api/mail/friends"
-VERBS = ("add", "answer", "withdraw", "again", "remove", "edit", "find", "block", "unblock")
+VERBS = ("add", "answer", "withdraw", "again", "remove", "edit", "find", "block", "unblock", "own")
 
 
 def _api(homes, home, action="list", status=200, **kwargs):
