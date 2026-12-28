@@ -13,7 +13,7 @@ import os
 from collections.abc import Collection, Mapping
 from pathlib import Path
 
-from core.folder_health import FolderTimeout, read_folder
+from core.folder_health import read_folder
 from modules.agents.vibey.instructions import _git_paths  # Here, not in the look: loading it takes part of its second.
 
 SETTING = "cleanupPeriodDays"
@@ -73,8 +73,10 @@ async def days_to_keep(cwd: str | os.PathLike[str] | None, env: Mapping[str, str
 
     async def look(root: str, files) -> list[int]:
         try:
-            return await read_folder(root, lambda: _first_own_days(files()), timeout=_LOOK_SECONDS)
-        except (FolderTimeout, OSError):
+            # The start goes on after a second. The disk keeps the three that everybody gives it: at a shorter limit a slow
+            # one would be reported as silent, and others who read the same folder would be refused.
+            return await asyncio.wait_for(read_folder(root, lambda: _first_own_days(files())), _LOOK_SECONDS)
+        except Exception:  # A look that cannot even begin is no reason to fail a start.
             return [_UNKNOWN]
 
     looks = []

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import os
 import re
@@ -15,6 +16,7 @@ from pathlib import Path
 import pytest
 
 import modules.claude_sdk_compat as compat
+from core import folder_health
 from modules import claude_old_chats
 from modules.claude_old_chats import KEEP_DAYS, days_to_keep
 
@@ -124,6 +126,50 @@ async def test_a_look_that_fails_keeps_and_holds_no_start_up(person, monkeypatch
     finally:
         answers.set()
     assert time.monotonic() - began < 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slow", [0.6, 1.6, 2.4])
+async def test_a_slow_disk_is_not_a_dead_one(person, monkeypatch, slow):
+    """The project's disk answers after ``slow`` seconds. Somebody else reads the same Project meanwhile."""
+    project, real, told = person["repo"], claude_old_chats._own_days, []
+
+    def look(path):
+        if path == str(person["project"]):
+            time.sleep(slow)
+        return real(path)
+
+    monkeypatch.setattr(claude_old_chats, "_own_days", look)
+    folder_health.on_folder_change(lambda key, state: told.append((key, state)))
+
+    async def other():
+        await asyncio.sleep(0.3)
+        return await folder_health.read_folder(project, lambda: "read")
+
+    async def command():
+        await asyncio.sleep(1.2)
+        return folder_health.command_silence(str(project), "ls")
+
+    async def start():
+        began = time.monotonic()
+        return await days_to_keep(project, {}, ALL), time.monotonic() - began
+
+    try:
+        (days, waited), read, held = await asyncio.gather(start(), other(), command())
+        await asyncio.sleep(max(0, slow - 1.2) + 0.2)
+        assert (days, read, held, told) == (KEEP_DAYS, "read", None, [])
+        assert waited < 1.5
+    finally:
+        folder_health.on_folder_change(None)
+
+
+@pytest.mark.asyncio
+async def test_a_look_that_cannot_begin_fails_no_start(person, monkeypatch):
+    def no_thread(*_args, **_kwargs):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(claude_old_chats, "read_folder", no_thread)
+    assert await days_to_keep(person["repo"], {}, ALL) == KEEP_DAYS
 
 
 @pytest.mark.skipif(not compat.CLAUDE_SDK_AVAILABLE, reason="claude_agent_sdk is not installed")
