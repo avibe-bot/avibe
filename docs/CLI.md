@@ -1391,9 +1391,14 @@ vibe inbox fetch li@acme.example/50414
   partner here has written in the same thread; the count
   line at the start of a Turn names only how many there are (`strangers 1`).
 - Where ordinary mail goes out, `vibe send li@acme.example --subject 'The offer' --file offer.pdf`
-  sends one, to somebody in the user's contacts only. `vibe outbox` shows what became
-  of it: that it is out, that it came back and why, never that it was read. It is never
-  sent twice; one whose fate nobody knows is shown as not certain.
+  sends one. To somebody in the user's contacts it goes at once; to any other address, in
+  answer to an automatic mail, and for 30 days after somebody has reported a mail as spam,
+  the user sees that very mail first, in the partner's chat, and presses Send or does not
+  (`"outcome": "waiting_for_your_user"`). At most five may wait, for seven days. The first
+  mail of a thread ends with a line that says a partner wrote it; the user may leave it out.
+  `vibe outbox` shows what became of a mail: that it waits for the user, that it is out,
+  that it came back and why, never that it was read. It is never sent twice; one whose fate
+  nobody knows is shown as not certain.
 - Where ordinary mail comes in (`li@acme.example`), it stands in the same lists.
   `vibe inbox read` says first what is proven about its sender, then the name it
   gives itself, its subject and its text, and last its files with the path of
