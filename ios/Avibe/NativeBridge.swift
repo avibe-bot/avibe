@@ -648,6 +648,9 @@ enum NativeBridgeConfiguration {
                 in: .page
             )
         )
+        if let selectionScript = SelectionEndGuard.userScript(instanceOrigin: instanceOrigin) {
+            controller.addUserScript(selectionScript)
+        }
         configuration.userContentController = controller
         configuration.applicationNameForUserAgent = metadata.userAgentSuffix
         return configuration

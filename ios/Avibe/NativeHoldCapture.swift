@@ -2759,11 +2759,22 @@ final class SystemNativeHoldCaptureAudio: NativeHoldCaptureAudio {
 /// recognition (NativeHoldCapture). It never recognises, cancels or delays
 /// anything: the page gets every touch exactly as before.
 final class NativeHoldTouchObserver: UIGestureRecognizer, UIGestureRecognizerDelegate {
+    enum TouchPhase {
+        case began
+        case moved
+        case ended
+        case cancelled
+    }
+
+    typealias TouchPointHandler = @MainActor (WKWebView, TouchPhase, CGPoint) -> Void
+
+    private let onTouch: TouchPointHandler?
     private weak var tracked: UITouch?
     /// A touch was handed to the capture and its end not yet.
     private var following = false
 
-    init() {
+    init(onTouch: TouchPointHandler? = nil) {
+        self.onTouch = onTouch
         super.init(target: nil, action: nil)
         cancelsTouchesInView = false
         delaysTouchesBegan = false
@@ -2775,8 +2786,10 @@ final class NativeHoldTouchObserver: UIGestureRecognizer, UIGestureRecognizerDel
         guard tracked == nil, let touch = touches.first, let webView = view as? WKWebView else { return }
         tracked = touch
         following = true
+        let point = touch.location(in: webView)
+        onTouch?(webView, .began, point)
         NativeHoldCapture.shared.touchDown(
-            at: touch.location(in: webView), in: webView, timestamp: touch.timestamp,
+            at: point, in: webView, timestamp: touch.timestamp,
             deliveredAfterMs: max(0, Int(((ProcessInfo.processInfo.systemUptime - touch.timestamp) * 1000).rounded())),
             // The touch itself knows where the finger is and when it lifts,
             // whether or not UIKit goes on telling this recogniser.
@@ -2795,22 +2808,25 @@ final class NativeHoldTouchObserver: UIGestureRecognizer, UIGestureRecognizerDel
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let tracked, touches.contains(tracked), let webView = view as? WKWebView else { return }
-        NativeHoldCapture.shared.touchMoved(to: tracked.location(in: webView), in: webView)
+        let point = tracked.location(in: webView)
+        onTouch?(webView, .moved, point)
+        NativeHoldCapture.shared.touchMoved(to: point, in: webView)
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
-        finish(touches)
+        finish(touches, cancelled: false)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
-        finish(touches)
+        finish(touches, cancelled: true)
     }
 
-    private func finish(_ touches: Set<UITouch>) {
+    private func finish(_ touches: Set<UITouch>, cancelled: Bool) {
         guard let tracked, touches.contains(tracked) else { return }
         self.tracked = nil
         following = false
         if let webView = view as? WKWebView {
+            onTouch?(webView, cancelled ? .cancelled : .ended, tracked.location(in: webView))
             NativeHoldCapture.shared.touchEnded(in: webView, timestamp: tracked.timestamp)
         }
         // Never a gesture of its own: the next touch starts it afresh.
@@ -2825,9 +2841,13 @@ final class NativeHoldTouchObserver: UIGestureRecognizer, UIGestureRecognizerDel
         // A reset is not always a lift: the capture is told of an end only
         // when the touch is gone or says it lifted. A finger still down is
         // asked again when its cue is due.
-        if following, let webView = view as? WKWebView,
-           let lifted = Self.state(of: tracked, in: webView).liftedAt {
-            NativeHoldCapture.shared.touchEnded(in: webView, timestamp: lifted)
+        if following, let webView = view as? WKWebView {
+            let touchState = Self.state(of: tracked, in: webView)
+            if let lifted = touchState.liftedAt {
+                let phase: TouchPhase = tracked?.phase == .cancelled ? .cancelled : .ended
+                onTouch?(webView, phase, touchState.point ?? .zero)
+                NativeHoldCapture.shared.touchEnded(in: webView, timestamp: lifted)
+            }
         }
         following = false
         tracked = nil

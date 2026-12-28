@@ -1088,7 +1088,12 @@ final class WebViewController: UIViewController {
         retainedWebView = created
         created.tintColor = Self.resolvedWebViewTintColor(for: pageColorScheme)
         observePrimaryNavigationState(created)
-        created.addGestureRecognizer(NativeHoldTouchObserver())
+        let selectionForwarder = SelectionEndGuard.TouchForwarder()
+        created.addGestureRecognizer(
+            NativeHoldTouchObserver { webView, phase, point in
+                selectionForwarder.handle(phase, at: point, in: webView)
+            }
+        )
         NativeHoldCapture.shared.watch(created)
         return created
     }
