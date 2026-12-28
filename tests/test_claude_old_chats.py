@@ -1,0 +1,181 @@
+"""A start of Claude Code by Avibe deletes no conversation that nobody used for a while."""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+import modules.claude_sdk_compat as compat
+from modules import claude_old_chats
+from modules.claude_old_chats import KEEP_DAYS, days_to_keep
+
+ROOT = Path(__file__).resolve().parents[1]
+ALL = ["user", "project", "local"]
+
+
+@pytest.fixture
+def person(tmp_path, monkeypatch):
+    """A person's home and a repository with a linked worktree, both his Projects."""
+    for name in ("CLAUDE_CONFIG_DIR", "GIT_DIR", "GIT_WORK_TREE"):
+        monkeypatch.delenv(name, raising=False)
+    home, repo, tree = tmp_path / "home", tmp_path / "repo", tmp_path / "tree"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    git = ["git", "-c", "user.name=x", "-c", "user.email=x@example.invalid"]
+    subprocess.run([*git, "init", "-q", str(repo)], check=True)
+    subprocess.run([*git, "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    subprocess.run([*git, "-C", str(repo), "worktree", "add", "-q", str(tree)], check=True, capture_output=True)
+    (repo / "sub").mkdir()
+    return {
+        "home": home, "repo": repo, "tree": tree, "sub": repo / "sub",
+        "user": home / ".claude" / "settings.json",
+        "project": repo / ".claude" / "settings.json",
+        "local": repo / ".claude" / "settings.local.json",
+        "sub-local": repo / "sub" / ".claude" / "settings.local.json",
+        "tree-project": tree / ".claude" / "settings.json",
+    }
+
+
+def _write(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content if isinstance(content, str) else json.dumps(content))
+
+
+def _days(value):
+    return {"model": "opus", "cleanupPeriodDays": value}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("files, folder, expected", [
+    ({}, "repo", KEEP_DAYS),
+    ({"user": {"model": "opus"}}, "repo", KEEP_DAYS),
+    ({"user": _days(7)}, "repo", 7),
+    ({"user": _days(9999)}, "repo", 9999),
+    ({"user": _days(7), "project": _days(60)}, "repo", 60),
+    ({"project": _days(60), "local": _days(1)}, "repo", 1),
+    ({"local": _days(12)}, "sub", 12),
+    ({"local": _days(12), "sub-local": _days(5)}, "sub", 12),
+    ({"sub-local": _days(5)}, "sub", 5),
+    ({"local": _days(12)}, "tree", 12),
+    ({"project": _days(60)}, "tree", KEEP_DAYS),
+    ({"tree-project": _days(8)}, "tree", 8),
+    # What cannot be told may have been a longer time.
+    ({"user": "{broken"}, "repo", KEEP_DAYS),
+    ({"user": "[]"}, "repo", KEEP_DAYS),
+    ({"user": _days(7), "local": "{broken"}, "repo", KEEP_DAYS),
+    ({"user": _days(0)}, "repo", KEEP_DAYS),
+    ({"user": _days("7")}, "repo", KEEP_DAYS),
+    ({"user": _days(True)}, "repo", KEEP_DAYS),
+], ids=str)
+async def test_the_time_a_person_set_stands_and_else_a_long_one(person, files, folder, expected):
+    for name, content in files.items():
+        _write(person[name], content)
+    before = {name: person[name].read_bytes() for name in files}
+    assert await days_to_keep(person[folder], {}, ALL) == expected
+    assert {name: person[name].read_bytes() for name in files} == before
+
+
+@pytest.mark.asyncio
+async def test_only_the_files_of_this_start_count(person, tmp_path):
+    _write(person["project"], _days(60))
+    _write(person["local"], _days(1))
+    assert await days_to_keep(person["repo"], {}, ["user"]) == KEEP_DAYS
+    _write(tmp_path / "moved" / "settings.json", _days(5))
+    _write(person["user"], _days(7))
+    assert await days_to_keep(person["repo"], {"CLAUDE_CONFIG_DIR": str(tmp_path / "moved")}, ["user"]) == 5
+    # Where a repository is the home folder itself, Claude Code reads no local file at its root for a folder below.
+    assert await days_to_keep(person["sub"], {"HOME": str(person["repo"])}, ["local"]) == KEEP_DAYS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disk", ["refused", "silent"])
+async def test_a_look_that_fails_keeps_and_holds_no_start_up(person, monkeypatch, disk):
+    _write(person["user"], _days(7))
+    answers, real = threading.Event(), claude_old_chats._own_days
+
+    def look(path):
+        if disk == "silent" and path == str(person["user"]):
+            answers.wait(30)
+        return real(path)
+
+    monkeypatch.setattr(claude_old_chats, "_own_days", look)
+    if disk == "refused":
+        person["user"].chmod(0)
+        if os.access(person["user"], os.R_OK):
+            pytest.skip("this account reads everything")
+    began = time.monotonic()
+    try:
+        assert await days_to_keep(person["repo"], {}, ALL) == KEEP_DAYS
+    finally:
+        answers.set()
+    assert time.monotonic() - began < 3
+
+
+@pytest.mark.skipif(not compat.CLAUDE_SDK_AVAILABLE, reason="claude_agent_sdk is not installed")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settings", [None, '{"autoMemoryEnabled":false}', '{"env":{"ANTHROPIC_AUTH_TOKEN":"fixture"}}'])
+async def test_every_start_is_told_and_the_next_one_looks_again(person, monkeypatch, settings):
+    from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+
+    told = []
+
+    async def connect(client, prompt=None):
+        argv = SubprocessCLITransport(prompt="", options=client.options)._build_command()
+        given = argv[argv.index("--settings") + 1]
+        given = json.loads(given if given.startswith("{") else Path(given).read_text())
+        told.append(given.pop("cleanupPeriodDays"))
+        assert given == json.loads(settings or "{}")
+
+    async def disconnect(_client):
+        pass
+
+    monkeypatch.setattr(compat._ClaudeSDKClient, "connect", connect)
+    monkeypatch.setattr(compat._ClaudeSDKClient, "disconnect", disconnect)
+    client = compat.ClaudeSDKClient(options=compat.ClaudeAgentOptions(
+        cwd=person["repo"], settings=settings, setting_sources=ALL, cli_path="/fixture/claude"))
+    await client.connect()
+    await client.disconnect()
+    _write(person["user"], _days(7))
+    await client.connect()
+    await client.disconnect()
+    assert told == [KEEP_DAYS, 7]
+
+
+def _python_files():
+    for folder in ("core", "modules", "vibe", "storage", "config"):
+        yield from (ROOT / folder).rglob("*.py")
+
+
+def test_no_start_of_claude_code_goes_past_the_one_place():
+    """A conversation starts only through ``modules.claude_sdk_compat``. The bare command is run only for what begins
+    none, and so clears nothing (measured with 2.1.285): its version, its sign-in state and signing out."""
+    clients, commands, binary = set(), set(), "self._get_cli_binary('claude')"
+    for path in _python_files():
+        source = path.read_text(encoding="utf-8")
+        if "claude" not in source:
+            continue
+        name = path.relative_to(ROOT).as_posix()
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("claude_agent_sdk"):
+                clients |= {(name, item.name) for item in node.names if item.name in {"ClaudeSDKClient", "query"}}
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and binary in ast.unparse(node):
+                for call in (item for item in ast.walk(node) if isinstance(item, ast.Call)):
+                    arguments = [ast.unparse(item) for item in call.args]
+                    if len(arguments) > 1 and arguments[0] in {binary, "binary"}:
+                        commands.add((name, *arguments[1:3]))
+    assert clients == {("modules/claude_sdk_runtime.py", "ClaudeSDKClient")}
+    assert commands == {
+        ("core/agent_auth_service.py", "'auth'", "'status'"),
+        ("core/agent_auth_service.py", "'auth'", "'logout'"),
+        # Codex and OpenCode, in the same function.
+        ("core/agent_auth_service.py", "'login'", "'status'"),
+        ("core/agent_auth_service.py", "'auth'", "'list'"),
+    }
