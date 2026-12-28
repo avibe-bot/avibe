@@ -8,10 +8,13 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
+import time
 
 import pytest
 import yaml
@@ -4946,3 +4949,198 @@ def test_collect_invokes_ci_screentime_disable_in_order_including_retries_and_pr
     assert ci_gh_out.read_text(encoding='utf-8') == baseline_gh_text
     shutil.copytree(worker_ci / 'gate-evidence/0', verifier / 'gate-evidence/0')
     assert gate.verdict(verifier)['passed_count'] == 4
+
+
+def test_ios_gate_cancelled_diagnostic_upload_condition_and_unchanged_contract():
+    """Cancelled shards upload existing gate-xcresults best-effort without broadening clean passing uploads."""
+    workflow = yaml.safe_load((ROOT / '.github/workflows/ios-gate.yml').read_text(encoding='utf-8'))
+    assert workflow['permissions'] == {'contents': 'read'}
+    shard_job = workflow['jobs']['gate-shard']
+    assert 'permissions' not in shard_job
+    assert shard_job['timeout-minutes'] == 35
+
+    steps = {step['name']: step for step in shard_job['steps'] if 'name' in step}
+    evidence_step = steps['Upload shard evidence']
+    assert evidence_step['if'] == 'always()'
+    assert evidence_step['with'] == {
+        'name': 'ios-gate-evidence-${{ github.run_attempt }}-${{ matrix.shard }}',
+        'path': '${{ runner.temp }}/gate-evidence/${{ matrix.shard }}',
+        'retention-days': 90,
+        'if-no-files-found': 'ignore',
+    }
+
+    diag_step = steps['Upload failed or retried shard xcresult diagnostics']
+    assert diag_step['if'] == "failure() || cancelled() || steps.collect.outputs.had_retry == 'true'"
+    assert diag_step['with'] == {
+        'name': 'ios-gate-xcresult-${{ github.run_attempt }}-${{ matrix.shard }}',
+        'path': '${{ runner.temp }}/gate-xcresults',
+        'retention-days': 7,
+        'if-no-files-found': 'ignore',
+    }
+
+    # Evaluate the GitHub Actions expression semantics across all shard terminal states:
+    # clean pass stays skipped; retry, failure, and cancellation all run the best-effort upload.
+    expr = diag_step['if']
+    clauses = [part.strip() for part in expr.split('||')]
+    assert set(clauses) == {'failure()', 'cancelled()', "steps.collect.outputs.had_retry == 'true'"}
+
+    def eval_diag_upload(*, status: str, had_retry: str) -> bool:
+        # In Actions, a step runs on cancellation only if always() or cancelled() appears in `if`.
+        handles_cancel = 'always()' in clauses or 'cancelled()' in clauses
+        if status == 'cancelled' and not handles_cancel:
+            return False
+        values = {
+            'failure()': status == 'failure',
+            'cancelled()': status == 'cancelled',
+            "steps.collect.outputs.had_retry == 'true'": had_retry == 'true',
+        }
+        return any(values[c] for c in clauses)
+
+    assert eval_diag_upload(status='success', had_retry='false') is False
+    assert eval_diag_upload(status='success', had_retry='') is False
+    assert eval_diag_upload(status='success', had_retry='true') is True
+    assert eval_diag_upload(status='failure', had_retry='false') is True
+    assert eval_diag_upload(status='cancelled', had_retry='') is True
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Exercise POSIX signal cancellation during method_gate.collect')
+def test_method_gate_collect_streams_live_progress_and_preserves_gate_xcresults_on_cancel(toy):
+    """Real collect + run_logged streams stuck test names live and leaves partial log/xcresult in gate-xcresults."""
+    worker = toy / 'cancelled-shard'
+    shutil.copytree(toy / 'gate-input', worker / 'gate-input')
+    plan_path = worker / 'gate-input/plan.json'
+    plan = json.loads(plan_path.read_text(encoding='utf-8'))
+    archive = worker / 'gate-input/products.tgz'
+    with tarfile.open(archive, 'w:gz') as packed:
+        stub_file = toy / 'stub.txt'
+        stub_file.write_text('ok', encoding='utf-8')
+        packed.add(stub_file, arcname='stub.txt')
+    plan['products'] = gate.transport.digest(archive)
+    write(plan_path, plan)
+
+    ident = plan['identity']
+    shard_methods = gate.target_methods(plan, 0)
+    first_target = next(iter(shard_methods))
+    first_method = shard_methods[first_target][0]
+    _t, cls_name, meth_name = first_method.split('/')
+
+    # Run real method_gate.collect in a subprocess with a synthetic xcodebuild stub invoked via real run_logged.
+    stub_xcodebuild = """
+import pathlib, sys, time
+res_path = pathlib.Path(sys.argv[1])
+cls_name, meth_name, target = sys.argv[2], sys.argv[3], sys.argv[4]
+res_path.mkdir(parents=True, exist_ok=True)
+(res_path / 'Info.plist').write_text('<plist/>', encoding='utf-8')
+sys.stdout.buffer.write(b"Testing started\\n")
+sys.stdout.buffer.write(f"Test Case '-[{target}.{cls_name} {meth_name}]' started.\\n".encode('utf-8'))
+sys.stdout.buffer.flush()
+time.sleep(30)
+"""
+    driver = """
+import json, os, pathlib, subprocess, sys
+from ios.scripts import method_gate as gate
+from ios.scripts import xctest_support as native
+from ios.scripts.method_gate_plan import Policy
+
+worker = pathlib.Path(sys.argv[1])
+policy_dir = pathlib.Path(sys.argv[2])
+stub_code = sys.argv[3]
+cls_name, meth_name = sys.argv[4], sys.argv[5]
+tools = json.loads(sys.argv[6])
+orig_run = subprocess.run
+
+def fake_run(cmd, *args, **kwargs):
+    if cmd[:3] == ['xcrun', 'simctl', 'bootstatus']:
+        return subprocess.CompletedProcess(cmd, 0)
+    return orig_run(cmd, *args, **kwargs)
+
+def fake_run_methods(products, target, row, methods, result, log, temp):
+    return native.run_logged(
+        [sys.executable, '-c', stub_code, str(result), cls_name, meth_name, target],
+        os.environ,
+        log,
+    )
+
+toy_policy = Policy.load(policy_dir)
+Policy.load = staticmethod(lambda *a, **kw: toy_policy)
+subprocess.run = fake_run
+gate.transport.run_methods = fake_run_methods
+gate.toolchain = lambda: tools
+gate.collect(worker, 0)
+"""
+    env = {
+        **os.environ,
+        'IOS_GATE_MODE': ident['mode'],
+        'GITHUB_EVENT_NAME': ident['event'],
+        'GITHUB_REPOSITORY': ident['repository'],
+        'WORKFLOW_REF': ident['workflow_ref'],
+        'WORKFLOW_PATH': ident['workflow_path'],
+        'SOURCE_SHA': ident['source_sha'],
+        'WORKFLOW_SHA': ident['workflow_sha'],
+        'GITHUB_RUN_ID': ident['run'],
+        'GITHUB_RUN_ATTEMPT': ident['attempt'],
+        'BUILD_ATTEMPT': ident['attempt'],
+        'PLAN_SHA': gate.transport.digest(plan_path),
+        'PRODUCTS_ID': '88',
+        'SIMULATOR_ID': 'toy-device',
+        'GITHUB_ACTIONS': 'false',
+    }
+    proc = subprocess.Popen(
+        [
+            sys.executable, '-c', driver,
+            str(worker), str(toy / 'policy'), stub_xcodebuild,
+            cls_name, meth_name, json.dumps(plan['toolchain']),
+        ],
+        cwd=ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        buf = bytearray()
+        lines: list[str] = []
+        target_line = f"[xctest] Test Case '-[{first_target}.{cls_name} {meth_name}]' started."
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if target_line in lines:
+                break
+            ready, _, _ = select.select([fd], [], [], 0.1)
+            if not ready:
+                continue
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            while (nl := buf.find(b'\n')) != -1:
+                lines.append(bytes(buf[:nl]).decode('utf-8', errors='replace'))
+                del buf[: nl + 1]
+
+        # Still running: shard phase header and stuck test name are already live on stdout.
+        if proc.poll() is not None:
+            err = proc.stderr.read().decode('utf-8', errors='replace') if proc.stderr else ''
+            pytest.fail(f'collect exited early ({proc.returncode}): {err}')
+        assert f'[xctest] shard 0: running {first_target} ({len(shard_methods[first_target])} methods)' in lines
+        assert target_line in lines
+
+        # Cancel collect (as Actions does on 35m timeout / manual cancel).
+        proc.send_signal(signal.SIGTERM)
+        _out, _err = proc.communicate(timeout=10)
+        assert proc.returncode == -signal.SIGTERM
+
+        # gate-xcresults retains both partial log (naming the stuck test) and partial xcresult for cancelled upload.
+        raw_dir = worker / 'gate-xcresults'
+        partial_log = (raw_dir / f'{first_target}.log').read_text(encoding='utf-8')
+        assert f"Test Case '-[{first_target}.{cls_name} {meth_name}]' started." in partial_log
+        assert (raw_dir / f'{first_target}.xcresult/Info.plist').is_file()
+
+        # Verdict/evidence contract is untouched: no partial or forged files in gate-evidence/0.
+        assert list((worker / 'gate-evidence/0').iterdir()) == []
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()

@@ -4,11 +4,15 @@ import errno
 import json
 import os
 from pathlib import Path
+import select
+import signal
 import subprocess
 import sys
+import time
 
 import pytest
 
+from ios.scripts import xctest_support as xctest_support
 from scripts import ci_native_pr_tests as native
 from scripts.ci_native_pr_tests import (
     CONTRACTS,
@@ -377,6 +381,322 @@ def test_native_log_save_failure_is_not_a_test_pass(tmp_path, monkeypatch):
     monkeypatch.setattr(native.os, 'fsync', no_space)
     with pytest.raises(OSError, match='disk full'):
         native.run_logged([sys.executable, '-c', 'print("passed")'], os.environ, tmp_path / 'execution.log')
+
+
+def _read_lines_until(stream, predicate, timeout_s: float = 10.0) -> list[str]:
+    """Read lines incrementally from a live pipe until predicate(lines) holds or timeout."""
+    fd = stream.fileno()
+    buf = bytearray()
+    lines: list[str] = []
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate(lines):
+            return lines
+        remaining = max(0.0, deadline - time.monotonic())
+        ready, _, _ = select.select([fd], [], [], min(remaining, 0.1))
+        if not ready:
+            continue
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        while (nl := buf.find(b'\n')) != -1:
+            lines.append(bytes(buf[:nl]).decode('utf-8', errors='replace'))
+            del buf[: nl + 1]
+    if buf:
+        lines.append(bytes(buf).decode('utf-8', errors='replace'))
+    return lines
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Exercise POSIX pipe live streaming and partial-log flush')
+@pytest.mark.parametrize('code', [0, 65])
+def test_run_logged_streams_safe_live_progress_and_flushes_partial_log_before_child_exits(tmp_path, code):
+    log_path = tmp_path / 'AvibeTests.log'
+    release_file = tmp_path / 'release.flag'
+    producer = """
+import pathlib, sys, time
+release = pathlib.Path(sys.argv[1])
+exit_code = int(sys.argv[2])
+out = sys.stdout.buffer
+out.write(b"Testing started\\n")
+out.write(b"Test Suite 'Selected tests' started at 2026-12-28 04:28:41.883.\\n")
+out.write(b"::error::must-not-interpret\\n")
+out.write(b"##[add-mask]secret-token-value\\n")
+out.write(b"password=supersecret-raw-byte-\\xff\\n")
+out.write(b"Test Case '-[AvibeTests.DirectPathAppTests ")
+out.flush()
+time.sleep(0.05)
+out.write(b"testStuckCase]' started.\\n")
+out.flush()
+deadline = time.monotonic() + 20.0
+while not release.exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+out.write(b"Test Case '-[AvibeTests.DirectPathAppTests testStuckCase]' passed (1.234 seconds).\\n")
+out.write(b"** TEST EXECUTE SUCCEEDED **\\n")
+out.flush()
+sys.exit(exit_code)
+"""
+    driver = (
+        "from ios.scripts.xctest_support import run_logged; "
+        "from pathlib import Path; import os, sys; "
+        "res = run_logged([sys.executable, '-c', sys.argv[2], sys.argv[3], sys.argv[4]], os.environ, Path(sys.argv[1])); "
+        "sys.exit(res.returncode)"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, '-c', driver, str(log_path), producer, str(release_file), str(code)],
+        cwd=Path(__file__).resolve().parents[1],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert proc.stdout is not None
+        live_lines = _read_lines_until(
+            proc.stdout,
+            lambda seen: any(
+                "Test Case '-[AvibeTests.DirectPathAppTests testStuckCase]' started." in line
+                for line in seen
+            ),
+        )
+        # Producer is STILL running (blocked on release_file), yet live safe progress and partial log are visible.
+        assert proc.poll() is None, 'Producer exited before pre-exit visibility was checked'
+        assert '[xctest] Testing started' in live_lines
+        assert "[xctest] Test Suite 'Selected tests' started at 2026-12-28 04:28:41.883." in live_lines
+        assert "[xctest] Test Case '-[AvibeTests.DirectPathAppTests testStuckCase]' started." in live_lines
+        live_text = '\n'.join(live_lines)
+        assert '::error::' not in live_text
+        assert '##[add-mask]' not in live_text
+        assert 'secret-token-value' not in live_text
+        assert 'supersecret' not in live_text
+
+        partial_bytes = log_path.read_bytes()
+        assert b"Test Case '-[AvibeTests.DirectPathAppTests testStuckCase]' started.\n" in partial_bytes
+        assert b"password=supersecret-raw-byte-\xff\n" in partial_bytes
+
+        release_file.write_text('go', encoding='utf-8')
+        remaining_out, err = proc.communicate(timeout=10)
+        assert proc.returncode == code, err.decode('utf-8', errors='replace')
+        final_bytes = log_path.read_bytes()
+        expected = (
+            b"Testing started\n"
+            b"Test Suite 'Selected tests' started at 2026-12-28 04:28:41.883.\n"
+            b"::error::must-not-interpret\n"
+            b"##[add-mask]secret-token-value\n"
+            b"password=supersecret-raw-byte-\xff\n"
+            b"Test Case '-[AvibeTests.DirectPathAppTests testStuckCase]' started.\n"
+            b"Test Case '-[AvibeTests.DirectPathAppTests testStuckCase]' passed (1.234 seconds).\n"
+            b"** TEST EXECUTE SUCCEEDED **\n"
+        )
+        assert final_bytes == expected
+        assert b"[xctest] Test Case '-[AvibeTests.DirectPathAppTests testStuckCase]' passed (1.234 seconds)." in remaining_out
+    finally:
+        release_file.write_text('go', encoding='utf-8')
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Exercise POSIX signal cancellation and hard-kill partial logs')
+@pytest.mark.parametrize('cancel_mode', ['sigterm_cooperative', 'sigterm_stubborn', 'sigint', 'sigkill'])
+def test_run_logged_preserves_partial_log_on_graceful_cancel_and_hard_kill(tmp_path, cancel_mode):
+    log_path = tmp_path / 'AvibeTests.log'
+    pid_file = tmp_path / 'child.pid'
+    producer = """
+import os, pathlib, signal, sys, time
+mode = sys.argv[1]
+pid_file = pathlib.Path(sys.argv[2])
+pid_file.write_text(str(os.getpid()), encoding='utf-8')
+if mode == 'sigterm_cooperative':
+    def on_term(_sig, _frame):
+        sys.stdout.buffer.write(b"Test Case '-[AvibeTests.HangTests testStuck]' failed (0.500 seconds).\\n")
+        sys.stdout.buffer.flush()
+        sys.exit(65)
+    signal.signal(signal.SIGTERM, on_term)
+elif mode == 'sigterm_stubborn':
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+sys.stdout.buffer.write(b"Testing started\\n")
+sys.stdout.buffer.write(b"Test Case '-[AvibeTests.HangTests testStuck]' started.\\n")
+sys.stdout.buffer.flush()
+time.sleep(30)
+"""
+    driver = (
+        "from ios.scripts.xctest_support import run_logged; "
+        "from pathlib import Path; import os, sys; "
+        "run_logged([sys.executable, '-c', sys.argv[2], sys.argv[3], sys.argv[4]], os.environ, Path(sys.argv[1]))"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, '-c', driver, str(log_path), producer, cancel_mode, str(pid_file)],
+        cwd=Path(__file__).resolve().parents[1],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    child_pid: int | None = None
+    try:
+        assert proc.stdout is not None
+        live_lines = _read_lines_until(
+            proc.stdout,
+            lambda seen: any("Test Case '-[AvibeTests.HangTests testStuck]' started." in line for line in seen),
+        )
+        assert "[xctest] Test Case '-[AvibeTests.HangTests testStuck]' started." in live_lines
+        assert proc.poll() is None
+        child_pid = int(pid_file.read_text(encoding='utf-8').strip())
+
+        if cancel_mode.startswith('sigterm'):
+            proc.send_signal(signal.SIGTERM)
+        elif cancel_mode == 'sigint':
+            proc.send_signal(signal.SIGINT)
+        else:
+            proc.send_signal(signal.SIGKILL)
+
+        out_tail, _ = proc.communicate(timeout=10)
+        assert proc.returncode != 0
+        if cancel_mode.startswith('sigterm'):
+            assert proc.returncode == -signal.SIGTERM
+            assert b'[xctest] interrupted before exit; partial log preserved' in out_tail
+        elif cancel_mode == 'sigkill':
+            assert proc.returncode == -signal.SIGKILL
+
+        saved = log_path.read_bytes()
+        assert b"Testing started\n" in saved
+        assert b"Test Case '-[AvibeTests.HangTests testStuck]' started.\n" in saved
+        if cancel_mode == 'sigterm_cooperative':
+            assert b"Test Case '-[AvibeTests.HangTests testStuck]' failed (0.500 seconds).\n" in saved
+
+        if cancel_mode != 'sigkill':
+            # Graceful cancel must terminate and reap the child rather than leaving an orphan.
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                pytest.fail(f'Child pid {child_pid} still alive after {cancel_mode}')
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        if child_pid is not None:
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Exercise POSIX closed and full console pipe isolation')
+@pytest.mark.parametrize('console_mode', ['closed', 'full'])
+@pytest.mark.parametrize('code', [0, 65, 1])
+def test_run_logged_bounded_with_closed_and_full_console_and_exact_status(tmp_path, console_mode, code):
+    path = tmp_path / 'execution.log'
+    producer = (
+        "import sys; "
+        "sys.stdout.buffer.write(b\"Testing started\\nTest Case '-[AvibeTests.FooTests testBar]' started.\\n\" + b'Z' * 65536 + b'\\n'); "
+        "sys.stdout.buffer.flush(); "
+        f"sys.exit({code})"
+    )
+    driver = (
+        "from ios.scripts.xctest_support import run_logged; from pathlib import Path; import os, sys; "
+        "sys.exit(run_logged([sys.executable, '-c', sys.argv[2]], os.environ, Path(sys.argv[1])).returncode)"
+    )
+    reader, writer = os.pipe()
+    try:
+        if console_mode == 'closed':
+            os.close(reader)
+            reader = -1
+        else:
+            os.set_blocking(writer, False)
+            with pytest.raises(BlockingIOError):
+                while True:
+                    os.write(writer, b'x' * 4096)
+            with pytest.raises(BlockingIOError):
+                while True:
+                    os.write(writer, b'x')
+            os.set_blocking(writer, True)
+
+        started = time.monotonic()
+        run = subprocess.run(
+            [sys.executable, '-c', driver, str(path), producer],
+            cwd=Path(__file__).resolve().parents[1],
+            stdout=writer,
+            stderr=subprocess.PIPE,
+            timeout=10,
+        )
+        elapsed = time.monotonic() - started
+        assert run.returncode == code, run.stderr
+        assert elapsed < 8.0
+        assert os.get_blocking(writer) is True
+        expected = b"Testing started\nTest Case '-[AvibeTests.FooTests testBar]' started.\n" + b'Z' * 65536 + b'\n'
+        assert path.read_bytes() == expected
+    finally:
+        os.close(writer)
+        if reader >= 0:
+            os.close(reader)
+
+
+def test_format_live_xctest_progress_allowlist_and_sanitization(capsys):
+    assert xctest_support.format_live_xctest_progress('Testing started') == '[xctest] Testing started'
+    assert (
+        xctest_support.format_live_xctest_progress(
+            "Test Suite 'Selected tests' started at 2026-12-28 04:28:41.883."
+        )
+        == "[xctest] Test Suite 'Selected tests' started at 2026-12-28 04:28:41.883."
+    )
+    assert (
+        xctest_support.format_live_xctest_progress(
+            "Test Case '-[AvibeTests.DirectPathAppTests testFoo]' started."
+        )
+        == "[xctest] Test Case '-[AvibeTests.DirectPathAppTests testFoo]' started."
+    )
+    assert (
+        xctest_support.format_live_xctest_progress(
+            "Test Case '-[AvibeTests.DirectPathAppTests testFoo]' failed (125.730 seconds)."
+        )
+        == "[xctest] Test Case '-[AvibeTests.DirectPathAppTests testFoo]' failed (125.730 seconds)."
+    )
+    assert (
+        xctest_support.format_live_xctest_progress(
+            "Test case 'AvibeTests.DirectPathAppTests.testFoo()' passed on 'iPhone 18 Pro' (0.125 seconds)."
+        )
+        == "[xctest] Test Case 'AvibeTests.DirectPathAppTests.testFoo()' passed (0.125 seconds)."
+    )
+    assert (
+        xctest_support.format_live_xctest_progress(
+            'Restarting after unexpected exit, crash, or test timeout in AvibeTests.FooTests/testBar(); ::error::smuggled'
+        )
+        == '[xctest] Restarting after unexpected exit, crash, or test timeout in AvibeTests.FooTests/testBar()'
+    )
+    assert (
+        xctest_support.format_live_xctest_progress('** TEST EXECUTE FAILED **')
+        == '[xctest] ** TEST EXECUTE FAILED **'
+    )
+
+    # Arbitrary output, secrets, and workflow-command injection attempts are rejected.
+    for rejected in (
+        '::error::injected command',
+        '##[add-mask]secret',
+        "Test Case '-[AvibeTests.Foo testBar]' started. ::error::bad",
+        "Test Suite '::error::bad' started at 2026-12-28 04:28:41.883.",
+        'Restarting after unexpected exit, crash, or test timeout in ::error::evil',
+        '2026-12-28 04:28:41.000+0000 Avibe[123:456] token=secret-value',
+    ):
+        assert xctest_support.format_live_xctest_progress(rejected) is None, rejected
+
+    # Direct emit_live_progress neutralizes nested workflow-command delimiters, control chars, and bounds length <= 512B.
+    capsys.readouterr()
+    xctest_support.emit_live_progress(':::error::: ###[cmd]\x1b[31m\r\n' + 'x' * 700)
+    emitted = capsys.readouterr().out
+    assert emitted.endswith('\n')
+    assert len(emitted.encode('ascii')) <= 512
+    assert '::' not in emitted
+    assert '##[' not in emitted
+    assert '\x1b' not in emitted
+    assert '\r' not in emitted
 
 
 @pytest.mark.parametrize("mode, calls", [
