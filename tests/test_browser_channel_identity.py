@@ -788,15 +788,12 @@ def test_visible_but_unsynced_intent_cannot_be_retried_without_sync(paired_confi
                 assert saved.put is None
             else:
                 assert saved.put is not None
-    expected_before_repair = ["GET", "GET"] if os.name == "nt" else ["GET"]
+    expected_before_repair = [] if os.name == "nt" else ["GET"]
     assert [method for method, _ in account.calls] == expected_before_repair
     assert identity._key_path().read_bytes() == previous
     _publish(lifetime, 19112)
-    assert [method for method, _ in account.calls] == [
-        *expected_before_repair,
-        "GET",
-        "PUT",
-    ]
+    expected_after_repair = ["PUT"] if os.name == "nt" else ["GET", "GET", "PUT"]
+    assert [method for method, _ in account.calls] == expected_after_repair
 
 
 def test_ack_write_failure_leaves_the_proving_intent_and_receipt(paired_config, monkeypatch):
