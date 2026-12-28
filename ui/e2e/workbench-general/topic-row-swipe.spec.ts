@@ -20,6 +20,8 @@ interface SwipeFixture {
   archiveCalls: string[];
   restoreCalls: string[];
   markCalls: string[];
+  /** How long the server takes to end or archive a topic. */
+  server: { leaveMs: number };
 }
 
 async function mountTopicSwipeFixture(page: Page): Promise<SwipeFixture> {
@@ -210,10 +212,12 @@ async function mountTopicSwipeFixture(page: Page): Promise<SwipeFixture> {
     );
   });
 
-  await page.route('**/api/sessions/*', (route) => {
+  const server = { leaveMs: 0 };
+  await page.route('**/api/sessions/*', async (route) => {
     if (route.request().method() === 'DELETE') {
       const id = decodeURIComponent(route.request().url().split('/api/sessions/')[1]!.split('?')[0]!);
       archiveCalls.push(id);
+      await new Promise((resolve) => setTimeout(resolve, server.leaveMs));
       archived.add(id);
       const row = byId.get(id)!;
       return route.fulfill({ json: { ...row, status: 'archived' } });
@@ -224,7 +228,7 @@ async function mountTopicSwipeFixture(page: Page): Promise<SwipeFixture> {
   await page.setViewportSize(NARROW);
   await open(page, '/projects', { lang: 'en', theme: 'light' });
   await expect(page.locator('a[data-topic="top_end_1"]')).toBeVisible();
-  return { denied, archiveCalls, restoreCalls, markCalls };
+  return { denied, archiveCalls, restoreCalls, markCalls, server };
 }
 
 async function cdpDrag(
@@ -463,4 +467,57 @@ test('phone topic row swipe opens and stays on either side, End + Undo works, Ar
   }
 
   expect(denied).toEqual([]);
+});
+
+test('a topic ended from its open row never opens again on its way out, whenever the server lets it go', async ({
+  page,
+  browserName,
+}) => {
+  const { server, archiveCalls } = await mountTopicSwipeFixture(page);
+  const cdp = browserName === 'chromium' ? await page.context().newCDPSession(page) : null;
+  let copiesSeen = 0;
+
+  // The row springs shut in about 290 ms: removed at its start, on the way, near rest, and after it.
+  for (const [index, leaveMs] of [0, 60, 120, 180, 240, 450].entries()) {
+    const id = `top_fill_${index}`;
+    const row = page.locator(`[data-flip-id="${id}"]`);
+    const box = (await row.boundingBox())!;
+    if (cdp) await cdpDrag(cdp, page, { x: Math.round(box.x + 60), y: Math.round(box.y + box.height / 2) }, 96, 0);
+    else await pointerTouchDrag(page, `a[data-topic="${id}"]`, 96, 0);
+    await expect.poll(() => settledTx(page, id)).toBeGreaterThanOrEqual(76);
+    server.leaveMs = leaveMs;
+
+    // From the tap on, every frame: how far the card stands off its place, in the row or in the copy that leaves.
+    const seen = await page.evaluate(async (rowId) => {
+      const offset = (slider: Element | null) =>
+        slider ? slider.getBoundingClientRect().left - slider.parentElement!.getBoundingClientRect().left : null;
+      const live = () => document.querySelector(`[data-flip-id="${rowId}"] [data-swipe-slider]`);
+      const frames: { at: number; copy: boolean }[] = [];
+      document.querySelector<HTMLElement>(`[data-flip-id="${rowId}"] [data-topic-swipe-action="end"]`)!.click();
+      const start = performance.now();
+      let gone = 0;
+      while (performance.now() - start < 3_000 && (gone === 0 || performance.now() - gone < 400)) {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+        const row = offset(live());
+        const copy = offset(document.querySelector('[data-flip-ghost] [data-swipe-slider]'));
+        if (row === null && gone === 0) gone = performance.now();
+        if (row !== null) frames.push({ at: row, copy: false });
+        else if (copy !== null) frames.push({ at: copy, copy: true });
+      }
+      return frames;
+    }, id);
+
+    copiesSeen += seen.some((frame) => frame.copy) ? 1 : 0;
+    let nearest = Number.POSITIVE_INFINITY;
+    for (const frame of seen) {
+      expect(frame.at, `${leaveMs} ms: ${JSON.stringify(seen)}`).toBeLessThanOrEqual(nearest + 1);
+      nearest = Math.min(nearest, frame.at);
+    }
+    await expect(row).toHaveCount(0);
+    await expect(page.locator('[data-flip-ghost]')).toHaveCount(0);
+    // Longer than a burst of changes, in which rows only fade.
+    await page.waitForTimeout(700);
+  }
+  expect(copiesSeen).toBeGreaterThanOrEqual(5);
+  expect(archiveCalls).toHaveLength(6);
 });
