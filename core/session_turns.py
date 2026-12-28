@@ -13524,11 +13524,6 @@ class SessionTurnManager:
                     # this same pass. Its native start is live now, not crash residue.
                     continue
                 if identity and identity[0] == turn_id:
-                    self._restart_resume_coordinator().live_identity(
-                        conn,
-                        latest,
-                        identity[1],
-                    )
                     bound = delivery_store.bind_native_start(
                         conn,
                         turn_id,
@@ -13555,6 +13550,12 @@ class SessionTurnManager:
                             restored_native_turn_id=identity[1],
                         )
                     if bound is not None:
+                        self._restart_resume_coordinator().record_reattached_identity(
+                            conn,
+                            bound,
+                            identity[1],
+                            _opencode_native_session_id(identity[1]) or "",
+                        )
                         initial_batch = delivery_store.initial_deliveries_for_turn(
                             conn, turn_id
                         )

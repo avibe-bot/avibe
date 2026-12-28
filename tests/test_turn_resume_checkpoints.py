@@ -3,12 +3,13 @@ from __future__ import annotations
 import asyncio
 import json
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from core.restart_resume import restart_streak
+from core.session_turns import DeliveryRequest
 from modules.agents.opencode.restart_resume import checkpoint as opencode_checkpoint
 from storage import message_deliveries
-from storage.models import runtime_records
+from storage.models import agent_sessions, runtime_records
 from storage.turn_resume_checkpoints import (
     MAX_EFFECTS,
     SQLiteTurnResumeCheckpointStore,
@@ -17,6 +18,7 @@ from storage.turn_resume_checkpoints import (
 )
 from tests.test_session_delivery_fsm import (  # noqa: F401
     _activate,
+    _context,
     _fsm_schema_template,
     managers,
 )
@@ -273,3 +275,81 @@ def test_restart_budget_has_one_authoritative_record_after_upgrade(
     }
     with engine.connect() as conn:
         assert restart_streak(conn, turn)[0] == 3
+
+
+def test_rejected_native_bind_keeps_the_existing_checkpoint_identity(
+    managers,
+) -> None:
+    """A live identity that cannot bind keeps master settlement semantics and evidence."""
+
+    manager, _other, engine, _engine_b, _starts = managers
+    with engine.begin() as conn:
+        conn.execute(
+            update(agent_sessions)
+            .where(agent_sessions.c.id == "ses_fsm")
+            .values(agent_name="opencode", agent_backend="opencode")
+        )
+    context = _context()
+    context.platform_specific["agent_session_target"]["agent_backend"] = "opencode"
+    admitted = asyncio.run(
+        manager.deliver(
+            DeliveryRequest(
+                session_id="ses_fsm",
+                priority="p3",
+                content="perform one effect",
+            ),
+            context=context,
+        )
+    )
+    assert admitted.turn_id is not None
+    turn_id = admitted.turn_id
+    original_native_turn_id = "opencode:oc-original:generation-original"
+    with engine.begin() as conn:
+        turn = message_deliveries.get_turn(conn, turn_id)
+        assert turn is not None
+        bound = message_deliveries.bind_native_start(
+            conn,
+            turn_id,
+            expected_version=int(turn["version"]),
+            runtime_key="oc-original",
+            runtime_turn_id=original_native_turn_id,
+            native_turn_id=original_native_turn_id,
+        )
+        assert bound is not None
+        assert message_deliveries.materialize_start_acceptance(
+            conn,
+            turn_id=turn_id,
+            evidence={"kind": "native_start"},
+        )
+    asyncio.run(
+        manager.record_turn_resume_checkpoint(
+            {
+                "turn_id": turn_id,
+                "session_id": "ses_fsm",
+                "backend": "opencode",
+                "native_session_id": "oc-original",
+                "native_turn_id": original_native_turn_id,
+                "effects": [],
+            }
+        )
+    )
+    manager._active_identity = lambda _backend, _session, logical: (
+        logical,
+        "opencode:oc-different:generation-different",
+    )
+
+    assert asyncio.run(
+        manager.recover_durable_delivery_state(
+            "ses_fsm",
+            service_restart=True,
+        )
+    ) == []
+
+    with engine.connect() as conn:
+        turn = message_deliveries.get_turn(conn, turn_id)
+    checkpoint = SQLiteTurnResumeCheckpointStore(engine).get(turn_id)
+    assert turn is not None and turn["state"] == "active"
+    assert turn["native_turn_id"] == original_native_turn_id
+    assert checkpoint is not None
+    assert checkpoint["native_session_id"] == "oc-original"
+    assert checkpoint["native_turn_id"] == original_native_turn_id

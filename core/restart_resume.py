@@ -29,7 +29,6 @@ _PENDING_CONTROL_STATES = frozenset({"pending", "interrupting", "waiting_termina
 
 Plan = Literal["wait", "rerun", "unavailable"]
 Disposition = Literal[
-    "reattach_live",
     "continue_native",
     "wait",
     "unavailable",
@@ -47,15 +46,16 @@ class RestartResumeDecision:
 class RestartResumeCoordinator:
     """Choose recovery without taking ownership away from the durable Turn."""
 
-    def live_identity(
+    def record_reattached_identity(
         self,
         conn: Connection,
         turn: dict[str, Any],
         native_turn_id: str,
-    ) -> RestartResumeDecision:
+        native_session_id: str,
+    ) -> None:
         backend = str(turn.get("backend") or "")
         if backend != "opencode":
-            return RestartResumeDecision("reattach_live", "backend_reported_live_identity")
+            return
         checkpoint = get_in_connection(conn, str(turn["id"]))
         upsert_in_connection(
             conn,
@@ -65,12 +65,11 @@ class RestartResumeCoordinator:
                 "session_id": str(turn["session_id"]),
                 "backend": backend,
                 "resume_kind": "attach_existing_poll",
-                "native_session_id": _opencode_native_session(native_turn_id),
+                "native_session_id": native_session_id,
                 "native_turn_id": native_turn_id,
                 "effects": (checkpoint or {}).get("effects", []),
             },
         )
-        return RestartResumeDecision("reattach_live", "verified_native_generation_survives")
 
     def lost_runtime(
         self,
@@ -85,10 +84,6 @@ class RestartResumeCoordinator:
         if plan == "wait":
             return RestartResumeDecision("wait", "accepted_steer_not_materialized")
         return RestartResumeDecision("unavailable", "vibey_resume_not_eligible")
-
-def _opencode_native_session(native_turn_id: str) -> str:
-    parts = str(native_turn_id or "").split(":", 2)
-    return parts[1] if len(parts) == 3 and parts[0] == "opencode" else ""
 
 
 def restart_streak(conn: Connection, turn: dict[str, Any]) -> tuple[int, int | None]:
