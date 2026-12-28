@@ -22,6 +22,7 @@ from vibe.opencode_config import (
     OPENCODE_REASONING_VARIANTS,
     get_opencode_custom_provider_adapter,
     load_first_opencode_user_config,
+    opencode_provider_settings,
     read_opencode_provider_auth_entries,
 )
 
@@ -608,7 +609,7 @@ class OpenCodeServerClient:
         adapter = get_opencode_custom_provider_adapter(provider_id, provider_config)
         if adapter in {"anthropic-compatible", "openai-compatible"}:
             return adapter
-        npm = provider_config.get("npm")
+        npm = provider_config.get("package") or provider_config.get("npm")
         if provider_id == "anthropic" or npm == "@ai-sdk/anthropic":
             return "anthropic-compatible"
         if provider_id == "openai" or npm == "@ai-sdk/openai-compatible":
@@ -617,17 +618,11 @@ class OpenCodeServerClient:
 
     def _provider_api_diagnostic_sync(self, provider_id: str, model_id: str) -> Optional[str]:
         probe = load_first_opencode_user_config(logger_instance=logger)
-        config = probe.config
-        if not isinstance(config, dict):
-            return None
-        provider_map = config.get("provider")
-        if not isinstance(provider_map, dict):
-            return None
-        provider_config = provider_map.get(provider_id)
+        provider_config = probe.providers.get(provider_id)
         if not isinstance(provider_config, dict):
             return None
-        options = provider_config.get("options")
-        if not isinstance(options, dict):
+        options = opencode_provider_settings(provider_config)
+        if not options:
             return None
         base_url = options.get("baseURL")
         api_key = options.get("apiKey")

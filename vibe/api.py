@@ -18446,7 +18446,7 @@ async def save_opencode_custom_provider_async(payload: dict) -> dict:
 
     _OPENCODE_OPTIONS_CACHE.clear()
     try:
-        restart = restart_backend("opencode")
+        restart = await asyncio.to_thread(restart_backend, "opencode")
     except Exception as exc:
         restart = {"ok": False, "message": str(exc)}
     _OPENCODE_OPTIONS_CACHE.clear()
@@ -18535,7 +18535,7 @@ async def delete_opencode_custom_provider_async(provider_id: str) -> dict:
 
     _OPENCODE_OPTIONS_CACHE.clear()
     try:
-        restart = restart_backend("opencode")
+        restart = await asyncio.to_thread(restart_backend, "opencode")
     except Exception as exc:
         restart = {"ok": False, "message": str(exc)}
     _OPENCODE_OPTIONS_CACHE.clear()
@@ -18634,7 +18634,7 @@ async def save_opencode_provider_model_async(provider_id: str, payload: dict) ->
 
     _OPENCODE_OPTIONS_CACHE.clear()
     try:
-        restart = restart_backend("opencode")
+        restart = await asyncio.to_thread(restart_backend, "opencode")
     except Exception as exc:
         restart = {"ok": False, "message": str(exc)}
     _OPENCODE_OPTIONS_CACHE.clear()
@@ -18676,7 +18676,7 @@ async def delete_opencode_provider_model_async(provider_id: str, model_id: str) 
 
     _OPENCODE_OPTIONS_CACHE.clear()
     try:
-        restart = restart_backend("opencode")
+        restart = await asyncio.to_thread(restart_backend, "opencode")
     except Exception as exc:
         restart = {"ok": False, "message": str(exc)}
     _OPENCODE_OPTIONS_CACHE.clear()
@@ -18998,7 +18998,7 @@ async def save_opencode_provider_auth_async(provider_id: str, payload: dict) -> 
     # separate ``restart`` key so the UI can show "saved, but daemon
     # refresh failed" when applicable.
     try:
-        result["restart"] = restart_backend("opencode")
+        result["restart"] = await asyncio.to_thread(restart_backend, "opencode")
     except Exception as exc:
         logger.warning("OpenCode auto-restart after save failed for %s: %s", provider_id, exc)
         result["restart"] = {"ok": False, "message": str(exc)}
@@ -19145,7 +19145,7 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
             )
 
     try:
-        result["restart"] = restart_backend("opencode")
+        result["restart"] = await asyncio.to_thread(restart_backend, "opencode")
     except Exception as exc:
         logger.warning("OpenCode auto-restart after delete failed for %s: %s", provider_id, exc)
         result["restart"] = {"ok": False, "message": str(exc)}

@@ -1268,10 +1268,10 @@ export const OpencodeProviderConfig: React.FC<{
                                   variant="outline"
                                   size="xs"
                                   onClick={() => void onRemoveProviderAuth(provider)}
-                                  disabled={edit.deletingProvider || edit.saving}
+                                  disabled={edit.removing || edit.deletingProvider || edit.saving}
                                   className="text-destructive-ink"
                                 >
-                                  {edit.deletingProvider ? (
+                                  {edit.removing ? (
                                     <RefreshCw className="size-3.5 animate-spin" />
                                   ) : (
                                     <Trash2 className="size-3.5" />
@@ -1295,10 +1295,10 @@ export const OpencodeProviderConfig: React.FC<{
                                   variant="outline"
                                   size="xs"
                                   onClick={() => void onDeleteCustomProvider(provider)}
-                                  disabled={edit.removing || edit.saving}
+                                  disabled={edit.deletingProvider || edit.removing || edit.saving}
                                   className="text-destructive-ink"
                                 >
-                                  {edit.removing ? (
+                                  {edit.deletingProvider ? (
                                     <RefreshCw className="size-3.5 animate-spin" />
                                   ) : (
                                     <Trash2 className="size-3.5" />
