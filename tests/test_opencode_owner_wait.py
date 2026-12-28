@@ -128,6 +128,7 @@ def chat(managers, tmp_path, monkeypatch, request):
 
 @pytest.mark.parametrize("legacy", [False, True])
 async def test_stop_isolates_pending_work_and_next_prompt_runs_alone(chat, legacy):
+    """MESSAGE-DELIVERY-354."""
     if legacy:
         del chat.poll.processing_indicator["opencode_generation_id"]
         chat.sessions.sessions_store.update_active_poll(chat.poll)
@@ -204,6 +205,7 @@ async def test_stop_isolates_pending_work_and_next_prompt_runs_alone(chat, legac
 
 
 async def test_wait_observes_only_and_resumes_on_empty_inbox_after_restart(chat):
+    """MESSAGE-DELIVERY-353."""
     server = SimpleNamespace(
         generation_id="observed",
         protocol="v2",
@@ -229,6 +231,7 @@ async def test_wait_observes_only_and_resumes_on_empty_inbox_after_restart(chat)
 
 @pytest.mark.parametrize("state", ["busy", "unreadable", "stalled", "missing-generation", "idle"])
 async def test_stop_wins_over_read_only_observation_without_waiting_for_it(chat, state):
+    """MESSAGE-DELIVERY-353."""
     entered = asyncio.Event()
     stalled = asyncio.Event()
 
@@ -274,6 +277,7 @@ async def test_stop_wins_over_read_only_observation_without_waiting_for_it(chat,
 
 @pytest.mark.parametrize("unaccepted", [True])
 async def test_refused_start_cannot_replay_before_stop(chat, unaccepted):
+    """MESSAGE-DELIVERY-354."""
     server = SimpleNamespace(
         generation_id="observed",
         protocol="v2",
@@ -290,6 +294,7 @@ async def test_refused_start_cannot_replay_before_stop(chat, unaccepted):
 
 
 async def test_lost_generation_does_not_prove_a_shared_v2_inbox_empty(chat, monkeypatch):
+    """MESSAGE-DELIVERY-353."""
     from modules.agents.opencode import agent as opencode
     from storage.opencode_owner import poll_owner
 
@@ -321,6 +326,7 @@ async def test_lost_generation_does_not_prove_a_shared_v2_inbox_empty(chat, monk
 
 
 async def test_stop_joins_observer_already_committing_and_preserves_successor(chat, monkeypatch):
+    """MESSAGE-DELIVERY-353."""
     import threading
 
     entered = threading.Event()
@@ -360,6 +366,7 @@ async def test_stop_joins_observer_already_committing_and_preserves_successor(ch
 
 
 async def test_slow_notice_does_not_block_restore_or_stop(chat, monkeypatch):
+    """MESSAGE-DELIVERY-353."""
     entered = asyncio.Event()
     blocked = asyncio.Event()
 
@@ -385,6 +392,7 @@ async def test_slow_notice_does_not_block_restore_or_stop(chat, monkeypatch):
 
 
 async def test_disable_is_explicit_release_while_refresh_keeps_waiting(chat):
+    """MESSAGE-DELIVERY-354."""
     from core.run_settlement import SETTLED_BY_BACKEND_DISABLED
 
     server = SimpleNamespace(
@@ -419,6 +427,7 @@ async def test_disable_is_explicit_release_while_refresh_keeps_waiting(chat):
 
 @pytest.mark.parametrize("clean", [True, False])
 async def test_shutdown_proof_is_generation_specific_and_crash_waits_for_stop(chat, monkeypatch, tmp_path, clean):
+    """MESSAGE-DELIVERY-353."""
     from modules.agents.opencode import server as processes
     from storage.opencode_owner import poll_owner
 
@@ -469,3 +478,84 @@ async def test_shutdown_proof_is_generation_specific_and_crash_waits_for_stop(ch
         assert chat.sessions.is_abandoned_opencode_session(OLD)
     assert [text for _, text in chat.starts] == ["new request"]
     server.abort_session.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["observe", "stop", "replacement", "ambiguous", "no-auth", "other-home"])
+async def test_cold_controller_observes_recorded_server_without_adoption(chat, tmp_path, monkeypatch, case):
+    """MESSAGE-DELIVERY-353."""
+    from modules.agents.opencode import server as processes
+    from modules.agents.opencode.v2_client import write_generation_auth_secret
+
+    from storage.opencode_owner import poll_owner
+
+    reads = []
+    interrupts = []
+
+    async def interrupt(request):
+        interrupts.append(request.path)
+        return web.json_response({"data": {}})
+
+    async def status(request):
+        reads.append(request.path)
+        return web.json_response({"data": {}})
+
+    async def inbox(request):
+        reads.append(request.path)
+        return web.json_response({"data": []})
+
+    routes = [
+        ("GET", "/api/session/active", status),
+        ("GET", f"/api/session/{OLD}/inbox", inbox),
+        ("POST", f"/api/session/{OLD}/interrupt", interrupt),
+    ]
+    records = tmp_path / "generations"
+    monkeypatch.setattr(processes, "generation_records_dir", lambda: records)
+    monkeypatch.setattr(processes, "legacy_pid_file", lambda: tmp_path / "legacy.json")
+    monkeypatch.setattr(processes._ProcessIdentity, "names_live_process", lambda _: True)
+    monkeypatch.setattr(processes, "_pid_exists", lambda _: True)
+    monkeypatch.setattr(processes, "pid_belongs_to_another_home", lambda _: case == "other-home")
+    monkeypatch.setattr(processes, "desktop_caller_provenance", lambda: frozenset())
+    replacement = case in {"replacement", "ambiguous"}
+    name = "replacement" if replacement else "observed"
+    async with _loopback_v2_client(routes, generation_id=name) as client:
+        generation = processes.OpenCodeGeneration(
+            generation_id=name,
+            pid=fake_pid(44),
+            port=int(client.base_url.rsplit(":", 1)[1]),
+            spec_digest="test",
+            process_created_at=1,
+            protocol="v2",
+            active_run_sessions=[OLD],
+        )
+        monkeypatch.setattr(processes, "_get_pid_command", lambda _: f"opencode serve --port={generation.port}")
+        generation.write_record()
+        if case != "no-auth":
+            write_generation_auth_secret(records, name, "test-secret")
+        if replacement:
+            processes._record_stopped(records / "observed.json", [OLD])
+        if case == "ambiguous":
+            other = processes.OpenCodeGeneration(
+                generation_id="other", pid=fake_pid(45), port=generation.port,
+                spec_digest="test", process_created_at=1, protocol="v2",
+            )
+            other.write_record()
+            await other.close_http_session()
+        before = generation.record_path.read_bytes()
+        agent = chat.attach(client)
+        agent._runtime.server = None
+        agent._runtime.adopted = False
+        agent._runtime.ensure_adopted = AsyncMock()
+        if case == "observe":
+            assert await agent.restore_active_polls() == 0
+            await asyncio.wait_for(chat.turns._owner_observers[TID], 2)
+            assert [text for _, text in chat.starts] == ["new request"]
+        else:
+            confirmed = await agent.observe_restart_owner(poll_owner(chat.poll.to_dict()), stop=True)
+            assert confirmed is (case in {"stop", "replacement"})
+        assert interrupts == ([f"/api/session/{OLD}/interrupt"] if case == "stop" else [])
+        expected = ["/api/session/active", f"/api/session/{OLD}/inbox"]
+        assert reads == (expected if case in {"observe", "stop", "replacement"} else [])
+        assert generation.record_path.read_bytes() == before
+        agent._runtime.ensure_adopted.assert_not_called()
+        assert not agent._runtime.specs and not agent._runtime.bindings
+        await generation.close_http_session()

@@ -122,6 +122,7 @@ from .server import (
     native_part_id_for_attempt,
     other_runtimes_live_records,
     recorded_generation_process_state,
+    recorded_observation_target,
 )
 from .session import (
     OpenCodeResumeUnavailableError,
@@ -3273,7 +3274,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
     async def observe_restart_owner(self, owner: dict, *, stop: bool = False) -> bool:
         """Read an existing owner only. A person's Stop alone may send an abort."""
         sid, generation = owner["native"], owner["generation"]
-        if not generation or not self._runtime.adopted:
+        if not generation:
             return False
         poll = await asyncio.to_thread(self.sessions.get_active_poll, sid)
         if not poll or poll_owner(poll.to_dict()) != owner:
@@ -3283,30 +3284,44 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         task = self._active_requests.get(owner["base"])
         if task and not task.done():
             return False
-        server = self._runtime.generation(generation)
-        directory = owner["directory"]
+        # A refused poll never reaches the ordinary adoption path. Adoption can
+        # stop processes and rewrite records, so observation must stay separate.
+        server = self._runtime.generation(generation) if self._runtime.adopted else None
+        original = True
         if server is None:
             state = await asyncio.to_thread(recorded_generation_process_state, generation)
-            if state != "gone":
+            if state == "gone":
+                if owner["protocol"] == PROTOCOL_V1:
+                    return True
+                if owner["protocol"] != PROTOCOL_V2:
+                    return False
+                original = False
+                server = self._runtime.current() if self._runtime.adopted else None
+            elif state != "live" or self._runtime.adopted:
                 return False
-            # V2 inboxes survive process loss. Never start a server to inspect one.
-            if owner["protocol"] == PROTOCOL_V1:
-                return True
-            server = self._runtime.current()
-            if not server or server.protocol != PROTOCOL_V2:
+        temporary = server is None
+        if temporary:
+            server = await asyncio.to_thread(recorded_observation_target, generation if original else None)
+            if server is None:
                 return False
-        else:
+        try:
             if server.protocol != owner["protocol"]:
                 return False
-            if stop:
+            if temporary and server.protocol == PROTOCOL_V2 and not server.has_auth:
+                return False
+            directory = owner["directory"]
+            if stop and original:
                 await server.abort_session(sid, directory)
-        # The replacement may already be running this session from the shared inbox.
-        status = await server.get_session_status(sid, directory)
-        if status is not None and status.get("type") != "idle":
-            return False
-        if server.protocol == PROTOCOL_V2:
-            return await server.list_pending_inbox_items(sid, directory) == []
-        return server.protocol == PROTOCOL_V1
+            # A replacement may already be running this session from the shared inbox.
+            status = await server.get_session_status(sid, directory)
+            if status is not None and status.get("type") != "idle":
+                return False
+            if server.protocol == PROTOCOL_V2:
+                return await server.list_pending_inbox_items(sid, directory) == []
+            return server.protocol == PROTOCOL_V1
+        finally:
+            if temporary:
+                await server.close_http_session()
 
     async def _restore_active_polls(
         self,

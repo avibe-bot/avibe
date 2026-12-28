@@ -617,7 +617,7 @@ async def test_surviving_generation_resumes_same_turn_at_all_cut_points(
     cut_messages,
     effect_count_at_cut,
 ):
-    """MESSAGE-DELIVERY-348, MESSAGE-DELIVERY-349, and MESSAGE-DELIVERY-350:
+    """MESSAGE-DELIVERY-355, MESSAGE-DELIVERY-349, and MESSAGE-DELIVERY-350:
     a proved-live generation is polled in place.
     """
 

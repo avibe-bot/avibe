@@ -13,6 +13,11 @@ preserved on `feat/runtime-restart-retirement-full` at `2ee7423309`.
   queue closed. No observer launches a server, consumes inbox work or sends input.
   A clean shutdown records a confirmed exit for a generation with outstanding
   work in a separate atomic `.stopped` file. An absent record is not proof.
+  On a cold controller, inspect the recorded server through a temporary client.
+  Ordinary adoption can stop processes and rewrite records; observation never
+  adopts or binds a generation. A person's Stop may interrupt a verified original
+  process before adoption. Once adoption has declined a live process, leave it
+  alone and isolate the session instead. Never interrupt a replacement.
 - [x] The ordinary Turn terminal transaction is the release point. A person's
   Stop can release without proof. In that case retire the old native binding and
   record its id as abandoned in `runtime_records` in the same transaction as

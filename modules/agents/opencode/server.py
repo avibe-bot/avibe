@@ -1268,6 +1268,31 @@ def other_runtimes_live_records() -> list[Dict[str, Any]]:
     ]
 
 
+def recorded_observation_target(generation_id: str | None) -> OpenCodeGeneration | None:
+    """Open a temporary client without adopting, stopping or rewriting any process.
+
+    For a proven dead V2 owner the shared inbox can be read from an existing
+    compatible server. If there is no unique candidate, wait for normal adoption.
+    """
+    candidates = []
+    for path, info in _recorded_processes():
+        if path.parent != generation_records_dir() or path.suffix != ".json":
+            continue
+        if generation_id is not None and path.stem != generation_id:
+            continue
+        if generation_id is None and info.get("protocol") != PROTOCOL_V2:
+            continue
+        if _record_proves_process(info):
+            candidates.append((path, info))
+    if len(candidates) != 1:
+        return None
+    path, info = candidates[0]
+    return _generation_from_record(
+        info, generation_id=path.stem, spec_digest=str(info.get("spec_digest") or ""),
+        request_timeout_seconds=15,
+    )
+
+
 def _every_recorded_process() -> list[tuple[Path, Dict[str, Any]]]:
     found: list[tuple[Path, Dict[str, Any]]] = []
     records_dir = generation_records_dir()
