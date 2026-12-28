@@ -153,7 +153,7 @@ describe('ordinary mail in 通讯录', () => {
     expect(await screen.findByText('不在通讯录里，没有叫醒发布负责人。确实是 harbor.example 发出的；是谁写的，没有人担保。')).toBeTruthy();
     expect(screen.getByText('验收清单.pdf').closest('a, button')).toBeNull();
     expect(screen.getByText('184 KB')).toBeTruthy();
-    expect(screen.getByText('没有带过来：大图.png（5.0 MB），还有 2 个。一封信连附件最多带 1 MB 左右。')).toBeTruthy();
+    expect(screen.getByText('没有带过来：大图.png（5.0 MB），还有 2 个。附件太多或太大，放不下了。')).toBeTruthy();
     expect(screen.getByText('这封信太长，后面的没有带过来。')).toBeTruthy();
     expect(screen.getByText('加进通讯录：以后它来信就叫醒发布负责人。对方不用同意，也不会知道。')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '加进通讯录' }));

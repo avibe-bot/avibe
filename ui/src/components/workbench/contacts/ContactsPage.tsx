@@ -222,7 +222,7 @@ export function ContactsPage({
     let fallback: string | null = null;
     if (prev.letterOpen && !letterOpen && activeFriendsDetail?.kind === 'mail') {
       selector = letterTriggerSelectorRef.current;
-      fallback = '[data-letters-tab][aria-selected="true"]';
+      fallback = '[data-letters-tab][aria-selected="true"], [data-letters-narrowed]';
     } else if (prev.detailOpen && !detailOpen) {
       selector = listTriggerSelectorRef.current;
       fallback = '[data-contacts-title]';

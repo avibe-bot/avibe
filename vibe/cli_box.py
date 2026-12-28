@@ -265,7 +265,7 @@ def _outside_tail(facts: dict[str, Any], text: str, number: int) -> list[str]:
     if missing:
         more = facts.get("more")
         rest = f", and {more} more" if type(more) is int and more > 0 else ""
-        lines.append("files that did not come along, because all of a mail may have about 1 MB: "
+        lines.append("files that did not come along, because they were too many or too large: "
                      + ", ".join(f"{_quote_subject(f['name'])} ({_size(f['size'])})" for f in missing) + rest)
     return lines
 
