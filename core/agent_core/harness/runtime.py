@@ -157,10 +157,15 @@ def compact_runtime(
         # only evidence for retained rows. A single last answer bounds every
         # still-unanswered suffix, including a future refusal after this cut.
         retained = {row.row_id for row in ordered if row.context_seq in selected and row.kind in ("input", "tool_result")}
-        last_answer = None
+        last_answer = last_blank = None
         last_legacy = None
         last_decision = last_response = None
+        # Keep the first unconfirmed refusal after a retained input. A later
+        # input may join before confirmation, even across this checkpoint.
+        awaiting_boundary = False
         for row in ordered:
+            if row.kind == "input" and row.row_id in retained:
+                awaiting_boundary = True
             if row.kind != "response":
                 continue
             last_response = row
@@ -169,9 +174,18 @@ def compact_runtime(
             if row.message.refusal_omitted and retained.intersection(row.message.refusal_omitted):
                 selected.add(row.context_seq)
             if refused.answered(row.message):
-                last_answer, last_legacy = row, None
+                last_answer, last_legacy, last_blank = row, None, None
+                awaiting_boundary = False
+            elif row.message.stop_reason == "stop":
+                last_blank = row
             elif row.message.refusal_omitted is None and refused.silent_refusal(row.message):
                 last_legacy = row
+            elif awaiting_boundary and row.message.refusal_omitted == () and refused.silent_refusal(row.message):
+                selected.add(row.context_seq)
+                awaiting_boundary = False
+        if last_blank and any(row.kind == "tool_result" and row.context_seq < last_blank.context_seq
+                              and row.row_id in retained for row in ordered):
+            selected.add(last_blank.context_seq)
         if last_answer and any(row.context_seq < last_answer.context_seq and row.row_id in retained for row in ordered):
             selected.add(last_answer.context_seq)
         if last_legacy and view.omitted.intersection(retained):

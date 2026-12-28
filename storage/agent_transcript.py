@@ -91,6 +91,7 @@ from core.agent_core.harness.store import ContextEntry, EntryKind
 from core.agent_core.hosted_continuations import pending_hosted
 from core.agent_core.messages import (
     AssistantMessage,
+    RefusalNotice,
     RefusalRecovery,
     HostedRecord,
     HostedToolBlock,
@@ -578,6 +579,10 @@ class SQLiteTranscriptStore:
             row_metadata["refusal_omitted"] = list(message.refusal_omitted)
         if message.refusal_recovery is not None:
             row_metadata["refusal_recovery"] = asdict(message.refusal_recovery)
+        if message.refusal_notice is not None:
+            row_metadata["refusal_notice"] = asdict(message.refusal_notice)
+        if message.refusal_quiet:
+            row_metadata["refusal_quiet"] = True
         if message.hosted_call_unretained:
             row_metadata["hosted_call_unretained"] = True
         stored_message = _with_response_metadata(message, row_metadata)
@@ -1501,6 +1506,21 @@ class CommittedResponse:
     has_tool_calls: bool
     stop_reason: str
     agent_name: Optional[str] = None
+    refusal_pending: bool = False
+    refusal_quiet: bool = False
+    refusal_notice: RefusalNotice | None = None
+
+
+def _refusal_notice(metadata: Mapping[str, Any]) -> RefusalNotice | None:
+    value = metadata.get("refusal_notice")
+    if not isinstance(value, dict):
+        return None
+    provider, who = value.get("provider"), value.get("who")
+    mid, plural = value.get("message_id"), value.get("plural")
+    if (isinstance(provider, str) and isinstance(mid, str) and mid and type(plural) is bool
+            and (who is None or isinstance(who, str))):
+        return RefusalNotice(provider, who, mid, plural)
+    return None
 
 
 def last_response(conn: Connection, session_id: str, *, before: Optional[int] = None) -> Optional[CommittedResponse]:
@@ -1535,7 +1555,11 @@ def last_response(conn: Connection, session_id: str, *, before: Optional[int] = 
         metadata = json.loads(row["metadata_json"] or "{}")
     except (TypeError, ValueError):
         metadata = {}
-    turn_id = metadata.get("turn_id") if isinstance(metadata, dict) else None
+    if not isinstance(metadata, dict):
+        metadata = {}
+    turn_id = metadata.get("turn_id")
+    decision = metadata.get("refusal_recovery")
+    notice = _refusal_notice(metadata)
     return CommittedResponse(
         row_id=str(row["id"]),
         context_seq=int(row["context_seq"]),
@@ -1546,6 +1570,11 @@ def last_response(conn: Connection, session_id: str, *, before: Optional[int] = 
             isinstance(block, dict) and block.get("type") == "tool_call" for block in blocks or ()
         ),
         stop_reason=stop_reason,
+        refusal_pending=(stop_reason == "refusal" and isinstance(decision, dict)
+                         and decision.get("turn_id") == turn_id and bool(turn_id)),
+        refusal_quiet=(stop_reason == "refusal" and notice is not None and bool(notice.who)
+                       and metadata.get("refusal_quiet") is True),
+        refusal_notice=notice,
         agent_name=str(row["author_name"]) if row["author_name"] else None,
     )
 
@@ -1567,6 +1596,7 @@ def committed_final(conn: Connection, session_id: str, turn_id: str) -> Optional
         return bool(
             response is not None
             and response.turn_id == turn_id
+            and not response.refusal_pending
             and not response.has_tool_calls
             and response.stop_reason not in _UNFINISHED_STOP_REASONS
             # Released versions committed a reply pending input superseded as ``output``.

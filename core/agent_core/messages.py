@@ -867,7 +867,7 @@ class UserMessage:
 
 @dataclass(frozen=True)
 class RefusalNotice:
-    """Live delivery only. None for the sender means the user's own message."""
+    """Routing facts for an omission, outside the provider message and replayed only for settlement."""
 
     provider: str
     who: str | None
@@ -916,6 +916,7 @@ class AssistantMessage:
     #: An empty tuple distinguishes an unconfirmed refusal from a legacy row with no evidence.
     refusal_omitted: tuple[str, ...] | None = field(default=None, compare=False, repr=False)
     refusal_recovery: RefusalRecovery | None = field(default=None, compare=False, repr=False)
+    refusal_quiet: bool = field(default=False, compare=False, repr=False)
     refusal_notice: RefusalNotice | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:

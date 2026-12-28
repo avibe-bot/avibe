@@ -1152,6 +1152,28 @@ async def test_a_reply_pending_input_superseded_commits_as_a_reply(engine, super
     assert [entry.row_id for entry in await store.load("ses_main") if entry.kind == "response"] == [reply.row_id]
 
 
+async def test_restart_does_not_settle_a_refusal_before_the_changed_request(engine):
+    from dataclasses import replace
+
+    from core.agent_core.messages import RefusalRecovery
+    from storage.agent_transcript import committed_final
+
+    with engine.begin() as conn:
+        home = _scope(conn, "C-home")
+        _session(conn, "ses_main", home)
+        mid = _accepted_turn(conn, "ses_main", home, "question", "turn_main")
+    store = SQLiteTranscriptStore(engine)
+    await store.consume_input("ses_main", mid, _user("question"))
+    refused = replace(_assistant(""), stop_reason="refusal", refusal_omitted=(mid,),
+                      refusal_recovery=RefusalRecovery("turn_main", (), mid, None))
+    await store.append_response("ses_main", refused, final=False, replied=False, turn_id="turn_main")
+    with engine.connect() as conn:
+        assert committed_final(conn, "ses_main", "turn_main") is None
+    final = await store.append_response("ses_main", _assistant("done"), final=True, turn_id="turn_main")
+    with engine.connect() as conn:
+        assert committed_final(conn, "ses_main", "turn_main").row_id == final.row_id
+
+
 async def test_the_restart_reads_of_a_turns_context_tail_stay_bounded(engine) -> None:
     """MESSAGE-DELIVERY-327 / MESSAGE-DELIVERY-333: restart recovery decides each cut Turn
     (``restart_resume_plan``, its restart streak included) and releases its runtime generation to

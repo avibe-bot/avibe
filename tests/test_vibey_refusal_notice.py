@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import suppress
+from dataclasses import replace
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from core import web_push_notifications
-from core.agent_core.ai.provider import Done
+from core.agent_core.ai.provider import Done, ProviderError
 from core.agent_core.messages import AssistantMessage, Origin, ToolCallBlock, UserMessage, text
+from core.message_dispatcher import ConsolidatedMessageDispatcher
+from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
 from modules.agents.base import AgentRequest
 from modules.agents.vibey.errors import error_text, refusal_notice_text
 from storage import message_deliveries as store, messages_service
@@ -184,9 +190,8 @@ def test_refusal_notice_copy_and_platform_labels(
 
 
 @pytest.mark.parametrize("language", ["en", "zh"])
-@pytest.mark.parametrize("recovery_shape", ["final", "tool_then_final"])
 async def test_external_slack_refusal_recovers_quietly_in_partner_main_chat_without_name_or_ring(
-    talk, partner, management_http, tmp_path, published, monkeypatch, language: str, recovery_shape: str  # noqa: F811
+    talk, partner, management_http, tmp_path, published, monkeypatch, language: str  # noqa: F811
 ) -> None:
     db_engine, owner, wakes = talk
     bot, bots = partner
@@ -195,21 +200,11 @@ async def test_external_slack_refusal_recovers_quietly_in_partner_main_chat_with
     monkeypatch.setattr(web_push_notifications, "maybe_notify_inbox_message", push)
 
     with db_engine.begin() as conn:
-        ext = _slack_delivery(conn, bot.session_id, f"dlv_slack_{language}_{recovery_shape}", "MallorySecretWords")
-    tid = start(db_engine, [ext], tid=f"turn_slack_{language}_{recovery_shape}")
+        ext = _slack_delivery(conn, bot.session_id, f"dlv_slack_{language}", "MallorySecretWords")
+    tid = start(db_engine, [ext], tid=f"turn_slack_{language}")
 
-    call = ToolCallBlock("c1", "echo", {"text": "ok"})
-    scripts = (
-        [[Done(_refusal(ANTHROPIC))], [Done(_refusal(ANTHROPIC))], [Done(assistant("recovered"))], [Done(assistant("later"))]]
-        if recovery_shape == "final"
-        else [
-            [Done(_refusal(ANTHROPIC))],
-            [Done(_refusal(ANTHROPIC))],
-            [Done(assistant("", calls=(call,)))],
-            [Done(assistant("recovered"))],
-            [Done(assistant("later"))],
-        ]
-    )
+    # External non-admin only: exact 2 physical requests (no 3rd request), then Turn 2 answers normally.
+    scripts = [[Done(_refusal(ANTHROPIC))], [Done(_refusal(ANTHROPIC))], [Done(assistant("later"))]]
     h = _Harness(db_engine, tmp_path, "avibe", scripts, session_id=bot.session_id, language=language)
     h.controller.vibe_agent_store = bots.store
 
@@ -217,11 +212,12 @@ async def test_external_slack_refusal_recovers_quietly_in_partner_main_chat_with
     assert end(db_engine, tid, "completed", "")
 
     expected = refusal_notice_text(SimpleNamespace(provider="anthropic", who="slack", plural=False), language)
-    expected_im = ['🔧 echo {"text": "ok"}'] if recovery_shape == "tool_then_final" else []
+    assert len(h.provider.requests) == 2
     assert h.controller.terminals[-1]["is_error"] is False
     assert h.controller.terminal_errors[-1] is None
-    assert h.controller.im_client.sent == expected_im
-    assert all(expected not in line for line in h.controller.im_client.sent)
+    assert h.rows("error") == []
+    assert h.rows("result") == []
+    assert h.controller.im_client.sent == []
     assert not push.called
 
     # Same readership (owner + manager), platform label only, never sender name or words, no topic leak.
@@ -237,13 +233,422 @@ async def test_external_slack_refusal_recovers_quietly_in_partner_main_chat_with
             conn, topics=True, include_visible_bots=True, only_session=bot.session_id
         ).get(bot.session_id, 0) == 0
 
-    # A subsequent Turn replaying this transcript never reannounces the notice.
-    send(owner, bot.session_id, "Follow-up", key=f"fu_{language}_{recovery_shape}")
+    # Successful next input answers normally and never reannounces the notice.
+    send(owner, bot.session_id, "Follow-up", key=f"fu_{language}")
     follow_delivery = wakes.pop()
-    follow_tid = start(db_engine, [follow_delivery], tid=f"turn_fu_{language}_{recovery_shape}")
+    follow_tid = start(db_engine, [follow_delivery], tid=f"turn_fu_{language}")
     await h.agent.handle_message(_partner_request(bot, follow_delivery, follow_tid))
     assert end(db_engine, follow_tid, "completed", "")
+    assert len(h.provider.requests) == 3
+    assert h.controller.terminals[-1]["is_error"] is False
     assert len(_notices(owner, bot.session_id)) == 1
+
+
+async def test_external_slack_quiet_refusal_yields_to_waiting_steer_and_answers_it(
+    talk, partner, management_http, tmp_path, published, monkeypatch  # noqa: F811
+) -> None:
+    db_engine, owner, _wakes = talk
+    bot, bots = partner
+    push = Mock(return_value=True)
+    monkeypatch.setattr(web_push_notifications, "maybe_notify_inbox_message", push)
+
+    with db_engine.begin() as conn:
+        ext = _slack_delivery(conn, bot.session_id, "dlv_slack_steer", "MallorySecretWords")
+    tid = start(db_engine, [ext], tid="turn_slack_steer")
+    request = _partner_request(bot, ext, tid)
+
+    scripts = [[Done(_refusal(ANTHROPIC))], [Done(_refusal(ANTHROPIC))], [Done(assistant("answered steer"))]]
+    h = _Harness(db_engine, tmp_path, "avibe", scripts, session_id=bot.session_id, language="en")
+    h.controller.vibe_agent_store = bots.store
+
+    real_stream = h.provider.stream
+    calls = [0]
+
+    def stream(*args, **kwargs):
+        calls[0] += 1
+        call_num = calls[0]
+        inner = real_stream(*args, **kwargs)
+
+        async def gen():
+            if call_num == 2:
+                native = h.controller.started[-1]
+                with db_engine.begin() as conn:
+                    d = store.insert_delivery(
+                        conn,
+                        delivery_id=store.new_delivery_id(),
+                        session_id=bot.session_id,
+                        priority="p1",
+                        state="queued",
+                        snapshot=store.message_snapshot(
+                            scope_id=None,
+                            session_id=bot.session_id,
+                            platform="avibe",
+                            author="user",
+                            source="user",
+                            text="Owner steer",
+                        ),
+                        dispatch_text="Owner steer",
+                    )
+                    assert store.open_steer_attempt(
+                        conn, d["id"], expected_version=int(d["version"]),
+                        turn_id=tid, attempt_id="att_ext_steer", expected_native_turn_id=native,
+                    )
+                receipt = await h.agent.steer_active_turn(
+                    SteerRequest(bot.session_id, tid, native, "Owner steer", attempt_id="att_ext_steer"),
+                    ActiveSteerTarget("runtime", tid, request.context, request, h.agent),
+                )
+                assert receipt.outcome is SteerOutcome.ACCEPTED, receipt
+                h.accept_steer(d["id"], "att_ext_steer", tid)
+            async for item in inner:
+                yield item
+
+        return gen()
+
+    h.provider.stream = stream
+    await h.agent.handle_message(request)
+    assert end(db_engine, tid, "completed", "")
+
+    expected = refusal_notice_text(SimpleNamespace(provider="anthropic", who="slack", plural=False), "en")
+    assert len(h.provider.requests) == 3
+    assert "Owner steer" in repr(h.provider.requests[-1].messages)
+    assert "MallorySecretWords" not in repr(h.provider.requests[-1].messages)
+    assert h.controller.terminals[-1]["is_error"] is False
+    assert h.rows("error") == []
+    assert not push.called
+    assert [row["text"] for row in _notices(owner, bot.session_id)] == [expected]
+
+
+@pytest.mark.parametrize("delivered_before_crash", [False, True])
+async def test_quiet_refusal_restart_after_commit_is_quiet_and_idempotent(
+    talk, partner, management_http, tmp_path, published, monkeypatch, delivered_before_crash: bool  # noqa: F811
+) -> None:
+    db_engine, owner, _wakes = talk
+    bot, bots = partner
+    push = Mock(return_value=True)
+    monkeypatch.setattr(web_push_notifications, "maybe_notify_inbox_message", push)
+
+    with db_engine.begin() as conn:
+        ext = _slack_delivery(
+            conn, bot.session_id, f"dlv_quiet_r_{int(delivered_before_crash)}", "MalloryCrash"
+        )
+    tid = start(db_engine, [ext], tid=f"turn_quiet_r_{int(delivered_before_crash)}")
+    request = _partner_request(bot, ext, tid)
+
+    h = _Harness(
+        db_engine,
+        tmp_path,
+        "avibe",
+        [[Done(_refusal(ANTHROPIC))], [Done(_refusal(ANTHROPIC))]],
+        session_id=bot.session_id,
+        language="en",
+    )
+    h.controller.vibe_agent_store = bots.store
+    await h.agent.handle_message(request)
+    assert len(h.provider.requests) == 2
+
+    expected = refusal_notice_text(SimpleNamespace(provider="anthropic", who="slack", plural=False), "en")
+    assert [row["text"] for row in _notices(owner, bot.session_id)] == [expected]
+
+    with db_engine.begin() as conn:
+        if not delivered_before_crash:
+            # Simulate crash after quiet final committed in SQLite, before the Web notice row persisted.
+            conn.execute(
+                delete(messages).where(messages.c.session_id == bot.session_id, messages.c.type == "notify")
+            )
+        final_seq = conn.execute(
+            select(messages.c.context_seq)
+            .where(messages.c.session_id == bot.session_id, messages.c.context_seq.is_not(None))
+            .order_by(messages.c.context_seq.desc())
+            .limit(1)
+        ).scalar_one()
+        turn = store.get_turn(conn, tid)
+        assert store.rotate_restart_generation(
+            conn, tid, expected_version=int(turn["version"]), streak=1, response_seq=int(final_seq)
+        )
+
+    h.controller.message_dispatcher = ConsolidatedMessageDispatcher(h.controller)
+    h.new_agent()
+    resume_ctx = _context("avibe", bot.session_id, turn_id=tid, delivery_id=ext["id"])
+    resume_ctx.platform_specific.update({"vibey_resume": True, "vibey_source_turn_id": tid})
+    resume_req = replace(request, context=resume_ctx, message="", user_message="")
+    await h.agent.handle_message(resume_req)
+    assert end(db_engine, tid, "completed", "")
+
+    # Zero new model calls on restart; exactly one quiet notice whether crashed before or after persist.
+    assert len(h.provider.requests) == 2
+    assert h.controller.terminals[-1]["is_error"] is False
+    assert h.controller.terminal_errors[-1] is None
+    assert h.rows("error") == []
+    assert h.rows("result") == []
+    assert h.controller.im_client.sent == []
+    assert not push.called
+    assert [row["text"] for row in _notices(owner, bot.session_id)] == [expected]
+    with db_engine.connect() as conn:
+        assert messages_service.unread_counts_by_session(
+            conn, topics=True, include_visible_bots=True, only_session=bot.session_id
+        ).get(bot.session_id, 0) == 0
+
+
+@pytest.mark.parametrize("kind", ["own", "external"])
+@pytest.mark.parametrize("cut_after", ["first", "second"])
+async def test_service_stop_after_refusal_resumes_cleanly_on_fresh_adapter(
+    talk, partner, management_http, tmp_path, published, monkeypatch, kind: str, cut_after: str  # noqa: F811
+) -> None:
+    db_engine, owner, wakes = talk
+    bot, bots = partner
+    push = Mock(return_value=True)
+    monkeypatch.setattr(web_push_notifications, "maybe_notify_inbox_message", push)
+
+    if kind == "external":
+        with db_engine.begin() as conn:
+            delivery = _slack_delivery(conn, bot.session_id, f"dlv_stop_{kind}_{cut_after}", "MalloryCut")
+    else:
+        send(owner, bot.session_id, "OwnCutQuestion", key=f"own_cut_{cut_after}")
+        delivery = wakes.pop()
+    tid = start(db_engine, [delivery], tid=f"turn_stop_{kind}_{cut_after}")
+    request = _partner_request(bot, delivery, tid)
+    origin = ANTHROPIC if kind == "external" else OPENAI
+
+    if cut_after == "first":
+        first_scripts = [[Done(_refusal(origin))], [ProviderError("server", "gateway closed", False)]]
+        cut_on_call = 2
+    elif kind == "own":
+        first_scripts = [[Done(_refusal(origin))], [Done(_refusal(origin))], [ProviderError("server", "gateway closed", False)]]
+        cut_on_call = 3
+    else:
+        # External quiet refusal commits final on the 2nd refusal (no 3rd request).
+        first_scripts = [[Done(_refusal(origin))], [Done(_refusal(origin))]]
+        cut_on_call = 0
+
+    h = _Harness(db_engine, tmp_path, "avibe", first_scripts, session_id=bot.session_id, language="en")
+    h.controller.vibe_agent_store = bots.store
+
+    if cut_on_call:
+        real_stream = h.provider.stream
+        calls = [0]
+
+        def cut_stream(*args, **kwargs):
+            calls[0] += 1
+            if calls[0] == cut_on_call:
+                h.controller.shutdown_requested = True
+            return real_stream(*args, **kwargs)
+
+        h.provider.stream = cut_stream
+        task = asyncio.create_task(h.agent.handle_message(request))
+        for _ in range(250):
+            active = h.agent._run_for(bot.session_id, tid)
+            if calls[0] >= cut_on_call and active is not None and active.reason == "error":
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                break
+            await asyncio.sleep(0.02)
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        assert h.controller.terminals == []
+        assert _notices(owner, bot.session_id) == []
+    else:
+        await h.agent.handle_message(request)
+
+    with db_engine.begin() as conn:
+        last_seq = conn.execute(
+            select(messages.c.context_seq)
+            .where(messages.c.session_id == bot.session_id, messages.c.context_seq.is_not(None))
+            .order_by(messages.c.context_seq.desc())
+            .limit(1)
+        ).scalar() or 0
+        turn = store.get_turn(conn, tid)
+        assert store.rotate_restart_generation(
+            conn, tid, expected_version=int(turn["version"]), streak=1, response_seq=int(last_seq)
+        )
+
+    if cut_after == "first":
+        resume_scripts = (
+            [[Done(_refusal(origin))], [Done(_refusal(origin))]]
+            if kind == "external"
+            else [[Done(_refusal(origin))], [Done(_refusal(origin))], [Done(assistant("recovered own"))]]
+        )
+    elif kind == "own":
+        resume_scripts = [[Done(assistant("recovered own"))]]
+    else:
+        resume_scripts = []
+
+    h2 = _Harness(db_engine, tmp_path, "avibe", resume_scripts, session_id=bot.session_id, language="en")
+    h2.controller.vibe_agent_store = bots.store
+    resume_ctx = _context("avibe", bot.session_id, turn_id=tid, delivery_id=delivery["id"])
+    resume_ctx.platform_specific.update({"vibey_resume": True, "vibey_source_turn_id": tid})
+    resume_req = replace(request, context=resume_ctx, message="", user_message="")
+    await h2.agent.handle_message(resume_req)
+    assert end(db_engine, tid, "completed", "")
+
+    expected = refusal_notice_text(
+        SimpleNamespace(provider=origin.provider, who="slack" if kind == "external" else None, plural=False),
+        "en",
+    )
+    assert len(h2.provider.requests) == len(resume_scripts)
+    if cut_after == "second" and kind == "own":
+        assert "OwnCutQuestion" not in repr(h2.provider.requests[0].messages)
+    assert h2.controller.terminals[-1]["is_error"] is False
+    assert h2.rows("error") == []
+    assert not push.called
+    assert [row["text"] for row in _notices(owner, bot.session_id)] == [expected]
+
+
+@pytest.mark.parametrize("room_kind", ["main", "topic"])
+async def test_own_refusal_changed_request_blank_stop_shows_one_notice_and_retry_does_not_repeat(
+    talk, partner, management_http, tmp_path, published, monkeypatch, room_kind: str  # noqa: F811
+) -> None:
+    db_engine, owner, wakes = talk
+    bot, bots = partner
+    topic_id = create(owner)
+    target_room = bot.session_id if room_kind == "main" else topic_id
+    other_room = topic_id if room_kind == "main" else bot.session_id
+    push = Mock(return_value=True)
+    monkeypatch.setattr(web_push_notifications, "maybe_notify_inbox_message", push)
+
+    send(owner, target_room, "BlankStopQuestion", key=f"blank_{room_kind}")
+    delivery = wakes.pop()
+    tid = start(db_engine, [delivery], tid=f"turn_blank_{room_kind}")
+    request = _partner_request(bot, delivery, tid)
+
+    scripts = [
+        [Done(_refusal(OPENAI))],
+        [Done(_refusal(OPENAI))],
+        [Done(assistant(""))],
+        [Done(assistant("retried answer"))],
+    ]
+    h = _Harness(db_engine, tmp_path, "avibe", scripts, session_id=bot.session_id, language="en")
+    h.controller.vibe_agent_store = bots.store
+    await h.agent.handle_message(request)
+
+    expected = refusal_notice_text(SimpleNamespace(provider="openai", who=None, plural=False), "en")
+    assert len(h.provider.requests) == 3
+    assert end(db_engine, tid, "completed", "")
+    assert h.controller.terminals[-1]["is_error"] is False
+
+    refusal_rows = [row for row in _notices(owner, target_room) if row["metadata"].get("event") == "refusal_notice"]
+    assert [row["text"] for row in refusal_rows] == [expected]
+    assert [row for row in _notices(owner, other_room) if row["metadata"].get("event") == "refusal_notice"] == []
+    assert [
+        row["text"] for row in _notices(management_http("member"), target_room)
+        if row["metadata"].get("event") == "refusal_notice"
+    ] == [expected]
+    assert not push.called
+
+    # Subsequent input after the blank stop never repeats the refusal notice.
+    send(owner, target_room, "Follow up after blank", key=f"blank_fu_{room_kind}")
+    follow_delivery = wakes.pop()
+    follow_tid = start(db_engine, [follow_delivery], tid=f"turn_blank_fu_{room_kind}")
+    await h.agent.handle_message(_partner_request(bot, follow_delivery, follow_tid))
+    assert end(db_engine, follow_tid, "completed", "retried answer")
+    assert h.controller.terminals[-1]["is_error"] is False
+    assert "BlankStopQuestion" not in repr(h.provider.requests[-1].messages)
+    refusal_rows_after = [
+        row for row in _notices(owner, target_room) if row["metadata"].get("event") == "refusal_notice"
+    ]
+    assert [row["text"] for row in refusal_rows_after] == [expected]
+
+
+async def test_ordinary_session_own_refusal_blank_stop_shows_one_notice_without_repeat(
+    engine, session, tmp_path, published, monkeypatch  # noqa: F811
+) -> None:
+    push = Mock(return_value=True)
+    monkeypatch.setattr(web_push_notifications, "maybe_notify_inbox_message", push)
+
+    harness = _Harness(
+        engine,
+        tmp_path,
+        "avibe",
+        [
+            [Done(_refusal(OPENAI))],
+            [Done(_refusal(OPENAI))],
+            [Done(assistant(""))],
+            [Done(assistant("follow-up answer"))],
+        ],
+        language="en",
+    )
+    await harness.agent.handle_message(harness.request("BlankStopOrdinary"))
+
+    expected = refusal_notice_text(SimpleNamespace(provider="openai", who=None, plural=False), "en")
+    assert len(harness.provider.requests) == 3
+    assert harness.controller.terminals[-1]["is_error"] is True
+    [err_row] = harness.rows("error")
+    assert err_row["content_text"] == error_text("empty_response", "en")
+    refusal_rows = [
+        row for row in harness.rows("notify")
+        if json.loads(row["metadata_json"]).get("event") == "refusal_notice"
+    ]
+    assert [row["content_text"] for row in refusal_rows] == [expected]
+    assert refusal_rows[0]["read_at"] is not None
+    assert all(call.args[0]["type"] != "notify" for call in push.call_args_list)
+    with engine.connect() as conn:
+        assert messages_service.unread_counts_by_session(
+            conn, topics=True, include_visible_bots=True, only_session=SESSION
+        ).get(SESSION, 0) == 0
+
+    await harness.agent.handle_message(harness.request("Follow up ordinary"))
+    assert harness.controller.terminals[-1]["is_error"] is False
+    assert "BlankStopOrdinary" not in repr(harness.provider.requests[-1].messages)
+    refusal_rows_after = [
+        row for row in harness.rows("notify")
+        if json.loads(row["metadata_json"]).get("event") == "refusal_notice"
+    ]
+    assert [row["content_text"] for row in refusal_rows_after] == [expected]
+
+
+@pytest.mark.parametrize("room_kind", ["main", "topic"])
+async def test_own_refusal_changed_request_network_error_shows_one_notice_and_retry_does_not_repeat(
+    talk, partner, management_http, tmp_path, published, monkeypatch, room_kind: str  # noqa: F811
+) -> None:
+    db_engine, owner, wakes = talk
+    bot, bots = partner
+    topic_id = create(owner)
+    target_room = bot.session_id if room_kind == "main" else topic_id
+    other_room = topic_id if room_kind == "main" else bot.session_id
+
+    send(owner, target_room, "NetErrQuestion", key=f"net_{room_kind}")
+    delivery = wakes.pop()
+    tid = start(db_engine, [delivery], tid=f"turn_net_{room_kind}")
+    request = _partner_request(bot, delivery, tid)
+
+    scripts = [
+        [Done(_refusal(OPENAI))],
+        [Done(_refusal(OPENAI))],
+        [ProviderError("network", "connection reset", False)],
+        [Done(assistant("retried after network"))],
+    ]
+    h = _Harness(db_engine, tmp_path, "avibe", scripts, session_id=bot.session_id, language="en")
+    h.controller.vibe_agent_store = bots.store
+    await h.agent.handle_message(request)
+    assert end(db_engine, tid, "failed", error_text("network", "en"))
+
+    expected = refusal_notice_text(SimpleNamespace(provider="openai", who=None, plural=False), "en")
+    assert len(h.provider.requests) == 3
+    assert h.controller.terminals[-1]["is_error"] is True
+
+    # One quiet refusal notice stands in target_room (even for topic), separate from the network backend_failure.
+    refusal_rows = [row for row in _notices(owner, target_room) if row["metadata"].get("event") == "refusal_notice"]
+    assert [row["text"] for row in refusal_rows] == [expected]
+    assert [row for row in _notices(owner, other_room) if row["metadata"].get("event") == "refusal_notice"] == []
+    assert [
+        row["text"] for row in _notices(management_http("member"), target_room)
+        if row["metadata"].get("event") == "refusal_notice"
+    ] == [expected]
+
+    [fail_row] = [row for row in _notices(owner, bot.session_id) if row["metadata"].get("event") == "backend_failure"]
+    resp = owner("POST", f"/api/sessions/{bot.session_id}/messages", payload={"retry_for": fail_row["id"]})
+    assert resp.status_code in (200, 202), resp.text
+    retry_delivery = wakes.pop()
+    retry_tid = start(db_engine, [retry_delivery], tid=f"turn_net_retry_{room_kind}")
+    retry_req = _partner_request(bot, retry_delivery, retry_tid)
+    retry_req.context.platform_specific["vibey_source_turn_id"] = tid
+    await h.agent.handle_message(retry_req)
+    assert end(db_engine, retry_tid, "completed", "retried after network")
+
+    assert h.controller.terminals[-1]["is_error"] is False
+    assert "NetErrQuestion" not in repr(h.provider.requests[-1].messages)
+    refusal_rows_after = [row for row in _notices(owner, target_room) if row["metadata"].get("event") == "refusal_notice"]
+    assert [row["text"] for row in refusal_rows_after] == [expected]
 
 
 @pytest.mark.parametrize("room_kind", ["main", "topic"])

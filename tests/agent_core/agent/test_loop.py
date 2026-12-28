@@ -2740,6 +2740,101 @@ async def test_single_refusal_with_waiting_input_does_not_cost_a_message_on_rest
     ]
 
 
+@pytest.mark.parametrize("source", ["harness", "user", "unknown"])
+async def test_refusal_mixed_facts_and_an_earlier_unconfirmed_refusal_preserve_the_later_question(source):
+    store = InMemoryTranscriptStore()
+    await store.consume_input("session", "early", user("first words"))
+    row = store.rows["session"][0]
+    facts = {"input_type": source}
+    if source == "unknown":
+        facts = {"input_type": "harness", "im_origin": {"platform": "slack", "role": "member"}}
+    store.rows["session"][0] = replace(row, payload=facts)
+    if source == "user":
+        # The first silent refusal could not retry because another input was waiting.
+        await store.append_response("session", replace(assistant("", stop_reason="refusal"), refusal_omitted=()), final=False)
+    refused = Done(assistant("", stop_reason="refusal"))
+    provider = ScriptedProvider([[refused], [refused], [Done(assistant("answered"))]])
+    events = await collect(make_agent(provider, store=store), "second", "later question")
+    assert events[-1].reason == "completed"
+    assert len(provider.requests) == 3
+    marker = "[A message was left out here: the provider refused to answer it.]"
+    assert user_texts(provider.requests[2]) == [marker, marker if source == "unknown" else "later question"]
+    notice = (await store.load("session"))[-1].message.refusal_notice
+    assert (notice is None) == (source == "harness")
+    if notice:
+        assert notice.message_id == "early" and notice.plural == (source == "unknown")
+
+
+@pytest.mark.parametrize("end", ["blank", "transport"])
+async def test_refusal_omission_is_reported_even_when_the_changed_request_never_replies(end):
+    refused = Done(assistant("", stop_reason="refusal"))
+    terminal = Done(assistant("")) if end == "blank" else ProviderError("server", "offline", False)
+    provider = ScriptedProvider([[refused], [refused], [terminal]])
+    agent = make_agent(provider, speaks_by_send=True)
+    events = await collect(agent)
+    assert len(provider.requests) == 3
+    assert events[-1].reason == ("completed" if end == "blank" else "error")
+    rows = await agent.store.load("session")
+    notices = [r.message.refusal_notice for r in rows if r.kind == "response" and r.message.refusal_notice]
+    if getattr(events[-1], "refusal_notice", None):
+        row_id, notice = events[-1].refusal_notice
+        assert rows[1].row_id == row_id
+        notices.append(notice)
+    assert [n.message_id for n in notices] == ["input"]
+
+
+async def test_refusal_after_a_blank_stop_does_not_replace_the_accepted_send_result():
+    store = InMemoryTranscriptStore()
+    await store.consume_input("session", "prior", user("prior"))
+    await store.append_response("session", assistant(calls=[ToolCallBlock("a", "send")]), final=False)
+    await store.append_tool_result("session", ToolResultMessage("a", "send", (text("delivered"),)), details={})
+    await store.append_response("session", assistant(""), final=True)
+    refused = Done(assistant("", stop_reason="refusal"))
+    provider = ScriptedProvider([[refused], [refused], [Done(assistant("done"))]])
+    await collect(make_agent(provider, store=store), value="next input")
+    changed = provider.requests[2].messages
+    assert "delivered" in repr(changed) and "next input" not in repr(changed)
+
+
+@pytest.mark.parametrize("arrival", [None, "steer", "follow_up", "unknown"])
+async def test_outside_only_refusal_ends_quietly_but_new_input_still_gets_its_own_request(arrival):
+    class WithSender(InMemoryTranscriptStore):
+        async def consume_input(self, session_id, message_id, message):
+            row = await super().consume_input(session_id, message_id, message)
+            if message_id == "outside":
+                origin = {"platform": "slack", "role": "member"}
+                if arrival != "unknown":
+                    origin["sender_id"] = "sender"
+                row = self.rows[session_id][-1] = replace(row, payload={"im_origin": origin})
+            return row
+
+    store = WithSender()
+    refused = Done(assistant("", stop_reason="refusal"))
+
+    async def second(request, cancel):
+        if arrival in ("steer", "follow_up"):
+            assert await getattr(agent, arrival)(input_row("mine", "my question"))
+        yield refused
+
+    provider = ScriptedProvider([[refused], second, [Done(assistant("answered"))]])
+    agent = make_agent(provider, store=store)
+    events = await collect(agent, "outside", "outside words")
+    assert events[-1].reason == "completed"
+    assert len(provider.requests) == 2 + int(bool(arrival))
+    if arrival == "unknown":
+        assert user_texts(provider.requests[2]) == ["[A message was left out here: the provider refused to answer it.]"]
+        return
+    if not arrival:
+        await collect(agent, "mine", "my question", "next")
+    assert user_texts(provider.requests[2]) == [
+        "[A message was left out here: the provider refused to answer it.]", "my question",
+    ]
+    decision = (await store.load("session"))[1].message
+    assert decision.refusal_quiet and decision.refusal_notice.message_id == "outside"
+    assert decision.refusal_notice.who == "slack"
+    assert not any(isinstance(e, AgentError) for e in events)
+
+
 async def test_recovery_does_not_swallow_a_steer_waiting_on_the_second_refusal():
     async def second(request, cancel):
         assert await agent.steer(input_row("waiting", "still waiting"))

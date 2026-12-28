@@ -200,9 +200,20 @@ def _hub_error_kind(kind: Optional[str]) -> Optional[str]:
     return kind if kind in NAMED_ERROR_KINDS else None
 
 
+def _is_quiet_refusal(message: Optional[AssistantMessage]) -> bool:
+    """Whether a silent refusal ends (or yields to a steer) quietly with a partner notice."""
+    return bool(message is not None and getattr(message, "refusal_quiet", False))
+
+
 def _terminal_refusal_notice(message: Optional[AssistantMessage]) -> Any:
-    """The refusal notice carried by a silent refusal that ends the Turn."""
-    if message is None or message.stop_reason != "refusal" or has_reply(message) or message.tool_calls:
+    """The refusal notice carried by a failing silent refusal that ends the Turn."""
+    if (
+        message is None
+        or _is_quiet_refusal(message)
+        or message.stop_reason != "refusal"
+        or has_reply(message)
+        or message.tool_calls
+    ):
         return None
     return getattr(message, "refusal_notice", None)
 
@@ -630,7 +641,7 @@ class VibeyAgent(BaseAgent):
         row_id, message_type, message, display = found
         run.final_row, run.reason = row_id, "completed"
         run.responses[row_id] = message
-        run.replied[row_id] = message_type != "error"
+        run.replied[row_id] = _is_quiet_refusal(message) or message_type != "error"
         run.committed_display = display
         return True
 
@@ -657,7 +668,16 @@ class VibeyAgent(BaseAgent):
             return None
         if not isinstance(message, AssistantMessage):
             return None
-        display = None if "kind" in content else str(row.content_text or "")
+        quiet = bool(getattr(final, "refusal_quiet", False))
+        notice = getattr(final, "refusal_notice", None)
+        changes: dict[str, Any] = {}
+        if quiet and hasattr(message, "refusal_quiet"):
+            changes["refusal_quiet"] = True
+        if notice is not None and hasattr(message, "refusal_notice"):
+            changes["refusal_notice"] = notice
+        if changes:
+            message = replace(message, **changes)
+        display = "" if quiet else (None if "kind" in content else str(row.content_text or ""))
         return final.row_id, final.message_type, message, display
 
     def _cut_by_service_stop(self, run: _Run) -> bool:
@@ -1822,6 +1842,9 @@ class VibeyAgent(BaseAgent):
             run.errors.append(event)
         elif isinstance(event, RunEnded):
             run.reason, run.cause = event.reason, event.cause
+            if event.refusal_notice is not None and not self._service_stopping(run):
+                decision_row_id, refusal_notice = event.refusal_notice
+                await self._emit_refusal_notice(run, decision_row_id, refusal_notice)
         elif isinstance(event, CompactionFinished):
             # Silent (C-9 section 10); the session's occupancy snapshot drops with the context.
             self._note_total(run, event.tokens_after_estimate)
@@ -1867,7 +1890,12 @@ class VibeyAgent(BaseAgent):
             await self._release_half(run, ended=True)
             if final and run.stop_requested and reason == 'aborted':
                 reason = 'completed'
-            explained = final.stop_reason if final and not run.came_back and final.stop_reason in _EXPLAINED_STOPS else None
+            quiet_refusal = _is_quiet_refusal(final) if not run.came_back else False
+            explained = (
+                final.stop_reason
+                if final and not run.came_back and not quiet_refusal and final.stop_reason in _EXPLAINED_STOPS
+                else None
+            )
             if reason not in _COMPLETED or explained:
                 kind = kind or explained
                 self._log_failure(run, reason, kind, origin, diagnostic)
@@ -1875,7 +1903,9 @@ class VibeyAgent(BaseAgent):
                 notice_copy = refusal_notice_text(terminal_notice, self._language()) if terminal_notice is not None else None
                 return await self._fail(request, kind, diagnostic, reason=reason, refusal=run.refusal or notice_copy,
                                         source=source, lost=lost, cause=run.refusal_cause if run.refusal else None)
-            if run.slip and run.final_row:
+            if quiet_refusal and run.final_row and getattr(final, "refusal_notice", None) is not None:
+                await self._emit_refusal_notice(run, run.final_row, final.refusal_notice)
+            if run.slip and run.final_row and not quiet_refusal:
                 await asyncio.to_thread(self._take_slip, run)
             return await self.emit_result_message(context, '', subtype='success', started_at=request.started_at,
                                                   request=request, output=terminal_output_for(request))
@@ -1883,8 +1913,11 @@ class VibeyAgent(BaseAgent):
             if run.stop_requested and reason == "aborted":
                 reason = "completed"
             run_failed_after_commit = reason not in _COMPLETED
+            quiet_refusal = _is_quiet_refusal(final)
+            if quiet_refusal and not run_failed_after_commit and run.final_row and getattr(final, "refusal_notice", None) is not None:
+                await self._emit_refusal_notice(run, run.final_row, final.refusal_notice)
             # Whether the final replies is the run's decision, committed with its row (``final_outcome``).
-            replied = run.replied.get(run.final_row)
+            replied = True if quiet_refusal else run.replied.get(run.final_row)
             failed = final_outcome(final, replied=replied) == "failed" or run_failed_after_commit
             if failed:
                 self._log_failure(run, reason, kind, origin, diagnostic)
@@ -2580,6 +2613,8 @@ class VibeyAgent(BaseAgent):
         never shows nothing for a failed Turn (loop-control.md section 2).
         """
         value = render_text(message)
+        if _is_quiet_refusal(message):
+            return ""
         # A textless normal stop needs no explanation if the Turn already replied.
         if final and not value.strip() and not replied:
             terminal_notice = _terminal_refusal_notice(message)

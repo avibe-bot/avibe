@@ -57,6 +57,11 @@ def history(rows: Sequence[ContextEntry]) -> RefusedHistory:
             if answered(message):
                 pending.clear()
                 legacy_end = 0
+            elif message.stop_reason == "stop":
+                # A partner may finish silently after a send. That closes the
+                # result batch, not an input it never answered.
+                legacy_end = sum(r.kind == "input" for r in pending[:legacy_end])
+                pending = [r for r in pending if r.kind == "input"]
             elif message.refusal_omitted is None and silent_refusal(message):
                 legacy_end = len(pending)
     legacy = tuple(row.row_id for row in pending[:legacy_end] if row.row_id not in bound)
@@ -73,12 +78,18 @@ def _sender(row: ContextEntry) -> str:
     return im_name(origin.get("sender_name")) or im_name(origin.get("sender_id"))
 
 
+def _outside(row: ContextEntry) -> bool:
+    origin = _origin(row)
+    return (row.kind == "input" and _platform(row) is not None
+            and origin.get("role") in ("member", "unbound") and bool(im_name(origin.get("sender_id"))))
+
+
 def _own(row: ContextEntry) -> bool:
     if row.kind != "input":
         return False
-    origin = _origin(row)
-    if origin:
-        return origin.get("role") == "admin"
+    if "im_origin" in row.payload:
+        # Admin and incomplete sender evidence both keep the personal request.
+        return not _outside(row)
     return row.payload.get("saved_input", {}).get("type", row.payload.get("input_type", "user")) == "user"
 
 
@@ -117,13 +128,14 @@ class Repair:
     omitted: tuple[str, ...]
     personal: tuple[str, ...]
     notice: RefusalNotice | None
+    quiet: bool = False
 
     def decision(self, turn_id: str) -> RefusalRecovery:
         return RefusalRecovery(turn_id, self.personal, self.notice.message_id if self.notice else None,
                                self.notice.who if self.notice else None)
 
 
-def resume(rows: Sequence[ContextEntry], session_id: str, turn_id: str) -> tuple[Repair | None, bool]:
+def resume(rows: Sequence[ContextEntry], session_id: str, turn_id: str) -> tuple[Repair | None, str | None]:
     """The decision spends this Turn's allowance. Its first successor ends the recovery phase."""
     successor = False
     for row in reversed(rows):
@@ -134,12 +146,16 @@ def resume(rows: Sequence[ContextEntry], session_id: str, turn_id: str) -> tuple
             if decision.turn_id != turn_id:
                 break
             if successor:
-                return None, True
-            notice = (RefusalNotice(row.message.origin.provider, decision.platform, decision.notice_id)
-                      if decision.notice_id else None)
-            return Repair(row.message.refusal_omitted, decision.personal, notice), True
+                return None, row.row_id
+            skipped = row.message.refusal_omitted
+            # Legacy bindings, if any, precede this decision's first omitted input.
+            notice = None
+            if decision.notice_id:
+                notice = RefusalNotice(row.message.origin.provider, decision.platform, decision.notice_id,
+                                       plural=decision.notice_id != skipped[-1])
+            return Repair(skipped, decision.personal, notice), row.row_id
         successor = True
-    return None, False
+    return None, None
 
 
 def repair(rows: Sequence[ContextEntry], visible: set[str], provider: str) -> Repair | None:
@@ -148,8 +164,17 @@ def repair(rows: Sequence[ContextEntry], visible: set[str], provider: str) -> Re
         return None
     own = tuple(row.row_id for row in pending if _own(row))
     others = [row for row in pending if not _own(row)]
-    if not others:
-        return Repair(own, (), RefusalNotice(provider, _platform(pending[0]), own[0]))
-    notice = next((RefusalNotice(provider, platform, row.row_id) for row in others
-                   if (platform := _platform(row))), None)
-    return Repair(tuple(row.row_id for row in others), own, notice)
+    if others:
+        notice = next((RefusalNotice(provider, _platform(row), row.row_id) for row in others if _outside(row)), None)
+        return Repair(tuple(row.row_id for row in others), own, notice, quiet=all(_outside(row) for row in pending))
+
+    # A previous refusal with an input waiting is not sufficient to omit
+    # anything. After confirmation it distinguishes the already refused prefix
+    # from later questions. Try those questions before binding any of them.
+    boundary = next((row.context_seq for row in rows
+                     if pending[0].context_seq < row.context_seq < pending[-1].context_seq
+                     and row.kind == "response" and row.message.refusal_omitted == ()
+                     and silent_refusal(row.message)), None)
+    cut = len(own) if boundary is None else sum(r.context_seq < boundary for r in pending)
+    notice = RefusalNotice(provider, _platform(pending[0]), own[0], plural=cut > 1)
+    return Repair(own[:cut], own[cut:], notice)

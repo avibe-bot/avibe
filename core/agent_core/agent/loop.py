@@ -182,6 +182,7 @@ from core.agent_core.messages import (
     AssistantMessage,
     Message,
     Origin,
+    RefusalNotice,
     TextBlock,
     ThinkingBlock,
     ToolCallBlock,
@@ -504,6 +505,7 @@ class Agent:
         # keeps them as they were (C-9 section 5).
         self._turn_inputs: set[int] = set()
         self._legacy_omissions: tuple[str, ...] = ()
+        self._pending_notice: tuple[str, RefusalNotice] | None = None
         # What a person typed, by input row id, as the host answered (None: not a person's message); a message never
         # changes, so the answer holds for the Agent's life (C-9 section 7, the memo).
         self._typed: dict[str, Optional[str]] = {}
@@ -742,6 +744,7 @@ class Agent:
             self._ctx = RunContext(self.session_id, turn_id, CancelToken())
             self._scope = RunScope(self._ctx.cancel)
             self._outcome = OutcomeOwner()
+            self._pending_notice = None
             self._seq = previous_seq if continuing_turn else 0
             if preserve_turn_inputs:
                 self._turn_inputs = (previous_turn_inputs if continuing_turn else set()) | set(resume_turn_inputs or ())
@@ -895,6 +898,8 @@ class Agent:
             interruptible=False,
         )
         self._legacy_omissions = ()
+        if message.refusal_notice is not None:
+            self._pending_notice = None  # MessageCommitted now owns delivery.
         if attempt is not None:
             attempt.committed = True
             self._unsettled_wire_facts.pop(id(attempt.cache), None)
@@ -1003,7 +1008,8 @@ class Agent:
                 await cleanup
         if self._consumer_closed:
             raise asyncio.CancelledError()
-        await emit(RunEnded, reason=self._outcome.reason, cause=self._outcome.cause)
+        await emit(RunEnded, reason=self._outcome.reason, cause=self._outcome.cause,
+                   refusal_notice=None if self._outcome.reason == "aborted" else self._pending_notice)
 
     async def _error(
         self,
@@ -1647,7 +1653,8 @@ class Agent:
                     if not pending:
                         pending = [(item, False) for item in self._follow_ups]
                 line = None
-                if (not terminal_refusal and not pending and not failed and not message.tool_calls and self._closing is not None
+                if (not terminal_refusal and not message.refusal_quiet and not pending and not failed
+                        and not message.tool_calls and self._closing is not None
                         and not self.closed and (line := await self._closing(message)) is not None):
                     self._follow_ups.append(line)
                     pending = [(line, False)]
@@ -1694,7 +1701,10 @@ class Agent:
         discard_silent_final = steerable = not transcript_resume
         first_selection: Optional[ModelSelection] = selected
         length_tool_retries = 0
-        recovery, repaired = refusal_memory.resume(self._rows, self.session_id, self._ctx.turn_id)
+        recovery, decision_id = refusal_memory.resume(self._rows, self.session_id, self._ctx.turn_id)
+        repaired = decision_id is not None
+        if recovery and recovery.notice and decision_id:
+            self._pending_notice = (decision_id, recovery.notice)
         while True:
             malformed_recovery: Optional[tuple[ProviderError, dict[str, Tool], ContextEntry]] = None
             async with self._model(
@@ -1756,13 +1766,13 @@ class Agent:
                     confirmed = self._attempts[-1].confirmed_refusal
                     was_recovery = recovery is not None
                     if recovery is not None:
-                        # Only the outcome decides which notice belongs to this delivery.
-                        # A mixed recovery retains the user's input until this third refusal.
+                        # The notice belongs to the omission, even if the recovery ends silently.
+                        # A further refusal also binds the surviving personal input.
                         if confirmed and recovery.personal:
                             message = replace(message, refusal_omitted=recovery.personal, refusal_notice=(
-                                refusal_memory.RefusalNotice(message.origin.provider, None, recovery.personal[0], plural=True)
+                                RefusalNotice(message.origin.provider, None, recovery.personal[0], plural=True)
                             ))
-                        elif confirmed or refusal_memory.answered(message):
+                        else:
                             message = replace(message, refusal_notice=recovery.notice)
                         recovery = None
                     elif confirmed and not self.closed:
@@ -1770,13 +1780,23 @@ class Agent:
                         visible = {row.row_id for unit in view.units for row, _ in unit.entries if row}
                         change = refusal_memory.repair(self._rows, visible, message.origin.provider)
                         if change:
-                            message = replace(message, refusal_omitted=change.omitted,
-                                              refusal_notice=change.notice if repaired else None)
+                            message = replace(message, refusal_omitted=change.omitted, refusal_quiet=change.quiet,
+                                              refusal_notice=change.notice if repaired or change.quiet else None)
+                            if change.quiet:
+                                # There is no question left to answer. End under the normal admission lock,
+                                # unless a new delivery arrived in the meantime. It gets its own request.
+                                _, final = await self._commit_model_message(message, emit, replied=True)
+                                if final:
+                                    return "completed"
+                                steerable = True
+                                continue
                             if not repaired:
                                 # Commit the decision BEFORE another send. Keep later deliveries queued:
                                 # neither the repeat nor its one recovery may answer for them by accident.
                                 message = replace(message, refusal_recovery=change.decision(self._ctx.turn_id))
                                 row = await self._response(message, final=False, replied=False)
+                                if change.notice:
+                                    self._pending_notice = (row.row_id, change.notice)
                                 await emit(MessageCommitted, message_id=row.row_id, context_seq=row.context_seq, final=False)
                                 recovery, repaired = change, True
                                 continue

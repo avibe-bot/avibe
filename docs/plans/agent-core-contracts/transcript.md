@@ -21,6 +21,8 @@ unique per Session across both tables (partial unique index on each table, plus 
 
 A response can carry `refusal_omitted` beside its canonical message, in row metadata. Its values are the input and result **row ids**, not speaker names or provider call ids. An empty list distinguishes an unconfirmed refusal from a legacy row. For an unannotated silent refusal with no later answer, omit only the unanswered inputs and results through that row. A successor that used this projection records those ids so its answer cannot bring them back. An answer by an older writer with no such evidence leaves the original history alone. Checkpoint closures keep the corresponding evidence for live rows. A saved context records original content and carries the omission through restore, not through replacement by a manual edit. The previous reader ignores the additional metadata.
 
+A nonfinal `refusal_recovery` is pending work for its Turn, never a committed final. In contrast, a verified outside-only `refusal_quiet` ends successfully when no input follows it. The response keeps its `refusal_notice` routing facts so restart can insert the quiet notice exactly once, keyed by Turn and response. Neither the notice nor the substituted words enter the canonical message.
+
 A final response is `error` when it failed by itself (no text of its own: an empty answer, or a refusal or safety
 stop without an explanation), as the other backends' failed terminal rows are. A successful final with nothing to show
 (a silent reply) is the hidden response type `assistant`: context, but no transcript row, inbox reply, or unread
