@@ -95,6 +95,7 @@ def android_notices(texts: Texts, manifest_path: Path = MANIFEST) -> list[dict]:
     components = manifest.get("components")
     require(isinstance(components, list) and components, "Android license manifest has no components")
     seen: set[tuple[str, str, str]] = set()
+    carriers: set[str] = set()
     result: list[dict] = []
     for item in components:
         require(isinstance(item, dict), "invalid Android license component")
@@ -109,6 +110,38 @@ def android_notices(texts: Texts, manifest_path: Path = MANIFEST) -> list[dict]:
         require(isinstance(notices, list) and notices
                 and all(isinstance(text_id, str) and text_id in notice_files for text_id in notices),
                 f"Android component has unknown license texts: {name} {version}")
+        component = {"name": name, "version": version, "origin": origin}
+        identity = (name, version, origin)
+        require(identity not in seen, f"duplicate Android license component: {name} {version}")
+        seen.add(identity)
+        carriers.add(f"{name}:{version}")
+        result.append({**component, "license": expression, "texts": list(notices)})
+        for text_id in notices:
+            content, spdx = notice_files[text_id]
+            texts.add(component, "LICENSE", content, spdx)
+
+    bundled = manifest.get("bundled_components")
+    require(isinstance(bundled, list) and bundled,
+            "Android license manifest has no bundled native components")
+    for item in bundled:
+        require(isinstance(item, dict), "invalid bundled Android license component")
+        name, version, origin, expression = (
+            item.get("name"), item.get("version"), item.get("origin"), item.get("license")
+        )
+        notices, carrier, provenance = (
+            item.get("texts"), item.get("carrier"), item.get("provenance")
+        )
+        require(all(isinstance(value, str) and value for value in
+                    (name, version, origin, expression, carrier, provenance)),
+                "invalid bundled Android license component")
+        require(":" not in name and origin == "native",
+                f"invalid bundled Android component identity: {name} {version}")
+        require(carrier in carriers, f"unknown bundled Android component carrier: {carrier}")
+        require(provenance.startswith("https://github.com/"),
+                f"bundled Android component has no GitHub provenance: {name} {version}")
+        require(isinstance(notices, list) and notices
+                and all(isinstance(text_id, str) and text_id in notice_files for text_id in notices),
+                f"bundled Android component has unknown license texts: {name} {version}")
         component = {"name": name, "version": version, "origin": origin}
         identity = (name, version, origin)
         require(identity not in seen, f"duplicate Android license component: {name} {version}")
@@ -246,6 +279,12 @@ def android_rust_notices(
                 and all(isinstance(text_id, str) and text_id in notice_files for text_id in notices),
                 f"Android Rust component has unknown license texts: {identity}")
         component = {"name": name, "version": version, "origin": origin}
+        if item.get("class") == "standard":
+            authors = item.get("authors")
+            require(isinstance(authors, list)
+                    and all(isinstance(author, str) and author for author in authors),
+                    f"Android Rust standard component has invalid authors: {identity}")
+            component["authors"] = list(authors)
         result.append({**component, "license": expression, "texts": list(notices)})
         for text_id in notices:
             entry, content = notice_files[text_id]

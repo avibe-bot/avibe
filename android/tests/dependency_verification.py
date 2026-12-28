@@ -76,7 +76,7 @@ def run_gradle(
         "--no-daemon",
         "--dependency-verification",
         "strict",
-        "-PverificationConfiguration=irohProbeRuntimeClasspath",
+        "-PverificationConfiguration=releaseRuntimeClasspath",
         "-I",
         str(project / "tests" / INIT_SCRIPT.name),
     ]
@@ -123,6 +123,8 @@ def assert_license_inventory(manifest_path: Path, inventory: dict) -> None:
         raise VerificationError("Iroh qualification delta overlaps releaseRuntimeClasspath")
     if "computer.iroh:iroh-android:1.2.0" not in release_set:
         raise VerificationError("releaseRuntimeClasspath does not contain iroh-android 1.2.0")
+    if delta_set:
+        raise VerificationError("irohProbeRuntimeClasspath has qualification-only components")
     if release_set != resolved_set:
         raise VerificationError("runtime inventory does not equal releaseRuntimeClasspath")
     components = manifest.get("components")
@@ -177,20 +179,36 @@ def failure_excerpt(output: str) -> str:
     return "\n".join(lines[-12:])
 
 
+def paths_overlap(left: Path, right: Path) -> bool:
+    """Whether two existing paths are equal or one contains the other."""
+
+    def same_path(candidate: Path, protected: Path) -> bool:
+        try:
+            return candidate.samefile(protected)
+        except OSError:
+            return False
+
+    return (
+        same_path(left, right)
+        or any(same_path(parent, right) for parent in left.parents)
+        or any(same_path(left, parent) for parent in right.parents)
+    )
+
+
 def prepared_home(path: Path | None, temporary_root: Path) -> Path:
     if path is None:
         home = temporary_root / "gradle-home"
         home.mkdir()
         return home
     resolved = path.resolve()
-    user_gradle = (Path.home() / ".gradle").resolve()
-    if resolved == user_gradle or user_gradle in resolved.parents:
-        raise VerificationError("the prepared Gradle home must not be ~/.gradle or one of its children")
-    checkout = ANDROID.parent.resolve()
-    if resolved == checkout or checkout in resolved.parents or resolved in checkout.parents:
-        raise VerificationError("the prepared Gradle home must not overlap the checkout")
     if not resolved.is_dir():
         raise VerificationError(f"prepared Gradle home does not exist: {resolved}")
+    user_gradle = (Path.home() / ".gradle").resolve()
+    if paths_overlap(resolved, user_gradle):
+        raise VerificationError("the prepared Gradle home must not overlap ~/.gradle")
+    checkout = ANDROID.parent.resolve()
+    if paths_overlap(resolved, checkout):
+        raise VerificationError("the prepared Gradle home must not overlap the checkout")
     return resolved
 
 

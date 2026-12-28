@@ -35,7 +35,7 @@ gradle.projectsEvaluated {
     }
     app.tasks.register("writeAndroidRuntimeInventory") {
         group = "verification"
-        description = "Writes release runtime coordinates and the temporary Iroh qualification delta."
+        description = "Writes release runtime coordinates and checks the Iroh probe graph."
         doLast {
             def output = app.providers.gradleProperty("verificationInventoryOutput").orNull
             if (output == null) {
@@ -105,4 +105,3 @@ gradle.projectsEvaluated {
 }
 import groovy.json.JsonOutput
 import org.gradle.api.artifacts.component.ModuleComponentIdentifier
-

@@ -12,18 +12,21 @@ per-stream fallback; Iroh carries only validated LAN traffic.
   Gradle dependency verification. No qualification property or opt-in build
   is required.
 - [x] Generate the in-app Android notice inventory from the exact resolved
-  runtime graph. It includes Iroh, JNA, Kotlin, coroutines, AndroidX, and their
-  transitive Maven components, with checksum-bound license texts.
+  runtime graph. The shipping graph has exactly 17 Maven coordinates, plus the
+  libffi 3.4.4 native code bundled by JNA 5.15.0. The Iroh native inventory
+  contains 340 Android-target Cargo crates, the Rust 1.99.1 standard library,
+  260 unique notice texts, and 10 MPL-2.0 source offers. Canonical license
+  texts retain the seven standard-class crates' declared author lists.
 - [x] Prove verification fails closed by corrupting the checked-in SHA-256 for
-  `iroh-android-1.2.0.aar` in an isolated project and requiring offline Gradle
-  resolution to reject that artifact.
+  `iroh-android-1.2.0.aar` in an isolated project and requiring offline
+  `releaseRuntimeClasspath` resolution to reject that artifact.
 - [x] Run the probe on a disposable API 35 arm64 emulator. It installs the
   Android context, binds two endpoints, validates the exact peer ID, opens the
   production CONNECT transport, preserves prefetched TLS bytes after the HTTP
   200 response, and proves that closing a stream cancels a blocked native read.
 
-The universal unsigned release APK is 54,644,535 bytes. The debug APK is
-55,845,407 bytes and the probe APK is 55,845,471 bytes. The native payloads
+The universal unsigned release APK is 55,193,447 bytes. The debug APK is
+57,779,196 bytes and the probe APK is 57,779,260 bytes. The native payloads
 inside each APK are:
 
 | ABI | `libiroh_ffi.so` | `libjnidispatch.so` |

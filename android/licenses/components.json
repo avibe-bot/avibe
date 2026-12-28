@@ -35,6 +35,13 @@
       "spdx": "LGPL-2.1-or-later",
       "source": "https://raw.githubusercontent.com/java-native-access/jna/5.15.0/LGPL2.1",
       "sha256": "eea173a556abac0370461e57e12aab266894ea6be3874c2be05fd87871f75449"
+    },
+    {
+      "id": "jna-libffi-mit",
+      "path": "JNA-libffi-LICENSE-MIT.txt",
+      "spdx": "MIT",
+      "source": "https://raw.githubusercontent.com/java-native-access/jna/5.15.0/native/libffi/LICENSE",
+      "sha256": "2c9c2acb9743e6b007b91350475308aee44691d96aa20eacef8e199988c8c388"
     }
   ],
   "components": [
@@ -156,6 +163,17 @@
       "origin": "native",
       "license": "Apache-2.0",
       "texts": ["apache-2.0"]
+    }
+  ],
+  "bundled_components": [
+    {
+      "name": "libffi",
+      "version": "3.4.4",
+      "origin": "native",
+      "license": "MIT",
+      "texts": ["jna-libffi-mit"],
+      "carrier": "net.java.dev.jna:jna:5.15.0",
+      "provenance": "https://github.com/java-native-access/jna/commit/9d46674bb24480075e7f00e533b6fe72218d5ae5"
     }
   ]
 }

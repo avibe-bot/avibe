@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -47,6 +48,10 @@ def manifest() -> dict:
 
 def component_coordinates(data: dict) -> set[str]:
     return {f"{item['name']}:{item['version']}" for item in data["components"]}
+
+
+def manifest_native_components(data: dict) -> list[dict]:
+    return [*data["components"], *data["bundled_components"]]
 
 
 def rust_manifest(path: Path = ANDROID / "licenses" / "iroh-rust.json") -> dict:
@@ -98,6 +103,18 @@ def test_android_license_manifest_is_the_exact_resolved_runtime_inventory() -> N
         ("org.jetbrains.kotlinx:kotlinx-coroutines-android", "1.9.0", "native", "Apache-2.0"),
         ("org.jetbrains.kotlin:kotlin-stdlib", "2.3.10", "native", "Apache-2.0"),
     }
+    assert data["bundled_components"] == [{
+        "name": "libffi",
+        "version": "3.4.4",
+        "origin": "native",
+        "license": "MIT",
+        "texts": ["jna-libffi-mit"],
+        "carrier": "net.java.dev.jna:jna:5.15.0",
+        "provenance": (
+            "https://github.com/java-native-access/jna/commit/"
+            "9d46674bb24480075e7f00e533b6fe72218d5ae5"
+        ),
+    }]
 
 
 def test_stale_android_license_manifest_version_fails(tmp_path: Path) -> None:
@@ -113,14 +130,15 @@ def test_stale_android_license_manifest_version_fails(tmp_path: Path) -> None:
         verification.assert_license_inventory(stale, inventory)
 
 
-def test_runtime_inventory_uses_release_as_the_shipping_source() -> None:
+def test_runtime_inventory_rejects_qualification_only_components() -> None:
     data = manifest()
     inventory = runtime_inventory(data)
     probe_only = "example:qualification-only:1.0"
     inventory["qualification_delta"].append(probe_only)
-    verification.assert_license_inventory(ANDROID / "licenses" / "components.json", inventory)
-    inventory["components"].append(probe_only)
-    with pytest.raises(verification.VerificationError, match="does not equal releaseRuntimeClasspath"):
+    with pytest.raises(
+        verification.VerificationError,
+        match="irohProbeRuntimeClasspath has qualification-only components",
+    ):
         verification.assert_license_inventory(ANDROID / "licenses" / "components.json", inventory)
 
 
@@ -146,7 +164,8 @@ def test_generated_page_preserves_web_schema_and_groups_exact_android_texts(tmp_
         "packages": 1,
     }
     expected_components = {
-        (item["name"], item["version"], item["origin"]) for item in data["components"]
+        (item["name"], item["version"], item["origin"])
+        for item in manifest_native_components(data)
     } | {
         (item["name"], item["version"], item["origin"]) for item in rust["components"]
     } | {("example-web-package", "1.0.0", "web")}
@@ -160,7 +179,7 @@ def test_generated_page_preserves_web_schema_and_groups_exact_android_texts(tmp_
 
     by_text = {group["text"]: group for group in result["groups"]}
     expected_by_text: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
-    components = data["components"]
+    components = manifest_native_components(data)
     for notice in data["texts"]:
         path = ANDROID / "licenses" / notice["path"]
         text = app_licenses.decode(notice["path"], path.read_bytes())
@@ -184,6 +203,48 @@ def test_generated_page_preserves_web_schema_and_groups_exact_android_texts(tmp_
             for component in by_text[text]["components"]
         }
         assert actual == expected
+
+
+def test_generated_page_preserves_standard_rust_authors() -> None:
+    texts = android_licenses.Texts()
+    android_licenses.android_rust_notices(texts)
+    actual = {
+        (component["name"], component["version"]): component.get("authors")
+        for group in texts.result()
+        for component in group["components"]
+    }
+    standard = {
+        (component["name"], component["version"]): component["authors"]
+        for component in rust_manifest()["components"]
+        if component["class"] == "standard"
+    }
+    assert len(standard) == 7
+    assert {identity: actual[identity] for identity in standard} == standard
+
+
+def test_jna_bundled_libffi_notice_is_checksum_bound_and_displayed() -> None:
+    data = manifest()
+    libffi = data["bundled_components"][0]
+    assert libffi["name"] == "libffi"
+    assert libffi["version"] == "3.4.4"
+    assert libffi["carrier"] == "net.java.dev.jna:jna:5.15.0"
+    notice = next(item for item in data["texts"] if item["id"] == libffi["texts"][0])
+    assert notice["source"] == (
+        "https://raw.githubusercontent.com/java-native-access/jna/"
+        "5.15.0/native/libffi/LICENSE"
+    )
+    content = (ANDROID / "licenses" / notice["path"]).read_bytes()
+    assert android_licenses.sha256(content) == notice["sha256"]
+    texts = android_licenses.Texts()
+    android_licenses.android_notices(texts)
+    group = next(group for group in texts.result() if group["text"] == app_licenses.decode(
+        notice["path"],
+        content,
+    ))
+    assert {
+        (component["name"], component["version"], component["origin"])
+        for component in group["components"]
+    } == {("libffi", "3.4.4", "native")}
 
 
 def test_generated_maven_and_rust_group_titles_use_declared_expressions() -> None:
@@ -243,6 +304,35 @@ def test_android_license_texts_are_checksum_bound(tmp_path: Path) -> None:
         handle.write("\nchanged\n")
     with pytest.raises(ValueError, match="checksum changed"):
         android_licenses.android_notices(android_licenses.Texts(), copied / "components.json")
+
+
+def test_every_checksum_bound_license_input_disables_checkout_conversion() -> None:
+    data = manifest()
+    rust = rust_manifest()
+    paths = {
+        *(ANDROID / "licenses" / entry["path"] for entry in data["texts"]),
+        *(ANDROID / "licenses" / entry["path"] for entry in rust["texts"]),
+        android_licenses.RUST_POLICY_OVERLAY,
+        android_licenses.BASE_RUST_POLICY,
+        android_licenses.RUST_COLLECTOR,
+        ANDROID / "licenses" / rust_generator.TEXT_DIRECTORY.name
+        / rust_generator.TEXT_ATTRIBUTES_NAME,
+    }
+    relative = sorted(str(path.relative_to(ROOT)) for path in paths)
+    completed = subprocess.run(
+        ["git", "check-attr", "-z", "text", "whitespace", "--", *relative],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        check=True,
+    )
+    fields = completed.stdout.decode().split("\0")
+    assert fields[-1] == ""
+    triples = [fields[index:index + 3] for index in range(0, len(fields) - 1, 3)]
+    assert {(path, attribute): value for path, attribute, value in triples} == {
+        (path, attribute): "unset"
+        for path in relative
+        for attribute in ("text", "whitespace")
+    }
 
 
 def test_android_rust_license_texts_are_checksum_bound(tmp_path: Path) -> None:
@@ -484,6 +574,16 @@ def test_prepared_gradle_home_rejects_checkout_overlap(tmp_path: Path, prepared:
     temporary_root.mkdir()
     with pytest.raises(verification.VerificationError, match="must not overlap the checkout"):
         verification.prepared_home(prepared, temporary_root)
+
+
+def test_prepared_gradle_home_rejects_case_variant_checkout_path(tmp_path: Path) -> None:
+    case_variant = Path(str(ROOT).swapcase())
+    if not case_variant.is_dir() or os.path.samefile(case_variant, ROOT) is False:
+        pytest.skip("the checkout filesystem is case-sensitive")
+    temporary_root = tmp_path / "proof"
+    temporary_root.mkdir()
+    with pytest.raises(verification.VerificationError, match="must not overlap the checkout"):
+        verification.prepared_home(case_variant, temporary_root)
 
 
 def test_prepared_gradle_home_accepts_a_disjoint_temporary_directory(tmp_path: Path) -> None:
