@@ -99,7 +99,7 @@ from modules.agents.catalog import (
 )
 from vibe import direct_path_use
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
-from vibe.ui_surface_routes import register_surface_routes
+from vibe.ui_surface_routes import SurfacePreAuthMiddleware, register_surface_routes
 from vibe import declared_proxy, ui_network_access
 from vibe.network_position import BindingState, binding_state, position_snapshot
 from vibe.setup_network_stream import serve_setup_connection
@@ -16661,6 +16661,9 @@ app.add_middleware(browser_channel_runtime.AccountOutput, path="/api/sessions/",
                    path_filter=_is_browser_handover_response, refusal_code=_browser_handover_refusal_code)
 app.add_middleware(browser_channel_runtime.AccountOutput, path=browser_channel_runtime.RELAY_CONNECTION_PATH,
                    path_filter=lambda path: path == browser_channel_runtime.RELAY_CONNECTION_PATH, relay=True)
+
+# Outermost so native attempts are counted before the shared network and migration checks.
+app.add_middleware(SurfacePreAuthMiddleware)
 
 
 @app.route("/api/sessions/<session_id>/browser-handovers", methods=["GET"])

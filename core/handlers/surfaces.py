@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from uuid import uuid4
 
@@ -19,6 +19,24 @@ FENCE_INTERVAL = 5
 ACTIVITY_WRITE_INTERVAL = 60
 SEND_TIMEOUT = 2
 MAX_GATE_OPERATIONS = 8
+MAX_PREAUTH_ATTEMPTS = 4
+
+
+class PreAuthBudget:
+    """Fail fast before unverified work can queue on shared resources."""
+
+    def __init__(self) -> None:
+        self._pending = 0
+
+    @contextmanager
+    def claim(self):
+        if self._pending >= MAX_PREAUTH_ATTEMPTS:
+            raise wire.SurfaceError("surface_busy", 429)
+        self._pending += 1
+        try:
+            yield
+        finally:
+            self._pending -= 1
 
 
 def error_response(error: wire.SurfaceError):
@@ -115,12 +133,7 @@ class SurfaceService:
         wire.fields(data, {"credential_digest"})
         return await asyncio.to_thread(registry.issue_rotation, surface_id, _digest(data))
 
-    async def redeem(self, data: dict) -> dict:
-        wire.fields(data, {"code", "credential_digest"})
-        code, digest = data["code"], _digest(data)
-        if not isinstance(code, str) or not wire.TOKEN.fullmatch(code):
-            raise wire.SurfaceError("invalid_invitation", 401)
-        code_digest = await asyncio.to_thread(registry.precheck_redeem, code, digest)
+    async def redeem(self, code_digest: str, digest: str) -> dict:
         async with self._serialized():
             link = await asyncio.to_thread(registry.redeem, code_digest, digest)
             self._end(link.surface_id)
@@ -128,13 +141,13 @@ class SurfaceService:
 
     async def revoke(self, surface_id: str, data: dict) -> dict:
         wire.fields(data, set())
-        async with self._serialized():
+        # The Owner can fence a link while the ordinary operation queue is full.
+        async with self._gate:
             result = await asyncio.to_thread(registry.revoke, surface_id)
             self._end(surface_id)
             return result
 
-    async def _admit(self, credential: str) -> Connection:
-        link = await asyncio.to_thread(registry.authenticate, credential)
+    async def _admit(self, link: registry.Link) -> Connection:
         async with self._serialized():
             # A verified credential can be rotated or revoked while waiting.
             await asyncio.to_thread(registry.check, link)
@@ -146,9 +159,9 @@ class SurfaceService:
             self._connections[link.surface_id] = connection
             return connection
 
-    async def serve(self, websocket: WebSocket, credential: str) -> None:
+    async def serve(self, websocket: WebSocket, link: registry.Link) -> None:
         try:
-            connection = await self._admit(credential)
+            connection = await self._admit(link)
         except wire.SurfaceError as error:
             return await refuse(websocket, error)
         code, reason = 1000, ""
@@ -244,17 +257,38 @@ def _open_frame(frame: dict, bot: str) -> None:
 
 def register_ipc_routes(app) -> None:
     service = SurfaceService()
+    preauth = PreAuthBudget()
     routes = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
 
-    async def operation(request: Request, surface_id: str | None = None):
+    async def require_ready() -> None:
         from vibe.runtime import database_migration_in_progress
 
+        if await asyncio.to_thread(database_migration_in_progress):
+            raise wire.SurfaceError("surface_registry_unavailable", 503)
+
+    @routes.post(wire.VERSION + "/redeem", include_in_schema=False)
+    async def redeem(request: Request):
+        try:
+            if not wire.canonical(request.scope, wire.IPC_PREFIX + wire.VERSION + "/redeem") or not native_headers(request):
+                raise wire.SurfaceError("surface_unauthorized", 403)
+            with preauth.claim():
+                await require_ready()
+                data = await request_object(request)
+                wire.fields(data, {"code", "credential_digest"})
+                code, digest = data["code"], _digest(data)
+                if not isinstance(code, str) or not wire.TOKEN.fullmatch(code):
+                    raise wire.SurfaceError("invalid_invitation", 401)
+                code_digest = await asyncio.to_thread(registry.precheck_redeem, code, digest)
+            return JSONResponse(await service.redeem(code_digest, digest), headers=NO_STORE)
+        except wire.SurfaceError as error:
+            return error_response(error)
+
+    async def management(request: Request, surface_id: str | None = None):
         path = request.url.path
         try:
             if not wire.canonical(request.scope, path) or not native_headers(request):
                 raise wire.SurfaceError("surface_unauthorized", 403)
-            if await asyncio.to_thread(database_migration_in_progress):
-                raise wire.SurfaceError("surface_registry_unavailable", 503)
+            await require_ready()
             if surface_id is not None and not wire.SURFACE_ID.fullmatch(surface_id):
                 raise wire.SurfaceError("surface_not_found", 404)
             data = await request_object(request)
@@ -262,29 +296,26 @@ def register_ipc_routes(app) -> None:
                 result = await service.invite(data)
             elif path.endswith("/rotation"):
                 result = await service.rotate(surface_id, data)
-            elif path.endswith("/revoke"):
-                result = await service.revoke(surface_id, data)
             else:
-                result = await service.redeem(data)
+                result = await service.revoke(surface_id, data)
             return JSONResponse(result, headers=NO_STORE)
         except wire.SurfaceError as error:
             return error_response(error)
 
-    for path in ("/invitations", "/redeem", "/links/{surface_id}/rotation", "/links/{surface_id}/revoke"):
-        routes.add_api_route(wire.VERSION + path, operation, methods=["POST"], include_in_schema=False)
+    for path in ("/invitations", "/links/{surface_id}/rotation", "/links/{surface_id}/revoke"):
+        routes.add_api_route(wire.VERSION + path, management, methods=["POST"], include_in_schema=False)
 
     @routes.websocket(wire.CONVERSATIONS)
     async def conversations(websocket: WebSocket) -> None:
-        from vibe.runtime import database_migration_in_progress
-
         try:
             if not wire.canonical(websocket.scope, wire.IPC_CONVERSATIONS) or not native_headers(websocket):
                 raise wire.SurfaceError("surface_unauthorized", 403)
-            if await asyncio.to_thread(database_migration_in_progress):
-                raise wire.SurfaceError("surface_registry_unavailable", 503)
             credential = wire.bearer(websocket.headers.getlist(wire.IPC_SURFACE_AUTH))
+            with preauth.claim():
+                await require_ready()
+                link = await asyncio.to_thread(registry.authenticate, credential)
         except wire.SurfaceError as error:
             return await refuse(websocket, error)
-        await service.serve(websocket, credential)
+        await service.serve(websocket, link)
 
     app.mount(wire.IPC_PREFIX, routes)

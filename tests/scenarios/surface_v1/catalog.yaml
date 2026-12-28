@@ -64,7 +64,7 @@ scenarios:
     layer: scenario
     test: tests/scenarios/surface_v1/test_surface_v1_scenarios.py::test_surface_management_requires_the_local_cli_and_current_control_bearer
   - id: SURFACE-V1-010
-    name: Unverified attempts leave the writer and connection slots available
+    name: Invalid invitations avoid the writer and a full verified queue cannot refuse Owner revocation
     status: covered
     kind: concurrency
     layer: scenario
@@ -75,3 +75,12 @@ scenarios:
     kind: privacy
     layer: contract
     test: tests/test_service_logging.py::test_service_logging_keeps_startup_signal_and_omits_websocket_wire_data
+  - id: SURFACE-V1-012
+    name: Redeem and connect share bounded admission at both listeners without charging established sockets
+    status: covered
+    kind: concurrency
+    layer: scenario
+    test:
+      - tests/scenarios/surface_v1/test_surface_v1_scenarios.py::test_surface_redeem_and_conversations_share_a_preauth_budget
+      - tests/scenarios/surface_v1/test_surface_v1_scenarios.py::test_surface_preauth_budget_releases_on_cancellation
+      - tests/scenarios/surface_v1/test_surface_v1_scenarios.py::test_surface_preauth_budget_releases_on_control_transport_failure

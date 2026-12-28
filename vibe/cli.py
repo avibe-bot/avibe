@@ -19435,6 +19435,9 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("desktop", "remove-backends"): "member",
     ("desktop", "notifications"): "member",
     ("desktop", "stop-home"): "owner",
+    ("surface", "invite"): "owner",
+    ("surface", "rotate"): "owner",
+    ("surface", "revoke"): "owner",
     # Computer Use is admitted as a local member operation, then narrowed by
     # the Controller to the caller's active Session and Turn.
     ("computer", "observe", "apps"): "member",
@@ -19717,7 +19720,7 @@ def _require_command_admission(parser: argparse.ArgumentParser, args) -> None:
 
 def _require_command_path_admission(path: tuple[str, ...]) -> None:
     """One admission decision for direct commands and service-owned requests."""
-    from vibe.authorization import InstanceAuthorizationError, require_instance_role
+    from vibe.authorization import InstanceAuthorizationError, current_invocation_authority, require_instance_role
 
     floor = _CLI_COMMAND_FLOORS.get(path, "owner")
     if floor is None:
@@ -19732,6 +19735,8 @@ def _require_command_path_admission(path: tuple[str, ...]) -> None:
             str(exc), code=exc.code,
             details={"command": command, "minimum_role": exc.minimum_role},
         ) from exc
+    if path[:1] == ("surface",) and current_invocation_authority() is not None:
+        raise TaskCliError("Use the local Owner terminal to manage Surfaces.", code="forbidden")
 
 
 def _require_internal_activation_admission(command: str) -> None:

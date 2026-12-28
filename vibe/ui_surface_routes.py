@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 import ipaddress
 import json
 
@@ -12,9 +12,37 @@ from starlette.responses import JSONResponse
 from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
 
 from core import surface_v1 as wire
-from core.handlers.surfaces import NO_STORE, error_response, native_headers, refuse, request_object
+from core.handlers.surfaces import NO_STORE, PreAuthBudget, error_response, native_headers, refuse, request_object
 from vibe import declared_proxy, internal_client
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
+
+_RELEASE_PREAUTH = "avibe_surface_release_preauth"
+
+
+class SurfacePreAuthMiddleware:
+    """Bound native admission before the UI's shared network and migration checks."""
+
+    def __init__(self, app):
+        self.app = app
+        self.budget = PreAuthBudget()
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path")
+        websocket = scope["type"] == "websocket" and path == wire.PUBLIC_PREFIX + wire.CONVERSATIONS
+        redeem = (scope["type"] == "http" and scope["method"] == "POST"
+                  and path == wire.PUBLIC_PREFIX + wire.VERSION + "/redeem")
+        if not (websocket or redeem):
+            return await self.app(scope, receive, send)
+        with ExitStack() as attempt:
+            try:
+                attempt.enter_context(self.budget.claim())
+            except wire.SurfaceError as error:
+                if websocket:
+                    return await refuse(WebSocket(scope, receive, send), error)
+                return await error_response(error)(scope, receive, send)
+            if websocket:
+                scope = {**scope, _RELEASE_PREAUTH: attempt.close}
+            return await self.app(scope, receive, send)
 
 
 def _direct_loopback(connection) -> bool:
@@ -101,12 +129,13 @@ def register_surface_routes(app) -> None:
 
     @routes.post(wire.VERSION + "/redeem")
     async def redeem(request: Request):
-        if (not wire.canonical(request.scope, wire.PUBLIC_PREFIX + wire.VERSION + "/redeem")
-                or not native_headers(request) or not await asyncio.to_thread(_local_native, request)):
-            return error_response(wire.SurfaceError("surface_unauthorized", 403))
-        if await asyncio.to_thread(runtime.database_migration_in_progress):
-            return error_response(wire.SurfaceError("surface_registry_unavailable", 503))
         try:
+            if not wire.canonical(request.scope, wire.PUBLIC_PREFIX + wire.VERSION + "/redeem") or not native_headers(request):
+                raise wire.SurfaceError("surface_unauthorized", 403)
+            if not await asyncio.to_thread(_local_native, request):
+                raise wire.SurfaceError("surface_unauthorized", 403)
+            if await asyncio.to_thread(runtime.database_migration_in_progress):
+                raise wire.SurfaceError("surface_registry_unavailable", 503)
             data = await request_object(request)
             status, result = await internal_client.surface_request(wire.VERSION + "/redeem", data)
             return JSONResponse(result, status_code=status, headers=NO_STORE)
@@ -117,23 +146,23 @@ def register_surface_routes(app) -> None:
 
     @routes.websocket(wire.CONVERSATIONS)
     async def conversations(websocket: WebSocket):
-        try:
-            if (not wire.canonical(websocket.scope, wire.PUBLIC_PREFIX + wire.CONVERSATIONS)
-                    or not native_headers(websocket) or not await asyncio.to_thread(_local_native, websocket)):
-                raise wire.SurfaceError("surface_unauthorized", 403)
-            credential = wire.bearer(websocket.headers.getlist("authorization"))
-        except wire.SurfaceError as error:
-            return await refuse(websocket, error)
-
         accepted = False
         try:
+            if not wire.canonical(websocket.scope, wire.PUBLIC_PREFIX + wire.CONVERSATIONS) or not native_headers(websocket):
+                raise wire.SurfaceError("surface_unauthorized", 403)
+            credential = wire.bearer(websocket.headers.getlist("authorization"))
+            if not await asyncio.to_thread(_local_native, websocket):
+                raise wire.SurfaceError("surface_unauthorized", 403)
             async with internal_client.surface_socket(credential) as control:
+                websocket.scope[_RELEASE_PREAUTH]()
                 await websocket.accept()
                 accepted = True
                 outcome = await _proxy_frames(websocket, control)
                 if outcome is not None:
                     with suppress(WebSocketDisconnect, OSError, asyncio.TimeoutError):
                         await asyncio.wait_for(websocket.close(code=outcome[0], reason=outcome[1]), 2)
+        except wire.SurfaceError as error:
+            await refuse(websocket, error)
         except InvalidStatus as error:
             status = error.response.status_code
             code = {409: "surface_already_connected", 429: "connection_limit",

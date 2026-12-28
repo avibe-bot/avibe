@@ -25,12 +25,8 @@ def add_surface_parser(subparsers) -> None:
 
 
 def cmd_surface(args) -> int:
-    from vibe.authorization import current_invocation_authority
     from vibe.internal_client import InternalServerUnavailable, surface_request
 
-    if current_invocation_authority() is not None:
-        print("surface: use the local Owner terminal", file=sys.stderr)
-        return 1
     action = args.surface_command
     if action == "invite":
         path = "/invitations"

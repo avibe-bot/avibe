@@ -150,7 +150,8 @@ OWNER_ONLY: Mapping[str, tuple[str, tuple[tuple[str, ...], ...]]] = {
         r"\w+ /api/desktop/(local-instance|claim)(/.+)?|\w+ /api/settings/(browser-extension|computer-use/full-desktop)"
         r"|\w+ /api/devices/host/.+|\w+ /api/settings/experimental/voicebox(/.+)?",
         (("desktop", "stop-home"), ("autostart", "on"), ("autostart", "off"), ("autostart", "status"),
-         ("device",), ("remote", "direct", "relay", "public-trial"))),  # A voice device, and host-only relay enrollment.
+         ("device",), ("remote", "direct", "relay", "public-trial"),
+         ("surface", "invite"), ("surface", "rotate"), ("surface", "revoke"))),
     "reset cards": (r"POST /api/models/sources/[^/]+/reset-cards/use", ()),
     "his phone and its health data": (
         r"\w+ /api/(device/v1|mobile)/.*|POST /api/devices/(unlinked-health/)?[^/]+/(health/)?revoke", ()),  # `vibe device alarm` and the like reach the phone of whoever asks.

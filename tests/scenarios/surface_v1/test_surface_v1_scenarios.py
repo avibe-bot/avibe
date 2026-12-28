@@ -36,7 +36,6 @@ from storage.models import (
 )
 from tests.test_internal_server import _build_controller_double
 from vibe import internal_client, ui_server
-from vibe.authorization import context_from_session_payload
 
 PREFIX = "/api/surfaces/v1"
 IPC_PREFIX = "/internal/surfaces/v1"
@@ -423,7 +422,8 @@ async def test_surface_ready_uses_current_bot_display_name(surface_runtime):
 
 async def test_surface_management_requires_the_local_cli_and_current_control_bearer(surface_runtime, monkeypatch, capsys):
     """SURFACE-V1-009: a Workbench origin or a legacy IPC caller cannot manage a Surface."""
-    from vibe import cli
+    from vibe import cli, cli_surface
+    from vibe.authorization import AuthorizationContext
 
     runtime = surface_runtime
     _, digest = _new_bearer()
@@ -459,11 +459,22 @@ async def test_surface_management_requires_the_local_cli_and_current_control_bea
         return exit_code.value.code, output.out, output.err
 
     invite_args = ["invite", "--kind", "phone", "--name", DISPLAY_NAME, "--credential-digest", digest]
-    member = context_from_session_payload({"sub": "member", "vibe_instance_role": "member"})
-    remote_owner = context_from_session_payload({"sub": "owner", "vibe_instance_role": "owner"})
-    for authority in (member, remote_owner):
-        status, output, _ = await run_cli(invite_args, authority)
-        assert status == 1 and not output
+    rotate_args = ["rotate", fake_id, "--credential-digest", digest]
+    revoke_args = ["revoke", fake_id]
+    with monkeypatch.context() as patch:
+        def unexpected_dispatch(_args):
+            pytest.fail("nonlocal Surface management reached the command handler")
+
+        patch.setattr(cli_surface, "cmd_surface", unexpected_dispatch)
+        for role in ("member", "viewer", "owner"):
+            authority = AuthorizationContext(instance_role=role, subject=role, is_remote=True)
+            for args in (invite_args, rotate_args, revoke_args):
+                status, output, error = await run_cli(args, authority)
+                assert status == 1 and not output
+                assert json.loads(error)["code"] == ("forbidden" if role == "owner" else "instance_access_forbidden")
+        for args in (invite_args, rotate_args, revoke_args):
+            status, output, _ = await run_cli(args, AuthorizationContext(is_remote=True))
+            assert status == 1 and not output
     status, output, _ = await run_cli(invite_args)
     assert status == 0
     enrolled = await runtime.native.post(PREFIX + "/redeem", json={"code": json.loads(output)["code"], "credential_digest": digest})
@@ -495,38 +506,187 @@ async def test_surface_preflight_and_gate_protect_verified_work(surface_runtime,
                      {"code": invite.json()["code"], "credential_digest": "b" * 64}):
             assert (await runtime.native.post(PREFIX + "/redeem", json=data)).status_code == 401
 
-    async def wrong_socket():
-        with pytest.raises(InvalidStatus) as denial:
-            async with _socket(runtime, _new_bearer()[0]):
-                pytest.fail("unknown credential was accepted")
-        assert denial.value.response.status_code == 401
-
-    async def honest_socket():
-        async with _socket(runtime, bearer) as websocket:
-            assert (await _open(websocket))["surface_id"] == link["surface_id"]
-            await _send(websocket, {"type": "close"})
-            await _close_code(websocket, 1000)
-
-    await asyncio.gather(*(wrong_socket() for _ in range(32)), honest_socket())
+    with pytest.raises(InvalidStatus) as denial:
+        async with _socket(runtime, _new_bearer()[0]):
+            pytest.fail("unknown credential was accepted")
+    assert denial.value.response.status_code == 401
 
     entered, release = threading.Event(), threading.Event()
-    original_revoke = device_surface_registry.revoke
+    original_redeem = device_surface_registry.redeem
 
-    def held_revoke(*args):
+    def held_redeem(*args):
         entered.set()
-        assert release.wait(5)
-        return original_revoke(*args)
+        assert release.wait(10)
+        return original_redeem(*args)
 
-    monkeypatch.setattr(device_surface_registry, "revoke", held_revoke)
+    credentials = []
+    for _ in range(MAX_GATE_OPERATIONS + 1):
+        _, digest = _new_bearer()
+        invitation = await runtime.owner.post(IPC_PREFIX + "/invitations", json=_invite(digest))
+        assert invitation.status_code == 200
+        credentials.append({"code": invitation.json()["code"], "credential_digest": digest})
+    # Here the test fills the verified queue, not the separately tested pre-auth budget.
+    monkeypatch.setattr("core.handlers.surfaces.MAX_PREAUTH_ATTEMPTS", MAX_GATE_OPERATIONS + 1)
+    monkeypatch.setattr(device_surface_registry, "redeem", held_redeem)
     path = IPC_PREFIX + "/links/" + link["surface_id"] + "/revoke"
-    requests = [asyncio.create_task(runtime.owner.post(path, json={}))]
-    try:
-        assert await asyncio.to_thread(entered.wait, 3)
-        requests.extend(asyncio.create_task(runtime.owner.post(path, json={})) for _ in range(MAX_GATE_OPERATIONS))
-        done, _ = await asyncio.wait(requests, timeout=3, return_when=asyncio.FIRST_COMPLETED)
-        assert done
-        denied = next(iter(done)).result()
-        assert denied.status_code == 429 and denied.json() == {"code": "surface_busy"}
-    finally:
-        release.set()
-        await asyncio.gather(*requests, return_exceptions=True)
+    async with _socket(runtime, bearer) as websocket:
+        assert (await _open(websocket))["surface_id"] == link["surface_id"]
+        requests = [asyncio.create_task(runtime.owner.post(IPC_PREFIX + "/redeem", json=data)) for data in credentials]
+        revoking = None
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            done, _ = await asyncio.wait(requests, timeout=3, return_when=asyncio.FIRST_COMPLETED)
+            assert len(done) == 1
+            denied = next(iter(done)).result()
+            assert denied.status_code == 429 and denied.json() == {"code": "surface_busy"}
+            monkeypatch.setattr("core.handlers.surfaces.MAX_PREAUTH_ATTEMPTS", 1)
+            invalid = await runtime.owner.post(IPC_PREFIX + "/redeem", json={**credentials[0], "code": _new_bearer()[0]})
+            assert invalid.status_code == 401, "verified redeems waiting for the writer must free pre-auth capacity"
+            revoking = asyncio.create_task(runtime.owner.post(path, json={}))
+            done, _ = await asyncio.wait({revoking}, timeout=0.2)
+            assert not done, "revoke must wait for the writer instead of refusing a full queue"
+        finally:
+            release.set()
+            await asyncio.gather(*requests, return_exceptions=True)
+            if revoking is not None:
+                result = await revoking
+        assert result.status_code == 200 and result.json()["surface_id"] == link["surface_id"]
+        await _close_code(websocket, 1008, "surface_unauthorized")
+
+
+def _denial_code(error, status, code):
+    assert error.value.response.status_code == status
+    assert json.loads(error.value.response.body) == {"code": code}
+
+
+@pytest.mark.parametrize("boundary", ["public", "ipc"])
+@pytest.mark.parametrize("held_route", ["redeem", "conversations"])
+async def test_surface_redeem_and_conversations_share_a_preauth_budget(surface_runtime, monkeypatch, boundary, held_route):
+    """SURFACE-V1-012: reject before any thread or IPC at each listener, and release after authentication."""
+    from vibe import runtime as runtime_state, ui_surface_routes
+
+    runtime = surface_runtime
+    bearer, link = await _register(runtime)
+    _, digest = _new_bearer()
+    invitation = await runtime.owner.post(IPC_PREFIX + "/invitations", json=_invite(digest))
+    redeem = {"code": invitation.json()["code"], "credential_digest": digest}
+    public = boundary == "public"
+    http = runtime.native if public else runtime.owner
+    path = (PREFIX if public else IPC_PREFIX) + "/redeem"
+    connect_surface = (lambda key: _socket(runtime, key)) if public else internal_client.surface_socket
+    module, name = (ui_surface_routes, "_local_native") if public else (runtime_state, "database_migration_in_progress")
+    original = getattr(module, name)
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def pause_preflight(*args):
+        calls.append(None)
+        entered.set()
+        assert release.wait(10)
+        return original(*args)
+
+    async def roundtrip():
+        async with connect_surface(bearer) as websocket:
+            assert (await _open(websocket))["surface_id"] == link["surface_id"]
+
+    monkeypatch.setattr("core.handlers.surfaces.MAX_PREAUTH_ATTEMPTS", 1)
+    start = http.post(path, json=redeem) if held_route == "redeem" else roundtrip()
+    with monkeypatch.context() as patch:
+        patch.setattr(module, name, pause_preflight)
+        held = asyncio.create_task(start)
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            with monkeypatch.context() as refused:
+                headers = {}
+                if public:
+                    def unexpected(*_args, **_kwargs):
+                        pytest.fail("over-budget public request reached the network or migration check")
+
+                    refused.setattr(ui_server, "position_snapshot", unexpected)
+                    refused.setattr(runtime_state, "database_migration_in_progress", unexpected)
+                    headers = {"X-Forwarded-Host": "surface.fixture.test", "X-Forwarded-Proto": "https"}
+                denied = await http.post(path, json=redeem, headers=headers)
+                assert denied.status_code == 429 and denied.json() == {"code": "surface_busy"}
+                with pytest.raises(InvalidStatus) as denial:
+                    async with connect_surface(bearer):
+                        pytest.fail("pre-authentication capacity was already occupied")
+                _denial_code(denial, 429, "surface_busy")
+            assert len(calls) == 1, "a refused request reached shared thread work before admission"
+        finally:
+            # The IPC migration probe can also run later from a held public request.
+            release.set()
+            completed = await held
+    if held_route == "redeem":
+        assert completed.status_code == 200
+    else:
+        assert (await http.post(path, json=redeem)).status_code == 200
+
+    async with connect_surface(bearer) as websocket:
+        assert (await _open(websocket))["surface_id"] == link["surface_id"]
+        malformed = await http.post(path, content=b"{", headers={"content-type": "application/json"})
+        assert malformed.status_code == 422
+        with pytest.raises(InvalidStatus) as denial:
+            async with connect_surface(_new_bearer()[0]):
+                pytest.fail("unknown credential was accepted")
+        assert denial.value.response.status_code == 401
+        expired = await http.post(path, json=redeem)
+        assert expired.status_code == 401 and expired.json() == {"code": "invalid_invitation"}
+        await _send(websocket, {"type": "heartbeat"})
+        assert await _recv(websocket) == {"type": "heartbeat"}
+
+
+@pytest.mark.parametrize("boundary", ["public", "ipc"])
+async def test_surface_preauth_budget_releases_on_cancellation(surface_runtime, monkeypatch, boundary):
+    """SURFACE-V1-012: cancelling a real request while it awaits a body frees the slot."""
+    public = boundary == "public"
+    app = ui_server.app if public else internal_server.create_app(
+        surface_runtime.controller, instance_id="fixture", bearer_token="fixture-token",
+    )
+    path = (PREFIX if public else IPC_PREFIX) + "/redeem"
+    headers = {"content-type": "application/json", **({} if public else _headers("fixture-token"))}
+    body_requested = asyncio.Event()
+
+    async def incomplete_body():
+        body_requested.set()
+        await asyncio.Event().wait()
+        yield b"{}"
+
+    monkeypatch.setattr("core.handlers.surfaces.MAX_PREAUTH_ATTEMPTS", 1)
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1", transport=httpx.ASGITransport(app=app), headers=headers,
+    ) as client:
+        held = asyncio.create_task(client.post(path, content=incomplete_body()))
+        try:
+            await asyncio.wait_for(body_requested.wait(), 3)
+            assert (await client.post(path, json={})).status_code == 429
+            if not public:
+                invite = await client.post(IPC_PREFIX + "/invitations", json=_invite(_new_bearer()[1]))
+                assert invite.status_code == 200
+        finally:
+            held.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await held
+        status = await client.post(path, content=b"{")
+        assert status.status_code == 422
+
+
+async def test_surface_preauth_budget_releases_on_control_transport_failure(surface_runtime, monkeypatch):
+    """SURFACE-V1-012: failed public IPC attempts do not leak HTTP or WebSocket slots."""
+    runtime = surface_runtime
+    bearer, link = await _register(runtime)
+    monkeypatch.setattr("core.handlers.surfaces.MAX_PREAUTH_ATTEMPTS", 1)
+
+    async def unavailable(_):
+        raise internal_client.InternalServerUnavailable("fixture")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(internal_client, "_resolve_endpoint_async", unavailable)
+        for _ in range(2):
+            denied = await runtime.native.post(PREFIX + "/redeem", json={})
+            assert denied.status_code == 503 and denied.json() == {"code": "surface_transport_unavailable"}
+            with pytest.raises(InvalidStatus) as denial:
+                async with _socket(runtime, bearer):
+                    pytest.fail("an unavailable Controller cannot admit a Surface")
+            _denial_code(denial, 503, "surface_transport_unavailable")
+    async with _socket(runtime, bearer) as websocket:
+        assert (await _open(websocket))["surface_id"] == link["surface_id"]

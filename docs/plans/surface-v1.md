@@ -37,9 +37,10 @@ establish identity. The body is a strict JSON object up to 4096 bytes, with no
 unknown or duplicate fields. URLs are canonical and carry no query. The
 redeem response has `Cache-Control: no-store`.
 
-Workbench pages and account Members cannot issue invitations, rotate, or
-revoke. The control endpoints require the current control bearer even when an
-older local process can call other control routes without one.
+Workbench pages, Members, Viewers, and remote account invocations, including
+remote Owners, cannot issue invitations, rotate, or revoke. The private
+control endpoints require the current control bearer even when an older
+local process can call other control routes without one.
 An invitation represents the local Owner's
 authority. It carries no verified delegate account subject. The target is
 fixed at issuance to the actual Bot identity and a different Bot that later
@@ -100,7 +101,13 @@ least once every 45 seconds and leave at least 250 ms between sends. A client
 can send `{"type":"close"}` for a normal WebSocket close (1000). The server
 allows one active connection per Surface across both routes and at most 32
 Surface connections per instance. Only authenticated links reserve those
-slots. A full queue of verified operations returns `429 surface_busy`.
+slots. Each listener has a separate budget for unverified attempts shared by
+redeem and connect. The public listener releases a connect attempt when the
+Controller accepts the authenticated socket; the Controller releases its own
+attempt after invitation or credential validation. Saturated admission or a
+full queue of verified operations returns `429 surface_busy`. Owner
+revocation waits for the registry lock even when the ordinary queue is full
+and fences the exact link.
 Only UTF-8 text JSON objects of up to 4096
 bytes are accepted. Unknown or duplicate keys, unknown types, incompatible
 versions, and unexpected frames close with 1008. Oversized messages close with
