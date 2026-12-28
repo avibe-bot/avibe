@@ -1,6 +1,9 @@
 name: RC35 Row 2 (#6659 immediate topic + rc34 rollback)
 
 on:
+  push:
+    branches:
+      - diag/rc35-row2-immediate-topic
   workflow_dispatch:
     inputs:
       rc35_sha:
