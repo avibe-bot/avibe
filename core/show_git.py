@@ -28,7 +28,7 @@ import psutil
 
 from config import paths
 from config.atomic_io import write_atomic
-from core.git_binary import ResolvedGit, resolve_git
+from core.git_binary import ResolvedGit, resolve_git, resolve_vendored_git
 from core.ordered_worker import OrderedWorker
 from core.process_isolation import KILL_SIGNAL, isolated_subprocess_kwargs, signal_process_tree
 from vibe.message_types import input_author_type_pairs
@@ -151,7 +151,7 @@ def _record_checkpoint_service_state(active: bool) -> None:
 
 
 def show_git_checkpointing_active() -> bool:
-    """Return the running service's startup-latched checkpoint capability."""
+    """Return the checkpoint capability published by the running service."""
 
     if _checkpoint_service_active is not None:
         return _checkpoint_service_active
@@ -1267,8 +1267,8 @@ class ShowGitCheckpointService:
     def start(self, event_bus: Any = None) -> None:
         if self._subscription_id is not None:
             return
-        _record_checkpoint_service_state(False)
         if not self.enabled:
+            _record_checkpoint_service_state(False)
             return
         if event_bus is None:
             from core.inbox_events import bus as event_bus
@@ -1287,6 +1287,15 @@ class ShowGitCheckpointService:
             daemon=True,
         )
         self._sweep_thread.start()
+
+    async def refresh_managed_git(self) -> bool:
+        """Adopt a repaired runtime on the controller loop without probing system Git."""
+        git = await asyncio.to_thread(resolve_vendored_git)
+        if git is not None and not self._stopping:
+            self.git = git
+            self.start()
+            return True
+        return False
 
     def stop(self) -> None:
         global _checkpoint_service_active

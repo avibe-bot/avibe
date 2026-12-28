@@ -17,6 +17,8 @@ import {
   type FriendsRefusal,
   type FriendsSnapshot,
   type LetterBlockedEntry,
+  type OwnAvibe,
+  type OwnAvibeAsk,
   type LetterFriend,
   type LetterFriendProposal,
   type LetterIncomingRequest,
@@ -78,6 +80,8 @@ export interface FakeFriendsServerState {
   proposals: LetterFriendProposal[];
   sent: LetterSentRequest[];
   blocked: LetterBlockedEntry[];
+  own?: OwnAvibe[];
+  own_asks?: OwnAvibeAsk[];
   quietLetters?: FakeQuietLetter[];
   /** Absent where this Avibe takes no letters of strangers. */
   strangerLetters?: FakeQuietLetter[];
@@ -135,6 +139,8 @@ const cloneState = (s: FakeFriendsServerState): FakeFriendsServerState => ({
   })),
   sent: s.sent.map((e) => ({ ...e, by: { ...e.by } })),
   blocked: s.blocked.map((b) => ({ ...b })),
+  ...(s.own ? { own: s.own.map((o) => ({ ...o, names: o.names.map((n) => ({ ...n })) })) } : {}),
+  ...(s.own_asks ? { own_asks: s.own_asks.map((a) => ({ ...a })) } : {}),
   ...(s.quietLetters !== undefined ? { quietLetters: s.quietLetters.map(cloneQuietLetter) } : {}),
   ...(s.strangerLetters !== undefined ? { strangerLetters: s.strangerLetters.map(cloneQuietLetter) } : {}),
 });
@@ -170,6 +176,8 @@ const toFriendsSnapshot = (s: FakeFriendsServerState): FriendsSnapshot => {
     proposals: copy.proposals,
     sent: copy.sent,
     blocked,
+    ...(copy.own?.length ? { own: copy.own } : {}),
+    ...(copy.own_asks?.length ? { own_asks: copy.own_asks } : {}),
   };
 };
 
@@ -219,7 +227,7 @@ const toQuietSnapshot = (s: FakeFriendsServerState, strangers = false): QuietSna
 
 const toCountSnapshot = (s: FakeFriendsServerState): FriendsCountSnapshot =>
   s.available
-    ? { available: true, waiting: s.requests.length + s.proposals.length }
+    ? { available: true, waiting: s.requests.length + s.proposals.length + (s.own_asks?.length ?? 0) }
     : { available: false, ...(s.reason !== undefined ? { reason: s.reason } : {}), waiting: 0 };
 
 const statusForRefusal = (r: FriendsRefusal): number =>
@@ -269,6 +277,8 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
     proposals: options.initial?.proposals ?? [],
     sent: options.initial?.sent ?? [],
     blocked: options.initial?.blocked ?? [],
+    own: options.initial?.own ?? [],
+    own_asks: options.initial?.own_asks ?? [],
     quietLetters: options.initial?.quietLetters ?? [],
     ...(options.initial?.strangerLetters ? { strangerLetters: options.initial.strangerLetters } : {}),
   });
@@ -515,6 +525,31 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       rt.emitMutated();
       return { kind: 'sent', entry: { ...entry, by: { ...entry.by } } };
     },
+    // As the server: a friend he had added himself is that friend again, any other is put out. 「是我的」 says nothing yet.
+    answerOwn: async ({ id, answer }) => {
+      rt.checkRefusal('answer', makeError);
+      const held =
+        [...(state.own ?? []), ...(state.own_asks ?? [])].find((item) => item.id === id) ??
+        state.blocked.find((item) => item.id === id && item.was === 'own');
+      if (!held) throw makeError(409, { error: 'changed' });
+      state.own = state.own?.filter((item) => item.id !== id);
+      state.own_asks = state.own_asks?.filter((item) => item.id !== id);
+      state.blocked = state.blocked.filter((item) => item.id !== id);
+      rt.emitMutated();
+      if (answer === 'mine') return { kind: 'empty' };
+      const at = new Date(nowFn()).toISOString();
+      if ('friend' in held && held.friend) {
+        const entry: LetterFriend = {
+          id: state.friends.find((item) => item.avibe === held.avibe)?.id ?? id, avibe: held.avibe, address: `tom@${held.avibe}`, name: null, since: at,
+          added_by: { kind: 'owner', bot: null }, state: 'friend', key_changed: null, same_owner: true, same_owner_claim: false, with: [], last: null,
+        };
+        state.friends = [entry, ...state.friends.filter((item) => item.id !== entry.id)];
+        return { kind: 'friend', entry: cloneFriend(entry) };
+      }
+      const entry: LetterBlockedEntry = { id: `out-${held.avibe}`, avibe: held.avibe, address: `main@${held.avibe}`, name: null, at, was: 'own' };
+      state.blocked = [entry, ...state.blocked];
+      return { kind: 'blocked', entry: { ...entry } };
+    },
     withdrawSent: async (id) => {
       rt.checkRefusal('withdraw', makeError);
       if (!state.sent.some((s) => s.id === id)) throw makeError(409, { error: 'changed' });
@@ -760,6 +795,12 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
             state.proposals.some((p) => p.id === id) || answer === 'decline'
               ? await client.answerProposal({ id, answer: answer as FriendProposalAnswer, ...(body.confirmed === true ? { confirmed: true } : {}) })
               : await client.answerRequest({ id, answer: answer as FriendRequestAnswer });
+          return outcome.kind === 'empty' ? {} : outcome.entry;
+        });
+      }
+      if (action === 'own') {
+        return rt.execute('answer', async () => {
+          const outcome = await client.answerOwn({ id: String(body.id ?? ''), answer: body.answer === 'mine' ? 'mine' : 'not_mine' });
           return outcome.kind === 'empty' ? {} : outcome.entry;
         });
       }

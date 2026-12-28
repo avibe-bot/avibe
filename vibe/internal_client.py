@@ -856,10 +856,30 @@ async def dispatch_async(
     return {"status_code": resp.status_code, "body": resp.json() if resp.content else {}}
 
 
-async def archive_session(session_id: str, *, socket_path: Optional[Path] = None) -> dict[str, Any]:
+async def archive_session(
+    session_id: str,
+    *,
+    authorization_context: Any = None,
+    socket_path: Optional[Path] = None,
+) -> dict[str, Any]:
     """Await accepted archive completion, without a transport reporting deadline."""
     endpoint = await _resolve_endpoint_async(socket_path)
     transport = _async_transport(endpoint)
+    payload: dict[str, Any] = {"session_id": session_id}
+    if authorization_context is not None:
+        payload["authorization_context"] = {
+            "instance_role": getattr(authorization_context, "instance_role", None),
+            "subject": getattr(authorization_context, "subject", None),
+            "email": getattr(authorization_context, "email", None),
+            "instance_id": getattr(authorization_context, "instance_id", None),
+            "instance_access_source": getattr(authorization_context, "instance_access_source", None),
+            "organization_id": getattr(authorization_context, "organization_id", None),
+            "organization_member_id": getattr(authorization_context, "organization_member_id", None),
+            "organization_role": getattr(authorization_context, "organization_role", None),
+            "group_ids": sorted(getattr(authorization_context, "group_ids", ()) or ()),
+            "is_remote": bool(getattr(authorization_context, "is_remote", False)),
+            "instance_kind": getattr(authorization_context, "instance_kind", None),
+        }
     try:
         async with httpx.AsyncClient(
             transport=transport,
@@ -867,7 +887,7 @@ async def archive_session(session_id: str, *, socket_path: Optional[Path] = None
             headers=endpoint.headers,
             timeout=httpx.Timeout(None, connect=5.0),
         ) as client:
-            resp = await client.post("/internal/sessions/archive", json={"session_id": session_id})
+            resp = await client.post("/internal/sessions/archive", json=payload)
             _validate_response(resp, endpoint)
     except _SOCKET_CONNECT_ERRORS as exc:
         raise InternalServerUnavailable(str(exc)) from exc

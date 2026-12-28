@@ -45,13 +45,16 @@ import { WorkbenchInboxProvider } from '@/context/WorkbenchInboxProvider';
 import { UNSCOPED_SESSIONS_KEY, useWorkbenchProjectsActions, useWorkbenchProjectsTree } from '@/context/WorkbenchProjectsContext';
 import { WorkbenchProjectsProvider } from '@/context/WorkbenchProjectsProvider';
 import { announceExperimentsChanged } from '@/lib/experimentsChanged';
-import { clearLocalSnapshots, setLocalSnapshotPrincipal, writeLocalSnapshot } from '@/lib/localSnapshots';
+import { clearLocalSnapshots, forgetLocalSnapshots, setLocalSnapshotPrincipal, writeLocalSnapshot } from '@/lib/localSnapshots';
 import { readExpandedProjects, rememberExpandedProjects } from '@/lib/projectExpansionSnapshot';
 import { tellTopicListSwitch } from '@/lib/topicList/switchStore';
 import { ProjectsPage } from './ProjectsPage';
 import { WorkbenchSidebar } from './WorkbenchSidebar';
-import { NewTopicPage } from './topics/NewTopicPage';
-import { clearNewTopicDraft, readNewTopicDraft } from './topics/newTopicDraft';
+import { ChatPage } from './ChatPage';
+import { DeferredMentionEditor } from './deferredMentionEditor';
+import { RedirectNewTopic } from './topics/RedirectNewTopic';
+import { ComposerBridgeContext, type ComposeTarget } from '../../context/ComposerBridgeContext';
+import { WorkbenchInboxContext, type InboxState } from '../../context/WorkbenchInboxContext';
 
 const makeProject = (id: string, displayName: string): WorkbenchProject => ({
   id,
@@ -1165,23 +1168,42 @@ describe('Legacy "Not in a Project" (不在项目里的会话) group when topic 
   });
 });
 
-describe('Root-chat creation errors through real ApiProvider + WorkbenchProjectsProvider + NewTopicPage + Composer', () => {
+describe('Root-chat creation errors through real ApiProvider + WorkbenchProjectsProvider + ChatPage + Composer', () => {
   const realFetch = globalThis.fetch;
 
   beforeEach(async () => {
     vi.useRealTimers();
+    for (const name of ['ResizeObserver', 'IntersectionObserver']) {
+      vi.stubGlobal(name, class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      });
+    }
+    if (!('isContentEditable' in HTMLElement.prototype)) {
+      Object.defineProperty(HTMLElement.prototype, 'isContentEditable', {
+        configurable: true,
+        get(this: HTMLElement) {
+          return this.closest('[contenteditable="true"]') !== null;
+        },
+      });
+    }
+    Range.prototype.getBoundingClientRect = () => new DOMRect();
+    Range.prototype.getClientRects = () => ({ length: 0, item: () => null, [Symbol.iterator]: [][Symbol.iterator] }) as unknown as DOMRectList;
+    // Match routePages.ts: preload MentionEditor so navigating /topics/new -> /chat/__new_* does not suspend inside startTransition.
+    await DeferredMentionEditor.preload();
     tellTopicListSwitch(true);
+    await forgetLocalSnapshots();
     setLocalSnapshotPrincipal('local');
-    clearNewTopicDraft(null);
     document.cookie = 'vibe_csrf_token=test-csrf';
     await i18n.changeLanguage('zh');
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    cleanup();
     globalThis.fetch = realFetch;
     tellTopicListSwitch(false);
-    clearNewTopicDraft(null);
-    cleanup();
+    await forgetLocalSnapshots();
     vi.restoreAllMocks();
   });
 
@@ -1203,10 +1225,12 @@ describe('Root-chat creation errors through real ApiProvider + WorkbenchProjects
   ])(
     'keeps words and staged file and displays exact server sentence for $code ($status)',
     async ({ code, status, message, fileName, words }) => {
+      let createPosts = 0;
       globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
         const method = (init?.method ?? 'GET').toUpperCase();
         if (url.includes('/api/sessions') && method === 'POST') {
+          createPosts += 1;
           return new Response(
             JSON.stringify({ ok: false, code, message, error: { code, message } }),
             { status, headers: { 'Content-Type': 'application/json' } },
@@ -1236,57 +1260,83 @@ describe('Root-chat creation errors through real ApiProvider + WorkbenchProjects
         });
       }) as typeof fetch;
 
+      const wrapProviders = (node: React.ReactNode) => (
+        <InstanceAuthorizationContext.Provider
+          value={{
+            remote: false,
+            instanceKind: 'local',
+            instanceRole: 'owner',
+            capabilities: FULL_CAPABILITIES,
+            readerPrincipal: 'local',
+            topicList: true,
+            reviseLatest: false,
+            letters: false,
+          }}
+        >
+          <UnsavedChangesProvider>{node}</UnsavedChangesProvider>
+        </InstanceAuthorizationContext.Provider>
+      );
+
       const router = createMemoryRouter(
         [
+          {
+            path: '/',
+            element: <div>Home</div>,
+          },
           {
             path: '/projects',
             element: <div>Projects</div>,
           },
           {
             path: '/topics/new',
-            element: (
-              <InstanceAuthorizationContext.Provider
-                value={{
-                  remote: false,
-                  instanceKind: 'local',
-                  instanceRole: 'owner',
-                  capabilities: FULL_CAPABILITIES,
-                  readerPrincipal: 'local',
-                  topicList: true,
-                  reviseLatest: false,
-                  letters: false,
-                }}
-              >
-                <UnsavedChangesProvider>
-                  <NewTopicPage />
-                </UnsavedChangesProvider>
-              </InstanceAuthorizationContext.Provider>
-            ),
+            element: wrapProviders(<RedirectNewTopic />),
           },
           {
             path: '/chat/:sessionId',
-            element: <div data-testid="chat-page">Chat</div>,
+            element: wrapProviders(<ChatPage />),
           },
         ],
         { initialEntries: ['/projects', '/topics/new'], initialIndex: 1 },
       );
 
+      const emptyInbox = { unreadBySession: {}, totalUnread: 0, inboxSessions: [], markSessionReadLocal: vi.fn(), seedSessionUnread: vi.fn() } as unknown as InboxState;
+      let latestCompose: ComposeTarget | null = null;
+      const bridge = {
+        target: null,
+        setTarget: vi.fn(),
+        compose: null,
+        setCompose: (next: ComposeTarget | null) => {
+          latestCompose = next;
+        },
+      };
       render(
         <ToastProvider>
           <ApiProvider>
-            <WorkbenchProjectsProvider>
-              <BotsContext.Provider value={EMPTY_BOTS}>
-                <RouterProvider router={router} />
-              </BotsContext.Provider>
-            </WorkbenchProjectsProvider>
+            <WindowManagerProvider>
+              <WorkbenchProjectsProvider>
+                <WorkbenchInboxContext.Provider value={emptyInbox}>
+                  <BotsContext.Provider value={EMPTY_BOTS}>
+                    <ComposerBridgeContext.Provider value={bridge}>
+                      <RouterProvider router={router} />
+                    </ComposerBridgeContext.Provider>
+                  </BotsContext.Provider>
+                </WorkbenchInboxContext.Provider>
+              </WorkbenchProjectsProvider>
+            </WindowManagerProvider>
           </ApiProvider>
         </ToastProvider>,
       );
 
-      const box = (await screen.findByRole('textbox')) as HTMLTextAreaElement;
-      await waitFor(() => expect(box.disabled).toBe(false));
+      const box = await screen.findByRole('textbox');
+      await waitFor(() => expect(box.getAttribute('aria-disabled')).not.toBe('true'));
+      await waitFor(() => expect(latestCompose).not.toBeNull());
+      await waitFor(() => expect(createPosts).toBe(1));
 
-      fireEvent.change(box, { target: { value: words } });
+      act(() => {
+        expect(latestCompose!.appendLine(words)).toBe(true);
+      });
+      await waitFor(() => expect(screen.getByRole('textbox').textContent ?? '').toContain(words));
+
       const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
       expect(fileInput).not.toBeNull();
       fireEvent.change(fileInput, {
@@ -1295,15 +1345,22 @@ describe('Root-chat creation errors through real ApiProvider + WorkbenchProjects
       await screen.findByText(fileName);
 
       fireEvent.click(screen.getByRole('button', { name: '发送' }));
+      await waitFor(() => expect(createPosts).toBe(2));
 
       // Server's exact sentence is shown in the page alert (not generic createFailedText).
       const alert = await screen.findByRole('alert');
       expect(alert.textContent).toContain(message);
-      expect(screen.queryByTestId('chat-page')).toBeNull();
-      // Both the user's words AND staged file remain in the real Composer.
-      expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe(words);
+      // Still on the pending route (no real session created), and both the user's words AND staged file remain.
+      expect(router.state.location.pathname).toMatch(/^\/chat\/__new_/);
+      await waitFor(() => {
+        const currentBox = screen.getByRole('textbox');
+        const currentText =
+          currentBox instanceof HTMLTextAreaElement || currentBox instanceof HTMLInputElement
+            ? currentBox.value
+            : currentBox.textContent ?? '';
+        expect(currentText).toContain(words);
+      });
       expect(screen.getByText(fileName)).toBeTruthy();
-      expect(readNewTopicDraft(null)).toBe(words);
     },
   );
 });

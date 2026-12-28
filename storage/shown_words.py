@@ -108,6 +108,11 @@ def shown_links(text):
             for block in _parser().parse(text, {'asks': False}) for token in block.children or () if token.type in ('image', 'link_open')]
 
 
+def shown_files(text):
+    """The tokens of the hosted files and pictures its bubble shows."""
+    return {re.split('[/?#]', address[len('/api/media/'):], maxsplit=1)[0] for _, address in shown_links(text) if address.startswith('/api/media/')}
+
+
 @lru_cache(maxsize=256)
 def shown_words(text, asks=False):
     """``asks``: in a partner's words ``$<NAME>`` is a card, and no text."""

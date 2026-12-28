@@ -44,6 +44,9 @@ SITES = {
     ('storage/device_cutover.py', 'mobile_store', 'cutover-rw', 'staged'),
     # Static relocation report: the creator opens only a mode=ro&immutable=1 snapshot.
     ('storage/home_relocation_report.py', '_inspect', 'engine', "'sqlite://'"),
+    # Our own copy of the public key list, mail-key-list-<slot>.db: never the main, and named by no setting. The first page
+    # makes it, reading only opens what is there. Everything in it is public and can be fetched again.
+    ('core/mail_key_file.py', '_open', 'sqlite', "self.path.absolute().as_uri() + ('?mode=rwc' if write else '?mode=rw')"),
     # Dynamic URI choices: require the inspected read-only or in-memory expression.
     ('storage/migration_space.py', 'plan_space', 'sqlite', "f'{source.as_uri()}?mode=ro' if coordinated else ':memory:'"),
     ('storage/device_legacy_cut.py', 'readonly', 'sqlite', "path.as_uri() + '?mode=ro' + ('&immutable=1' if immutable else '')"),

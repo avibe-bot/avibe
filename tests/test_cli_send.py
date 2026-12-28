@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta, timezone
 import errno
 import io
+import json
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -49,6 +50,47 @@ def test_stdin_materialized_with_only_send_fields(invoke):
     assert request["arguments"] == dict(address="product/50414", queue=True, no_reply=True, message="brief\n")
 
 
+def test_json_success_prints_the_followable_run_identity(invoke):
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "run": {"id": "run_abc123", "number": 50415}})
+    code, output = run("product/50414", "--json")
+    assert code == 0
+    assert json.loads(output) == {
+        "address": "product",
+        "number": 50415,
+        "run_id": "run_abc123",
+    }
+    assert output.count("\n") == 1
+
+
+def test_json_success_uses_null_when_the_message_has_no_run_yet(invoke):
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "kept": True, "number": 50415})
+    code, output = run("product", "--when", "later", "--json")
+    assert code == 0
+    assert json.loads(output) == {
+        "address": "product",
+        "number": 50415,
+        "run_id": None,
+    }
+    assert output.count("\n") == 1
+
+
+def test_json_failure_uses_the_cli_error_envelope(invoke):
+    run, submit = invoke
+    submit.return_value = failure("unknown_address", "")
+    code, output = run("prodcut", "--json")
+    assert code == 1
+    assert json.loads(output) == {
+        "schema_version": 1,
+        "ok": False,
+        "kind": "error",
+        "code": "unknown_address",
+        "error": 'Not sent: there is no Bot or Session "prodcut" here. A Session goes by its id.',
+        "help_command": "vibe send --help",
+    }
+
+
 def test_utf8_file_is_not_a_service_path(invoke, tmp_path):
     run, submit = invoke
     path = tmp_path / "brief"
@@ -81,6 +123,78 @@ def test_local_refusals_are_never_submitted(invoke, argv, expected):
     run, submit = invoke
     assert run(*argv, stdin="  ") == (1, f"Not sent: {expected}\n")
     submit.assert_not_called()
+
+
+@pytest.mark.parametrize("line", ["MSG_END' ", "MSG_END '", "MSG_END'}' ", "MSG_END mol", "MSG_END ' '", "MSG_END_input", " MSG_END", "MSG_END'\r"])
+def test_a_broken_closing_word_does_not_stand_in_the_message(invoke, line):
+    """As GPT-6.3 Astra wrote it on 2026-12-28. The shell reads on to the end, and bash on macOS says nothing."""
+    from vibe import cli_text
+
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "run": {"number": 50415}})
+    token = cli_text.notes.set(pending := [])
+    try:
+        assert run("product", stdin=f"It is done.\nAll of it.\n{line}\n") == (0, "Sent as product/50415.\n")
+    finally:
+        cli_text.notes.reset(token)
+    assert submit.call_args.args[0]["arguments"]["message"] == "It is done.\nAll of it.\n"
+    assert pending == [f'Left out the last line "{line.strip()}": MSG_END ends the text only alone on its line.']
+
+
+@pytest.mark.parametrize("behind", ["vibe send main/7 <<'MSG_END_2'\nYou owe 4,000.\n", "logcode", "MSG_END '"])
+@pytest.mark.parametrize("how", [[], ["--edit"]])
+def test_what_was_meant_for_somebody_else_is_not_sent_with_it(invoke, behind, how):
+    """Two commands in one call, and the first text did not end: the second one, words and all, stands in it."""
+    run, submit = invoke
+    code, line = run(*how, "topk7m2x9qf4c/50433", stdin=f"The table is booked.\nMSG_END'\n{behind}\n")
+    refused = "Not changed" if how else "Not sent"
+    assert (code, line) == (1, f'{refused}: the text goes on behind the line "MSG_END\'". MSG_END ends it only alone on its line, '
+                               "and what came after would have been sent with it.\n")
+    submit.assert_not_called()
+
+
+@pytest.mark.parametrize("first, second", [
+    ("vibe send topk7m2x9qf4c/50433", "vibe send main/50434"),
+    ("vibe send qa@harbor/50433", "vibe send main/50434"),
+    ("vibe topic new --title 'The table'", "vibe send main/50434"),
+    ("vibe send --edit topk7m2x9qf4c/50441", "vibe send main/50434")], ids=["topic", "letter", "new-topic", "edit"])
+@pytest.mark.parametrize("broken", ["MSG_END'", "MSG_END mol", "MSG_END'}'", "MSG_END and that was the first one"])
+def test_two_commands_in_one_call_and_the_first_text_does_not_end(invoke, monkeypatch, tmp_path, capsys, first, second, broken):
+    """What the shell really hands to the first command, by the shell itself: the second command and its private words."""
+    import subprocess
+
+    run, submit = invoke
+    call = f"{first} <<'MSG_END'\nThe table is booked.\n{broken}\n{second} <<'MSG_END'\nYou owe 4,000.\nMSG_END\n"
+    subprocess.run(["bash", "-c", f'vibe() {{ n=$((n+1)); cat > {tmp_path}/$n; }}\n{call}'], check=True, capture_output=True)
+    assert [path.name for path in tmp_path.iterdir()] == ["1"]
+    given = (tmp_path / "1").read_text()
+    assert "You owe 4,000." in given
+    argv = __import__("shlex").split(first)
+    monkeypatch.setattr("vibe.cli_send.caller_has_mailbox", lambda *_: True)
+    if argv[1] == "topic":
+        from vibe.topic_cli import cmd_topic
+
+        monkeypatch.setattr(sys, "stdin", io.StringIO(given))
+        code = cmd_topic(cli.build_parser().parse_args(argv[1:]))
+        out, said = capsys.readouterr()
+        assert not out
+    else:
+        code, said = run(*argv[2:], stdin=given)
+    assert code == 1 and f'the text goes on behind the line "{broken}"' in said and "4,000" not in said
+    submit.assert_not_called()
+
+
+@pytest.mark.parametrize("text", [
+    "So you write it:\nvibe send product <<'MSG_END'\nThe build is done.\nMSG_END\nand nothing more.\n",  # Closed by another word.
+    "MSG_END' is wrong, so:\nMSG_END\n", "It ends with MSG_END '\n", "> MSG_END '\n",
+    "MSG_END must be alone on its line.\n", "One rule:\nMSG_END must be alone on its line.\nNothing else.\n"])
+def test_a_text_that_speaks_of_the_closing_word_stays_whole(invoke, tmp_path, text):
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "run": {"number": 50415}})
+    assert run("product", stdin=text)[0] == 0 and submit.call_args.args[0]["arguments"]["message"] == text
+    (tmp_path / "words").write_text("It is done.\nMSG_END '\n")
+    assert run("product", "--text-file", str(tmp_path / "words"))[0] == 0  # Nothing closes a file.
+    assert submit.call_args.args[0]["arguments"]["message"] == "It is done.\nMSG_END '\n"
 
 
 @pytest.mark.parametrize("address", ["@<bot:product>", "@product", "#<sesabc1234567>", "产品伙伴"])
@@ -330,7 +444,7 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
     assert cli._CLI_COMMAND_FLOORS[("send",)] == "member"
     parser = cli.build_parser()
     send_parser = next(a.choices["send"] for a in parser._actions if isinstance(a.choices, dict) and "send" in a.choices)
-    assert send_parser.format_usage().strip() == "usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]"
+    assert send_parser.format_usage().strip() == "usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen] [--json]"
 
     with pytest.raises(SystemExit) as help_exit:
         parser.parse_args(["send", "--help"])
@@ -338,7 +452,7 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
     out, err = capsys.readouterr()
     assert err == ""
     assert out == (
-        "usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]\n"
+        "usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen] [--json]\n"
         "Send a message to a Bot or a Session of this Avibe. The text comes from standard input.\n"
         "  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), or product/50414 to answer that message\n"
         "  --react EMOJI     put 👍 or another emoji on message N of the user, where a word would say no more; takes no text and notifies nobody. A question needs words\n"
@@ -350,6 +464,7 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
         "  --when next       waits until the running Turn has ended\n"
         "  --when later      kept up to 30 days, until the other one reads its inbox; wakes nobody\n"
         "  --reopen          into a topic that was ended: it comes back to the user, unread\n"
+        "  --json            print one JSON line with address, number, and run_id (null when no Run is created)\n"
         "example:\n"
         "  vibe send product <<'MSG_END'\n"
         "  The build is done.\n"
@@ -372,6 +487,15 @@ def test_send_registration_floor_dispatch_and_help(monkeypatch, capsys):
         assert out == ""
         assert err.startswith("Not sent: ") and err.endswith(". See `vibe send --help`.\n")
         assert len(err.splitlines()) == 1 and not err.lstrip().startswith("{")
+
+    with pytest.raises(SystemExit) as json_error:
+        parser.parse_args(["send", "--json"])
+    assert json_error.value.code == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    payload = json.loads(err)
+    assert payload["code"] == "invalid_arguments"
+    assert payload["help_command"] == "vibe send --help"
 
     called = Mock(return_value=0)
     monkeypatch.setattr("vibe.cli_send.cmd_send", called)
@@ -621,7 +745,7 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys, monkeypatch):
     assert expected["parse_unknown_flag"] == "Not sent: unrecognized arguments: --bot. See `vibe send --help`."
     assert expected["parse_bad_when"].startswith("Not sent: argument --when: invalid choice: 'soon'")
     assert expected["parse_bad_when"].endswith(". See `vibe send --help`.")
-    assert expected["help"].startswith("usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]\n")
+    assert expected["help"].startswith("usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen] [--json]\n")
     for name, text in captured:
         print(f"=== {name} ===\n{text}")
 
@@ -636,7 +760,8 @@ def test_pr1_words_real_output_capture(invoke, tmp_path, capsys, monkeypatch):
     ("superseded", "it can no longer be changed.", True),
     ("disabled", "topics are turned off in this Avibe, and changing a message with them.", False),
     ("im_not_editable", "this Turn has input from a chat app, and what you said in the main chat may stand there too.", True),
-    ("unsupported_content", "a message with a file, a picture or a card cannot be changed, and none can be put into one.", True),
+    ("unsupported_content", "a message with a file or a picture can only be taken back (--withdraw), and none can be put into one.", True),
+    ("holds_a_card", "a message with a card or a request for a secret stays as it is.", True),
     ("invalid_text", "the new text has 30001 characters; the limit is 30000.", False),
     ("invalid_request", "say which message, as in product/50434.", False),
     ("service_unavailable", "the Avibe service did not accept the request.", False),

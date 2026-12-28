@@ -1702,9 +1702,9 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
         // Archived or hidden: the stored first page that lists it is out of date
         // for every reader, so it goes, rather than paint the Session again.
         if (sessionActivityInboxAction(data) === 'drop') forgetProjectSessionsListing(data.session_id, projectId);
-        if (data.event === 'archived') {
+        if (data.event === 'archived' || data.event === 'deleted') {
           sessionProjectRef.current.delete(data.session_id);
-          // Terminal archive (here or in another tab) — drop the row live.
+          // Terminal archive or empty-topic discard (here or in another tab) — drop the row live.
           setSessions((prev) => removeSessionRow(prev, data.session_id));
           return;
         }

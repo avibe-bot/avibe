@@ -89,6 +89,68 @@ def test_initial_index_drains_before_warm_freeze_but_yields_after_slow_module(mo
     assert watchdog._own_queue == ["core.a"]
 
 
+def test_startup_index_fits_warmup_even_at_one_module_per_healthy_poll(monkeypatch):
+    now = 0.0
+    loop = SimpleNamespace(call_soon_threadsafe=lambda answer: answer())
+    watchdog = EventLoopWatchdog(loop, monotonic=lambda: now)
+    watchdog._own_queue = [f"core.synthetic_{i}" for i in range(1000)]
+
+    def wait(timeout):
+        nonlocal now
+        now += timeout
+        return not watchdog._own_queue or now >= watchdog_module.WARM_FREEZE_AFTER_SECONDS
+
+    def index(name):
+        nonlocal now
+        now += 0.011  # end this slice after one module, without any real I/O
+
+    monkeypatch.setattr(watchdog._stopped, "wait", wait)
+    monkeypatch.setattr(watchdog, "_index_own_module", index)
+    watchdog._run()
+    assert not watchdog._own_queue
+    assert watchdog._answered_at < watchdog_module.WARM_FREEZE_AFTER_SECONDS
+
+
+@pytest.mark.parametrize("outcome", ["drain", "deadline", "rollback"])
+def test_warm_freeze_allows_bounded_grace_for_the_last_label(monkeypatch, outcome):
+    now = 0.0
+    watchdog = EventLoopWatchdog(SimpleNamespace(), monotonic=lambda: now)
+    calls = []
+    monkeypatch.setattr(watchdog_module, "can_freeze", lambda: True)
+    monkeypatch.setattr(gc, "freeze", lambda: calls.append(len(watchdog._code_labels)))
+    monkeypatch.setattr(gc, "unfreeze", lambda: calls.append("unfreeze"))
+    assert watchdog.arm_warm_freeze() == "armed"
+    watchdog._own_queue = ["core.last"]
+    now = watchdog_module.WARM_FREEZE_AFTER_SECONDS
+    assert watchdog._freeze_since == now
+    info = {"generation": 2, "collected": 0, "uncollectable": 0}
+    watchdog._observe_gc("start", info)
+    watchdog._observe_gc("stop", info)
+    watchdog._answer()
+    assert not calls and watchdog._answered_at == now
+
+    if outcome == "drain":
+        def index(name):
+            watchdog._answer()  # loop runs while the watchdog is still reading the last file
+            code = index.__code__
+            watchdog._code_labels[id(code)] = (code, (name, "index"))
+
+        monkeypatch.setattr(watchdog, "_index_own_module", index)
+        watchdog._index_own_step()
+        assert not watchdog._own_queue and not calls
+    else:
+        now += 29.9
+        watchdog._answer()
+        assert not calls
+        if outcome == "rollback":
+            assert watchdog.rollback_warm_freeze() == "retired"
+        now = watchdog_module.WARM_FREEZE_AFTER_SECONDS + 30.0
+    watchdog._answer()  # no second collection required
+    assert calls == {"drain": [1], "deadline": [0], "rollback": []}[outcome]
+    assert watchdog.rollback_warm_freeze() == "retired"
+    assert calls.count("unfreeze") == (outcome != "rollback")
+
+
 def test_restart_reindexes_even_when_no_modules_loaded():
     loop = asyncio.new_event_loop()
     watchdog = EventLoopWatchdog(loop, poll_seconds=60)

@@ -272,6 +272,15 @@ def _model_hub_failure(
     return None
 
 
+def refused_by_model_hub(controller: Any, context: Any, backend: str) -> bool:
+    """Whether the Hub itself refused this Turn for want of a usable provider, by its own record of the Turn."""
+
+    from modules.agents.model_hub import refusal_fixed_in_models
+
+    hub_failure = _model_hub_failure(controller, context, None, backend)
+    return hub_failure is not None and refusal_fixed_in_models(outcome=hub_failure[2])
+
+
 def backend_failure_notification_output(
     context: Any,
     backend: str,

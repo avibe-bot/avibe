@@ -1,6 +1,6 @@
 // 「邮件」 joined to its data: the list of `useLettersList`, the open letter in the view it always had, and the
 // way back. `LettersListView` draws; everything here only decides what is shown and where a tap leads.
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import type { Bot } from '@/lib/bots';
@@ -9,7 +9,7 @@ import type { UseFriendsState } from '../letters/useFriends';
 import { useLettersList } from '../letters/useLettersList';
 import type { UseQuietMailState } from '../letters/useQuietMail';
 import { ExchangedLetterView } from './ExchangedLetterView';
-import { resolvePartnerDisplayName, sanitizeStrangerName } from './friendsModel';
+import { ownPartnerAsFriend, resolvePartnerDisplayName, sanitizeStrangerName } from './friendsModel';
 import { LettersListView, type LetterRow } from './LettersListView';
 import type { ListedLetter } from '../letters/lettersListApi';
 import { opened, type MailSelection, type OpenLetter } from './mailRoute';
@@ -33,7 +33,8 @@ export interface ContactsMailProps {
   onCloseLetter: () => void;
   /** Leaves the whole page, to where it was opened from. */
   onLeave: () => void;
-  onOpenCard: (id: string) => void;
+  /** Of 「我的实例」 the address says which of its partners. */
+  onOpenCard: (id: string, address?: string) => void;
   onOpenPartner: (handle: string) => void;
   onAddFriend: (address: string) => void;
   /** Hangs this letter above the box of that partner's chat, and goes there. */
@@ -68,10 +69,12 @@ export function ContactsMail({
   onTalk,
 }: ContactsMailProps) {
   const { t } = useTranslation();
-  const { tab, card, bot, like = null, open } = selection;
-  const list = useLettersList({ tab, card, bot, like });
+  const { tab, card, name = null, bot, like = null, open } = selection;
+  const [search, setSearch] = useState('');
+  const list = useLettersList({ tab, card, name, bot, like, q: search });
 
-  const friend = card ? friends.friends.find((item) => item.id === card) : undefined;
+  const own = card ? friends.own.find((item) => item.id === card) : undefined;
+  const friend = own ? ownPartnerAsFriend(own, name) : card ? friends.friends.find((item) => item.id === card) : undefined;
   const blocked = card ? friends.blocked.find((item) => item.id === card) : undefined;
   const other = friend ?? blocked;
   const otherName = other ? (other.name && sanitizeStrangerName(other.name).trim()) || other.address : null;
@@ -81,11 +84,12 @@ export function ContactsMail({
 
   // The card is gone, or this Avibe has no such box: the same list without it, never an empty page that says "no letters".
   // Of one address nothing is left there, or its letter is gone: the whole box, and the letter he reads stays open.
-  const nothingLeft = list.of !== null && list.rows.length === 0 && !open;
+  // A search that finds nothing says so and stays where it is.
+  const nothingLeft = list.of !== null && list.rows.length === 0 && !open && !list.searched;
   const elsewhere = like && (list.cardGone || nothingLeft)
     ? { ...selection, like: null }
     : list.cardGone
-    ? { ...selection, card: null, bot: home === 'partner' ? bot : null, open: null }
+    ? { ...selection, card: null, name: null, bot: home === 'partner' ? bot : null, open: null }
     : tab === 'strangers' && list.reason === 'not_offered'
       ? { ...selection, tab: 'all' as const }
       : null;
@@ -107,7 +111,7 @@ export function ContactsMail({
       at={open.id}
       now={now}
       resolveBotName={resolveBotName}
-      onOpenFriend={() => onOpenCard(open.card)}
+      onOpenFriend={(address) => onOpenCard(open.card, address)}
       onOpenPartner={botForHandle(open.bot) ? () => onOpenPartner(open.bot) : undefined}
       resolveBotAvatar={(handle) => botForHandle(handle)?.avatar ?? null}
       backLabel={t('contacts.mail.title')}
@@ -136,8 +140,8 @@ export function ContactsMail({
         // The card its row names, before the address: another partner of the same Avibe writes from another one.
         const cards = [...friends.blocked, ...friends.friends];
         const id = list.rows.find((item) => item.id === open.id)?.who.id ?? card;
-        const match = cards.find((item) => item.id === id) ?? cards.find((item) => item.address === address);
-        if (match) onOpenCard(match.id);
+        const match = cards.find((item) => item.id === id) ?? cards.find((item) => item.address === address) ?? friends.own.find((item) => item.id === id);
+        if (match) onOpenCard(match.id, address);
       }}
       onOpenQuietBox={onCloseLetter}
       onTalk={open.box === 'strangers' ? talk : undefined}
@@ -161,7 +165,9 @@ export function ContactsMail({
       counts={{ strangers: strangers.loaded && !strangers.available ? null : strangers.count, junk: junk.count }}
       onTab={(next) => onGo({ ...selection, tab: next, open: null }, { replace: true })}
       narrowed={writer ?? (narrowedName ? { kind: blocked ? 'blocked' : other ? 'friend' : 'partner', name: narrowedName } : null)}
-      onClearNarrowed={() => onGo({ ...selection, card: null, bot: null, like: null, open: null }, { replace: true })}
+      onClearNarrowed={() => onGo({ ...selection, card: null, name: null, bot: null, like: null, open: null }, { replace: true })}
+      search={search}
+      onSearch={setSearch}
       rows={rows}
       hasMore={list.hasMore}
       loadingMore={list.loadingMore}

@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from sqlalchemy import func, select
 
-from core import mail, mail_friends, mail_names, mail_quiet
+from core import mail, mail_friends, mail_names, mail_own, mail_quiet
 from core.mail import Address, Envelope
 from core.mail_content import parse_content
 from core.mail_peer import Opened, PeerMailStore, _ref_scope, _reference, stranger_scope
@@ -69,6 +69,8 @@ class StrangerStore:
         peer = Peer(friend.instance_id, friend.label, friend.seal_key, friend.sign_key, friend.key_id)
         if friend.state != "friend" or peer.keys() != _keys(opened):
             return None, "drop"
+        if friend.added_by == mail_own.OWN and mail_own.missing(conn, self.scope, friend.instance_id):
+            return peer, "away"
         return peer, "blocked" if friend.blocked_at else "friend"
 
     def unknown(self, opened: Opened) -> bool:
@@ -113,13 +115,15 @@ class StrangerStore:
         if bot and not mail._recipient_enabled(conn, bot):
             bot = None
         quiet = stranger = None
+        # Is it still his? Until that is known it is a stranger, and wakes nobody, also if this partner wrote to it once.
+        away, standing = standing == "away", None if standing == "away" else standing
         if not bot:
             quiet = "no_name"
         elif standing == "blocked" or blocked(conn, self.binding, peer.instance_id) or mail_friends._entry(
                 conn, self.scope, "blocked", peer.instance_id):
             quiet = "blocked"
         if standing is None:
-            wrote = conn.scalar(select(known.c.key_id).filter_by(**self.scope, bot=bot or "", who=peer.instance_id))
+            wrote = None if away else conn.scalar(select(known.c.key_id).filter_by(**self.scope, bot=bot or "", who=peer.instance_id))
             stranger = None if wrote == peer.key_id else "new_key" if wrote else "avibe"
         now = mail._now()
         # A friend's letter keeps to the friend's threads, whichever way it came.

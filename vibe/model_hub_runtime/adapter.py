@@ -191,7 +191,10 @@ def _search_check_matches(body: object, rule: Mapping[str, Any]) -> bool:
         if not isinstance(current, Mapping) or part not in current:
             return False
         current = current[part]
-    return current == rule.get("equals")
+    if "equals" not in rule:
+        # The field itself is the evidence: a number has to be there.
+        return isinstance(current, (int, float)) and not isinstance(current, bool)
+    return current == rule["equals"]
 
 
 def _search_limit_outcome(body: object, rule: Mapping[str, Any]) -> Literal["pass", "limit", "unknown"]:
@@ -2750,13 +2753,17 @@ class CLIProxyEngineAdapter:
             headers.update(extra_headers)
         timeout = aiohttp.ClientTimeout(total=timeout_total, connect=connect_timeout)
         callback_called = False
+        request_sent = False
         response_status: int | None = None
         response_headers: dict[str, str] = {}
         response_received_at: datetime | None = None
 
         class SearchRequest(aiohttp.ClientRequest):
             async def send(self, conn):
-                nonlocal callback_called
+                nonlocal callback_called, request_sent
+                if request_sent:
+                    # aiohttp repeats a GET whose connection dropped; the first may already be charged.
+                    raise aiohttp.ClientConnectionError("search request already sent")
                 # At send(), aiohttp owns the Connection and closes it if
                 # admission fails. Raising from connection-create trace hooks
                 # can instead orphan the not-yet-owned transport.
@@ -2765,6 +2772,7 @@ class CLIProxyEngineAdapter:
                     if inspect.isawaitable(admission):
                         await admission
                     callback_called = True
+                request_sent = True
                 return await super().send(conn)
         try:
             async with aiohttp.ClientSession(
@@ -2776,7 +2784,9 @@ class CLIProxyEngineAdapter:
                     method,
                     configured_endpoint,
                     headers=headers,
-                    json=dict(payload) if payload is not None else None,
+                    # A GET search carries its mapped request in the query string, never in a body.
+                    **({"params": dict(payload)} if method == "GET" and payload is not None
+                       else {"json": dict(payload) if payload is not None else None}),
                     allow_redirects=False,
                 ) as response:
                     response_status = response.status
@@ -2887,8 +2897,6 @@ class CLIProxyEngineAdapter:
                 return SearchCredentialCheck("pass")
             if isinstance(balance, Mapping) and _search_check_matches(body, balance):
                 return SearchCredentialCheck("balance")
-            if balance is None and isinstance(passed, Mapping) and passed.get("status") == 200:
-                return SearchCredentialCheck("pass")
             return SearchCredentialCheck("unknown")
 
         return await run_owned_in_thread(decode)

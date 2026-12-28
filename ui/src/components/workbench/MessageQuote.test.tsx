@@ -375,9 +375,11 @@ describe('a tap on a bubble', () => {
     };
     const quoting = (id: string, more: object) => row(id, 2, { quote: { message_id: 'letter:L1', number: null, author: 'letter', author_name: null, at: at(1), state: 'ok', kind: 'letter', ...more } });
     const goTo = vi.fn();
-    open([quoting('m1', { letter }), quoting('m2', {}), quoting('m3', { state: 'withdrawn' })], { onGoToMessage: goTo });
+    // What a partner on another Avibe of his is called there is its own claim: the address stands instead.
+    const own = { ...letter, who: { ...letter.who, own: true } };
+    open([quoting('m1', { letter }), quoting('m4', { letter: own }), quoting('m2', {}), quoting('m3', { state: 'withdrawn' })], { onGoToMessage: goTo });
     const shown = [...document.querySelectorAll<HTMLButtonElement>('[data-message-quote]')];
-    expect(shown.map((each) => [each.textContent, each.disabled])).toEqual([['小王 · 周五的验收', false], ['一封信', true], ['信已经不在了', true]]);
+    expect(shown.map((each) => [each.textContent, each.disabled])).toEqual([['小王 · 周五的验收', false], ['wang@harbor · 周五的验收', false], ['一封信', true], ['信已经不在了', true]]);
     fireEvent.click(shown[0]);
     expect(goTo).not.toHaveBeenCalled();
     expect(screen.getByTestId('path').textContent).toBe('/contacts?view=mail&of=f1&by=release&read=L1');

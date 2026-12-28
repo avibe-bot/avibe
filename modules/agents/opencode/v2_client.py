@@ -1320,14 +1320,22 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             if not pid or not mid:
                 continue
             provider_entry = by_id.setdefault(pid, {"id": pid, "name": pid, "models": {}, "connected": False})
-            variants = normalize_opencode_model_variants(model.get("variants"))
-            provider_entry["models"][mid] = {
+            model_entry: Dict[str, Any] = {
                 "id": mid,
                 "name": str(model.get("name") or mid),
-                "variants": variants,
                 "limit": dict(model["limit"]) if isinstance(model.get("limit"), dict) else {},
                 "capabilities": dict(model["capabilities"]) if isinstance(model.get("capabilities"), dict) else {},
             }
+            if "variants" in model and model.get("variants") is not None:
+                model_entry["variants"] = normalize_opencode_model_variants(model.get("variants"))
+            raw_release_date = (
+                model.get("release_date")
+                if isinstance(model.get("release_date"), str)
+                else model.get("releaseDate")
+            )
+            if isinstance(raw_release_date, str) and raw_release_date.strip():
+                model_entry["release_date"] = raw_release_date.strip()
+            provider_entry["models"][mid] = model_entry
 
         model_providers = list(by_id.values())
         if include_integrations:
@@ -1365,17 +1373,28 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         directory: str,
         *,
         model_hub_models: dict[str, Any] | None,
+        connected_only: bool = True,
     ) -> Dict[str, Any]:
         try:
             catalog = await self._fetch_provider_catalog(directory)
+            providers = catalog["providers"]
+            if connected_only:
+                providers = [p for p in providers if p.get("connected")]
             return _public_opencode_catalog(
-                {"providers": catalog["providers"], "default": catalog["default"]},
+                {"providers": providers, "default": catalog["default"]},
                 runtime_provider_ids=self._active_model_hub_provider_ids(),
                 model_hub_models=model_hub_models,
             )
         except Exception as e:
             logger.warning("Failed to get OpenCode V2 available models: %s", e)
             return {"providers": [], "default": {}}
+
+    async def get_native_available_models(self, directory: str) -> Dict[str, Any]:
+        return await self._get_available_models(
+            directory,
+            model_hub_models=None,
+            connected_only=False,
+        )
 
     @staticmethod
     def _merge_config_response(resp: Any) -> Dict[str, Any]:
@@ -1418,7 +1437,10 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
             mid = data["model"].get("id")
             if pid and mid:
                 out["model"] = f"{pid}/{mid}"
-        return out
+        return _public_opencode_catalog(
+            out,
+            runtime_provider_ids=self._active_model_hub_provider_ids(),
+        )
 
     async def direct_picker_path(self, directory: str) -> Dict[str, Any]:
         if self._active_model_hub_provider_ids():

@@ -68,6 +68,7 @@ from core.show_runtime_failures import (
 )
 from core.show_runtime_address import runtime_address
 from core.show_runtime_source import retired_show_runtime_source
+from vibe.desktop_runtime import DESKTOP_NODE_BIN_ENV, bundled_desktop_node_bin
 from vibe.shutdown_diagnostics import register_shutdown_hook
 
 
@@ -4963,11 +4964,14 @@ def _resolve_command(command: str) -> list[str] | None:
 
 
 def _resolve_node_command() -> list[str] | None:
-    configured = os.environ.get("VIBE_SHOW_RUNTIME_NODE_BIN")
+    configured = os.environ.get(DESKTOP_NODE_BIN_ENV)
     try:
         if configured:
             resolved = _resolve_executable_path(Path(configured))
             return [resolved] if resolved else None
+        bundled = bundled_desktop_node_bin()
+        if bundled:
+            return [str(bundled)]
         return _resolve_command("node")
     except (OSError, ValueError):
         return None

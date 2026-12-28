@@ -38,6 +38,32 @@ def text(value: str, argument: str) -> str:
     return utf8(value).decode()
 
 
+#: What ends a text on standard input in every example an Agent reads.
+_END = "MSG_END"
+
+
+def closed(value: str) -> tuple[str, str | None]:
+    """A text given with ``<<'MSG_END'``, or why it cannot be taken.
+
+    A model can write that word with something behind it (GPT-6.3 Astra did in 6 of 57 commands on 2026-12-28). The shell then
+    reads on to the end, and bash on macOS says nothing of it: the word stands in the message, and so does every command behind
+    it, with what that one was to tell somebody else. Where the word also stands alone, the text ends with another one. A longer
+    line is a sentence about the word, unless another here-document begins in it or behind it.
+    """
+    lines = [line.rstrip("\r") for line in value.split("\n")]
+    at = next((i for i, line in enumerate(lines) if line.lstrip().startswith(_END)
+               and (len(line.strip()) <= len(_END) + 12 or "<<" in "".join(lines[i:]))), None)
+    if at is None or _END in lines:
+        return value, None
+    line = lines[at].strip()[:40]
+    if "<<" in lines[at] or "".join(lines[at + 1:]).strip():
+        return "", (f'the text goes on behind the line "{line}". {_END} ends it only alone on its line, '
+                    "and what came after would have been sent with it.")
+    if (pending := notes.get()) is not None:
+        pending.append(f'Left out the last line "{line}": {_END} ends the text only alone on its line.')
+    return "\n".join(value.split("\n")[:at]) + "\n", None
+
+
 def prepare(args) -> None:
     # Select authorship, not lookups: a damaged identifier must never resolve to a different object.
     fields = {"description", "title", "message", "role", "reason", "say", "anchor_text", "system_prompt",

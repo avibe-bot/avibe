@@ -196,6 +196,30 @@ describe('「邮件」 in 通讯录', () => {
     expect(state.asked).toEqual(['box=all', 'box=all', `box=all&before=${encodeURIComponent('2026|a')}`]);
   });
 
+  it('searches the list, and still has the words when he comes back from a letter', async () => {
+    state.pages['box=all'] = { letters: [row('a'), row('b')], next: null };
+    state.pages['box=all&q=wang'] = { letters: [row('b')], next: null };
+    open('/contacts?view=mail');
+    await letterRow('a');
+    fireEvent.change(await element('[data-letters-page] input'), { target: { value: ' wang' } });
+    await waitFor(() => expect(document.querySelectorAll('[data-letter]')).toHaveLength(1));
+    fireEvent.click(await letterRow('b'));
+    expect(await screen.findByText('whole text of b')).toBeTruthy();
+    systemBack();
+    expect(document.querySelector<HTMLInputElement>('[data-letters-page] input')!.value).toBe(' wang');
+    expect(document.querySelectorAll('[data-letter]')).toHaveLength(1);
+  });
+
+  it('opens a letter to an Avibe that is no friend by the letter itself, for there is no card', async () => {
+    state.pages['box=all'] = { letters: [row('w', { mine: true, state: 'left', who: { kind: 'stranger', id: null, name: null, address: 'qa@harbor' } })], next: null };
+    open('/contacts?view=mail');
+    const line = await letterRow('w');
+    expect(line.textContent).toContain('qa@harbor');
+    expect(line.querySelector('[data-letter-state]')).toBeNull();
+    fireEvent.click(line);
+    expect(where()).toBe('/contacts?view=mail&of=w&by=release&read=w');
+  });
+
   it('never begins again while a page is on its way, and says that it is', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const second = `box=all&before=${encodeURIComponent('2026|a')}`;
@@ -336,6 +360,21 @@ describe('「邮件」 in 通讯录', () => {
     await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=junk'));
   });
 
+  it('stays with one address when a search there finds nothing, also while the words are taken away again', async () => {
+    const strange = row('s', { box: 'strangers', reason: 'avibe', who: { kind: 'stranger', id: null, name: null, address: 'li@acme' } });
+    state.pages['box=strangers&like=s'] = { letters: [strange], next: null, of: 'li@acme' };
+    state.pages['box=strangers&like=s&q=nothere'] = { letters: [], next: null, of: 'li@acme' };
+    open('/contacts?view=mail&tab=strangers&like=s');
+    await letterRow('s');
+    fireEvent.change(await element('[data-letters-page] input'), { target: { value: 'nothere' } });
+    expect(await screen.findByText('没有匹配的信。')).toBeTruthy();
+    expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s');
+    fireEvent.change(await element('[data-letters-page] input'), { target: { value: '' } });
+    expect(screen.queryByText('没有匹配的信。')).toBeNull();
+    await letterRow('s');
+    expect(where()).toBe('/contacts?view=mail&tab=strangers&like=s');
+  });
+
   it('leads from a junk letter to the card of its Avibe, whichever partner there wrote it', async () => {
     state.blocked = [{ ...friend, id: 'b1', address: 'wang@acme', name: '老李', state: 'blocked', blocked_at: '2026-12-20T00:00:00Z' }];
     state.pages['box=junk'] = { letters: [row('j', { box: 'junk', reason: 'blocked', who: { kind: 'friend', id: 'b1', name: null, address: 'li@acme' } })], next: null };
@@ -428,6 +467,12 @@ describe('addresses of 「邮件」', () => {
     const selection = read(old)!;
     expect(mailPath(selection)).toBe(now);
     expect(read(now.split('?')[1])).toEqual(selection);
+  });
+
+  it('names one partner of another Avibe of his only with its card', () => {
+    const one = '/contacts?view=mail&friend=o1&name=ops&with=main';
+    expect(mailPath(read('?view=mail&friend=o1&name=ops&with=main')!)).toBe(one);
+    expect(mailPath(read('?view=mail&name=ops')!)).toBe('/contacts?view=mail');
   });
 
   it('narrows by a letter only where there is no card', () => {

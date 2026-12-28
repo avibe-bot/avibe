@@ -31,6 +31,7 @@ export type SentFriendRequestState = 'waiting' | 'no_answer' | 'held_back';
 export type FriendActorKind = 'owner' | 'bot' | 'them';
 export type FriendRequestAnswer = 'agree' | 'dismiss' | 'block';
 export type FriendProposalAnswer = 'agree' | 'decline';
+export type OwnAnswer = 'mine' | 'not_mine';
 export type FriendAnswerChoice = FriendRequestAnswer | FriendProposalAnswer;
 export type FriendKnownKind = 'friend' | 'sent' | 'request' | 'blocked';
 
@@ -71,10 +72,12 @@ export interface ExchangedLetter {
   more: number;
   /** Ordinary mail: what is proven, and its files. */
   outside?: { proof: OutsideProof } & LetterAttachments;
+  /** With an Avibe that is no friend: there is no card, and whether a letter of ours came is never told. */
+  stranger?: true;
 }
 
 export type ExchangedLetterState =
-  | 'waiting' | 'uncertain' | 'accepted' | 'taken' | 'noMailbox' | 'full' | 'refused' | 'unreadable'
+  | 'left' | 'waiting' | 'uncertain' | 'accepted' | 'taken' | 'noMailbox' | 'full' | 'refused' | 'unreadable'
   | 'keyReplaced' | 'keyChanged' | 'expired' | 'notSent' | 'unknown';
 
 /** What the newest letter from an ordinary address proved: its domain, that the domain offers no proof, or no letter yet. */
@@ -145,7 +148,38 @@ export interface LetterSentRequest {
   state: SentFriendRequestState;
 }
 
-export type BlockedOriginKind = 'friend' | 'request';
+/** A partner on another Avibe of his, by the name it writes from. */
+export interface OwnPartner {
+  name: string;
+  display: string | null;
+  last: string | null;
+  with: FriendDealing[];
+}
+
+/** Another Avibe of his, in 「我的实例」 with every partner it told of. */
+export interface OwnAvibe {
+  id: string;
+  avibe: string;
+  since: string;
+  last: string | null;
+  state: FriendState;
+  key_changed: FriendKeyChanged | null;
+  /** He had added it himself: whatever he answers, it stays a friend. */
+  friend: boolean;
+  names: OwnPartner[];
+}
+
+/** An Avibe in his account that waits for 「是我的 / 不是我的」. */
+export interface OwnAvibeAsk {
+  id: string;
+  avibe: string;
+  at: string;
+  said_by: string | null;
+  new_key: boolean;
+  friend: boolean;
+}
+
+export type BlockedOriginKind = 'friend' | 'request' | 'own';
 
 export interface LetterBlockedEntry {
   id: string;
@@ -153,7 +187,8 @@ export interface LetterBlockedEntry {
   address: string;
   name: string | null;
   at: string;
-  /** `"friend"` when blocked from a friend's card; `"request"` when blocked from an incoming request. */
+  /** `"friend"` when blocked from a friend's card; `"request"` when blocked from an incoming request; `"own"`: it is
+   *  in his account and he said 「不是我的」. */
   was?: BlockedOriginKind;
   /** Count of silent letters currently kept for this blocked friend (0 for blocked requests). */
   quiet?: number;
@@ -177,6 +212,9 @@ export interface FriendsSnapshot {
   proposals: LetterFriendProposal[];
   sent: LetterSentRequest[];
   blocked: LetterBlockedEntry[];
+  /** Both absent where there are none. */
+  own?: OwnAvibe[];
+  own_asks?: OwnAvibeAsk[];
 }
 
 export interface FriendsCountSnapshot {
@@ -280,6 +318,42 @@ export function parseFriendDealing(raw: unknown): FriendDealing | null {
 
 const parseOutsideProof = (raw: unknown): OutsideProof => (raw === 'domain' || raw === 'no_rule' ? raw : null);
 
+const parseKeyChanged = (raw: unknown): FriendKeyChanged | null => {
+  const on = isRecord(raw) ? nonEmptyStr(raw.on) : null;
+  return isRecord(raw) && on ? { on, ask_at: nullableStr(raw.ask_at) } : null;
+};
+
+const parseOwnPartner = (raw: unknown): OwnPartner | null => {
+  const name = isRecord(raw) ? nonEmptyStr(raw.name) : null;
+  if (!isRecord(raw) || !name) return null;
+  return { name, display: nonEmptyStr(raw.display), last: nullableStr(raw.last), with: parseItems(raw.with, parseFriendDealing) };
+};
+
+export function parseOwnAvibe(raw: unknown): OwnAvibe | null {
+  if (!isRecord(raw)) return null;
+  const id = nonEmptyStr(raw.id);
+  const avibe = nonEmptyStr(raw.avibe);
+  if (!id || !avibe || typeof raw.state !== 'string' || !FRIEND_STATES.has(raw.state)) return null;
+  return {
+    id,
+    avibe,
+    since: strOrEmpty(raw.since),
+    last: nullableStr(raw.last),
+    state: raw.state as FriendState,
+    key_changed: parseKeyChanged(raw.key_changed),
+    friend: raw.friend === true,
+    names: parseItems(raw.names, parseOwnPartner),
+  };
+}
+
+export function parseOwnAvibeAsk(raw: unknown): OwnAvibeAsk | null {
+  if (!isRecord(raw)) return null;
+  const id = nonEmptyStr(raw.id);
+  const avibe = nonEmptyStr(raw.avibe);
+  if (!id || !avibe) return null;
+  return { id, avibe, at: strOrEmpty(raw.at), said_by: nonEmptyStr(raw.said_by), new_key: raw.new_key === true, friend: raw.friend === true };
+}
+
 export function parseLetterFriend(raw: unknown): LetterFriend | null {
   if (!isRecord(raw)) return null;
   const id = nonEmptyStr(raw.id);
@@ -289,9 +363,7 @@ export function parseLetterFriend(raw: unknown): LetterFriend | null {
   if (!id || !avibe || !address || !addedBy || typeof raw.state !== 'string' || !FRIEND_STATES.has(raw.state)) {
     return null;
   }
-  const kc = isRecord(raw.key_changed) && nonEmptyStr(raw.key_changed.on)
-    ? { on: nonEmptyStr(raw.key_changed.on)!, ask_at: nullableStr(raw.key_changed.ask_at) }
-    : null;
+  const kc = parseKeyChanged(raw.key_changed);
   const sameOwner = typeof raw.same_owner === 'boolean' ? raw.same_owner : null;
   return {
     id,
@@ -393,7 +465,7 @@ export function parseLetterBlockedEntry(raw: unknown): LetterBlockedEntry | null
   const address = nonEmptyStr(raw.address);
   if (!id || !avibe || !address) return null;
   const was: BlockedOriginKind | undefined =
-    raw.was === 'friend' || raw.was === 'request' ? raw.was : undefined;
+    raw.was === 'friend' || raw.was === 'request' || raw.was === 'own' ? raw.was : undefined;
   const quiet = wholeNonNegInt(raw.quiet);
   return {
     id,
@@ -460,9 +532,13 @@ export function parseFriendsSnapshot(raw: unknown): FriendsSnapshot | null {
   ) {
     return null;
   }
+  const own = parseItems(raw.own, parseOwnAvibe);
+  const ownAsks = parseItems(raw.own_asks, parseOwnAvibeAsk);
   return {
     available: true,
     ...(raw.ordinary === true ? { ordinary: true as const } : {}),
+    ...(own.length > 0 ? { own } : {}),
+    ...(ownAsks.length > 0 ? { own_asks: ownAsks } : {}),
     cannot_check: raw.cannot_check,
     friends: parseItems(raw.friends, parseLetterFriend),
     requests: parseItems(raw.requests, parseLetterIncomingRequest),
@@ -553,7 +629,7 @@ const LETTER_FAILURES: Readonly<Record<string, ExchangedLetterState>> = {
 
 /** A state or reason of a version this one does not know is said to be unknown, never delivered. */
 export function exchangedLetterState(state: unknown, reason: unknown, uncertain: boolean): ExchangedLetterState {
-  if (state === 'accepted' || state === 'taken') return state;
+  if (state === 'accepted' || state === 'taken' || state === 'left') return state;
   if (state === 'waiting') return uncertain ? 'uncertain' : 'waiting';
   if (state === 'held') return 'keyChanged';
   return (state === 'failed' && typeof reason === 'string' && Object.hasOwn(LETTER_FAILURES, reason) && LETTER_FAILURES[reason]) || 'unknown';
@@ -579,6 +655,7 @@ export function parseExchangedLetter(raw: unknown): ExchangedLetter | null {
     state: raw.mine ? exchangedLetterState(raw.state, raw.reason, raw.uncertain === true) : null,
     older: nullableStr(raw.older),
     more,
+    ...(raw.stranger === true ? { stranger: true as const } : {}),
     ...(raw.proof === undefined ? {} : { outside: { proof: parseOutsideProof(raw.proof), ...parseLetterAttachments(raw) } }),
   };
 }
@@ -649,6 +726,9 @@ export function createFriendsClient() {
         { id, answer, ...(confirmed ? { confirmed: true } : {}) },
         parseFriendsAnswerOutcome,
       ),
+    /** Whether an Avibe in his account is his. What it became comes back: a friend again, or put out. */
+    answerOwn: ({ id, answer }: { id: string; answer: OwnAnswer }) =>
+      postParsed('/api/mail/friends/own', { id, answer }, parseFriendsAnswerOutcome),
     withdrawSent: async (id: string) => {
       await postParsed('/api/mail/friends/withdraw', { id }, (raw) => (isRecord(raw) ? true : null));
     },

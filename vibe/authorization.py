@@ -843,6 +843,7 @@ _MEMBER_WORKBENCH_HTTP_RULES = tuple(
         ("PATCH", r"^/api/sessions/[^/]+$"),
         ("POST", r"^/api/sessions/[^/]+/restore$"),
         ("DELETE", r"^/api/sessions/[^/]+$"),
+        ("DELETE", r"^/api/sessions/[^/]+/empty$"),
         ("GET", r"^/api/sessions/[^/]+/browser-handovers$"),
         ("POST", r"^/api/sessions/[^/]+/browser-handovers/[^/]+/take-back$"),
         ("POST", r"^/api/sessions/[^/]+/(?:messages|attachments|cancel|reset)$"),

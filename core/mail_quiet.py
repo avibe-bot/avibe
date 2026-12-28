@@ -206,7 +206,7 @@ def befriended(conn, scope, peer, now):
 
 
 def _block_stranger(conn, book, uid, now):
-    from core import mail_people
+    from core import mail_own, mail_people
     from core.mail_friends import _friend, _put
     from core.mail_outside import NOBODY
 
@@ -223,6 +223,12 @@ def _block_stranger(conn, book, uid, now):
         return _hush(conn, book.scope, row.peer_instance_id)
     name, _, label = row.from_addr.removesuffix(mail._SUFFIX).partition("@")
     friend = _friend(conn, book.scope, row.peer_instance_id)
+    if friend and friend.added_by == "@own":
+        if not mail_own.missing(conn, book.scope, friend.instance_id):
+            raise mail.MailError("changed")  # One of his own Avibes by now. Its card has the one way out, 「不是我的」.
+        # Its card is hidden, and it wrote as a stranger. It goes as after its day, and is blocked like one. He has not said whose it is.
+        mail_own.OwnAvibes(book).leave(conn, friend, now)
+        friend = None
     if friend and friend.state in ("friend", "stopped"):
         # It wrote under an older key and is a friend by now. One Avibe has one block.
         if not friend.blocked_at:
@@ -241,6 +247,15 @@ def _hush(conn, scope, peer):
     mine = _current(scope, c.id, box=_STRANGERS).where(c.peer_instance_id == peer)
     conn.execute(letters.update().where(c.id.in_(mine)).values(quiet="blocked"))
     conn.execution_options(mail_friends_changed=True)
+
+
+def put_away(conn, ids, now):
+    """Letters that were a friend's, and are nobody's he knows any more."""
+    for start in range(0, len(ids), 500):
+        part = ids[start:start + 500]
+        conn.execute(letters.update().where(letters.c.id.in_(part)).values(quiet="blocked"))
+        for uid in part:
+            keep(conn, uid, now)
 
 
 def _unblock_stranger(conn, book, uid, candidates, now):

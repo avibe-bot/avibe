@@ -208,6 +208,22 @@ export class SessionDraftPersistence {
     return this.localCache.read(sessionId)?.text ?? null;
   }
 
+  /** Session IDs with a non-empty browser-local draft (including unsynced non-owner drafts). */
+  listNonEmptySessionIds(): string[] {
+    if (this.sealed) return [];
+    const candidates = new Set<string>(this.entries.keys());
+    for (const sid of this.localCache.listNonEmptySessionIds()) {
+      candidates.add(sid);
+    }
+    const result: string[] = [];
+    for (const sid of candidates) {
+      if ((this.peek(sid) ?? '').trim().length > 0) {
+        result.push(sid);
+      }
+    }
+    return result;
+  }
+
   save(sessionId: string, text: string, write: DraftSave): Promise<SessionDraftSaveResult> {
     if (this.sealed) return Promise.resolve({ ok: false });
     this.observeInvalidation(sessionId);

@@ -10299,7 +10299,13 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             raise AssertionError("exhausted outcome must carry supply facts")
         raise ModelHubError(
             RECOVERY_EXHAUSTED_CODE if window_closed else "mapping_target_unavailable",
-            status=400 if refused_sources and final_facts.supply_state == "interrupted" else 503,
+            # 503 asks the client to come again. Where only the person can help, the answer with the provider's own
+            # words is the last one: a second request would hear of the state alone. A Source that cannot take
+            # this one model is left out of the final chain and may still be ready.
+            status=(
+                400 if refused_sources and final_facts.supply_state == "interrupted"
+                else 409 if attempted and not unsupported_hops and final_resolution.needs_person else 503
+            ),
             supply_state=final_facts.supply_state,
             data=(
                 _recovery_cause(failed_reason or (recovery_request.reason if recovery_request is not None else None))

@@ -153,9 +153,29 @@ def _project_v2_hub_providers(
                 "headers": dict(mcfg["headers"]) if isinstance(mcfg.get("headers"), dict) else {},
                 "body": {},
             }
+            if isinstance(mcfg.get("limit"), dict):
+                entry["limit"] = dict(mcfg["limit"])
+            if isinstance(mcfg.get("modalities"), dict):
+                modalities = {
+                    k: list(v)
+                    for k, v in mcfg["modalities"].items()
+                    if isinstance(k, str) and isinstance(v, list)
+                }
+                if modalities:
+                    entry["modalities"] = modalities
+            if isinstance(mcfg.get("tool_call"), bool):
+                entry["tool_call"] = mcfg["tool_call"]
+            if isinstance(mcfg.get("reasoning"), bool):
+                entry["reasoning"] = mcfg["reasoning"]
             raw_variants = mcfg.get("variants")
             if isinstance(raw_variants, dict) and raw_variants:
-                entry["variants"] = [{"id": str(vid)} for vid in raw_variants]
+                entry["variants"] = [
+                    {
+                        "id": str(vid),
+                        "settings": dict(vcfg) if isinstance(vcfg, dict) else {},
+                    }
+                    for vid, vcfg in raw_variants.items()
+                ]
             v2_models[mid] = entry
         opts = pcfg.get("options") if isinstance(pcfg.get("options"), dict) else {}
         prov_settings: dict[str, Any] = {"transport": "http"}
@@ -249,6 +269,13 @@ def managed_opencode_runtime_config_content(
     # Computer Use is exposed through ``vibe computer`` and must never be
     # reintroduced from a stale user or runtime configuration.
     managed_mcp.pop("avibe_computer", None)
+    if isinstance(managed_mcp.get("servers"), dict):
+        managed_servers = dict(managed_mcp["servers"])
+        managed_servers.pop("avibe_computer", None)
+        if managed_servers:
+            managed_mcp["servers"] = managed_servers
+        else:
+            managed_mcp.pop("servers", None)
     # V2 supports a policy that covers project-native servers whose names are
     # unknown to Avibe. Unknown versions keep the V2 integration policy; V1 keeps
     # the existing per-name behavior and cannot suppress project-level MCP.

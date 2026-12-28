@@ -73,7 +73,7 @@ describe('DomainField', () => {
   const field = (lng: 'en' | 'zh', name: string) => {
     const i18n = createInstance();
     void i18n.init({ lng, resources: { en: { translation: en }, zh: { translation: zh } }, interpolation: { escapeValue: false } });
-    return render(<I18nextProvider i18n={i18n}><DomainField name={name} check="invalid" label="name" onChange={() => undefined} /></I18nextProvider>);
+    return render(<I18nextProvider i18n={i18n}><DomainField name={name} check={name ? "invalid" : null} label="name" onChange={() => undefined} /></I18nextProvider>);
   };
 
   it.each<[string, keyof typeof en.domainField]>([
@@ -107,8 +107,13 @@ describe('DomainField', () => {
     );
   });
 
-  it('says nothing while the field is empty', () => {
-    field('en', '');
+  it.each<['en' | 'zh', string]>([
+    ['en', '3 to 46 characters: lowercase letters, digits or hyphens.'],
+    ['zh', '3 到 46 个字符，用小写字母、数字或连字符。'],
+  ])('shows the new name rules before typing in %s without announcing an error', (lng, rules) => {
+    field(lng, '');
+    expect(screen.getByText(rules).hidden).toBe(false);
+    expect(screen.getByRole('textbox', { description: rules })).toBeTruthy();
     expect(screen.getByRole('status').textContent).toBe('');
   });
 });

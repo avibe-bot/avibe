@@ -505,6 +505,39 @@ def test_peer_day_limit_does_not_limit_unread_from_another_friend(client, monkey
     assert _unread(client.store, "alice") == 201
 
 
+def test_a_full_day_of_all_friends_together_stops_the_loud_ones_only(client, monkeypatch):
+    monkeypatch.setattr(mail_peer, "WHOLE_DAILY", 6)
+    monkeypatch.setattr(mail_peer, "THEN_DAILY", 2)
+    for n in range(6):  # Refusals leave the same row, so they count.
+        assert _receive(client, to_bot="alice" if n % 2 else "missing").action == ("stored" if n % 2 else "refused")
+    assert _receive(client) == Wait(NOW + timedelta(hours=1))  # Asked again soon: the day may be less full by then.
+    assert [_receive(client, OTHER).action for _ in range(2)] == ["stored"] * 2
+    assert _receive(client, OTHER) == Wait(NOW + timedelta(hours=1))
+    _at(monkeypatch, hours=23)
+    assert _receive(client, OTHER) == Wait(NOW + timedelta(hours=24))
+    monkeypatch.setattr(mail_peer, "THEN_DAILY", 5)
+    monkeypatch.setattr(mail_peer, "LAST_DAILY", 8)
+    assert _receive(client, OTHER) == Wait(NOW + timedelta(hours=24))  # The end of the day, whatever each has brought.
+    _at(monkeypatch, hours=24, seconds=1)
+    assert _receive(client).action == "stored" and _receive(client, OTHER).action == "stored"
+
+
+def test_a_clock_set_back_neither_fills_the_day_twice_nor_shuts_a_day_that_is_still_to_come(client, monkeypatch):
+    monkeypatch.setattr(mail_peer, "LAST_DAILY", 3)
+    monkeypatch.setattr(mail_peer, "WHOLE_DAILY", 2)
+
+    def rows():
+        with client.store.engine.connect() as conn:
+            return len(conn.execute(select(models.mail_open_limits).filter_by(kind="day")).all())
+
+    _at(monkeypatch, days=2)
+    assert [_receive(client, peer).action for peer in (BOB, OTHER, BOB)] == ["stored"] * 3 and _receive(client) == Wait(NOW + timedelta(days=2, hours=1))
+    _at(monkeypatch, days=0)
+    assert [_receive(client).action for _ in range(2)] == ["stored"] * 2 and rows() == 2
+    _at(monkeypatch, days=2)
+    assert _receive(client).action == "stored" and rows() == 1
+
+
 def test_first_contact_rename_changed_keys_and_reassigned_address(client):
     assert _from_friend(client).action == "stored"
     assert _from_friend(client, replace(BOB, label="renamed")).action == "stored"

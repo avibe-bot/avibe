@@ -102,6 +102,9 @@ class Connection:
         pass
 
     def request(self, method, path, data, headers):
+        if path.startswith("/api/v1/mail/list?from="):  # Public: whoever asks says nothing about himself.
+            assert method == "GET" and not data and headers == {"Host": "backend.test", "Connection": "close"}
+            return self._answer(*self.server.key_list(int(path.partition("=")[2])))
         _, api, version, instances, caller, mail, action = path.split("/", 6)
         assert (api, version, instances, mail) == ("api", "v1", "instances", "mail")
         assert headers.pop("X-Avibe-Mail-Client") == "3"
@@ -118,9 +121,13 @@ class Connection:
             action = method.lower()
         elif action == "friends":
             assert method == "PUT"
+        elif action == "own":
+            assert method == "GET"
         else:
             assert method == "POST"
-        status, body = self.server.dispatch(caller, action, json.loads(data) if data else {})
+        self._answer(*self.server.dispatch(caller, action, json.loads(data) if data else {}))
+
+    def _answer(self, status, body):
         raw = body if isinstance(body, bytes) else json.dumps(body, separators=(",", ":")).encode()
         retry = "" if self.server.retry is None else f"Retry-After: {self.server.retry}\r\n"
         if self.server.chunked:
@@ -144,6 +151,7 @@ class Connection:
 
 class RelayDouble:
     pull_cap = 64
+    listed = list_key = None
     poll_after_seconds = 30
 
     def __init__(self, monkeypatch):
@@ -169,6 +177,7 @@ class RelayDouble:
         self.pieces = {}  # Of large files, by their place: (whose, place, letter_id).
         self.taking = set()
         self.older = False  # A build that knows nothing of strangers.
+        self.owned = None  # Whose they are: {Avibe: person}. None: a build that cannot say which are his.
         self.outside = None  # Or what it says of ordinary mail: open, closed, taken.
         self.calls = Counter()
         self.losses = {}
@@ -185,13 +194,29 @@ class RelayDouble:
     def live(self, name):
         return bool(self.registered.get(name)) and self.devices[name] == self.registered[name]
 
+    def key_list(self, start):
+        """`listed`: lines and signed heads, as `page` of them each time. None: an avibe.bot without the list."""
+        self.calls["list"] += 1
+        if "list" in self.override:
+            return self.override["list"]
+        if self.listed is None:
+            return 404, {"error": "not_found"}
+        lines, heads, page = self.listed
+        if start > len(lines):
+            return 409, {"error": "head_conflict"}
+        text = custody.encode_field
+        end = start + page
+        return 200, dict(lines=[text(raw) for raw in lines[start:end]], more=len(lines) > end, heads=[
+            dict(n=each.head.n, head=text(each.head.value), time=each.head.time, key=each.key, sig=text(each.sig)) for each in heads if each.head.n <= end or each is heads[-1]])
+
     def dispatch(self, name, action, body):
         key = action
         if key == "notes" and body["kept"]:
             key = "kept"
         if key == "lookup" and body.get("instance_id") == name:
             key = "self"
-        self.calls[key] += 1
+        if key != "own" or self.owned is not None:
+            self.calls[key] += 1
         loss = self.losses.pop(key, None)
         if loss == "before":
             raise OSError
@@ -331,7 +356,8 @@ class RelayDouble:
             return 429, {"error": "rate_limited"}
 
         def record():
-            return dict(key_id=self.keys[name].key_id if name in self.keys else None,
+            listed = {} if self.list_key is None or action != "get" else dict(list_key=custody.encode_field(self.list_key))
+            return dict(**listed, key_id=self.keys[name].key_id if name in self.keys else None,
                         on=bool(self.registered.get(name)), state=self.state.get(name, "none"))
 
         if action == "get":
@@ -394,6 +420,10 @@ class RelayDouble:
             self.marks[name] = updated
             self.friends_state[name] = uuid4().hex
             return 200, dict(state=self.friends_state[name])
+        if action == "own":  # Rules of avibe-backend's lib/mail/own.ts.
+            if self.owned is None:
+                return 404, {"error": "not_found"}
+            return 200, {"avibes": sorted(other for other in self.keys if other != name and self.live(other) and self.owned.get(other) == self.owned[name])}
         if action == "lookup":
             return self.apply_lookup(body)
         if action == "notes":
