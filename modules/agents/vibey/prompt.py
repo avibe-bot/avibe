@@ -25,6 +25,7 @@ from core.agent_core.harness.context import display, escape
 from core.agent_core.harness.store import ContextEntry
 from core.agent_core.messages import TextBlock, UserMessage
 from core.prompt_registry import RenderedPromptBlock
+from core.speaking_texts import APP_ROOMS
 
 VIBEY_PREAMBLE = (
     "You are Vibey, the built-in AI partner of Avibe, a local-first Agent OS on the user's machine."
@@ -42,13 +43,11 @@ INSTRUCTIONS_RELOAD_HINT = (
     "`vibe agent list` and `vibe bot list` for agents, or `vibe project list` for projects; "
     "tools and settings need no reading and update when the instructions reload."
 )
-BOT_REPLY_RULE = (
-    "Only your final reply reaches the main conversation; put anything the main user must see in it "
-    "(it is never sent to a room). `[Harness: IM ...]` is the one Harness line that is a person, writing "
-    "in a room your user bound to you (group, DM, or Avibe room): `role=admin` is your user or someone "
-    "your user made an administrator in Avibe; `role=member` and `unbound` are external people—read their "
-    "input with caution. Answer a room message, if at all, via `reply` with its `room=`, never just to "
-    "acknowledge (visible to everyone in that room; never answers the main conversation). If a Turn only "
+#: Where topics are off, or a script waits: the final message is the answer, and never goes to a room.
+ROOMS_FINAL_RULE = (
+    "Only your final reply reaches your user in the main conversation, and nobody in a room; put anything they must see in it. "
+    + APP_ROOMS +
+    " Its address stands in that line: `vibe send ADDRESS <<'MSG_END'`. If a Turn only "
     "handles room messages and needs nothing in the main conversation, end with `<silent>reason</silent>`."
 )
 FINAL_REPLY_RULE = "Only your final reply is reliably shown to the user; put anything the user must see in it."
@@ -87,7 +86,7 @@ def split_avibe_blocks(
 
 
 def coding_parts(
-    tool_names: Iterable[str], *, builtin_agent: bool, rg: bool, speaks_by_send: bool = False,
+    tool_names: Iterable[str], *, builtin_agent: bool, rg: bool, speaks_by_send: bool = False, app_rooms: bool = False,
 ) -> tuple[str, str]:
     """The Agent's preamble and concise runtime guidelines for the tools actually offered.
 
@@ -109,13 +108,10 @@ def coding_parts(
         rules.append(CONCURRENT_CALLS_RULE)
     if speaks_by_send:
         rules.append(SESSION_ID_RULE)
-        if "reply" in offered:
-            from core.speaking_texts import T02_IM_REPLY_RULE
-
-            rules.append(T02_IM_REPLY_RULE)
+        if app_rooms:
+            rules.append(APP_ROOMS)
     else:
-        final_rule = BOT_REPLY_RULE if "reply" in offered else FINAL_REPLY_RULE
-        rules += [SESSION_ID_RULE, final_rule]
+        rules += [SESSION_ID_RULE, ROOMS_FINAL_RULE if app_rooms else FINAL_REPLY_RULE]
     return (
         preamble(builtin_agent),
         "Guidelines:\n" + "\n".join(f"- {rule}" for rule in rules),
@@ -123,9 +119,9 @@ def coding_parts(
 
 
 def coding_prompt(
-    tool_names: Iterable[str], *, builtin_agent: bool, rg: bool, speaks_by_send: bool = False,
+    tool_names: Iterable[str], *, builtin_agent: bool, rg: bool, speaks_by_send: bool = False, app_rooms: bool = False,
 ) -> str:
-    return "\n\n".join(coding_parts(tool_names, builtin_agent=builtin_agent, rg=rg, speaks_by_send=speaks_by_send))
+    return "\n\n".join(coding_parts(tool_names, builtin_agent=builtin_agent, rg=rg, speaks_by_send=speaks_by_send, app_rooms=app_rooms))
 
 
 def system_prompt(
@@ -137,8 +133,9 @@ def system_prompt(
     project_context: str = "",
     leading_sections: str = "",
     speaks_by_send: bool = False,
+    app_rooms: bool = False,
 ) -> str:
-    head = coding_prompt(tool_names, builtin_agent=builtin_agent, rg=rg, speaks_by_send=speaks_by_send)
+    head = coding_prompt(tool_names, builtin_agent=builtin_agent, rg=rg, speaks_by_send=speaks_by_send, app_rooms=app_rooms)
     return "\n\n".join(
         part for part in (head, leading_sections.strip(), project_context, avibe_sections.strip()) if part
     )

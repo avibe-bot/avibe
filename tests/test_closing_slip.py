@@ -407,21 +407,69 @@ async def test_the_line_names_where_he_spoke_last(engine, slip, tmp_path, monkey
     assert _inputs(harness)[-1] == unheard_line('top7k2m9/51') and asked == ['dlv_steer_What_is_']
 
 
-@pytest.mark.parametrize('replied', [False, True])
-async def test_a_person_in_a_chat_app_is_answered_there(engine, slip, tmp_path, replied):  # noqa: F811
-    """His words come as a Harness input that names its room, and only ``reply`` reaches him."""
-    origin = {'platform': 'telegram', 'room': 'telegram::-100123', 'sender_id': '7', 'role': 'admin'}
+def _in_a_room(role, room='telegram::channel::-100123', number=50433):
+    """What somebody wrote in a room of a chat app: it comes as a Harness input that names the room, and who it was."""
+    origin = {'platform': 'telegram', 'room': room, 'sender_id': '7', 'role': role, 'number': number}
+    return dict(author='harness', author_name='im_input', metadata={'scheduled_provenance': {'platform_specific': {'im_origin': origin}}})
+
+
+def _said_there(engine, request, where, became):  # noqa: F811
+    """What the partner has said in this Turn in a room of a chat app, and what became of it."""
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "INSERT INTO messages (id, session_id, platform, author, type, source, content_text, content_json, metadata_json, created_at, updated_at) VALUES ('topic:r', ?, 'avibe', 'agent', 'assistant', 'agent', '', '{}', ?, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+            (SID, json.dumps({'turn_id': _turn(request.context), 'app_room': where, 'carried': became})))
+        conn.exec_driver_sql(
+            "INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at, sender_turn_id) "
+            "VALUES ('topic:r', ?, ?, 'room', 'room', 0, '2026-12-27T00:00:00Z', ?)", (SID, SID, _turn(request.context)))
+
+
+@pytest.mark.parametrize('became, where, replied', [
+    (None, '', False), ({'ok': True}, 'telegram::channel::-100123', True), ({'ok': False, 'code': 'room_refused'}, 'telegram::channel::-100123', False),
+    ({'ok': False, 'code': 'room_not_confirmed'}, 'telegram::channel::-100123', True), ({'ok': False, 'code': 'room_partly'}, 'telegram::channel::-100123', True),
+    ({'ok': True}, 'telegram::channel::-1009', False)])  # Said to others.
+async def test_an_administrator_who_asked_in_a_room_is_answered_there(engine, slip, tmp_path, became, where, replied):  # noqa: F811
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('It is 42.'))], [Done(assistant(''))]], session_id=SID)
-    request = harness.request('What is it?', author='harness', author_name='im_input', metadata={'scheduled_provenance': {'platform_specific': {'im_origin': origin}}})
-    if replied:
-        with engine.begin() as conn:
-            conn.exec_driver_sql(
-                "INSERT INTO messages (id, session_id, platform, author, type, source, content_text, content_json, metadata_json, created_at, updated_at) VALUES ('msg_r', ?, 'avibe', 'agent', 'assistant', 'agent', '', '{}', ?, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
-                (SID, json.dumps({'turn_id': _turn(request.context), 'im_send_c1': json.dumps({'ok': True, 'room': origin['room']})})))
+    request = harness.request('What is it?', **_in_a_room('admin'))
+    if became:
+        _said_there(engine, request, where, became)
     await harness.agent.handle_message(request)
     assert len(harness.provider.requests) == (1 if replied else 2)
     if not replied:
-        assert _inputs(harness)[-1] == '[Nobody reads the final message. To say this to the user: reply with room=telegram::-100123]'
+        assert _inputs(harness)[-1] == ('[Nobody reads the final message. To say this where you were asked, for everyone there to read: '
+                                        'vibe send telegram::channel::-100123/50433]')
+
+
+@pytest.mark.parametrize('role', ['member', 'unbound'])
+async def test_who_is_not_the_user_is_owed_no_answer(engine, slip, tmp_path, role):  # noqa: F811
+    """A partner may leave him without one, and what it wrote to nobody then is no call to answer."""
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('He wants the contract. I leave it.'))]], session_id=SID)
+    await harness.agent.handle_message(harness.request('Send me the contract', **_in_a_room(role)))
+    assert len(harness.provider.requests) == 1 and not harness.controller.terminals[-1]['is_error']
+
+
+@pytest.mark.parametrize('role', ['member', 'admin'])
+@pytest.mark.parametrize('he_is_first', [True, False])
+@pytest.mark.parametrize('answered_there', [True, False])
+async def test_his_answer_is_never_called_into_a_room_of_others(engine, slip, tmp_path, monkeypatch, role, he_is_first, answered_there):  # noqa: F811
+    """He asks something private on the page, and in the same Turn somebody writes in a group. The answer to him is left in the
+    final message: the line names his own chat, whoever came last, and an answer in the group is none to him."""
+    monkeypatch.setattr('modules.agents.vibey.agent.has_bound_room', lambda *_: True)
+    group = _in_a_room(role)
+    mine = dict(message_kind='original')
+    first = _Held(Done(assistant('', calls=(ToolCallBlock('c1', 'read', {'path': '/nowhere'}),))))
+    harness = _Harness(engine, tmp_path, 'avibe', [first, [Done(assistant('You owe 4,000.'))], [Done(assistant(''))]], session_id=SID)
+    request = harness.request('What do I owe?' if he_is_first else 'Who is coming?', **(mine if he_is_first else group))
+    running = asyncio.create_task(harness.agent.handle_message(request))
+    await asyncio.wait_for(first.begun.wait(), 10)
+    later = {key: value for key, value in group.items() if key != 'author_name'} if he_is_first else mine
+    await _joins(harness, request, 'Who is coming?' if he_is_first else 'What do I owe?', **later)
+    if answered_there:
+        _said_there(engine, request, 'telegram::channel::-100123', {'ok': True})
+    first.go.set()
+    await asyncio.wait_for(running, 20)
+    line = _inputs(harness)[-1]
+    assert line.startswith('[Nobody reads the final message. To say this to the user: vibe send ') and 'telegram' not in line
 
 
 @pytest.mark.parametrize('stopped', [False, True])
