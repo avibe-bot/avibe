@@ -1518,6 +1518,42 @@ def _invoke_back_from_agent_shell(
         raise Row6Error(f"back_invoke_failed({args}) rc={cp.returncode} err={cp.stderr[-300:]}")
 
 
+def _setup_ephemeral_runner_keychain(home: Path) -> Path:
+    """Create and unlock an ephemeral login keychain inside the GitHub-hosted macOS runner's isolated HOME.
+
+    `avault` on macOS uses `SecKeychain::default()`, and `scripts/back.sh` runs with `env -i`
+    (stripping `AVAULT_STORE`), so an unlocked ephemeral keychain inside the disposable runner VM
+    lets all 4 stations (rc33 -> self-update -> back.sh -> back.sh) share real Keychain custody
+    just like the owner's Mac. Guarded so it can never run outside GitHub Actions.
+    """
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        raise Row6Error("refusing_keychain_setup_outside_github_actions")
+    kc = home / "Library" / "Keychains" / "login.keychain-db"
+    kc.parent.mkdir(parents=True, exist_ok=True)
+    pw = "row6-ephemeral-kc"
+    env = {**os.environ, "HOME": str(home)}
+    for args in (
+        ["/usr/bin/security", "create-keychain", "-p", pw, str(kc)],
+        ["/usr/bin/security", "set-keychain-settings", str(kc)],
+        ["/usr/bin/security", "unlock-keychain", "-p", pw, str(kc)],
+        ["/usr/bin/security", "list-keychains", "-d", "user", "-s", str(kc)],
+        ["/usr/bin/security", "default-keychain", "-d", "user", "-s", str(kc)],
+    ):
+        cp = subprocess.run(args, env=env, capture_output=True, text=True, timeout=30, check=False)
+        if cp.returncode != 0:
+            raise Row6Error(f"keychain_cmd_failed({args[1]}): rc={cp.returncode} err={cp.stderr.strip()[:200]}")
+    chk = subprocess.run(
+        ["/usr/bin/security", "default-keychain", "-d", "user"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    _log(f"Ephemeral runner keychain ready: {chk.stdout.strip() or kc}")
+    return kc
+
+
 def main() -> int:
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
@@ -1530,8 +1566,9 @@ def main() -> int:
     plan = gate.plan_self_update(V1_TAG, V2_TAG)
     v1_spec, v2_spec = plan["previous"], plan["target"]
     home, avibe_home, desktop_env = gate._prepare_env(case_root, seed_workbench=False)
-    # Run with macOS runner's native Keychain/avault path (NO AVAULT_STORE=file),
+    # Run with macOS runner's ephemeral login keychain (NO AVAULT_STORE=file),
     # matching the real signed macOS press so `back.sh`'s `env -i` uses the exact same store.
+    _setup_ephemeral_runner_keychain(home)
     desktop_env["AVIBE_PORT"] = str(PORT)
 
     trampoline_meta = _seed_taken_over_cli_state(home, avibe_home)
