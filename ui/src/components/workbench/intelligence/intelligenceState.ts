@@ -57,6 +57,7 @@ const KNOWN_RESOLUTION_REASONS: ReadonlySet<string> = new Set<ResolutionReason>(
   'request_refused',
   'model_unavailable',
   'credential_revoked',
+  'credential_unreadable',
   'balance_exhausted',
   'account_banned',
   'plan_excludes_product',

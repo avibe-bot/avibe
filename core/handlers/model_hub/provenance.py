@@ -371,6 +371,7 @@ TURN_OUTCOME_RENDERING_AUTHORITY: dict[str, TurnOutcomeRenderingRule] = {
         copy_keys=(
             ("waiting", "modelHub.launch.waiting"),
             ("waiting_without_retry", "modelHub.launch.waiting_without_retry"),
+            ("unreadable", "modelHub.launch.credential_unreadable"),
             ("interrupted", "modelHub.launch.interrupted"),
         ),
         upstream_failure_key="modelHub.launch.last_upstream_failure",
@@ -560,6 +561,9 @@ def _turn_outcome_variant(
         and "waiting_without_retry" in copy_keys
     ):
         return "waiting_without_retry"
+    blockers = projection.supply_facts.blockers if projection.supply_facts is not None else ()
+    if "unreadable" in copy_keys and {blocker.reason for blocker in blockers} == {"credential_unreadable"}:
+        return "unreadable"
     if (
         projection.supply_facts is not None
         and projection.supply_facts.supply_state in copy_keys
@@ -968,6 +972,9 @@ def render_turn_outcome_copy(
                 f"{blocker.source}{blocker_separator}{label}" if blocker.source else label
             )
         params["blockers"] = i18n_t("modelHub.blockerJoiner", language).join(rendered)
+        if copy.key == "modelHub.launch.credential_unreadable":
+            params["source"] = i18n_t("modelHub.blockerJoiner", language).join(dict.fromkeys(blocker.source for blocker in blockers))
+            params["detail"] = i18n_t("modelHub.errors.credential_storage_unreadable", language)
     if params.get("backend"):
         params["backend"] = display_name_for_backend(params["backend"])
     text = i18n_t(copy.key, language, **params)

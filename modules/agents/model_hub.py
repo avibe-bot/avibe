@@ -491,7 +491,8 @@ _HUB_SUPPLY_REFUSALS = {
 # The turn-outcome copy whose fix is in Models: it sends its reader there, or names a backend's
 # model list, which Models keeps (a model the person removed from the list, even its last one).
 _MODELS_ROUTE_REFUSALS = frozenset(
-    {"modelHub.launch.interrupted", "modelHub.launch.route_unconfigured", "modelHub.launch.model_unlisted"}
+    {"modelHub.launch.interrupted", "modelHub.launch.route_unconfigured", "modelHub.launch.model_unlisted",
+     "modelHub.launch.credential_unreadable"}
 )
 MODELS_PAGE_PATH = "/settings/models"
 
@@ -992,7 +993,10 @@ class ModelHubRuntimeRouter:
                 live_recovery=live_recovery,
             )
         )
-        waitable = resolution.self_healing_hops("hub")
+        # An unreadable credential is said once, by the gateway: refused here, the input would be held.
+        waitable = resolution.self_healing_hops("hub") or tuple(
+            hop for hop in resolution.inspected_hops if str(hop.reason).endswith(".credential_unreadable")
+        )
         if self.turn_gateway is not None and resolution.source is None and waitable:
             # Preflight prepares the existing native delivery. Its first model
             # request owns recovery admission; no second startup wait/window.

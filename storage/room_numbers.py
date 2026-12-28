@@ -49,7 +49,7 @@ def _speaks(conn, sid, row) -> bool:
         turn = json.loads(row.get('metadata_json') or '{}').get('turn_id') if row['author'] == 'agent' else None
         if not turn or not turn_speech.marked(conn, turn):
             return False
-    return turn_speech.in_web_chat(conn, sid)
+    return turn_speech.in_web_chat(conn, sid) or turn_speech.chat_app(conn, sid) is not None
 
 
 def _allocate(conn, sid, row):
@@ -84,6 +84,12 @@ def reserve(conn: Connection, room: str, message_id: str) -> None:
             _allocate(conn, room, {'id': message_id, 'author': 'user', 'type': 'user', 'created_at': utc_now_iso_z()})
     except StepFailed:
         logging.getLogger(__name__).warning('Room number unavailable ahead of Message=%s', message_id)
+
+
+def give(conn: Connection, sid: str, row: dict) -> None:
+    """The number of a word a Session says in a chat app: it is not shown yet, so no display gives it one."""
+    if number := _allocate(conn, sid, row):
+        row['number'] = number
 
 
 def promoted(conn: Connection, mid: str) -> None:

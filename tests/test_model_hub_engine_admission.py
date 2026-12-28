@@ -657,8 +657,8 @@ async def test_cancelled_release_stamp_joins_worker_without_leaking_transport(mo
     from unittest.mock import AsyncMock
 
     owner = adapter()
-    source = SimpleNamespace(allowed_origins=(), protocol="openai_chat")
-    owner.state_store = SimpleNamespace(get_source=lambda _sid: source)
+    source = SimpleNamespace(allowed_origins=(), protocol="openai_chat", credential_ref="cred_fixture01")
+    owner.state_store = SimpleNamespace(get_source=lambda _sid: source, unreadable=frozenset())
     client = SimpleNamespace(invoke=AsyncMock())
     owner.supervisor.client = lambda: client
     monkeypatch.setattr(owner, "_locked_engine_call", AsyncMock(return_value=client))

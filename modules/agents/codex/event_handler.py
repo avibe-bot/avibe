@@ -645,7 +645,10 @@ class CodexEventHandler:
                 text or "",
                 parse_mode=parse_mode or "markdown",
                 citations=citations,
-                output=MessageOutput(completes_turn=False, completes_run=False, idempotency_key=output_key),
+                output=MessageOutput(
+                    completes_turn=False, completes_run=False, idempotency_key=output_key,
+                    metadata={} if output_key else {"codex_reply": True},
+                ),
             )
         elif role == "toolcall":
             event = ToolActivity(text or "", parse_mode=parse_mode or "markdown", citations=citations)

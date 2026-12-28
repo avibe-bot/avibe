@@ -29,6 +29,7 @@ from modules.agents.catalog import AGENT_BACKENDS
 from config.platform_registry import get_platform_descriptor
 from config.v2_config import DEFAULT_AGENT_PROGRESS_STYLE
 from modules.im import MessageContext
+from modules.im.one_try import ONE_TRY, Once
 from modules.im.formatters.base_formatter import to_status_label
 from core.delivery_evidence import STAGE_PERSIST, STAGE_SEND, STAGE_STREAM, DeliveryEvidence
 from core.delivery_target import routed_delivery_context
@@ -433,6 +434,13 @@ _TURN_REPLY_READ_BACKOFFS: tuple[Optional[float], ...] = (0.1, 0.3, None)
 # that persist across turns and otherwise grow without bound over long uptimes.
 _MAX_THREAD_CURRENT_MESSAGE_IDS = 2048
 _MAX_SESSION_TOKEN_TOTALS = 2048
+
+
+def _unseen(context: MessageContext) -> MessageContext:
+    """The same for what is only written down, and goes out to nobody."""
+    alone = copy.copy(context)
+    alone.platform_specific = {**(context.platform_specific or {}), 'suppress_delivery': True}
+    return alone
 
 
 class ConsolidatedMessageDispatcher:
@@ -3208,6 +3216,8 @@ class ConsolidatedMessageDispatcher:
         """
         settings_manager = self.controller.get_settings_manager_for_context(context)
         im_client = self._get_im_client(context)
+        if one_try := ONE_TRY.get():
+            im_client = Once(im_client, one_try)
 
         canonical_type = settings_manager._canonicalize_message_type(message_type or "")
         settings_key = self._get_settings_key(context)
@@ -3253,13 +3263,13 @@ class ConsolidatedMessageDispatcher:
         topic_private = not unheard and self._topic_private(context, output_semantics)
         if marked and canonical_type == 'assistant':
             level = 'process'  # Beside the work of who speaks by sending stands no answer, however long the text is.
+        if marked and context.platform != 'avibe' and (canonical_type == 'assistant' or canonical_type == 'toolcall' and 'vibe send' in text):
+            context = _unseen(context)  # In a chat app the one would look like an answer, and the other says one twice.
         if unheard:
             if text and text.strip() and another_program:
                 # Vibey's own memory has it. Of another backend it is kept as a step, and goes out to nobody.
-                unseen = copy.copy(context)
-                unseen.platform_specific = {**context.platform_specific, 'suppress_delivery': True}
                 key = output_semantics.idempotency_key
-                kept = await self.emit_agent_message(unseen, 'assistant', text, parse_mode, citations=citations, output=MessageOutput(
+                kept = await self.emit_agent_message(_unseen(context), 'assistant', text, parse_mode, citations=citations, output=MessageOutput(
                     completes_turn=False, completes_run=False, idempotency_key=key) if key else None) or key or 'kept'
                 if speech_end and a_script_reads_it:
                     for_a_script = materialize_citations(text, citations)
@@ -4117,11 +4127,14 @@ class ConsolidatedMessageDispatcher:
                                     scheduled_anchor_message_id = attachment_message_id
                         except Exception as err:
                             logger.warning(f"Failed to upload result attachment: {err}")
-                            await im_client.send_message(
-                                target_context,
-                                self._t("error.resultAttachmentUploadFailed"),
-                                parse_mode=parse_mode,
-                            )
+                            if one_try:  # Who said it hears it, not the room.
+                                one_try.lost_files.append("result.md (the full text)")
+                            else:
+                                await im_client.send_message(
+                                    target_context,
+                                    self._t("error.resultAttachmentUploadFailed"),
+                                    parse_mode=parse_mode,
+                                )
 
                 # --- Fallback: card content rejected (e.g. table over limit) ---
                 if primary_message_id is None and display_text:
@@ -4438,7 +4451,7 @@ class ConsolidatedMessageDispatcher:
                 try:
                     if delivered_as_attachment:
                         notice = self._t("info.resultDeliveredAsAttachment")
-                    elif primary_message_id is None and display_text:
+                    elif primary_message_id is None and display_text and not one_try:  # Who said it hears it, not the room.
                         notice = self._t("error.resultDeliveryFailed")
                     else:
                         notice = None
@@ -4814,6 +4827,8 @@ class ConsolidatedMessageDispatcher:
                 # content (e.g. as a .md upload) rather than recording a partial
                 # as a successful delivery.
                 logger.warning("Split result chunk %d of %d failed to send; abandoning partial split", index, len(chunks))
+                if index and (one_try := ONE_TRY.get()):
+                    one_try.silent = True  # The whole of it would say its beginning a second time.
                 return None
 
             if first_message_id is None:
@@ -4904,6 +4919,10 @@ class ConsolidatedMessageDispatcher:
             require_non_database_file(resolved)
             return resolved
 
+        lost = []  # By name, where somebody asks what became of them; each is taken off once it is there.
+        if one_try := ONE_TRY.get():
+            lost = one_try.lost_files
+            lost.extend((fl.label or "").strip() or os.path.basename(fl.path) for fl in files)
         if not hasattr(im_client, "upload_file_from_path"):
             logger.debug("IM client does not support upload_file_from_path; skipping file uploads")
             return
@@ -4911,7 +4930,7 @@ class ConsolidatedMessageDispatcher:
         notify_wechat_failure = self._is_wechat_context(context)
 
         for fl in files:
-            upload_title = (fl.label or "").strip() or os.path.basename(fl.path)
+            upload_title = name = (fl.label or "").strip() or os.path.basename(fl.path)
             try:
                 resolved = await read_folder(Path(fl.path).parent, lambda path=fl.path: check(path))
             except FolderTimeout:
@@ -4966,6 +4985,8 @@ class ConsolidatedMessageDispatcher:
                         file_path=str(resolved),
                         title=upload_title,
                     )
+                if upload_result and name in lost:
+                    lost.remove(name)
                 if notify_wechat_failure and not upload_result:
                     await self._send_file_upload_failure_notice(
                         im_client,

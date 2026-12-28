@@ -17362,7 +17362,7 @@ def build_parser(*, account_browser: bool = False):
     bot_remove_parser.add_argument("handle", help="Bot handle")
     _add_json_noop(bot_remove_parser)
     bot_speaking_parser = bot_subparsers.add_parser("speaking", add_help=False)
-    bot_speaking_parser.add_argument("handle", choices=("+slip", "+every", "+claude", "+codex", "+opencode", "+antigravity"))
+    bot_speaking_parser.add_argument("handle", choices=("+slip", "+every", "+claude", "+codex", "+opencode", "+antigravity", "+chatapps"))
     bot_speaking_parser.add_argument("value", nargs="?", choices=("on", "off"), default=None)
     _hide_subcommands(bot_subparsers, "speaking")
 
@@ -19679,6 +19679,7 @@ def _bot_speaking_operation(args, invocation: _ServiceInvocation):
     read, write = {
         '+slip': (turn_speech.slip_enabled, turn_speech.set_slip),
         '+every': (turn_speech.every_session, turn_speech.set_every_session),
+        '+chatapps': (turn_speech.chat_apps, turn_speech.set_chat_apps),
     }.get(args.handle, (lambda conn: turn_speech.backend_speaks(conn, backend),
                         lambda conn, on: turn_speech.set_backend(conn, backend, on)))
     with invocation.stores.session_engine.begin() as conn:

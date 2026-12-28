@@ -6017,6 +6017,177 @@ def test_hub_oauth_loopback_callback_signs_in_without_a_paste(monkeypatch, tmp_p
     ScenarioExpect.step_history(runner, [name for name, _ in steps])
 
 
+@pytest.mark.parametrize("offers_models", [True, False], ids=["offers_models", "offers_no_model"])
+def test_hub_sign_in_beside_a_broken_record_refuses_its_account_and_takes_another(monkeypatch, tmp_path, offers_models):
+    """Scenario: AUTH-SETUP-958, a new Source beside the broken one, which may not even be projected."""
+    _broken_hub_credential_scenario(monkeypatch, tmp_path, ending=None, offers_models=offers_models)
+
+
+@pytest.mark.parametrize("saved", [True, False], ids=["saved", "cannot_be_saved"])
+def test_hub_reauth_over_a_broken_credential_record_reaches_an_honest_terminal(monkeypatch, tmp_path, saved):
+    """Scenario: AUTH-SETUP-958, the owner of the broken record signs in again."""
+    _broken_hub_credential_scenario(monkeypatch, tmp_path, ending="saved" if saved else "cannot_be_saved")
+
+
+def _broken_hub_credential_scenario(monkeypatch, tmp_path, *, ending, offers_models=True):
+    """Both AUTH-SETUP-958 tests.
+
+    The stored record of one subscription has broken contents; another subscription
+    is intact. The broken one's account cannot be taken by a new Source, while any
+    other account can sign in. Its owner signs in to it again with the same account, so the engine rewrites the
+    same grant file. A saved replacement retires the broken record. One that cannot
+    be saved leaves the Source, the broken record and the grant file as they were.
+    """
+    from config.v2_config import ModelHubModelConfig, ModelHubSourceConfig, ModelHubSourceStateConfig
+    from core.handlers.model_hub.service import ModelHubError
+    from tests.test_model_hub_api import _refresh_fixture_routes, _service
+    from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
+    from vibe.model_hub_runtime.state import EngineCredentialStorageError, EngineStateStore
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    state_store = EngineStateStore(tmp_path / "engine-state")
+    saved = ending == "saved"
+    grants = {"src_brokenplan1": "codex-alice.json", "src_intactplan1": "codex-bob.json"}
+    accounts = [*grants.values(), "codex-carol.json"]
+    engine = SimpleNamespace(states=0, signed_in=set(), revision={}, deleted=[])
+
+    def grant_file(name):
+        return state_store.auth_dir / name
+
+    def management_request(method, path, *, query=None, payload=None, **_kwargs):
+        if (method, path) == ("GET", "/auth-files"):
+            return {"files": [
+                {
+                    "id": name, "auth_index": f"index-{name}", "name": name, "provider": "codex",
+                    "account": f"{name}@example.test", "id_token": {"chatgpt_account_id": f"account-{name}"},
+                    "last_refresh": engine.revision.get(name, 0),
+                }
+                for name in accounts if grant_file(name).exists()
+            ]}
+        if path == "/codex-auth-url":
+            engine.states += 1
+            state = f"browser-state-{engine.states}"
+            return {"state": state, "url": f"https://auth.openai.com/oauth/authorize?state={state}"}
+        if path == "/get-auth-status":
+            return {"status": "ok" if query["state"] in engine.signed_in else "wait"}
+        if (method, path) == ("PATCH", "/auth-files/fields"):
+            current = json.loads(grant_file(payload["name"]).read_text())
+            state_store._secure_write_json(grant_file(payload["name"]), {**current, "prefix": payload["prefix"]})
+            return {"status": "ok"}
+        if (method, path) == ("DELETE", "/auth-files"):
+            engine.deleted.append(query["name"])
+            return {"status": "ok"}
+        raise AssertionError((method, path))
+
+    def signs_in(name):
+        # CLIProxyAPI saves a repeated login over the account's file and keeps its other fields.
+        engine.revision[name] = engine.revision.get(name, 0) + 1
+        current = json.loads(grant_file(name).read_text()) if grant_file(name).exists() else {"type": "codex"}
+        state_store._secure_write_json(grant_file(name), {**current, "access_token": f"test-{engine.revision[name]}"})
+        engine.signed_in.add(f"browser-state-{engine.states}")
+
+    client = Mock()
+    client.management_request.side_effect = management_request
+    supervisor = Mock(lifecycle=None, _published_release=None)
+    supervisor.client.return_value = client
+    supervisor.with_engine_excluded.side_effect = lambda operation: operation(client)
+    transport = CLIProxyEngineAdapter(supervisor=supervisor, state_store=state_store)
+    service, store, adapter = _service(tmp_path)
+    for method in (
+        "start_oauth", "oauth_status", "submit_oauth", "cancel_oauth", "revoke_credential",
+        "cleanup_orphaned_oauth_material",
+    ):
+        monkeypatch.setattr(adapter, method, getattr(transport, method))
+    refused = set()
+
+    async def sync_sources(bindings):
+        if any(binding.credential_ref in refused for binding in bindings):
+            raise EngineCredentialStorageError("credential_storage_unavailable")
+        await asyncio.to_thread(state_store.sync_sources, bindings)
+
+    monkeypatch.setattr(adapter, "sync_sources", sync_sources)
+    refs = {}
+    for source_id, name in grants.items():
+        refs[source_id] = state_store.bind_oauth_credential(source_id, "openai", name)
+        state_store.write_oauth_auth_file(name, {
+            "type": "codex", "prefix": state_store.credential_metadata(refs[source_id])["prefix"],
+        })
+        store.config.sources.append(ModelHubSourceConfig(
+            id=source_id, kind="subscription", vendor="openai", display_name=name, protocol="openai_responses",
+            supply_channel="hub", billing="monthly", state=ModelHubSourceStateConfig(status="standby"),
+            models=(
+                [ModelHubModelConfig(id="gpt-5.6-sol", provenance="discovered")]
+                if offers_models or source_id != "src_brokenplan1" else []
+            ),
+            credential_ref=refs[source_id],
+        ))
+    _refresh_fixture_routes(store.config)
+    asyncio.run(service._sync_sources(store.config))
+    assert (state_store.get_source("src_brokenplan1") is not None) is offers_models
+    broken = state_store.root / "credentials" / f"{refs['src_brokenplan1']}.json"
+    intact = state_store.root / "credentials" / f"{refs['src_intactplan1']}.json"
+    untouched = intact.read_bytes(), grant_file("codex-bob.json").read_bytes()
+    broken.write_text("{not-json")
+    runner = ScenarioRunner(SimpleNamespace())
+
+    async def account_of_the_broken_record_is_still_taken(h):
+        started = await service.oauth_start({"vendor": "openai", "channel": "hub"})
+        signs_in("codex-alice.json")
+        flow = (await service.oauth_status(started["flow"]["flow_id"]))["flow"]
+        assert (flow["state"], flow["error_key"]) == ("failed", "models.oauth.account_already_added")
+        assert [source.id for source in store.config.sources] == list(grants)
+        assert broken.exists() and grant_file("codex-alice.json").exists()
+
+    async def another_account_signs_in(h):
+        started = await service.oauth_start({"vendor": "openai", "channel": "hub"})
+        signs_in("codex-carol.json")
+        terminal = await service.oauth_status(started["flow"]["flow_id"])
+        assert terminal["flow"]["state"] == "success"
+        assert terminal["source"]["credential_ref"] == state_store.oauth_credential_ref("codex-carol.json")
+        assert [source.id for source in store.config.sources][:2] == list(grants)
+        assert broken.read_text() == "{not-json"
+
+    async def owner_signs_in_again(h):
+        started = await service.reauth_source("src_brokenplan1", {"acknowledge_irreversible": True})
+        h.flow_id = started["flow"]["flow_id"]
+        signs_in("codex-alice.json")
+
+    async def terminal_is_honest(h):
+        if not saved:
+            bind = state_store.bind_oauth_credential
+
+            def bind_unsavable(*args):
+                refused.add(bind(*args))
+                return bind(*args)
+
+            monkeypatch.setattr(state_store, "bind_oauth_credential", bind_unsavable)
+            with pytest.raises(ModelHubError):
+                await service.oauth_status(h.flow_id)
+            assert store.config.sources[0].credential_ref == refs["src_brokenplan1"]
+            assert broken.read_text() == "{not-json"
+            assert not any((broken.parent / f"{ref}.json").exists() for ref in refused)
+        else:
+            terminal = await service.oauth_status(h.flow_id)
+            replacement = terminal["source"]["credential_ref"]
+            assert terminal["flow"]["state"] == "success" and terminal["source"]["id"] == "src_brokenplan1"
+            assert replacement == state_store.oauth_credential_ref("codex-alice.json") != refs["src_brokenplan1"]
+            assert not broken.exists()
+
+    async def every_grant_is_still_there(h):
+        assert engine.deleted == [] and service.revocations.list() == []
+        assert grant_file("codex-alice.json").exists()
+        assert (intact.read_bytes(), grant_file("codex-bob.json").read_bytes()) == untouched
+
+    steps = [
+        ("account_of_the_broken_record_is_still_taken", account_of_the_broken_record_is_still_taken),
+        ("another_account_signs_in", another_account_signs_in),
+        *([("owner_signs_in_again", owner_signs_in_again), ("terminal_is_honest", terminal_is_honest)] if ending else []),
+        ("every_grant_is_still_there", every_grant_is_still_there),
+    ]
+    asyncio.run(runner.run(*(ScenarioStep(name, action) for name, action in steps)))
+    ScenarioExpect.step_history(runner, [name for name, _ in steps])
+
+
 def test_hub_oauth_mispaste_stays_recoverable_and_schemeless_address_signs_in(monkeypatch, tmp_path):
     """Scenario: AUTH-SETUP-127
 

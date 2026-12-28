@@ -1696,6 +1696,7 @@ describe('restored event as arrival, drafts, and routes', () => {
       api: () => ({
         readTopicList,
         readTopicPage: vi.fn(),
+        readPartnerTopicsPage: vi.fn(),
         searchTopicList: vi.fn(),
         readTopicRow,
         moveSession: vi.fn(),
@@ -1814,6 +1815,7 @@ describe('restored event as arrival, drafts, and routes', () => {
       api: () => ({
         readTopicList,
         readTopicPage: vi.fn(),
+        readPartnerTopicsPage: vi.fn(),
         searchTopicList: vi.fn(),
         readTopicRow,
         moveSession: vi.fn(),

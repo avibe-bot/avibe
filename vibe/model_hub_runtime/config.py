@@ -45,6 +45,7 @@ def write_engine_config(
     engine_version: str | None = None,
     native_responses: bool = False,
     antigravity_content_profile: bool = True,
+    left_out: set[str] | None = None,
 ) -> None:
     _secure_write_text(
         path,
@@ -60,6 +61,7 @@ def write_engine_config(
             engine_version=engine_version,
             native_responses=native_responses,
             antigravity_content_profile=antigravity_content_profile,
+            left_out=left_out,
         ),
     )
 
@@ -77,6 +79,7 @@ def render_engine_config(
     engine_version: str | None = None,
     native_responses: bool = False,
     antigravity_content_profile: bool = True,
+    left_out: set[str] | None = None,
 ) -> str:
     """Render the engine YAML that ``path`` holds, for a start or a hot reload.
 
@@ -162,7 +165,7 @@ def render_engine_config(
             }
         }
     sources = tuple(source for source in sources if source.protocol != "search")
-    keys = state_store.read_api_keys([source.credential_ref for source in sources])
+    keys = state_store.read_api_keys([source.credential_ref for source in sources], left_out=left_out)
     for source in sources:
         if source.credential_ref in keys:  # OAuth grants are watched auth files, not YAML values.
             _append_source(payload, source, state_store, generation, api_key=keys[source.credential_ref],

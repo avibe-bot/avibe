@@ -52,6 +52,7 @@ export const NEEDS_ACTION_DETAIL_KEYS = [
   'models.source.needs_action.oauth_expired',
   'models.source.needs_action.balance_exhausted',
   'models.source.needs_action.credential_revoked',
+  'models.source.needs_action.credential_unreadable',
   'models.source.needs_action.account_banned',
   'models.source.needs_action.plan_excludes_product',
   'models.source.needs_action.spend_limit_reached',
@@ -627,6 +628,7 @@ export type ResolutionReason =
   | 'request_refused'
   | 'model_unavailable'
   | 'credential_revoked'
+  | 'credential_unreadable'
   | 'balance_exhausted'
   | 'account_banned'
   | 'plan_excludes_product'

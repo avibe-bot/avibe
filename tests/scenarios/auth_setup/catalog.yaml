@@ -1983,4 +1983,17 @@ scenarios:
     notes: >-
       Run on an isolated API 35 emulator with AVIBE_ANDROID_COMPAT_SCENARIO=1
       as documented in android/README.md. Ordinary CI skips this emulator test.
+  - id: AUTH-SETUP-958
+    name: Signing in again over a broken credential record saves the replacement or leaves everything as it was
+    status: covered
+    kind: recovery
+    layer: scenario
+    backend: shared
+    test:
+      - tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_hub_reauth_over_a_broken_credential_record_reaches_an_honest_terminal
+      - tests/scenarios/auth_setup/test_auth_setup_scenarios.py::test_hub_sign_in_beside_a_broken_record_refuses_its_account_and_takes_another
+    notes: >-
+      Real adapter completion, credential store and service; the engine's management API is a fixture. The account
+      behind the broken record stays taken for other Sources, another account can sign in beside it, and no grant
+      file is deleted in either ending.
 next_priority: []

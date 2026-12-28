@@ -1485,6 +1485,24 @@ describe('SourceDetailPanel', () => {
     expect(screen.getByLabelText(/^New API key$|^新的 API Key$/i)).toBeTruthy();
   });
 
+  it.each([
+    ['api_key', /^Replace key$|^更换 Key$/i],
+    ['subscription', /^Sign in$|^重新登录$/i],
+  ] as const)('marks an unreadable %s credential, says what to do, and offers its own repair', (kind, repair) => {
+    const state = {
+      status: 'needs_action', retry_at: null, detail_key: 'models.source.needs_action.credential_unreadable',
+    } as const;
+    render(<I18nextProvider i18n={i18n}><CommittedPanel
+      source={kind === 'api_key' ? { ...source, state } : { ...blockedSubscription('hub'), state }}
+      trackMutation={immediateTrack}
+      onReauth={vi.fn()}
+    /></I18nextProvider>);
+
+    expect(screen.getByText(i18n.t('settings.models.sourceDetail.status.needsAction.credentialUnreadable'))).toBeTruthy();
+    expect(screen.getByText(i18n.t('modelHub.errors.credential_storage_unreadable'))).toBeTruthy();
+    expect(screen.getByRole('button', { name: repair })).toBeTruthy();
+  });
+
   it('confirms a native re-login with the cost it pays at start before handing the source up', async () => {
     const native = blockedSubscription('native_cli');
     const onReauth = vi.fn();
