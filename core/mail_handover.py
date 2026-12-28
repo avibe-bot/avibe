@@ -19,6 +19,7 @@ from sqlalchemy import select
 from core import mail, mail_friends as grants, mail_key_notices, mail_own
 from core.mail_relay import Failure, RelayError
 from storage.models import mail_friend_work as work, mail_friends as friends, mail_outbox
+from vibe import mail_identity as identity
 
 logger = logging.getLogger(__name__)
 #: In ``mail_friend_work``: which pair avibe.bot took, under which pairing, for whom. Written only once it has taken it.
@@ -42,15 +43,21 @@ def _owner(config) -> str:
 
 
 def opened(conn, config) -> None:
-    """The owner has opened a mailbox by hand. Nobody else comes here."""
+    """The owner has opened a mailbox by hand. Nobody else comes here. Where it cannot be written down, the mailbox is not opened either:
+    open and without his word it could stay dead for good."""
+    from core.mail_names import Refused
     from vibe.account_session_revoke import pairing_epoch_for_identity
     from vibe.system_secrets import resolve_remote_access
 
     cloud, status = resolve_remote_access(config)
-    if status.error or not (credentials := cloud.runtime_credentials()):
-        return
-    grants._put(conn, dict(backend_origin=credentials[0], local_instance_id=credentials[1]), KIND, _WORD,
-                dict(epoch=pairing_epoch_for_identity(*credentials)), mail._now())
+    if status.error:
+        raise Refused("later", 503)
+    if not (credentials := cloud.runtime_credentials()):
+        raise Refused("not_paired")
+    scope, epoch = dict(backend_origin=credentials[0], local_instance_id=credentials[1]), pairing_epoch_for_identity(*credentials)
+    row = grants._entry(conn, scope, KIND, _WORD)
+    if not row or json.loads(row.payload_json).get("epoch") != epoch:  # Else it may be on its way, and says already what it replaces.
+        grants._put(conn, scope, KIND, _WORD, dict(epoch=epoch), mail._now())
 
 
 def his_word(round_, old: str) -> bool:
@@ -58,6 +65,12 @@ def his_word(round_, old: str) -> bool:
     said = _read(round_, _WORD)
     if said.get("epoch") != round_.scope.pairing_epoch:
         return False
+    if said.get("old"):
+        return True
+    if round_.snapshot.candidate:
+        # Left over from another time, and never taken: avibe.bot would name it. Perhaps it is refused for good, and then nothing would come of his word.
+        round_.check()
+        round_.snapshot = identity.drop_candidate(round_.snapshot, config=round_.config)
 
     def write():
         with round_.store.store._connection(write=True) as conn:
@@ -68,14 +81,15 @@ def his_word(round_, old: str) -> bool:
 
 
 def spent(round_, new) -> None:
-    """avibe.bot has the first pair of this computer. His word was for this one, and whoever loses it speaks again."""
+    """avibe.bot has the pair of this computer. His word was for this one, and whoever loses it speaks again. A word that lay here for
+    months would let a copy of this home make a pair by itself, and end the one that runs."""
     said = _read(round_, _WORD)
     if not said:
         return
 
     def write():
         with round_.store.store._connection(write=True) as conn:
-            if said.get("old"):
+            if said.get("old") and said.get("epoch") == round_.scope.pairing_epoch:
                 mail_key_notices.tell(conn, asdict(round_.binding), "by_hand:" + new.key_id, "mail.notice.startedAnew", round_.label, mail._now())
             conn.execute(work.delete().filter_by(**asdict(round_.binding), kind=KIND, slot=_WORD))
 
@@ -93,6 +107,7 @@ def remember(round_) -> None:
     from core.mail_exchange import _future
 
     key_id, epoch, service = round_.snapshot.current.key_id, round_.scope.pairing_epoch, round_.exchange
+    spent(round_, round_.snapshot.current)  # He opened another one while all was well.
     fact = _read(round_)
     if fact.get("owner") and (fact.get("key_id"), fact.get("epoch")) == (key_id, epoch) or _future(service.owner_at):
         return
