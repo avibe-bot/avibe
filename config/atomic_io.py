@@ -115,6 +115,26 @@ def replace_snapshot(source: str | Path, destination: Path) -> None:
         os.replace(source, destination)
 
 
+def _replace_snapshot_windows_durable(source: str | Path, destination: Path) -> None:
+    """Replace one same-directory snapshot only after Windows flushes the move."""
+    import ctypes
+    from ctypes import wintypes
+
+    move_file_ex = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+    move_file_ex.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+    move_file_ex.restype = wintypes.BOOL
+    # The temporary file is in the destination directory, so this is always a
+    # same-volume rename. WRITE_THROUGH makes success the durability boundary
+    # for the replacement instead of merely confirming an in-memory namespace
+    # update.
+    replace_existing = 0x1
+    write_through = 0x8
+    if move_file_ex(os.fspath(source), os.fspath(destination), replace_existing | write_through):
+        return
+    error = ctypes.get_last_error()
+    raise OSError(None, ctypes.FormatError(error), os.fspath(destination), error)
+
+
 def _fsync_directory(path: Path) -> None:
     """Best-effort durability for a replaced directory entry."""
 
@@ -208,11 +228,14 @@ def write_atomic(
             os.fsync(handle.fileno())
         if before_replace is not None:
             before_replace()
-        replace_snapshot(temporary_name, target)
-        unpublished = None
-        if require_directory_sync:
-            _require_directory_sync(target.parent)
+        if require_directory_sync and os.name == "nt":
+            _replace_snapshot_windows_durable(temporary_name, target)
         else:
+            replace_snapshot(temporary_name, target)
+        unpublished = None
+        if require_directory_sync and os.name != "nt":
+            _require_directory_sync(target.parent)
+        elif not require_directory_sync:
             _fsync_directory(target.parent)
     finally:
         if descriptor >= 0:

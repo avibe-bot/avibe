@@ -82,6 +82,42 @@ def test_write_atomic_leaves_no_temp_file_when_the_payload_cannot_be_persisted(
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows write-through replacement")
+def test_required_directory_sync_replaces_only_after_windows_confirms_the_move(
+    tmp_path,
+) -> None:
+    target = tmp_path / "publication.json"
+    target.write_text("before", encoding="utf-8")
+
+    write_atomic(target, "after", require_directory_sync=True)
+
+    assert target.read_text(encoding="utf-8") == "after"
+    assert list(tmp_path.glob(f".{target.name}.*")) == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows write-through replacement")
+def test_required_directory_sync_propagates_windows_confirmation_failure(
+    tmp_path, monkeypatch
+) -> None:
+    target = tmp_path / "publication.json"
+    target.write_text("before", encoding="utf-8")
+
+    def refuse_confirmation(_source, _destination):
+        raise OSError("write-through confirmation failed")
+
+    monkeypatch.setattr(
+        atomic_io,
+        "_replace_snapshot_windows_durable",
+        refuse_confirmation,
+    )
+
+    with pytest.raises(OSError, match="write-through confirmation failed"):
+        write_atomic(target, "after", require_directory_sync=True)
+
+    assert target.read_text(encoding="utf-8") == "before"
+    assert list(tmp_path.glob(f".{target.name}.*")) == []
+
+
 def test_concurrent_writers_publish_whole_payloads_never_fragments(tmp_path) -> None:
     """A per-call unique temp name is what keeps overlapping writers honest.
 
