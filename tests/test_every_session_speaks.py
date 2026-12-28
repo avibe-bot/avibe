@@ -3,6 +3,7 @@
 Owner, 2026-12-24: every Session has one main topic and one way of speaking. Until their words are proven, an internal
 key holds these Sessions back; with it off nothing about them is different.
 """
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -770,6 +771,33 @@ async def test_a_run_says_that_its_answer_is_a_letter(chat, tmp_path):
         assert 'answered_with' not in cli._cli_run_result_payload(store_, {**run, 'source_kind': 'watch'})
     finally:
         store_.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('said', ['a word', 'a letter', 'nothing', 'as before'])
+async def test_the_page_of_runs_says_where_its_words_stand(chat, said):
+    engine, owner, wakes, sid = chat
+    if said == 'as before':
+        with engine.begin() as conn:
+            turn_speech.set_every_session(conn, False)
+    send(owner, sid, 'Do it', key='one')
+    tid = await begin(engine, wakes[-1])
+    if said == 'a word':
+        await step(engine, tid, 'say', address=sid, words='It is done', person=sid)
+        await step(engine, tid, 'more', address=sid, words='And this', person=sid)
+    if said == 'a letter':
+        with engine.begin() as conn:
+            conn.exec_driver_sql("INSERT INTO agent_messages (number, sender_session_id, receiver_session_id, wished, reply_wanted, created_at, sender_turn_id) "
+                                 "VALUES (501, ?, 'sesk8m4q2p7x', 'now', 0, 'n', ?)", (sid, tid))
+    assert end(engine, tid)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, session_id, source_kind, created_at, updated_at, metadata_json) "
+                             "VALUES ('run_1', 'agent_run', 'succeeded', ?, 'agent', 'n', 'n', ?)", (sid, json.dumps({'turn_id': tid})))
+    run = owner('GET', '/api/harness/runs/run_1').get_json()['run']
+    page = {row['text']: row['id'] for row in owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']}
+    assert run.get('said', 'no such fact') == {
+        'a word': {'session_id': sid, 'message_id': page.get('It is done')}, 'a letter': {'session_id': sid, 'message_id': None},
+        'nothing': None, 'as before': 'no such fact'}[said]
 
 
 @pytest.mark.parametrize('every', [False, True])
