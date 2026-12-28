@@ -1,59 +1,19 @@
 name: Restart prewarm gate
 
-# Dispatch-only hosted acceptance gate for PR #6118 (Restart 3D-1 inert service
-# prewarm). Runs unmodified baseline and candidate checkouts side-by-side on the
-# same ephemeral GitHub-hosted runner inside a loopback-only network namespace
-# (Linux) with offline SHA-256-verified Model Hub engine archives and zero
-# secrets:
-#   - 10 consecutive busy `vibe restart` cycles (3 active Turns + 1 queued
-#     `--when next` letter + 1 held `--when later` waiting letter)
-#   - supervisor SIGKILL while the prewarmed child is parked (0 leftovers, next
-#     `vibe start` comes up cleanly and completes work once)
-#   - drain > 60 seconds (>45s `_PARK_SECONDS`: parked child self-exits, zombie
-#     is reaped, cold fallback brings the successor up cleanly)
-#   - optional update and rollback (`with_upgrade_rollback=true`)
-#
-# Isolation boundary: permissions: contents: read, zero secrets, all AVIBE_HOME /
-# HOME / XDG_* / TMPDIR paths under $RUNNER_TEMP, closed-field JSON evidence only.
+# Scratch hosted-Linux verification run for PR #6118 (Restart 3D-1 inert service
+# prewarm) per Release lead /18274 & Gate deputy /17926:
+#   baseline:  f6a84f60eb5c12d415152ff7308457b5e88c50dd (master)
+#   candidate: 8a19fd07e9baa4c079e1b7fcc5e4a787c88bdf41 (PR #6118)
 on:
-  workflow_dispatch:
-    inputs:
-      baseline_ref:
-        description: Baseline Git ref or SHA to measure alongside candidate
-        required: false
-        default: master
-        type: string
-      candidate_ref:
-        description: Candidate Git ref or SHA carrying Restart 3D-1 prewarm
-        required: false
-        default: perf/restart-3d1-inert-service-prewarm
-        type: string
-      runs:
-        description: Number of consecutive busy restarts (1-25)
-        required: false
-        default: "10"
-        type: string
-      drain_seconds:
-        description: Long-drain hold seconds (>60 to verify 45s park timeout + cold fallback)
-        required: false
-        default: "62"
-        type: string
-      with_upgrade_rollback:
-        description: Also run one rollback to baseline and one update back to candidate
-        required: false
-        default: false
-        type: boolean
-      include_macos:
-        description: Also run the same gate on macos-26
-        required: false
-        default: false
-        type: boolean
+  push:
+    branches:
+      - scratch/restart-prewarm-6118
 
 permissions:
   contents: read
 
 concurrency:
-  group: restart-prewarm-gate-${{ inputs.candidate_ref || github.ref }}
+  group: restart-prewarm-gate-scratch-6118
   cancel-in-progress: false
 
 env:
@@ -61,7 +21,7 @@ env:
 
 jobs:
   restart-prewarm-linux:
-    name: restart-prewarm-gate (ubuntu-latest)
+    name: restart-prewarm-gate (ubuntu-latest, master vs #6118)
     if: github.repository == 'avibe-bot/avibe'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -69,46 +29,23 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Validate dispatch inputs
-        env:
-          BASELINE_REF: ${{ inputs.baseline_ref || 'master' }}
-          CANDIDATE_REF: ${{ inputs.candidate_ref || 'perf/restart-3d1-inert-service-prewarm' }}
-          RUNS: ${{ inputs.runs || '10' }}
-          DRAIN_SECONDS: ${{ inputs.drain_seconds || '62' }}
-        run: |
-          python3 - <<'EOF'
-          import os, re, sys
-
-          ref_re = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
-          for name in ("BASELINE_REF", "CANDIDATE_REF"):
-              val = os.environ[name]
-              if not ref_re.fullmatch(val) or ".." in val or val.startswith("-"):
-                  sys.exit(f"invalid {name}: {val!r}")
-          runs = int(os.environ["RUNS"])
-          if not (1 <= runs <= 25):
-              sys.exit(f"runs out of range (1..25): {runs}")
-          drain = float(os.environ["DRAIN_SECONDS"])
-          if not (50.0 <= drain <= 180.0):
-              sys.exit(f"drain_seconds out of range (50..180): {drain}")
-          EOF
-
       - name: Checkout harness scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           path: harness
           persist-credentials: false
 
-      - name: Checkout baseline ref
+      - name: Checkout baseline master SHA
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ inputs.baseline_ref || 'master' }}
+          ref: f6a84f60eb5c12d415152ff7308457b5e88c50dd
           path: baseline
           persist-credentials: false
 
-      - name: Checkout candidate ref
+      - name: Checkout candidate #6118 SHA
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
-          ref: ${{ inputs.candidate_ref || 'perf/restart-3d1-inert-service-prewarm' }}
+          ref: 8a19fd07e9baa4c079e1b7fcc5e4a787c88bdf41
           path: candidate
           persist-credentials: false
 
@@ -178,10 +115,8 @@ jobs:
               fh.write(f"AVAULT_VERIFIED_BIN={avault_path}\n")
           EOF
 
-      - name: Run baseline restart gate (master)
+      - name: Run baseline restart gate (master f6a84f60eb5c)
         env:
-          RUNS: ${{ inputs.runs || '10' }}
-          DRAIN_SECONDS: ${{ inputs.drain_seconds || '62' }}
           VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH: ${{ runner.temp }}/model-hub-engine/offline-manifest-baseline.json
         run: |
           mkdir -p "$RUNNER_TEMP/restart-prewarm-evidence"
@@ -192,24 +127,17 @@ jobs:
             --avault-bin "$AVAULT_VERIFIED_BIN" \
             --label baseline \
             --no-expect-prewarm \
-            --runs "$RUNS" \
-            --drain-seconds "$DRAIN_SECONDS" \
+            --runs 10 \
+            --drain-seconds 62 \
             --work-root "$RUNNER_TEMP" \
             --evidence-path "$RUNNER_TEMP/restart-prewarm-evidence/baseline.json" \
             --summary-md-path "$RUNNER_TEMP/restart-prewarm-evidence/baseline.md"
           cat "$RUNNER_TEMP/restart-prewarm-evidence/baseline.md" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Run candidate restart gate (Restart 3D-1 prewarm)
+      - name: Run candidate restart gate (#6118 8a19fd07e9ba)
         env:
-          RUNS: ${{ inputs.runs || '10' }}
-          DRAIN_SECONDS: ${{ inputs.drain_seconds || '62' }}
-          WITH_UPGRADE_ROLLBACK: ${{ inputs.with_upgrade_rollback }}
           VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH: ${{ runner.temp }}/model-hub-engine/offline-manifest-candidate.json
         run: |
-          extra=()
-          if [ "$WITH_UPGRADE_ROLLBACK" = "true" ]; then
-            extra+=(--upgrade-from-repo "$PWD/baseline" --upgrade-from-python "$PWD/baseline/.venv/bin/python")
-          fi
           bash harness/scripts/ci_loopback_only.sh \
             candidate/.venv/bin/python harness/scripts/smoke_restart_prewarm_gate.py \
             --repo-root "$PWD/candidate" \
@@ -217,194 +145,19 @@ jobs:
             --avault-bin "$AVAULT_VERIFIED_BIN" \
             --label candidate \
             --expect-prewarm \
-            --runs "$RUNS" \
-            --drain-seconds "$DRAIN_SECONDS" \
+            --runs 10 \
+            --drain-seconds 62 \
             --work-root "$RUNNER_TEMP" \
             --compare-baseline "$RUNNER_TEMP/restart-prewarm-evidence/baseline.json" \
             --evidence-path "$RUNNER_TEMP/restart-prewarm-evidence/candidate.json" \
-            --summary-md-path "$RUNNER_TEMP/restart-prewarm-evidence/candidate.md" \
-            "${extra[@]}"
+            --summary-md-path "$RUNNER_TEMP/restart-prewarm-evidence/candidate.md"
           cat "$RUNNER_TEMP/restart-prewarm-evidence/candidate.md" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload closed-field restart gate evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: restart-prewarm-gate-linux-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/restart-prewarm-evidence
-          if-no-files-found: warn
-          retention-days: 7
-
-  restart-prewarm-macos:
-    name: restart-prewarm-gate (macos-26)
-    if: github.repository == 'avibe-bot/avibe' && inputs.include_macos
-    runs-on: macos-26
-    timeout-minutes: 45
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Validate dispatch inputs
-        env:
-          BASELINE_REF: ${{ inputs.baseline_ref || 'master' }}
-          CANDIDATE_REF: ${{ inputs.candidate_ref || 'perf/restart-3d1-inert-service-prewarm' }}
-          RUNS: ${{ inputs.runs || '10' }}
-          DRAIN_SECONDS: ${{ inputs.drain_seconds || '62' }}
-        run: |
-          python3 - <<'EOF'
-          import os, re, sys
-
-          ref_re = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
-          for name in ("BASELINE_REF", "CANDIDATE_REF"):
-              val = os.environ[name]
-              if not ref_re.fullmatch(val) or ".." in val or val.startswith("-"):
-                  sys.exit(f"invalid {name}: {val!r}")
-          runs = int(os.environ["RUNS"])
-          if not (1 <= runs <= 25):
-              sys.exit(f"runs out of range (1..25): {runs}")
-          drain = float(os.environ["DRAIN_SECONDS"])
-          if not (50.0 <= drain <= 180.0):
-              sys.exit(f"drain_seconds out of range (50..180): {drain}")
-          EOF
-
-      - name: Checkout harness scripts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          path: harness
-          persist-credentials: false
-
-      - name: Checkout baseline ref
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          ref: ${{ inputs.baseline_ref || 'master' }}
-          path: baseline
-          persist-credentials: false
-
-      - name: Checkout candidate ref
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          ref: ${{ inputs.candidate_ref || 'perf/restart-3d1-inert-service-prewarm' }}
-          path: candidate
-          persist-credentials: false
-
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-        with:
-          version: "0.13.7"
-          python-version: "3.12"
-          enable-cache: true
-          cache-dependency-glob: harness/uv.lock
-          prune-cache: true
-
-      - name: Sync isolated Python environments for baseline and candidate
-        run: |
-          (cd baseline && uv sync --python 3.12 --locked --no-install-project --no-dev)
-          (cd candidate && uv sync --python 3.12 --locked --no-install-project --no-dev)
-
-      - name: Prepare pinned Model Hub engine archives offline
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          candidate/.venv/bin/python - <<'EOF'
-          import hashlib, json, os, pathlib, platform, sys
-
-          sys.path.insert(0, str(pathlib.Path("harness").resolve()))
-          from scripts.release_asset_download import download_to_path
-
-          plat = "darwin-arm64" if platform.machine() == "arm64" else "darwin-x64"
-          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "model-hub-engine"
-          root.mkdir(parents=True, exist_ok=True)
-          for label in ("baseline", "candidate"):
-              manifest = json.loads(
-                  pathlib.Path(f"{label}/vibe/model_hub_runtime/cliproxyapi_manifest.json").read_text()
-              )
-              (asset,) = [item for item in manifest["assets"] if item["platform"] == plat]
-              archive_dir = root / asset["sha256"]
-              archive_dir.mkdir(parents=True, exist_ok=True)
-              archive = archive_dir / asset["url"].rsplit("/", 1)[1]
-              if not archive.is_file():
-                  download_to_path(asset["url"], archive, max_bytes=asset["size_bytes"])
-              digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-              if digest != asset["sha256"] or archive.stat().st_size != asset["size_bytes"]:
-                  raise SystemExit(f"{label} engine archive digest mismatch: {digest}")
-              asset["url"] = archive.as_uri()
-              out = root / f"offline-manifest-{label}.json"
-              out.write_text(json.dumps(manifest))
-              print(f"{label}: {manifest['asset_release_tag']} {plat} verified ({asset['size_bytes']} B)")
-          EOF
-
-      - name: Provision verified avault binary offline
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          stage="$RUNNER_TEMP/avault-stage"
-          mkdir -p "$stage/.avibe"
-          HOME="$stage" AVIBE_HOME="$stage/.avibe" PYTHONPATH="$PWD/candidate" \
-            candidate/.venv/bin/python - <<'EOF'
-          import os, pathlib, sys
-          from vibe.api import install_avault
-
-          res = install_avault(force=True)
-          if not res.get("ok") or not res.get("path"):
-              sys.exit(f"install_avault failed: {res}")
-          avault_path = pathlib.Path(res["path"])
-          if not avault_path.is_file():
-              sys.exit(f"avault missing after install: {avault_path}")
-          print(f"verified avault {res.get('version')} staged at {avault_path}")
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
-              fh.write(f"AVAULT_VERIFIED_BIN={avault_path}\n")
-          EOF
-
-      - name: Run baseline restart gate (master)
-        env:
-          RUNS: ${{ inputs.runs || '10' }}
-          DRAIN_SECONDS: ${{ inputs.drain_seconds || '62' }}
-          VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH: ${{ runner.temp }}/model-hub-engine/offline-manifest-baseline.json
-        run: |
-          mkdir -p "$RUNNER_TEMP/restart-prewarm-evidence"
-          candidate/.venv/bin/python harness/scripts/smoke_restart_prewarm_gate.py \
-            --repo-root "$PWD/baseline" \
-            --python "$PWD/baseline/.venv/bin/python" \
-            --avault-bin "$AVAULT_VERIFIED_BIN" \
-            --label baseline \
-            --no-expect-prewarm \
-            --runs "$RUNS" \
-            --drain-seconds "$DRAIN_SECONDS" \
-            --work-root "$RUNNER_TEMP" \
-            --evidence-path "$RUNNER_TEMP/restart-prewarm-evidence/baseline.json" \
-            --summary-md-path "$RUNNER_TEMP/restart-prewarm-evidence/baseline.md"
-          cat "$RUNNER_TEMP/restart-prewarm-evidence/baseline.md" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Run candidate restart gate (Restart 3D-1 prewarm)
-        env:
-          RUNS: ${{ inputs.runs || '10' }}
-          DRAIN_SECONDS: ${{ inputs.drain_seconds || '62' }}
-          WITH_UPGRADE_ROLLBACK: ${{ inputs.with_upgrade_rollback }}
-          VIBE_MODEL_HUB_ENGINE_MANIFEST_PATH: ${{ runner.temp }}/model-hub-engine/offline-manifest-candidate.json
-        run: |
-          extra=()
-          if [ "$WITH_UPGRADE_ROLLBACK" = "true" ]; then
-            extra+=(--upgrade-from-repo "$PWD/baseline" --upgrade-from-python "$PWD/baseline/.venv/bin/python")
-          fi
-          candidate/.venv/bin/python harness/scripts/smoke_restart_prewarm_gate.py \
-            --repo-root "$PWD/candidate" \
-            --python "$PWD/candidate/.venv/bin/python" \
-            --avault-bin "$AVAULT_VERIFIED_BIN" \
-            --label candidate \
-            --expect-prewarm \
-            --runs "$RUNS" \
-            --drain-seconds "$DRAIN_SECONDS" \
-            --work-root "$RUNNER_TEMP" \
-            --compare-baseline "$RUNNER_TEMP/restart-prewarm-evidence/baseline.json" \
-            --evidence-path "$RUNNER_TEMP/restart-prewarm-evidence/candidate.json" \
-            --summary-md-path "$RUNNER_TEMP/restart-prewarm-evidence/candidate.md" \
-            "${extra[@]}"
-          cat "$RUNNER_TEMP/restart-prewarm-evidence/candidate.md" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload closed-field restart gate evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: restart-prewarm-gate-macos-${{ github.run_id }}-${{ github.run_attempt }}
+          name: restart-prewarm-gate-6118-linux-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/restart-prewarm-evidence
           if-no-files-found: warn
           retention-days: 7
