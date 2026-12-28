@@ -394,7 +394,8 @@ class SearchChain:
                     service_id=slot.model_id,
                     outcome="failed",
                     error_code=result.record.get("error_code") or "service_unavailable",
-                    response=response,
+                    # A service that reports its outcome in the body puts its own words there: log the status only.
+                    response=replace(response, body=None) if catalog["result"].get("completion") else response,
                     elapsed_ms=round((asyncio.get_running_loop().time() - started_at) * 1000),
                 )
             # Queue first, synchronously; stopped calls cannot lose sent usage.
@@ -423,7 +424,7 @@ class SearchChain:
                     state = current.state
                     if result.blocker:
                         state = ModelHubSourceStateConfig(status="needs_action", detail_key=result.blocker)
-                    elif trial_epoch is not None and response.http_status == 200:
+                    elif trial_epoch is not None and result.authenticated:
                         state = ModelHubSourceStateConfig(status="standby")
                     if state != current.state or (result.authenticated and current.verification_pending is not None):
                         config = await asyncio.to_thread(owner._clone_config, previous)

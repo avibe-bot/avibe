@@ -406,7 +406,10 @@ export function deriveGatewaySummary(sources: readonly Source[] | null): Intelli
 // ── Quota rows ──────────────────────────────────────────────────────────
 
 export type QuotaAccountTag =
+  /** The name the user gave the source. */
   | { kind: 'text'; text: string }
+  /** Whose subscription it is, as the provider says: an email most of the time. */
+  | { kind: 'account'; text: string }
   | { kind: 'fallback_index'; index: number };
 
 export type IntelligenceQuotaRowState = 'ok' | 'reauth' | 'stale' | 'nodata' | 'error_unread';
@@ -510,7 +513,7 @@ export function deriveQuotaRows(
       if (customName && customName.toLowerCase() !== vendorName.toLowerCase()) {
         account = { kind: 'text', text: customName };
       } else if (source.account_label?.trim()) {
-        account = { kind: 'text', text: source.account_label.trim() };
+        account = { kind: 'account', text: source.account_label.trim() };
       } else {
         const nextIdx = (unnamedIndexByVendor.get(family) ?? 0) + 1;
         unnamedIndexByVendor.set(family, nextIdx);

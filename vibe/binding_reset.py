@@ -15,6 +15,7 @@ import secrets
 import stat
 import sys
 import time
+from contextlib import suppress
 
 from config import paths
 from config.atomic_io import write_atomic
@@ -391,6 +392,9 @@ def _advance(record, *, open_source=None):
             for path in (remote._pending_pairing_path(), personal_claims._marker(), personal_claims._marker(True),
                          binding_health._path(), local._identity_path(), browser_key_path(), mail_key_path()):
                 path.unlink(missing_ok=True)
+            for path in mail_key_path().parent.glob("mail-key-list-*"):  # Public, only large: no reset waits for it.
+                with suppress(OSError):
+                    path.unlink()
             # Never forget admissions while their receive key still exists.
             # Both steps replay under the same sealed reset: even a crash after
             # unlink cannot admit a new pairing before this commit succeeds.

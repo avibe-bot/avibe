@@ -92,6 +92,34 @@ export class SessionDraftLocalCache {
     }
   }
 
+  /** Session IDs in local storage whose latest cached draft is non-empty. */
+  listNonEmptySessionIds(): string[] {
+    const target = getSafeLocalStorage(this.storage);
+    if (!target) return [];
+    const candidates = new Set<string>();
+    try {
+      for (const key of this.keys(target)) {
+        if (key.startsWith(SESSION_DRAFT_STORAGE_PREFIX)) {
+          const encoded = key.slice(SESSION_DRAFT_STORAGE_PREFIX.length);
+          if (encoded) candidates.add(decodeURIComponent(encoded));
+        } else if (key.startsWith(SESSION_DRAFT_MUTATION_PREFIX)) {
+          const rest = key.slice(SESSION_DRAFT_MUTATION_PREFIX.length);
+          const sep = rest.indexOf(':');
+          if (sep > 0) candidates.add(decodeURIComponent(rest.slice(0, sep)));
+        }
+      }
+    } catch {
+      return [];
+    }
+    const result: string[] = [];
+    for (const sessionId of candidates) {
+      if ((this.read(sessionId)?.text ?? '').trim().length > 0) {
+        result.push(sessionId);
+      }
+    }
+    return result;
+  }
+
   readInvalidation(sessionId: string): string | null {
     const memory = this.memoryInvalidations.get(sessionId);
     // A failed write leaves an older token readable in storage. The newer

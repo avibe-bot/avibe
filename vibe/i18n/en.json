@@ -196,7 +196,10 @@
       "ownAsk": "A new Avibe appeared in your account: {address}. Is it yours? Answer in Contacts, under friend requests. Until then it counts as a stranger.",
       "ownAskAgain": "Is {address}, an Avibe in your account, yours? Answer in Contacts, under friend requests. Until then it counts as a stranger.",
       "ownAskFriend": "Your friend {address} is also in your account. Is this Avibe yours? Answer in Contacts, under friend requests. Until then it stays your friend.",
-      "ownKey": "Your other Avibe {address} has a new key, and letters with it have stopped. If you reinstalled it, choose “It is mine” in Contacts; if not, choose “Not mine”."
+      "ownKey": "Your other Avibe {address} has a new key, and letters with it have stopped. If you reinstalled it, choose “It is mine” in Contacts; if not, choose “Not mine”.",
+      "newPair": "This Avibe ({address}) has a new owner, so its mailboxes have a new key. Ask your friends to add you again, then letters go on. Letters that had not gone out yet were not sent.",
+      "startedAnew": "The mailboxes of this Avibe ({address}) have a new key: the old one was on another computer, or was cleared here. Ask your friends to add you again, then letters go on. Letters that still waited for the old key cannot be read any more. Friends who wrote them see that they did not arrive; nobody else is told.",
+      "dayFull": "{name} has written {count} letters to {address} today and can write again at {time}. See in Mail what they are talking about."
     }
   },
   "mcp": {
@@ -1953,6 +1956,7 @@
       "logLevel": "Log level: {level}",
       "logFile": "Log file: {path}",
       "logFilePending": "Log file will be created on first run",
+      "desktopTerminalPath": "To use vibe in this terminal, run the command below. Add it to your shell startup file to keep it for future terminals.",
       "cliMissing": "No vibe executable found on PATH",
       "cliPathPrecedence": "PATH resolves vibe to {active} before {preferred}",
       "cliPath": "PATH resolves vibe to {path}",
@@ -2049,6 +2053,7 @@
       "agentCliMissing": "Install {agent} or update CLI path",
       "workingDirectoryMissing": "Update default_cwd in settings",
       "cronNumericWeekday": "Confirm each intended day, then rewrite the weekday with names, for example vibe task update <id> --cron '0 9 * * mon-fri'",
+      "desktopTerminalPath": "export PATH=\"$PATH:$HOME/.local/bin\"",
       "cliMissing": "Install Avibe with uv tool or add the intended vibe executable to PATH.",
       "cliPathPrecedence": "Put ~/.local/bin before system Python bin directories when using the uv tool installation.",
       "splitLaunchers": "Run `{repairCommand}` to point every launcher at Avibe {version}.",

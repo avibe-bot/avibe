@@ -45,7 +45,7 @@ export interface ComposeProps {
   readHeldRevisions?: ComposerProps['readHeldRevisions'];
   onSend: (text: string, attachments?: ComposerAttachment[], references?: MentionReference[], metadata?: Record<string, unknown>) => void;
   busy: boolean;
-  sessionId: string;
+  sessionId?: string;
   initialDraft: string | null;
   onDraftChange: (text: string) => void;
   onSearchAgents: ComposerProps['onSearchAgents'];
@@ -65,9 +65,15 @@ export interface ComposeProps {
   voiceTarget: VoiceTarget;
   /** The quote that goes with the next message. */
   above?: React.ReactNode;
+  /** Keep attachments staged client-side while a brand-new topic is still being created. */
+  stageMedia?: boolean;
+  /** Observe live attachment list changes. */
+  onAttachmentsChange?: (attachments: ComposerAttachment[]) => void;
+  /** Declarative signal of whether the composer holds any unsent text, attachment, or voice capture. */
+  onUnsentContentChange?: (hasUnsent: boolean) => void;
 }
 
-export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevisions, onSend, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, ended = false, sendsNow, voiceTarget, above }: ComposeProps) {
+export const Compose = memo(function Compose({ composerRef, actions, readVoiceContext, readHeldRevisions, onSend, busy, sessionId, initialDraft, onDraftChange, onSearchAgents, onSearchSessions, readOnlyReason, botName, ended = false, sendsNow, voiceTarget, above, stageMedia, onAttachmentsChange, onUnsentContentChange }: ComposeProps) {
   const { t } = useTranslation();
   const readOnly = readOnlyReason !== null;
   return (
@@ -84,6 +90,9 @@ export const Compose = memo(function Compose({ composerRef, actions, readVoiceCo
         onSend={onSend}
         busy={busy}
         sessionId={sessionId}
+        stageMedia={stageMedia}
+        onAttachmentsChange={onAttachmentsChange}
+        onUnsentContentChange={onUnsentContentChange}
         initialDraft={initialDraft}
         onDraftChange={onDraftChange}
         onSearchAgents={onSearchAgents}

@@ -148,6 +148,11 @@ export type WorkbenchSessionCreate = {
   speed?: 'fast';
   title?: string;
   metadata?: Record<string, unknown>;
+  /** Reuse a leftover untouched empty topic for this caller and place, else mark the new one empty. */
+  reuse_empty?: boolean;
+  opened_empty?: boolean;
+  /** Session IDs this browser knows have local unsent work (e.g. non-owner drafts) and must not be reused. */
+  exclude_session_ids?: string[];
 };
 
 export type WorkbenchSessionUpdate = {

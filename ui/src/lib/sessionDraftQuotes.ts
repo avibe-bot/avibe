@@ -29,6 +29,7 @@ export const sessionDraftQuotes = {
     return () => void listeners.delete(listener);
   },
   get: (sessionId: string): MessageQuote | null => shown.get(sessionId) ?? null,
+  listSessionIds: (): string[] => Array.from(shown.keys()),
   target(sessionId: string): QuoteTarget | null {
     const quote = shown.get(sessionId);
     return quote ? quoteToSend(quote) : null;

@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:networkSecurityConfig="@xml/lane_probe_tls">
+        <activity android:name=".LaneProxyProbe" android:exported="true" />
+    </application>
+</manifest>

@@ -1471,21 +1471,34 @@ def test_cmd_vibe_uses_start_compatibility_default(monkeypatch):
     assert calls == ["start"]
 
 
-def test_runtime_architecture_items_warn_for_x86_uv_on_apple_silicon(monkeypatch):
-    calls = []
-
+@pytest.fixture
+def uv_architecture_check(monkeypatch, tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    uv = Path.home() / ".local" / "bin" / "uv"
+    uv.parent.mkdir(parents=True, exist_ok=True)
+    uv.touch()
+    uv.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.delenv("AVIBE_DESKTOP_MANAGED_RUNTIME", raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "uv/tools/avibe-os/bin/python"))
     monkeypatch.setattr(cli, "_is_apple_silicon_host", lambda: True)
     monkeypatch.setattr(cli.platform, "machine", lambda: "arm64")
-    monkeypatch.setattr(cli.shutil, "which", lambda binary: "/usr/local/bin/uv" if binary == "uv" else None)
+    return str(uv)
+
+
+def test_runtime_architecture_items_warn_for_x86_uv_on_apple_silicon(monkeypatch, uv_architecture_check):
+    calls = []
+
     monkeypatch.setattr(
         cli,
         "_binary_architecture",
-        lambda path: calls.append(path) or "/usr/local/bin/uv: Mach-O 64-bit executable x86_64",
+        lambda path: calls.append(path) or "Mach-O 64-bit executable x86_64",
     )
 
     items = cli._runtime_architecture_items()
 
-    assert calls == ["/usr/local/bin/uv"]
+    assert calls == [uv_architecture_check]
     assert any(item["status"] == "warn" and "uv architecture: x86_64" in item["message"] for item in items)
     assert any(item["status"] == "pass" and "Python runtime architecture: arm64" in item["message"] for item in items)
 
@@ -1503,11 +1516,8 @@ def test_runtime_architecture_items_warn_for_x86_python_on_apple_silicon(monkeyp
     )
 
 
-def test_runtime_architecture_items_warn_for_unknown_uv_on_apple_silicon(monkeypatch):
-    monkeypatch.setattr(cli, "_is_apple_silicon_host", lambda: True)
-    monkeypatch.setattr(cli.platform, "machine", lambda: "arm64")
-    monkeypatch.setattr(cli.shutil, "which", lambda binary: "/usr/local/bin/uv" if binary == "uv" else None)
-    monkeypatch.setattr(cli, "_binary_architecture", lambda path: "/usr/local/bin/uv: POSIX shell script")
+def test_runtime_architecture_items_warn_for_unknown_uv_on_apple_silicon(monkeypatch, uv_architecture_check):
+    monkeypatch.setattr(cli, "_binary_architecture", lambda path: "POSIX shell script")
 
     items = cli._runtime_architecture_items()
 
@@ -1519,10 +1529,7 @@ def test_runtime_architecture_items_warn_for_unknown_uv_on_apple_silicon(monkeyp
     )
 
 
-def test_runtime_architecture_items_pass_for_arm64e_universal_uv_on_apple_silicon(monkeypatch):
-    monkeypatch.setattr(cli, "_is_apple_silicon_host", lambda: True)
-    monkeypatch.setattr(cli.platform, "machine", lambda: "arm64")
-    monkeypatch.setattr(cli.shutil, "which", lambda binary: "/usr/local/bin/uv" if binary == "uv" else None)
+def test_runtime_architecture_items_pass_for_arm64e_universal_uv_on_apple_silicon(monkeypatch, uv_architecture_check):
     monkeypatch.setattr(
         cli,
         "_binary_architecture",

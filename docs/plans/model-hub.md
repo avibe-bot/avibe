@@ -1471,7 +1471,7 @@ switch, remedy, or message branch absent from it.
 | Decision | Terminal outcome | Exhaustive discriminator | Route/source fact | In-turn rendering |
 | --- | --- | --- | --- | --- |
 | `turn.served` | `served` | any, including a transparent fallback | the turn completed; any switch is only a pull-surface record | silent: no Error, warning, info notice, or appended action tail |
-| `turn.exhausted` | `exhausted` | final model `supply_state` from the §4.5 taxonomy | fallback walked to the end; no attempt completed | `waiting` renders `models.launch.waiting`; `interrupted` renders `models.launch.interrupted` with the classified blockers |
+| `turn.exhausted` | `exhausted` | final model `supply_state` from the §4.5 taxonomy | fallback walked to the end; no attempt completed | `waiting` renders `models.launch.waiting`; `interrupted` renders `models.launch.interrupted` with the classified blockers. If every hop is a Hub Source whose saved state only the person clears, the answer is final (400 for Codex, 424 for the others); any other route answers 503, so the client comes again |
 | `turn.model_unavailable` | `exhausted` | a model-specific refusal exhausted the route before output | no Source health change | name the actual rejected model and its Source when attributable, otherwise the model alone |
 | `turn.refused` | `exhausted` | every attempted Source refused this request (unclassified 403), before output | no Source changed state | name the refusing Sources in attempt order; retry or choose another model |
 | `turn.streamed_refusal` | `failed_terminal` | a Source refused the request after output | no replay or Source change | name the refusing Source |

@@ -5468,6 +5468,45 @@ private extension Result where Failure == NativeBridgeError {
 @MainActor
 private final class WebViewDelegateProbe: NSObject, WKNavigationDelegate, WKUIDelegate {}
 
+final class ShakeToUndoTests: XCTestCase {
+    @MainActor
+    func testAShakeOffersUndoOnlyWhileTheAppsOwnKeyboardIsUp() {
+        let application = UIApplication.shared
+        let before = application.applicationSupportsShakeToEdit
+        defer { application.applicationSupportsShakeToEdit = before }
+        application.applicationSupportsShakeToEdit = true
+
+        let center = NotificationCenter()
+        let shakeToUndo = ShakeToUndo()
+        shakeToUndo.start(center: center)
+        XCTAssertFalse(application.applicationSupportsShakeToEdit, "off from the start")
+
+        let show = UIResponder.keyboardWillShowNotification
+        let hide = UIResponder.keyboardWillHideNotification
+        let another = [UIResponder.keyboardIsLocalUserInfoKey: false]
+        let own = [UIResponder.keyboardIsLocalUserInfoKey: true]
+        center.post(name: show, object: nil, userInfo: another)
+        XCTAssertFalse(application.applicationSupportsShakeToEdit, "another process's keyboard")
+        center.post(name: show, object: nil, userInfo: own)
+        XCTAssertTrue(application.applicationSupportsShakeToEdit)
+        center.post(name: hide, object: nil, userInfo: another)
+        XCTAssertTrue(application.applicationSupportsShakeToEdit, "another process's keyboard")
+        center.post(name: hide, object: nil, userInfo: own)
+        XCTAssertFalse(application.applicationSupportsShakeToEdit)
+    }
+
+    /// The App starts it at launch, on UIKit's own notifications.
+    @MainActor
+    func testTheAppFollowsItsKeyboard() {
+        let application = UIApplication.shared
+        defer { NotificationCenter.default.post(name: UIResponder.keyboardWillHideNotification, object: nil) }
+        NotificationCenter.default.post(name: UIResponder.keyboardWillShowNotification, object: nil)
+        XCTAssertTrue(application.applicationSupportsShakeToEdit)
+        NotificationCenter.default.post(name: UIResponder.keyboardWillHideNotification, object: nil)
+        XCTAssertFalse(application.applicationSupportsShakeToEdit)
+    }
+}
+
 final class FormAccessoryBarTests: XCTestCase {
     private let instance = WebOrigin.parseConfigured("https://alice-app.avibe.bot")!
 

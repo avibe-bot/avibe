@@ -275,17 +275,22 @@ const stillReading = (owner: string, generation: number): boolean => (
   getLocalSnapshotPrincipal() === owner && readGeneration() === generation
 );
 
-/** The reader's kept takes, oldest first; only those for `target` when it is given. */
-export async function readVoiceTakes(target?: string): Promise<VoiceTake[]> {
+/** Like `readVoiceTakes`, returning `null` when IndexedDB or reader state cannot be read so callers can fail safe. */
+export async function readVoiceTakesOrNull(target?: string): Promise<VoiceTake[] | null> {
   const owner = getLocalSnapshotPrincipal();
-  if (!owner) return [];
+  if (!owner) return null;
   const generation = readGeneration();
   const records = await withStores('readonly', (takes) => settle(takes.getAll() as IDBRequest<StoredTake[]>));
-  if (!stillReading(owner, generation)) return [];
-  return (records ?? [])
+  if (records === null || !stillReading(owner, generation)) return null;
+  return records
     .filter((record) => owned(record, owner) && (target === undefined || record.target === target))
     .sort((left, right) => left.createdAt - right.createdAt)
     .map(({ principal: _principal, generation: _generation, ...take }) => take);
+}
+
+/** The reader's kept takes, oldest first; only those for `target` when it is given. */
+export async function readVoiceTakes(target?: string): Promise<VoiceTake[]> {
+  return (await readVoiceTakesOrNull(target)) ?? [];
 }
 
 /** A kept take's audio, as fresh Blobs (one per stored segment, by sequence). */

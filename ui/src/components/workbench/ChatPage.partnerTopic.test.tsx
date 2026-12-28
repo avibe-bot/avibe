@@ -18,6 +18,8 @@ import { clearLocalSnapshots, setLocalSnapshotPrincipal } from '../../lib/localS
 const mocks = vi.hoisted(() => ({
   api: {
     cancelSession: vi.fn(),
+    createSession: vi.fn(async () => ({ id: 'top_new_asked', visibility: 'topic', partner: 'cso', metadata: { opened_empty_by: 'local' } })),
+    discardEmptySession: vi.fn(async () => ({ ok: true, deleted: true })),
     forkSession: vi.fn(),
     removeQueuedMessage: vi.fn(),
     connectWorkbenchEvents: vi.fn(),
@@ -29,6 +31,7 @@ const mocks = vi.hoisted(() => ({
     getTurnState: vi.fn(),
     getWorkbenchPrefs: vi.fn(),
     listSessionMessages: vi.fn(),
+    listVibeAgents: vi.fn(async () => ({ agents: [], default_agent_name: null })),
     listSessionQueue: vi.fn(),
     listSessions: vi.fn(),
     waitForAgentActivityConfigMutations: vi.fn(),
@@ -229,7 +232,7 @@ vi.mock('./Composer', async () => {
 });
 
 import { ChatPage } from './ChatPage';
-import { readNewTopicDraft, writeNewTopicDraft } from './topics/newTopicDraft';
+import { forgetLocalSnapshots } from '../../lib/localSnapshots';
 import { TOPIC_LIST_DISABLED } from '../../lib/apiClient/domains/topicListApi';
 import { NO_TOPIC_LIST, TopicListContext, TopicListSearchContext, type TopicListStore } from '../../lib/topicList/useTopicList';
 
@@ -284,6 +287,7 @@ const mount = (session: Partial<WorkbenchSession> & { id: string }, messages: Wo
       <TopicListContext.Provider value={topicListValue}>
         <MemoryRouter initialEntries={[`/chat/${session.id}${search}`]}>
           <Routes>
+            <Route path="/chat/top_new_asked" element={<Address />} />
             <Route path="/chat/:sessionId" element={<ChatPage />} />
             <Route path="*" element={<Address />} />
           </Routes>
@@ -663,18 +667,23 @@ describe('a topic with a partner', () => {
   });
 
   it.each([
-    ['a topic', topic, `/topics/new?with=cso`],
-    ['a topic in a Project', { ...topic, project_id: 'p1' }, '/topics/new?with=cso&project=p1'],
-  ])('asks about a passage in a new topic with the same partner, from %s', async (_name, session, address) => {
+    ['a topic', topic, null],
+    ['a topic in a Project', { ...topic, project_id: 'p1' }, 'p1'],
+  ])('asks about a passage in a new topic with the same partner, from %s', async (_name, session, projectId) => {
+    await forgetLocalSnapshots();
+    mocks.api.createSession.mockClear();
+    mocks.api.cacheSessionDraft.mockClear();
     mount(session, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
     expect(screen.getByText('ask in a new topic')).toBeTruthy();
     await act(async () => { mocks.askInNew!('the old tokens'); });
-    expect(screen.getByTestId('address').textContent).toBe(address);
-    const who = 'project_id' in session ? 'cso@p1' : 'cso';
-    expect(readNewTopicDraft(who).trim()).toBe('"the old tokens"');
+    await waitFor(() => expect(screen.getByTestId('address').textContent).toBe('/chat/top_new_asked'));
+    expect(mocks.api.createSession).toHaveBeenCalledWith(
+      { partner: 'cso', project_id: projectId, reuse_empty: true },
+      { quiet: true },
+    );
+    expect(mocks.api.cacheSessionDraft).toHaveBeenCalledWith('top_new_asked', '"the old tokens" ');
     expect(mocks.api.forkSession).not.toHaveBeenCalled();
-    writeNewTopicDraft(who, '');
   });
 
   it('resets the partner from a topic, and says that it forgets all its topics', async () => {

@@ -337,6 +337,56 @@ def test_opencode_title_provider_derives_without_db(tmp_path: Path) -> None:
     )
 
 
+def test_opencode_v2_archived_session_not_resurrected_from_legacy_table_and_connections_close(
+    tmp_path: Path,
+) -> None:
+    """Contract: Sessions present in session_v2 (active or archived) are authoritative over legacy session rows, and read connections close on exit."""
+    db_path = tmp_path / "opencode.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER)"
+        )
+        conn.execute(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER)"
+        )
+        conn.executemany(
+            "INSERT INTO session VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                ("ses_archived_v2", "/repo", "Old V1", 1000, 9999, None),
+                ("ses_active_v2", "/repo", "Stale V1", 1000, 9999, None),
+                ("ses_v1_only", "/repo", "Legacy only", 1000, 2000, None),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                ("ses_archived_v2", "/repo", "Archived V2", 1000, 5000, 6000),
+                ("ses_active_v2", "/repo", "Active V2", 1000, 5000, None),
+            ],
+        )
+        conn.commit()
+    conn.close()
+
+    provider = OpenCodeNativeSessionProvider(db_path=str(db_path))
+    opened: list[sqlite3.Connection] = []
+    orig_connect = provider._connect
+
+    def _tracking_connect() -> sqlite3.Connection:
+        conn = orig_connect()
+        opened.append(conn)
+        return conn
+
+    provider._connect = _tracking_connect  # type: ignore[method-assign]
+    items = provider.list_metadata("/repo")
+    by_id = {item.native_session_id: item for item in items}
+    assert "ses_archived_v2" not in by_id
+    assert by_id["ses_active_v2"].locator["store"] == "v2"
+    assert by_id["ses_v1_only"].locator["store"] == "v1"
+    assert len(opened) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        opened[0].execute("SELECT 1")
+
+
 def test_codex_title_provider_reads_thread_title(tmp_path: Path) -> None:
     db_path = tmp_path / "state_5.sqlite"
     with sqlite3.connect(db_path) as conn:

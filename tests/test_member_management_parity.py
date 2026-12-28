@@ -351,7 +351,10 @@ def test_complete_registered_api_management_inventory():
     # + 1 list of the letters he may read (Owner in his own browser; the same check and the same letters as the pages that open them).
     # + 1 owner's wish for a large file of a letter, under the same check.
     # + 1 the owner's word whether an Avibe in his account is his, under the check of the friends.
-    assert len(endpoints) == 534
+    # + 1 Scoped empty-topic silent discard (DELETE /api/sessions/{session_id}/empty).
+    assert len(endpoints) == 535
+    assert ("DELETE", "/api/sessions/{session_id}/empty") in endpoints
+    assert http_authorization_policy("DELETE", "/api/sessions/ses_test/empty").minimum_role == "member"
     assert ("GET", "/api/topic-list/search") in endpoints
     assert http_authorization_policy("GET", "/api/topic-list/search").minimum_role == "viewer"
     assert ("GET", "/api/sessions/{session_id}/messages/{message_id}/versions") in endpoints

@@ -104,6 +104,39 @@ const clarityProtectedFetch: VaultRequest = {
   },
 };
 
+// Named fields under names as long as their owner made them: one secret, and several at once.
+const warehouse = { name: 'ANALYTICS_PRODUCTION_DATABASE', default_field: 'migrate_url', fields: ['migrate_url', 'runtime_url'] };
+const deployLogin = { name: 'STAGING_DEPLOY_LOGIN', default_field: 'password', fields: ['password', 'username'] };
+const withFields = (id: string, members: Array<typeof warehouse>): VaultRequest => {
+  const names = members.map((member) => member.name);
+  return {
+    ...clarityProtectedFetch,
+    id,
+    secret_name: names.length === 1 ? names[0] : null,
+    delivery: {},
+    card: {
+      ...clarityWithReasonAndCommand.card,
+      secret_name: names.length === 1 ? names[0] : null,
+      secret_names: names,
+      protected_secret_names: names,
+      protection: 'protected',
+      egress: null,
+      source_selector: { env: names },
+      grant_options: [{
+        grant_id: `grt_${id}`,
+        default_ttl_seconds: 300,
+        session_binding_default: true,
+        member_count: names.length,
+        member_snapshot: names,
+        member_fields: members,
+        unlock_material: names.map((name) => ({ name, kind: 'static', envelope: { ciphertext: 'c2VhbGVk', nonce: 'bm9uY2U=', wrap_meta: '{}' } })),
+      }],
+    },
+  };
+};
+const oneWithFields = withFields('vrq_fields', [warehouse]);
+const severalWithFields = withFields('vrq_fields_several', [warehouse, deployLogin]);
+
 const designFrames = frames([
   {
     name: 'access',
@@ -190,6 +223,50 @@ const designFrames = frames([
     status: 'shipped',
     route: '/vaults',
     fixtures: pending(clarityProtectedFetch),
+    click: review,
+    render: phone,
+  },
+  {
+    name: 'access-fields',
+    title: '审批 · 一个多字段密钥，名字很长',
+    width: 1192,
+    height: 900,
+    status: 'shipped',
+    route: '/vaults',
+    fixtures: pending(oneWithFields),
+    click: review,
+    render: page,
+  },
+  {
+    name: 'access-fields-several',
+    title: '审批 · 几个多字段密钥，名字很长',
+    width: 1192,
+    height: 960,
+    status: 'shipped',
+    route: '/vaults',
+    fixtures: pending(severalWithFields),
+    click: review,
+    render: page,
+  },
+  {
+    name: 'access-fields-phone',
+    title: '审批 · 一个多字段密钥，名字很长 · 手机',
+    width: 390,
+    height: 844,
+    status: 'shipped',
+    route: '/vaults',
+    fixtures: pending(oneWithFields),
+    click: review,
+    render: phone,
+  },
+  {
+    name: 'access-fields-several-phone',
+    title: '审批 · 几个多字段密钥，名字很长 · 手机',
+    width: 390,
+    height: 960,
+    status: 'shipped',
+    route: '/vaults',
+    fixtures: pending(severalWithFields),
     click: review,
     render: phone,
   },
