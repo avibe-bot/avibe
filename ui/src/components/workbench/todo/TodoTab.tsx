@@ -26,7 +26,7 @@ import { useCardOpen } from '../useCardOpen';
 import { useCardSwipe } from '../useCardSwipe';
 import { lightWhenThere } from './lightWhenThere';
 import { useTodos, useTodosContext } from './TodosContext';
-import { answeredTodos, endingTodos, struckMessageTodos, waitingTodos } from './todoStore';
+import { answeredTodos, endingTodos, listedWaitingTodos, struckMessageTodos, waitingTodos } from './todoStore';
 
 const PANEL_CLASS = 'overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0';
 
@@ -596,13 +596,14 @@ function useOpenTodoItem() {
   };
 }
 
-/** Waiting to-dos panel alone (no pale rows, no crossed-off fold), reused under Unread when caught up. */
+/** Counted waiting rows (waiting message to-dos + a lone topic-ending proposal; no pale rows,
+ *  no folded 2+ endings, no crossed-off fold), reused under Unread when caught up. */
 export function TodoWaitingList({ finePointer }: { finePointer: boolean }) {
   const { todos } = useTodos();
-  const { strikeTodo } = useTodosContext();
+  const { strikeTodo, answerEnding } = useTodosContext();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const leavingTodoRef = useRef<{ id: string; next: string[] } | null>(null);
-  const rows = useMemo(() => waitingTodos(todos), [todos]);
+  const rows = useMemo(() => listedWaitingTodos(todos), [todos]);
   const open = useOpenTodoItem();
   const flipIds = useMemo(() => rows.map((each) => each.id), [rows]);
 
@@ -623,12 +624,12 @@ export function TodoWaitingList({ finePointer }: { finePointer: boolean }) {
     target?.focus();
   }, [flipIds]);
 
-  const handleStrike = (todo: TodoItem, keyboard: boolean) => {
+  const recordLeaving = (todo: TodoItem, keyboard: boolean) => {
     if (keyboard) {
       const idx = flipIds.indexOf(todo.id);
       const next = idx >= 0 ? [...flipIds.slice(idx + 1), ...flipIds.slice(0, idx).reverse()] : [];
       if (next.length === 0) {
-        // InboxPage unmounts TodoWaitingList on the same update the last waiting row leaves.
+        // InboxPage unmounts TodoWaitingList on the same update the last listed row leaves.
         leavingTodoRef.current = null;
         document.querySelector<HTMLElement>('[data-inbox-filter="unread"]')?.focus();
       } else {
@@ -637,7 +638,20 @@ export function TodoWaitingList({ finePointer }: { finePointer: boolean }) {
     } else {
       leavingTodoRef.current = null;
     }
-    strikeTodo(todo);
+  };
+
+  const handleStrike = (todo: TodoItem, keyboard: boolean) => {
+    recordLeaving(todo, keyboard);
+    if (todo.kind === 'ending') {
+      void answerEnding({ sessionId: todo.session_id, messageId: todo.message_id, answer: 'stay' });
+    } else {
+      strikeTodo(todo);
+    }
+  };
+
+  const handleAnswerEnding = (todo: TodoItem, answer: 'end' | 'stay', keyboard: boolean) => {
+    recordLeaving(todo, keyboard);
+    void answerEnding({ sessionId: todo.session_id, messageId: todo.message_id, answer });
   };
 
   if (rows.length === 0) return null;
@@ -645,7 +659,14 @@ export function TodoWaitingList({ finePointer }: { finePointer: boolean }) {
     <div ref={rootRef} className={PANEL_CLASS}>
       <FlipList ids={flipIds} group="todo-unread" className="flex flex-col gap-0.5 px-2 py-2">
         {rows.map((todo) => (
-          <TodoRow key={todo.id} todo={todo} finePointer={finePointer} onOpen={open} onStrike={handleStrike} />
+          <TodoRow
+            key={todo.id}
+            todo={todo}
+            finePointer={finePointer}
+            onOpen={open}
+            onStrike={handleStrike}
+            onAnswerEnding={handleAnswerEnding}
+          />
         ))}
       </FlipList>
     </div>

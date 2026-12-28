@@ -40,7 +40,7 @@ import { Presence } from '../ui/presence';
 import { useInboxScrollRestoration } from './useInboxScrollRestoration';
 import { TodoTab, TodoWaitingList } from './todo/TodoTab';
 import { useTodos } from './todo/TodosContext';
-import { listedTodoCount, waitingTodos } from './todo/todoStore';
+import { listedTodoCount, listedWaitingTodos } from './todo/todoStore';
 import { useChatPrefetch } from './useChatPrefetch';
 import { Skeleton } from '../ui/skeleton';
 import { useSkeletonHandover } from '../ui/skeleton-handover';
@@ -544,7 +544,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   const activeFilter: FilterMode = filter === 'todo' && !showTodoTab ? 'unread' : filter;
   // Tab count is shown only once the server has answered (never 0 while unknown).
   const todoCount = todosLoadedOnce ? listedTodoCount(todos) : null;
-  const waitingRows = useMemo(() => waitingTodos(todos), [todos]);
+  const waitingRows = useMemo(() => listedWaitingTodos(todos), [todos]);
 
   const unreadOf = (s: InboxSession) => unreadBySession[s.session_id] ?? 0;
 

@@ -105,9 +105,18 @@ export const answeredTodos = (todos: readonly TodoItem[]): TodoItem[] =>
 export const endingTodos = (todos: readonly TodoItem[]): TodoItem[] =>
   todos.filter((each) => each.kind === 'ending');
 
+/** Rows counted in the To-do tab badge and shown under an empty Unread tab:
+ *  waiting message to-dos in server order, plus a lone topic-ending proposal as the last row.
+ *  Two or more ending proposals fold under "N topics ready to end" and are neither counted nor shown here. */
+export const listedWaitingTodos = (todos: readonly TodoItem[]): TodoItem[] => {
+  const waiting = waitingTodos(todos);
+  const endings = endingTodos(todos);
+  return endings.length === 1 ? [...waiting, endings[0]] : waiting;
+};
+
 /** Tab badge count: waiting to-dos, plus 1 when a single ending proposal stands as the last row. */
 export const listedTodoCount = (todos: readonly TodoItem[]): number =>
-  waitingTodos(todos).length + (endingTodos(todos).length === 1 ? 1 : 0);
+  listedWaitingTodos(todos).length;
 
 /** Today's struck message to-dos in server order (seam: excludes `ending` rows). */
 export const struckMessageTodos = (struck: readonly StruckTodoItem[]): StruckTodoItem[] =>

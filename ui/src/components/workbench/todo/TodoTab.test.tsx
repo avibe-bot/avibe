@@ -597,6 +597,110 @@ describe('InboxPage third tab and bar permissions', () => {
     }
   });
 
+  it('lists under empty Unread the exact same rows counted in the To-do tab badge (including a lone ending proposal, never 2+ folded endings)', async () => {
+    writeInboxFilter('unread');
+    inboxFeed.inboxSessions = [];
+    inboxFeed.unreadBySession = {};
+    inboxFeed.unreadSessions = 0;
+    inboxFeed.totalUnread = 0;
+
+    const w1 = sampleTodo({ id: 'w1:0', line: '普通待办 1', answered_at: null });
+    const pale = sampleTodo({ id: 'p1:0', line: '已回过', answered_at: new Date().toISOString() });
+    const end1 = sampleTodo({
+      id: 'e1:0',
+      message_id: 'e1',
+      session_id: 'top_hotel',
+      topic: '订酒店',
+      kind: 'ending',
+      line: '两处都订好了。',
+      note: '两处都订好了。',
+    });
+    const end2 = sampleTodo({
+      id: 'e2:0',
+      message_id: 'e2',
+      session_id: 'top_flight',
+      topic: '订机票',
+      kind: 'ending',
+      line: '航班已经出票。',
+      note: '航班已经出票。',
+    });
+
+    const cases: Array<{ name: string; todos: TodoItem[]; expectedIds: string[] }> = [
+      { name: 'empty', todos: [], expectedIds: [] },
+      { name: 'answered only', todos: [pale], expectedIds: [] },
+      { name: '1 ordinary + 1 ending', todos: [w1, end1, pale], expectedIds: ['w1:0', 'e1:0'] },
+      { name: '1 ending alone', todos: [end1], expectedIds: ['e1:0'] },
+      { name: '2 endings alone (folded, uncounted)', todos: [end1, end2], expectedIds: [] },
+      { name: '1 ordinary + 2 endings (only ordinary counted)', todos: [w1, end1, end2], expectedIds: ['w1:0'] },
+    ];
+
+    const i18n = makeI18n('zh');
+    const store = new TodoStore();
+    const answerEnding = vi.fn(async () => ({ outcome: 'accepted' as const, choice: '还要聊' }));
+    const renderInbox = () => (
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter initialEntries={['/inbox']}>
+          <InstanceAuthorizationContext.Provider
+            value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+          >
+            <BotsContext.Provider value={botsState}>
+              <TodosContext.Provider value={{ ...contextFor(store, { canManageTodos: true }), answerEnding }}>
+                <InboxPage onOpenSearch={() => {}} />
+              </TodosContext.Provider>
+            </BotsContext.Provider>
+          </InstanceAuthorizationContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>
+    );
+
+    store.seed({ todos: [], todosStatus: 'loaded', todosLoadedOnce: true });
+    render(renderInbox());
+
+    for (const c of cases) {
+      act(() => store.seed({ todos: c.todos, todosStatus: 'loaded', todosLoadedOnce: true }));
+      const badgeText = document.querySelector('[data-todo-count]')?.textContent?.trim();
+      const badgeCount = badgeText ? Number(badgeText) : 0;
+      const renderedRows = Array.from(document.querySelectorAll<HTMLElement>('[data-inbox-unread-waiting] [data-todo]'));
+      expect(renderedRows.length, c.name).toBe(badgeCount);
+      expect(renderedRows.map((el) => el.dataset.todo), c.name).toEqual(c.expectedIds);
+    }
+
+    // With 1 ending proposal alone under Unread:
+    // 1. Menu offers both 结束 and 还要聊 and dispatches answerEnding.
+    act(() => store.seed({ todos: [end1], todosStatus: 'loaded', todosLoadedOnce: true }));
+    expect(screen.getByText('都看完了，还有这些在等你')).toBeTruthy();
+    fireEvent.click(document.querySelector('[data-flip-id="e1:0"] [data-todo-menu]')!);
+    const stayChoice = await screen.findByRole('button', { name: '还要聊' });
+    expect(screen.getByRole('button', { name: '结束' })).toBeTruthy();
+    fireEvent.click(stayChoice);
+    expect(answerEnding).toHaveBeenCalledWith({ sessionId: 'top_hotel', messageId: 'e1', answer: 'stay' });
+
+    fireEvent.click(document.querySelector('[data-flip-id="e1:0"] [data-todo-menu]')!);
+    const endChoice = await screen.findByRole('button', { name: '结束' });
+    fireEvent.click(endChoice);
+    expect(answerEnding).toHaveBeenCalledWith({ sessionId: 'top_hotel', messageId: 'e1', answer: 'end' });
+
+    // 2. Desktop hover button on the lone ending row sends "stay" (还要聊).
+    const origMatchMedia = window.matchMedia;
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query.includes('pointer: fine'),
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    try {
+      const desk = render(renderInbox());
+      const crossBtns = desk.container.querySelectorAll<HTMLButtonElement>('[data-todo="e1:0"] [data-todo-cross]');
+      expect(crossBtns.length).toBeGreaterThan(0);
+      expect(crossBtns[0].textContent).toContain('还要聊');
+      fireEvent.click(crossBtns[0]);
+      expect(answerEnding).toHaveBeenLastCalledWith({ sessionId: 'top_hotel', messageId: 'e1', answer: 'stay' });
+      desk.unmount();
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
+  });
+
   it('draws 待办 only in active partner chats for managers, while 收藏 is drawn everywhere', () => {
     const store = new TodoStore();
     store.seed({ todosStatus: 'loaded', todosLoadedOnce: true, keepsStatus: 'loaded', keepsLoadedOnce: true });
