@@ -11,6 +11,8 @@ import { Switch } from '../ui/switch';
 import { AppSearchResultSection } from './search/AppSearchResults';
 import { SearchResultGroup } from './search/SearchResultGroup';
 import { useAppSearchResults, useOpenSearchApp } from './search/useAppSearch';
+import { KeptList } from './todo/TodoTab';
+import { useTodos } from './todo/todoStore';
 
 // Mobile full-screen app + message-content search (ui/design:
 // search/search-page/results). A focused surface with its OWN header (back chevron + an active
@@ -90,6 +92,8 @@ export const SearchPage: React.FC = () => {
     }
   };
 
+  // SCRATCH (the 待办 lab): with nothing typed, what he keeps stands under the box.
+  const hasKept = useTodos().kept.length > 0;
   const trimmed = query.trim();
   const sessions = results?.sessions ?? [];
   const hasResults = appResults.length > 0 || sessions.length > 0;
@@ -156,7 +160,8 @@ export const SearchPage: React.FC = () => {
           />
           {t('workbench.search.includeArchived')}
         </label>
-        {showHint && (
+        {showHint && hasKept && <KeptList />}
+        {showHint && !hasKept && (
           <div className="px-2.5 py-12 text-center text-[13px] text-muted">
             {t('workbench.search.hint')}
           </div>

@@ -55,6 +55,7 @@ import type { Passage } from '../../lib/letters';
 import { markedPassages, type MarkedPassage } from '../../lib/passages';
 import { QuickReplies } from './QuickReplies';
 import { BubbleRevisionFooter, ChangedMark, HeadStamp, RewrittenMark } from './RewrittenParts';
+import { EndTopicCard, TodoMarks, WithTodoMarks } from './todo/TodoMarks';
 import {
   createVisitRevisionTracker,
   formatWithdrawnStamp,
@@ -954,7 +955,7 @@ const MessageRowInner = memo(function MessageRowInner({
             {isVoiceMessage(message.metadata) && <VoiceMark />}
             {message.edited === true && <ChangedMark kind="edited" className="pr-1" />}
           </div>
-        ) : senderHead ? null : time}
+        ) : senderHead ? null : <WithTodoMarks messageId={message.id}>{time}</WithTodoMarks>}
         {message.unsent ? <UnsentMark />
           : message.delivery_pending ? <UndeliveredMark /> : null}
       </div>
@@ -1118,7 +1119,10 @@ const MessageRowInner = memo(function MessageRowInner({
         )}
         {headStamp ? <HeadStamp title={changedAt}>{headStamp}</HeadStamp> : null}
       </div>
-      {!isWithdrawn && (bodyNode || attachmentsNode) ? (
+      {/* SCRATCH (the 待办 lab): a partner's proposal to end the topic is a card, not a bubble. */}
+      {(message.content as { end_topic?: boolean } | null)?.end_topic === true ? (
+        <EndTopicCard messageId={message.id} />
+      ) : !isWithdrawn && (bodyNode || attachmentsNode) ? (
         <div
           data-message-bubble=""
           className={clsx(isAgent ? AGENT_BUBBLE : SYSTEM_BUBBLE, 'relative')}
@@ -1157,6 +1161,7 @@ const MessageRowInner = memo(function MessageRowInner({
           />
         )}
         {!isWithdrawn && message.edited === true && <ChangedMark kind="edited" className="pl-1" />}
+        <TodoMarks messageId={message.id} className="pl-1" />
         {time}
       </div>
     </div>

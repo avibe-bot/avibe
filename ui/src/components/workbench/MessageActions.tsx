@@ -18,6 +18,7 @@ import { keyOf, myReaction } from '../../lib/reactions';
 import { copyTextToClipboard } from '../../lib/utils';
 import { passageAt, passageBoxes } from '../../lib/wordPlaces';
 import { Drawing } from './EmojiDrawing';
+import { TodoBarItems } from './todo/TodoMarks';
 
 const EmojiCatalog = lazy(() => import('./bots/BotEmojiCatalog'));
 
@@ -279,6 +280,8 @@ function MessageBar({ message, bubble, words = null, emojisOnly = false, onQuote
             </Button>
           </>
         )}
+        {/* SCRATCH (the 待办 lab): the two lists, after what the bar has today. */}
+        <TodoBarItems message={message} itemClass={item} onDone={onClose} />
       </div>}
     </div>,
     document.body,
