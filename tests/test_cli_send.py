@@ -116,7 +116,7 @@ def test_what_was_meant_for_somebody_else_is_not_sent_with_it(invoke, behind, ho
     ("vibe send qa@harbor/50433", "vibe send main/50434"),
     ("vibe topic new --title 'The table'", "vibe send main/50434"),
     ("vibe send --edit topk7m2x9qf4c/50441", "vibe send main/50434")], ids=["topic", "letter", "new-topic", "edit"])
-@pytest.mark.parametrize("broken", ["MSG_END'", "MSG_END mol", "MSG_END'}'", "MSG_END and that was the first of the two"])
+@pytest.mark.parametrize("broken", ["MSG_END'", "MSG_END mol", "MSG_END'}'", "MSG_END and that was the first one"])
 def test_two_commands_in_one_call_and_the_first_text_does_not_end(invoke, monkeypatch, tmp_path, capsys, first, second, broken):
     """What the shell really hands to the first command, by the shell itself: the second command and its private words."""
     import subprocess
