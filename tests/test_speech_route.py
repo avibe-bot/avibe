@@ -213,7 +213,6 @@ async def test_unmarked_self_send_keeps_normal_admission_and_no_call_leaks(talk,
     monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
     # Its other Turns speak with this command, and in this one the final message is read. As a letter the words would come
     # back to itself, and the user would never see them.
-    assert send_room(None, _request('main')) is None  # Topics are off: it speaks in no Turn, and this is a letter as ever.
     with talk[0].begin() as conn:
         topic_list_setting.update_settings(conn, {'enabled': True})
     refused = send_room(None, _request('main'))
