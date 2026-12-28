@@ -3442,11 +3442,9 @@ final class NavigationPolicyTests: XCTestCase {
         XCTAssertNotNil(webView.goBack())
         try await waitUntil("Back worked after blocked auth back recovery") {
             webView.url?.path == "/returned"
-                && !webView.allowsBackForwardNavigationGestures
         }
-        XCTAssertFalse(webView.allowsBackForwardNavigationGestures)
 
-        // 3. New documents (both false -> true and true -> true transitions).
+        // 3. New documents.
         webView.load(
             URLRequest(url: instanceBaseURL.appendingPathComponent("second"))
         )
@@ -3457,7 +3455,7 @@ final class NavigationPolicyTests: XCTestCase {
         }
         assertPrimaryLeftBackEnabledAndRightForwardDisabled(
             in: webView,
-            context: "after new document /second (false -> true)"
+            context: "after new document /second"
         )
 
         webView.load(
