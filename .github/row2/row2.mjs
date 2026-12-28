@@ -184,8 +184,40 @@ async function run() {
     rc34_sha: process.env.ROW2_RC34_SHA || 'unknown',
     checks: {},
     pageErrors: [],
+    webkitUnloadAborts: [],
     http5xx: [],
     note: 'Physical iPhone soft-keyboard persistence after + is not exercised in Linux WebKit.',
+  };
+
+  let fullDocumentNavInFlight = false;
+  const attachListeners = (page, who) => {
+    page.on('pageerror', (err) => {
+      const message = String(err);
+      if (
+        BROWSER_NAME === 'webkit'
+        && fullDocumentNavInFlight
+        && message.includes('due to access control checks')
+      ) {
+        report.webkitUnloadAborts.push({ who, message });
+        return;
+      }
+      report.pageErrors.push({ who, message });
+    });
+    page.on('response', (resp) => {
+      if (resp.status() >= 500) report.http5xx.push({ who, status: resp.status(), url: resp.url() });
+    });
+  };
+
+  const openPriorDraftChatFromTopics = async (page, draftChatId) => {
+    const row = page.getByText('Prior Draft Chat', { exact: true }).first();
+    if (!(await row.isVisible().catch(() => false))) {
+      const proj = page.getByText('Smoke Workspace', { exact: true }).first();
+      await proj.waitFor({ state: 'visible', timeout: 15_000 });
+      await proj.click();
+    }
+    await row.waitFor({ state: 'visible', timeout: 15_000 });
+    await row.click();
+    await page.waitForURL(new RegExp(`/chat/${draftChatId}$`), { timeout: 15_000 });
   };
 
   let browser;
@@ -207,10 +239,7 @@ async function run() {
       locale: 'en-US',
     });
     ownerPage = await ownerCtx.newPage();
-    ownerPage.on('pageerror', (err) => report.pageErrors.push({ who: 'owner', message: String(err) }));
-    ownerPage.on('response', (resp) => {
-      if (resp.status() >= 500) report.http5xx.push({ who: 'owner', status: resp.status(), url: resp.url() });
-    });
+    attachListeners(ownerPage, 'owner');
     await signInViaOidc(ownerPage, origin);
 
     // Context B: Second Manager (member) at phone width 390x844
@@ -227,10 +256,7 @@ async function run() {
       locale: 'en-US',
     });
     mgr2Page = await mgr2Ctx.newPage();
-    mgr2Page.on('pageerror', (err) => report.pageErrors.push({ who: 'manager2', message: String(err) }));
-    mgr2Page.on('response', (resp) => {
-      if (resp.status() >= 500) report.http5xx.push({ who: 'manager2', status: resp.status(), url: resp.url() });
-    });
+    attachListeners(mgr2Page, 'manager2');
     await signInViaOidc(mgr2Page, origin);
 
     // Verify roles via real /api/session (through browser fetch so *.localhost resolves inside Docker)
@@ -249,7 +275,7 @@ async function run() {
     // CHECK 3 (setup): Save a real draft in the prior chat before tapping +
     // ------------------------------------------------------------------
     const DRAFT_TEXT = 'Saved draft in prior chat 42';
-    await ownerPage.goto(`${origin}/chat/${draftChatId}`, { waitUntil: 'domcontentloaded' });
+    await openPriorDraftChatFromTopics(ownerPage, draftChatId);
     await ownerPage.getByText('Existing note in prior chat').waitFor({ state: 'visible', timeout: 15_000 });
     const draftSaveResp = ownerPage.waitForResponse(
       (r) => r.url().includes(`/api/sessions/${draftChatId}/draft`) && r.request().method() === 'PUT' && r.status() === 200,
@@ -259,7 +285,7 @@ async function run() {
     await draftSaveResp;
     const dbAfterDraft = await ctrlGet(controlUrl, `/control/db-inspect?sid=${draftChatId}`);
     assert.equal(dbAfterDraft.saved_draft, DRAFT_TEXT, 'Prior chat draft must be saved in SQLite');
-    await ownerPage.goto(`${origin}/projects`, { waitUntil: 'domcontentloaded' });
+    await clickBack(ownerPage);
     await ownerPage.locator('[data-topics-plus]').waitFor({ state: 'visible', timeout: 15_000 });
 
     // ------------------------------------------------------------------
@@ -321,8 +347,11 @@ async function run() {
     assert.deepEqual(slowDbFinal.user_messages, [SLOW_MSG], 'Message must stand ONCE in SQLite');
     assert.equal(slowDbFinal.session.opened_empty_by, null, 'Promoted chat must clear opened_empty_by');
 
-    // Open the new chat in browser and verify it renders ONCE in the transcript
-    await ownerPage.goto(`${origin}/chat/${slowCreatedSid}`, { waitUntil: 'domcontentloaded' });
+    // Open the new chat via SPA topic row and verify it renders ONCE in the transcript
+    const slowRow = ownerPage.getByText(SLOW_MSG, { exact: true }).first();
+    await slowRow.waitFor({ state: 'visible', timeout: 15_000 });
+    await slowRow.click();
+    await ownerPage.waitForURL(new RegExp(`/chat/${slowCreatedSid}$`), { timeout: 15_000 });
     const transcript = ownerPage.getByTestId('chat-transcript');
     await transcript.getByText(SLOW_MSG, { exact: true }).waitFor({ state: 'visible', timeout: 15_000 });
     const slowDomCount = await transcript.getByText(SLOW_MSG, { exact: true }).count();
@@ -336,10 +365,13 @@ async function run() {
       domMessageCount: slowDomCount,
     };
 
+    await clickBack(ownerPage);
+    await ownerPage.locator('[data-topics-plus]').waitFor({ state: 'visible', timeout: 15_000 });
+
     // CHECK 3 (verify): Prior chat saved draft is STILL intact in both SQLite and DOM
     const priorDbAfter = await ctrlGet(controlUrl, `/control/db-inspect?sid=${draftChatId}`);
     assert.equal(priorDbAfter.saved_draft, DRAFT_TEXT, 'Saved draft in prior chat must remain in SQLite');
-    await ownerPage.goto(`${origin}/chat/${draftChatId}`, { waitUntil: 'domcontentloaded' });
+    await openPriorDraftChatFromTopics(ownerPage, draftChatId);
     await waitForCondition(async () => {
       const txt = ((await ownerPage.getByRole('textbox').first().textContent()) || '').trim();
       return txt.includes(DRAFT_TEXT);
@@ -350,7 +382,7 @@ async function run() {
       draftText: DRAFT_TEXT,
     };
 
-    await ownerPage.goto(`${origin}/projects`, { waitUntil: 'domcontentloaded' });
+    await clickBack(ownerPage);
     await ownerPage.locator('[data-topics-plus]').waitFor({ state: 'visible', timeout: 15_000 });
 
     // ------------------------------------------------------------------
@@ -366,12 +398,14 @@ async function run() {
     await ownerPage.waitForURL(new RegExp(`/chat/${emptySid}$`), { timeout: 15_000 });
 
     const deletePromise = ownerPage.waitForResponse(
-      (r) => new URL(r.url()).pathname === `/api/sessions/${emptySid}` && r.request().method() === 'DELETE',
+      (r) => new URL(r.url()).pathname === `/api/sessions/${emptySid}/empty` && r.request().method() === 'DELETE',
       { timeout: 15_000 },
     );
     await clickBack(ownerPage);
     const deleteResp = await deletePromise;
-    assert.equal(deleteResp.status(), 200, `Empty discard DELETE returned ${deleteResp.status()}`);
+    assert.equal(deleteResp.status(), 200, `Empty discard DELETE /empty returned ${deleteResp.status()}`);
+    const deleteBody = await deleteResp.json();
+    assert.equal(deleteBody.deleted, true, `Expected deleted=true, got ${JSON.stringify(deleteBody)}`);
     await ownerPage.locator('[data-topics-plus]').waitFor({ state: 'visible', timeout: 15_000 });
 
     const emptyDb = await ctrlGet(controlUrl, `/control/db-inspect?sid=${emptySid}`);
@@ -474,12 +508,16 @@ async function run() {
     assert.ok(rbDbBefore.session?.opened_empty_by, 'rollbackSid must be stamped opened_empty_by before rollback');
 
     // Roll back real server from rc35 -> rc34 on the exact same AVIBE_HOME & SQLite!
+    fullDocumentNavInFlight = true;
     const switched = await ctrlPost(controlUrl, '/control/switch-to-rc34', {});
     assert.equal(switched.active_version, 'rc34');
 
     // Reload the open empty chat on real rc34
     await ownerPage.goto(`${origin}/chat/${rollbackSid}`, { waitUntil: 'domcontentloaded' });
     await ownerPage.getByRole('textbox').first().waitFor({ state: 'visible', timeout: 20_000 });
+    await mgr2Page.goto(`${origin}/projects`, { waitUntil: 'domcontentloaded' });
+    await mgr2Page.locator('[data-topics-plus]').waitFor({ state: 'visible', timeout: 15_000 });
+    fullDocumentNavInFlight = false;
     const rbGet = await pageFetch(ownerPage, `/api/sessions/${rollbackSid}`);
     assert.equal(rbGet.status, 200, `rc34 GET /api/sessions/${rollbackSid} returned ${rbGet.status}`);
     const rbTopicList = (await pageFetch(ownerPage, '/api/topic-list')).text;
@@ -495,8 +533,6 @@ async function run() {
     }, 15_000, 'rc34 message persisted in rollback chat');
 
     // Verify second manager also loads rc34 /api/topic-list cleanly
-    await mgr2Page.goto(`${origin}/projects`, { waitUntil: 'domcontentloaded' });
-    await mgr2Page.locator('[data-topics-plus]').waitFor({ state: 'visible', timeout: 15_000 });
     const mgr2Rc34 = await pageFetch(mgr2Page, '/api/topic-list');
     assert.equal(mgr2Rc34.status, 200);
 
