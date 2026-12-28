@@ -379,36 +379,9 @@ function Folded({ name, label, count, children }: { name: string; label: string;
   );
 }
 
-/** Only on the page to hold: the two forms of 急 side by side, each a button; the list above follows the tap. */
-function FormChooser({ form }: { form: HurryForm }) {
-  const forms: HurryForm[] = ['word', 'chip'];
-  return (
-    <div data-form-chooser="" role="radiogroup" aria-label={WORDS.twoForms} className="flex items-center gap-2 px-1 pt-1 text-scope-meta text-muted">
-      <StagedLabel />
-      <span className="min-w-0 truncate">{WORDS.twoForms}</span>
-      {forms.map((each) => (
-        <button
-          key={each}
-          type="button"
-          role="radio"
-          aria-checked={form === each}
-          data-form-choice={each}
-          onClick={() => todoStore.setForm(each)}
-          className={clsx(
-            'press grid h-8 w-12 shrink-0 place-items-center rounded-lg border transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-            form === each ? 'border-mint/50 bg-mint-soft' : 'border-edge bg-surface hover:bg-wash',
-          )}
-        >
-          <HurryWord hurry="urgent" form={each} />
-        </button>
-      ))}
-    </div>
-  );
-}
-
 export function TodoTab({ finePointer }: { finePointer: boolean }) {
   const navigate = useNavigate();
-  const { todos, crossed: everyCrossed, form, chooser } = useTodos();
+  const { todos, crossed: everyCrossed, form } = useTodos();
   // An answered proposal to end a topic was no thing to do: it is not among what was crossed out.
   const crossed = useMemo(() => everyCrossed.filter((each) => each.kind !== 'ending'), [everyCrossed]);
   const rows = useMemo(() => waiting(todos), [todos]);
@@ -447,7 +420,6 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
           ))}
         </Folded>
       ) : null}
-      {chooser && rows.some((each) => each.hurry === 'urgent') ? <FormChooser form={form} /> : null}
     </div>
   );
 }

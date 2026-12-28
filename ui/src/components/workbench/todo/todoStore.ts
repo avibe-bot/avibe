@@ -53,8 +53,6 @@ export interface TodoState {
   form: HurryForm;
   /** His answer to a proposal to end a topic, by the message that carries the card. */
   endings: Record<string, 'end' | 'stay'>;
-  /** The page to hold offers the two forms of 急 at the foot of the list, under the 演示 label. */
-  chooser?: boolean;
 }
 
 let state: TodoState = { todos: [], crossed: [], kept: [], form: 'word', endings: {} };
@@ -193,7 +191,6 @@ export const WORDS = {
   unkeep: '取消收藏',
   kept: '收藏',
   hurryTitle: '着急程度',
-  twoForms: '「急」的两种样子',
   staged: '演示',
   more: '更多',
   mainChat: '主对话',

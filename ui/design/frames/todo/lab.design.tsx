@@ -24,12 +24,17 @@ import { chatFixtures, idleTurn, message } from '../chat/fixtures';
 import { settingsConfig } from '../settings/fixtures';
 import { workbenchFixtures } from '../workbench/fixtures';
 
-// A page to hold shows today's times, as his own does: there the real clock runs again, from the first line on.
+// A page to hold shows today's times, as his own does: there the real clock runs. The shell fixes the clock
+// once; in the built page this file is read BEFORE that, on the canvas after it. So the clock is set right here
+// and again when the page is first drawn: whichever came first, the fixed one does not stay.
 const HOLDING = typeof window !== 'undefined' && (new URLSearchParams(window.location.search).get('frame') ?? '').startsWith('todo/lab/try');
-if (HOLDING) {
-  const real = Object.getPrototypeOf(Date) as DateConstructor;
-  if (typeof real?.now === 'function') globalThis.Date = real;
+function realClock() {
+  if (!HOLDING) return;
+  // The fixed clock is a class on top of the real one.
+  const below = Object.getPrototypeOf(Date) as DateConstructor;
+  if (typeof below?.now === 'function') globalThis.Date = below;
 }
+realClock();
 
 // ----- What the lab is told -----
 
@@ -41,6 +46,8 @@ interface Said {
   at: number | string;
   /** The buttons a partner's message ends with. */
   replies?: string[];
+  /** The one of them he pressed. */
+  chosen?: string;
   /** The card with which a partner proposes to end the topic. */
   end?: boolean;
 }
@@ -128,10 +135,6 @@ const STAND_IN: LabData = {
         { id: 'm_end_demo_2', by: 'agent', at: 329, text: '', end: true },
       ],
     },
-    {
-      id: 'toplab0000008', partner: 'release', title: '演示话题：发布脚本',
-      messages: [{ id: 'm_demo_3', by: 'agent', at: 18, text: '推送这一步要用 GitHub 令牌，等你批准一次。' }],
-    },
   ],
   todos: [
     { id: 't_a', what: '回一句：今天发不发', chat: 'ses_main', message: 'm_main_1', at: 62, hurry: 'urgent' },
@@ -143,7 +146,6 @@ const STAND_IN: LabData = {
     { id: 't_end', kind: 'ending', what: '结束这个话题？', chat: 'toplab0000005', message: 'm_pr_end', at: 95, hurry: 'later' },
     { id: 't_end_1', kind: 'ending', what: '结束这个话题？', chat: 'toplab0000006', message: 'm_end_demo_1', at: 238, hurry: 'later', staged: true },
     { id: 't_end_2', kind: 'ending', what: '结束这个话题？', chat: 'toplab0000007', message: 'm_end_demo_2', at: 329, hurry: 'later', staged: true },
-    { id: 't_ok', kind: 'approval', what: '批准一次：用 GitHub 令牌推代码', chat: 'toplab0000008', message: 'm_demo_3', at: 18, staged: true },
   ],
   crossed: [
     { id: 't_x', what: '下单一台 8 核的机器', chat: 'ses_main', message: 'm_main_1', at: 150, crossedBy: 'partner', crossedAt: 30, why: '已经有一台空着的，先不用买' },
@@ -185,7 +187,11 @@ const rowOf = (chat: Chat, said: Said): WorkbenchMessage => {
     delivered_at: when,
     read_at: when,
     ...(said.by === 'agent' ? { metadata: { author_backend: 'vibey' } } : {}),
-    content: { ...(said.replies ? { quick_replies: said.replies } : {}), ...(said.end ? { end_topic: true } : {}) },
+    content: {
+      ...(said.replies ? { quick_replies: said.replies } : {}),
+      ...(said.chosen ? { quick_reply_chosen: said.chosen } : {}),
+      ...(said.end ? { end_topic: true } : {}),
+    },
   });
 };
 
@@ -324,6 +330,7 @@ let begun = false;
 function begin(data: LabData, opening: { form: HurryForm; empty?: boolean; endings?: number; approval?: boolean }) {
   if (begun) return;
   begun = true;
+  realClock();
   const bots = new Map(data.cast.map((each) => [each.handle, each]));
   for (const chat of data.chats) {
     rows.set(chatId(chat), chat.messages.map((said) => rowOf(chat, said)));
@@ -360,7 +367,6 @@ function begin(data: LabData, opening: { form: HurryForm; empty?: boolean; endin
     kept: [],
     form: opening.form,
     endings: {},
-    chooser: HOLDING,
   });
 }
 
@@ -415,9 +421,8 @@ const designFrames = frames([
   lab('try', '待办 · 拿在手里（手机）', PHONE),
   lab('try-desk', '待办 · 拿在手里（桌面）', DESK),
   lab('list', '收件箱第三栏 · 待办', PHONE),
-  lab('list-chip', '收件箱第三栏 · 急写成小标签', PHONE, {}, { form: 'chip' }),
   lab('list-empty', '待办 · 都办完了', PHONE, {}, { empty: true }),
-  lab('list-one-ending', '待办 · 只有一个话题可以结束：它就是最后一行', PHONE, {}, { endings: 1, approval: false }),
+  lab('list-one-ending', '待办 · 只有一个话题可以结束：它就是最后一行', PHONE, {}, { endings: 1 }),
   lab('crossed', '待办 · 今天划掉的，展开', PHONE, { click: ['[data-folded="crossed"] button'] }),
   lab('sheet', '待办 · 长按一行：着急程度', PHONE, { click: [{ rightClick: FIRST }] }),
   lab('chat', '点一行：回到那句话', PHONE, { click: ['[data-todo] >> nth=1'], wait: 600 }),

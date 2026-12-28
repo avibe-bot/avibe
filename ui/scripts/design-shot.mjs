@@ -15,7 +15,8 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { createServer as createHttpServer } from 'node:http';
+import { dirname, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { createServer } from 'vite';
@@ -193,7 +194,28 @@ async function shoot(frame, t) {
 
 // SCRATCH (the 待办 lab), never merged: a finger on the page to hold. Mouse input is delivered as touch, so a
 // swipe and a long press are the phone's own.
-async function todoWalk() {
+/** The built page from its folder, as the Show Page serves it. */
+async function serveBuilt(dir) {
+  const root = resolve(dir);
+  const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.woff2': 'font/woff2', '.wasm': 'application/wasm' };
+  const built = createHttpServer(async (request, response) => {
+    const file = resolve(root, `.${decodeURIComponent(new URL(request.url ?? '/', 'http://built').pathname)}`);
+    if (!file.startsWith(root)) {
+      response.writeHead(403).end();
+      return;
+    }
+    try {
+      const body = await readFile(file);
+      response.writeHead(200, { 'content-type': types[extname(file)] ?? 'application/octet-stream' }).end(body);
+    } catch {
+      response.writeHead(404).end();
+    }
+  });
+  await new Promise((done) => built.listen(0, '127.0.0.1', done));
+  return { base: `http://127.0.0.1:${built.address().port}/`, close: () => built.close() };
+}
+
+async function todoWalk(base) {
   const dir = join(out, '_walk');
   await mkdir(dir, { recursive: true });
   const seen = {};
@@ -235,6 +257,7 @@ async function todoWalk() {
   const snap = (name) => page.screenshot({ path: join(dir, `${name}.${walkTheme}.png`) });
   const list = () => page.evaluate(() => [...document.querySelectorAll('[data-todo-tab] [data-todo]')].map((row) => ({
     what: row.querySelector('a')?.textContent ?? '',
+    time: row.querySelector('[data-todo-time]')?.textContent ?? '',
     hurry: row.querySelector('[data-hurry]')?.textContent ?? '',
     kind: row.getAttribute('data-todo-kind'),
     staged: Boolean(row.querySelector('[data-staged]')),
@@ -268,6 +291,9 @@ async function todoWalk() {
   await step('list', async () => {
     await open();
     seen.pointer = await page.evaluate(() => ({ fine: matchMedia('(hover: hover) and (pointer: fine)').matches, touchPoints: navigator.maxTouchPoints }));
+    // The page's clock against one nobody replaces: within a few seconds, or it stands still.
+    seen.clock = await page.evaluate(() => ({ now: new Date().toISOString(), runs: Math.abs(Date.now() - (performance.timeOrigin + performance.now())) < 5_000 }));
+    seen.underList = await page.evaluate(() => [...document.querySelectorAll('[data-todo-tab] > *')].map((each) => each.getAttribute('data-folded') ?? each.tagName.toLowerCase()));
     seen.tabs = await page.evaluate(() => [...document.querySelectorAll('[data-inbox-filter]')].map((tab) => tab.textContent));
     seen.list = await list();
     await snap('1-list');
@@ -428,31 +454,14 @@ async function todoWalk() {
     seen.crossedAfterEnd = await page.evaluate(() => [...document.querySelectorAll('[data-crossed]')].map((row) => row.textContent));
     await snap('6-crossed-after-end');
   });
-  await step('an approval that waits', async () => {
-    await open();
-    await click('[data-todo-kind="approval"] >> nth=0');
-    await page.waitForTimeout(1500);
-    seen.approval = await page.evaluate(() => ({ bubbles: document.querySelectorAll('[data-message-bubble]').length, text: document.querySelector('main')?.textContent?.slice(0, 200) ?? null }));
-    await snap('8-approval-chat');
-  });
   await step('variants', async () => {
-    await open('&form=b');
-    await snap('1-list-chip');
-    await open('&endings=1&approval=0');
+    await open('&endings=1');
     seen.oneEnding = await list();
     await snap('6-list-one-ending');
     await open('&empty=1');
     await snap('1-list-empty');
   });
-  await step('the two forms, and a list handed in by the address', async () => {
-    await open();
-    seen.chooser = await page.evaluate(() => [...document.querySelectorAll('[data-form-choice]')].map((each) => `${each.getAttribute('data-form-choice')}${each.getAttribute('aria-checked') === 'true' ? ' ✓' : ''}`));
-    await page.locator('[data-form-chooser]').scrollIntoViewIfNeeded({ timeout: 5_000 });
-    await snap('1-chooser');
-    await click('[data-form-choice="chip"]');
-    await page.waitForTimeout(300);
-    seen.afterChooser = await page.evaluate(() => document.querySelector('[data-todo] [data-hurry="urgent"]')?.className ?? null);
-    await snap('1-chooser-chip');
+  await step('a list handed in by the address', async () => {
     // The private page hands its list in by the fragment; here a made-up one of the same shape goes the same
     // way: two partners with names of their own, their main chats, his own messages, a card, a thing a partner
     // crossed out in its main chat.
@@ -587,10 +596,13 @@ try {
   if (lang === 'zh' && prefixes.length > 0 && prefixes.every((each) => each.startsWith('todo/lab'))) {
     const built = spawnSync(process.execPath, [join(uiRoot, 'scripts', 'design-build-todo.scratch.mjs'), join(out, '_todo')], { cwd: uiRoot, stdio: 'inherit', timeout: 300_000 });
     if (built.status !== 0) failed = true;
+    // Over the built page, not the canvas's: what is read first differs between the two, and he gets the built one.
+    const page = await serveBuilt(join(out, '_todo'));
     await Promise.race([
-      todoWalk().catch((error) => console.error(`todo walk: ${String(error)}`)),
-      new Promise((resolve) => setTimeout(resolve, 420_000)),
+      todoWalk(page.base).catch((error) => console.error(`todo walk: ${String(error)}`)),
+      new Promise((done) => setTimeout(done, 420_000)),
     ]);
+    page.close();
   }
 } catch (error) {
   failed = true;
