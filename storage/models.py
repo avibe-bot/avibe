@@ -437,7 +437,7 @@ mail_letters = Table(
     Index("ix_mail_letters_thread", "thread_id"),
     Index("ix_mail_letters_reads", "read_by_session", "read_at"),
     Index("ix_mail_letters_date", "date", "id"),
-    Index("ix_mail_letters_peer", "peer_instance_id", "date", "id"),
+    Index("ix_mail_letters_peer", "peer_instance_id", "date", "id", "to_bot", "from_bot"),
 )
 
 mail_pins = Table(

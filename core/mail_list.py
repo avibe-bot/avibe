@@ -57,18 +57,24 @@ def _sources(scope, box, whose, bot, strangers):
         yield False, query.where(c.to_bot == bot) if bot else query
 
 
-def _correspondents(conn, scope, before):
-    """Everybody with a card who had a letter by then, whose last one is newest first. One look into the index for each."""
-    people = conn.scalars(select(work.c.slot).filter_by(**scope, kind=mail_people.KIND))
-    ids = {*map(mail_people.person, people), *conn.scalars(select(friends.c.instance_id).where(
+def _with(at, bot):
+    """Only with this partner. The index holds both sides, so what others wrote to each other costs next to nothing."""
+    return [(at.to_bot == bot) | (at.from_bot == bot)] if bot else []
+
+
+def _correspondents(conn, scope, bot, before):
+    """Everybody with a card who had a letter by then, whose last one is newest first. One question for all of them."""
+    people, shut = (set(map(mail_people.person, conn.scalars(select(work.c.slot).filter_by(**scope, kind=kind)))) for kind in (mail_people.KIND, "blocked"))
+    ids = {*people - shut, *conn.scalars(select(friends.c.instance_id).where(
         *_of(friends, scope), friends.c.blocked_at.is_(None), _live(friends.c)))}
     who, c = func.json_each(json.dumps(sorted(ids))).table_valued("value").c.value, letters.c
-    last = select(func.max(c.date)).where(c.peer_instance_id == who, *([c.date <= before[0]] if before else [])).scalar_subquery()
+    last = select(c.date).where(c.peer_instance_id == who, *([c.date <= before[0]] if before else []), *_with(c, bot)).order_by(
+        c.date.desc(), c.id.desc()).limit(1).scalar_subquery()
     rows = conn.execute(select(who, last.label("last"))).all()
     return sorted((row for row in rows if row.last), key=lambda row: row.last, reverse=True)
 
 
-def _found(conn, scope, sources, who, before):
+def _found(conn, scope, sources, who, bot, before):
     """The newest of a page, and one more. Nothing is read of what other correspondents, an earlier pairing or a removed
     friend have left behind: this is asked every few seconds while the page is open, and letters are kept for good."""
     each, c, found = letters.alias("each"), letters.c, []
@@ -82,10 +88,10 @@ def _found(conn, scope, sources, who, before):
     for query in (query for carded, query in sources if not carded):
         take(query, c)
     if carded := [query.where(c.id == each.c.id).exists() for under, query in sources if under]:
-        for peer, last in [(who, None)] if who else _correspondents(conn, scope, before):
+        for peer, last in [(who, None)] if who else _correspondents(conn, scope, bot, before):
             if last and len(found) > PAGE and found[-1][0] > last:
                 break  # The page is full, and nobody after this one has anything as new.
-            take(select(each.c.date, each.c.id).where(each.c.peer_instance_id == peer, or_(*carded)), each.c)
+            take(select(each.c.date, each.c.id).where(each.c.peer_instance_id == peer, *_with(each.c, bot), or_(*carded)), each.c)
     return found
 
 
@@ -106,7 +112,7 @@ def page(conn, book, names, *, box="all", card=None, bot=None, before=None, like
     writer = _like(conn, scope, box, like, strangers) if like else None
     whose = _whose(conn, scope, card) if card else ("writer", writer.peer_instance_id) if writer else None
     who = whose and (mail_people.person(whose[1]) if whose[0] == mail_people.KIND else whose[1])
-    found = _found(conn, scope, list(_sources(scope, box, whose, bot, strangers)), who, tuple(before.split("|", 1)) if before else None)
+    found = _found(conn, scope, list(_sources(scope, box, whose, bot, strangers)), who, bot, tuple(before.split("|", 1)) if before else None)
     shown = [uid for _, uid in found[:PAGE]]
     # Whole letters are read for one page only. The names stand beside them as in the two boxes.
     query = select(c.id, c.date, c.route, c.from_addr, c.to_addr, c.from_bot, c.to_bot, c.subject, func.substr(c.body, 1, 600).label("body"),

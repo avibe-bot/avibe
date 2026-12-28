@@ -266,8 +266,8 @@ def test_a_page_reads_its_own_letters_only(homes):  # noqa: F811
     # One correspondent at a time, by date: what an earlier pairing or a removed friend left behind is not even looked at.
     walked = [plan for sql, plan in plans if " AS each" in sql.replace('"', "")]
     assert len(walked) == 5 and all(plan[0].startswith("SEARCH each USING COVERING INDEX ix_mail_letters_peer (peer_instance_id=?") for plan in walked), walked
-    lasts = [step for sql, plan in plans if "max(" in sql for step in plan if "mail_letters" in step]
-    assert len(lasts) == 3 and all("ix_mail_letters_peer (peer_instance_id=?" in step for step in lasts), lasts
+    lasts = [step for sql, plan in plans if "json_each" in sql for step in plan if "mail_letters" in step]
+    assert len(lasts) == 3 and all(step.startswith("SEARCH mail_letters USING COVERING INDEX ix_mail_letters_peer (peer_instance_id=?") for step in lasts), lasts
     wrong = [(sql, step) for sql, plan in plans for step in plan
              if step.startswith(("SCAN mail_letters", "SCAN each")) or plan in walked and "TEMP B-TREE" in step]
     assert not wrong, wrong
@@ -304,6 +304,11 @@ def test_many_correspondents_make_one_order_and_a_page_asks_few_of_them(homes, m
     monkeypatch.setattr(mail_list, "PAGE", 4)
     event.listen(engine, "before_cursor_execute", lambda conn, cursor, sql, *rest: asked.append(sql) if " AS each" in sql.replace('"', "") else None)
     assert len(_api(homes, "Two", "letters")["letters"]) == 4 and 2 <= len(asked) <= 5
+    # A partner who has little: those who only ever wrote with another one are not asked, however many they are.
+    asked.clear()
+    with engine.begin() as conn:
+        conn.execute(models.mail_letters.update().where(c.id.in_((want[0], want[-1]))).values(to_bot="carol"))
+    assert [row["id"] for row in _all(homes, bot="carol")] == [want[-1], want[0]] and len(asked) == 2
 
 
 def test_only_the_direct_owner_in_his_own_browser(management_http, monkeypatch):  # noqa: F811
