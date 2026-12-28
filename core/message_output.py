@@ -13,7 +13,7 @@ from typing import Any, Mapping
 
 from core.run_settlement import SETTLED_BY_BACKEND_REFRESH, SETTLED_BY_STOPPED
 
-# Default inline final-reply budget, also used by Harness read receipts.
+# Default inline final-reply budget.
 DEFAULT_RESULT_MAX_CHARS = 30_000
 
 # Every trigger kind whose dispatch created an ``agent_runs`` row. Scheduled

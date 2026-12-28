@@ -644,6 +644,7 @@ def _search_columns(rows):
         rows.c.created_at,
         agent_sessions.c.title,
         agent_sessions.c.status,
+        case((agent_sessions.c.visibility == "topic", agent_sessions.c.metadata_json)).label("topic_metadata"),
         scopes.c.native_id.label("project_id"),
         scopes.c.display_name.label("project_name"),
     ).select_from(
@@ -946,18 +947,39 @@ def search_messages(
     # Keep the indexed lookup page-wide, even if every hit belongs to a different room.
     hits = [dict(row) for row in rows]
     room_numbers.attach(conn, hits)
+    topic_meta = {
+        row["session_id"]: _parse_json_dict(row["topic_metadata"])
+        for row in hits
+        if row.get("topic_metadata")
+    }
+    partner_by_session: dict[str, str] = {}
+    if topic_meta:
+        from storage.workbench_sessions_service import partner_handles
+
+        agent_ids = {
+            agent
+            for meta in topic_meta.values()
+            if isinstance(agent := meta.get("partner_agent_id"), str) and agent
+        }
+        handles = partner_handles(conn, agent_ids) if agent_ids else {}
+        for sid, meta in topic_meta.items():
+            handle = handles.get(meta.get("partner_agent_id")) or meta.get("partner")
+            if isinstance(handle, str) and handle.strip():
+                partner_by_session[sid] = handle.strip()
     grouped: dict[str, dict[str, Any]] = {}
     total = 0
     for row in hits:
         session_id = row["session_id"]
         bucket = grouped.get(session_id)
         if bucket is None:
+            partner = partner_by_session.get(session_id)
             bucket = {
                 "session_id": session_id,
                 "title": row["title"],
                 "project_id": row["project_id"],
                 "project_name": row["project_name"],
                 "archived": row["status"] == "archived",
+                **({"partner": partner} if partner else {}),
                 "matches": [],
             }
             grouped[session_id] = bucket
@@ -2206,27 +2228,14 @@ def unread_counts(
     ``unread_counts_by_session`` and its category/global totals.
     """
 
-    allowed_scope_ids = list(dict.fromkeys(scope_ids)) if scope_ids is not None else None
-    if allowed_scope_ids == []:
-        return {}
+    return unread_summary(conn, platform=platform, scope_ids=scope_ids, hidden_session_ids=hidden_session_ids, scope_only=True)[0]
 
-    query = (
-        select(messages.c.scope_id, func.count())
-        .where(messages.c.scope_id.is_not(None), _unread_platform_filter(platform))
-        .group_by(*_unread_scope_group_cols(platform))
-        .having(_session_not_excluded())
-    )
-    if allowed_scope_ids is not None:
-        query = query.where(messages.c.scope_id.in_(allowed_scope_ids))
-    hidden = _hidden_ids(hidden_session_ids)
-    if hidden:
-        query = query.where(or_(messages.c.session_id.is_(None), messages.c.session_id.not_in(hidden)))
-    # Workspace notices and private topic answers have no scope, so neither branch contributes here.
-    counts: dict[str, int] = {}
-    for predicate in _unread_catalog_predicates():
-        for scope, count in conn.execute(query.where(predicate)).all():
-            counts[scope] = counts.get(scope, 0) + int(count)
-    return counts
+
+def _marks(*columns, topics, hidden):
+    c = agent_sessions.c
+    # Do not let the visibility index turn sparse reminders into a walk of every foreground chat.
+    return select(*columns).where(c.marked_unread_at.is_not(None), c.status != "archived", c.id.not_in(hidden),
+                                  literal_column('+agent_sessions.visibility').in_(_visibilities(topics)))
 
 
 def unread_counts_by_session(
@@ -2239,12 +2248,14 @@ def unread_counts_by_session(
     hidden_session_ids: Optional[Iterable[str]] = None,
     only_session: str | None = None,
     session_ids: Iterable[str] | None = None,
+    include_marks: bool = False,
+    marked_unread: list[str] | None = None,
 ) -> dict[str, int]:
     """Return ``{session_id: count}`` for unread agent communication.
 
     ``hidden_session_ids`` are Sessions this reader may not see (another member's
     Bots, a removed Bot's Session). Null-session rows cannot be attributed to a
-    Session and are skipped. The predicate matches each Inbox card's count.
+    Session and are skipped. Only people count reminders; a partner sees real unread messages.
     """
 
     readable_sessions = _readable_session_filter(conn, scope_ids, include_visible_bots, topics)
@@ -2256,7 +2267,8 @@ def unread_counts_by_session(
     if only_session:
         query = query.where(messages.c.session_id == only_session)
     if session_ids is not None:
-        query = query.where(messages.c.session_id.in_(list(session_ids)))
+        session_ids = list(session_ids)
+        query = query.where(messages.c.session_id.in_(session_ids))
     if readable_sessions is not None:
         query = query.where(
             messages.c.session_id.in_(
@@ -2277,9 +2289,20 @@ def unread_counts_by_session(
         query = query.where(messages.c.session_id.not_in(hidden))
     # The branches are disjoint: one statement, and each arm still seeks its own index.
     arms = [query.where(predicate) for predicate in unread_message_predicates(only_session)]
+    if include_marks and platform in (None, "avibe"):
+        sid = agent_sessions.c.id
+        marks = _marks(sid, literal(0), topics=topics, hidden=hidden)
+        if readable_sessions is not None:
+            marks = marks.where(readable_sessions)
+        if session_ids is not None:
+            marks = marks.where(sid.in_(session_ids))
+        arms.append(marks.where(sid == only_session) if only_session else marks)
     counts: dict[str, int] = {}
     for session_id, count in conn.execute(union_all(*arms)).all():
-        counts[session_id] = counts.get(session_id, 0) + int(count)
+        # Only the final arm returns zero: a floor, not an extra message.
+        if not count and marked_unread is not None:
+            marked_unread.append(session_id)
+        counts[session_id] = max(1, counts.get(session_id, 0) + int(count))
     return counts
 
 
@@ -2310,6 +2333,8 @@ _READABLE_SESSION_CHUNK_SIZE = 500
 def unread_summary(
     conn: Connection,
     *,
+    marked_unread: list[str] | None = None,
+    scope_only: bool = False,
     topics=False,
     platform: Optional[str] = None,
     scope_ids: Optional[Iterable[str]] = None,
@@ -2348,6 +2373,8 @@ def unread_summary(
         else ()
     )
     catalog_group_cols = _unread_scope_group_cols(platform)
+    if scope_only:
+        hidden_filters += (messages.c.scope_id.is_not(None),)
 
     arms = [
         select(
@@ -2361,7 +2388,7 @@ def unread_summary(
         .having(_session_not_excluded(topics))
         for predicate in _unread_catalog_predicates()
     ]
-    workspace_predicate = _workspace_notice_unread_predicate()
+    workspace_predicate = None if scope_only else _workspace_notice_unread_predicate()
     special = [_bot_ending_predicate()] if workspace_predicate is not None else []
     for predicate in special:
         arms.append(
@@ -2383,6 +2410,9 @@ def unread_summary(
             .group_by(messages.c.platform, messages.c.session_id)
             .having(_session_not_excluded(topics))
         )
+    if platform in (None, "avibe"):
+        arms.append(_marks(literal(1), agent_sessions.c.scope_id, agent_sessions.c.id, literal(0),
+                           topics=topics, hidden=hidden))
     if not arms:
         return {}, {}
 
@@ -2390,7 +2420,11 @@ def unread_summary(
     by_scope: dict[str, int] = {}
     raw_by_session: dict[str, int] = {}
     for is_catalog, scope_id, session_id, count in conn.execute(stmt).all():
-        cnt = int(count)
+        if not count and marked_unread is not None:
+            marked_unread.append(session_id)
+        if not count and session_id in raw_by_session:
+            continue
+        cnt = int(count or 1)
         if is_catalog and scope_id is not None and (
             allowed_scope_set is None or scope_id in allowed_scope_set
         ):
@@ -2430,6 +2464,8 @@ def unread_summary(
         for session_id, count in raw_by_session.items()
         if session_id in readable_ids
     }
+    if marked_unread is not None:
+        marked_unread[:] = [sid for sid in marked_unread if sid in by_session]
     return by_scope, by_session
 
 
@@ -2521,7 +2557,7 @@ def unread_counts_by_category(
 
     per_session = unread_counts_by_session(
         conn,
-        platform=platform,
+        platform=platform, include_marks=True,
         scope_ids=scope_ids,
         hidden_session_ids=hidden_session_ids,
     )
@@ -2550,7 +2586,7 @@ def total_unread(
     return sum(
         unread_counts_by_session(
             conn,
-            platform=platform,
+            platform=platform, include_marks=True,
             scope_ids=scope_ids,
             hidden_session_ids=hidden_session_ids,
         ).values()
@@ -2813,7 +2849,8 @@ def list_inbox_sessions(
             if platform is not None:
                 probe = probe.where(messages.c.platform == platform)
             probes.append(probe.correlate(session_id_column.table).scalar_subquery())
-        return sum(probes, literal(0))
+        count = sum(probes, literal(0))
+        return func.max(count, agent_sessions.c.marked_unread_at.is_not(None)) if platform in (None, "avibe") else count
 
     hidden = _hidden_ids(hidden_session_ids)
     if unread_by_session is not None and unread_only and not unread_by_session:
@@ -3043,9 +3080,26 @@ def get_inbox_session(
     payloads."""
     from storage import topic_list_setting
     topics = is_partner_topic(session_id) and topic_list_setting.enabled(conn)
-    rows = list_inbox_sessions(conn, platform=platform, topics=topics, only_session=session_id, limit=1,
-                               authorization_context=authorization_context, include_sentence=include_sentence)["sessions"]
+    options = dict(platform=platform, topics=topics, only_session=session_id, limit=1,
+                   authorization_context=authorization_context, include_sentence=include_sentence)
+    try:
+        rows = list_inbox_sessions(conn, **options)["sessions"]
+    except DatabaseError as exc:
+        # A delivery on a pre-cut registry must still commit. Such registries have no reminders.
+        if str(exc.orig) != "no such column: agent_sessions.marked_unread_at":
+            raise
+        real = unread_counts_by_session(conn, platform=platform, topics=topics, only_session=session_id)
+        rows = list_inbox_sessions(conn, **options, unread_by_session=real)["sessions"]
     return rows[0] if rows else None
+
+
+def mark_session_unread(conn: Connection, session_id: str, *, topics: bool) -> int:
+    """After checking the real count under the same write lock, admit only an Inbox card."""
+    c = agent_sessions.c
+    return conn.execute(update(agent_sessions).where(
+        c.id == session_id, c.marked_unread_at.is_(None), c.status != "archived",
+        c.visibility.in_(_visibilities(topics)), _latest_message_value(c.id, "avibe").is_not(None),
+    ).values(marked_unread_at=_utc_now_iso())).rowcount
 
 
 def _mark_session_read_filters(
@@ -3102,7 +3156,7 @@ def has_unread_for_mark_read(
     row = conn.execute(
         select(literal(1)).select_from(messages).where(*filters).limit(1)
     ).first()
-    return row is not None
+    return row is not None or conn.scalar(select(agent_sessions.c.marked_unread_at).where(agent_sessions.c.id == session_id)) is not None
 
 
 _MARK_READ_BATCH_SIZE = 500
@@ -3145,6 +3199,9 @@ def mark_session_read(
         total += updated
         if len(ids) < _MARK_READ_BATCH_SIZE or updated == 0:
             break
+    if conn.scalar(select(agent_sessions.c.marked_unread_at).where(agent_sessions.c.id == session_id)) is not None:
+        conn.execute(update(agent_sessions).where(agent_sessions.c.id == session_id).values(marked_unread_at=None))
+        return max(1, total)
     return total
 
 

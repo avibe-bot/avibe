@@ -47,6 +47,8 @@ export interface UseArchivedSessionRestoreOptions {
   canChat: boolean;
   locationState: unknown;
   onRestored: (restored: WorkbenchSession) => void;
+  /** Optional error callback for surfaces that do not mount ArchivedChatBar (e.g. an ended topic's ⋯ menu). */
+  onError?: (message: string) => void;
 }
 
 /**
@@ -64,6 +66,7 @@ export function useArchivedSessionRestore({
   canChat,
   locationState,
   onRestored,
+  onError,
 }: UseArchivedSessionRestoreOptions) {
   const { t } = useTranslation();
   const api = useApi();
@@ -72,11 +75,13 @@ export function useArchivedSessionRestore({
   const cooldownTimerRef = useRef<number | null>(null);
   const sessionIdRef = useRef(sessionId);
   const onRestoredRef = useRef(onRestored);
+  const onErrorRef = useRef(onError);
 
   useEffect(() => {
     sessionIdRef.current = sessionId;
     onRestoredRef.current = onRestored;
-  }, [sessionId, onRestored]);
+    onErrorRef.current = onError;
+  }, [sessionId, onRestored, onError]);
 
   const clearCooldown = useCallback(() => {
     if (cooldownTimerRef.current !== null) {
@@ -110,11 +115,12 @@ export function useArchivedSessionRestore({
   );
 
   const hint = readArchivedRouteHint(locationState, sessionId);
+  const liveRestorable = Boolean(session && session.id === sessionId && session.restorable === true);
   const active = state && state.sessionId === sessionId ? state : null;
   const projectArchived =
     active && active.projectArchived !== null
       ? active.projectArchived
-      : hint?.code === 'project_archived';
+      : session?.project_archived === true || (!liveRestorable && hint?.code === 'project_archived');
   const archiveUnfinished =
     active?.archiveUnfinished === true ||
     (hint?.code === 'archive_unfinished' && active?.unfinishedCleared !== true);
@@ -211,6 +217,7 @@ export function useArchivedSessionRestore({
           error: null,
         });
         scheduleUnfinishedCooldown(sid);
+        onErrorRef.current?.(t('chat.archived.archiveUnfinished'));
       } else if (code === 'project_archived') {
         setState({
           sessionId: sid,
@@ -222,6 +229,10 @@ export function useArchivedSessionRestore({
           notFound: false,
           error: null,
         });
+        const name = hint?.projectName?.trim() || null;
+        onErrorRef.current?.(
+          name ? t('chat.archived.projectArchived', { name }) : t('chat.archived.projectArchivedUnnamed'),
+        );
       } else if (code === 'forbidden' || code === 'not_chat' || code === 'reserved_session') {
         setState({
           sessionId: sid,
@@ -233,6 +244,7 @@ export function useArchivedSessionRestore({
           notFound: false,
           error: null,
         });
+        onErrorRef.current?.(t('chat.archived.cannotRestore'));
       } else if (code === 'not_found' || status === 404) {
         setState({
           sessionId: sid,
@@ -244,7 +256,9 @@ export function useArchivedSessionRestore({
           notFound: true,
           error: null,
         });
+        onErrorRef.current?.(t('chat.archived.notFound'));
       } else {
+        const message = t('chat.archived.restoreFailed');
         setState({
           sessionId: sid,
           busy: false,
@@ -253,13 +267,14 @@ export function useArchivedSessionRestore({
           projectArchived: false,
           refused: false,
           notFound: false,
-          error: t('chat.archived.restoreFailed'),
+          error: message,
         });
+        onErrorRef.current?.(message);
       }
     } finally {
       if (inFlightRef.current === sid) inFlightRef.current = null;
     }
-  }, [api, clearCooldown, scheduleUnfinishedCooldown, t]);
+  }, [api, clearCooldown, hint?.projectName, scheduleUnfinishedCooldown, t]);
 
   return {
     canRestore: isArchived && isSessionRestorableShape(session) && canChat && !hintBlocked && !refused && !notFound,

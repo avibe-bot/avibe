@@ -31,6 +31,7 @@ from core.caller_context import (
     AVIBE_CALLER_REMOTE_ENV,
     AVIBE_CALLER_USER_ID_ENV,
     AVIBE_SESSION_ID_ENV,
+    AVIBE_SPEECH_CALL_ENV,
     caller_env_for_platform_payload,
     validated_caller_env_snapshot,
 )
@@ -43,6 +44,7 @@ from core.managed_skills import (
     managed_skill_project_base,
 )
 from core.processing_indicator import STOPPED_REACTION_EMOJI
+from core.speech_route import TURN as SPEAKS_IN_ITS_TURN
 from core.native_dispatch_phase import (
     mark_backend_dispatch_attempted,
     prewrite_user_stop_requested,
@@ -72,6 +74,7 @@ from core.system_prompt_injection import (
     build_system_prompt_injection,
     native_prompt_folder,
     get_enabled_agents_for_prompt,
+    topics_have_names,
 )
 from modules.agents.base import AgentRequest, BaseAgent, message_with_files
 from modules.agents.runtime_generations import RuntimeBinding, RuntimeUnitStopping
@@ -2155,6 +2158,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 context=request.context,
                 fallback_platform=platform,
                 enabled_agents=get_enabled_agents_for_prompt(self.controller),
+                names_topics=topics_have_names(),
                 **await native_prompt_folder(request.working_path if binding_bound else None, project_base),
                 skill_catalog_sink=skill_catalog_sink,
                 model=model_str,
@@ -3537,6 +3541,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     processing_snapshot.get(_CALLER_CONTEXT_ENV_SNAPSHOT_KEY)
                 )
                 restored_context = restored_context_from_poll_info(poll_info)
+                if (restored_context.platform_specific or {}).get("speaks_by_send"):
+                    restored_caller_env[AVIBE_SPEECH_CALL_ENV] = SPEAKS_IN_ITS_TURN
                 if (
                     poll_platform == "avibe"
                     and str(restored_context.user_id or "").startswith("remote:")

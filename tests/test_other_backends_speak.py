@@ -1,0 +1,339 @@
+"""Claude Code, Codex, OpenCode and Antigravity on the road of Vibey: who speaks is decided by facts, and where a program
+has no step of ours, a word belongs to the Turn its Session has running."""
+import re
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+
+from core.control_requests import new_request
+from core.handlers.cli_requests import handle_control_request
+from core.speech import spoken
+from core.speech_route import TURN, send_room
+from storage import message_deliveries as store, projects_service, turn_speech
+from tests.test_partner_topic_talk import accept, end, send, talk  # noqa: F401
+from tests.test_partner_topics import management_http, partner  # noqa: F401
+from tests.test_vibey_agent import published  # noqa: F401
+
+
+@pytest.fixture(params=turn_speech.OTHER_BACKENDS)
+def chat(request, talk, tmp_path, monkeypatch):  # noqa: F811
+    engine, owner, wakes = talk
+    with engine.begin() as conn:
+        project = projects_service.create_project(conn, str(tmp_path), 'Work')
+        turn_speech.set_every_session(conn, True)
+        turn_speech.set_backend(conn, request.param, True)
+    made = owner('POST', '/api/sessions', payload={'agent_backend': request.param, 'project_id': project['id']})
+    assert made.status_code in (200, 201), made.text
+    sid = made.get_json()['id']
+    monkeypatch.setenv('AVIBE_SESSION_ID', sid)
+    monkeypatch.setenv('AVIBE_CALLER_BACKEND', request.param)
+    monkeypatch.setenv('AVIBE_CALLER_PLATFORM', 'avibe')
+    return SimpleNamespace(engine=engine, owner=owner, wakes=wakes, sid=sid, backend=request.param)
+
+
+def begin(chat, text='What is left?', tid='turn_other', taken=True):
+    send(chat.owner, chat.sid, text, key=tid)
+    with chat.engine.begin() as conn:
+        row = store.get_delivery(conn, chat.wakes[-1]['id'])
+        store.claim_start_batch(conn, turn_id=tid, session_id=chat.sid, backend=chat.backend, deliveries=[row], dispatch_text=row['dispatch_text'])
+        if taken:
+            assert accept(conn, tid)
+    return tid
+
+
+def asks(address, key=None, **more):
+    return new_request('message.send', {**dict(message='Two things', address=address, queue=False, no_reply=False, speech_call=TURN,
+                                               operation_key=key or uuid4().hex), **more})
+
+
+async def submit(request):
+    return (await handle_control_request(SimpleNamespace(config=None), request.to_payload()))['payload']
+
+
+def said(chat):
+    return [(row['author'], row['text']) for row in chat.owner('GET', f'/api/sessions/{chat.sid}/messages').get_json()['messages']]
+
+
+@pytest.mark.asyncio
+async def test_a_command_speaks_in_the_turn_its_session_has_running(chat, published):  # noqa: F811
+    refused = dict(ok=False, code='room_no_live_turn', handle=chat.sid)
+    assert await submit(asks(chat.sid)) == refused  # Nothing runs, and the next Turn will speak.
+    tid = begin(chat)
+    first = asks(chat.sid)
+    word = await submit(first)
+    assert word == dict(ok=True, kind='room', address=chat.sid, number=word['number'])
+    assert await submit(first) == word  # Its receipt was lost: the same word, not a second one.
+    assert send_room(None, asks('ses_main')) is None  # To somebody else it is a letter.
+    assert (await submit(asks(chat.sid, queue=True)))['code'] == 'room_when'
+    with chat.engine.connect() as conn:
+        assert [each.destination for each in spoken(conn, tid)] == [chat.sid]
+    assert end(chat.engine, tid)
+    assert said(chat) == [('user', 'What is left?'), ('agent', 'Two things')]
+    assert await submit(first) == word and await submit(asks(chat.sid)) == refused
+
+
+def test_only_with_its_own_key(chat):
+    with chat.engine.begin() as conn:
+        assert turn_speech.speaks(conn, chat.sid)
+        turn_speech.set_backend(conn, chat.backend, False)
+        assert not turn_speech.speaks(conn, chat.sid) and turn_speech.snapshot(conn, chat.sid, 'an-acp-agent') == '{}'
+    tid = begin(chat)
+    with chat.engine.connect() as conn:
+        assert not turn_speech.marked(conn, tid)
+    assert send_room(None, asks(chat.sid)) is None  # As before: a letter to itself.
+
+
+def test_its_shell_and_its_prompt_say_so_only_in_such_a_turn(chat):
+    from core.caller_context import AVIBE_SPEECH_CALL_ENV, caller_env_for_platform_payload
+    from core.system_prompt_injection import build_system_prompt_injection
+
+    for speaks in (True, False):
+        spec = {'agent_session_id': chat.sid, 'vibe_agent_backend': chat.backend, **({'speaks_by_send': True} if speaks else {})}
+        assert caller_env_for_platform_payload(spec).get(AVIBE_SPEECH_CALL_ENV) == (TURN if speaks else None)
+        prompt = build_system_prompt_injection(backend=chat.backend, context=SimpleNamespace(platform='avibe', platform_specific=spec), names_topics=True)
+        assert ('You speak only with `vibe send`' in prompt) is speaks and ('## Silent replies' in prompt) is not speaks
+        assert prompt.count(chat.sid) == build_system_prompt_injection(
+            backend=chat.backend, context=SimpleNamespace(platform='avibe', platform_specific={**spec, 'speaks_by_send': False})).count(chat.sid)
+    assert AVIBE_SPEECH_CALL_ENV not in caller_env_for_platform_payload(
+        {'agent_session_id': chat.sid, 'vibe_agent_backend': 'vibey', 'speaks_by_send': True})
+
+
+def test_that_the_way_has_changed_stands_above_the_first_input(chat):
+    from core.agent_input import SPEAKING_TRANSITION_LINE
+    from storage import messages_service
+    from tests.test_quotes_both_ways import _read
+
+    with chat.engine.begin() as conn:
+        messages_service.append(conn, scope_id=None, session_id=chat.sid, platform='avibe', author='agent', message_type='result', text='The old way', source='agent')
+    for tid, told in (('turn_one', True), ('turn_two', False)):
+        begin(chat, tid, tid, taken=False)
+        lines = _read(chat.engine, chat.wakes[-1:], tid)
+        assert (lines[0] == SPEAKING_TRANSITION_LINE) is told
+        # It reads the words just once, so their number stands above them although nobody has shown them yet.
+        number = int(re.match(rf'\[Topic {chat.sid}/(\d+)\b', lines[int(told)])[1])
+        with chat.engine.begin() as conn:
+            assert accept(conn, tid)
+        assert [row['number'] for row in chat.owner('GET', f'/api/sessions/{chat.sid}/messages').get_json()['messages'] if row['text'] == tid] == [number]
+        assert end(chat.engine, tid)
+
+
+@pytest.mark.asyncio
+async def test_its_final_message_and_what_stands_beside_its_work_are_steps_however_long(chat, tmp_path):
+    from core.message_output import terminal_turn_output
+    from tests.test_vibey_agent import _context, _Harness
+
+    h = _Harness(chat.engine, tmp_path, 'avibe', [], session_id=chat.sid)
+    for tid, speaks in (('turn_one', True), ('turn_two', False)):
+        begin(chat, tid, tid)
+        context = _context('avibe', chat.sid, turn_id=tid, delivery_id=chat.wakes[-1]['id'])
+        context.platform_specific.update(agent_session_target={'id': chat.sid, 'agent_backend': chat.backend}, vibe_agent_backend=chat.backend,
+                                         **({'speaks_by_send': True} if speaks else {}))
+        before = said(chat)
+        # Long enough that the Web would keep a copy of it for everybody to see.
+        beside, final = (f'{what} {tid}. ' + 'It goes on and on. ' * 40 for what in ('Beside', 'Done with'))
+        await h.controller.emit_agent_message(context, 'assistant', beside)
+        await h.controller.emit_agent_message(context, 'result', final, output=terminal_turn_output())
+        kept = [(kind, row['content_text'].strip()) for kind in ('assistant', 'interim', 'result', 'notify') for row in h.rows(kind) if tid in (row['content_text'] or '')]
+        shown = [('interim', beside.strip()), ('result', final.strip())]
+        assert kept == [('assistant', beside.strip()), *([('assistant', final.strip())] if speaks else shown)]
+        assert said(chat)[len(before):] == ([] if speaks else [('agent', text) for _, text in shown])
+        end(chat.engine, tid)
+
+
+@pytest.mark.parametrize('how', ['joins', 'waits'])
+def test_his_words_have_their_number_however_they_come_in(chat, how):
+    """Beside a running Turn, or as the next one after he has cut that one off."""
+    from tests.test_quotes_both_ways import _read
+
+    first = begin(chat, 'Long work', 'turn_first')
+    send(chat.owner, chat.sid, 'And this?', key='second')
+    with chat.engine.begin() as conn:
+        row = store.get_delivery(conn, chat.wakes[-1]['id'])
+        if how == 'joins':
+            assert store.open_steer_attempt(conn, row['id'], expected_version=row['version'], turn_id=first,
+                                            attempt_id='atm_second', expected_native_turn_id='native')
+        else:
+            store.insert_turn(conn, turn_id='turn_second', session_id=chat.sid, initial_delivery_id=row['id'], state='waiting', backend=chat.backend)
+            row = store.cas_delivery(conn, row['id'], expected_version=row['version'], expected_states=(row['state'],), values={
+                'state': 'interrupt_waiting', 'turn_id': 'turn_second', 'turn_role': 'initial', 'turn_position': 0})
+    if how == 'waits':
+        assert end(chat.engine, first, 'canceled', settled_by='stopped')
+        with chat.engine.begin() as conn:
+            assert store.activate_waiting_successor(conn, turn=store.get_turn(conn, 'turn_second'), delivery=store.get_delivery(conn, row['id']))
+    turn = first if how == 'joins' else 'turn_second'
+    number = int(re.match(rf'\[Topic {chat.sid}/(\d+)\b', _read(chat.engine, [row], turn)[0])[1])
+    with chat.engine.begin() as conn:
+        assert (store.materialize_steer_acceptance(conn, leader_delivery_id=row['id'], expected_attempt_id='atm_second', turn_id=first, evidence={})
+                if how == 'joins' else accept(conn, turn))
+    assert [row['number'] for row in chat.owner('GET', f'/api/sessions/{chat.sid}/messages').get_json()['messages'] if row['text'] == 'And this?'] == [number]
+
+
+def test_a_letter_of_its_turn_counts_as_said_in_it(chat):
+    from storage.agent_mailbox import keep_message
+    from storage.agent_messages import speech_call
+
+    token = speech_call.set(TURN)
+    try:
+        with chat.engine.begin() as conn:
+            keep_message(conn, chat.sid, 'ses_main', 'Before it ran')
+        tid = begin(chat)
+        with chat.engine.begin() as conn:
+            kept = keep_message(conn, chat.sid, 'ses_main', 'It is done')
+            assert [(word.destination, word.number) for word in spoken(conn, tid)] == [('ses_main', kept['number'])]
+    finally:
+        speech_call.reset(token)
+
+
+def test_it_is_asked_for_no_slip(chat):
+    with chat.engine.begin() as conn:
+        turn_speech.set_slip(conn, True)
+    tid = begin(chat)
+    with chat.engine.connect() as conn:
+        assert turn_speech.marked(conn, tid) and not turn_speech.facts(conn, tid).get('slip')
+
+
+def test_the_number_given_ahead_is_the_one_its_message_has(chat):
+    from storage import room_numbers
+    from storage.agent_session_rows import reserve_write_lock
+
+    row = {'id': 'msg_ahead', 'session_id': chat.sid, 'platform': 'avibe', 'scope_id': None, 'author': 'user', 'type': 'user', 'created_at': '2026-12-28T00:00:00Z'}
+    with chat.engine.begin() as conn:
+        reserve_write_lock(conn)
+        room_numbers.reserve(conn, chat.sid, row['id'])
+        ahead = room_numbers.number_for(conn, chat.sid, row['id'])
+        room_numbers.record(conn, row)
+        assert ahead and row['number'] == ahead
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_does_not_end_its_turn_is_a_step_too_and_counts_as_delivered(chat, tmp_path):
+    """Words that join while a program is answering, or a second answer of its own: it says the first one, and goes on."""
+    from core.message_output import MessageOutput
+    from tests.test_vibey_agent import _context, _Harness
+
+    h = _Harness(chat.engine, tmp_path, 'avibe', [], session_id=chat.sid)
+    tid = begin(chat)
+    context = _context('avibe', chat.sid, turn_id=tid, delivery_id=chat.wakes[-1]['id'])
+    context.platform_specific.update(agent_session_target={'id': chat.sid, 'agent_backend': chat.backend}, vibe_agent_backend=chat.backend, speaks_by_send=True)
+    before = said(chat)
+    for _ in range(2):  # Read again after a restart: the same answer, not a second one.
+        assert await h.controller.emit_agent_message(context, 'result', 'The first answer.', output=MessageOutput(
+            completes_turn=False, completes_run=False, idempotency_key='native_7'))
+    assert await h.controller.emit_agent_message(context, 'result', 'Another one.', output=MessageOutput(completes_turn=False, completes_run=False))
+    assert [row['content_text'] for row in h.rows('assistant')] == ['The first answer.', 'Another one.'] and not h.rows('result')
+    assert said(chat) == before
+    # What belongs to no Turn stays as it was, until it has been walked with the real program.
+    await h.controller.emit_agent_message(context, 'result', 'The server is up.', output=MessageOutput(detached=True, completes_run=False, records_run_output=False))
+    assert said(chat) == [*before, ('agent', 'The server is up.')]
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_said_in_a_turn_that_may_never_have_begun(chat, monkeypatch):
+    """A command left over from the Turn before finds the next one claimed, but its program has not confirmed the start."""
+    from core import speech_route
+    from storage.agent_mailbox import keep_message
+    from storage.agent_messages import speech_call
+
+    tid = begin(chat, taken=False)
+    monkeypatch.setattr(speech_route, '_START_CONFIRMED_WITHIN', 0)
+    refused = await submit(asks(chat.sid))
+    assert not refused['ok'] and said(chat) == []
+    token = speech_call.set(TURN)
+    try:
+        with chat.engine.begin() as conn:
+            keep_message(conn, chat.sid, 'ses_main', 'From before')
+            assert not spoken(conn, tid)
+    finally:
+        speech_call.reset(token)
+    monkeypatch.setattr(speech_route, '_START_CONFIRMED_WITHIN', 5)
+    waits = []
+
+    def slept(_):
+        waits.append(1)
+        with chat.engine.begin() as conn:
+            assert accept(conn, tid)
+
+    monkeypatch.setattr(speech_route.time, 'sleep', slept)  # Its first command was quicker than the record of its start.
+    assert (await submit(asks(chat.sid)))['ok'] and waits == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('spoke', [True, False])
+async def test_a_turn_a_program_begins_by_itself_goes_on_as_the_one_before(chat, spoke):
+    """Its prompt and its shell are those of the Turn before, whatever the switch says by now."""
+    from tests.test_session_delivery_fsm import _Controller
+    from tests.test_vibey_agent import _context
+    from core.session_turns import SessionTurnManager
+
+    with chat.engine.begin() as conn:
+        turn_speech.set_backend(conn, chat.backend, not spoke)
+    controller = _Controller()
+    controller.resolve_agent_for_context = lambda _: chat.backend
+    manager = SessionTurnManager(controller)
+    context = _context('avibe', chat.sid, turn_id='turn_own', delivery_id='')
+    context.platform_specific.update(agent_session_target={'id': chat.sid, 'agent_backend': chat.backend}, vibe_agent_backend=chat.backend,
+                                     **({'speaks_by_send': True} if spoke else {}))
+    assert manager.register_agent_initiated_turn(context) is True
+    with chat.engine.connect() as conn:
+        assert turn_speech.marked(conn, 'turn_own') is spoke and not turn_speech.facts(conn, 'turn_own').get('pending')
+    for task in [turn.task for turn in manager.in_flight.values()]:
+        task.cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_command_waits_for_the_turn_it_was_given_in_and_for_no_other(chat, monkeypatch):
+    """While it waits for the record of the start, that Turn is stopped and he writes something else."""
+    from core import speech_route
+
+    first = begin(chat, 'Old', 'turn_old', taken=False)
+
+    def slept(_):
+        with chat.engine.begin() as conn:
+            assert accept(conn, first)
+        assert end(chat.engine, first, 'canceled', settled_by='stopped')
+        begin(chat, 'New', 'turn_new')
+
+    monkeypatch.setattr(speech_route.time, 'sleep', slept)
+    assert not (await submit(asks(chat.sid)))['ok']
+    assert said(chat) == [('user', 'Old'), ('user', 'New')]
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_is_recorded_between_two_looks_is_not_missed(chat, monkeypatch):
+    """One look decides. A second one could see what the first did not, and give up on a Turn that has just begun."""
+    tid, real = begin(chat, taken=False), turn_speech.of_a_shell
+    looks = []
+
+    def look(conn, sid):
+        seen = real(conn, sid)
+        if not looks:
+            looks.append(seen)
+            with chat.engine.begin() as other:
+                assert accept(other, tid)
+        return seen
+
+    monkeypatch.setattr(turn_speech, 'of_a_shell', look)
+    assert (await submit(asks(chat.sid)))['ok'] and looks == [(tid, False)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('chat', ['opencode'], indirect=True)
+async def test_a_turn_that_is_watched_again_after_a_restart_goes_on_as_it_began(chat, tmp_path):
+    from core.message_output import terminal_turn_output
+    from modules.agents.opencode.poll_loop import restored_context_from_poll_info, restored_request_from_poll_info
+    from tests.test_opencode_restore_polls import _build_agent, _make_poll
+    from tests.test_vibey_agent import _Harness
+
+    h = _Harness(chat.engine, tmp_path, 'avibe', [], session_id=chat.sid)
+    tid = begin(chat)
+    with chat.engine.begin() as conn:
+        turn_speech.set_backend(conn, 'opencode', False)  # Whatever the switch says by now.
+    poll = _make_poll(platform='avibe', base_session_id=chat.sid, opencode_session_id='oc-1')
+    poll.processing_indicator = {'platform': 'avibe', 'channel_id': chat.sid, 'opencode_native_steering': {'target_session_id': chat.sid, 'logical_turn_id': tid}}
+    agent, *_ = _build_agent({'oc-1': poll})
+    for context in (restored_context_from_poll_info(poll), restored_request_from_poll_info(agent, poll).context):
+        assert context.platform_specific['speaks_by_send'] is True and context.platform_specific['vibe_agent_backend'] == 'opencode'
+    before = said(chat)
+    await h.controller.emit_agent_message(context, 'result', 'The final message.', output=terminal_turn_output())
+    assert said(chat) == before and [row['content_text'] for row in h.rows('assistant')] == ['The final message.']

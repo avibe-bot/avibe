@@ -1013,8 +1013,11 @@ const SidebarInboxControl: React.FC<{
     feedStatus: inboxFeedStatus,
     refresh: refreshInbox,
     markRead,
+    markUnread,
     markAllRead,
     unreadBySession,
+    categoryBySession,
+    markedUnread,
   } = useWorkbenchInbox({
     feed: surfaceActive,
   });
@@ -1131,6 +1134,8 @@ const SidebarInboxControl: React.FC<{
         <InboxHoverPopover
           sessions={inboxSessions}
           unreadBySession={unreadBySession}
+          categoryBySession={categoryBySession}
+          markedUnread={markedUnread}
           unreadSessions={unreadSessions}
           totalUnread={totalUnread}
           pendingRequests={waitingRequests}
@@ -1139,6 +1144,7 @@ const SidebarInboxControl: React.FC<{
           onRetry={() => void refreshInbox()}
           onItemClick={onItemClick}
           onMarkRead={(id) => void markRead(id)}
+          onMarkUnread={markUnread ? (id) => void markUnread(id) : undefined}
           onMarkAllRead={onMarkAllRead}
           onMouseEnter={openPopover}
           onMouseLeave={queueClose}

@@ -85,8 +85,7 @@ def test_dispatch_timing_follows_each_body_not_run_sort_order_or_attempt_time(ma
 
 
 def _agent(engine, key, actor="sender", at="2026-11-29T12:10:00Z"):
-    spec = dict(task_trigger_kind="agent_run", task_execution_id=key, source_kind="agent", source_actor=actor,
-                suppress_report_hint=True)
+    spec = dict(task_trigger_kind="agent_run", task_execution_id=key, source_kind="agent", source_actor=actor)
     with engine.begin() as conn:
         snapshot = delivery.message_snapshot(scope_id=None, session_id=SID, platform="avibe", author="harness",
             source="harness", message_type="harness", text=f"body {key}",
@@ -127,7 +126,7 @@ def test_accepted_overtakes_win_even_when_clock_steps_back(managers, clock, coun
     expected = ONE if count == 1 else (
         "written 17:55, before 5 newer messages from this sender that you already have"
     )
-    assert rendered.splitlines()[0].endswith(f", {expected}]") and LATE_HOW not in rendered
+    assert rendered.splitlines()[0].endswith(f", {expected}, write back when done]") and LATE_HOW not in rendered
     assert _render(manager, [first], steer=True) == rendered
     with engine.connect() as conn:
         plan = "\n".join(r[3] for sql, args in reads if "ix_agent_runs_source_session" in sql or "context_compaction" in sql
@@ -211,8 +210,8 @@ def test_merged_hints_use_the_header_addresses_only_for_different_senders(manage
     _accept(engine, [_agent(engine, "B", "sesabc1234567"), _agent(engine, "D", "ses_news")])
     rendered = _render(manager, [a, c], steer=True)
     assert rendered.splitlines()[0] == (
-        f"[Harness: agent run A from #<sesabc1234567>, {ONE.replace('this sender', '#<sesabc1234567>')}; "
-        f"agent run C from @<bot:news>, {ONE.replace('this sender', '@<bot:news>')}]")
+        f"[Harness: agent run A from #<sesabc1234567>, {ONE.replace('this sender', '#<sesabc1234567>')}, write back when done; "
+        f"agent run C from @<bot:news>, {ONE.replace('this sender', '@<bot:news>')}, write back when done]")
     assert _render(manager, [a, a2]).count(ONE) == 2
 
 
@@ -244,7 +243,7 @@ def test_second_carry_keeps_first_time_and_separate_bodies(managers, clock):
         assert [row["dispatch_text"] for row in rows] == ["body A", "body C"]
         rendered = _render(manager, rows)
         assert rendered.count("body A") == rendered.count("body C") == rendered.count(", written ") == 1
-        assert f"agent run A from @<bot:news>, {ONE.replace('this sender', '@<bot:news>')}; agent run C" in rendered.splitlines()[0]
+        assert f"agent run A from @<bot:news>, {ONE.replace('this sender', '@<bot:news>')}, write back when done; agent run C" in rendered.splitlines()[0]
         assert rendered.splitlines()[1] == "[An earlier Turn ended with an error. The messages below may already have been handled.]"
 
 
@@ -262,7 +261,7 @@ def test_overtake_fault_or_damaged_time_never_blocks_input(managers, clock):
     event.listen(engine, "before_cursor_execute", fail)
     try:
         rendered = _render(manager, [a])
-        assert "written 16:45, 70 minutes late]" in rendered and rendered.endswith("body A")
+        assert "written 16:45, 70 minutes late, write back when done]" in rendered and rendered.endswith("body A")
     finally:
         event.remove(engine, "before_cursor_execute", fail)
     with engine.begin() as conn:
@@ -360,7 +359,7 @@ def test_a_batch_read_again_after_a_restart_asks_for_each_of_its_letters(manager
     manager, _, engine, _, _ = managers
     letters = [_agent(engine, "A", "sesabc1234567"), _agent(engine, "C", "ses_news", at="2026-11-29T11:00:00Z")]
     before = _render(manager, letters)
-    assert "agent run A from #<sesabc1234567>; agent run C from @<bot:news>, written 16:45, 70 minutes late]" in before
+    assert "agent run A from #<sesabc1234567>, write back when done; agent run C from @<bot:news>, written 16:45, 70 minutes late, write back when done]" in before
     _accept(engine, letters)
     with engine.connect() as conn:
         leader = delivery.get_delivery(conn, "A")

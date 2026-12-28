@@ -95,6 +95,8 @@ export type WorkbenchSession = {
   metadata: Record<string, unknown>;
   /** Optional server-provided restore hint on an archived session. */
   restorable?: boolean;
+  /** True when this archived topic's owning Project is archived. */
+  project_archived?: boolean;
 };
 
 export type ArchivePreview = {
@@ -204,8 +206,9 @@ export type WorkbenchEventHandlers = {
   onConnected?: () => void;
   onProjectsChanged?: () => void;
   /** The Owner's Bots changed (created, set, edited, reordered, removed): refetch
-   *  ``GET /api/bots``. ``handle`` is a hint, not a filter. */
-  onBotsChanged?: (data: { handle?: string }) => void;
+   *  ``GET /api/bots``. ``handle`` is a hint, not a filter; ``order_only`` marks a
+   *  recency or status-line update where route and profile did not change. */
+  onBotsChanged?: (data: { handle?: string; order_only?: boolean }) => void;
   /** This account's notification switches changed, on this device or another.
    *  The server sends it only to the account's own streams; it is taken as a
    *  nudge to re-read, so the read path stays the one place a record is adopted. */
@@ -246,6 +249,10 @@ export type WorkbenchEventHandlers = {
     delta?: number;
     unread_counts: Record<string, number>;
     unread_by_session?: Record<string, number>;
+    /** Server-classified category for every unread Session (including partner topics). */
+    category_by_session?: Record<string, InboxCategory>;
+    /** Sessions explicitly marked unread by the reader. */
+    marked_unread?: string[];
     /** With the topic list on: the place of every unread chat of that list. */
     unread_projects?: Record<string, string | null>;
   }) => void;
@@ -452,6 +459,8 @@ export type MessageSearchSession = {
   // True when the session is archived (only possible with includeArchived) —
   // the group is marked in the results and the chat opens read-only.
   archived: boolean;
+  // Partner handle when this group is a partner's topic.
+  partner?: string | null;
   matches: MessageSearchMatch[];
 };
 
@@ -588,6 +597,10 @@ export type InboxFeedResult = {
   sessions: InboxSession[];
   next_cursor: string | null;
   unread_by_session: Record<string, number>;
+  /** Server-classified category for every unread Session (including partner topics). */
+  category_by_session?: Record<string, InboxCategory>;
+  /** Sessions explicitly marked unread by the reader. */
+  marked_unread?: string[];
   /** The chats whose eyes stand, and since when (`lib/seenChats`). */
   seen_by_session?: Record<string, string>;
   /** The emojis in this person's menu (`lib/atHand`). */

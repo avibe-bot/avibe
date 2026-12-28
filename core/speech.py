@@ -95,7 +95,8 @@ def _live(conn, turn_id, call):
     if turn_id and turn and turn['id'] == turn_id and turn_speech.marked(conn, turn_id):
         if stopped(conn, turn):
             raise RoomRefused('room_stopped')
-        if turn_speech.live_call(turn_id, call):
+        # A command of another backend has none of its own; that its Turn has begun was seen before (``speech_route._call_of``).
+        if call.response_seq is None or turn_speech.live_call(turn_id, call):
             return
     raise RoomRefused('room_no_live_turn', handle=rooms.address_of(call.session_id))
 
@@ -207,7 +208,8 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
     source = caller.session_id
     if (saved := prior(conn, caller, address, number, text, key)):
         return saved
-    turn, ran = conn.exec_driver_sql('''SELECT json_extract(metadata_json,'$.turn_id'), author_name FROM messages
+    turn, ran = (caller.response_id, None) if caller.response_seq is None else conn.exec_driver_sql(
+        '''SELECT json_extract(metadata_json,'$.turn_id'), author_name FROM messages
         WHERE id=? AND session_id=? AND context_seq=? AND author='agent' ''',
         (caller.response_id, source, caller.response_seq)).first() or (None, None)
     handle = rooms.address_of(source)
@@ -252,7 +254,7 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
         if not (prepared or {}).get(link.path):
             raise RoomRefused('room_file_refused', file=link.path, reason='unavailable')
     seq = caller.response_seq
-    row = _say(conn, sid, source, agent, parsed, room_message_id(seq), prepared, parent, turn, name)
+    row = _say(conn, sid, source, agent, parsed, room_message_id(seq or 0), prepared, parent, turn, name)
     if not (assigned := row.get('number')):
         raise RoomRefused('room_unavailable')
     if parsed.files:

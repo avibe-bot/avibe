@@ -71,7 +71,19 @@ def _allocate(conn, sid, row):
         SELECT ?, ?, ?, 'room', 'room', 0, ?
         WHERE NOT EXISTS (SELECT 1 FROM agent_messages WHERE room_message_id=? AND receiver_session_id=?)''',
         (row['id'], sender if row['author'] == 'agent' else None, sid, row['created_at'], row['id'], sid))
-    return result.lastrowid if result.rowcount else None
+    return result.lastrowid if result.rowcount else number_for(conn, sid, row['id'])
+
+
+def reserve(conn: Connection, room: str, message_id: str) -> None:
+    """The number of words that are about to be given to a program which keeps its own memory: it reads them only once, so
+    their number has to stand above them then. The Message takes it over when the words are taken in."""
+    from config.json_time import utc_now_iso_z
+
+    try:
+        with optional_step(conn):
+            _allocate(conn, room, {'id': message_id, 'author': 'user', 'type': 'user', 'created_at': utc_now_iso_z()})
+    except StepFailed:
+        logging.getLogger(__name__).warning('Room number unavailable ahead of Message=%s', message_id)
 
 
 def promoted(conn: Connection, mid: str) -> None:

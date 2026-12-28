@@ -4,10 +4,16 @@ from __future__ import annotations
 from contextlib import contextmanager
 import json
 from secrets import token_hex
+import time
 
 from core.agent_core.tools.base import CallInstance
 
 ENV = 'AVIBE_SPEECH_CALL'
+#: What every shell of another backend than Vibey carries. Nobody can tell there which command belongs to which step, so a
+#: word belongs to the Turn its Session has running, also that of a process in the background (Product, 2026-12-27).
+TURN = 'turn'
+#: In seconds. A program that runs a command has begun; only the record of it can be a moment behind.
+_START_CONFIRMED_WITHIN = 5.0
 _shells: dict[str, tuple[str, CallInstance]] = {}
 
 
@@ -38,6 +44,34 @@ def live_shell(token):
         if live_call(*binding):
             return binding
     return None
+
+
+def _call_of(engine, token, sid, key) -> tuple[str | None, CallInstance | None]:
+    """The command's token and the call it stands for. Without a Turn that speaks it is a command like any without one.
+
+    One of another backend speaks in the Turn its Session has running; asked again with the same key, in the one it has spoken
+    in. Its first command can be quicker than the record of the start, so it waits a moment for that, and for no other Turn.
+    """
+    if token != TURN:
+        return token, _identity(token) if token else None
+    if not (sid and key):
+        return None, None
+    from storage import turn_speech
+
+    until, waits_for = time.monotonic() + _START_CONFIRMED_WITHIN, None
+    while True:
+        with engine.connect() as conn:
+            spoke_in = conn.exec_driver_sql(
+                'SELECT sender_turn_id FROM agent_messages WHERE operation_key=? AND sender_session_id=?', (key, sid)).scalar()
+            turn, confirmed = (spoke_in, True) if spoke_in else turn_speech.of_a_shell(conn, sid)
+        if not turn or turn != (waits_for or turn):
+            return None, None
+        if confirmed:
+            return TURN, CallInstance(sid, turn, None, key)
+        if time.monotonic() > until:
+            return None, None
+        waits_for = turn
+        time.sleep(0.1)
 
 
 def _identity(token: str) -> CallInstance | None:
@@ -89,11 +123,10 @@ def send_room(controller, request) -> dict | None:
     handle = rooms.address_of(sid) if sid else None
     raw = args['address']
     name, _, suffix = raw.strip().partition('/')
-    token = args.get('speech_call')
-    call = _identity(token) if token else None
+    engine = get_cached_sqlite_engine()
+    token, call = _call_of(engine, args.get('speech_call'), sid, args.get('operation_key'))
     if call and call.session_id != sid:
         return {'ok': False, 'code': 'room_no_live_turn'}
-    engine = get_cached_sqlite_engine()
     if name == sid != handle:
         # ``ses_vibey`` can be an ordinary chat of the Agent vibey, and goes by its own id as every other does. To a partner
         # its full id names itself as somebody else would: a letter.
@@ -104,6 +137,8 @@ def send_room(controller, request) -> dict | None:
         return {'ok': False, 'code': 'room_of_another', 'address': name, 'handle': other}
     if not rooms.spoken_in(sid, name):
         return None  # Another Session, or nobody: a letter.
+    if not token and caller.is_a_definitions_command and name == handle:
+        return None  # A script says nothing to a person. Its words wake the Session it belongs to, as they always have.
     if not token:
         with engine.connect() as conn:
             return _denial(conn, sid, handle)
@@ -132,11 +167,11 @@ def _spoken(engine, handle, token, call, text, say, found) -> dict:
     from storage.background import run_update_event_transaction
 
     try:
-        prepared = prepare_reply_media(text) if token in _shells else None
+        prepared = prepare_reply_media(text) if token == TURN or token in _shells else None
         with run_update_event_transaction(engine) as conn:
             reserve_write_lock(conn)
-            binding = live_shell(token)
-            if binding and binding[1] == call:
+            # ``say`` asks itself whether the Turn still runs; a command of Vibey has to be running too.
+            if token == TURN or ((binding := live_shell(token)) and binding[1] == call):
                 word = say(speech, conn, prepared)
             elif not (word := found(speech, conn)):
                 return _denial(conn, call.session_id, handle, stale=True)
@@ -149,8 +184,7 @@ def _spoken(engine, handle, token, call, text, say, found) -> dict:
 
 def open_topic(engine, sid, handle, args, *, project_id, quick_replies, language) -> dict:
     """``vibe topic new``: the topic and its first words, or neither."""
-    token = args.speech_call
-    call = _identity(token) if token else None
+    token, call = _call_of(engine, args.speech_call, sid, args.operation_key)
     if not call or call.session_id != sid:
         with engine.connect() as conn:
             return _denial(conn, sid, handle) or {'ok': False, 'code': 'room_no_live_turn', 'handle': handle}

@@ -10,7 +10,7 @@ import { useBots } from '../../context/BotsContext';
 import { useNotificationPreferences } from '../../context/NotificationPreferencesContext';
 import { useBotRoster } from '../../context/BotRosterContext';
 import { writeInboxFilter } from '../../lib/inboxFilterMemory';
-import { inboxCategory, isCategoryLoud } from '../../lib/notificationPreferences';
+import { inboxCategory, isCategoryLoud, type InboxCategory } from '../../lib/notificationPreferences';
 import { useMinute } from '../../lib/useMinute';
 import { Badge } from '../ui/badge';
 import { PopoverContent } from '../ui/popover';
@@ -33,6 +33,8 @@ const PEEK_ROWS = 5;
 export const InboxHoverPopover: React.FC<{
   sessions: InboxSession[];
   unreadBySession: Record<string, number>;
+  categoryBySession?: Record<string, InboxCategory>;
+  markedUnread?: ReadonlySet<string>;
   unreadSessions: number;
   totalUnread: number;
   /** Vault requests waiting on the reader: the full Inbox lists them, so the peek points there. */
@@ -44,6 +46,7 @@ export const InboxHoverPopover: React.FC<{
   onRetry?: () => void;
   onItemClick: (session: InboxSession) => void;
   onMarkRead?: (sessionId: string) => void;
+  onMarkUnread?: (sessionId: string) => void;
   onMarkAllRead: () => void;
   onMouseEnter: () => void;
   onMouseLeave: () => void;
@@ -52,6 +55,8 @@ export const InboxHoverPopover: React.FC<{
 }> = ({
   sessions,
   unreadBySession,
+  categoryBySession,
+  markedUnread,
   unreadSessions,
   totalUnread,
   pendingRequests = 0,
@@ -60,6 +65,7 @@ export const InboxHoverPopover: React.FC<{
   onRetry,
   onItemClick,
   onMarkRead,
+  onMarkUnread,
   onMarkAllRead,
   onMouseEnter,
   onMouseLeave,
@@ -86,14 +92,20 @@ export const InboxHoverPopover: React.FC<{
     onMarkRead?.(sessionId);
   }, [onMarkRead]);
 
+  const handleMarkSingleUnread = useCallback((sessionId: string) => {
+    onMarkUnread?.(sessionId);
+  }, [onMarkUnread]);
+
   const renderRow = (s: InboxSession) => {
     const bot = botForSession(s.session_id);
+    const category = s.category ?? inboxCategory(s.session_id, roster.sessionIds, categoryBySession);
     return (
       <InboxRow
         key={s.session_id}
         session={s}
         unread={unreadOf(s)}
-        quiet={hasBots && !isCategoryLoud(preferences, inboxCategory(s.session_id, roster.sessionIds))}
+        markedUnread={markedUnread?.has(s.session_id) ?? false}
+        quiet={hasBots && !isCategoryLoud(preferences, category)}
         bot={bot}
         botLabel={bot ? botName(bot) : ''}
         canMark={canMarkRead}
@@ -103,6 +115,7 @@ export const InboxHoverPopover: React.FC<{
         t={t}
         onOpen={onItemClick}
         onMarkRead={onMarkRead ? handleMarkSingle : undefined}
+        onMarkUnread={onMarkUnread ? handleMarkSingleUnread : undefined}
       />
     );
   };
