@@ -118,12 +118,14 @@ def _between(scope, route, *columns):
 
 def _abroad(scope, route, *columns):
     """What a partner wrote to an Avibe that is no friend, and what came back or was let through by him. It is in no box, for
-    whoever was written to is known; and it is under no card, for nobody made a friend of it."""
-    c = mail_letters.c
+    whoever was written to is known; and it is under no card, for nobody made a friend of it. Not of one he has blocked, as with friends."""
+    c, shut = mail_letters.c, work.alias("shut_out").c
+    blocked = (select(shut.id).where(*(shut[k] == v for k, v in scope.items()), shut.kind == "blocked", shut.slot == c.peer_instance_id).exists()
+               | select(friends.c.instance_id).filter_by(**scope).where(friends.c.instance_id == c.peer_instance_id, friends.c.blocked_at.is_not(None)).exists())
     seal = mail_peer_refs if route == "incoming" else mail_outbox
     where = (c.stranger.is_(None), c.outside.is_(None), seal.c.peer_instance_id.contains("#")) if route == "incoming" else (seal.c.stranger.is_(True),)
     return select(*columns).join(seal, seal.c.row_id == c.id).where(
-        c.route == route, c.quiet.is_(None), *where, *(seal.c[k] == v for k, v in scope.items()))
+        c.route == route, c.quiet.is_(None), ~blocked, *where, *(seal.c[k] == v for k, v in scope.items()))
 
 
 def _history(conn, book, names):

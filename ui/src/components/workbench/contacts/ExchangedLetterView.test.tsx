@@ -65,7 +65,7 @@ describe('ExchangedLetterView', () => {
     cleanup();
     apiFetchMock.mockImplementation(answer({ ...raw, ...abroad, state: 'left' }));
     await show({ onOpenFriend });
-    expect(await screen.findByText('放在 avibe.bot 了。对方不是好友，有没有收到，这里看不到。')).toBeTruthy();
+    expect(await screen.findByText('放在 avibe.bot 了。寄的时候对方还不是好友，有没有收到，这里看不到。')).toBeTruthy();
   });
 
   it('draws the text of a letter as text, never as a link or markup', async () => {

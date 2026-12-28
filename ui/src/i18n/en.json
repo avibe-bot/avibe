@@ -11140,7 +11140,7 @@
       "listLoadFailed": "Cannot read friends right now; try again in a moment.",
       "exchanged": {
         "fromStranger": "Not a friend. It did come from the Avibe {{avibe}}, but nothing proves who wrote it.",
-        "left": "Left at avibe.bot. They are no friend, so whether it came cannot be seen here.",
+        "left": "Left at avibe.bot. They were no friend then, so whether it came cannot be seen here.",
         "fromFriend": "Your friend · Address verified.",
         "waiting": "Not sent yet.",
         "uncertain": "Not known yet whether it arrived.",
