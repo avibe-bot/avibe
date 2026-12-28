@@ -1,0 +1,119 @@
+name: RC35 Row 2 (#6659 immediate topic + rc34 rollback)
+
+on:
+  workflow_dispatch:
+    inputs:
+      rc35_sha:
+        description: Target rc35 commit SHA
+        required: false
+        default: '16e65d034ea4c3c5e7529c69f17a7e0c4cfe01bc'
+        type: string
+      rc34_sha:
+        description: Baseline rc34 commit SHA for rollback check
+        required: false
+        default: 'e918307c3df531897bbcf98cf3bcbf57b73d9e19'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rc35-row2-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  row2:
+    name: rc35-row2 (${{ matrix.browser }} phone 390x844)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.1-noble
+      options: --init --ipc=host
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
+    steps:
+      - name: Checkout driver branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: driver
+          persist-credentials: false
+
+      - name: Resolve target SHAs
+        id: shas
+        run: |
+          RC35="${{ inputs.rc35_sha }}"
+          RC34="${{ inputs.rc34_sha }}"
+          [ -n "$RC35" ] || RC35="16e65d034ea4c3c5e7529c69f17a7e0c4cfe01bc"
+          [ -n "$RC34" ] || RC34="e918307c3df531897bbcf98cf3bcbf57b73d9e19"
+          echo "rc35=$RC35" >> "$GITHUB_OUTPUT"
+          echo "rc34=$RC34" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout rc35 target
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.shas.outputs.rc35 }}
+          path: rc35
+          persist-credentials: false
+
+      - name: Checkout rc34 rollback target
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ steps.shas.outputs.rc34 }}
+          path: rc34
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: rc35/ui/package-lock.json
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: "0.13.7"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: rc35/uv.lock
+          prune-cache: true
+
+      - name: Sync isolated Python venvs (rc35 and rc34)
+        run: |
+          (cd rc35 && uv sync --python 3.12 --locked --no-install-project --group dev)
+          (cd rc34 && uv sync --python 3.12 --locked --no-install-project --group dev)
+
+      - name: Build real UI bundles (rc35 and rc34)
+        run: |
+          (cd rc35/ui && npm ci && npm run build)
+          (cd rc34/ui && npm ci && npm run build)
+
+      - name: Run Row 2 real-service phone-width walk (${{ matrix.browser }})
+        env:
+          ROW2_BROWSER: ${{ matrix.browser }}
+          ROW2_RC35_ROOT: ${{ github.workspace }}/rc35
+          ROW2_RC34_ROOT: ${{ github.workspace }}/rc34
+          ROW2_RC35_PYTHON: ${{ github.workspace }}/rc35/.venv/bin/python
+          ROW2_RC34_PYTHON: ${{ github.workspace }}/rc34/.venv/bin/python
+          ROW2_HARNESS_PY: ${{ github.workspace }}/driver/.github/row2/harness.py
+          ROW2_RC35_SHA: ${{ steps.shas.outputs.rc35 }}
+          ROW2_RC34_SHA: ${{ steps.shas.outputs.rc34 }}
+          ROW2_REPORT_PATH: ${{ runner.temp }}/row2-report-${{ matrix.browser }}.json
+        run: |
+          node driver/.github/row2/row2.mjs
+          cat "$ROW2_REPORT_PATH"
+
+      - name: Upload Row 2 verdict artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rc35-row2-${{ matrix.browser }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/row2-report-${{ matrix.browser }}.json
+          if-no-files-found: warn
+          retention-days: 7
