@@ -10006,8 +10006,8 @@ def opencode_permission_status(*, allow_v2_policies: bool | None = None) -> dict
 
     Returns ``{"ok": bool, "permission_allowed": bool, "config_path": str}``.
     """
-    config_paths = get_opencode_config_paths(Path.home())
-    probe = load_first_opencode_user_config(home=Path.home(), logger_instance=logger)
+    config_paths = get_opencode_config_paths()
+    probe = load_first_opencode_user_config(logger_instance=logger)
     # A malformed existing config can't be auto-fixed — ``setup_opencode_permission``
     # refuses to overwrite invalid files — so report unknown (``ok: False``) here.
     # The wizard gate keys off a successful status read, so this makes it FAIL
@@ -10037,8 +10037,8 @@ def opencode_permission_status(*, allow_v2_policies: bool | None = None) -> dict
 def setup_opencode_permission() -> dict:
     from vibe import opencode_config as _oc_cfg
 
-    config_paths = get_opencode_config_paths(Path.home())
-    probe = load_first_opencode_user_config(home=Path.home(), logger_instance=logger)
+    config_paths = get_opencode_config_paths()
+    probe = load_first_opencode_user_config(logger_instance=logger)
 
     if probe.config is not None and probe.path is not None:
         is_v2_cli = _opencode_cli_major_version_sync() == 2
@@ -18496,11 +18496,15 @@ async def delete_opencode_custom_provider_async(provider_id: str) -> dict:
         )
         if not custom:
             return {"ok": False, "message": "Only custom providers can be removed"}
-        auth_entries = await asyncio.to_thread(
-            read_opencode_provider_auth_entries,
-            logger_instance=logger,
-        )
-        auth_result = await _revoke_opencode_native_login(pid, has_v1_entry=pid in auth_entries)
+        major = await _opencode_cli_major_version_async()
+        has_v1_entry = False
+        if major != 2:
+            auth_entries = await asyncio.to_thread(
+                read_opencode_provider_auth_entries,
+                logger_instance=logger,
+            )
+            has_v1_entry = pid in auth_entries
+        auth_result = await _revoke_opencode_native_login(pid, has_v1_entry=has_v1_entry)
         if not auth_result.get("ok"):
             return {
                 "ok": False,
@@ -19091,18 +19095,21 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
     pid = provider_id.strip()
     try:
         from vibe.opencode_config import (
-            read_opencode_provider_auth_entries,
             remove_opencode_provider_api_key,
         )
 
+        major = await _opencode_cli_major_version_async()
         state = await asyncio.to_thread(
             read_opencode_native_state,
-            cli_major=1,
+            cli_major=major,
             logger_instance=logger,
         )
         has_config_key = pid in state.config_api_key_ids
         removed_auth = False
-        result = await _revoke_opencode_native_login(pid, has_v1_entry=pid in state.auth_entries)
+        result = await _revoke_opencode_native_login(
+            pid,
+            has_v1_entry=(major != 2 and pid in state.auth_entries),
+        )
         attempted = result.pop("attempted", False)
         if result.get("ok"):
             removed_auth = attempted and bool(result.get("removed", True))

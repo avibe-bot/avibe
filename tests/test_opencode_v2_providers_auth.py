@@ -1629,3 +1629,229 @@ async def test_disconnect_cannot_confirm_removal_while_login_remains(monkeypatch
     with pytest.raises(OpenCodeV2CredentialReadError):
         await client.remove_provider_auth("openai")
     assert deleted == (["/api/credential/c_oai"] if case == "delete_404" else [])
+
+
+@pytest.mark.asyncio
+async def test_v2_offline_auth_and_custom_provider_delete_ignore_stale_v1_auth_json(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Contract: V2 offline provider auth/custom-provider deletion ignores stale V1 auth.json while V1 still revokes it."""
+    stale_auth = {
+        "openai": {"type": "api", "key": "sk-stale-oai"},
+        "my-relay": {"type": "api", "key": "sk-stale-relay"},
+    }
+    _setup_auth_save_case(
+        monkeypatch,
+        tmp_path,
+        cli_version="2.0.32",
+        enabled=False,
+        legacy_auth=stale_auth,
+    )
+    cfg_path = _user_config_path(tmp_path)
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "openai": {"settings": {"apiKey": "sk-cfg-oai"}},
+                    "my-relay": {
+                        "package": "@ai-sdk/openai-compatible",
+                        "settings": {"baseURL": "https://relay.example/v1", "apiKey": "sk-cfg-relay"},
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    lease = AsyncMock(side_effect=AssertionError("offline V2 delete must not require lease for stale auth.json"))
+    monkeypatch.setattr(api, "_opencode_lease", lease)
+
+    res_auth = await api.delete_opencode_provider_auth_async("openai")
+    assert res_auth["ok"] is True
+    res_custom = await api.delete_opencode_custom_provider_async("my-relay")
+    assert res_custom["ok"] is True
+    lease.assert_not_awaited()
+    assert json.loads(opencode_config.get_opencode_auth_path().read_text(encoding="utf-8")) == stale_auth
+    saved = opencode_config.load_first_opencode_user_config().config or {}
+    assert "my-relay" not in (saved.get("providers") or {})
+
+    monkeypatch.setattr(
+        api,
+        "detect_cli_async",
+        AsyncMock(return_value={"found": True, "status": "ok", "version": "1.19.6", "path": "opencode"}),
+    )
+    v1_lease = AsyncMock(return_value=None)
+    monkeypatch.setattr(api, "_opencode_lease", v1_lease)
+    res_v1 = await api.delete_opencode_provider_auth_async("openai")
+    assert res_v1["ok"] is False
+    v1_lease.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_v2_direct_picker_providers_guards_hub_and_preserves_proof_fields_and_requires_nonempty_plugins(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Contract: V2 direct_picker_providers refuses Hub-active clients, preserves settings/env proof fields (while get_providers strips them), and picker_inventory rejects empty plugins."""
+    _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
+    cwd = (tmp_path / "proj").resolve()
+    cwd.mkdir()
+    fake_bin = tmp_path / "opencode"
+    fake_bin.write_text("#!/bin/sh\necho opencode v2.0.32\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    cfg_path = _user_config_path(tmp_path)
+    cfg_path.write_text(
+        json.dumps({"providers": {"openai": {"settings": {"apiKey": "sk-v2-disk"}}}}),
+        encoding="utf-8",
+    )
+
+    gen_id = "ocg_picker_v2_proof"
+    expected_plugin = str(v2_generation_plugin_dir(generation_records_dir(), gen_id))
+    proof = picker_inventory.launch_proof(str(fake_bin), dict(os.environ))
+    assert proof is not None
+
+    state = {
+        "plugins": [{"package": expected_plugin}],
+        "live_key": "sk-v2-disk",
+    }
+
+    async def handle_location(_req):
+        return web.json_response({"data": {"directory": str(cwd)}})
+
+    async def handle_config(_req):
+        return web.json_response(
+            {
+                "data": [
+                    {
+                        "info": {
+                            "providers": {"openai": {"settings": {"apiKey": "sk-v2-disk"}}},
+                            "plugins": state["plugins"],
+                            "policies": [{"action": "tool.use", "resource": "skill", "effect": "deny"}],
+                        }
+                    }
+                ]
+            }
+        )
+
+    async def handle_provider(_req):
+        return web.json_response(
+            {
+                "data": [
+                    {
+                        "id": "openai",
+                        "name": "OpenAI",
+                        "integrationID": "openai",
+                        "activation": "enabled",
+                        "settings": {"apiKey": state["live_key"]},
+                    }
+                ]
+            }
+        )
+
+    async def handle_model(_req):
+        return web.json_response(
+            {
+                "data": [
+                    {"id": "gpt-5", "providerID": "openai", "name": "GPT-5"},
+                ]
+            }
+        )
+
+    async def handle_integration(_req):
+        return web.json_response({"data": []})
+
+    runner, base_url = await _start_mock_v2_server(
+        {
+            "routes": [
+                ("GET", "/api/location", handle_location),
+                ("GET", "/api/config", handle_config),
+                ("GET", "/api/provider", handle_provider),
+                ("GET", "/api/model", handle_model),
+                ("GET", "/api/integration", handle_integration),
+            ]
+        }
+    )
+    hub_client = OpenCodeV2ServerClient(
+        base_url,
+        auth_secret="s",
+        model_hub_provider_ids=("avibe-openai",),
+    )
+    direct_client = OpenCodeV2ServerClient(base_url, auth_secret="s")
+    direct_client.generation_id = gen_id
+    direct_client.picker_launch_proof = proof
+    direct_client.has_served_directory = lambda d: d == str(cwd)  # type: ignore[method-assign]
+    try:
+        with pytest.raises(ValueError, match="not a direct picker read"):
+            await hub_client.direct_picker_providers(str(cwd))
+
+        public_providers = await direct_client.get_providers()
+        assert all("settings" not in entry for entry in public_providers["all"])
+
+        @asynccontextmanager
+        async def borrow():
+            yield direct_client
+
+        controller = SimpleNamespace(
+            agent_service=SimpleNamespace(agents={"opencode": SimpleNamespace(borrow_picker_server=borrow)})
+        )
+
+        models = await picker_inventory.discover(controller, str(fake_bin), str(cwd))
+        assert [m.id for m in models] == ["openai/gpt-5"]
+
+        state["live_key"] = "sk-v2-wrong"
+        with pytest.raises(ValueError, match="different effective provider credential"):
+            await picker_inventory.discover(controller, str(fake_bin), str(cwd))
+
+        state["live_key"] = "sk-v2-disk"
+        state["plugins"] = []
+        with pytest.raises(ValueError, match="unproven effective OpenCode config"):
+            await picker_inventory.discover(controller, str(fake_bin), str(cwd))
+    finally:
+        await hub_client.close_http_session()
+        await direct_client.close_http_session()
+        await runner.cleanup()
+
+
+def test_opencode_permission_status_and_setup_honor_jsonc_and_xdg_or_config_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Contract: OpenCode config path discovery and permission status/setup honor opencode.jsonc, XDG_CONFIG_HOME, and OPENCODE_CONFIG_DIR."""
+    _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
+    custom_xdg = tmp_path / "custom-xdg"
+    xdg_jsonc = custom_xdg / "opencode" / "opencode.jsonc"
+    xdg_jsonc.parent.mkdir(parents=True, exist_ok=True)
+    xdg_jsonc.write_text('// user jsonc\n{"permission": "prompt"}\n', encoding="utf-8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(custom_xdg))
+    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(
+        api,
+        "detect_cli",
+        lambda *_a, **_kw: {"found": True, "status": "ok", "version": "1.19.6", "path": "opencode"},
+    )
+
+    status = api.opencode_permission_status()
+    assert status["ok"] is True
+    assert status["permission_allowed"] is False
+    assert status["config_path"] == str(xdg_jsonc)
+
+    updated = api.setup_opencode_permission()
+    assert updated["ok"] is True
+    assert updated["config_path"] == str(xdg_jsonc)
+    assert api.opencode_permission_status()["permission_allowed"] is True
+
+    override_dir = tmp_path / "override-dir"
+    override_jsonc = override_dir / "opencode.jsonc"
+    override_jsonc.parent.mkdir(parents=True, exist_ok=True)
+    override_jsonc.write_text(
+        '// v2 policy\n{"policies": [{"action": "tool.use", "resource": "*", "effect": "allow"}]}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(override_dir))
+    monkeypatch.setattr(
+        api,
+        "detect_cli",
+        lambda *_a, **_kw: {"found": True, "status": "ok", "version": "2.0.32", "path": "opencode"},
+    )
+
+    override_status = api.opencode_permission_status()
+    assert override_status["ok"] is True
+    assert override_status["permission_allowed"] is True
+    assert override_status["config_path"] == str(override_jsonc)

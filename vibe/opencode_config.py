@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -318,12 +319,41 @@ def managed_opencode_runtime_config_content(
     return json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n"
 
 
+def _env_matches_resolved_home(resolved_home: Path) -> bool:
+    env_home = os.environ.get("HOME") or os.environ.get("USERPROFILE")
+    if not env_home:
+        return True
+    try:
+        return Path(env_home).expanduser().resolve() == resolved_home.expanduser().resolve()
+    except OSError:
+        return Path(env_home) == resolved_home
+
+
 def get_opencode_config_paths(home: Path | None = None) -> list[Path]:
     resolved_home = home or Path.home()
-    return [
-        resolved_home / ".config" / "opencode" / "opencode.json",
-        resolved_home / ".opencode" / "opencode.json",
-    ]
+    dirs: list[Path] = []
+    if home is None and _env_matches_resolved_home(resolved_home):
+        env_dir = os.environ.get("OPENCODE_CONFIG_DIR", "").strip()
+        if env_dir:
+            dirs.append(Path(env_dir).expanduser())
+        xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
+        if xdg_config:
+            dirs.append(Path(xdg_config).expanduser() / "opencode")
+    dirs.extend(
+        [
+            resolved_home / ".config" / "opencode",
+            resolved_home / ".opencode",
+        ]
+    )
+    paths: list[Path] = []
+    seen_dirs: set[Path] = set()
+    for directory in dirs:
+        if directory in seen_dirs:
+            continue
+        seen_dirs.add(directory)
+        paths.append(directory / "opencode.json")
+        paths.append(directory / "opencode.jsonc")
+    return paths
 
 
 def _strip_jsonc_comments(source: str) -> str:
