@@ -7,7 +7,7 @@ machines carries the names of the partners.
 from __future__ import annotations
 
 from dataclasses import asdict
-from datetime import timedelta
+from datetime import datetime, timedelta
 import hashlib
 import json
 from uuid import uuid4
@@ -25,11 +25,12 @@ from storage.models import mail_friend_work as work, mail_friends as friends, ma
 OWN = "@own"
 #: What is kept of an Avibe by its number, in ``mail_friend_work``: a question for him, his "not mine" for good, the key of
 #: one that left, one that is missing just now, one without a mailbox, the names it told, what it was told, what it is owed,
-#: and who had added it, of one that he had made a friend before. Such a one is never lost by what avibe.bot says: every way
+#: that he has heard of it, and who had added it, of one that he had made a friend before. Such a one is never lost by what avibe.bot says: every way
 #: out of the group leads back to the friend it was.
-ASK, NO, LEFT, AWAY, NONE, NAMES, TOLD, OWED, HAND = (
-    "own_ask", "own_no", "own_left", "own_away", "own_none", "own_names", "own_told", "own_owed", "own_hand")
+ASK, NO, LEFT, AWAY, NONE, NAMES, TOLD, OWED, SAID, HAND = (
+    "own_ask", "own_no", "own_left", "own_away", "own_none", "own_names", "own_told", "own_owed", "own_said", "own_hand")
 MISSING = timedelta(hours=24)
+AGAIN = timedelta(hours=1)  # The names are told again to one that has not got them, but not more often.
 MOST = 100
 NOT_HIS = "{avibe} is not an Avibe of your user, though it was listed as one. Your user said so. Its letters are in Junk now."
 
@@ -107,8 +108,9 @@ class OwnAvibes:
 
     def _unknown(self, conn, ids, stamp) -> list[str]:
         known = set(conn.scalars(select(friends.c.instance_id).filter_by(**self.scope).where(friends.c.state.in_(grants._ACTIVE))))
-        for row in conn.execute(select(work).filter_by(**self.scope).where(work.c.kind.in_((ASK, NO, NONE)))):
-            if row.kind == NO or row.kind == ASK and not _data(row).get("yes") or row.kind == NONE and row.due_at > stamp:
+        # Whom he has shut out stays out, whatever avibe.bot says of him.
+        for row in conn.execute(select(work).filter_by(**self.scope).where(work.c.kind.in_((ASK, NO, NONE, "blocked")))):
+            if row.kind in (NO, "blocked") or row.kind == ASK and not _data(row).get("yes") or row.kind == NONE and row.due_at > stamp:
                 known.add(row.slot)
         return sorted(ids - known - {self.binding.local_instance_id})
 
@@ -130,9 +132,14 @@ class OwnAvibes:
         """A friend he had added himself. The pair, the letters and what he wrote about it stay as they are."""
         grants._put(conn, self.scope, HAND, row.instance_id, dict(added_by=row.added_by), now)
         conn.execute(friends.update().filter_by(**self.scope, instance_id=row.instance_id).values(added_by=OWN, same_owner=True))
-        if not told:
-            mail_key_notices.tell(conn, self.scope, "own:" + row.instance_id, "mail.notice.ownJoined", row.label, now)
+        self._say_joined(conn, row.instance_id, row.label, now, told=told)
         grants.changed(conn)
+
+    def _say_joined(self, conn, instance, label, now, *, told: bool) -> None:
+        """Once for each. It may be missing and come back many times, as when it is paired again."""
+        if not told and not grants._entry(conn, self.scope, SAID, instance):
+            mail_key_notices.tell(conn, self.scope, "own:" + instance, "mail.notice.ownJoined", label, now)
+        grants._put(conn, self.scope, SAID, instance, {}, now)
 
     def _friend_again(self, conn, row) -> None:
         before = _data(grants._entry(conn, self.scope, HAND, row.instance_id))
@@ -154,7 +161,8 @@ class OwnAvibes:
         instance, now = peer.instance_id, mail._now()
         with self.store._connection(write=True) as conn:
             friend, ask = grants._friend(conn, self.scope, instance), grants._entry(conn, self.scope, ASK, instance)
-            if friend and friend.state in grants._ACTIVE or grants._entry(conn, self.scope, NO, instance):
+            if (friend and friend.state in grants._ACTIVE or grants._entry(conn, self.scope, NO, instance)
+                    or grants._entry(conn, self.scope, "blocked", instance)):
                 return
             asked = _data(ask)
             left, pin = _data(grants._entry(conn, self.scope, LEFT, instance)), mail_pins._pin(conn, self.binding, instance)
@@ -190,10 +198,8 @@ class OwnAvibes:
         conn.execute(insert(friends).values(**self.scope, **values).on_conflict_do_update(set_=values))
         mail_quiet.befriended(conn, self.scope, peer, now)
         grants._invalidate(conn, self.binding, now)
-        if told:
-            mail_key_notices.settle(conn, self.scope, "own:" + peer.instance_id)
-        else:
-            mail_key_notices.tell(conn, self.scope, "own:" + peer.instance_id, "mail.notice.ownJoined", peer.label, now)
+        mail_key_notices.settle(conn, self.scope, "own:" + peer.instance_id)
+        self._say_joined(conn, peer.instance_id, peer.label, now, told=told)
 
     # What he says
 
@@ -293,7 +299,7 @@ class OwnAvibes:
         with self.store._connection() as conn:
             rest, found, names = resting(conn, self.scope), [], self.roster(conn)
             theirs = set(conn.scalars(select(work.c.slot).filter_by(**self.scope, kind=NAMES)))
-            told = {row.slot: _data(row).get("mark") for row in conn.execute(select(work).filter_by(**self.scope, kind=TOLD))}
+            now, told = mail._now().isoformat(), {row.slot: _data(row) for row in conn.execute(select(work).filter_by(**self.scope, kind=TOLD))}
             owed = conn.execute(select(work).filter_by(**self.scope, kind=OWED)).all()
             for row in conn.execute(_own(self.scope)).all():
                 if row.state != "friend" or row.instance_id in rest:
@@ -301,7 +307,8 @@ class OwnAvibes:
                 # ``yours``: whether we have theirs. Whoever took the other in first told its names to somebody who threw them away.
                 body = json.dumps(dict(names=names, yours=row.instance_id in theirs), ensure_ascii=False, separators=(",", ":"))
                 mark = hashlib.sha256(body.encode()).hexdigest()
-                if told.get(row.instance_id) != mark:
+                before = told.get(row.instance_id, {})
+                if before.get("mark") != mark and before.get("wait", "") <= now:
                     found.append((grants._peer(row), "roster", body, mark))
                 found += [(grants._peer(row), "not_mine", each.payload_json, each.id) for each in owed if each.slot.startswith(row.instance_id + " ")]
             return found
@@ -317,7 +324,8 @@ class OwnAvibes:
     def told(self, peer: Peer, kind: str, settles: str) -> None:
         with self.store._connection(write=True) as conn:
             if kind == "roster":
-                grants._put(conn, self.scope, TOLD, peer.instance_id, dict(mark=settles), mail._now())
+                before = _data(grants._entry(conn, self.scope, TOLD, peer.instance_id))
+                grants._put(conn, self.scope, TOLD, peer.instance_id, dict(mark=settles, again=before.get("again")), mail._now())
             else:
                 conn.execute(work.delete().filter_by(**self.scope, kind=OWED, id=settles))
 
@@ -337,8 +345,11 @@ def heard(conn, book, friend, value: Content, now) -> None:
             if names != _data(grants._entry(conn, book.scope, NAMES, friend.instance_id)).get("names"):
                 grants._put(conn, book.scope, NAMES, friend.instance_id, dict(names=names), now)
                 grants.changed(conn)
-            if not said["yours"]:
-                _drop(conn, book.scope, friend.instance_id, TOLD)
+            told = _data(grants._entry(conn, book.scope, TOLD, friend.instance_id))
+            if not said["yours"] and told.get("mark"):
+                last = told.get("again")
+                wait = max(now.isoformat(), (datetime.fromisoformat(last) + AGAIN).isoformat()) if last else now.isoformat()
+                grants._put(conn, book.scope, TOLD, friend.instance_id, dict(mark=None, wait=wait, again=wait), now)
             return
         instance = said["instance"]
         if said.keys() != {"instance"} or not isinstance(instance, str):
@@ -386,7 +397,7 @@ def listed(conn, scope, dealings) -> tuple[list[dict], list[dict]]:
                           friend=row.instance_id in hand,  # He had added it himself, and it stays that whatever he answers.
                           key_changed=dict(on=row.key_changed, ask_at=None) if row.key_changed else None,
                           names=partners))
-    group.sort(key=lambda item: (item["last"] or "", item["since"]), reverse=True)
+    group.sort(key=lambda item: (item["last"] or "", item["since"] or ""), reverse=True)
     asks = [dict(id=row.id, avibe=data["label"], at=row.created_at, said_by=data.get("said_by"), new_key=bool(data.get("new_key")), friend=bool(data.get("friend")))
             for row in conn.execute(select(work).filter_by(**scope, kind=ASK).order_by(work.c.created_at)) if not (data := _data(row)).get("yes")]
     return group, asks

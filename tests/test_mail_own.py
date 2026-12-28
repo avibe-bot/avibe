@@ -51,7 +51,7 @@ def _group(homes, name):  # noqa: F811
 
 def _kinds(homes, name):  # noqa: F811
     with homes.use(name).engine.connect() as conn:
-        return {(row.kind, row.slot.split(":")[0]) for row in conn.execute(select(W.c.kind, W.c.slot).where(W.c.kind.like("own_%")))}
+        return {(row.kind, row.slot.split(":")[0]) for row in conn.execute(select(W.c.kind, W.c.slot).where(W.c.kind.like("own_%"), W.c.kind != "own_said"))}
 
 
 def _notices(homes, name):  # noqa: F811
@@ -363,17 +363,23 @@ def test_with_remote_access_off_a_friend_he_had_added_stays_one_until_he_answers
     assert _friend(his, "One")[1] and _friend(his, "Two") == ([("one", "Harbor")], []) and "own_asks" not in _api(his, "Two")
 
 
-def test_what_another_avibe_says_takes_no_friend_from_him(homes, his, monkeypatch):  # noqa: F811
+def _said(kind, body, his):
+    return Content("main", "main", "", his.relay.now.isoformat(), 0, "m", None, None, json.dumps(body), "three", str(uuid4()), None, type=kind)
+
+
+def _say_not_mine(his, sender, named):
+    with his.use("Two").engine.begin() as conn:
+        row = conn.execute(select(F).filter_by(instance_id=sender)).one()
+        mail_own.heard(conn, grants.Friends(his.store("Two")), row, _said("not_mine", dict(instance=named), his), his.relay.now)
+
+
+def test_what_another_avibe_says_takes_no_friend_from_him(homes, his):  # noqa: F811
     _friends_of_old(his, homes)
     _others(his, "Three")
     his.rounds(4)
-    three = his.relay.keys["Three"]
-    with his.use("Two").engine.begin() as conn:
-        book = grants.Friends(his.store("Two"))
-        said = Content("main", "main", "", his.relay.now.isoformat(), 0, "m", None, None, '{"instance":"One"}', "three", str(uuid4()), None, type="not_mine")
-        mail_own.heard(conn, book, conn.execute(select(F).filter_by(instance_id=three.instance_id)).one(), said, his.relay.now)
+    _say_not_mine(his, "Three", "One")
     page = _api(his, "Two")
-    assert [(entry["avibe"], entry["name"]) for entry in page["friends"]] == [("one", "Harbor")]
+    assert [(entry["avibe"], entry["name"]) for entry in page["friends"]] == [("one", "Harbor")] and ("own_names", "One") not in _kinds(his, "Two")
     assert [(ask["avibe"], ask["said_by"], ask["friend"]) for ask in page["own_asks"]] == [("one", "three", True)]
 
 
@@ -389,3 +395,65 @@ def test_one_that_left_and_comes_back_with_another_key_is_asked_about(his):
     his.rounds(2, "Two")
     page = _api(his, "Two")
     assert [(ask["avibe"], ask["new_key"]) for ask in page["own_asks"]] == [("three", True)]
+
+
+def test_whom_he_has_blocked_stays_blocked_whatever_avibe_bot_says(homes, his):  # noqa: F811
+    _friends_of_old(his, homes)
+    _others(his, "Three")
+    _api(his, "Two", "block", id="entry")
+    with his.use("Two").engine.begin() as conn:
+        book = grants.Friends(his.store("Two"))
+        grants._put(conn, book.scope, "blocked", "Three", dict(label="three", address="qa", name=None), his.relay.now)
+    his.rounds(4)
+    page = _api(his, "Two")
+    assert sorted((row["avibe"], row["was"]) for row in page["blocked"]) == [("one", "friend"), ("three", "request")]
+    assert not page["friends"] and not page.keys() & {"own", "own_asks"} and _notices(his, "Two") == []
+    # He lets them in again himself. Then they are his other Avibes like all others.
+    for row in page["blocked"]:
+        _api(his, "Two", "unblock", id=row["id"])
+    his.rounds(3)
+    assert sorted(entry["avibe"] for entry in _api(his, "Two")["own"]) == ["one", "three"]
+
+
+def test_after_another_avibes_word_it_does_not_move_in_again_before_he_answers(homes, his):  # noqa: F811
+    _friends_of_old(his, homes)
+    _others(his, "Three")
+    his.rounds(4)
+    _say_not_mine(his, "Three", "One")
+    his.rounds(3)
+    page = _api(his, "Two")
+    assert [entry["avibe"] for entry in page["friends"]] == ["one"] and [ask["avibe"] for ask in page["own_asks"]] == ["one"]
+    _api(his, "Two", "own", id=page["own_asks"][0]["id"], answer="mine")
+    assert ("one", True) in _friend(his, "Two")[1]
+
+
+def test_he_hears_of_each_once_however_often_it_is_missing(homes, his):  # noqa: F811
+    _friends_of_old(his, homes)
+    _others(his, "Three")
+    heard = []
+    for owner in ("he", "nobody") * 3 + ("he",):
+        for name in ("One", "Three"):
+            his.relay.owned[name] = owner
+        his.rounds(1, "Two")
+        if owner == "nobody":
+            his.rounds(1, "Two", seconds=25 * 3600)
+            his.rounds(1, "Two")
+        with his.use("Two").engine.begin() as conn:  # Each is told in the workspace, and paid.
+            heard += [json.loads(raw)["address"] for raw in conn.scalars(W.delete().filter_by(kind="key_notice").returning(W.c.payload_json))]
+    assert sorted(heard) == ["one", "three"] and len(_api(his, "Two")["own"]) == 2
+
+
+def test_one_that_always_says_it_has_no_names_is_told_once_an_hour_at_most(his):
+    his.rounds(5)
+    one, sent = his.relay.keys["One"], []
+    book = grants.Friends(his.store("Two"))
+    for minute in range(0, 185, 5):
+        his.relay.advance(300)
+        with his.use("Two").engine.begin() as conn:
+            row = conn.execute(select(F).filter_by(instance_id=one.instance_id)).one()
+            mail_own.heard(conn, book, row, _said("roster", dict(names=[dict(name="alice", display=None)], yours=False), his), his.relay.now)
+        calls = his.relay.calls["send"]
+        assert his.tick("Two") == State.READY
+        if his.relay.calls["send"] > calls:
+            sent.append(minute)
+    assert sent[0] == 0 and 3 <= len(sent) <= 4 and all(later - earlier >= 60 for earlier, later in zip(sent, sent[1:]))
