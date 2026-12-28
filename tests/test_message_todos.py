@@ -291,3 +291,35 @@ async def test_a_press_and_a_swipe_cannot_undo_each_other(live, queue):  # noqa:
     assert not data['todos'] and data['struck_today'][0]['answered_at']
     back = owner('PUT', path, payload={'n': 0, 'waits': True}).get_json()['todo']
     assert back['answered_at'] and back['hurry'] == 'urgent'
+
+
+async def test_real_dispatch_rejection_and_retry_then_renew_aged_mark(talk, here, monkeypatch):  # noqa: F811
+    from vibe import internal_client
+
+    engine, owner, wakes = talk
+    mid = (await _spoken(engine, owner, wakes, here))['id']
+    path = f'/api/sessions/{here}/messages'
+    mark = path+f'/{mid}/todo'
+    original = owner('PUT', mark, payload={'waits': True}).get_json()['todo']
+    payload = {'metadata': {'client_message_id': 'retry-me'}, 'text': 'Yes', 'quote': {'message_id': mid}}
+    rejected = []
+
+    async def reject(message):
+        rejected.append(message['user_message_id'])
+        return {'status_code': 500, 'body': {'error': 'controller rejected'}}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(internal_client, 'dispatch_async', reject)
+        assert owner('POST', path, payload=payload).status_code == 502
+    assert not owner('GET', '/api/todos').get_json()['todos'][0]['answered_at']
+    assert owner('POST', path, payload=payload).status_code == 202
+    assert rejected == [wakes[-1]['id']]
+    assert owner('GET', '/api/todos').get_json()['todos'][0]['answered_at']
+    assert not owner('PUT', mark, payload={'waits': True}).get_json()['changed']
+    later = datetime.now(timezone.utc)+timedelta(days=4)
+    monkeypatch.setattr(todos, '_now', lambda: later)
+    assert not owner('GET', '/api/todos').get_json()['todos']
+    fresh = owner('PUT', mark, payload={'waits': True}).get_json()
+    assert fresh['changed'] and fresh['todo']['id'] == original['id']
+    row, = owner('GET', '/api/todos').get_json()['todos']
+    assert row['at'] == later.isoformat() and not row['answered_at']

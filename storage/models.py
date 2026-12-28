@@ -1299,6 +1299,8 @@ message_todos = Table(
     Column("answered_delivery_id", Text()), Column("earlier_answers_json", Text()),
 )
 Index("ix_todos_open", message_todos.c.session_id, sqlite_where=text("struck_at IS NULL"))
+Index("ix_todos_answered", message_todos.c.answered_delivery_id, sqlite_where=text("answered_delivery_id IS NOT NULL"))
+Index("ix_todos_endings", message_todos.c.session_id, message_todos.c.struck_at, sqlite_where=text("ends_topic = 1"))
 Index("ix_todos_struck", message_todos.c.struck_at, sqlite_where=text("struck_at IS NOT NULL"))
 message_keeps = Table(
     "message_keeps", metadata,
