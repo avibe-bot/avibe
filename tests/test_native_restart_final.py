@@ -60,6 +60,51 @@ def rollout(monkeypatch, tmp_path, engine, session_id, turn_id, case="final"):
         file.write_bytes(file.read_bytes()[:-5])
 
 
+@pytest.mark.parametrize("failures", [1, 99])
+def test_failed_final_delivery_releases_session(isolated_state, tmp_path, monkeypatch, failures):
+    from core import agent_output
+    from core.controller import Controller
+    from core.session_turns import DeliveryRequest
+
+    cut = _accepted_turn(tmp_path, backend="codex")
+    rollout(monkeypatch, tmp_path, cut.engine, cut.session_id, cut.turn_id)
+    manager = cut.manager
+    manager.controller._session_id_from_context = Controller._session_id_from_context
+    manager._active_identity = lambda *_: None
+    manager.RESTART_RECOVERY_RETRY_DELAYS = (0, 0)
+    real = agent_output.emit_output
+    attempts = 0
+
+    async def broken(controller, context, event):
+        nonlocal attempts
+        if isinstance(event, agent_output.TurnEnd):
+            attempts += 1
+            if attempts <= failures:
+                raise RuntimeError("send failed")
+        return await real(controller, context, event)
+
+    monkeypatch.setattr(agent_output, "emit_output", broken)
+
+    async def recover():
+        await manager.recover_durable_delivery_state(service_restart=True)
+        await asyncio.wait_for(manager._restart_recovery_retries[cut.session_id], timeout=3)
+        with cut.engine.connect() as conn:
+            turn = message_deliveries.get_turn(conn, cut.turn_id)
+            rows = messages_service.list_session_messages(conn, session_id=cut.session_id)["messages"]
+        assert attempts == (2 if failures == 1 else 3)
+        assert turn["terminal_outcome"] == ("completed" if failures == 1 else "failed")
+        assert [r["type"] for r in rows if r["type"] in ("result", "notify")] == [
+            "result" if failures == 1 else "notify"
+        ]
+        await manager.deliver(
+            DeliveryRequest(session_id=cut.session_id, priority="p3", content="next"),
+            context=cut.context(cut.session_id),
+        )
+        assert cut.starts == [(cut.session_id, "next")]
+
+    asyncio.run(recover())
+
+
 @pytest.mark.parametrize("cut", ["shutdown", "crash"])
 def test_completed_codex_run_survives_restart(isolated_state, tmp_path, monkeypatch, cut):
     from core.controller import Controller

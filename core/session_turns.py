@@ -1071,6 +1071,7 @@ class SessionTurnManager:
         # restart reruns it whatever this queue held.
         self._reruns_awaiting_transport: dict[str, list[tuple[str, str]]] = {}
         self._recovering_finals: set[str] = set()
+        self._final_failures: dict[str, int] = {}
         # One retry per Session whose cut Vibey Turn startup had to leave open, and what wakes
         # it before its next pass: that Turn settling (a Stop has no runtime to reach then).
         self._restart_recovery_retries: dict[str, asyncio.Task[None]] = {}
@@ -12849,6 +12850,7 @@ class SessionTurnManager:
                 if self._restart_recovery_retries.get(session_id) is asyncio.current_task():
                     self._restart_recovery_retries.pop(session_id, None)
                     self._restart_recovery_wakes.pop(session_id, None)
+                    self._final_failures.pop(turn_id, None)
 
         self._restart_recovery_wakes[session_id] = (loop, wake)
         self._restart_recovery_retries[session_id] = loop.create_task(
@@ -13303,15 +13305,20 @@ class SessionTurnManager:
             await self._join_terminal_cleanup(turn_id)
             with self._sqlite_engine().connect() as conn:
                 current = delivery_store.get_turn(conn, turn_id)
-            if current and current["state"] == "active":
-                self._retry_restart_recovery(session_id, turn_id)
-            return True
+            if not current or current["state"] != "active":
+                return True
         except Exception:
-            logger.exception('Could not recover native final for Turn=%s', turn_id)
-            self._retry_restart_recovery(session_id, turn_id)
-            return True
+            logger.exception("Could not recover native final for Turn=%s", turn_id)
         finally:
             self._recovering_finals.discard(turn_id)
+        # Count failed attempts only, not waits for a steer or transport. A
+        # permanently broken delivery must not keep the Session's queue blocked.
+        failures = self._final_failures.get(turn_id, 0) + 1
+        if failures >= 3:
+            return False
+        self._final_failures[turn_id] = failures
+        self._retry_restart_recovery(session_id, turn_id)
+        return True
 
     async def _recover_restart_cut_vibey_turn(self, turn_id: str, attempt_id: str) -> str:
         """Settle a Vibey Turn a restart cut: ``rerun``, ``held``, ``wait``, or ``unavailable``.
