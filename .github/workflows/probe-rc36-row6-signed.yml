@@ -1,0 +1,65 @@
+name: probe-rc36-row6-signed
+
+# Scratch hosted macos-26 signed-App press gate for rc36 Row 6:
+#   Rehearsal on signed rc33 -> rc34 -> rc33 -> rc34 first;
+#   flip ROW6_V2_* to gh-v3.2.15rc36 (and ROW6_EXPECT_DB_SUBSTR=0157)
+#   the instant rc36 is signed and published (~04:30).
+on:
+  push:
+    branches:
+      - scratch/rc36-row6-signed
+
+permissions:
+  contents: read
+
+concurrency:
+  group: probe-rc36-row6-signed
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  row6-signed-press-macos:
+    name: Row 6 signed macOS App press gate (rc33 <-> V2)
+    if: github.repository == 'avibe-bot/avibe'
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          python-version: "3.12"
+
+      - name: Run Row 6 signed macOS App press gate (rehearsal rc33 <-> rc34)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONUNBUFFERED: "1"
+          ROW6_V1_LABEL: rc33
+          ROW6_V1_TAG: gh-v3.2.15rc33
+          ROW6_V1_DMG: Avibe_3.2.15-rc.33_aarch64-apple-darwin.dmg
+          ROW6_V1_SHA256: 73e6c1f0069c4d77023ede3998b33fb8a281f6c893ff4397f4d653f7d484ba52
+          ROW6_V2_LABEL: rc34
+          ROW6_V2_TAG: gh-v3.2.15rc34
+          ROW6_V2_DMG: Avibe_3.2.15-rc.34_aarch64-apple-darwin.dmg
+          ROW6_V2_SHA256: a740ce2f741c5e83b2e0884abbc3a4b460ddfd39df800f3deb3a9e98070fee39
+          ROW6_EXPECT_DB_SUBSTR: "0154"
+          ROW6_BACK_SH_SHA256: 510faf29972c43a997571e198346cd6fae49da043fe7f87ad55767044fc18300
+          ROW6_EVIDENCE_DIR: ${{ runner.temp }}/row6-evidence
+        run: |
+          uv run --no-project --python 3.12 \
+            --with sqlalchemy --with alembic --with httpx --with packaging --with pyyaml --with psutil \
+            python scripts/_probe_rc36_row6_signed.py
+
+      - name: Upload Row 6 signed-App evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: row6-signed-press-macos-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/row6-evidence
+          if-no-files-found: warn
+          retention-days: 7

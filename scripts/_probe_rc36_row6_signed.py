@@ -1,0 +1,2025 @@
+#!/usr/bin/env python3
+"""Hosted macOS arm64 signed-App press-rehearsal driver for rc36 Row 6.
+
+Exercises the exact signed macOS press lifecycle on GitHub-hosted macos-26
+(no sign-in, no real key, loopback-only mock Anthropic upstream):
+
+  1. Seed taken-over `~/.local/bin/vibe` trampoline (exact `trampoline.rs`
+     `standalone=False` script) + `desktop-migration.json` + backup dir,
+     plus `~/.zprofile`/`~/.zshrc` adding `$HOME/.local/bin` to PATH.
+  2. Station 1 (`V1`, signed `rc33`):
+       - launch signed `Avibe.app`, hydrate, wait for `avault` + `model-hub-engine`
+       - configure loopback Anthropic source + `c-loopback-fixture` on Vibey
+       - ensure partner `main` (`ses_main`), pin model, turn Topics ON
+         (`PUT /api/settings/experimental/topic-list {"enabled": true}`),
+         create and seed a partner topic with `main`
+       - verify 1 App / 1 service / 1 UI / 0 leftovers, topics readable,
+         `~/.local/bin/vibe` byte-for-byte identical, and `vibe version` +
+         `vibe status` from BOTH Terminal (`/bin/zsh -lc`) and script (`/bin/sh -c`)
+  3. Stage active mid-stream Turn on partner `main` (`ses_main`) + 1 queued
+     waiting message (`vibe send main --when next --no-reply`) + 1 held inbox
+     message (`vibe send main --when later --no-reply`).
+  4. Transition 1 — Real Desktop self-update button `V1 -> V2`:
+       - measure `page_away_seconds`
+       - verify Station 2 (`V2`): 1 App / 1 service / 1 UI / 0 leftovers,
+         DB migration (`alembic_version`), Turn + waiting message completed ONCE
+         (`restart_streak=1`, exact hit counts, exact 1 result row each, exact 1
+         inbox read), topics readable, Terminal + script `vibe` answers `V2`,
+         and `~/.local/bin/vibe` byte-for-byte identical (`#6779`).
+  5. Stage unmodified `scripts/back.sh` (assert SHA-256 `510faf29...18300`) +
+     `back.env` + pre-staged DMGs; run `--check` both ways.
+  6. Stage fresh active partner Turn + waiting message on `ses_main`.
+  7. Transition 2 — `back.sh V2 V1` from an Agent-like shell:
+       - assert `vibe stop ended with 0`, NO `Force-killing lingering runtime`,
+         `BACK ON <V1>`, clean env (no leaked `AVIBE_HOME`/`AVIBE_SESSION_ID`/
+         `AVIBE_CALLER_*`), `page_away_seconds`
+       - verify Station 3 (`V1`): all invariants, Turn + waiting message ONCE,
+         topics STILL ON & readable on `V1`, Terminal + script `vibe` answers `V1`,
+         and `~/.local/bin/vibe` byte-for-byte identical.
+  8. Stage fresh active partner Turn + waiting message on `ses_main`.
+  9. Transition 3 — `back.sh V1 V2` from an Agent-like shell:
+       - assert `vibe stop ended with 0`, NO `Force-killing lingering runtime`,
+         `BACK ON <V2>`, clean env, `page_away_seconds`
+       - verify Station 4 (`V2`): all invariants, Turn + waiting message ONCE,
+         prior history + partner topic intact across all 4 stations, Terminal +
+         script `vibe` answers `V2`, and `~/.local/bin/vibe` byte-for-byte identical.
+"""
+
+from __future__ import annotations
+
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
+import fcntl
+from functools import partial
+import hashlib
+import http.cookiejar
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import socket
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+import psutil
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts import run_macos_desktop_live_gate as gate  # noqa: E402
+
+intel_smoke = gate.intel_smoke
+rc8 = gate.rc8
+
+V1_LABEL = os.environ["ROW6_V1_LABEL"]
+V1_TAG = os.environ["ROW6_V1_TAG"]
+V1_DMG = os.environ["ROW6_V1_DMG"]
+V1_SHA256 = os.environ["ROW6_V1_SHA256"]
+
+V2_LABEL = os.environ["ROW6_V2_LABEL"]
+V2_TAG = os.environ["ROW6_V2_TAG"]
+V2_DMG = os.environ["ROW6_V2_DMG"]
+V2_SHA256 = os.environ["ROW6_V2_SHA256"]
+
+TEAM_ID = os.environ.get("ROW6_TEAM_ID", "68B2SQ6YK3")
+EXPECT_DB_SUBSTR = os.environ.get("ROW6_EXPECT_DB_SUBSTR", "").strip()
+EXPECTED_BACK_SH_SHA256 = os.environ.get(
+    "ROW6_BACK_SH_SHA256",
+    "510faf29972c43a997571e198346cd6fae49da043fe7f87ad55767044fc18300",
+)
+EVIDENCE_DIR = Path(
+    os.environ.get(
+        "ROW6_EVIDENCE_DIR",
+        str(Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "row6-evidence"),
+    )
+)
+PORT = 5123
+MID = "c-loopback-fixture"
+SERVICE_PHASE_RUNNING = "running"
+TOKEN_RE = re.compile(r"ROW6_TOKEN:([A-Za-z0-9_-]+)")
+SENT_NUMBER_RE = re.compile(r"(?:Sent as [^/\s]+/|Kept for \S+ as )(\d+)")
+FORBIDDEN_ENV_KEYS = (
+    "AVIBE_HOME",
+    "AVIBE_SESSION_ID",
+    "AVIBE_CALLER_SESSION_ID",
+    "AVIBE_CALLER_RUN_ID",
+)
+
+
+class Row6Error(RuntimeError):
+    """Raised when a Row 6 signed-App press invariant fails."""
+
+
+def _log(msg: str) -> None:
+    print(f"[row6 {time.strftime('%H:%M:%S', time.gmtime())}] {msg}", flush=True)
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _wait_for_mirror(tag: str, timeout_s: float = 900.0) -> None:
+    """Wait until dl.avibe.bot/index/releases.json lists *tag* with its macOS arm64 update manifest."""
+    url = "https://dl.avibe.bot/index/releases.json"
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"Cache-Control": "no-cache", "User-Agent": "avibe-row6-probe"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            for rel in data.get("releases") or []:
+                if (rel.get("tag_name") or rel.get("tag")) == tag:
+                    names = {
+                        a.get("name")
+                        for a in (rel.get("assets") or [])
+                        if isinstance(a, dict)
+                    }
+                    if "desktop-update-aarch64-apple-darwin.json" in names:
+                        _log(f"Mirror dl.avibe.bot carries {tag}")
+                        return
+        except Exception as exc:
+            _log(f"Waiting for mirror {tag}: {exc!r}")
+        if time.monotonic() >= deadline:
+            raise Row6Error(f"mirror_missing:{tag}")
+        time.sleep(15.0)
+
+
+def _render_taken_over_trampoline(pointer_path: Path) -> bytes:
+    """Render the exact POSIX take-over trampoline matching `trampoline.rs` (`standalone=False`)."""
+    escaped = str(pointer_path).replace("'", "'\\''")
+    script = f"""#!/bin/sh
+# AVIBE_DESKTOP_TRAMPOLINE_V1
+# Managed by Avibe Desktop. Do not edit by hand.
+set -eu
+
+POINTER_FILE='{escaped}'
+if [ ! -f "$POINTER_FILE" ] || [ -L "$POINTER_FILE" ]; then
+  printf '%s\\n' 'Avibe Desktop runtime pointer is missing. Open Avibe Desktop to repair, or reinstall the CLI (re-run the install script).' >&2
+  exit 1
+fi
+
+RUNTIME_ROOT=""
+RUNTIME_ID=""
+PYTHON_BIN=""
+NODE_BIN=""
+NPM_CLI=""
+BACKENDS_ROOT=""
+APP_BUNDLE_DIR=""
+
+# Single-pass read on one open file descriptor so concurrent atomic updates to
+# current-runtime.json never mix fields from two different Runtime slots.
+while IFS= read -r line || [ -n "$line" ]; do
+  trimmed="${{line#"${{line%%[! ]*}}"}}"
+  trimmed="${{trimmed%"$(printf '\\r')"}}"
+  case "$trimmed" in
+    \\"runtime_root\\":*) key=RUNTIME_ROOT ; val="${{trimmed#\\"runtime_root\\":}}" ;;
+    \\"runtime_id\\":*) key=RUNTIME_ID ; val="${{trimmed#\\"runtime_id\\":}}" ;;
+    \\"python\\":*) key=PYTHON_BIN ; val="${{trimmed#\\"python\\":}}" ;;
+    \\"node\\":*) key=NODE_BIN ; val="${{trimmed#\\"node\\":}}" ;;
+    \\"npm_cli\\":*) key=NPM_CLI ; val="${{trimmed#\\"npm_cli\\":}}" ;;
+    \\"backends_root\\":*) key=BACKENDS_ROOT ; val="${{trimmed#\\"backends_root\\":}}" ;;
+    \\"app_bundle_dir\\":*) key=APP_BUNDLE_DIR ; val="${{trimmed#\\"app_bundle_dir\\":}}" ;;
+    *) continue ;;
+  esac
+  val="${{val#"${{val%%[! ]*}}"}}"
+  val="${{val%,}}"
+  case "$val" in
+    \\"*\\") val="${{val#\\"}}" ; val="${{val%\\"}}" ;;
+    *) continue ;;
+  esac
+  case "$key" in
+    RUNTIME_ROOT) RUNTIME_ROOT="$val" ;;
+    RUNTIME_ID) RUNTIME_ID="$val" ;;
+    PYTHON_BIN) PYTHON_BIN="$val" ;;
+    NODE_BIN) NODE_BIN="$val" ;;
+    NPM_CLI) NPM_CLI="$val" ;;
+    BACKENDS_ROOT) BACKENDS_ROOT="$val" ;;
+    APP_BUNDLE_DIR) APP_BUNDLE_DIR="$val" ;;
+  esac
+done < "$POINTER_FILE"
+
+if [ -z "$RUNTIME_ROOT" ] || [ -z "$RUNTIME_ID" ] || [ -z "$PYTHON_BIN" ] || [ -z "$NODE_BIN" ] || [ -z "$NPM_CLI" ] || [ -z "$BACKENDS_ROOT" ]; then
+  printf '%s\\n' 'Avibe Desktop runtime pointer is invalid. Open Avibe Desktop to repair, or reinstall the CLI (re-run the install script).' >&2
+  exit 1
+fi
+if [ ! -d "$RUNTIME_ROOT" ] || [ -L "$RUNTIME_ROOT" ]; then
+  printf '%s\\n' 'Avibe Desktop runtime root is invalid. Open Avibe Desktop to repair, or reinstall the CLI (re-run the install script).' >&2
+  exit 1
+fi
+if [ ! -f "$RUNTIME_ROOT/.avibe-runtime.json" ] || [ -L "$RUNTIME_ROOT/.avibe-runtime.json" ]; then
+  printf '%s\\n' 'Avibe Desktop runtime marker is missing. Open Avibe Desktop to repair, or reinstall the CLI (re-run the install script).' >&2
+  exit 1
+fi
+case "$PYTHON_BIN" in
+  "$RUNTIME_ROOT"/*) ;;
+  *)
+    printf '%s\\n' 'Avibe Desktop runtime pointer is invalid. Open Avibe Desktop to repair, or reinstall the CLI (re-run the install script).' >&2
+    exit 1
+    ;;
+esac
+if [ ! -x "$PYTHON_BIN" ]; then
+  printf '%s\\n' 'Avibe Desktop runtime interpreter is missing. Open Avibe Desktop to repair, or reinstall the CLI (re-run the install script).' >&2
+  exit 1
+fi
+
+_avibe_python_vars() {{
+  export -p | while IFS= read -r _avibe_line; do
+    case "$_avibe_line" in
+      'export PYTHON'*|'declare -x PYTHON'*)
+        _avibe_name="PYTHON${{_avibe_line#*PYTHON}}"
+        _avibe_name="${{_avibe_name%%=*}}"
+        case "$_avibe_name" in
+          *[!A-Za-z0-9_]*) ;;
+          *) printf '%s\\n' "$_avibe_name" ;;
+        esac
+        ;;
+    esac
+  done
+}}
+for _avibe_pyvar in $(_avibe_python_vars); do
+  unset "$_avibe_pyvar"
+done
+unset _avibe_pyvar AVIBE_DESKTOP_SHELL VIBE_CURRENT_EXECUTABLE AVIBE_DESKTOP_APP_BUNDLE_DIR
+export AVIBE_DESKTOP_MANAGED_RUNTIME=1
+export AVIBE_DESKTOP_RUNTIME_ROOT="$RUNTIME_ROOT"
+export AVIBE_DESKTOP_RUNTIME_ID="$RUNTIME_ID"
+export VIBE_SHOW_RUNTIME_NODE_BIN="$NODE_BIN"
+export AVIBE_DESKTOP_NPM_CLI="$NPM_CLI"
+export AVIBE_DESKTOP_BACKENDS_ROOT="$BACKENDS_ROOT"
+if [ -n "$APP_BUNDLE_DIR" ]; then
+  export AVIBE_DESKTOP_APP_BUNDLE_DIR="$APP_BUNDLE_DIR"
+fi
+export PYTHONDONTWRITEBYTECODE=1
+if [ -n "${{PATH:-}}" ]; then
+  export PATH="$RUNTIME_ROOT/bin:$PATH"
+else
+  export PATH="$RUNTIME_ROOT/bin"
+fi
+
+exec "$PYTHON_BIN" -I -B -m vibe "$@"
+"""
+    return script.encode("utf-8")
+
+
+def _seed_taken_over_cli_state(home: Path, avibe_home: Path) -> dict[str, Any]:
+    """Seed the owner's taken-over `~/.local/bin/vibe` + `desktop-migration.json` + shell profiles."""
+    app_data = home / "Library" / "Application Support" / "bot.avibe.desktop"
+    app_data.mkdir(parents=True, exist_ok=True)
+    pointer_path = app_data / "current-runtime.json"
+
+    local_bin = home / ".local" / "bin"
+    local_bin.mkdir(parents=True, exist_ok=True)
+    trampoline_path = local_bin / "vibe"
+    trampoline_bytes = _render_taken_over_trampoline(pointer_path)
+    trampoline_path.write_bytes(trampoline_bytes)
+    trampoline_path.chmod(0o755)
+
+    backup_dir = app_data / "launcher-backups" / "row6-takeover"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    orig_bin = b"#!/bin/sh\necho legacy-vibe-before-takeover\n"
+    (backup_dir / "backup.bin").write_bytes(orig_bin)
+    (backup_dir / "backup.bin").chmod(0o755)
+    (backup_dir / "backup.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "kind": "regular_file",
+                "original_path": str(trampoline_path),
+                "mode": 0o755,
+                "sha256": _sha256_bytes(orig_bin),
+                "created_at": "2026-12-28T00:00:00Z",
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    resolved_home_key = str(avibe_home.resolve())
+    migration_state = {
+        "schema_version": 1,
+        "homes": {
+            resolved_home_key: {
+                "offer_dismissed": True,
+                "migrated_at": "2026-12-28T00:00:00Z",
+                "original_launcher": str(trampoline_path),
+                "launcher_backup_path": str(backup_dir),
+                "autostart_was_on": False,
+                "updated_at": "2026-12-28T00:00:00Z",
+            }
+        },
+    }
+    (app_data / "desktop-migration.json").write_text(
+        json.dumps(migration_state, indent=2),
+        encoding="utf-8",
+    )
+
+    profile_line = 'export PATH="$HOME/.local/bin:$PATH"\n'
+    (home / ".zprofile").write_text(profile_line, encoding="utf-8")
+    (home / ".zshrc").write_text(profile_line, encoding="utf-8")
+
+    return {
+        "trampoline_path": trampoline_path,
+        "pointer_path": pointer_path,
+        "initial_bytes": trampoline_bytes,
+        "initial_sha256": _sha256_bytes(trampoline_bytes),
+        "initial_size": len(trampoline_bytes),
+    }
+
+
+@dataclass
+class TokenPlan:
+    token: str
+    hold_on_first_hit: bool
+    answer: str
+    hits: int = 0
+    held: threading.Event = field(default_factory=threading.Event)
+    closed: threading.Event = field(default_factory=threading.Event)
+    completed: threading.Event = field(default_factory=threading.Event)
+
+
+class MultiTurnMockUpstream:
+    """Thread-safe loopback Anthropic SSE upstream supporting held Turns across transitions."""
+
+    def __init__(self, *, dummy_key: str) -> None:
+        self.dummy_key = dummy_key
+        self.lock = threading.Lock()
+        self.plans: dict[str, TokenPlan] = {}
+        self.failed = False
+        self.failure_reasons: list[str] = []
+        self.total_post_messages = 0
+        self._server: ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.port: int = 0
+
+    def register(self, token: str, *, hold_on_first_hit: bool) -> TokenPlan:
+        plan = TokenPlan(
+            token=token,
+            hold_on_first_hit=hold_on_first_hit,
+            answer=f"ROW6_ANSWER:{token}",
+        )
+        with self.lock:
+            self.plans[token] = plan
+        return plan
+
+    def record_failure(self, reason: str) -> None:
+        with self.lock:
+            self.failed = True
+            self.failure_reasons.append(reason)
+
+    def _resolve_plan(self, messages: list[dict[str, Any]]) -> TokenPlan | None:
+        for msg in reversed(messages):
+            if not isinstance(msg, dict) or msg.get("role") != "user":
+                continue
+            raw = json.dumps(msg.get("content", ""), ensure_ascii=False)
+            matches = TOKEN_RE.findall(raw)
+            if matches:
+                tok = matches[-1]
+                with self.lock:
+                    return self.plans.get(tok)
+        return None
+
+    def start(self) -> int:
+        upstream = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def setup(self) -> None:
+                super().setup()
+                self.connection.settimeout(10.0)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _authed(self) -> bool:
+                return (
+                    self.headers.get("x-api-key") == upstream.dummy_key
+                    or self.headers.get("Authorization") == f"Bearer {upstream.dummy_key}"
+                )
+
+            def _reply_json(self, body: dict[str, Any], status: int = 200) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:  # noqa: N802
+                if not self._authed():
+                    self._reply_json({"error": "unauthorized"}, status=403)
+                    return
+                self._reply_json(
+                    {
+                        "data": [
+                            {
+                                "id": MID,
+                                "display_name": MID,
+                                "type": "model",
+                                "created_at": "2026-12-20T00:00:00Z",
+                            }
+                        ],
+                        "has_more": False,
+                    }
+                )
+
+            def do_POST(self) -> None:  # noqa: N802
+                if not self._authed():
+                    upstream.record_failure("post_unauthorized")
+                    self._reply_json({"error": "unauthorized"}, status=403)
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    length = 0
+                if length <= 0 or length > 16 * 1024 * 1024:
+                    upstream.record_failure("post_invalid_length")
+                    self._reply_json({"error": "bad_length"}, status=400)
+                    return
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                parsed_path = urllib.parse.urlsplit(self.path).path
+                if (
+                    parsed_path == "/v1/messages"
+                    and body == {"max_tokens": 0, "messages": []}
+                    and type(body.get("max_tokens")) is int
+                ):
+                    self._reply_json(
+                        {
+                            "type": "error",
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": "model is required",
+                            },
+                        },
+                        status=400,
+                    )
+                    return
+                if "count_tokens" in parsed_path:
+                    self._reply_json({"input_tokens": 128})
+                    return
+                if parsed_path != "/v1/messages" or not body.get("stream"):
+                    upstream.record_failure(f"unexpected_post:{parsed_path}")
+                    self._reply_json({"error": "unexpected"}, status=400)
+                    return
+
+                plan = upstream._resolve_plan(body.get("messages") or [])
+                if plan is None:
+                    upstream.record_failure("unknown_token")
+                    self._reply_json({"error": "unknown_token"}, status=400)
+                    return
+
+                with upstream.lock:
+                    upstream.total_post_messages += 1
+                    plan.hits += 1
+                    hit_no = plan.hits
+                    max_allowed = 2 if plan.hold_on_first_hit else 1
+                    if hit_no > max_allowed:
+                        upstream.failed = True
+                        upstream.failure_reasons.append(
+                            f"duplicate_execution:{plan.token}:hit={hit_no}"
+                        )
+                        self._reply_json({"error": "duplicate_hit"}, status=500)
+                        return
+
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+
+                def send_sse(event_obj: dict[str, Any]) -> None:
+                    frame = (
+                        f"event: {event_obj['type']}\n"
+                        f"data: {json.dumps(event_obj)}\n\n"
+                    ).encode("utf-8")
+                    self.wfile.write(frame)
+                    self.wfile.flush()
+
+                head = {
+                    "type": "message",
+                    "role": "assistant",
+                    "id": f"msg_{uuid.uuid4().hex}",
+                    "model": MID,
+                    "content": [],
+                    "usage": {"input_tokens": 128, "output_tokens": 1},
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                }
+                send_sse({"type": "message_start", "message": head})
+                send_sse(
+                    {
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {"type": "text", "text": ""},
+                    }
+                )
+                if plan.hold_on_first_hit and hit_no == 1:
+                    try:
+                        for chunk in ("par", "ti", "al"):
+                            send_sse(
+                                {
+                                    "type": "content_block_delta",
+                                    "index": 0,
+                                    "delta": {"type": "text_delta", "text": chunk},
+                                }
+                            )
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        plan.held.set()
+                        plan.closed.set()
+                        return
+                    plan.held.set()
+                    # Hold up to 300s so self-update download + swap finishes while Turn is mid-stream.
+                    until = time.monotonic() + 300.0
+                    while time.monotonic() < until:
+                        try:
+                            ready_r, _, _ = select.select([self.connection], [], [], 0.05)
+                            if ready_r:
+                                peek = self.connection.recv(1, socket.MSG_PEEK)
+                                if not peek:
+                                    break
+                        except (ConnectionResetError, BrokenPipeError, OSError):
+                            break
+                    plan.closed.set()
+                    return
+
+                send_sse(
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {"type": "text_delta", "text": plan.answer},
+                    }
+                )
+                send_sse({"type": "content_block_stop", "index": 0})
+                send_sse(
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                        "usage": {"output_tokens": 8},
+                    }
+                )
+                send_sse({"type": "message_stop"})
+                plan.completed.set()
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._server.daemon_threads = True
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self.port
+
+    def close(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+            self._thread = None
+
+
+class LoopbackApiClient:
+    """Minimal CSRF-aware loopback HTTP client with proxy disabled."""
+
+    def __init__(self, port: int) -> None:
+        self.port = port
+        self.base_url = f"http://127.0.0.1:{port}"
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPCookieProcessor(self.jar),
+        )
+        self._csrf: str | None = None
+
+    def reset_csrf(self) -> None:
+        self._csrf = None
+
+    def _ensure_csrf(self) -> str:
+        if self._csrf:
+            return self._csrf
+        data = self.call("GET", "/api/csrf-token")
+        tok = data.get("csrf_token")
+        if not isinstance(tok, str) or not tok:
+            raise Row6Error("missing_csrf_token")
+        self._csrf = tok
+        return tok
+
+    def get_raw(self, path: str, timeout: float = 5.0) -> tuple[int, dict[str, Any]]:
+        req = urllib.request.Request(
+            f"{self.base_url}{path}",
+            headers={"Origin": self.base_url, "Host": f"127.0.0.1:{self.port}"},
+            method="GET",
+        )
+        try:
+            with self.opener.open(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return resp.status, json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            try:
+                body = json.loads(raw) if raw.strip() else {}
+            except ValueError:
+                body = {"raw": raw[:200]}
+            return exc.code, body
+
+    def call(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        timeout: float = 45.0,
+    ) -> dict[str, Any]:
+        headers = {"Origin": self.base_url, "Host": f"127.0.0.1:{self.port}"}
+        data: bytes | None = None
+        if method != "GET":
+            headers["X-Vibe-CSRF-Token"] = self._ensure_csrf()
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(payload if payload is not None else {}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base_url}{path}", data=data, headers=headers, method=method
+        )
+        try:
+            with self.opener.open(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as exc:
+            if exc.code == 403 and method != "GET":
+                self._csrf = None
+                headers["X-Vibe-CSRF-Token"] = self._ensure_csrf()
+                req2 = urllib.request.Request(
+                    f"{self.base_url}{path}", data=data, headers=headers, method=method
+                )
+                with self.opener.open(req2, timeout=timeout) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    return json.loads(raw) if raw.strip() else {}
+            raw = exc.read().decode("utf-8", errors="replace")
+            raise Row6Error(f"http_{method}_{path}_{exc.code}:{raw[:240]}") from exc
+
+
+@dataclass(frozen=True)
+class CaseCensus:
+    app_pids: tuple[int, ...]
+    service_pids: tuple[int, ...]
+    ui_pids: tuple[int, ...]
+    supervisor_pids: tuple[int, ...]
+    zombie_pids: tuple[int, ...]
+
+
+class CaseProcessTracker:
+    def __init__(self) -> None:
+        self._known_pids: set[int] = set()
+
+    def observe(self, pid: int) -> None:
+        if pid > 0:
+            self._known_pids.add(pid)
+
+
+def inspect_case_processes(
+    case_root: Path, *, tracker: CaseProcessTracker | None = None
+) -> CaseCensus:
+    cp = subprocess.run(
+        ["/bin/ps", "-axo", "pid=,ppid=,stat=,command="],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    root_s = str(case_root)
+    apps: list[int] = []
+    services: list[int] = []
+    uis: list[int] = []
+    supervisors: list[int] = []
+    zombies: list[int] = []
+    live_case_pids: set[int] = set()
+    zombie_candidates: list[tuple[int, int, str]] = []
+
+    for line in cp.stdout.splitlines():
+        parts = line.strip().split(None, 3)
+        if len(parts) < 4:
+            continue
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        stat, cmd = parts[2], parts[3]
+        if pid == os.getpid():
+            continue
+        if stat.startswith("Z"):
+            zombie_candidates.append((pid, ppid, cmd))
+            continue
+        if root_s not in cmd:
+            continue
+        live_case_pids.add(pid)
+        if tracker is not None:
+            tracker.observe(pid)
+        if "/Contents/MacOS/avibe-desktop" in cmd and "WebKit" not in cmd:
+            apps.append(pid)
+        elif "__restart-supervisor" in cmd or "vibe.restart_supervisor" in cmd:
+            supervisors.append(pid)
+        elif "vibe.ui_server" in cmd:
+            uis.append(pid)
+        elif "vibe.log_sink" in cmd:
+            continue
+        elif (
+            "service_main.py" in cmd
+            or "vibe.service_main" in cmd
+            or re.search(r"(?:^|/)main\.py(?:\s|$)", cmd)
+        ):
+            services.append(pid)
+
+    for pid, ppid, cmd in zombie_candidates:
+        owned = (
+            root_s in cmd
+            or ppid in live_case_pids
+            or (tracker is not None and pid in tracker._known_pids)
+        )
+        if owned:
+            zombies.append(pid)
+
+    return CaseCensus(
+        app_pids=tuple(sorted(apps)),
+        service_pids=tuple(sorted(services)),
+        ui_pids=tuple(sorted(uis)),
+        supervisor_pids=tuple(sorted(supervisors)),
+        zombie_pids=tuple(sorted(zombies)),
+    )
+
+
+def inspect_service_lock(avibe_home: Path) -> dict[str, Any]:
+    lock_path = avibe_home / "runtime" / "service.lock"
+    if not lock_path.exists():
+        return {"exists": False, "locked": False, "pid": None, "avibe_version": None, "phase": None}
+    locked = False
+    with lock_path.open("r+", encoding="utf-8") as fh:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = False
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except BlockingIOError:
+            locked = True
+        fh.seek(0)
+        raw = fh.read()
+    try:
+        meta = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        meta = {}
+    return {
+        "exists": True,
+        "locked": locked,
+        "pid": meta.get("pid") if isinstance(meta.get("pid"), int) else None,
+        "avibe_version": meta.get("avibe_version"),
+        "phase": meta.get("phase"),
+    }
+
+
+def read_pid_file(path: Path) -> int | None:
+    try:
+        first = path.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+        val = int(first)
+        return val if val > 0 else None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+@contextmanager
+def ro_sqlite(avibe_home: Path):
+    db_path = avibe_home / "state" / "vibe.sqlite"
+    with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=5.0)) as conn:
+        conn.row_factory = sqlite3.Row
+        yield conn
+
+
+def _db_rev(avibe_home: Path) -> str | None:
+    db_path = avibe_home / "state" / "vibe.sqlite"
+    if not db_path.is_file():
+        return None
+    with ro_sqlite(avibe_home) as conn:
+        row = conn.execute("SELECT version_num FROM alembic_version LIMIT 1").fetchone()
+        return str(row["version_num"]) if row else None
+
+
+def wait_until(predicate: Any, *, timeout: float, interval: float = 0.15, label: str = "condition") -> Any:
+    deadline = time.monotonic() + timeout
+    while True:
+        val = predicate()
+        if val:
+            return val
+        if time.monotonic() >= deadline:
+            raise Row6Error(f"timeout_waiting_for:{label}")
+        time.sleep(min(interval, max(0.01, deadline - time.monotonic())))
+
+
+class PageAwayMonitor:
+    """Polls /ready every 0.15s during a transition to record exact page downtime."""
+
+    def __init__(self, api: LoopbackApiClient, *, expected_pkg_ver: str) -> None:
+        self.api = api
+        self.expected_pkg_ver = expected_pkg_ver
+        self.down_at: float | None = None
+        self.up_at: float | None = None
+        self.down_samples = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> "PageAwayMonitor":
+        self._thread.start()
+        return self
+
+    def _run(self) -> None:
+        saw_down = False
+        while not self._stop.is_set():
+            try:
+                st_r, r_body = self.api.get_raw("/ready", timeout=1.0)
+                is_up = st_r == 200 and r_body.get("ready") is True
+                ver = None
+                if is_up:
+                    st_v, v_body = self.api.get_raw("/api/version", timeout=1.0)
+                    ver = v_body.get("current") if st_v == 200 else None
+            except Exception:
+                is_up, ver = False, None
+            now = time.monotonic()
+            if not is_up:
+                self.down_samples += 1
+                if self.down_at is None:
+                    self.down_at = now
+                saw_down = True
+            elif saw_down and ver == self.expected_pkg_ver and self.up_at is None:
+                self.up_at = now
+                break
+            time.sleep(0.15)
+
+    def finish(self) -> dict[str, Any]:
+        self._stop.set()
+        self._thread.join(timeout=3.0)
+        away = (
+            round(self.up_at - self.down_at, 2)
+            if (self.down_at is not None and self.up_at is not None)
+            else None
+        )
+        return {"page_away_seconds": away, "down_samples": self.down_samples}
+
+
+def _env_var_names_for_pid(pid: int) -> list[str]:
+    env = psutil.Process(pid).environ()
+    return sorted(
+        k
+        for k in env
+        if k.startswith("AVIBE_") or k in {"HOME", "USER", "LOGNAME", "PATH", "SHELL", "TMPDIR"}
+    )
+
+
+def _live_runtime_id(svc_pid: int) -> str:
+    return str(psutil.Process(svc_pid).environ().get("AVIBE_DESKTOP_RUNTIME_ID") or "")
+
+
+def verify_station_processes(
+    *,
+    stage: str,
+    case_root: Path,
+    avibe_home: Path,
+    api: LoopbackApiClient,
+    expected_pkg_ver: str,
+    tracker: CaseProcessTracker,
+    check_clean_env: bool,
+    settle_timeout: float = 35.0,
+) -> dict[str, Any]:
+    api.reset_csrf()
+
+    def _ready_version() -> dict[str, Any] | None:
+        try:
+            st_r, r_body = api.get_raw("/ready", timeout=3.0)
+            st_v, v_body = api.get_raw("/api/version", timeout=3.0)
+            if (
+                st_r == 200
+                and r_body.get("ready") is True
+                and st_v == 200
+                and v_body.get("current") == expected_pkg_ver
+                and v_body.get("managed_by") == "desktop"
+            ):
+                return {
+                    "version": v_body["current"],
+                    "desktop_runtime_id": r_body.get("desktop_runtime_id"),
+                }
+        except Exception:
+            return None
+        return None
+
+    http_info = wait_until(_ready_version, timeout=120.0, interval=0.25, label=f"{stage}:ready")
+
+    def _settled() -> tuple[CaseCensus, dict[str, Any], int, int] | None:
+        census = inspect_case_processes(case_root, tracker=tracker)
+        lock = inspect_service_lock(avibe_home)
+        svc_pid = read_pid_file(avibe_home / "runtime" / "vibe.pid")
+        ui_pid = read_pid_file(avibe_home / "runtime" / "vibe-ui.pid")
+        if (
+            len(census.app_pids) == 1
+            and len(census.service_pids) == 1
+            and len(census.ui_pids) == 1
+            and len(census.supervisor_pids) == 0
+            and len(census.zombie_pids) == 0
+            and lock["locked"] is True
+            and lock["pid"] == census.service_pids[0]
+            and lock["phase"] == SERVICE_PHASE_RUNNING
+            and lock["avibe_version"] == expected_pkg_ver
+            and svc_pid == census.service_pids[0]
+            and ui_pid == census.ui_pids[0]
+        ):
+            return census, lock, svc_pid, ui_pid
+        return None
+
+    try:
+        census, lock, svc_pid, ui_pid = wait_until(
+            _settled, timeout=settle_timeout, interval=0.2, label=f"{stage}:settled"
+        )
+    except Row6Error:
+        census = inspect_case_processes(case_root, tracker=tracker)
+        lock = inspect_service_lock(avibe_home)
+        raise Row6Error(
+            f"{stage}:process_invariant_failed apps={census.app_pids} svcs={census.service_pids} "
+            f"uis={census.ui_pids} sups={census.supervisor_pids} zombies={census.zombie_pids} "
+            f"lock={lock}"
+        ) from None
+
+    app_pid = census.app_pids[0]
+    env_info: dict[str, Any] = {}
+    if check_clean_env:
+        app_names = _env_var_names_for_pid(app_pid)
+        svc_names = _env_var_names_for_pid(svc_pid)
+        app_leaked = [k for k in FORBIDDEN_ENV_KEYS if k in app_names]
+        svc_leaked = [k for k in FORBIDDEN_ENV_KEYS if k in svc_names]
+        env_info = {
+            "app_env_names": app_names,
+            "svc_env_names": svc_names,
+            "app_leaked": app_leaked,
+            "svc_leaked": svc_leaked,
+        }
+        if app_leaked or svc_leaked:
+            raise Row6Error(f"{stage}:leaked_env app={app_leaked} svc={svc_leaked}")
+
+    return {
+        "app_pid": app_pid,
+        "service_pid": svc_pid,
+        "ui_pid": ui_pid,
+        "app_count": 1,
+        "service_count": 1,
+        "ui_count": 1,
+        "supervisor_count": 0,
+        "zombie_count": 0,
+        "lock_pid": lock["pid"],
+        "version": http_info["version"],
+        "desktop_runtime_id": http_info["desktop_runtime_id"],
+        "db_revision": _db_rev(avibe_home),
+        **({"env_check": env_info} if env_info else {}),
+    }
+
+
+def verify_trampoline_and_cli(
+    *,
+    stage: str,
+    home: Path,
+    trampoline_meta: dict[str, Any],
+    expected_pkg_ver: str,
+) -> dict[str, Any]:
+    """Verify `~/.local/bin/vibe` byte-equality (#6779) + Terminal & script `vibe` answers."""
+    trampoline_path: Path = trampoline_meta["trampoline_path"]
+    pointer_path: Path = trampoline_meta["pointer_path"]
+
+    if trampoline_path.is_symlink() or not trampoline_path.is_file():
+        raise Row6Error(f"{stage}:trampoline_not_regular_file")
+    actual_bytes = trampoline_path.read_bytes()
+    actual_sha = _sha256_bytes(actual_bytes)
+    if actual_bytes != trampoline_meta["initial_bytes"] or actual_sha != trampoline_meta["initial_sha256"]:
+        raise Row6Error(
+            f"{stage}:trampoline_modified got_sha={actual_sha} expected_sha={trampoline_meta['initial_sha256']}"
+        )
+
+    def _pointer_matches() -> dict[str, Any] | None:
+        try:
+            doc = json.loads(pointer_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if isinstance(doc, dict) and doc.get("runtime_version") == expected_pkg_ver:
+            return doc
+        return None
+
+    pointer_doc = wait_until(
+        _pointer_matches, timeout=20.0, interval=0.25, label=f"{stage}:current_runtime_pointer"
+    )
+
+    login_user = os.environ.get("USER", "runner")
+    base_clean = {
+        "HOME": str(home),
+        "USER": login_user,
+        "LOGNAME": login_user,
+        "SHELL": "/bin/zsh",
+        "LC_ALL": "C",
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
+    }
+
+    # 1. Terminal login shell (`/bin/zsh -lc`): picks up ~/.zprofile PATH="$HOME/.local/bin:$PATH"
+    term_env = {**base_clean, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+    cp_term_which = subprocess.run(
+        ["/bin/zsh", "-lc", "command -v vibe"],
+        cwd="/",
+        env=term_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    cp_term_ver = subprocess.run(
+        ["/bin/zsh", "-lc", "vibe version"],
+        cwd="/",
+        env=term_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    cp_term_st = subprocess.run(
+        ["/bin/zsh", "-lc", "vibe status"],
+        cwd="/",
+        env=term_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    resolved_which = cp_term_which.stdout.strip()
+    if cp_term_which.returncode != 0 or Path(resolved_which).resolve() != trampoline_path.resolve():
+        raise Row6Error(
+            f"{stage}:terminal_which_mismatch rc={cp_term_which.returncode} got={resolved_which!r} exp={trampoline_path}"
+        )
+    if cp_term_ver.returncode != 0 or expected_pkg_ver not in cp_term_ver.stdout:
+        raise Row6Error(
+            f"{stage}:terminal_version_mismatch rc={cp_term_ver.returncode} out={cp_term_ver.stdout!r} err={cp_term_ver.stderr[-200:]!r}"
+        )
+    if cp_term_st.returncode != 0 or '"running": true' not in cp_term_st.stdout.lower().replace(":true", ": true"):
+        if cp_term_st.returncode != 0 or "running" not in cp_term_st.stdout.lower():
+            raise Row6Error(
+                f"{stage}:terminal_status_failed rc={cp_term_st.returncode} out={cp_term_st.stdout[:240]!r} err={cp_term_st.stderr[-200:]!r}"
+            )
+
+    # 2. Non-interactive script (`/bin/sh -c`) with ~/.local/bin on PATH (no login profile)
+    script_env = {**base_clean, "PATH": f"{home / '.local' / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin"}
+    cp_sh_ver = subprocess.run(
+        ["/bin/sh", "-c", "vibe version"],
+        cwd="/",
+        env=script_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    cp_sh_st = subprocess.run(
+        ["/bin/sh", "-c", "vibe status"],
+        cwd="/",
+        env=script_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if cp_sh_ver.returncode != 0 or expected_pkg_ver not in cp_sh_ver.stdout:
+        raise Row6Error(
+            f"{stage}:script_version_mismatch rc={cp_sh_ver.returncode} out={cp_sh_ver.stdout!r} err={cp_sh_ver.stderr[-200:]!r}"
+        )
+    if cp_sh_st.returncode != 0 or "running" not in cp_sh_st.stdout.lower():
+        raise Row6Error(
+            f"{stage}:script_status_failed rc={cp_sh_st.returncode} out={cp_sh_st.stdout[:240]!r} err={cp_sh_st.stderr[-200:]!r}"
+        )
+
+    return {
+        "trampoline_byte_equal": True,
+        "trampoline_sha256": actual_sha,
+        "pointer_runtime_version": pointer_doc.get("runtime_version"),
+        "terminal_vibe_path": resolved_which,
+        "terminal_version": cp_term_ver.stdout.strip(),
+        "terminal_status_rc": cp_term_st.returncode,
+        "script_version": cp_sh_ver.stdout.strip(),
+        "script_status_rc": cp_sh_st.returncode,
+    }
+
+
+def run_trampoline_vibe(
+    args: list[str],
+    *,
+    home: Path,
+    session_id: str | None = None,
+    stdin_text: str | None = None,
+    timeout: float = 45.0,
+) -> subprocess.CompletedProcess[str]:
+    login_user = os.environ.get("USER", "runner")
+    env = {
+        "HOME": str(home),
+        "USER": login_user,
+        "LOGNAME": login_user,
+        "SHELL": "/bin/zsh",
+        "LC_ALL": "C",
+        "PATH": f"{home / '.local' / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin",
+        "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
+    }
+    if session_id:
+        env["AVIBE_SESSION_ID"] = session_id
+    return subprocess.run(
+        [str(home / ".local" / "bin" / "vibe"), *args],
+        cwd="/",
+        env=env,
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def configure_loopback_route(api: LoopbackApiClient, *, upstream_port: int, dummy_key: str) -> None:
+    sources = api.call("GET", "/api/models/sources").get("sources") or []
+    if not sources:
+        deadline = time.monotonic() + 30.0
+        while True:
+            try:
+                api.call(
+                    "POST",
+                    "/api/models/sources",
+                    {
+                        "kind": "api_key",
+                        "vendor": "anthropic",
+                        "protocol": "anthropic",
+                        "display_name": "Row6 Loopback",
+                        "base_url": f"http://127.0.0.1:{upstream_port}",
+                        "key": dummy_key,
+                    },
+                )
+                break
+            except Row6Error as exc:
+                if "engine_down" in str(exc) and time.monotonic() < deadline:
+                    time.sleep(2.0)
+                    continue
+                raise
+        sources = api.call("GET", "/api/models/sources").get("sources") or []
+    if len(sources) != 1:
+        raise Row6Error(f"expected_single_source:{len(sources)}")
+    src_id = sources[0]["id"]
+    order = (
+        api.call("GET", "/api/models/agents/vibey/sources")
+        .get("agent", {})
+        .get("sources", {})
+        .get("order")
+    )
+    if order != [src_id]:
+        api.call("PUT", "/api/models/agents/vibey/sources", {"order": [src_id]})
+    catalog = (
+        api.call("GET", "/api/models/agents/vibey/models")
+        .get("agent", {})
+        .get("catalog_models")
+        or []
+    )
+    if not any(m.get("id") == MID for m in catalog):
+        candidates = (
+            api.call("GET", "/api/models/agents/vibey/models/candidates")
+            .get("candidates", {})
+            .get("providers")
+            or []
+        )
+        matches = [c for c in candidates if c.get("id") == MID]
+        if len(matches) != 1:
+            raise Row6Error(f"missing_candidate_model:{MID}")
+        choice = matches[0]
+        fields = (
+            "id",
+            "display_name",
+            "origin",
+            "models_dev_id",
+            "context_window",
+            "max_output_tokens",
+            "input_modalities",
+            "output_modalities",
+            "supports_tools",
+            "supports_reasoning",
+            "reasoning_efforts",
+        )
+        draft = lambda item: {k: item[k] for k in fields if k in item}  # noqa: E731
+        supp = choice["suppliers"][0]
+        base = [draft(item) for item in catalog]
+        api.call(
+            "PUT",
+            "/api/models/agents/vibey/models",
+            {
+                "baseline": base,
+                "models": [*base, draft(choice)],
+                "expected_suppliers": {
+                    MID: [{"source_id": supp["source_id"], "model_id": supp["model_id"]}]
+                },
+            },
+        )
+
+
+def verify_topics_readable(
+    *,
+    stage: str,
+    api: LoopbackApiClient,
+    topic_sid: str,
+    topic_seed_answer: str,
+    check_rc33_setting_endpoint: bool = False,
+) -> dict[str, Any]:
+    setting_enabled = None
+    if check_rc33_setting_endpoint:
+        st_s, s_body = api.get_raw("/api/settings/experimental/topic-list", timeout=10.0)
+        if st_s != 200 or s_body.get("enabled") is not True:
+            raise Row6Error(f"{stage}:rc33_topic_list_setting_not_on st={st_s} body={s_body}")
+        setting_enabled = True
+
+    st_t, t_body = api.get_raw("/api/topic-list", timeout=15.0)
+    if st_t != 200:
+        raise Row6Error(f"{stage}:topic_list_get_failed st={st_t} body={t_body}")
+    raw_t = json.dumps(t_body, ensure_ascii=False)
+    if topic_sid not in raw_t:
+        raise Row6Error(f"{stage}:topic_missing_from_topic_list:{topic_sid}")
+
+    st_m, m_body = api.get_raw(f"/api/sessions/{topic_sid}/messages", timeout=15.0)
+    if st_m != 200 or topic_seed_answer not in json.dumps(m_body, ensure_ascii=False):
+        raise Row6Error(f"{stage}:topic_messages_unreadable st={st_m}")
+    return {
+        "topic_list_http": st_t,
+        "topic_present": True,
+        "topic_seed_readable": True,
+        **({"rc33_setting_enabled": setting_enabled} if setting_enabled is not None else {}),
+    }
+
+
+@dataclass
+class PartnerWorkload:
+    label: str
+    turn_plan: TokenPlan
+    turn_id: str
+    queued_plan: TokenPlan
+    later_token: str
+    later_number: int
+    prior_turn_count: int
+    prior_result_count: int
+
+
+def stage_partner_turn_and_waiting_message(
+    *,
+    label: str,
+    api: LoopbackApiClient,
+    upstream: MultiTurnMockUpstream,
+    avibe_home: Path,
+    home: Path,
+    sender_sid: str,
+) -> PartnerWorkload:
+    """Start 1 mid-stream Turn on partner `main` (`ses_main`) + 1 queued `--when next` + 1 held `--when later`."""
+    with ro_sqlite(avibe_home) as conn:
+        prior_turns = int(
+            conn.execute(
+                "SELECT count(*) FROM session_turns WHERE session_id = 'ses_main'"
+            ).fetchone()[0]
+        )
+        prior_results = int(
+            conn.execute(
+                "SELECT count(*) FROM messages WHERE session_id = 'ses_main' AND type = 'result'"
+            ).fetchone()[0]
+        )
+
+    t_tok = f"{label}_turn_{uuid.uuid4().hex[:8]}"
+    turn_plan = upstream.register(t_tok, hold_on_first_hit=True)
+    resp = api.call(
+        "POST",
+        "/api/sessions/ses_main/messages",
+        {"text": f"Partner mid-turn work ROW6_TOKEN:{t_tok}"},
+    )
+    if resp.get("ok") is not True or resp.get("queued"):
+        raise Row6Error(f"{label}:partner_turn_submit_failed:{resp}")
+    if not turn_plan.held.wait(timeout=60.0):
+        raise Row6Error(f"{label}:partner_turn_never_held_upstream")
+
+    state = api.call("GET", "/api/sessions/ses_main/turn-state")
+    if state.get("foreground") != "running" or not state.get("in_flight"):
+        raise Row6Error(f"{label}:partner_turn_not_active:{state}")
+
+    with ro_sqlite(avibe_home) as conn:
+        rows = conn.execute(
+            "SELECT id, state FROM session_turns WHERE session_id = 'ses_main' ORDER BY created_at, id"
+        ).fetchall()
+    if len(rows) != prior_turns + 1 or rows[-1]["state"] != "active":
+        raise Row6Error(
+            f"{label}:unexpected_partner_turns count={len(rows)} prior={prior_turns} last={dict(rows[-1]) if rows else None}"
+        )
+    turn_id = str(rows[-1]["id"])
+
+    # Queue 1 waiting message (`--when next`) to partner `main` via taken-over `~/.local/bin/vibe`.
+    q_tok = f"{label}_next_{uuid.uuid4().hex[:8]}"
+    queued_plan = upstream.register(q_tok, hold_on_first_hit=False)
+    cp_next = run_trampoline_vibe(
+        ["send", "main", "--when", "next", "--no-reply"],
+        home=home,
+        session_id=sender_sid,
+        stdin_text=f"Waiting message for main ROW6_TOKEN:{q_tok}\n",
+        timeout=30.0,
+    )
+    if cp_next.returncode != 0:
+        raise Row6Error(
+            f"{label}:vibe_send_next_failed rc={cp_next.returncode} err={cp_next.stderr.strip()[:240]}"
+        )
+
+    # Also stage 1 held inbox message (`--when later`) to partner `main`.
+    l_tok = f"{label}_later_{uuid.uuid4().hex[:8]}"
+    cp_later = run_trampoline_vibe(
+        ["send", "main", "--when", "later", "--no-reply"],
+        home=home,
+        session_id=sender_sid,
+        stdin_text=f"Held inbox letter for main ROW6_TOKEN:{l_tok}\n",
+        timeout=30.0,
+    )
+    if cp_later.returncode != 0:
+        raise Row6Error(
+            f"{label}:vibe_send_later_failed rc={cp_later.returncode} err={cp_later.stderr.strip()[:240]}"
+        )
+    m_num = SENT_NUMBER_RE.search(cp_later.stdout)
+    if not m_num:
+        raise Row6Error(f"{label}:vibe_send_later_missing_number:{cp_later.stdout.strip()[:160]}")
+    later_number = int(m_num.group(1))
+    with ro_sqlite(avibe_home) as conn:
+        row = conn.execute(
+            "SELECT held_state FROM agent_messages WHERE number = ? AND receiver_session_id = 'ses_main'",
+            (later_number,),
+        ).fetchone()
+    if row is None or row["held_state"] != "waiting":
+        raise Row6Error(f"{label}:later_letter_not_waiting:{later_number}")
+
+    _log(
+        f"[{label}] Staged partner ses_main active turn={turn_id} (tok={t_tok}), "
+        f"queued --when next (tok={q_tok}), held --when later #{later_number}"
+    )
+    return PartnerWorkload(
+        label=label,
+        turn_plan=turn_plan,
+        turn_id=turn_id,
+        queued_plan=queued_plan,
+        later_token=l_tok,
+        later_number=later_number,
+        prior_turn_count=prior_turns,
+        prior_result_count=prior_results,
+    )
+
+
+def verify_partner_workload_completed_once(
+    *,
+    workload: PartnerWorkload,
+    api: LoopbackApiClient,
+    upstream: MultiTurnMockUpstream,
+    avibe_home: Path,
+    home: Path,
+) -> dict[str, Any]:
+    lbl = workload.label
+    if not workload.turn_plan.closed.wait(timeout=30.0):
+        raise Row6Error(f"{lbl}:partner_turn_stream_never_closed")
+    if not workload.turn_plan.completed.wait(timeout=120.0):
+        raise Row6Error(f"{lbl}:partner_turn_never_resumed_completed")
+    if not workload.queued_plan.completed.wait(timeout=120.0):
+        raise Row6Error(f"{lbl}:waiting_message_never_completed")
+
+    def _main_idle() -> bool:
+        st = api.call("GET", "/api/sessions/ses_main/turn-state")
+        return (
+            st.get("foreground") == "idle"
+            and st.get("in_flight") is False
+            and st.get("pending_input_count") == 0
+            and st.get("pending_activity_output_count") == 0
+        )
+
+    wait_until(_main_idle, timeout=60.0, interval=0.25, label=f"{lbl}:ses_main_idle")
+    if upstream.failed:
+        raise Row6Error(f"{lbl}:upstream_failed:{upstream.failure_reasons[:4]}")
+
+    with ro_sqlite(avibe_home) as conn:
+        turns = conn.execute(
+            "SELECT id, state, terminal_outcome, "
+            "coalesce(json_extract(start_receipt_json, '$.restart_streak'), 0) AS streak "
+            "FROM session_turns WHERE session_id = 'ses_main' ORDER BY created_at, id"
+        ).fetchall()
+        results = conn.execute(
+            "SELECT id, json_extract(metadata_json, '$.turn_id') AS turn_id, content_text "
+            "FROM messages WHERE session_id = 'ses_main' AND type = 'result' ORDER BY context_seq, id"
+        ).fetchall()
+
+    exp_turns = workload.prior_turn_count + 2
+    exp_results = workload.prior_result_count + 2
+    if len(turns) != exp_turns:
+        raise Row6Error(f"{lbl}:turn_count_mismatch exp={exp_turns} got={len(turns)}")
+    if len(results) != exp_results:
+        raise Row6Error(f"{lbl}:result_count_mismatch exp={exp_results} got={len(results)}")
+
+    resumed_turn = turns[-2]
+    queued_turn = turns[-1]
+    if (
+        resumed_turn["id"] != workload.turn_id
+        or resumed_turn["state"] != "terminal"
+        or resumed_turn["terminal_outcome"] != "completed"
+    ):
+        raise Row6Error(f"{lbl}:resumed_turn_mismatch:{dict(resumed_turn)}")
+    if int(resumed_turn["streak"]) != 1:
+        raise Row6Error(f"{lbl}:resumed_turn_restart_streak:{resumed_turn['streak']}")
+    if queued_turn["state"] != "terminal" or queued_turn["terminal_outcome"] != "completed":
+        raise Row6Error(f"{lbl}:queued_turn_mismatch:{dict(queued_turn)}")
+
+    res_turn = results[-2]
+    res_queued = results[-1]
+    if (
+        res_turn["turn_id"] != workload.turn_id
+        or (res_turn["content_text"] or "").strip() != workload.turn_plan.answer
+    ):
+        raise Row6Error(f"{lbl}:resumed_result_mismatch:{dict(res_turn)}")
+    if (
+        res_queued["turn_id"] != queued_turn["id"]
+        or (res_queued["content_text"] or "").strip() != workload.queued_plan.answer
+    ):
+        raise Row6Error(f"{lbl}:queued_result_mismatch:{dict(res_queued)}")
+    if workload.turn_plan.hits != 2:
+        raise Row6Error(f"{lbl}:partner_turn_hits_not_two:{workload.turn_plan.hits}")
+    if workload.queued_plan.hits != 1:
+        raise Row6Error(f"{lbl}:waiting_msg_hits_not_one:{workload.queued_plan.hits}")
+
+    # Verify held `--when later` inbox message survived and reads exactly once.
+    with ro_sqlite(avibe_home) as conn:
+        row = conn.execute(
+            "SELECT held_state FROM agent_messages WHERE number = ? AND receiver_session_id = 'ses_main'",
+            (workload.later_number,),
+        ).fetchone()
+    if row is None or row["held_state"] != "waiting":
+        raise Row6Error(f"{lbl}:later_letter_lost:{workload.later_number}")
+
+    cp_r1 = run_trampoline_vibe(["inbox", "read"], home=home, session_id="ses_main", timeout=30.0)
+    if cp_r1.returncode != 0 or cp_r1.stdout.count(workload.later_token) != 1:
+        raise Row6Error(f"{lbl}:later_letter_read1_mismatch rc={cp_r1.returncode}")
+    cp_r2 = run_trampoline_vibe(["inbox", "read"], home=home, session_id="ses_main", timeout=30.0)
+    if cp_r2.returncode != 0 or workload.later_token in cp_r2.stdout:
+        raise Row6Error(f"{lbl}:later_letter_delivered_twice rc={cp_r2.returncode}")
+
+    return {
+        "partner_turn_completed_once": True,
+        "partner_turn_id": workload.turn_id,
+        "partner_turn_hits": workload.turn_plan.hits,
+        "partner_turn_restart_streak": int(resumed_turn["streak"]),
+        "waiting_message_completed_once": True,
+        "waiting_message_hits": workload.queued_plan.hits,
+        "later_inbox_read_once": True,
+    }
+
+
+def _wait_terminal(log_file: Path, offset: int, expected_prefix: str, timeout_s: float = 210.0) -> dict[str, Any]:
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout_s:
+        if log_file.is_file():
+            raw = log_file.read_bytes()[offset:].decode("utf-8", errors="replace")
+            lines = [ln for ln in raw.splitlines() if ln.strip()]
+            for ln in reversed(lines):
+                if ln.startswith(expected_prefix):
+                    return {"ok": True, "secs": round(time.monotonic() - t0, 2), "last": ln, "lines": lines}
+                if ln.startswith("FAILED "):
+                    return {"ok": False, "secs": round(time.monotonic() - t0, 2), "last": ln, "lines": lines}
+        time.sleep(0.5)
+    raw = log_file.read_bytes()[offset:].decode("utf-8", errors="replace") if log_file.is_file() else ""
+    return {"ok": False, "secs": round(time.monotonic() - t0, 2), "last": "TIMEOUT", "lines": raw.splitlines()}
+
+
+def _invoke_back_from_agent_shell(
+    script_path: Path, args: list[str], base_env: dict[str, str], old_runtime_id: str
+) -> None:
+    agent_env = {
+        **base_env,
+        "AVIBE_SESSION_ID": f"ses_agent_row6_{V2_LABEL}",
+        "AVIBE_CALLER_SESSION_ID": f"ses_agent_row6_{V2_LABEL}",
+        "AVIBE_CALLER_RUN_ID": f"run_agent_row6_{V2_LABEL}",
+        "AVIBE_CALLER_SOURCE": "agent_run",
+        "AVIBE_DESKTOP_RUNTIME_ID": old_runtime_id,
+    }
+    cp = subprocess.run(
+        [str(script_path), *args],
+        cwd="/",
+        env=agent_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if cp.returncode != 0:
+        raise Row6Error(f"back_invoke_failed({args}) rc={cp.returncode} err={cp.stderr[-300:]}")
+
+
+def main() -> int:
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / f"row6-signed-{V1_LABEL}-{V2_LABEL}"
+    shutil.rmtree(tmp, ignore_errors=True)
+    case_root, dl_dir = tmp / "case", tmp / "dl"
+    case_root.mkdir(parents=True, exist_ok=True)
+    dl_dir.mkdir(parents=True, exist_ok=True)
+
+    plan = gate.plan_self_update(V1_TAG, V2_TAG)
+    v1_spec, v2_spec = plan["previous"], plan["target"]
+    home, avibe_home, desktop_env = gate._prepare_env(case_root, seed_workbench=False)
+    # Run with macOS runner's native Keychain/avault path (NO AVAULT_STORE=file),
+    # matching the real signed macOS press so `back.sh`'s `env -i` uses the exact same store.
+    desktop_env["AVIBE_PORT"] = str(PORT)
+
+    trampoline_meta = _seed_taken_over_cli_state(home, avibe_home)
+    _log(
+        f"Seeded taken-over ~/.local/bin/vibe sha256={trampoline_meta['initial_sha256']} "
+        f"bytes={trampoline_meta['initial_size']}"
+    )
+
+    from config.v2_config import V2Config
+    from core.services.settings import default_config
+
+    cfg_path = avibe_home / "config" / "config.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    prev_avibe_home = os.environ.get("AVIBE_HOME")
+    os.environ["AVIBE_HOME"] = str(avibe_home)
+    try:
+        cfg = default_config()
+        cfg.setup_completed = True
+        cfg.platforms.enabled = []
+        cfg.platforms.primary = "avibe"
+        cfg.ui.setup_host = "127.0.0.1"
+        cfg.ui.setup_port = PORT
+        cfg.save(cfg_path)
+        stored = V2Config.load(cfg_path, recover=False)
+        if not stored.model_hub.enabled:
+            raise Row6Error("model_hub_not_enabled")
+    finally:
+        if prev_avibe_home is None:
+            os.environ.pop("AVIBE_HOME", None)
+        else:
+            os.environ["AVIBE_HOME"] = prev_avibe_home
+
+    intel_smoke.PORT = PORT
+    rc8.PORT = PORT
+    gate.PORT = PORT
+
+    owned_pids: set[int] = set()
+    tracker = CaseProcessTracker()
+    v1_ref = gate._extract_signed_app(v1_spec, dl_dir, case_root / "Applications", token=token)
+    v2_ref = gate._extract_signed_app(v2_spec, dl_dir, case_root / "ref-v2", token=token)
+    app_dest = v1_ref["app"]
+    status_path = home / gate.UPDATE_STATUS_REL
+    channel_path = home / gate.UPDATE_CHANNEL_REL
+
+    dummy_key = f"row6-dummy-{uuid.uuid4().hex}"
+    upstream = MultiTurnMockUpstream(dummy_key=dummy_key)
+    api = LoopbackApiClient(PORT)
+
+    verdict: dict[str, Any] = {
+        "schema_version": 1,
+        "ok": False,
+        "v1": {"label": V1_LABEL, "tag": V1_TAG, "pkg_ver": v1_spec.package_version},
+        "v2": {"label": V2_LABEL, "tag": V2_TAG, "pkg_ver": v2_spec.package_version},
+        "trampoline_initial_sha256": trampoline_meta["initial_sha256"],
+        "back_sh_sha256": None,
+        "stations": {},
+        "transitions": {},
+        "error": None,
+    }
+
+    try:
+        _wait_for_mirror(V2_TAG)
+        upstream_port = upstream.start()
+
+        # ---------------- STATION 1: Signed V1 (rc33) ----------------
+        _log(f"Station 1: Launching signed {V1_TAG} ({v1_spec.package_version})...")
+        proc = gate._launch_and_hydrate(v1_ref, desktop_env, case_root, owned_pids, "_row6_v1")
+        ps1 = gate.evaluate_single_runtime(gate._ps_case(case_root), v1_ref["slot_prefix"], proc.pid)
+        owned_pids.update((ps1["app"], ps1["service"], ps1["ui"]))
+        for p in (ps1["app"], ps1["service"], ps1["ui"]):
+            tracker.observe(int(p))
+
+        _log("Station 1: Waiting for avault + model-hub-engine...")
+        gate._wait_ipc_dependencies(partial(gate._local_request, ipc_setup=True))
+
+        s1_proc = verify_station_processes(
+            stage="station1_v1",
+            case_root=case_root,
+            avibe_home=avibe_home,
+            api=api,
+            expected_pkg_ver=v1_spec.package_version,
+            tracker=tracker,
+            check_clean_env=False,
+        )
+        configure_loopback_route(api, upstream_port=upstream_port, dummy_key=dummy_key)
+
+        # Ensure main partner (`ses_main`), pin model, turn Topics ON, create partner topic + sender session.
+        main_sess = api.call("GET", "/api/sessions/main")
+        if main_sess.get("id") != "ses_main":
+            raise Row6Error(f"unexpected_main_session:{main_sess}")
+        api.call("PATCH", "/api/sessions/ses_main", {"model": MID})
+
+        topic_on = api.call("PUT", "/api/settings/experimental/topic-list", {"enabled": True})
+        if topic_on.get("enabled") is not True:
+            raise Row6Error(f"failed_to_enable_topic_list:{topic_on}")
+
+        topic_sess = api.call("POST", "/api/sessions", {"partner": "main"})
+        topic_sid = str(topic_sess.get("id") or "")
+        if not topic_sid:
+            raise Row6Error(f"create_partner_topic_failed:{topic_sess}")
+
+        topic_tok = f"row6_topic_seed_{uuid.uuid4().hex[:8]}"
+        topic_plan = upstream.register(topic_tok, hold_on_first_hit=False)
+        api.call("POST", f"/api/sessions/{topic_sid}/messages", {"text": f"Topic seed ROW6_TOKEN:{topic_tok}"})
+        if not topic_plan.completed.wait(timeout=60.0):
+            raise Row6Error("topic_seed_turn_timeout")
+        wait_until(
+            lambda: api.call("GET", f"/api/sessions/{topic_sid}/turn-state").get("foreground") == "idle",
+            timeout=30.0,
+            label="topic_seed_idle",
+        )
+
+        # Warm up ses_main with 1 quick message so partner history starts non-empty.
+        warm_tok = f"row6_s1_warm_{uuid.uuid4().hex[:8]}"
+        warm_plan = upstream.register(warm_tok, hold_on_first_hit=False)
+        api.call("POST", "/api/sessions/ses_main/messages", {"text": f"Warmup ROW6_TOKEN:{warm_tok}"})
+        if not warm_plan.completed.wait(timeout=60.0):
+            raise Row6Error("main_warmup_timeout")
+        wait_until(
+            lambda: api.call("GET", "/api/sessions/ses_main/turn-state").get("foreground") == "idle",
+            timeout=30.0,
+            label="main_warmup_idle",
+        )
+
+        # Create helper sender session for `vibe send main --when next/later`.
+        proj_dir = case_root / "project"
+        proj_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        project_id = api.call(
+            "POST",
+            "/api/projects",
+            {"folder_path": str(proj_dir), "display_name": "Row6 Sender"},
+        )["id"]
+        sender_sid = api.call(
+            "POST",
+            "/api/sessions",
+            {
+                "project_id": project_id,
+                "agent_backend": "vibey",
+                "agent_name": "vibey",
+                "model": MID,
+                "title": "Row6 Sender",
+            },
+        )["id"]
+
+        s1_topics = verify_topics_readable(
+            stage="station1_v1",
+            api=api,
+            topic_sid=topic_sid,
+            topic_seed_answer=topic_plan.answer,
+            check_rc33_setting_endpoint=True,
+        )
+        s1_cli = verify_trampoline_and_cli(
+            stage="station1_v1",
+            home=home,
+            trampoline_meta=trampoline_meta,
+            expected_pkg_ver=v1_spec.package_version,
+        )
+        verdict["stations"]["station1_v1"] = {
+            "processes": s1_proc,
+            "topics": s1_topics,
+            "cli": s1_cli,
+            "topic_sid": topic_sid,
+        }
+        _log(
+            f"Station 1 ({V1_LABEL}) PASS: db_rev={s1_proc['db_revision']} "
+            f"trampoline_sha={s1_cli['trampoline_sha256'][:12]} "
+            f"term_ver={s1_cli['terminal_version']!r}"
+        )
+
+        # ---------------- TRANSITION 1: Self-Update Button V1 -> V2 ----------------
+        wl1 = stage_partner_turn_and_waiting_message(
+            label="t1_self_update",
+            api=api,
+            upstream=upstream,
+            avibe_home=avibe_home,
+            home=home,
+            sender_sid=sender_sid,
+        )
+        _log(f"Transition 1: Triggering Desktop self-update button {V1_TAG} -> {V2_TAG}...")
+        t_upd0 = time.monotonic()
+        mon_upd = PageAwayMonitor(api, expected_pkg_ver=v2_spec.package_version).start()
+        gate._trigger_self_update_install(
+            v1_spec, v2_spec, plan["check_action"], s1_proc["app_pid"], status_path, channel_path
+        )
+        s2_proc = verify_station_processes(
+            stage="station2_v2_after_button",
+            case_root=case_root,
+            avibe_home=avibe_home,
+            api=api,
+            expected_pkg_ver=v2_spec.package_version,
+            tracker=tracker,
+            check_clean_env=False,
+        )
+        upd_away = mon_upd.finish()
+        upd_wall = round(time.monotonic() - t_upd0, 2)
+        if EXPECT_DB_SUBSTR and not (
+            s2_proc["db_revision"] and EXPECT_DB_SUBSTR in s2_proc["db_revision"]
+        ):
+            raise Row6Error(
+                f"expected_db_{EXPECT_DB_SUBSTR}_after_self_update got={s2_proc['db_revision']!r}"
+            )
+        wl1_res = verify_partner_workload_completed_once(
+            workload=wl1, api=api, upstream=upstream, avibe_home=avibe_home, home=home
+        )
+        s2_topics = verify_topics_readable(
+            stage="station2_v2_after_button",
+            api=api,
+            topic_sid=topic_sid,
+            topic_seed_answer=topic_plan.answer,
+        )
+        s2_cli = verify_trampoline_and_cli(
+            stage="station2_v2_after_button",
+            home=home,
+            trampoline_meta=trampoline_meta,
+            expected_pkg_ver=v2_spec.package_version,
+        )
+        verdict["transitions"]["t1_self_update_button"] = {
+            "wall_seconds": upd_wall,
+            **upd_away,
+            "workload": wl1_res,
+        }
+        verdict["stations"]["station2_v2_after_button"] = {
+            "processes": s2_proc,
+            "topics": s2_topics,
+            "cli": s2_cli,
+        }
+        _log(
+            f"Station 2 ({V2_LABEL} after button) PASS: wall={upd_wall}s "
+            f"page_away={upd_away['page_away_seconds']}s db_rev={s2_proc['db_revision']} "
+            f"trampoline_byte_equal={s2_cli['trampoline_byte_equal']}"
+        )
+
+        # ---------------- STAGE scripts/back.sh (510faf29) + --check ----------------
+        cache_dir = home / "Library" / "Caches" / "avibe-row6-back"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        script_path = cache_dir / "back.sh"
+        shutil.copy2(REPO_ROOT / "scripts" / "back.sh", script_path)
+        script_path.chmod(0o755)
+        back_sh_sha = gate.base.sha256_file(script_path)
+        verdict["back_sh_sha256"] = back_sh_sha
+        if EXPECTED_BACK_SH_SHA256 and back_sh_sha != EXPECTED_BACK_SH_SHA256:
+            raise Row6Error(
+                f"back_sh_sha256_mismatch got={back_sh_sha} exp={EXPECTED_BACK_SH_SHA256}"
+            )
+        (cache_dir / "back.env").write_text(
+            f"TEAM_ID={TEAM_ID}\n"
+            f"V1_LABEL={V1_LABEL}\nV1_TAG={V1_TAG}\nV1_DMG={V1_DMG}\nV1_SHA256={V1_SHA256}\n"
+            f"V2_LABEL={V2_LABEL}\nV2_TAG={V2_TAG}\nV2_DMG={V2_DMG}\nV2_SHA256={V2_SHA256}\n",
+            encoding="utf-8",
+        )
+        for dmg in dl_dir.rglob("*.dmg"):
+            shutil.copy2(dmg, cache_dir / dmg.name)
+
+        base_invoke_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"),
+            "HOME": str(home),
+            "AVIBE_HOME": str(avibe_home),
+            "AVIBE_APP_DEST": str(app_dest),
+            "AVIBE_PORT": str(PORT),
+            "AVIBE_CACHE_DIR": str(cache_dir),
+        }
+        chk_down = subprocess.run(
+            [str(script_path), "--check", V2_LABEL, V1_LABEL],
+            cwd="/",
+            env=base_invoke_env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        chk_up = subprocess.run(
+            [str(script_path), "--check", V1_LABEL, V2_LABEL],
+            cwd="/",
+            env=base_invoke_env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        verdict["back_check"] = {"down_rc": chk_down.returncode, "up_rc": chk_up.returncode}
+        if chk_down.returncode != 0 or chk_up.returncode != 0:
+            raise Row6Error(
+                f"back_check_failed down={chk_down.returncode}:{chk_down.stderr[-200:]} "
+                f"up={chk_up.returncode}:{chk_up.stderr[-200:]}"
+            )
+        log_file = cache_dir / "back.log"
+
+        # ---------------- TRANSITION 2: back.sh V2 -> V1 (Agent-like shell) ----------------
+        wl2 = stage_partner_turn_and_waiting_message(
+            label="t2_back_to_v1",
+            api=api,
+            upstream=upstream,
+            avibe_home=avibe_home,
+            home=home,
+            sender_sid=sender_sid,
+        )
+        old_rt_v2 = _live_runtime_id(s2_proc["service_pid"])
+        off1 = log_file.stat().st_size if log_file.is_file() else 0
+        _log(f"Transition 2: Running back.sh {V2_LABEL} {V1_LABEL} from Agent-like shell...")
+        mon_back = PageAwayMonitor(api, expected_pkg_ver=v1_spec.package_version).start()
+        _invoke_back_from_agent_shell(script_path, [V2_LABEL, V1_LABEL], base_invoke_env, old_rt_v2)
+        r1 = _wait_terminal(log_file, off1, f"BACK ON {V1_LABEL} ")
+        back_away = mon_back.finish()
+        stop0_1 = any("vibe stop ended with 0" in ln for ln in r1["lines"])
+        force_kill_1 = any("Force-killing lingering runtime" in ln for ln in r1["lines"])
+        if not r1["ok"] or not stop0_1 or force_kill_1:
+            raise Row6Error(
+                f"t2_back_to_v1_failed ok={r1['ok']} stop0={stop0_1} force_kill={force_kill_1} "
+                f"tail={r1['lines'][-8:]}"
+            )
+
+        s3_proc = verify_station_processes(
+            stage="station3_v1_after_back",
+            case_root=case_root,
+            avibe_home=avibe_home,
+            api=api,
+            expected_pkg_ver=v1_spec.package_version,
+            tracker=tracker,
+            check_clean_env=True,
+        )
+        wl2_res = verify_partner_workload_completed_once(
+            workload=wl2, api=api, upstream=upstream, avibe_home=avibe_home, home=home
+        )
+        s3_topics = verify_topics_readable(
+            stage="station3_v1_after_back",
+            api=api,
+            topic_sid=topic_sid,
+            topic_seed_answer=topic_plan.answer,
+            check_rc33_setting_endpoint=True,
+        )
+        s3_cli = verify_trampoline_and_cli(
+            stage="station3_v1_after_back",
+            home=home,
+            trampoline_meta=trampoline_meta,
+            expected_pkg_ver=v1_spec.package_version,
+        )
+        verdict["transitions"]["t2_back_sh_to_v1"] = {
+            "secs": r1["secs"],
+            "last": r1["last"],
+            "vibe_stop_ended_0": stop0_1,
+            "force_killing_line_present": force_kill_1,
+            **back_away,
+            "workload": wl2_res,
+        }
+        verdict["stations"]["station3_v1_after_back"] = {
+            "processes": s3_proc,
+            "topics": s3_topics,
+            "cli": s3_cli,
+        }
+        _log(
+            f"Station 3 ({V1_LABEL} after back.sh) PASS: secs={r1['secs']}s "
+            f"page_away={back_away['page_away_seconds']}s stop0={stop0_1} "
+            f"db_rev={s3_proc['db_revision']} trampoline_byte_equal={s3_cli['trampoline_byte_equal']}"
+        )
+
+        # ---------------- TRANSITION 3: back.sh V1 -> V2 (Agent-like shell) ----------------
+        wl3 = stage_partner_turn_and_waiting_message(
+            label="t3_back_to_v2",
+            api=api,
+            upstream=upstream,
+            avibe_home=avibe_home,
+            home=home,
+            sender_sid=sender_sid,
+        )
+        old_rt_v1 = _live_runtime_id(s3_proc["service_pid"])
+        off2 = log_file.stat().st_size
+        _log(f"Transition 3: Running back.sh {V1_LABEL} {V2_LABEL} from Agent-like shell...")
+        mon_up = PageAwayMonitor(api, expected_pkg_ver=v2_spec.package_version).start()
+        _invoke_back_from_agent_shell(script_path, [V1_LABEL, V2_LABEL], base_invoke_env, old_rt_v1)
+        r2 = _wait_terminal(log_file, off2, f"BACK ON {V2_LABEL} ")
+        up_away = mon_up.finish()
+        stop0_2 = any("vibe stop ended with 0" in ln for ln in r2["lines"])
+        force_kill_2 = any("Force-killing lingering runtime" in ln for ln in r2["lines"])
+        if not r2["ok"] or not stop0_2 or force_kill_2:
+            raise Row6Error(
+                f"t3_back_to_v2_failed ok={r2['ok']} stop0={stop0_2} force_kill={force_kill_2} "
+                f"tail={r2['lines'][-8:]}"
+            )
+
+        s4_proc = verify_station_processes(
+            stage="station4_v2_after_return",
+            case_root=case_root,
+            avibe_home=avibe_home,
+            api=api,
+            expected_pkg_ver=v2_spec.package_version,
+            tracker=tracker,
+            check_clean_env=True,
+        )
+        wl3_res = verify_partner_workload_completed_once(
+            workload=wl3, api=api, upstream=upstream, avibe_home=avibe_home, home=home
+        )
+        s4_topics = verify_topics_readable(
+            stage="station4_v2_after_return",
+            api=api,
+            topic_sid=topic_sid,
+            topic_seed_answer=topic_plan.answer,
+        )
+        s4_cli = verify_trampoline_and_cli(
+            stage="station4_v2_after_return",
+            home=home,
+            trampoline_meta=trampoline_meta,
+            expected_pkg_ver=v2_spec.package_version,
+        )
+
+        # Final end-to-end history check across all 4 stations on ses_main.
+        with ro_sqlite(avibe_home) as conn:
+            all_res = [
+                (r["content_text"] or "").strip()
+                for r in conn.execute(
+                    "SELECT content_text FROM messages WHERE session_id = 'ses_main' "
+                    "AND type = 'result' ORDER BY context_seq, id"
+                ).fetchall()
+            ]
+        expected_answers = [
+            warm_plan.answer,
+            wl1.turn_plan.answer,
+            wl1.queued_plan.answer,
+            wl2.turn_plan.answer,
+            wl2.queued_plan.answer,
+            wl3.turn_plan.answer,
+            wl3.queued_plan.answer,
+        ]
+        if all_res != expected_answers:
+            raise Row6Error(f"final_history_mismatch got={all_res} exp={expected_answers}")
+
+        verdict["transitions"]["t3_back_sh_to_v2"] = {
+            "secs": r2["secs"],
+            "last": r2["last"],
+            "vibe_stop_ended_0": stop0_2,
+            "force_killing_line_present": force_kill_2,
+            **up_away,
+            "workload": wl3_res,
+        }
+        verdict["stations"]["station4_v2_after_return"] = {
+            "processes": s4_proc,
+            "topics": s4_topics,
+            "cli": s4_cli,
+            "ses_main_result_count": len(all_res),
+            "all_station_answers_exact_once": True,
+        }
+        verdict["upstream_total_post_messages"] = upstream.total_post_messages
+        verdict["ok"] = True
+        _log(
+            f"Station 4 ({V2_LABEL} after return) PASS: ALL 4 STATIONS & 3 TRANSITIONS GREEN! "
+            f"page_away: btn={upd_away['page_away_seconds']}s "
+            f"back={back_away['page_away_seconds']}s up={up_away['page_away_seconds']}s "
+            f"trampoline_sha={trampoline_meta['initial_sha256']}"
+        )
+        return 0
+    except Exception as exc:
+        verdict["error"] = repr(exc)
+        if hasattr(exc, "detail"):
+            verdict["error_detail"] = getattr(exc, "detail")
+        _log(f"FATAL: {exc!r} detail={getattr(exc, 'detail', None)!r}")
+        # Dump tail of back.log and vibe_remote.log to evidence for fast diagnosis.
+        try:
+            for name, path in (
+                ("back.log", home / "Library" / "Caches" / "avibe-row6-back" / "back.log"),
+                ("vibe_remote.log", avibe_home / "logs" / "vibe_remote.log"),
+                ("bootstrap.log", home / "Library" / "Application Support" / "bot.avibe.desktop" / "bootstrap.log"),
+            ):
+                if path.is_file():
+                    (EVIDENCE_DIR / f"tail-{name}").write_text(
+                        "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-200:]),
+                        encoding="utf-8",
+                    )
+        except Exception:
+            pass
+        return 1
+    finally:
+        upstream.close()
+        try:
+            gate._cleanup_rollback_row(
+                f"row6_{V1_LABEL}_{V2_LABEL}",
+                case_root,
+                home,
+                [v2_ref["manifest"], v1_ref["manifest"]],
+                desktop_env,
+                owned_pids,
+            )
+        except Exception as cleanup_exc:
+            _log(f"Cleanup note: {cleanup_exc!r}")
+        (EVIDENCE_DIR / "verdict.json").write_text(
+            json.dumps(verdict, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        print(json.dumps(verdict, indent=2, sort_keys=True), flush=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
