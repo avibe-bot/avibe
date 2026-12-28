@@ -11140,7 +11140,7 @@
       "listLoadFailed": "暂时读不到好友名单，稍后再试。",
       "exchanged": {
         "fromStranger": "不是好友。信确实是从 {{avibe}} 这台 Avibe 发出的，但证明不了是谁写的。",
-        "left": "放在 avibe.bot 了。对方不是好友，有没有收到，这里看不到。",
+        "left": "放在 avibe.bot 了。寄的时候对方还不是好友，有没有收到，这里看不到。",
         "fromFriend": "你的好友 · 地址经过验证。",
         "waiting": "还没寄出。",
         "uncertain": "还不知道有没有寄到。",

@@ -133,6 +133,11 @@ def test_what_a_partner_writes_with_an_avibe_that_is_no_friend_stands_in_the_lis
     older = _opened(homes, opened["older"], "letters", opened["older"], "bob")
     assert older["mine"] and older["state"] == "left" and older["stranger"]
     assert _opened(homes, answer["id"], "letters", answer["id"], "carol") is None  # Not this partner's.
+    # Blocked, it goes from here as a friend's letters do, both ways. After that it stands there again.
+    _api(homes, "Two", "block", id=next(row["id"] for row in rows if row["box"] == "strangers"))
+    assert _all(homes) == [] and _opened(homes, answer["id"], "letters", answer["id"], "bob") is None and _check(homes)
+    _api(homes, "Two", "unblock", id=_api(homes, "Two")["blocked"][0]["id"])
+    assert {row["first"] for row in _all(homes)} >= {"a question", "and another one", "the answer"} and _check(homes)
     homes.relay.advance(40 * 86400)
     assert next(row for row in _all(homes) if row["mine"])["state"] == "left"  # Nothing ever comes back, so no day makes it a failure.
     _check(homes)
