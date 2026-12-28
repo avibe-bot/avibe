@@ -369,6 +369,34 @@ class ClaudeAgent(BaseAgent):
         )
         return captured
 
+    def _output_context(self, session: MessageContext, activities=None) -> MessageContext:
+        """Start a frame on the Session route. Only a matched request or Activity can redirect it."""
+        if not isinstance(session, MessageContext):
+            return session
+        spec = session.platform_specific or {}
+        # The running program keeps its prompt and shell, hence its speech mark.
+        keys = (
+            "platform", "is_dm", "agent_session_id", "workbench_session_id", "agent_session_target",
+            "agent_backend", "vibe_agent_backend", "suppress_delivery", "speaks_by_send", "session_key_external",
+            AGENT_RUNTIME_TURN_KEY, AGENT_RUNTIME_TURN_TOKEN, AGENT_TURN_TOKEN,
+        )
+        payload = {key: spec[key] for key in keys if key in spec}
+        origin = activities[0].delivery_origin if activities else None
+        if origin and all(a.delivery_origin == origin for a in activities):
+            return replace(origin, platform_specific={**payload, **origin.platform_specific})
+        # Only resolve visibility at ownerless delivery, not for every SDK frame.
+        lookup = getattr(self.sessions, "get_agent_session_by_id", None)
+        if activities is not None and callable(lookup) and (sid := self._activity_session_id(session)):
+            try:
+                row = lookup(sid)
+                payload["suppress_delivery"] = not row or row.get("visibility") == "background"
+            except Exception:
+                logger.warning("Cannot determine Claude Session visibility", exc_info=True)
+                payload["suppress_delivery"] = True
+        return MessageContext(
+            session.user_id, session.channel_id, session.platform, session.thread_id, platform_specific=payload,
+        )
+
     def _classify_output_record(
         self, record: _ClaudeOutputRecoveryRecord, context: MessageContext,
         *, text: str | None, message=None,
@@ -2312,6 +2340,7 @@ class ClaudeAgent(BaseAgent):
     ):
         """Receive messages from Claude SDK client."""
         receiver_steering_lock = None
+        session_context = context
         try:
             session_key = self.controller._get_session_key(context)
             composite_key = composite_key or f"{base_session_id}:{working_path}"
@@ -2355,6 +2384,8 @@ class ClaudeAgent(BaseAgent):
             ending_phase = None
             pending_assistant_phase = None
             while True:
+                synthetic = self._synthetic_pending_owners.get(composite_key)
+                context = self._output_context(getattr(synthetic, "context", None) or session_context)
                 settling_ambiguous_primary = False
                 settling_ambiguous_assistant_text = None
                 settling_ambiguous_had_foreground_tools = False
@@ -2419,10 +2450,11 @@ class ClaudeAgent(BaseAgent):
                         message,
                         base_session_id,
                         session_key,
-                        context,
+                        session_context,
                         working_path=working_path,
                     )
                     if claude_session_id:
+                        context = self._output_context(session_context)
                         self._native_session_ids[composite_key] = claude_session_id
                         runtime_client = self.claude_sessions.get(composite_key)
                         if runtime_client is client:
@@ -4205,10 +4237,9 @@ class ClaudeAgent(BaseAgent):
 
     @staticmethod
     def _adopt_pending_turn_token(context: MessageContext, pending_request: Optional[AgentRequest]) -> None:
-        """Copy pending Turn identity onto the reused receiver context.
+        """Bind the matched Turn's delivery and identity to this frame.
 
-        Claude runs one long-lived receiver per runtime session, so the context
-        captured when it started can carry an older turn's tokens. The web stream
+        Claude runs one long-lived receiver per runtime session. The web stream
         guard uses ``turn_token`` and the shared backend runtime gate uses
         ``agent_runtime_turn_token``; both must follow the FIFO-matched pending
         request before any assistant/tool/result emit. Harness Run attribution is
@@ -4217,6 +4248,15 @@ class ClaudeAgent(BaseAgent):
         if pending_request is None:
             return
         src = getattr(pending_request, "context", None)
+        if isinstance(src, MessageContext) and isinstance(context, MessageContext) and context is not src:
+            # Copy the matched envelope, not a growing list of routing keys. In
+            # particular an ordinary request has no scheduled override at all.
+            session_id = (context.platform_specific or {}).get("agent_session_id")
+            context.platform_specific = dict(src.platform_specific or {})
+            if session_id:
+                context.platform_specific.setdefault("agent_session_id", session_id)
+            context.user_id, context.channel_id, context.platform = src.user_id, src.channel_id, src.platform
+            context.thread_id, context.message_id, context.files = src.thread_id, src.message_id, src.files
         src_payload = (getattr(src, "platform_specific", None) or {}) if src is not None else {}
         token = src_payload.get(AGENT_TURN_TOKEN)
         runtime_key = src_payload.get(AGENT_RUNTIME_TURN_KEY)
@@ -4783,6 +4823,18 @@ class ClaudeAgent(BaseAgent):
             return
         classification_failed = False
         try:
+            delivery_origin = None
+            if not detached and pending_request is not None and isinstance(source, MessageContext):
+                spec = source.platform_specific or {}
+                keys = (
+                    "is_dm", "delivery_override", "delivery_key_external",
+                    "delivery_scope_session_key", "scheduled_delivery_alias", "turn_source", "delivery_id",
+                )
+                route = {key: copy(spec[key]) for key in keys if key in spec}
+                route["suppress_delivery"] = bool(spec.get("suppress_delivery"))
+                delivery_origin = MessageContext(
+                    source.user_id, source.channel_id, source.platform, source.thread_id, source.message_id, route,
+                )
             classified = registry.classify_provisional_provenance(
                 self.name,
                 composite_key,
@@ -4795,6 +4847,7 @@ class ClaudeAgent(BaseAgent):
                 turn_id=turn_id,
                 run_ids=run_ids,
                 delivery_key_external=delivery_key,
+                delivery_origin=delivery_origin,
                 phase_id=phase_id,
                 detached=detached,
             )
@@ -5736,6 +5789,10 @@ class ClaudeAgent(BaseAgent):
     ) -> None:
         """Apply the Activity's explicit visible-or-silent output policy."""
 
+        # An attached batch already has its matched request's route and live
+        # settlement state (including the close-after cleanup barrier).
+        if detached:
+            context = self._output_context(context, activities or [activity])
         request_output = getattr(request, "output", None) if request is not None else None
         if output is None:
             output = (
@@ -5916,7 +5973,7 @@ class ClaudeAgent(BaseAgent):
                     )
                 elif record.text:
                     receipt = await self.emit_result_message(
-                        record.context or context, record.text,
+                        self._output_context(record.context or context, ()), record.text,
                         subtype=record.subtype, duration_ms=record.duration_ms,
                         parse_mode="markdown", output=record.output,
                     )
@@ -6137,6 +6194,7 @@ class ClaudeAgent(BaseAgent):
                     registry.has_completed_output(self.name, composite_key)
                 )
             if matched_request is not None:
+                context = self._output_context(context)
                 self._adopt_pending_turn_token(context, matched_request)
                 retained = self._request_activities(matched_request)
                 activity = retained[-1]
@@ -6449,7 +6507,7 @@ class ClaudeAgent(BaseAgent):
             mark_active(composite_key)
         latest_activity = completed_activities[-1] if completed_activities else None
         request = AgentRequest(
-            context=self._snapshot_output_context(context),
+            context=self._snapshot_output_context(self._output_context(context, completed_activities)),
             message="",
             user_message="",
             working_path=working_path,
