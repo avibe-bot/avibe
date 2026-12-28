@@ -10870,7 +10870,8 @@
   },
   "contacts": {
     "title": "通讯录",
-    "friends": "好友",
+    "partnersHere": "本机伙伴",
+    "myFriends": "我的好友",
     "none": "没有",
     "list": {
       "loadFailed": "暂时读不到名单，稍后会再试。"
