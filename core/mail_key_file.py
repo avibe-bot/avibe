@@ -18,12 +18,12 @@ from core.mail_key_list import START, Head, Heads, Line, link, mark, number_in, 
 #: The public halves of the job that signs how far the list goes: the one in use, and the one that is kept offline. As long as there is
 #: none in the build, nothing is fetched and nothing is written.
 WITNESSES: tuple[bytes, ...] = ()
-_LONGEST = 5 + 128 + 96
+_LONGEST = 1024  # Of a kind that is not known here, too: it does not spoil the list. Ours have at most 229.
 
 _TABLES = """
 CREATE TABLE IF NOT EXISTS lines (n INTEGER PRIMARY KEY, number TEXT, raw BLOB NOT NULL, value BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS lines_of ON lines (number, n) WHERE number IS NOT NULL;
-CREATE TABLE IF NOT EXISTS heads (time INTEGER PRIMARY KEY, n INTEGER NOT NULL, value BLOB NOT NULL, key INTEGER NOT NULL, sig BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS heads (time INTEGER, n INTEGER, value BLOB NOT NULL, key INTEGER NOT NULL, sig BLOB NOT NULL, PRIMARY KEY (time, n));
 """
 
 
@@ -55,10 +55,16 @@ class KeyFile:
 
     @contextmanager
     def _open(self, *, write: bool = False) -> Iterator[sqlite3.Connection | None]:
-        if not write and not self.path.exists():
+        # Reading never makes the file: an empty one in its place would look like a broken one.
+        try:
+            db = sqlite3.connect(self.path.absolute().as_uri() + ("?mode=rwc" if write else "?mode=rw"), uri=True, timeout=5, isolation_level=None)
+        except sqlite3.OperationalError:
+            if write or self.path.exists():
+                raise
+            db = None
+        if db is None:
             yield None
             return
-        db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
         try:
             if write:
                 db.executescript("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;" + _TABLES)
@@ -93,14 +99,14 @@ class KeyFile:
                 n, value = n + 1, link(value, raw)
                 rows.append((n, number_in(raw), raw, value))
             db.executemany("INSERT INTO lines VALUES (?,?,?,?)", rows)
-            had = [Signed(Head(at, value, time), key, sig) for time, at, value, key, sig in db.execute("SELECT * FROM heads ORDER BY time")]
+            had = [Signed(Head(at, value, time), key, sig) for time, at, value, key, sig in db.execute("SELECT * FROM heads ORDER BY time, n")]
             said, ours = {}, [*had]
             for each in [*had, *good]:  # Two words about the same line, wherever our own lines go.
                 if said.setdefault(each.head.n, each).head.value != each.head.value:
                     raise TwoLists(said[each.head.n], each)
             longest = None
-            for each in sorted([*had, *good], key=lambda each: (each.head.time, -each.head.n)):
-                if longest and each.head.n < longest.head.n and each.head.time > longest.head.time:
+            for each in sorted([*had, *good], key=lambda each: (each.head.time, each.head.n)):
+                if longest and each.head.n < longest.head.n:
                     raise TwoLists(longest, each)  # Later and shorter: an honest job never signs that.
                 longest = each if not longest or each.head.n > longest.head.n else longest
             wrong = []
@@ -115,15 +121,21 @@ class KeyFile:
             if lie:
                 db.execute("DELETE FROM lines WHERE n>?", (reach,))
             for time, at, value, key, sig in sorted((each.head.time, each.head.n, each.head.value, each.key, each.sig) for each in ours[len(had):]):
-                db.execute("INSERT INTO heads VALUES (?,?,?,?,?) ON CONFLICT(time) DO UPDATE SET n=excluded.n, value=excluded.value, key=excluded.key,"
-                           " sig=excluded.sig WHERE excluded.n>n", (time, at, value, key, sig))
+                db.execute("INSERT OR IGNORE INTO heads VALUES (?,?,?,?,?)", (time, at, value, key, sig))
             # Of the hours in which nothing was added only the first and the last say something.
-            db.execute("DELETE FROM heads WHERE time NOT IN (SELECT min(time) FROM heads GROUP BY n UNION SELECT max(time) FROM heads GROUP BY n)")
+            db.execute("DELETE FROM heads WHERE (time, n) NOT IN (SELECT min(time), n FROM heads GROUP BY n UNION SELECT max(time), n FROM heads GROUP BY n)")
             return not lie
+
+    def forget(self) -> None:
+        """Everything, to be fetched anew. Never by taking the file away: whoever still has it open would read the old one together with
+        the side files of the new one, and be told that all is well."""
+        with self._open(write=True) as db:
+            db.execute("DELETE FROM lines")
+            db.execute("DELETE FROM heads")
 
     def newest(self) -> Signed | None:
         with self._open() as db:
-            row = db and db.execute("SELECT n, value, time, key, sig FROM heads ORDER BY time DESC LIMIT 1").fetchone()
+            row = db and db.execute("SELECT n, value, time, key, sig FROM heads ORDER BY time DESC, n DESC LIMIT 1").fetchone()
             return Signed(Head(*row[:3]), *row[3:]) if row else None
 
     def heads(self) -> Heads:

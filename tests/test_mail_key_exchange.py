@@ -247,6 +247,16 @@ def test_after_the_second_lie_in_a_row_the_copy_begins_anew(listed):
     assert {said["ours"]["n"], said["theirs"]["n"]} == {3, 7}
 
 
+def test_a_lie_is_not_held_against_another_list(listed):
+    """Another key of the list is another list, and another file. What the one before it did is no concern of it."""
+    lines, heads, page = listed.relay.listed
+    service = listed.services["One"]
+    service.list_lied = "another list"
+    listed.relay.listed = [[*lines[:5], *_lines("inst_X", "inst_Y")], heads, page]
+    _hour(listed)
+    assert _file(listed).tip() == 5 and service.list_lied not in (None, "another list")  # The first of this one.
+
+
 def test_a_liar_does_not_keep_us_busy_and_the_true_list_comes_after_him(listed):
     lines, heads, page = listed.relay.listed
     _hour(listed)
@@ -263,24 +273,20 @@ def test_a_liar_does_not_keep_us_busy_and_the_true_list_comes_after_him(listed):
     assert _file(listed).tip() == 9 and _file(listed).heads().newest == 3000 and "two" not in _said(listed)
 
 
-def test_two_lies_with_something_confirmed_between_them_are_not_in_a_row(listed):
+def test_two_lies_with_something_confirmed_between_them_are_not_in_a_row(listed, monkeypatch):
     lines, heads, page = listed.relay.listed
     false = [*lines[:5], *_lines("inst_X", "inst_Y")]
     _hour(listed)
     listed.relay.listed[0], file = [*lines], _file(listed)
-    away, gone = mail_key_exchange.KeyListExchange._away, []
-    try:
-        mail_key_exchange.KeyListExchange._away = staticmethod(lambda each: (gone.append(each), away(each)))
-        for n in range(1, 4):
-            longer = [*lines, *_lines(*(f"inst_more{k}" for k in range(n)))]
-            end = _head(7 + n, _values(longer)[7 + n], 3000 + n)
-            listed.relay.listed = [[*longer[:-1], *false[-1:]], [end], page]
-            _hour(listed)
-            listed.relay.listed = [longer, [end], page]
-            _hour(listed)
-            assert file.tip() == 7 + n and not gone
-    finally:
-        mail_key_exchange.KeyListExchange._away = staticmethod(away)
+    monkeypatch.setattr(mail_key_file.KeyFile, "forget", lambda each: pytest.fail("not in a row"))
+    for n in range(1, 4):
+        longer = [*lines, *_lines(*(f"inst_more{k}" for k in range(n)))]
+        end = _head(7 + n, _values(longer)[7 + n], 3000 + n)
+        listed.relay.listed = [[*longer[:-1], *false[-1:]], [end], page]
+        _hour(listed)
+        listed.relay.listed = [longer, [end], page]
+        _hour(listed)
+        assert file.tip() == 7 + n
 
 
 def test_the_newest_head_never_goes_back(listed):

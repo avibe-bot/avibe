@@ -954,7 +954,7 @@ class MailExchange:
         self.cleanup_at = self.quiet_until = self.strangers_at = self.outside_at = self.own_at = self.owner_at = 0.0
         self.list_at = 0.0
         self.list_pages = 0
-        self.list_lies = 0
+        self.list_lied: str | None = None  # The list whose last page was a lie.
         self.list_key: bytes | None = None
         self.strangers: Hand | None = None
         self.polled_at: float | None = None

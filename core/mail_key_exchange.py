@@ -71,6 +71,7 @@ class KeyListExchange:
 
     @staticmethod
     def _away(file: KeyFile) -> None:
+        """Only for a file that is broken, and only from here: whoever reads it says that nobody counts, and leaves it where it is."""
         for end in ("", "-wal", "-shm"):
             file.path.with_name(file.path.name + end).unlink(missing_ok=True)  # It can all be fetched again.
 
@@ -94,16 +95,16 @@ class KeyListExchange:
         service, newest = turn.exchange, file.newest()
         if newest and newest != known and (not known or newest.head.n >= known.head.n and newest.head.time >= known.head.time):
             turn.commit(self._put, self.slot, _wire(newest))
-            service.list_lies = 0
+            service.list_lied = None
         if true:
             return page.more and file.tip() > tip
-        service.list_lies += 1
-        if service.list_lies < 2:
+        if service.list_lied != self.slot:
+            service.list_lied = self.slot
             return False
         # Twice, and nothing was confirmed in between: it may be our own beginning that belongs to another list. Fetched anew from the
         # first line, the same answers are the proof of two lists, or simply the true one.
-        self._away(file)
-        service.list_lies = 0
+        file.forget()
+        service.list_lied = None
         return True
 
     def _known(self) -> Signed | None:

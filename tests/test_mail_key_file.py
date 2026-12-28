@@ -52,7 +52,7 @@ def test_pages_follow_on_each_other_and_a_page_that_does_not_is_not_taken(copy):
     lines = [*_lines("A", "B", "C"), b"\x09odd"]  # A line without a meaning belongs to the list all the same.
     end = _head(4, _values(lines)[4], 1000)
     assert copy.take(0, lines[:2], [end]) and copy.tip() == 2 and copy.heads().newest is None  # It speaks of lines that are not here yet.
-    for start, more in ((0, lines[:2]), (1, lines[1:]), (3, lines[3:]), (2, [b""]), (2, [b"x" * 300])):
+    for start, more in ((0, lines[:2]), (1, lines[1:]), (3, lines[3:]), (2, [b""]), (2, [b"x" * 1025])):
         with pytest.raises(NotThis):
             copy.take(start, more, [end])
     assert copy.tip() == 2 and copy.take(2, lines[2:], [end]) and copy.tip() == 4
@@ -139,6 +139,57 @@ def test_a_list_that_is_shorter_later_is_said_like_two_lists(copy, known):
     assert copy.newest() == (before[-1] if before else None)
 
 
+@pytest.mark.parametrize("seed", range(40))
+def test_later_and_shorter_is_found_among_any_heads(copy, seed):
+    """Each two of them compared, as the contract says it. Of one moment there may be several."""
+    draw = random.Random(seed)
+    lines = _lines(*"ABCDEFG")
+    values = _values(lines)
+    heads = [_head(n := draw.randint(1, 7), values[n], 1000 * draw.randint(1, 5)) for _ in range(draw.randint(1, 4))]
+    if any(one.head.time < other.head.time and one.head.n > other.head.n for one in heads for other in heads):
+        with pytest.raises(TwoLists) as two:
+            copy.take(0, lines, heads)
+        assert two.value.ours.head.time < two.value.theirs.head.time and two.value.ours.head.n > two.value.theirs.head.n
+    else:
+        assert copy.take(0, lines, heads) and copy.tip() == max(each.head.n for each in heads)
+
+
+def test_whoever_is_reading_while_it_is_forgotten_reads_one_list_and_not_two(copy):
+    first, second = _lines("A", "B", "C"), _lines("X", "Y", "Z")
+    copy.take(0, first, [_head(3, _values(first)[3], 1000)])
+    file = copy.path.stat().st_ino
+    with copy._open() as reader:
+        assert reader.execute("SELECT count(*) FROM lines").fetchone() == (3,)
+        copy.forget()
+        assert copy.tip() == 0 and copy.newest() is None and list(copy.all()) == []
+        assert copy.take(0, second, [_head(3, _values(second)[3], 2000)])
+        assert [number for (number,) in reader.execute("SELECT number FROM lines ORDER BY n")] == ["A", "B", "C"]
+    assert [line.number for _, line in copy.all()] == ["X", "Y", "Z"] and copy.path.stat().st_ino == file
+
+
+def test_a_shorter_one_of_the_same_moment_is_not_forgotten(copy):
+    lines = _lines(*"ABCDE")
+    values = _values(lines)
+    copy.take(0, lines, [_head(2, values[2], 1000)])
+    copy.take(2, lines[2:], [_head(5, values[5], 1000)])
+    assert copy.newest().head.n == 5 and copy.heads().since(5) == copy.heads().since(1) == 1000
+    with pytest.raises(TwoLists):
+        copy.take(5, [], [_head(3, values[3], 900)])
+
+
+def test_reading_never_makes_a_file(copy, monkeypatch):
+    lines = _lines("A")
+    copy.take(0, lines, [_head(1, _values(lines)[1], 1000)])
+    connect = sqlite3.connect
+
+    def gone(*args, **kwargs):  # Taken away in the very moment in which somebody wants to read it.
+        copy.path.unlink(missing_ok=True)
+        return connect(*args, **kwargs)
+
+    monkeypatch.setattr(mail_key_file.sqlite3, "connect", gone)
+    assert (copy.tip(), copy.newest(), copy.of("A"), list(copy.all())) == (0, None, [], []) and not copy.path.exists()
+
+
 def test_a_shorter_list_earlier_is_the_history_of_ours(copy):
     lines = _lines("A", "B")
     values = _values(lines)
@@ -151,7 +202,7 @@ def test_a_line_of_a_kind_that_we_do_not_know_is_kept_with_whom_it_names(copy):
     """It has no meaning, and whoever it names can be told that this Avibe is too old to read it."""
     known = _lines("A", "B")
     strange = b"\x09" + known[0][1:]
-    longer = b"\x0a" + known[0][1:] + b"more"
+    longer = b"\x0a" + known[0][1:] + b"m" * 900
     lines = [known[0], strange, known[1], longer, b"\x09odd", b"\x09\x00\x00\x00\x02A", b"\x09\x00\x00\x00\x01 "]
     copy.take(0, lines, [_head(7, _values(lines)[7], 1000)])
     assert copy.tip() == 7 and copy.strange("A") == [2, 4] and copy.strange("B") == copy.strange("C") == []
