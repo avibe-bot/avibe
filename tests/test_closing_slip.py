@@ -214,13 +214,14 @@ def _seen(engine, session_id, said, *, final=True, raw=None):  # noqa: F811
 
 
 @pytest.mark.parametrize('said,seen', [
-    # Nothing else: what it says in words is left. In a fence too, and more than one.
-    (SLIP, 'read the letter'), (f'```json\n{SLIP}\n```', 'read the letter'), (f'{SLIP}\n{{"did": "b"}}\n', 'b'), ('{"doing": "waits for X", "next": null}', 'waits for X'),
-    ('{"did": "half \\ud83d"}', 'half ?'), ('{}', ''), ('{"doing": "", "next": {"a": null, "next": {"at": "1", "after": "main/3", "message": "x"}}}', ''),
+    # Nothing else: what it says in words is left. In a fence too.
+    (SLIP, 'read the letter'), (f'```json\n{SLIP}\n```', 'read the letter'), ('{"doing": "waits for X", "next": null}', 'waits for X'),
+    ('{"did": "half \\ud83d"}', 'half ?'), ('{"doing": "", "next": {"a": null, "next": {"at": "1", "after": "main/3", "message": "x"}}}', ''),
     # Behind words, as the real models did it: on its own line, in a fence, straight behind the sentence.
     *((f'It is 42.{gap}{SLIP}{end}', 'It is 42.') for gap, end in (('\n\n', ''), ('\n', ' \n'), ('\n```json\n', '\n```'), (' ', ''), ('', ''))),
-    ('It is 42.\n{}', 'It is 42.'), (f'It is 42.\n{SLIP}\n{{"did": "b"}}\n', 'It is 42.'), (f'- one\n- two\n{SLIP}', '- one\n- two'),
-    (f'It is 42.\n{SLIP}{BUTTONS}', f'It is 42.{BUTTONS}'), (f'{SLIP}{BUTTONS}', f'read the letter{BUTTONS}'),
+    ('It is 42.\n{}', 'It is 42.'), (f'**It is (about) 42.**\n{SLIP}', '**It is (about) 42.**'),
+    (f'It is 42.\n{SLIP}{BUTTONS}', f'It is 42.{BUTTONS}'), (f'{SLIP}{BUTTONS}', f'read the letter{BUTTONS}'), (f'It is 42.{BUTTONS}\n{SLIP}', f'It is 42.{BUTTONS}'),
+    (f'{{"doing": ""}}{BUTTONS}', ''),
 ])
 def test_nobody_is_shown_a_slip_written_by_habit(engine, session, said, seen):  # noqa: F811
     # An answer is an answer, whatever it looks like, in a Session that was never asked for a slip.
@@ -228,9 +229,9 @@ def test_nobody_is_shown_a_slip_written_by_habit(engine, session, said, seen):  
     _wrote_slips(engine, session)
     assert _seen(engine, session, said) == seen
     # Beside a command, or where the partner has chosen silence, it says nothing in its place.
-    nothing_else = not said.startswith(('It is', '- one'))
+    nothing_else = 'It is' not in said
     for quiet in (dict(final=False), dict(raw=f'<silent>x</silent>\n{said}')):
-        assert _seen(engine, session, said, **quiet) == ((BUTTONS if BUTTONS in said else '') if nothing_else else seen)
+        assert _seen(engine, session, said, **quiet) == ('' if nothing_else else seen)
 
 
 @pytest.mark.parametrize('said', [
@@ -241,6 +242,8 @@ def test_nobody_is_shown_a_slip_written_by_habit(engine, session, said, seen):  
     '{"next": "/a", items: [1]}', '{"doing": "the quo', '{"did": "a",}', 'It is 42.\n{"did": "a',
     # The words before it point at it, or it stands inside of what is shown.
     EXPLAINED, f'A slip looks like this:\n\n{SLIP}', f'A slip looks like this:\n\n    {SLIP}', f'长这样：\n```json\n{SLIP}\n```', f'One is {SLIP}', f'{SLIP}\nThat is one.', f'It ended so.\n```\nstarted\n{SLIP}\n```', f'See: {SLIP}',
+    f'**A slip looks like this:**\n\n```json\n{SLIP}\n```', f'### Example\n```\n{SLIP}\n```', f'A slip looks like this 👇\n{SLIP}', f'One of them (like this:)\n```\n{SLIP}\n```', f'It looks like this… {SLIP}',
+    f'```json\n{SLIP}', f'{SLIP}\n{{"did": "b"}}', '{}', '{"next": {}}', '{"next": {"page": null}}', '```json\n{}\n```',
     'The file contains only this:\n{}', 'class Foo\n{\n}', 'An empty one: {}', 'It is 42.', '',
 ])
 def test_an_answer_is_never_taken_for_a_slip(engine, session, said):  # noqa: F811
@@ -274,17 +277,18 @@ async def test_the_record_is_asked_before_the_lock_is_taken(engine, session, tmp
     asked = []
 
     def look(conn, session_id):
+        asked.append('locked')
         with engine.connect() as other:
             other.exec_driver_sql('PRAGMA busy_timeout = 0')
             other.exec_driver_sql('BEGIN IMMEDIATE')
             other.rollback()
-        asked.append(session_id)
+        asked[-1] = 'free'
         return True
 
     monkeypatch.setattr(closing_slip, '_writes_slips', look)
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(f'It is 42.\n{SLIP}'))]])
     await harness.agent.handle_message(harness.request('What is it?'))
-    assert asked == [session, session]  # For the row, and for what is sent.
+    assert asked == ['free', 'free']  # For the row, and for what is sent.
     assert [row['content_text'] for row in harness.rows('result')] == ['It is 42.']
 
 
@@ -296,7 +300,7 @@ async def test_a_damaged_row_costs_no_answer(engine, session, tmp_path):  # noqa
 
 
 @pytest.mark.parametrize('platform', ['avibe', 'telegram'])
-@pytest.mark.parametrize('final,seen', [(SLIP, 'read the letter'), (f'It is 42.\n{SLIP}', 'It is 42.'), (EXPLAINED, EXPLAINED), (f'<silent>nothing</silent>\n{SLIP}', None), ('{"doing": ""}', None)])
+@pytest.mark.parametrize('final,seen', [(SLIP, 'read the letter'), (f'It is 42.\n{SLIP}', 'It is 42.'), (EXPLAINED, EXPLAINED), (f'<silent>nothing</silent>\n{SLIP}', None), ('{"did": "half \\ud83d"}', 'half ?'), (f'**So:**\n```json\n{SLIP}\n```', f'**So:**\n```json\n{SLIP}\n```'), ('{"doing": ""}', None)])
 async def test_with_the_switch_off_again_no_slip_stands_before_a_person(engine, session, tmp_path, published, platform, final, seen):  # noqa: F811
     """A partner had been asked for slips the day before; a script's letter began this Turn, and its final message was shown
     as it was (test machine, 2026-12-29)."""
@@ -309,7 +313,7 @@ async def test_with_the_switch_off_again_no_slip_stands_before_a_person(engine, 
     assert [row['content_text'] for row in harness.rows('result')] == ([seen] if seen else [])
     assert 'I look first.' in _steps(harness) and SLIP not in _steps(harness)
     shown = repr(published) + repr(harness.controller.im_client.sent)
-    assert ('"doing"' in shown) is (final == EXPLAINED)
+    assert ('"doing"' in shown) is (final == seen)
     if platform == 'telegram' and seen:
         assert harness.controller.im_client.sent[-1].startswith(seen[:20])
 

@@ -34,6 +34,8 @@ _SLIP = re.compile(r'\{\s*"(?:doing|did|next)"\s*:|(?:(?<=\n)|(?<!.))\{\s*\}(?=[
 _HABIT = re.compile(r'\{\s*"(?:doing|did|next)"\s*:|(?<![^\n])\{\}(?=[ \t]*(?:\n|\Z))')
 _JSON = json.JSONDecoder(strict=False)
 _FENCE = re.compile(r'(?:(?<=\n)|(?<![\s\S]))[ \t]*```[A-Za-z]*\Z')
+#: The end of a sentence, in bold or in brackets too. Words that end otherwise point at what follows: "like this:", "### Example".
+_SENTENCE = re.compile(r"""[.!?。！？][*_~)\]}）】》」』"'”’]*\Z""")
 _FENCED_END = re.compile(r"\s*```[ \t]*(?=\n|\Z)")
 #: Never fails on what it starts, so that a text without an end is walked once: an open string ends with the text.
 _BRACKETS = re.compile(r'"(?:[^"\\]+|\\.?)*(?:"|\Z)|[\[\]{}]', re.DOTALL)
@@ -149,24 +151,21 @@ def _nothing_else(value: Any) -> bool:
 
 
 def by_habit(said: str) -> tuple[str, str, dict[str, Any]] | None:
-    """The words of a text that ends with slips, its quick replies, and what the slips said. None when it ends with none.
+    """The words of a text that ends with a slip, its quick replies, and what the slip said. None when it ends with none.
 
     ``read`` is for a Turn that was asked for a slip, and nobody is shown its words. Here somebody reads them, so a doubt
     leaves the text whole: a slip shown is a blemish, an answer lost is a loss. Of 1,263 last texts that real models ended
-    with a slip none was broken or had another key; 26 had words before it. One that the words before it point at is
-    shown on purpose: the owner asked what a slip looks like (2026-12-28). Every sign is looked at once, and nothing is copied.
+    with a slip none had two, was broken or had another key. 26 had words before it, and these ended a sentence, or were
+    buttons. One that the words before it point at is shown on purpose: the owner asked what a slip looks like (2026-12-28).
     """
     from core.reply_enhancer import button_block
 
     if not (signs := [sign.start() for sign in _HABIT.finditer(said)]):
         return None
     buttons = button_block(said)
-    end, slips, misses = _back(said, len(said) - len(buttons)), [], 0
-    for start in reversed(signs):
-        if misses > 8:  # A plan may be called like a key of ours. Else what stands there is no slip.
-            break
-        misses += 1
-        fence = said.endswith("```", 0, end)
+    end = _back(said, len(said) - len(buttons))
+    fence = said.endswith("```", 0, end)
+    for start in reversed(signs[-9:]):  # A plan may be called like a key of ours, so the last sign need not be the slip.
         try:
             value, stop = _JSON.raw_decode(said, start)
         except (ValueError, RecursionError):
@@ -174,16 +173,14 @@ def by_habit(said: str) -> tuple[str, str, dict[str, Any]] | None:
         if stop != (_back(said, end - 3) if fence else end) or not _nothing_else(value):
             continue
         lead = _back(said, start)
-        own_line = not lead or "\n" in said[lead:start]
         if fence:
             if not (opening := _FENCE.search(said, max(0, lead - 40), lead)):
-                continue
-            lead, own_line = _back(said, opening.start()), True
-        if lead and (said[lead - 1] in ":：" if own_line else said[lead - 1] not in ".!?…。！？"):
-            continue
-        slips.append(_known(value))
-        end, misses = lead, 0
-    return (said[:end], buttons, joined(reversed(slips))) if slips else None
+                return None
+            lead = _back(said, opening.start())
+        if lead and not _SENTENCE.search(said, max(0, lead - 12), lead) and not (said[lead - 1] in "]|｜" and button_block(said[:lead])):
+            return None
+        return said[:lead], buttons, _known(value)
+    return None
 
 
 def _back(text: str, end: int) -> int:
@@ -214,8 +211,10 @@ def for_people(engine: Engine, session_id: str, said: str, message: Any, *, fina
         return said
     words, buttons, facts = found
     if not words and final and "<silent" not in render_text(message).lower():
+        if not ("did" in facts or "doing" in facts or any(facts.get("next", {}).values())):
+            return said  # ``{}`` says nothing of the Session: a script may have asked for just that.
         words = facts.get("did") or facts.get("doing") or ""
-    return words + buttons
+    return words and words + buttons
 
 
 def _writes_slips(conn: Connection, session_id: str) -> bool:
