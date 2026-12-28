@@ -41,7 +41,7 @@ function KeyWindow({
   link,
   busy,
 }: {
-  title: string;
+  title: ReactNode;
   step?: 1 | 2 | 3;
   /** The line under the title: whose vault this is, or which secret is being opened. */
   subject?: string;
@@ -306,7 +306,8 @@ export function OpenWithOtherWindow({
   const { i18n } = useTranslation();
   return (
     <KeyWindow
-      title={`${vaultKeyName(failed, i18n.language, other)}打不开保护档了`}
+      // A name breaks as a whole: 「通行密钥」 is one word, and Chinese has no spaces to break it at.
+      title={<><span className="inline-block">{vaultKeyName(failed, i18n.language, other)}</span>打不开保护档了</>}
       subject={secretName}
       action={{ label: `改用${vaultKeyShort(other, i18n.language, failed)}继续` }}
     >
