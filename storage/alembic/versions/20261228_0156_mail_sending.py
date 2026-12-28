@@ -2,8 +2,8 @@
 import sqlalchemy as sa
 from alembic import op
 
-revision = "20261228_0155"
-down_revision = "20261228_0154"
+revision = "20261228_0156"
+down_revision = "20261228_0155"
 branch_labels = None
 depends_on = None
 MIGRATION_SAFETY = "additive"
@@ -15,7 +15,12 @@ def upgrade() -> None:
         "mail_sending",
         sa.Column("row_id", sa.String(), primary_key=True),
         sa.Column("letter_id", sa.String(), nullable=False, unique=True),
-        *(sa.Column(name, sa.String(), nullable=False) for name in ("backend_origin", "local_instance_id", "pairing_epoch", "name", "label", "display")),
+        sa.Column("backend_origin", sa.String(), nullable=False),
+        sa.Column("local_instance_id", sa.String(), nullable=False),
+        sa.Column("pairing_epoch", sa.String(), nullable=False),
+        sa.Column("name", sa.String(), nullable=False),
+        sa.Column("label", sa.String(), nullable=False),
+        sa.Column("display", sa.String(), nullable=False),
         sa.Column("refs_json", sa.Text(), nullable=False),
         sa.Column("files_json", sa.Text(), nullable=False),
         sa.Column("digest", sa.String(), nullable=False),
