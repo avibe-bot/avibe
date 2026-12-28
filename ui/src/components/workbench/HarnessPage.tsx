@@ -1423,6 +1423,11 @@ export const RunDetail: React.FC<RunDetailProps> = memo(function RunDetail({ run
   const notifyOnFailure = run.metadata?.callback_mode === 'failure';
   const shownCallbackStatus =
     notifyOnFailure && run.callback_status !== 'sent' && run.callback_status !== 'failed' ? null : run.callback_status;
+  const saidTarget = run.said?.session_id
+    ? `/chat/${encodeURIComponent(run.said.session_id)}${
+        run.said.message_id ? `?msg=${encodeURIComponent(run.said.message_id)}` : ''
+      }`
+    : null;
   return (
     <div className="flex flex-col gap-4">
       <div className="flex items-start gap-2">
@@ -1567,13 +1572,27 @@ export const RunDetail: React.FC<RunDetailProps> = memo(function RunDetail({ run
           </pre>
         </DetailField>
       )}
-      {run.result_text && (
+      {run.result_text ? (
         <DetailField label={t('harness.detail.result')}>
           <pre className="max-h-44 overflow-auto whitespace-pre-wrap rounded-md border border-edge bg-surface-3 p-2 font-mono text-[11px] text-foreground shadow-elevation-0">
             {run.result_text}
           </pre>
         </DetailField>
-      )}
+      ) : saidTarget ? (
+        <DetailField label={t('harness.detail.result')}>
+          <Link
+            to={saidTarget}
+            className="flex min-h-11 w-full items-center justify-between gap-2 rounded-lg border border-edge bg-field px-3 py-2 text-[12px] font-medium text-foreground shadow-elevation-0 transition-colors hover:bg-field-hover active:bg-field-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <span className="min-w-0 truncate">{t('harness.detail.resultInChat')}</span>
+            <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted/70" />
+          </Link>
+        </DetailField>
+      ) : run.said === null ? (
+        <DetailField label={t('harness.detail.result')}>
+          <span className="text-[12px] text-muted">{t('harness.detail.resultSaidNothing')}</span>
+        </DetailField>
+      ) : null}
       {run.error && (
         <DetailField label={t('harness.detail.error')}>
           <pre className="max-h-32 overflow-auto whitespace-pre-wrap rounded-md border border-destructive/40 bg-destructive/[0.06] p-2 font-mono text-[11px] text-destructive-ink">

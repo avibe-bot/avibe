@@ -290,6 +290,94 @@ describe('RunDetail report route', () => {
   });
 });
 
+describe('RunDetail said', () => {
+  const renderInLocale = (lng: 'en' | 'zh', targetRun: HarnessRun) => {
+    const localeI18n = createInstance();
+    void localeI18n.use(initReactI18next).init({
+      lng,
+      fallbackLng: lng,
+      resources: { en: { translation: en }, zh: { translation: zh } },
+      interpolation: { escapeValue: false },
+    });
+    return renderDom(
+      <I18nextProvider i18n={localeI18n}>
+        <MemoryRouter>
+          <RunDetail run={targetRun} />
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+  };
+
+  it.each([
+    { lng: 'en' as const, label: 'Result', inChat: 'In its chat' },
+    { lng: 'zh' as const, label: '结果', inChat: '在对话里' },
+  ])('links the whole Result row to the first message when message_id is known ($lng)', ({ lng, label, inChat }) => {
+    const view = renderInLocale(
+      lng,
+      run({ result_text: null, said: { session_id: 'ses123', message_id: 'msg456' } }),
+    );
+    try {
+      expect(view.getByText(label)).toBeTruthy();
+      const link = view.getByRole('link', { name: inChat });
+      expect(link.getAttribute('href')).toBe('/chat/ses123?msg=msg456');
+      expect(link.className).toContain('w-full');
+      expect(link.className).toContain('min-h-11');
+      expect(link.querySelector('svg[aria-hidden="true"]')).toBeTruthy();
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it('links to the chat without ?msg= when it spoke only to another Session', () => {
+    const view = renderInLocale(
+      'en',
+      run({ result_text: null, said: { session_id: 'ses123', message_id: null } }),
+    );
+    try {
+      const link = view.getByRole('link', { name: 'In its chat' });
+      expect(link.getAttribute('href')).toBe('/chat/ses123');
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it.each([
+    { lng: 'en' as const, label: 'Result', nothing: 'It said nothing' },
+    { lng: 'zh' as const, label: '结果', nothing: '没有说话' },
+  ])('shows a quiet non-linked result when it ended without a word ($lng)', ({ lng, label, nothing }) => {
+    const view = renderInLocale(lng, run({ result_text: null, said: null }));
+    try {
+      expect(view.getByText(label)).toBeTruthy();
+      expect(view.getByText(nothing)).toBeTruthy();
+      expect(view.queryAllByRole('link')).toEqual([]);
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it('shows no Result section when said is absent and result_text is empty', () => {
+    const view = renderInLocale('en', run({ result_text: null }));
+    try {
+      expect(view.queryByText('Result')).toBeNull();
+      expect(view.queryByText('In its chat')).toBeNull();
+      expect(view.queryByText('It said nothing')).toBeNull();
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it('keeps an existing result_text unchanged', () => {
+    const view = renderInLocale('en', run({ result_text: 'All checks passed.' }));
+    try {
+      expect(view.getByText('Result')).toBeTruthy();
+      expect(view.getByText('All checks passed.')).toBeTruthy();
+      expect(view.queryByRole('link', { name: 'In its chat' })).toBeNull();
+    } finally {
+      view.unmount();
+    }
+  });
+});
+
 describe('runTypeLabel / runStatusLabel', () => {
   it('maps known internal values to translation keys', () => {
     expect(runTypeLabel('hook_send', key)).toBe('harness.runType.hook_send');

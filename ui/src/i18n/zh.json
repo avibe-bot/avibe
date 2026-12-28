@@ -6821,6 +6821,8 @@
       "type": "类型",
       "triggeredBy": "触发来源",
       "result": "结果",
+      "resultInChat": "在对话里",
+      "resultSaidNothing": "没有说话",
       "error": "错误",
       "timing": "时间线",
       "nextRun": "下次运行",
