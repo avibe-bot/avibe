@@ -1351,7 +1351,7 @@ def run_signed_release(
                 bundled_python=bundled_python,
                 cli_env=cli_env,
             )
-            durs = status_data.get("stage_durations_seconds") or {}
+            durs = status_data.get("stage_durations") or status_data.get("stage_durations_seconds") or {}
             sup_total_s = round(float(durs.get("restart_total_seconds", wall_s)), 3)
             ready_vals.append(wall_s)
             sup_vals.append(sup_total_s)
