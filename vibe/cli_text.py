@@ -47,14 +47,16 @@ def closed(value: str) -> tuple[str, str | None]:
 
     A model can write that word with something behind it (GPT-6.3 Astra did in 6 of 57 commands on 2026-12-28). The shell then
     reads on to the end, and bash on macOS says nothing of it: the word stands in the message, and so does every command behind
-    it, with what that one was to tell somebody else. Where the word also stands alone, the text ends with another one.
+    it, with what that one was to tell somebody else. Where the word also stands alone, the text ends with another one. A longer
+    line is a sentence about the word, unless another here-document begins in it or behind it.
     """
     lines = [line.rstrip("\r") for line in value.split("\n")]
-    at = next((i for i, line in enumerate(lines) if line.lstrip().startswith(_END)), None)
+    at = next((i for i, line in enumerate(lines) if line.lstrip().startswith(_END)
+               and (len(line.strip()) <= len(_END) + 12 or "<<" in "".join(lines[i:]))), None)
     if at is None or _END in lines:
         return value, None
     line = lines[at].strip()[:40]
-    if len(line) > len(_END) + 12 or "".join(lines[at + 1:]).strip():
+    if "<<" in lines[at] or "".join(lines[at + 1:]).strip():
         return "", (f'the text goes on behind the line "{line}". {_END} ends it only alone on its line, '
                     "and what came after would have been sent with it.")
     if (pending := notes.get()) is not None:
