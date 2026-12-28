@@ -325,7 +325,7 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --color-surface: var(--surface);
   --color-surface-2: var(--surface-2);
   --color-surface-3: var(--surface-3);
-  --color-tab-bar: var(--tab-bar-background);
+  --color-chrome: var(--chrome-background);
   /* The one hover and press wash (other fixes #1 and #3, docs/plans/elevation-system.md;
      ui/design: system/elevation/scale): the foreground at 4% under the pointer and 6%
      pressed, over whatever the element rests on. Light's surfaces are all white, so a hover
@@ -659,10 +659,10 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
   --bot-initial-saturation: 45%;
   --bot-initial-lightness: 38%;
   --sidebar-background: #0e0e18;
-  /* The phone's tab bar frames the page as the sidebar does on a desktop: in Dark it
-     keeps the sidebar's ground, below a card, so no card melts into it; in Light it
-     is the card's white, as before. */
-  --tab-bar-background: #0e0e18;
+  /* What frames the page beside the sidebar (the phone's tab bar, a page's header bar,
+     the Settings menu): in Dark it keeps the sidebar's ground, below a card, so no
+     card melts into it; in Light it is the card's white. */
+  --chrome-background: #0e0e18;
   --nav-selected-bg: #5bffa029;
   --nav-selected-border: #5bffa059;
   /* The well behind the brand mark, and the hairline around the decorative theme
@@ -896,7 +896,7 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
     --bot-initial-saturation: 70%;
     --bot-initial-lightness: 45%;
     --sidebar-background: #fcfcfe;
-    --tab-bar-background: #ffffff;
+    --chrome-background: #ffffff;
     --nav-selected-bg: #10b98114;
     --nav-selected-border: #10b98160;
     --logo-well-background: #eef1f780;
@@ -1078,7 +1078,7 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
 
   /* Mirrors the @media light block above; see the note in the dark block. */
   --sidebar-background: #fcfcfe;
-  --tab-bar-background: #ffffff;
+  --chrome-background: #ffffff;
   --nav-selected-bg: #10b98114;
   --nav-selected-border: #10b98160;
   --logo-well-background: #eef1f780;
@@ -2447,14 +2447,14 @@ html[data-dragging] * {
 
 /* The composer's edge (ui/design: system/elevation/edges, chat/conversation/default,
    mobile/bot-conversation/main-running). At rest a gradient hairline (mint, cyan,
-   violet) drawn as its border over a soft edge; focused, a mint ring outside it;
+   violet) drawn as its border, in Light over a soft edge; focused, a mint ring outside it;
    while an Agent works (`data-working`), a light sweeps the hairline, one turn in
    2.8 s, and holds still under reduced motion. The fill is the composer's
    surface, painted inside the border so the hairline shows around it. The shadow
    is the caller's: `shadow-composer`, and `shadow-composer-focus` while focused
    or working. */
-/* The composer stands on a card's ground, no higher: the widest thing on a chat page
-   must not be its brightest. Light draws both grounds white. */
+/* It stands on a card's ground, no higher: the widest thing on a chat page must not
+   be its brightest. Light draws both grounds white. */
 @utility composer-edge {
   border-color: transparent;
   background:

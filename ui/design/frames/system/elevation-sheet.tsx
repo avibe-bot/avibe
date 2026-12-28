@@ -31,7 +31,7 @@ export function ElevationSheet() {
           </div>
         </Level>
         <Level level="1" name="shadow-elevation-1" use="输入框条、分段控件滑块、开关圆钮">
-          <div className="flex w-full items-center gap-2 rounded-2xl border border-edge bg-surface-2 px-3 py-2.5 shadow-elevation-1">
+          <div className="flex w-full items-center gap-2 rounded-2xl border border-edge bg-surface px-3 py-2.5 shadow-elevation-1">
             <span className="flex-1 text-[12px] text-muted">和歪比说…</span>
             <span className="grid size-7 place-items-center rounded-lg bg-primary text-primary-foreground">
               <Sparkles className="size-3.5" />

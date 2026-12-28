@@ -64,13 +64,14 @@ Dark separates layers by the lightness of their fills, as a ladder against the p
 | page | `--background` | `#080812` | 1 |
 | card, row, panel | `--surface` | `#10171e` | 1.10 |
 | card on a card | `--surface-2`, `--card` | `#141c25` | 1.16 |
-| floating, overlay | `--popover` | `#19242e` | 1.26 |
+| floating, overlay | `--popover` | `#19242e` | 1.27 |
 
 Every rung keeps one hue and its colour, a blue-green ink (hue 210, saturation 30%), the colour
 of the glow behind the pages. A rung that only gets lighter loses colour and reads grey (the
 earlier rungs fell from 38% to 21%), and the page's own violet shows once it is lit. A card stays
-below the partner's bubble (mint at 9% over the page, 1.16). What frames the page (the sidebar,
-the phone's tab bar) keeps `--sidebar-background`, below a card, so no card melts into it.
+below the partner's bubble (mint at 9% over the page, 1.16). What frames the page keeps its
+old ground, below a card, so no card melts into it: the sidebar (`--sidebar-background`), and the
+phone's tab bar, a page's header bar and the Settings menu (`--chrome-background`, `bg-chrome`).
 `validate-theme.mjs` holds each rung apart from the one below.
 
 ### Edges: no opaque grey border on a resting surface
