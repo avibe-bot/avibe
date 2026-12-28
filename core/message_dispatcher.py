@@ -5042,6 +5042,7 @@ class ConsolidatedMessageDispatcher:
             await self._upload_file_links(client, target, said.files)
         except Exception:  # What became of it stands in ``ONE_TRY``. Where nobody said so, it is not certain.
             word.silent = word.silent or not (word.refused or word.stopped)
+            word.lost_files.extend(LostFile((fl.label or "").strip() or Path(fl.path).name) for fl in said.files)
             logger.warning("A word could not be said in a room of %s", target.platform, exc_info=True)
         return there, len(parts)
 

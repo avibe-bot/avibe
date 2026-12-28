@@ -276,7 +276,8 @@ def _partly(payload: Mapping[str, Any], reason: str) -> str:
         }.get(payload["stopped"], "the room is no longer yours")
     else:
         rest = f"{app} refused the next one ({reason})" if payload.get("reason") else f"{app} did not confirm the next one"
-    return f"Not all of it is there: {app} has the first {there} of {parts} parts, and {rest}. Do not send those again."
+    files = f" Its files were not sent: {', '.join(_safe(name) for name in names)}." if (names := payload.get("unsent")) else ""
+    return f"Not all of it is there: {app} has the first {there} of {parts} parts, and {rest}. Do not send those again.{files}"
 
 
 def _not_confirmed(app: Any) -> int:

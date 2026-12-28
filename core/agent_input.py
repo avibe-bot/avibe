@@ -246,13 +246,18 @@ _TOPIC_FIELDS = 'topic="{title}" audience=owner-only'
 _IM_ROOM = "Topic "
 
 
+#: In the line of whoever is no administrator. The line has the form of the user's own topics, and the prompt that tells them
+#: apart is not always there: a room can be taken away while something from it waits, and old lines stay in memory.
+_NOT_THE_USER = "not your user"
+
+
 def _im_room_label(im: Mapping[str, Any]) -> str:
     """The address to answer, then who writes there. A room of the older experiment had no such address."""
     if im["platform"] == "avibe":
         return _im_label(im)
     number = im.get("number")
     ref = f"{im['room']}/{number}" if type(number) is int and number > 0 else im["room"]
-    return f"{_IM_ROOM}{ref}, {_im_label(im, address=False)}"
+    return ", ".join((f"{_IM_ROOM}{ref}", _im_label(im, address=False), *([] if im["role"] == "admin" else [_NOT_THE_USER])))
 
 
 def _im_label(im: Mapping[str, Any], *, show_sender: bool = True, address: bool = True) -> str:

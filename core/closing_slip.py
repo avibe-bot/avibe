@@ -149,11 +149,14 @@ PAGE_ANSWER = (
     "WHERE +e.event_type = 'assistant.mark.created' AND json_valid(e.payload_json) AND json_extract(e.payload_json, '$.replyTo') IS NOT NULL LIMIT 1")
 
 
-def reached_nobody(conn: Connection, turn_id: str, *, person: bool) -> bool:
-    """Whether the words of this Turn are lost: a person asked and no person was told, or nothing went out at all."""
+def reached_nobody(conn: Connection, turn_id: str, *, person: bool, app_room: str | None = None) -> bool:
+    """Whether the words of this Turn are lost: a person asked and was told nothing, or nothing went out at all.
+
+    What was said in a room of a chat app is an answer to nobody but who asked there (``app_room``).
+    """
     from core.speech import spoken
 
-    if any(word.kind != "session" or not person for word in spoken(conn, turn_id)):  # A room of a chat app is people too.
+    if any(not person or word.kind == "room" or (word.kind == "app" and word.ref.rpartition("/")[0] == app_room) for word in spoken(conn, turn_id)):
         return False
     # An answer on a Show Page stands where he asked; a note it put there itself (``vibe show mark``) answers nobody. It keeps
     # no Turn: it is one this Session has given since this one began, on its own page or on that of a topic.
@@ -180,14 +183,25 @@ def came_back(conn: Connection, session_id: str, turn_id: str) -> int | None:
 
 
 def _heard_last(conn: Connection, turn_id: str) -> Mapping[str, Any] | None:
-    """The last input of this Turn that a person said; an emoji on a message is no word and is owed none. A chat app's is
-    kept as a Harness input that names its room. Only Vibey counts its context: elsewhere the place in the Turn says who came last."""
+    """The last thing the user said in this Turn; an emoji on a message is no word and is owed none.
+
+    A room of a chat app bound to a partner comes after everything he said on the page, whoever spoke last: his answer has no
+    place where others read it. There only an administrator counts. Whoever else writes in it is owed nothing: a partner may
+    leave him without an answer. Only Vibey counts its context: elsewhere the place in the Turn says who came last."""
     return conn.execute(sql(
         "SELECT d.*, json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.room') AS im_room, "
         "json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.number') AS im_number "
         "FROM message_deliveries d JOIN messages m ON m.id = d.message_id WHERE d.turn_id = :turn AND d.state = 'accepted' "
-        "AND json_extract(m.metadata_json, '$.reaction') IS NOT 1 AND (m.author = 'user' OR json_type(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin') = 'object') "
-        "ORDER BY m.context_seq IS NULL DESC, m.context_seq DESC, d.turn_position DESC LIMIT 1"), {"turn": turn_id}).mappings().first()
+        "AND json_extract(m.metadata_json, '$.reaction') IS NOT 1 AND (m.author = 'user' OR json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.role') = 'admin') "
+        "ORDER BY m.author = 'user' DESC, m.context_seq IS NULL DESC, m.context_seq DESC, d.turn_position DESC LIMIT 1"), {"turn": turn_id}).mappings().first()
+
+
+def _only_others(conn: Connection, turn_id: str) -> bool:
+    """Whether nothing but what people wrote in rooms of chat apps came into this Turn."""
+    others, all_ = conn.execute(sql(
+        "SELECT count(json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin')), count(*) "
+        "FROM message_deliveries d JOIN messages m ON m.id = d.message_id WHERE d.turn_id = :turn AND d.state = 'accepted'"), {"turn": turn_id}).one()
+    return 0 < others == all_
 
 
 def _line(conn: Connection, session_id: str, heard: Mapping[str, Any] | None) -> str:
@@ -197,7 +211,7 @@ def _line(conn: Connection, session_id: str, heard: Mapping[str, Any] | None) ->
     from storage import rooms
 
     if heard and heard["im_room"]:
-        return unheard_line(f"{heard['im_room']}/{heard['im_number']}" if heard["im_number"] else heard["im_room"])
+        return unheard_line(f"{heard['im_room']}/{heard['im_number']}" if heard["im_number"] else heard["im_room"], app_room=True)
     room = resolve_room_input(conn, session_id, dict(heard), {"platform": "avibe", "source": "user"}) if heard else None
     return unheard_line(f"{room.address}/{room.number}" if room and room.number else room.address if room else rooms.address_of(session_id))
 
@@ -211,7 +225,9 @@ def bring_back(conn: Connection, session_id: str, turn_id: str) -> tuple[str, st
     from storage.session_delegations import turn_took_person_input
 
     heard = _heard_last(conn, turn_id)
-    if not reached_nobody(conn, turn_id, person=heard is not None or turn_took_person_input(conn, turn_id)):
+    if not reached_nobody(conn, turn_id, person=heard is not None or turn_took_person_input(conn, turn_id), app_room=heard and heard["im_room"]):
+        return None
+    if heard is None and _only_others(conn, turn_id):
         return None
     # A process that died before the answer to it was written left one behind.
     left = conn.execute(sql(
@@ -293,7 +309,7 @@ def ask_again(conn: Connection, turn: Mapping[str, Any], length: int | bool) -> 
 
     session_id = turn["session_id"]
     asked, heard = _asked(conn, turn)
-    if asked is None or not reached_nobody(conn, turn["id"], person=True):
+    if asked is None or not reached_nobody(conn, turn["id"], person=True, app_room=heard and heard["im_room"]):
         return
     if heard and asked["id"] == turn["id"] and _an_emoji_says_it(conn, turn["id"], heard["message_id"], length):
         return

@@ -226,7 +226,7 @@ def _became_of_a_room(word, app, there, parts) -> dict:
     if there == parts and word.sent:
         return {'ok': True, **({'app': app, **lost} if (lost := word.files_lost()) else {})}
     if there:
-        return {'ok': False, 'code': 'room_partly', 'app': app, 'there': there, 'parts': parts,
+        return {'ok': False, 'code': 'room_partly', 'app': app, 'there': there, 'parts': parts, **word.files_lost(),
                 **({} if word.silent else {'stopped': stopped} if stopped else {'reason': word.refused})}
     if word.silent:
         return {'ok': False, 'code': 'room_not_confirmed', 'app': app}

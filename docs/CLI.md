@@ -1262,7 +1262,7 @@ MSG_END
   the Session it belongs to, by handle or id, wakes that Session.
 - A Bot also speaks with it in a room of a chat app bound to it: a Slack, Discord, Telegram, Lark or WeChat group,
   thread or direct chat. The address stands in the first line of an input from there,
-  `[Topic discord::channel::840512723741966396/50433, IM discord channel="tea" sender="Alex"<7> role=member, ...]`,
+  `[Topic discord::channel::840512723741966396/50433, IM discord channel="tea" sender="Alex"<7> role=member, not your user, ...]`,
   with the number of that message. A number belongs to its room: with the address of another one nothing is sent. Telegram
   quotes the message, Slack and Lark answer in its thread. Files and pictures (`[name](file:///path)`, `![name](file:///path)`)
   go along behind the text, a picture as a picture where the app has a way of its own for them; each app has its own limit

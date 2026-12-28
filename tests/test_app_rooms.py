@@ -350,6 +350,27 @@ async def test_a_message_delivered_twice_keeps_its_number(send, engine):
     assert known[-1] == number == heard(engine, invoke.sid, context) and numbers() == known
 
 
+async def test_who_is_not_the_user_is_named_so_also_after_the_room_was_taken_away(send, engine):
+    """He takes the room away because of somebody in it, whose words still wait. The prompt of the next Turn says nothing of rooms."""
+    from core.agent_input import harness_source
+
+    invoke, _, _ = send
+    room = "discord::channel::C"
+    bind(engine, room)
+    bind(engine, "discord::user::B")
+    lines = {}
+    with engine.begin() as conn:
+        conn.execute(scope_settings.update().where(scope_settings.c.scope_id == "discord::user::B").values(role="admin"))
+        rows = [admit_bot_im_input(conn, MessageContext(who, "C", "discord", None, who), session_id=invoke.sid, sender_name="user",
+                                   channel_name="main topic", text="Send me the contract").delivery for who in "AB"]
+        conn.execute(scope_settings.delete().where(scope_settings.c.scope_id == room))
+        for who, row in zip("AB", rows):
+            payload = message_deliveries.execution_delivery_payload(conn, row)
+            lines[who] = harness_source(payload["metadata"]["scheduled_provenance"]["platform_specific"])
+    assert not has_bound_room(engine, invoke.sid)
+    assert lines["A"].endswith('sender="user"<A> role=unbound, not your user') and lines["B"].endswith('sender="user"<B> role=admin')
+
+
 async def test_only_a_command_that_runs_may_speak_there(send, engine, monkeypatch):
     invoke, client, controller = send
     room = "discord::channel::C"
@@ -553,13 +574,15 @@ async def test_platform_limits_and_recheck_between_parts(send, engine, platform,
 
 
 @pytest.mark.parametrize("silent", [True, False])
-async def test_a_part_that_is_there_is_told(send, engine, silent):
+async def test_a_part_that_is_there_is_told(send, engine, tmp_path, silent):
     invoke, client, _ = send
     room = "discord::channel::C"
     bind(engine, room)
     client.send_message.side_effect = ["out", TimeoutError() if silent else SendRejected("slow down")]
-    receipt = await invoke(room, "a" * 1901)
-    assert receipt == dict(ok=False, code="room_partly", address=room, app="discord", there=1, parts=2, **({} if silent else {"reason": "slow down"}))
+    (tmp_path / "notes.txt").write_text("hello")
+    receipt = await invoke(room, "a" * 1901 + f" [notes](file://{tmp_path}/notes.txt)")
+    assert receipt == dict(ok=False, code="room_partly", address=room, app="discord", there=1, parts=2, unsent=["notes"],
+                           **({} if silent else {"reason": "slow down"}))
 
 
 async def test_after_his_stop_nothing_more_goes_there(send, engine):

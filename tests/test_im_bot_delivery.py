@@ -141,7 +141,7 @@ async def test_forum_and_dm_join_one_home_then_refusal_queues_with_native_receip
     await send(app)
     turn, execution, text = accept_start(manager)
     meta = await app.message_handler.prepare_input_metadata(execution, human=False)
-    assert re.match(r'\[Topic telegram::channel::chat::thread::1/[0-9]+, IM telegram channel="Forum" sender="Pat"<pat> role=member, 20',
+    assert re.match(r'\[Topic telegram::channel::chat::thread::1/[0-9]+, IM telegram channel="Forum" sender="Pat"<pat> role=member, not your user, 20',
                     meta.render(text, app.config))
     async with bot_im_indicators(app, execution):
         await send(app)  # duplicate after acceptance

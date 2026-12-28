@@ -104,8 +104,8 @@ def test_whose_room_of_a_chat_app_it_is_only_the_service_knows(invoke, monkeypat
      "Not all of it is there: Lark has the first 1 of 3 parts, and Lark refused the next one (slow down). Do not send those again."),
     ({"ok": False, "code": "room_partly", "app": "lark", "there": 2, "parts": 3}, 1,
      "Not all of it is there: Lark has the first 2 of 3 parts, and Lark did not confirm the next one. Do not send those again."),
-    ({"ok": False, "code": "room_partly", "app": "slack", "there": 1, "parts": 2, "stopped": "room_not_bound"}, 1,
-     "Not all of it is there: Slack has the first 1 of 2 parts, and the rest was not sent, because the room is no longer yours. Do not send those again."),
+    ({"ok": False, "code": "room_partly", "app": "slack", "there": 1, "parts": 2, "stopped": "room_not_bound", "unsent": ["a.png", "b.pdf"]}, 1,
+     "Not all of it is there: Slack has the first 1 of 2 parts, and the rest was not sent, because the room is no longer yours. Do not send those again. Its files were not sent: a.png, b.pdf."),
 ])
 def test_what_a_partner_is_told_of_a_word_in_a_room(invoke, monkeypatch, answer, code, line):
     """The address holds an ``@``, and is no letter to another Avibe."""
