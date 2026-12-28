@@ -20,6 +20,7 @@ import { useProtectedVault, useVaultSandboxWarm, type ProtectedUnlockMaterial } 
 import { isVaultPasskeyFallback, openVaultsInBrowser, useVaultPasskeyHandoff, useVaultPasskeyPrfFallback } from '@/lib/vaultBrowserHandoff';
 import { vaultEntryIssue } from '@/lib/vaultEntry';
 import { VaultEntryNotice } from './vault-entry-notice';
+import { setCachedProtectedPasskeyKeys } from '@/lib/vaultPasskeys';
 import { vaultApprovalNeedsPasskey } from '@/lib/vaultRequestPlacement';
 import { vaultHasNamedFieldShape, vaultFieldNames, vaultRecordName } from '@/lib/vaultFields';
 import { usePreparedRequest } from '@/lib/usePreparedRequest';
@@ -472,21 +473,29 @@ export const VaultApprovalCard: React.FC<{
   const [copiedDigest, setCopiedDigest] = useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
 
+  const needsProtectedApproval = useMemo(() => vaultApprovalNeedsPasskey(request), [request]);
+
   useEffect(() => {
-    // Skip the remembered-choice seed for sign requests, one-shot grants, and TOTP requests
-    // (TOTP defaults to one-time regardless of the user's last timed grant choice).
-    if (isSign || isOneShot || isDelete || isTotp) return;
+    const shouldSeedGrantDuration = !(isSign || isOneShot || isDelete || isTotp);
+    // Fetch settings for timed grant defaults AND for any Protected approval (sign, one-shot,
+    // TOTP, or timed) so fresh chats warm the two-passkey display names used on in-window failover.
+    if (!shouldSeedGrantDuration && !needsProtectedApproval) return;
+    if (typeof api.getVaultSettings !== 'function') return;
     let alive = true;
     api
       .getVaultSettings()
       .then((res) => {
-        if (alive && !grantTouchedRef.current && res?.ok) setGrantDuration(grantChoiceFromLastTtl(res.settings?.last_grant_ttl));
+        if (!alive || !res?.ok) return;
+        if (res.passkey?.keys) setCachedProtectedPasskeyKeys(res.passkey.keys);
+        if (shouldSeedGrantDuration && !grantTouchedRef.current) {
+          setGrantDuration(grantChoiceFromLastTtl(res.settings?.last_grant_ttl));
+        }
       })
       .catch(() => undefined);
     return () => {
       alive = false;
     };
-  }, [api, isDelete, isOneShot, isSign, isTotp]);
+  }, [api, isDelete, isOneShot, isSign, isTotp, needsProtectedApproval]);
 
   // Sign approvals: fetch the key's derived addresses (best-effort) so the human sees which
   // on-chain identity is about to sign — not just an opaque digest. Addresses are public.
@@ -508,7 +517,6 @@ export const VaultApprovalCard: React.FC<{
     };
   }, [api, signName]);
 
-  const needsProtectedApproval = useMemo(() => vaultApprovalNeedsPasskey(request), [request]);
   // Where passkeys can't run, the approver finishes this request in the browser instead; nothing
   // (no binding contexts, no sandbox ceremony) starts here. That includes a desktop app whose
   // in-app passkey step already failed on this page.

@@ -1,0 +1,187 @@
+import i18next from 'i18next';
+import { describe, expect, it } from 'vitest';
+
+import type { VaultPasskeyKeySummary, VaultPasskeyStatus } from '@/context/ApiContext';
+import en from '@/i18n/en.json';
+import zh from '@/i18n/zh.json';
+import {
+  computeVaultRootSha256,
+  deriveVaultKeyNoticeState,
+  formatVaultPasskeyFact,
+  formatVaultPasskeyName,
+  formatVaultPasskeyShort,
+  hasUnverifiedPasskeyIndependence,
+  isPasskeyPlaceUnidentified,
+  parseWrapMetaCopies,
+} from './vaultPasskeys';
+
+function makeT(lng: 'en' | 'zh') {
+  const inst = i18next.createInstance();
+  void inst.init({
+    lng,
+    resources: { en: { translation: en }, zh: { translation: zh } },
+    interpolation: { escapeValue: false },
+  });
+  return inst.t.bind(inst);
+}
+
+const makeKey = (overrides: Partial<VaultPasskeyKeySummary> = {}): VaultPasskeyKeySummary => ({
+  id: 'vaf_1',
+  provider_id: null,
+  independence: 'unverified',
+  created_at: '2026-12-27T06:00:00.000Z',
+  last_verified_at: '2026-12-28T06:00:00.000Z',
+  status: 'active',
+  verified_browser_count: 2,
+  verified_device_count: 2,
+  is_legacy: true,
+  ...overrides,
+});
+
+describe('vaultPasskeys dynamic naming, facts, and notice derivation', () => {
+  it('formats legacy and unknown-place keys dynamically from each key created_at, with HH:MM on same-day clashes', () => {
+    const tZh = makeT('zh');
+    const tEn = makeT('en');
+    const now = new Date('2026-12-29T10:00:00.000Z').getTime();
+
+    const dec27 = makeKey({ id: 'k1', created_at: '2026-12-27T06:00:00.000Z' });
+    const mar05 = makeKey({ id: 'k2', created_at: '2026-03-05T06:00:00.000Z' });
+    expect(formatVaultPasskeyName(dec27, tZh, 'zh', null, now)).toBe('12 月 27 日建的通行密钥');
+    expect(formatVaultPasskeyName(mar05, tZh, 'zh', null, now)).toBe('3 月 5 日建的通行密钥');
+    expect(formatVaultPasskeyName(dec27, tEn, 'en', null, now)).toContain('December 27');
+    expect(formatVaultPasskeyName(mar05, tEn, 'en', null, now)).toContain('March 5');
+
+    // Two unnamed keys on the same calendar day disambiguate with HH:MM and use time alone in short CTA.
+    const sameDayA = makeKey({ id: 's1', created_at: '2026-12-28T09:15:00.000Z', provider_id: null });
+    const sameDayB = makeKey({ id: 's2', created_at: '2026-12-28T14:20:00.000Z', provider_id: 'unknown', is_legacy: false });
+    const nameA = formatVaultPasskeyName(sameDayA, tZh, 'zh', sameDayB, now);
+    const nameB = formatVaultPasskeyName(sameDayB, tZh, 'zh', sameDayA, now);
+    expect(nameA).not.toBe(nameB);
+    expect(nameA).toMatch(/\d{1,2}:\d{2}/);
+    expect(formatVaultPasskeyShort(sameDayB, tZh, 'zh', sameDayA, now)).toMatch(/\d{1,2}:\d{2} 那把/);
+    expect(formatVaultPasskeyShort(sameDayB, tEn, 'en', sameDayA, now)).toMatch(/\d{1,2}:\d{2} passkey/);
+  });
+
+  it('uses known provider place names and flags unverified/unplaced keys honestly', () => {
+    const tZh = makeT('zh');
+    const tEn = makeT('en');
+    const apple = makeKey({ id: 'a', provider_id: 'apple_passwords', independence: 'verified', is_legacy: false });
+    const onePw = makeKey({ id: 'b', provider_id: '1password', independence: 'verified', is_legacy: false });
+    const unknown = makeKey({ id: 'u', provider_id: 'unknown', independence: 'unverified', is_legacy: false });
+    const legacy = makeKey({ id: 'l', provider_id: null, independence: 'unverified', is_legacy: true });
+
+    expect(formatVaultPasskeyName(apple, tZh, 'zh')).toBe('苹果「密码」');
+    expect(formatVaultPasskeyName(apple, tEn, 'en')).toBe('Apple Passwords');
+    expect(formatVaultPasskeyName(onePw, tZh, 'zh')).toBe('1Password');
+
+    expect(isPasskeyPlaceUnidentified(unknown)).toBe(true);
+    expect(isPasskeyPlaceUnidentified(legacy)).toBe(false);
+    expect(hasUnverifiedPasskeyIndependence([apple, onePw])).toBe(false);
+    expect(hasUnverifiedPasskeyIndependence([apple, unknown])).toBe(true);
+    expect(hasUnverifiedPasskeyIndependence([legacy, onePw])).toBe(true);
+  });
+
+  it('renders quiet fact lines matching the Show Page without extra browser/device count copy', () => {
+    const tZh = makeT('zh');
+    const now = new Date('2026-12-29T10:00:00.000Z').getTime();
+
+    const justNow = makeKey({ last_verified_at: new Date(now - 60_000).toISOString() });
+    expect(formatVaultPasskeyFact(justNow, tZh, 'zh', now)).toBe('刚刚验证');
+
+    // Uses 验证过 (not 用过) because backend does not distinguish open vs verify.
+    const verifiedEarlierToday = makeKey({ last_verified_at: new Date(now - 2 * 3600_000).toISOString() });
+    const verifiedLine = formatVaultPasskeyFact(verifiedEarlierToday, tZh, 'zh', now);
+    expect(verifiedLine).toBe('今天验证过');
+    expect(verifiedLine).not.toContain('用过');
+    expect(verifiedLine).not.toContain('浏览器');
+    expect(verifiedLine).not.toContain('设备');
+
+    // Never-verified date-named key omits the redundant second line (`null`).
+    const neverCheckedLegacy = makeKey({ last_verified_at: null, provider_id: null });
+    expect(formatVaultPasskeyFact(neverCheckedLegacy, tZh, 'zh', now)).toBeNull();
+
+    // Backend status `drifted` renders as stopped, using `drifted_at` (NEVER `last_verified_at`).
+    const driftedWithDate = makeKey({
+      status: 'drifted',
+      last_verified_at: '2026-12-20T06:00:00.000Z',
+      drifted_at: new Date(now - 60_000).toISOString(),
+    });
+    expect(formatVaultPasskeyFact(driftedWithDate, tZh, 'zh', now)).toBe('今天起打不开保护档');
+
+    const driftedUndated = makeKey({
+      status: 'drifted',
+      last_verified_at: '2026-12-20T06:00:00.000Z',
+      drifted_at: null,
+    });
+    expect(formatVaultPasskeyFact(driftedUndated, tZh, 'zh', now)).toBe('已打不开保护档');
+    expect(formatVaultPasskeyFact(driftedUndated, tZh, 'zh', now)).not.toContain('20');
+
+    // Future Standard-tier probe uses `standard_drifted`.
+    const stdDrifted = makeKey({ status: 'standard_drifted', drifted_at: new Date(now - 60_000).toISOString() });
+    expect(formatVaultPasskeyFact(stdDrifted, tZh, 'zh', now)).toBe('今天验证过，但它给的钥匙变了');
+  });
+
+  it('enforces Stage-1 vs Stage-2 gate, Owner-only boundary, drifted-as-stopped, and both-failed suppression in deriveVaultKeyNoticeState', () => {
+    const oneKey = makeKey({ id: 'k1', provider_id: 'apple_passwords', independence: 'verified', is_legacy: false });
+    const twoKey = makeKey({ id: 'k2', provider_id: '1password', independence: 'verified', is_legacy: false });
+
+    const singleOwnerStatus: VaultPasskeyStatus = {
+      configured: true,
+      protected_count: 5,
+      key_count: 1,
+      keys: [oneKey],
+      single_key_notice_dismissed: false,
+      can_reset: false,
+      is_owner: true,
+    };
+
+    // Stage 1 (gate off): single-key backup banner stays hidden.
+    expect(deriveVaultKeyNoticeState(singleOwnerStatus, false)).toBeNull();
+    // Stage 2 (gate on): Owner sees the one-time banner until dismissed.
+    expect(deriveVaultKeyNoticeState(singleOwnerStatus, true)).toEqual({ kind: 'one' });
+    expect(deriveVaultKeyNoticeState({ ...singleOwnerStatus, single_key_notice_dismissed: true }, true)).toBeNull();
+    // Non-owner Manager NEVER sees the banner.
+    expect(deriveVaultKeyNoticeState({ ...singleOwnerStatus, is_owner: false, keys: undefined }, true)).toBeNull();
+
+    // Even in Stage 1 (rollback floor), a 2-key vault with one `drifted` (stopped) key surfaces the stopped alert.
+    const driftedStatus: VaultPasskeyStatus = {
+      ...singleOwnerStatus,
+      key_count: 2,
+      keys: [{ ...oneKey, status: 'drifted' }, twoKey],
+    };
+    expect(deriveVaultKeyNoticeState(driftedStatus, false)).toEqual({
+      kind: 'stopped',
+      failed: { ...oneKey, status: 'drifted' },
+      other: twoKey,
+    });
+
+    // When BOTH keys have failed, NEVER show 「现在用…打开」!
+    const bothFailedStatus: VaultPasskeyStatus = {
+      ...singleOwnerStatus,
+      key_count: 2,
+      keys: [{ ...oneKey, status: 'drifted' }, { ...twoKey, status: 'drifted' }],
+    };
+    expect(deriveVaultKeyNoticeState(bothFailedStatus, true)).toBeNull();
+  });
+
+  it('parses multi-copy wrap_meta and hashes base root identically with or without record-only fields', async () => {
+    const base = {
+      v: 1,
+      rp_id: 'sandbox.avibe.bot',
+      copies: [
+        { kind: 'passkey', kdf: 'webauthn-prf-hkdf-sha256', credential_id: 'cred-0', prf_salt: 's', nonce: 'n0', wrapped: 'w0' },
+        { kind: 'passkey', kdf: 'webauthn-prf-hkdf-sha256', credential_id: 'cred-1', prf_salt: 's', nonce: 'n1', wrapped: 'w1' },
+      ],
+    };
+    const withRecord = { ...base, scheme: 'aes-256-gcm', dek_nonce: 'dn', wrapped_dek: 'wd', record_meta: { kind: 'static' } };
+
+    expect(parseWrapMetaCopies(JSON.stringify(base))).toEqual([
+      { credentialId: 'cred-0', index: 0 },
+      { credentialId: 'cred-1', index: 1 },
+    ]);
+    const hBase = await computeVaultRootSha256(JSON.stringify(base));
+    const hRec = await computeVaultRootSha256(JSON.stringify(withRecord));
+    expect(hBase).toMatch(/^[0-9a-f]{64}$/);
+    expect(hRec).toBe(hBase);
+  });
+});

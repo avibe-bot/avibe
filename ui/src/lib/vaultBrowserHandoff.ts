@@ -147,11 +147,13 @@ export type VaultBrowserStep =
   /** Open the one-way Standard -> Protected confirmation dialog (waits for explicit click). */
   | { kind: 'upgrade'; secretName: string }
   /** Open Protected Vault Settings to change the Vault passkey in the browser. */
-  | { kind: 'passkey-change' };
+  | { kind: 'passkey-change' }
+  /** Open Protected Vault Settings to add a second Vault passkey in the browser. */
+  | { kind: 'passkey-add' };
 
 // `request_id` is also the deep link Avibe sends to IM (`vault_request_url`). `from` and `session`
 // mark a step the desktop app handed off, and the conversation it was handed off from.
-const STEP_PARAMS = ['request_id', 'protection', 'add', 'import', 'name', 'edit', 'reveal', 'upgrade', 'passkey_change', 'field', 'from', 'session'];
+const STEP_PARAMS = ['request_id', 'protection', 'add', 'import', 'name', 'edit', 'reveal', 'upgrade', 'passkey_change', 'passkey_add', 'field', 'from', 'session'];
 
 // What the desktop shell's `avibe://session/<id>` link accepts (`runtime-host/src/deep_link.rs`).
 const DEEP_LINK_ID = /^[A-Za-z0-9._-]{1,128}$/;
@@ -181,7 +183,9 @@ export function openVaultsInBrowser(step: VaultBrowserStep): void {
             ? { upgrade: step.secretName }
             : step.kind === 'passkey-change'
               ? { passkey_change: '1' }
-              : { reveal: step.secretName, ...(step.field ? { field: step.field } : {}) };
+              : step.kind === 'passkey-add'
+                ? { passkey_add: '1' }
+                : { reveal: step.secretName, ...(step.field ? { field: step.field } : {}) };
   for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
   url.searchParams.set('from', 'desktop');
   const session = currentChatSession();
@@ -213,6 +217,7 @@ export function readVaultBrowserStep(params: URLSearchParams): VaultBrowserStep 
   const upgradeName = params.get('upgrade')?.trim();
   if (upgradeName) return { kind: 'upgrade', secretName: upgradeName };
   if (params.get('passkey_change') === '1') return { kind: 'passkey-change' };
+  if (params.get('passkey_add') === '1') return { kind: 'passkey-add' };
   const secretName = params.get('reveal')?.trim();
   const field = params.get('field')?.trim();
   return secretName ? { kind: 'reveal', secretName, ...(field ? { field } : {}) } : null;

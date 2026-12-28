@@ -309,6 +309,17 @@ function detectOsVersionSync(surface: VaultPasskeySourceSurface, deviceClass: Va
   return parseIosUaOsVersion(ua);
 }
 
+export function detectVaultPasskeySurface(): {
+  device_class: VaultPasskeyDeviceClass;
+  source_surface: VaultPasskeySourceSurface;
+  browser_family: VaultPasskeyBrowserFamily;
+} {
+  const source_surface = detectSourceSurface();
+  const device_class = detectDeviceClass(source_surface);
+  const { browser_family } = detectBrowser(source_surface);
+  return { device_class, source_surface, browser_family };
+}
+
 function sendUnlockDiagnostic(payload: VaultPasskeyUnlockDiagnosticPayload): void {
   void apiFetch('/api/vault/passkey-diagnostics', {
     method: 'POST',
