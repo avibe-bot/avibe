@@ -1205,7 +1205,7 @@ on the command line.
 
 This command needs the running service; see
 [Changes run in the service](#changes-run-in-the-service). Use `vibe agent run`
-to create or fork a Session or to wait with `--sync`.
+to create or fork a Session.
 
 ```bash
 vibe send product <<'MSG_END'
@@ -1235,8 +1235,7 @@ MSG_END
   up to 30 days until the receiver reads its inbox without waking it (requires
   an Agent Session, and is refused while the receiver is waiting for your answer
   or when answering an unread message).
-- `--no-reply` marks informational messages: no answer and no read receipt are
-  wanted.
+- `--no-reply` marks informational messages: no answer is wanted.
 - On success, stdout prints `Sent as product/50415.` (or `Kept for product
   as 50415, until it reads its inbox.` for `--when later`, with `, answering
   50414` when answering). If the receiver has set a `--when` card (shown once
@@ -1255,7 +1254,8 @@ MSG_END
 
 - A Bot also speaks to its user with this command, in its main chat (`product`)
   or in one of its [topics](#vibe-topic). There, `ADDRESS/NUMBER` quotes that
-  message.
+  message. The own command of a Watch or a Task speaks to nobody: what it sends to
+  the Session it belongs to, by handle or id, wakes that Session.
 - A topic that was ended takes nothing at first: the command says who ended it and
   when, and sends nothing. An answer the user asked for still belongs in it: send it
   again with `--reopen`, and the topic comes back to the user with it, unread.
@@ -1411,10 +1411,9 @@ vibe outbox product --q 'report'
 
 ### `vibe agent run`
 
-Start an Agent on a job in a fresh or forked Session. Runs are async by default and
-do not store a scheduled task definition. Use `--sync` only when the terminal should
-wait for completion. To write to a Bot or an existing Session, use
-[`vibe send`](#vibe-send); `--bot` and `--session-id` do the same here and still work.
+Start an Agent on a job in a fresh or forked Session. The command returns at once and
+does not store a scheduled task definition. To write to a Bot or an existing Session,
+use [`vibe send`](#vibe-send).
 
 This command needs the running service; see
 [Changes run in the service](#changes-run-in-the-service).
@@ -1424,45 +1423,25 @@ vibe agent run --agent release-reviewer --title 'Deploy review' --message-file -
 Review the latest deployment result.
 MSG_END
 vibe agent run --agent release-reviewer --message 'Review the deployment result and report the findings here.'
-vibe agent run --sync --agent release-reviewer --message 'Review the latest deployment result and print it here.'
 vibe agent run --fork-session sesk8m4q2p7x --title 'Alternate fix' --message-file - <<'MSG_END'
 Explore this alternate fix from the current context.
 MSG_END
-vibe agent run --sync --bot cso --message 'Is the new login flow ready to ship?'
 vibe agent run --scope-id slack::channel::C999 --visible --agent release-reviewer --message 'Post the deployment summary.'
 vibe agent run --close-after --agent release-reviewer --message 'Run a disposable batch review.'
 ```
 
-Without `--session-id` or a fork flag, the run creates a new background Session
-for `--agent`; `--same-scope` or `--scope-id` places it, and `--visible` makes it
-user-facing. `--title` names the new Session (a blank one or a fork) as
-`vibe session update --title` does for an Agent, so a later rename by the user
-wins; with `--session-id` or `--bot` it is refused, because that Session or Bot
-already has a title.
-
-With an existing `--session-id` or `--bot`, the default admission is P1: Avibe steers the
-new Run into an active native Turn, starts it immediately when idle, or moves the
-same Delivery to the durable P3 queue after a definitive refusal/not-active
-receipt. It does not interrupt the active Turn, and it never promotes an older
-queued message. `--queue` puts the new Run in the P3 queue behind the active
-Turn instead. `vibe session send-now` is the content-free P1 operation: it
-promotes the exact existing FIFO head without adding a message. A stale head is
-refused rather than replaced by the next queued item, and neither command calls
-Stop.
-
-`--bot <handle>` messages a Bot's permanent Session (see `vibe bot`), with the
-same delivery policy as `--session-id`. A Bot keeps one conversation on its own model:
-`--agent`, `--session-id`, the fork flags, `--model`, `--reasoning-effort`, `--speed`,
-`--title`, the placement flags, `--cwd`, and `--close-after` are refused with `--bot`.
-`--agent` keeps its meaning for an Agent that is also a Bot: it starts a new
-Session of that Agent, never a message to the Bot.
+Without a fork flag, the run creates a new background Session for `--agent`;
+`--same-scope` or `--scope-id` places it, and `--visible` makes it user-facing.
+`--title` names the new Session (a blank one or a fork) as
+`vibe session update --title` does for an Agent, so a later rename by the user wins.
+For an Agent that is also a Bot, `--agent` starts a new Session of that Agent; it is
+never a message to the Bot.
 
 Use `--fork-session <session-id>` when a new Agent Session should branch from
 an existing Session's native backend context instead of starting blank. The new
 Session keeps the source backend. `--agent`, `--model`, and
 `--reasoning-effort` can override the forked Session only when the Agent backend
-stays the same; a cross-backend fork is rejected. Do not combine
-`--fork-session` with `--session-id`.
+stays the same; a cross-backend fork is rejected.
 
 For Antigravity, add `--fork-after-message <message-id>` to branch after a
 specific reply. Use the Avibe `message_id` of an agent `result` in that
@@ -1475,51 +1454,45 @@ selected reply. The source Session stays unchanged.
 `--model`, `--reasoning-effort`, and `--speed` set the model, effort, and speed
 of any new Session the run creates (a blank new Session or a fork), and the
 Session keeps them for its later turns. A new Session runs at the standard tier
-unless `--speed fast` is given; a fork keeps its source's speed. They are
-refused with `--session-id`: switch an existing Session with
-`vibe session update` (see [A Session's model, effort, and speed](#a-sessions-model-effort-and-speed)).
+unless `--speed fast` is given; a fork keeps its source's speed. Switch an
+existing Session with `vibe session update` (see [A Session's model, effort, and speed](#a-sessions-model-effort-and-speed)).
 The values the new Session will run on (each override over the default it
 would otherwise keep) are checked against the same menu `vibe session models`
 shows, with the same refusals. `vibe agent models <agent>` lists valid values.
 
 The command prints one `run` object: its `id`, `number` (its message number), `status`, `run_type`,
 `agent_name`, and the resolved `session_id`, `scope_id`, and `visibility`.
-`no_reply` is included when set. `when` carries the receiver's `--when` card
-on the first message from your Session to that receiver and again after the card
-changes. `waiting` lists older messages from your
-Session still waiting at that receiver (`number`, `at`) when any exist. `--sync`
-replaces this with the finished run record; historical callback fields remain
-readable in stored records.
+`when` carries the receiver's `--when` card on the first message from your
+Session to that receiver and again after the card changes. `waiting` lists older
+messages from your Session still waiting at that receiver (`number`, `at`) when any exist.
 
-Successful final callbacks are retired. The target's input tells it to
-report to the sender with `vibe send` when the work is done, it needs a
-decision, or a problem changes the plan, except when the sender is a Session
-that the receiver itself dispatched. If the target handles the message without
-writing back, Avibe sends the sender one read receipt once the target is idle
-with no pending work. It includes the last reply with its formatting, up to
-30,000 characters, then points to `vibe data query` for the full transcript.
-An armed Watch, pending Task, or open delegate defers the receipt; a receipt is
-not an explicit progress or completion report. Failed, cancelled, or interrupted
-runs still send an immediate notice to their caller Session.
+A result comes as a letter: the new Session's input tells it to write to the
+sender with `vibe send` when the work is done, it needs a decision, or a problem
+changes the plan. Its final reply is not carried back; `vibe runs show` reads any
+Run's stored result. A run that could not start, failed, was cancelled or was
+interrupted is told to its caller Session at once.
 
-Use `--no-reply` with an existing `--session-id` or `--bot` for informational work:
-the receiver sees `[No reply needed. If you do not do it, tell the sender.]`
-(only `[No reply needed.]` when no Session sent it), and that message does not
-open or re-arm a delegation, but it closes an existing reverse delegation, and
-emits no read receipt. It does not disable failure notices. Combining it with
-`--sync` or a new/forked Session is a usage error.
+A Session that owes you an answer and does nothing any more is named to you once:
 
-`--callback`, `--callback-session-id`, and `--no-callback` are accepted no-ops,
-with one deprecation line on stderr and unchanged JSON stdout. Old pending
-callbacks are honored once. Internal failure delivery and Vault approval
-auto-resume are unchanged. Older same-epoch binaries can ignore `no_reply`;
-one extra report hint or receipt during rollback is an accepted compatibility
-cost. Use `vibe runs show` to read any Run's stored result.
+```text
+[Harness: product is idle, your 50412 "Build the page…" has no answer, 2026-12-28 00:40 UTC+08:00]
+```
 
-Use `--close-after` for a new or forked Session when the Agent runtime should be
-released after the Run settles while the Session, transcript, and Run record stay
-available. It is rejected for `--session-id`, which targets an existing Session
-with its own runtime lifecycle.
+It owes one if your letter opened something and asked for a word back, it has
+taken the letter in, and it has written nothing to you since. It is not idle while
+it has a Turn, queued input, an approval of the user to wait for, a letter of its own
+that waits for an answer, or a job, Watch or one-time Task made after it took your
+letter in. A recurring Task and an older Watch do not count. Where three or more Sessions wait only for each other in
+a circle, each of them is idle. A letter that itself answers one of theirs opens nothing.
+
+These forms are gone. Each prints one line with the command to use now, exits with
+2 and starts nothing: `--bot`, `--session-id` and `--queue` (now `vibe send`, with
+`--when next` for `--queue`), `--sync` and `--wait-timeout`, `--callback`,
+`--callback-session-id` and `--no-callback`. `--no-callback` of `vibe vault` is
+another option and stays.
+
+`--close-after` releases the new Session's Agent runtime after the Run settles and
+keeps the Session, transcript, and Run record.
 
 ### `vibe project`
 

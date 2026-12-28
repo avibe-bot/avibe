@@ -329,6 +329,8 @@
       "outageRetainedWithAction": "你的消息已重新排队。这些运行没有完成，如果还需要结果请重试：{runs}"
     },
     "agentInitiatedContinuation": "Agent 主动发起的续接",
+    "idleOwesAnswer": "它现在闲着，这边发给它的消息还没有回信。",
+    "idleOwesWork": "它现在闲着，这边交给它的事还没有回信。",
     "promptEcho": {
       "scheduled": "⏰ 定时任务",
       "watch": "👀 监听",
@@ -1511,6 +1513,10 @@
     "routingCanceled": "已取消更新 Agent 路由设置。"
   },
   "modelHub": {
+    "notice": {
+      "authExpiredOne": "{name} 的登录过期了，重新登录后才能用。",
+      "authExpiredMany": "{names} 的登录过期了，重新登录后才能用。"
+    },
     "errors": {
       "source_not_found": "未找到模型供应商。",
       "flow_not_found": "未找到授权流程。",

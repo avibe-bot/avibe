@@ -350,7 +350,7 @@ def test_complete_registered_api_management_inventory():
     # + 1 Member reaction on a message of a chat he may write in.
     # + 1 list of the letters he may read (Owner in his own browser; the same check and the same letters as the pages that open them).
     # + 1 owner's wish for a large file of a letter, under the same check.
-    assert len(endpoints) == 532
+    assert len(endpoints) == 533
     assert ("GET", "/api/topic-list/search") in endpoints
     assert http_authorization_policy("GET", "/api/topic-list/search").minimum_role == "viewer"
     assert ("GET", "/api/sessions/{session_id}/messages/{message_id}/versions") in endpoints
@@ -514,6 +514,7 @@ def test_complete_registered_api_management_inventory():
     baseline_read_roles.pop("POST /api/vault/authz/factors/webauthn", None)
     baseline_read_roles.pop("POST /api/vault/authz/factors/webauthn/options", None)
     baseline_read_roles.update({
+        "POST /api/sessions/example/mark-unread": "viewer",
         "GET /api/bots": "viewer",
         "GET /api/bots/example/avatar": "viewer",
         "GET /api/bots/example/card": "viewer",

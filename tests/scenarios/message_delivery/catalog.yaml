@@ -71,11 +71,11 @@ scenarios:
     layer: scenario
     test: tests/scenarios/message_delivery/test_message_delivery_scenarios.py::MessageDeliveryScenarioTests::test_one_turn_multiple_outputs_scenario_completes_once
   - id: MESSAGE-DELIVERY-005
-    name: One Run retains multiple outputs but callbacks only its terminal result once
+    name: One Run retains multiple outputs and one terminal result, which nobody is sent
     status: covered
     kind: lifecycle
     layer: contract
-    test: tests/test_scheduled_tasks.py::test_agent_run_keeps_output_ledger_but_callbacks_only_terminal_result
+    test: tests/test_scheduled_tasks.py::test_agent_run_keeps_output_ledger_and_one_terminal_result
   - id: MESSAGE-DELIVERY-006
     name: Every turn entry point reaches Show checkpoint lifecycle
     status: covered
@@ -83,13 +83,13 @@ scenarios:
     layer: contract
     test: tests/test_show_git_turn_entrypoints.py::test_all_turn_entrypoints_reach_checkpoint_subscriber
   - id: MESSAGE-DELIVERY-007
-    name: Markdown code examples survive terminal result and callback persistence
+    name: Markdown code examples survive in the terminal result
     status: covered
     kind: regression
     layer: contract
-    test: tests/test_scheduled_tasks.py::test_base_agent_terminal_markdown_example_persists_complete_run_and_callback
+    test: tests/test_scheduled_tasks.py::test_base_agent_terminal_markdown_example_persists_complete_run
   - id: MESSAGE-DELIVERY-008
-    name: Run callbacks use only terminal output while directed child Runs remain independent
+    name: The notice of a Run that did not complete stays apart from a letter its Session wrote
     status: covered
     kind: concurrency
     layer: contract
@@ -338,7 +338,7 @@ scenarios:
     layer: contract
     test: tests/test_session_delivery_fsm.py::test_accepted_receipt_recovery_preserves_attempt_batch_and_run_attachment
   - id: MESSAGE-DELIVERY-314
-    name: One callee terminal Turn callbacks each callback Session once
+    name: One Turn that did not complete is told to each Session that gave it work once
     status: covered
     kind: concurrency
     layer: contract

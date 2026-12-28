@@ -3154,6 +3154,23 @@ describe('Personal Agent mini', () => {
     expect(pose()).toBe('idle');
   });
 
+  it('shows unread partner topic replies as openable cards', async () => {
+    canUseAgents = true;
+    inboxSessions = [{ session_id: 'top_reply', unread: true, project_name: 'Project', preview_text: '**Topic answer**' } as InboxSession];
+    unreadBySession = { top_reply: 1 };
+    sessionReads.top_reply = async () => ({ status: 200, session: session('top_reply', { visibility: 'topic', partner: 'cso' }) });
+    const { petBridge } = await import('./petBridge');
+    const opens = vi.spyOn(petBridge, 'open').mockResolvedValue();
+    mainSession('S'); render(<PetPage />); await showCards();
+    await waitFor(() => expect(document.querySelector('[data-session-id="top_reply"]')).not.toBeNull());
+    expect(screen.getByText('Topic answer')).toBeTruthy();
+    expect(pose()).toBe('ready');
+    const openButton = document.querySelector<HTMLButtonElement>('[data-session-id="top_reply"] button[aria-label="pet.openInAvibe"]');
+    expect(openButton).not.toBeNull();
+    await userEvent.click(openButton!);
+    expect(opens).toHaveBeenCalledExactlyOnceWith('avibe://session/top_reply');
+  });
+
   it('appends a removable reference to the draft and sends it only to the main binding', async () => {
     canUseAgents = true;
     runningAgents = workingIn('other');

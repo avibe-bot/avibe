@@ -20,8 +20,9 @@ from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
 
 logger = logging.getLogger(__name__)
 
-#: A plan's own facts in the metadata of its Task: ``name``, ``written_at``, and the message it waits for: ``after`` (its
-#: number) and ``where`` (its address as written). ``patient``: it has no time of its own.
+#: A plan's own facts in the metadata of its Task: ``name``, ``written_at``, ``writer`` (only where somebody else changed
+#: the words; None at a terminal), and the message it waits for: ``after`` (its number) and ``where`` (its address as
+#: written). ``patient``: it has no time of its own.
 PLAN = "plan"
 MOST = 20
 LONGEST = 4000
@@ -295,17 +296,15 @@ def reworded(metadata: dict[str, Any], session_id: str | None, *, by: str | None
     """Whose words a Task has now, for the line it comes back under (``storage.harness_delivery.whose_note``). ``by``: None
     at a terminal, which can be the user himself.
 
-    A plan's own header says that its Session wrote it and the user did not. So one that somebody else changed is no plan
-    any more, and comes back as a Task. ``slip``: the Session's closing slip named it again and has said all this itself.
+    A plan stays one whoever changes its words, or it would come late and be made a second time. Its header names who
+    wrote them (``header``). ``slip``: the Session's closing slip named it again and has said all this itself.
     """
     at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     metadata["words"] = {"by": by, "at": at}
     if slip or not metadata.get(PLAN):
         return
-    if by and by == session_id:
-        metadata[PLAN] = {**metadata[PLAN], "written_at": at}
-    else:
-        del metadata[PLAN]
+    metadata[PLAN] = {**{key: value for key, value in metadata[PLAN].items() if key != "writer"}, "written_at": at,
+                      **({} if by and by == session_id else {"writer": by})}
 
 
 def shown(plan: Mapping[str, Any], *, zone: Any = None) -> str:
@@ -316,9 +315,14 @@ def shown(plan: Mapping[str, Any], *, zone: Any = None) -> str:
 
 
 def header(plan: Mapping[str, Any], *, came: str = "", zone: Any = None) -> str:
-    """The first line of a plan that comes back: its Session's own words, and nobody's consent."""
+    """The first line of a plan that comes back: whose words they are. A Session's are nobody's consent."""
+    from storage.rooms import address_of
+
     written = datetime.fromisoformat(plan["written_at"]).astimezone(zone).strftime("%m-%d %H:%M")
-    return f"[Next, written by you {written}, not by the user{f', {came}' if came else ''}]"
+    writer = plan.get("writer", "you")
+    # At a terminal it can have been the user himself, so nothing is said about him.
+    whose = f"written by {writer if writer == 'you' else address_of(writer)} {written}, not by the user" if writer else f"changed at a terminal {written}"
+    return f"[Next, {whose}{f', {came}' if came else ''}]"
 
 
 def alone(plan: Mapping[str, Any], *, zone: Any = None) -> str:

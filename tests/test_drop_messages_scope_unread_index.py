@@ -65,7 +65,7 @@ def _assert_seek(plan: list[str], index: str, keys: str) -> None:
 
 def test_history_cascade_and_unread_plans_before_and_after_analyze(tmp_path: Path) -> None:
     path = tmp_path / "plans.sqlite"
-    migrations.run_migrations(path, revision=_REVISION)
+    migrations.run_migrations(path)
     engine = create_sqlite_engine(path)
 
     def check(fn, index, keys):

@@ -1039,7 +1039,7 @@ def test_letters_off_matches_pre_change_output_byte_for_byte(monkeypatch, capsys
             "  --edit            replace message N of yours to the user, until they write below it in that topic; one they have read notifies again. The earlier words stay readable (--withdraw removes them)\n"
             "  --withdraw        take message N back: one to the user, until they write below it, or one the other has not read yet\n"
             "  --text-file FILE  read the text from a UTF-8 file instead\n"
-            "  --no-reply        no answer and no read receipt wanted\n"
+            "  --no-reply        no answer wanted\n"
             "  --when now        joins the running Turn, or starts one (default)\n"
             "  --when next       waits until the running Turn has ended\n"
             "  --when later      kept up to 30 days, until the other one reads its inbox; wakes nobody\n"
