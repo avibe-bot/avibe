@@ -728,8 +728,8 @@ export function createSessionsApi(deps: SessionsApiDeps) {
       );
       const outcome = payloadJson?.answer?.outcome;
       const returnedChoice = typeof payloadJson?.answer?.choice === 'string' ? payloadJson.answer.choice : null;
-      if (res.ok && outcome === 'accepted') {
-        return { outcome: 'accepted', choice: returnedChoice ?? choice };
+      if (res.ok && (outcome === 'accepted' || outcome === 'already_handled')) {
+        return { outcome, choice: returnedChoice ?? (outcome === 'accepted' ? choice : null) };
       }
       if (res.status === 409 && (outcome === 'already_handled' || outcome === 'stale')) {
         return { outcome, choice: returnedChoice };
