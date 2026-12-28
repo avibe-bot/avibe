@@ -356,8 +356,13 @@ def _read_words(text_file: str | None) -> tuple[str, str | None]:
                 data = ""
         else:
             data = Path(text_file).read_bytes() if text_file else ""
-        from vibe.cli_text import file_text
-        text = file_text(data, "stdin" if text_file in (None, "-", "/dev/stdin") else "--text-file")
+        from vibe.cli_text import closed, file_text
+        typed = text_file in (None, "-", "/dev/stdin")
+        text = file_text(data, "stdin" if typed else "--text-file")
+        if typed:
+            text, broken = closed(text)
+            if broken:
+                return "", broken
     except UnicodeDecodeError:
         return "", "the text is not UTF-8."
     except (OSError, ValueError) as exc:
@@ -685,7 +690,8 @@ _UNCHANGED = {
     "disabled": "topics are turned off in this Avibe, and changing a message with them.",
     "im_not_editable": "this Turn has input from a chat app, and what you said in the main chat may stand there too.",
     "in_chat_app": "what stands in a chat app cannot be changed from here.",
-    "unsupported_content": "a message with a file, a picture or a card cannot be changed, and none can be put into one.",
+    "unsupported_content": "a message with a file or a picture can only be taken back (--withdraw), and none can be put into one.",
+    "holds_a_card": "a message with a card or a request for a secret stays as it is.",
     "empty": "the new text has no words to show.",
     "too_long": "the new text has {count} characters; the limit is {limit}.",
     "not_utf8": "the text is not UTF-8.",
@@ -693,7 +699,7 @@ _UNCHANGED = {
     "service_unavailable": "the Avibe service did not accept the request.",
     "deadline_expired": "the service was too busy to take it in time.",
 }
-_SAY_ANEW = frozenset({"frozen", "reacted", "superseded", "im_not_editable", "in_chat_app", "unsupported_content"})
+_SAY_ANEW = frozenset({"frozen", "reacted", "superseded", "im_not_editable", "in_chat_app", "unsupported_content", "holds_a_card"})
 
 
 def _is_own_room(name: str) -> bool:

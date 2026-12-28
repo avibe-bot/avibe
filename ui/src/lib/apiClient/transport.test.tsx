@@ -721,4 +721,42 @@ describe('ApiContext facade parity and identity stability', () => {
       message: '不确定有没有成功：这个文件夹没有回应了。先刷新看看，再决定要不要重做。',
     });
   });
+
+  it('keeps getTurnState silent on 504, non-ok errors, and lost connections regardless of options', async () => {
+    const transport = createApiTransport({ showToast, tRef: { current: currentT.fn } });
+    const { api: sessionsApi } = createSessionsApi({
+      transport,
+      emitLocalSessionActivity: vi.fn(),
+    });
+
+    apiFetch.mockResolvedValueOnce(jsonResponse({ error: 'gateway timeout' }, 504));
+    await expect(sessionsApi.getTurnState('ses_1')).resolves.toMatchObject({
+      in_flight: null,
+      foreground: 'unknown',
+      connection: 'unknown',
+    });
+
+    apiFetch.mockResolvedValueOnce(jsonResponse({ error: 'controller busy' }, 503));
+    await expect(sessionsApi.getTurnState('ses_1', { handleError: true })).rejects.toBeInstanceOf(ApiError);
+
+    apiFetch.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await expect(sessionsApi.getTurnState('ses_1')).rejects.toThrow('Failed to fetch');
+
+    expect(showToast).not.toHaveBeenCalled();
+
+    apiFetch.mockResolvedValueOnce(jsonResponse({
+      in_flight: false,
+      foreground: 'idle',
+      native_turn_started: false,
+      pending_input_count: 0,
+      background_activities: [],
+      pending_activity_output_count: 0,
+      connection: 'connected',
+    }));
+    await expect(sessionsApi.getTurnState('ses_1')).resolves.toMatchObject({
+      in_flight: false,
+      foreground: 'idle',
+    });
+    expect(showToast).not.toHaveBeenCalled();
+  });
 });
