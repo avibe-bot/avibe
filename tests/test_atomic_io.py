@@ -96,24 +96,96 @@ def test_required_directory_sync_replaces_only_after_windows_confirms_the_move(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows write-through replacement")
-def test_required_directory_sync_propagates_windows_confirmation_failure(
+def test_required_directory_sync_uses_write_through_replacement(
     tmp_path, monkeypatch
 ) -> None:
     target = tmp_path / "publication.json"
     target.write_text("before", encoding="utf-8")
+    calls = []
 
-    def refuse_confirmation(_source, _destination):
-        raise OSError("write-through confirmation failed")
+    def replace(source, destination, flags):
+        calls.append((source, destination, flags))
+        os.replace(source, destination)
 
-    monkeypatch.setattr(
-        atomic_io,
-        "_replace_snapshot_windows_durable",
-        refuse_confirmation,
-    )
+    monkeypatch.setattr(atomic_io, "_move_file_ex_windows", replace)
 
-    with pytest.raises(OSError, match="write-through confirmation failed"):
+    write_atomic(target, "after", require_directory_sync=True)
+
+    assert [(destination, flags) for _source, destination, flags in calls] == [
+        (
+            target,
+            atomic_io._WINDOWS_MOVEFILE_REPLACE_EXISTING
+            | atomic_io._WINDOWS_MOVEFILE_WRITE_THROUGH,
+        )
+    ]
+    assert target.read_text(encoding="utf-8") == "after"
+    assert list(tmp_path.glob(f".{target.name}.*")) == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows write-through replacement")
+def test_required_directory_sync_retries_transient_windows_refusal(
+    tmp_path, monkeypatch
+) -> None:
+    target = tmp_path / "publication.json"
+    target.write_text("before", encoding="utf-8")
+    calls = []
+    pauses = []
+
+    def replace(source, destination, flags):
+        calls.append(flags)
+        if len(calls) < 3:
+            raise OSError(None, "sharing violation", destination, 32)
+        os.replace(source, destination)
+
+    monkeypatch.setattr(atomic_io, "_move_file_ex_windows", replace)
+    monkeypatch.setattr(atomic_io.time, "sleep", pauses.append)
+
+    write_atomic(target, "after", require_directory_sync=True)
+
+    assert calls == [
+        atomic_io._WINDOWS_MOVEFILE_REPLACE_EXISTING
+        | atomic_io._WINDOWS_MOVEFILE_WRITE_THROUGH
+    ] * 3
+    assert pauses == list(atomic_io._WINDOWS_REPLACE_RETRY_PAUSES[:2])
+    assert target.read_text(encoding="utf-8") == "after"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "nt", reason="Windows write-through replacement")
+async def test_required_directory_sync_does_not_retry_on_an_event_loop(
+    tmp_path, monkeypatch
+) -> None:
+    target = tmp_path / "publication.json"
+    target.write_text("before", encoding="utf-8")
+    calls = []
+
+    def refuse(_source, destination, _flags):
+        calls.append(destination)
+        raise OSError(None, "sharing violation", destination, 32)
+
+    def unexpected_sleep(_seconds):
+        pytest.fail("strict Windows replacement slept on the event loop")
+
+    monkeypatch.setattr(atomic_io, "_move_file_ex_windows", refuse)
+    monkeypatch.setattr(atomic_io.time, "sleep", unexpected_sleep)
+
+    with pytest.raises(OSError):
         write_atomic(target, "after", require_directory_sync=True)
 
+    assert calls == [target]
+    assert target.read_text(encoding="utf-8") == "before"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows write-through replacement")
+def test_required_directory_sync_propagates_real_windows_refusal(tmp_path) -> None:
+    target = tmp_path / "publication.json"
+    target.write_text("before", encoding="utf-8")
+
+    with target.open("rb"):
+        with pytest.raises(OSError) as raised:
+            write_atomic(target, "after", require_directory_sync=True)
+
+    assert raised.value.winerror in atomic_io._WINDOWS_REPLACE_TRANSIENT_ERRORS
     assert target.read_text(encoding="utf-8") == "before"
     assert list(tmp_path.glob(f".{target.name}.*")) == []
 

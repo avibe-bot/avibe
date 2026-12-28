@@ -770,19 +770,33 @@ def test_visible_but_unsynced_intent_cannot_be_retried_without_sync(paired_confi
     previous = identity._key_path().read_bytes()
     account.calls.clear()
 
-    def fail_sync(_):
+    def fail_sync(*_):
         raise OSError(errno.EIO, "injected sync failure after rename")
 
     with monkeypatch.context() as fault:
-        fault.setattr(atomic_io, "_require_directory_sync", fail_sync)
+        sync_boundary = (
+            "_replace_snapshot_windows_durable"
+            if os.name == "nt"
+            else "_require_directory_sync"
+        )
+        fault.setattr(atomic_io, sync_boundary, fail_sync)
         for _ in range(2):
             with pytest.raises(MobileError, match="instance_eligibility_unavailable"):
                 _publish(lifetime, 19112)
-            assert browser_publication._read(pending=True).put is not None
-    assert [method for method, _ in account.calls] == ["GET"]
+            saved = browser_publication._read(pending=True)
+            if os.name == "nt":
+                assert saved.put is None
+            else:
+                assert saved.put is not None
+    expected_before_repair = ["GET", "GET"] if os.name == "nt" else ["GET"]
+    assert [method for method, _ in account.calls] == expected_before_repair
     assert identity._key_path().read_bytes() == previous
     _publish(lifetime, 19112)
-    assert [method for method, _ in account.calls] == ["GET", "GET", "PUT"]
+    assert [method for method, _ in account.calls] == [
+        *expected_before_repair,
+        "GET",
+        "PUT",
+    ]
 
 
 def test_ack_write_failure_leaves_the_proving_intent_and_receipt(paired_config, monkeypatch):
