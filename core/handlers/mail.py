@@ -117,7 +117,7 @@ def _send_ordinary(exchange, store, config, sid, address, answer, args, *, queue
         while True:
             with store._connection(history=True) as conn:
                 number, state, reason, attempted, bot, known = conn.execute(mail_sending.standing(uid)).one()
-            if state != "waiting" or known == "uncertain" or _monotonic() >= until or exchange.stop.wait(.25):
+            if state != "waiting" or known in ("uncertain", "asks") or _monotonic() >= until or exchange.stop.wait(.25):
                 break
     finally:
         if slot:
@@ -126,6 +126,8 @@ def _send_ordinary(exchange, store, config, sid, address, answer, args, *, queue
     if state == "failed":
         store.acknowledge_failure(bot, sid, uid)  # He reads it right here.
         return dict(ok=False, code=reason, **fields)
+    if known == "asks":
+        return dict(ok=True, outcome="asks", why=reason, **fields, **(dict(answers=answer) if answer else {}))
     return dict(ok=True, outcome=state, **fields, **(dict(answers=answer) if answer else {}), **(dict(attempted_at=attempted) if attempted else {}))
 
 

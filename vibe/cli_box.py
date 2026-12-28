@@ -281,7 +281,7 @@ def _outside_tail(facts: dict[str, Any], text: str, number: int) -> list[str]:
 
 def _letter_reason(item: dict[str, Any]) -> str | None:
     reason = item.get("reason")
-    if item.get("letter") is not True or item.get("state") not in {"not_delivered", "not_certain"} and reason != "complained":
+    if item.get("letter") is not True or item.get("state") not in {"not_delivered", "not_certain", "waiting_for_your_user"} and reason != "complained":
         return None
     from vibe.mail_cli import WAITING_UNCONFIRMED_ORDINARY, outcome_sentence
 

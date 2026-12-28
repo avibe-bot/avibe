@@ -334,11 +334,11 @@ def validate(action, data):
     keys = {"add": {"address", "name", "note", "confirmed"}, "answer": {"id", "answer", "confirmed"},
             "edit": {"id", "name", "remark"}, "find": {"address"}, "again": {"id", "confirmed"},
             "read": {"id", "bot", "at"}, "hand_over": {"id", "all", "thread"}, "fetch": {"id", "n"}, "own": {"id", "answer"}, "letters": {"box", "card", "bot", "before", "like", "name", "q"},
-            "threads": {"box", "card", "bot", "pages", "like", "name", "q"}, "thread": {"id", "before"}}.get(action, {"id"})
+            "threads": {"box", "card", "bot", "pages", "like", "name", "q"}, "thread": {"id", "before"}, "decide": {"id", "answer", "digest", "signed"}}.get(action, {"id"})
     listing = action in ("letters", "threads")
-    if (not isinstance(data, dict) or data.keys() - keys or type(data.get("confirmed", False)) is not bool
+    if (not isinstance(data, dict) or data.keys() - keys or type(data.get("confirmed", False)) is not bool or type(data.get("signed", False)) is not bool
             or type(data.get("all", False)) is not bool or type(data.get("thread", False)) is not bool
-            or any(not isinstance(data[k], str) or _CONTROL.search(data[k]) for k in data.keys() - {"confirmed", "all", "thread"})
+            or any(not isinstance(data[k], str) or _CONTROL.search(data[k]) for k in data.keys() - {"confirmed", "all", "thread", "signed"})
             or (action not in ("add", "find") and not listing and not data.get("id"))
             or (listing and (max(map(len, data.values()), default=0) > 256 or data.get("box", "all") not in ("all", "strangers", "junk") or not all(data.values())
                                          or {"card", "like"} <= data.keys()
@@ -349,6 +349,7 @@ def validate(action, data):
             or (action == "read" and not data.get("bot"))
             or (action == "fetch" and not re.fullmatch("[0-9]", data.get("n", "")))
             or ("name" in data and listing and ("card" not in data or not re.fullmatch("[a-z0-9-]{2,32}", data["name"])))
+            or (action == "decide" and (data.get("answer") not in ("send", "decline") or not data.get("digest")))
             or (action == "own" and data.get("answer") not in ("mine", "not_mine"))
             or (action == "answer" and data.get("answer") not in ("agree", "dismiss", "decline", "block"))):
         raise MailError("invalid_request")

@@ -21,7 +21,7 @@ from core.mail_content import _UTC, _unique
 from core.ulid import ulid
 from storage.agent_messages import reserve_number
 from storage.models import (
-    mail_decisions as decisions, mail_letters as letters, mail_numbers, mail_open_limits as limits, mail_peer_refs as refs,
+    mail_decisions as decisions, mail_known, mail_letters as letters, mail_numbers, mail_open_limits as limits, mail_peer_refs as refs,
 )
 
 logger = logging.getLogger(__name__)
@@ -300,7 +300,8 @@ class OutsideStore:
         if bot and not mail._recipient_enabled(conn, bot):
             bot = None
         blocked = bool(mail_friends._entry(conn, self.scope, "blocked", who))
-        known = bool(contact(conn, self.scope, letter.sender))
+        listed = bool(contact(conn, self.scope, letter.sender))
+        known = listed or bool(bot and letter.sender) and conn.scalar(select(mail_known.c.who).filter_by(**self.scope, bot=bot, who=letter.sender.lower())) is not None
         quiet, stranger = _place(conn, self.scope, letter, bot or "", known, blocked, now)
         facts = dict(proof=letter.proof, name=letter.sender_name, cut=letter.cut, files=arrived.files, whole=arrived.whole,
                      missing=[dict(name=name, size=size) for name, size in letter.missing], more=letter.more,
@@ -316,7 +317,7 @@ class OutsideStore:
         elif letter.later:
             facts["later"] = mail_fetch.noted(letter, arrived.letter_id, now)
         message_id = f"{uid}@{letter.label}{mail._SUFFIX}"
-        thread, parent = not quiet and mail_threads.find(conn, self.scope, letter, who, bot or "", known, now) or (message_id, None)
+        thread, parent = not quiet and mail_threads.find(conn, self.scope, letter, who, bot or "", listed, now) or (message_id, None)
         envelope = Envelope(
             id=uid, message_id=message_id, in_reply_to=parent, thread_id=thread, route="incoming", verified="gateway",
             from_addr=address, to_addr=f"{letter.name}@{letter.label}{mail._SUFFIX}", from_bot=address, to_bot=bot or "",

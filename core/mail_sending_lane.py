@@ -12,7 +12,7 @@ from datetime import datetime
 
 from sqlalchemy import select
 
-from core import mail, mail_names, mail_sending as store
+from core import mail, mail_names, mail_send_cards, mail_sending as store
 from core.mail_fetch import Beside
 from core.mail_pins import Binding
 from core.runtime_work import RuntimeWorkItem, RuntimeWorkLane
@@ -45,7 +45,7 @@ class OutgoingMail(Beside):
             if not mail_names.sending_released(conn):
                 return [], False
             now, scope = mail._now(), asdict(here[0])
-            if not (store.due(conn, scope, now) or self._outcomes_due(conn, scope, now) or store.unsettled(conn, scope, now)):
+            if not (store.due(conn, scope, now) or store.carding(conn, scope, now) or self._outcomes_due(conn, scope, now) or store.unsettled(conn, scope, now)):
                 return [], False
         return [RuntimeWorkItem("mail_sending", "mail_sending")], False
 
@@ -54,9 +54,29 @@ class OutgoingMail(Beside):
         return days is not None and not 0 <= now.timestamp() - self.asked_at < (_OFTEN if days < 3 else _SELDOM)
 
     async def process(self, item: RuntimeWorkItem) -> None:
+        await self._cards()
         delay = await self.exchange.supervisor.run_sync(self.step)
         if delay is not None:
             self.exchange.supervisor.notify_lane_after(RuntimeWorkLane.MAIL_SENDING, delay)
+
+    async def _cards(self) -> None:
+        """Into the partner's chat, once for each mail that waits for its user; or its end, when nobody has decided in time."""
+        run, letters = self.exchange.supervisor.run_sync, mail.MailStore(self.exchange.service.engine)
+        try:
+            for row in await run(self._owed):
+                if row.until <= mail._now().isoformat():
+                    await run(store.undecided, letters, row.row_id)
+                elif self.exchange._translate and await mail_send_cards.post(letters.engine, row, self.exchange._translate):
+                    await run(store.carded, letters, row.row_id)
+        except Exception as exc:  # Still owed. A later round tries again.
+            logger.warning("A mail waits for its user, and its card could not be shown: %s", type(exc).__name__)
+            self.rest_until = time.monotonic() + _REST
+
+    def _owed(self) -> list:
+        if not (here := self._here()):
+            return []
+        with self.engine.connect() as conn:
+            return store.carding(conn, asdict(here[0]), mail._now()) if mail_names.sending_released(conn) else []
 
     def step(self) -> float | None:
         """One mail, or the outcomes. When the next try is due, if there is one."""
