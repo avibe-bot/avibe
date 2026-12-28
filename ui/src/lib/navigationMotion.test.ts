@@ -266,11 +266,11 @@ describe('navigation motion', () => {
     const finished = new Promise<void>((_, reject) => { rejectFinished = reject; });
     const ready = new Promise<void>((_, reject) => { rejectReady = reject; });
     const skipErr = new DOMException('Transition was skipped. skipTransition() called', 'AbortError');
-    let getterThis: unknown;
+    let getterMatchedRaw = false;
     const raw = {
       finished,
       get ready() {
-        getterThis = this;
+        getterMatchedRaw = Object.is(this, raw);
         return ready;
       },
       updateCallbackDone: Promise.resolve(),
@@ -287,7 +287,7 @@ describe('navigation motion', () => {
 
     const wrapped = document.startViewTransition(() => {});
     expect(wrapped.ready).toBe(ready);
-    expect(getterThis).toBe(raw);
+    expect(getterMatchedRaw).toBe(true);
     const routerStyleChain = wrapped.finished.finally(() => {});
     wrapped.skipTransition();
     await expect(routerStyleChain).resolves.toBeUndefined();

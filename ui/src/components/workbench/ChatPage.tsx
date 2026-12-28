@@ -1242,8 +1242,10 @@ export const ChatPage: React.FC = () => {
   // passes — otherwise a quick turn whose turn.end was missed leaves Stop stuck
   // until the next reconcile poll (Codex P2).
   const graceResyncRef = useRef<number | null>(null);
+  const graceRetryAllowedRef = useRef(false);
   const syncTurnStateRef = useRef<(() => void) | null>(null);
   const clearGraceResync = useCallback(() => {
+    graceRetryAllowedRef.current = false;
     if (graceResyncRef.current !== null) {
       window.clearTimeout(graceResyncRef.current);
       graceResyncRef.current = null;
@@ -2658,16 +2660,23 @@ export const ChatPage: React.FC = () => {
   // directions: sets Stop when a turn is live, and clears a stale Stop (a
   // ``turn.end`` we missed while the socket was down) when the controller reports
   // idle — guarded so it can't drop a turn that's genuinely starting.
-  const syncTurnState = useCallback(async (options?: { quiet?: boolean }) => {
+  const syncTurnState = useCallback(async () => {
     if (!sessionId || isPendingTopicId(sessionId)) return;
+    const retryOnFailure = graceRetryAllowedRef.current;
+    graceRetryAllowedRef.current = false;
     const epochAtRequest = turnEpochRef.current;
     const request = ++turnStateRequestRef.current;
+    const retryGraceOnce = () => {
+      if (!retryOnFailure || !workingRef.current || graceResyncRef.current !== null) return;
+      if (sessionId !== sessionIdRef.current || turnEpochRef.current !== epochAtRequest || request !== turnStateRequestRef.current) return;
+      graceResyncRef.current = window.setTimeout(() => { graceResyncRef.current = null; syncTurnStateRef.current?.(); }, WORKING_SETTLE_GRACE_MS);
+    };
     try {
-      const res = await api.getTurnState(sessionId, { handleError: !options?.quiet });
+      const res = await api.getTurnState(sessionId, { handleError: false });
       if (sessionId !== sessionIdRef.current
         || turnEpochRef.current !== epochAtRequest
         || request !== turnStateRequestRef.current) return;
-      if (res.foreground === 'unknown') return;
+      if (res.foreground === 'unknown') { retryGraceOnce(); return; }
       turnKnownRef.current = true;
       if (res.foreground === 'running') {
         // markWorking (not setWorking): bump the epoch + timestamp so an OLDER
@@ -2735,11 +2744,12 @@ export const ChatPage: React.FC = () => {
         // reconcile poll. One pending retry at a time.
         graceResyncRef.current = window.setTimeout(() => {
           graceResyncRef.current = null;
+          graceRetryAllowedRef.current = true;
           syncTurnStateRef.current?.();
         }, WORKING_SETTLE_GRACE_MS - sinceSet + 50);
       }
     } catch {
-      /* controller unreachable — leave the indicator as-is */
+      retryGraceOnce();
     }
   }, [api, sessionId, markWorking, clearGraceResync, dispatchLive, scheduleActivityRefresh, refreshSessionRow]);
 
@@ -2942,7 +2952,7 @@ export const ChatPage: React.FC = () => {
       if (overtaken) {
         sessionRowRefreshGateRef.current.invalidate();
         void refreshSessionRow();
-        void syncTurnState({ quiet: true });
+        void syncTurnState();
         void refreshQueue();
       }
       // Reconcile only after restoring the live generation above, so a recovered
@@ -3217,7 +3227,7 @@ export const ChatPage: React.FC = () => {
         void api.setSessionDraft(restored.id, retainedDraft);
       }
       void refreshQueue();
-      void syncTurnState({ quiet: true });
+      void syncTurnState();
     },
     onError: (message) => {
       if (endedTopicRef.current) showToast(message, 'error');
@@ -3268,7 +3278,7 @@ export const ChatPage: React.FC = () => {
       activityRecoverySeqRef.current += 1;
       void cb.reconcile({ force: true });
       void cb.refreshQueue();
-      void cb.syncTurnState({ quiet: true });
+      void cb.syncTurnState();
       void cb.refreshSessionRow();
     };
     const isOurs = (id: string) => {
@@ -3429,7 +3439,7 @@ export const ChatPage: React.FC = () => {
       onSessionActivity: (data) => {
         const cb = workbenchEventsCallbacksRef.current;
         if (data.event === 'model_recovery' && isOurs(data.session_id)) {
-          void cb.syncTurnState({ quiet: true });
+          void cb.syncTurnState();
           return;
         }
         if (data.session_id === sessionIdRef.current && data.event === 'archived') {
@@ -3472,7 +3482,7 @@ export const ChatPage: React.FC = () => {
                 .catch(() => undefined);
             }
             void cb.refreshQueue();
-            void cb.syncTurnState({ quiet: true });
+            void cb.syncTurnState();
           }
           void cb.refreshSessionRow();
           return;
@@ -3553,7 +3563,7 @@ export const ChatPage: React.FC = () => {
           // would take the page off that path (`nativeDirectPageHidden`). The
           // return catches up through `onConnected`, and the interval below
           // covers a stream that stays down; it never runs while hidden.
-          if (!nativeDirectPageHidden()) void workbenchEventsCallbacksRef.current.syncTurnState({ quiet: true });
+          if (!nativeDirectPageHidden()) void workbenchEventsCallbacksRef.current.syncTurnState();
         }
       },
       onError: () => {
@@ -3609,7 +3619,7 @@ export const ChatPage: React.FC = () => {
     if (!working && !hasBackgroundState && !needsStreamFallback) return;
     const interval = window.setInterval(() => {
       if (document.visibilityState !== 'visible') return;
-      void syncTurnState({ quiet: needsStreamFallback });
+      void syncTurnState();
     }, hasBackgroundState || needsStreamFallback ? ACTIVITY_RECONCILE_INTERVAL_MS : WORKING_RECONCILE_INTERVAL_MS);
     return () => window.clearInterval(interval);
   }, [working, runtimeState.background_activities.length, runtimeState.pending_activity_output_count, runtimeState.connection, eventStreamConnected, syncTurnState]);

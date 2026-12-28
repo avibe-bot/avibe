@@ -743,6 +743,11 @@ def _clean_envelope_value(value: str) -> str:
     return " ".join(without_controls.split())
 
 
+def references(text: str) -> Tuple[List[FileLink], List[SecretRequest]]:
+    """The files and the requests for a secret in words as they stand: no control is taken out of them first."""
+    return (_extract_file_links(text) if "[" in text else []), _extract_secret_requests(text)
+
+
 def strip_file_links(text: str) -> str:
     """Remove ``file://`` markdown URLs while preserving the surrounding text."""
     files = _extract_file_links(text)

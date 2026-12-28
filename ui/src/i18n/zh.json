@@ -10102,6 +10102,11 @@
       "androidSignInPlain": "登录你的 Avibe 账号，它会出现在这个列表里。",
       "computerSignInPlain": "登录你的 Avibe 账号，在「实例」里选这个 Avibe。"
     },
+    "ownAvibes": {
+      "two": "{{first}} 和 {{second}}",
+      "more": "{{first}}、{{second}} 等 {{count}} 台",
+      "stay": "通讯录里你的其他 Avibe（{{avibes}}）不受影响，照样能给这里的伙伴写信。有不是你的，就在它的名片上点「不是我的」。"
+    },
     "confirm": {
       "turnOffTitle": "关闭远程访问？",
       "turnOffFrom": "你正在用 {{device}} 远程打开它。",
@@ -10910,6 +10915,40 @@
       "dealingLineWithTime_other": "{{address}} · {{count}} 封信 · {{time}}",
       "dealingLine_one": "{{address}} · {{count}} 封信",
       "dealingLine_other": "{{address}} · {{count}} 封信"
+    },
+    "own": {
+      "section": "我的实例",
+      "mine": "是我的",
+      "notMine": "不是我的",
+      "kept": "好，它还是你的好友。",
+      "ask": {
+        "appeared": "你账号里新出现的一台 Avibe",
+        "saidElsewhere": "你在 {{avibe}} 上说过，这台不是你的。",
+        "newKey": "这台以前是你的，现在钥匙换了。可能是你重装过它，也可能是有人在冒充。",
+        "question": "这台是你的吗？是你的，它的伙伴和这里的伙伴就能互相写信。",
+        "until": "你回答之前，它算陌生人：来信不叫醒伙伴。",
+        "friendAppeared": "你的好友，也在你的账号里",
+        "friendQuestion": "这台是你的吗？是你的，它就进「我的实例」。",
+        "friendUntil": "你回答之前，它还是你的好友。",
+        "waiting_one": "有 {{count}} 件等你决定。",
+        "waiting_other": "有 {{count}} 件等你决定。"
+      },
+      "card": {
+        "kind": "你另一台 Avibe 上的伙伴 · {{avibe}}",
+        "sinceLabel": "加入",
+        "notMine": "{{avibe}} 不是我的",
+        "notMineHint": "这台上的伙伴会一起离开，它们的信进垃圾箱。",
+        "notMineFriendHint": "它还是你的好友，回到「我的好友」里。",
+        "keyChanged": "这台的钥匙换了，和它的信停了。可能是你重装过它，也可能是有人在冒充。"
+      },
+      "gone": {
+        "subtitle": "你说过，这台不是你的。",
+        "what": "它的信都进了垃圾箱，不能再写给这里的伙伴。读过它来信的伙伴，也已经告诉它们那不是你的 Avibe。",
+        "warning": "它在你的账号里，说明可能有别人登录了你的账号。",
+        "seeAccount": "去看账号里的 Avibe",
+        "fromNowOn": "以后新出现的 Avibe 都会先问你。",
+        "mistake": "弄错了，是我的"
+      }
     },
     "mail": {
       "title": "邮件",

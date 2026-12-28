@@ -18,7 +18,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from core import mail, mail_friends, mail_holds, mail_names, mail_quiet
+from core import mail, mail_friends, mail_holds, mail_names, mail_own, mail_quiet
 from core.mail import Address, Envelope, MailError, MailStore, Outgoing
 from core.mail_content import _CONTROL, Content, build_content, parse_content
 from core.mail_pins import Binding, Peer, _pin, blocked, remember_local, validate_peer
@@ -27,7 +27,7 @@ from storage.agent_messages import reserve_number
 from storage.agent_session_rows import reserve_write_lock
 from storage.models import (
     mail_decisions as decisions, mail_held as held, mail_letters as letters, mail_open_limits as limits,
-    mail_friends as friends, mail_known as known, mail_numbers, mail_outbox as outbox, mail_peer_refs as refs,
+    mail_friend_work as work, mail_friends as friends, mail_known as known, mail_numbers, mail_outbox as outbox, mail_peer_refs as refs,
 )
 
 PEER_HOURLY = 30
@@ -214,6 +214,8 @@ class PeerMailStore:
             if peer.keys() != (opened.sender_seal_key, opened.sender_sign_key, opened.sender_key_id):
                 return Decision("refused", "unreadable")
             now = mail._now()
+            if friend.added_by == mail_own.OWN and mail_own.missing(conn, asdict(self.binding), friend.instance_id):
+                return Wait(now + timedelta(minutes=5))  # Is it still his? It waits at avibe.bot until that is known.
             if wait := _arrival_limit(conn, self.binding, peer, now):
                 until = wait.retry_at.isoformat()
                 conn.execute(insert(limits).values(**asdict(self.binding), kind="wait", entry_id=relay_row_id,
@@ -240,6 +242,10 @@ class PeerMailStore:
             value = parse_content(content, letter_id=opened.letter_id)
         except (ValueError, RecursionError):
             return Decision("refused", "unreadable")
+        if value.type in ("roster", "not_mine"):
+            if friend.added_by == mail_own.OWN and friend.state == "friend":
+                mail_own.heard(conn, mail_friends.Friends(self), friend, value, now)
+            return Decision("discarded")
         if value.type != "letter" or (friend.state == "asked" and (
                 value.request != friend.request or mail_friends.expired(friend, now))):
             return Decision("refused", "refused")
@@ -602,12 +608,14 @@ class PeerMailStore:
         return max(accepted, attempted) if accepted else attempted
 
     def pending(self, limit: int = 20) -> list[tuple[str, Peer, bool]]:
-        """The exchange resolves the peer by instance ID only, never by the cached label."""
+        """The exchange resolves the peer by instance ID only, never by the cached label. Letters to one of his Avibes that
+        is missing just now are left out here, not later: they would stand before those to all others."""
         c, scope = outbox.c, asdict(self.binding)
         last = select(limits.c.expires_at).filter_by(**scope, kind="note").where(limits.c.entry_id == c.letter_id).scalar_subquery()
+        away = select(work.c.id).filter_by(**scope, kind=mail_own.AWAY).where(work.c.slot == c.target_id).exists()
         with self.store._connection() as conn:
             rows = conn.execute(select(c.letter_id, c.peer_json, c.stranger, c.attempted_at, last.label("last")).filter_by(
-                **scope, state="waiting").order_by(c.row_id).limit(1024)).all()
+                **scope, state="waiting").where(~away).order_by(c.row_id).limit(1024)).all()
         ready = [row for row in rows if not (row.stranger and row.attempted_at and _rests(row))]
         return [(row.letter_id, Peer(**json.loads(row.peer_json)), bool(row.stranger)) for row in ready[:max(0, limit)]]
 

@@ -2,7 +2,7 @@
 // `partner-elsewhere` without offline/block/remove; `friends-words.md` for `state: "stopped"`).
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Ban, Check, ChevronLeft, Copy, Ellipsis, Mail, Pencil, UserMinus } from 'lucide-react';
+import { Ban, Check, ChevronLeft, Copy, Ellipsis, Mail, Pencil, UserMinus, X } from 'lucide-react';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
@@ -20,6 +20,7 @@ import { cn } from '@/lib/utils';
 import { formatRelativeTimestamp } from './contactsModel';
 import { CARD_BUTTON, CARD_MENU_ITEM, ContactsGroup, ContactsRow, PartnerCardBodySkeleton } from './contactsPrimitives';
 import { EditFriendDialog } from './EditFriendDialog';
+import { OwnAccountWarning } from './OwnAccountWarning';
 import {
   formatFriendsRefusal,
   formatShortLocalDate,
@@ -57,6 +58,19 @@ export interface FriendCardViewProps {
   }) => Promise<FriendsActionResult<FriendsEditOutcome>>;
   onRemoveFriend?: (id: string) => Promise<FriendsActionResult<void>>;
   onBlockFriend?: (id: string) => Promise<FriendsActionResult<void>>;
+  /** A partner on another Avibe of his own, from 「我的实例」: it has no 「不再是好友」 and no 「拉黑」, and no name
+   *  or remark of his (its name is its own Avibe's). Its one way out is about the whole Avibe: 「不是我的」.
+   *  Where that Avibe's key changed (`state: "stopped"`), the card asks again: 「是我的」 goes by `onMine`. */
+  own?: {
+    avibe: string;
+    /** He had added it himself: 「不是我的」 makes it that friend again, and nothing leaves. */
+    friend?: boolean;
+    onNotMine: () => Promise<FriendsActionResult<void>>;
+    onMine?: () => Promise<FriendsActionResult<void>>;
+  } | null;
+  /** He was asked whether this friend's Avibe is his and said 「不是我的」: it stays the friend it was, the card
+   *  says so, and says what an Avibe in his account that is not his may mean. */
+  keptAsFriend?: { accountHref?: string | null } | null;
   onBack?: () => void;
 }
 
@@ -73,6 +87,8 @@ export function FriendCardView({
   onEditFriend,
   onRemoveFriend,
   onBlockFriend,
+  own = null,
+  keptAsFriend = null,
   onBack,
 }: FriendCardViewProps) {
   const { t, i18n } = useTranslation();
@@ -88,6 +104,7 @@ export function FriendCardView({
   const [blockingId, setBlockingId] = useState<string | null>(null);
   const [confirmBlockForId, setConfirmBlockForId] = useState<string | null>(null);
   const [menuOpenForId, setMenuOpenForId] = useState<string | null>(null);
+  const [disowningId, setDisowningId] = useState<string | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -130,7 +147,9 @@ export function FriendCardView({
   const { outside } = friend;
 
   // 「我的另一台」 ONLY when `same_owner === true`; `null` never guesses ownership.
-  const kindLine = outside
+  const kindLine = own
+    ? t('contacts.own.card.kind', { avibe: own.avibe })
+    : outside
     ? t('contacts.mailFriends.card.kindOutside')
     : friend.same_owner === true
       ? t('contacts.mailFriends.card.kindOwn')
@@ -170,8 +189,8 @@ export function FriendCardView({
       : t('contacts.mailFriends.card.addedByOwnerNoDate');
   }
 
-  const canRemoveFriend = !isOwnOtherAvibe || canRemoveOwnAvibeFriend(friend);
-  const canBlockFriend = !isOwnOtherAvibe && Boolean(onBlockFriend);
+  const canRemoveFriend = !own && (!isOwnOtherAvibe || canRemoveOwnAvibeFriend(friend));
+  const canBlockFriend = !own && !isOwnOtherAvibe && Boolean(onBlockFriend);
   // Where the key changed, the notice asks for 「不再是好友」: there it stands with the notice, at hand, and
   // not behind ⋯. Everywhere else it is a rare act.
   const removeAtNotice = Boolean(onRemoveFriend) && canRemoveFriend && friend.state === 'stopped';
@@ -181,8 +200,29 @@ export function FriendCardView({
   const editOpen = editOpenForId === friend.id;
   const isRemoving = removingId === friend.id;
   const isBlocking = blockingId === friend.id;
+  const isDisowning = disowningId === friend.id;
   const askingBlock = confirmBlockForId === friend.id;
-  const busy = pending || isRemoving || isBlocking;
+  const busy = pending || isRemoving || isBlocking || isDisowning;
+
+  const handleNotMine = async (answer: 'mine' | 'not_mine' = 'not_mine') => {
+    const act = answer === 'mine' ? own?.onMine : own?.onNotMine;
+    if (!act || busy) return;
+    const targetId = friend.id;
+    setActionErrorState(null);
+    setDisowningId(targetId);
+    try {
+      const res = await act();
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        setActionErrorState({
+          id: targetId,
+          message: formatFriendsRefusal(res.refusal, t, { context: 'remove', timedOut: res.timedOut }),
+        });
+      }
+    } finally {
+      if (mountedRef.current) setDisowningId((cur) => (cur === targetId ? null : cur));
+    }
+  };
 
   const handleRemove = async () => {
     if (!onRemoveFriend || busy) return;
@@ -373,7 +413,7 @@ export function FriendCardView({
               {t('contacts.mail.title')}
             </Button>
           ) : null}
-          {onEditFriend ? (
+          {onEditFriend && !own ? (
             <Button
               type="button"
               variant="secondary"
@@ -395,10 +435,20 @@ export function FriendCardView({
         </div>
       ) : null}
 
-      {actionError ? (
+      {actionError && (!own || friend.state === 'stopped') ? (
         <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">
           {actionError}
         </p>
+      ) : null}
+
+      {keptAsFriend ? (
+        <div
+          data-kept-as-friend=""
+          className="flex flex-col items-start gap-3 rounded-xl border border-gold/40 bg-surface px-4 py-3.5 text-sm leading-relaxed text-foreground shadow-elevation-0"
+        >
+          <p role="status">{t('contacts.own.kept')}</p>
+          <OwnAccountWarning accountHref={keptAsFriend.accountHref} />
+        </div>
       ) : null}
 
       {friend.remark ? (
@@ -410,8 +460,23 @@ export function FriendCardView({
       {friend.state === 'stopped' ? (
         <div className="flex flex-col items-start gap-3 rounded-xl border border-gold/40 bg-surface px-4 py-3.5 shadow-elevation-0">
           <p role="alert" className="text-sm leading-relaxed text-gold-ink">
-            {t('contacts.mailFriends.card.stoppedNotice')}
+            {t(own ? 'contacts.own.card.keyChanged' : 'contacts.mailFriends.card.stoppedNotice')}
           </p>
+          {own ? (
+            // The same question as when it first appeared, and under a warning both answers are plain.
+            <div className="flex flex-wrap items-center gap-2">
+              {own.onMine ? (
+                <Button type="button" variant="secondary" size="sm" className={CARD_BUTTON} disabled={busy} onClick={() => void handleNotMine('mine')}>
+                  <Check aria-hidden="true" />
+                  {t('contacts.own.mine')}
+                </Button>
+              ) : null}
+              <Button type="button" variant="secondary" size="sm" className={CARD_BUTTON} disabled={busy} onClick={() => void handleNotMine()}>
+                <X aria-hidden="true" />
+                {t('contacts.own.notMine')}
+              </Button>
+            </div>
+          ) : null}
           {removeAtNotice ? (
             <Button
               type="button"
@@ -538,10 +603,10 @@ export function FriendCardView({
 
         <div className="flex items-center gap-3 px-3.5 py-2.5">
           <span className="w-20 shrink-0 text-xs text-muted">
-            {t(outside ? 'contacts.mailFriends.card.sinceOutsideLabel' : 'contacts.mailFriends.card.sinceLabel')}
+            {t(own ? 'contacts.own.card.sinceLabel' : outside ? 'contacts.mailFriends.card.sinceOutsideLabel' : 'contacts.mailFriends.card.sinceLabel')}
           </span>
           <span className="min-w-0 flex-1 text-sm leading-relaxed text-foreground">
-            {sinceLine}
+            {own ? sinceDate ?? sinceLine : sinceLine}
           </span>
         </div>
       </ContactsGroup>
@@ -552,13 +617,39 @@ export function FriendCardView({
         </p>
       ) : null}
 
-      {isOwnOtherAvibe ? (
+      {isOwnOtherAvibe && !own ? (
         <p className="px-1 text-xs leading-relaxed text-muted">
           {t('contacts.mailFriends.card.ownUnknown')}
         </p>
       ) : null}
 
-      {onEditFriend ? (
+      {own && friend.state !== 'stopped' ? (
+        // The one way out of 「我的实例」, at the card's foot with what it does: it is about the whole Avibe,
+        // and 「弄错了，是我的」 on the card that follows takes it back. Where the key changed, the notice
+        // above already asks, so it stands there once.
+        <div className="flex flex-col items-start gap-2">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            data-own-not-mine=""
+            className={cn(CARD_BUTTON, 'text-destructive-ink hover:text-destructive-ink')}
+            disabled={busy}
+            onClick={() => void handleNotMine()}
+          >
+            <UserMinus aria-hidden="true" />
+            {t('contacts.own.card.notMine', { avibe: own.avibe })}
+          </Button>
+          <p className="px-1 text-xs leading-relaxed text-muted">{t(own.friend ? 'contacts.own.card.notMineFriendHint' : 'contacts.own.card.notMineHint')}</p>
+          {actionError ? (
+            <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">
+              {actionError}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
+      {onEditFriend && !own ? (
         <EditFriendDialog
           open={editOpen}
           onOpenChange={(next) => setEditOpenForId(next ? friend.id : null)}

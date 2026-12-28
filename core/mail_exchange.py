@@ -21,10 +21,11 @@ from sqlalchemy.engine import Engine
 from config.paths import get_state_dir
 from config.v2_config import V2Config
 from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access
-from core import mail, mail_files, mail_key_notices, mail_notice, mail_pins
+from core import mail, mail_files, mail_key_notices, mail_notice, mail_own, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
 from core.mail_friend_exchange import FriendExchange
+from core.mail_own_exchange import OwnExchange
 from core.mail_stranger_exchange import Hand, StrangerExchange
 from core.mail_exchange_work import binding_tag, read_marker
 from core.mail_peer import Decision, Opened, PeerMailStore, Sealed, Wait, retry_deadline
@@ -265,6 +266,7 @@ class _Round:
         self.relay.deadline = deadline
         self.friends = FriendExchange(self)
         self.strangers = StrangerExchange(self)
+        self.own = OwnExchange(self)
         self.state = State.READY
         self.attested = False
         self.submission: Result | None = None
@@ -684,6 +686,9 @@ class _Round:
             status = self.store.status(letter_id)
             if not status or status.state != "waiting":
                 return
+        with self.engine.connect() as conn:
+            if mail_own.missing(conn, asdict(self.binding), expected.instance_id):
+                return  # Kept. It goes when avibe.bot names that Avibe again.
         deadline = retry_deadline(status.queued_at, status.waiting_since)
         dispatch = None
 
@@ -877,6 +882,8 @@ class _Round:
                 service.quiet_until = suspend_elapsed() + 5
         if not self.network_failed:
             self.work("friends", self.friends.run)
+        if not self.network_failed:
+            self.work("own", self.own.run)
         self.work("outbox", self.outbox)
         if not self.network_failed and not service.submitting.is_set():
             self.work("strangers", self.strangers.run)
@@ -911,7 +918,8 @@ class MailExchange:
         self.delays: dict[tuple, _Delay] = {}
         self.limits: dict[str, float] = {}
         self.misses: dict[str, list[float]] = {}
-        self.cleanup_at = self.quiet_until = self.strangers_at = self.outside_at = 0.0
+        self.own_rests: dict[str, tuple[float, str]] = {}
+        self.cleanup_at = self.quiet_until = self.strangers_at = self.outside_at = self.own_at = 0.0
         self.strangers: Hand | None = None
         self.polled_at: float | None = None
         self.lane_busy = False
@@ -926,7 +934,9 @@ class MailExchange:
             return False
         scope = self._scope[0]
         with self.engine.connect() as conn:
-            return revision(conn, Binding(scope.backend_origin, scope.instance_id)).dirty
+            binding = Binding(scope.backend_origin, scope.instance_id)
+            return revision(conn, binding).dirty or any(
+                not _future(self.own_rests.get(item, (0, ""))[0]) for item in mail_own.waits(conn, asdict(binding)))
 
     def key_notice(self):
         """What the person is still to be told. A round never fails over it."""
@@ -953,12 +963,13 @@ class MailExchange:
             self._scope = scope
             self.active = self.label = None
             self.polled_at = None
-            self.next_pull = self.retry_at = self.address_until = self.cleanup_at = self.strangers_at = 0
+            self.next_pull = self.retry_at = self.address_until = self.cleanup_at = self.strangers_at = self.own_at = 0
             self.strangers = None
             self.failures = 0
             self.delays.clear()
             self.limits.clear()
             self.misses.clear()
+            self.own_rests.clear()
         if links_back:
             # Only a newly usable local link can shorten a network-only
             # retry. Preserve server, custody and admission deadlines.

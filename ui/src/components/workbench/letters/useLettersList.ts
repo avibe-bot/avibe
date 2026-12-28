@@ -14,7 +14,7 @@ const AGAIN_MS = 15_000;
 type Shown = LettersPage & { pages: number; cardGone?: boolean };
 
 /** Mount one per `query` (`key`): what one card or tab shows is never drawn under another. */
-export function useLettersList({ tab, card, bot, like }: LettersQuery) {
+export function useLettersList({ tab, card, name, bot, like }: LettersQuery) {
   const [wanted, setWanted] = useState(1);
   const wantedRef = useRef(wanted);
   const reading = useRef(0);
@@ -27,7 +27,7 @@ export function useLettersList({ tab, card, bot, like }: LettersQuery) {
       reading.current += 1;
       try {
         do {
-          const answer: LettersPage = await getLetters({ tab, card, bot, like }, next, signal);
+          const answer: LettersPage = await getLetters({ tab, card, name, bot, like }, next, signal);
           if (!answer.available) return { ...answer, pages };
           letters.push(...answer.letters);
           next = answer.next;
@@ -44,7 +44,7 @@ export function useLettersList({ tab, card, bot, like }: LettersQuery) {
         reading.current -= 1;
       }
     },
-    [bot, card, like, tab],
+    [bot, card, like, name, tab],
   );
   const resource = useLettersResource<Shown, FriendsRefusal>({ read, event: 'friends' });
   const { refresh, refreshError, snapshot } = resource;

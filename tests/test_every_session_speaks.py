@@ -551,6 +551,24 @@ async def test_what_it_said_is_its_own_to_change_whatever_agent_it_has(chat, age
 
 
 @pytest.mark.asyncio
+async def test_what_is_only_shown_as_code_does_not_hold_a_message_and_a_real_picture_does(chat, tmp_path):
+    from tests.test_room_revisions import _call
+
+    engine, owner, wakes, sid = chat
+    (tmp_path / 'a.txt').write_text('a')
+    link = f'[a]({(tmp_path / "a.txt").as_uri()})'
+    send(owner, sid, 'How do you send a file?')
+    tid = await begin(engine, wakes[-1])
+    _, example = await step(engine, tid, 'a', address=sid, words=f'Write `{link}` and it is there', person=sid)
+    _, file = await step(engine, tid, 'b', address=sid, words=f'As here: {link}', person=sid)
+    # The latest message of the chat, and then one with another below it.
+    assert _call(engine, file.ref, 'No file', session=sid)['code'] == 'unsupported_content'
+    await step(engine, tid, 'c', address=sid, words='That is all', person=sid)
+    assert _call(engine, file.ref, 'No file', session=sid)['code'] == 'unsupported_content'
+    assert _call(engine, example.ref, f'Write `!{link}` for a picture', session=sid)['changed'] and _call(engine, example.ref, session=sid)['withdrawn']
+
+
+@pytest.mark.asyncio
 async def test_a_word_he_had_read_rings_again_there_and_he_hears_that_it_is_newer(chat, monkeypatch):
     """As at a partner: read and changed is unread again, at the end, with a ring; unread and changed stays where it is."""
     import asyncio
