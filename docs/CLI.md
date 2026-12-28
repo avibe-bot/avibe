@@ -668,7 +668,8 @@ vibe doctor repair tmux --yes
 **Checks:**
 - Configuration file validity
 - Slack token configuration
-- Agent CLI availability (Claude Code, OpenCode, Codex)
+- CLI availability for enabled native Agent backends
+- `uv` availability and architecture for Avibe CLI installations updated through `uv tool`
 - Runtime home migration state
 - Runtime process, install, and restart metadata state
 - Stable `vibe` launchers that select different installed versions (fails with both paths and versions; `stable-launchers` points them all at the newest one, and changes nothing when two installs tie as the last activation)

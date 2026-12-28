@@ -1703,6 +1703,8 @@ def _architecture_token(text: str | None) -> str | None:
 
 
 def _runtime_architecture_items(*, language: str = "en") -> list[dict[str, str]]:
+    from vibe.upgrade import find_uv_binary, is_desktop_managed_runtime, is_uv_tool_install
+
     items: list[dict[str, str]] = []
     unknown_value = i18n_t("doctor.value.unknown", language)
     is_apple_silicon = _is_apple_silicon_host()
@@ -1718,7 +1720,10 @@ def _runtime_architecture_items(*, language: str = "en") -> list[dict[str, str]]
     if python_status == "warn":
         items[-1]["action"] = i18n_t("doctor.action.nativeArmPython", language)
 
-    uv_path = shutil.which("uv")
+    # uv services the CLI tool install. Desktop updates its own Runtime, and
+    # native backend availability is checked separately against the V2 switches.
+    uv_required = not is_desktop_managed_runtime() and is_uv_tool_install()
+    uv_path = find_uv_binary() if uv_required else None
     if uv_path:
         uv_arch_output = _binary_architecture(uv_path)
         uv_arch = _architecture_token(uv_arch_output) or "unknown"
@@ -1733,7 +1738,7 @@ def _runtime_architecture_items(*, language: str = "en") -> list[dict[str, str]]
             items[-1]["action"] = i18n_t("doctor.action.nativeArmUv", language)
         elif is_apple_silicon and uv_arch == "unknown":
             items[-1]["action"] = i18n_t("doctor.action.nativeUvWrapper", language)
-    else:
+    elif uv_required:
         _add_doctor_item(
             items,
             "warn",
