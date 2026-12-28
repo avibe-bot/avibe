@@ -12,11 +12,12 @@ from core.agent_core.harness.projection import ProjectionError, open_tool_calls
 from core.tool_activity import PROJECTION_KEY, capability
 from storage import message_deliveries as deliveries
 from storage.agent_runtime_transcript import _range
-from storage.agent_session_rows import reserve_write_lock
+from storage.agent_session_rows import try_reserve_write_lock
 from storage.agent_transcript import INPUT_TYPES, TranscriptError, UnreadableModelRow, _json_object, _next_context_seq
 from storage.carry_projection import read_projection
+from storage.context_boundary import latest as latest_return
 from storage.delivery_states import DELIVERY_STATE_MATRIX
-from storage.models import MESSAGE_TURN_ID_SQL, agent_sessions, message_deliveries, session_turns
+from storage.models import MESSAGE_TURN_ID_SQL, agent_sessions, message_deliveries, messages, session_turns
 from storage.payload_blobs import PayloadBlobError
 from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
 
@@ -52,6 +53,10 @@ def _settled(conn: Connection, sid: str, row: Mapping[str, Any]) -> bool:
     if (row['type'] not in ('assistant', 'result') or row['author'] != 'agent' or row['source'] != 'agent'
             or not isinstance(tid, str) or not tid or projection is None or 'calls' in projection):
         return False
+    return _no_call_evidence(row['content_json']) and _completed(conn, sid, tid, row['context_seq'])
+
+
+def _completed(conn: Connection, sid: str, tid: str, seq: int) -> bool:
     # Even a private final can have type assistant. Require the last response
     # of its own successfully completed Turn, independent of model JSON.
     turn = conn.execute(select(session_turns).where(session_turns.c.id == tid)).mappings().first()
@@ -63,17 +68,19 @@ def _settled(conn: Connection, sid: str, row: Mapping[str, Any]) -> bool:
         'SELECT m.context_seq FROM message_deliveries d JOIN messages m ON m.id=d.message_id '
         "WHERE d.id=:initial AND d.turn_id=:tid AND d.session_id=:sid AND m.session_id=:sid AND d.state='accepted'"
     ), {'initial': turn['initial_delivery_id'], 'tid': tid, 'sid': sid}).scalar_one_or_none()
-    if owner is None or owner >= row['context_seq']:
+    if owner is None or owner >= seq:
         return False
-    if conn.execute(text(
+    return conn.execute(text(
         'SELECT 1 FROM messages INDEXED BY ix_messages_turn_id '
         f'WHERE ({MESSAGE_TURN_ID_SQL})=:tid AND context_seq>:seq LIMIT 1'
-    ), {'tid': tid, 'seq': row['context_seq']}).first():
-        return False
+    ), {'tid': tid, 'seq': seq}).first() is None
+
+
+def _no_call_evidence(raw: str) -> bool:
     # Never use a future version's body as positive evidence. A recognizable
     # call or an unfamiliar block shape can veto the independent proof.
     try:
-        body = json.loads(row['content_json'])
+        body = json.loads(raw)
     except json.JSONDecodeError:
         return True
     except (TypeError, ValueError):
@@ -88,7 +95,7 @@ def _settled(conn: Connection, sid: str, row: Mapping[str, Any]) -> bool:
 def commit_reset(
     engine: Engine, sid: str, end: int, failed: UnreadableModelRow, work: Callable[[Connection], dict[str, Any]],
 ) -> dict[str, Any]:
-    """Read before reserving the writer. Never retry a stale snapshot or resample its end."""
+    """Read off-lock; fence the same Session and every rejected row again at publication."""
     busy = {'ok': False, 'code': 'session_reset_busy'}
     chain = [(sid, None)]
     try:
@@ -102,13 +109,26 @@ def commit_reset(
                 return busy
             rejected = []
             rows = _range(conn, chain, projection=projection, rejected=rejected)
-            if not any(row['id'] == failed.row_id and UnreadableModelRow.identify(row) == failed for row in rejected):
+            seen = [UnreadableModelRow.identify(row) for row in rejected]
+            if failed not in seen or open_tool_calls(rows) or not all(_settled(conn, sid, row) for row in rejected):
                 return busy
-            if open_tool_calls(rows) or not all(_settled(conn, sid, row) for row in rejected):
+
+        # A foreign commit during the long read must not starve this Session.
+        # Calls and results are append-only: new work changes the end or its
+        # owner. Recheck those, the lineage and the exact exceptions by key.
+        with engine.begin() as conn:
+            if not try_reserve_write_lock(conn):
                 return busy
-            # Upgrading this exact read transaction either fences all the facts
-            # above or fails (including SQLITE_BUSY_SNAPSHOT) before the cut.
-            reserve_write_lock(conn)
+            if not _idle(conn, sid) or _next_context_seq(conn, sid) != end or latest_return(conn, chain) is not None:
+                return busy
+            for known in seen:
+                row = conn.execute(select(messages).where(messages.c.id == known.row_id)).mappings().first()
+                if row is None or UnreadableModelRow.identify(row) != known:
+                    return busy
+                if row['type'] not in INPUT_TYPES:
+                    tid = _json_object(row['metadata_json'], known.row_id)['turn_id']
+                    if not _completed(conn, sid, tid, known.seq):
+                        return busy
             return work(conn)
     except (OperationalError, TranscriptError, ProjectionError, PayloadBlobError):
         return busy

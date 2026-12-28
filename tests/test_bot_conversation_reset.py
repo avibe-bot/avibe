@@ -128,6 +128,9 @@ async def test_partner_reset_survives_cold_reopen_without_rewriting_history(engi
     bot = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(t))] for t in replies], session_id=sid)
     first = bot.request('old input' if damage != 'overlong' else 'x' * 120_000)
     await bot.agent.handle_message(first)
+    await bot.agent.store.append_payload(sid, 'replay_refusal', {
+        'version': 1, 'source_identity': 'old-source', 'payloads': ['signature'],
+    })
     if damage == 'overlong':
         assert not bot.provider.requests and bot.controller.terminals[-1]['is_error']
         _owner_settled(engine, first)
@@ -199,13 +202,13 @@ async def test_partner_reset_survives_cold_reopen_without_rewriting_history(engi
     assert b'fresh' in wire and b'new question' in wire and b'later question' in wire
     assert b'conversation reset by the user' not in wire
     for request in bot.provider.requests[-2:]:
+        assert ('old-source', 'signature') in request.endpoint.opaque_refused
         body = _wire_bytes(request)
         assert b'old input' not in body and b'reply one' not in body and b'x' * 1000 not in body
 
 
 @pytest.mark.parametrize('risk', [
-    'busy', 'lineage', 'unsettled', 'open', 'slot', 'race', 'replace', 'read_fault', 'accepted', 'lock', 'snapshot',
-    'unknown_call',
+    'busy', 'lineage', 'unsettled', 'open', 'slot', 'race', 'replace', 'read_fault', 'accepted', 'lock', 'unknown_call',
 ])
 async def test_reset_never_treats_uncertainty_as_empty_history(engine, session, tmp_path, monkeypatch, risk):
     from storage.agent_transcript import TranscriptError
@@ -261,30 +264,57 @@ async def test_reset_never_treats_uncertainty_as_empty_history(engine, session, 
             return await reset(*args, **kwargs)
 
         monkeypatch.setattr(store, 'reset_conversation', write_before_cut)
-    if risk == 'snapshot':
-        from storage import unreadable_reset
-
-        reserve = unreadable_reset.reserve_write_lock
-        competed = []
-
-        def other_writer(conn):
-            with engine.begin() as other:
-                other.exec_driver_sql("UPDATE messages SET content_json='{}' WHERE session_id=? AND context_seq=2", (sid,))
-            competed.append(True)
-            reserve(conn)
-
-        monkeypatch.setattr(unreadable_reset, 'reserve_write_lock', other_writer)
     with engine.connect() as blocker:
         if risk == 'lock':
             blocker.exec_driver_sql('BEGIN IMMEDIATE')
         assert await bot.agent.reset_conversation(sid, notice='blocked') == {'ok': False, 'code': 'session_reset_busy'}
-    if risk == 'snapshot':
-        assert competed == [True]
     assert not bot.rows('notify')
     with engine.connect() as conn:
         assert not conn.exec_driver_sql(
             "SELECT id FROM agent_events WHERE session_id=? AND event_type='context_compaction'", (sid,),
         ).first()
+
+
+@pytest.mark.parametrize('change', ['elsewhere', 'same_row', 'turn'])
+async def test_reset_checks_local_evidence_not_database_wide_quiescence(engine, session, tmp_path, monkeypatch, change):
+    from storage import unreadable_reset
+
+    sid = 'ses_main'
+    with engine.begin() as conn:
+        _insert_session(conn, sid, _SCOPES['avibe'])
+    bot = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('answer'))]], session_id=sid)
+    first = bot.request('before')
+    await bot.agent.handle_message(first)
+    tid = _turn(first.context)
+    with engine.begin() as conn:
+        assert message_deliveries.terminalize_turn(
+            conn, tid, outcome='completed', settled_by='adapter', evidence_kind='test',
+        )['changed']
+        conn.exec_driver_sql("UPDATE messages SET content_json='{' WHERE session_id=? AND context_seq=2", (sid,))
+
+    # Commit during the expensive read, not while the final writer is held.
+    read = unreadable_reset._range
+    competed = []
+
+    def concurrent_commit(*args, **kwargs):
+        rows = read(*args, **kwargs)
+        with engine.begin() as other:
+            if change == 'same_row':
+                other.exec_driver_sql("UPDATE messages SET content_json='{}' WHERE session_id=? AND context_seq=2", (sid,))
+            elif change == 'turn':
+                other.exec_driver_sql("UPDATE session_turns SET terminal_outcome='failed' WHERE id=?", (tid,))
+            else:
+                other.exec_driver_sql("INSERT INTO state_meta(key,value_json,updated_at) VALUES ('unrelated','1','now')")
+        competed.append(True)
+        return rows
+
+    monkeypatch.setattr(unreadable_reset, '_range', concurrent_commit)
+    result = await bot.agent.reset_conversation(sid, notice='reset')
+    assert competed == [True]
+    if change == 'elsewhere':
+        assert result['ok'] and result['changed'] and len(bot.rows('notify')) == 1
+    else:
+        assert result == {'ok': False, 'code': 'session_reset_busy'} and not bot.rows('notify')
 
 
 @pytest.mark.parametrize("retry_on_wire", [True, False])

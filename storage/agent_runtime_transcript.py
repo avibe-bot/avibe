@@ -98,7 +98,9 @@ def _range(
         if broken is not None and cut <= broken.model_row.seq:
             raise broken
         if cut:
-            entries = [r for r in entries if r.context_seq >= cut]
+            # These are Session facts, not messages: keep the provider's
+            # replay restrictions and the version boundary as compact_runtime does.
+            entries = [r for r in entries if r.context_seq >= cut or r.kind in {'replay_refusal', 'context_return'}]
             if rejected is not None:
                 rejected[:] = [r for r in rejected if r['context_seq'] > cut]
     return list(projection.apply(entries))
