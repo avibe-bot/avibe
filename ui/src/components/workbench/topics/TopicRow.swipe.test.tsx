@@ -1,5 +1,6 @@
 /* @vitest-environment jsdom */
 
+import { useState } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useParams } from 'react-router-dom';
@@ -22,7 +23,8 @@ import { SidebarTopicRow } from './SidebarTopicRow';
 import { TopicGroup } from './TopicGroup';
 import { TOPIC_LONG_PRESS_MS, TopicRow } from './TopicRow';
 import { TopicRowLeaveHost } from './TopicRowLeaveHost';
-import { SIDEBAR_TOPIC_ROW_SWIPE_WIDTH, TOPIC_ROW_SWIPE_WIDTH } from './TopicSwipeAction';
+import { SIDEBAR_TOPIC_ROW_SWIPE_WIDTH, TOPIC_ROW_SWIPE_WIDTH, type TopicSwipeButton } from './TopicSwipeAction';
+import type { TopicMark } from './useMarkTopic';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -164,6 +166,8 @@ const rowSlider = (id: string) => rowOuter(id).querySelector<HTMLElement>('[data
 const rowLink = (id: string) => rowOuter(id).querySelector<HTMLElement>(`[data-topic="${id}"]`)!;
 const rowSwipeButton = (id: string) =>
   rowOuter(id).querySelector<HTMLButtonElement>('[data-topic-swipe-action]');
+const swipeButton = (id: string, action: TopicSwipeButton) =>
+  rowOuter(id).querySelector<HTMLButtonElement>(`[data-topic-swipe-action="${action}"]`);
 
 function mockRowWidths(...ids: string[]) {
   for (const id of ids) {
@@ -186,7 +190,7 @@ function HoldProbe({
   return <TopicListHoldProvider controller={hold}>{children}</TopicListHoldProvider>;
 }
 
-describe('TopicRow swipe to end / archive', () => {
+describe('TopicRow swipe: marking to the left, end / archive to the right', () => {
   beforeEach(() => {
     closeActiveSwipe();
   });
@@ -199,119 +203,243 @@ describe('TopicRow swipe to end / archive', () => {
     document.documentElement.removeAttribute(FINGER_HELD_ATTRIBUTE);
   });
 
-  it('opens and stays past half width, springs back short of half, opens on flick, and resists a long pull without committing', () => {
+  it.each([
+    { to: 'left', sign: -1, pull: pullLeft, back: pullRight, far: [320, 308, 48], action: 'unread', full: 'workbench.inbox.markUnread', short: 'workbench.inbox.markUnread', fill: 'bg-wash' },
+    { to: 'right', sign: 1, pull: pullRight, back: pullLeft, far: [60, 72, 332], action: 'end', full: 'topics.menu.end', short: 'topics.swipe.end', fill: 'bg-mint-soft' },
+  ] as const)('pulled to the $to opens and stays past half width, springs back short of half, opens on flick, and resists a long pull without committing', ({ sign, pull, back, far, action, full, short, fill }) => {
     const onLeave = vi.fn();
-    const topic = makeTopic('t_end');
+    const onMark = vi.fn();
     const actions = { renameSession: vi.fn() } as unknown as WorkbenchProjectsActions;
     render(
       <WorkbenchProjectsActionsContext.Provider value={actions}>
-        <MemoryRouter initialEntries={['/projects']}>
-          <Routes>
-            <Route path="/projects" element={<TopicRow topic={topic} unread={0} onLeave={onLeave} />} />
-            <Route path="/chat/:sessionId" element={<ChatDestination />} />
-          </Routes>
+        <MemoryRouter>
+          <TopicRow topic={makeTopic('t_pull')} unread={0} onLeave={onLeave} onMark={onMark} />
         </MemoryRouter>
       </WorkbenchProjectsActionsContext.Provider>,
     );
-    mockRowWidths('t_end');
+    mockRowWidths('t_pull');
 
-    const link = rowLink('t_end');
-    const btn = rowSwipeButton('t_end')!;
-    expect(btn).toBeTruthy();
-    expect(btn.dataset.topicSwipeAction).toBe('end');
-    expect(btn.getAttribute('aria-label')).toBe('topics.menu.end');
-    expect(btn.textContent).toContain('topics.swipe.end');
+    const link = rowLink('t_pull');
+    const btn = swipeButton('t_pull', action)!;
+    const open = `translateX(${sign * TOPIC_ROW_SWIPE_WIDTH}px)`;
+    expect(btn.getAttribute('aria-label')).toBe(full);
+    expect(btn.textContent).toContain(short);
+    expect(btn.parentElement?.className).toContain(fill);
     // Covered: hidden from keyboard & screen readers.
     expect(btn.getAttribute('aria-hidden')).toBe('true');
     expect(btn.tabIndex).toBe(-1);
 
     // Short slow pull (< half of 78 = 39): springs back closed.
-    pullLeft(link, 25);
-    expect(rowSlider('t_end').style.transform).toBe('');
+    pull(link, 25);
+    expect(rowSlider('t_pull').style.transform).toBe('');
     expect(btn.getAttribute('aria-hidden')).toBe('true');
-    expect(btn.tabIndex).toBe(-1);
-    expect(onLeave).not.toHaveBeenCalled();
 
-    // Past half width (45 >= 39): opens and STAYS at -78px.
-    pullLeft(link, 45);
-    expect(rowSlider('t_end').style.transform).toBe(`translateX(-${TOPIC_ROW_SWIPE_WIDTH}px)`);
+    // Past half width (45 >= 39): opens and STAYS, and only this side is there to press.
+    pull(link, 45);
+    expect(rowSlider('t_pull').style.transform).toBe(open);
     expect(btn.getAttribute('aria-hidden')).toBeNull();
     expect(btn.tabIndex).toBe(0);
-    expect(onLeave).not.toHaveBeenCalled();
+    expect(rowOuter('t_pull').querySelectorAll('[data-topic-swipe-action][tabindex="0"]')).toHaveLength(1);
 
-    // Pull back to the right past half -> closes.
-    pullRight(link, 48);
-    expect(rowSlider('t_end').style.transform).toBe('');
+    // Pulled back past half -> closes.
+    back(link, 48);
+    expect(rowSlider('t_pull').style.transform).toBe('');
     expect(btn.getAttribute('aria-hidden')).toBe('true');
 
-    // Flick left short of half (30px fast): opens and stays.
-    pullLeft(link, 30, { flick: true });
-    expect(rowSlider('t_end').style.transform).toBe(`translateX(-${TOPIC_ROW_SWIPE_WIDTH}px)`);
+    // Flicked short of half (30px fast): opens and stays. Flicked back: closes.
+    pull(link, 30, { flick: true });
+    expect(rowSlider('t_pull').style.transform).toBe(open);
+    back(link, 30, { flick: true });
+    expect(rowSlider('t_pull').style.transform).toBe('');
 
-    // Close again via right flick.
-    pullRight(link, 30, { flick: true });
-    expect(rowSlider('t_end').style.transform).toBe('');
-
-    // Long pull (260px): follows with rising resistance (< 260px) and NEVER commits on release; rests at -78px.
-    dispatchPointer(link, 'pointerdown', 320, 100, 0);
-    dispatchPointer(link, 'pointermove', 308, 100, 16);
-    dispatchPointer(link, 'pointermove', 48, 100, 32);
-    const liveMatch = /translateX\((-?[\d.]+)px\)/.exec(rowSlider('t_end').style.transform);
-    expect(liveMatch).toBeTruthy();
-    const liveOffset = Number(liveMatch![1]);
-    expect(liveOffset).toBeLessThan(-TOPIC_ROW_SWIPE_WIDTH);
-    expect(Math.abs(liveOffset)).toBeLessThan(260);
-    dispatchPointer(link, 'pointerup', 48, 100, 532);
-    expect(rowSlider('t_end').style.transform).toBe(`translateX(-${TOPIC_ROW_SWIPE_WIDTH}px)`);
+    // Long pull (260px): follows with rising resistance (< 260px) and NEVER commits on release.
+    dispatchPointer(link, 'pointerdown', far[0], 100, 0);
+    dispatchPointer(link, 'pointermove', far[1], 100, 16);
+    dispatchPointer(link, 'pointermove', far[2], 100, 32);
+    const live = Number(/translateX\((-?[\d.]+)px\)/.exec(rowSlider('t_pull').style.transform)![1]) * sign;
+    expect(live).toBeGreaterThan(TOPIC_ROW_SWIPE_WIDTH);
+    expect(live).toBeLessThan(260);
+    dispatchPointer(link, 'pointerup', far[2], 100, 532);
+    expect(rowSlider('t_pull').style.transform).toBe(open);
     expect(onLeave).not.toHaveBeenCalled();
+    expect(onMark).not.toHaveBeenCalled();
   });
 
-  it('moves ordinary chats to Archive, does not move read-only or archived rows, and never moves to the right from rest', () => {
-    const onLeave = vi.fn();
-    const chat = makeChat('t_chat');
-    const archived = makeTopic('t_archived', { status: 'archived' });
-    const readonly = makeTopic('t_ro', { capabilities: { can_chat: false, can_move: true, can_edit: true } });
-    const actions = { renameSession: vi.fn() } as unknown as WorkbenchProjectsActions;
+  it.each([
+    ['marking', pullLeft, pullRight, -1],
+    ['ending', pullRight, pullLeft, 1],
+  ] as const)('an open row (%s) pulled far back only closes; its other side takes a stroke of its own', (_, pull, back, sign) => {
     render(
-      <WorkbenchProjectsActionsContext.Provider value={actions}>
-        <MemoryRouter initialEntries={['/projects']}>
-          <TopicRow topic={chat} unread={0} onLeave={onLeave} />
-          <TopicRow topic={archived} unread={0} onLeave={onLeave} />
-          <TopicRow topic={readonly} unread={0} onLeave={onLeave} />
-        </MemoryRouter>
-      </WorkbenchProjectsActionsContext.Provider>,
+      <MemoryRouter>
+        <TopicRow topic={makeTopic('t_back')} unread={0} onLeave={vi.fn()} onMark={vi.fn()} />
+      </MemoryRouter>,
     );
-    mockRowWidths('t_chat', 't_archived', 't_ro');
+    mockRowWidths('t_back');
+    const link = rowLink('t_back');
 
-    // Ordinary chat moves left and reveals Archive button.
-    const chatBtn = rowSwipeButton('t_chat')!;
-    expect(chatBtn).toBeTruthy();
-    expect(chatBtn.dataset.topicSwipeAction).toBe('archive');
-    expect(chatBtn.getAttribute('aria-label')).toBe('workbench.sessionArchive');
-    expect(chatBtn.textContent).toContain('topics.swipe.archive');
-    expect(chatBtn.parentElement?.className).toContain('bg-pink-soft');
-    expect(chatBtn.className).toContain('text-pink-ink');
+    for (const flick of [false, true]) {
+      pull(link, 60);
+      expect(rowSlider('t_back').style.transform).toBe(`translateX(${sign * TOPIC_ROW_SWIPE_WIDTH}px)`);
+      back(link, 200, { flick });
+      expect(rowSlider('t_back').style.transform).toBe('');
+      expect(rowOuter('t_back').querySelector('[data-topic-swipe-action][tabindex="0"]')).toBeNull();
+    }
+    back(link, 60);
+    expect(rowSlider('t_back').style.transform).toBe(`translateX(${-sign * TOPIC_ROW_SWIPE_WIDTH}px)`);
+  });
 
-    // Never moves to the right from rest.
-    dispatchPointer(rowLink('t_chat'), 'pointerdown', 100, 100, 0);
-    dispatchPointer(rowLink('t_chat'), 'pointermove', 112, 100, 16);
-    dispatchPointer(rowLink('t_chat'), 'pointermove', 220, 100, 32);
-    expect(rowSlider('t_chat').style.transform).toBe('');
-    dispatchPointer(rowLink('t_chat'), 'pointerup', 220, 100, 532);
+  it.each([
+    ['marking', pullLeft, pullRight, -1],
+    ['ending', pullRight, pullLeft, 1],
+  ] as const)('a row caught while it springs shut (%s) stops at rest as well', (_, pull, back, sign) => {
+    // jsdom has no animations and settles at once; here the spring stays under way.
+    const animate = vi.fn(() => ({ finished: new Promise(() => {}), cancel: vi.fn() }));
+    vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+    Object.defineProperty(HTMLElement.prototype, 'animate', { configurable: true, value: animate });
+    try {
+      render(
+        <MemoryRouter>
+          <TopicRow topic={makeTopic('t_caught')} unread={0} onLeave={vi.fn()} onMark={vi.fn()} />
+        </MemoryRouter>,
+      );
+      mockRowWidths('t_caught');
+      const link = rowLink('t_caught');
+      pull(link, 60);
+      act(() => closeActiveSwipe());
+      expect(rowOuter('t_caught').querySelector('[data-topic-swipe-action][tabindex="0"]')).toBeNull();
+      expect(animate).toHaveBeenCalled();
+      // Half way back when the finger takes it.
+      rowSlider('t_caught').style.transform = `translateX(${sign * 40}px)`;
 
-    // Pull left opens it.
-    pullLeft(rowLink('t_chat'), 50);
-    expect(rowSlider('t_chat').style.transform).toBe(`translateX(-${TOPIC_ROW_SWIPE_WIDTH}px)`);
+      const x = sign > 0 ? 300 : 60;
+      dispatchPointer(link, 'pointerdown', x, 100, 0);
+      dispatchPointer(link, 'pointermove', x - sign * 12, 100, 16);
+      dispatchPointer(link, 'pointermove', x - sign * 200, 100, 32);
+      expect(rowSlider('t_caught').style.transform).toBe('translateX(0px)');
+      dispatchPointer(link, 'pointerup', x - sign * 200, 100, 48);
+      expect(rowSlider('t_caught').style.transform).toBe('');
+      expect(rowOuter('t_caught').querySelector('[data-topic-swipe-action][tabindex="0"]')).toBeNull();
+      back(link, 60);
+      expect(rowSlider('t_caught').style.transform).toBe(`translateX(${-sign * TOPIC_ROW_SWIPE_WIDTH}px)`);
+    } finally {
+      Reflect.deleteProperty(HTMLElement.prototype, 'animate');
+      vi.unstubAllGlobals();
+    }
+  });
 
-    // Archived and read-only rows have no swipe button and do not move at all.
-    expect(rowSwipeButton('t_archived')).toBeNull();
-    expect(rowSwipeButton('t_ro')).toBeNull();
-    for (const id of ['t_archived', 't_ro']) {
-      dispatchPointer(rowLink(id), 'pointerdown', 260, 100, 0);
-      dispatchPointer(rowLink(id), 'pointermove', 248, 100, 16);
-      dispatchPointer(rowLink(id), 'pointermove', 160, 100, 32);
-      expect(rowSlider(id).style.transform).toBe('');
-      dispatchPointer(rowLink(id), 'pointerup', 160, 100, 532);
+  it.each(['phone', 'sidebar'] as const)('marks unread and takes it back with one more pull, and nothing else happens (%s)', (surface) => {
+    const onLeave = vi.fn();
+    const onOpen = vi.fn();
+    const marks: TopicMark[] = [];
+    function Marked() {
+      const [unread, setUnread] = useState(0);
+      const onMark = (_: TopicRowData, mark: TopicMark) => {
+        marks.push(mark);
+        setUnread(mark === 'unread' ? 1 : 0);
+      };
+      const row = { topic: makeTopic('t_mark'), unread, onLeave, onMark };
+      return surface === 'phone'
+        ? <TopicRow {...row} onOpen={onOpen} />
+        : <SidebarTopicRow {...row} inGroup={false} canManageMetadata onNavigate={onOpen} />;
+    }
+    render(<MemoryRouter><Marked /></MemoryRouter>);
+    mockRowWidths('t_mark');
+    const row = rowLink('t_mark');
+    const count = () => rowOuter('t_mark').querySelector('[data-unread-count]')?.textContent ?? '';
+
+    pullLeft(row, 60);
+    fireEvent.click(swipeButton('t_mark', 'unread')!);
+    expect(rowSlider('t_mark').style.transform).toBe('');
+    expect(count()).toBe('1');
+    // The button keeps its word while it slides away, and turns when the row is pulled again.
+    expect(swipeButton('t_mark', 'read')).toBeNull();
+
+    pullLeft(row, 60);
+    expect(swipeButton('t_mark', 'unread')).toBeNull();
+    fireEvent.click(swipeButton('t_mark', 'read')!);
+    expect(rowSlider('t_mark').style.transform).toBe('');
+    expect(marks).toEqual(['unread', 'read']);
+
+    pullLeft(row, 60);
+    expect(swipeButton('t_mark', 'unread')).toBeTruthy();
+    expect(onLeave).not.toHaveBeenCalled();
+    expect(onOpen).not.toHaveBeenCalled();
+  });
+
+  it('turns the word also for a flick that begins and ends within one render', () => {
+    const onMark = vi.fn();
+    const row = (unread: number) => (
+      <MemoryRouter><TopicRow topic={makeTopic('t_flick')} unread={unread} onMark={onMark} /></MemoryRouter>
+    );
+    const { rerender } = render(row(0));
+    mockRowWidths('t_flick');
+    pullLeft(rowLink('t_flick'), 60);
+    fireEvent.click(swipeButton('t_flick', 'unread')!);
+    rerender(row(1));
+
+    act(() => pullLeft(rowLink('t_flick'), 30, { flick: true }));
+    expect(rowSlider('t_flick').style.transform).toBe(`translateX(-${TOPIC_ROW_SWIPE_WIDTH}px)`);
+    expect(swipeButton('t_flick', 'unread')).toBeNull();
+    fireEvent.click(swipeButton('t_flick', 'read')!);
+    expect(onMark.mock.calls.map(([, mark]) => mark)).toEqual(['unread', 'read']);
+  });
+
+  it.each(['phone', 'sidebar'] as const)('after a mark, a finger leaves no focus in the row and a keyboard goes on from it, the new number in place (%s)', async (surface) => {
+    function Marked() {
+      const [unread, setUnread] = useState(0);
+      const row = { topic: makeTopic('t_focus'), unread, onMark: (_: TopicRowData, mark: TopicMark) => setUnread(mark === 'unread' ? 1 : 0) };
+      return surface === 'phone' ? <TopicRow {...row} /> : <SidebarTopicRow {...row} inGroup={false} canManageMetadata onNavigate={vi.fn()} />;
+    }
+    render(<MemoryRouter><Marked /></MemoryRouter>);
+    mockRowWidths('t_focus');
+    const row = rowLink('t_focus');
+    const press = surface === 'phone' ? row : row.querySelector('button')!;
+    const focused = vi.fn(() => rowOuter('t_focus').querySelector('[data-unread-count]')?.textContent ?? '');
+    press.addEventListener('focus', focused);
+
+    pullLeft(row, 60);
+    swipeButton('t_focus', 'unread')!.focus();
+    fireEvent.click(swipeButton('t_focus', 'unread')!, { detail: 1 });
+    await act(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    expect(rowOuter('t_focus').contains(document.activeElement)).toBe(false);
+
+    pullLeft(row, 60);
+    fireEvent.click(swipeButton('t_focus', 'read')!, { detail: 1 });
+    pullLeft(row, 60);
+    swipeButton('t_focus', 'unread')!.focus();
+    fireEvent.click(swipeButton('t_focus', 'unread')!, { detail: 0 });
+    await waitFor(() => expect(document.activeElement).toBe(press));
+    expect(focused.mock.results.map(({ value }) => value)).toEqual(['1']);
+  });
+
+  it.each([
+    ['a partner’s topic', makeTopic('t_right'), ['end', 'unread']],
+    ['an ordinary chat', makeChat('t_right'), ['archive', 'unread']],
+    ['who may write but not end', makeTopic('t_right', { capabilities: { can_chat: true, can_move: false, can_edit: false } }), ['unread']],
+    ['no word in it yet', makeTopic('t_right', { sentence: null }), ['end']],
+    ['who may only read', makeTopic('t_right', { capabilities: { can_chat: false, can_move: true, can_edit: true } }), []],
+    ['an archived chat', makeTopic('t_right', { status: 'archived' }), []],
+  ] as const)('moves only toward what the reader may do: %s', (_, topic, expected) => {
+    for (const surface of ['phone', 'sidebar'] as const) {
+      const row = { topic, unread: 0, onLeave: vi.fn(), onMark: vi.fn() };
+      const { unmount } = render(
+        <MemoryRouter>
+          {surface === 'phone'
+            ? <TopicRow {...row} />
+            : <SidebarTopicRow {...row} inGroup={false} canManageMetadata onNavigate={vi.fn()} />}
+        </MemoryRouter>,
+      );
+      mockRowWidths('t_right');
+      const shown = [...rowOuter('t_right').querySelectorAll<HTMLElement>('[data-topic-swipe-action]')];
+      expect(shown.map((button) => button.dataset.topicSwipeAction)).toEqual(expected);
+
+      const width = surface === 'phone' ? TOPIC_ROW_SWIPE_WIDTH : SIDEBAR_TOPIC_ROW_SWIPE_WIDTH;
+      pullRight(rowLink('t_right'), 60);
+      expect(rowSlider('t_right').style.transform).toBe(expected.some((action) => action !== 'unread') ? `translateX(${width}px)` : '');
+      act(() => closeActiveSwipe());
+      pullLeft(rowLink('t_right'), 60);
+      expect(rowSlider('t_right').style.transform).toBe(expected.some((action) => action === 'unread') ? `translateX(-${width}px)` : '');
+      unmount();
     }
   });
 
@@ -320,7 +448,7 @@ describe('TopicRow swipe to end / archive', () => {
     const onOpen = vi.fn();
     const onMenu = vi.fn();
     const onOutside = vi.fn();
-    const onLeave = vi.fn();
+    const onMark = vi.fn();
     let holdCtrl!: TopicListHoldController;
     const actions = { renameSession: vi.fn() } as unknown as WorkbenchProjectsActions;
 
@@ -333,8 +461,8 @@ describe('TopicRow swipe to end / archive', () => {
               element={
                 <HoldProbe onController={(c) => { holdCtrl = c; }}>
                   <button type="button" data-testid="outside" onClick={onOutside}>Outside</button>
-                  <TopicRow topic={makeTopic('t_a')} unread={0} onMenu={onMenu} onLeave={onLeave} onOpen={onOpen} />
-                  <TopicRow topic={makeTopic('t_b')} unread={0} onMenu={onMenu} onLeave={onLeave} onOpen={onOpen} />
+                  <TopicRow topic={makeTopic('t_a')} unread={0} onMenu={onMenu} onMark={onMark} onOpen={onOpen} />
+                  <TopicRow topic={makeTopic('t_b')} unread={0} onMenu={onMenu} onMark={onMark} onOpen={onOpen} />
                 </HoldProbe>
               }
             />
@@ -452,7 +580,7 @@ describe('TopicRow swipe to end / archive', () => {
     );
     mockRowWidths('t_dbl');
 
-    pullLeft(rowLink('t_dbl'), 50);
+    pullRight(rowLink('t_dbl'), 50);
     const btn = rowSwipeButton('t_dbl')!;
     fireEvent.click(btn);
     fireEvent.click(btn);
@@ -559,6 +687,41 @@ describe('TopicRow swipe to end / archive', () => {
     await waitFor(() => expect(archiveSession).toHaveBeenCalledWith('proj_maple', 't_arch'));
   });
 
+  it.each(['phone', 'sidebar'] as const)('gives the focus to the row, not to the covered button, once Archive is cancelled (%s)', async (surface) => {
+    const api = { getArchivePreview: vi.fn().mockResolvedValue({ tasks: 0, watches: 0, runs: 0, queued: 0 }) } as unknown as ApiContextType;
+    const actions = { archiveSession: vi.fn(), renameSession: vi.fn() } as unknown as WorkbenchProjectsActions;
+    function List() {
+      const [leaving, setLeaving] = useState<TopicRowData | null>(null);
+      const row = { topic: makeChat('t_cancel'), unread: 0, onLeave: setLeaving };
+      return (
+        <>
+          {surface === 'phone'
+            ? <TopicRow {...row} />
+            : <SidebarTopicRow {...row} inGroup={false} canManageMetadata onNavigate={vi.fn()} />}
+          <TopicRowLeaveHost topic={leaving} onDone={() => setLeaving(null)} />
+        </>
+      );
+    }
+    render(
+      <ApiContext.Provider value={api}>
+        <ToastContext.Provider value={{ showToast: vi.fn() } as unknown as ToastContextType}>
+          <WorkbenchProjectsActionsContext.Provider value={actions}>
+            <MemoryRouter><List /></MemoryRouter>
+          </WorkbenchProjectsActionsContext.Provider>
+        </ToastContext.Provider>
+      </ApiContext.Provider>,
+    );
+    mockRowWidths('t_cancel');
+    pullRight(rowLink('t_cancel'), 60);
+    const archive = swipeButton('t_cancel', 'archive')!;
+    archive.focus();
+    fireEvent.click(archive, { detail: 1 });
+    fireEvent.click(await screen.findByRole('button', { name: 'common.cancel' }));
+
+    const press = surface === 'phone' ? rowLink('t_cancel') : rowLink('t_cancel').querySelector('button')!;
+    await waitFor(() => expect(document.activeElement).toBe(press));
+  });
+
   it('supports touch swipe on SidebarTopicRow (iPad) and leaves mouse untouched', () => {
     const onLeave = vi.fn();
     const onNavigate = vi.fn();
@@ -586,8 +749,8 @@ describe('TopicRow swipe to end / archive', () => {
     expect(rowSlider('s_ipad').style.transform).toBe('');
 
     // Touch drag opens it to SIDEBAR_TOPIC_ROW_SWIPE_WIDTH and tapping the button calls onLeave once.
-    pullLeft(row, 48);
-    expect(rowSlider('s_ipad').style.transform).toBe(`translateX(-${SIDEBAR_TOPIC_ROW_SWIPE_WIDTH}px)`);
+    pullRight(row, 48);
+    expect(rowSlider('s_ipad').style.transform).toBe(`translateX(${SIDEBAR_TOPIC_ROW_SWIPE_WIDTH}px)`);
     const btn = rowSwipeButton('s_ipad')!;
     expect(btn.getAttribute('aria-hidden')).toBeNull();
     fireEvent.click(btn);
@@ -598,7 +761,7 @@ describe('TopicRow swipe to end / archive', () => {
   it('does not start a SortableProjectList drag (300ms hold) from a TopicRow inside a TopicGroup', () => {
     vi.useFakeTimers();
     const onReorder = vi.fn().mockResolvedValue(undefined);
-    const onLeave = vi.fn();
+    const onMark = vi.fn();
     const projects: WorkbenchProject[] = [
       {
         id: 'proj_1',
@@ -648,7 +811,7 @@ describe('TopicRow swipe to end / archive', () => {
                 onReload={vi.fn()}
                 onLeaveToChat={vi.fn()}
                 onLoadMore={vi.fn()}
-                onTopicLeave={onLeave}
+                onTopicMark={onMark}
               />
             )}
           </SortableProjectList>
@@ -675,14 +838,14 @@ describe('TopicRow swipe to end / archive', () => {
   it('drops the pending swipe gesture when long press fires so a drifting finger cannot open the row behind the sheet', () => {
     vi.useFakeTimers();
     const onMenu = vi.fn();
-    const onLeave = vi.fn();
+    const onMark = vi.fn();
     let holdCtrl!: TopicListHoldController;
     const actions = { renameSession: vi.fn() } as unknown as WorkbenchProjectsActions;
     render(
       <WorkbenchProjectsActionsContext.Provider value={actions}>
         <MemoryRouter>
           <HoldProbe onController={(c) => { holdCtrl = c; }}>
-            <TopicRow topic={makeTopic('t_lp')} unread={0} onMenu={onMenu} onLeave={onLeave} />
+            <TopicRow topic={makeTopic('t_lp')} unread={0} onMenu={onMenu} onMark={onMark} />
             <SidebarTopicRow
               topic={makeTopic('s_lp')}
               inGroup={false}
@@ -690,7 +853,7 @@ describe('TopicRow swipe to end / archive', () => {
               canManageMetadata
               onNavigate={vi.fn()}
               onMenu={onMenu}
-              onLeave={onLeave}
+              onMark={onMark}
             />
           </HoldProbe>
         </MemoryRouter>
@@ -758,13 +921,13 @@ describe('TopicRow swipe to end / archive', () => {
     const actions = { renameSession: vi.fn() } as unknown as WorkbenchProjectsActions;
 
     // 1. Row WITHOUT an action attaches NO touchmove listener; toggling action attaches and removes it.
-    const makeTree = (withLeave: boolean) => (
+    const makeTree = (withMark: boolean) => (
       <WorkbenchProjectsActionsContext.Provider value={actions}>
         <MemoryRouter>
           <TopicRow
             topic={makeTopic('t_angle')}
             unread={0}
-            onLeave={withLeave ? vi.fn() : undefined}
+            onMark={withMark ? vi.fn() : undefined}
           />
         </MemoryRouter>
       </WorkbenchProjectsActionsContext.Provider>
@@ -894,7 +1057,7 @@ describe('TopicRow swipe to end / archive', () => {
     render(
       <WorkbenchProjectsActionsContext.Provider value={actions}>
         <MemoryRouter>
-          <TopicRow topic={makeTopic('t_tremble')} unread={0} onMenu={onMenu} onLeave={vi.fn()} />
+          <TopicRow topic={makeTopic('t_tremble')} unread={0} onMenu={onMenu} onMark={vi.fn()} />
         </MemoryRouter>
       </WorkbenchProjectsActionsContext.Provider>,
     );
@@ -935,7 +1098,7 @@ describe('TopicRow swipe to end / archive', () => {
             unread={0}
             renaming={renaming}
             onRenameDone={vi.fn()}
-            onLeave={vi.fn()}
+            onMark={vi.fn()}
           />
         </MemoryRouter>
       </WorkbenchProjectsActionsContext.Provider>
@@ -1001,7 +1164,7 @@ describe('TopicRow swipe to end / archive', () => {
         <WorkbenchProjectsActionsContext.Provider value={actions}>
           <MemoryRouter initialEntries={['/projects']}>
             <Routes>
-              <Route path="/projects" element={<TopicRow topic={makeTopic('t_thumb')} unread={0} onLeave={vi.fn()} />} />
+              <Route path="/projects" element={<TopicRow topic={makeTopic('t_thumb')} unread={0} onMark={vi.fn()} />} />
               <Route path="/chat/:sessionId" element={<ChatDestination />} />
             </Routes>
           </MemoryRouter>
@@ -1097,8 +1260,8 @@ describe('TopicRow swipe to end / archive', () => {
     const view = render(
       <WorkbenchProjectsActionsContext.Provider value={actions}>
         <MemoryRouter>
-          <TopicRow topic={makeTopic('t_top')} unread={0} onLeave={vi.fn()} />
-          <TopicRow topic={makeTopic('t_below')} unread={0} onLeave={vi.fn()} />
+          <TopicRow topic={makeTopic('t_top')} unread={0} onMark={vi.fn()} />
+          <TopicRow topic={makeTopic('t_below')} unread={0} onMark={vi.fn()} />
         </MemoryRouter>
       </WorkbenchProjectsActionsContext.Provider>,
     );

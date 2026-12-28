@@ -197,7 +197,7 @@ def test_session_list_plan_is_indexed_and_page_bounded(isolated_state):
             )
     default_plan, project_plan, mine_plan = plans
     assert any("ix_agent_sessions_status_visibility_activity" in detail for detail in default_plan)
-    assert any("ix_agent_sessions_scope_status_visibility_activity" in detail for detail in project_plan)
+    assert any("ix_agent_sessions_scope_status_activity" in detail for detail in project_plan)
     assert all("USE TEMP B-TREE FOR ORDER BY" not in detail for plan in plans[:2] for detail in plan)
     # --mine sorts only the distinct related Sessions, including background
     # workers. All four Run arms must seek the caller, never scan Run history.

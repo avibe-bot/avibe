@@ -292,24 +292,6 @@ def test_a_topics_message_that_cannot_start_comes_back_and_the_main_chat_says_so
         assert web_push_notifications._web_push_user_keys_for_message(conn, line['id'])
 
 
-@pytest.mark.asyncio
-async def test_words_that_waited_in_a_topic_are_answered_there_with_topics_switched_off(talk):  # noqa: F811
-    engine, owner, wakes = talk
-    sid = create(owner, 'main')
-    send(owner, sid, 'Asked before the switch')
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': False})
-    tid = await begin(engine, wakes[0])
-    with engine.connect() as conn:
-        assert turn_speech.marked(conn, tid)
-    await step(engine, tid, 'answer', address=sid, words='Answered after it')
-    assert end(engine, tid)
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
-    assert shown(owner, sid) == [('user', 'Asked before the switch'), ('result', 'Answered after it')]
-    assert shown(owner, PERSON) == [('notify', 'Opened a new topic')]
-
-
 def test_words_given_before_topics_took_this_road_are_still_heard_as_said_there(talk):  # noqa: F811
     """They came in a chat app's envelope that named another tool to answer with."""
     from core.session_turns import SessionTurnManager
@@ -352,7 +334,6 @@ def test_the_partner_may_answer_words_from_before_topics_took_this_road(talk):  
     sid = create(owner, 'main')
     with engine.begin() as conn:
         old = said_before_the_one_road(conn, PERSON, sid, 'See this')
-        topic_list_setting.update_settings(conn, {'enabled': False})
     start(engine, [old], 'turn_old')
     with engine.connect() as conn:
         assert rooms.topics_of_turn(conn, 'turn_old') == [sid]
@@ -364,14 +345,12 @@ def test_a_topics_words_stay_out_of_a_turn_that_ends_in_the_main_chat(talk, door
 
     engine, owner, wakes = talk
     sid = create(owner, 'main')
-    if door == 'recovered':  # Its wake was lost, topics went off, and it comes back while a Turn runs that began meanwhile.
+    if door == 'recovered':  # Its wake was lost and it comes back while an unmarked pre-upgrade Turn is running.
         send(owner, sid, 'Private words')
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': False})
     tid = start(engine, [main_delivery(engine)], 'turn_before')
     with run_update_event_transaction(engine) as conn:
+        conn.exec_driver_sql("UPDATE session_turns SET terminal_evidence_json='{}' WHERE id=?", (tid,))
         assert accept(conn, tid)
-        topic_list_setting.update_settings(conn, {'enabled': True})
     if door == 'send_now':
         send(owner, sid, 'Private words')
     manager = SessionTurnManager(_Controller(), build_context=_context)
@@ -638,32 +617,20 @@ def test_topics_make_every_partner_speak_by_send_and_say_so_once(talk):  # noqa:
         return said
 
     with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': False})
-        assert not turn_speech.speaks(conn, PERSON)
-    assert begun('a', 'ta') == (False, False)
-    with engine.begin() as conn:
+        assert turn_speech.speaks(conn, PERSON)
         messages_service.append(conn, scope_id=None, session_id=PERSON, platform='avibe', author='agent', source='agent',
                                 message_type='result', text='An answer shown as the final message')
-        topic_list_setting.update_settings(conn, {'enabled': True})
     assert begun('b', 'tb') == (True, True)
     assert begun('c', 'tc') == (True, False)
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': False})
-    assert begun('d', 'td') == (False, False)
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
-    assert begun('e', 'te') == (True, True)
 
 
 def test_a_turn_from_before_topics_came_on_does_not_take_a_topics_words(talk):  # noqa: F811
-    """It ends with a message in the main chat, which is not where he asked."""
+    """An unmarked pre-upgrade Turn ends with a message in the main chat, which is not where he asked."""
     engine, owner, wakes = talk
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': False})
     tid = start(engine, [main_delivery(engine)])
     with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE session_turns SET terminal_evidence_json='{}' WHERE id=?", (tid,))
         assert accept(conn, tid) and not turn_speech.marked(conn, tid)
-        topic_list_setting.update_settings(conn, {'enabled': True})
     send(owner, create(owner, 'main'))
     assert wakes[-1]['priority'] == 'p3'
     send(owner, PERSON, 'In the main chat', 'two')

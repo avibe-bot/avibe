@@ -287,26 +287,16 @@ async def test_marked_private_failure_and_retry_belong_to_the_main_chat(talk, pa
     press = {'retry_for': notice['id']}
     assert reader('POST', url, payload=press).status_code == 403
     assert len(wakes) == 1
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': False})
-    assert owner('POST', url, payload=press).status_code == 409
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
     assert management_http('member')('POST', url, payload=press).status_code in (200, 202)
     assert reader('POST', url, payload=press).status_code == 403
     retry = wakes[-1]
     with engine.begin() as conn:
         assert store.failure_retry_binding(retry)['retry_owner_only'] is True
         assert admission_denial(conn, retry) is None
-        topic_list_setting.update_settings(conn, {'enabled': False})
-        assert admission_denial(conn, retry) == 'retry_not_available'
-        topic_list_setting.update_settings(conn, {'enabled': True})
     again = start(engine, [retry], tid='private_retry')
     with engine.begin() as conn:
         claimed = store.get_delivery(conn, retry['id'])
         assert not store.failure_retry_binding(claimed, unclaimed_only=True)
-        topic_list_setting.update_settings(conn, {'enabled': False})
-        assert admission_denial(conn, claimed) == 'retry_not_available'
         assert accept(conn, again)
         assert turn_speech.private_retry(conn, again)
 
@@ -345,7 +335,6 @@ def test_private_retry_wakes_but_never_retires_a_carried_letter(talk):
             metadata={'backend': 'vibey', 'event': 'backend_failure', 'turn_id': tid, 'failure_id': 'turn:' + tid})
     assert owner('POST', f'/api/sessions/{main}/messages', payload={'retry_for': notice['id']}).status_code in (200, 202)
     with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': False})
         carried = store.get_delivery(conn, 'letter~carry')
         binding = store.failure_retry_binding(carried)
         assert binding['carry_wake'] and binding['retry_owner_only']

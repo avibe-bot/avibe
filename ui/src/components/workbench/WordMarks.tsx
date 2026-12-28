@@ -6,14 +6,13 @@ import { useTranslation } from 'react-i18next';
 
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import { ThemeContext } from '../../context/ThemeContext';
-import { playDrawing } from '../../lib/drawings';
+import { playEmoji } from '../../lib/emojiMotion';
 import { canAnimate, prefersReducedMotion } from '../../lib/motion';
 import { keyOf } from '../../lib/reactions';
 import { cn } from '../../lib/utils';
 import { passageAt, placesIn, RING, SIZE, type Place } from '../../lib/wordPlaces';
 import { Drawing } from './EmojiDrawing';
 
-const POP = [{ transform: 'scale(0.3)', opacity: 0 }, { transform: 'scale(1.2)', opacity: 1, offset: 0.55 }, { transform: 'none', opacity: 1 }];
 const DRAWN = [{ transform: 'scaleX(0)' }, { transform: 'none' }];
 const EASE = 'cubic-bezier(0.2, 0.8, 0.2, 1)';
 
@@ -69,9 +68,8 @@ export function WordMarks({ message, canReact }: { message: WorkbenchMessage; ca
       if (!lands || still) continue;
       landing.current.delete(`${key} ${emoji}`);
       const drawing = mark.querySelector<HTMLElement>('[data-drawing]');
-      if (drawing) void playDrawing(drawing, emoji, mark);
+      if (drawing) playEmoji(drawing, emoji);
       if (!lands.words) continue;
-      mark.animate(POP, { duration: 300, easing: EASE, fill: 'backwards' });
       Array.from(el.querySelectorAll<HTMLElement>('[data-word-line]')).filter((line) => line.dataset.wordLine === key).forEach((line, row) => {
         line.firstElementChild?.animate(DRAWN, { duration: 200, delay: row * 120, easing: EASE, fill: 'backwards' });
       });

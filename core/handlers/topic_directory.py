@@ -12,6 +12,7 @@ from sqlalchemy import func, select
 
 from core.bots import bot_handle_for_session_id, bot_session_id, is_valid_handle
 from core.caller_context import caller_context_from_env
+from core.im_reply import Refused, parse_room
 from core.message_mirror import _publish_event
 from storage import message_quotes, messages_service, project_access_service as access, projects_service, rooms, topic_list, topic_list_setting
 from storage import workbench_sessions_service as sessions
@@ -92,7 +93,11 @@ def _place(conn, caller, address) -> tuple[str, str, str]:
         return name, bot_handle_for_session_id(person), name
     if is_valid_handle(name) and visible_bot_session_agent_id(conn, bot_session_id(name)):
         return bot_session_id(name), name, name
-    raise TopicRefused('no_topic', address=name)
+    try:
+        parse_room(name)
+    except Refused:
+        raise TopicRefused('no_topic', address=name) from None
+    raise TopicRefused('app_room', address=name)
 
 
 def _own(conn, caller, args) -> dict:
