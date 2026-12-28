@@ -203,9 +203,18 @@ def final_is_read(conn: Connection, session_id: str, sources: list[dict]) -> dic
 
     asked = {str(spec.get('task_execution_id')): spec.get('source_kind') == 'cli' and spec.get('no_reply') is not True for spec in sources}
     without = reads_the_final_message(conn, list(asked)) if asked else []
-    if not without or posted(conn, without) or not speaks(conn, session_id):
+    if not without or posted(conn, without) or not speaks_otherwise(conn, session_id):
         return {}
     return {run: FINAL_IS_ITS_ANSWER if asked[run] else FINAL_IS_SEEN for run in without}
+
+
+def shows_its_final_message(conn: Connection, session_id: str, turn_id: str) -> bool:
+    """Whether the user reads the final message of this unmarked Turn, in a Session that otherwise speaks with ``vibe send``. The
+    result of a Run can be posted somewhere else instead."""
+    from storage import message_deliveries as store
+
+    without = _without_address(conn, [row['id'] for row in store.deliveries_for_turn(conn, turn_id)], 'delivery_id')
+    return speaks_otherwise(conn, session_id) and not (without and posted(conn, without))
 
 
 def _said_in_a_topic(conn: Connection, delivery_ids: list[str]) -> bool:
@@ -234,12 +243,9 @@ def snapshot(conn: Connection, session_id: str, backend: str, *, delivery_ids: l
 
     ``topic``: the Turn opens with words that waited in one while topics were switched off. They are answered there.
     """
-    from storage import topic_list_setting
-
     if backend != 'vibey' and _runs_on(conn, session_id):
         return _as_before(conn, session_id)
-    if (not backend_speaks(conn, backend) or not (topic or topic_list_setting.enabled(conn)) or held_back(conn, session_id)
-            or not _has_a_chat(conn, session_id) or not _ready()
+    if (not _speaks(conn, session_id, backend, topic=topic)
             or not (all_reachable(conn, list(delivery_ids)) or _said_in_a_topic(conn, delivery_ids))):
         return '{}'
     facts = {'speaks_by_send': True}
@@ -248,6 +254,13 @@ def snapshot(conn: Connection, session_id: str, backend: str, *, delivery_ids: l
     if backend == 'vibey' and slip_enabled(conn):
         facts['slip'] = True
     return json.dumps(facts, separators=(',', ':'))
+
+
+def _speaks(conn: Connection, session_id: str, backend: str, *, topic: bool = False) -> bool:
+    from storage import topic_list_setting
+
+    return bool(backend_speaks(conn, backend) and (topic or topic_list_setting.enabled(conn)) and not held_back(conn, session_id)
+                and _has_a_chat(conn, session_id) and _ready())
 
 
 def begun_by_its_program(conn: Connection, turn_id: str) -> bool:
@@ -279,8 +292,16 @@ def _as_before(conn: Connection, session_id: str) -> str:
 
 def speaks(conn: Connection, session_id: str) -> bool:
     """What the next Turn will do. A live Turn keeps the policy it started with (``marked``)."""
-    backend = conn.scalar(select(agent_sessions.c.agent_backend).where(agent_sessions.c.id == session_id))
-    return snapshot(conn, session_id, backend or 'vibey') != '{}'
+    return snapshot(conn, session_id, _backend(conn, session_id)) != '{}'
+
+
+def speaks_otherwise(conn: Connection, session_id: str) -> bool:
+    """What this Session does as a rule: also while work of its program in the background holds the way of the Turn before."""
+    return _speaks(conn, session_id, _backend(conn, session_id))
+
+
+def _backend(conn: Connection, session_id: str) -> str:
+    return conn.scalar(select(agent_sessions.c.agent_backend).where(agent_sessions.c.id == session_id)) or 'vibey'
 
 
 def take_transition(conn: Connection, turn: dict) -> dict:

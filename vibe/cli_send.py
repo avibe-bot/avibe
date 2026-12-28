@@ -48,7 +48,7 @@ ROOM_REFUSALS = {
     "room_no_live_turn": "{handle} can speak only while a Turn of {handle} is running.",
     "room_no_live_turn_generic": "this partner can speak only while a Turn of it is running.",
     "room_background": "a command in the background cannot speak in {address}. Send it from the Turn itself.",
-    "room_final_is_read": "in this Turn the user reads your final message. Write it there.",
+    "room_final_is_read": "in this Turn the user sees your final message, in {handle}. Write it there.",
     "room_stopped": "this Turn was stopped.",
     "room_archived": "{ended}. An answer {who} asked for still belongs in it: send it again with --reopen, and the topic comes back to them with it, unread. Anything else can rest.",
     "room_archived_with_project": "{ended}, and its Project is archived.",
@@ -76,7 +76,7 @@ _CONTENT_REFUSAL_CODES = frozenset({
     "room_nothing_to_show",
 })
 _UNSENT_LIMIT = 20_000
-_UNSENT_CODES = frozenset({"room_background", "room_no_live_turn", "room_no_live_turn_generic"})
+_UNSENT_CODES = frozenset({"room_background", "room_no_live_turn", "room_no_live_turn_generic", "room_final_is_read"})
 ROOM_UNCERTAIN = (
     "Not certain: no clear answer came from the service. "
     "These words may already stand in {address}; if you send them again, they may stand there twice."
@@ -211,6 +211,8 @@ def _room_refusal_text(
         return ROOM_REFUSALS["room_no_live_turn_generic"]
     if code == "room_background":
         return ROOM_REFUSALS["room_background"].format(address=handle or addr)
+    if code == "room_final_is_read":
+        return ROOM_REFUSALS["room_final_is_read"].format(handle=handle or addr)
     if code == "room_stopped":
         return ROOM_REFUSALS["room_stopped"]
     if code == "room_archived":

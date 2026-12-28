@@ -91,9 +91,10 @@ T03_TOPICS_SECTION = (
 #: The one line for words a Session left in its final message although nobody was told (``core.closing_slip``).
 UNHEARD_LINE = "[Nobody reads the final message. To say this to the user: {command}]"
 
-#: In the line of an input without an address: a letter from outside of every Session, or what follows a Task that failed.
-FINAL_IS_ITS_ANSWER = "your final message is its answer and the user sees it"
-FINAL_IS_SEEN = "the user sees your final message"
+#: In the line of an input without an address: a letter from outside of every Session. "This Turn", because the line stays in
+#: the memory, and the next Turn is the other way.
+FINAL_IS_SEEN = "in this Turn the user sees your final message"
+FINAL_IS_ITS_ANSWER = f"{FINAL_IS_SEEN}; it is also the answer to this"
 
 #: Row 11 — ``[Harness: ...]`` label for a CLI-dispatched input that has no address to answer.
 T11_CLI_INPUT_HEADER = "message {number} from the CLI. It has no address, so it cannot be answered."

@@ -22,7 +22,6 @@ from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_vibey_agent import published  # noqa: F401
 from vibe import ui_server
 from vibe.authorization import AuthorizationContext
-from vibe.cli_send import ROOM_REFUSALS
 
 
 async def _tool(tid, call, execute, *, marked=True, watch=False, name='bash'):
@@ -219,7 +218,6 @@ async def test_unmarked_self_send_keeps_normal_admission_and_no_call_leaks(talk,
         topic_list_setting.update_settings(conn, {'enabled': True})
     refused = send_room(None, _request('main'))
     assert refused == {'ok': False, 'code': 'room_final_is_read', 'handle': 'main'}
-    assert ROOM_REFUSALS[refused['code']] == 'in this Turn the user reads your final message. Write it there.'
     # What it plainly means as a letter to itself stays one.
     assert send_room(None, _request('main', queue=True)) is send_room(None, _request('main', later=True)) is None
     seen = []

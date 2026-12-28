@@ -717,9 +717,10 @@ async def test_only_where_everybody_who_waits_can_be_reached(chat, asked, reache
 
 
 @pytest.mark.parametrize('asked,told', [
-    (dict(source_kind='cli'), 'your final message is its answer and the user sees it'), (dict(source_kind='cli', no_reply=True), 'the user sees your final message'),
+    (dict(source_kind='cli'), 'in this Turn the user sees your final message; it is also the answer to this'),
+    (dict(source_kind='cli', no_reply=True), 'in this Turn the user sees your final message'),
     (dict(source_kind='cli', post_to='channel'), None), (dict(source_kind='cli', deliver_key='slack::channel::C1'), None),  # Read somewhere else.
-    (dict(source_kind='hook'), 'the user sees your final message'), (dict(source_kind='hook', post_to='channel'), None),  # A Task failed; nobody asked.
+    (dict(source_kind=None), 'in this Turn the user sees your final message'), (dict(source_kind=None, post_to='channel'), None),  # Nobody knows who asked.
     (dict(source_kind='agent', source_actor='sesk8m4q2p7x'), None), (dict(source_kind='scheduler'), None),
 ])
 @pytest.mark.parametrize('every', [True, False])

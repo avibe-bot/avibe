@@ -575,6 +575,32 @@ def test_while_something_runs_in_the_background_the_way_stays_as_it_was(chat, be
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('background', [False, True])
+async def test_it_is_told_that_its_final_message_is_read_also_while_something_runs_in_the_background(chat, background):
+    """The way of the next Turn hangs on that work. What the user sees of this one does not."""
+    from storage.models import runtime_records
+    from storage.session_activities import ACTIVITY_RECORD_TYPE
+
+    now = '2026-12-28T00:00:00Z'
+    with chat.engine.begin() as conn:
+        turn_speech.set_backend(conn, chat.backend, False)
+    tid = begin(chat, 'Start the server', 'turn_shown')
+    with chat.engine.begin() as conn:
+        assert not turn_speech.marked(conn, tid)
+        turn_speech.set_backend(conn, chat.backend, True)
+        conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, session_id, source_kind, created_at, updated_at, metadata_json) "
+                             "VALUES ('run_script', 'agent_run', 'queued', ?, 'cli', ?, ?, '{}')", (chat.sid, now, now))
+        if background:
+            conn.execute(runtime_records.insert().values(id='activity', record_key='activity', record_type=ACTIVITY_RECORD_TYPE, session_anchor=chat.sid,
+                                                         workdir='/tmp', created_at=now, updated_at=now, payload_json='{"phase":"active","activity":{}}'))
+    refused = dict(ok=False, code='room_final_is_read', handle=chat.sid)
+    bare = {key: value for key, value in asks(chat.sid).arguments.items() if key not in ('speech_call', 'operation_key')}  # A shell without the way.
+    assert await submit(asks(chat.sid)) == await submit(new_request('message.send', bare)) == refused
+    with chat.engine.connect() as conn:
+        assert turn_speech.final_is_read(conn, chat.sid, [dict(task_execution_id='run_script', source_kind='cli')])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('speaks', [True, False])
 async def test_a_command_waits_for_the_turn_it_was_given_in_and_for_no_other(chat, monkeypatch, speaks):
     """While it waits for the record of the start, that Turn is stopped and he writes something else."""
