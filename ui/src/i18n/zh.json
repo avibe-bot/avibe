@@ -10956,7 +10956,8 @@
       "files_one": "{{count}} 个附件",
       "files_other": "{{count}} 个附件",
       "more": "加载更多",
-      "notJunkAll": "这个地址的都不是垃圾"
+      "notJunkAll": "这个地址的都不是垃圾",
+      "searchEmpty": "没有匹配的信。"
     },
     "mailFriends": {
       "addButton": "添加",

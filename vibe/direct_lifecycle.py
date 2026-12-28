@@ -81,7 +81,7 @@ class PermissionRequest:
     binding_epoch: object
 
 
-def _report_fields(state: str, reason: str, certificate_error: str | None) -> dict[str, str]:
+def _report_fields(state: str, reason: str, certificate: CertificateResult | None) -> dict[str, str]:
     """Wire vocabulary only. Never pass through a backend error or local diagnostic."""
     if state == "running":
         return {"direct_state": "running"}
@@ -99,11 +99,13 @@ def _report_fields(state: str, reason: str, certificate_error: str | None) -> di
         # Do not claim a spawn/hash/download cause without producer evidence.
         return {"direct_state": "install_failed", "direct_reason": "other"}
     if state == "waiting-certificate":
-        if not certificate_error or certificate_error in {"certificate_budget_queued", "certificate_order_in_progress"}:
+        if not certificate or not certificate.last_error_code or certificate.last_error_code in {
+            "certificate_budget_queued", "certificate_order_in_progress",
+        }:
             return {"direct_state": "certificate_pending"}
         code = {"acme_rate_limited": "rate_limited", "backend_unavailable": "provider",
-                "dns_challenge_visibility_timeout": "timeout"}.get(certificate_error, "other")
-        return {"direct_state": "certificate_failed", "direct_reason": code}
+                "dns_challenge_visibility_timeout": "timeout"}.get(certificate.last_error_code, "other")
+        return {"direct_state": "certificate_failed", "direct_reason": code, **certificate.failure_fields()}
     # No evidence for one of the wire states yet. Absence is not a failure.
     return {}
 
@@ -1089,7 +1091,7 @@ class DirectAccessLifecycle:
             if state not in {"starting", "stopping"} and (self._supervisor is None or self._resource_generation == self._generation):
                 self._settled_generation = self._generation
             self._reported_generation = self._generation
-            self._reported_fields = _report_fields(state, reason, getattr(self._certificate_result, "last_error_code", None))
+            self._reported_fields = _report_fields(state, reason, self._certificate_result)
             if self._permission_allowed is False and self._permission_reason in {"permission_denied", "permission_expired"}:
                 self._reported_fields = _report_fields("waiting-permission", self._permission_reason, None)
             elif reason == "transport_install_failed":

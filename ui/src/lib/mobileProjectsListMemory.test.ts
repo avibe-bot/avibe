@@ -16,6 +16,7 @@ import {
   rememberMobileProjectsListScroll,
   revealMoreVisibleCount,
   visibleSessionCountFor,
+  appShellIntersectionRoot,
   appShellScrollElement,
   readAppShellScrollTop,
   writeAppShellScrollTop,
@@ -136,5 +137,10 @@ describe('mobile projects list memory', () => {
     expect(isWorkbenchTabPath('/topics/root', true)).toBe(true);
     expect(isWorkbenchTabPath('/topics/new', true)).toBe(false);
     expect(isWorkbenchTabPath('/inbox', true)).toBe(false);
+  });
+
+  it('returns null from appShellIntersectionRoot when no scrolling Element exists', () => {
+    expect(appShellIntersectionRoot(null)).toBeNull();
+    expect(appShellIntersectionRoot({ getElementById: () => ({ scrollTop: 0 }) })).toBeNull();
   });
 });

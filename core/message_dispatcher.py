@@ -33,6 +33,7 @@ from modules.im.formatters.base_formatter import to_status_label
 from core.delivery_evidence import STAGE_PERSIST, STAGE_SEND, STAGE_STREAM, DeliveryEvidence
 from core.delivery_target import routed_delivery_context
 from core.citations import CitationBundle, materialize_citations
+from core.closing_slip import LAST_WORDS
 from core.mention_resolution import render_im_mentions
 from core import failure_notices
 from core.backend_failure import dispatcher_owns_failure, harness_failure_origin_run_id
@@ -1485,13 +1486,14 @@ class ConsolidatedMessageDispatcher:
                 logger.debug("Failed to delete status bubble %s; collapsing instead: %s", bubble_id, err)
         await self._collapse_status_bubble(context, im_client, reason=reason)
 
-    def _who_waits_for_the_end(self, context: MessageContext) -> tuple[bool, bool]:
+    def _who_waits_for_the_end(self, context: MessageContext, runs: list[str] | None = None) -> tuple[bool, bool]:
         """Whether a Run of this Turn was told to post its result, and whether a script reads it. Asked of the Runs it has taken
         in: a context can be older than its Turn and still name those of another, and one Turn can hold several."""
         from storage import turn_speech
         from storage.db import get_cached_sqlite_engine
 
-        runs = self._durable_accepted_agent_run_ids(context)
+        if runs is None:
+            runs = self._durable_accepted_agent_run_ids(context)
         if not runs:
             return False, False
         with get_cached_sqlite_engine().connect() as conn:
@@ -3228,7 +3230,7 @@ class ConsolidatedMessageDispatcher:
 
         marked = (context.platform_specific or {}).get('speaks_by_send') is True
         speech_end = marked and mutates_turn_lifecycle
-        another_program = posted = a_script_reads_it = False
+        another_program = posted = a_script_reads_it = last_words = False
         if marked and not is_error and canonical_type in {'result', 'output'}:
             from core.caller_context import caller_context_from_platform_payload
 
@@ -3238,9 +3240,11 @@ class ConsolidatedMessageDispatcher:
             join = getattr(getattr(self.controller, 'session_turns', None), '_join_pending_native_start', None)
             if callable(join):  # Its Runs are on record with its start, and a quick program can be done before that is written.
                 await join(str((context.platform_specific or {}).get('turn_token') or ''))
-            posted, a_script_reads_it = await asyncio.to_thread(self._who_waits_for_the_end, context)
+            of_its_own = output_semantics.metadata.get(LAST_WORDS)  # Words about something in the background, given before this end.
+            posted, a_script_reads_it = await asyncio.to_thread(self._who_waits_for_the_end, context, of_its_own)
+            last_words = not a_script_reads_it and (of_its_own is not None or bool(strip_silent_blocks(text or "").strip()))
         if posted:  # What a Run was told to post somewhere is its final message, whatever its Session does.
-            marked = speech_end = False
+            marked = speech_end = last_words = False
         # No reply of the program is a word of its Session then: not its last one, none it gave before more came in, and
         # none about something it had in the background (``detached``).
         unheard = speech_end or (marked and canonical_type in {'result', 'output'} and not is_error
@@ -3416,6 +3420,7 @@ class ConsolidatedMessageDispatcher:
                         ),
                         "terminal_error": terminal_error,
                         "settles_run": output_semantics.settles_run,
+                        **({LAST_WORDS: True} if last_words else {}),
                         **quota_evidence,
                         "output_provenance": output_semantics.provenance(context),
                     },

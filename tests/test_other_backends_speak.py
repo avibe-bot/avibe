@@ -1,5 +1,6 @@
 """Claude Code, Codex, OpenCode and Antigravity on the road of Vibey: who speaks is decided by facts, and where a program
 has no step of ours, a word belongs to the Turn its Session has running."""
+import json
 import re
 import time
 from types import SimpleNamespace
@@ -12,6 +13,8 @@ from core.handlers.cli_requests import handle_control_request
 from core.speech import spoken
 from core.speech_route import TURN, send_room
 from storage import message_deliveries as store, projects_service, turn_speech
+from storage.background import run_update_event_transaction
+from storage.pagination import PageRequest
 from tests.test_partner_topic_talk import accept, end, send, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_vibey_agent import published  # noqa: F401
@@ -100,6 +103,7 @@ def test_its_shell_and_its_prompt_say_so_only_in_such_a_turn(chat):
         spec = {'agent_session_id': chat.sid, 'vibe_agent_backend': chat.backend, **({'speaks_by_send': True} if speaks else {})}
         assert caller_env_for_platform_payload(spec).get(AVIBE_SPEECH_CALL_ENV) == (TURN if speaks else None)
         prompt = build_system_prompt_injection(backend=chat.backend, context=SimpleNamespace(platform='avibe', platform_specific=spec), names_topics=True)
+        assert ('text you output is displayed to the user. In Avibe it is not' in prompt) is (speaks and chat.backend == 'claude')
         assert ('You speak only with `vibe send`' in prompt) is speaks and ('## Silent replies' in prompt) is not speaks
         assert prompt.count(chat.sid) == build_system_prompt_injection(
             backend=chat.backend, context=SimpleNamespace(platform='avibe', platform_specific={**spec, 'speaks_by_send': False})).count(chat.sid)
@@ -131,7 +135,8 @@ async def test_its_final_message_and_what_stands_beside_its_work_are_steps_howev
     from core.message_output import terminal_turn_output
     from tests.test_vibey_agent import _context, _Harness
 
-    h = _Harness(chat.engine, tmp_path, 'avibe', [], session_id=chat.sid)
+    h, ends = _Harness(chat.engine, tmp_path, 'avibe', [], session_id=chat.sid), []
+    h.controller.session_turns.on_terminal_result = lambda _context, *, terminal_evidence, **_: ends.append(terminal_evidence)
     for tid, speaks in (('turn_one', True), ('turn_two', False)):
         begin(chat, tid, tid)
         context = _context('avibe', chat.sid, turn_id=tid, delivery_id=chat.wakes[-1]['id'])
@@ -142,6 +147,7 @@ async def test_its_final_message_and_what_stands_beside_its_work_are_steps_howev
         beside, final = (f'{what} {tid}. ' + 'It goes on and on. ' * 40 for what in ('Beside', 'Done with'))
         await h.controller.emit_agent_message(context, 'assistant', beside)
         await h.controller.emit_agent_message(context, 'result', final, output=terminal_turn_output())
+        assert ends[-1].get('last_words') is (True if speaks else None)
         kept = [(kind, row['content_text'].strip()) for kind in ('assistant', 'interim', 'result', 'notify') for row in h.rows(kind) if tid in (row['content_text'] or '')]
         shown = [('interim', beside.strip()), ('result', final.strip())]
         assert kept == [('assistant', beside.strip()), *([('assistant', final.strip())] if speaks else shown)]
@@ -197,6 +203,212 @@ def test_a_letter_of_its_turn_counts_as_said_in_it(chat):
             assert spoken(conn, tid) == []
     finally:
         speech_call.reset(token)
+
+
+def ends_with_words(chat, tid, outcome='completed', **about):
+    """Its program ends the Turn with a last message. What waits for the Session after that, first one first."""
+    from core.closing_slip import LAST_WORDS
+
+    with run_update_event_transaction(chat.engine) as conn:
+        assert store.terminalize_turn(conn, tid, outcome=outcome, settled_by='done', evidence_kind='result', evidence={
+            'result_text': '', LAST_WORDS: True, 'output_provenance': {'turn_id': tid, **about}})['changed']
+        return [store.get_delivery(conn, row['id']) for row in store.list_queued(conn, chat.sid)]
+
+
+def test_an_answer_that_was_only_written_comes_back_once(chat, monkeypatch):
+    from tests.test_quotes_both_ways import _read
+
+    tid = begin(chat)
+    send(chat.owner, chat.sid, 'And then?', key='later')
+    with chat.engine.begin() as conn:
+        waits = chat.wakes[-1]['id']
+        # Long before this Turn began, and he has pressed for it.
+        store.cas_delivery(conn, waits, expected_version=store.get_delivery(conn, waits)['version'], expected_states=('reserved',),
+                           values={'state': 'queued', 'priority': 'p1', 'submitted_at': '2026-01-01T00:00:00Z'})
+    before = said(chat)
+    number = next(row['number'] for row in chat.owner('GET', f'/api/sessions/{chat.sid}/messages').get_json()['messages'] if row['text'] == 'What is left?')
+    line, his = ends_with_words(chat, tid)
+    assert his['id'] == waits  # The line is about the Turn before, so it comes first.
+    with chat.engine.connect() as conn:
+        assert store.claimable_fifo_head(conn, chat.sid)['id'] == line['id'] and store.count_queued(conn, chat.sid) == 1
+        assert [row['id'] for row in store.list_queued_page(conn, chat.sid, page_request=PageRequest(page=1, limit=9)).items] == [waits]
+    monkeypatch.setattr('tests.test_quotes_both_ways.QUIET', SimpleNamespace(include_time_info=True, include_user_info=True))
+    above, words = _read(chat.engine, [line], 'turn_back')
+    assert words == f'[Nobody reads the final message. To say this to the user: vibe send {chat.sid}/{number}]'
+    assert re.fullmatch(r'\[Now: [^,]+\]', above)  # From nobody: it is the system's.
+    page = chat.owner('GET', f'/api/sessions/{chat.sid}/messages').get_json()
+    assert said(chat) == before and 'Nobody reads' not in str(page)
+    with chat.engine.begin() as conn:
+        assert line['id'] not in [row['id'] for row in store.list_queued(conn, chat.sid, include_steering=True)]
+        store.claim_start_batch(conn, turn_id='turn_back', session_id=chat.sid, backend=chat.backend, deliveries=[line], dispatch_text=line['dispatch_text'])
+        assert accept(conn, 'turn_back') and turn_speech.marked(conn, 'turn_back')
+    assert said(chat) == before
+    assert [row['id'] for row in ends_with_words(chat, 'turn_back')] == [waits]  # Once: it may have had nothing to say.
+
+
+@pytest.mark.parametrize('ends', ['it cannot be started', 'he stops it'])
+def test_a_line_that_was_never_read_does_not_hold_up_what_he_says_next(chat, ends):
+    """Nobody sees it in the queue, so nobody could try again or take it away."""
+    from core.session_turns import SessionTurnManager
+
+    line, = ends_with_words(chat, begin(chat))
+    send(chat.owner, chat.sid, 'And then?', key='later')
+    his = chat.wakes[-1]['id']
+    with chat.engine.begin() as conn:
+        store.cas_delivery(conn, his, expected_version=store.get_delivery(conn, his)['version'], expected_states=('reserved',),
+                           values={'state': 'queued', 'priority': 'p1'})  # He has pressed for it.
+    manager = SessionTurnManager()
+    manager._engine = chat.engine
+    starts = 3 if ends == 'it cannot be started' else 1
+    for n in range(starts):
+        with chat.engine.begin() as conn:
+            row = store.claimable_fifo_head(conn, chat.sid)  # Tried again before his words, or it would speak of the wrong last message.
+            assert row['id'] == line['id'], n
+            store.claim_start_batch(conn, turn_id=f'turn_try{n}', session_id=chat.sid, backend=chat.backend, deliveries=[row], dispatch_text=row['dispatch_text'])
+        why = dict(settled_by='no_terminal_result', evidence_kind='definitive_prewrite_failure', evidence={'reason': 'no_terminal_result'}
+                   ) if starts == 3 else dict(settled_by='stopped', evidence_kind='stop', evidence={'origin': 'person_stop'})
+        assert manager._terminalize_durable_turn(f'turn_try{n}', 'not_written', **why)['changed']
+    with chat.engine.connect() as conn:
+        assert store.get_delivery(conn, line['id'])['state'] == 'retired'
+        assert store.claimable_fifo_head(conn, chat.sid)['id'] == his or store.get_delivery(conn, his)['state'] != 'queued'
+
+
+def test_a_line_whose_program_went_away_before_it_began_comes_first_again(chat):
+    from core.session_turns import SessionTurnManager
+
+    line, = ends_with_words(chat, begin(chat))
+    send(chat.owner, chat.sid, 'And then?', key='later')
+    his = chat.wakes[-1]['id']
+    with chat.engine.begin() as conn:
+        store.cas_delivery(conn, his, expected_version=store.get_delivery(conn, his)['version'], expected_states=('reserved',), values={'state': 'queued', 'priority': 'p1'})
+        store.claim_start_batch(conn, turn_id='turn_gone', session_id=chat.sid, backend=chat.backend, deliveries=[line], dispatch_text=line['dispatch_text'])
+    manager = SessionTurnManager()
+    manager._engine = chat.engine
+    assert manager._compensate_retired_start_claim('turn_gone')
+    with chat.engine.connect() as conn:
+        assert store.claimable_fifo_head(conn, chat.sid)['id'] == line['id']
+
+
+def test_the_line_has_the_authority_and_the_place_of_who_asked(chat):
+    """The answer to it goes where he asked: into a room of a chat app, or on the page."""
+    asker = {'instance_role': 'member', 'user_key': 'u7'}
+    tid = begin(chat)
+    with chat.engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE messages SET platform='telegram', metadata_json=json_set(metadata_json,'$.resource_user_context',json(?)) WHERE session_id=? AND author='user'",
+                             (json.dumps(asker), chat.sid))
+    line, = ends_with_words(chat, tid)
+    heard = store.delivery_payload(line)
+    assert heard['metadata']['resource_user_context'] == asker and heard['platform'] == 'telegram'
+
+
+def test_somebody_called_like_a_line_of_the_system_stays_somebody(chat, monkeypatch):
+    from tests.test_quotes_both_ways import _read
+
+    monkeypatch.setattr('tests.test_quotes_both_ways.QUIET', SimpleNamespace(include_time_info=False, include_user_info=True))
+    tid = begin(chat)
+    with chat.engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE messages SET author_id='u7', author_name='closing_net' WHERE session_id=? AND author='user'", (chat.sid,))
+    assert 'from' in _read(chat.engine, [chat.wakes[-1]], tid)[0]
+
+
+def test_the_line_names_the_last_of_his_questions(chat):
+    tid = begin(chat, 'The first question')
+    send(chat.owner, chat.sid, 'The second one', key='joins')
+    with chat.engine.begin() as conn:
+        row = store.get_delivery(conn, chat.wakes[-1]['id'])
+        opened = store.open_steer_attempt(conn, row['id'], expected_version=row['version'], turn_id=tid, attempt_id='joins',
+                                          expected_native_turn_id=store.get_turn(conn, tid)['native_turn_id'])
+        assert store.mark_attempt_receipt(conn, row['id'], expected_version=opened['version'], outcome='accepted', receipt={})
+        assert store.materialize_steer_acceptance(conn, leader_delivery_id=row['id'], expected_attempt_id='joins', turn_id=tid, evidence={})
+    numbers = {row['text']: row['number'] for row in chat.owner('GET', f'/api/sessions/{chat.sid}/messages').get_json()['messages']}
+    line, = ends_with_words(chat, tid)
+    assert line['dispatch_text'].endswith(f"vibe send {chat.sid}/{numbers['The second one']}]"), (line['dispatch_text'], numbers)
+
+
+@pytest.mark.parametrize('why', ['a word was sent', 'it failed', 'nobody asked', 'it has an answer on a page', 'he put the chat away'])
+@pytest.mark.asyncio
+async def test_words_that_are_not_lost_do_not_come_back(chat, published, monkeypatch, why):  # noqa: F811
+    if why == 'nobody asked':  # A Watch that found nothing may end in silence.
+        with chat.engine.begin() as conn:
+            row = store.insert_delivery(conn, delivery_id='dlv_watch', session_id=chat.sid, priority='p3', state='queued', dispatch_text='Look again', snapshot=store.message_snapshot(
+                scope_id=None, session_id=chat.sid, platform='avibe', author='harness', source='harness', message_type='harness', text='Look again'))
+            store.claim_start_batch(conn, turn_id='turn_other', session_id=chat.sid, backend=chat.backend, deliveries=[row], dispatch_text='Look again')
+            assert accept(conn, 'turn_other')
+    else:
+        begin(chat)
+    if why == 'a word was sent':
+        assert (await submit(asks(chat.sid)))['ok']
+    if why == 'he put the chat away':
+        with chat.engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE agent_sessions SET status='archived' WHERE id=?", (chat.sid,))
+    if why == 'it has an answer on a page':
+        monkeypatch.setattr('core.closing_slip.reached_nobody', lambda *_, **__: False)
+    assert ends_with_words(chat, 'turn_other', 'failed' if why == 'it failed' else 'completed') == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('about, text, asked', [([], '', True), (['run_letter'], '', True), (['run_script'], '', False), (None, '', False),
+                                               (None, 'All green.', True), (None, '<silent>nothing to say</silent>', False)])
+async def test_words_given_before_an_empty_end_are_words_too(chat, tmp_path, about, text, asked):
+    """Claude goes on by itself about something in the background: its words go first, and its Turn ends without any."""
+    from core.closing_slip import LAST_WORDS
+    from core.message_output import MessageOutput
+    from tests.test_vibey_agent import _context, _Harness
+
+    now = '2026-12-28T00:00:00Z'
+    with chat.engine.begin() as conn:
+        for run, kind, actor in (('run_letter', 'agent', 'ses_main'), ('run_script', 'cli', None)):
+            conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, session_id, source_kind, source_actor, created_at, updated_at, metadata_json) "
+                                 "VALUES (?, 'agent_run', 'running', ?, ?, ?, ?, ?, '{}')", (run, chat.sid, kind, actor, now, now))
+    tid = begin(chat)
+    h = _Harness(chat.engine, tmp_path, 'avibe', [], session_id=chat.sid)
+    context = _context('avibe', chat.sid, turn_id=tid, delivery_id=chat.wakes[-1]['id'])
+    context.platform_specific.update(agent_session_target={'id': chat.sid, 'agent_backend': chat.backend}, vibe_agent_backend=chat.backend, speaks_by_send=True)
+    await h.controller.emit_agent_message(context, 'result', text, output=MessageOutput(
+        completes_turn=True, completes_run=False, metadata={} if about is None else {LAST_WORDS: about}))
+    assert h.controller.terminal_evidence[-1].get('last_words') is (True if asked else None)
+
+
+def by_itself(chat, tid, author='harness'):
+    """A Turn nobody asked for: its program goes on with something it had in the background, or he put an emoji somewhere."""
+    with chat.engine.begin() as conn:
+        row = store.insert_delivery(conn, delivery_id='dlv_' + tid, session_id=chat.sid, priority='p3', state='queued', dispatch_text='', snapshot=store.message_snapshot(
+            scope_id=None, session_id=chat.sid, platform='avibe', author=author, source='agent_initiated' if author == 'harness' else 'user',
+            message_type='agent_initiated', text='It goes on', metadata={'reaction': True} if author == 'user' else {}))
+        store.claim_start_batch(conn, turn_id=tid, session_id=chat.sid, backend=chat.backend, deliveries=[row], dispatch_text='')
+        assert accept(conn, tid)
+    return tid
+
+
+def test_what_its_program_found_by_itself_is_his_where_he_had_asked_for_it(chat):
+    """Over as many Turns as it goes on by itself, and with the place and the authority of his question."""
+    first = begin(chat, 'Tell me when the tests are through', 'turn_first')
+    with chat.engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE messages SET platform='telegram', metadata_json=json_set(metadata_json,'$.resource_user_context',json(?)) WHERE session_id=? AND author='user'",
+                             (json.dumps({'user_key': 'u7'}), chat.sid))
+    assert end(chat.engine, first)
+    with run_update_event_transaction(chat.engine) as conn:  # It looks, and has nothing to say yet.
+        store.terminalize_turn(conn, by_itself(chat, 'turn_looks'), outcome='completed', settled_by='done', evidence_kind='result',
+                               evidence={'result_text': '', 'output_provenance': {'turn_id': 'turn_looks', 'origin_turn': first}})
+        assert not store.list_queued(conn, chat.sid)
+    line, = ends_with_words(chat, by_itself(chat, 'turn_own'), origin_turn='turn_looks')
+    heard = store.delivery_payload(line)
+    assert re.fullmatch(rf'\[Nobody reads the final message\. To say this to the user: vibe send {chat.sid}(/\d+)?\]', line['dispatch_text'])
+    assert heard['metadata']['resource_user_context'] == {'user_key': 'u7'} and heard['platform'] == 'telegram'
+
+
+@pytest.mark.parametrize('about', ['a watch', 'nobody knows what', 'an emoji'])
+def test_what_nobody_asked_for_does_not_come_back(chat, about):
+    asked = {}
+    if about == 'a watch':
+        with chat.engine.begin() as conn:
+            row = store.insert_delivery(conn, delivery_id='dlv_watch', session_id=chat.sid, priority='p3', state='queued', dispatch_text='Look again', snapshot=store.message_snapshot(
+                scope_id=None, session_id=chat.sid, platform='avibe', author='harness', source='harness', message_type='harness', text='Look again'))
+            store.claim_start_batch(conn, turn_id='turn_watch', session_id=chat.sid, backend=chat.backend, deliveries=[row], dispatch_text='Look again')
+            assert accept(conn, 'turn_watch')
+        assert end(chat.engine, 'turn_watch')
+        asked = {'origin_turn': 'turn_watch'}
+    assert ends_with_words(chat, by_itself(chat, 'turn_own', 'user' if about == 'an emoji' else 'harness'), **asked) == []
 
 
 def test_the_way_of_the_turn_before_is_one_step(chat):
@@ -461,6 +673,7 @@ async def test_a_script_reads_the_final_message_also_while_something_runs_in_the
     sources = None if posts else CitationBundle(citations=(), markers=(), sources=())
     await h.controller.emit_agent_message(context, 'result', 'It is up.' if posts else 'It is up [1].', output=terminal_turn_output(), citations=sources)
     assert [row for row in said(chat)[len(before):] if row[0] == 'agent'] == ([('agent', 'It is up.')] if posts else [])
+    assert not h.controller.terminal_evidence[-1].get('last_words')  # Somebody has them.
     runs = SQLiteBackgroundTaskStore()
     try:
         run = runs.get_run('run_script')

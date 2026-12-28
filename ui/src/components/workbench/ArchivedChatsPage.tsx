@@ -10,6 +10,7 @@ import { useApi, type ArchivedChatRow } from '@/context/ApiContext';
 import { useBots } from '@/context/BotsContext';
 import { ToastContext } from '@/context/ToastContext';
 import {
+  appShellIntersectionRoot,
   appShellScrollElement,
   holdArchivedForChatReturn,
   markArchivedRestored,
@@ -333,7 +334,7 @@ export function ArchivedChatsPage() {
           loadMore('auto');
         }
       },
-      { root: appShellScrollElement() as Element | null, rootMargin: '200px 0px' },
+      { root: appShellIntersectionRoot(), rootMargin: '200px 0px' },
     );
     observer.observe(sentinel);
     return () => observer.disconnect();

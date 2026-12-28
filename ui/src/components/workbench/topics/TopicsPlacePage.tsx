@@ -5,6 +5,7 @@ import { ChevronDown, ChevronLeft, RotateCw } from 'lucide-react';
 
 import { FlipList } from '@/components/ui/flip-list';
 import {
+  appShellIntersectionRoot,
   appShellScrollElement,
   holdTopicsPlaceForChatReturn,
   markTopicsPlaceRestored,
@@ -169,7 +170,7 @@ function TopicsPlaceContent({
           triggerLoadMore('auto');
         }
       },
-      { root: appShellScrollElement() as Element | null, rootMargin: '200px 0px' },
+      { root: appShellIntersectionRoot(), rootMargin: '200px 0px' },
     );
     observer.observe(sentinel);
     return () => observer.disconnect();

@@ -209,3 +209,241 @@ def test_is_command_flag_without_exposing_command_text(waits):
     assert "command" not in rows["cmd-task"]
     assert secret_cmd not in str(rows["cmd-task"])
 
+
+def test_retired_history_uses_indexed_waits_queries_and_preserves_counts_and_order(waits):
+    import json
+    from sqlalchemy import func
+    from storage import background as bg, waits as waits_mod
+
+    store, client, sid = waits
+    now = datetime.now(timezone.utc).isoformat()
+    base = dict(
+        id=None, definition_type=None, name=None, session_id=sid, mode=None,
+        schedule_type=None, cron=None, run_at=None, timezone=None,
+        shell_command=None, message=None, enabled=0, deleted_at=None,
+        retired_at=None, retirement_reason=None, last_started_at=None,
+        last_finished_at=None, created_at="2026-01-01T00:00:00Z",
+        updated_at="2026-01-01T00:00:00Z", metadata_json="{}",
+    )
+    bulk = []
+    # Seed 400 retired watches + 300 retired one-shot tasks + 10 soft-deleted definitions.
+    for i in range(400):
+        bulk.append({
+            **base,
+            "id": f"retired-watch-{i:04d}",
+            "definition_type": "watch",
+            "name": f"Retired watch {i}",
+            "mode": "once",
+            "enabled": 0,
+            "retired_at": f"2026-01-02T00:{i // 60:02d}:{i % 60:02d}Z",
+            "last_finished_at": f"2026-01-02T00:{i // 60:02d}:{i % 60:02d}Z",
+        })
+    for i in range(300):
+        bulk.append({
+            **base,
+            "id": f"retired-task-{i:04d}",
+            "definition_type": "scheduled",
+            "name": f"Retired task {i}",
+            "schedule_type": "at",
+            "run_at": "2026-01-01T12:00:00Z",
+            "timezone": "UTC",
+            "enabled": 0,
+            "retired_at": f"2026-01-01T12:{i // 60:02d}:{i % 60:02d}Z",
+            "retirement_reason": "schedule_consumed",
+        })
+    for i in range(10):
+        bulk.append({
+            **base,
+            "id": f"deleted-def-{i:02d}",
+            "definition_type": "watch" if i % 2 == 0 else "scheduled",
+            "name": f"Deleted {i}",
+            "enabled": 1,
+            "deleted_at": "2026-01-03T00:00:00Z",
+        })
+    # Edge cases across all four buckets:
+    # 1. Re-enabled retired one-shot task (enabled=1, retired_at!=None -> still finished).
+    bulk.append({
+        **base,
+        "id": "reenabled-retired-at",
+        "definition_type": "scheduled",
+        "name": "Reenabled retired one-shot",
+        "schedule_type": "at",
+        "run_at": "2026-01-01T10:00:00Z",
+        "timezone": "UTC",
+        "enabled": 1,
+        "retired_at": "2026-01-04T00:00:00Z",
+        "retirement_reason": "schedule_consumed",
+    })
+    # 2. Legacy completed once watch (enabled=0, retired_at=None, last_finished_at!=None -> finished).
+    bulk.append({
+        **base,
+        "id": "legacy-once-watch",
+        "definition_type": "watch",
+        "name": "Legacy once watch",
+        "mode": "once",
+        "enabled": 0,
+        "retired_at": None,
+        "last_finished_at": "2026-01-05T00:00:00Z",
+    })
+    # 3. Paused manual cron + self-paused tripped watch + disabled task with an in-flight run.
+    bulk.extend([
+        {
+            **base,
+            "id": "paused-manual",
+            "definition_type": "scheduled",
+            "name": "Manual paused cron",
+            "schedule_type": "cron",
+            "cron": "0 8 * * *",
+            "timezone": "UTC",
+            "enabled": 0,
+            "updated_at": "2026-01-06T00:00:00Z",
+        },
+        {
+            **base,
+            "id": "paused-tripped",
+            "definition_type": "watch",
+            "name": "Tripped watch",
+            "mode": "forever",
+            "enabled": 0,
+            "updated_at": "2026-01-07T00:00:00Z",
+            "metadata_json": json.dumps({"watch_circuit_breaker": {"status": "tripped"}}),
+        },
+        {
+            **base,
+            "id": "disabled-but-flying",
+            "definition_type": "scheduled",
+            "name": "Disabled in-flight task",
+            "schedule_type": "cron",
+            "cron": "0 9 * * *",
+            "timezone": "UTC",
+            "enabled": 0,
+            "updated_at": "2026-01-08T00:00:00Z",
+        },
+        # 4. Active waiting definitions with explicit tie-break order.
+        {
+            **base,
+            "id": "at-earlier",
+            "definition_type": "scheduled",
+            "name": "Earlier at",
+            "schedule_type": "at",
+            "run_at": "2098-05-01T00:00:00Z",
+            "timezone": "UTC",
+            "enabled": 1,
+        },
+        {
+            **base,
+            "id": "at-later-a",
+            "definition_type": "scheduled",
+            "name": "Later at A",
+            "schedule_type": "at",
+            "run_at": "2098-05-02T00:00:00Z",
+            "timezone": "UTC",
+            "enabled": 1,
+        },
+        {
+            **base,
+            "id": "at-later-b",
+            "definition_type": "scheduled",
+            "name": "Later at B",
+            "schedule_type": "at",
+            "run_at": "2098-05-02T00:00:00Z",
+            "timezone": "UTC",
+            "enabled": 1,
+        },
+    ])
+    with store.engine.begin() as conn:
+        conn.execute(run_definitions.insert(), bulk)
+        # In-flight runs on a disabled paused task AND on a retired watch (must both appear in waiting/running).
+        conn.execute(agent_runs.insert(), [
+            dict(id="fly-disabled", run_type="scheduled", definition_id="disabled-but-flying",
+                 session_id=sid, status="queued", created_at=now, updated_at=now, metadata_json="{}"),
+            dict(id="fly-retired", run_type="watch", definition_id="retired-watch-0000",
+                 session_id=sid, status="running", created_at=now, updated_at=now, metadata_json="{}"),
+            dict(id="fail-active", run_type="scheduled", definition_id="at-earlier",
+                 session_id=sid, status="failed", error="boom", created_at=now, completed_at=now,
+                 updated_at=now, metadata_json="{}"),
+        ])
+
+    # Fixture seeds task-live + watch-live (2), plus 3 new enabled at tasks + 2 disabled/retired flying = 7 waiting.
+    # Paused: paused-manual, paused-tripped = 2.
+    # Finished: 400 retired watches - 1 flying + 300 retired tasks + reenabled-retired-at + legacy-once-watch = 701.
+    # Problem: paused-tripped (self-paused) + at-earlier (failing active) = 2.
+    expected_counts = dict(waiting=7, paused=2, finished=701, problem=2)
+    assert client.get("/api/harness/waits/counts").get_json() == {
+        "ok": True,
+        "counts": {"waiting": 7, "problem": 2},
+    }
+
+    waiting_p1 = page(client, group="waiting", page=1, limit=30)
+    assert waiting_p1["counts"] == expected_counts
+    assert waiting_p1["total"] == 7
+    assert waiting_p1["has_more"] is False
+    waiting_ids = ids(waiting_p1)
+    assert len(waiting_ids) == 7 and len(set(waiting_ids)) == 7
+    # Timed tasks appear before untimed watches/disabled-flying, in deterministic tie order.
+    assert waiting_ids.index("at-earlier") < waiting_ids.index("at-later-a") < waiting_ids.index("at-later-b")
+    assert set(waiting_ids) == {
+        "task-live", "watch-live", "at-earlier", "at-later-a", "at-later-b",
+        "disabled-but-flying", "retired-watch-0000",
+    }
+    by_id = {r["id"]: r for r in waiting_p1["waits"]}
+    assert by_id["disabled-but-flying"]["lifecycle_state"] == "running"
+    assert by_id["retired-watch-0000"]["lifecycle_state"] == "running"
+
+    paused_p1 = page(client, group="paused", page=1, limit=30)
+    assert paused_p1["counts"] == expected_counts
+    assert ids(paused_p1) == ["paused-tripped", "paused-manual"]
+
+    problem_p1 = page(client, group="problem", page=1, limit=30)
+    assert problem_p1["counts"] == expected_counts
+    assert ids(problem_p1) == ["paused-tripped", "at-earlier"]
+
+    finished_p1 = page(client, group="finished", page=1, limit=5)
+    assert finished_p1["counts"] == expected_counts
+    assert finished_p1["total"] == 701
+    assert finished_p1["has_more"] is True
+    assert ids(finished_p1)[:2] == ["legacy-once-watch", "reenabled-retired-at"]
+
+    # Filtered owner path stays consistent with unfiltered counts for this session (all except none).
+    owner_waiting = page(client, group="waiting", owner=sid, page=1, limit=30)
+    assert owner_waiting["counts"] == expected_counts
+    assert ids(owner_waiting) == waiting_ids
+
+    # Verify SQLite uses the narrow indexes for unfiltered live, in-flight PK, paused, and problem paths.
+    d = run_definitions.c
+    with store.engine.connect() as conn:
+        flying = bg._in_flight_definition_ids(conn)
+        state = waits_mod._lifecycle(flying)
+        filters = [d.deleted_at.is_(None), d.definition_type.in_(("scheduled", "watch"))]
+        dialect = store.engine.dialect
+
+        def plan_text(stmt) -> str:
+            sql = str(stmt.compile(dialect=dialect, compile_kwargs={"literal_binds": True}))
+            return "\n".join(str(r[3]) for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql).fetchall())
+
+        live_enabled_plan = plan_text(
+            select(run_definitions, state.label("lifecycle_state")).where(
+                d.deleted_at.is_(None), d.definition_type.in_(("scheduled", "watch")),
+                d.enabled > 0, state.in_(("waiting", "running")),
+            )
+        )
+        assert "ix_run_definitions_live" in live_enabled_plan and "enabled>?" in live_enabled_plan
+
+        flying_pk_plan = plan_text(
+            select(run_definitions, state.label("lifecycle_state")).where(d.id.in_(flying))
+        )
+        assert "sqlite_autoindex_run_definitions_1" in flying_pk_plan
+
+        paused_plan = plan_text(
+            select(func.count()).where(*filters, d.enabled == 0, d.retired_at.is_(None), state == "paused")
+        )
+        assert "ix_definitions_armed_kind" in paused_plan
+
+        prob_ids = func.json_each(json.dumps(["paused-tripped", "at-earlier"])).table_valued("value").alias("prob_ids")
+        problem_plan = plan_text(
+            select(d.id).select_from(prob_ids.join(run_definitions, d.id == prob_ids.c.value))
+            .order_by(func.julianday(d.updated_at).desc(), d.id)
+        )
+        assert "sqlite_autoindex_run_definitions_1" in problem_plan
+
+

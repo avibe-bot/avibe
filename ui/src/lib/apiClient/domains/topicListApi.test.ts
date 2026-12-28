@@ -27,12 +27,32 @@ describe('the reads', () => {
     const { api } = client();
     answers(200, {});
     answers(200, {});
-    answers(200, { rows: [{ id: 'topk7m2x9qf4c', title: 'Voice', pinned: false, sorted_at: '2026-12-27T00:00:00Z' }] });
+    answers(200, {
+      rows: [
+        {
+          id: 'topk7m2x9qf4c',
+          title: 'Voice',
+          pinned: false,
+          sorted_at: '2026-12-27T00:00:00Z',
+          partner: 'main',
+          agent_backend: null,
+        },
+      ],
+    });
     answers(200, { row: { id: 's 1' } });
     await api.readTopicList([{ place: null, length: 5 }, { place: 'proj_a', length: 48 }]);
     await api.readTopicPage({ place: null, cursor: 'WyJyb290Il0=', limit: 30 });
     expect(await api.searchTopicList({ q: 'Voice', limit: 12, exclude: 'ses_cur' })).toEqual({
-      rows: [{ id: 'topk7m2x9qf4c', title: 'Voice', pinned: false, sorted_at: '2026-12-27T00:00:00Z' }],
+      rows: [
+        {
+          id: 'topk7m2x9qf4c',
+          title: 'Voice',
+          pinned: false,
+          sorted_at: '2026-12-27T00:00:00Z',
+          partner: 'main',
+          agent_backend: null,
+        },
+      ],
     });
     expect(await api.readTopicRow('s 1')).toEqual({ id: 's 1' });
     expect(sent().map(([path]) => path)).toEqual([

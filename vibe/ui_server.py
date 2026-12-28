@@ -12758,6 +12758,11 @@ async def topic_list_read(starlette_request: FastAPIRequest):
             if sid is not None:
                 return topic_list.read_row(conn, context, sid)
             if starlette_request.url.path.endswith("/page"):
+                if "partner" in args:
+                    if "place" in args:
+                        raise topic_list.ListError(400, "invalid_place")
+                    return topic_list.partner_page(conn, context, args["partner"],
+                                                   limit=args.get("limit", "3"), cursor=args.get("cursor"))
                 return topic_list.snapshot(conn, context, place=args.get("place", ""),
                                            limit=args.get("limit", "30"), cursor=args.get("cursor"))
             if starlette_request.url.path.endswith("/search"):

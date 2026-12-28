@@ -46,6 +46,8 @@ export type TopicSearchRow = {
   title: string | null;
   pinned: boolean;
   sorted_at: string;
+  partner: string | null;
+  agent_backend: string | null;
 };
 
 export type TopicSearchParams = {

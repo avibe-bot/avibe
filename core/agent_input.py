@@ -806,6 +806,7 @@ class AgentInputMetadata:
     harness_hints: tuple[str, ...] = ()
     #: Each Delivery of it: label, hint, how late (``harness_members``).
     harness_members: tuple[tuple[str, str, str], ...] = ()
+    harness_late_warning: bool = False
     #: The header lines the model still sees of its last 100 steps, oldest first (``storage.in_sight``). A sentence or a
     #: title that stands there is not said again. Empty where nobody knows: then everything is said.
     in_sight: tuple[str, ...] = ()
@@ -859,7 +860,10 @@ class AgentInputMetadata:
         """The piece of the line that is each letter's own, where there are several. One taken back takes its piece along."""
         if len(self.harness_members) < 2:
             return ()
-        return tuple(", ".join(filter(None, (label, late, _owed(label, hint)[0]))) for label, hint, late in self.harness_members)
+        return tuple(
+            ", ".join(filter(None, (label, late.removesuffix("."), _owed(label, hint)[0])))
+            for label, hint, late in self.harness_members
+        )
 
     def _facts(self, config: Any, *, show_sender: bool) -> tuple[list[str], list[str]]:
         """What is so for an input a person typed, behind its time, and the sentences that explain it."""
@@ -912,7 +916,7 @@ class AgentInputMetadata:
             members = self.harness_members or ((self.harness_source, reports[0] if reports else "", ""),)
             label, hint, late = members[0]
             how.extend(sentence for whose, asks, _ in members if (sentence := _owed(whose, asks)[1]))
-            if any(one.endswith(" late") for _, _, one in members):
+            if self.harness_late_warning:
                 how.append(LATE_HOW)
             own.extend(f"[{line}]" for line in self.harness_hints if line not in reports)
             if self.harness_source == RETRY_HARNESS_SOURCE:
@@ -922,7 +926,8 @@ class AgentInputMetadata:
             else:
                 if label.endswith(_NO_ANSWER):
                     body = ""
-                facts = [label, self.place, late, time, _owed(label, hint)[0], *waiting]
+                following = [time, _owed(label, hint)[0], *waiting]
+                facts = [label, self.place, late.removesuffix(".") if any(following) else late, *following]
             # A plan of its own that has come has no other source.
             mark = "[" if label.startswith(NEXT_PLAN) else HARNESS_MARKER + " "
             lines.append(f"{mark}{', '.join(filter(None, facts))}]")

@@ -282,3 +282,18 @@ export function appShellScrollElement(
 ): ScrollOwner | null {
   return root?.getElementById(APP_SHELL_SCROLL_ID) ?? null;
 }
+
+/**
+ * IntersectionObserver root for pages inside `#app-shell-scroll`: uses the shell
+ * element only while it scrolls by itself (`overflow-y: auto` or `scroll`), else
+ * `null` so the observer measures against the window viewport.
+ */
+export function appShellIntersectionRoot(
+  root: { getElementById(id: string): ScrollOwner | null } | null = typeof document === 'undefined' ? null : document,
+): Element | null {
+  const el = appShellScrollElement(root);
+  if (!el || typeof Element === 'undefined' || !(el instanceof Element)) return null;
+  if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return null;
+  const overflowY = window.getComputedStyle(el).overflowY;
+  return overflowY === 'auto' || overflowY === 'scroll' ? el : null;
+}
