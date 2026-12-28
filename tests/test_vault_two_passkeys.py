@@ -313,6 +313,29 @@ def test_cutover_erases_retired_wraps_from_database_and_wal(operation):
     assert disk_counts(old_dek) == ((1, 0) if operation == "legacy" else (0, 0))
 
 
+def test_reset_without_rollback_erases_retired_wrap_from_database_and_wal():
+    flow = Custody()
+    api.delete_vault_secret("ACCOUNT")
+    assert meta(ROLLBACK) is None
+    marker = flow.base["copies"][0]["wrapped"]
+    with api._vault_engine().connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA wal_checkpoint(PASSIVE)").one()[0] == 0
+    assert min(disk_counts(marker)) > 0
+    flow.post("/api/vault/passkey/reset", {})
+    assert disk_counts(marker) == (0, 0)
+
+
+def test_approved_delete_immediately_erases_pruned_rollback_header():
+    pending_revoke()
+    header, = meta(ROLLBACK)["old_dek_headers"].values()
+    with api._vault_engine().begin() as conn:
+        request = vs.create_delete_request(conn, "ACCOUNT")
+    assert disk_counts(header["wrapped_dek"])[0] > 0
+    api.approve_vault_delete_request(request["id"])
+    assert meta(ROLLBACK)["old_dek_headers"] == {}
+    assert disk_counts(header["wrapped_dek"]) == (0, 0)
+
+
 @pytest.mark.parametrize("mode", ["OFF", "FAST", "ON"])
 def test_secure_delete_restores_connection_setting_on_success_and_refusal(mode):
     flow = Custody()

@@ -120,11 +120,12 @@ def test_last_delete_then_explicit_reset_forgets_only_enrollment_and_rotates_han
     refused(http, "vault_passkey_reset_protected_items_exist")
     assert http("DELETE", "/api/vault/secrets/REMOVE").status_code == 200
     assert status(http) == READY
-    keep = {"vault_settings", "vault.daemon_agent_binding_key.v1", "vault.wal_cleanup_owed.v1", "vault.wal_cleanup_generation.v1"}
+    keep = {"vault_settings", "vault.daemon_agent_binding_key.v1"}
     with api._vault_engine().begin() as conn:
         vs.save_vault_settings(conn, {"strict_approvals": True})
-        for key in keep - {"vault_settings"}:
-            conn.execute(state_meta.insert().values(key=key, value_json='"sentinel"', updated_at=PAST))
+        conn.execute(state_meta.insert().values(key="vault.daemon_agent_binding_key.v1", value_json='"sentinel"', updated_at=PAST))
+        # Reset shares the WAL generation but cannot acknowledge a still-Standard row.
+        owed = vs.mark_wal_cleanup_owed(conn, "KEEP")
         vs.create_secret(conn, name="KEEP", sealed=Sealed("opaque", "nonce", "wrap"), policy={"always_ask": True})
         request = vs.create_access_request(conn, "KEEP")
         option = request["card"]["grant_options"][0]
@@ -134,8 +135,13 @@ def test_last_delete_then_explicit_reset_forgets_only_enrollment_and_rotates_han
     before = snapshot()
     published = []
     monkeypatch.setattr(api, "_publish_vaults_updated", lambda *, scope: published.append((scope, api.get_vault_vmk()["exists"])))
+    monkeypatch.setattr(api, "schedule_vault_wal_cleanup_retry", lambda engine: None)
     reset = http("POST", RESET)
     assert reset.status_code == 200 and reset.get_json() == {"ok": True, "reset": True, "passkey": EMPTY_STATUS}
+    with api._vault_engine().connect() as conn:
+        remaining = vs.read_wal_cleanup_owed(conn)
+    assert remaining["secrets"] == ["KEEP"] and remaining["generation"] == owed["generation"] + 1
+    assert not remaining.get("passkey")
     assert published == [("setup", False)]
     assert http("GET", "/api/vault/vmk").get_json()["exists"] is False
     after = snapshot()

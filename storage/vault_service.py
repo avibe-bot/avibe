@@ -4633,6 +4633,8 @@ def reset_vault_passkey(conn: Connection, *, user_context: Any = None) -> dict[s
         cleared_rollback = _clear_revoke_rollback(conn)
         setup = conn.execute(state_meta.delete().where(state_meta.c.key == vault_setup.META_KEY))
         factors = conn.execute(vault_auth_factors.delete().where(vault_auth_factors.c.kind == "webauthn"))
+        if not cleared_rollback and (setup.rowcount > 0 or factors.rowcount > 0):
+            mark_wal_cleanup_owed(conn, None)
         _prune_passkey_drift(conn)
         challenges = conn.execute(
             vault_operation_challenges.delete().where(vault_operation_challenges.c.consumed_at.is_(None))

@@ -6507,7 +6507,7 @@ def approve_vault_delete_request(request_id: str, *, user_context: Any = None) -
     release_scopes: list[dict[str, str]] = []
     engine = _vault_engine()
     try:
-        with engine.begin() as conn:
+        with _vault_passkey_transaction(engine) as conn:
             request = vault_service.approve_delete_request(
                 conn,
                 str(request_id),
