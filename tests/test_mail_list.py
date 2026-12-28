@@ -430,7 +430,9 @@ def test_a_page_reads_its_own_letters_only(homes, monkeypatch):  # noqa: F811
     # One correspondent at a time, by date: what an earlier pairing or a removed friend left behind is not even looked at.
     walked = [plan for sql, plan in plans if " AS each" in sql.replace('"', "")]
     assert len(walked) == 5 and all(plan[0].startswith("SEARCH each USING COVERING INDEX ix_mail_letters_peer (peer_instance_id=?") for plan in walked), walked
-    lasts = [step for sql, plan in plans if "json_each" in sql for step in plan if "mail_letters" in step]
+    rows = [plan for sql, plan in plans if "mail_letters.body" in sql]
+    assert all(any(step.startswith("SEARCH mail_letters USING INDEX sqlite_autoindex_mail_letters_1 (id=?)") for step in plan) for plan in rows), rows
+    lasts = [step for sql, plan in plans if "json_each" in sql and "mail_letters.body" not in sql for step in plan if "mail_letters" in step]
     assert len(lasts) == 3 and all(step.startswith("SEARCH mail_letters USING COVERING INDEX ix_mail_letters_peer (peer_instance_id=?") for step in lasts), lasts
     wrong = [(sql, step) for sql, plan in plans for step in plan
              if step.startswith(("SCAN mail_letters", "SCAN each")) or plan in walked and "TEMP B-TREE" in step]
