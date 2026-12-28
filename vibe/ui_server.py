@@ -6825,6 +6825,7 @@ def _letter_to_quote(session_id: str, quote) -> dict | None:
     if not message_quotes.letter_named(quote):
         return None
     from core.bots import bot_handle_for_session_id
+    from storage import rooms
     from vibe.authorization import InstanceAuthorizationError
     from vibe.mail_friends import quotable
 
@@ -6833,7 +6834,9 @@ def _letter_to_quote(session_id: str, quote) -> dict | None:
         _mail_owner(context)
     except InstanceAuthorizationError:
         return None
-    return quotable(_projects_engine, context, message_quotes.letter_named(quote), bot_handle_for_session_id(session_id))
+    with _projects_engine().connect() as conn:  # A letter belongs to the partner, whichever of its rooms this is.
+        person = rooms.place(conn, session_id).person
+    return quotable(_projects_engine, context, message_quotes.letter_named(quote), bot_handle_for_session_id(person)) if person else None
 
 
 @app.get("/api/mail/letters", include_in_schema=False)

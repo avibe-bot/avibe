@@ -12,7 +12,7 @@ from tests.test_bot_instance_access import call, signed_client
 from tests.test_partner_topic_talk import talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_quotes_both_ways import _read, _say
-from tests.two_rooms import begin
+from tests.two_rooms import begin, room  # noqa: F401
 
 ROOM = "/api/sessions/ses_main"
 L, refs = models.mail_letters, models.mail_peer_refs
@@ -57,32 +57,33 @@ def letters(talk, monkeypatch):  # noqa: F811
     return put
 
 
-def _draft(owner, quote, text="", **more):
-    before = owner("GET", ROOM + "/draft").get_json()["updated_at"]
-    answer = owner("PUT", ROOM + "/draft", payload={"text": text, "quote": quote, "expected_updated_at": before, **more})
+def _draft(owner, quote, text="", at=ROOM, **more):
+    before = owner("GET", at + "/draft").get_json()["updated_at"]
+    answer = owner("PUT", at + "/draft", payload={"text": text, "quote": quote, "expected_updated_at": before, **more})
     assert answer.status_code == 200, answer.text
     return answer.get_json()["draft"]
 
 
-def _last(owner):
-    return owner("GET", ROOM + "/messages").get_json()["messages"][-1]
+def _last(owner, at=ROOM):
+    return owner("GET", at + "/messages").get_json()["messages"][-1]
 
 
-async def test_it_hangs_above_the_box_goes_with_his_words_and_the_partner_hears_which_one(talk, letters):  # noqa: F811
-    engine, owner, wakes = talk[0], letters.people("owner"), talk[2]
+async def test_it_hangs_above_the_box_goes_with_his_words_and_the_partner_hears_which_one(talk, letters, room):  # noqa: F811
+    engine, owner, wakes, room = talk[0], letters.people("owner"), talk[2], room("ses_main")
+    at = "/api/sessions/" + room
     quote = letters("L1", 57)
-    held = _draft(owner, quote, "what stood there")
+    held = _draft(owner, quote, "what stood there", at)
     assert held["text"] == "what stood there" and held["quote"]["kind"] == "letter" and held["quote"]["message_id"] == "letter:L1"
     row = held["quote"]["letter"]
     assert (row["id"], row["title"], row["who"]["name"], row["who"]["address"], row["box"], row["mine"]) == ("L1", TITLE, "Wang", "wang@harbor", "letters", False)
     assert not wakes  # Nothing is sent, and the partner knows nothing of it.
-    assert owner("GET", ROOM + "/draft").get_json()["quote"] == held["quote"]
-    _say(owner, "ses_main", "Is this one serious?", "k", quote)
+    assert owner("GET", at + "/draft").get_json()["quote"] == held["quote"]
+    _say(owner, room, "Is this one serious?", "k", quote)
     turn = await begin(engine, wakes[-1])
     lines = await asyncio.to_thread(_read, engine, wakes[-1:], turn)
     assert lines[0].endswith("quotes the letter wang@harbor/57 (`vibe inbox read 57`)]") and lines[-1] == "Is this one serious?"
     assert not any(TITLE in line or WORDS in line or line.startswith(">") for line in lines)
-    assert _last(owner)["quote"] == held["quote"]
+    assert _last(owner, at)["quote"] == held["quote"]
 
 
 OUTSIDE = '{"proof": "%s", "name": "Li", "files": []}'
