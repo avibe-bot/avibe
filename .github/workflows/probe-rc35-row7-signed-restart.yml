@@ -39,6 +39,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
           ROW7_BASELINE_TAG: gh-v3.2.15rc36
+          ROW7_BASELINE_EXPECT_PREWARM: "1"
           ROW7_CANDIDATE_TAG: gh-v3.2.15rc38
           ROW7_RUNS: "10"
           ROW7_DRAIN_SECONDS: "62"

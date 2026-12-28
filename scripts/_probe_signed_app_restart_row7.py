@@ -1682,7 +1682,7 @@ def main() -> int:
             summary["baseline"] = run_signed_release(
                 label="baseline",
                 tag=baseline_tag,
-                expect_prewarm=False,
+                expect_prewarm=os.environ.get("ROW7_BASELINE_EXPECT_PREWARM", "0") == "1",
                 runs=runs,
                 drain_seconds=drain_seconds,
                 tmp_root=tmp_root,
