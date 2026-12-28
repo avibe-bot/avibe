@@ -157,21 +157,28 @@ def resolve_system_git_path(*, env: Mapping[str, str] | None = None) -> Path | N
     if not candidate:
         return None
     candidate_path = Path(candidate)
-    if platform.system() == "Darwin" and _is_macos_system_git(candidate_path):
-        try:
-            proc = subprocess.run(
-                [str(_MACOS_XCODE_SELECT), "-p"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-                **isolated_subprocess_kwargs(),
-            )
-        except Exception:  # noqa: BLE001
-            return None
-        if proc.returncode != 0 or not (proc.stdout or "").strip():
-            return None
+    if (
+        platform.system() == "Darwin"
+        and _is_macos_system_git(candidate_path)
+        and not _macos_developer_tools_selected()
+    ):
+        return None
     return candidate_path
+
+
+def _macos_developer_tools_selected() -> bool:
+    try:
+        proc = subprocess.run(
+            [str(_MACOS_XCODE_SELECT), "-p"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            **isolated_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0 and bool((proc.stdout or "").strip())
 
 
 def prepend_vendored_git_to_path(
@@ -181,13 +188,13 @@ def prepend_vendored_git_to_path(
     working_dir: Path | str | None,
     manager: GitRuntimeManager | None = None,
 ) -> bool:
-    """Prepend verified Git when the effective Agent PATH lacks standalone Git.
+    """Prepend verified Git when the effective Agent PATH lacks usable Git.
 
     PATH composition is explicit: a ``PATH`` key in ``env`` wins even when its
     value is empty. Only an absent key falls back to the required ``base_env``;
     this helper never reads ``os.environ`` implicitly. A relative, empty, or
     workspace-owned PATH entry before system Git is not trusted as system Git.
-    The bundled Git also takes precedence over the macOS developer-tools shim.
+    The bundled Git shadows the macOS shim if developer tools are unavailable.
     """
 
     current_path = env["PATH"] if "PATH" in env else base_env.get("PATH", "")
@@ -206,7 +213,7 @@ def _resolve_agent_git(
     *,
     working_dir: Path | str | None,
 ) -> Path | None:
-    """Classify the first Git on this PATH without running it or xcode-select."""
+    """Classify the first Git on this PATH without running a Git executable."""
     macos = platform.system() == "Darwin"
     lexical_workspace = _absolute_path(Path(working_dir)) if working_dir is not None else None
     resolved_workspace = _resolved_path(lexical_workspace) if lexical_workspace is not None else None
@@ -224,18 +231,15 @@ def _resolve_agent_git(
         resolved_entry = _resolved_path(entry)
         if resolved_workspace is not None and _path_is_within(resolved_entry, resolved_workspace):
             return None
-        # The Apple shim wins PATH lookup even when CLT is absent. A verified
-        # vendored Git can shadow it without trying to inspect Apple's tools.
-        if macos and resolved_entry == Path("/usr/bin"):
-            return None
         found = shutil.which("git", path=raw_entry)
         if not found:
             continue
         candidate = Path(found)
         canonical_candidate = _resolved_path(candidate)
-        if macos and canonical_candidate == Path("/usr/bin/git"):
-            return None
         if resolved_workspace is not None and _path_is_within(canonical_candidate, resolved_workspace):
+            return None
+        # An unusable shim still wins shell lookup, even with more Git entries.
+        if macos and canonical_candidate == Path("/usr/bin/git") and not _macos_developer_tools_selected():
             return None
         return candidate
     return None

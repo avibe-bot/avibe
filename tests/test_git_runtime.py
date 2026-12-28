@@ -517,7 +517,8 @@ def test_repair_activates_checkpoints_in_the_running_service(tmp_path, monkeypat
         service.stop()
 
 
-def test_managed_git_diagnostics_and_agent_path_skip_macos_shims(tmp_path, monkeypatch):
+@pytest.mark.parametrize("clt_available", [False, True], ids=["without-clt", "with-clt"])
+def test_managed_git_diagnostics_and_agent_path_on_mac(tmp_path, monkeypatch, clt_available):
     from vibe import api, cli
 
     manifest = _write_manifest(tmp_path, _write_git_archive(tmp_path))
@@ -530,30 +531,55 @@ def test_managed_git_diagnostics_and_agent_path_skip_macos_shims(tmp_path, monke
     marker = tmp_path / "system-probes"
     shims = tmp_path / "shims"
     shims.mkdir()
-    for name in ("git", "python3", "xcode-select"):
+    for name in ("git", "python3"):
         shim = shims / name
         shim.write_text(f"#!/bin/sh\nprintf '%s\\n' {name} >> {shlex.quote(str(marker))}\nexit 1\n")
         shim.chmod(0o755)
+    xcode_select = shims / "xcode-select"
+    xcode_select.write_text(
+        "#!/bin/sh\nprintf '%s\\n' /Library/Developer/CommandLineTools\n"
+        if clt_available else "#!/bin/sh\nexit 1\n"
+    )
+    xcode_select.chmod(0o755)
+    later_bin = tmp_path / "later"
+    later_bin.mkdir()
+    (later_bin / "git").write_text("#!/bin/sh\nexit 0\n")
+    (later_bin / "git").chmod(0o755)
 
-    # Model the CLT-free /usr/bin without ever starting a real system shim.
-    monkeypatch.setenv("PATH", "/usr/bin")
+    # Model the Apple shim ahead of a standalone Git under an isolated home.
+    original_path = os.pathsep.join(["/usr/bin", str(later_bin)])
+    monkeypatch.setenv("PATH", original_path)
     monkeypatch.setattr(git_runtime.platform, "system", lambda: "Darwin")
-    monkeypatch.setattr(git_runtime, "_MACOS_XCODE_SELECT", shims / "xcode-select")
+    real_which = git_runtime.shutil.which
+
+    def macos_which(name, mode=os.F_OK | os.X_OK, path=None):
+        if name == "git" and path in {"/usr/bin", original_path}:
+            return "/usr/bin/git"
+        return real_which(name, mode=mode, path=path)
+
+    monkeypatch.setattr(git_runtime.shutil, "which", macos_which)
     real_popen = git_runtime.subprocess.Popen
+    clt_probes = []
 
     def redirected_popen(argv, *args, **kwargs):
         executable = Path(argv[0])
         if executable.parent in {Path("."), Path("/usr/bin")} and (shims / executable.name).is_file():
+            if executable.name == "xcode-select":
+                clt_probes.append(argv)
             argv = [str(shims / executable.name), *argv[1:]]
         return real_popen(argv, *args, **kwargs)
 
     monkeypatch.setattr(git_runtime.subprocess, "Popen", redirected_popen)
     status = cli._git_runtime_status()
-    assert status["path"] == status["agent"]["path"] == installed["path"]
+    assert status["path"] == installed["path"]
+    assert status["agent"]["path"] == ("/usr/bin/git" if clt_available else installed["path"])
     assert [item["code"] for item in cli._managed_dependencies_doctor_items()] == ["dependencies.git-runtime.ready"]
-    env = {"PATH": "/usr/bin"}
-    assert git_runtime.prepend_vendored_git_to_path(env, base_env={}, working_dir=tmp_path)
-    assert env["PATH"].split(os.pathsep)[0] == str(Path(installed["path"]).parent)
+    env = {"PATH": original_path}
+    changed = git_runtime.prepend_vendored_git_to_path(env, base_env={}, working_dir=tmp_path / "workspace")
+    assert changed == (not clt_available)
+    expected_path = original_path if clt_available else os.pathsep.join([str(Path(installed["path"]).parent), original_path])
+    assert env["PATH"] == expected_path
+    assert clt_probes and all(probe == ["/usr/bin/xcode-select", "-p"] for probe in clt_probes)
     assert not marker.exists(), marker.read_text() if marker.exists() else ""
 
 
@@ -929,10 +955,12 @@ def test_agent_path_injection_shadows_symlink_to_macos_shim(
 
     monkeypatch.setattr(git_runtime.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(git_runtime.shutil, "which", lambda name, path=None: str(symlink))
-    monkeypatch.setattr(
-        git_runtime.subprocess, "run",
-        lambda *args, **kwargs: pytest.fail("a managed Agent Git path must not execute a system probe"),
-    )
+
+    def no_developer_tools(argv, **kwargs):
+        assert argv == ["/usr/bin/xcode-select", "-p"]
+        return git_runtime.subprocess.CompletedProcess(argv, 1, "", "")
+
+    monkeypatch.setattr(git_runtime.subprocess, "run", no_developer_tools)
     env = {"PATH": str(tmp_path)}
 
     changed = git_runtime.prepend_vendored_git_to_path(

@@ -18,14 +18,15 @@ must not be executed before `xcode-select -p` confirms the tools are installed.
   `~/.avibe/runtime/git/versions/<version>/<platform>/<fingerprint>/bin/git`.
 - Resolve an installed binary against the immutable binary hash in the active
   manifest without network access or execution. Status classifies system Git
-  paths without executing PATH-selected binaries. With a verified runtime,
-  status and Agent PATH selection bypass the macOS developer-tools shim without
-  running `xcode-select`; a standalone Git earlier on PATH still wins for
-  Agents. Platform-owned features select vendored Git first.
+  paths without executing PATH-selected binaries. Status and Agent PATH
+  selection call `/usr/bin/xcode-select -p` only when PATH selects Apple's
+  Git shim. Agents keep that Git if developer tools are selected.
+  Platform-owned features select vendored Git first.
 - Support `VIBE_GIT_MANIFEST_PATH`, `VIBE_GIT_MANIFEST_URL`, and
   `VIBE_GIT_OFFLINE` for development, out-of-band updates, and offline use.
 - Agent child environments preserve an effective system Git and prepend the
-  verified runtime when PATH lacks Git or selects the macOS shim. PATH
+  verified runtime when PATH lacks usable Git. An Apple shim without developer
+  tools must be shadowed even when another Git appears later on PATH. PATH
   composition respects an explicit key, including an empty value, and uses the
   service environment only where each backend passes it as an explicit
   fallback. Relative, empty, and workspace-owned prefixes are not trusted
