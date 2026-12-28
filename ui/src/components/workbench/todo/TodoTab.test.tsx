@@ -370,7 +370,7 @@ describe('InboxPage third tab and bar permissions', () => {
     expect(document.querySelector('[data-todo-tab]')).toBeNull();
   });
 
-  it('shows waiting to-dos under Unread when caught up, keeps them anchored when new unread arrives, and resets on leaving the tab', () => {
+  it('shows waiting to-dos under Unread when caught up, keeps them anchored when new unread arrives, and resets on leaving the tab', async () => {
     writeInboxFilter('unread');
     const store = new TodoStore();
     store.seed({
@@ -454,11 +454,13 @@ describe('InboxPage third tab and bar permissions', () => {
     // Close the row's action dialog so pointer interactions continue cleanly.
     fireEvent.click(screen.getByRole('button', { name: '关闭' }));
 
-    // 2b. A second unread arrives -> inline count updates without shifting rows.
-    inboxFeed.unreadSessions = 2;
-    inboxFeed.totalUnread = 2;
+    // 2b. Three unread messages in ONE conversation -> inline line says "有 3 条新消息" while tab badge stays "1".
+    inboxFeed.unreadBySession = { ses_new: 3 };
+    inboxFeed.unreadSessions = 1;
+    inboxFeed.totalUnread = 3;
     rerender(renderInbox());
-    expect(document.querySelector<HTMLButtonElement>('[data-inbox-unread-arrived]')?.textContent).toBe('有 2 条新消息');
+    expect(document.querySelector<HTMLButtonElement>('[data-inbox-unread-arrived]')?.textContent).toBe('有 3 条新消息');
+    expect(document.querySelector('[data-inbox-filter="unread"]')?.textContent).toContain('1');
     expect(document.querySelector('[data-todo="t_wait:0"]')).toBe(rowBefore);
 
     // 2c. While the waiting block already stands on this visit, a later refresh failure keeps the rows visible.
@@ -471,17 +473,41 @@ describe('InboxPage third tab and bar permissions', () => {
     expect(document.querySelector('[data-inbox-unread-waiting]')).toBeTruthy();
     expect(screen.getByText('等老板拍板')).toBeTruthy();
 
-    // Restore clean todos state and click "有 2 条新消息" -> switches to normal unread list + "全部已读".
+    // Restore clean todos state and press Enter (detail: 0) on "有 3 条新消息" -> switches to normal unread list,
+    // shows "全部已读", and moves keyboard focus to the first unread row's link instead of body.
     act(() => store.seed({
       todos: [sampleTodo({ id: 't_wait:0', line: '等老板拍板', answered_at: null })],
       todosStatus: 'loaded',
       todosLoadedOnce: true,
       todosRefreshFailed: false,
     }));
-    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-inbox-unread-arrived]')!);
+    const arrivedButton = document.querySelector<HTMLButtonElement>('[data-inbox-unread-arrived]')!;
+    arrivedButton.focus();
+    fireEvent.click(arrivedButton, { detail: 0 });
     expect(document.querySelector('[data-inbox-unread-waiting]')).toBeNull();
     expect(screen.getByText('刚到的新消息')).toBeTruthy();
     expect(document.querySelector('[data-inbox-markall]')).toBeTruthy();
+    await waitFor(() => {
+      expect(document.activeElement).toBe(document.querySelector('[data-inbox-session-id="ses_new"] a[href]'));
+    });
+
+    // 2d. Tapping the already-active Unread tab while new messages are held releases the pin and shows them.
+    inboxFeed.inboxSessions = [];
+    inboxFeed.unreadBySession = {};
+    inboxFeed.unreadSessions = 0;
+    inboxFeed.totalUnread = 0;
+    rerender(renderInbox());
+    expect(screen.getByText('都看完了，还有这些在等你')).toBeTruthy();
+
+    inboxFeed.inboxSessions = [unreadSession] as never;
+    inboxFeed.unreadBySession = { ses_new: 1 };
+    inboxFeed.unreadSessions = 1;
+    inboxFeed.totalUnread = 1;
+    rerender(renderInbox());
+    expect(document.querySelector('[data-inbox-unread-arrived]')).toBeTruthy();
+    fireEvent.click(document.querySelector('[data-inbox-filter="unread"]')!);
+    expect(document.querySelector('[data-inbox-unread-waiting]')).toBeNull();
+    expect(screen.getByText('刚到的新消息')).toBeTruthy();
 
     // 3. Re-enter empty state -> latch again -> new unread arrives -> leaving to All and returning resets to normal unread list.
     inboxFeed.inboxSessions = [];
