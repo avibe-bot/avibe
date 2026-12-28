@@ -20,6 +20,7 @@ import { cn } from '@/lib/utils';
 import { formatRelativeTimestamp } from './contactsModel';
 import { CARD_BUTTON, CARD_MENU_ITEM, ContactsGroup, ContactsRow, PartnerCardBodySkeleton } from './contactsPrimitives';
 import { EditFriendDialog } from './EditFriendDialog';
+import { OwnAccountWarning } from './OwnAccountWarning';
 import {
   formatFriendsRefusal,
   formatShortLocalDate,
@@ -65,6 +66,9 @@ export interface FriendCardViewProps {
     onNotMine: () => Promise<FriendsActionResult<void>>;
     onMine?: () => Promise<FriendsActionResult<void>>;
   } | null;
+  /** He was asked whether this friend's Avibe is his and said 「不是我的」: it stays the friend it was, the card
+   *  says so, and says what an Avibe in his account that is not his may mean. */
+  keptAsFriend?: { accountHref?: string | null } | null;
   onBack?: () => void;
 }
 
@@ -82,6 +86,7 @@ export function FriendCardView({
   onRemoveFriend,
   onBlockFriend,
   own = null,
+  keptAsFriend = null,
   onBack,
 }: FriendCardViewProps) {
   const { t, i18n } = useTranslation();
@@ -432,6 +437,16 @@ export function FriendCardView({
         <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">
           {actionError}
         </p>
+      ) : null}
+
+      {keptAsFriend ? (
+        <div
+          data-kept-as-friend=""
+          className="flex flex-col items-start gap-3 rounded-xl border border-gold/40 bg-surface px-4 py-3.5 text-sm leading-relaxed text-foreground shadow-elevation-0"
+        >
+          <p role="status">{t('contacts.own.kept')}</p>
+          <OwnAccountWarning accountHref={keptAsFriend.accountHref} />
+        </div>
       ) : null}
 
       {friend.remark ? (

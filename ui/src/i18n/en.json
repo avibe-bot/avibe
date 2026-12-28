@@ -10910,12 +10910,16 @@
       "section": "My other Avibes",
       "mine": "It is mine",
       "notMine": "Not mine",
+      "kept": "All right, it stays your friend.",
       "ask": {
         "appeared": "A new Avibe in your account",
         "saidElsewhere": "On {{avibe}} you said that this one is not yours.",
         "newKey": "This one was yours before and now has another key. You may have reinstalled it, or somebody may be posing as it.",
         "question": "Is it yours? If it is, its partners and the ones here can write to each other.",
         "until": "Until you answer it counts as a stranger: its letters wake no partner.",
+        "friendAppeared": "A friend of yours, also in your account",
+        "friendQuestion": "Is it yours? If it is, it moves to My other Avibes.",
+        "friendUntil": "Until you answer it stays your friend.",
         "waiting_one": "{{count}} thing waits for your decision.",
         "waiting_other": "{{count}} things wait for your decision."
       },

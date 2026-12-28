@@ -24,6 +24,7 @@ import {
   sanitizeStrangerName,
 } from './friendsModel';
 import { CARD_BUTTON } from './contactsPrimitives';
+import { OwnAccountWarning } from './OwnAccountWarning';
 import { cn } from '@/lib/utils';
 
 /** An Avibe that appeared in his account and waits for his one answer (`own_asks` of the friends read). */
@@ -35,12 +36,17 @@ export interface OwnAsk {
   said_by: string | null;
   /** It was his before, and is back with another key. */
   new_key: boolean;
+  /** A friend he had added himself: until he answers it stays that friend, so the card does not call it a stranger. */
+  friend?: boolean;
 }
 
 export interface FriendRequestsViewProps {
   /** Avibes in his account that wait for 「是我的 / 不是我的」. They stand first and count with the requests. */
   ownAsks?: readonly OwnAsk[];
   onAnswerOwn?: (id: string, answer: 'mine' | 'not_mine') => Promise<FriendsActionResult<unknown>>;
+  /** Friends of whose Avibe he just said 「不是我的」 here: each stays a friend, and the page says so in the
+   *  place of its question, with what an Avibe in his account that is not his may mean. */
+  keptAsFriends?: readonly { id: string; avibe: string; accountHref?: string | null }[];
   requests: readonly LetterIncomingRequest[];
   proposals: readonly LetterFriendProposal[];
   cannotCheck: boolean;
@@ -67,6 +73,7 @@ export interface FriendRequestsViewProps {
 export function FriendRequestsView({
   ownAsks = [],
   onAnswerOwn,
+  keptAsFriends = [],
   requests,
   proposals,
   cannotCheck,
@@ -239,11 +246,30 @@ export function FriendRequestsView({
         </div>
       ) : null}
 
+      {keptAsFriends.map((kept) => (
+        <div
+          key={kept.id}
+          data-kept-as-friend={kept.id}
+          className="flex flex-col items-start gap-3 rounded-xl border border-gold/40 bg-surface px-3.5 py-3.5 text-sm leading-relaxed text-foreground shadow-elevation-0"
+        >
+          <div className="flex items-center gap-3">
+            <span aria-hidden="true" className="grid size-10 shrink-0 place-items-center rounded-full bg-field text-base font-semibold text-muted">
+              {monogramInitial(kept.avibe)}
+            </span>
+            <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <span className="min-w-0 break-all font-mono text-sm font-semibold text-foreground">{kept.avibe}</span>
+              <span role="status" className="text-sm text-foreground">{t('contacts.own.kept')}</span>
+            </span>
+          </div>
+          <OwnAccountWarning accountHref={kept.accountHref} />
+        </div>
+      ))}
+
       {/* An Avibe in his account that nothing let in by itself: the shape of a request, two answers and no third. */}
       {ownAsks.map((ask) => {
         const busy = isPending(ask.id);
         const rel = formatRelativeTimestamp(ask.at, t, now);
-        const appeared = t('contacts.own.ask.appeared');
+        const appeared = t(ask.friend ? 'contacts.own.ask.friendAppeared' : 'contacts.own.ask.appeared');
         const rowError = itemError[ask.id];
         // A card that warns does not push "mine": under a gold line both answers are plain.
         const warned = Boolean(ask.said_by) || ask.new_key;
@@ -273,7 +299,9 @@ export function FriendRequestsView({
             {ask.new_key ? (
               <p className="text-xs leading-relaxed text-gold-ink">{t('contacts.own.ask.newKey')}</p>
             ) : null}
-            <p className="text-sm leading-relaxed text-foreground">{t('contacts.own.ask.question')}</p>
+            <p className="text-sm leading-relaxed text-foreground">
+              {t(ask.friend ? 'contacts.own.ask.friendQuestion' : 'contacts.own.ask.question')}
+            </p>
             {onAnswerOwn ? (
               <div className="flex flex-wrap items-center gap-2">
                 <Button
@@ -305,7 +333,9 @@ export function FriendRequestsView({
                 {rowError}
               </p>
             ) : null}
-            <p className="text-xs leading-relaxed text-muted">{t('contacts.own.ask.until')}</p>
+            <p className="text-xs leading-relaxed text-muted">
+              {t(ask.friend ? 'contacts.own.ask.friendUntil' : 'contacts.own.ask.until')}
+            </p>
           </div>
         );
       })}

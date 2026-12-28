@@ -10910,12 +10910,16 @@
       "section": "我的实例",
       "mine": "是我的",
       "notMine": "不是我的",
+      "kept": "好，它还是你的好友。",
       "ask": {
         "appeared": "你账号里新出现的一台 Avibe",
         "saidElsewhere": "你在 {{avibe}} 上说过，这台不是你的。",
         "newKey": "这台以前是你的，现在钥匙换了。可能是你重装过它，也可能是有人在冒充。",
         "question": "这台是你的吗？是你的，它的伙伴和这里的伙伴就能互相写信。",
         "until": "你回答之前，它算陌生人：来信不叫醒伙伴。",
+        "friendAppeared": "你的好友，也在你的账号里",
+        "friendQuestion": "这台是你的吗？是你的，它就进「我的实例」。",
+        "friendUntil": "你回答之前，它还是你的好友。",
         "waiting_one": "有 {{count}} 件等你决定。",
         "waiting_other": "有 {{count}} 件等你决定。"
       },
