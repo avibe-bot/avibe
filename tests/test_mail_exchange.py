@@ -2026,7 +2026,10 @@ def test_ten_loud_friends_do_not_hold_up_the_letter_of_a_quiet_one(homes, monkey
     with homes.use("Two").engine.begin() as conn:
         conn.execute(models.mail_decisions.insert(), [dict(
             backend_origin="https://backend.test", local_instance_id="Two", recipient_key_id="k", kind=1, sender_id=name, letter_id=uid(),
-            sender_key_id="k", action="refused", charged_at=now.isoformat(), head_time=int(now.timestamp())) for name in loud for _ in range(mail_peer.THEN_DAILY)])
+            sender_key_id="k", action="refused", charged_at=now.isoformat()) for name in loud for _ in range(mail_peer.THEN_DAILY)])
+        conn.execute(models.mail_open_limits.insert(), [dict(
+            backend_origin="https://backend.test", local_instance_id="Two", kind="day", entry_id=uid(), expires_at=(now + timedelta(days=1)).isoformat())
+            for _ in range(10 * mail_peer.THEN_DAILY)])
     monkeypatch.setattr(mail_peer, "WHOLE_DAILY", 10 * mail_peer.THEN_DAILY)
     opened = homes.pipes.calls["open"]
     for _ in range(301 // homes.relay.pull_cap + 1):  # One page after the other, without a pause: no minute goes by.

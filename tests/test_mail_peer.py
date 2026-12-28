@@ -404,7 +404,7 @@ def test_open_budget_outbox_and_arrival_queries_seek_their_private_indexes(clien
             if sql.startswith("SELECT") and any(t.name in sql for t in PRIVATE):
                 plans.extend(r[3] for r in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params))
     for name in ("ix_mail_decisions_sender", "ix_mail_decisions_letter", "ix_mail_open_limits_expiry", "ix_mail_outbox_state",
-                 "ix_mail_peer_refs_wire", "ix_mail_held_ready", "ix_mail_outbox_accepted", "ix_mail_decisions_clock"):
+                 "ix_mail_peer_refs_wire", "ix_mail_held_ready", "ix_mail_outbox_accepted"):
         assert any(name in step for step in plans), plans
     assert not any("SCAN mail_" in step or "TEMP B-TREE" in step for step in plans), plans
 

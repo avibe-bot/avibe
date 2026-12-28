@@ -125,10 +125,10 @@ def _arrival_limit(conn: Connection, binding: Binding, sender: str, now: datetim
     # senders (NULL), regardless of how often a peer's identity was claimed.
     date = decisions.c.charged_at
     sent = select(date).filter_by(**asdict(binding), sender_id=sender)
-    hour, day, clock = timedelta(hours=1), timedelta(days=1), decisions.c.head_time
+    hour, day, until = timedelta(hours=1), timedelta(days=1), limits.c.expires_at
     retry, caps = now, [(hour, PEER_HOURLY), (day, PEER_DAILY)]
     # Every decision leaves a row for good, a refusal too. The loud ones pay for a full day, not whoever writes once.
-    today = select(clock).filter_by(**asdict(binding)).where(clock > (now - day).timestamp(), clock <= now.timestamp()).order_by(clock.desc()).limit(1)
+    today = select(until).filter_by(**asdict(binding), kind="day").where(until > now.isoformat(), until <= (now + day).isoformat()).order_by(until.desc()).limit(1)
     if conn.scalar(today.offset(WHOLE_DAILY - 1)):
         if conn.scalar(today.offset(LAST_DAILY - 1)):
             return Wait(now + hour)
@@ -237,8 +237,10 @@ class PeerMailStore:
             result = self._admit(conn, opened, peer, friend, content, now)
             conn.execute(decisions.insert().values(**identity, recipient_key_id=opened.recipient_key_id,
                          sender_key_id=opened.sender_key_id, action=result.action, reason=result.reason,
-                         row_id=result.row_id, receipt=result.receipt, charged_at=now.isoformat(), head_time=int(now.timestamp()),
+                         row_id=result.row_id, receipt=result.receipt, charged_at=now.isoformat(),
                          rejected_at=now.isoformat() if result.action == "refused" else None))
+            conn.execute(limits.delete().filter_by(**asdict(self.binding), kind="day").where(limits.c.expires_at <= now.isoformat()))
+            conn.execute(limits.insert().values(**asdict(self.binding), kind="day", entry_id=str(uuid4()), expires_at=(now + timedelta(days=1)).isoformat()))
             return result
 
     def _follow(self, conn: Connection, peer: Peer) -> bool:
