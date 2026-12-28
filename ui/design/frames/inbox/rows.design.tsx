@@ -308,6 +308,42 @@ const designFrames = frames([
     render: desk,
   },
   {
+    name: 'two-desk-hover-read',
+    title: '收件箱 · 桌面 · 鼠标停在一条已读上',
+    width: 1192,
+    height: 700,
+    status: 'shipped',
+    route: '/inbox',
+    fixtures: everything,
+    hover: '[data-inbox-session-id="ses_in_inbox"]',
+    render: desk,
+  },
+  phone('two-swipe-unread', '收件箱 · 手机 · 已读行左滑标为未读 · 未过 30%', everything, {
+    height: 844,
+    render: () => (
+      <>
+        {phoneApp}
+        <style>{`
+          [data-flip-id="ses_in_inbox"] > div:has(> article) { transform: translateX(-84px); }
+          [data-flip-id="ses_in_inbox"] [data-swipe-side="end"] { transform: translateX(calc(100% - 84px)); }
+        `}</style>
+      </>
+    ),
+  }),
+  phone('two-swipe-unread-armed', '收件箱 · 手机 · 已读行左滑标为未读 · 已过 30%', everything, {
+    height: 844,
+    render: () => (
+      <>
+        {phoneApp}
+        <style>{`
+          [data-flip-id="ses_in_inbox"] > div:has(> article) { transform: translateX(-144px); }
+          [data-flip-id="ses_in_inbox"] [data-swipe-side="end"] { transform: translateX(calc(100% - 144px)); }
+          [data-flip-id="ses_in_inbox"] .swipe-action { --swipe-armed: 1; }
+        `}</style>
+      </>
+    ),
+  }),
+  {
     name: 'two-peek',
     title: '收件箱 · 桌面 · 侧栏旁的浮层',
     width: 420,

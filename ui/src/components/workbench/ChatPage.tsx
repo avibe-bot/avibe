@@ -4475,6 +4475,8 @@ export const ChatPage: React.FC = () => {
   // the Inbox has put the count back, so its own clear is never seen after it.
   const refusedReadRef = useRef<{ sessionId: string; count: number } | null>(null);
   const currentSessionInboxUnread = sessionId ? inbox.unreadBySession[sessionId] ?? 0 : 0;
+  const currentSessionMarkedUnread = Boolean(sessionId && inbox.markedUnread?.has(sessionId));
+  const inboxUnreadLoaded = inbox.unreadLoaded ?? true;
   const seenRevisionsTimerRef = useRef<number | null>(null);
   const pendingSeenFlushRef = useRef<{
     sessionId: string;
@@ -4571,23 +4573,125 @@ export const ChatPage: React.FC = () => {
   }, [api, canChat, conversationInFront, messages, sessionId]);
   // Counts the signs of life that something unread was waiting for.
   const [signSeq, setSignSeq] = useState(0);
+  const newestAgentMessageKey = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const row = messages[i];
+      if (row.author === 'agent') return `${row.id}:${revisionOf(row) ?? 0}`;
+    }
+    return '';
+  }, [messages]);
+  const wasInFrontForRef = useRef<string | null>(null);
+  const prevMarkedForRef = useRef<{ sessionId: string; marked: boolean } | null>(null);
+  const markHoldRef = useRef<{ sessionId: string; count: number; lastMessageKey: string } | null>(null);
+  const prevMarkLocationKeyRef = useRef<string>(location.key);
+  const readEpochRef = useRef(0);
+  const inFlightReadRef = useRef<{
+    sessionId: string;
+    count: number;
+    epoch: number;
+    lastMessageKey: string;
+    again: boolean;
+  } | null>(null);
+  // Clear manual-mark hold and refused-read memory when the reader actually leaves this chat
+  // (different session, chat route no longer active) or explicitly reopens it via navigation
+  // (location.key change), NOT on window blur, page hide, Show Page, or App window focus.
+  useEffect(() => {
+    const reopened = prevMarkLocationKeyRef.current !== location.key;
+    prevMarkLocationKeyRef.current = location.key;
+    if (!routeSurfaceActive || !sessionId || reopened) {
+      wasInFrontForRef.current = null;
+      prevMarkedForRef.current = null;
+      markHoldRef.current = null;
+      refusedReadRef.current = null;
+      inFlightReadRef.current = null;
+      readEpochRef.current += 1;
+      return;
+    }
+    if (wasInFrontForRef.current && wasInFrontForRef.current !== sessionId) {
+      wasInFrontForRef.current = null;
+      refusedReadRef.current = null;
+      inFlightReadRef.current = null;
+      readEpochRef.current += 1;
+    }
+    if (prevMarkedForRef.current && prevMarkedForRef.current.sessionId !== sessionId) {
+      prevMarkedForRef.current = null;
+    }
+    if (markHoldRef.current && markHoldRef.current.sessionId !== sessionId) {
+      markHoldRef.current = null;
+    }
+  }, [location.key, routeSurfaceActive, sessionId]);
   useEffect(() => {
     // Org members without chat capability are viewers; viewing must not
     // consume the owner's unread state.
     if (!canChat) return;
     if (!conversationInFront) {
       refusedReadRef.current = null;
+      inFlightReadRef.current = null;
+      readEpochRef.current += 1;
       return;
     }
+    const alreadyInFront = Boolean(sessionId && wasInFrontForRef.current === sessionId);
+    const wasMarked = Boolean(
+      sessionId &&
+      prevMarkedForRef.current?.sessionId === sessionId &&
+      prevMarkedForRef.current.marked,
+    );
+    if (inboxUnreadLoaded) {
+      wasInFrontForRef.current = sessionId ?? null;
+      prevMarkedForRef.current = sessionId ? { sessionId, marked: currentSessionMarkedUnread } : null;
+    }
+    if (!sessionId) {
+      markHoldRef.current = null;
+      refusedReadRef.current = null;
+      inFlightReadRef.current = null;
+      readEpochRef.current += 1;
+      return;
+    }
+    // Trap 2: a chat already standing open in front (after initial unread hydration)
+    // when marked unread stays marked until the reader leaves and returns, opens it anew,
+    // or a new message arrives.
+    if (currentSessionMarkedUnread) {
+      const held = markHoldRef.current;
+      if (held && held.sessionId === sessionId) {
+        const newReplyArrived =
+          currentSessionInboxUnread > held.count || newestAgentMessageKey !== held.lastMessageKey;
+        if (!newReplyArrived) return;
+        markHoldRef.current = null;
+      } else if (inboxUnreadLoaded && alreadyInFront && !wasMarked) {
+        markHoldRef.current = {
+          sessionId,
+          count: currentSessionInboxUnread,
+          lastMessageKey: newestAgentMessageKey,
+        };
+        return;
+      }
+    } else if (markHoldRef.current?.sessionId === sessionId) {
+      markHoldRef.current = null;
+    }
     const count = Math.max(currentSessionInboxUnread, bootstrapUnreadPendingClear);
-    if (!sessionId || count <= 0) {
+    if (count <= 0) {
       refusedReadRef.current = null;
       return;
     }
     const refused = refusedReadRef.current;
     if (refused?.sessionId === sessionId && refused.count === count) return;
+    const inFlight = inFlightReadRef.current;
+    if (inFlight?.sessionId === sessionId && inFlight.count === count && inFlight.epoch === readEpochRef.current) {
+      if (newestAgentMessageKey !== inFlight.lastMessageKey) {
+        inFlight.again = true;
+      }
+      return;
+    }
     // Read by a sign of life, not by an open window (lib/signsOfLife).
     if (!isWindowInUse()) return onSignOfLife(() => setSignSeq((n) => n + 1));
+    const readEpoch = readEpochRef.current;
+    inFlightReadRef.current = {
+      sessionId,
+      count,
+      epoch: readEpoch,
+      lastMessageKey: newestAgentMessageKey,
+      again: false,
+    };
     const seenRows = messagesRef.current;
     const seenBatch = reviseLatestEnabled
       ? visitRevisions.takeUnsentSeenRevisions(seenRows)
@@ -4600,20 +4704,36 @@ export const ChatPage: React.FC = () => {
         ? markInboxRead(sessionId, undefined, seenBatch.entries)
         : markInboxRead(sessionId);
     void markPromise.then((applied) => {
+      const sameEpoch = readEpochRef.current === readEpoch;
+      const shouldRecheck = Boolean(
+        inFlightReadRef.current?.epoch === readEpoch && inFlightReadRef.current.again,
+      );
+      if (inFlightReadRef.current?.epoch === readEpoch) {
+        inFlightReadRef.current = null;
+      }
       seenBatch?.finish(applied);
       if (applied && seenBatch && seenBatch.entries.length > 0) {
         const nextRows = sessionId === sessionIdRef.current ? messagesRef.current : seenRows;
         flushSeenRevisions(sessionId, visitRevisions, nextRows);
       }
-      if (!applied) refusedReadRef.current = { sessionId, count };
-      else {
+      if (!applied) {
+        if (sameEpoch) {
+          refusedReadRef.current = { sessionId, count };
+        }
+      } else {
         if (refusedReadRef.current?.sessionId === sessionId) refusedReadRef.current = null;
         setBootstrapUnreadPendingClear(0);
+        // Only rerun when a genuinely newer agent reply arrived while this read was in flight.
+        if (sameEpoch && shouldRecheck) setSignSeq((n) => n + 1);
       }
     });
   }, [
     sessionId,
+    location.key,
     currentSessionInboxUnread,
+    currentSessionMarkedUnread,
+    inboxUnreadLoaded,
+    newestAgentMessageKey,
     bootstrapUnreadPendingClear,
     markInboxRead,
     conversationInFront,

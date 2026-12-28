@@ -95,6 +95,8 @@ function inboxValue(
   return inert<InboxState>({
     inboxSessions,
     unreadBySession,
+    categoryBySession: {},
+    markedUnread: new Set(),
     unreadLoaded: !fixtures.inboxLoading,
     totalUnread,
     badgeTotal,

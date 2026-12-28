@@ -52,6 +52,7 @@ const mocks = vi.hoisted(() => ({
     listSessionQueue: vi.fn(),
     listSessions: vi.fn(),
     markSessionRead: vi.fn(),
+    markSessionUnread: vi.fn(),
     mutateConfig: vi.fn(),
     onSessionArchived: vi.fn(),
     probeShowPageAccess: vi.fn(),
@@ -603,5 +604,549 @@ describe('ChatPage cross-session & streaming re-render isolation', () => {
       });
     });
     await waitFor(() => expect(screen.getByText('Authoritative live row')).toBeTruthy());
+  });
+
+  it('Trap 2: leaves an already-open chat alone when marked unread until a new message arrives or the reader leaves and returns', async () => {
+    mocks.api.markSessionRead.mockResolvedValue({ updated: 1, unread_counts: {}, unread_by_session: {}, marked_unread: [] });
+    mocks.api.getSessionBootstrap.mockImplementation((id: string) =>
+      Promise.resolve({
+        session: makeSession(id),
+        capabilities: { can_chat: true },
+        agents: [],
+        default_agent_name: null,
+        config: { ui: {} },
+        messages: [makeMessage(id, 'm0', 'Initial prompt', 0)],
+        next_before_id: null,
+        turn_state: idleTurnState,
+        queued: [],
+        draft: { text: '' },
+      }),
+    );
+
+    const NavButtons = () => {
+      const navigate = useNavigate();
+      return (
+        <>
+          <button type="button" onClick={() => navigate('/chat/ses_active')}>open active</button>
+          <button type="button" onClick={() => navigate('/inbox')}>open inbox</button>
+        </>
+      );
+    };
+
+    const hasFocusSpy = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+
+    render(
+      <UnsavedChangesContext.Provider value={unsavedChangesValue}>
+        <ToastContext.Provider value={toastValue}>
+          <NotificationPreferencesContext.Provider value={notifPrefsValue}>
+            <BotRosterContext.Provider value={botRosterValue}>
+              <WorkbenchInboxProvider>
+                <WorkbenchProjectsProvider>
+                  <MemoryRouter initialEntries={['/chat/ses_active']}>
+                    <NavButtons />
+                    <Routes>
+                      <Route path="/chat/:sessionId" element={<ChatPage />} />
+                      <Route path="/inbox" element={<div data-testid="inbox-route">Inbox</div>} />
+                    </Routes>
+                  </MemoryRouter>
+                </WorkbenchProjectsProvider>
+              </WorkbenchInboxProvider>
+            </BotRosterContext.Provider>
+          </NotificationPreferencesContext.Provider>
+        </ToastContext.Provider>
+      </UnsavedChangesContext.Provider>,
+    );
+
+    await waitFor(() => expect(screen.getByText('Initial prompt')).toBeTruthy());
+    await settle();
+    mocks.api.markSessionRead.mockClear();
+
+    // 1. Marked while open -> blur -> focus: STILL marked, NO markSessionRead sent!
+    act(() => {
+      for (const h of apiEventSubscribers) {
+        h.onInboxUnreadChanged?.({
+          session_id: 'ses_active',
+          unread_counts: {},
+          unread_by_session: { ses_active: 1 },
+          marked_unread: ['ses_active'],
+        });
+      }
+    });
+    await settle();
+    expect(mocks.api.markSessionRead).not.toHaveBeenCalled();
+
+    hasFocusSpy.mockReturnValue(false);
+    act(() => {
+      window.dispatchEvent(new Event('blur'));
+    });
+    await settle();
+    hasFocusSpy.mockReturnValue(true);
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await settle();
+    expect(mocks.api.markSessionRead).not.toHaveBeenCalled();
+
+    // 2. Blur again -> a new agent reply arrives during the blur -> focus: reads and clears the mark!
+    hasFocusSpy.mockReturnValue(false);
+    act(() => {
+      window.dispatchEvent(new Event('blur'));
+    });
+    await settle();
+    act(() => {
+      for (const h of apiEventSubscribers) {
+        h.onMessageNew?.(makeMessage('ses_active', 'm-reply-blur', 'Reply while blurred', 1));
+      }
+    });
+    await settle();
+    expect(mocks.api.markSessionRead).not.toHaveBeenCalled();
+
+    hasFocusSpy.mockReturnValue(true);
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await waitFor(() => {
+      expect(mocks.api.markSessionRead).toHaveBeenCalledWith('ses_active', undefined, { handleError: false });
+    });
+
+    // Clear the mark on server, then mark unread again while open -> held again.
+    mocks.api.markSessionRead.mockClear();
+    act(() => {
+      for (const h of apiEventSubscribers) {
+        h.onInboxUnreadChanged?.({
+          session_id: 'ses_active',
+          unread_counts: {},
+          unread_by_session: {},
+          marked_unread: [],
+        });
+      }
+    });
+    await settle();
+    act(() => {
+      for (const h of apiEventSubscribers) {
+        h.onInboxUnreadChanged?.({
+          session_id: 'ses_active',
+          unread_counts: {},
+          unread_by_session: { ses_active: 1 },
+          marked_unread: ['ses_active'],
+        });
+      }
+    });
+    await settle();
+    expect(mocks.api.markSessionRead).not.toHaveBeenCalled();
+
+    // 3. Clicking the already-open chat again (explicit same-chat reopen via navigate) clears the mark!
+    fireEvent.click(screen.getByRole('button', { name: 'open active' }));
+    await waitFor(() => {
+      expect(mocks.api.markSessionRead).toHaveBeenCalledWith('ses_active', undefined, { handleError: false });
+    });
+
+    // Mark unread again, leave to Inbox, and open ses_active again -> also clears the mark!
+    mocks.api.markSessionRead.mockClear();
+    act(() => {
+      for (const h of apiEventSubscribers) {
+        h.onInboxUnreadChanged?.({
+          session_id: 'ses_active',
+          unread_counts: {},
+          unread_by_session: {},
+          marked_unread: [],
+        });
+      }
+    });
+    await settle();
+    act(() => {
+      for (const h of apiEventSubscribers) {
+        h.onInboxUnreadChanged?.({
+          session_id: 'ses_active',
+          unread_counts: {},
+          unread_by_session: { ses_active: 1 },
+          marked_unread: ['ses_active'],
+        });
+      }
+    });
+    await settle();
+    expect(mocks.api.markSessionRead).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'open inbox' }));
+    await waitFor(() => expect(screen.getByTestId('inbox-route')).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'open active' }));
+    await waitFor(() => {
+      expect(mocks.api.markSessionRead).toHaveBeenCalledWith('ses_active', undefined, { handleError: false });
+    });
+  });
+
+  it('Trap 2 (opened blurred): a marked-unread chat opened for the first time while unfocused clears on focus', async () => {
+    const hasFocusSpy = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+    mocks.api.listInbox.mockResolvedValue({
+      sessions: [makeInboxRow('ses_first_blur', 'Marked before open', 1)],
+      next_cursor: null,
+      unread_by_session: { ses_first_blur: 1 },
+      marked_unread: ['ses_first_blur'],
+    });
+    mocks.api.getSessionBootstrap.mockImplementation((id: string) =>
+      Promise.resolve({
+        session: makeSession(id),
+        capabilities: { can_chat: true },
+        agents: [],
+        default_agent_name: null,
+        config: { ui: {} },
+        messages: [makeMessage(id, 'm0', 'Marked before open', 0)],
+        next_before_id: null,
+        turn_state: idleTurnState,
+        queued: [],
+        draft: { text: '' },
+      }),
+    );
+
+    render(
+      <UnsavedChangesContext.Provider value={unsavedChangesValue}>
+        <ToastContext.Provider value={toastValue}>
+          <NotificationPreferencesContext.Provider value={notifPrefsValue}>
+            <BotRosterContext.Provider value={botRosterValue}>
+              <WorkbenchInboxProvider>
+                <WorkbenchProjectsProvider>
+                  <MemoryRouter initialEntries={['/chat/ses_first_blur']}>
+                    <Routes>
+                      <Route path="/chat/:sessionId" element={<ChatPage />} />
+                    </Routes>
+                  </MemoryRouter>
+                </WorkbenchProjectsProvider>
+              </WorkbenchInboxProvider>
+            </BotRosterContext.Provider>
+          </NotificationPreferencesContext.Provider>
+        </ToastContext.Provider>
+      </UnsavedChangesContext.Provider>,
+    );
+
+    await waitFor(() => expect(screen.getByText('Marked before open')).toBeTruthy());
+    await settle();
+    expect(mocks.api.markSessionRead).not.toHaveBeenCalled();
+
+    // Window gains focus for the first time -> opens anew -> clears the mark!
+    hasFocusSpy.mockReturnValue(true);
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await waitFor(() => {
+      expect(mocks.api.markSessionRead).toHaveBeenCalledWith('ses_first_blur', undefined, { handleError: false });
+    });
+  });
+
+  it('Trap 2 (hydration): clears a pre-existing mark when a marked-unread chat opens directly before initial unread hydration finishes', async () => {
+    let resolveInitialInbox!: (val: unknown) => void;
+    mocks.api.listInbox.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveInitialInbox = resolve;
+        }),
+    );
+    mocks.api.getSessionBootstrap.mockImplementation((id: string) =>
+      Promise.resolve({
+        session: makeSession(id),
+        capabilities: { can_chat: true },
+        agents: [],
+        default_agent_name: null,
+        config: { ui: {} },
+        messages: [makeMessage(id, 'm0', 'Direct open prompt', 0)],
+        next_before_id: null,
+        turn_state: idleTurnState,
+        queued: [],
+        draft: { text: '' },
+      }),
+    );
+
+    render(
+      <UnsavedChangesContext.Provider value={unsavedChangesValue}>
+        <ToastContext.Provider value={toastValue}>
+          <NotificationPreferencesContext.Provider value={notifPrefsValue}>
+            <BotRosterContext.Provider value={botRosterValue}>
+              <WorkbenchInboxProvider>
+                <WorkbenchProjectsProvider>
+                  <MemoryRouter initialEntries={['/chat/ses_marked_direct']}>
+                    <Routes>
+                      <Route path="/chat/:sessionId" element={<ChatPage />} />
+                    </Routes>
+                  </MemoryRouter>
+                </WorkbenchProjectsProvider>
+              </WorkbenchInboxProvider>
+            </BotRosterContext.Provider>
+          </NotificationPreferencesContext.Provider>
+        </ToastContext.Provider>
+      </UnsavedChangesContext.Provider>,
+    );
+
+    // Transcript finishes hydrating BEFORE the initial unread map arrives.
+    await waitFor(() => expect(screen.getByText('Direct open prompt')).toBeTruthy());
+    await settle();
+    expect(mocks.api.markSessionRead).not.toHaveBeenCalled();
+
+    // Initial unread snapshot arrives with ses_marked_direct already marked -> clears it!
+    await act(async () => {
+      resolveInitialInbox({
+        sessions: [makeInboxRow('ses_marked_direct', 'Direct open prompt', 1)],
+        next_cursor: null,
+        unread_by_session: { ses_marked_direct: 1 },
+        marked_unread: ['ses_marked_direct'],
+      });
+    });
+    await waitFor(() => {
+      expect(mocks.api.markSessionRead).toHaveBeenCalledWith('ses_marked_direct', undefined, { handleError: false });
+    });
+  });
+
+  it('retries a previously refused markSessionRead when the reader explicitly reopens the chat, even if an earlier refusal lands late', async () => {
+    let resolveFirstRead!: (value: unknown) => void;
+    mocks.api.markSessionRead
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirstRead = resolve;
+          }),
+      )
+      .mockResolvedValue({ updated: 1, unread_counts: {}, unread_by_session: {}, marked_unread: [] });
+
+    mocks.api.listInbox.mockResolvedValue({
+      sessions: [makeInboxRow('ses_refused', 'Initial prompt', 1)],
+      next_cursor: null,
+      unread_by_session: { ses_refused: 1 },
+      marked_unread: [],
+    });
+    mocks.api.getSessionBootstrap.mockImplementation((id: string) =>
+      Promise.resolve({
+        session: makeSession(id),
+        capabilities: { can_chat: true },
+        agents: [],
+        default_agent_name: null,
+        config: { ui: {} },
+        messages: [makeMessage(id, 'm0', 'Initial prompt', 0)],
+        next_before_id: null,
+        turn_state: idleTurnState,
+        queued: [],
+        draft: { text: '' },
+      }),
+    );
+
+    const ReopenButton = () => {
+      const navigate = useNavigate();
+      return (
+        <button type="button" onClick={() => navigate('/chat/ses_refused')}>
+          reopen refused
+        </button>
+      );
+    };
+
+    render(
+      <UnsavedChangesContext.Provider value={unsavedChangesValue}>
+        <ToastContext.Provider value={toastValue}>
+          <NotificationPreferencesContext.Provider value={notifPrefsValue}>
+            <BotRosterContext.Provider value={botRosterValue}>
+              <WorkbenchInboxProvider>
+                <WorkbenchProjectsProvider>
+                  <MemoryRouter initialEntries={['/chat/ses_refused']}>
+                    <ReopenButton />
+                    <Routes>
+                      <Route path="/chat/:sessionId" element={<ChatPage />} />
+                    </Routes>
+                  </MemoryRouter>
+                </WorkbenchProjectsProvider>
+              </WorkbenchInboxProvider>
+            </BotRosterContext.Provider>
+          </NotificationPreferencesContext.Provider>
+        </ToastContext.Provider>
+      </UnsavedChangesContext.Provider>,
+    );
+
+    await waitFor(() => expect(mocks.api.markSessionRead).toHaveBeenCalledTimes(1));
+
+    // Resolve first read as refused (`applied = false`, no `updated`/`unread_by_session`).
+    await act(async () => {
+      resolveFirstRead({ error: 'unavailable' });
+    });
+    await settle();
+    // Stays refused while sitting still on the same visit (no retry loop).
+    expect(mocks.api.markSessionRead).toHaveBeenCalledTimes(1);
+
+    // Explicitly clicking the same chat again (`location.key` changes) clears refusedReadRef and retries!
+    fireEvent.click(screen.getByRole('button', { name: 'reopen refused' }));
+    await waitFor(() => expect(mocks.api.markSessionRead).toHaveBeenCalledTimes(2));
+
+    // Also prove a late refusal from a prior attempt that resolves AFTER an empty-map reset +
+    // new unread mark cannot poison the next explicit reopen.
+    let resolveLateRefusal!: (value: unknown) => void;
+    mocks.api.markSessionRead
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveLateRefusal = resolve;
+          }),
+      )
+      .mockResolvedValue({ updated: 1, unread_counts: {}, unread_by_session: {}, marked_unread: [] });
+
+    act(() => {
+      for (const h of apiEventSubscribers) {
+        h.onInboxUnreadChanged?.({
+          session_id: 'ses_refused',
+          unread_counts: {},
+          unread_by_session: { ses_refused: 1 },
+          marked_unread: [],
+        });
+      }
+    });
+    await waitFor(() => expect(mocks.api.markSessionRead).toHaveBeenCalledTimes(3));
+
+    // Empty-map event clears count to 0, then late refusal resolves, then marked unread -> reopen MUST still read!
+    act(() => {
+      for (const h of apiEventSubscribers) {
+        h.onInboxUnreadChanged?.({
+          session_id: 'ses_refused',
+          unread_counts: {},
+          unread_by_session: {},
+          marked_unread: [],
+        });
+      }
+    });
+    await settle();
+    await act(async () => {
+      resolveLateRefusal({ ok: true });
+    });
+    await settle();
+    act(() => {
+      for (const h of apiEventSubscribers) {
+        h.onInboxUnreadChanged?.({
+          session_id: 'ses_refused',
+          unread_counts: {},
+          unread_by_session: { ses_refused: 1 },
+          marked_unread: ['ses_refused'],
+        });
+      }
+    });
+    await settle();
+    fireEvent.click(screen.getByRole('button', { name: 'reopen refused' }));
+    await waitFor(() => expect(mocks.api.markSessionRead).toHaveBeenCalledTimes(4));
+  });
+
+  it('reads a second same-count reply that arrives while an earlier markSessionRead is still in flight', async () => {
+    let resolveFirstRead!: (value: unknown) => void;
+    mocks.api.markSessionRead
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirstRead = resolve;
+          }),
+      )
+      .mockResolvedValue({ updated: 1, unread_counts: {}, unread_by_session: {}, marked_unread: [] });
+
+    mocks.api.listInbox.mockResolvedValue({
+      sessions: [makeInboxRow('ses_two_replies', 'Reply 1', 1)],
+      next_cursor: null,
+      unread_by_session: { ses_two_replies: 1 },
+      marked_unread: [],
+    });
+    mocks.api.getSessionBootstrap.mockImplementation((id: string) =>
+      Promise.resolve({
+        session: makeSession(id),
+        capabilities: { can_chat: true },
+        agents: [],
+        default_agent_name: null,
+        config: { ui: {} },
+        messages: [makeMessage(id, 'm0', 'Reply 1', 0)],
+        next_before_id: null,
+        turn_state: idleTurnState,
+        queued: [],
+        draft: { text: '' },
+      }),
+    );
+
+    render(
+      <UnsavedChangesContext.Provider value={unsavedChangesValue}>
+        <ToastContext.Provider value={toastValue}>
+          <NotificationPreferencesContext.Provider value={notifPrefsValue}>
+            <BotRosterContext.Provider value={botRosterValue}>
+              <WorkbenchInboxProvider>
+                <WorkbenchProjectsProvider>
+                  <MemoryRouter initialEntries={['/chat/ses_two_replies']}>
+                    <Routes>
+                      <Route path="/chat/:sessionId" element={<ChatPage />} />
+                    </Routes>
+                  </MemoryRouter>
+                </WorkbenchProjectsProvider>
+              </WorkbenchInboxProvider>
+            </BotRosterContext.Provider>
+          </NotificationPreferencesContext.Provider>
+        </ToastContext.Provider>
+      </UnsavedChangesContext.Provider>,
+    );
+
+    await waitFor(() => expect(mocks.api.markSessionRead).toHaveBeenCalledTimes(1));
+
+    // A second reply arrives while the first markSessionRead is still held back, keeping count = 1.
+    act(() => {
+      for (const h of apiEventSubscribers) {
+        h.onMessageNew?.(makeMessage('ses_two_replies', 'm1', 'Reply 2', 1));
+        h.onInboxSessionUpdated?.(makeInboxRow('ses_two_replies', 'Reply 2', 1));
+      }
+    });
+    await settle();
+
+    // First read finishes (applied) -> effect reruns once and sends exactly one second read.
+    await act(async () => {
+      resolveFirstRead({ updated: 1, unread_counts: {}, unread_by_session: {}, marked_unread: [] });
+    });
+    await waitFor(() => expect(mocks.api.markSessionRead).toHaveBeenCalledTimes(2));
+    await settle();
+    expect(mocks.api.markSessionRead).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not loop markSessionRead when an applied read leaves count at 1 with no new reply', async () => {
+    mocks.api.markSessionRead.mockResolvedValue({
+      updated: 1,
+      unread_counts: {},
+      unread_by_session: { ses_stays_one: 1 },
+      marked_unread: [],
+    });
+    mocks.api.listInbox.mockResolvedValue({
+      sessions: [makeInboxRow('ses_stays_one', 'Only reply', 1)],
+      next_cursor: null,
+      unread_by_session: { ses_stays_one: 1 },
+      marked_unread: [],
+    });
+    mocks.api.getSessionBootstrap.mockImplementation((id: string) =>
+      Promise.resolve({
+        session: makeSession(id),
+        capabilities: { can_chat: true },
+        agents: [],
+        default_agent_name: null,
+        config: { ui: {} },
+        messages: [makeMessage(id, 'm0', 'Only reply', 0)],
+        next_before_id: null,
+        turn_state: idleTurnState,
+        queued: [],
+        draft: { text: '' },
+      }),
+    );
+
+    render(
+      <UnsavedChangesContext.Provider value={unsavedChangesValue}>
+        <ToastContext.Provider value={toastValue}>
+          <NotificationPreferencesContext.Provider value={notifPrefsValue}>
+            <BotRosterContext.Provider value={botRosterValue}>
+              <WorkbenchInboxProvider>
+                <WorkbenchProjectsProvider>
+                  <MemoryRouter initialEntries={['/chat/ses_stays_one']}>
+                    <Routes>
+                      <Route path="/chat/:sessionId" element={<ChatPage />} />
+                    </Routes>
+                  </MemoryRouter>
+                </WorkbenchProjectsProvider>
+              </WorkbenchInboxProvider>
+            </BotRosterContext.Provider>
+          </NotificationPreferencesContext.Provider>
+        </ToastContext.Provider>
+      </UnsavedChangesContext.Provider>,
+    );
+
+    await waitFor(() => expect(mocks.api.markSessionRead).toHaveBeenCalledTimes(1));
+    await settle();
+    expect(mocks.api.markSessionRead).toHaveBeenCalledTimes(1);
   });
 });
