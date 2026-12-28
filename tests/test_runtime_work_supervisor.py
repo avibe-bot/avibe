@@ -673,7 +673,7 @@ async def test_hfr_175_waiter_rechecks_service_lease_before_reacquiring(
 
     monkeypatch.setattr(
         "core.runtime_work.runtime.current_process_owns_service_instance",
-        lambda: owns_lease,
+        lambda *, cached=False: owns_lease,
     )
     supervisor = RuntimeWorkSupervisor(
         reconcile_interval=3600,
@@ -2119,7 +2119,7 @@ async def test_hfr_175_global_lease_loss_joins_every_registration(
 
     monkeypatch.setattr(
         "core.runtime_work.runtime.current_process_owns_service_instance",
-        lambda: owns_lease,
+        lambda *, cached=False: owns_lease,
     )
     supervisor = RuntimeWorkSupervisor(reconcile_interval=3600)
     supervisor._requires_service_lease = True

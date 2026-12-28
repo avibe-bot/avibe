@@ -1476,11 +1476,17 @@ that waits for an answer, or a job, Watch or one-time Task made after it took yo
 letter in. A recurring Task and an older Watch do not count. Where three or more Sessions wait only for each other in
 a circle, each of them is idle. A letter that itself answers one of theirs opens nothing.
 
-These forms are gone. Each prints one line with the command to use now, exits with
-2 and starts nothing: `--bot`, `--session-id` and `--queue` (now `vibe send`, with
-`--when next` for `--queue`), `--sync` and `--wait-timeout`, `--callback`,
-`--callback-session-id` and `--no-callback`. `--no-callback` of `vibe vault` is
-another option and stays.
+These forms are old:
+
+- `--bot` and `--session-id`, with `--queue` or `--no-reply`: this is `vibe send` now
+  (`--when next` for `--queue`). Through 3.2.16 the words still arrive, by the same
+  road; the command to use is printed on standard error, and whoever receives them
+  reads that they came by an old command. From 3.2.17 on they are refused.
+- `--sync` and `--wait-timeout`: refused before anything is sent, with the command to
+  use now and exit code 2, since the answer comes as a letter.
+- `--callback`, `--callback-session-id` and `--no-callback`, and `--queue` and
+  `--no-reply` for a new Session: they do nothing any more, and a line on standard
+  error says so. `--no-callback` of `vibe vault` is another option and stays.
 
 `--close-after` releases the new Session's Agent runtime after the Run settles and
 keeps the Session, transcript, and Run record.

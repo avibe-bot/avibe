@@ -63,6 +63,7 @@ from core.run_settlement import (
 )
 from core.processing_indicator import INTERRUPTED_REACTION_EMOJI, bot_im_indicators, im_receipt_context
 from core.services.dispatch import SOURCE_HUMAN, SOURCE_SCHEDULED, dispatch_turn_with_outcome
+from core.send_address import old_send_fact
 from core.session_handoff import BACKEND_HANDOFF_TURN_KEY
 from core.services.agent_steering import (
     SteerOutcome,
@@ -148,6 +149,13 @@ class _WebBotGrant:
     binding: dict[str, Any] | None
     resolution: AuthorizationResolution
     decided_at: int
+
+
+class _RemoteDenial(str):
+    def __new__(cls, code: str, unsent_reason: str | None = None):
+        value = super().__new__(cls, code)
+        value.unsent_reason = unsent_reason
+        return value
 
 
 @dataclass
@@ -3374,6 +3382,8 @@ class SessionTurnManager:
                     reason=reason,
                 ):
                     raise RuntimeError("remote Delivery authorization retirement lost")
+                from storage.background_turn_runs import _defer_queue_updated_from_connection
+                _defer_queue_updated_from_connection(conn, room_of(delivery))
                 logger.warning(
                     "retired remote-origin Delivery=%s before Agent dispatch: %s",
                     delivery["id"],
@@ -3493,7 +3503,7 @@ class SessionTurnManager:
             if decided_at >= remote_access._session_identity_deadline(config, principal):
                 return None
             resolution = remote_access.resolve_current_authorization(config, principal)
-            if resolution.current:
+            if resolution.current or resolution.state == "revoked":
                 return _WebBotGrant(identity, binding, resolution, decided_at)
         except Exception:
             logger.warning("Shared Bot delivery authority could not be resolved", exc_info=True)
@@ -3541,38 +3551,39 @@ class SessionTurnManager:
                 config = load_config()
                 cloud = config.remote_access.vibe_cloud
                 answer = web_bot_grant.resolution
-                resolved = context_from_session_payload(answer.payload)
                 now = int(time.time())
-                revoked, binding, record = auth.live_authority_rows(conn, answer.payload, now)
-                if not record or record["authorization_state"] != "current" or record["id"] != answer.payload["authorization_ref"]:
+                revoked, binding, record = auth.live_authority_rows(conn, answer.payload or {**identity, "instance_id": context.instance_id}, now)
+                if not (cloud.enabled and cloud.instance_id == context.instance_id and binding == web_bot_grant.binding
+                        and identity["_device_binding"] == remote_access.device_binding(config) and not revoked
+                        and remote_access.session_identity_is_current(identity, now=now)):
                     return "remote_chat_access_forbidden"
+                if answer.state == "revoked" or not record or record["authorization_state"] != "current" or record["id"] != answer.payload["authorization_ref"]:
+                    lost = record and record["authorization_state"] == "revoked" and (answer.state == "revoked" or record["id"] == answer.payload["authorization_ref"])
+                    return _RemoteDenial("remote_chat_access_forbidden", "sender_access_lost") if lost else "remote_chat_access_forbidden"
+                resolved = context_from_session_payload(answer.payload)
                 # Scoped refresh updates the same row in place. Its role can be
                 # unchanged even if an ACL principal disappeared after resolution.
                 current = context_from_session_payload({
                     **record["claims"], "sub": record["subject"], "email": record["email"],
                 })
-                if not (
-                    cloud.enabled and cloud.instance_id == context.instance_id
-                    and identity["_device_binding"] == remote_access.device_binding(config)
-                    and binding == web_bot_grant.binding and not revoked
-                    and remote_access.session_identity_is_current(identity, now=now)
-                    and _covers_web_bot_input(resolved, context) and _covers_web_bot_input(current, context)
-                    and web_bot_grant.decided_at <= now < answer.live_deadline(
-                        config, identity, record, now=web_bot_grant.decided_at,
-                    )
-                ):
+                if not (web_bot_grant.decided_at <= now < answer.live_deadline(config, identity, record, now=web_bot_grant.decided_at)):
                     return "remote_chat_access_forbidden"
+                if not (_covers_web_bot_input(resolved, context) and _covers_web_bot_input(current, context)):
+                    return "remote_chat_access_forbidden" if resolved.can_chat and current.can_chat else _RemoteDenial("remote_chat_access_forbidden", "sender_access_lost")
             except Exception:
                 logger.warning("Shared Bot delivery authority could not be rechecked", exc_info=True)
                 return "remote_chat_access_forbidden"
             # A new grant can veto this conversation, never enlarge the admission
             # carried to the Agent. Keep the original checks and input metadata below.
             if not project_access_service.can_chat_session(conn, current, delivery["session_id"], bot_conversation=True):
-                return "remote_project_access_forbidden"
+                return _RemoteDenial("remote_project_access_forbidden", "sender_access_lost")
         if not project_access_service.can_chat_session(
             conn, context, str(delivery["session_id"]), bot_conversation=bot_conversation,
         ):
-            return "remote_project_access_forbidden"
+            sid = str(delivery["session_id"])
+            pid = project_access_service.get_session_project_id(conn, sid)
+            active = project_access_service.session_exists(conn, sid) and (not pid or project_access_service.is_active_project(conn, pid))
+            return _RemoteDenial("remote_project_access_forbidden", "sender_access_lost") if active else "remote_project_access_forbidden"
         try:
             session = workbench_sessions_service.get_session(
                 conn,
@@ -4213,8 +4224,9 @@ class SessionTurnManager:
                     trigger = harness_sources[0].get("task_trigger_kind")
                     if trigger in ("watch", "agent_run"):
                         late = late_facts(conn, run_ids, trigger=trigger)
+            old = {str(spec.get("task_execution_id")): old_send_fact(command) for spec in harness_sources if (command := spec.get("old_command"))}
             harness_members = [(harness_source(spec, speaks_by_send=speaks_by_send), hint,
-                                ", ".join(facts[run_id] for facts in (whose, late) if (run_id := str(spec.get("task_execution_id"))) in facts))
+                                ", ".join(facts[run_id] for facts in (old, whose, late) if (run_id := str(spec.get("task_execution_id"))) in facts))
                                for spec, hint in zip(harness_sources, harness_hints)]
             # Carried inputs say so first, in the same Harness lines (approved copy).
             carry_line = delivery_store.turn_carry_line(payloads)
@@ -4460,7 +4472,7 @@ class SessionTurnManager:
                 or self._is_remote_person_input(row)
             ]
             if remote_inputs:
-                def check_steer() -> set[str] | None:
+                def check_steer() -> dict[str, str] | None:
                     grants = {
                         row["id"]: self._resolve_web_bot_delivery(row) for row in remote_inputs
                         if delivery_store.web_bot_conversation_identity(row) is not None
@@ -4481,8 +4493,8 @@ class SessionTurnManager:
                                     or target["control_state"] in {"pending", "interrupting", "waiting_terminal"}):
                                 return None
                         return {
-                            str(row["id"]) for row in remote_inputs
-                            if self._remote_delivery_execution_denial(conn, row, web_bot_grant=grants.get(row["id"]))
+                            str(row["id"]): reason for row in remote_inputs
+                            if (reason := self._remote_delivery_execution_denial(conn, row, web_bot_grant=grants.get(row["id"])))
                         }
 
                 denied_ids = await self._run_off_loop(check_steer)
@@ -4510,8 +4522,8 @@ class SessionTurnManager:
             # In a mixed batch a refusal retires only the denied inputs.
             if denied_ids:
                 return await self._finish_steer(
-                    delivery_id, steer_result(SteerOutcome.REFUSED, reason="remote_chat_access_forbidden"),
-                    context=context, expected_attempt_id=attempt_id, retire_delivery_ids=denied_ids,
+                    delivery_id, steer_result(SteerOutcome.REFUSED, reason="remote_chat_access_forbidden", denials=denied_ids),
+                    context=context, expected_attempt_id=attempt_id, retire_delivery_ids=set(denied_ids),
                 )
             receipt = await self._attempt_steer(backend, request)
         return await self._finish_steer(delivery_id, receipt, context=context, expected_attempt_id=attempt_id)

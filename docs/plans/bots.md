@@ -122,9 +122,10 @@ own. A Session has none of these; a Bot has all three.
 - **A result is a letter its author writes** (owner decision, 2026-12-28). Nothing
   carries a Session's last reply back, no command waits for one, and
   `vibe agent run` only brings in somebody new: a Session or a fork. Its old forms
-  (`--bot`, `--session-id`, `--queue`, `--no-reply`, `--sync`, `--wait-timeout`,
-  `--callback`, `--callback-session-id`, `--no-callback`) print one line with the
-  command to use now, exit with 2 and start nothing. A run that could not start,
+  that name somebody who is there (`--bot`, `--session-id`) become a `vibe send`
+  through 3.2.16, and both sides are told the command to use: a script may call them
+  only on the day something is on fire. `--sync` and `--wait-timeout` are refused
+  before anything is sent; the callback flags do nothing. A run that could not start,
   failed, was canceled or was interrupted still tells its sender at once;
   `callback_session_id` and `callback_status` are the address and the state of that
   notice, and of nothing else. Vault approval auto-resume is separate.
