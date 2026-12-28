@@ -198,6 +198,36 @@ async def test_replaced_lock_fences_cron_and_waiter_before_next_poll(service_loc
     await asyncio.wait_for(observed_loss(), 2)
 
 
+def test_current_home_record_uses_the_locked_target_not_the_selected_link(tmp_path, monkeypatch):
+    from config import home_record
+
+    target = tmp_path.resolve() / 'physical'
+    target.mkdir()
+    link = tmp_path / 'selected'
+    link.symlink_to(target, target_is_directory=True)
+    monkeypatch.setenv('AVIBE_HOME', str(link))
+    home_record.note_service_home()
+    expected = home_record.current_home_record()
+    assert expected['current'] == {'selected': str(link), 'physical': str(target)}
+    runtime.acquire_service_instance_lock()
+    try:
+        resolve = Path.resolve
+
+        def check(path, *args, **kwargs):
+            assert path != link, 'controller rediscovered AVIBE_HOME through its selected spelling'
+            return resolve(path, *args, **kwargs)
+
+        with monkeypatch.context() as pinned:
+            pinned.setattr(Path, 'resolve', check)
+            assert home_record.current_home_record() == expected
+            assert home_record.current_home_record(tmp_path) is None
+            pinned.setenv('AVIBE_HOME', str(tmp_path))
+            assert home_record.current_home_record() is None
+    finally:
+        runtime.release_service_instance_lock(verify_owner=True)
+    assert home_record.current_home_record() == expected
+
+
 def test_service_paths_are_pinned_only_for_the_owning_home(service_lock, tmp_path, monkeypatch):
     root = service_lock.parent.parent
     with monkeypatch.context() as pinned:

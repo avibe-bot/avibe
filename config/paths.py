@@ -79,10 +79,14 @@ def pin_service_home(root: Path | None) -> None:
     _service_home = (_home_key(), root) if root is not None else None
 
 
-def get_vibe_remote_dir() -> Path:
+def pinned_service_home() -> Path | None:
     pinned = _service_home
-    if pinned is not None and pinned[0] == _home_key():
-        return pinned[1]
+    return pinned[1] if pinned is not None and pinned[0] == _home_key() else None
+
+
+def get_vibe_remote_dir() -> Path:
+    if (root := pinned_service_home()) is not None:
+        return root
     custom = os.environ.get(AVIBE_HOME_ENV)
     if custom:
         return _expand_path(custom)
