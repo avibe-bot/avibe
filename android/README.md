@@ -34,6 +34,15 @@ API 26 is the development floor for the WebView renderer recovery callback.
 The provisional package is `bot.avibe.android`, with `.debug` and `.fixture`
 suffixes for local builds. System WebView is the only Web runtime.
 
+For a managed instance on the same Wi-Fi, the App automatically upgrades
+eligible Workbench connections from the Cloudflare tunnel to the authenticated
+LAN path. The visible HTTPS URL and Android certificate validation stay
+unchanged, and each failed direct stream falls back to Cloudflare. There is no
+transport setting or prompt. WebViews without both proxy-override features,
+devices with an explicit system HTTP proxy or PAC, and networks without a
+validated LAN path keep using Cloudflare. This release does not use remote
+hole punching or an Iroh relay.
+
 The minimum supported WebView engine is Chromium 111 (decision of December 17,
 2026). Older engines can still open Workbench and see a dismissible notice
 once per Chromium major. Selecting **Got it** remembers the acknowledgement

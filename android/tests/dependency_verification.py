@@ -76,7 +76,6 @@ def run_gradle(
         "--no-daemon",
         "--dependency-verification",
         "strict",
-        "-PqualifyIroh=true",
         "-PverificationConfiguration=irohProbeRuntimeClasspath",
         "-I",
         str(project / "tests" / INIT_SCRIPT.name),
