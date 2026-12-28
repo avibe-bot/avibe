@@ -160,7 +160,7 @@ export const SearchPage: React.FC = () => {
           />
           {t('workbench.search.includeArchived')}
         </label>
-        {showHint && showKept && <KeptList />}
+        {showHint && showKept && <KeptList onFocusSearch={() => inputRef.current?.focus()} />}
         {showHint && !showKept && (
           <div className="px-2.5 py-12 text-center text-[13px] text-muted">
             {t('workbench.search.hint')}

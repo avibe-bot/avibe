@@ -15,6 +15,7 @@ import { InstanceAuthorizationContext } from '../../../context/InstanceAuthoriza
 import { ToastProvider } from '../../../context/ToastProvider';
 import { DENIED_INSTANCE_CAPABILITIES, OWNER_INSTANCE_CAPABILITIES } from '../../../lib/sessionInfo';
 import { InboxPage } from '../InboxPage';
+import { SearchPage } from '../SearchPage';
 import { writeInboxFilter } from '../../../lib/inboxFilterMemory';
 import { TodoBarItems, TodoMarks, type TodoChatPlace } from './TodoMarks';
 import { KeptList, TodoTab } from './TodoTab';
@@ -43,6 +44,11 @@ const inboxFeed = vi.hoisted(() => ({
 
 vi.mock('../../../context/WorkbenchInboxContext', () => ({
   useWorkbenchInbox: () => inboxFeed,
+}));
+
+vi.mock('../search/useAppSearch', () => ({
+  useAppSearchResults: () => ({ results: [], loading: false }),
+  useOpenSearchApp: () => () => {},
 }));
 
 function makeI18n(lng: 'en' | 'zh' = 'zh') {
@@ -623,16 +629,21 @@ describe('TodosProvider live SSE and Undo toast', () => {
     await screen.findByText('Loaded under StrictMode');
   });
 
-  it('desktop row menu choices update hurry without navigating and restore focus to the row link on close', async () => {
-    const updatedRow = sampleTodo({ id: 'm1:0', line: 'Review schema', hurry: 'urgent' });
+  it('desktop row menu choices never navigate, keep row unfocused after pointer choice, and restore focus after keyboard choice', async () => {
+    const urgentRow = sampleTodo({ id: 'm1:0', line: 'Review schema', hurry: 'urgent' });
+    const laterRow = sampleTodo({ id: 'm1:0', line: 'Review schema', hurry: 'later' });
+    let current = sampleTodo({ id: 'm1:0', line: 'Review schema', hurry: null });
     const store = new TodoStore({
-      getTodos: async () => ({ todos: [updatedRow], struck_today: [], server_time: '' }),
-      putMessageTodo: async () => ({ todo: updatedRow, changed: true }),
+      getTodos: async () => ({ todos: [current], struck_today: [], server_time: '' }),
+      putMessageTodo: async (_s, _m, body) => {
+        current = body.hurry === 'urgent' ? urgentRow : laterRow;
+        return { todo: current, changed: true };
+      },
       getKeeps: async () => ({ keeps: [] }),
       putMessageKeep: async () => ({ kept: false }),
     });
     store.seed({
-      todos: [sampleTodo({ id: 'm1:0', line: 'Review schema', hurry: null })],
+      todos: [current],
       todosStatus: 'loaded',
       todosLoadedOnce: true,
     });
@@ -655,15 +666,24 @@ describe('TodosProvider live SSE and Undo toast', () => {
       </I18nextProvider>,
     );
 
+    // 1. Mouse click (detail: 1) on Urgent: updates hurry, does NOT navigate, and leaves row link unfocused
+    // so group-focus-within does not keep hiding the chosen Urgent word and time.
     const moreBtn = document.querySelector<HTMLButtonElement>('[data-todo-menu]')!;
-    fireEvent.click(moreBtn);
+    fireEvent.click(moreBtn, { detail: 1 });
     const urgentChoice = await screen.findByRole('button', { name: 'Urgent' });
-    fireEvent.click(urgentChoice);
+    fireEvent.click(urgentChoice, { detail: 1 });
 
     expect(setTodoHurry).toHaveBeenCalledWith(expect.objectContaining({ id: 'm1:0' }), 'urgent');
-    // Must NOT navigate away from /inbox when clicking a choice in the portaled popover.
     expect(document.querySelector('[data-loc]')?.textContent).toBe('/inbox');
-    // Focus restores to the visible row link instead of the display:none More trigger.
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Urgent' })).toBeNull());
+    expect(document.activeElement).not.toBe(document.querySelector('[data-todo="m1:0"] a[href]'));
+
+    // 2. Keyboard choice (detail: 0) on No rush: restores focus to the visible row link.
+    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-todo-menu]')!, { detail: 0 });
+    const laterChoice = await screen.findByRole('button', { name: 'No rush' });
+    fireEvent.click(laterChoice, { detail: 0 });
+
+    expect(document.querySelector('[data-loc]')?.textContent).toBe('/inbox');
     await waitFor(() => {
       expect(document.activeElement).toBe(document.querySelector('[data-todo="m1:0"] a[href]'));
     });
@@ -737,26 +757,31 @@ describe('TodosProvider live SSE and Undo toast', () => {
     });
     unmount();
 
+    // Render through real SearchPage so KeptList unmounts on the exact update the last saved item leaves.
+    const mockApi = {
+      searchMessages: vi.fn(async () => ({ sessions: [] })),
+      connectWorkbenchEvents: vi.fn(() => () => {}),
+    } as unknown as ApiContextType;
     render(
       <I18nextProvider i18n={i18n}>
         <MemoryRouter initialEntries={['/search']}>
-          <main>
-            <input type="search" aria-label="Search" />
+          <ApiContext.Provider value={mockApi}>
             <BotsContext.Provider value={botsState}>
               <TodosContext.Provider value={contextFor(store)}>
-                <KeptList finePointer />
+                <SearchPage />
               </TodosContext.Provider>
             </BotsContext.Provider>
-          </main>
+          </ApiContext.Provider>
         </MemoryRouter>
       </I18nextProvider>,
     );
 
-    const unkeepBtn = document.querySelector<HTMLButtonElement>('[data-kept="k1"] [data-kept-unkeep]')!;
+    const unkeepBtn = document.querySelector<HTMLButtonElement>('[data-flip-id="k1"] [data-kept-unkeep]')!;
     unkeepBtn.focus();
     fireEvent.click(unkeepBtn, { detail: 0 });
     await waitFor(() => {
-      expect(document.activeElement).toBe(screen.getByRole('searchbox'));
+      expect(document.querySelector('[data-kept-list]')).toBeNull();
+      expect(document.activeElement).toBe(screen.getByRole('textbox', { name: en.workbench.search.placeholder }));
     });
   });
 
