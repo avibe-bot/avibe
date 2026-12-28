@@ -293,7 +293,7 @@ async def cloud_audio(config, action: str, value: str) -> dict:
         raise VoiceUpstreamFailure("network") from None
 
 
-async def handle_device_voice(controller, request: ControlRequest, *, run_sync=asyncio.to_thread, emit=None) -> dict:
+async def _handle_legacy_device_voice(controller, request: ControlRequest, *, run_sync=asyncio.to_thread, emit=None) -> dict:
     """Trusted private IPC; model execution is always the isolated chat-only path."""
     from core.handlers.device_chat import DeviceChat, ToolsForbidden, TargetBotError
     from vibe import cli
@@ -422,3 +422,61 @@ async def handle_device_voice(controller, request: ControlRequest, *, run_sync=a
         if isinstance(error, VoiceUpstreamFailure) and action in {"voice_turn", "transcribe"}:
             response["payload"]["failure_detail"] = error.detail
         return response
+
+
+async def handle_device_voice(controller, request: ControlRequest, *, run_sync=asyncio.to_thread, emit=None, peer=None) -> dict:
+    """Only a Controller-managed kernel peer may enter the hardware Session path."""
+    from core.handlers.device_session import DeviceSessions, POLICY
+    from core.surface_v1 import SurfaceError
+    from vibe.voicebox_settings import VoiceboxError
+
+    from vibe import cli
+
+    authority = await run_sync(lambda: cli._cli_invocation_authority(request.caller_env))
+    if authority is not None:
+        return _failure(controller, "local_device_only", "localOnly")
+    args = request.arguments
+    action = args.get("action")
+    # Target diagnostics are used by Owner pairing management, before any listener exists.
+    if action == "target":
+        return await _handle_legacy_device_voice(controller, request, run_sync=run_sync, emit=emit)
+    if request.expired:
+        return _failure(controller, "deadline_expired", "expired")
+    sessions = getattr(controller, "device_sessions", None)
+    if not isinstance(sessions, DeviceSessions):
+        return _failure(controller, "device_voice_unavailable", "unavailable")
+    try:
+        await run_sync(lambda: sessions.listeners.verify_peer(peer))
+        if action == "status" and set(args) == {"action"}:
+            from core.audio_asr import AudioAsrService
+
+            payload = {"execution_policy": POLICY,
+                       "asr_available": await run_sync(AudioAsrService(controller.config).is_available),
+                       "tts_available": "requires_cloud_capability"}
+        elif action == "open":
+            payload = await sessions.open(peer, args)
+        elif action == "close" and set(args) == {"action", "conversation_id"}:
+            await sessions.close(peer, args["conversation_id"])
+            payload = {}
+        elif action == "close_device" and set(args) == {"action", "device_id"}:
+            for cid, conversation in list(sessions.conversations.items()):
+                if conversation.binding.binding_id == args["device_id"]:
+                    await sessions.close(peer, cid)
+            payload = {}
+        elif action == "transcribe" and set(args) == {"action", "audio", "conversation_id", "request_id"}:
+            conversation = sessions._conversation(args["conversation_id"])
+            await sessions.check(peer, conversation)
+            payload = await cloud_audio(controller.config, "transcribe", args["audio"])
+            conversation.unheard_request = args["request_id"] if not re.sub(r"[\s。！？,.!?，、…]", "", payload["text"]) else None
+        elif action == "speech" and set(args) == {"action", "text"}:
+            payload = await cloud_audio(controller.config, "speech", args["text"])
+        elif action == "chat_stream" and set(args) == {"action", "conversation_id", "request_id", "text"} and emit:
+            payload = await sessions.answer(peer, args["conversation_id"], args["request_id"], args["text"], emit, deadline=request.deadline)
+        elif action == "playback" and set(args) == {"action", "conversation_id", "request_id", "segment_ids"}:
+            await sessions.playback(peer, args["conversation_id"], args["request_id"], args["segment_ids"])
+            payload = {}
+        else:
+            raise ValueError("invalid_device_request")
+        return result({"ok": True, "kind": "device_voice", **payload})
+    except (ValueError, TypeError, OSError, asyncio.TimeoutError, VoiceboxError, SurfaceError):
+        return _failure(controller, "device_voice_unavailable", "unavailable")

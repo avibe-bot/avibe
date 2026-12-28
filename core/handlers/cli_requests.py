@@ -430,13 +430,27 @@ async def handle_control_request(
     *,
     run_sync: Callable[[Callable[[], Any]], Awaitable[Any]] = asyncio.to_thread,
     device_emit=None,
+    peer=None,
 ) -> dict[str, Any]:
     try:
         request = ControlRequest.from_payload(payload)
+        if request.operation == "device.voice.listener":
+            from vibe.voicebox_settings import VoiceboxError, model_or_error
+
+            if request.expired:
+                return failure("deadline_expired", "Control request expired before execution")
+            if set(request.arguments) != {"action", "model"} or request.arguments["action"] != "ensure":
+                return failure("invalid_device_request", "Invalid listener request")
+            try:
+                model = model_or_error(request.arguments["model"])
+                await run_sync(lambda: controller.device_listeners.ensure(model))
+            except VoiceboxError as error:
+                return failure(error.code, "Voice hardware listener is not running")
+            return result({"ok": True, "running": True})
         if request.operation == "device.voice":
             from core.handlers.device_voice import handle_device_voice
 
-            return await handle_device_voice(controller, request, run_sync=run_sync, emit=device_emit)
+            return await handle_device_voice(controller, request, run_sync=run_sync, emit=device_emit, peer=peer)
         if request.operation == "vault.generate":
             from core.handlers.vault_generation import handle_generate_control_request
 

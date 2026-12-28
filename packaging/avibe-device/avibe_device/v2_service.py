@@ -18,6 +18,7 @@ from .v2 import DEFAULT_PORT, Identity, PairingError, Store, descriptor
 from .v2_server import check_bind, listener, stop_v2
 
 API_VERSION = 2
+SESSION_BINDING_VERSION = 1
 LISTENER_ACTION_SOURCE = True
 OPERATIONS = ("status", "start", "stop", "bind", "target", "unpair", "reset")
 
@@ -38,11 +39,14 @@ def status(root: Path) -> dict:
     return {"version": API_VERSION, "state": "ok", **projection, "listener": address, "descriptor": link}
 
 
-def start(root: Path, *, bind: str, port: int = DEFAULT_PORT, timeout: float = 8.0, source: str = "service") -> dict:
+def launch(root: Path, *, bind: str, port: int = DEFAULT_PORT, source: str = "service") -> subprocess.Popen:
+    """Spawn our own child, without adopting an existing or concurrent lease holder.
+
+    The Controller owns managed readiness and registration. The released ``start`` API
+    below retains its detached/concurrent-start semantics for older hosts.
+    """
     root = Path(root).absolute()  # The child's cwd and --state-dir must name the same directory.
     check_bind(bind, port)
-    if listener(root) is not None:
-        return status(root)
     if status(root).get("state") == "unavailable":
         raise PairingError("state_unavailable")  # Only an explicit reset gets out of this.
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -55,6 +59,15 @@ def start(root: Path, *, bind: str, port: int = DEFAULT_PORT, timeout: float = 8
     # The host never leaves a zombie behind: reap this child whenever it exits.
     listener_log.event(root, "spawn", source, pid=child.pid)
     threading.Thread(target=listener_log.reap, args=(root, child, source), name="avibe-device-reaper", daemon=True).start()
+    return child
+
+
+def start(root: Path, *, bind: str, port: int = DEFAULT_PORT, timeout: float = 8.0, source: str = "service") -> dict:
+    root = Path(root).absolute()
+    check_bind(bind, port)
+    if listener(root) is not None:
+        return status(root)
+    child = launch(root, bind=bind, port=port, source=source)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if listener(root) is not None:

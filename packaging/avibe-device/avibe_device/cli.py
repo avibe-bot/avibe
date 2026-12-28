@@ -145,7 +145,10 @@ def main(argv=None) -> int:
     target.add_argument("--bot", required=True)
     for name in ("revoke", "enable", "disable", "stop", "status", "doctor"):
         commands.add_parser(name)
-    history_parser = commands.add_parser("history")
+    history_parser = commands.add_parser(
+        "history", help="Read isolated history on a legacy host; managed Session history is in Avibe Web.",
+        description="Read isolated history on a legacy host. For managed Session voice, use Avibe Web.",
+    )
     history_parser.add_argument("--conversation-id")
     serve_parser = commands.add_parser("serve")
     serve_parser.add_argument("--bind", default="127.0.0.1")

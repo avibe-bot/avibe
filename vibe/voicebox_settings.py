@@ -32,6 +32,8 @@ ERROR_STATUS = {
     "stop_device_before_target_change": 409,
     "pair_device_first": 409,
     "listener_already_running": 409,
+    "listener_not_desired": 409,
+    "listener_unverified": 409,
     "no_lan_address": 409,
     "invalid_bot": 400,
     "invalid_request": 400,

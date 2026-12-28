@@ -171,6 +171,28 @@ def plugin(management_http, monkeypatch, codec):  # noqa: F811
     monkeypatch.setattr(voicebox_settings, "lan_address", lambda: "192.168.50.7")
     monkeypatch.setattr(voicebox_settings, "host_name", lambda: "Studio Mac")
     switch(True)
+    def ensure(payload, **_kwargs):
+        from core.control_requests import failure, result
+        from core.device_listener import voicebox_change_lock
+        from storage import voice_hardware_setting
+        from vibe import ui_server
+
+        assert payload["operation"] == "device.voice.listener"
+        assert payload["arguments"] == {"action": "ensure", "model": "m5stack-cores3"}
+        # The other process takes this lock. Holding it over IPC would deadlock.
+        with voicebox_change_lock():
+            with ui_server._projects_engine().connect() as conn:
+                if not voice_hardware_setting.enabled(conn) or not voice_hardware_setting.desired_running(conn, "m5stack-cores3"):
+                    return failure("listener_not_desired", "Not running")
+            try:
+                host = voicebox_settings.lan_address()
+                if host is None:
+                    return failure("no_lan_address", "Not running")
+                service.start(voicebox_settings.state_dir(), bind=host, port=8766)
+            except PairingError as error:
+                return failure(error.code, "Not running")
+            return result({"ok": True, "running": True})
+    monkeypatch.setattr("vibe.internal_client.control_request_sync", ensure)
     return service
 
 
@@ -222,7 +244,8 @@ def test_owner_pairs_through_the_contract_without_any_secret_in_responses(manage
     started = owner("POST", BASE + "/listener", payload={"action": "start"}).get_json()
     assert started["running"] and started["ota_address"].startswith("https://192.168.50.7:8766/device/v2#")
     assert desired_running() is True
-    assert plugin.calls[-1] == ("start", root, "192.168.50.7", 8766)
+    assert ("start", root, "192.168.50.7", 8766) in plugin.calls
+    assert plugin.calls[-1] == ("status", root)
     wrong = owner("POST", BASE + "/bind", payload={"code": "000000", "bot_id": "main"})
     assert wrong.status_code == 422 and wrong.get_json() == {"ok": False, "error": "wrong_or_expired"}
     malformed = owner("POST", BASE + "/bind", payload={"code": "12345", "bot_id": "main"})
@@ -446,22 +469,22 @@ def test_changes_wait_for_a_start_in_progress_and_then_stop_it(monkeypatch, plug
 
     Requests run concurrently in the server (each in its own worker thread); this drives the two
     critical sections from two threads directly, since the test client serializes requests."""
-    import contextlib
     import threading
-    from types import SimpleNamespace
 
     from vibe import ui_server
     from vibe.voicebox_settings import VoiceboxSettings
 
-    switch = {"on": True}
+    from storage import voice_hardware_setting
+    from core.control_requests import result
+    from core.device_listener import voicebox_change_lock
+
     monkeypatch.setattr(ui_server, "_voicebox_settings",
-                        lambda model=None: VoiceboxSettings([], model=model, enabled=switch["on"]))
-    monkeypatch.setattr(ui_server, "_projects_engine",
-                        lambda: SimpleNamespace(begin=lambda: contextlib.nullcontext(None)))
-    monkeypatch.setattr("storage.voice_hardware_setting.set_enabled",
-                        lambda conn, value: switch.__setitem__("on", value))
-    monkeypatch.setattr("storage.voice_hardware_setting.set_desired_running", lambda *args: None)
-    monkeypatch.setattr("vibe.voicebox_settings.lan_address", lambda: "192.168.50.7")
+                        lambda model=None: VoiceboxSettings([], model=model, enabled=True))
+    def ensure(payload, **kwargs):
+        with voicebox_change_lock():
+            plugin.start(voicebox_settings.state_dir(), bind="192.168.50.7", port=8766)
+        return result({"ok": True, "running": True})
+    monkeypatch.setattr("vibe.internal_client.control_request_sync", ensure)
     plugin.hold, plugin.entered = threading.Event(), threading.Event()
     starting = threading.Thread(target=lambda: ui_server._voicebox_change("start"))
     starting.start()
@@ -478,131 +501,18 @@ def test_changes_wait_for_a_start_in_progress_and_then_stop_it(monkeypatch, plug
     switching.join(5)
     assert not switching.is_alive()
     assert plugin.running is None  # It ran after the start, so it stopped that listener.
-    assert switch["on"] is (second != "off")
+    with ui_server._projects_engine().connect() as conn:
+        assert voice_hardware_setting.enabled(conn) is (second != "off")
     assert codec.state == ("missing" if second == "uninstall" else "installed")
 
 
-def test_startup_restores_a_legacy_confirmed_pairing_and_records_the_intent(plugin):  # noqa: F811
-    from vibe import ui_server
-
-    plugin.binding = {
-        "binding_id": "b" * 32,
-        "device_id": "02:00:00:00:00:01",
-        "bot": "main",
-        "created_at": 1.0,
-        "confirmed_at": 2.0,
-    }
-    assert desired_running() is None
-
-    outcome = ui_server._reconcile_voicebox_listeners_on_startup()
-
-    assert outcome == {"restored": ["m5stack-cores3"], "skipped": [], "failed": []}
-    assert plugin.running == {"host": "192.168.50.7", "port": 8766}
-    assert desired_running() is True
-
-
-def test_startup_skips_an_already_running_listener(plugin):  # noqa: F811
-    from vibe import ui_server
-
-    plugin.binding = {
-        "binding_id": "b" * 32,
-        "device_id": "02:00:00:00:00:01",
-        "bot": "main",
-        "created_at": 1.0,
-        "confirmed_at": 2.0,
-    }
-    plugin.running = {"host": "192.168.50.7", "port": 8766}
-    before = len([call for call in plugin.calls if call[0] == "start"])
-
-    outcome = ui_server._reconcile_voicebox_listeners_on_startup()
-
-    assert outcome == {"restored": [], "skipped": ["m5stack-cores3"], "failed": []}
-    assert desired_running() is True  # The legacy running state is migrated once.
-    assert len([call for call in plugin.calls if call[0] == "start"]) == before
-
-
-def test_an_explicit_stop_survives_startup_reconciliation(management_http, plugin):  # noqa: F811
-    from vibe import ui_server
-
-    plugin.binding = {
-        "binding_id": "b" * 32,
-        "device_id": "02:00:00:00:00:01",
-        "bot": "main",
-        "created_at": 1.0,
-        "confirmed_at": 2.0,
-    }
-    owner = management_http("owner")
-    assert owner("POST", BASE + "/listener", payload={"action": "start"}).status_code == 200
-    assert owner("POST", BASE + "/listener", payload={"action": "stop"}).status_code == 200
-    before = len([call for call in plugin.calls if call[0] == "start"])
-
-    outcome = ui_server._reconcile_voicebox_listeners_on_startup()
-
-    assert outcome == {"restored": [], "skipped": ["m5stack-cores3"], "failed": []}
-    assert plugin.running is None and desired_running() is False
-    assert len([call for call in plugin.calls if call[0] == "start"]) == before
-
-
-@pytest.mark.parametrize("paired", [True, False], ids=["unconfirmed", "unpaired"])
-def test_startup_does_not_enable_a_device_without_a_confirmed_pairing(plugin, paired):  # noqa: F811
-    from vibe import ui_server
-
-    if paired:
-        plugin.binding = {
-            "binding_id": "b" * 32,
-            "device_id": "02:00:00:00:00:01",
-            "bot": "main",
-            "created_at": 1.0,
-            "confirmed_at": None,
-        }
-    else:
-        plugin.binding = None
-
-    outcome = ui_server._reconcile_voicebox_listeners_on_startup()
-
-    assert outcome == {"restored": [], "skipped": ["m5stack-cores3"], "failed": []}
-    assert plugin.running is None and desired_running() is None
-    assert not any(call[0] == "start" for call in plugin.calls)
-
-
-def test_startup_listener_failure_is_recorded_without_escaping(plugin, caplog):  # noqa: F811
-    from vibe import ui_server
-
-    plugin.binding = {
-        "binding_id": "b" * 32,
-        "device_id": "02:00:00:00:00:01",
-        "bot": "main",
-        "created_at": 1.0,
-        "confirmed_at": 2.0,
-    }
+def test_start_failure_preserves_owner_intent_and_reports_not_running(management_http, plugin):  # noqa: F811
+    """The Owner can retry a failed launch; persisting intent never means it is running."""
     plugin.start_error = "listener_failed"
-
-    outcome = ui_server._reconcile_voicebox_listeners_on_startup()
-
-    assert outcome == {"restored": [], "skipped": [], "failed": ["m5stack-cores3"]}
-    assert desired_running() is True  # Keep the durable intent for a later healthy restart.
-    assert "Voice hardware listener restore failed" in caplog.text
-    assert "listener_failed" in caplog.text
-
-
-def test_startup_worker_contains_an_infrastructure_failure(monkeypatch, caplog):
-    import asyncio
-
-    from vibe import ui_server
-
-    async def ready():
-        return None
-
-    monkeypatch.setattr(ui_server, "_wait_for_ui_host_ready", ready)
-    monkeypatch.setattr(
-        ui_server,
-        "_reconcile_voicebox_listeners_on_startup",
-        lambda: (_ for _ in ()).throw(RuntimeError("synthetic failure")),
-    )
-
-    asyncio.run(ui_server._reconcile_voicebox_listener_task())
-
-    assert "Voice hardware listener startup reconcile raised" in caplog.text
+    response = management_http("owner")("POST", BASE + "/listener", payload={"action": "start"})
+    assert response.status_code == 503
+    assert response.get_json()["ok"] is False
+    assert plugin.running is None and desired_running() is True
 
 
 def test_uninstall_waits_out_an_accepted_install_job(management_http, plugin, codec, monkeypatch):  # noqa: F811

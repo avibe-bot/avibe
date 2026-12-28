@@ -25,34 +25,44 @@ def _key(link, request_id):
 
 def reserve(link: registry.Link, request_id: str, text: str) -> tuple[dict, bool]:
     """Claim and attach the Delivery atomically, before the controller is woken."""
-    sid = bot_session_id(link.bot)
     with registry.request_transaction(link) as conn:
-        claim = registry.claim_request(conn, link, request_id, target=wire.target(link.bot),
-                                       payload={"type": "input.text", "text": text})
-        if not claim.created:
-            return _status(conn, link, request_id), False
-        if sessions.is_session_archived(conn, sid):
-            raise wire.SurfaceError("session_unavailable", 409)
-        try:
-            session = sessions.require_session_chat_access(conn, sid, authorization_context=instance_owner_context())
-        except (LookupError, PermissionError, ValueError):
-            raise wire.SurfaceError("session_unavailable", 409) from None
-        if session.get("agent_id") != link.bot_agent_id:
-            raise wire.SurfaceError("bot_unavailable", 409)
-        envelope = InputEnvelope(
-            session_id=sid, scope_id=session.get("scope_id"), sender=InputSender("user"),
-            kind="user", provenance=InputProvenance(source="surface"),
-            dispatch_text=text, text=text, metadata={"input": "voice", "surface_merge_id": link.surface_id},
-            message_kind="original", to_bot=True,
-        )
-        row = admit_input(conn, envelope, delivery_id=deliveries.new_delivery_id(),
-                          admission_context={FACT: {
-                              "surface_id": link.surface_id, "request_id": request_id,
-                              "kind": link.kind, "display_name": link.display_name,
-                          }}).delivery
-        conn.execute(requests.update().where(_key(link, request_id)).values(delivery_id=row["id"]))
-        sessions.touch_session(conn, sid)
-        return _status(conn, link, request_id), True
+        return reserve_in(conn, link, request_id, text)
+
+
+def reserve_in(conn, link, request_id: str, text: str, *, origin: dict | None = None) -> tuple[dict, bool]:
+    """Reserve inside the caller's authenticated binding transaction.
+
+    Surface bearer and managed hardware have distinct binding lifetimes. They
+    share request identity, admission, output attribution and Delivery ownership.
+    """
+    sid = bot_session_id(link.bot)
+    claim = registry.claim_request(conn, link, request_id, target=wire.target(link.bot),
+                                   payload={"type": "input.text", "text": text})
+    if not claim.created:
+        return _status(conn, link, request_id), False
+    if sessions.is_session_archived(conn, sid):
+        raise wire.SurfaceError("session_unavailable", 409)
+    try:
+        session = sessions.require_session_chat_access(conn, sid, authorization_context=instance_owner_context())
+    except (LookupError, PermissionError, ValueError):
+        raise wire.SurfaceError("session_unavailable", 409) from None
+    if session.get("agent_id") != link.bot_agent_id:
+        raise wire.SurfaceError("bot_unavailable", 409)
+    envelope = InputEnvelope(
+        session_id=sid, scope_id=session.get("scope_id"), sender=InputSender("user"),
+        kind="user", provenance=InputProvenance(source="surface"),
+        dispatch_text=text, text=text, metadata={"input": "voice", "surface_merge_id": link.surface_id},
+        message_kind="original", to_bot=True,
+    )
+    row = admit_input(conn, envelope, delivery_id=deliveries.new_delivery_id(),
+                      admission_context={FACT: {
+                          "surface_id": link.surface_id, "request_id": request_id,
+                          "kind": link.kind, "display_name": link.display_name,
+                          **(origin or {}),
+                      }}).delivery
+    conn.execute(requests.update().where(_key(link, request_id)).values(delivery_id=row["id"]))
+    sessions.touch_session(conn, sid)
+    return _status(conn, link, request_id), True
 
 
 def _origin(conn, row) -> tuple[str, str] | None:

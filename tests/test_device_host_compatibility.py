@@ -1,0 +1,334 @@
+"""Released-host negotiation and launch continuity over real child/WSS/UDS.
+
+The retained legacy handler is the released d86e4013 handler with its name
+changed. Switching that handler at the real UDS route models a host-version
+switch; it does not claim an installed-package or OS-process restart. Kernel
+peers, managed launches, pairing, codecs and transport remain real.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import math
+import os
+import struct
+
+import aiohttp
+import pytest
+from sqlalchemy import select
+
+from core.agent_core.ai.provider import Done
+from core.bots import BotService
+from storage.models import message_deliveries, messages
+from tests.agent_core.fakes import assistant
+from tests.test_device_chat import SyntheticHub
+from tests.test_device_pairing_v2 import Device, _pinned_context
+from tests.test_device_session_e2e import (  # noqa: F401 - shared fixture dependencies
+    ANSWER,
+    _until,
+    device_codec,
+    device_home,
+    device_runtime,
+    published,
+    voice_codec,
+)
+from tests.test_device_voice import audio
+from vibe import voicebox_settings
+
+pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(os.name == "nt", reason="Real POSIX device listeners")]
+
+
+def _host_observer(monkeypatch, *, legacy=False):
+    """Observe only server-owned peers; never replace or synthesize one."""
+    from core.handlers import device_voice
+
+    current = device_voice.handle_device_voice
+    observed = {"legacy": legacy, "calls": []}
+
+    async def route(controller, request, *, run_sync=asyncio.to_thread, emit=None, peer=None):
+        old = observed["legacy"]
+        if old:
+            result = await device_voice._handle_legacy_device_voice(
+                controller, request, run_sync=run_sync, emit=emit,
+            )
+        else:
+            result = await current(controller, request, run_sync=run_sync, emit=emit, peer=peer)
+        observed["calls"].append((old, dict(request.arguments), peer, result["payload"]))
+        return result
+
+    monkeypatch.setattr(device_voice, "handle_device_voice", route)
+    return observed
+
+
+async def _pair(client, root):
+    from avibe_device import v2_service
+    from avibe_device.v2 import Identity
+
+    address = v2_service.status(root)["listener"]
+    base = f'https://127.0.0.1:{address["port"]}/device/v2'
+    board = Device(Identity(root).fingerprint())
+    pin = _pinned_context(root)
+    async with client.post(base + "/claim", json=board.claim_body(), ssl=pin) as response:
+        assert response.status == 200
+        claimed = await response.json()
+    assert v2_service.bind(root, code=claimed["code"], bot="main")["paired"]
+    return board, base, pin
+
+
+async def _wake(ws):
+    from avibe_device.server import AUDIO
+
+    await ws.send_json({"type": "hello", "version": 2, "features": {"avibe_voice": 1}, "audio_params": AUDIO})
+    hello = await ws.receive_json(timeout=8)
+    assert hello["type"] == "hello"
+    await ws.send_json({
+        "type": "listen", "state": "detect", "protocol_version": 1, "route_revision": 4,
+        "wakeword_id": "xiaowai-xiaowai", "session_id": hello["session_id"],
+    })
+
+
+async def _capture(ws, *, silent=False):
+    from avibe_device.codec import Codec, NO_SPEECH_FRAMES
+
+    start = await ws.receive_json(timeout=8)
+    assert start["type"] == "listen" and start["state"] == "start"
+    await ws.send_json(start)
+    codec = Codec()
+    pcm = struct.pack("<960h", *[int(6000 * math.sin(2 * math.pi * 440 * i / 16000)) for i in range(960)])
+    frames = [bytes(1920)] * NO_SPEECH_FRAMES if silent else [pcm] * 4 + [bytes(1920)] * 14
+    for frame in frames:
+        await ws.send_bytes(codec.encode(frame))
+        await asyncio.sleep(.002)
+    stop = await ws.receive_json(timeout=8)
+    assert stop == {**start, "state": "stop"}
+    await ws.send_json(stop)
+    return start["request_id"]
+
+
+async def _drain(ws):
+    tts = await ws.receive_json(timeout=8)
+    assert tts["type"] == "tts" and tts["state"] == "start"
+    await ws.send_json({**tts, "type": "playback", "state": "started"})
+    frames = 0
+    while True:
+        packet = await ws.receive(timeout=8)
+        if packet.type == aiohttp.WSMsgType.TEXT:
+            assert json.loads(packet.data) == {**tts, "state": "stop"}
+            break
+        assert packet.type == aiohttp.WSMsgType.BINARY
+        frames += 1
+    assert frames > 0
+    await ws.send_json({**tts, "type": "playback", "state": "drained",
+                        "boundary": "queues_empty_after_output_write", "tail_guard_ms": 80})
+    # Receipt acceptance precedes the next capture, not merely the socket write.
+    following = await ws.receive_json(timeout=8)
+    assert following["type"] == "listen" and following["state"] == "start"
+
+
+def _durable_rows(runtime):
+    with runtime.engine.connect() as conn:
+        rows = conn.execute(select(messages).where(messages.c.session_id == runtime.session_id)).mappings().all()
+        deliveries = conn.execute(select(message_deliveries).where(
+            message_deliveries.c.session_id == runtime.session_id)).mappings().all()
+    return rows, deliveries
+
+
+async def test_detached_bundled_listener_renegotiates_old_new_old_hosts(device_runtime, monkeypatch):
+    """Old strict open stays isolated; the same surviving child has no new-host authority."""
+    from avibe_device import v2_service
+    from avibe_device.host import Host, HostFailure
+    from avibe_device.v2_server import verified_listener
+    from core.handlers import device_chat, device_realtime, device_voice
+
+    runtime = device_runtime
+    root = voicebox_settings.state_dir()
+    manager = runtime.controller.device_listeners
+    managed = await asyncio.to_thread(manager.ensure, voicebox_settings.DEFAULT_MODEL)
+    managed_child = manager._launches[managed.model][1]
+    await asyncio.to_thread(v2_service.stop, root)
+    await asyncio.to_thread(managed_child.wait, timeout=5)
+    observed = _host_observer(monkeypatch, legacy=True)
+    provider_requests = []
+    runtime.controller.model_hub_runtime = SyntheticHub()
+
+    class Provider:
+        async def stream(self, request, cancel):
+            provider_requests.append(request)
+            yield Done(assistant("旧宿主的独立回答。"))
+
+        async def aclose(self):
+            pass
+
+    async def unavailable_realtime(*args, **kwargs):
+        raise ValueError("voice_unavailable")
+
+    async def local_audio(config, action, value):
+        if action == "transcribe":
+            return {"text": "你好，请用一句话回答。"}
+        assert action == "speech"
+        return {"audio": base64.b64encode(audio()).decode()}
+
+    monkeypatch.setattr(device_chat, "create_adapter", lambda *a, **kw: Provider())
+    monkeypatch.setattr(device_realtime.RealtimeSession, "turn", unavailable_realtime)
+    monkeypatch.setattr(device_voice, "cloud_audio", local_audio)
+    # This is the released detached launch path, intentionally outside the new
+    # Controller registry. Hold its real Popen for cleanup, never register its PID.
+    detached = await asyncio.to_thread(
+        v2_service.launch, root, bind="127.0.0.1", port=voicebox_settings.LISTENER_PORT,
+    )
+    try:
+        await _until(lambda: verified_listener(root) is not None or detached.poll() is not None,
+                     "detached listener readiness")
+        assert detached.poll() is None
+        lease = verified_listener(root)
+        assert lease["pid"] == detached.pid
+        async with aiohttp.ClientSession(trust_env=False) as client:
+            board, base, pin = await _pair(client, root)
+            # The old handler's strict schema really refuses Session fields;
+            # successful WSS negotiation below must send its released field set.
+            with pytest.raises(HostFailure, match="invalid_device_request"):
+                await Host().call("open", device_id="board", binding_id="board", generation=1)
+
+            for phase in ("old", "new", "old_again"):
+                observed["legacy"] = phase != "new"
+                offset = len(observed["calls"])
+                async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+                    await _wake(ws)
+                    if phase == "new":
+                        packet = await ws.receive(timeout=8)
+                        assert packet.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+                    else:
+                        await _capture(ws)
+                        await _drain(ws)
+                    await ws.close()
+                await _until(lambda: not runtime.controller.device_chat or runtime.controller.device_chat.active is None,
+                             "old conversation cleanup")
+                calls = observed["calls"][offset:]
+                child_calls = [(args, peer, result) for _, args, peer, result in calls
+                               if peer is not None and peer.pid == detached.pid]
+                statuses = [result for args, _, result in child_calls if args["action"] == "status"]
+                assert len(statuses) == 1
+                if phase == "new":
+                    assert statuses[0]["ok"] is False and statuses[0]["code"] == "device_voice_unavailable"
+                    assert not any(args["action"] in {"open", "voice_turn", "transcribe", "chat_stream", "speech"}
+                                   for args, _, _ in child_calls)
+                    with pytest.raises(HostFailure, match="device_voice_unavailable"):
+                        await Host().call("status")  # Real ordinary UDS caller, no listener identity.
+                else:
+                    assert statuses[0]["execution_policy"] == "device_voice_chat_v2"
+                    [opened] = [(args, result) for args, _, result in child_calls if args["action"] == "open"]
+                    args, response = opened
+                    assert set(args) == {"action", "device_id", "bot"} and args["bot"] == "main"
+                    history = runtime.controller.device_chat.history(response["conversation_id"])
+                    assert history["policy"] == "device_voice_chat_v2"
+                    assert history["turns"][0]["output"] == "旧宿主的独立回答。"
+                    assert history["turns"][0]["playback_status"] == "drained"
+                assert detached.poll() is None and verified_listener(root) == lease
+                assert _durable_rows(runtime) == ([], [])
+                assert not runtime.tool.calls and not runtime.controller.device_sessions.conversations
+        assert len(provider_requests) == 2
+        assert all(request.tools == () and request.endpoint.hosted_tools == {} for request in provider_requests)
+    finally:
+        await asyncio.to_thread(manager._end_child, detached)
+        await asyncio.to_thread(detached.wait, timeout=5)
+
+
+async def test_released_retarget_round_trip_does_not_restore_prior_launch_playback(device_runtime, monkeypatch):
+    """Identical released Store bytes cannot resurrect output from a retired real launch."""
+    from avibe_device import v2_service
+    from avibe_device.v2 import Store
+
+    runtime = device_runtime
+    root = voicebox_settings.state_dir()
+    manager = runtime.controller.device_listeners
+    sessions = runtime.controller.device_sessions
+    first = await asyncio.to_thread(manager.ensure, voicebox_settings.DEFAULT_MODEL)
+    observed = _host_observer(monkeypatch)
+    with BotService() as bots:
+        other = bots.create_bot(display_name="Other", handle="other")
+        bots.store.update(other.agent.name, model="test-model")
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, root)
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+            await _wake(ws)
+            original = await _capture(ws)
+            await asyncio.wait_for(runtime.entered.wait(), 8)
+            [old_conversation] = sessions.conversations.values()
+            assert old_conversation.binding.launch == first
+            await ws.close()
+        await _until(lambda: not sessions.conversations, "old audio waiter closed")
+        runtime.release.set()
+        await asyncio.wait_for(runtime.finished.wait(), 8)
+        await _until(lambda: runtime.session_id not in runtime.controller.session_turns.in_flight,
+                     "ordinary Session committed")
+        assert original in sessions.pending[old_conversation.binding]
+        rows, deliveries = _durable_rows(runtime)
+        assert [row["content_text"] for row in rows if row["type"] == "result"] == [ANSWER]
+        assert len(deliveries) == 1
+        await asyncio.to_thread(v2_service.stop, root)
+        await asyncio.to_thread(manager._launches[first.model][1].wait, timeout=5)
+        store = Store(root)
+        before = store.path.read_bytes()
+        store.set_bot("other", running=False)
+        store.set_bot("main", running=False)
+        assert store.path.read_bytes() == before
+
+        second = await asyncio.to_thread(manager.ensure, voicebox_settings.DEFAULT_MODEL)
+        assert second.launch_id != first.launch_id and second.pid != first.pid
+        offset = len(observed["calls"])
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+            await _wake(ws)
+            await _capture(ws, silent=True)
+            packet = await ws.receive(timeout=8)
+            assert packet.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED}
+        await _until(lambda: not sessions.conversations, "new empty capture closed")
+        calls = observed["calls"][offset:]
+        new_child = [(args, peer, result) for _, args, peer, result in calls
+                     if peer is not None and peer.pid == second.pid]
+        [recovery] = [result for args, _, result in new_child if args["action"] == "chat_stream"]
+        assert recovery["ok"] is True and recovery["outcome"] == "silent"
+        assert not any(args["action"] in {"speech", "playback", "transcribe"} for args, _, _ in new_child)
+        assert sessions.pending and all(binding.launch == second and not pending
+                                        for binding, pending in sessions.pending.items())
+        assert _durable_rows(runtime) == (rows, deliveries)
+        assert len(runtime.tool.calls) == 1 and runtime.calls == ["transcribe"]
+
+
+async def test_managed_reply_plays_and_matching_wire_drain_settles_it(device_runtime, monkeypatch):
+    """New Session playback uses real codec/WSS and its actual host receipt owner."""
+    from core.handlers import device_voice
+
+    runtime = device_runtime
+    original_audio = device_voice.cloud_audio
+    spoken = []
+
+    async def audio_provider(config, action, value):
+        if action == "transcribe":
+            return await original_audio(config, action, value)
+        assert action == "speech"
+        spoken.append(value)
+        return {"audio": base64.b64encode(audio()).decode()}
+
+    monkeypatch.setattr(device_voice, "cloud_audio", audio_provider)
+    observed = _host_observer(monkeypatch)
+    runtime.release.set()
+    root = voicebox_settings.state_dir()
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, root)
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+            await _wake(ws)
+            rid = await _capture(ws)
+            await _drain(ws)
+            sessions = runtime.controller.device_sessions
+            [conversation] = sessions.conversations.values()
+            assert conversation.envelope is None
+            assert rid not in sessions.pending[conversation.binding]
+            assert spoken == [ANSWER]
+            receipts = [(args, result) for _, args, _, result in observed["calls"] if args["action"] == "playback"]
+            assert len(receipts) == 1
+            assert receipts[0][0]["request_id"] == rid and receipts[0][0]["segment_ids"] == ["s1"]
+            assert receipts[0][1]["ok"]
+            await ws.close()
+    await _until(lambda: not runtime.controller.device_sessions.conversations, "managed playback closed")
+    assert len(runtime.tool.calls) == 1

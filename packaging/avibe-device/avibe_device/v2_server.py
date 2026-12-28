@@ -221,8 +221,11 @@ def _write_listener(root, bind: str, port: int, owner: dict) -> None:
 
 
 def lease_held(root) -> bool:
-    """Test and diagnostics helper only: probing takes the lock for an instant, so readers of
-    readiness (``listener``) never call it."""
+    """Non-blocking lease probe for lifecycle/managed checks and diagnostics.
+
+    Probing an unheld lease takes it for an instant, so legacy address readers
+    (``listener``) avoid it. Managed checks only probe after matching readiness.
+    """
     import fcntl
 
     try:
@@ -266,6 +269,82 @@ def _alive(owner: dict) -> bool:
         return process.create_time() == owner.get("created") and process.status() != psutil.STATUS_ZOMBIE
     except (psutil.Error, KeyError, TypeError, ValueError):
         return False
+
+
+def verified_listener(root) -> dict | None:
+    """Return a live, ready same-user lease identity for managed launch checks.
+
+    This worker-only check also requires the lease to be held. Unlike the legacy
+    address projection, it is only used after managed readiness or during an
+    explicitly serialized startup handoff.
+    """
+    import psutil
+
+    try:
+        owner = json.loads((root / "serve.lock").read_text())
+        if (not isinstance(owner, dict) or type(owner.get("pid")) is not int
+                or owner["pid"] <= 1 or not isinstance(owner.get("nonce"), str)
+                or not owner["nonce"] or listener(root) is None or not lease_held(root)):
+            return None
+        process = psutil.Process(owner["pid"])
+        if (process.create_time() != owner.get("created") or process.uids().real != os.getuid()
+                or process.status() == psutil.STATUS_ZOMBIE):
+            return None
+        # Reject a lease transition between the readiness and process reads.
+        if json.loads((root / "serve.lock").read_text()) != owner:
+            return None
+        return owner
+    except (OSError, ValueError, KeyError, TypeError, psutil.Error):
+        return None
+
+
+def cooperative_stop_v2(root, *, source: str = "service", timeout: float = 8.0) -> None:
+    """Retire only an identified lease holder, with no signal escalation.
+
+    The caller holds the instance change lock. This lock serializes older plugin
+    lifecycle callers too; the listener never takes it to service control.
+    """
+    import socket
+    from types import SimpleNamespace
+    from . import lifecycle, listener_log
+
+    lease = SimpleNamespace(root=root)
+    with lifecycle.locked(lease):
+        lock = lifecycle.claim(lease)
+        if lock is not None:
+            os.close(lock)
+            return
+        owner = verified_listener(root)
+        if owner is None:
+            raise PairingError("listener_unverified")
+        listener_log.event(root, "stop_requested", source, pid=owner["pid"])
+        deadline = time.monotonic() + timeout
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(timeout)
+                client.connect(str(root / "control.sock"))
+                client.sendall(json.dumps({
+                    "command": "stop", "nonce": owner["nonce"], "source": listener_log.source(source),
+                }).encode() + b"\n")
+                data = bytearray()
+                while b"\n" not in data and len(data) < 1024:
+                    client.settimeout(max(0.001, deadline - time.monotonic()))
+                    chunk = client.recv(1024)
+                    if not chunk:
+                        break
+                    data.extend(chunk)
+                if json.loads(data).get("ok") is not True:
+                    raise PairingError("listener_still_running")
+        except (OSError, ValueError, AttributeError):
+            raise PairingError("listener_still_running") from None
+        while True:
+            lock = lifecycle.claim(lease)
+            if lock is not None:
+                os.close(lock)
+                return
+            if time.monotonic() >= deadline:
+                raise PairingError("listener_still_running")
+            time.sleep(0.02)
 
 
 def stop_v2(root, *, source: str = "cli") -> None:

@@ -539,7 +539,7 @@ class BindingGate:
         self.bot = admitted["bot"]
 
     def read(self) -> dict:
-        return {"bot": self.bot, "generation": self.generation}
+        return {"bot": self.bot, "binding_id": self.binding_id, "generation": self.generation}
 
     def active(self, generation: int) -> bool:
         return generation == self.generation and self.store.active(self.binding_id, generation)

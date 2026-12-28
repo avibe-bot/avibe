@@ -36,11 +36,12 @@ class HostFailure(ValueError):
 
 
 class Host:
-    async def call(self, action: str, *, _emit=None, **arguments) -> dict:
+    async def call(self, action: str, *, _emit=None, _admission_deadline=None, **arguments) -> dict:
         from core.control_requests import validate_result
         from vibe.internal_client import device_voice_stream
 
-        async with device_voice_stream(action, arguments) as (content_type, content):
+        options = {} if _admission_deadline is None else {"admission_deadline": _admission_deadline}
+        async with device_voice_stream(action, arguments, **options) as (content_type, content):
             if _emit is None:
                 data = bytearray()
                 async for chunk in content.iter_chunked(16384):

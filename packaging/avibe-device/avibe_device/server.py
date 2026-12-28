@@ -99,7 +99,7 @@ class ConnectionScope:
         return await self.spawn(invoke())
 
     async def call(self, action, **arguments):
-        if action not in {"open", "transcribe", "speech", "playback", "device_control"}:
+        if action not in {"status", "open", "transcribe", "speech", "playback", "chat_stream", "device_control"}:
             raise ValueError("invalid_scope_operation")
 
         async def invoke():
@@ -192,6 +192,7 @@ class Conversation:
         # the same room, so a new connection starts calibrated instead of from FLOOR_INIT.
         self.room = room
         self.conversation_id = None
+        self.session_mode = False
         self.session_id = str(uuid4())
         self.controls = DeviceControls(self.session_id, scope.send_json)
         self.request_id = ""
@@ -333,9 +334,25 @@ class Conversation:
             raise ValueError("invalid_wake")
         self.diagnostics("conversation", trigger="wake")
         self.phase = "open"
-        opened = await asyncio.wait_for(
-            self.host.call("open", device_id=self.device_id, bot=self.scope.pairing.read().get("bot", "main")),
-            OPEN_SECONDS)
+        async with asyncio.timeout(OPEN_SECONDS):
+            binding = self.scope.pairing.read()
+            if "binding_id" in binding:
+                status = await self.host.call("status")
+                policy = status.get("execution_policy")
+            else:
+                # Released v1 peers keep their old-host contract. A new host
+                # still refuses them at the managed Session admission gate.
+                policy = "device_voice_chat_v2"
+            if policy == "device_voice_session_v1":
+                opened = await self.host.call("open", device_id=self.device_id,
+                    binding_id=binding.get("binding_id"), generation=binding.get("generation"))
+                if opened.get("execution_policy") != policy:
+                    raise ValueError("host_voice_unavailable")
+            elif policy == "device_voice_chat_v2":
+                opened = await self.host.call("open", device_id=self.device_id, bot=binding.get("bot", "main"))
+            else:
+                raise ValueError("host_voice_unavailable")
+            self.session_mode = policy == "device_voice_session_v1"
         self.conversation_id = opened["conversation_id"]
         # Older controllers cannot record the confirmation. Never send a tool
         # before both ends have opted into the complete control turn.
@@ -374,13 +391,13 @@ class Conversation:
                 enter("stop")
                 await self.send("listen", "stop")
                 await self.ack("listen", "stop", discard_audio=True)
-                if not utterance.started:  # no_speech, or the wall clock ran out before any start.
+                if not utterance.started and not self.session_mode:  # Released isolated host behavior.
                     enter("settle")
                     log["outcome"] = "no_speech"
                     return  # Nobody spoke: the round ends quietly and the device returns to idle.
                 deadline = time.monotonic() + PROCESS_SECONDS
                 frames = await self._reply(utterance, deadline, enter, log)
-                if frames is None:
+                if frames is None or frames == "silent":
                     log["outcome"] = "farewell"
                     return
                 if frames == "not_heard":
@@ -429,6 +446,8 @@ class Conversation:
     async def _reply(self, utterance: Utterance, deadline: float, enter, log) -> str | None:
         self.processing_started_ns = time.monotonic_ns()
         self.turn_log = log
+        if self.session_mode:
+            return await self._session_answer_and_play(utterance, deadline, enter, log)
         return await self._answer_and_play(utterance, deadline, enter, log)
 
     async def _transcribe(self, utterance, deadline):
@@ -458,6 +477,84 @@ class Conversation:
                           - self.processing_started_ns) // 1_000_000)
         key = name + "_ms"
         self.turn_log[key] = min(self.turn_log.get(key, elapsed), elapsed)
+
+    async def _session_answer_and_play(self, utterance, deadline, enter, log):
+        """One bounded capture, one host-selected envelope, then validated drain.
+
+        No realtime or isolated-chat fallback can undo trusted Session refusal.
+        The Session submission outlives this connection; all audio work is awaited
+        here and cancellation propagates through the existing Host IPC context.
+        """
+        text = ""
+        if utterance.started:
+            enter("stt")
+            text, outcome = await self._transcribe(utterance, deadline - 16)
+            if outcome is None:
+                return None
+        if utterance.started and time.monotonic() >= deadline - 16:
+            raise asyncio.TimeoutError
+        enter("answer")
+        chunks = []
+        async def emit(event):
+            if event["event"] == "sentence":
+                chunks.append(event)
+                self._timing("first_sentence", event["at_ns"])
+        # STT and submission share the 24-second admission budget. The host
+        # limits its short wait to four seconds; this absolute +28 fence leaves
+        # twelve seconds for TTS and encoding before processing expires.
+        response = await asyncio.wait_for(self.host.call("chat_stream", _emit=emit,
+            _admission_deadline=time.time() + max(0, deadline - 16 - time.monotonic()),
+            conversation_id=self.conversation_id, request_id=self.request_id, text=text),
+            max(0.0, deadline - 12 - time.monotonic()))
+        if response.get("outcome") == "silent":
+            return "silent"
+        if not chunks:
+            raise ValueError("speech_withheld")
+        self._timing("answer_complete")
+        enter("tts")
+        queue = asyncio.Queue()
+        async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+            for chunk in chunks:
+                response = await self.host.call("speech", text=chunk["text"])
+                audio = base64.b64decode(response["audio"], validate=True)
+                future = asyncio.get_running_loop().create_future()
+                future.set_result(audio)
+                queue.put_nowait(AudioSegment(future, chunk["segment_id"]))
+            queue.put_nowait(None)
+        await self._play_complete(queue, deadline, enter, log)
+        return "played"
+
+    async def _play_complete(self, sentences, deadline, enter, log):
+        """Validate the whole Session envelope before playback's separate clock.
+
+        No sentence is cut away after speech starts to meet the byte/audio or
+        processing budget. The legacy incremental route keeps its own player.
+        """
+        encoded = []
+        count = 0
+        while (segment := await sentences.get()) is not None:
+            if time.monotonic() >= deadline:
+                raise ValueError("deadline")
+            frames = self.codec.output_frames(await segment.audio, reset=count == 0)
+            count += len(frames)
+            if count > MAX_PLAYBACK_FRAMES:
+                raise ValueError("invalid_audio")
+            if time.monotonic() >= deadline:
+                raise ValueError("deadline")
+            encoded.append((segment.id, frames))
+        if not encoded:
+            raise ValueError("invalid_audio")
+        self._timing("first_audio_validated")
+        played = []
+
+        async def frame_stream():
+            for segment_id, frames in encoded:
+                for frame in frames:
+                    yield frame
+                played.append(segment_id)
+
+        enter("playback")
+        await asyncio.wait_for(self._play(frame_stream(), log, played), PLAYBACK_SECONDS)
 
     async def _answer_and_play(self, utterance, deadline, enter, log):
         enter("realtime")
