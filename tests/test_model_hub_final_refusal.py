@@ -155,14 +155,39 @@ def test_a_turn_keeps_the_providers_words_for_a_later_request_refused_for_the_sa
         "Last provider error (Work account, HTTP 401): invalid API key")
 
 
-@pytest.mark.parametrize("later, kept", [("same", True), ("other_account", False), ("served", False)])
-def test_the_words_of_one_account_never_explain_the_refusal_of_another(later, kept):
-    said = TurnUpstreamFailure(source="Work account", http_status=401, detail="invalid API key", source_id="src_refused01")
-    blocker = TurnSupplyBlocker("Any", "credential_revoked", "src_refused01" if later == "same" else "src_second001")
-    facts = TurnSupplyFacts("claude", "m", "interrupted", blockers=(blocker,))
-    earlier = TurnOutcomeProjectionInput("exhausted", "final_supply_state", facts, last_upstream_failure=said)
-    after = TurnOutcomeProjectionInput("no_candidate", "final_supply_state", facts)
-    if later == "served":
-        after = produce_turn_outcome("turn.served")
-    result = _with_words_already_heard(after, earlier)
-    assert (result.last_upstream_failure == said) is kept and (kept or result is after)
+def _facts(reason, source_id="src_refused01"):
+    return TurnSupplyFacts("claude", "m", "interrupted", blockers=(TurnSupplyBlocker("Work account", reason, source_id),))
+
+
+@pytest.mark.parametrize("change", [
+    None, "a_third_request", "another_account", "another_reason", "a_malformed_request", "a_missing_model", "no_account",
+])
+def test_the_words_kept_are_only_those_about_this_refusal(change):
+    said = TurnUpstreamFailure(source="Work account", http_status=401, detail="its own words",
+                               source_id="" if change == "no_account" else "src_refused01")
+    refused = _facts("credential_revoked", "" if change == "no_account" else "src_refused01")
+    earlier = TurnOutcomeProjectionInput("exhausted", "final_supply_state", refused, last_upstream_failure=said)
+    after = TurnOutcomeProjectionInput("no_candidate", "blocked_supply_state", refused)
+    if change == "a_third_request":
+        earlier = _with_words_already_heard(after, earlier)
+    elif change == "another_account":
+        after = replace(after, supply_facts=_facts("credential_revoked", "src_second001"))
+    elif change == "another_reason":  # Of another model of this account, for one.
+        after = replace(after, supply_facts=_facts("balance_exhausted"))
+    elif change == "a_malformed_request":
+        earlier = replace(produce_turn_outcome("turn.request_nonfallback", upstream_detail="max_tokens is too large"),
+                          last_upstream_failure=said)
+    elif change == "a_missing_model":
+        earlier = produce_turn_outcome("turn.model_unavailable", unavailable_model="other", last_upstream_failure=said)
+    kept = _with_words_already_heard(after, earlier)
+    if change in {None, "a_third_request"}:
+        assert kept == replace(after, last_upstream_failure=said)
+    else:
+        assert kept is after
+
+
+def test_a_later_answer_drops_the_words():
+    said = TurnUpstreamFailure(source="Work account", http_status=401, detail="its own words", source_id="src_refused01")
+    earlier = TurnOutcomeProjectionInput("exhausted", "final_supply_state", _facts("credential_revoked"), last_upstream_failure=said)
+    served = produce_turn_outcome("turn.served")
+    assert _with_words_already_heard(served, earlier) is served
