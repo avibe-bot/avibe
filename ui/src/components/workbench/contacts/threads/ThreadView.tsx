@@ -55,6 +55,8 @@ export interface ThreadViewProps {
   onAddPerson?: (address: string) => void | Promise<boolean>;
   onBlock?: () => void;
   onNotJunk?: () => void;
+  /** Everything of this sender that lies there for the same reason. */
+  onNotJunkAll?: () => void;
   /** A tap on a name: all letters of that one. */
   onOpenPerson?: (who: MailParty) => void;
   /** Older letters than the ones here exist: read them. */
@@ -536,6 +538,7 @@ export function ThreadView({
   onAddPerson,
   onBlock,
   onNotJunk,
+  onNotJunkAll,
   onOpenPerson,
   onEarlier,
   loadingEarlier = false,
@@ -626,7 +629,7 @@ export function ThreadView({
         <Forward aria-hidden="true" />
         {t('contacts.mailFriends.quiet.letter.notJunkHandOver', { partner })}
       </Button>,
-      <Button key="notjunkall" type="button" variant="ghost" size="sm" className={clsx('text-muted', CARD_BUTTON)} data-thread-act="notjunkall" onClick={onNotJunk}>
+      <Button key="notjunkall" type="button" variant="ghost" size="sm" className={clsx('text-muted', CARD_BUTTON)} data-thread-act="notjunkall" onClick={onNotJunkAll ?? onNotJunk}>
         <MailCheck aria-hidden="true" />
         {t('contacts.mail.notJunkAll')}
       </Button>,

@@ -6,21 +6,22 @@ Read only, but for what he has seen. That is his, and no partner's read state.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 
 from sqlalchemy import case, func, select
 from sqlalchemy.dialects.sqlite import insert
 
-from core import mail, mail_files, mail_list, mail_people, mail_quiet
+from core import mail, mail_files, mail_list, mail_names, mail_people, mail_quiet
 from core.mail import MailError
 from core.mail_outside import NOBODY
-from storage.models import mail_friend_work as work, mail_letters as letters, mail_seen as seen, mail_sending as sending, state_meta
+from storage.models import mail_friend_work as work, mail_letters as letters, mail_sending as sending, state_meta
 
 PAGE = 30
 SHOWN = 60  # Letters of an open thread at once.
 _FIRST = 300
-#: Everything that came before there were threads counts as seen. Written when this table was made.
-SINCE = "letters.seen_since"
+#: What came before there were threads counts as seen: nobody opens the new page to find all his old mail waiting.
+SINCE = "2026-12-28T13:00:00+00:00"
 
 
 def _key(c):
@@ -64,10 +65,14 @@ def _box(rows) -> str:
     return "junk" if rows[0].quiet else "strangers" if came and all(row.stranger for row in came) else "all"
 
 
+def _mark(key: str) -> str:
+    return mail_names.SEEN + hashlib.sha256(key.encode()).hexdigest()[:32]
+
+
 def _seen(conn, keys) -> dict[str, str]:
-    since = json.loads(conn.scalar(select(state_meta.c.value_json).filter_by(key=SINCE)) or '""')
-    marks = dict(conn.execute(select(seen.c.thread, seen.c.at).where(seen.c.thread.in_(keys))).all())
-    return {key: max(marks.get(key, ""), since) for key in keys}
+    names = {_mark(key): key for key in keys}
+    marks = {names[name]: json.loads(at) for name, at in conn.execute(select(state_meta.c.key, state_meta.c.value_json).where(state_meta.c.key.in_(names)))}
+    return {key: max(marks.get(key, ""), SINCE) for key in keys}
 
 
 def _ends(conn, ids) -> dict[str, str]:
@@ -196,6 +201,7 @@ def look(conn, book, uid, *, strangers=True) -> dict:
     """He has it open and has seen everything up to this letter. What comes after it is new again."""
     key, rows = _find(conn, book.scope, uid, strangers)
     at = next(row.date for row in rows if row.id == uid)
-    new = insert(seen).values(thread=key, at=at)
-    conn.execute(new.on_conflict_do_update(index_elements=["thread"], set_=dict(at=func.max(seen.c.at, new.excluded.at))))
+    if at > _seen(conn, [key])[key]:
+        values = dict(value_json=json.dumps(at), updated_at=mail._now().isoformat())
+        conn.execute(insert(state_meta).values(key=_mark(key), **values).on_conflict_do_update(index_elements=["key"], set_=values))
     return dict(ok=True)

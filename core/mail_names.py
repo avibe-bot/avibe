@@ -94,6 +94,7 @@ def _json(raw: str | None):
 
 
 OUTSIDE_WORD = "letters.outside_word"
+SEEN = "letters.seen."  # And after it a thread: up to when its user has seen it.
 SENDING_WORD = "letters.sending_word"  # What avibe.bot said last about sending from here.
 
 

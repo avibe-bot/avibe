@@ -166,12 +166,16 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, resolve
     void refresh();
     return result.ok;
   };
+  const notJunk = (id: string, all: boolean) => void act(async () => {
+    const done = await (all ? junk.handOverAll(id) : junk.handOver(id));
+    return done.ok ? { ok: true } : { ok: false, message: t('contacts.mailFriends.quiet.letter.handOverFailed', { partner: thread.partner.name }) };
+  });
   const openPerson = (who: MailParty) => {
     // His card, where he has one. A stranger is known by one of his letters. On a phone the list takes the thread's place.
     const stays = isDesktop ? letterId : null;
     const his = thread.letters.find((letter) => !letter.mine && letter.who.address === who.address);
     if (who.id && who.kind !== 'stranger') {
-      onGo({ ...selection, card: who.id, name: who.own ? who.address.split('@')[0] : null, bot: null, like: null, tab: 'all', open: stays });
+      onGo({ ...selection, card: who.id, name: who.own ? who.address.split('@')[0] : null, bot: null, like: null, tab: thread.box === 'junk' ? 'junk' : 'all', open: stays });
     } else if (his && thread.box !== 'all') {
       onGo({ ...selection, card: null, name: null, bot: null, like: his.id, tab: thread.box, open: stays });
     }
@@ -227,10 +231,8 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, resolve
           const done = await friends.blockFriend(last);
           return done.ok ? { ok: true } : { ok: false, message: formatFriendsRefusal(done.refusal, t, { context: 'block', timedOut: done.timedOut }) };
         }) : undefined}
-        onNotJunk={last && thread.box === 'junk' && bot ? () => void act(async () => {
-          const done = await (thread.letters.length > 1 ? junk.handOverAll(last) : junk.handOver(last));
-          return done.ok ? { ok: true } : { ok: false, message: t('contacts.mailFriends.quiet.letter.handOverFailed', { partner: thread.partner.name }) };
-        }) : undefined}
+        onNotJunk={last && thread.box === 'junk' && bot ? () => notJunk(last, thread.letters.length > 1) : undefined}
+        onNotJunkAll={last && thread.box === 'junk' && bot ? () => notJunk(last, true) : undefined}
       />
     </>
   );

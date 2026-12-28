@@ -22,6 +22,11 @@ from tests.ui_server_test_helpers import csrf_headers
 from vibe import ui_server
 
 
+@pytest.fixture(autouse=True)
+def since_ever(monkeypatch):
+    monkeypatch.setattr(mail_pages, "SINCE", "")
+
+
 def _threads(homes, **query):  # noqa: F811
     rows, before = [], None
     while True:
@@ -118,9 +123,9 @@ def test_what_he_has_not_seen_is_new_until_he_opens_it(homes, come):  # noqa: F8
         assert set(conn.scalars(select(c.read_at))) == {None}  # What the partner has read is another matter.
 
 
-def test_what_came_before_there_were_threads_is_not_new(homes, come):  # noqa: F811
+def test_what_came_before_there_were_threads_is_not_new(homes, come, monkeypatch):  # noqa: F811
     come(1)
-    _write(homes, models.state_meta.insert().values(key=mail_pages.SINCE, value_json=f'"{homes.relay.now.isoformat()}"', updated_at="t"))
+    monkeypatch.setattr(mail_pages, "SINCE", homes.relay.now.isoformat())
     assert not _threads(homes)[0]["unread"]
     come(2, "<1@m.example>")
     assert _threads(homes)[0]["unread"]
@@ -281,18 +286,6 @@ def test_only_the_direct_owner_in_his_own_browser(management_http, monkeypatch):
         assert client.get(path + wrong).status_code == 422, wrong
     assert client.get(path).get_json() == dict(threads=[], more=None, tabs=dict(strangers=False)) and mail_list.PAGE == mail_pages.PAGE
     assert client.get(path + "/thread?id=x").status_code == 409 and client.post(path + "/seen", json=dict(id="x"), headers=csrf_headers(client)).status_code == 409
-
-
-def test_the_table_is_what_the_migration_makes_and_it_marks_the_day(tmp_path):
-    import json
-
-    from storage import migrations
-    from storage.db import create_sqlite_engine
-
-    migrations.run_migrations(tmp_path / "a.sqlite")
-    with create_sqlite_engine(tmp_path / "a.sqlite").connect() as conn:
-        assert conn.exec_driver_sql("SELECT name FROM pragma_table_info('mail_seen')").scalars().all() == [column.name for column in models.mail_seen.columns]
-        assert json.loads(conn.scalar(select(models.state_meta.c.value_json).filter_by(key=mail_pages.SINCE))) > "2026-12-28"
 
 
 def test_all_of_one_stranger_by_one_of_his_letters(homes, come):  # noqa: F811
