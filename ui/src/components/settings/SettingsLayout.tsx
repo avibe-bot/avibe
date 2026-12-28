@@ -408,7 +408,7 @@ export const SettingsLayout: React.FC = () => {
       {!desktopShell && (
       <header
         className={clsx(
-          'flex h-[calc(3.5rem+env(safe-area-inset-top))] shrink-0 items-center justify-between border-b border-border bg-surface px-4 pt-[env(safe-area-inset-top)] md:h-14 md:pt-0',
+          'flex h-[calc(3.5rem+env(safe-area-inset-top))] shrink-0 items-center justify-between border-b border-border bg-chrome px-4 pt-[env(safe-area-inset-top)] md:h-14 md:pt-0',
           isContextRewriteEditor && 'max-md:hidden',
         )}
       >

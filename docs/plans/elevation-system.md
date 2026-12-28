@@ -71,7 +71,8 @@ of the glow behind the pages. A rung that only gets lighter loses colour and rea
 earlier rungs fell from 38% to 21%), and the page's own violet shows once it is lit. A card stays
 below the partner's bubble (mint at 9% over the page, 1.16). What frames the page keeps its
 old ground, below a card, so no card melts into it: the sidebar (`--sidebar-background`), and the
-phone's tab bar, a page's header bar and the Settings menu (`--chrome-background`, `bg-chrome`).
+phone's tab bar, a page's header bar or bottom bar and the Settings menu (`--chrome-background`,
+`bg-chrome`).
 `validate-theme.mjs` holds each rung apart from the one below.
 
 ### Edges: no opaque grey border on a resting surface
