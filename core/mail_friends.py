@@ -149,12 +149,6 @@ def _active(scope):
     return select(friends.c.instance_id, friends.c.key_id).filter_by(**scope).where(friends.c.state.in_(_ACTIVE))
 
 
-def end_question(conn, scope, instance):
-    """Whether it is one of his own Avibes. Whom he blocks or takes out of his friends is not asked about any more."""
-    conn.execute(work.delete().filter_by(**scope, kind="own_ask", slot=instance))
-    mail_key_notices.settle(conn, scope, "own:" + instance)
-
-
 def _withdraw(conn, scope, instance):
     mail_key_notices.settle(conn, scope, instance)
     conn.execute(work.delete().filter_by(**scope, slot=instance).where(work.c.kind.in_(("request", "yes"))))
@@ -333,7 +327,6 @@ class Friends:
     def remove_in(self, conn, row):
         now = mail._now()
         _withdraw(conn, self.scope, row.instance_id)
-        end_question(conn, self.scope, row.instance_id)
         conn.execute(work.delete().filter_by(backend_origin="", kind="notice", slot=f"friend:{row.instance_id}")
                      .where(work.c.local_instance_id > ""))
         key = dict(**self.scope, instance_id=row.instance_id)

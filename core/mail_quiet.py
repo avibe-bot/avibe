@@ -207,7 +207,7 @@ def befriended(conn, scope, peer, now):
 
 def _block_stranger(conn, book, uid, now):
     from core import mail_people
-    from core.mail_friends import _friend, _put, end_question
+    from core.mail_friends import _friend, _put
     from core.mail_outside import NOBODY
 
     c = letters.c
@@ -233,7 +233,6 @@ def _block_stranger(conn, book, uid, now):
         if friend and friend.state != "ended":
             book.remove_in(conn, friend)  # Nobody asks an Avibe he has blocked to be a friend.
         conn.execute(work.delete().filter_by(**book.scope, kind="incoming", slot=row.peer_instance_id))
-        end_question(conn, book.scope, row.peer_instance_id)
         _put(conn, book.scope, "blocked", row.peer_instance_id, dict(label=label, address=name, name=None), now)
     _hush(conn, book.scope, row.peer_instance_id)
 
@@ -276,8 +275,6 @@ def _all_of(conn, book, uid):
 
 
 def change(conn, book, action, uid, *, everything=False):
-    from core.mail_friends import end_question
-
     now = mail._now()
     if action == "hand_over" and everything:
         _release(conn, _all_of(conn, book, uid), now, hand_over=True)
@@ -302,7 +299,6 @@ def change(conn, book, action, uid, *, everything=False):
     else:
         # Silence asked for before the notice of a changed key went out.
         mail_key_notices.settle(conn, book.scope, row.instance_id)
-        end_question(conn, book.scope, row.instance_id)
     conn.execute(friends.update().filter_by(**book.scope, entry_id=uid).values(
         blocked_at=now.isoformat() if action == "block" else None))
     conn.execution_options(mail_friends_changed=True)

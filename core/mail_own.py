@@ -57,11 +57,22 @@ def missing(conn, scope, instance) -> bool:
     return grants._entry(conn, scope, AWAY, instance) is not None
 
 
+def standing(scope):
+    """Of the questions those that are one now, and his answers that are still to be carried out. Whom he has blocked, put out or
+    asked himself to be a friend is not asked about. That is said here alone, by what is so now: no way into such a state has to
+    remember the question."""
+    other = work.alias("shut").c
+    return ((work.c.kind == ASK)
+            & ~select(other.id).where(*(other[k] == v for k, v in scope.items()), other.slot == work.c.slot, other.kind.in_((NO, "blocked"))).exists()
+            & ~select(friends.c.instance_id).filter_by(**scope).where(
+                friends.c.instance_id == work.c.slot, (friends.c.state == "asked") | friends.c.blocked_at.is_not(None)).exists())
+
+
 def _agreed(conn, scope) -> list[str]:
     """Those of whom he has said that they are his, and that are not in yet."""
     stamp = mail._now().isoformat()
     rest = select(work.c.slot).filter_by(**scope, kind=NONE).where(work.c.due_at > stamp)
-    return [row.slot for row in conn.execute(select(work).filter_by(**scope, kind=ASK).where(work.c.slot.not_in(rest))) if _data(row).get("yes")]
+    return [row.slot for row in conn.execute(select(work).filter_by(**scope).where(standing(scope), work.c.slot.not_in(rest))) if _data(row).get("yes")]
 
 
 def waits(conn, scope) -> list[str]:
@@ -129,8 +140,11 @@ class OwnAvibes:
                 found.append(("away", row))
             elif not named and away[row.instance_id] <= stamp:
                 found.append(("leave", row))
+        stands = set(conn.scalars(select(work.c.id).filter_by(**self.scope).where(standing(self.scope))))
         for row in conn.execute(select(work).filter_by(**self.scope, kind=ASK)):
-            if row.due_at and row.slot not in ids and row.due_at <= stamp:
+            if row.id not in stands:
+                found.append(("unasked", row))
+            elif row.due_at and row.slot not in ids and row.due_at <= stamp:
                 found.append(("unasked", row))
             elif (row.slot in ids) == bool(row.due_at):
                 found.append(("asked", row))
@@ -265,14 +279,12 @@ class OwnAvibes:
             self._forget(conn, row)
             grants._put(conn, self.scope, ASK, row.instance_id, dict(label=row.label, key_id=seen, yes=True), now)
             return grants.changed(conn)
-        held = conn.execute(select(work).filter_by(**self.scope, id=uid).where(work.c.kind.in_((ASK, "blocked")))).first()
+        held = conn.execute(select(work).filter_by(**self.scope, id=uid).where(standing(self.scope) | (work.c.kind == "blocked"))).first()
         refused = grants._entry(conn, self.scope, NO, held.slot) if held and held.kind == "blocked" else None
         if not held or held.kind == "blocked" and not (refused and mine):
             raise MailError("changed")
         data = _data(held)
         friend = grants._friend(conn, self.scope, held.slot)
-        if friend and friend.blocked_at:
-            raise MailError("changed")  # Blocked since the page was read. He takes the block away first, on its card.
         if held.kind == ASK and friend and friend.state in ("friend", "stopped"):
             if not mine:
                 return self._still_a_friend(conn, friend, now)
@@ -459,11 +471,12 @@ def listed(conn, scope, dealings) -> tuple[list[dict], list[dict]]:
                           key_changed=dict(on=row.key_changed, ask_at=None) if row.key_changed else None,
                           names=partners))
     group.sort(key=lambda item: (item["last"] or "", item["since"] or ""), reverse=True)
-    asks = [dict(id=row.id, avibe=data["label"], at=row.created_at, said_by=data.get("said_by"), new_key=bool(data.get("new_key")), friend=bool(data.get("friend")))
-            for row in conn.execute(select(work).filter_by(**scope, kind=ASK).order_by(work.c.created_at)) if not (data := _data(row)).get("yes")]
+    known = set(conn.scalars(select(friends.c.instance_id).filter_by(**scope).where(friends.c.state.in_(("friend", "stopped")))))
+    asks = [dict(id=row.id, avibe=data["label"], at=row.created_at, said_by=data.get("said_by"), new_key=bool(data.get("new_key")), friend=row.slot in known)
+            for row in conn.execute(select(work).filter_by(**scope).where(standing(scope)).order_by(work.c.created_at)) if not (data := _data(row)).get("yes")]
     return group, asks
 
 
-def open_question():
+def open_question(scope):
     """A question he has not answered. It has no end of its own."""
-    return (work.c.kind == ASK) & func.json_extract(work.c.payload_json, "$.yes").is_(None)
+    return standing(scope) & func.json_extract(work.c.payload_json, "$.yes").is_(None)
