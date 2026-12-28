@@ -14389,12 +14389,17 @@ async def sessions_restore(session_id: str):
 
 
 def _publish_restored(session: dict) -> None:
+    from storage import empty_topic
     from vibe.sse_broker import broker
 
-    broker.publish("session.activity", {
+    activity = {
         "session_id": session["id"], "event": "restored", "visibility": session["visibility"],
         "scope_id": session["scope_id"], "project_id": session["project_id"],
-    })
+    }
+    owner_key = empty_topic.opened_empty_by(session.get("metadata"))
+    if owner_key is not None:
+        activity["only_user_key"] = owner_key
+    broker.publish("session.activity", activity)
 
 
 async def _restore_session(session_id: str, *, wrapped: bool):

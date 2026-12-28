@@ -651,60 +651,89 @@ def test_round2_roster_show_ensure_sse_fallback_project_default_archive_and_patc
     assert m_cleared.get_json()["reasoning_effort"] is None
 
 
-def test_extra_round_session_activity_row_privacy_and_who_cache_emptied(management_http, tmp_path):
+def test_extra_round_session_activity_row_privacy_and_who_cache_emptied(management_http, monkeypatch, tmp_path):
     """Deputy extra-round #5 & #6:
     - #5: _workbench_event_visible_to_context enforces private empty-row visibility once for every
-      session.activity event before the manager fast path, and opens up after the first message lands.
-    - #6: same-Project Roster excludes private empty rows even after state_meta candidate cache is emptied."""
+      session.activity event before the manager fast path, _publish_restored preserves only_user_key
+      even if the row is deleted before delivery, and a real message delivery opens up all acts.
+    - #6: same-Project Roster excludes private empty rows even after state_meta candidate cache is
+      emptied while still listing visible peer chats."""
     from datetime import datetime, timezone
     from sqlalchemy import delete
     from core.services.who import Roster
+    from storage import workbench_sessions_service
     from storage.models import state_meta
+    from vibe.sse_broker import broker
 
+    pid = _enable_topics_and_project(tmp_path)
     owner = management_http("owner")
     member = management_http("member")
-    owner_ctx = AuthorizationContext(is_instance_owner=True, role="owner", authenticated=True)
-    member_ctx = AuthorizationContext(is_instance_owner=False, role="member", user_id="member", authenticated=True)
+    owner_ctx = AuthorizationContext(instance_role="owner", subject="owner", is_remote=True)
+    member_ctx = AuthorizationContext(instance_role="member", subject="member", is_remote=True)
 
-    proj = tmp_path / "extra_round_proj"
-    proj.mkdir()
-    p_res = owner("POST", "/api/projects", payload={"folder_path": str(proj), "display_name": "ExtraRound"})
-    assert p_res.status_code == 201
-    pid = p_res.get_json()["project"]["id"]
-
-    # #5: Private empty chat created by Member; second manager (Owner) listens across every session.activity act.
+    # #5a: Private empty chat created by Member; second manager (Owner) hears NOTHING across every
+    # session.activity act even without only_user_key on the frame.
     priv_res = member("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True})
     assert priv_res.status_code == 201
     priv_sid = priv_res.get_json()["id"]
+    priv_tok = (priv_res.get_json().get("metadata") or {}).get("opened_empty_token")
 
     for act in ("created", "updated", "title", "model", "pin", "archived", "restored", "show_page", "setting"):
-        payload = json.dumps({"session_id": priv_sid, "scope_id": f"avibe::project::{pid}", "project_id": pid, "event": act})
-        assert _workbench_event_visible_to_context(owner_ctx, "session.activity", payload) is False
-        assert _workbench_event_visible_to_context(member_ctx, "session.activity", payload) is True
+        raw = json.dumps({
+            "type": "session.activity",
+            "data": {"session_id": priv_sid, "scope_id": f"avibe::project::{pid}", "project_id": pid, "event": act},
+        })
+        assert _workbench_event_visible_to_context(owner_ctx, "session.activity", raw) is False
+        assert _workbench_event_visible_to_context(member_ctx, "session.activity", raw) is True
 
-    # Real archive + restore keeps opened_empty_by, so the restored SSE stays invisible to the other manager.
-    arch_res = member("DELETE", f"/api/sessions/{priv_sid}")
-    assert arch_res.status_code == 200
+    # #5b: Hermetic archive + real HTTP restore emits a restored frame that stays private to Member
+    # EVEN AFTER /empty deletes the row before a slow second manager dequeues the frame.
+    with get_cached_sqlite_engine().begin() as conn:
+        archived = workbench_sessions_service.archive_session(conn, priv_sid, authorization_context=member_ctx)
+        assert archived["status"] == "archived"
+
+    published: list[tuple[str, dict]] = []
+    orig_publish = broker.publish
+    monkeypatch.setattr(broker, "publish", lambda ev, data: (published.append((ev, data)), orig_publish(ev, data))[1])
     rest_res = member("POST", f"/api/sessions/{priv_sid}/restore")
     assert rest_res.status_code == 200
-    restored_payload = json.dumps({
-        "session_id": priv_sid, "scope_id": f"avibe::project::{pid}", "project_id": pid, "event": "restored",
-    })
-    assert _workbench_event_visible_to_context(owner_ctx, "session.activity", restored_payload) is False
-    assert _workbench_event_visible_to_context(member_ctx, "session.activity", restored_payload) is True
+    restored_events = [d for ev, d in published if ev == "session.activity" and d.get("session_id") == priv_sid and d.get("event") == "restored"]
+    assert restored_events and restored_events[-1].get("only_user_key") == "remote:member"
+    restored_frame = json.dumps({"type": "session.activity", "data": restored_events[-1]})
 
-    # After the first message lands (promoting the session), the second manager hears every session.activity event.
+    # Delete the restored private row via /empty, then deliver the earlier restored frame.
+    del_res = member("DELETE", f"/api/sessions/{priv_sid}/empty?token={priv_tok}")
+    assert del_res.status_code == 200 and del_res.get_json()["deleted"] is True
+    assert _workbench_event_visible_to_context(owner_ctx, "session.activity", restored_frame) is False
+    assert _workbench_event_visible_to_context(member_ctx, "session.activity", restored_frame) is True
+
+    # #5c: After a real first message is enqueued, the second manager hears EVERY session.activity act.
+    priv_send_res = member("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True})
+    assert priv_send_res.status_code == 201
+    priv_send_sid = priv_send_res.get_json()["id"]
     with get_cached_sqlite_engine().begin() as conn:
-        assert empty_topic.mark_non_empty(conn, priv_sid) is True
+        message_deliveries.enqueue_queued(
+            conn,
+            scope_id=f"avibe::project::{pid}",
+            session_id=priv_send_sid,
+            text="first real message",
+        )
     for act in ("updated", "title", "model", "pin", "archived", "restored", "show_page", "setting"):
-        payload = json.dumps({"session_id": priv_sid, "scope_id": f"avibe::project::{pid}", "project_id": pid, "event": act})
-        assert _workbench_event_visible_to_context(owner_ctx, "session.activity", payload) is True
+        raw = json.dumps({
+            "type": "session.activity",
+            "data": {"session_id": priv_send_sid, "scope_id": f"avibe::project::{pid}", "project_id": pid, "event": act},
+        })
+        assert _workbench_event_visible_to_context(owner_ctx, "session.activity", raw) is True
 
-    # #6: Another private empty chat in the same Project; empty state_meta candidate cache in between,
-    # then run Roster.everyone(all_rows=True) as another caller in the same Project.
+    # #6: Same-Project Roster with state_meta candidate cache emptied in between excludes private empty
+    # rows cleanly (no WhoNotFound) while still returning visible peer chats in the same Project.
     peer_res = owner("POST", "/api/sessions", payload={"project_id": pid, "title": "Peer caller"})
     assert peer_res.status_code == 201
     peer_sid = peer_res.get_json()["id"]
+
+    visible_peer_res = owner("POST", "/api/sessions", payload={"project_id": pid, "title": "Visible teammate chat"})
+    assert visible_peer_res.status_code == 201
+    visible_peer_sid = visible_peer_res.get_json()["id"]
 
     priv2_res = member("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True})
     assert priv2_res.status_code == 201
@@ -717,8 +746,10 @@ def test_extra_round_session_activity_row_privacy_and_who_cache_emptied(manageme
         roster = Roster(conn, now=datetime.now(timezone.utc), caller=peer_sid)
         result = roster.everyone(all_rows=True)
     listed_ids = {
-        row["id"]
+        row["session_id"]
         for rows in result["sessions"].values()
         for row in rows
+        if isinstance(row, dict) and row.get("session_id")
     }
+    assert visible_peer_sid in listed_ids
     assert priv2_sid not in listed_ids

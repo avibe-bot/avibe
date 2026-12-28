@@ -39,6 +39,7 @@ import { WorkbenchInboxContext, type InboxState } from '@/context/WorkbenchInbox
 import { WorkbenchProjectsProvider } from '@/context/WorkbenchProjectsProvider';
 import { ApiError } from '@/lib/apiClient/transport';
 import { forgetLocalSnapshots, setLocalSnapshotPrincipal } from '@/lib/localSnapshots';
+import { sessionDraftAttachmentsCache } from '@/lib/sessionDraftAttachmentsCache';
 import {
   buildPendingUpdatePayload,
   clearAdoptedSession,
@@ -1335,4 +1336,92 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
     expect(getApi()!.getCachedSessionDraft('top_partner_delta')).toBeNull();
     expect(draftPuts.filter((d) => d.url.includes('top_partner_gamma') || d.url.includes('top_partner_delta'))).toEqual([]);
   });
+
+  it.each(['network', 503] as const)(
+    'persists words and uploaded files into session draft caches when an off-page send fails with %s',
+    async (failureKind) => {
+      let resolveCreate!: (res: Response) => void;
+      const createdId = `ses_offpage_fail_${failureKind}`;
+      const createdRow = makeSession(createdId, {
+        visibility: 'foreground',
+        partner: undefined,
+        metadata: { opened_empty_by: 'local', opened_empty_token: `tok_fail_${failureKind}` },
+      });
+
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (init?.method ?? 'GET').toUpperCase();
+        if (url.endsWith('/api/sessions') && method === 'POST') {
+          return new Promise<Response>((resolve) => {
+            resolveCreate = resolve;
+          });
+        }
+        if (url.includes(`/api/sessions/${createdId}/attachments`) && method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              token: `att_fail_${failureKind}`,
+              url: `/api/media/att_fail_${failureKind}`,
+              kind: 'file',
+              mime: 'text/plain',
+              size: 5,
+            }),
+            { status: 201, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes(`/api/sessions/${createdId}/messages`) && method === 'POST') {
+          if (failureKind === 'network') {
+            throw new TypeError('NetworkError when attempting to fetch resource');
+          }
+          return new Response(JSON.stringify({ error: 'service unavailable' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('/turn-state')) {
+          return new Response(JSON.stringify({ in_flight: false, foreground: 'idle', background_activities: [] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+      const { router, getCompose, getApi } = mountRealChat();
+      const box = await screen.findByRole('textbox');
+      await waitFor(() => expect(getCompose()).not.toBeNull());
+      await waitFor(() => expect(getApi()).not.toBeNull());
+
+      act(() => {
+        expect(getCompose()!.appendLine('keep me on off-page fail')).toBe(true);
+      });
+      await waitFor(() => expect(box.textContent ?? '').toContain('keep me on off-page fail'));
+      const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+      fireEvent.change(fileInput, {
+        target: { files: [new File(['hello'], 'brief.txt', { type: 'text/plain' })] },
+      });
+      await screen.findByText('brief.txt');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+      await act(async () => {
+        await router.navigate('/inbox');
+      });
+      await act(async () => {
+        resolveCreate(
+          new Response(JSON.stringify(createdRow), { status: 201, headers: { 'Content-Type': 'application/json' } }),
+        );
+      });
+
+      await waitFor(() => expect(getApi()!.getCachedSessionDraft(createdId)).toBe('keep me on off-page fail'));
+      expect(sessionDraftAttachmentsCache.read(createdId)).toEqual([
+        expect.objectContaining({
+          token: `att_fail_${failureKind}`,
+          name: 'brief.txt',
+        }),
+      ]);
+      expect(peekAdoptedSession(createdId)).toBeNull();
+    },
+  );
 });

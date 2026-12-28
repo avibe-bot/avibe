@@ -5717,19 +5717,12 @@ export const ChatPage: React.FC = () => {
               }
               return true;
             }
-            if (response.status >= 500) {
-              // 5xx/proxy error: acceptance unknown; leave unacknowledged-send record active
-              // and leave any draft edits made since adoption untouched.
-              return false;
-            }
-            if (keepUntilAnswered) settleSend(created.id, clientId);
           } catch {
-            // Network/response error: leave the unacknowledged-send record active so reopening
-            // reconciles against server history by clientId without risking a duplicate send
-            // or overwriting newer draft edits.
-            return false;
+            // Network/response error: settle the in-flight marker and persist submitted words
+            // and uploaded files into the session draft, matching the ordinary chat page.
           }
           if (!sameReader()) return false;
+          if (keepUntilAnswered) settleSend(created.id, clientId);
           const currentCached = (api.getCachedSessionDraft(created.id) ?? '').trim();
           const recovered = currentCached.length > 0
             ? (text.trim().length > 0 && currentCached !== text.trim() ? `${text}\n\n${currentCached}` : currentCached)
