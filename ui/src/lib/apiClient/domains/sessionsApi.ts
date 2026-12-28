@@ -292,15 +292,21 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         return { ok: false, deleted: false };
       }
     },
-    restoreSession: async (sessionId: string): Promise<{ session: WorkbenchSession }> => {
+    restoreSession: async (
+      sessionId: string,
+      options?: { undo?: boolean; undoToken?: string | null },
+    ): Promise<{ session: WorkbenchSession }> => {
       const path = `/api/sessions/${encodeURIComponent(sessionId)}/restore`;
       const startedAt = Date.now();
+      const body = options?.undo
+        ? { undo: true, ...(options.undoToken ? { undo_token: options.undoToken } : {}) }
+        : {};
       const { res, payloadJson } = await requestJson<{ session?: WorkbenchSession; code?: string }>(
         path,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({}),
+          body: JSON.stringify(body),
         },
         path,
         { handleError: false },

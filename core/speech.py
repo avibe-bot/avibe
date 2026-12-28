@@ -289,22 +289,49 @@ async def send_to_room(controller, engine, row, turn, room, reply_to) -> dict:
     return await asyncio.to_thread(settle)
 
 
+def _emit_lifecycle(topic: str, payload: dict) -> None:
+    """Publish a quiet topic-lifecycle event from whichever process committed it.
+
+    Controller writes fan out through ``inbox_events.bus`` -> ``inbox_bridge`` -> browser SSE broker;
+    UI-server HTTP writes (first words, archive, Undo) have no local bus subscriber and publish straight
+    to the browser ``SSEBroker``, matching ``core.revision_events._emit``.
+    """
+    from core import inbox_events, message_mirror
+
+    if inbox_events.is_controller_process():
+        message_mirror._publish_event(topic, payload)
+        return
+    try:
+        from vibe.sse_broker import broker
+
+        broker.publish(topic, payload)
+    except Exception:
+        logging.getLogger(__name__).exception('Could not announce a committed topic lifecycle event')
+
+
 def publish(engine, row) -> None:
     """After commit: the word itself, the chat's place in the list, unread and push."""
     from core import message_mirror
 
     if row.get(TO_CARRY):
         return  # The dispatcher shows it, once it is there.
+    if row.get('removed') is True:
+        _emit_lifecycle('message.updated', {
+            'id': row['id'], 'session_id': row['session_id'], 'type': 'notify', 'removed': True,
+        })
+        return
+    if (row.get('metadata') or {}).get('event') in messages_service.TOPIC_LIFECYCLE_EVENTS:
+        _emit_lifecycle('message.new', row)
+        if row['metadata'].get('event') == messages_service.TOPIC_OPENED_EVENT and row.pop('_announce_created', False):
+            # The line about a new topic. The topic's row in the list comes before its words.
+            topic = row['content']['references'][0]['session_id']
+            _emit_lifecycle('session.activity', {'session_id': topic, 'event': 'created'})
+        return
     if 'reopened' in row:
         message_mirror._publish_event('session.activity', row['reopened'])
         return
     sid, on_the_list = row['session_id'], row.pop(ON_THE_LIST, False)
     message_mirror._publish_session_message(row)
-    if row['metadata'].get('event') == messages_service.TOPIC_OPENED_EVENT:
-        # The line about a new topic. The topic's row in the list comes before its words.
-        topic = row['content']['references'][0]['session_id']
-        message_mirror._publish_event('session.activity', {'session_id': topic, 'event': 'created'})
-        return
     message_mirror._publish_event('session.activity', {'session_id': sid, 'event': 'agent_activity'})
     try:
         with engine.connect() as conn:
@@ -350,13 +377,15 @@ def open_topic(conn: Connection, caller: CallInstance, title: str, project_id: s
     if saved := opened(conn, caller, text, key):
         return saved
     sid = create_partner_topic(conn, agent_id=visible_bot_session_agent_id(conn, caller.session_id), title=title,
-                               project_id=project_id, opened_from=None, title_source='agent')
+                               project_id=project_id, opened_from=None, title_source='agent',
+                               opened_line_emitted=True)
     # Its main chat says so in one quiet line. Which topic it is stands in the reference alone, which only who may
     # read the topic is given: not everybody who reads that chat may.
     line = messages_service.append(
         conn, scope_id=None, session_id=caller.session_id, platform='avibe', author='system', message_type='notify',
         text=t('partnerTopic.opened', language), content={'references': [{'kind': 'session', 'session_id': sid}]},
-        read_on_insert=True, metadata={'event': messages_service.TOPIC_OPENED_EVENT})
+        read_on_insert=True, metadata={'event': messages_service.TOPIC_OPENED_EVENT, 'actor_kind': 'partner'})
+    line['_announce_created'] = True
     conn.info[SPOKEN].append(line)
     return speak(conn, caller, sid, None, text, key, **words)
 

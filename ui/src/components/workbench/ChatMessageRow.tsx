@@ -13,7 +13,7 @@ import { VoiceMark } from '../voice/VoiceMark';
 import { isVoiceMessage } from '../../lib/voiceMessage';
 import type { QuotedSentence, VaultRequest, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
-import { isBackendFailureNotice, isBotProfileChangedNotice, isContextReturnedNotice, isConversationResetNotice, isTopicOpenedNotice, offersContinueOnVibey, pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
+import { isBackendFailureNotice, isBotProfileChangedNotice, isContextReturnedNotice, isConversationResetNotice, isTopicLifecycleNotice, offersContinueOnVibey, pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
 import { TopicOpenedLine } from './TopicOpenedLine';
 import { chatRowKind, drawsEmptyBodyPlaceholder, isAgentAuthored } from '../../lib/chatRowKind';
 import { readMessageAttachments } from '../../lib/messageAttachments';
@@ -782,8 +782,8 @@ const MessageRowInner = memo(function MessageRowInner({
     );
   }
 
-  // ----- The partner opened a topic: one quiet line that leads into it -----
-  if (isTopicOpenedNotice(message)) {
+  // ----- A topic was opened or ended in this partner's main chat: one quiet line -----
+  if (isTopicLifecycleNotice(message)) {
     return <TopicOpenedLine message={message} className={rowClass('my-1 justify-center')} />;
   }
 
