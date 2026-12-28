@@ -107,14 +107,35 @@ def _like(conn, scope, box, uid, strangers):
 
 def page(conn, book, names, *, box="all", card=None, bot=None, before=None, like=None, strangers=True) -> dict:
     """`next` is where the following page begins. It names a place in the order, so a letter that is gone does no harm."""
-    c, o, f, p, b = letters.c, outbox.c, friends.c, work.alias("person").c, work.alias("blocked").c
     scope = book.scope
     writer = _like(conn, scope, box, like, strangers) if like else None
     whose = _whose(conn, scope, card) if card else ("writer", writer.peer_instance_id) if writer else None
     who = whose and (mail_people.person(whose[1]) if whose[0] == mail_people.KIND else whose[1])
     found = _found(conn, scope, list(_sources(scope, box, whose, bot, strangers)), who, bot, tuple(before.split("|", 1)) if before else None)
-    shown = [uid for _, uid in found[:PAGE]]
-    # Whole letters are read for one page only. The names stand beside them as in the two boxes.
+    return dict(letters=_rows(conn, scope, names, [uid for _, uid in found[:PAGE]]), next="|".join(found[PAGE - 1]) if len(found) > PAGE else None,
+                **(dict(of=writer.from_addr.removesuffix(mail._SUFFIX)) if writer else {}))
+
+
+def quotable(conn, book, uid, bot, *, strangers) -> dict | None:
+    """One letter to or from this partner that he may talk about with it. None of junk: it told nobody, and goes on doing so."""
+    row = next(filter(None, (conn.execute(query.where(letters.c.id == uid)).first() for _, query in _sources(book.scope, "all", None, bot, strangers))), None)
+    return dict(id=row.id, at=row.date, **book.scope) if row else None
+
+
+def quoted(conn, names, refs, *, strangers) -> dict:
+    """The rows of letters that messages point at, by id. A letter that is junk by now, or of an earlier pairing, is not among them."""
+    rows = {}
+    for scope in {tuple(ref[k] for k in ("backend_origin", "local_instance_id")) for ref in refs}:
+        scope = dict(zip(("backend_origin", "local_instance_id"), scope))
+        ids = [ref["id"] for ref in refs if scope.items() <= ref.items()]
+        there = {row.id for _, query in _sources(scope, "all", None, None, strangers) for row in conn.execute(query.where(letters.c.id.in_(ids)))}
+        rows.update({row["id"]: row for row in _rows(conn, scope, names, there)})
+    return rows
+
+
+def _rows(conn, scope, names, ids) -> list[dict]:
+    """Whole letters are read for one page only. The names stand beside them as in the two boxes."""
+    c, o, f, p, b = letters.c, outbox.c, friends.c, work.alias("person").c, work.alias("blocked").c
     query = select(c.id, c.date, c.route, c.from_addr, c.to_addr, c.from_bot, c.to_bot, c.subject, func.substr(c.body, 1, 600).label("body"),
                    c.read_at, c.quiet, c.stranger, c.outside, o.state, o.reason, o.attempted_at, o.accepted_at, f.nickname, f.display_name,
                    f.entry_id, f.blocked_at, p.id.label("person_id"), p.payload_json.label("contact"), b.id.label("block_id")).select_from(letters).outerjoin(
@@ -125,9 +146,7 @@ def page(conn, book, names, *, box="all", card=None, bot=None, before=None, like
         & (p.backend_origin == scope["backend_origin"]) & (p.local_instance_id == scope["local_instance_id"])).outerjoin(
         b.id.table, (b.kind == "blocked") & (b.slot == c.peer_instance_id)
         & (b.backend_origin == scope["backend_origin"]) & (b.local_instance_id == scope["local_instance_id"]))
-    rows = [_row(row, names) for row in conn.execute(query.where(c.id.in_(shown)).order_by(c.date.desc(), c.id.desc())).all()]
-    return dict(letters=rows, next="|".join(found[PAGE - 1]) if len(found) > PAGE else None,
-                **(dict(of=writer.from_addr.removesuffix(mail._SUFFIX)) if writer else {}))
+    return [_row(row, names) for row in conn.execute(query.where(c.id.in_(ids)).order_by(c.date.desc(), c.id.desc())).all()]
 
 
 def _whole(conn, book, uid, strangers) -> dict:

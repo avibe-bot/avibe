@@ -6818,6 +6818,22 @@ def _mail_owner(context) -> None:
     authorize(context, _is_direct_loopback_connection() or _is_trusted_docker_loopback_request(), request.headers)
 
 
+def _letter_to_quote(session_id: str, quote) -> dict | None:
+    """Found before the write begins: it waits for the lock of the settings."""
+    if not message_quotes.letter_named(quote):
+        return None
+    from core.bots import bot_handle_for_session_id
+    from vibe.authorization import InstanceAuthorizationError
+    from vibe.mail_friends import quotable
+
+    context = getattr(g, "authorization_context", None)
+    try:
+        _mail_owner(context)
+    except InstanceAuthorizationError:
+        return None
+    return quotable(_projects_engine, context, message_quotes.letter_named(quote), bot_handle_for_session_id(session_id))
+
+
 @app.get("/api/mail/letters", include_in_schema=False)
 @app.post("/api/mail/letters/fetch", include_in_schema=False)
 @app.get("/api/mail/quiet", include_in_schema=False)
@@ -15928,6 +15944,7 @@ async def sessions_messages_create(session_id: str):
         if passages and isinstance(text, str):  # Many long messages may have to be read for it.
             with engine.connect() as conn:
                 certain = message_quotes.passages(conn, session_id, text, passages, authorization)
+        letter = _letter_to_quote(session_id, quote)
         with run_update_event_transaction(engine) as conn:
             reserve_write_lock(conn)
             ended = workbench_sessions_service.is_session_archived(conn, session_id)
@@ -16026,7 +16043,7 @@ async def sessions_messages_create(session_id: str):
                 ]
             stored = content if isinstance(content, dict) else None
             if quote is not None:
-                stored = {**(stored or {}), message_quotes.KEY: message_quotes.capture(conn, session_id, quote)}
+                stored = {**(stored or {}), message_quotes.KEY: message_quotes.capture(conn, session_id, quote, letter=letter)}
             if certain:
                 stored = {**(stored or {}), message_quotes.PASSAGES: certain}
             envelope = InputEnvelope(
@@ -16888,6 +16905,7 @@ def sessions_draft_set(session_id: str):
     if expected_supplied and expected_updated_at is not None and not isinstance(expected_updated_at, str):
         return jsonify({"ok": False, "code": "invalid_expected_updated_at"}), 400
     engine = _projects_engine()
+    letter = _letter_to_quote(session_id, payload.get('quote'))
     try:
         with engine.begin() as conn:
             # The version read and its update are one CAS decision. Reserving
@@ -16929,7 +16947,7 @@ def sessions_draft_set(session_id: str):
                 session_id,
                 text if isinstance(text, str) else None,
                 quote=payload.get('quote', None if 'passages' in payload else ...), previous=current_updated_at,
-                passages=payload.get('passages'),
+                passages=payload.get('passages'), letter=letter,
             )
             saved = message_deliveries.get_draft_state(conn, session_id, getattr(g, "authorization_context", None))
     except LookupError as err:

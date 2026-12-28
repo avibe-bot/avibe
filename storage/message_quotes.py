@@ -14,6 +14,8 @@ from storage.shown_words import shown_words
 KEY = '_chat_quote'
 #: What he put into his own text with 「引用」: where it stands there, and where it comes from.
 PASSAGES = '_chat_passages'
+#: So a letter is named that he wants to talk about: it hangs above the box as a whole message does, and is none of the chat's.
+LETTER = 'letter:'
 _MARKS = (('「', '」'), ('“', '”'))
 #: Marks inside the words stand there in their other form, so that the end is always the end (``ui/src/lib/passages.ts``).
 _ALIKE = str.maketrans(dict.fromkeys('「」『』“”‘’', '"'))
@@ -181,10 +183,20 @@ def which(text, start, end, nth, of):
     return f" ({told}, {side} \"{beside.replace(chr(34), chr(39))}\")" if any(map(str.isalnum, beside)) else f' ({told})'
 
 
-def capture(conn, sid, value, *, previous=None):
-    """False persists the negative outcome for idempotent retries."""
+def letter_named(value):
+    """The id of the letter this quote is of, or None."""
+    mid = (request_key(value) or ('', ''))[0]
+    return mid[len(LETTER):] or None if mid.startswith(LETTER) else None
+
+
+def capture(conn, sid, value, *, previous=None, letter=None):
+    """False persists the negative outcome for idempotent retries. ``letter``: what the pages of letters found under the
+    id that is named here (``vibe.mail_friends.quotable``), for whoever may read it. Nobody else's word for one counts."""
     if value is None:
         return None
+    if uid := letter_named(value):
+        return dict(message_id=LETTER + uid, author='letter', at=letter['at'], version=None, span=None, form=2,
+                    letter=letter) if letter and letter['id'] == uid else False
     with _optional(conn):
         mid, selection = request_key(value) or ('', '')
         row = _sources(conn, {(sid, mid)}).get((sid, mid))
@@ -368,6 +380,8 @@ def line(sid, quote):
     """
     from core.bots import bot_handle_for_session_id
 
+    if quote.get('kind') == 'letter':
+        return '> [a letter]' if quote['state'] == 'ok' else '> [a letter that is gone since]'
     where = f"{bot_handle_for_session_id(sid) or sid}/{quote['number']}" if quote.get('number') else None
     if quote['state'] == 'ok' and quote['text']:
         words = '> ' + quote['text']
@@ -393,7 +407,9 @@ def named(conn, sid, content):
     whole, inside = content.get(KEY), content.get(PASSAGES) or []
     said = []
     with _optional(conn):
-        if whole and not whole['span']:
+        if whole and whole.get('letter'):
+            said.append(_letter_told(conn, whole))
+        elif whole and not whole['span']:
             row, = project(conn, [{'session_id': sid, 'content': {KEY: whole}}])
             quote = row['quote']
             words = first_words(quote.get('text')) if quote['state'] == 'ok' else ''
@@ -496,7 +512,7 @@ def _sentences(conn, sid, answer, answered):
 
 def project(conn, rows, context=None, *, editable=False):
     """Remove private fields before fallible reads. Resolve only within the parent chat."""
-    pending, inside = [], []
+    pending, inside, of_letters = [], [], []
     for row in rows:
         content = row.get('content') or {}
         if isinstance(content, dict) and PASSAGES in content:
@@ -507,6 +523,8 @@ def project(conn, rows, context=None, *, editable=False):
             ref = row['content'].pop(KEY)
             if ref is False:
                 row['quote_dropped'] = True
+            elif isinstance(ref, dict) and isinstance(ref.get('letter'), dict):
+                of_letters.append((row, ref))
             elif isinstance(ref, dict) and isinstance(ref.get('message_id'), str):
                 pending.append((row, ref, (row.get('session_id'), ref['message_id'])))
         elif mid := _answered(row.get('author'), row.get('metadata')):
@@ -532,6 +550,8 @@ def project(conn, rows, context=None, *, editable=False):
                             row['quote']['sentences'] = sentences
                     if context is not None:
                         _name(conn, row['quote'], context)
+    if of_letters and conn is not None:
+        _letters_shown(conn, of_letters, context)
     if inside and conn is not None:
         with _optional(conn):
             sources = _sources(conn, {(row.get('session_id'), each['message_id']) for row, refs in inside for each in refs})
@@ -539,6 +559,49 @@ def project(conn, rows, context=None, *, editable=False):
                 row['passages'] = [found for each in refs if (source := sources.get((row.get('session_id'), each['message_id'])))
                                    and (found := _shown_place(conn, row['session_id'], row.get('text') or '', each, source))]
     return rows
+
+
+def _letters_shown(conn, quotes, context):
+    """A quoted letter as the list of letters has it now, for one who may open that list. Anybody else who reads the chat
+    is told that a letter hangs there, and nothing of it."""
+    for row, ref in quotes:
+        row['quote'] = dict(message_id=ref['message_id'], number=None, author='letter', at=ref['at'], author_name=None, kind='letter',
+                            state='withdrawn')
+    with _optional(conn):
+        from core.mail_friend_settings import _partners
+        from core.mail_list import quoted
+        from core.mail_names import letters_released, strangers_released
+        from vibe.authorization import InstanceAuthorizationError, require_room_owner
+
+        if not letters_released(conn):
+            return
+        there = quoted(conn, _partners(conn), [ref['letter'] for _, ref in quotes], strangers=strangers_released(conn))
+        try:
+            require_room_owner(context)
+            may = True
+        except InstanceAuthorizationError:
+            may = False
+        for row, ref in quotes:
+            if letter := there.get(ref['letter']['id']):
+                row['quote'].update(state='ok', **({'letter': letter} if may else {}))
+
+
+def _letter_told(conn, ref):
+    """What the partner hears of it: which one, and how to read it. Its title and its words are its writer's, and stay there."""
+    from core.mail import _SUFFIX
+    from core.mail_outside import NOBODY
+    from storage.models import mail_letters as letters, mail_numbers
+
+    c = letters.c
+    row = conn.execute(select(c.route, c.from_addr, c.to_addr, mail_numbers.c.number).select_from(letters).outerjoin(
+        mail_numbers, mail_numbers.c.row_id == c.id).where(c.id == ref['letter']['id'])).first()
+    if not row:
+        return 'a letter that is gone since'
+    mine = row.route == 'outgoing'
+    address = (row.to_addr if mine else row.from_addr).removesuffix(_SUFFIX)
+    where = f" {'to' if mine else 'from'} {address}" if re.fullmatch(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+", address) and address != NOBODY else ''
+    read = f' (`vibe inbox read {row.number}`)' if row.number and not mine else ''
+    return f"{'your' if mine else 'the'} letter{f' {row.number}' if row.number else ''}{where}{read}"
 
 
 def _shown_place(conn, sid, text, ref, row):
@@ -591,14 +654,14 @@ def saved(conn, pairs, context=None):
                 hits[entry['session_id'], entry['id']].update({key: entry[key] for key in ('quote', 'passages') if key in entry})
 
 
-def save_draft(conn, sid, stamp, value, previous, inside=None):
+def save_draft(conn, sid, stamp, value, previous, inside=None, letter=None):
     """``inside``: which passages of the text he put in with 「引用」, kept as he sent them. They are looked up when it goes out."""
     key = 'draft-quote:' + sid
     with _optional(conn):
         if value is ...:
             conn.exec_driver_sql('UPDATE runtime_records SET updated_at=? WHERE id=? AND updated_at=?',
                                  (stamp, key, previous))
-        elif ref := {**(capture(conn, sid, value, previous=previous) or {}),
+        elif ref := {**(capture(conn, sid, value, previous=previous, letter=letter) or {}),
                      **({'passages': kept} if (kept := [dict(message_id=mid, text=text,
                                                          **{key: said for key, said in (('source', source), ('nth', nth), ('revision', held)) if said is not None})
                                                     for mid, text, source, nth, held in targets(inside)]) else {})}:
