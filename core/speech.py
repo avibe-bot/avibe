@@ -1,6 +1,8 @@
 """Committed partner speech. One writer, independent of Turn settlement."""
 from __future__ import annotations
 
+import asyncio
+import copy
 from dataclasses import dataclass
 import hashlib
 import json
@@ -14,6 +16,7 @@ from core.citations import without_citation_markers
 from core.im_reply import Refused, room_message_id
 from core.message_output import DEFAULT_RESULT_MAX_CHARS
 from core.reply_enhancer import process_reply, strip_silent_blocks
+from modules.im.one_try import ONE_TRY, OneTry
 from storage import context_visibility, message_deliveries as deliveries, messages_service, rooms, topic_list_setting
 from storage.agent_session_rows import is_bot_session_id, reserve_write_lock, visible_bot_session_agent_id
 from storage.room_numbers import WORD_TYPES, number_for
@@ -21,6 +24,8 @@ from vibe.i18n import t
 
 #: Words said inside a write transaction, published once it committed.
 SPOKEN = 'spoken_words'
+#: On a row that is committed and still has to go where it is said.
+TO_CARRY = 'to_carry'
 
 
 @dataclass(frozen=True)
@@ -101,6 +106,23 @@ def _live(conn, turn_id, call):
     raise RoomRefused('room_no_live_turn', handle=rooms.address_of(call.session_id))
 
 
+def _keep(conn, sid, agent, text, turn, name, platform):
+    """A word of a Session of a chat app, committed before it is sent (``send_out``). Its display is written once it is there.
+    ``platform``: where its Turn came from, which can also be the page."""
+    from core.message_mirror import _session_row
+    from storage import assistant_history, room_numbers
+
+    session = _session_row(conn, sid)
+    author_id, name = assistant_history.mirror_author(conn, agent, name or session['agent_name'], session['agent_backend'])
+    row = messages_service.append(conn, scope_id=session['scope_id'], session_id=sid, platform=platform, author='agent', author_id=author_id,
+        author_name=name, message_type='assistant', source='agent', text=text,
+        metadata={'author_agent_id': agent, 'author_backend': session['agent_backend'], 'turn_id': turn,
+                  'carried': {'ok': False, 'code': 'room_not_confirmed', 'app': platform}})
+    room_numbers.give(conn, sid, row)
+    row[TO_CARRY] = True
+    return row
+
+
 def _say(conn, sid, person, agent, parsed, native, prepared, parent, turn, name=None):
     """The word of a Session, as a row of the room it is said in."""
     from core.message_mirror import _session_row
@@ -132,10 +154,59 @@ def _say(conn, sid, person, agent, parsed, native, prepared, parent, turn, name=
     return row
 
 
+def _became_of(conn, row, word) -> dict:
+    """The answer about a word that was carried, once and for all. Its display is written only where it stands; one that is
+    kept here alone has one too (``delivery_suppressed``)."""
+    app = row['platform']
+    out = conn.exec_driver_sql("SELECT json_type(content_json,'$.kind') IS NOT NULL AND json_extract(metadata_json,'$.delivery_suppressed') IS NOT 1 "
+                               "FROM messages WHERE id=?", (row['id'],)).scalar()
+    if out:
+        answer = {'ok': True, **({'app': app, 'lost_files': word.lost_files, 'silent': word.silent} if word.lost_files else {})}
+    elif word.refused and not word.silent and not word.taken:
+        answer = {'ok': False, 'code': 'room_refused', 'app': app, 'reason': word.refused}
+    else:
+        answer = {'ok': False, 'code': 'room_not_confirmed', 'app': app}
+    conn.exec_driver_sql("UPDATE messages SET metadata_json=json_set(metadata_json,'$.carried',json(?)) WHERE id=?", (json.dumps(answer), row['id']))
+    return answer
+
+
+def became_of(conn, message_id: str) -> dict | None:
+    """The same for the command that asks again; None for a word that is carried nowhere. While it is on its way nobody knows."""
+    kept = conn.exec_driver_sql("SELECT json_extract(metadata_json,'$.carried') FROM messages WHERE id=?", (message_id,)).scalar()
+    return json.loads(kept) if kept else None
+
+
+async def send_out(controller, engine, row, context) -> dict:
+    """Carry a committed word to where its Turn came from, by the road every reply takes that does not end its Turn, and once.
+    Returns what became of it."""
+    from core.message_output import MessageOutput
+
+    context = copy.copy(context)
+    # Without the mark: this is a word, not a reply of the program.
+    context.platform_specific = {key: value for key, value in context.platform_specific.items() if key != 'speaks_by_send'}
+    word = OneTry()
+    this = ONE_TRY.set(word)
+    try:
+        await controller.emit_agent_message(context, 'result', row['text'], output=MessageOutput(
+            completes_turn=False, completes_run=False, persisted_row_id=row['id'], idempotency_key=row['id']))
+    except Exception:
+        logging.getLogger(__name__).warning('A word could not be carried to %s', row['platform'], exc_info=True)
+    finally:
+        ONE_TRY.reset(this)
+
+    def settle():
+        with engine.begin() as conn:
+            return _became_of(conn, row, word)
+
+    return await asyncio.to_thread(settle)
+
+
 def publish(engine, row) -> None:
     """After commit: the word itself, the chat's place in the list, unread and push."""
     from core import message_mirror
 
+    if row.get(TO_CARRY):
+        return  # The dispatcher shows it, once it is there.
     if 'reopened' in row:
         message_mirror._publish_event('session.activity', row['reopened'])
         return
@@ -199,11 +270,14 @@ def open_topic(conn: Connection, caller: CallInstance, title: str, project_id: s
 
 
 def speak(conn: Connection, caller: CallInstance, address: str, number: int | str | None, text: str,
-          key: str, *, prepared=None, quick_replies=True, reopen=False) -> Spoken:
+          key: str, *, prepared=None, quick_replies=True, reopen=False, there: tuple[str, str] | None = None) -> Spoken:
     """Say something in a room of the Session itself. Use run_update_event_transaction.
 
     An ended topic refuses the words and says who ended it. With ``reopen`` they bring it back, unread.
+    ``there``: the Turn a Session of a chat app is at work in, and the platform it came from. A word goes there or nowhere.
     """
+    from storage import turn_speech
+
     reserve_write_lock(conn)
     source = caller.session_id
     if (saved := prior(conn, caller, address, number, text, key)):
@@ -215,6 +289,9 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
     handle = rooms.address_of(source)
     sid = rooms.spoken_in(source, address)
     main = sid == source
+    app = main and turn_speech.chat_app(conn, sid) is not None
+    if app and (not there or there[0] != turn):
+        raise RoomRefused('room_no_live_turn', handle=handle)
     agent, name = _agent_of(conn, source, ran)
     if not sid:
         raise RoomRefused('room_not_found', address=address)
@@ -254,10 +331,11 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
         if not (prepared or {}).get(link.path):
             raise RoomRefused('room_file_refused', file=link.path, reason='unavailable')
     seq = caller.response_seq
-    row = _say(conn, sid, source, agent, parsed, room_message_id(seq or 0), prepared, parent, turn, name)
+    row = (_keep(conn, sid, agent, text, turn, name, there[1]) if app else
+           _say(conn, sid, source, agent, parsed, room_message_id(seq or 0), prepared, parent, turn, name))
     if not (assigned := row.get('number')):
         raise RoomRefused('room_unavailable')
-    if parsed.files:
+    if parsed.files and not app:
         for link in process_reply(row['text'], keep_file_links=True).files:
             raise RoomRefused('room_file_refused', file=link.path, reason='not_registered')
     stamped = conn.exec_driver_sql('''UPDATE agent_messages SET sender_turn_id=?, call_seq=?, operation_key=?,

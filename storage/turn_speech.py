@@ -21,6 +21,8 @@ _EVERY_SESSION = 'experimental.speaks_by_send.every_session'
 #: no shell of ours, or takes its prompt only once, and keeps its final message.
 OTHER_BACKENDS = NATIVE_CLI_BACKENDS
 _BACKEND = 'experimental.speaks_by_send.backend.'
+#: A Session whose chat is in a chat app says its words there. A key of its own until that has been tried with a real app.
+_CHAT_APPS = 'experimental.speaks_by_send.chat_apps'
 
 
 def _ready() -> bool:
@@ -63,6 +65,20 @@ def set_backend(conn: Connection, backend: str, enabled: bool) -> None:
     conn.execute(insert(state_meta).values(key=_BACKEND + backend, **values).on_conflict_do_update(index_elements=['key'], set_=values))
 
 
+def chat_apps(conn: Connection) -> bool:
+    return bool(enabled_switches(conn, {_CHAT_APPS}))
+
+
+def set_chat_apps(conn: Connection, enabled: bool) -> None:
+    """Internal: whether Sessions of a chat app speak like those of the Web."""
+    from storage.message_deliveries import turn_now_iso
+
+    if type(enabled) is not bool or (enabled and not _ready()):
+        raise ValueError('invalid speech setting')
+    values = dict(value_json=json.dumps({'enabled': enabled}), updated_at=turn_now_iso())
+    conn.execute(insert(state_meta).values(key=_CHAT_APPS, **values).on_conflict_do_update(index_elements=['key'], set_=values))
+
+
 def set_every_session(conn: Connection, enabled: bool) -> None:
     """Internal: whether Sessions that are no partner speak like one, where topics are on."""
     from storage.message_deliveries import turn_now_iso
@@ -90,10 +106,24 @@ def held_back(conn: Connection, session_id: str) -> bool:
 
 
 def in_web_chat(conn, session_id) -> bool:
-    """A Session of the Web, seen or in the background. The words of a chat app still go out with its final message."""
+    """A Session of the Web, seen or in the background."""
     s = agent_sessions.c
     row = conn.execute(select(s.scope_id, s.visibility).where(s.id == session_id)).first()
     return bool(row and row.visibility in ('foreground', 'background') and (row.scope_id is None or row.scope_id.startswith('avibe::')))
+
+
+def chat_app(conn, session_id) -> str | None:
+    """The chat app a Session has its chat in. One in the background has nobody there."""
+    from core.input_source import IM_PLATFORMS
+
+    s = agent_sessions.c
+    row = conn.execute(select(s.scope_id, s.visibility).where(s.id == session_id)).first()
+    platform = (row.scope_id or '').partition('::')[0] if row and row.visibility == 'foreground' else ''
+    return platform if platform in IM_PLATFORMS else None
+
+
+def _has_a_chat(conn, session_id) -> bool:
+    return in_web_chat(conn, session_id) or (chat_apps(conn) and chat_app(conn, session_id) is not None)
 
 
 def _learnt_the_old_way(conn, session_id) -> str | None:
@@ -197,7 +227,7 @@ def snapshot(conn: Connection, session_id: str, backend: str, *, delivery_ids: l
     if backend != 'vibey' and _runs_on(conn, session_id):
         return _as_before(conn, session_id)
     if (not backend_speaks(conn, backend) or not (topic or topic_list_setting.enabled(conn)) or held_back(conn, session_id)
-            or not in_web_chat(conn, session_id) or not _ready()
+            or not _has_a_chat(conn, session_id) or not _ready()
             or not (all_reachable(conn, list(delivery_ids)) or _said_in_a_topic(conn, delivery_ids))):
         return '{}'
     facts = {'speaks_by_send': True}

@@ -772,7 +772,7 @@ class FeishuBot(BaseIMClient):
                 response.code,
                 response.msg,
             )
-            raise RuntimeError(f"Feishu send card failed: {response.msg}")
+            raise SendRejected(f"Feishu send card failed: {response.msg}")
 
         message_id = response.data.get("message_id")
         self._remember_message_text(message_id, text, subtext=subtext)
@@ -790,7 +790,7 @@ class FeishuBot(BaseIMClient):
         """Reply to a message with an interactive card (as topic)."""
         response = await self._api.reply_message(parent_id, "interactive", card_json, reply_in_thread=True)
         if not response.success():
-            raise RuntimeError(f"Feishu reply card failed: {response.msg}")
+            raise SendRejected(f"Feishu reply card failed: {response.msg}")
         return response.data.get("message_id")
 
     # ------------------------------------------------------------------
@@ -1123,7 +1123,7 @@ class FeishuBot(BaseIMClient):
         try:
             token = await self._get_tenant_token()
             if not token:
-                raise RuntimeError("Failed to obtain tenant token for file upload")
+                raise SendRejected("Failed to obtain tenant token for file upload")
 
             file_data = (content or "").encode("utf-8")
             # Upload via multipart form
@@ -1146,7 +1146,7 @@ class FeishuBot(BaseIMClient):
                 ) as resp:
                     result = await resp.json()
                     if result.get("code") != 0:
-                        raise RuntimeError(f"Feishu file upload failed: {result.get('msg')}")
+                        raise SendRejected(f"Feishu file upload failed: {result.get('msg')}")
                     file_key = result.get("data", {}).get("file_key", "")
 
             # Send file message to the chat
@@ -1160,7 +1160,7 @@ class FeishuBot(BaseIMClient):
                 response = await self._api.create_message("chat_id", context.channel_id, "file", file_content)
 
             if not response.success():
-                raise RuntimeError(f"Feishu file message failed: {response.msg}")
+                raise SendRejected(f"Feishu file message failed: {response.msg}")
             return response.data.get("message_id")
         except Exception as exc:
             logger.error("Error uploading markdown to Feishu: %s", exc)
@@ -1177,7 +1177,7 @@ class FeishuBot(BaseIMClient):
             file_bytes = await attachment_bytes(file_path)
             token = await self._get_tenant_token()
             if not token:
-                raise RuntimeError("Failed to obtain tenant token for file upload")
+                raise SendRejected("Failed to obtain tenant token for file upload")
 
             filename = os.path.basename(file_path)
 
@@ -1200,7 +1200,7 @@ class FeishuBot(BaseIMClient):
                 ) as resp:
                     result = await resp.json()
                     if result.get("code") != 0:
-                        raise RuntimeError(f"Feishu file upload failed: {result.get('msg')}")
+                        raise SendRejected(f"Feishu file upload failed: {result.get('msg')}")
                     file_key = result.get("data", {}).get("file_key", "")
 
             file_content = json.dumps({"file_key": file_key})
@@ -1210,7 +1210,7 @@ class FeishuBot(BaseIMClient):
                 response = await self._api.create_message("chat_id", context.channel_id, "file", file_content)
 
             if not response.success():
-                raise RuntimeError(f"Feishu file message failed: {response.msg}")
+                raise SendRejected(f"Feishu file message failed: {response.msg}")
             return response.data.get("message_id")
         except Exception as exc:
             logger.error("Error uploading file to Feishu: %s", exc)
@@ -1227,7 +1227,7 @@ class FeishuBot(BaseIMClient):
             image_bytes = await attachment_bytes(file_path)
             token = await self._get_tenant_token()
             if not token:
-                raise RuntimeError("Failed to obtain tenant token for image upload")
+                raise SendRejected("Failed to obtain tenant token for image upload")
 
             filename = os.path.basename(file_path)
 
@@ -1249,7 +1249,7 @@ class FeishuBot(BaseIMClient):
                 ) as resp:
                     result = await resp.json()
                     if result.get("code") != 0:
-                        raise RuntimeError(f"Feishu image upload failed: {result.get('msg')}")
+                        raise SendRejected(f"Feishu image upload failed: {result.get('msg')}")
                     image_key = result.get("data", {}).get("image_key", "")
 
             image_content = json.dumps({"image_key": image_key})
@@ -1259,7 +1259,7 @@ class FeishuBot(BaseIMClient):
                 response = await self._api.create_message("chat_id", context.channel_id, "image", image_content)
 
             if not response.success():
-                raise RuntimeError(f"Feishu image message failed: {response.msg}")
+                raise SendRejected(f"Feishu image message failed: {response.msg}")
             return response.data.get("message_id")
         except Exception as exc:
             logger.error("Error uploading image to Feishu: %s", exc)
@@ -2946,7 +2946,7 @@ class FeishuBot(BaseIMClient):
 
         response = await self._api.create_message("chat_id", context.channel_id, "interactive", card_json)
         if not response.success():
-            raise RuntimeError(f"Feishu send card failed: {response.msg}")
+            raise SendRejected(f"Feishu send card failed: {response.msg}")
         return response.data.get("message_id")
 
     # ------------------------------------------------------------------

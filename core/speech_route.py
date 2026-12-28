@@ -12,6 +12,8 @@ ENV = 'AVIBE_SPEECH_CALL'
 #: What every shell of another backend than Vibey carries. Nobody can tell there which command belongs to which step, so a
 #: word belongs to the Turn its Session has running, also that of a process in the background (Product, 2026-12-27).
 TURN = 'turn'
+#: A word that is committed and still has to go out to its chat app (``carry``).
+OUTWARD = 'outward'
 #: In seconds. A program that runs a command has begun; only the record of it can be a moment behind.
 _START_CONFIRMED_WITHIN = 5.0
 #: What a command waits for where nothing runs.
@@ -156,18 +158,22 @@ def send_room(controller, request) -> dict | None:
     if args.get('queue') or args.get('later'):
         return {'ok': False, 'code': 'room_when', 'address': name}
     params = (call, name, address.answers, args['message'], args['operation_key'])
+    # Where a Turn came from only the Turn at work knows: a thread, a direct chat, or the page.
+    live = getattr(getattr(controller, 'session_turns', None), 'in_flight', {}).get(sid)
+    there = (live.logical_turn_id, live.context.platform) if live and live.context else None
     return _spoken(engine, handle, token, call, args['message'],
                    lambda speech, conn, prepared: speech.speak(
-                       conn, *params, prepared=prepared, reopen=args.get('reopen', False),
+                       conn, *params, prepared=prepared, reopen=args.get('reopen', False), there=there,
                        quick_replies=getattr(getattr(controller, 'config', None), 'reply_enhancements', True)),
-                   lambda speech, conn: speech.prior(conn, *params))
+                   lambda speech, conn: speech.prior(conn, *params), live.context if there else None)
 
 
-def _spoken(engine, handle, token, call, text, say, found) -> dict:
+def _spoken(engine, handle, token, call, text, say, found, context=None) -> dict:
     """Words of a foreground command: ``say`` while its call lives, later only ``found``, what it said already."""
     from core import speech
     from core.im_reply import Refused
     from core.workbench_media import prepare_reply_media
+    from storage import turn_speech
     from storage.agent_session_rows import reserve_write_lock
     from storage.background import run_update_event_transaction
 
@@ -180,11 +186,25 @@ def _spoken(engine, handle, token, call, text, say, found) -> dict:
                 word = say(speech, conn, prepared)
             elif not (word := found(speech, conn)):
                 return _denial(conn, call.session_id, handle, stale=True)
-        return {'ok': True, 'kind': 'room', 'address': word.ref.partition('/')[0], 'number': word.number}
+            new = [row for row in conn.info[speech.SPOKEN] if row.get(speech.TO_CARRY)]
+            said = {'ok': True, 'kind': 'room', 'address': word.ref.partition('/')[0], 'number': word.number}
+            if not new and (became := speech.became_of(conn, word.message_id)):
+                return {**said, **became} if became['ok'] else became
+        return {**said, OUTWARD: (new[0], context)} if new else said
     except speech.RoomRefused as exc:
         return {'ok': False, 'code': str(exc), **exc.fields}
     except Refused:
         return {'ok': False, 'code': 'room_unavailable'}
+
+
+async def carry(controller, answer: dict) -> dict:
+    """Send what ``send_room`` has committed for a chat app, and say whether it got there."""
+    from core import speech
+    from storage.db import get_cached_sqlite_engine
+
+    row, context = answer.pop(OUTWARD)
+    became = await speech.send_out(controller, get_cached_sqlite_engine(), row, context)
+    return {**answer, **became} if became['ok'] else became
 
 
 def open_topic(engine, sid, handle, args, *, project_id, quick_replies, language) -> dict:
