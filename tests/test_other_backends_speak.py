@@ -416,8 +416,9 @@ async def test_a_turn_that_is_watched_again_after_a_restart_goes_on_as_it_began(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('posts', [False, True])
-async def test_a_script_reads_the_final_message_also_while_something_runs_in_the_background(chat, tmp_path, posts):
+async def test_a_script_reads_the_final_message_also_while_something_runs_in_the_background(chat, tmp_path, monkeypatch, posts):
     """Its Turn keeps the way of the program that is at work, but a script has no address, and a Task may post elsewhere."""
+    from core.citations import CitationBundle
     from core.message_output import terminal_turn_output
     from core.session_turns import SessionTurnManager
     from storage.background import SQLiteBackgroundTaskStore
@@ -439,23 +440,31 @@ async def test_a_script_reads_the_final_message_also_while_something_runs_in_the
         if posts:
             conn.exec_driver_sql("UPDATE agent_runs SET post_to='channel' WHERE id='run_script'")
         store.claim_start_batch(conn, turn_id='turn_script', session_id=chat.sid, backend=chat.backend, deliveries=[row], dispatch_text=row['dispatch_text'])
-        assert accept(conn, 'turn_script') and turn_speech.marked(conn, 'turn_script')
+        assert turn_speech.marked(conn, 'turn_script')
     h = _Harness(chat.engine, tmp_path, 'avibe', [], session_id=chat.sid)
     turns = SessionTurnManager()
     turns._engine = chat.engine
     h.controller.session_turns.accepted_agent_run_ids_for_turn = turns.accepted_agent_run_ids_for_turn
+
+    async def is_written(turn):  # A quick program is done before its start is on record, and with it its Runs.
+        with chat.engine.begin() as conn:
+            assert turn != 'turn_script' or accept(conn, turn)
+
+    h.controller.session_turns._join_pending_native_start = is_written
+    monkeypatch.setattr('core.message_dispatcher.materialize_citations', lambda text, sources: text.replace('[1]', '(its source)') if sources else text)
     context = _context('avibe', chat.sid, turn_id='turn_script', delivery_id=row['id'])
     context.platform_specific.update(agent_session_target={'id': chat.sid, 'agent_backend': chat.backend}, vibe_agent_backend=chat.backend, speaks_by_send=True,
                                      task_trigger_kind='agent_run', task_execution_id='run_script', accepted_agent_run_ids=['run_of_a_letter', 'run_script'],
                                      # Every Run has a place its result would go to; only one that was told to posts it there.
                                      delivery_override={'channel_id': chat.sid, 'platform': 'avibe', 'user_id': 'u1'})
     before = said(chat)
-    await h.controller.emit_agent_message(context, 'result', 'It is up.', output=terminal_turn_output())
-    assert said(chat)[len(before):] == ([('agent', 'It is up.')] if posts else [])
+    sources = None if posts else CitationBundle(citations=(), markers=(), sources=())
+    await h.controller.emit_agent_message(context, 'result', 'It is up.' if posts else 'It is up [1].', output=terminal_turn_output(), citations=sources)
+    assert [row for row in said(chat)[len(before):] if row[0] == 'agent'] == ([('agent', 'It is up.')] if posts else [])
     runs = SQLiteBackgroundTaskStore()
     try:
         run = runs.get_run('run_script')
-        assert run['status'] == 'succeeded' and run['result_text'] == 'It is up.'
+        assert run['status'] == 'succeeded' and run['result_text'] == ('It is up.' if posts else 'It is up (its source).')
         with chat.engine.begin() as conn:
             conn.exec_driver_sql("UPDATE messages SET type='harness', author='harness' WHERE id=?", (row['id'],))
         shown = cli._cli_run_result_payload(runs, run)
