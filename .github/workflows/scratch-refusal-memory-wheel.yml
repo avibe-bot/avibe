@@ -8,9 +8,9 @@ permissions:
   contents: read
 
 env:
-  SOURCE_REVISION: 1999541261da6c6469de0d76fd4ee73bdf442768
-  SOURCE_TREE: 36dabecbe8d42c4df2d3e54c98c816eef6795cf6
-  SOURCE_PARENT: 073a330e75e749a364d2fcf38cc06538ad5fc42e ff34b87f4299a1f6b51c5f734a216bcc4c305563
+  SOURCE_REVISION: dcd48ba3dee82186ac6d16337014c438888e362b
+  SOURCE_TREE: 696720719a57508d2c782a984e09ef2408172cb2
+  SOURCE_PARENT: 1999541261da6c6469de0d76fd4ee73bdf442768
   BASE_REVISION: ff34b87f4299a1f6b51c5f734a216bcc4c305563
   PACKAGE_VERSION: 3.0.99rc1
 
@@ -44,16 +44,16 @@ jobs:
           parents = git("show", "-s", "--format=%P", "HEAD").split()
           expected_commit = os.environ["SOURCE_REVISION"]
           expected_tree = os.environ["SOURCE_TREE"]
-          expected_parents = os.environ["SOURCE_PARENT"].split()
+          expected_parent = os.environ["SOURCE_PARENT"].strip()
           base_rev = os.environ["BASE_REVISION"]
 
           assert commit == expected_commit, f"commit mismatch: {commit} != {expected_commit}"
           assert tree == expected_tree, f"tree mismatch: {tree} != {expected_tree}"
-          assert parents == expected_parents, f"parent mismatch: {parents} != {expected_parents}"
+          assert len(parents) == 1 and parents == [expected_parent], f"parent mismatch: {parents} != [{expected_parent}]"
           assert git("rev-parse", "--verify", f"{base_rev}^{{commit}}") == base_rev
           subprocess.run(["git", "merge-base", "--is-ancestor", base_rev, "HEAD"], check=True)
           assert git("status", "--porcelain") == "", "checkout is not clean before build"
-          print(f"verified commit={commit} tree={tree} parents={','.join(parents)} ancestor={base_rev}")
+          print(f"verified commit={commit} tree={tree} parent={parents[0]} ancestor={base_rev}")
           PY
 
       - name: Set up Node.js
@@ -121,7 +121,8 @@ jobs:
 
           assert commit == os.environ["SOURCE_REVISION"]
           assert tree == os.environ["SOURCE_TREE"]
-          assert parents == os.environ["SOURCE_PARENT"].split()
+          expected_parent = os.environ["SOURCE_PARENT"].strip()
+          assert len(parents) == 1 and parents == [expected_parent]
           subprocess.run(["git", "merge-base", "--is-ancestor", base_rev, "HEAD"], cwd=product, check=True)
           assert git("status", "--porcelain", "--untracked-files=no") == "", "tracked files mutated during build"
 
@@ -143,7 +144,7 @@ jobs:
 
           (out / "producer-commit.txt").write_text(commit + "\n", encoding="utf-8")
           (out / "producer-tree.txt").write_text(tree + "\n", encoding="utf-8")
-          (out / "producer-parent.txt").write_text(" ".join(parents) + "\n", encoding="utf-8")
+          (out / "producer-parent.txt").write_text(parents[0] + "\n", encoding="utf-8")
           (out / "base-ancestor.txt").write_text(base_rev + "\n", encoding="utf-8")
           (out / "wheel.sha256").write_text(f"{wheel_digest['sha256']}  {wheel.name}\n", encoding="utf-8")
 
