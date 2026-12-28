@@ -992,6 +992,42 @@ class ReceiverOpensAgentInitiatedTurnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(agent._output_records_for_runtime(composite_key), [])
         self.assertTrue(service.runtime_turn_active(composite_key))
 
+    async def test_the_empty_end_of_its_own_turn_says_that_there_were_words(self):
+        """They go out by themselves before it. Where nobody is shown them, their Session has to be asked (``ask_again``)."""
+        for text, words in (("The tests are through.", {"last_words": ["run_1"], "origin_turn": "turn_1"}), ("", {"origin_turn": "turn_1"})):
+            with self.subTest(text=text):
+                agent, service = _build_agent()
+                composite_key = "session-own-turn:/tmp/work"
+                context = SimpleNamespace(user_id="U1", channel_id="C1", platform="avibe", platform_specific={
+                    "agent_runtime_turn_key": composite_key, "agent_session_id": "sess-own-turn"})
+                service.activities.start(backend="claude", runtime_key=composite_key, session_id="sess-own-turn",
+                                         activity_id="tests", kind="local_agent", run_id="run_1", turn_id="turn_1")
+                service.activities.complete(backend="claude", runtime_key=composite_key, activity_id="tests",
+                                            status="completed", metadata={}, expects_output=True)
+                ended = asyncio.Event()
+
+                class _Client:
+                    def receive_messages(self):
+                        async def _iterate():
+                            result = ResultMessage()
+                            result.origin, result.result = {"kind": "task-notification"}, text
+                            yield result
+                            await asyncio.wait_for(ended.wait(), timeout=2)
+
+                        return _iterate()
+
+                agent.emit_result_message = AsyncMock(side_effect=_dispatcher_owned_emit(service))
+                ends = []
+
+                async def emit(_context, _kind, said, *_args, output=None, **_kwargs):
+                    if output is not None and output.completes_turn:
+                        ends.append((said, dict(output.metadata)))
+                        ended.set()
+
+                agent.controller.emit_agent_message = AsyncMock(side_effect=emit)
+                await agent._receive_messages(_Client(), "sess-own-turn", "/tmp/work", context, composite_key=composite_key)
+                self.assertEqual(ends, [("", words)])
+
     async def test_synthetic_owner_transfers_claimed_activity_batch_to_detached_result(self):
         agent, service = _build_agent()
         composite_key = "session-synthetic-claimed-batch:/tmp/work"

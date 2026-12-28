@@ -1201,6 +1201,7 @@ class SessionActivityRegistry:
         delivery_origin: MessageContext | None = None,
         phase_id: str | None = None,
         detached: bool,
+        began_in: str | None = None,
     ) -> list[SessionActivity]:
         """Classify only the provisional Activity phase named by its producer.
 
@@ -1249,6 +1250,8 @@ class SessionActivityRegistry:
                 metadata["provenance_detached"] = True
                 metadata.pop("delivery_key_external", None)
                 metadata.pop("run_ids", None)
+                if began_in:  # The Turn its program had begun by itself: whose answer it is can be followed back from there.
+                    metadata["began_in"] = began_in
                 return replace(
                     activity,
                     foreground=False,
