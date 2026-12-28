@@ -79,7 +79,8 @@ async def test_a_message_goes_on_the_list_with_its_words_and_is_struck_with_a_re
         assert out == f"Sent as {ref}, on the user's to-do list, urgent."
         assert (row["text"], todo(engine, row)["line"], todo(engine, row)["hurry"]) == ("Which one, A or B?", "choose A or B", "urgent")
         assert re.search(rf'\n  to-do {re.escape(ref)}, urgent: "choose A or B"', "\n" + await vibe("topic"))
-        assert await vibe("send", "--done", ref) == "Not struck: say in one sentence why, on standard input. The user can read it."
+        for nothing in ("", " \n", "…"):
+            assert await vibe("send", "--done", ref, words=nothing) == "Not struck: say in one sentence why, on standard input. The user can read it."
         assert await vibe("send", "--done", ref, words="You took A.") == f'Struck: {ref}, "choose A or B".'
         assert (todo(engine, row)["state"], todo(engine, row)["why"]) == ("struck", "You took A.")
         assert await vibe("send", "--done", ref, words="Again.") == f"{ref} is struck already."
@@ -104,6 +105,11 @@ async def test_a_new_one_takes_the_place_of_the_one_it_names_and_of_no_other(tal
         # An answer without ``--todo`` to its own message strikes nothing.
         await vibe("send", f"{at}/{third['number']}", words="C costs 3 more.")
         assert todo(engine, third)["state"] == "waits"
+        # One that is struck has no place to take, and no hurry to hand on.
+        await vibe("send", "--done", f"{at}/{third['number']}", words="You took C.")
+        out = await vibe("send", f"{at}/{third['number']}", "--todo", "pay for C", words="Please pay.")
+        fourth = said(owner, here)[-1]
+        assert out == f"Sent as {at}/{fourth['number']}, on the user's to-do list." and todo(engine, fourth)["hurry"] is None
 
 
 @pytest.mark.parametrize("argv, words, why", [
@@ -239,10 +245,17 @@ async def test_a_fault_in_it_keeps_nobodys_words_back(talk, turn, monkeypatch): 
 
 async def test_an_earlier_version_passes_its_entries_by(talk, turn, clock):  # noqa: F811
     engine, owner, _ = talk
-    row, _ = await _one(talk, PERSON, turn)
-    change(owner, PERSON, row, n=0, waits=False)
-    with engine.connect() as conn:
-        from storage import message_reactions
+    from storage import message_reactions
 
+    row, _ = await _one(talk, PERSON, turn)
+    assert owner("PUT", f"/api/sessions/{PERSON}/messages/{row['id']}/reaction", payload={"emoji": "👍"}).status_code == 200
+    assert owner("PUT", f"/api/sessions/{PERSON}/messages/{row['id']}/reaction", payload={"emoji": None}).status_code == 200
+    change(owner, PERSON, row, n=0, waits=False)
+    assert owner("PUT", f"/api/sessions/{PERSON}/messages/{row['id']}/reaction", payload={"emoji": "👍"}).status_code == 200
+    with engine.connect() as conn:
+        assert [each[2] for each in message_reactions.owed(conn)] == ["owner"]
+        assert [each[2] for each in todo_telling.owed(conn)] == ["todo:0"]
+    assert owner("PUT", f"/api/sessions/{PERSON}/messages/{row['id']}/reaction", payload={"emoji": None}).status_code == 200
+    with engine.connect() as conn:
         assert [each[2] for each in todo_telling.owed(conn)] == ["todo:0"] and not list(message_reactions.owed(conn))
         assert reactions.next_due(conn) == pytest.approx(5.0) and message_deliveries.active_turn(conn, PERSON) is None
