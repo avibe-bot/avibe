@@ -3237,6 +3237,9 @@ class ConsolidatedMessageDispatcher:
             caller = caller_context_from_platform_payload(context.platform_specific, message=context)
             another_program = bool(caller) and caller.backend not in (None, 'vibey')
         if speech_end and another_program:
+            join = getattr(getattr(self.controller, 'session_turns', None), '_join_pending_native_start', None)
+            if callable(join):  # Its Runs are on record with its start, and a quick program can be done before that is written.
+                await join(str((context.platform_specific or {}).get('turn_token') or ''))
             of_its_own = output_semantics.metadata.get(LAST_WORDS)  # Words about something in the background, given before this end.
             posted, a_script_reads_it = await asyncio.to_thread(self._who_waits_for_the_end, context, of_its_own)
             last_words = not a_script_reads_it and (of_its_own is not None or bool(text and text.strip()))
@@ -3259,7 +3262,7 @@ class ConsolidatedMessageDispatcher:
                 kept = await self.emit_agent_message(unseen, 'assistant', text, parse_mode, citations=citations, output=MessageOutput(
                     completes_turn=False, completes_run=False, idempotency_key=key) if key else None) or key or 'kept'
                 if speech_end and a_script_reads_it:
-                    for_a_script = text
+                    for_a_script = materialize_citations(text, citations)
             text, citations, result_footer = '', None, None
         if topic_private and not mutates_turn_lifecycle and canonical_type not in _STEP_TYPES:
             return None  # A step goes on: it stands in the main chat, for the partner's owner.
