@@ -46,7 +46,10 @@ def reserve(link: registry.Link, request_id: str, text: str) -> tuple[dict, bool
             message_kind="original", to_bot=True,
         )
         row = admit_input(conn, envelope, delivery_id=deliveries.new_delivery_id(),
-                          admission_context={FACT: {"surface_id": link.surface_id, "request_id": request_id}}).delivery
+                          admission_context={FACT: {
+                              "surface_id": link.surface_id, "request_id": request_id,
+                              "kind": link.kind, "display_name": link.display_name,
+                          }}).delivery
         conn.execute(requests.update().where(_key(link, request_id)).values(delivery_id=row["id"]))
         sessions.touch_session(conn, sid)
         return _status(conn, link, request_id), True

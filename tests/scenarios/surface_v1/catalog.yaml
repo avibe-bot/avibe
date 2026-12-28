@@ -6,6 +6,7 @@ capability:
     - tests/scenarios/surface_v1/test_surface_v1_scenarios.py
     - tests/scenarios/surface_v1/test_surface_pull.py
     - tests/scenarios/surface_v1/test_surface_security.py
+    - tests/scenarios/surface_v1/test_surface_review_closure.py
     - tests/test_sqlite_state_migration.py
     - tests/test_service_logging.py
 status_legend:
@@ -167,3 +168,39 @@ scenarios:
     kind: authority
     layer: scenario
     test: tests/scenarios/surface_v1/test_surface_security.py::test_controller_transport_requires_both_bearers
+  - id: SURFACE-SEC-007
+    name: Management requires positively resolved TCP caller identity
+    status: covered
+    kind: behavior
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_review_closure.py::test_management_requires_resolved_tcp_peer
+  - id: SURFACE-PULL-007
+    name: Blocked steer preserves receipts, heartbeats, wake order and disconnect survival
+    status: covered
+    kind: behavior
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_review_closure.py::test_slow_steer_reservation_keeps_reader_and_work_alive
+  - id: SURFACE-PULL-008
+    name: Registered source reaches model start and steer without changing Web text
+    status: covered
+    kind: behavior
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_review_closure.py::test_registered_source_reaches_start_and_steer
+  - id: SURFACE-PULL-009
+    name: A conflicted live submission cannot authorize status-only speech
+    status: covered
+    kind: behavior
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_review_closure.py::test_conflict_then_status_is_silent
+  - id: SURFACE-PULL-010
+    name: TTS failure requires explicit retry or skip and cannot hang waits
+    status: covered
+    kind: behavior
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_review_closure.py::test_tts_failure_is_explicit_and_recoverable
+  - id: SURFACE-PULL-011
+    name: Output editing preserves completed sentence occurrences across revisions
+    status: covered
+    kind: behavior
+    layer: scenario
+    test: tests/scenarios/surface_v1/test_surface_review_closure.py::test_edited_sentences_keep_completed_occurrences

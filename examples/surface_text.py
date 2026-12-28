@@ -67,14 +67,17 @@ class TextClient:
         encode_frame(frame)
         if not getattr(self, "socket", None):
             raise RuntimeError("Open the client before submitting")
+        if self.failure or self.speech_failure:
+            raise self.failure or self.speech_failure
         if request_id in self.pending and not self.pending[request_id].done():
             if self.submissions[request_id] != frame:
                 raise ValueError("Request is already active with another payload")
             return
         self.submissions[request_id] = frame
+        self.tokens[request_id] = object()
+        self.live.discard(request_id)
         self.pending[request_id] = asyncio.get_running_loop().create_future()
         if text is not None:
-            self.live.add(request_id)
             self.timings["transcript_final"] = time.monotonic()
         self.drivers[request_id] = asyncio.create_task(self._follow(frame))
 
@@ -106,16 +109,28 @@ class TextClient:
                 if event.get("stream_request_id"):
                     self.anchors[rid] = event["stream_request_id"]
                 if event["type"] == "input.accepted":
+                    self.live.add(rid)
                     self.timings["accepted"] = time.monotonic()
                 for row in event["outputs"]:
                     self.revisions[row["output_id"]] = row["revision"]
                     if rid in self.live and row["request_id"] == rid:
+                        occurrences = {}
                         for sentence in row["sentences"]:
-                            key = json.dumps([row["output_id"], row["revision"], sentence["sentence_index"]])
-                            if key not in self.seen and key not in self.queued:
-                                self.queued.add(key)
-                                await self.speech.put({**sentence, "output_id": row["output_id"],
-                                                       "revision": row["revision"], "speech_key": key})
+                            part = sentence["text"]
+                            occurrence = occurrences.get(part, 0)
+                            occurrences[part] = occurrence + 1
+                            key = json.dumps(["sentence-v2", row["output_id"], part, occurrence], ensure_ascii=False)
+                            if key not in self.seen or key == self.active_speech_key:
+                                previous = self.queued.get(key)
+                                if (previous and previous["revision"] == row["revision"]
+                                        and previous["submission"] is self.tokens[rid]):
+                                    continue
+                                speech_event = {**sentence, "output_id": row["output_id"],
+                                    "revision": row["revision"], "speech_key": key,
+                                    "request_id": rid, "submission": self.tokens[rid]}
+                                self.queued[key] = speech_event
+                                if key != self.active_speech_key:
+                                    await self.speech.put(speech_event)
                 if event.get("outputs_error"):
                     if event["completed"]:
                         self.pending[rid].set_result(event)
@@ -144,22 +159,55 @@ class TextClient:
                 self.pending[rid].set_exception(error)
 
     async def wait(self, request_id: str):
-        result = await self.pending[request_id]
+        result = await self._wait_or_failure(asyncio.shield(self.pending[request_id]))
         anchor = self.anchors.get(request_id)
         if anchor and anchor != request_id and anchor in self.pending:
-            anchored = await self.pending[anchor]
+            anchored = await self._wait_or_failure(asyncio.shield(self.pending[anchor]))
             if not anchored["outputs_complete"]:
                 result = {**result, "outputs_complete": False, "outputs_error": anchored.get("outputs_error")}
-        await self.speech.join()
+        await self._wait_or_failure(self.speech.join())
+        return result
+
+    async def _wait_or_failure(self, awaitable):
+        work = asyncio.ensure_future(awaitable)
+        failed = asyncio.create_task(self.failed_event.wait())
+        try:
+            await asyncio.wait({work, failed}, return_when=asyncio.FIRST_COMPLETED)
+            if self.failure or self.speech_failure:
+                raise self.failure or self.speech_failure
+            return await work
+        finally:
+            for task in (work, failed):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(work, failed, return_exceptions=True)
+
+    async def resolve_speech(self, action: str) -> None:
+        """Explicitly retry once or skip failed speech; the provider may have played part."""
+        if action not in ("retry", "skip"):
+            raise ValueError("Choose retry or skip; close the context to abort")
         if self.failure:
             raise self.failure
-        return result
+        if self.speech_failure is None or self.speech_choice is None or self.speech_choice.done():
+            raise RuntimeError("No speech failure is awaiting a decision")
+        self.speech_failure = None
+        self.failed_event.clear()
+        self.speech_choice.set_result(action)
+
+    def _current_speech(self, event):
+        rid = event["request_id"]
+        return (rid in self.live and self.tokens.get(rid) is event["submission"]
+                and self.revisions.get(event["output_id"]) == event["revision"])
 
     @asynccontextmanager
     async def open(self, say, *, bot: str = "main", observe=None):
         self.pending, self.receipts, self.drivers, self.submissions = {}, {}, {}, {}
-        self.anchors, self.revisions, self.live, self.queued = {}, {}, set(), set()
+        self.anchors, self.revisions, self.live, self.queued = {}, {}, set(), {}
+        self.tokens = {}
         self.failure, self.observe = None, observe
+        self.speech_failure = self.speech_choice = self.failed_speech = None
+        self.active_speech_key = None
+        self.failed_event = asyncio.Event()
         self.speech = asyncio.Queue()
         async with connect(self.uri, additional_headers={"Authorization": "Bearer " + self.bearer},
                            proxy=None, compression=None, ping_interval=None, max_size=None) as socket:
@@ -188,22 +236,46 @@ class TextClient:
             async def speak():
                 while True:
                     event = await self.speech.get()
+                    key = event["speech_key"]
+                    if self.queued.get(key) is not event:
+                        self.speech.task_done()
+                        continue
                     try:
-                        key = event["speech_key"]
-                        if key in self.seen or self.revisions.get(event["output_id"]) != event["revision"]:
+                        if key in self.seen or not self._current_speech(event):
                             continue
-                        # At-most-once TTS initiation, including across process restarts.
+                        self.active_speech_key = key
+                        # Persist initiation before TTS; only an explicit retry
+                        # may repeat it, including across process restarts.
                         self.seen.add(key)
                         await asyncio.to_thread(save, self.seen_path, sorted(self.seen))
+                        event = self.queued.get(key, event)
                         self.timings.setdefault("first_sentence", time.monotonic())
-                        await say(event["text"])
+                        while self._current_speech(event):
+                            try:
+                                await say(event["text"])
+                                break
+                            except Exception as error:
+                                # Keep the sole speaker alive and the rest queued.
+                                # An ambiguous provider failure is never auto-retried.
+                                self.speech_failure, self.failed_speech = error, event
+                                self.speech_choice = asyncio.get_running_loop().create_future()
+                                self.failed_event.set()
+                                action = await self.speech_choice
+                                self.speech_choice = self.failed_speech = None
+                                if action == "skip":
+                                    break
+                                # An unchanged failed sentence can move to the
+                                # latest revision while awaiting the decision.
+                                event = self.queued.get(key, event)
                     finally:
-                        self.queued.discard(event["speech_key"])
+                        self.queued.pop(key, None)
+                        self.active_speech_key = None
                         self.speech.task_done()
 
             def failed(task):
                 if not task.cancelled() and (error := task.exception()):
                     self.failure = error
+                    self.failed_event.set()
                     for driver in self.drivers.values():
                         driver.cancel()
                     for future in [*self.receipts.values(), *self.pending.values()]:

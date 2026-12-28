@@ -2697,7 +2697,16 @@ def create_app(
     if instance_id is not None and bearer_token is not None:
         from core.handlers.surfaces import register_ipc_routes
 
-        register_ipc_routes(app, dispatch=_dispatch_persisted_payload)
+        from core.delivery_wakes import DeliveryWakes
+
+        app.state.delivery_wakes = DeliveryWakes(_dispatch_persisted_payload)
+
+        async def wake_surface_delivery(payload):
+            admitted = app.state.delivery_wakes.submit(
+                payload["session_id"], payload["user_message_id"])
+            return JSONResponse(status_code=202 if admitted else 503, content={"ok": admitted})
+
+        register_ipc_routes(app, dispatch=wake_surface_delivery)
         app.add_middleware(_control_auth(instance_id, bearer_token))
     return app
 
@@ -2798,6 +2807,9 @@ async def serve(
                 watchdog.rollback_warm_freeze()
             host.cleanup(bound)
     finally:
+        wakes = getattr(app.state, "delivery_wakes", None)
+        if wakes is not None:
+            await wakes.close()
         listening = getattr(controller, "_internal_server_listening", None)
         if listening is not None:
             listening.set()  # Also release readiness on bind/startup failure.

@@ -146,7 +146,8 @@ async def test_controller_management_refuses_before_body(monkeypatch, path, sour
             raise callers.CallerGone
         return caller
     calls = []
-    def tcp(client, server):
+    def tcp(client, server, *, require_identity=False):
+        assert require_identity
         calls.append((client, server))
         return caller
     monkeypatch.setattr(callers, "local_caller", tcp)

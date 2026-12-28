@@ -838,6 +838,8 @@ class AgentInputMetadata:
     #: The person dictated this input (``is_voice_input``). A batch never mixes dictated and
     #: typed inputs (``storage.message_deliveries.message_merge_identity``), so one flag covers it.
     voice: bool = False
+    #: Registered Surface facts from durable admission, never caller metadata.
+    surface: tuple[str, str] | None = None
     #: Human terminal, resolved at admission; absent for Harness inputs.
     source: str | None = None
     workbench_owner: bool = False
@@ -895,6 +897,9 @@ class AgentInputMetadata:
         if self.voice:
             facts.append("voice")
             how.append(VOICE_HOW)
+        if self.surface:
+            kind, name = self.surface
+            facts.append(f'Surface {im_name(kind)[:32]} "{im_name(name)[:120]}"')
         if self.user_id and show_sender and not self.im_origin:
             user_id = _token(self.user_id) or "unknown"
             name = im_name(self.user_name)

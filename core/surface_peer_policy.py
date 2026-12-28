@@ -31,7 +31,7 @@ async def require_owner(connection) -> None:
         if trusted is not None:
             caller = await asyncio.to_thread(trusted)
         else:
-            caller = await asyncio.to_thread(callers.local_caller, *_endpoints(connection))
+            caller = await asyncio.to_thread(callers.local_caller, *_endpoints(connection), require_identity=True)
         if not isinstance(caller, callers.Caller) or caller.agent:
             raise wire.SurfaceError("surface_unauthorized", 403)
     except (callers.CallerGone, OSError):

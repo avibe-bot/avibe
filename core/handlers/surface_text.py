@@ -159,9 +159,9 @@ class TextConversation:
             rid, text = transcript(frame)
             state, created = await asyncio.to_thread(store.reserve, self.connection.link, rid, text)
             if state["dispatch_pending"]:
-                # Await only ordinary admission/dispatch, never the resulting Turn.
-                # An unsuccessful wake leaves the same durable reservation for the
-                # client's exact retry. There is no server retry task or wake slot.
+                # Hand off once to the bounded Controller Delivery dispatcher.
+                # This callback never waits for a backend steer. Exact retries
+                # deduplicate there while an attempt is queued or in progress.
                 from core.bots import bot_session_id
                 try:
                     response = await self.dispatch({"session_id": bot_session_id(self.connection.link.bot),

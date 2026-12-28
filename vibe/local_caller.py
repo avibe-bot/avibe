@@ -30,11 +30,13 @@ class CallerGone(Exception):
     """Nobody is at the other end any more. A page waits for its answer."""
 
 
-def local_caller(client: tuple, server: tuple) -> Caller:
+def local_caller(client: tuple, server: tuple, *, require_identity: bool = False) -> Caller:
     """The two ends (address, port) of a direct loopback connection, ``server`` ours. Reads processes, so never on an event loop."""
     try:
         pid = _at_the_other_end(client, server)
         if pid is None:
+            if require_identity:
+                raise CallerGone
             if _hides(client, server):
                 return Caller("a program that hides", "hides from us")
             return Caller("another user's program")  # Our Agents run as we do.

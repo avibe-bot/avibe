@@ -9,7 +9,7 @@ The frozen push model `a89a3391026e48ba5adb7f097ed01888c0a69d38` is reference on
 
 The adapter is the only text recovery owner. Server responses follow explicit
 input.text or request.status frames; no follower, poller, text retry timer,
-baseline, retained request slot or unsolicited output event exists. Pagination
+baseline, retained observation slot or unsolicited output event exists. Pagination
 references are bounded connection-local data, not observers.
 
 Caller STT -> authenticated input -> ordinary atomic request/Delivery admission
@@ -55,8 +55,8 @@ is synchronized from the documentation.
 
 Prior independent clean heads: pull `349a751e96`, security `7586378470`, and
 PR1a semantic rebase `ba78916e6e`. The original clean head is preserved at
-`refs/backup/surface-v1-text-poll-pre-rebase-75863784`. The two historical
-findings-bearing heads and their closed findings remain counted for the breaker.
+`refs/backup/surface-v1-text-poll-pre-rebase-75863784`. The historical findings-bearing heads and their dispositions remain recorded
+for the breaker; the current human-review closure is described below.
 The bearer decision first changes behavior tests on unchanged ba78916e before
 production edits. Real socket tests use production policy, isolated enrollment
 and fake STT/TTS/backend work; no live Twilio call or device is involved.
@@ -66,3 +66,25 @@ changed-Python Ruff and diff checks, followed by a fresh full-diff exact-head
 Claude review. Only then push/open PR to master, request remote review, and
 track CI/Codex/human review with a durable combined Watch. No merge, deployment,
 installation, service restart or live/device operation is authorized.
+
+## Scoped human-review closure
+
+PM1353/orchestrator1358 authorized one round for cyh's seven requirements after
+the third findings-bearing head ecde02c4. The complete inventory and decision
+are in scratch PR2-REVIEW-CLOSURE-en.md. A further repeat stops the lane.
+
+Registered Surface facts project only into the model input header; adapters
+must authenticate speakers independently of caller ID. Controller handoff is
+bounded to128 queued/running Delivery wake attempts, deduplicated per Delivery,
+FIFO per Session, independent of the connection. It calls the existing persisted
+dispatch/admission owner once, never follows output or retries on a timer.
+Status is read-only. Unknown TCP process identity fails closed only for Surface
+management; adapter bearer policy and general local_caller defaults remain.
+
+Client live speech begins on acceptance. Status-only is silent on reused IDs.
+TTS failures pause one speaker and return visibly; callers explicitly retry once,
+skip or abort. Exact sentence text+occurrence within an output preserves spoken
+identities across revisions; revisions still invalidate queued stale work.
+Windows has not been verified on a real machine. Polling-cost optimization is
+outside this round. Tests-first evidence: closure-red.txt, 9failed/2passed on
+unchanged ecde02c4; all review requirements retain their consuming regression.

@@ -6,7 +6,14 @@ required. The examples below describe this local contract. Validation uses
 isolated test state; no live Twilio call or device operation has been performed.
 
 An adapter (for example a Twilio application using its own STT and TTS) runs on
-the Avibe host. It submits final transcripts and reads committed sentences:
+the Avibe host. Whoever can speak into this adapter submits words **as the
+Owner**, with the same authority as the Owner's Web composer. The adapter must
+independently authenticate that person before submitting any transcript. For a
+phone line, caller ID or a phone-number allowlist may prefilter calls but is not
+sufficient authentication; use an independent verification step. A Surface
+bearer authenticates the adapter, not the person speaking to it.
+
+It submits final transcripts and reads committed sentences:
 
 ```text
 caller audio -> adapter STT -> input.text
@@ -14,7 +21,11 @@ adapter request.status -> committed text page -> adapter TTS -> caller audio
 ```
 
 The Bot uses ordinary admission and SessionTurnManager. Later STT finals steer
-the working Turn just like Web. Final replies remain visible in Web. This path
+the working Turn just like Web. The model input header identifies the registered
+Surface kind and display name, from trusted admission facts, so the Bot can
+consider the source when confirming an irreversible action. The transcript and
+Web text remain intact; Web dictation keeps its existing header.
+Final replies remain visible in Web. This path
 has no audio frames, interruption, playback cursor, public/LAN listener, public
 redeem, account tunnel, provider changes or firmware integration.
 
@@ -82,7 +93,15 @@ that same reserved Delivery. Status never submits work or acquires a writer.
 Every explicit frame with a syntactically valid ID receives one correlated
 `input.accepted`, `request.status`, or `request.error`, except authorization
 failure closes the connection. The server sends no unsolicited text/turn events
-and owns no follower, poller, baseline, retry timer or request slot.
+and owns no text follower, poller, baseline, retry timer or observation slot.
+After durable reservation, a bounded Controller dispatcher hands each Delivery
+to the existing admission/Turn owner without blocking socket reads. It retains
+at most 128 queued/in-progress Delivery wakes, deduplicates exact retries and
+processes each Session's wakes in order. Each wake gets one attempt; no timer
+retries it. A full handoff returns the reserved lifecycle plus a retryable
+unconfirmed-dispatch receipt. Status never schedules a wake. Socket disconnect
+releases transport resources while accepted work continues; Controller shutdown
+ends local attempts without deleting their durable reservations.
 
 Receipts contain `delivery_id`, `state`, `dispatch_pending`, `completed`,
 `outcome`, `reason`, and, when accepted, `turn_id` and truthful
@@ -130,8 +149,13 @@ cursorless incomplete page; `output_context_changed` is never public.
 The adapter alone owns recovery. It polls every 225 ms while active and fetches
 remaining pages immediately; polling adds at most one interval before the next
 read (transport, projection and TTS latency are additional). Sends, receives and
-TTS are independent. It speaks unseen `(output_id, revision, sentence_index)`
-only for requests submitted live on this connection. Status-only reconnects
+TTS are independent. Speech eligibility starts only when a live submission has
+received `input.accepted`; a conflict grants none. Within an `output_id`, exact
+sentence text plus its occurrence number identifies speech already initiated or
+explicitly skipped. Unchanged sentences are not spoken again after an edit,
+including repeated identical sentences and moved prefixes/suffixes. Changed
+sentence text can be spoken once while live. `revision` and scalar spans still
+identify the exact output; revisions invalidate obsolete queued speech. Status-only reconnects
 expose durable text through receipts/`observe`, without automatic replay. Same
 Surface steers reuse a live initial stream; reconnect does not automatically
 adopt an earlier request as live speech.
@@ -143,11 +167,31 @@ credential retry loop. Terminal lifecycle plus failed projection resolves
 `wait()` with `completed:true`, `outputs_complete:false`, `outputs_error`.
 Later explicit status recovery can fetch remaining durable text. `observe`
 receives every page; `wait()` returns the terminal page/receipt and drains TTS.
+Status-only submissions are silent even when the same socket previously
+submitted that request ID live or received a conflict for it.
 
 The local spoken-ID file records an initiation before calling TTS, so a crash
 can lose speech rather than replay it. Revised queued sentences are discarded;
-already-started speech is not interrupted. This is not an audio delivery or
-playback acknowledgment protocol.
+already-started speech is not interrupted. A callback failure raises from
+`wait()` promptly and refuses new submissions until the caller resolves it.
+The sole speaker pauses, keeping later sentences queued. Because the provider
+may have played part of the sentence, there is no automatic retry:
+
+```python
+try:
+    result = await client.wait(request_id)
+except Exception:
+    if client.speech_failure is None:
+        raise  # Transport/request failure, not a TTS decision.
+    # Choose explicitly after consulting the TTS provider or the person:
+    await client.resolve_speech("skip")   # Or "retry" for exactly one attempt.
+    result = await client.wait(request_id)
+```
+
+Each failed explicit retry requires another decision. `skip` retains the spoken
+identity; exiting `client.open(...)` aborts the client. A sentence withdrawn or
+superseded before retry is discarded. A crash can lose an initiated sentence;
+this is not an audio delivery or playback acknowledgment protocol.
 
 ## Connection and management authority
 
@@ -206,4 +250,7 @@ accepted durable work; changing that policy requires the security owner.
 
 Validation: `python -m pytest tests/scenarios/surface_v1 -q`. The tests use
 isolated homes, SQLite, real local listeners/admission/Turn management and fake
-STT/TTS/backend work. No live Twilio call or device has been tested or authorized.
+STT/TTS/backend work. Windows behavior has hermetic contract coverage but has
+not been tested on a real Windows machine. Real backend steer latency, live
+Twilio/provider callbacks and devices remain unverified; no live operation is
+authorized.

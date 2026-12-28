@@ -48,3 +48,12 @@ observations:
       - Reject pre-policy credentials and consult old binding retirement tombstones.
       - Admit direct loopback adapters without process classification, preserving native/proxy fences and both relay credentials.
       - Exercise production peer policy in real sockets; never replace it with a permissive fixture.
+  - id: OBS-SURFACE-CLOSURE-001
+    source: human_review_6854
+    related_scenarios: [SURFACE-PULL-007, SURFACE-PULL-008, SURFACE-PULL-009, SURFACE-PULL-010, SURFACE-PULL-011, SURFACE-SEC-007]
+    summary: A durable wake must not block transport reads; trusted source and accepted live speech have explicit owners.
+    required_updates:
+      - Exercise blocked steer, exact retry deduplication, per-Session order and disconnect survival.
+      - Project registered source only into model input and keep TCP unknown identity out of management.
+      - Make TTS failure recoverable only by explicit retry or skip, and preserve sentence occurrence identity across revisions.
+      - Keep real Windows and provider checks distinct from hermetic coverage.
