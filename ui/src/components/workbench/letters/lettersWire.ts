@@ -192,6 +192,8 @@ export interface LargeFile {
   name: string;
   size: number;
   state: 'waits' | 'coming' | 'gone';
+  /** On its way: how many bytes are here already. */
+  here?: number;
 }
 
 export function parseLargeFiles(raw: unknown): LargeFile[] {
@@ -199,7 +201,7 @@ export function parseLargeFiles(raw: unknown): LargeFile[] {
     const n = isRecord(item) ? wholeNonNegInt(item.n) : null, name = isRecord(item) ? nonEmptyStr(item.name) : null;
     if (!isRecord(item) || n === null || !name) return null;
     // A word we do not know promises nothing and offers nothing.
-    return { n, name, size: wholeNonNegInt(item.size) ?? 0, state: item.state === 'waits' || item.state === 'coming' ? item.state : 'gone' };
+    return { n, name, size: wholeNonNegInt(item.size) ?? 0, state: item.state === 'waits' || item.state === 'coming' ? item.state : 'gone', here: wholeNonNegInt(item.here) ?? 0 };
   });
 }
 

@@ -29,6 +29,7 @@ import {
   sanitizeStrangerName,
 } from './friendsModel';
 import { LetterPaper } from './LetterPaper';
+import { TalkButton } from './TalkButton';
 
 export interface QuietLetterViewProps {
   box?: QuietBoxKind;
@@ -49,6 +50,8 @@ export interface QuietLetterViewProps {
   onAddPerson?: (address: string) => Promise<FriendsActionResult<unknown>>;
   onBlockStranger?: (letterId: string) => Promise<FriendsActionResult<void>>;
   onOpenSender?: (address: string) => void;
+  /** Whom he may talk with about this letter, or nothing: then no button. */
+  onTalk?: (bot: string, letterId: string) => (() => void) | undefined;
   /** All that the same address wrote, as a list. `null` when that is the list he came from. */
   onOpenSame?: (() => void) | null;
   /** Where Back leads, when that is not the box the letter lies in. */
@@ -78,6 +81,7 @@ export function QuietLetterView({
   onAddPerson,
   onBlockStranger,
   onOpenSender,
+  onTalk,
   onOpenSame,
   backLabel,
   onOpenQuietBox,
@@ -392,11 +396,14 @@ export function QuietLetterView({
 
   // What can be done about this letter stands in one place, under its head. The act he comes for is a plain
   // button; the rare one (拉黑) is a quiet one at the row's end.
+  const talk = letter.to.bot ? onTalk?.(letter.to.bot, letter.id) : undefined;
+  const talkButton = talk ? <TalkButton partner={partnerLabel} onTalk={talk} /> : null;
   const fate = <p className="px-1 text-xs leading-relaxed text-muted">{autoDeleteLine}</p>;
   let actions: ReactNode = null;
   let foot: ReactNode = fate;
   if (box === 'strangers' && (outside?.known || letter.address === NO_SENDER)) {
     // Somebody he knows, somebody posing as him, or nobody: neither to be added nor to be blocked from here.
+    actions = talkButton;
     foot = (
       <div className="flex flex-col gap-1 px-1 text-xs leading-relaxed text-muted">
         {outside?.known ? <p>{t('contacts.mailFriends.strangers.askElsewhere')}</p> : null}
@@ -406,6 +413,7 @@ export function QuietLetterView({
   } else if (box === 'strangers') {
     actions = (
       <div className="flex flex-col gap-2">
+        {talkButton}
         <div className="flex flex-wrap items-center gap-2">
           {outside ? (
             <Button

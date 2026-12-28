@@ -91,7 +91,16 @@ def states(conn, uid: str, facts: dict) -> list[dict]:
     # Without an open mailbox no key opens anything: what was wanted waits until there is one again.
     there, wanted = _open(facts, mail._now()), (_wanted(conn, uid) or {}).get("want", ()) if mail_names.open_generation(conn) is not None else ()
     return [dict(n=item["n"], name=item["name"], size=item["size"],
-                 state="gone" if item["n"] not in there else "coming" if item["n"] in wanted else "waits") for item in later["files"]]
+                 **(dict(state="gone") if item["n"] not in there else dict(state="coming", here=_here(uid, item["n"])) if item["n"] in wanted else dict(state="waits")))
+            for item in later["files"]]
+
+
+def _here(uid: str, n: int) -> int:
+    """How much of a file that is on its way lies here already."""
+    try:
+        return LargeFiles._beside(uid, n).stat().st_size
+    except OSError:
+        return 0
 
 
 class LargeFiles:
