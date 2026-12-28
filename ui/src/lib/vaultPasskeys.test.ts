@@ -5,6 +5,7 @@ import type { VaultPasskeyKeySummary, VaultPasskeyStatus } from '@/context/ApiCo
 import en from '@/i18n/en.json';
 import zh from '@/i18n/zh.json';
 import {
+  clearCachedProtectedPasskeyKeys,
   computeVaultRootSha256,
   deriveVaultKeyNoticeState,
   formatVaultPasskeyFact,
@@ -13,7 +14,10 @@ import {
   hasUnverifiedPasskeyIndependence,
   isPasskeyPlaceUnidentified,
   parseWrapMetaCopies,
+  setActiveProtectedVaultRoot,
+  setCachedProtectedPasskeyKeys,
 } from './vaultPasskeys';
+import { vaultErrorMessage } from './vaultErrors';
 
 function makeT(lng: 'en' | 'zh') {
   const inst = i18next.createInstance();
@@ -183,5 +187,84 @@ describe('vaultPasskeys dynamic naming, facts, and notice derivation', () => {
     const hRec = await computeVaultRootSha256(JSON.stringify(withRecord));
     expect(hBase).toMatch(/^[0-9a-f]{64}$/);
     expect(hRec).toBe(hBase);
+  });
+
+  it('formats passkey_prf_mismatch in vaultErrorMessage for 2-key single-failed cancel, 2-key both-failed, 1-key, and timeout codes', () => {
+    const tZh = makeT('zh');
+    const tEn = makeT('en');
+    const twoCopyRoot = JSON.stringify({
+      v: 1,
+      copies: [
+        { kind: 'passkey', credential_id: 'cred-0' },
+        { kind: 'passkey', credential_id: 'cred-1' },
+      ],
+    });
+    const oneCopyRoot = JSON.stringify({
+      v: 1,
+      copies: [{ kind: 'passkey', credential_id: 'cred-0' }],
+    });
+    const key0: VaultPasskeyKeySummary = {
+      id: 'vaf_0',
+      provider_id: 'apple_passwords',
+      created_at: '2026-12-27T06:00:00.000Z',
+      last_verified_at: null,
+      status: 'active',
+      verified_browser_count: 1,
+      verified_device_count: 1,
+      is_legacy: false,
+    };
+    const key1: VaultPasskeyKeySummary = {
+      id: 'vaf_1',
+      provider_id: '1password',
+      created_at: '2026-12-28T06:00:00.000Z',
+      last_verified_at: null,
+      status: 'active',
+      verified_browser_count: 1,
+      verified_device_count: 1,
+      is_legacy: false,
+    };
+
+    try {
+      // 1. Two-key vault, ONLY key 0 failed -> already-approved stoppedText wording (ZH & EN).
+      setActiveProtectedVaultRoot(twoCopyRoot, 1);
+      setCachedProtectedPasskeyKeys([key0, key1]);
+      const singleFailed = Object.assign(new Error('mismatch'), {
+        code: 'passkey_prf_mismatch',
+        diagnostics: { factor_match: 'matched', copy_index: 0 },
+      });
+      expect(vaultErrorMessage(tZh, singleFailed, 'fallback', 'zh')).toBe(
+        '「苹果「密码」」已打不开保护档，现在用 1Password 打开。',
+      );
+      expect(vaultErrorMessage(tEn, singleFailed, 'fallback', 'en')).toBe(
+        '"Apple Passwords" can no longer open Protected. Use 1Password for now.',
+      );
+
+      // 2. Two-key vault, BOTH keys failed (`driftedCopyIndices: [0, 1]`) -> both-fail title!
+      const bothFailed = Object.assign(new Error('both failed'), {
+        code: 'passkey_prf_mismatch',
+        driftedCopyIndices: [0, 1],
+      });
+      expect(vaultErrorMessage(tZh, bothFailed, 'fallback', 'zh')).toBe('两把通行密钥都打不开保护档');
+      expect(vaultErrorMessage(tEn, bothFailed, 'fallback', 'en')).toBe("Neither passkey can open Protected");
+
+      // 3. One-key vault -> keeps today's errors.passkey_prf_mismatch sentence!
+      setActiveProtectedVaultRoot(oneCopyRoot, 2);
+      clearCachedProtectedPasskeyKeys();
+      expect(vaultErrorMessage(tZh, singleFailed, 'fallback', 'zh')).toBe(zh.errors.passkey_prf_mismatch);
+      expect(vaultErrorMessage(tEn, singleFailed, 'fallback', 'en')).toBe(en.errors.passkey_prf_mismatch);
+
+      // 4. Timeout codes localize cleanly in ZH & EN.
+      expect(vaultErrorMessage(tZh, { code: 'authorization_window_timeout' }, 'fb', 'zh')).toBe('安全窗口已超时，请重试。');
+      expect(vaultErrorMessage(tEn, { code: 'authorization_window_timeout' }, 'fb', 'en')).toBe(
+        'The security window timed out. Please try again.',
+      );
+      expect(vaultErrorMessage(tZh, { code: 'sandbox_request_timeout' }, 'fb', 'zh')).toBe('安全窗口已超时，请重试。');
+      expect(vaultErrorMessage(tEn, { code: 'sandbox_request_timeout' }, 'fb', 'en')).toBe(
+        'The security window timed out. Please try again.',
+      );
+    } finally {
+      setActiveProtectedVaultRoot(null, 0);
+      clearCachedProtectedPasskeyKeys();
+    }
   });
 });

@@ -761,7 +761,7 @@ const DEFAULT_SORT = 'recent';
 const timestamp = (value: string | null) => value ? Date.parse(value) || 0 : 0;
 
 export const VaultsPage: React.FC = () => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const api = useApi();
   const { showToast } = useToast();
   const vault = useProtectedVault();
@@ -1782,7 +1782,7 @@ export const VaultsPage: React.FC = () => {
         // This attempt moved the app to the browser hand-off: the row's menu now offers View in browser.
         showToast(isVaultPasskeyFallback(err)
           ? t('vaults.reveal.browserFallback')
-          : vaultErrorMessage(t, err, t('vaults.reveal.errors.contextFailed')), 'warning');
+          : vaultErrorMessage(t, err, t('vaults.reveal.errors.contextFailed'), i18n?.language), 'warning');
       } finally {
         authorizationWindow?.close();
       }

@@ -334,7 +334,7 @@ export const VaultApprovalCard: React.FC<{
   onResolved: (outcome: ApprovalOutcome) => void;
   onCancel: () => void;
 }> = ({ request, onResolved, onCancel }) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const api = useApi();
   const vault = useProtectedVault();
   const { capabilities } = useInstanceAuthorization();
@@ -561,14 +561,14 @@ export const VaultApprovalCard: React.FC<{
         .catch((err: unknown) => {
           // This attempt moved the app to the browser hand-off, whose note now says what happened.
           if (isVaultPasskeyFallback(err)) return;
-          setError(vaultErrorMessage(t, err, t('vaults.approval.errors.failed')));
+          setError(vaultErrorMessage(t, err, t('vaults.approval.errors.failed'), i18n?.language));
           setNeedsAvaultAuthorization(isAvaultAuthorizationRequired(err));
           const code = typeof err === 'object' && err !== null ? (err as { code?: unknown }).code : null;
           setCanRetry(code === 'sandbox_unreachable' || code === 'sandbox_offline');
         })
         .finally(() => setBusy(false));
     },
-    [t],
+    [i18n?.language, t],
   );
 
   // Protected access with a session is bound to it: the daemon-signed contexts the sandbox consents

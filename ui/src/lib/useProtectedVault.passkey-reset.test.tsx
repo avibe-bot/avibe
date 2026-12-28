@@ -14,6 +14,14 @@ const NEW_WRAP_META = JSON.stringify({
   copies: [{ kind: 'passkey', cred_id: 'cred-2' }],
 });
 
+const TWO_COPY_WRAP_META = JSON.stringify({
+  v: 2,
+  copies: [
+    { kind: 'passkey', credential_id: 'cred-0' },
+    { kind: 'passkey', credential_id: 'cred-1' },
+  ],
+});
+
 const api = vi.hoisted(() => ({
   getVaultVmk: vi.fn(),
   createVaultAuthzWebAuthnOptions: vi.fn(),
@@ -424,6 +432,7 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
       },
     });
     Object.assign(api, { getVaultSettings, recordVaultPasskeyVerified });
+    api.getVaultVmk.mockResolvedValue({ ok: true, exists: true, wrap_meta: TWO_COPY_WRAP_META });
 
     const { result } = renderHook(() => useProtectedVault());
     await act(async () => {
@@ -435,7 +444,7 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
     const probeFp = 'c'.repeat(64);
     sandbox.unlock.mockResolvedValueOnce({
       state: 'unlocked',
-      wrapMeta: WRAP_META,
+      wrapMeta: TWO_COPY_WRAP_META,
       expiresAt: Date.now() + 60_000,
       copyIndex: 1,
       credentialId: 'cred-1',
@@ -449,7 +458,7 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
       await result.current.unlockPasskey({ preferredCredentialId: 'cred-1' });
     });
 
-    expect(sandbox.unlock).toHaveBeenCalledWith({ wrapMeta: WRAP_META, preferredCredentialId: 'cred-1' });
+    expect(sandbox.unlock).toHaveBeenCalledWith({ wrapMeta: TWO_COPY_WRAP_META, preferredCredentialId: 'cred-1' });
     await vi.waitFor(() => expect(recordVaultPasskeyVerified).toHaveBeenCalledTimes(1));
     expect(recordVaultPasskeyVerified).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -470,6 +479,7 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
   it('reports /passkey/drifted when approveProtectedRelease fails with passkey_prf_mismatch in the security window', async () => {
     const { useProtectedVault } = await import('./useProtectedVault');
     const recordVaultPasskeyDrifted = vi.fn().mockResolvedValue({ ok: true });
+    const recordVaultPasskeyVerified = vi.fn().mockResolvedValue({ ok: true });
     const getVaultSettings = vi.fn().mockResolvedValue({
       ok: true,
       passkey: {
@@ -504,7 +514,8 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
         ],
       },
     });
-    Object.assign(api, { getVaultSettings, recordVaultPasskeyDrifted });
+    Object.assign(api, { getVaultSettings, recordVaultPasskeyDrifted, recordVaultPasskeyVerified });
+    api.getVaultVmk.mockResolvedValue({ ok: true, exists: true, wrap_meta: TWO_COPY_WRAP_META });
 
     const { result } = renderHook(() => useProtectedVault());
     await act(async () => {
@@ -523,7 +534,7 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
         {
           material: {
             name: 'STRIPE_LIVE_KEY',
-            envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: WRAP_META },
+            envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: TWO_COPY_WRAP_META },
           },
           context: {} as never,
         },
@@ -546,7 +557,7 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
         {
           material: {
             name: 'STRIPE_LIVE_KEY',
-            envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: WRAP_META },
+            envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: TWO_COPY_WRAP_META },
           },
           context: {} as never,
         },
@@ -557,12 +568,14 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
 
     // When in-window failover succeeds and returns `driftedCopyIndices: [0, 1]` with `copyIndex: 1`
     // + `driftedDiagnostics`, Avibe filters out `copyIndex: 1` (the key that just opened!) before
-    // calling `POST /api/vault/passkey/drifted`, while STILL logging ALL entries of
-    // `driftedDiagnostics` into `vault_audit`.
+    // calling `POST /api/vault/passkey/drifted`, calls `POST /api/vault/passkey/verified` for
+    // `vaf_key_1` to clear any stale drifted badge, AND logs ALL entries of `driftedDiagnostics`
+    // into `vault_audit`.
     const diagMod = await import('./vaultPasskeyDiagnostics');
     const reportFailureSpy = vi.spyOn(diagMod, 'reportVaultPasskeyUnlockFailure').mockImplementation(() => {});
     recordVaultPasskeyDrifted.mockClear();
-    api.getVaultVmk.mockResolvedValueOnce({ ok: true, exists: true, wrap_meta: WRAP_META });
+    recordVaultPasskeyVerified.mockClear();
+    api.getVaultVmk.mockResolvedValue({ ok: true, exists: true, wrap_meta: TWO_COPY_WRAP_META });
     sandbox.approveRelease.mockResolvedValueOnce({
       blindBoxes: [{ ciphertext: 'bb', nonce: 'n', ephemeralPublicKey: 'pk' } as never],
       copyIndex: 1,
@@ -581,13 +594,16 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
           {
             material: {
               name: 'STRIPE_LIVE_KEY',
-              envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: WRAP_META },
+              envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: TWO_COPY_WRAP_META },
             },
             context: {} as never,
           },
         ]),
       ).resolves.toHaveLength(1);
       await vi.waitFor(() => expect(recordVaultPasskeyDrifted).toHaveBeenCalledWith({ factor_id: 'vaf_key_0' }));
+      await vi.waitFor(() =>
+        expect(recordVaultPasskeyVerified).toHaveBeenCalledWith(expect.objectContaining({ factor_id: 'vaf_key_1' })),
+      );
       expect(recordVaultPasskeyDrifted).toHaveBeenCalledTimes(1);
       expect(recordVaultPasskeyDrifted).not.toHaveBeenCalledWith({ factor_id: 'vaf_key_1' });
       expect(reportFailureSpy).toHaveBeenCalledWith('passkey_prf_mismatch', {
@@ -598,12 +614,82 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
           auth_flags: { up: true, uv: true, be: true, bs: true },
         },
       });
+
+      // Multi-failed error (`driftedCopyIndices: [0, 1]`): reports BOTH copies to `/drifted`!
+      recordVaultPasskeyDrifted.mockClear();
+      sandbox.approveRelease.mockRejectedValueOnce(
+        Object.assign(new Error('both failed'), {
+          code: 'passkey_prf_mismatch',
+          driftedCopyIndices: [0, 1],
+        }),
+      );
+      await expect(
+        result.current.approveProtectedRelease([
+          {
+            material: {
+              name: 'STRIPE_LIVE_KEY',
+              envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: TWO_COPY_WRAP_META },
+            },
+            context: {} as never,
+          },
+        ]),
+      ).rejects.toMatchObject({ code: 'passkey_prf_mismatch' });
+      await vi.waitFor(() => expect(recordVaultPasskeyDrifted).toHaveBeenCalledTimes(2));
+      expect(recordVaultPasskeyDrifted).toHaveBeenCalledWith({ factor_id: 'vaf_key_0' });
+      expect(recordVaultPasskeyDrifted).toHaveBeenCalledWith({ factor_id: 'vaf_key_1' });
+
+      // Length guard (Gate Deputy): 2-copy root + only 1 server key (shifted index) MUST NOT mark
+      // `keys[0]` (which is actually copy 1!) as drifted when copy 0 fails!
+      recordVaultPasskeyDrifted.mockClear();
+      getVaultSettings.mockResolvedValueOnce({
+        ok: true,
+        passkey: {
+          configured: true,
+          protected_count: 2,
+          key_count: 1,
+          is_owner: true,
+          can_reset: false,
+          keys: [
+            {
+              id: 'vaf_key_1',
+              provider_id: '1password',
+              independence: 'verified',
+              created_at: '2026-12-28T08:00:00.000Z',
+              last_verified_at: '2026-12-28T08:00:00.000Z',
+              status: 'active',
+              verified_browser_count: 1,
+              verified_device_count: 1,
+              is_legacy: false,
+            },
+          ],
+        },
+      });
+      sandbox.approveRelease.mockRejectedValueOnce(
+        Object.assign(new Error('copy 0 drifted with shifted server list'), {
+          code: 'passkey_prf_mismatch',
+          diagnostics: { factor_match: 'matched', copy_index: 0 },
+        }),
+      );
+      await expect(
+        result.current.approveProtectedRelease([
+          {
+            material: {
+              name: 'STRIPE_LIVE_KEY',
+              envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: TWO_COPY_WRAP_META },
+            },
+            context: {} as never,
+          },
+        ]),
+      ).rejects.toMatchObject({ code: 'passkey_prf_mismatch' });
+      await new Promise((r) => setTimeout(r, 25));
+      expect(recordVaultPasskeyDrifted).not.toHaveBeenCalled();
     } finally {
       reportFailureSpy.mockRestore();
     }
 
     delete (api as Record<string, unknown>).getVaultSettings;
     delete (api as Record<string, unknown>).recordVaultPasskeyDrifted;
+    delete (api as Record<string, unknown>).recordVaultPasskeyVerified;
   });
 
   it('notifies passkey status subscribers when durable first-time setup finishes via afterCreated', async () => {

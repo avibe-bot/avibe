@@ -326,13 +326,16 @@ export interface CachedFailoverPasskeyInfo {
 }
 
 let cachedFailoverKeys: CachedFailoverPasskeyInfo[] | null = null;
+let cachedFailoverKeySummaries: VaultPasskeyKeySummary[] | null = null;
 
-/** Cache ordered passkey display metadata so sandbox approval/reveal/sign popups can name the other key on in-window failover. */
+/** Cache ordered passkey display metadata so sandbox approval/reveal/sign popups and error formatters can name the keys. */
 export function setCachedProtectedPasskeyKeys(keys: VaultPasskeyKeySummary[] | null | undefined): void {
   if (!Array.isArray(keys) || keys.length < 2) {
     cachedFailoverKeys = null;
+    cachedFailoverKeySummaries = null;
     return;
   }
+  cachedFailoverKeySummaries = keys;
   cachedFailoverKeys = keys.map((key) => ({
     providerId: key.is_legacy ? undefined : (key.provider_id ?? undefined),
     createdAt: key.created_at,
@@ -346,8 +349,23 @@ export function getCachedProtectedPasskeyKeys(expectedCopyCount: number): Cached
   return cachedFailoverKeys;
 }
 
+/** Return the ordered key summaries ONLY when their length matches `expectedCopyCount` (length guard). */
+export function getCachedProtectedPasskeyKeySummaries(
+  expectedCopyCount: number,
+): VaultPasskeyKeySummary[] | undefined {
+  if (
+    !cachedFailoverKeySummaries
+    || expectedCopyCount < 2
+    || cachedFailoverKeySummaries.length !== expectedCopyCount
+  ) {
+    return undefined;
+  }
+  return cachedFailoverKeySummaries;
+}
+
 export function clearCachedProtectedPasskeyKeys(): void {
   cachedFailoverKeys = null;
+  cachedFailoverKeySummaries = null;
 }
 
 let activeProtectedWrapMeta: string | null = null;
@@ -425,6 +443,13 @@ export async function resolveBoundProtectedFactorId(
 
   const passkey = settings?.ok ? settings.passkey : undefined;
   if (!passkey?.is_owner || !Array.isArray(passkey.keys) || passkey.keys.length === 0) return null;
+  const rootCopies = parseWrapMetaCopies(attemptedWrapMeta);
+  // Length guard: only map `copyIndex` onto `passkey.keys[copyIndex]` when the server's ordered
+  // active key list matches the attempted root's passkey copy count. A disabled/missing factor
+  // would otherwise shift indices and blame or verify the wrong key!
+  if (rootCopies.length === 0 || passkey.keys.length !== rootCopies.length) {
+    return null;
+  }
   setCachedProtectedPasskeyKeys(passkey.keys);
   if (typeof copyIndex === 'number' && copyIndex >= 0 && copyIndex < passkey.keys.length) {
     return passkey.keys[copyIndex].id;

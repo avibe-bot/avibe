@@ -633,6 +633,67 @@ describe('VaultSandboxClient in a desktop shell that runs passkey steps', () => 
     liveClient.destroy();
   });
 
+  it('preserves driftedCopyIndices and sanitized driftedDiagnostics on VaultSandboxError and logs every diagnostic to vault_audit', async () => {
+    const webPage = await freshPage('browser');
+    stubReleaseFetch();
+    const build = { buildHash: VAULT_SANDBOX_EXPECTED_BUILD_HASH, sandboxVersion: VAULT_SANDBOX_VERSION };
+    const ready = {
+      channel: 'avibe.vault.crypto',
+      version: 2,
+      type: 'ready',
+      build,
+      capabilities: { operations: ['status', 'setup', 'unlock', 'lock', 'seal', 'reveal', 'sign', 'approveRelease'] },
+    };
+    const accepted = { accepted: true, channel: 'avibe.vault.crypto', version: 2, sandboxOrigin: VAULT_SANDBOX_ORIGIN, build };
+    const clientPromise = webPage.client.VaultSandboxClient.create();
+    await vi.waitFor(() => expect(document.querySelectorAll('iframe').length).toBeGreaterThanOrEqual(2));
+    const iframes = document.querySelectorAll('iframe');
+    const iframe = iframes[iframes.length - 1] as HTMLIFrameElement;
+    vi.spyOn(iframe.contentWindow!, 'postMessage').mockImplementation((message) => {
+      if (message.op === 'handshake') {
+        queueMicrotask(() => sandboxMessage(iframe, {
+          channel: 'avibe.vault.crypto', version: 2, id: message.id, ok: true, result: accepted,
+        }));
+      } else if (message.op === 'approveRelease') {
+        queueMicrotask(() => sandboxMessage(iframe, {
+          channel: 'avibe.vault.crypto',
+          version: 2,
+          id: message.id,
+          ok: false,
+          error: {
+            code: 'passkey_prf_mismatch',
+            message: 'both passkeys failed',
+            driftedCopyIndices: [0, 1],
+            driftedDiagnostics: [
+              { factor_match: 'matched', copy_index: 0, auth_flags: { up: true, uv: true, be: true, bs: true }, prf_output: 'secret' },
+              { factor_match: 'matched', copy_index: 1, auth_flags: { up: true, uv: true, be: true, bs: true } },
+            ],
+          },
+        }));
+      }
+    });
+    sandboxMessage(iframe, ready);
+    const liveClient = await clientPromise;
+    await expect(liveClient.approveRelease({ items: [] })).rejects.toMatchObject({
+      code: 'passkey_prf_mismatch',
+      driftedCopyIndices: [0, 1],
+      driftedDiagnostics: [
+        { factor_match: 'matched', copy_index: 0, auth_flags: { up: true, uv: true, be: true, bs: true } },
+        { factor_match: 'matched', copy_index: 1, auth_flags: { up: true, uv: true, be: true, bs: true } },
+      ],
+    });
+    await vi.waitFor(() => {
+      const diagCalls = webPage.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/passkey-diagnostics');
+      expect(diagCalls).toHaveLength(2);
+    });
+    const bodies = webPage.diagnostics.mock.calls
+      .filter(([url]) => url === '/api/vault/passkey-diagnostics')
+      .map(([, init]) => JSON.parse(String(init?.body)));
+    expect(bodies.map((b) => b.copy_index)).toEqual([0, 1]);
+    expect(bodies[0]).not.toHaveProperty('prf_output');
+    liveClient.destroy();
+  });
+
   it.each(['browser', 'desktop'] as const)('does not report failures from %s', async (shell) => {
     const page = await freshPage(shell);
     await page.step('setup', failure('setup_failed'));
@@ -1056,6 +1117,7 @@ describe('VaultSandboxClient authorizeStandardReveal', () => {
       ['status', 'approveRelease', 'resolvePasskeyRotateExpired'],
       {
         blindBoxes: [],
+        copyIndex: 1,
         driftedCopyIndices: [0],
         driftedDiagnostics: [
           {
@@ -1068,6 +1130,7 @@ describe('VaultSandboxClient authorizeStandardReveal', () => {
       },
     );
     const res = await diagClient.instance.approveRelease({ items: [] }, 'win-diag');
+    expect(res.copyIndex).toBe(1);
     expect(res.driftedDiagnostics).toEqual([
       {
         factor_match: 'matched',
