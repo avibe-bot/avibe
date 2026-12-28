@@ -1499,7 +1499,7 @@ export const VaultsPage: React.FC = () => {
                 needsSetup: alreadyInitialized ? false : prev.needsSetup,
                 error: alreadyInitialized
                   ? null
-                  : vaultErrorMessage(t, err, t('vaults.standardUpgrade.errors.failed')),
+                  : vaultErrorMessage(t, err, t('vaults.standardUpgrade.errors.failed'), i18n?.language),
               }
             : prev,
         );
@@ -1665,7 +1665,7 @@ export const VaultsPage: React.FC = () => {
     } catch (err: unknown) {
       const errorText = isVaultPasskeyFallback(err)
         ? t('vaults.reveal.browserFallback')
-        : vaultErrorMessage(t, err, t('vaults.standardUpgrade.errors.failed'));
+        : vaultErrorMessage(t, err, t('vaults.standardUpgrade.errors.failed'), i18n?.language);
       setStandardUpgrade((prev) => (prev ? { ...prev, busy: false, error: errorText } : prev));
     } finally {
       authorizationWindow?.close();

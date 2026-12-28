@@ -734,4 +734,49 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
       unsub();
     }
   });
+
+  it('keeps cached failover key names when initial root discovery moves null -> root, and clears them when root actually changes', async () => {
+    const { useProtectedVault, applyPasskeyChangedState } = await import('./useProtectedVault');
+    const {
+      clearCachedProtectedPasskeyKeys,
+      getCachedProtectedPasskeyKeys,
+      setCachedProtectedPasskeyKeys,
+    } = await import('./vaultPasskeys');
+    clearCachedProtectedPasskeyKeys();
+    // Simulate a freshly opened chat where VaultApprovalCard caches key names BEFORE initial
+    // root discovery (`null -> TWO_COPY_WRAP_META`) completes.
+    setCachedProtectedPasskeyKeys([
+      {
+        id: 'vaf_0',
+        provider_id: 'apple_passwords',
+        created_at: '2026-12-27T06:00:00.000Z',
+        last_verified_at: null,
+        status: 'active',
+        verified_browser_count: 1,
+        verified_device_count: 1,
+        is_legacy: false,
+      },
+      {
+        id: 'vaf_1',
+        provider_id: '1password',
+        created_at: '2026-12-28T08:00:00.000Z',
+        last_verified_at: null,
+        status: 'active',
+        verified_browser_count: 1,
+        verified_device_count: 1,
+        is_legacy: false,
+      },
+    ]);
+    api.getVaultVmk.mockResolvedValue({ ok: true, exists: true, wrap_meta: TWO_COPY_WRAP_META });
+    const { result } = renderHook(() => useProtectedVault());
+    await act(async () => {
+      await result.current.refresh();
+    });
+    // Cached names MUST survive initial `null -> root` discovery!
+    expect(getCachedProtectedPasskeyKeys(2)).toHaveLength(2);
+
+    // Changing from an already-known root to a different root MUST clear the old cached names!
+    act(() => applyPasskeyChangedState(NEW_WRAP_META));
+    expect(getCachedProtectedPasskeyKeys(2)).toBeUndefined();
+  });
 });

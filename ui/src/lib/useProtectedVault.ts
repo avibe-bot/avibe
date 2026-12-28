@@ -115,7 +115,11 @@ function writeRoot(
   durableSetupPending = false,
 ): void {
   const completedPendingSetup = sessionVault.durableSetupPending && !durableSetupPending && Boolean(wrapMeta);
-  if (!sameRoot(sessionVault.wrapMeta, wrapMeta)) {
+  // Only clear cached failover key names when a previously known root changes to a different root
+  // (never on initial `null -> root` discovery, which commonly races AFTER VaultApprovalCard has
+  // already fetched & cached key names in a freshly opened chat!). The length guard in
+  // `getCachedProtectedPasskeyKeys` still protects against mismatched key lists.
+  if (sessionVault.wrapMeta !== null && !sameRoot(sessionVault.wrapMeta, wrapMeta)) {
     clearCachedProtectedPasskeyKeys();
   }
   if (

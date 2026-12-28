@@ -239,28 +239,41 @@ describe('vaultPasskeys dynamic naming, facts, and notice derivation', () => {
         '"Apple Passwords" can no longer open Protected. Use 1Password for now.',
       );
 
-      // 2. Two-key vault, BOTH keys failed (`driftedCopyIndices: [0, 1]`) -> both-fail title!
+      // 2. Two-key vault, 1 copy failed when cached names are NOT yet loaded -> approved unnamed fallback (never "use another device").
+      clearCachedProtectedPasskeyKeys();
+      expect(vaultErrorMessage(tZh, singleFailed, 'fallback', 'zh')).toBe(
+        `${zh.vaults.protectedUnlock.noneOpenOnlyTitle}。${zh.vaults.protectedUnlock.failoverBody}`,
+      );
+      expect(vaultErrorMessage(tEn, singleFailed, 'fallback', 'en')).toBe(
+        `${en.vaults.protectedUnlock.noneOpenOnlyTitle}. ${en.vaults.protectedUnlock.failoverBody}`,
+      );
+
+      // 3. Two-key vault, BOTH keys failed (`driftedCopyIndices: [0, 1]`) -> full approved reassurance!
       const bothFailed = Object.assign(new Error('both failed'), {
         code: 'passkey_prf_mismatch',
         driftedCopyIndices: [0, 1],
       });
-      expect(vaultErrorMessage(tZh, bothFailed, 'fallback', 'zh')).toBe('两把通行密钥都打不开保护档');
-      expect(vaultErrorMessage(tEn, bothFailed, 'fallback', 'en')).toBe("Neither passkey can open Protected");
+      expect(vaultErrorMessage(tZh, bothFailed, 'fallback', 'zh')).toBe(
+        '两把通行密钥都打不开保护档。条目都还在。换一台以前用过的设备再试：它可能还打得开。先别删任何一把通行密钥。',
+      );
+      expect(vaultErrorMessage(tEn, bothFailed, 'fallback', 'en')).toBe(
+        "Neither passkey can open Protected. Your entries are intact. Try again on another device that has opened the vault before. Don't delete any passkey yet.",
+      );
 
-      // 3. One-key vault -> keeps today's errors.passkey_prf_mismatch sentence!
+      // 4. One-key vault -> keeps today's errors.passkey_prf_mismatch sentence!
       setActiveProtectedVaultRoot(oneCopyRoot, 2);
       clearCachedProtectedPasskeyKeys();
       expect(vaultErrorMessage(tZh, singleFailed, 'fallback', 'zh')).toBe(zh.errors.passkey_prf_mismatch);
       expect(vaultErrorMessage(tEn, singleFailed, 'fallback', 'en')).toBe(en.errors.passkey_prf_mismatch);
 
-      // 4. Timeout codes localize cleanly in ZH & EN.
+      // 5. Timeout codes localize distinctly & accurately in ZH & EN.
       expect(vaultErrorMessage(tZh, { code: 'authorization_window_timeout' }, 'fb', 'zh')).toBe('安全窗口已超时，请重试。');
       expect(vaultErrorMessage(tEn, { code: 'authorization_window_timeout' }, 'fb', 'en')).toBe(
-        'The security window timed out. Please try again.',
+        'The secure window timed out. Please try again.',
       );
-      expect(vaultErrorMessage(tZh, { code: 'sandbox_request_timeout' }, 'fb', 'zh')).toBe('安全窗口已超时，请重试。');
+      expect(vaultErrorMessage(tZh, { code: 'sandbox_request_timeout' }, 'fb', 'zh')).toBe('等了太久没有回应，请重试。');
       expect(vaultErrorMessage(tEn, { code: 'sandbox_request_timeout' }, 'fb', 'en')).toBe(
-        'The security window timed out. Please try again.',
+        'There was no answer in time. Please try again.',
       );
     } finally {
       setActiveProtectedVaultRoot(null, 0);

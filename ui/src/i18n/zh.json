@@ -4548,7 +4548,7 @@
     "sandbox_reset": "本次受保护保险库操作已取消或重置。请从 Avibe 重试，以重新验证沙箱。",
     "authorization_window_closed": "安全窗口在这一步完成前关闭了，没有批准、签名或显示任何内容。请再试一次。",
     "authorization_window_timeout": "安全窗口已超时，请重试。",
-    "sandbox_request_timeout": "安全窗口已超时，请重试。",
+    "sandbox_request_timeout": "等了太久没有回应，请重试。",
     "setup_window_closed": "设置窗口被关闭了，请再点一次。",
     "sandbox_ready_timeout": "已验证的保险库沙箱未能启动。请检查网络、更新 Avibe 后重试。",
     "vault_passkey_reset_protected_items_exist": "保险库里还有保护档条目，无法重置通行密钥。",
