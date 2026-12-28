@@ -5470,23 +5470,36 @@ private final class WebViewDelegateProbe: NSObject, WKNavigationDelegate, WKUIDe
 
 final class ShakeToUndoTests: XCTestCase {
     @MainActor
-    func testAShakeOffersUndoOnlyWhileTheKeyboardIsUp() {
+    func testAShakeOffersUndoOnlyWhileTheAppsOwnKeyboardIsUp() {
+        let application = UIApplication.shared
+        let before = application.applicationSupportsShakeToEdit
+        defer { application.applicationSupportsShakeToEdit = before }
+        application.applicationSupportsShakeToEdit = true
+
         let center = NotificationCenter()
         let shakeToUndo = ShakeToUndo()
-        var enabled: [Bool] = []
-        shakeToUndo.start(center: center) { enabled.append($0) }
-        XCTAssertEqual(enabled, [false])
-        center.post(name: UIResponder.keyboardWillShowNotification, object: nil)
-        center.post(name: UIResponder.keyboardWillHideNotification, object: nil)
-        XCTAssertEqual(enabled, [false, true, false])
+        shakeToUndo.start(center: center)
+        XCTAssertFalse(application.applicationSupportsShakeToEdit, "off from the start")
+
+        let show = UIResponder.keyboardWillShowNotification
+        let hide = UIResponder.keyboardWillHideNotification
+        let another = [UIResponder.keyboardIsLocalUserInfoKey: false]
+        let own = [UIResponder.keyboardIsLocalUserInfoKey: true]
+        center.post(name: show, object: nil, userInfo: another)
+        XCTAssertFalse(application.applicationSupportsShakeToEdit, "another process's keyboard")
+        center.post(name: show, object: nil, userInfo: own)
+        XCTAssertTrue(application.applicationSupportsShakeToEdit)
+        center.post(name: hide, object: nil, userInfo: another)
+        XCTAssertTrue(application.applicationSupportsShakeToEdit, "another process's keyboard")
+        center.post(name: hide, object: nil, userInfo: own)
+        XCTAssertFalse(application.applicationSupportsShakeToEdit)
     }
 
-    /// The App itself starts it at launch, on UIKit's own switch.
+    /// The App starts it at launch, on UIKit's own notifications.
     @MainActor
-    func testTheAppAnswersNoShakeUntilTheKeyboardComesUp() {
+    func testTheAppFollowsItsKeyboard() {
         let application = UIApplication.shared
-        NotificationCenter.default.post(name: UIResponder.keyboardWillHideNotification, object: nil)
-        XCTAssertFalse(application.applicationSupportsShakeToEdit)
+        defer { NotificationCenter.default.post(name: UIResponder.keyboardWillHideNotification, object: nil) }
         NotificationCenter.default.post(name: UIResponder.keyboardWillShowNotification, object: nil)
         XCTAssertTrue(application.applicationSupportsShakeToEdit)
         NotificationCenter.default.post(name: UIResponder.keyboardWillHideNotification, object: nil)

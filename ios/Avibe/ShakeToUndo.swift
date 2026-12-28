@@ -15,22 +15,21 @@ final class ShakeToUndo {
 
     private var observers: [NSObjectProtocol] = []
 
-    func start(
-        center: NotificationCenter = .default,
-        setEnabled: @escaping @MainActor (Bool) -> Void = {
-            UIApplication.shared.applicationSupportsShakeToEdit = $0
-        }
-    ) {
+    func start(center: NotificationCenter = .default) {
         guard observers.isEmpty else { return }
-        setEnabled(false)
+        UIApplication.shared.applicationSupportsShakeToEdit = false
         observers = [
             (UIResponder.keyboardWillShowNotification, true),
             (UIResponder.keyboardWillHideNotification, false),
         ].map { name, enabled in
             // UIKit posts both on the main thread; no queue, so that the
             // setting is in place before the keyboard moves.
-            center.addObserver(forName: name, object: nil, queue: nil) { _ in
-                MainActor.assumeIsolated { setEnabled(enabled) }
+            center.addObserver(forName: name, object: nil, queue: nil) { notification in
+                // Safari's window and the share sheet run in processes of their
+                // own; their keyboard says nothing about typing in the App.
+                let isLocal = notification.userInfo?[UIResponder.keyboardIsLocalUserInfoKey] as? Bool
+                guard isLocal != false else { return }
+                MainActor.assumeIsolated { UIApplication.shared.applicationSupportsShakeToEdit = enabled }
             }
         }
     }
