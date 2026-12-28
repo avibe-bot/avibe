@@ -14,6 +14,7 @@ import time
 import uuid
 from bisect import bisect_left, bisect_right, insort
 from collections import defaultdict, deque
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable
@@ -595,6 +596,10 @@ class SessionActivityRegistry:
                 )
             )
             self._terminal_snapshots[connection_key][recovered.id] = recovered
+            if phase != TERMINAL_SNAPSHOT_PHASE:
+                # Its program is gone. Until its Run is settled the record stays, and says so to whoever asks what still runs.
+                with suppress(Exception):  # Logged there; the next start writes it again.
+                    self._persist_activity(recovered, phase=TERMINAL_SNAPSHOT_PHASE)
             # Process-local generation numbers can repeat after a restart.
             # Recovered terminals have no live classifier, not the identity of
             # a freshly attached client whose counter happens to match.

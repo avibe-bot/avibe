@@ -1,6 +1,7 @@
 """Claude Code, Codex, OpenCode and Antigravity on the road of Vibey: who speaks is decided by facts, and where a program
 has no step of ours, a word belongs to the Turn its Session has running."""
 import re
+import time
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -29,6 +30,7 @@ def chat(request, talk, tmp_path, monkeypatch):  # noqa: F811
     monkeypatch.setenv('AVIBE_SESSION_ID', sid)
     monkeypatch.setenv('AVIBE_CALLER_BACKEND', request.param)
     monkeypatch.setenv('AVIBE_CALLER_PLATFORM', 'avibe')
+    monkeypatch.setattr('core.speech_route._START_CONFIRMED_WITHIN', 0.2)
     return SimpleNamespace(engine=engine, owner=owner, wakes=wakes, sid=sid, backend=request.param)
 
 
@@ -49,6 +51,12 @@ def asks(address, key=None, **more):
 
 async def submit(request):
     return (await handle_control_request(SimpleNamespace(config=None), request.to_payload()))['payload']
+
+
+def while_it_waits(monkeypatch, happens):
+    """Only this module's clock: another thread sleeps too. It gives up for its reasons, not because one look was slow."""
+    monkeypatch.setattr('core.speech_route._START_CONFIRMED_WITHIN', 60)
+    monkeypatch.setattr('core.speech_route.time', SimpleNamespace(monotonic=time.monotonic, sleep=happens))
 
 
 def said(chat):
@@ -81,7 +89,7 @@ def test_only_with_its_own_key(chat):
     tid = begin(chat)
     with chat.engine.connect() as conn:
         assert not turn_speech.marked(conn, tid)
-    assert send_room(None, asks(chat.sid)) is None  # As before: a letter to itself.
+    assert send_room(None, asks(chat.sid, speech_call=None)) is None  # As before: a letter to itself.
 
 
 def test_its_shell_and_its_prompt_say_so_only_in_such_a_turn(chat):
@@ -181,8 +189,21 @@ def test_a_letter_of_its_turn_counts_as_said_in_it(chat):
         with chat.engine.begin() as conn:
             kept = keep_message(conn, chat.sid, 'ses_main', 'It is done')
             assert [(word.destination, word.number) for word in spoken(conn, tid)] == [('ses_main', kept['number'])]
+            turn_speech.set_backend(conn, chat.backend, False)
+        assert end(chat.engine, tid)
+        tid = begin(chat, 'turn_before', 'As before')  # Its shell can be older than the switch.
+        with chat.engine.begin() as conn:
+            keep_message(conn, chat.sid, 'ses_main', 'In a Turn that is answered by its final message')
+            assert spoken(conn, tid) == []
     finally:
         speech_call.reset(token)
+
+
+def test_the_way_of_the_turn_before_is_one_step(chat):
+    """It is looked up while the writer's lock is held, and a chat has thousands of Turns."""
+    with chat.engine.connect() as conn:
+        plan = [row[3] for row in conn.exec_driver_sql('EXPLAIN QUERY PLAN ' + turn_speech.LAST_TURN, (chat.sid,))]
+    assert len(plan) == 1 and 'ix_session_turns_session_created (session_id=?)' in plan[0]
 
 
 def test_it_is_asked_for_no_slip(chat):
@@ -223,9 +244,9 @@ async def test_an_answer_that_does_not_end_its_turn_is_a_step_too_and_counts_as_
     assert await h.controller.emit_agent_message(context, 'result', 'Another one.', output=MessageOutput(completes_turn=False, completes_run=False))
     assert [row['content_text'] for row in h.rows('assistant')] == ['The first answer.', 'Another one.'] and not h.rows('result')
     assert said(chat) == before
-    # What belongs to no Turn stays as it was, until it has been walked with the real program.
-    await h.controller.emit_agent_message(context, 'result', 'The server is up.', output=MessageOutput(detached=True, completes_run=False, records_run_output=False))
-    assert said(chat) == [*before, ('agent', 'The server is up.')]
+    # Nor what it says about something it had in the background.
+    assert await h.controller.emit_agent_message(context, 'result', 'The server is up.', output=MessageOutput(detached=True, completes_run=False, records_run_output=False))
+    assert said(chat) == before and [row['content_text'] for row in h.rows('assistant')][-1] == 'The server is up.'
 
 
 @pytest.mark.asyncio
@@ -254,13 +275,13 @@ async def test_nothing_is_said_in_a_turn_that_may_never_have_begun(chat, monkeyp
         with chat.engine.begin() as conn:
             assert accept(conn, tid)
 
-    monkeypatch.setattr(speech_route.time, 'sleep', slept)  # Its first command was quicker than the record of its start.
+    while_it_waits(monkeypatch, slept)  # Its first command was quicker than the record of its start.
     assert (await submit(asks(chat.sid)))['ok'] and waits == [1]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('spoke', [True, False])
-async def test_a_turn_a_program_begins_by_itself_goes_on_as_the_one_before(chat, spoke):
+async def test_a_turn_a_program_begins_by_itself_goes_on_as_the_one_before(chat, spoke, monkeypatch):
     """Its prompt and its shell are those of the Turn before, whatever the switch says by now."""
     from tests.test_session_delivery_fsm import _Controller
     from tests.test_vibey_agent import _context
@@ -274,15 +295,46 @@ async def test_a_turn_a_program_begins_by_itself_goes_on_as_the_one_before(chat,
     context = _context('avibe', chat.sid, turn_id='turn_own', delivery_id='')
     context.platform_specific.update(agent_session_target={'id': chat.sid, 'agent_backend': chat.backend}, vibe_agent_backend=chat.backend,
                                      **({'speaks_by_send': True} if spoke else {}))
-    assert manager.register_agent_initiated_turn(context) is True
+    if spoke:  # Its first command can come before its Turn is open, and nothing else runs.
+        while_it_waits(monkeypatch, lambda _: manager.register_agent_initiated_turn(context))
+        assert (await submit(asks(chat.sid)))['ok'] and ('agent', 'Two things') in said(chat)
+    else:
+        assert manager.register_agent_initiated_turn(context) is True
     with chat.engine.connect() as conn:
         assert turn_speech.marked(conn, 'turn_own') is spoke and not turn_speech.facts(conn, 'turn_own').get('pending')
+        assert turn_speech.begun_by_its_program(conn, 'turn_own')
     for task in [turn.task for turn in manager.in_flight.values()]:
         task.cancel()
 
 
+@pytest.mark.parametrize('before', [True, False])
+def test_while_something_runs_in_the_background_the_way_stays_as_it_was(chat, before):
+    """The program is not started anew then, so it keeps its prompt: switched meanwhile, he is answered as it was told."""
+    from storage.models import runtime_records
+    from storage.session_activities import ACTIVITY_RECORD_TYPE
+
+    with chat.engine.begin() as conn:
+        turn_speech.set_backend(conn, chat.backend, before)
+    begin(chat, 'Start the server', 'turn_first')
+    assert end(chat.engine, 'turn_first')
+    now = '2026-12-28T00:00:00Z'
+    with chat.engine.begin() as conn:
+        turn_speech.set_backend(conn, chat.backend, not before)
+        conn.execute(runtime_records.insert().values(id='activity', record_type=ACTIVITY_RECORD_TYPE, session_anchor=chat.sid, workdir='/tmp', created_at=now,
+                                                     updated_at=now, payload_json='{"phase":"active","activity":{}}', record_key='activity'))
+    begin(chat, 'How is it?', 'turn_second')
+    assert end(chat.engine, 'turn_second')
+    with chat.engine.begin() as conn:
+        assert turn_speech.marked(conn, 'turn_second') is before
+        conn.execute(runtime_records.delete())
+    begin(chat, 'And now?', 'turn_third')
+    with chat.engine.connect() as conn:
+        assert turn_speech.marked(conn, 'turn_third') is not before
+
+
 @pytest.mark.asyncio
-async def test_a_command_waits_for_the_turn_it_was_given_in_and_for_no_other(chat, monkeypatch):
+@pytest.mark.parametrize('speaks', [True, False])
+async def test_a_command_waits_for_the_turn_it_was_given_in_and_for_no_other(chat, monkeypatch, speaks):
     """While it waits for the record of the start, that Turn is stopped and he writes something else."""
     from core import speech_route
 
@@ -292,11 +344,33 @@ async def test_a_command_waits_for_the_turn_it_was_given_in_and_for_no_other(cha
         with chat.engine.begin() as conn:
             assert accept(conn, first)
         assert end(chat.engine, first, 'canceled', settled_by='stopped')
+        with chat.engine.begin() as conn:
+            turn_speech.set_backend(conn, chat.backend, speaks)
         begin(chat, 'New', 'turn_new')
 
-    monkeypatch.setattr(speech_route.time, 'sleep', slept)
-    assert not (await submit(asks(chat.sid)))['ok']
+    while_it_waits(monkeypatch, slept)
+    refused = await submit(asks(chat.sid))
+    assert not refused['ok'] and refused['code'] == 'room_no_live_turn'  # And no letter to itself either.
     assert said(chat) == [('user', 'Old'), ('user', 'New')]
+
+
+@pytest.mark.asyncio
+async def test_where_nothing_runs_a_command_does_not_wait_for_what_he_writes_next(chat, monkeypatch):
+    from core import speech_route
+
+    while_it_waits(monkeypatch, lambda _: begin(chat, 'New', 'turn_new'))
+    assert not (await submit(asks(chat.sid)))['ok'] and said(chat) == [('user', 'New')]
+
+
+@pytest.mark.parametrize('spoke, held, waiting, goes_on', [
+    (True, False, [], True), (True, False, ['its own'], True), (True, False, ['his'], False), (True, True, [], False), (False, False, [], False)])
+def test_what_claude_does_by_itself_opens_its_turn_at_once(spoke, held, waiting, goes_on):
+    from modules.agents.claude_agent import ClaudeAgent
+
+    agent = SimpleNamespace(_buffered_assistant_messages={'key': ['a frame']} if held else {},
+                            _pending_requests={'key': [SimpleNamespace(_claude_synthetic_owner=each == 'its own') for each in waiting]})
+    context = SimpleNamespace(platform_specific={'speaks_by_send': True} if spoke else None)
+    assert ClaudeAgent._goes_on_by_itself(agent, context, 'key') is goes_on
 
 
 @pytest.mark.asyncio
@@ -314,6 +388,7 @@ async def test_a_start_that_is_recorded_between_two_looks_is_not_missed(chat, mo
         return seen
 
     monkeypatch.setattr(turn_speech, 'of_a_shell', look)
+    monkeypatch.setattr('core.speech_route._START_CONFIRMED_WITHIN', 60)
     assert (await submit(asks(chat.sid)))['ok'] and looks == [(tid, False)]
 
 
@@ -337,3 +412,69 @@ async def test_a_turn_that_is_watched_again_after_a_restart_goes_on_as_it_began(
     before = said(chat)
     await h.controller.emit_agent_message(context, 'result', 'The final message.', output=terminal_turn_output())
     assert said(chat) == before and [row['content_text'] for row in h.rows('assistant')] == ['The final message.']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('posts', [False, True])
+async def test_a_script_reads_the_final_message_also_while_something_runs_in_the_background(chat, tmp_path, monkeypatch, posts):
+    """Its Turn keeps the way of the program that is at work, but a script has no address, and a Task may post elsewhere."""
+    from core.citations import CitationBundle
+    from core.message_output import terminal_turn_output
+    from core.session_turns import SessionTurnManager
+    from storage.background import SQLiteBackgroundTaskStore
+    from storage.models import runtime_records
+    from storage.session_activities import ACTIVITY_RECORD_TYPE
+    from tests.test_vibey_agent import _context, _Harness
+    from vibe import cli
+
+    begin(chat, 'Start the server', 'turn_first')
+    assert end(chat.engine, 'turn_first')
+    now = '2026-12-28T00:00:00Z'
+    send(chat.owner, chat.sid, 'A script asks', key='script')
+    with chat.engine.begin() as conn:
+        conn.execute(runtime_records.insert().values(id='activity', record_key='activity', record_type=ACTIVITY_RECORD_TYPE, session_anchor=chat.sid, workdir='/tmp',
+                                                     created_at=now, updated_at=now, payload_json='{"phase":"active","activity":{}}'))
+        row = store.get_delivery(conn, chat.wakes[-1]['id'])
+        conn.exec_driver_sql("INSERT INTO agent_runs (id, run_type, status, session_id, delivery_id, source_kind, created_at, updated_at, metadata_json) "
+                             "VALUES ('run_script', 'agent_run', 'running', ?, ?, 'cli', ?, ?, '{}')", (chat.sid, row['id'], now, now))
+        if posts:
+            conn.exec_driver_sql("UPDATE agent_runs SET post_to='channel' WHERE id='run_script'")
+        store.claim_start_batch(conn, turn_id='turn_script', session_id=chat.sid, backend=chat.backend, deliveries=[row], dispatch_text=row['dispatch_text'])
+        assert turn_speech.marked(conn, 'turn_script')
+    h = _Harness(chat.engine, tmp_path, 'avibe', [], session_id=chat.sid)
+    turns = SessionTurnManager()
+    turns._engine = chat.engine
+    h.controller.session_turns.accepted_agent_run_ids_for_turn = turns.accepted_agent_run_ids_for_turn
+
+    async def is_written(turn):  # A quick program is done before its start is on record, and with it its Runs.
+        with chat.engine.begin() as conn:
+            assert turn != 'turn_script' or accept(conn, turn)
+
+    h.controller.session_turns._join_pending_native_start = is_written
+    monkeypatch.setattr('core.message_dispatcher.materialize_citations', lambda text, sources: text.replace('[1]', '(its source)') if sources else text)
+    context = _context('avibe', chat.sid, turn_id='turn_script', delivery_id=row['id'])
+    context.platform_specific.update(agent_session_target={'id': chat.sid, 'agent_backend': chat.backend}, vibe_agent_backend=chat.backend, speaks_by_send=True,
+                                     task_trigger_kind='agent_run', task_execution_id='run_script', accepted_agent_run_ids=['run_of_a_letter', 'run_script'],
+                                     # Every Run has a place its result would go to; only one that was told to posts it there.
+                                     delivery_override={'channel_id': chat.sid, 'platform': 'avibe', 'user_id': 'u1'})
+    before = said(chat)
+    sources = None if posts else CitationBundle(citations=(), markers=(), sources=())
+    await h.controller.emit_agent_message(context, 'result', 'It is up.' if posts else 'It is up [1].', output=terminal_turn_output(), citations=sources)
+    assert [row for row in said(chat)[len(before):] if row[0] == 'agent'] == ([('agent', 'It is up.')] if posts else [])
+    runs = SQLiteBackgroundTaskStore()
+    try:
+        run = runs.get_run('run_script')
+        assert run['status'] == 'succeeded' and run['result_text'] == ('It is up.' if posts else 'It is up (its source).')
+        with chat.engine.begin() as conn:
+            conn.exec_driver_sql("UPDATE messages SET type='harness', author='harness' WHERE id=?", (row['id'],))
+        shown = cli._cli_run_result_payload(runs, run)
+        assert 'note' not in shown
+    finally:
+        runs.close()
+    # The next one its program begins by itself. Claude's context is older than the Turn, and still names that Run.
+    assert end(chat.engine, 'turn_script')
+    begin(chat, 'And then', 'turn_next')
+    context.platform_specific.update(turn_token='turn_next', delivery_id=chat.wakes[-1]['id'])
+    before = said(chat)
+    await h.controller.emit_agent_message(context, 'result', 'By itself.', output=terminal_turn_output())
+    assert said(chat) == before
