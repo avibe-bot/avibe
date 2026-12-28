@@ -9418,8 +9418,9 @@ class SessionTurnManager:
                                 and delivery_store.person_input(conn, initial)
                             )
                             unsent = person_stop and stopped_person and session_status == "active"
+                            unseen = delivery_store.for_the_agent_alone(initial)  # Nobody could try it again or take it away.
                             retire_unwritten = unsent or (str(initial["id"]) in forced_retire_ids and not stopped_person) or (
-                                settled_by == SETTLED_BY_STOPPED and delivery_store.is_quota_row(initial)
+                                settled_by == SETTLED_BY_STOPPED and (unseen or delivery_store.is_quota_row(initial))
                             )
                             if retire_unwritten and settled_by == "remote_authorization_denied":
                                 reason = receipt["denials"].get(str(initial["id"]), settled_by)
@@ -9451,7 +9452,7 @@ class SessionTurnManager:
                                     )
                                 )
                             # An automatic report has no person to press Retry.
-                            report_exhausted = bool(
+                            report_exhausted = unseen and receipt.get("requires_explicit_retry") is True or bool(
                                 run_ids and receipt.get("requires_explicit_retry")
                                 and any(_is_watch_report_row(row) for row in run_rows)
                             )

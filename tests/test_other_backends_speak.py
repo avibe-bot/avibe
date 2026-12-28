@@ -246,6 +246,32 @@ def test_an_answer_that_was_only_written_comes_back_once(chat, monkeypatch):
     assert [row['id'] for row in ends_with_words(chat, 'turn_back')] == [waits]  # Once: it may have had nothing to say.
 
 
+@pytest.mark.parametrize('ends', ['it cannot be started', 'he stops it'])
+def test_a_line_that_was_never_read_does_not_hold_up_what_he_says_next(chat, ends):
+    """Nobody sees it in the queue, so nobody could try again or take it away."""
+    from core.session_turns import SessionTurnManager
+
+    line, = ends_with_words(chat, begin(chat))
+    send(chat.owner, chat.sid, 'And then?', key='later')
+    his = chat.wakes[-1]['id']
+    with chat.engine.begin() as conn:
+        store.cas_delivery(conn, his, expected_version=store.get_delivery(conn, his)['version'], expected_states=('reserved',), values={'state': 'queued'})
+    manager = SessionTurnManager()
+    manager._engine = chat.engine
+    starts = 3 if ends == 'it cannot be started' else 1
+    for n in range(starts):
+        with chat.engine.begin() as conn:
+            row = store.get_delivery(conn, line['id'])
+            assert row['state'] == 'queued', n
+            store.claim_start_batch(conn, turn_id=f'turn_try{n}', session_id=chat.sid, backend=chat.backend, deliveries=[row], dispatch_text=row['dispatch_text'])
+        why = dict(settled_by='no_terminal_result', evidence_kind='definitive_prewrite_failure', evidence={'reason': 'no_terminal_result'}
+                   ) if starts == 3 else dict(settled_by='stopped', evidence_kind='stop', evidence={'origin': 'person_stop'})
+        assert manager._terminalize_durable_turn(f'turn_try{n}', 'not_written', **why)['changed']
+    with chat.engine.connect() as conn:
+        assert store.get_delivery(conn, line['id'])['state'] == 'retired'
+        assert store.claimable_fifo_head(conn, chat.sid)['id'] == his or store.get_delivery(conn, his)['state'] != 'queued'
+
+
 def test_the_line_has_the_authority_and_the_place_of_who_asked(chat):
     """The answer to it goes where he asked: into a room of a chat app, or on the page."""
     asker = {'instance_role': 'member', 'user_key': 'u7'}
@@ -304,8 +330,9 @@ async def test_words_that_are_not_lost_do_not_come_back(chat, published, monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('about, asked', [([], True), (['run_letter'], True), (['run_script'], False), (None, False)])
-async def test_words_given_before_an_empty_end_are_words_too(chat, tmp_path, about, asked):
+@pytest.mark.parametrize('about, text, asked', [([], '', True), (['run_letter'], '', True), (['run_script'], '', False), (None, '', False),
+                                               (None, 'All green.', True), (None, '<silent>nothing to say</silent>', False)])
+async def test_words_given_before_an_empty_end_are_words_too(chat, tmp_path, about, text, asked):
     """Claude goes on by itself about something in the background: its words go first, and its Turn ends without any."""
     from core.closing_slip import LAST_WORDS
     from core.message_output import MessageOutput
@@ -320,7 +347,7 @@ async def test_words_given_before_an_empty_end_are_words_too(chat, tmp_path, abo
     h = _Harness(chat.engine, tmp_path, 'avibe', [], session_id=chat.sid)
     context = _context('avibe', chat.sid, turn_id=tid, delivery_id=chat.wakes[-1]['id'])
     context.platform_specific.update(agent_session_target={'id': chat.sid, 'agent_backend': chat.backend}, vibe_agent_backend=chat.backend, speaks_by_send=True)
-    await h.controller.emit_agent_message(context, 'result', '', output=MessageOutput(
+    await h.controller.emit_agent_message(context, 'result', text, output=MessageOutput(
         completes_turn=True, completes_run=False, metadata={} if about is None else {LAST_WORDS: about}))
     assert h.controller.terminal_evidence[-1].get('last_words') is (True if asked else None)
 

@@ -3242,7 +3242,7 @@ class ConsolidatedMessageDispatcher:
                 await join(str((context.platform_specific or {}).get('turn_token') or ''))
             of_its_own = output_semantics.metadata.get(LAST_WORDS)  # Words about something in the background, given before this end.
             posted, a_script_reads_it = await asyncio.to_thread(self._who_waits_for_the_end, context, of_its_own)
-            last_words = not a_script_reads_it and (of_its_own is not None or bool(text and text.strip()))
+            last_words = not a_script_reads_it and (of_its_own is not None or bool(strip_silent_blocks(text or "").strip()))
         if posted:  # What a Run was told to post somewhere is its final message, whatever its Session does.
             marked = speech_end = last_words = False
         # No reply of the program is a word of its Session then: not its last one, none it gave before more came in, and
