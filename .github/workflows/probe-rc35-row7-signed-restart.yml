@@ -40,7 +40,7 @@ jobs:
           PYTHONUNBUFFERED: "1"
           ROW7_BASELINE_TAG: gh-v3.2.15rc34
           ROW7_CANDIDATE_TAG: ""
-          ROW7_RUNS: "1"
+          ROW7_RUNS: "10"
           ROW7_DRAIN_SECONDS: "62"
           ROW7_EVIDENCE_DIR: ${{ runner.temp }}/row7-evidence
         run: |

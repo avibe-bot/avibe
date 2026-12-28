@@ -557,21 +557,9 @@ def read_pid_file(path: Path) -> int | None:
 
 
 def capture_desktop_carry_env(service_pid: int) -> dict[str, str]:
-    """Capture desktop runtime env vars from the running signed-App service."""
-    cp = subprocess.run(
-        ["/bin/ps", "eww", "-p", str(service_pid), "-o", "command="],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    found: dict[str, str] = {}
-    for token in cp.stdout.split():
-        if "=" not in token:
-            continue
-        k, v = token.split("=", 1)
-        if k in DESKTOP_CARRY_KEYS:
-            found[k] = v
-    return found
+    """Capture desktop runtime env vars (preserving spaces like 'Application Support') via psutil."""
+    env = psutil.Process(service_pid).environ()
+    return {k: env[k] for k in DESKTOP_CARRY_KEYS if k in env and env[k]}
 
 
 def find_bundled_python(home: Path, pkg_ver: str) -> Path:
