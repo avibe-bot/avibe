@@ -95,7 +95,7 @@ def capture(conn: Connection, session_id: str) -> Version:
     any adapter-specific transformations (which remain live on the next Turn).
     """
     head, runtime = settled(conn, session_id)
-    view = context_view(runtime.entries)
+    view = context_view(runtime.entries, originals=True)
     memo = view.compaction.payload if view.compaction else {}
     summarized = memo.get("summarized_to_seq", 0) if "memo" in memo else 0
     visible = {unit.lead.row_id for unit in view.units}
@@ -129,11 +129,19 @@ def capture(conn: Connection, session_id: str) -> Version:
         record["message"] = message_to_dict(message)
         if row.kind == "input":
             record["input"] = typed[row.row_id]
+            if "im_origin" in row.payload:
+                record["input"] = {**record["input"], "im_origin": row.payload["im_origin"]}
+            # A pin or a legacy memo candidate can outlive its proving response.
+            # Bind the original identity; a manual edit creates a new identity.
+            if row.row_id in view.omitted:
+                record["input"] = {**record["input"], "refusal_omitted": row.row_id}
         if isinstance(message, AssistantMessage):
             # The message codec intentionally excludes these response-row facts.
             record["render"] = {key: getattr(message, key) for key in (
                 "hosted_call_unretained", "hosted_render_epoch", "hosted_render_rule", "hosted_render_omitted",
             ) if getattr(message, key) is not None}
+            if message.refusal_omitted is not None:
+                record["render"]["refusal_omitted"] = message.refusal_omitted
         if row.kind == "tool_result":
             if "details" in row.payload:
                 record["payload"] = {"details": row.payload["details"]}
@@ -231,7 +239,10 @@ def decode(version_id: str, body: bytes) -> tuple[dict, tuple[ContextEntry, ...]
         for record in unit:
             item = dict(record)
             if "input" in item:
-                item["payload"] = {"saved_input": item.pop("input")}  # memo only, not provider content
+                saved = item.pop("input")
+                item["payload"] = {"saved_input": saved}
+                if isinstance(saved.get("im_origin"), dict):
+                    item["payload"]["im_origin"] = saved["im_origin"]
             if "edit" in item:
                 entries.append(ContextEntry(**item.pop("edit")))
             message = message_from_dict(item.pop("message"))

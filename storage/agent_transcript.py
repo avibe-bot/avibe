@@ -73,7 +73,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence, TypeVar
@@ -91,6 +91,8 @@ from core.agent_core.harness.store import ContextEntry, EntryKind
 from core.agent_core.hosted_continuations import pending_hosted
 from core.agent_core.messages import (
     AssistantMessage,
+    RefusalNotice,
+    RefusalRecovery,
     HostedRecord,
     HostedToolBlock,
     TextBlock,
@@ -246,6 +248,10 @@ class _TurnOrigin:
     agent_name: Optional[str]
     backend: Optional[str]
     topic_start: bool = False
+
+
+def first_omission_key(session_id: str) -> str:
+    return f"vibey_first_omission:{session_id}"
 
 
 def _work_id(session_id: str) -> str:
@@ -497,7 +503,7 @@ class SQLiteTranscriptStore:
                 stored_msg = message_from_dict(stored_model["message"]) if stored_model != active_model else active_message
                 return ContextEntry(
                     session_id, seq, "input", message_id, message=stored_msg,
-                    payload={**stored_model, **({"carry_render": render or meta["carry_render"]} if render or meta.get("carry_render") else {})},
+                    payload={**stored_model, **_input_facts(row["type"], meta), **({"carry_render": render or meta["carry_render"]} if render or meta.get("carry_render") else {})},
                     created_at=_epoch(row["created_at"]),
                 )
             seq = _next_context_seq(conn, session_id)
@@ -509,7 +515,7 @@ class SQLiteTranscriptStore:
             )
             return ContextEntry(
                 session_id, seq, "input", message_id, message=active_message,
-                payload={**active_model, **({"carry_render": render or meta["carry_render"]} if render or meta.get("carry_render") else {})}, created_at=_epoch(row["created_at"])
+                payload={**active_model, **_input_facts(row["type"], meta), **({"carry_render": render or meta["carry_render"]} if render or meta.get("carry_render") else {})}, created_at=_epoch(row["created_at"])
             )
 
         return await self._write(session_id, work)
@@ -573,6 +579,14 @@ class SQLiteTranscriptStore:
         if not isinstance(message, AssistantMessage):
             raise TypeError("append_response takes an AssistantMessage")
         row_metadata = dict(metadata or {})
+        if message.refusal_omitted is not None:
+            row_metadata["refusal_omitted"] = list(message.refusal_omitted)
+        if message.refusal_recovery is not None:
+            row_metadata["refusal_recovery"] = asdict(message.refusal_recovery)
+        if message.refusal_notice is not None:
+            row_metadata["refusal_notice"] = asdict(message.refusal_notice)
+        if message.refusal_quiet:
+            row_metadata["refusal_quiet"] = True
         if message.hosted_call_unretained:
             row_metadata["hosted_call_unretained"] = True
         stored_message = _with_response_metadata(message, row_metadata)
@@ -634,6 +648,16 @@ class SQLiteTranscriptStore:
                 content={"model": stored_model},
                 metadata=row_metadata_for_write or None,
             )
+            if stored_message.refusal_omitted:
+                # An older binary can later certify a checkpoint without this
+                # response. Keep the earliest binding in the same transaction,
+                # independent of any one checkpoint and of later rollbacks.
+                conn.exec_driver_sql(
+                    "INSERT INTO state_meta(key,value_json,updated_at) VALUES (?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at "
+                    "WHERE CAST(state_meta.value_json AS INTEGER) > ?",
+                    (first_omission_key(session_id), str(seq), utc_now_iso_z(), seq),
+                )
             if kind in ('result', 'error'):
                 from storage.message_revisions import pending
 
@@ -1496,6 +1520,21 @@ class CommittedResponse:
     has_tool_calls: bool
     stop_reason: str
     agent_name: Optional[str] = None
+    refusal_pending: bool = False
+    refusal_quiet: bool = False
+    refusal_notice: RefusalNotice | None = None
+
+
+def _refusal_notice(metadata: Mapping[str, Any]) -> RefusalNotice | None:
+    value = metadata.get("refusal_notice")
+    if not isinstance(value, dict):
+        return None
+    provider, who = value.get("provider"), value.get("who")
+    mid, plural = value.get("message_id"), value.get("plural")
+    if (isinstance(provider, str) and isinstance(mid, str) and mid and type(plural) is bool
+            and (who is None or isinstance(who, str))):
+        return RefusalNotice(provider, who, mid, plural)
+    return None
 
 
 def last_response(conn: Connection, session_id: str, *, before: Optional[int] = None) -> Optional[CommittedResponse]:
@@ -1530,7 +1569,11 @@ def last_response(conn: Connection, session_id: str, *, before: Optional[int] = 
         metadata = json.loads(row["metadata_json"] or "{}")
     except (TypeError, ValueError):
         metadata = {}
-    turn_id = metadata.get("turn_id") if isinstance(metadata, dict) else None
+    if not isinstance(metadata, dict):
+        metadata = {}
+    turn_id = metadata.get("turn_id")
+    decision = metadata.get("refusal_recovery")
+    notice = _refusal_notice(metadata)
     return CommittedResponse(
         row_id=str(row["id"]),
         context_seq=int(row["context_seq"]),
@@ -1541,6 +1584,11 @@ def last_response(conn: Connection, session_id: str, *, before: Optional[int] = 
             isinstance(block, dict) and block.get("type") == "tool_call" for block in blocks or ()
         ),
         stop_reason=stop_reason,
+        refusal_pending=(stop_reason == "refusal" and isinstance(decision, dict)
+                         and decision.get("turn_id") == turn_id and bool(turn_id)),
+        refusal_quiet=(stop_reason == "refusal" and notice is not None and bool(notice.who)
+                       and metadata.get("refusal_quiet") is True),
+        refusal_notice=notice,
         agent_name=str(row["author_name"]) if row["author_name"] else None,
     )
 
@@ -1562,6 +1610,7 @@ def committed_final(conn: Connection, session_id: str, turn_id: str) -> Optional
         return bool(
             response is not None
             and response.turn_id == turn_id
+            and not response.refusal_pending
             and not response.has_tool_calls
             and response.stop_reason not in _UNFINISHED_STOP_REASONS
             # Released versions committed a reply pending input superseded as ``output``.
@@ -1721,6 +1770,17 @@ def _with_response_metadata(message: AssistantMessage, metadata: Mapping[str, An
         value = metadata.get(key)
         if type(value) is int:
             changes[key] = value
+    skipped = metadata.get("refusal_omitted")
+    if isinstance(skipped, list) and all(isinstance(row, str) and row for row in skipped):
+        changes["refusal_omitted"] = tuple(skipped)
+        recovery = metadata.get("refusal_recovery")
+        if skipped and message.stop_reason == "refusal" and isinstance(recovery, dict):
+            turn, personal = recovery.get("turn_id"), recovery.get("personal")
+            notice, platform = recovery.get("notice_id"), recovery.get("platform")
+            if (isinstance(turn, str) and turn and turn == metadata.get("turn_id", turn)
+                    and isinstance(personal, (list, tuple)) and all(isinstance(i, str) and i for i in personal)
+                    and (notice is None or notice in skipped) and (platform is None or isinstance(platform, str))):
+                changes["refusal_recovery"] = RefusalRecovery(turn, tuple(personal), notice, platform)
     omitted = metadata.get("hosted_render_omitted")
     if isinstance(omitted, list) and all(isinstance(row, str) and row for row in omitted):
         changes["hosted_render_omitted"] = tuple(omitted)
@@ -1740,6 +1800,21 @@ def _with_carry_facts(kind: str, payload: dict, metadata: Mapping[str, Any]) -> 
     return payload
 
 
+def _input_facts(kind: str, metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """Only admitted routing facts, never a header parsed from the input text."""
+    if kind == "user":
+        return {}
+    facts: dict[str, Any] = {"input_type": kind}
+    source = metadata.get("scheduled_provenance")
+    platform = source.get("platform_specific") if isinstance(source, Mapping) else None
+    origin = platform.get("im_origin") if isinstance(platform, Mapping) else None
+    if isinstance(origin, Mapping):
+        facts["im_origin"] = {key: origin[key] for key in (
+            "platform", "sender_name", "sender_id", "role", "room", "channel_name", "number",
+        ) if key in origin}
+    return facts
+
+
 def _message_entry(session_id: str, row: Mapping[str, Any]) -> ContextEntry:
     row_id = row["id"]
     if row["type"] in INPUT_TYPES:
@@ -1756,6 +1831,8 @@ def _message_entry(session_id: str, row: Mapping[str, Any]) -> ContextEntry:
     except TranscriptError:
         metadata = {}
     payload = _with_carry_facts(kind, payload, metadata)
+    if kind == "input":
+        payload = {**payload, **_input_facts(row["type"], metadata)}
     if isinstance(message, AssistantMessage):
         message = replace(_with_response_metadata(message, metadata), transcript_row_id=row_id)
     return ContextEntry(

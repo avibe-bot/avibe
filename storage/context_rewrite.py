@@ -52,4 +52,4 @@ def read(conn: Connection, sid: str, expected: Head):
     if open_tool_calls(runtime.entries):
         raise PointError("busy")
     boundary = context_boundary.latest(conn, agent_transcript._ancestry(conn, sid))
-    return context_view(runtime.entries), boundary.version_id if boundary else None, restore_points.enabled(conn)
+    return context_view(runtime.entries, originals=True), boundary.version_id if boundary else None, restore_points.enabled(conn)

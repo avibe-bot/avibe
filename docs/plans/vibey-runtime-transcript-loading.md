@@ -36,10 +36,26 @@ still fails validation. A short compare-and-swap publication preserves unrelated
 metadata and cannot overwrite a concurrent repair. Canonical `content_json` and
 all model-visible checkpoint text remain untouched.
 
-Released checkpoints pay a one-time full-prefix certification cost. Subsequent
-loads resolve retained references by primary key and read the post-checkpoint
-suffix by sequence range. A new checkpoint derives its metadata from its
-immediate predecessor's certificate plus the intervening suffix, when available.
+A refusal-aware reader keeps the v1 envelope and writes a sibling
+`vibey_refusal_digest` equal to its digest. Extra evidence is ordinary row
+references: a rollback can read the same certificate without understanding
+the sibling or showing older evidence in the prompt. Replacing the references
+on rollback invalidates the stamp. An unstamped, otherwise valid certificate
+can be stamped as-is if its contiguous retained window includes a real answer,
+there is no active return, and no earlier explicit omission could be missing.
+The answer settles older unbound refusals and pending inputs and results; a
+blank stop alone does not. To check explicit omissions without scanning old
+messages, the first binding in each physical Session records its sequence in
+`state_meta` in the same transaction. Check one key per ancestor up to its fork
+cap. This relies on the binding writer and mark shipping together: a future
+transcript importer must preserve or reconstruct these marks. Whole-database
+restore preserves them. An active return may instead carry saved evidence.
+
+If neither the latest certificate nor its predecessor is usable, the reader
+certifies from the effective canonical prefix once. Subsequent loads resolve
+retained references by primary key and read the post-checkpoint suffix by
+sequence range. A new checkpoint derives its metadata from its immediate
+predecessor's certificate plus the intervening suffix, when available.
 This avoids making each new checkpoint another lifetime reload.
 
 ## Dependency closure
