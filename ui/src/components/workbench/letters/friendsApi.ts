@@ -9,6 +9,7 @@ import {
   nonEmptyStr,
   nullableStr,
   parseItems,
+  parseLargeFiles,
   parseLetterAttachments,
   parseLettersRefusal,
   parseUnavailableReason,
@@ -607,6 +608,9 @@ export function createFriendsClient() {
     /** The newest letter between them, or the one `at` names. */
     readLetter: ({ id, bot, at }: { id: string; bot: string; at?: string | null }, signal?: AbortSignal) =>
       getParsed(`/api/mail/friends/read?${new URLSearchParams({ id, bot, ...(at ? { at } : {}) })}`, parseExchangedLetter, signal),
+    /** A larger file of a letter, brought here from avibe.bot. */
+    fetchFile: ({ id, n }: { id: string; n: string }) =>
+      postParsed('/api/mail/letters/fetch', { id, n }, (raw) => (isRecord(raw) && Array.isArray(raw.later) ? parseLargeFiles(raw.later) : null)),
     getFriends: (signal?: AbortSignal) => getParsed('/api/mail/friends', parseFriendsSnapshot, signal),
     findFriend: ({ address }: { address: string }, signal?: AbortSignal) =>
       postParsed('/api/mail/friends/find', { address }, parseFriendFindResult, signal),

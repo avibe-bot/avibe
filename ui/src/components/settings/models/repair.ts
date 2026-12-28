@@ -68,6 +68,7 @@ export type RepairKind = 'reauth' | 'replace_key' | 'retest' | 'reenable';
 const CREDENTIAL_CAUSES: ReadonlySet<SourceDetailKey> = new Set<SourceDetailKey>([
   'models.source.needs_action.oauth_expired',
   'models.source.needs_action.credential_revoked',
+  'models.source.needs_action.credential_unreadable',
 ]);
 
 /** 「The last sign-in produced nothing usable」 — the whole of `ErrorDetailKey`,

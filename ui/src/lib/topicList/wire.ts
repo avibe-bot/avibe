@@ -13,6 +13,8 @@ export type TopicRowsAnswer = { rows: TopicWireRow[]; next: string | null; unrea
 
 export type TopicPageAnswer = TopicRowsAnswer & { total: number; unread: number };
 
+export type PartnerTopicsPageAnswer = { rows: TopicWireRow[]; next: string | null; total?: number };
+
 export type TopicSearchAnswer = { rows: TopicSearchRow[] };
 
 export type TopicListAnswer = {

@@ -3815,7 +3815,12 @@ export const ChatPage: React.FC = () => {
       if (topicListEnabled) {
         try {
           const rows = await searchTopicList({ q, limit: 12, exclude: sessionId });
-          return rows.map((row) => ({ session_id: row.id, title: row.title }));
+          return rows.map((row) => ({
+            session_id: row.id,
+            title: row.title,
+            partner: row.partner,
+            agent_backend: row.agent_backend,
+          }));
         } catch (error) {
           if ((error as { code?: unknown } | null)?.code !== TOPIC_LIST_DISABLED) throw error;
         }
@@ -3829,7 +3834,12 @@ export const ChatPage: React.FC = () => {
       return res.sessions
         .filter((s) => s.id !== sessionId)
         .slice(0, broad ? 20 : 8)
-        .map((s) => ({ session_id: s.id, title: s.title }));
+        .map((s) => ({
+          session_id: s.id,
+          title: s.title,
+          ...(s.partner !== undefined ? { partner: s.partner } : {}),
+          ...(s.agent_backend !== undefined ? { agent_backend: s.agent_backend } : {}),
+        }));
     },
     [api, searchTopicList, sessionId, topicListEnabled],
   );

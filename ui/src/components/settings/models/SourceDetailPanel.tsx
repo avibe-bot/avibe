@@ -887,6 +887,7 @@ export const SourceDetailPanel: React.FC<{
   // control. `retest` points at model refetch; `reenable` points at the search
   // Source's dedicated free-check/trial route.
   const repair = repairAction(source);
+  const credentialUnreadable = source.state.detail_key === 'models.source.needs_action.credential_unreadable';
   const repairDestination = repair ? REPAIR_DESTINATION[repair] : null;
   const reauthRepair = repairDestination === 'reauth_dialog';
   // Hub subscriptions always offer elective re-sign (ui/design: models/source-detail/hub-subscription);
@@ -1054,7 +1055,8 @@ export const SourceDetailPanel: React.FC<{
       {searchSettings}
       {fetchSettings}
       </>}
-      {(result || refetchFailed || reenableFailed || manageStage.kind === 'delete_failed') && <div className="model-hub-source-notices shrink-0 space-y-2 px-5 pt-3">
+      {(credentialUnreadable || result || refetchFailed || reenableFailed || manageStage.kind === 'delete_failed') && <div className="model-hub-source-notices shrink-0 space-y-2 px-5 pt-3">
+        {credentialUnreadable && <p className="model-hub-status-gold rounded-lg border px-3 py-2 text-[11.5px]" role="status">{t('modelHub.errors.credential_storage_unreadable')}</p>}
         {result && result.removed.length > 0 && <p className="model-hub-status-gold rounded-lg border px-3 py-2 text-[11.5px]">{t('settings.models.sourceDetail.refetch.removed', { count: result.removed.length, models: result.removed.join(', ') })}</p>}
         {result && result.added.length === 0 && result.removed.length === 0 && <p className="model-hub-status-mint rounded-lg border px-3 py-2 text-[11.5px]">{t('settings.models.sourceDetail.refetch.unchangedOnly')}</p>}
         {refetchFailed && <p className="rounded-lg border border-destructive/25 bg-destructive/[0.08] px-3 py-2 text-[11.5px] text-destructive-ink">

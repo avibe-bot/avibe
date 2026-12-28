@@ -314,16 +314,23 @@ const sentenceAfter = (row: TopicRowData, incoming: TopicSentence | null, sorted
   return incoming;
 };
 
+/** Apply an answer, rewrite or withdrawal to one row without moving time or
+ *  sentence revision backwards. ``sentence`` undefined: unchanged. */
+export function applyTopicRowAnswer<T extends TopicRowData>(
+  row: T,
+  { sentence, sortedAt }: { sentence?: TopicSentence | null; sortedAt?: string },
+): T {
+  const words = sentence === undefined ? row.sentence : sentenceAfter(row, sentence, sortedAt);
+  const later = sortedAt !== undefined && compareTimes(sortedAt, row.sorted_at) > 0;
+  return !later && words === row.sentence ? row : { ...row, sentence: words, sorted_at: later ? sortedAt : row.sorted_at };
+}
+
 /** An answer, a rewrite or a withdrawal: the row moves to its time and says the
  *  newest words. ``sentence`` undefined: unchanged. */
 export const answerTopic = (
   id: string,
-  { sentence, sortedAt }: { sentence?: TopicSentence | null; sortedAt?: string },
-): TopicChange => patchTopic(id, (row) => {
-  const words = sentence === undefined ? row.sentence : sentenceAfter(row, sentence, sortedAt);
-  const later = sortedAt !== undefined && compareTimes(sortedAt, row.sorted_at) > 0;
-  return !later && words === row.sentence ? row : { ...row, sentence: words, sorted_at: later ? sortedAt : row.sorted_at };
-});
+  answer: { sentence?: TopicSentence | null; sortedAt?: string },
+): TopicChange => patchTopic(id, (row) => applyTopicRowAnswer(row, answer));
 
 /** Where an unread chat of this list stands, learned from its own event. */
 export const noteUnreadPlace = (id: string, place: TopicPlace): TopicChange => (state) => {

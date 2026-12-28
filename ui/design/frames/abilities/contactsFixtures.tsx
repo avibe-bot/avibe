@@ -12,14 +12,39 @@ import {
 } from '@/components/workbench/contacts/contactsModel';
 import type { BotCard, HarnessWaitsCounts } from '@/lib/apiClient/types';
 import type { Bot } from '@/lib/bots';
+import type { TopicRowData } from '@/lib/topicList/types';
 
 import { DESIGN_NOW } from '../../shell/clock';
 import { DesktopScreen } from '../../shell/DesktopScreen';
-import { bot } from '../../shell/fixtures';
+import { bot, session } from '../../shell/fixtures';
 
 const HOUR_MS = 60 * 60_000;
 const DAY_MS = 24 * HOUR_MS;
 const ago = (ms: number) => new Date(DESIGN_NOW - ms).toISOString();
+
+/** One open topic with a partner, as `/api/topic-list/page?partner=` answers it. */
+function partnerTopic(partner: string, id: string, title: string, said: string | null, agoMs: number, mine = false): TopicRowData {
+  const iso = ago(agoMs);
+  return {
+    ...session(id, '', title, {
+      scope_id: `avibe::topic::${id}`,
+      project_id: null,
+      agent_id: null,
+      agent_name: null,
+      agent_backend: null,
+      agent_variant: null,
+      model: null,
+      reasoning_effort: null,
+      visibility: 'topic',
+      updated_at: iso,
+      last_active_at: iso,
+    }),
+    partner,
+    sentence: said === null ? null : { text: said, message_id: `msg_${id}`, at: iso, ...(mine ? { speaker: { kind: 'you' as const } } : {}) },
+    sorted_at: iso,
+    capabilities: { can_chat: true, can_move: true, can_edit: true },
+  };
+}
 
 function useCast() {
   const { t, i18n } = useTranslation();
@@ -109,7 +134,29 @@ export function BookScene({ mode }: { mode: 'book' | 'first-day' | 'rows' }) {
   );
 }
 
-export function PartnerCardScene({ failed = false }: { failed?: boolean }) {
+function samplePartnerTopics(handle: string, pick: <T,>(zh: T, en: T) => T) {
+  return {
+    rows: [
+      partnerTopic(handle, 'top0000000001', pick('3.3 的发版清单', 'Release list for 3.3'), pick('校验值对过了，四个平台都一致。', 'Checksums match on all four platforms.'), 12 * 60_000),
+      partnerTopic(handle, 'top0000000002', pick('Windows 安装包的签名', 'Signing the Windows installer'), pick('证书下周到期，先续上。', 'The certificate expires next week, renew it first.'), 3 * HOUR_MS, true),
+      partnerTopic(handle, 'top0000000003', pick('回滚演练', 'Rollback drill'), null, 2 * DAY_MS),
+    ],
+    unreadOf: (id: string) => (id === 'top0000000001' ? 2 : 0),
+    hasMore: true,
+    loadingMore: false,
+    error: false,
+    onLoadMore: () => undefined,
+    onRetry: () => undefined,
+  };
+}
+
+export function PartnerCardScene({
+  failed = false,
+  topicsError = false,
+}: {
+  failed?: boolean;
+  topicsError?: boolean;
+}) {
   const { t, pick, release, security } = useCast();
   const subject = failed
     ? {
@@ -155,6 +202,21 @@ export function PartnerCardScene({ failed = false }: { failed?: boolean }) {
           onBack={() => undefined}
           onOpenAllLetters={() => undefined}
           newTopicHref="/chat"
+          topics={
+            failed
+              ? null
+              : topicsError
+                ? {
+                    rows: [],
+                    unreadOf: () => 0,
+                    hasMore: false,
+                    loadingMore: false,
+                    error: true,
+                    onLoadMore: () => undefined,
+                    onRetry: () => undefined,
+                  }
+                : samplePartnerTopics(subject.handle, pick)
+          }
         />
       }
     />
@@ -162,7 +224,7 @@ export function PartnerCardScene({ failed = false }: { failed?: boolean }) {
 }
 
 export function DesktopContactsScene({ opened = true }: { opened?: boolean }) {
-  const { t, main, release, security, pm } = useCast();
+  const { t, pick, main, release, security, pm } = useCast();
   const partners = [main, release, security, pm];
   const counts: HarnessWaitsCounts = { waiting: 274, problem: 2 };
   const card: BotCard = {
@@ -196,7 +258,15 @@ export function DesktopContactsScene({ opened = true }: { opened?: boolean }) {
           waitsRow={resolveWaitsRowSummary(counts, true, t)}
           selectedHandle={opened ? release.handle : null}
           detailOpen={opened}
-          detail={opened ? <PartnerCardView model={model} /> : null}
+          detail={
+            opened ? (
+              <PartnerCardView
+                model={model}
+                newTopicHref="/chat"
+                topics={samplePartnerTopics(release.handle, pick)}
+              />
+            ) : null
+          }
         />
       }
     />

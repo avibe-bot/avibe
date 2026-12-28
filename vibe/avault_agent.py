@@ -151,7 +151,7 @@ class AvaultAgentClient:
                         raise AvaultAgentError("invalid system.unseal result") from None
                     opened.append({"key": request["key"], "ok": True, "plaintext_bytes": plaintext})
                 else:
-                    opened.append({"key": request["key"], "ok": False, "code": item.get("code", "corrupt_envelope"),
+                    opened.append({"key": request["key"], "ok": False, "code": item.get("code", "avault_unavailable"),
                                    "error": item.get("error", "system credential unavailable")})
         return opened
 

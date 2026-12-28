@@ -252,6 +252,15 @@ def _room_refusal_text(
     return None
 
 
+def _app(name: Any) -> str:
+    return {"avibe": "the page", "wechat": "WeChat"}.get(name) or (_safe(name).capitalize() if isinstance(name, str) and name else "the chat app")
+
+
+def _not_confirmed(app: Any) -> int:
+    """A chat app gave no clear answer. The word is committed, so sending it again could say it twice."""
+    return _error(f"Not certain: {_app(app)} did not confirm this message. It may have arrived, so do not send it again.")
+
+
 def refusal_text(
     code: str,
     name: str,
@@ -606,6 +615,11 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
     payload = response["payload"]
     if response["exit_code"]:
         code = payload.get("code", "")
+        if code == "room_not_confirmed":
+            return _not_confirmed(payload.get("app"))
+        if code == "room_refused":
+            reason = _safe(payload["reason"]).rstrip(".") if isinstance(payload.get("reason"), str) else "no reason given"
+            return _error(f"Not sent: {_app(payload.get('app'))} refused this message ({reason}).")
         if attempt > 0 and code not in _CONTENT_REFUSAL_CODES:
             return _uncertain(later=later, room_address=room_target)
         number: str | int | None = address.answers if address.answers is not None else raw_suffix
@@ -628,6 +642,8 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
         if not isinstance(room_addr, str) or not room_addr or type(room_num) is not int or room_num <= 0:
             return _uncertain(later=later, room_address=room_target)
         print(format_sent_echo(room_addr, room_num))
+        if lost := payload.get("lost_files"):
+            print(f"But {_app(payload.get('app'))} did not {'confirm' if payload.get('silent') is True else 'take'} {', '.join(_safe(name) for name in lost)}.")
         print_put_away(payload)
         return 0
     number = (payload.get("number") if payload.get("kept") is True else None) if later else (
@@ -660,6 +676,7 @@ _UNCHANGED = {
     "superseded": "it can no longer be changed.",
     "disabled": "topics are turned off in this Avibe, and changing a message with them.",
     "im_not_editable": "this Turn has input from a chat app, and what you said in the main chat may stand there too.",
+    "in_chat_app": "what stands in a chat app cannot be changed from here.",
     "unsupported_content": "a message with a file, a picture or a card cannot be changed, and none can be put into one.",
     "empty": "the new text has no words to show.",
     "too_long": "the new text has {count} characters; the limit is {limit}.",
@@ -668,7 +685,7 @@ _UNCHANGED = {
     "service_unavailable": "the Avibe service did not accept the request.",
     "deadline_expired": "the service was too busy to take it in time.",
 }
-_SAY_ANEW = frozenset({"frozen", "reacted", "superseded", "im_not_editable", "unsupported_content"})
+_SAY_ANEW = frozenset({"frozen", "reacted", "superseded", "im_not_editable", "in_chat_app", "unsupported_content"})
 
 
 def _is_own_room(name: str) -> bool:

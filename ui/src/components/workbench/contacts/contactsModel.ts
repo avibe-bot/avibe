@@ -93,6 +93,7 @@ const TURN_ERROR_CODE_KEYS: Readonly<Record<string, TranslationKey>> = {
   request_refused: 'chat.failureDetails.reason.request_refused',
   model_unavailable: 'chat.failureDetails.reason.model_unavailable',
   credential_revoked: 'chat.failureDetails.reason.credential_revoked',
+  credential_unreadable: 'chat.failureDetails.reason.credential_unreadable',
   balance_exhausted: 'chat.failureDetails.reason.balance_exhausted',
   account_banned: 'chat.failureDetails.reason.account_banned',
   plan_excludes_product: 'chat.failureDetails.reason.plan_excludes_product',

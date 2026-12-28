@@ -1567,6 +1567,63 @@ describe('ArchivedChatsPage (/archived)', () => {
     await waitFor(() => expect(screen.getByText('新归档')).toBeTruthy());
     expect(screen.queryByText('过期的第二页')).toBeNull();
   });
+
+  it('passes #app-shell-scroll as ArchivedChatsPage IntersectionObserver root only while the shell scrolls, else null', async () => {
+    const observedOptions: IntersectionObserverInit[] = [];
+    const OrigIO = window.IntersectionObserver;
+    class FakeIO {
+      constructor(_cb: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        observedOptions.push(options ?? {});
+      }
+      observe() {}
+      disconnect() {}
+    }
+    window.IntersectionObserver = FakeIO as unknown as typeof IntersectionObserver;
+
+    const shell = document.createElement('main');
+    shell.id = 'app-shell-scroll';
+    document.body.appendChild(shell);
+
+    const mountArchived = () => {
+      const api = {
+        listArchivedChats: vi.fn().mockResolvedValue({
+          total: 60,
+          rows: [row({ id: 'ses_arch_1', title: '归档条目' })],
+          next: 'cursor_2',
+        }),
+        connectWorkbenchEvents: vi.fn(() => () => undefined),
+      } as unknown as ApiContextType;
+      return render(
+        <I18nextProvider i18n={makeI18n('zh')}>
+          <ApiContext.Provider value={api}>
+            <MemoryRouter initialEntries={['/archived']}>
+              <ArchivedChatsPage />
+            </MemoryRouter>
+          </ApiContext.Provider>
+        </I18nextProvider>,
+      );
+    };
+
+    try {
+      shell.style.overflowY = 'visible';
+      const desktop = mountArchived();
+      await screen.findByText('归档条目');
+      await waitFor(() => expect(observedOptions.length).toBeGreaterThan(0));
+      expect(observedOptions.at(-1)).toEqual({ root: null, rootMargin: '200px 0px' });
+      desktop.unmount();
+
+      observedOptions.length = 0;
+      shell.style.overflowY = 'auto';
+      const phone = mountArchived();
+      await screen.findByText('归档条目');
+      await waitFor(() => expect(observedOptions.length).toBeGreaterThan(0));
+      expect(observedOptions.at(-1)).toEqual({ root: shell, rootMargin: '200px 0px' });
+      phone.unmount();
+    } finally {
+      shell.remove();
+      window.IntersectionObserver = OrigIO;
+    }
+  });
 });
 
   // ── 5. Arrival in topicList & Inbox + "archive is final" invariants ──────────
@@ -1639,6 +1696,7 @@ describe('restored event as arrival, drafts, and routes', () => {
       api: () => ({
         readTopicList,
         readTopicPage: vi.fn(),
+        readPartnerTopicsPage: vi.fn(),
         searchTopicList: vi.fn(),
         readTopicRow,
         moveSession: vi.fn(),
@@ -1757,6 +1815,7 @@ describe('restored event as arrival, drafts, and routes', () => {
       api: () => ({
         readTopicList,
         readTopicPage: vi.fn(),
+        readPartnerTopicsPage: vi.fn(),
         searchTopicList: vi.fn(),
         readTopicRow,
         moveSession: vi.fn(),

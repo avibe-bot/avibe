@@ -239,6 +239,8 @@ export type WorkbenchEventHandlers = {
     // ``moved``: a Project this reader may not read is left out.
     project_id?: string | null;
     previous_project_id?: string | null;
+    /** Partner handle when this session is a partner's topic. */
+    partner?: string | null;
     sorted_at?: string;
     /** The words ``sorted_at`` is the time of, null for none. Absent: they are what they were. */
     sentence?: TopicSentence | null;
