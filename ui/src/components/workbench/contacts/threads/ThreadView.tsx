@@ -285,6 +285,7 @@ export function SendDecision({
   letter,
   partner,
   inContacts,
+  addsHere = true,
   onAddPerson,
   onDecide,
   onSign,
@@ -292,13 +293,15 @@ export function SendDecision({
   letter: MailLetter;
   partner: string;
   inContacts: boolean;
+  /** 加进通讯录 stands once: beside 发送 only where the thread's head does not offer it (the card in a chat, a thread we began). */
+  addsHere?: boolean;
   onAddPerson?: (address: string) => void;
   onDecide?: (letterId: string, answer: 'send' | 'decline') => void;
   onSign?: (letterId: string, on: boolean) => void;
 }) {
   const state = letter.state ?? 'asks';
   const warning = letter.lookalike ?? null;
-  const stranger = (letter.asksWhy ?? 'stranger') === 'stranger';
+  const stranger = addsHere && (letter.asksWhy ?? 'stranger') === 'stranger';
   if (state !== 'asks') {
     const tone = stateTone(letter);
     return (
@@ -349,6 +352,7 @@ function OpenLetter({
   now,
   finePointer,
   inContacts,
+  addsHere,
   onTalk,
   onOpenPerson,
   onFold,
@@ -361,6 +365,7 @@ function OpenLetter({
   now: number;
   finePointer: boolean;
   inContacts: boolean;
+  addsHere: boolean;
   onTalk?: (letterId: string) => void;
   onOpenPerson?: (who: MailParty) => void;
   onFold?: () => void;
@@ -397,7 +402,7 @@ function OpenLetter({
         </p>
       ) : null}
       <LetterBody letter={letter} veiled={thread.box === 'junk' || (Boolean(letter.who.known) && !letter.who.proven)} />
-      {waits ? <SendDecision letter={letter} partner={thread.partner.name} inContacts={inContacts} onAddPerson={onAddPerson} onDecide={onDecide} onSign={onSign} /> : null}
+      {waits ? <SendDecision letter={letter} partner={thread.partner.name} inContacts={inContacts} addsHere={addsHere} onAddPerson={onAddPerson} onDecide={onDecide} onSign={onSign} /> : null}
       {/* What one does after reading a letter stands under it, and is about this one. */}
       {!letter.mine && onTalk ? (
         <div data-letter-talk="" className="flex">
@@ -462,25 +467,50 @@ export function ThreadView({
   const KEEP = 4;
   const folded = !unfolded && thread.letters.length > KEEP + 2 ? thread.letters.length - 1 - 3 : 0;
 
+  // Once our partner has written in it, the thread is his business: nobody can say the partner was not woken,
+  // and it is not deleted by itself any more.
+  const oursIn = thread.letters.some((letter) => letter.mine);
+  // He added the person from this head: the button says so in its place, and nothing moves under the finger.
+  const [addedHere, setAddedHere] = useState<string | null>(null);
+  const headAdds = strange && !posing && Boolean(onAddPerson);
+  const headAdded = addedHere === thread.id;
+
   const status: string[] = [];
-  if (strange && !posing) status.push(WORDS.notWoken(partner));
+  if (strange && !posing) status.push(oursIn ? WORDS.notInContacts : WORDS.notWoken(partner));
   if (junk && thread.reason) status.push(t(senderReasonKey(thread.reason), { name: first.address, domain: first.address.split('@').pop() ?? '' }));
-  if (thread.deleteOn) status.push(WORDS.deletedOn(dayOf(thread.deleteOn, now)));
+  if (thread.deleteOn && !(strange && oursIn)) status.push(WORDS.deletedOn(dayOf(thread.deleteOn, now)));
   const talk = junk ? undefined : onTalk;
 
   const addHint = t(outside ? 'contacts.mailFriends.strangers.addOutsideHint' : 'contacts.mailFriends.strangers.addHint', { partner });
   const blockHint = t('contacts.mailFriends.strangers.blockHint');
   const hints: string[] = [];
   const acts: ReactNode[] = [];
-  if (strange && !posing && onAddPerson) {
+  if (headAdds && onAddPerson) {
     hints.push(addHint);
     acts.push(
       <Explained key="add" on={finePointer} hint={addHint}>
-        <Button type="button" variant="secondary" size="sm" className={CARD_BUTTON} data-thread-act="add" onClick={() => onAddPerson(first.address)}>
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          className={CARD_BUTTON}
+          data-thread-act="add"
+          onClick={() => {
+            setAddedHere(thread.id);
+            onAddPerson(first.address);
+          }}
+        >
           <UserPlus aria-hidden="true" />
           {t(outside ? 'contacts.mailFriends.strangers.addOutside' : 'contacts.mailFriends.strangers.add')}
         </Button>
       </Explained>,
+    );
+  } else if (headAdded) {
+    acts.push(
+      <span key="added" data-thread-added="" role="status" className="inline-flex h-9 items-center gap-1.5 text-xs font-medium text-muted md:h-8">
+        <Check aria-hidden="true" className="size-3.5 text-mint-ink" />
+        {WORDS.inContacts}
+      </span>,
     );
   }
   if (strange && onBlock) {
@@ -595,6 +625,7 @@ export function ThreadView({
               now={now}
               finePointer={finePointer}
               inContacts={inContacts(letter.who.address)}
+              addsHere={!headAdds && !headAdded}
               onTalk={talk}
               onOpenPerson={onOpenPerson}
               onFold={index === last ? undefined : () => onToggle(letter.id)}

@@ -171,6 +171,8 @@ export const WORDS = {
   asks: '等你发送',
   // A stranger's thread, under the subject.
   notWoken: (partner: string) => `不在通讯录里，没有叫醒${partner}`,
+  // Once our partner has written in the thread: the condition alone, and no day of deletion.
+  notInContacts: '不在通讯录里',
   deletedOn: (day: string) => `${day}自动删除`,
   unproven: '没验证',
   unprovenWhole: (domain: string) => `证明不了是 ${domain} 发出的，可能是别人冒充。`,

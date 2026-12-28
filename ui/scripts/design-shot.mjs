@@ -261,6 +261,9 @@ async function mailWalk(base) {
     subject: document.querySelector('[data-thread-subject]')?.textContent ?? null,
     status: [...document.querySelectorAll('[data-thread-status]')].map((each) => each.textContent),
     acts: [...document.querySelectorAll('[data-thread-acts] button')].map((each) => each.textContent || each.getAttribute('aria-label')),
+    headAdded: document.querySelector('[data-thread-added]')?.textContent ?? null,
+    // 加进通讯录 stands once: how often it (or its mark) stands beside 发送.
+    addBeside: document.querySelectorAll('[data-send-decision] [data-send="add"], [data-send-decision] [data-send-added]').length,
     // One row: every act's middle on one height.
     actsRows: new Set([...document.querySelectorAll('[data-thread-acts] > *')].map((each) => { const box = each.getBoundingClientRect(); return Math.round((box.top + box.height / 2) / 6); })).size,
     // Left edges: the subject, the first act's box, and its sign (a ghost alone must put its sign on the subject's edge).
@@ -341,10 +344,17 @@ async function mailWalk(base) {
     await click('[data-send-signature] button');
     await page.waitForTimeout(300);
     seen.signedAgain = (await thread()).lastWords;
-    await click('[data-send="add"]');
+    // The head offers 加进通讯录, so nothing beside 发送 repeats it; the line says the condition alone, no day of deletion.
+    if (seen.waiting.addBeside !== 0) notes.push(`waiting: 加进通讯录 stands beside 发送 as well (${seen.waiting.addBeside})`);
+    if (seen.waiting.status.join('|') !== '不在通讯录里') notes.push(`waiting: the status reads ${JSON.stringify(seen.waiting.status)}`);
+    await click('[data-thread-act="add"]');
     await page.waitForTimeout(400);
     seen.afterAdd = await thread();
-    seen.added = await page.evaluate(() => document.querySelector('[data-send-added]')?.textContent ?? null);
+    seen.added = seen.afterAdd.headAdded;
+    if (seen.added !== '已在通讯录') notes.push(`after 加进通讯录 the head says ${JSON.stringify(seen.added)}`);
+    if (seen.afterAdd.addBeside !== 0) notes.push('after 加进通讯录 a mark stands beside 发送 too');
+    await snap('3-added');
+    await page.locator('[data-send-decision]').scrollIntoViewIfNeeded({ timeout: 5_000 });
     await click('[data-send="send"]');
     await page.waitForTimeout(350);
     seen.sending = await thread();
@@ -408,9 +418,12 @@ async function mailWalk(base) {
     await click('[data-thread="t_editor"]');
     await page.waitForTimeout(500);
     seen.outreach = await thread();
+    // A thread we began has no head acts: there 加进通讯录 stands beside 发送.
+    if (seen.outreach.addBeside !== 1) notes.push(`outreach: 加进通讯录 beside 发送 stands ${seen.outreach.addBeside} times`);
     await snap('7-outreach');
     await page.goto(`${base}design.html?frame=${encodeURIComponent('threads/lab/phone-card')}&theme=${walkTheme}&lang=zh`);
     await page.waitForSelector('body[data-design-ready]', { timeout: 20_000 });
+    await page.waitForSelector('[data-send-card]', { timeout: 15_000 });
     await page.waitForTimeout(900);
     seen.cards = await page.evaluate(() => [...document.querySelectorAll('[data-send-card]')].map((card) => ({
       words: (card.textContent ?? '').slice(0, 50),
