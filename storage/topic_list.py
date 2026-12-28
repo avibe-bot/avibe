@@ -297,11 +297,36 @@ def search(
         like = escape_sql_like(query_text)
         if like:
             filters.append(c.title.ilike(f"%{like}%", escape="\\"))
-    rows = conn.execute(select(c.id, c.title, c.pinned, _sorted_at()).where(*filters)).all()
+    rows = conn.execute(
+        select(c.id, c.title, c.pinned, _sorted_at(), c.visibility, c.agent_backend).where(*filters)
+    ).all()
     ranked = sorted(rows, key=lambda row: (int(row.pinned or 0), row.sorted_at or "", row.id), reverse=True)[:size]
+    topic_ids = [row.id for row in ranked if row.visibility == "topic"]
+    partners: dict[str, str | None] = {}
+    if topic_ids:
+        metas = {
+            sid: sessions._load_metadata(raw)
+            for sid, raw in conn.execute(select(c.id, c.metadata_json).where(c.id.in_(topic_ids))).all()
+        }
+        handles = sessions.partner_handles(
+            conn,
+            {aid for meta in metas.values() if isinstance((aid := meta.get("partner_agent_id")), str) and aid},
+        )
+        for sid, meta in metas.items():
+            aid = meta.get("partner_agent_id")
+            live = handles.get(aid) if isinstance(aid, str) and aid else None
+            fallback = meta.get("partner")
+            partners[sid] = live or (fallback if isinstance(fallback, str) and fallback else None)
     return {
         "rows": [
-            {"id": row.id, "title": row.title, "pinned": bool(row.pinned), "sorted_at": row.sorted_at}
+            {
+                "id": row.id,
+                "title": row.title,
+                "pinned": bool(row.pinned),
+                "sorted_at": row.sorted_at,
+                "partner": partners.get(row.id) if row.visibility == "topic" else None,
+                "agent_backend": None if row.visibility == "topic" else row.agent_backend,
+            }
             for row in ranked
         ]
     }

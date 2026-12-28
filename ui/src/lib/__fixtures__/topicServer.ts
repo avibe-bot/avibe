@@ -144,7 +144,14 @@ export function topicServer({ projects }: { projects: string[] }) {
           .filter((chat) => !needle || chat.title.toLowerCase().includes(needle))
           .sort((a, b) => (sortKey(a) < sortKey(b) ? 1 : -1))
           .slice(0, limit)
-          .map((chat) => ({ id: chat.id, title: chat.title || null, pinned: chat.pinned, sorted_at: chat.at }));
+          .map((chat) => ({
+            id: chat.id,
+            title: chat.title || null,
+            pinned: chat.pinned,
+            sorted_at: chat.at,
+            partner: null,
+            agent_backend: 'vibey',
+          }));
         return { rows };
       })),
     readTopicRow: vi.fn((id: string) => ask('row', id, () => (chats.has(id) ? rowOf(chats.get(id)!) : null))),
