@@ -563,7 +563,7 @@ def test_the_partner_is_told_of_it_in_one_sentence():
     from core.speaking_texts import speaking_section
 
     section = speaking_section("product", topics=True)
-    assert "`vibe send --react 👍 product/50433` puts an emoji on a message where a word would say no more; it notifies nobody." in section
+    assert "`vibe send --react 👍 product/50433` puts an emoji on a message where a word would say no more; it notifies nobody. What came out differently than asked needs words." in section
     assert "--react" not in speaking_section("product")
 
 
