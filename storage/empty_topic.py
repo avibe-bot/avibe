@@ -5,10 +5,12 @@ from collections.abc import Collection
 from datetime import datetime, timezone
 import json
 import secrets
+from threading import Lock
 from typing import Any
+from weakref import WeakKeyDictionary, WeakSet
 
 from sqlalchemy import case, delete, func, or_, select, update
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, Engine
 
 from storage.agent_session_rows import normalize_workdir, reserve_write_lock
 from storage.delivery_states import DELIVERY_STATE_MATRIX
@@ -35,6 +37,54 @@ OPENED_EMPTY_TOKEN_KEY = "opened_empty_token"
 _CANDIDATES_KEY_PREFIX = "empty_topic.candidates:"
 _MAX_CANDIDATES = 50
 _UNSET: Any = object()
+_private_ids: WeakKeyDictionary[Engine, set[str]] = WeakKeyDictionary()
+_primed_engines: WeakSet[Engine] = WeakSet()
+_private_lock = Lock()
+
+
+def subscribe(engine: Engine) -> None:
+    """Prime the in-process private-empty session set once per engine (worker thread only)."""
+    with _private_lock:
+        if engine in _primed_engines:
+            return
+    with engine.connect() as conn:
+        rows = conn.exec_driver_sql(
+            "SELECT id FROM agent_sessions "
+            "WHERE json_valid(metadata_json) AND json_extract(metadata_json, '$.opened_empty_by') IS NOT NULL"
+        ).scalars().all()
+    primed = {str(sid) for sid in rows if sid}
+    with _private_lock:
+        _private_ids.setdefault(engine, set()).update(primed)
+        _primed_engines.add(engine)
+
+
+def note_private(conn: Connection, session_id: str) -> None:
+    """Record a private empty session id in-process so local-owner SSE passthrough stays I/O-free."""
+    if not session_id:
+        return
+    with _private_lock:
+        _private_ids.setdefault(conn.engine, set()).add(session_id)
+
+
+def note_public(conn: Connection, session_id: str) -> None:
+    """Drop a promoted or deleted session id from the in-process private-empty set."""
+    if not session_id:
+        return
+    with _private_lock:
+        known = _private_ids.get(conn.engine)
+        if known is not None:
+            known.discard(session_id)
+
+
+def may_be_private(engine: Engine | None, session_id: Any) -> bool:
+    """Zero-I/O check for local-owner SSE passthrough; fails closed until ``subscribe(engine)`` runs."""
+    if engine is None or not isinstance(session_id, str) or not session_id:
+        return True
+    with _private_lock:
+        if engine not in _primed_engines:
+            return True
+        known = _private_ids.get(engine)
+        return bool(known and session_id in known)
 _NON_TERMINAL_DELIVERY_STATES = tuple(
     state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.ordering != "terminal"
 )
@@ -280,6 +330,7 @@ def record_opened_empty(
     items = [item for item in _read_candidates(conn, owner) if item.get("id") != sid]
     items.insert(0, entry)
     _write_candidates(conn, owner, items, now)
+    note_private(conn, sid)
 
 
 def find_reusable(
@@ -427,6 +478,7 @@ def mark_non_empty(conn: Connection, session_id: str) -> bool:
         .values(metadata_json=json.dumps(meta, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
     )
     forget_candidate(conn, owner, session_id)
+    note_public(conn, session_id)
     return True
 
 
@@ -461,4 +513,5 @@ def discard_if_empty(
         conn.execute(delete(table).where(table.c.session_id == session_id))
     conn.execute(delete(agent_sessions).where(c.id == session_id))
     forget_candidate(conn, owner, session_id)
+    note_public(conn, session_id)
     return True, row.scope_id, owner

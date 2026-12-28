@@ -753,3 +753,81 @@ def test_extra_round_session_activity_row_privacy_and_who_cache_emptied(manageme
     }
     assert visible_peer_sid in listed_ids
     assert priv2_sid not in listed_ids
+
+
+def test_local_owner_sse_passthrough_blocks_remote_manager_private_chat(management_http, monkeypatch, tmp_path):
+    """Deputy #6117 interaction check (sesdsyh9bmz5f/17927):
+    When Topics are OFF so #6117's local-owner passthrough is active, a local owner listening on
+    /api/events must NOT receive session.activity frames for a private empty chat opened by a remote
+    manager (with or without only_user_key), and regains passthrough + delivery once promoted."""
+    import asyncio
+    import vibe.ui_server as ui_server
+    from vibe.authorization import instance_owner_context
+    from vibe.sse_broker import SSE_BROKER_CLOSED_EVENT, broker
+
+    pid = _enable_topics_and_project(tmp_path)
+    # Turn Topics OFF explicitly via apply() so both SQLite and _event_flags are False
+    # and #6117's local-owner session.activity passthrough is active.
+    engine = get_cached_sqlite_engine()
+    topic_list_setting.apply(engine, {"enabled": False})
+    assert topic_list_setting.events_enabled(engine) is False
+
+    member = management_http("member")
+    priv_res = member("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True})
+    assert priv_res.status_code == 201
+    priv_sid = priv_res.get_json()["id"]
+
+    empty_topic.subscribe(engine)
+    untagged_act = json.dumps({
+        "type": "session.activity",
+        "data": {"session_id": priv_sid, "scope_id": f"avibe::project::{pid}", "project_id": pid, "event": "updated"},
+    })
+    tagged_created = json.dumps({
+        "type": "session.activity",
+        "data": {
+            "session_id": priv_sid,
+            "scope_id": f"avibe::project::{pid}",
+            "project_id": pid,
+            "event": "created",
+            "only_user_key": "remote:member",
+        },
+    })
+    for ctx in (None, instance_owner_context()):
+        assert ui_server._local_owner_event_passes_through(ctx, "session.activity", tagged_created, engine) is False
+        assert ui_server._local_owner_event_passes_through(ctx, "session.activity", untagged_act, engine) is False
+
+    async def collect_local_owner_frames(ctx, events: list[tuple[str, str]]) -> list[str]:
+        q: asyncio.Queue = asyncio.Queue()
+        for item in events:
+            q.put_nowait(item)
+        q.put_nowait((SSE_BROKER_CLOSED_EVENT, ""))
+        with monkeypatch.context() as mp:
+            mp.setattr(broker, "subscribe", lambda **_kw: ("sub-local-test", q))
+            mp.setattr(broker, "unsubscribe", lambda _sid: None)
+            with ui_server.app.test_request_context("/api/events"):
+                ui_server.g.authorization_context = ctx
+                response = await ui_server.workbench_events()
+                frames = [frame async for frame in response.body_iterator]
+        return frames[3:]  # skip handshake + bridge status
+
+    # Local owner listening on /api/events receives ZERO frames for the remote manager's private chat.
+    for ctx in (None, instance_owner_context()):
+        frames = asyncio.run(collect_local_owner_frames(ctx, [
+            ("session.activity", tagged_created),
+            ("session.activity", untagged_act),
+        ]))
+        assert frames == []
+
+    # After the remote manager sends the first real message, passthrough & delivery resume for the local owner.
+    with engine.begin() as conn:
+        message_deliveries.enqueue_queued(
+            conn,
+            scope_id=f"avibe::project::{pid}",
+            session_id=priv_sid,
+            text="first message promotes chat",
+        )
+    assert ui_server._local_owner_event_passes_through(instance_owner_context(), "session.activity", untagged_act, engine) is True
+    promoted_frames = asyncio.run(collect_local_owner_frames(instance_owner_context(), [
+        ("session.activity", untagged_act),
+    ]))
+    assert len(promoted_frames) == 1 and priv_sid in promoted_frames[0]
