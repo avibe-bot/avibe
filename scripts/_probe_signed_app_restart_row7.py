@@ -1539,22 +1539,11 @@ def run_signed_release(
             drain_t0 = time.monotonic()
             os.kill(sup_pid_drain, signal.SIGSTOP)
             sup_paused = True
-            os.kill(old_pid, signal.SIGCONT)
-            old_paused = False
 
-            wait_until(
-                lambda: not psutil.pid_exists(old_pid) or psutil.Process(old_pid).status() == psutil.STATUS_ZOMBIE,
-                timeout=20.0,
-                interval=0.1,
-                label="old_service_exit_during_long_drain",
-            )
-            wait_until(
-                lambda: inspect_service_lock(avibe_home)["locked"] is False,
-                timeout=15.0,
-                interval=0.1,
-                label="service_lock_free_during_long_drain",
-            )
-
+            # Keep old_pid alive & holding service.lock throughout the >60s drain
+            # (faithful to a real >60s drain: avibe-desktop's ReadinessLoss monitor
+            # must NOT see an unlocked service.lock and spawn a competing service
+            # mid-drain, while the parked prewarmed child self-exits at ~45s).
             while time.monotonic() - drain_t0 < drain_seconds:
                 if drain_parked_pid is not None and parked_self_exit_s is None:
                     try:
@@ -1567,6 +1556,19 @@ def run_signed_release(
             drain_elapsed_s = round(time.monotonic() - drain_t0, 3)
             if expect_prewarm and parked_self_exit_s is None:
                 raise Row7Error(f"parked_child_did_not_self_exit:{drain_parked_pid}:{drain_elapsed_s}s")
+
+            # Drain finishes: release old_pid so it drains cleanly on its queued SIGTERM
+            # and unlocks service.lock (~0.7s), then immediately resume the supervisor.
+            os.kill(old_pid, signal.SIGCONT)
+            old_paused = False
+            wait_until(
+                lambda: not psutil.pid_exists(old_pid) or psutil.Process(old_pid).status() == psutil.STATUS_ZOMBIE,
+                timeout=20.0,
+                interval=0.05,
+                label="old_service_exit_after_long_drain",
+            )
+            os.kill(sup_pid_drain, signal.SIGCONT)
+            sup_paused = False
         finally:
             if old_paused:
                 try:
