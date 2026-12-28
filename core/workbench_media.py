@@ -571,7 +571,7 @@ def _attachment_rows(conn, owners, attachments):
         if not token:
             continue
         row = media_service.get_by_token(conn, token)
-        if not row or row.get("session_id") not in owners or row.get("revoked_at"):
+        if not row or row.get("session_id") not in owners or media_service.is_closed(row):
             continue
         yield row
 

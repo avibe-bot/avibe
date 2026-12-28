@@ -13,9 +13,9 @@ import logging
 import mimetypes
 import secrets
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, literal_column, or_, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
@@ -23,7 +23,7 @@ from config.json_time import utc_now_iso_z
 import core.media_types  # noqa: F401 — registers audio/video types before guess_type
 from core.live_database_files import require_non_database_file
 from core.mobile_storage_boundary import is_mobile_private_path
-from storage.models import media_object_references, media_objects
+from storage.models import media_object_references, media_objects, messages
 
 logger = logging.getLogger(__name__)
 
@@ -161,6 +161,9 @@ def register(
             )
         ).scalar()
         if existing:
+            if source != AGENT_CONTEXT_SOURCE:  # Shown again: a link that ``close_links`` closed is open again.
+                conn.execute(media_objects.update().where(
+                    media_objects.c.token == existing, media_objects.c.expires_at.is_not(None)).values(expires_at=None))
             _record_session_reference(
                 conn,
                 token=str(existing),
@@ -229,6 +232,39 @@ def get_by_token(conn: Connection, token: str) -> Optional[dict[str, Any]]:
     if result["source"] == "agent_reply":
         result["file_name"] = Path(result["local_path"]).name
     return result
+
+
+def is_closed(row: Mapping[str, Any]) -> bool:
+    """No reader gets this file by its link any more. The Agent's own memory asks ``revoked_at`` alone."""
+    return bool(row.get("revoked_at") or row.get("expires_at"))
+
+
+#: Rows of a chat that are looked at for another message with the same file.
+_LOOKED_AT = 1000
+
+
+def close_links(conn: Connection, session_id: str, tokens: Iterable[str]) -> None:
+    """Close what a message showed that was taken back (Product, 2026-12-28). The file on the disk stays.
+
+    One file has one link in a chat, so it stays open where another message shows it too, and where more rows than are
+    looked at stand since it was made: then it was made for an earlier one. A link of another chat is never touched.
+    """
+    from storage.messages_service import TRANSCRIPT_TYPES
+
+    m = messages.c
+    for token in tokens:
+        row = get_by_token(conn, token)
+        if not row or is_closed(row) or referenced_session_ids(conn, token) != [session_id]:
+            continue
+        # The unary plus keeps to the index by type: a long Turn has thousands of other rows.
+        shows = or_(func.instr(m.content_text, token) > 0, func.instr(m.content_json, token) > 0).label("shows")
+        since = select(shows).where(
+            m.session_id == session_id, literal_column("+messages.platform") == "avibe", m.type.in_(TRANSCRIPT_TYPES),
+            m.created_at >= row["created_at"][:19]).limit(_LOOKED_AT + 1).subquery()
+        seen, shown = conn.execute(select(func.count(), func.max(since.c.shows)).select_from(since)).one()
+        if seen <= _LOOKED_AT and not shown:
+            conn.execute(media_objects.update().where(media_objects.c.token == token).values(
+                expires_at=utc_now_iso_z(timespec="seconds")))
 
 
 def referenced_session_ids(conn: Connection, token: str) -> list[str]:
