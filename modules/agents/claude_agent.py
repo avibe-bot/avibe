@@ -34,7 +34,11 @@ from core.message_output import (
     terminal_output_for,
     terminal_turn_output,
 )
-from core.native_dispatch_phase import mark_backend_dispatch_attempted, mark_prewrite_recovery_required
+from core.native_dispatch_phase import (
+    mark_backend_dispatch_attempted,
+    mark_prewrite_input_retired,
+    mark_prewrite_recovery_required,
+)
 from core.processing_indicator import STOPPED_REACTION_EMOJI
 from core.reply_enhancer import process_reply
 from core.resource_governance import pids_failure_labels
@@ -580,12 +584,9 @@ class ClaudeAgent(BaseAgent):
         if isinstance(error, ClaudeInputNotSentError):
             return f"❌ {self._translate_error(error.message_key)}"
         if isinstance(error, ClaudeSessionNotFoundError):
-            detail = self._translate_error(
-                "error.claudeSessionNotFound",
-                sessionId=error.session_id,
-                path=error.working_path,
-            )
-            return f"❌ {detail}"
+            if error.history_gone:
+                return f"❌ {self._translate_error('vibeyAgent.error.historyUnreadable', backend='Claude Code')}"
+            return "\n".join(filter(None, (f"❌ {self._translate_error('error.claudeSessionNotFound')}", error.words)))
         if is_claude_sdk_buffer_error(error):
             return f"❌ {self._translate_error('error.sessionConnectionLost')}"
         if client is None:
@@ -855,7 +856,8 @@ class ClaudeAgent(BaseAgent):
             hub_refusal = launch_refusal_copy(self.controller, e) is not None
             stop_owned = bool(getattr(request, "_claude_stop_owned", False))
             if missing_session:
-                mark_prewrite_recovery_required(context, "native_session_not_found")
+                # Claude Code answers the same every time. Held, the input would block every later one.
+                mark_prewrite_input_retired(context, "native_session_not_found", unsent=True)
             elif input_not_sent:
                 mark_prewrite_recovery_required(context, e.reason)
             diagnostic = self._claude_error_diagnostic(
@@ -898,12 +900,13 @@ class ClaudeAgent(BaseAgent):
                 # A typed local resume failure or Hub refusal takes precedence
                 # over incidental auth words in a path, model id, or diagnostic.
                 handled = False
-                if isinstance(e, FolderTimeout):
+                if missing_session or isinstance(e, FolderTimeout):
                     await emit_backend_failure(
                         self.controller, context, self.name, str(e), request=request, cause=e,
+                        display_text=error_notify if missing_session else None,
                     )
                     return
-                if not missing_session and not input_not_sent and not hub_refusal:
+                if not input_not_sent and not hub_refusal:
                     handled = await self._offer_auth_recovery(
                         context,
                         error_notify,

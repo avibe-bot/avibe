@@ -43,7 +43,7 @@ _QUOTED_TEXT_RE = re.compile(
 
 
 def codex_words(error: Exception | str) -> str:
-    """What Codex says is wrong, without what it quotes: a line of its configuration may hold a key."""
+    """What a program says is wrong, without what it quotes: a line of its configuration may hold a key."""
     from core.handlers.model_hub.events import bounded_diagnostic_detail
 
     lines = str(getattr(error, "message", error)).splitlines()

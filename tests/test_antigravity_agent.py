@@ -598,7 +598,7 @@ async def test_cross_process_resume_and_explicit_missing_resume_failure(tmp_path
         await h2.agent.handle_message(
             make_request(message="hello", workdir=workdir, base_session_id="slack_999.9", platform_specific={"agent_session_target": {"id": "ses_missing", "agent_backend": "antigravity", "native_session_id": "sess-does-not-exist"}})
         )
-        assert "Could not resume Antigravity session" in h2.controller.events("notify")[0][1] and h2.controller.events("result")[0][2].get("is_error") is True
+        assert h2.controller.events("notify")[0][1] == "❌ Antigravity error: Session not found: …" and h2.controller.events("result")[0][2].get("is_error") is True
         assert list(json.loads(h2.state_file.read_text(encoding="utf-8"))["sessions"].keys()) == ["sess-1"]
 
 
