@@ -79,6 +79,10 @@ capabilities:
       - tests/test_model_hub_admission.py
       - tests/test_model_hub_vibey_consumer.py
       - tests/test_model_hub_needs_person_launch.py
+      - tests/test_codex_provider_change.py
+      - tests/test_codex_chat_stays_on_hub.py
+      - tests/test_model_hub_compacted_past.py
+      - tests/e2e/test_model_hub_foreign_history.py
       - tests/test_model_hub_sign_in_cooling.py
       - tests/test_model_hub_final_refusal.py
       - tests/test_model_hub_hosted_pinning.py

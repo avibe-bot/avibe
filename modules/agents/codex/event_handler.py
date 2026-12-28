@@ -230,7 +230,7 @@ class CodexEventHandler:
             # An earlier error notification has already classified this Turn.
             if turn_state.terminal_error is None:
                 await self._record_model_hub_native_failure(
-                    tracked_request.context, error_msg or "Unknown error", error_obj,
+                    tracked_request.context, error_msg or "Unknown error", error_obj, params.get("threadId"),
                 )
 
             if should_emit_terminal_error and not already_notified:
@@ -697,9 +697,16 @@ class CodexEventHandler:
             if isinstance(item, dict) and item.get("type") == "imageGeneration":
                 self._persist_generated_image(params, item)
 
-    async def _record_model_hub_native_failure(self, context: Any, diagnostic: str, error: Any) -> None:
-        from modules.agents.native_failure import bind_native_failure, codex_failure_reason
+    async def _record_model_hub_native_failure(
+        self, context: Any, diagnostic: str, error: Any, thread_id: str | None = None,
+    ) -> None:
+        from modules.agents.model_hub import launch_for_context
+        from modules.agents.native_failure import bind_native_failure, codex_failure_reason, codex_history_refused
 
+        launch = launch_for_context(context)
+        if thread_id and launch is not None and launch.channel == "native_cli" and codex_history_refused(error):
+            # The own sign-in cannot read what was said through the Hub, and never will in this chat.
+            self._agent._hub_only_threads.add(thread_id)
         kind = bind_native_failure(context, "codex", codex_failure_reason(error))
         recorder = getattr(self._agent, "_record_model_hub_native_failure", None)
         if recorder is not None:
@@ -722,7 +729,7 @@ class CodexEventHandler:
                 return
             request = turn_state.request
             if turn_state.terminal_error is None:
-                await self._record_model_hub_native_failure(request.context, message, error)
+                await self._record_model_hub_native_failure(request.context, message, error, params.get("threadId"))
 
             # A terminal error ends the turn, so the wait ends with it. A
             # ``willRetry`` error returned above: the turn is still running.

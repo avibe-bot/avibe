@@ -3880,16 +3880,6 @@
         "loadFailed": "Could not load restore points setting. Try again.",
         "saveFailed": "Couldn't save restore points setting. Try again."
       },
-      "topicList": {
-        "title": "Topics",
-        "summary": "Experimental: sessions and projects in one list. Until you reply, a Bot can rewrite its last message instead of sending another.",
-        "use": "Use Topics",
-        "description": "Turning it off brings back the previous interface. Everything is kept.",
-        "badgeOn": "On",
-        "badgeOff": "Off",
-        "loadFailed": "Couldn't load the Topics setting.",
-        "saveFailed": "Couldn't save the Topics setting. Try again."
-      },
       "contextRewrite": {
         "title": "Context rewrite",
         "description": "Experimental: inspect and rewrite a Vibey session's conversation context (delete, edit, or insert messages); system prompts stay read-only.",
@@ -7328,6 +7318,13 @@
       "attempting": "Trying again…"
     },
     "topicOpened": "Opened a new topic: <topic>{{topic}}</topic>",
+    "topicOpenedBy": "{{actor}} opened <topic>{{topic}}</topic>",
+    "topicOpenedByPrivate": "{{actor}} opened a topic",
+    "topicEnded": "Ended <topic>{{topic}}</topic>",
+    "topicEndedBy": "{{actor}} ended <topic>{{topic}}</topic>",
+    "topicEndedByPrivate": "{{actor}} ended a topic",
+    "topicActorYou": "You",
+    "topicActorOwner": "Owner",
     "notifyLabel": "Notify",
     "brokeOffLabel": "Interrupted",
     "retryRequested": "Retried",
@@ -11267,5 +11264,47 @@
         "fetchUntil_other": "Can be fetched for {{count}} more days."
       }
     }
+  },
+  "todo": {
+    "tab": "To-do",
+    "empty": "All done.",
+    "unreadWaiting": "All caught up. These are still waiting.",
+    "urgent": "Urgent",
+    "later": "No rush",
+    "plain": "Normal",
+    "cross": "Cross off",
+    "crossedToday": "Crossed off today",
+    "putBack": "Put back",
+    "byYou": "Crossed off by you",
+    "byOwner": "Crossed off by the owner",
+    "byOther": "Crossed off by somebody else",
+    "byPartner": "Crossed off by {{name}}",
+    "byEnding": "Topic ended",
+    "crossedWithReason": "{{who}}: {{why}}",
+    "answered": "You answered",
+    "answeredByOwner": "The owner answered",
+    "answeredByOther": "Somebody else answered",
+    "answeredByPerson": "{{name}} answered",
+    "add": "To-do",
+    "keep": "Save",
+    "unkeep": "Unsave",
+    "keptHeading": "Saved",
+    "unsaved": "Removed from Saved",
+    "hurryTitle": "How urgent",
+    "more": "More",
+    "loadError": "Couldn't load to-dos.",
+    "keepLoadError": "Couldn't load saved items.",
+    "saveFailed": "Couldn't update the to-do.",
+    "answerFailed": "Couldn't save your answer.",
+    "keepSaveFailed": "Couldn't update Saved.",
+    "topicEnded": "This topic has ended.",
+    "endTopic": "End this topic?",
+    "endOne": "End “{{topic}}”?",
+    "end": "End it",
+    "stay": "Not yet",
+    "ended": "Ended",
+    "stays": "Kept open",
+    "endings_one": "{{count}} topic ready to end",
+    "endings_other": "{{count}} topics ready to end"
   }
 }

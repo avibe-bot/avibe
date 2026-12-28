@@ -2878,7 +2878,7 @@ def test_ios_gate_trigger_excludes_are_strict_and_digest_bound(monkeypatch: pyte
 def test_ios_gate_trigger_paths_ast_pbxproj_and_ui_out_of_tree_drift_guard() -> None:
     """Fail CI if any external dependency of ios-gate scripts, Xcode project, or mobile UI escapes IOS_GATE_TRIGGER_PATHS."""
     patterns = ios_proof.IOS_GATE_TRIGGER_PATHS
-    assert len(patterns) == 21
+    assert len(patterns) == 22
     assert list(patterns) == sorted(set(patterns)), "IOS_GATE_TRIGGER_PATHS must be strictly sorted and deduplicated"
     assert len(ios_proof.trigger_list_sha256()) == 64
 

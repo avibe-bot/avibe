@@ -21,6 +21,7 @@ import { TopicsHome } from './TopicsHome';
 // 「加载更多」, eight more in place, and no other page.
 
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+vi.mock('@/context/WorkbenchInboxContext', () => ({ useWorkbenchInbox: () => ({ unreadBySession: {} }) }));
 vi.mock('./NewTopicPicker', () => ({ NewTopicPicker: () => null }));
 vi.mock('./TopicPlusMenu', () => ({ TopicPlusMenu: () => null }));
 vi.mock('../useChatPrefetch', () => ({ useChatPrefetch: () => {} }));

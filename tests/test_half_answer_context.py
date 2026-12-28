@@ -72,36 +72,29 @@ async def test_the_model_gets_exactly_what_was_shown(
     assert harness.provider.requests[-1].messages[:len(before)] == before
 
 
-@pytest.mark.parametrize("marked", [True, False])
 @pytest.mark.parametrize("half", ["Half.", LONG], ids=["short", "long"])
 async def test_a_half_nobody_was_shown_is_not_given_as_read(
-    engine, session, speech_partner, tmp_path, published, continuation_policy, marked, half,  # noqa: F811
+    engine, session, speech_partner, tmp_path, published, continuation_policy, half,  # noqa: F811
 ):
     """A partner that speaks by sending shows no other text: no bubble, and nothing the next Turn takes for read."""
-    from storage.models import state_meta
-
     continuation_policy(initial_delay_s=0)
-    if not marked:
-        with engine.begin() as conn:
-            conn.execute(state_meta.delete().where(state_meta.c.key == "experimental.topic-list"))
     harness = _Harness(engine, tmp_path, "avibe", [_cut(half, again=False), [Done(assistant("More."))]],
                        session_id="ses_main")
     first = harness.request("write", message_kind="original")
     await harness.agent.handle_message(first)
-    assert [row["content_text"] for row in harness.rows("interim")] == ([] if marked else [half])
+    assert [row["content_text"] for row in harness.rows("interim")] == []
     assert half in [row["content_text"] for row in harness.rows("assistant")]
-    if marked:
-        assert _shown(harness) == (["notify"], [half])
+    assert _shown(harness) == (["notify"], [half])
     tid = _turn(first.context)
     with engine.begin() as conn:
         conn.execute(session_turns.update().where(session_turns.c.id == tid).values(
             start_receipt_outcome="accepted", state="active", terminal_outcome=None, terminal_at=None))
         turn = _end(conn, tid)
         assert turn["terminal_outcome"] == "failed"
-        assert (conn.scalar(select(messages.c.id).where(messages.c.id == f"half:{tid}")) is None) is marked
+        assert conn.scalar(select(messages.c.id).where(messages.c.id == f"half:{tid}")) is None
     await harness.agent.handle_message(harness.request("go on", message_kind="original"))
     sent = _sent(harness)
-    assert (("assistant", half) in sent) is not marked
+    assert ("assistant", half) not in sent
     # How it ended is true either way.
     assert ("user", f"[The connection to the model was lost at {_stamp(turn)}, before this Turn finished.]") in sent
 

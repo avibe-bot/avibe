@@ -31,6 +31,7 @@ import { UnreadDivider, UnreadJumpChip } from './ChatUnreadIndicator';
 import type { ActiveFindMatch } from '../../lib/chatFind';
 import { MessageActions, type EmojiTarget, type MessageDeeds } from './MessageActions';
 import { SelectionQuoteToolbar, type SelectedWords } from './SelectionQuoteToolbar';
+import type { TodoChatPlace } from './todo/TodoMarks';
 import { sessionReadOnlyReason, transcriptSelectionActions } from './sessionArchived';
 import { TranscriptSkeleton } from './ChatTranscriptSkeleton';
 import { Skeleton } from '../ui/skeleton';
@@ -235,6 +236,7 @@ interface TranscriptProps {
   onResetConversation?: () => void;
   provisionRequestsByMessage: Map<string, VaultRequest[]>;
   onVaultRequestResolved: () => void;
+  onRefreshMessages?: () => void | Promise<void>;
   // Chat-selection toolbar: quote the selection into the composer, or fork +
   // ask in a new session seeded with the quote.
   onQuoteSelection: (words: SelectedWords, message?: WorkbenchMessage) => void;
@@ -363,6 +365,7 @@ export const Transcript = memo(function Transcript({
   onResetConversation,
   provisionRequestsByMessage,
   onVaultRequestResolved,
+  onRefreshMessages,
   onQuoteSelection,
   onQuoteMessage,
   onReact,
@@ -401,6 +404,16 @@ export const Transcript = memo(function Transcript({
   const { botForSession, botForHandle, displayName: botDisplayName } = useBots();
   // Who answers here: the Bot whose main chat this is, or whose topic.
   const conversationBot = session.visibility === 'topic' ? botForHandle(session.partner) : botForSession(session.id);
+  const todoPlace = useMemo<TodoChatPlace>(() => ({
+    sessionId: session.id,
+    partner: session.visibility === 'topic' ? (session.partner ?? null) : (conversationBot?.handle ?? null),
+    topic: session.visibility === 'topic' ? (session.title ?? null) : null,
+    title: session.title ?? null,
+    agentBackend: agentBackend ?? session.agent_backend ?? null,
+    // Ended restorable partner topics keep the composer writable so sending restores them,
+    // but to-do mutations are rejected with 409 topic_ended while archived.
+    readOnly: Boolean(readOnly || sessionReadOnlyReason(session) !== null),
+  }), [agentBackend, conversationBot?.handle, readOnly, session]);
   const navigate = useNavigate();
   const launchApp = useAppLaunch('chat-attachment');
   const fileViewer = useFileViewer();
@@ -1049,8 +1062,10 @@ export const Transcript = memo(function Transcript({
           }
           vaultRequests={provisionRequestsByMessage.get(message.id)}
           onVaultRequestResolved={onVaultRequestResolved}
+          onRefreshMessages={onRefreshMessages}
           onOpenLocalFile={openLocalFile}
           readOnly={readOnly}
+          endTopicReadOnly={Boolean(readOnly || sessionReadOnlyReason(session) !== null)}
           highlighted={message.id === highlightedId}
           findQuery={
             find?.query?.trim() && find.matchedMessageIds.has(message.id) ? find.query : undefined
@@ -2174,28 +2189,33 @@ export const Transcript = memo(function Transcript({
     <div className="relative flex min-h-0 flex-1 flex-col">
       {findOverlay}
       <BeforeCommit onBefore={motion.capture} token={contentCommitToken} />
-      {!readOnly && (
-        <SelectionQuoteToolbar
-          containerRef={scrollRef}
-          // Both write actions are omitted rather than offered just to fail —
-          // see transcriptSelectionActions. Copy (and Select all, inside a bubble) stay.
-          onReact={react ? (from, emoji, picked) => {
-            const message = messageById.get(from);
-            if (!canBeQuoted(message)) return;
-            // On these words of a partner's message. His own keep it as a whole.
-            const words = message.author === 'agent' ? picked : null;
-            if (emoji) react(message, emoji, words);
-            else setPickEmojiFor({ id: from, words });
-          } : undefined}
-          onQuote={selectionActions.quote ? (words, from) => onQuoteSelection(words, from ? messageById.get(from) : undefined) : undefined}
-          // Forking needs a bound native session (mirrors the sidebar's fork gate).
-          onAskInNew={selectionActions.askInNew ? onAskInNewSession : undefined}
-          newTopic={Boolean(conversationBot)}
-        />
-      )}
-      {react && onQuoteMessage && (
-        <MessageActions scrollRef={scrollRef} messageById={messageById} pickFor={pickEmojiFor} onPickFor={setPickEmojiFor} onQuote={onQuoteMessage} onReact={react} />
-      )}
+      <SelectionQuoteToolbar
+        containerRef={scrollRef}
+        // Write actions are omitted when read-only; Copy, Select all, and 收藏 remain for every reader.
+        onReact={!readOnly && react ? (from, emoji, picked) => {
+          const message = messageById.get(from);
+          if (!canBeQuoted(message)) return;
+          // On these words of a partner's message. His own keep it as a whole.
+          const words = message.author === 'agent' ? picked : null;
+          if (emoji) react(message, emoji, words);
+          else setPickEmojiFor({ id: from, words });
+        } : undefined}
+        onQuote={!readOnly && selectionActions.quote ? (words, from) => onQuoteSelection(words, from ? messageById.get(from) : undefined) : undefined}
+        // Forking needs a bound native session (mirrors the sidebar's fork gate).
+        onAskInNew={!readOnly && selectionActions.askInNew ? onAskInNewSession : undefined}
+        newTopic={Boolean(conversationBot)}
+        todoPlace={todoPlace}
+        messageById={messageById}
+      />
+      <MessageActions
+        scrollRef={scrollRef}
+        messageById={messageById}
+        pickFor={pickEmojiFor}
+        onPickFor={setPickEmojiFor}
+        onQuote={!readOnly ? onQuoteMessage : undefined}
+        onReact={react}
+        todoPlace={todoPlace}
+      />
       <div
         ref={setScrollNode}
         data-testid="chat-transcript"

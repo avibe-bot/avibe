@@ -205,7 +205,8 @@ class Scenario:
         late = await self.snapshot('B')
         assert LATE.encode() in late[1] and LATE in str(late[0])
         beta = added_rows(early[0], late[0])
-        assert len(beta) == 2 and {(kind, text) for _, kind, text in beta} == {('user', LATE), ('result', 'beta answer')}
+        assert len(beta) == 1 and {(kind, text) for _, kind, text in beta} == {('user', LATE)}
+        assert b'beta answer' in late[1]
         estimate = self.point('/preview-return', point_id=pid)
         assert not estimate['present_is_point'] and estimate['messages_removed'] == len(late[0]) - len(early[0])
         receipt = self.point('/return', point_id=pid, save_present=True)
@@ -275,7 +276,9 @@ class Scenario:
                 # Only a sequenced input entered context. Legacy display-only
                 # inserts lack a return epoch and are recorded separately.
                 ids = [r[0] for r in conn.exec_driver_sql(
-                    'SELECT id FROM messages WHERE session_id=? AND context_seq>?', (SID, witness['seq']))]
+                    "SELECT id FROM messages WHERE session_id=? AND context_seq>? AND type != 'assistant'",
+                    (SID, witness['seq']),
+                )]
                 accepted = any(row[0] in ids and OLD in str(row[2]) for row in after)
                 report('rollback suffix', ids=ids, accepted=accepted)
                 (self.home / 'suffix.json').write_text(json.dumps(dict(ids=ids, accepted=accepted)))

@@ -7,6 +7,10 @@ capability:
     - tests/test_model_hub_balance.py
     - tests/test_model_hub_vibey_consumer.py
     - tests/test_model_hub_needs_person_launch.py
+    - tests/test_codex_provider_change.py
+    - tests/test_codex_chat_stays_on_hub.py
+    - tests/test_model_hub_compacted_past.py
+    - tests/e2e/test_model_hub_foreign_history.py
     - tests/test_model_hub_sign_in_cooling.py
     - tests/test_model_hub_final_refusal.py
     - tests/test_model_hub_hosted_pinning.py
@@ -1319,6 +1323,30 @@ scenarios:
     test: tests/e2e/test_model_hub_catalog_consumer.py::test_claude_hub_launch_applies_user_settings_but_not_their_connection
     related_tests:
       - tests/test_claude_cli_path.py::test_session_handler_pins_hub_connection_in_launch_settings
+  - id: MH-CODEX-MOVE-001
+    name: A Codex chat goes on in a copy of its thread when its provider changes, and a refused copy holds nothing
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_codex_provider_change.py::test_the_chat_goes_on_in_a_copy_and_makes_another_only_for_another_change
+    related_tests:
+      - tests/test_codex_provider_change.py::test_a_refused_copy_is_said_once_and_the_message_goes_back_as_not_sent
+      - tests/test_codex_provider_change.py::test_a_cut_before_the_binding_keeps_the_chat_on_its_old_thread
+  - id: MH-CODEX-MOVE-002
+    name: A history condensed by one account goes only where it may be readable, and its place names the gap
+    status: covered
+    kind: routing
+    layer: contract
+    test: tests/test_model_hub_compacted_past.py::test_a_provider_that_cannot_read_it_gets_the_line_in_its_place
+    related_tests:
+      - tests/test_model_hub_compacted_past.py::test_another_accounts_block_is_refused_once_and_never_sent_again
+      - tests/test_model_hub_compacted_past.py::test_a_fall_over_inside_the_hub_from_the_account_that_wrote_it_names_the_gap
+  - id: MH-CODEX-MOVE-004
+    name: A ChatGPT subscription in the Hub is asked with the condensed history, and its refusal heals the chat
+    status: covered
+    kind: recovery
+    layer: e2e
+    test: tests/e2e/test_model_hub_foreign_history.py::test_a_subscription_in_the_hub_is_asked_and_its_refusal_heals_the_chat
   - id: MH-OWN-SIGN-IN-COOLING-001
     name: A message sent while a program's own sign-in cools waits as a running Turn, and is told once if it stays away
     status: covered
@@ -1328,6 +1356,15 @@ scenarios:
     related_tests:
       - tests/test_model_hub_sign_in_cooling.py::test_after_three_rounds_it_is_told_once_and_the_chat_is_free
       - tests/test_model_hub_sign_in_cooling.py::test_his_stop_ends_the_wait_at_once
+  - id: MH-CODEX-MOVE-003
+    name: A Codex chat its own sign-in refuses to read goes on through the Hub, and no other chat does
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_codex_chat_stays_on_hub.py::test_after_one_refusal_the_chat_goes_on_through_the_hub_and_stays
+    related_tests:
+      - tests/test_codex_chat_stays_on_hub.py::test_a_person_who_chose_the_own_sign_in_is_not_overruled
+      - tests/test_codex_chat_stays_on_hub.py::test_the_hub_is_preferred_only_where_a_source_of_the_route_can_serve
   - id: MH-CODEX-LAUNCH-001
     name: Native Codex provider settings preserve the configured Hub Source and upstream model
     status: covered

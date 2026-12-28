@@ -1,7 +1,7 @@
 // Emojis on a message: on the bubble's inner corner, one of each person, a number when there are more. The partner's
 // takes the place of the eyes. A tap on a bubble brings the ones at hand above Quote and Copy. Every sentence is made up.
 import type { WorkbenchMessage } from '@/context/ApiContext';
-import { AT_HAND } from '@/lib/reactionEmojis';
+import { AT_HAND } from '@/lib/atHand';
 
 import { frames } from '../../frame';
 import { demoBots, demoProjects } from '../../shell/fixtures';

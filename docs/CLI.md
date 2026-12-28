@@ -1233,6 +1233,12 @@ vibe send --withdraw product/50415
 vibe send --edit topk7m2x9qf4c/50441 <<'MSG_END'
 The second draft is ready.
 MSG_END
+vibe send product --todo 'choose A or B' <<'MSG_END'
+A is cheaper, B can be had tomorrow. Which one?
+MSG_END
+vibe send --done product/50414 <<'MSG_END'
+You took A.
+MSG_END
 ```
 
 - `ADDRESS` names a Bot handle (`product`), a Session id (`sesr3l8q5w2n7`), or
@@ -1292,6 +1298,16 @@ MSG_END
   or a card cannot be changed. A message to a Bot or a Session cannot be changed.
   The earlier words stay readable behind the mark under the message; to remove
   them, use `--withdraw`.
+- `--todo LINE` keeps the message on the user's to-do list until it is settled; `LINE` says in one line, 200 characters
+  at most, what they have to do. It is for what they ask the Bot to note for them, and for what only they can do or decide
+  and the Bot cannot go on without; not for what a card asks them already. A message with buttons is not one by itself, and
+  news never is. `--urgent` says that something goes wrong if they do not do it today, `--no-rush` that it can lie for a
+  week. Only messages in the Bot's own chats on the page can be on the list. Sent as
+  `ADDRESS/NUMBER`, the number being an open to-do of the Bot's own, the new one takes the old one's place.
+- `--done ADDRESS/NUMBER` strikes a to-do off the list, with the reason on standard input, which the user can read. An answer
+  of the user does not strike it. To-dos the user put on a message themselves are `ADDRESS/NUMBER-1`, `-2` and so on: the Bot
+  can strike them, and `--edit ADDRESS/NUMBER-1 --todo LINE` gives one a clearer line without changing the message.
+  `vibe topic` lists what is open.
 - `--withdraw ADDRESS/NUMBER` takes a message back: in a topic the Bot's latest
   one, on the same conditions; elsewhere one the receiver has not received yet,
   whose stored text is erased. Repeated withdrawal reports it as withdrawn
@@ -1302,7 +1318,7 @@ MSG_END
 ### `vibe topic`
 
 A Bot's topics with the user: rooms with a title and their own messages. Needs
-the running service, and topics turned on. A Bot opens and changes its own topics
+the running service. A Bot opens and changes its own topics
 and reads those of the user's other Bots. A Turn that runs for somebody who may
 only read this Avibe is refused.
 
@@ -1319,7 +1335,9 @@ vibe topic title topk7m2x9qf4c 'Voice cards'
 vibe topic title topk7m2x9qf4c 'Voice cards' --if-untitled
 vibe topic move topk7m2x9qf4c --project avibe
 vibe topic move topk7m2x9qf4c --no-project
-vibe topic archive topk7m2x9qf4c
+vibe topic end topk7m2x9qf4c <<'MSG_END'
+Both drafts are merged.
+MSG_END
 vibe topic restore topk7m2x9qf4c
 ```
 
@@ -1337,7 +1355,12 @@ vibe topic restore topk7m2x9qf4c
 - `title` names one of the Bot's topics. With `--if-untitled`, it writes only
   when neither the user nor the Bot has given the topic a title; otherwise it
   reports no change and shows the preserved title.
-- `archive` ends a topic: it leaves the list and keeps its messages; `restore`
+- `end` asks the user whether a topic can end; they decide with a button in the topic or on their to-do list, and read the
+  one sentence from standard input. Only the user ends a topic. It is not asked while a to-do of that topic is not struck,
+  nor again after they wanted to go on, until they have written something new there. A second question takes the place of
+  the first. Neither button starts a Turn; the Bot reads what became of it with the user's next words. `archive`, which ended
+  a topic, now names this command and does nothing.
+- An ended topic leaves the list and keeps its messages; `restore`
   brings it back. A Bot that writes to an ended topic, or links to one in a
   message, is told who ended it and when.
 - `#<topk7m2x9qf4c>` in a message is shown as a link to that topic.
@@ -1389,13 +1412,16 @@ vibe inbox fetch li@acme.example/50414
   their letters stand in the same lists as `a stranger`, wake nobody, come after
   everybody else's in `vibe inbox read`, and are deleted after 30 days; the count
   line at the start of a Turn names only how many there are (`strangers 1`).
+- Where ordinary mail goes out, `vibe send li@acme.example --subject 'The offer' --file offer.pdf`
+  sends one, to somebody in the user's contacts only. `vibe outbox` shows what became
+  of it: that it is out, that it came back and why, never that it was read. It is never
+  sent twice; one whose fate nobody knows is shown as not certain.
 - Where ordinary mail comes in (`li@acme.example`), it stands in the same lists.
   `vibe inbox read` says first what is proven about its sender, then the name it
   gives itself, its subject and its text, and last its files with the path of
   each; nobody has checked them. A long text is shown to 16 KB, with the path of
   the whole. `junk` in `--all` is a letter nobody was told about; reading it by
-  number says why. None can be written to such an address yet, and nobody outside is told
-  when a mail went to a name nobody has here.
+  number says why. Nobody outside is told when a mail went to a name nobody has here.
 - A file too large for the letter can wait at avibe.bot, sealed for this Avibe,
   for 6 days at most (25 MB and ten files in one mail; what found no room there
   is named as left behind). With a letter that wakes you such files come by

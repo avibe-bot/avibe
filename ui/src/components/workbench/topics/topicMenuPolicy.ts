@@ -1,6 +1,7 @@
 import type { WorkbenchSession } from '@/context/ApiContext';
 import type { TopicRowData } from '@/lib/topicList/types';
 import { isSessionReadOnly } from '../sessionArchived';
+import { topicMark } from './useMarkTopic';
 
 /**
  * Whether opening a row menu for `topic` will have at least one actionable entry.
@@ -9,7 +10,7 @@ import { isSessionReadOnly } from '../sessionArchived';
  */
 export function hasTopicRowMenuActions(topic: TopicRowData | null): boolean {
   if (!topic || isSessionReadOnly(topic)) return false;
-  return Boolean(topic.capabilities.can_move || topic.capabilities.can_edit);
+  return Boolean(topic.capabilities.can_move || topic.capabilities.can_edit || topicMark(topic, 0));
 }
 
 /**
