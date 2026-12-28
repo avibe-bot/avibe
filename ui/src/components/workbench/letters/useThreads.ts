@@ -141,8 +141,9 @@ function useSeen(loaded: boolean, last: string | null, seen: (letterId: string) 
 
 type Opened = { available: boolean; thread: MailThread | null; pages: number };
 
-/** One thread, by any of its letters. Mount one per letter (`key`). */
-export function useThread(letterId: string) {
+/** One thread, by any of its letters. Mount one per letter (`key`). `card`: one letter of it stands in a chat, where nobody reads
+ *  the thread. So nothing counts as seen, and what changes there has an event. */
+export function useThread(letterId: string, { card = false }: { card?: boolean } = {}) {
   const [wanted, setWanted] = useState(1);
   const wantedRef = useRef(wanted);
   const reading = useRef(0);
@@ -175,7 +176,7 @@ export function useThread(letterId: string) {
   );
   const resource = useLettersResource<Opened, FriendsRefusal>({ read, event: 'friends' });
   const { act, refresh, refreshError, snapshot } = resource;
-  useAgain(refresh, reading, true);
+  useAgain(refresh, reading, !card);
   const thread = snapshot?.thread ?? null;
   const shown = snapshot?.pages ?? 0;
   const more = useCallback(() => {
@@ -188,7 +189,7 @@ export function useThread(letterId: string) {
     if (reading.current === 0) void refresh();
   }, [refresh]);
 
-  useSeen(thread !== null, thread?.unread ? thread.last ?? null : null, (id) => act({ dedupeKey: `seen:${id}`, mark: 'seen' }, () => seenThread(id)));
+  useSeen(thread !== null, thread?.unread && !card ? thread.last ?? null : null, (id) => act({ dedupeKey: `seen:${id}`, mark: 'seen' }, () => seenThread(id)));
 
   return {
     thread,

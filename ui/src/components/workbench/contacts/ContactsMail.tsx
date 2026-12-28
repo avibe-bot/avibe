@@ -11,6 +11,7 @@ import { useFinePointer } from '@/lib/useFinePointer';
 import type { ListedLetter } from '../letters/lettersListApi';
 import type { UseFriendsState } from '../letters/useFriends';
 import type { UseQuietMailState } from '../letters/useQuietMail';
+import { useSendDecision } from '../letters/useSendDecision';
 import { useThread, useThreads } from '../letters/useThreads';
 import { PartnerCardBodySkeleton } from './contactsPrimitives';
 import { formatFriendsRefusal, isJudgedJunk, ownPartnerAsFriend, resolvePartnerDisplayName, sanitizeStrangerName } from './friendsModel';
@@ -122,6 +123,7 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsLis
   const { t } = useTranslation();
   const finePointer = useFinePointer();
   const { thread: read, gone, loadError, loadingEarlier, earlier, look, refresh } = useThread(letterId);
+  const send = useSendDecision(refresh);
   const partner = usePartner(botForHandle, resolveBotName);
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set([letterId]));
   const [unfolded, setUnfolded] = useState(false);
@@ -200,6 +202,7 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsLis
   return (
     <>
       {failed && failed.box === thread.box ? <p role="alert" data-thread-failed="" className="mb-3 text-xs leading-relaxed text-destructive-ink">{failed.message}</p> : null}
+      {send.failed && thread.letters.some((letter) => letter.state === 'asks') ? <p role="alert" className="mb-3 text-xs leading-relaxed text-destructive-ink">{t('contacts.mail.send.failed')}</p> : null}
       <ThreadView
         thread={thread}
         now={now}
@@ -233,6 +236,9 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsLis
           });
         }}
         inContacts={(address) => friends.friends.some((item) => item.address.toLowerCase() === address.toLowerCase())}
+        onDecide={(id, answer, signed) => void send.decide(thread.letters.find((letter) => letter.id === id), answer, signed)}
+        deciding={send.deciding}
+        changedLetterId={send.changedLetterId}
         onBlock={last && thread.blockable ? () => void act(async () => {
           const done = await friends.blockFriend(last);
           if (done.ok) onCloseLetter(); // It lies in 垃圾箱 now, with all of his.

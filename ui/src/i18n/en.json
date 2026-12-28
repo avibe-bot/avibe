@@ -11024,6 +11024,7 @@
         "send": "Send",
         "dontSend": "Don’t send",
         "addHint": "Once it is in Contacts, letters to this address no longer ask you first. This one still waits for you.",
+        "failed": "That did not go through. Press it again.",
         "cannotEdit": "To change the words, tell {{partner}}.",
         "signature": "Signature",
         "why": {

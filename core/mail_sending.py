@@ -314,6 +314,7 @@ def undecided(store: mail.MailStore, uid: str) -> None:
 def end(conn, uid: str, reason: str) -> None:
     """It does not go. Where an earlier try may have arrived, the receipt says that and not this."""
     mail.outbox_end(conn, (outbox.c.row_id == uid) & (outbox.c.state == "waiting"), reason)
+    conn.execution_options(mail_friends_changed=True)  # The page and the card in the chat say so at once.
 
 
 def settle(conn, uid: str, state: str, reason: str | None = None, message_id: str | None = None, change: int | None = None) -> None:
@@ -326,6 +327,7 @@ def settle(conn, uid: str, state: str, reason: str | None = None, message_id: st
         conn.execute(letters.update().where(letters.c.id == uid, letters.c.peer_message_id.is_(None)).values(peer_message_id=message_id))
     if rank(state) > rank(row.state):
         values.update(state=state, reason=reason)
+        conn.execution_options(mail_friends_changed=True)
         here = outbox.c.row_id == uid
         if state == "sent":
             mail.outbox_end(conn, here, None, accepted_at=mail._now().isoformat(), attempted_at=None)
