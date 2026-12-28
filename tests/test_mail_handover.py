@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import func, select
 
 from config.v2_config import V2Config
-from core import mail_handover
+from core import mail_handover, mail_names
 from core.mail import Address
 from core.mail_exchange import State
 from storage import models
@@ -14,6 +14,8 @@ from storage.mobile_store import owner_unavailable
 from tests.mail_relay_double import uid
 from tests.test_mail_exchange import homes as homes
 from vibe import mail_identity as identity
+from vibe.authorization import instance_owner_context
+from vibe.mailboxes import request_mailbox
 
 W, O = models.mail_friend_work, models.mail_outbox
 
@@ -430,3 +432,113 @@ def test_a_registration_does_not_wait_for_the_owners_name(homes, monkeypatch):  
     homes.relay.advance(1000)
     homes.tick("One")
     assert asked
+
+
+def _open(homes, bot="bob", action="open"):
+    """As the page does it."""
+    engine = homes.use("Two").engine
+    return request_mailbox(lambda: engine, instance_owner_context(), action, {"bot": bot})
+
+
+def _new_computer(homes, *, keep=False):
+    """The key stayed on the old one. ``keep``: a copy of everything but the key, mailboxes still open."""
+    _pair_again(homes)
+    identity.mail_key_path().unlink()
+    if not keep:
+        homes.switch_off("Two")
+        with homes.services["Two"].engine.begin() as conn:
+            conn.execute(W.delete())
+
+
+def _stays(homes, made):
+    _until(homes, State.OWNER)
+    homes.use("Two")
+    assert homes.made() == made and homes.relay.keys["Two"].key_id == homes.first.key_id and identity.read_snapshot().candidate is None
+
+
+def test_on_a_new_computer_his_opening_makes_the_new_pair_once(two):
+    made = two.made()
+    _new_computer(two)
+    assert _open(two)[1] == 200
+    _until(two)
+    new = two.relay.keys["Two"]
+    assert two.made() == made + 1 and new.key_id != two.first.key_id and identity.read_snapshot().current.key_id == new.key_id
+    assert _notices(two).count("mail.notice.startedAnew") == 1 and "mail.notice.newPair" not in _notices(two)
+    # It is lost again under the same pairing: he has not spoken since.
+    identity.mail_key_path().unlink()
+    two.first, made = new, two.made()
+    _stays(two, made)
+    _open(two, action="close")
+    assert _open(two)[1] == 200
+    _until(two)
+    assert two.made() == made + 1
+
+
+@pytest.mark.parametrize("case", ["a copy, he opened nothing", "opened under the pairing before", "not to be read", "opened by nobody", "of another pairing"])
+def test_without_his_word_it_stands_still(two, case):
+    if case == "opened under the pairing before":
+        _open(two, action="close")
+        assert _open(two)[1] == 200
+        with two.services["Two"].engine.connect() as conn:
+            assert conn.execute(select(W).filter_by(kind=mail_handover.KIND, slot="by_hand")).first()
+    made = two.made()
+    if case == "not to be read":
+        _new_computer(two)
+        identity.mail_key_path().write_bytes(b"{ half a key")
+        assert _open(two)[1] == 200
+        _until(two, State.CUSTODY)
+        assert two.made() == made and two.relay.keys["Two"].key_id == two.first.key_id and identity.mail_key_path().read_bytes() == b"{ half a key"
+        return
+    _new_computer(two, keep=True)
+    if case == "of another pairing":
+        assert _open(two, "bob", "close")[1] == 200 and _open(two)[1] == 200
+        _pair_again(two)
+    if case == "opened by nobody":  # In the same place, but not by his act: the program's own path.
+        two.switch_off("Two")
+        with two.services["Two"].engine.begin() as conn:
+            mail_names.edit(conn, "open", {"bot": "bob"})
+    _stays(two, made)
+
+
+@pytest.mark.parametrize("cut", ["before the pair", "before it goes out", "after it went out", "before it is told"])
+def test_a_cut_after_his_word_ends_with_one_new_pair(two, monkeypatch, cut):
+    made = two.made()
+    _new_computer(two)
+    _open(two)
+
+    class Cut(BaseException):
+        pass
+
+    def cutting(*args, **kwargs):
+        raise Cut
+
+    with monkeypatch.context() as patch:
+        if cut == "before the pair":
+            patch.setattr(identity, "create_candidate", cutting)
+        elif cut == "before it goes out":
+            patch.setattr(identity, "attest_snapshot", cutting)
+        elif cut == "after it went out":
+            patch.setattr(mail_handover, "spent", cutting)
+        else:
+            patch.setattr(identity, "install_candidate", cutting)
+        two.relay.advance(1000)
+        with pytest.raises(Cut):
+            two.tick("Two", restart=True)
+    two.relay.advance(1000)
+    two.tick("Two", restart=True)
+    _until(two)
+    assert two.made() == made + 1 and identity.read_snapshot().current.key_id == two.relay.keys["Two"].key_id != two.first.key_id
+    assert _notices(two).count("mail.notice.startedAnew") == 1
+
+
+def test_a_first_mailbox_is_no_new_beginning(homes):  # noqa: F811
+    """Nothing was there before: nobody is told of a new key, and nothing stays behind of his word."""
+    homes.switch_off("Two")
+    homes.tick("One")
+    assert _open(homes)[1] == 200
+    for _ in range(3):
+        homes.relay.advance(130)
+        homes.tick("Two")
+    assert homes.services["Two"].state == State.READY and _notices(homes) == []
+    with homes.services["Two"].engine.connect() as conn:
+        assert not conn.execute(select(W).filter_by(kind=mail_handover.KIND, slot="by_hand")).first()

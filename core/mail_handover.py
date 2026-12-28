@@ -2,7 +2,10 @@
 
 When an Avibe is handed to another owner, avibe.bot retires its pair for good. Paired again on the same computer it would stand
 still for ever, so it makes a new pair by itself: once, and only where local facts say that the new pairing was a new owner's act.
-Every other loss of a pair still stands still and waits for a person.
+
+Every other loss of a pair stands still and waits for a person: a new computer, a reset, a copy without the key. Where no key is
+here at all, he has spoken when he opens a mailbox on this computer after this pairing: then a new pair is made, once. A key that is
+here and cannot be read is no such case.
 """
 from __future__ import annotations
 
@@ -20,7 +23,8 @@ from storage.models import mail_friend_work as work, mail_friends as friends, ma
 logger = logging.getLogger(__name__)
 #: In ``mail_friend_work``: which pair avibe.bot took, under which pairing, for whom. Written only once it has taken it.
 #: Beside it, while a new pair is made: from which one, and under which pairing.
-KIND, _MARK = "key_pair", "handover"
+#: And his own word: that he has opened a mailbox here, and under which pairing.
+KIND, _MARK, _WORD = "key_pair", "handover", "by_hand"
 
 
 def _owner(config) -> str:
@@ -35,6 +39,47 @@ def _owner(config) -> str:
     if not subject:
         raise RelayError(Failure.UNAVAILABLE)
     return hashlib.sha256(subject.encode()).hexdigest()
+
+
+def opened(conn, config) -> None:
+    """The owner has opened a mailbox by hand. Nobody else comes here."""
+    from vibe.account_session_revoke import pairing_epoch_for_identity
+    from vibe.system_secrets import resolve_remote_access
+
+    cloud, status = resolve_remote_access(config)
+    if status.error or not (credentials := cloud.runtime_credentials()):
+        return
+    grants._put(conn, dict(backend_origin=credentials[0], local_instance_id=credentials[1]), KIND, _WORD,
+                dict(epoch=pairing_epoch_for_identity(*credentials)), mail._now())
+
+
+def his_word(round_, old: str) -> bool:
+    """No key is here, and avibe.bot has one from before. ``old`` is written down first, so that he can be told what became of it."""
+    said = _read(round_, _WORD)
+    if said.get("epoch") != round_.scope.pairing_epoch:
+        return False
+
+    def write():
+        with round_.store.store._connection(write=True) as conn:
+            grants._put(conn, asdict(round_.binding), KIND, _WORD, dict(said, old=old), mail._now())
+
+    round_.commit(write)
+    return True
+
+
+def spent(round_, new) -> None:
+    """avibe.bot has the first pair of this computer. His word was for this one, and whoever loses it speaks again."""
+    said = _read(round_, _WORD)
+    if not said:
+        return
+
+    def write():
+        with round_.store.store._connection(write=True) as conn:
+            if said.get("old"):
+                mail_key_notices.tell(conn, asdict(round_.binding), "by_hand:" + new.key_id, "mail.notice.startedAnew", round_.label, mail._now())
+            conn.execute(work.delete().filter_by(**asdict(round_.binding), kind=KIND, slot=_WORD))
+
+    round_.commit(write)
 
 
 def _read(round_, slot="") -> dict:

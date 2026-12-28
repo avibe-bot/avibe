@@ -425,6 +425,12 @@ class _Round:
             target, slot = "candidate", candidate
         elif candidate and candidate.key_id == record.key_id and not current:
             target, slot = "candidate", candidate
+        elif not current and mail_handover.his_word(self, record.key_id):
+            if candidate is None:
+                self.check()
+                self.snapshot = identity.create_candidate(config=self.config)
+                candidate = self.snapshot.candidate
+            target, slot = "candidate", candidate
         else:
             raise _Pause(State.OWNER)
         if self.marker.rejected and not refused:
@@ -447,6 +453,8 @@ class _Round:
         if target == "candidate":
             if current:
                 mail_handover.taken(self, current, candidate)
+            else:
+                mail_handover.spent(self, candidate)
             self.snapshot = identity.install_candidate(self.snapshot, config=self.config)
             self.check()
         service.active = self.snapshot.revision
