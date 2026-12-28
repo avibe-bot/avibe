@@ -54,8 +54,10 @@ async def _workbench_frames(monkeypatch, context, events):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("context", [None, instance_owner_context()])
 async def test_local_workbench_passthrough_keeps_exact_bytes_without_worker(monkeypatch, isolated_state, context):
-    kinds = ["session.activity", "session.turn_state", "model_hub.progress", "agent.status"]
-    if context is not None:
+    kinds = ["session.turn_state", "model_hub.progress", "agent.status"]
+    if context is None:
+        kinds.insert(0, "session.activity")
+    else:
         kinds.append("runs.updated")
     events = [(kind, json.dumps({"type": kind, "data": {"session_id": "ses123", "text": "✓"}})) for kind in kinds]
     frames, offloaded = await _workbench_frames(monkeypatch, context, events)
@@ -100,7 +102,7 @@ async def test_local_workbench_projects_messages_inbox_and_private_events_on_wor
         (kind, json.dumps({"type": kind, "data": data})) for kind, data in events
     ])
     assert offloaded == [kind for kind, _ in events]
-    assert len(frames) == 5
+    assert len(frames) == (6 if context is not None else 5)
     assert json.loads(frames[3].split("data: ", 1)[1])["data"]["badge_total"] >= 0
     if context is None:
         assert frames[-1] == 'event: runs.updated\ndata: {"type":"runs.updated","data":{}}\n\n'

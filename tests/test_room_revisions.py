@@ -116,42 +116,50 @@ async def test_owner_reservation_beats_new_edit_but_not_replay(live, queue):
 
 
 async def test_controller_follows_topic_switch_written_by_another_engine(bot):
+    from storage import topic_list_setting
     from storage.db import create_sqlite_engine
 
     engine = get_cached_sqlite_engine()
     ui = create_sqlite_engine()
     try:
         assert ui is not engine
-        await persist_agent_message_async(bot, 'result', 'while off', final_reply=True)
         _put(ui, True)
         row = await persist_agent_message_async(bot, 'result', 'original', final_reply=True)
         ref = row['id'] + '@1'
         assert _head(engine)['message_id'] == row['id']
         _start(engine)
-        _put(ui, False)
-        assert _call(engine, ref, 'off')['code'] == 'disabled'
-        await persist_agent_message_async(bot, 'result', 'while off again', final_reply=True)
-        _put(ui, True)
+        # Another engine advancing the generation via startup migration supersedes prior heads.
+        with ui.begin() as conn:
+            conn.exec_driver_sql(
+                "INSERT OR REPLACE INTO state_meta(key, value_json, updated_at) VALUES (?, ?, 'now')",
+                (topic_list_setting.KEY, json.dumps({'enabled': False})),
+            )
+        topic_list_setting.ensure_migrated(ui)
         assert _call(engine, ref, 'too late')['code'] == 'superseded'
     finally:
         ui.dispose()
 
 
-@pytest.mark.parametrize('case', ['idle', 'other', 'missing', 'im', 'nested', 'off', 'generation', 'later'])
+@pytest.mark.parametrize('case', ['idle', 'other', 'missing', 'im', 'nested', 'generation', 'later'])
 async def test_command_revalidates_caller_route_and_live_head(live, bot, case):
+    from storage import topic_list_setting
+
     engine, mid = live
     if case != 'idle':
         _start(engine, platform='slack' if case == 'im' else 'avibe', metadata=(
             {'scheduled_provenance': {'platform_specific': {'im_origin': {'platform': 'slack'}}}}
             if case == 'nested' else None))
-    if case in ('off', 'generation'):
-        _put(engine, False)
-        if case == 'generation':
-            _put(engine, True)
+    if case == 'generation':
+        with engine.begin() as conn:
+            conn.exec_driver_sql(
+                "INSERT OR REPLACE INTO state_meta(key, value_json, updated_at) VALUES (?, ?, 'now')",
+                (topic_list_setting.KEY, json.dumps({'enabled': False})),
+            )
+        topic_list_setting.ensure_migrated(engine)
     if case == 'later':
         await persist_agent_message_async(bot, 'result', 'later', final_reply=True)
     result = _call(engine, f'{mid}@1', 'attempt', session={'other': 'ses_other', 'missing': None}.get(case, SID))
-    expected = {'im': 'im_not_editable', 'nested': 'im_not_editable', 'off': 'disabled',
+    expected = {'im': 'im_not_editable', 'nested': 'im_not_editable',
                 'generation': 'superseded', 'idle': 'not_running'}.get(case, 'not_partner')
     if case == 'later':  # Its own next word closes nothing: only the user's does.
         assert result['changed']
@@ -642,8 +650,7 @@ async def test_aborted_writes_and_lost_commit_ack_are_distinct(live, monkeypatch
             raise OSError('lost after commit')
         scoped.setattr(revision_events, 'publish', lost)
         assert _call(engine, f'{mid}@1', 'edit') == dict(ok=False, changed=None, code='execution_unknown')
-        _put(engine, False)
         assert _call(engine, f'{mid}@1', 'edit') == dict(ok=True, changed=False, replayed=True,
                                                        ref=f'{mid}@2', withdrawn=False)
-        assert _call(engine, f'{mid}@1', 'other')['code'] == 'disabled'
+        assert _call(engine, f'{mid}@1', 'other')['code'] == 'stale'
         assert _row(engine, mid)['content']['revision'] == 2

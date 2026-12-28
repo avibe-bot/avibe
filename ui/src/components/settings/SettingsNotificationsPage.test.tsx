@@ -12,6 +12,7 @@ const authorization = vi.hoisted(() => ({
 }));
 const native = vi.hoisted(() => ({
   hasNativeCapability: vi.fn(),
+  isAndroidNativeShell: vi.fn(),
 }));
 
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
@@ -44,6 +45,8 @@ const switches = () => screen.getAllByRole('switch').map((node) => ({
 beforeEach(() => {
   native.hasNativeCapability.mockReset();
   native.hasNativeCapability.mockReturnValue(false);
+  native.isAndroidNativeShell.mockReset();
+  native.isAndroidNativeShell.mockReturnValue(false);
 });
 
 afterEach(() => {
@@ -103,6 +106,18 @@ describe('Settings › Notifications', () => {
     expect(screen.getByText('settings.notifications.nativePushHint')).toBeTruthy();
     expect(screen.queryByText('settings.notifications.pushTitle')).toBeNull();
     expect(screen.queryByText('settings.notifications.desktopTitle')).toBeNull();
+  });
+
+  it('uses the native device copy in an Android app', () => {
+    authorization.capabilities.can_read_instance = true;
+    native.isAndroidNativeShell.mockReturnValue(true);
+    mount({ enabled: true, bots: true, sessions: true }, false);
+
+    expect(screen.getByTestId('web-push-control')).toBeTruthy();
+    expect(screen.getByText('settings.notifications.androidPushTitle')).toBeTruthy();
+    expect(screen.getByText('settings.notifications.androidPushHint')).toBeTruthy();
+    expect(screen.queryByText('settings.notifications.pushTitle')).toBeNull();
+    expect(screen.queryByText('settings.notifications.nativePushTitle')).toBeNull();
   });
 
   it('shows the menu-bar fallback in an older desktop shell', () => {

@@ -2556,7 +2556,7 @@ def _render_oauth_error_html(
     <style>
       :root {{
         color-scheme: light;
-        font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         background: #f6f7f9;
         color: #172033;
       }}
@@ -2608,7 +2608,7 @@ def _render_oauth_error_html(
            page (vibe/bound_address_notice.py): one look for these static pages. */
         background: #10b981;
         color: #fff;
-        font: 700 15px/44px Inter, ui-sans-serif, system-ui;
+        font: 700 15px/44px ui-sans-serif, system-ui;
         text-decoration: none;
         box-shadow: 0 0 20px -4px rgba(91, 255, 160, 0.6);
       }}
@@ -3574,12 +3574,21 @@ def enforce_project_role_capabilities():
         from storage import empty_topic as _empty_topic
         from storage.models import agent_sessions as _agent_sessions
 
-        with _projects_engine().connect() as conn:
-            meta_json = conn.scalar(
-                _select(_agent_sessions.c.metadata_json).where(_agent_sessions.c.id == resource[1])
-            )
-        if meta_json is not None and not _empty_topic.visible_to_context(meta_json, context):
-            return jsonify({"ok": False, "error": "not_found"}), 404
+        engine = _projects_engine()
+        try:
+            _empty_topic.subscribe(engine)
+        except Exception:
+            pass
+        if _empty_topic.may_be_private(engine, resource[1]):
+            with engine.connect() as conn:
+                meta_json = conn.scalar(
+                    _select(_agent_sessions.c.metadata_json).where(_agent_sessions.c.id == resource[1])
+                )
+            if meta_json is not None:
+                if _empty_topic.opened_empty_by(meta_json) is None:
+                    _empty_topic.note_public_committed(engine, resource[1])
+                elif not _empty_topic.visible_to_context(meta_json, context):
+                    return jsonify({"ok": False, "error": "not_found"}), 404
     if context is None or manages(context):
         return None
 
@@ -6191,7 +6200,6 @@ _POINT_SETTING = "/api/settings/experimental/restore-points"
 _POINTS = "/api/sessions/{session_id}/restore-points"
 
 
-_TOPIC_LIST_SETTING = "/api/settings/experimental/topic-list"
 _WHITEBOARD_SETTING = "/api/settings/experimental/session-whiteboard"
 _EDIT_SETTING = "/api/settings/experimental/context-rewrite"
 _EDITOR = "/api/sessions/{session_id}/context-rewrite"
@@ -6373,35 +6381,9 @@ def _editor_refusal(code: str, *, setting: str | None = None, **fields):
 
 
 def _context_owner_path(path: str) -> bool:
-    return path in {_POINT_SETTING, _EDIT_SETTING, _WHITEBOARD_SETTING, _TOPIC_LIST_SETTING} or (
+    return path in {_POINT_SETTING, _EDIT_SETTING, _WHITEBOARD_SETTING} or (
         path.startswith("/api/sessions/") and ("/restore-points" in path or "/context-rewrite" in path)
     )
-
-
-@app.get(_TOPIC_LIST_SETTING, include_in_schema=False)
-@app.put(_TOPIC_LIST_SETTING, include_in_schema=False)
-async def topic_list_setting_route(starlette_request: FastAPIRequest):
-    async def handler():
-        from storage import topic_list_setting
-        from vibe.sse_broker import broker
-
-        context = _request_authorization_context()
-        if not manages(context):
-            return jsonify({"code": "not_owner"}), 403
-        try:
-            if request.method == "GET":
-                value = await _session_db(lambda: _projects_engine().connect(), topic_list_setting.enabled)
-                return jsonify({"enabled": value})
-            result = await asyncio.to_thread(topic_list_setting.apply, _projects_engine(), request.json)
-        except topic_list_setting.InvalidSetting:
-            return jsonify({"code": "invalid_payload"}), 400
-        except Exception:
-            logger.warning("Topic list setting unavailable", exc_info=True)
-            return jsonify({"code": "unavailable"}), 503
-        broker.publish("experiments.changed", {"topic_list": result["enabled"]})
-        return jsonify(result)
-
-    return await _dispatch_native_ui_request(starlette_request, handler)
 
 
 @app.get(_WHITEBOARD_SETTING, include_in_schema=False)
@@ -11678,13 +11660,12 @@ def instance_address_change():
 
 
 def _session_experiments(context) -> dict[str, bool]:
-    from storage import topic_list_setting
     from vibe import mailboxes
     from vibe.authorization import InstanceAuthorizationError
 
-    flags = {'revise_latest': False}
     if not context.can_read_instance:
-        return flags
+        return {'revise_latest': False}
+    flags = {'revise_latest': context.has_role('member'), 'topic_list': True}
     try:
         with _projects_engine().connect() as conn:
             if mailboxes.letters_released(conn):
@@ -11694,9 +11675,6 @@ def _session_experiments(context) -> dict[str, bool]:
                     pass
                 else:
                     flags['letters'] = True
-            if topic_list_setting.enabled(conn):
-                flags['revise_latest'] = context.has_role('member')
-                flags['topic_list'] = True
     except Exception:
         # Bootstrap also runs before the instance database is available.
         logger.debug('Session experiments unavailable during bootstrap', exc_info=True)
@@ -17844,8 +17822,11 @@ def _workbench_payload_for_delivery(context, event_type, payload):
             stripped = {k: v for k, v in raw_data.items() if k != "only_user_key"}
             payload = json.dumps({**json.loads(payload), "data": stripped}, separators=(",", ":"))
 
-    live_rows = (context is not None and event_type in {'session.activity', 'inbox.session.updated'}
-                 and topic_list_setting.events_enabled(_projects_engine()))
+    live_rows = (
+        context is not None
+        and event_type in {'session.activity', 'inbox.session.updated'}
+        and topic_list_setting.events_enabled(_projects_engine())
+    )
     if not live_rows:
         return _workbench_event_payload_for_context(context, event_type, payload)
     projected = None

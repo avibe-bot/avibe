@@ -12,7 +12,7 @@ import { MessageActions } from './MessageActions';
 import { WordMarks } from './WordMarks';
 
 const drawn = vi.hoisted(() => [] as string[]);
-vi.mock('../../lib/drawings', async (real) => ({ ...(await real<typeof import('../../lib/drawings')>()), playDrawing: (_: HTMLElement, emoji: string) => { drawn.push(emoji); } }));
+vi.mock('../../lib/emojiMotion', async (real) => ({ ...(await real<typeof import('../../lib/emojiMotion')>()), playEmoji: (_: HTMLElement, emoji: string) => { drawn.push(emoji); } }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string, words?: Record<string, string>) => (key === 'chat.react.onWords' ? `${words?.emoji} ${words?.words}` : key) }) }));
 
 const TEXT = '1. Look at the **title**, only two words.\n2. Keep [the end](https://example.com), or drop the end?';
@@ -142,10 +142,10 @@ describe('an emoji on some words', () => {
     const view = render(row(message([mark('title')])));
     expect([played, drawn]).toEqual([[], []]);
     view.rerender(row(message([mark('title'), mark('two', '🎉')])));
-    expect([played, drawn]).toEqual([['🎉', 'line'], ['🎉']]);
+    expect([played, drawn]).toEqual([['line'], ['🎉']]);
     view.rerender(row(message([mark('two', '🎉', { text: 'two' }), mark('title')]))); // As the instance tells it.
     view.rerender(row(message([mark('title'), mark('two', '👍')]))); // Another in its place: the words had their line.
-    expect([played, drawn]).toEqual([['🎉', 'line'], ['🎉', '👍']]);
+    expect([played, drawn]).toEqual([['line'], ['🎉', '👍']]);
   });
 
   it('is one thing with its words to the finger', () => {

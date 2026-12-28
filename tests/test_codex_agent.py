@@ -2841,7 +2841,8 @@ class CodexAgentPayloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(method, "thread/resume")
         self.assertEqual(params["modelProvider"], "openai-managed")
 
-    async def test_resume_thread_overrides_stale_session_model_provider(self):
+    async def test_a_thread_of_another_managed_provider_goes_on_in_a_copy(self):
+        """From the ChatGPT sign-in to a key saved in Avibe: Codex refuses to resume it there."""
         agent = init_generation_state(object.__new__(CodexAgent))
         agent.controller = SimpleNamespace(config=SimpleNamespace(platform="slack", reply_enhancements=True))
         agent.codex_config = SimpleNamespace(default_model=None)
@@ -2849,6 +2850,7 @@ class CodexAgentPayloadTests(unittest.IsolatedAsyncioTestCase):
         agent.sessions = SimpleNamespace(
             get_agent_session_id=Mock(return_value="thread-existing"),
             ensure_agent_session_id=Mock(return_value="sesk8m4q2p7x"),
+            replace_agent_session_native=Mock(return_value="sesk8m4q2p7x"),
         )
         request = SimpleNamespace(
             working_path="/tmp/work",
@@ -2870,20 +2872,23 @@ class CodexAgentPayloadTests(unittest.IsolatedAsyncioTestCase):
                 side_effect=[
                     {"config": {"model_provider": "openai-managed"}},
                     {"thread": {"id": "thread-existing", "modelProvider": "openai"}},
-                    {"thread": {"id": "thread-existing"}},
+                    {"thread": {"id": "thread-copy"}},
                 ]
             )
         )
 
         thread_id = await agent._start_or_resume_thread(transport, request)
 
-        self.assertEqual(thread_id, "thread-existing")
+        self.assertEqual(thread_id, "thread-copy")
         self.assertEqual(transport.send_request.await_args_list[0].args[0], "config/read")
         self.assertEqual(transport.send_request.await_args_list[0].args[1]["cwd"], "/tmp/work")
         self.assertEqual(transport.send_request.await_args_list[1].args[0], "thread/read")
         method, params = transport.send_request.await_args_list[2].args
-        self.assertEqual(method, "thread/resume")
+        self.assertEqual((method, params["threadId"]), ("thread/fork", "thread-existing"))
         self.assertEqual(params["modelProvider"], "openai-managed")
+        agent.sessions.replace_agent_session_native.assert_called_once_with(
+            "sesk8m4q2p7x", expected_native_session_id="thread-existing", replacement_native_session_id="thread-copy",
+        )
 
     async def test_resume_thread_prefers_reserved_native_for_main_turn(self):
         # avibe main turn: resume the native bound to the reserved row (by PK),

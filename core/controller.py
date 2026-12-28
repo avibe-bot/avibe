@@ -1560,6 +1560,14 @@ class Controller:
         owner = await self._startup_owner()
         if self.shutdown_requested or getattr(self, '_cleanup_owns_loop', False):
             return
+        if owner:
+            from storage import topic_list_setting
+            from storage.db import get_cached_sqlite_engine
+
+            try:
+                await asyncio.to_thread(topic_list_setting.ensure_migrated, get_cached_sqlite_engine())
+            except Exception:
+                logger.warning("Topic list startup migration deferred; will retry on next start", exc_info=True)
         if owner and not getattr(self, 'folder_monitor', None):
             from core.folder_monitor import FolderMonitor
 

@@ -8,6 +8,7 @@ import { passageOf, writtenOf, type Passage } from '../../lib/letters';
 import { selectedMarkdown, wholeMarkdownRange } from '../../lib/markdownSource';
 import { useAtHand } from '../../lib/atHand';
 import { copyTextToClipboard } from '../../lib/utils';
+import { leavesFrom } from '../../lib/emojiMotion';
 import { Drawing } from './EmojiDrawing';
 
 type SelectionRect = {
@@ -465,7 +466,8 @@ export const SelectionQuoteToolbar: React.FC<{
   }
 
   const from = onReact ? sel.from : null;
-  const reactWith = (emoji: string | null) => () => {
+  const reactWith = (emoji: string | null, { currentTarget }: React.SyntheticEvent) => () => {
+    if (emoji) leavesFrom(currentTarget, emoji);
     if (from) onReact?.(from, emoji, sel.passage);
     dismiss();
   };
@@ -488,11 +490,11 @@ export const SelectionQuoteToolbar: React.FC<{
               aria-label={emoji ?? t('chat.react.more')}
               className="grid size-10 place-items-center rounded-full p-0 text-xl leading-none text-muted"
               onPointerDown={handlePointerDown}
-              onPointerUp={(e) => handlePointerUp(e, reactWith(emoji))}
-              onKeyDown={(e) => handleKeyDown(e, reactWith(emoji))}
-              onClick={(e) => handleClick(e, reactWith(emoji))}
+              onPointerUp={(e) => handlePointerUp(e, reactWith(emoji, e))}
+              onKeyDown={(e) => handleKeyDown(e, reactWith(emoji, e))}
+              onClick={(e) => handleClick(e, reactWith(emoji, e))}
             >
-              {emoji ? <Drawing emoji={emoji} size={26} /> : <SmilePlus className="size-4" />}
+              {emoji ? <Drawing emoji={emoji} size={22} /> : <SmilePlus className="size-4" />}
             </Button>
           )}
         </Hand>

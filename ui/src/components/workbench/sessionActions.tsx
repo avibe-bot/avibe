@@ -21,6 +21,8 @@ export type SessionActionId =
   | 'profile' | 'details' | 'reset'
   // Ends what the Session is doing now; there only while it works.
   | 'stop'
+  // A topic's row: read or unread, as the Inbox marks it.
+  | 'mark'
   // Closes a topic that is done with, or brings an ended one back without writing.
   | 'end' | 'restore';
 

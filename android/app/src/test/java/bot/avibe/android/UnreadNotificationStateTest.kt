@@ -44,6 +44,25 @@ class UnreadNotificationStateTest {
         assertEquals(POST, state.set(3, foreground = false))
     }
 
+    @Test fun disabledSnapshotsAdvanceTheBaselineWithoutPosting() {
+        assertEquals(NONE, state.set(2, foreground = false))
+        assertEquals(NONE, state.set(5, foreground = false, notificationsEnabled = false))
+        assertEquals(POST, state.set(6, foreground = false))
+        assertEquals(NONE, state.set(2, foreground = false, notificationsEnabled = false))
+        assertEquals(POST, state.set(3, foreground = false))
+
+        val conversations = UnreadConversationState()
+        assertNull(conversations.update(mapOf("ses_a" to 2)))
+        assertNull(conversations.update(
+            mapOf("ses_a" to 5),
+            notificationsEnabled = false,
+        ))
+        assertEquals(
+            UnreadConversationState.NewReplies("ses_a", 1),
+            conversations.update(mapOf("ses_a" to 6)),
+        )
+    }
+
     @Test fun countMatchesTheBridgeNumberContract() {
         assertEquals(0, parseUnreadCount(-1))
         assertEquals(2, parseUnreadCount(2.9))

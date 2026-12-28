@@ -358,8 +358,11 @@ def test_complete_registered_api_management_inventory():
     # + 1 the owner's word whether an Avibe in his account is his, under the check of the friends.
     # + 1 Scoped empty-topic silent discard (DELETE /api/sessions/{session_id}/empty).
     # Three Owner-only custody actions: revoke, verified, drifted.
+    # - 2 Retired experimental.topic-list toggle (GET/PUT /api/settings/experimental/topic-list; Step 1a always ON).
     # + 4 shared to-do and private keep reads and writes.
-    assert len(endpoints) == 542
+    assert len(endpoints) == 540
+    assert ("GET", "/api/settings/experimental/topic-list") not in endpoints
+    assert ("PUT", "/api/settings/experimental/topic-list") not in endpoints
     assert ("DELETE", "/api/sessions/{session_id}/empty") in endpoints
     assert http_authorization_policy("DELETE", "/api/sessions/ses_test/empty").minimum_role == "member"
     assert ("GET", "/api/topic-list/search") in endpoints
