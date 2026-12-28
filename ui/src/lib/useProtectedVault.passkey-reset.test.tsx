@@ -555,15 +555,18 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
     await new Promise((r) => setTimeout(r, 20));
     expect(recordVaultPasskeyDrifted).not.toHaveBeenCalled();
 
-    // When in-window failover succeeds and returns `driftedCopyIndices: [0]` + `driftedDiagnostics`
-    // on the same root, Avibe BOTH calls `POST /api/vault/passkey/drifted` AND logs the
-    // `passkey_prf_mismatch` diagnostic into `vault_audit` even though the RPC succeeded.
+    // When in-window failover succeeds and returns `driftedCopyIndices: [0, 1]` with `copyIndex: 1`
+    // + `driftedDiagnostics`, Avibe filters out `copyIndex: 1` (the key that just opened!) before
+    // calling `POST /api/vault/passkey/drifted`, while STILL logging ALL entries of
+    // `driftedDiagnostics` into `vault_audit`.
     const diagMod = await import('./vaultPasskeyDiagnostics');
     const reportFailureSpy = vi.spyOn(diagMod, 'reportVaultPasskeyUnlockFailure').mockImplementation(() => {});
+    recordVaultPasskeyDrifted.mockClear();
     api.getVaultVmk.mockResolvedValueOnce({ ok: true, exists: true, wrap_meta: WRAP_META });
     sandbox.approveRelease.mockResolvedValueOnce({
       blindBoxes: [{ ciphertext: 'bb', nonce: 'n', ephemeralPublicKey: 'pk' } as never],
-      driftedCopyIndices: [0],
+      copyIndex: 1,
+      driftedCopyIndices: [0, 1],
       driftedDiagnostics: [
         {
           factor_match: 'matched',
@@ -585,6 +588,8 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
         ]),
       ).resolves.toHaveLength(1);
       await vi.waitFor(() => expect(recordVaultPasskeyDrifted).toHaveBeenCalledWith({ factor_id: 'vaf_key_0' }));
+      expect(recordVaultPasskeyDrifted).toHaveBeenCalledTimes(1);
+      expect(recordVaultPasskeyDrifted).not.toHaveBeenCalledWith({ factor_id: 'vaf_key_1' });
       expect(reportFailureSpy).toHaveBeenCalledWith('passkey_prf_mismatch', {
         flow: 'approve_release',
         diagnostics: {

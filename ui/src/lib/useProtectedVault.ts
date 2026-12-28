@@ -213,16 +213,23 @@ function getFailoverPasskeyKeys(attemptedRoot: string | null) {
 
 function reportDriftedFailover(
   api: Partial<Pick<ApiContextType, 'getVaultSettings' | 'getVaultVmk' | 'recordVaultPasskeyDrifted'>>,
-  result: { driftedCopyIndices?: number[]; driftedDiagnostics?: VaultPasskeySandboxDiagnostics[] } | null | undefined,
+  result: {
+    copyIndex?: number;
+    driftedCopyIndices?: number[];
+    driftedDiagnostics?: VaultPasskeySandboxDiagnostics[];
+  } | null | undefined,
   attemptedRoot: string | null,
   expectedRootEpoch: number,
   flow: VaultPasskeyDiagnosticFlow,
 ): void {
   const indices = result?.driftedCopyIndices;
   if (Array.isArray(indices) && indices.length > 0) {
+    const openingCopyIndex = typeof result?.copyIndex === 'number' ? result.copyIndex : undefined;
     const unique = new Set<number>();
     for (const idx of indices) {
-      if (typeof idx === 'number' && Number.isInteger(idx) && idx >= 0) unique.add(idx);
+      if (typeof idx === 'number' && Number.isInteger(idx) && idx >= 0 && idx !== openingCopyIndex) {
+        unique.add(idx);
+      }
     }
     for (const idx of unique) {
       void reportProtectedPasskeyDrifted(api, idx, attemptedRoot, expectedRootEpoch);
