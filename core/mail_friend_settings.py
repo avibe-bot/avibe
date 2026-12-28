@@ -8,7 +8,7 @@ import re
 
 from sqlalchemy import func, select, tuple_, union_all
 
-from core import mail, mail_friends as grants, mail_names, mail_people, mail_pins, mail_quiet
+from core import mail, mail_friends as grants, mail_names, mail_own, mail_people, mail_pins, mail_quiet
 from core.mail import MailError
 from core.mail_content import _CONTROL
 from core.mail_friends import Friends, friends, work
@@ -188,7 +188,7 @@ def letter(conn, book: Friends, uid: str, bot: str, at: str | None) -> dict:
 def _entry(row, names, dates, history):
     kind = "them" if row.asked_us else "bot" if row.added_by else "owner"
     by = dict(kind=kind, **_bot(names, row.added_by))
-    base = dict(id=row.entry_id, avibe=row.label, address=f"{row.name}@{row.label}",
+    base = dict(id=row.entry_id, avibe=row.label, address=f"{row.name}@{row.label}" if row.name else row.label,
                 name=row.nickname or row.display_name, named=bool(row.nickname))
     if row.state in ("asked", "no_answer"):
         return dict(**base, note=row.note or "", by=by, at=row.since,
@@ -196,6 +196,7 @@ def _entry(row, names, dates, history):
     changed = dict(on=row.key_changed, ask_at=None) if row.key_changed else None
     people = history.get(row.instance_id, [])
     return dict(**base, since=row.since, added_by=by, state=row.state, key_changed=changed, same_owner=row.same_owner,
+                **(dict(maybe_own=True) if row.same_owner and row.state == "friend" and row.added_by != mail_own.OWN else {}),
                 key_since=dates.get(row.instance_id), remark=row.remark, last=people[0]["last"] if people else None,
                 **{"with": people})
 
@@ -212,7 +213,7 @@ def _incoming(conn, book, row, data, names):
     known = grants.resolve(conn, book.binding, peer.label)
     warning = None
     if known and known.instance_id != row.slot:
-        warning = dict(kind="other_avibe", friend=f"{known.name}@{known.label}")
+        warning = dict(kind="other_avibe", friend=f"{known.name}@{known.label}" if known.name else known.label)
     elif not known and grants.another(conn, book.scope, peer.label, row.slot):
         warning = dict(kind="other_avibe", friend=f"{data['from']}@{peer.label}", former=True)
     pin = mail_pins._pin(conn, book.binding, row.slot)
@@ -227,7 +228,7 @@ def read(conn, book: Friends, *, count: bool) -> dict:
     if count:
         waiting = select(func.count()).select_from(work).filter_by(**book.scope).where(
             work.c.kind.in_(("incoming", "proposal")), work.c.due_at > now)
-        return dict(waiting=conn.scalar(waiting))
+        return dict(waiting=conn.scalar(waiting) + conn.scalar(mail_own.waiting(book.scope)))
     result = dict(cannot_check=False, friends=[], requests=[], proposals=[], sent=[], blocked=[])
     names = _partners(conn)
     rows = conn.execute(select(friends).filter_by(**book.scope).where(friends.c.state != "ended")).all()
@@ -235,7 +236,11 @@ def read(conn, book: Friends, *, count: bool) -> dict:
     pending = conn.execute(select(work).filter_by(**book.scope).where(work.c.kind.in_(("incoming", "proposal", "blocked")))).all()
     quiet = mail_quiet.counts(conn, book) if any(r.blocked_at for r in rows) or any(r.kind == "blocked" for r in pending) else {}
     dates = dict(conn.execute(select(pins.c.instance_id, pins.c.key_since).filter_by(**book.scope)).all())
+    result["own"], result["own_asks"] = mail_own.listed(conn, book.scope, history)
+    refused = set(conn.scalars(select(work.c.slot).filter_by(**book.scope, kind=mail_own.NO)))
     for row in rows:
+        if row.added_by == mail_own.OWN:
+            continue
         if row.blocked_at:
             result["blocked"].append(dict(id=row.entry_id, avibe=row.label, address=f"{row.name}@{row.label}",
                                           name=row.nickname or row.display_name, at=row.blocked_at, was="friend",
@@ -257,7 +262,7 @@ def read(conn, book: Friends, *, count: bool) -> dict:
         elif row.kind == "proposal":
             result["proposals"].append(dict(id=row.id, at=row.created_at, name=names.get(data["bot"]) or data["bot"], **data))
         else:
-            result["blocked"].append(dict(id=row.id, at=row.created_at, was="request", quiet=quiet.get(row.slot, 0),
+            result["blocked"].append(dict(id=row.id, at=row.created_at, was="own" if row.slot in refused else "request", quiet=quiet.get(row.slot, 0),
                                           avibe=data["label"], name=data["name"] or None,
                                           address=f"{data['address']}@{data['label']}"))
     return result
@@ -275,7 +280,7 @@ class Target:
 def validate(action, data):
     keys = {"add": {"address", "name", "note", "confirmed"}, "answer": {"id", "answer", "confirmed"},
             "edit": {"id", "name", "remark"}, "find": {"address"}, "again": {"id", "confirmed"},
-            "read": {"id", "bot", "at"}, "hand_over": {"id", "all"}, "fetch": {"id", "n"}, "letters": {"box", "card", "bot", "before", "like"}}.get(action, {"id"})
+            "read": {"id", "bot", "at"}, "hand_over": {"id", "all"}, "fetch": {"id", "n"}, "own": {"id", "answer"}, "letters": {"box", "card", "bot", "before", "like"}}.get(action, {"id"})
     if (not isinstance(data, dict) or data.keys() - keys or type(data.get("confirmed", False)) is not bool
             or type(data.get("all", False)) is not bool
             or any(not isinstance(data[k], str) or _CONTROL.search(data[k]) for k in data.keys() - {"confirmed", "all"})
@@ -287,6 +292,7 @@ def validate(action, data):
             or (action == "edit" and not data.keys() & {"name", "remark"})
             or (action == "read" and not data.get("bot"))
             or (action == "fetch" and not re.fullmatch("[0-9]", data.get("n", "")))
+            or (action == "own" and data.get("answer") not in ("mine", "not_mine"))
             or (action == "answer" and data.get("answer") not in ("agree", "dismiss", "decline", "block"))):
         raise MailError("invalid_request")
     _line(data.get("name", ""), 64)
@@ -398,7 +404,12 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
             grants.changed(conn)
         else:
             raise MailError("invalid_request")
+    elif action == "own":
+        mail_own.OwnAvibes(book).answer(conn, uid, data["answer"] == "mine")
+    elif conn.scalar(select(friends.c.instance_id).filter_by(**book.scope, entry_id=uid, added_by=mail_own.OWN)) and action in ("block", "remove"):
+        raise MailError("invalid_request")  # It is his. There is one way out, 「不是我的」.
     elif action in ("block", "unblock", "hand_over"):
+        let_go = conn.scalar(select(work.c.slot).filter_by(**book.scope, kind="blocked", id=uid)) if action == "unblock" else None
         person = mail_people.find(conn, book.scope, uid) if action == "block" else None
         if person:
             held = json.loads(person.payload_json)
@@ -406,6 +417,8 @@ def apply(conn, book: Friends, action, data, expected: Target | None, peer: Peer
             mail_quiet._hush(conn, book.scope, mail_people.person(person.slot))
         else:
             mail_quiet.change(conn, book, action, uid, everything=data.get("all") is True)
+            if let_go:
+                mail_own.OwnAvibes(book).unblocked(conn, let_go)
     elif action == "remove" and (person := mail_people.find(conn, book.scope, uid)):
         mail_people.remove(conn, person)
     elif action in ("withdraw", "remove"):

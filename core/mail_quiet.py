@@ -243,6 +243,15 @@ def _hush(conn, scope, peer):
     conn.execution_options(mail_friends_changed=True)
 
 
+def put_away(conn, ids, now):
+    """Letters that were a friend's, and are nobody's he knows any more."""
+    for start in range(0, len(ids), 500):
+        part = ids[start:start + 500]
+        conn.execute(letters.update().where(letters.c.id.in_(part)).values(quiet="blocked"))
+        for uid in part:
+            keep(conn, uid, now)
+
+
 def _unblock_stranger(conn, book, uid, candidates, now):
     peer = conn.scalar(select(work.c.slot).filter_by(**book.scope, kind="blocked", id=uid))
     book.unblock_in(conn, uid)

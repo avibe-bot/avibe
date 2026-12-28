@@ -18,7 +18,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from core import mail, mail_friends, mail_holds, mail_names, mail_quiet
+from core import mail, mail_friends, mail_holds, mail_names, mail_own, mail_quiet
 from core.mail import Address, Envelope, MailError, MailStore, Outgoing
 from core.mail_content import _CONTROL, Content, build_content, parse_content
 from core.mail_pins import Binding, Peer, _pin, blocked, remember_local, validate_peer
@@ -214,6 +214,8 @@ class PeerMailStore:
             if peer.keys() != (opened.sender_seal_key, opened.sender_sign_key, opened.sender_key_id):
                 return Decision("refused", "unreadable")
             now = mail._now()
+            if mail_own.rests(conn, asdict(self.binding), friend):
+                return Wait(now + timedelta(minutes=5))  # Is it still his? It waits at avibe.bot until that is known.
             if wait := _arrival_limit(conn, self.binding, peer, now):
                 until = wait.retry_at.isoformat()
                 conn.execute(insert(limits).values(**asdict(self.binding), kind="wait", entry_id=relay_row_id,
@@ -240,6 +242,10 @@ class PeerMailStore:
             value = parse_content(content, letter_id=opened.letter_id)
         except (ValueError, RecursionError):
             return Decision("refused", "unreadable")
+        if value.type in ("roster", "not_mine"):
+            if friend.added_by == mail_own.OWN and friend.state == "friend":
+                mail_own.heard(conn, mail_friends.Friends(self), friend, value, now)
+            return Decision("discarded")
         if value.type != "letter" or (friend.state == "asked" and (
                 value.request != friend.request or mail_friends.expired(friend, now))):
             return Decision("refused", "refused")

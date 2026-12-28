@@ -1,0 +1,348 @@
+"""His other Avibes: they stand in Contacts because they are his, not because anybody added them (contract, Part D).
+
+avibe.bot says only which they are. Each is looked up like a friend, pinned like a friend, and is one from then on: the
+same marks, receipts and threads. An entry differs in ``added_by`` alone, and in that a sealed letter between the two
+machines carries the names of the partners.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict
+from datetime import timedelta
+import hashlib
+import json
+from uuid import uuid4
+
+from sqlalchemy import func, select
+from sqlalchemy.dialects.sqlite import insert
+
+from core import mail, mail_friends as grants, mail_key_notices, mail_lines, mail_names, mail_pins, mail_quiet
+from core.mail import MailError
+from core.mail_content import _CONTROL, Content, build_content
+from core.mail_pins import Peer
+from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_peer_refs as refs
+
+#: In ``added_by``. No Bot can have such a handle.
+OWN = "@own"
+#: What is kept of an Avibe by its number, in ``mail_friend_work``: a question for him, his "not mine" for good, the key of
+#: one that left, one that is missing just now, one without a mailbox, the names it told, what it was told, and what it is owed.
+ASK, NO, LEFT, AWAY, NONE, NAMES, TOLD, OWED = (
+    "own_ask", "own_no", "own_left", "own_away", "own_none", "own_names", "own_told", "own_owed")
+MISSING = timedelta(hours=24)
+MOST = 100
+NOT_HIS = "{avibe} is not an Avibe of your user, though it was listed as one. Your user said so. Its letters are in Junk now."
+
+
+def _drop(conn, scope, slot, *kinds) -> int:
+    return conn.execute(work.delete().filter_by(**scope, slot=slot).where(work.c.kind.in_(kinds))).rowcount
+
+
+def _data(row) -> dict:
+    return json.loads(row.payload_json) if row else {}
+
+
+def _own(scope):
+    return select(friends).filter_by(**scope, added_by=OWN).where(friends.c.state.in_(grants._ACTIVE))
+
+
+def resting(conn, scope) -> set[str]:
+    """Those that a complete answer did not name. Nothing is sent to them, and what they send waits at avibe.bot."""
+    return set(conn.scalars(select(work.c.slot).filter_by(**scope, kind=AWAY)))
+
+
+def rests(conn, scope, friend) -> bool:
+    return friend.added_by == OWN and grants._entry(conn, scope, AWAY, friend.instance_id) is not None
+
+
+class OwnAvibes:
+    """Operations on a binding already admitted by the exchange or by the owner's page."""
+
+    def __init__(self, book: grants.Friends):
+        self.book, self.store, self.scope, self.binding = book, book.store, book.scope, book.binding
+
+    # What avibe.bot says
+
+    def compare(self, ids: set[str]) -> list[str]:
+        """A whole answer. Whoever is missing in it rests, and leaves after a day. Returns whom to look up."""
+        now, stamp = mail._now(), mail._now().isoformat()
+        with self.store._connection() as conn:
+            if not (todo := self._changes(conn, ids, stamp)):
+                return self._unknown(conn, ids, stamp)
+        with self.store._connection(write=True) as conn:
+            for what, row in self._changes(conn, ids, stamp):
+                if what == "back":
+                    _drop(conn, self.scope, row.instance_id, AWAY)
+                elif what == "away":
+                    grants._put(conn, self.scope, AWAY, row.instance_id, {}, now, due=now + MISSING)
+                elif what == "leave":
+                    self._leave(conn, row, now)
+                else:  # A friend he added himself stays what he made it. The card asks him once.
+                    conn.execute(friends.update().filter_by(**self.scope, instance_id=row.instance_id).values(same_owner=True))
+            grants.changed(conn)
+            return self._unknown(conn, ids, stamp) if todo else []
+
+    def _changes(self, conn, ids, stamp):
+        away = {row.slot: row.due_at for row in conn.execute(select(work).filter_by(**self.scope, kind=AWAY))}
+        said_no, found = set(conn.scalars(select(work.c.slot).filter_by(**self.scope, kind=NO))), []
+        for row in conn.execute(select(friends).filter_by(**self.scope).where(friends.c.state.in_(grants._ACTIVE))).all():
+            named = row.instance_id in ids
+            if row.added_by != OWN:
+                if named and row.state != "asked" and not row.same_owner and row.instance_id not in said_no:
+                    found.append(("his", row))
+            elif named and row.instance_id in away:
+                found.append(("back", row))
+            elif not named and row.instance_id not in away:
+                found.append(("away", row))
+            elif not named and away[row.instance_id] <= stamp:
+                found.append(("leave", row))
+        return found
+
+    def _unknown(self, conn, ids, stamp) -> list[str]:
+        known = set(conn.scalars(select(friends.c.instance_id).filter_by(**self.scope).where(friends.c.state.in_(grants._ACTIVE))))
+        for row in conn.execute(select(work).filter_by(**self.scope).where(work.c.kind.in_((ASK, NO, NONE)))):
+            if row.kind == NO or row.kind == ASK and not _data(row).get("yes") or row.kind == NONE and row.due_at > stamp:
+                known.add(row.slot)
+        return sorted(ids - known - {self.binding.local_instance_id})
+
+    def agreed(self) -> list[str]:
+        """Those of whom he has said that they are his, and that are not in yet."""
+        with self.store._connection() as conn:
+            return [row.slot for row in conn.execute(select(work).filter_by(**self.scope, kind=ASK)) if _data(row).get("yes")]
+
+    def _leave(self, conn, row, now) -> None:
+        grants._put(conn, self.scope, LEFT, row.instance_id, dict(key_id=row.key_id), now)
+        self._forget(conn, row)
+
+    def _forget(self, conn, row) -> None:
+        self.book.remove_in(conn, row)
+        _drop(conn, self.scope, row.instance_id, AWAY, NAMES, TOLD, OWED)
+        mail_key_notices.settle(conn, self.scope, "own:" + row.instance_id)
+
+    def nobody(self, instance: str, *, wait=timedelta(hours=1)) -> None:
+        """The directory has no mailbox for it, or it cannot be taken now. Not asked again with every answer."""
+        now = mail._now()
+        with self.store._connection(write=True) as conn:
+            grants._put(conn, self.scope, NONE, instance, {}, now, due=now + wait)
+
+    # Joining
+
+    def meet(self, peer: Peer, *, open_door: bool) -> None:
+        """A new one, with the pair the directory gives. ``open_door``: remote access is on, so letters open none."""
+        instance, now = peer.instance_id, mail._now()
+        with self.store._connection(write=True) as conn:
+            friend, ask = grants._friend(conn, self.scope, instance), grants._entry(conn, self.scope, ASK, instance)
+            if friend and friend.state in grants._ACTIVE or grants._entry(conn, self.scope, NO, instance):
+                return
+            asked = _data(ask)
+            left, pin = _data(grants._entry(conn, self.scope, LEFT, instance)), mail_pins._pin(conn, self.binding, instance)
+            before = left.get("key_id") or pin and pin.key_id
+            # Another key never joins by itself, and a yes is for the key that stood there when he said it.
+            new_key = bool(before and before != peer.key_id)
+            if asked.get("yes") and asked.get("key_id") == peer.key_id or not ask and open_door and not new_key and not self._wary(conn):
+                return self._join(conn, peer, now, told=bool(asked))
+            if not ask or asked.get("yes"):
+                self._ask(conn, peer.instance_id, peer.label, peer.key_id, now, new_key=new_key or bool(asked))
+
+    def _wary(self, conn) -> bool:
+        """After one "not mine" everything new is asked about, until he lets that one go."""
+        return any(_data(row).get("wary") for row in conn.execute(select(work).filter_by(**self.scope, kind=NO)))
+
+    def _ask(self, conn, instance, label, key_id, now, *, new_key=False, said_by=None) -> None:
+        grants._put(conn, self.scope, ASK, instance, dict(label=label, key_id=key_id, new_key=new_key, said_by=said_by), now)
+        mail_key_notices.tell(conn, self.scope, "own:" + instance, "mail.notice.ownAsk", label, now)
+        grants.changed(conn)
+
+    def _join(self, conn, peer: Peer, now, *, told: bool) -> None:
+        mail_pins.validate_peer(peer, self.binding, self.book.label)
+        if grants._owner(conn, self.scope, peer.label) == self.binding.local_instance_id:
+            raise MailError("self")
+        if conn.scalar(select(func.count()).select_from(grants._active(self.scope).subquery())) >= 5000:
+            raise MailError("limit", retry_after=3600)
+        peer = grants.follow(conn, self.binding, self.book.label, peer, now)
+        prior = grants._friend(conn, self.scope, peer.instance_id)
+        _drop(conn, self.scope, peer.instance_id, "blocked", "incoming", ASK, LEFT, NONE, AWAY, TOLD)
+        values = dict(**asdict(peer), entry_id=str(uuid4()), request=str(uuid4()), state="friend", since=now.isoformat(), added_by=OWN, name=None,
+                      note=None, proposal_bot=None, asked_us=False, same_owner=True, display_name=None, key_changed=None, blocked_at=None,
+                      nickname=prior.nickname if prior else None, remark=prior.remark if prior else None)
+        conn.execute(insert(friends).values(**self.scope, **values).on_conflict_do_update(set_=values))
+        mail_quiet.befriended(conn, self.scope, peer, now)
+        grants._invalidate(conn, self.binding, now)
+        if told:
+            mail_key_notices.settle(conn, self.scope, "own:" + peer.instance_id)
+        else:
+            mail_key_notices.tell(conn, self.scope, "own:" + peer.instance_id, "mail.notice.ownJoined", peer.label, now)
+
+    # What he says
+
+    def answer(self, conn, uid: str, mine: bool) -> None:
+        now = mail._now()
+        row = conn.execute(select(friends).filter_by(**self.scope, entry_id=uid).where(friends.c.state.in_(("friend", "stopped")))).first()
+        if row and row.added_by == OWN:
+            if not mine:
+                return self._not_mine(conn, row.instance_id, row.label, now, entry=row)
+            # It has another key, and he knows why. The yes is for the key that was seen then, and no other.
+            seen = _data(grants._entry(conn, self.scope, LEFT, row.instance_id)).get("seen")
+            if row.state != "stopped" or not seen:
+                raise MailError("changed")
+            self._forget(conn, row)
+            grants._put(conn, self.scope, ASK, row.instance_id, dict(label=row.label, key_id=seen, yes=True), now)
+            return grants.changed(conn)
+        if row:  # He added it himself. A no only ends the question.
+            if row.blocked_at or not row.same_owner:
+                raise MailError("changed")
+            values = dict(added_by=OWN, name=None) if mine else dict(same_owner=False)
+            conn.execute(friends.update().filter_by(**self.scope, entry_id=uid).values(**values))
+            if not mine:
+                grants._put(conn, self.scope, NO, row.instance_id, dict(label=row.label, friend=True), now)
+            return grants.changed(conn)
+        held = conn.execute(select(work).filter_by(**self.scope, id=uid).where(work.c.kind.in_((ASK, "blocked")))).first()
+        refused = grants._entry(conn, self.scope, NO, held.slot) if held and held.kind == "blocked" else None
+        if not held or held.kind == "blocked" and not (refused and mine):
+            raise MailError("changed")
+        data = _data(held)
+        if not mine:
+            return self._not_mine(conn, held.slot, data["label"], now)
+        if refused:  # A mistake. What it wrote comes back, and the next answer of avibe.bot brings it in again.
+            mail_quiet.change(conn, self.book, "unblock", held.id)
+            key_id = _data(refused).get("key_id")
+            _drop(conn, self.scope, held.slot, NO)
+        else:
+            key_id = data["key_id"]
+        grants._put(conn, self.scope, ASK, held.slot, dict(label=data["label"], key_id=key_id, yes=True), now)
+        mail_key_notices.settle(conn, self.scope, "own:" + held.slot)
+        grants.changed(conn)
+
+    def _not_mine(self, conn, instance, label, now, *, entry=None) -> None:
+        """Out, for good, and with every letter it wrote. Partners that read one are told, and so are his other Avibes."""
+        asked = _data(grants._entry(conn, self.scope, ASK, instance))
+        names = _data(grants._entry(conn, self.scope, NAMES, instance)).get("names") or []
+        if entry:
+            c = letters.c
+            its = select(c.id).join(refs, refs.c.row_id == c.id).where(
+                *(refs.c[k] == v for k, v in self.scope.items()), c.peer_instance_id == instance, c.route == "incoming", c.quiet.is_(None))
+            readers = conn.scalars(select(c.to_bot).where(c.id.in_(its), c.read_at.is_not(None)).distinct()).all()
+            recent = its.where(c.read_at.is_(None) | (c.date > (now - mail_quiet.KEEP).isoformat()))
+            mail_quiet.put_away(conn, list(conn.scalars(recent)), now)
+            for bot in readers:
+                if mail._recipient_enabled(conn, bot):
+                    mail_lines.enqueue(conn, bot, NOT_HIS.format(avibe=label))
+            self._forget(conn, entry)
+        _drop(conn, self.scope, instance, ASK, LEFT, NONE)
+        grants._put(conn, self.scope, NO, instance, dict(label=label, key_id=entry.key_id if entry else asked.get("key_id"), wary=True), now)
+        grants._put(conn, self.scope, "blocked", instance, dict(label=label, address=names[0]["name"] if names else "main", name=None), now)
+        mail_quiet._hush(conn, self.scope, instance)
+        mail_key_notices.settle(conn, self.scope, "own:" + instance)
+        for other in conn.scalars(_own(self.scope).with_only_columns(friends.c.instance_id)).all():
+            grants._put(conn, self.scope, OWED, f"{other} {instance}", dict(instance=instance), now, due=now)
+        grants.changed(conn)
+
+    def unblocked(self, conn, instance) -> None:
+        """He let the refused one go. It never joins, but what is new is no longer asked about because of it."""
+        if row := grants._entry(conn, self.scope, NO, instance):
+            grants._put(conn, self.scope, NO, instance, dict(_data(row), wary=False), mail._now())
+
+    # What the two machines tell each other
+
+    def roster(self, conn) -> list[dict]:
+        """The partners here with a mailbox, by the name each writes from."""
+        called, n = mail_names._bots(conn), mail_names.names.c
+        rows = conn.execute(select(n.name, n.bot).filter_by(closed_at=None, writes_from=True).order_by(n.since, n.name).limit(MOST)).all()
+        return [dict(name=name, display=_CONTROL.sub("", called.get(bot) or "")[:64] or None) for name, bot in rows]
+
+    def due(self) -> list[tuple[Peer, str, str, str]]:
+        """Letters for his other Avibes: (to, type, body, what it settles). The list of names goes at the first meeting and at every change."""
+        with self.store._connection() as conn:
+            rest, found = resting(conn, self.scope), []
+            body = json.dumps(dict(names=self.roster(conn)), ensure_ascii=False, separators=(",", ":"))
+            mark = hashlib.sha256(body.encode()).hexdigest()
+            told = {row.slot: _data(row).get("mark") for row in conn.execute(select(work).filter_by(**self.scope, kind=TOLD))}
+            owed = conn.execute(select(work).filter_by(**self.scope, kind=OWED)).all()
+            for row in conn.execute(_own(self.scope)).all():
+                if row.state != "friend" or row.instance_id in rest:
+                    continue
+                if told.get(row.instance_id) != mark:
+                    found.append((grants._peer(row), "roster", body, mark))
+                found += [(grants._peer(row), "not_mine", each.payload_json, each.id) for each in owed if each.slot.startswith(row.instance_id + " ")]
+            return found
+
+    def heard_at(self) -> dict[str, str]:
+        with self.store._connection() as conn:
+            return {row.slot: row.created_at for row in conn.execute(select(work).filter_by(**self.scope, kind=NAMES))}
+
+    def content(self, conn, kind, body, letter_id) -> bytes:
+        _, name = grants._sender(conn)
+        return build_content(Content(name, name, "", mail._now().isoformat(), 0, letter_id, None, None, body, self.book.label, letter_id, None, type=kind))
+
+    def told(self, peer: Peer, kind: str, settles: str) -> None:
+        with self.store._connection(write=True) as conn:
+            if kind == "roster":
+                grants._put(conn, self.scope, TOLD, peer.instance_id, dict(mark=settles), mail._now())
+            else:
+                conn.execute(work.delete().filter_by(**self.scope, kind=OWED, id=settles))
+
+
+def another_key(conn, scope, friend, peer: Peer, now) -> None:
+    """Remembered with the stop, for his answer."""
+    grants._put(conn, scope, LEFT, friend.instance_id, dict(key_id=friend.key_id, seen=peer.key_id), now)
+
+
+def heard(conn, book, friend, value: Content, now) -> None:
+    """From an entry of the group, under its pinned pair. Whatever else says such a thing is thrown away before."""
+    own = OwnAvibes(book)
+    try:
+        said = json.loads(value.body)
+        if value.type == "roster":
+            names = _names(said)
+            if names != _data(grants._entry(conn, book.scope, NAMES, friend.instance_id)).get("names"):
+                grants._put(conn, book.scope, NAMES, friend.instance_id, dict(names=names), now)
+                grants.changed(conn)
+            return
+        instance = said["instance"]
+        if said.keys() != {"instance"} or not isinstance(instance, str):
+            raise ValueError
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return
+    if instance in (book.binding.local_instance_id, friend.instance_id):
+        return
+    # It asks, it never deletes for good: a false one among his can make a question, and take no true one away.
+    row = conn.execute(_own(book.scope).where(friends.c.instance_id == instance)).first()
+    if row:
+        own._forget(conn, row)
+        own._ask(conn, instance, row.label, row.key_id, now, said_by=friend.label)
+
+
+def _names(said) -> list[dict]:
+    if not isinstance(said, dict) or said.keys() != {"names"} or not isinstance(said["names"], list) or len(said["names"]) > MOST:
+        raise ValueError
+    found = {}
+    for each in said["names"]:
+        if not isinstance(each, dict) or each.keys() != {"name", "display"}:
+            raise ValueError
+        mail_names.check_name(each["name"])
+        display = each["display"]
+        if display is not None and (not isinstance(display, str) or not display.strip() or len(display) > 64 or _CONTROL.search(display)):
+            raise ValueError
+        found[each["name"]] = dict(name=each["name"], display=display)
+    return list(found.values())
+
+
+def listed(conn, scope, history) -> tuple[list[dict], list[dict]]:
+    """For the page: the group, and the questions."""
+    rest = resting(conn, scope)
+    names = {row.slot: _data(row)["names"] for row in conn.execute(select(work).filter_by(**scope, kind=NAMES))}
+    group = []
+    for row in conn.execute(_own(scope)).all():
+        if row.instance_id in rest:
+            continue
+        people = history.get(row.instance_id, [])
+        group.append(dict(id=row.entry_id, avibe=row.label, since=row.since, state=row.state, last=people[0]["last"] if people else None,
+                          key_changed=dict(on=row.key_changed, ask_at=None) if row.key_changed else None,
+                          name=row.nickname, remark=row.remark, names=names.get(row.instance_id, []), **{"with": people}))
+    group.sort(key=lambda item: (item["last"] or "", item["since"]), reverse=True)
+    asks = [dict(id=row.id, avibe=data["label"], at=row.created_at, said_by=data.get("said_by"), new_key=bool(data.get("new_key")))
+            for row in conn.execute(select(work).filter_by(**scope, kind=ASK).order_by(work.c.created_at)) if not (data := _data(row)).get("yes")]
+    return group, asks
+
+
+def waiting(scope):
+    """How many questions stand open, for the number at Contacts."""
+    return select(func.count()).select_from(work).filter_by(**scope, kind=ASK).where(func.json_extract(work.c.payload_json, "$.yes").is_(None))

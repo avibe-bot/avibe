@@ -6839,6 +6839,7 @@ def _mail_owner(context) -> None:
 @app.post("/api/mail/friends/find", include_in_schema=False)
 @app.post("/api/mail/friends/edit", include_in_schema=False)
 @app.post("/api/mail/friends/unblock", include_in_schema=False)
+@app.post("/api/mail/friends/own", include_in_schema=False)
 @app.get("/api/mail/mailboxes", include_in_schema=False)
 @app.get("/api/mail/mailboxes/suggest", include_in_schema=False)
 @app.post("/api/mail/mailboxes/open", include_in_schema=False)

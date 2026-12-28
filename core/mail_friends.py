@@ -115,6 +115,10 @@ def observed(conn: Connection, binding: Binding, peer: Peer, friend, now: dateti
         conn.execute(friends.update().filter_by(**asdict(binding), instance_id=peer.instance_id).values(
             state="stopped", key_changed=now.date().isoformat()))
         mail_key_notices.owe(conn, asdict(binding), friend, now)
+        if friend.added_by == "@own":
+            from core.mail_own import another_key
+
+            another_key(conn, asdict(binding), friend, peer, now)
         changed(conn)
     elif friend.state == "stopped" and matches:
         conn.execute(friends.update().filter_by(**asdict(binding), instance_id=peer.instance_id).values(
