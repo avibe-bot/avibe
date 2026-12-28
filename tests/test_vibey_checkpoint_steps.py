@@ -154,7 +154,31 @@ async def test_one_answer_restarts_after_the_results_without_another_request(eng
     assert await harness.agent._transcript.checkpoint_work(SESSION) is None
 
 
-@pytest.mark.parametrize("case", ["refused", "mind", "block", "mixed", "save", "short", "disabled"])
+async def test_short_retry_resumes_its_original_prompt_on_the_wide_route(engine, session, tmp_path):
+    boundary = Barrier()
+
+    async def retry_on_short(request, cancel):
+        harness.controller.hub_limits["max_output_tokens"] = 32_000
+        yield ProviderError("server", "try again", True)
+
+    harness = wide_checkpoint(engine, tmp_path, retry_on_short, [Done(assistant(CHECKPOINT, calls=[mind_edit(tmp_path)]))],
+                              boundary.stream)
+    await _turn(harness, tokens(80_000))
+    request = harness.request(tokens(82_000))
+    await boundary.stop(harness, request, asyncio.create_task(harness.agent.handle_message(request)))
+    _, wide, short, interrupted = harness.provider.requests
+    assert "same response as any edits" in wide.messages[-1].content[0].text
+    assert short.max_tokens == 32_000 and "in your final reply" in short.messages[-1].content[0].text
+    harness.controller.hub_limits["max_output_tokens"] = 64_000
+    harness.new_agent()
+    harness.provider.scripts.extend([[Done(assistant(CHECKPOINT))], [Done(assistant("answered"))]])
+    await _turn(harness, "later input")
+    assert harness.provider.requests[-2].messages == interrupted.messages
+    (row,) = [row for row in await harness.context_rows() if row.kind == "compaction"]
+    assert row.payload["summarizer"]["prompt_version"] == "checkpoint-v5.2" and "blue umbrella" in row.payload["mind"]
+
+
+@pytest.mark.parametrize("case", ["refused", "mind", "block", "mixed", "save", "short", "disabled", "later"])
 async def test_rejected_edit_answer_still_has_the_follow_up_and_its_repair(engine, session, tmp_path, monkeypatch, case):
     edit = mind_edit(tmp_path)
     calls = [edit]
@@ -165,10 +189,11 @@ async def test_rejected_edit_answer_still_has_the_follow_up_and_its_repair(engin
     elif case == "mixed":
         calls.append(ToolCallBlock("read", "read", {"path": edit.arguments["path"]}))
     early = block("short") if case == "block" else block("unverified " + CHECKPOINT_BODY)
-    harness = wide_checkpoint(engine, tmp_path, [Done(assistant(early, calls=calls))],
+    prior = [[Done(assistant("", calls=[ToolCallBlock("look", "read", {"path": edit.arguments["path"]})]))]] if case == "later" else []
+    harness = wide_checkpoint(engine, tmp_path, *prior, [Done(assistant(early, calls=calls))],
                               [Done(assistant("missing block"))], [Done(assistant(CHECKPOINT))],
                               [Done(assistant("answered"))], maximum=63_999 if case == "short" else 64_000)
-    if case == "mixed":
+    if case in {"mixed", "later"}:
         harness.tools.append(ReadTool())
     elif case == "save":
         async def unavailable(*args):
@@ -179,7 +204,8 @@ async def test_rejected_edit_answer_still_has_the_follow_up_and_its_repair(engin
         (tmp_path / "disable-checkpoint-work").touch()
     await _turn(harness, tokens(80_000))
     await _turn(harness, tokens(82_000))
-    _, initial, follow, repair, _ = harness.provider.requests
+    _, initial, *middle, follow, repair, _ = harness.provider.requests
+    assert len(middle) == len(prior)
     assert ("in your final reply" in initial.messages[-1].content[0].text) == (case in {"short", "disabled"})
     results = follow.messages[-len(calls):]
     assert [r.tool_call_id for r in results] == [call.id for call in calls]

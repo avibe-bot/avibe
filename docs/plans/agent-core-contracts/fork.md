@@ -658,6 +658,9 @@ class SideTurn:
     refused: Optional[str] = None                          # why the purpose could not prepare it: fails at once
     skip_units: int = 0                                    # omit whole units only on overflow
     length_key: Optional[str] = None                       # checkpoint retry scope, C-9 §10
+    freeze: Freeze | None = None                           # private journal base
+    resume: Step | None = None                             # verified saved work
+    separate: Callable[[SideTurn], SideTurn] | None = None # ordinary prompt, same finalized cut
 
 @dataclass(frozen=True)
 class SideTurnResult:

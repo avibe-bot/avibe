@@ -23,6 +23,7 @@ from contextlib import aclosing, asynccontextmanager, suppress
 from copy import copy, deepcopy
 from datetime import datetime, timezone
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Literal, Mapping, Optional, Sequence, TypeVar
 
 from core.agent_core.agent.checkpoint_work import Freeze, Step
@@ -2856,6 +2857,13 @@ class Agent:
                 stamp = await self._scope.call(lambda: asyncio.to_thread(base.fingerprint, view, turn.prompt, prefix))
                 if stamp == step.fingerprint:
                     return turn
+                if turn.separate and not (step.complete and step.reply.tool_calls):
+                    # Pre-upgrade steps and short retries can carry the ordinary prompt under
+                    # this same route key. Still require an exact match of the entire projection.
+                    ordinary = turn.separate(turn)
+                    stamp = await self._scope.call(lambda: asyncio.to_thread(base.fingerprint, view, ordinary.prompt, prefix))
+                    if stamp == step.fingerprint:
+                        return ordinary
             await self._discard_checkpoint()
         except (_Aborted, asyncio.CancelledError):
             raise
@@ -2865,7 +2873,7 @@ class Agent:
 
     def _checkpoint_turn(
         self, request: ModelRequest, selected: ModelSelection, view: ContextView, plan: Budget, cut: int,
-        *, mode: str, reason: str, skip_units: int = 0, resume: Step | None = None, separate: bool = False,
+        *, mode: str, reason: str, skip_units: int = 0, resume: Step | None = None,
     ) -> SideTurn:
         """The checkpoint turn for ``cut`` (C-10 section 12): a whole view, a rolling prefix or a trimmed retry,
         then the checkpoint request, under ``DREAMING``. It starts with the previous mind (the template at a
@@ -2891,18 +2899,20 @@ class Agent:
         lines = memo.lines()
         listed = "".join(f"{line}\n" for line in lines)  # memo.md as the turn starts
         one_answer = (
-            not separate and self.context.checkpoint_store is not None and bool(self.context.scratch_dir)
+            self.context.checkpoint_store is not None and bool(self.context.scratch_dir)
             and checkpoint_max_tokens(selected.capabilities, self.max_tokens) == CHECKPOINT_MAX_TOKENS
         )
-        prompt = checkpoint_request(
-            lines,
-            one_answer=one_answer,
-            mind=prior,
-            scratch=os.path.abspath(self.context.scratch_dir) if self.context and self.context.scratch_dir else None,
-            window=window,
-            trimmed=bool(skip_units),
-            speaks_by_send=self._speaks_by_send,
-        )
+
+        def prompt(combined: bool) -> UserMessage:
+            return checkpoint_request(
+                lines,
+                one_answer=combined,
+                mind=prior,
+                scratch=os.path.abspath(self.context.scratch_dir) if self.context and self.context.scratch_dir else None,
+                window=window,
+                trimmed=bool(skip_units),
+                speaks_by_send=self._speaks_by_send,
+            )
 
         def check(message: AssistantMessage, files: Files, final: bool) -> Optional[str]:
             problem = checkpoint_block(checkpoint_text(message), plan.window)[1]
@@ -2913,13 +2923,13 @@ class Agent:
             found += review_mind(_mind_text(files), start, window).problems()
             return "; ".join(found) or None
 
-        async def fold(reply: SideReply) -> Folded:
+        async def fold(reply: SideReply, *, combined: bool = one_answer) -> Folded:
             # The side turn folds only a reply its check accepted: the block's text is the now.
             checkpoint = checkpoint_block(checkpoint_text(reply.message), plan.window)[0]
             origin = reply.message.origin
             summarizer = {
                 "origin": {"provider": origin.provider, "api": origin.api, "model": origin.model},
-                "prompt_version": ONE_ANSWER_VERSION if one_answer else PROMPT_VERSION,
+                "prompt_version": ONE_ANSWER_VERSION if combined else PROMPT_VERSION,
                 "rounds": reply.rounds,
             }
             left = reply.files
@@ -2959,6 +2969,10 @@ class Agent:
             (row,) = await self._commit_context([("compaction", payload)])
             return Folded(row)
 
+        def separate(turn: SideTurn) -> SideTurn:
+            # Preserve the final cut and frozen base, including any subsequent trim by _recent_checkpoint.
+            return replace(turn, prompt=prompt(False), fold=partial(fold, combined=False), separate=None)
+
         key = self._length_key(request, selected, view, plan)
         freeze = None
         if self.context.checkpoint_store:
@@ -2971,13 +2985,11 @@ class Agent:
             length_key=key,
             freeze=freeze,
             resume=resume,
-            separate=(lambda: self._checkpoint_turn(
-                request, selected, view, plan, cut, mode=mode, reason=reason, skip_units=skip_units, separate=True,
-            )) if one_answer else None,
+            separate=separate if one_answer else None,
             detail=CheckpointDetail(reason=reason, mode=mode),
             units=None if mode == "normal" or skip_units else cut,
             skip_units=skip_units,
-            prompt=prompt,
+            prompt=prompt(one_answer),
             policy=DREAMING,
             max_tokens=lambda capabilities: checkpoint_max_tokens(capabilities, self.max_tokens),
             fold=fold,
@@ -3217,7 +3229,7 @@ class Agent:
                 not seeded or turn.max_tokens(selected.capabilities) < CHECKPOINT_MAX_TOKENS
             ):
                 # A transient retry may resolve a smaller route before the first answer.
-                turn = turn.separate()
+                turn = turn.separate(turn)
             request, tools, plan = self._side_request(system, selected, turn, view, so_far, anchor)
             follow_up_output = self._follow_up_output(turn, selected)
             if turn.length_key:

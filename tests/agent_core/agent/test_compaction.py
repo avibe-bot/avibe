@@ -1245,6 +1245,22 @@ async def test_the_ladder_rolls_when_no_fork_can_take_the_whole_context():
     assert events[-1].reason == "completed"
 
 
+async def test_failed_seed_keeps_the_final_trim_on_a_full_output_route(tmp_path):
+    from unittest.mock import AsyncMock
+
+    store = InMemoryTranscriptStore()
+    await _history_on_a_large_window(store, [5_000] * 9)
+    route = replace(LARGE, capabilities=replace(LARGE.capabilities, input_limit=90_000, max_output_tokens=64_000))
+    (tmp_path / "scratch").touch()  # a file, not a directory: seed must fail
+    model = Model([[Done(assistant("done"))]], [[Done(assistant(CHECKPOINT))]])
+    context = _v5(tmp_path, checkpoint_store=AsyncMock(checkpoint_work=AsyncMock(return_value=None)))
+    await run(make_agent(model, store=store, selection=route, context=context, max_tokens=64_000))
+    (fork,) = model.checkpoint_requests
+    assert _calls(fork) == ["read-6", "read-7", "read-8"]
+    assert "in your final reply" in fork.messages[-1].content[0].text
+    assert CHECKPOINT_BODY in checkpoint_message(model.conversation_requests[-1])
+
+
 async def test_recent_checkpoint_budgets_the_opening_message_before_taking_another_batch():
     store = InMemoryTranscriptStore()
     await _history_on_a_large_window(store, [5_000] * 9)
