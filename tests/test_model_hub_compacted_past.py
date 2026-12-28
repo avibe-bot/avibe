@@ -69,6 +69,7 @@ def _sent(service):
 
 @pytest.mark.parametrize("kind", ["compaction", "compaction_summary", "context_compaction"])
 def test_a_provider_that_cannot_read_it_gets_the_line_in_its_place(tmp_path, kind):
+    """MH-CODEX-MOVE-002."""
     relay = _source("src_relay0001", "Relay")
     service = _service(tmp_path, sources=[relay], outcomes=[_answer(relay)] * 2)
     assert _send(service, times=2, block={**BLOCK, "type": kind}) == [200, 200]

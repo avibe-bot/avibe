@@ -7,6 +7,8 @@ capability:
     - tests/test_model_hub_balance.py
     - tests/test_model_hub_vibey_consumer.py
     - tests/test_model_hub_needs_person_launch.py
+    - tests/test_codex_provider_change.py
+    - tests/test_model_hub_compacted_past.py
     - tests/test_model_hub_final_refusal.py
     - tests/test_model_hub_hosted_pinning.py
     - tests/test_model_hub_hosted_tools_resolution.py
@@ -1318,6 +1320,24 @@ scenarios:
     test: tests/e2e/test_model_hub_catalog_consumer.py::test_claude_hub_launch_applies_user_settings_but_not_their_connection
     related_tests:
       - tests/test_claude_cli_path.py::test_session_handler_pins_hub_connection_in_launch_settings
+  - id: MH-CODEX-MOVE-001
+    name: A Codex chat goes on in a copy of its thread when its provider changes, and a refused copy holds nothing
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_codex_provider_change.py::test_the_chat_goes_on_in_a_copy_and_makes_another_only_for_another_change
+    related_tests:
+      - tests/test_codex_provider_change.py::test_a_refused_copy_is_said_once_and_the_message_goes_back_as_not_sent
+      - tests/test_codex_provider_change.py::test_a_cut_before_the_binding_keeps_the_chat_on_its_old_thread
+  - id: MH-CODEX-MOVE-002
+    name: A history condensed by one account goes only where it may be readable, and its place names the gap
+    status: covered
+    kind: routing
+    layer: contract
+    test: tests/test_model_hub_compacted_past.py::test_a_provider_that_cannot_read_it_gets_the_line_in_its_place
+    related_tests:
+      - tests/test_model_hub_compacted_past.py::test_another_accounts_block_is_refused_once_and_never_sent_again
+      - tests/test_model_hub_compacted_past.py::test_a_fall_over_inside_the_hub_from_the_account_that_wrote_it_names_the_gap
   - id: MH-CODEX-LAUNCH-001
     name: Native Codex provider settings preserve the configured Hub Source and upstream model
     status: covered

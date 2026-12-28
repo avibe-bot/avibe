@@ -138,6 +138,7 @@ def _marker(store, thread):
 
 @BOTH_WAYS
 def test_the_chat_goes_on_in_a_copy_and_makes_another_only_for_another_change(codex_chat, began_on, now_on):
+    """MH-CODEX-MOVE-001."""
     chat, _agent, store = codex_chat(began_on=began_on, now_on=now_on)
 
     async def scenario():
