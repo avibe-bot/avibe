@@ -297,6 +297,15 @@ def test_what_comes_later_is_read_and_told(out):
     assert out.standing(0)[:2] == ("failed", "no_such_address")
 
 
+def test_not_for_now_can_become_never_and_never_the_other_way(out):
+    out.send()
+    letter_id = out.relay.amazon[0]["letter_id"]
+    for said, stands in (("not_taken", "not_taken"), ("rejected", "rejected"), ("not_taken", "rejected"), ("complained", "complained"), ("rejected", "complained")):
+        out.relay.becomes(letter_id, said)
+        out.later(400)
+        assert out.standing()[:2] == ("failed", stands)
+
+
 def test_it_asks_often_then_seldom_then_never(out):
     out.send()
     calls = lambda: out.relay.calls["outside/outcomes"]  # noqa: E731

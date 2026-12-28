@@ -41,14 +41,15 @@ KINDS = frozenset(("ade adp app asp bas bat cer chm cmd com cpl crt csh der exe 
                    "psc1 psc2 tmp url vb vbe vbs vps vsmacros vss vst vsw vxd ws wsc wsf wsh xnk").split())
 _REFERENCE = re.compile(r"(?=.{1,255}\Z)<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,128}@[A-Za-z0-9.-]{1,128}>\Z", re.A)
 _ANSWER = re.compile(r"\s*(re|aw|sv|antw|回复|回覆|答复|答覆)\s*[:：]", re.I)
-#: How far a mail has come. It only goes forward, whichever word comes first.
-_RANK = {"ready": 0, "sending": 1, "uncertain": 2, "sent": 3, "complained": 5}
+#: How far a mail has come, as avibe.bot counts it. It only goes forward, whichever word comes first. What was not taken for now can still be
+#: refused for good.
+_RANK = {"ready": 0, "sending": 1, "uncertain": 2, "sent": 3, "not_taken": 4, "complained": 6}
 FINAL = frozenset({"refused", "no_such_address", "rejected", "not_taken", "virus", "known_dead", "complained"})
 STATES = FINAL | {"sending", "uncertain", "sent"}
 
 
 def rank(state: str) -> int:
-    return _RANK.get(state, 4)
+    return _RANK.get(state, 5)
 
 
 @dataclass(frozen=True)
