@@ -30,6 +30,7 @@ import { livePendingDeviceRequests, usePendingDeviceRequestsList } from '../../c
 import { liveVaultRequests } from '../../lib/vaultPendingRequests';
 import { VaultPendingRequests } from '../ui/vault-pending-requests';
 import { useMinute } from '../../lib/useMinute';
+import { useLatestRef } from '../../lib/useLatestRef';
 import { UnsavedChangesContext } from '../../context/unsavedChangesContext';
 import { Button } from '../ui/button';
 import { NotificationMenu } from './NotificationMenu';
@@ -55,6 +56,205 @@ const EMPTY_DEVICE_REQUESTS: ReturnType<typeof livePendingDeviceRequests> = [];
 const PANEL_CLASS = 'overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0';
 const BASE_FILTER_TABS = ['unread', 'all'] as const;
 const MANAGER_FILTER_TABS = ['unread', 'all', 'todo'] as const;
+/** Grace window (ms) after lifting a finger/pointer for its click to land on the original row
+ *  before swapping away when no click follows (for example a swipe commit or scroll). */
+const POST_LIFT_CLICK_GRACE_MS = 180;
+/** Window (ms) after a non-click deferred swap to swallow any late synthetic click from that
+ *  same touch lift so it cannot activate a newly mounted unread row underneath. */
+const STRAY_CLICK_GUARD_MS = 350;
+
+/** Keeps the Unread-tab waiting to-do block mounted while a finger/pointer is pressing the
+ *  screen or pulling a row, so arriving unread messages wait until release and the release
+ *  always counts on the original row rather than clicking a newly mounted unread row. */
+function useHoldWhilePointerActive(canShowWaiting: boolean, unreadCaughtUp: boolean): boolean {
+  const [pointerHeld, setPointerHeld] = useState(false);
+  const unreadCaughtUpRef = useLatestRef(unreadCaughtUp);
+  const strayClickAbortRef = useRef<AbortController | null>(null);
+
+  if (!canShowWaiting && pointerHeld) {
+    setPointerHeld(false);
+  }
+  const showingWaiting = canShowWaiting && (unreadCaughtUp || pointerHeld);
+
+  useEffect(() => () => {
+    strayClickAbortRef.current?.abort();
+    strayClickAbortRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    if (!showingWaiting) return;
+
+    const activePointers = new Set<number>();
+    let touchDown = false;
+    let awaitingPostLiftClick = false;
+    let releaseTimer: number | null = null;
+
+    const clearReleaseTimer = () => {
+      if (releaseTimer !== null) {
+        window.clearTimeout(releaseTimer);
+        releaseTimer = null;
+      }
+    };
+
+    const armStrayClickGuard = () => {
+      strayClickAbortRef.current?.abort();
+      const guard = new AbortController();
+      strayClickAbortRef.current = guard;
+      const timer = window.setTimeout(() => {
+        guard.abort();
+        if (strayClickAbortRef.current === guard) strayClickAbortRef.current = null;
+      }, STRAY_CLICK_GUARD_MS);
+      guard.signal.addEventListener('abort', () => window.clearTimeout(timer), { once: true });
+      window.addEventListener(
+        'click',
+        (event) => {
+          if (event.detail === 0) return;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          guard.abort();
+          if (strayClickAbortRef.current === guard) strayClickAbortRef.current = null;
+        },
+        { capture: true, signal: guard.signal },
+      );
+      window.addEventListener(
+        'pointerdown',
+        () => {
+          guard.abort();
+          if (strayClickAbortRef.current === guard) strayClickAbortRef.current = null;
+        },
+        { capture: true, passive: true, signal: guard.signal },
+      );
+    };
+
+    const finishRelease = (seenClick: boolean) => {
+      clearReleaseTimer();
+      awaitingPostLiftClick = false;
+      if (!seenClick && !unreadCaughtUpRef.current) {
+        armStrayClickGuard();
+      }
+      setPointerHeld(false);
+    };
+
+    const scheduleRelease = (delayMs: number) => {
+      clearReleaseTimer();
+      awaitingPostLiftClick = delayMs > 0;
+      releaseTimer = window.setTimeout(() => finishRelease(false), delayMs);
+    };
+
+    const ac = new AbortController();
+    const { signal } = ac;
+
+    window.addEventListener(
+      'pointerdown',
+      (event) => {
+        if (event.pointerType === 'mouse' && event.button !== 0) return;
+        activePointers.add(event.pointerId);
+        clearReleaseTimer();
+        awaitingPostLiftClick = false;
+        setPointerHeld(true);
+      },
+      { capture: true, passive: true, signal },
+    );
+
+    window.addEventListener(
+      'touchstart',
+      (event) => {
+        touchDown = event.touches.length > 0;
+        if (touchDown) {
+          clearReleaseTimer();
+          awaitingPostLiftClick = false;
+          setPointerHeld(true);
+        }
+      },
+      { capture: true, passive: true, signal },
+    );
+
+    window.addEventListener(
+      'pointerup',
+      (event) => {
+        activePointers.delete(event.pointerId);
+        if (activePointers.size === 0 && !touchDown) {
+          scheduleRelease(POST_LIFT_CLICK_GRACE_MS);
+        }
+      },
+      { capture: true, passive: true, signal },
+    );
+
+    window.addEventListener(
+      'pointercancel',
+      (event) => {
+        activePointers.delete(event.pointerId);
+        if (activePointers.size === 0 && !touchDown) {
+          scheduleRelease(0);
+        }
+      },
+      { capture: true, passive: true, signal },
+    );
+
+    window.addEventListener(
+      'touchend',
+      (event) => {
+        touchDown = event.touches.length > 0;
+        if (activePointers.size === 0 && !touchDown) {
+          scheduleRelease(POST_LIFT_CLICK_GRACE_MS);
+        }
+      },
+      { capture: true, passive: true, signal },
+    );
+
+    window.addEventListener(
+      'touchcancel',
+      () => {
+        touchDown = false;
+        if (activePointers.size === 0) {
+          scheduleRelease(0);
+        }
+      },
+      { capture: true, passive: true, signal },
+    );
+
+    // Bubble phase on window runs after React's delegated onClick handlers, so the
+    // original row's tap/action finishes before we release and swap to the Unread list.
+    window.addEventListener(
+      'click',
+      () => {
+        if (awaitingPostLiftClick) {
+          finishRelease(true);
+        }
+      },
+      { capture: false, signal },
+    );
+
+    window.addEventListener(
+      'blur',
+      (event) => {
+        if (event.target !== event.currentTarget) return;
+        activePointers.clear();
+        touchDown = false;
+        finishRelease(false);
+      },
+      { capture: true, passive: true, signal },
+    );
+
+    document.addEventListener(
+      'visibilitychange',
+      () => {
+        if (document.visibilityState === 'visible') return;
+        activePointers.clear();
+        touchDown = false;
+        finishRelease(false);
+      },
+      { signal },
+    );
+
+    return () => {
+      ac.abort();
+      clearReleaseTimer();
+    };
+  }, [showingWaiting, unreadCaughtUpRef]);
+
+  return showingWaiting;
+}
 
 const MemoVaultPendingRequests = memo(VaultPendingRequests);
 
@@ -320,13 +520,9 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   // The tab changes when a person taps it, and never otherwise (owner, 2026-12-27): with nothing
   // unread, Unread stays open and says so.
   const [filter, setFilterState] = useState<FilterMode>(readInboxFilter);
-  const [pinnedWaitingVisitKey, setPinnedWaitingVisitKey] = useState<string | null>(null);
-  const focusUnreadAfterSwitchRef = useRef(false);
   const setFilter = useCallback((next: FilterMode) => {
     setFilterState(next);
     writeInboxFilter(next);
-    // Tapping Unread while already on Unread with held new messages releases the pin to show them.
-    if (next === 'unread') setPinnedWaitingVisitKey(null);
   }, []);
 
   // Coming to /inbox while it is already open reads the tab again: the sidebar's list asks for
@@ -338,7 +534,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     setFilterState(readInboxFilter());
   }, [location.key]);
 
-  const { todos, todosStatus, todosLoadedOnce, todosRefreshFailed } = useTodos();
+  const { todos, todosStatus, todosLoadedOnce } = useTodos();
   const showTodoTab = Boolean(capabilities.can_manage_instance) && todosStatus !== 'forbidden';
   const activeFilter: FilterMode = filter === 'todo' && !showTodoTab ? 'unread' : filter;
   // Tab count is shown only once the server has answered (never 0 while unknown).
@@ -472,51 +668,19 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   const rowsHandover = useSkeletonHandover(showSkeleton);
   const showEmpty = !showSkeleton && !showFailed && visible.length === 0 && !hasMore;
 
-  // When Unread is caught up and waiting to-dos exist, show them right here. Latch per
-  // (location.key, activeFilter) so newly arriving unread messages NEVER push the waiting rows
-  // down under the reader's finger: instead, swap the single header line in place to a clickable
-  // "N new messages" button (same line height, 0px shift) while updating the tab badge.
-  // Clicking that line or leaving the tab/page switches to the normal Unread card list.
-  // Once the block stands on this visit, a later refresh failure keeps the existing rows visible.
-  const canStartWaitingUnderUnread = showTodoTab
+  // When Unread is caught up and waiting to-dos exist, show them right here. As soon as new
+  // unread arrives, switch back to the normal Unread list — deferring only while a finger/pointer
+  // is actively pressing the screen or pulling a row so the release counts on that original row
+  // and never clicks the newly mounted unread row.
+  const canShowWaiting = activeFilter === 'unread'
+    && showTodoTab
     && todosLoadedOnce
-    && todosStatus === 'loaded'
-    && !todosRefreshFailed
     && waitingRows.length > 0;
-  const unreadVisitKey = `${location.key}:${activeFilter}`;
   const unreadCaughtUp = activeFilter === 'unread'
     && showEmpty
     && unreadSessions === 0
     && totalUnread === 0;
-  if (
-    (activeFilter !== 'unread' || (!unreadCaughtUp && waitingRows.length === 0))
-    && pinnedWaitingVisitKey !== null
-  ) {
-    setPinnedWaitingVisitKey(null);
-  } else if (unreadCaughtUp && canStartWaitingUnderUnread && pinnedWaitingVisitKey !== unreadVisitKey) {
-    setPinnedWaitingVisitKey(unreadVisitKey);
-  }
-  const isPinnedWaiting = activeFilter === 'unread' && pinnedWaitingVisitKey === unreadVisitKey;
-  const showWaitingUnderUnread = activeFilter === 'unread'
-    && showTodoTab
-    && waitingRows.length > 0
-    && (isPinnedWaiting || (unreadCaughtUp && canStartWaitingUnderUnread));
-  // Count actual unread messages (totalUnread), falling back to conversations/visible if marked unread.
-  const heldUnreadCount = showWaitingUnderUnread ? Math.max(totalUnread, unreadSessions, visible.length) : 0;
-  const onShowArrivedUnread = useCallback((event: ReactMouseEvent<HTMLButtonElement>) => {
-    focusUnreadAfterSwitchRef.current = event.detail === 0;
-    setPinnedWaitingVisitKey(null);
-  }, []);
-
-  useLayoutEffect(() => {
-    if (!focusUnreadAfterSwitchRef.current || showWaitingUnderUnread) return;
-    focusUnreadAfterSwitchRef.current = false;
-    const root = listRef.current;
-    if (!root) return;
-    const firstRowLink = root.querySelector<HTMLElement>('[data-inbox-session-id]:not([data-flip-ghost] *) a[href]');
-    const target = firstRowLink ?? root.querySelector<HTMLElement>('[data-inbox-filter="unread"]');
-    target?.focus();
-  }, [showWaitingUnderUnread, visible]);
+  const showWaitingUnderUnread = useHoldWhilePointerActive(canShowWaiting, unreadCaughtUp);
 
   return (
     <div
@@ -586,18 +750,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
         ) : showWaitingUnderUnread ? (
           <section data-inbox-unread-waiting="" className="flex flex-col">
             <p data-inbox-empty="" className="px-4 pt-6 pb-3 text-center text-scope-lead leading-5 text-muted">
-              {heldUnreadCount > 0 ? (
-                <button
-                  type="button"
-                  data-inbox-unread-arrived=""
-                  onClick={onShowArrivedUnread}
-                  className="relative inline cursor-pointer rounded-sm border-0 bg-transparent p-0 align-baseline text-scope-lead leading-5 font-medium text-mint-ink tabular-nums underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring after:absolute after:-inset-x-4 after:-top-3 after:-bottom-2.5 after:content-['']"
-                >
-                  {t('todo.unreadNewArrived', { count: heldUnreadCount })}
-                </button>
-              ) : (
-                t('todo.unreadWaiting')
-              )}
+              {t('todo.unreadWaiting')}
             </p>
             <TodoWaitingList finePointer={finePointer} />
           </section>

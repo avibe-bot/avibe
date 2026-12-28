@@ -587,8 +587,9 @@ test.describe('Todo and Saved real-touch walk', () => {
     await expect(page.locator('[data-flip-id="m_w2"]:not([data-flip-ghost])')).toHaveCount(0);
   });
 
-  test('Unread waiting to-dos stay at the exact same y (0px shift) at 390px phone width when a new unread arrives', async ({ page }) => {
+  test('Unread waiting to-dos swap immediately when idle and wait for finger release without click-through at 390px', async ({ page, browserName }) => {
     await page.setViewportSize(NARROW);
+    const cdp = browserName === 'chromium' ? await page.context().newCDPSession(page) : null;
     await page.addInitScript(() => {
       Object.defineProperty(navigator, 'clipboard', {
         configurable: true,
@@ -627,6 +628,19 @@ test.describe('Todo and Saved real-touch walk', () => {
     await serveProduct(page, 'zh');
     await page.route('**/api/inbox**', (route) => route.fulfill({
       json: { sessions: [], unread_by_session: {}, unread_counts: {}, marked_unread: [], next_cursor: null },
+    }));
+    await page.route('**/api/sessions/top_1**', (route) => route.fulfill({
+      json: {
+        id: 'top_1',
+        scope_id: 'avibe::topic::top_1',
+        title: '发布准备',
+        partner: 'main',
+        status: 'active',
+        visibility: 'topic',
+        messages: [],
+        queued: [],
+        capabilities: { can_chat: true },
+      },
     }));
     await page.route('**/api/todos', (route) => route.fulfill({
       json: {
@@ -669,15 +683,6 @@ test.describe('Todo and Saved real-touch walk', () => {
       },
     }));
 
-    await open(page, '/inbox', { lang: 'zh', theme: 'light' });
-    await expect(page.getByText('都看完了，还有这些在等你')).toBeVisible();
-    const firstRow = page.locator('[data-todo="m_w1:0"]').first();
-    await expect(firstRow).toBeVisible();
-
-    const boxBefore = await firstRow.boundingBox();
-    expect(boxBefore).not.toBeNull();
-
-    // Deliver a new unread message while the reader stays on Unread.
     const arrivedRow = {
       session_id: 'ses_new',
       scope_id: null,
@@ -691,7 +696,7 @@ test.describe('Todo and Saved real-touch walk', () => {
       unread_count: 1,
       unread: true,
     };
-    await page.evaluate((row) => {
+    const emitUnread = () => page.evaluate((row) => {
       const emit = (window as unknown as { __emitSse: (type: string, data: object) => void }).__emitSse;
       emit('inbox.session.updated', row);
       emit('inbox.unread.changed', {
@@ -701,19 +706,43 @@ test.describe('Todo and Saved real-touch walk', () => {
       });
     }, arrivedRow);
 
-    await expect(page.locator('[data-inbox-unread-arrived]')).toHaveText('有 1 条新消息');
-    await expect(page.locator('[data-inbox-filter="unread"]')).toContainText('1');
-    await expect(page.locator('[data-inbox-markall]')).toHaveCount(0);
+    // 1. Idle: new unread immediately replaces waiting to-dos with the normal Unread list + Mark all read.
+    await open(page, '/inbox', { lang: 'zh', theme: 'light' });
+    await expect(page.getByText('都看完了，还有这些在等你')).toBeVisible();
+    await expect(page.locator('[data-todo="m_w1:0"]').first()).toBeVisible();
 
-    // Waiting to-dos must not move a single pixel vertically under the finger.
-    const boxAfter = await firstRow.boundingBox();
-    expect(boxAfter).not.toBeNull();
-    expect(boxAfter!.y).toBe(boxBefore!.y);
-
-    // Clicking "有 1 条新消息" switches to the normal Unread card list and reveals "全部已读".
-    await page.locator('[data-inbox-unread-arrived]').click();
+    await emitUnread();
+    await expect(page.locator('[data-inbox-unread-waiting]')).toHaveCount(0);
     await expect(page.getByText('新来的消息')).toBeVisible();
     await expect(page.locator('[data-inbox-markall]')).toBeVisible();
-    await expect(page.locator('[data-inbox-unread-waiting]')).toHaveCount(0);
+
+    // 2. Finger pressed on a waiting row while unread arrives: row stays under the finger,
+    //    and lifting opens THAT waiting to-do's chat (never the newly arrived unread row).
+    await open(page, '/inbox', { lang: 'zh', theme: 'light' });
+    await expect(page.getByText('都看完了，还有这些在等你')).toBeVisible();
+    const firstRow = page.locator('[data-todo="m_w1:0"]').first();
+    const box = await firstRow.boundingBox();
+    expect(box).not.toBeNull();
+    const x = Math.round(box!.x + box!.width * 0.45);
+    const y = Math.round(box!.y + box!.height * 0.5);
+
+    if (cdp) {
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y, id: 1 }] });
+    } else {
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+    }
+    await emitUnread();
+    // Waiting row remains visible under the held finger.
+    await expect(firstRow).toBeVisible();
+    await expect(page.getByText('新来的消息')).toHaveCount(0);
+
+    // Lift finger: tap counts for the original waiting row, navigating to top_1?msg=m_w1, not ses_new.
+    if (cdp) {
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    } else {
+      await page.mouse.up();
+    }
+    await expect(page).toHaveURL(/\/chat\/top_1\?msg=m_w1/);
   });
 });

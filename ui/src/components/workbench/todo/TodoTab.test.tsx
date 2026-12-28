@@ -370,178 +370,165 @@ describe('InboxPage third tab and bar permissions', () => {
     expect(document.querySelector('[data-todo-tab]')).toBeNull();
   });
 
-  it('shows waiting to-dos under Unread when caught up, keeps them anchored when new unread arrives, and resets on leaving the tab', async () => {
-    writeInboxFilter('unread');
-    const store = new TodoStore();
-    store.seed({
-      todos: [
-        sampleTodo({ id: 't_wait:0', line: '等老板拍板', answered_at: null }),
-        sampleTodo({ id: 't_pale:0', line: '已回过的行', answered_at: new Date().toISOString() }),
-      ],
-      struckToday: [sampleStruck({ id: 't_struck:0', line: '今天划掉的' })],
-      todosStatus: 'loaded',
-      todosLoadedOnce: true,
-    });
-    const i18n = makeI18n('zh');
-    const unreadSession = {
-      session_id: 'ses_new',
-      scope_id: null,
-      project_id: null,
-      project_name: null,
-      title: '刚到的新消息',
-      last_activity_at: new Date().toISOString(),
-      last_message_author: 'agent',
-      preview_text: '新回复',
-      preview_at: new Date().toISOString(),
-      unread_count: 1,
-      unread: true,
-    };
+  it('shows waiting to-dos under Unread when caught up, swaps immediately when idle, and holds only while a finger/pointer is pressing or pulling', async () => {
+    vi.useFakeTimers();
+    try {
+      writeInboxFilter('unread');
+      const store = new TodoStore();
+      store.seed({
+        todos: [
+          sampleTodo({ id: 't_wait:0', session_id: 'top_wait', message_id: 'm_wait', line: '等老板拍板', answered_at: null }),
+          sampleTodo({ id: 't_pale:0', line: '已回过的行', answered_at: new Date().toISOString() }),
+        ],
+        struckToday: [sampleStruck({ id: 't_struck:0', line: '今天划掉的' })],
+        todosStatus: 'loaded',
+        todosLoadedOnce: true,
+      });
+      const i18n = makeI18n('zh');
+      const unreadSession = {
+        session_id: 'ses_new',
+        scope_id: null,
+        project_id: null,
+        project_name: null,
+        title: '刚到的新消息',
+        last_activity_at: new Date().toISOString(),
+        last_message_author: 'agent',
+        preview_text: '新回复',
+        preview_at: new Date().toISOString(),
+        unread_count: 1,
+        unread: true,
+      };
+      const strikeTodo = vi.fn();
+      function LocationProbe() {
+        const loc = useLocation();
+        return <span data-loc="">{`${loc.pathname}${loc.search}`}</span>;
+      }
 
-    const renderInbox = () => (
-      <I18nextProvider i18n={i18n}>
-        <MemoryRouter initialEntries={['/inbox']}>
-          <InstanceAuthorizationContext.Provider
-            value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
-          >
-            <BotsContext.Provider value={botsState}>
-              <TodosContext.Provider value={contextFor(store, { canManageTodos: true })}>
-                <InboxPage onOpenSearch={() => {}} />
-              </TodosContext.Provider>
-            </BotsContext.Provider>
-          </InstanceAuthorizationContext.Provider>
-        </MemoryRouter>
-      </I18nextProvider>
-    );
+      const renderInbox = () => (
+        <I18nextProvider i18n={i18n}>
+          <MemoryRouter initialEntries={['/inbox']}>
+            <LocationProbe />
+            <InstanceAuthorizationContext.Provider
+              value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+            >
+              <BotsContext.Provider value={botsState}>
+                <TodosContext.Provider value={{ ...contextFor(store, { canManageTodos: true }), strikeTodo }}>
+                  <InboxPage onOpenSearch={() => {}} />
+                </TodosContext.Provider>
+              </BotsContext.Provider>
+            </InstanceAuthorizationContext.Provider>
+          </MemoryRouter>
+        </I18nextProvider>
+      );
 
-    // 1. Open on Unread with 0 unread -> shows "都看完了，还有这些在等你" + ONLY waiting row (no pale, no crossed).
-    inboxFeed.inboxSessions = [];
-    inboxFeed.unreadBySession = {};
-    inboxFeed.unreadSessions = 0;
-    inboxFeed.totalUnread = 0;
-    const { rerender } = render(renderInbox());
+      // 1. Open on Unread with 0 unread -> shows "都看完了，还有这些在等你" + ONLY waiting row (no pale, no crossed).
+      inboxFeed.inboxSessions = [];
+      inboxFeed.unreadBySession = {};
+      inboxFeed.unreadSessions = 0;
+      inboxFeed.totalUnread = 0;
+      const { rerender, unmount } = render(renderInbox());
 
-    expect(screen.getByText('都看完了，还有这些在等你')).toBeTruthy();
-    expect(screen.getByText('等老板拍板')).toBeTruthy();
-    expect(screen.queryByText('已回过的行')).toBeNull();
-    expect(screen.queryByText('今天划掉的')).toBeNull();
-    // Unread tab count stays absent (never counts waiting todos).
-    expect(document.querySelector('[data-inbox-filter="unread"]')?.textContent?.trim()).toBe('未读');
+      expect(screen.getByText('都看完了，还有这些在等你')).toBeTruthy();
+      expect(screen.getByText('等老板拍板')).toBeTruthy();
+      expect(screen.queryByText('已回过的行')).toBeNull();
+      expect(screen.queryByText('今天划掉的')).toBeNull();
+      expect(document.querySelector('[data-inbox-filter="unread"]')?.textContent?.trim()).toBe('未读');
 
-    // 2. While staying on Unread, a new unread message arrives -> do NOT insert cards above;
-    // swap the header line in place to clickable "有 1 条新消息", keep the exact same row DOM node
-    // and open menu, update the tab badge immediately, and keep "全部已读" hidden until switched.
-    const rowBefore = document.querySelector('[data-todo="t_wait:0"]');
-    expect(rowBefore).toBeTruthy();
-    fireEvent.contextMenu(rowBefore!);
-    expect(screen.getByRole('button', { name: '急' })).toBeTruthy();
+      // 2. While idle (no finger pressing), new unread arrives -> immediately swaps to normal Unread list + Mark all read.
+      inboxFeed.inboxSessions = [unreadSession] as never;
+      inboxFeed.unreadBySession = { ses_new: 1 };
+      inboxFeed.unreadSessions = 1;
+      inboxFeed.totalUnread = 1;
+      rerender(renderInbox());
 
-    inboxFeed.inboxSessions = [unreadSession] as never;
-    inboxFeed.unreadBySession = { ses_new: 1 };
-    inboxFeed.unreadSessions = 1;
-    inboxFeed.totalUnread = 1;
-    rerender(renderInbox());
+      expect(document.querySelector('[data-inbox-unread-waiting]')).toBeNull();
+      expect(screen.getByText('刚到的新消息')).toBeTruthy();
+      expect(document.querySelector('[data-inbox-markall]')).toBeTruthy();
 
-    expect(screen.queryByText('刚到的新消息')).toBeNull();
-    expect(document.querySelector('[data-inbox-unread-waiting]')).toBeTruthy();
-    const arrivedBtn = document.querySelector<HTMLButtonElement>('[data-inbox-unread-arrived]');
-    expect(arrivedBtn?.textContent).toBe('有 1 条新消息');
-    expect(document.querySelector('[data-inbox-filter="unread"]')?.textContent).toContain('1');
-    expect(document.querySelector('[data-inbox-markall]')).toBeNull();
-    // Exact same DOM node & open menu preserved across new-unread arrival.
-    expect(document.querySelector('[data-todo="t_wait:0"]')).toBe(rowBefore);
-    expect(screen.getByRole('button', { name: '急' })).toBeTruthy();
+      // 3. Clear unread (read / Mark all read) -> waiting to-dos connect back in place.
+      inboxFeed.inboxSessions = [];
+      inboxFeed.unreadBySession = {};
+      inboxFeed.unreadSessions = 0;
+      inboxFeed.totalUnread = 0;
+      rerender(renderInbox());
+      expect(screen.getByText('都看完了，还有这些在等你')).toBeTruthy();
 
-    // Close the row's action dialog so pointer interactions continue cleanly.
-    fireEvent.click(screen.getByRole('button', { name: '关闭' }));
+      // 4. Finger/pointer is pressed on a waiting row when new unread arrives -> stays put until release,
+      //    and lifting to tap counts on the original waiting row (never the newly arrived unread row).
+      const waitRow = document.querySelector<HTMLElement>('[data-todo="t_wait:0"]')!;
+      const waitLink = waitRow.querySelector<HTMLAnchorElement>('a[href]')!;
+      fireEvent.pointerDown(waitLink, { pointerId: 1, pointerType: 'touch', clientX: 80, clientY: 220 });
 
-    // 2b. Three unread messages in ONE conversation -> inline line says "有 3 条新消息" while tab badge stays "1".
-    inboxFeed.unreadBySession = { ses_new: 3 };
-    inboxFeed.unreadSessions = 1;
-    inboxFeed.totalUnread = 3;
-    rerender(renderInbox());
-    expect(document.querySelector<HTMLButtonElement>('[data-inbox-unread-arrived]')?.textContent).toBe('有 3 条新消息');
-    expect(document.querySelector('[data-inbox-filter="unread"]')?.textContent).toContain('1');
-    expect(document.querySelector('[data-todo="t_wait:0"]')).toBe(rowBefore);
+      inboxFeed.inboxSessions = [unreadSession] as never;
+      inboxFeed.unreadBySession = { ses_new: 1 };
+      inboxFeed.unreadSessions = 1;
+      inboxFeed.totalUnread = 1;
+      rerender(renderInbox());
 
-    // 2c. While the waiting block already stands on this visit, a later refresh failure keeps the rows visible.
-    act(() => store.seed({
-      todos: [sampleTodo({ id: 't_wait:0', line: '等老板拍板', answered_at: null })],
-      todosStatus: 'loaded',
-      todosLoadedOnce: true,
-      todosRefreshFailed: true,
-    }));
-    expect(document.querySelector('[data-inbox-unread-waiting]')).toBeTruthy();
-    expect(screen.getByText('等老板拍板')).toBeTruthy();
+      // Still holding the waiting row while pressed.
+      expect(document.querySelector('[data-todo="t_wait:0"]')).toBe(waitRow);
+      expect(screen.queryByText('刚到的新消息')).toBeNull();
 
-    // Restore clean todos state and press Enter (detail: 0) on "有 3 条新消息" -> switches to normal unread list,
-    // shows "全部已读", and moves keyboard focus to the first unread row's link instead of body.
-    act(() => store.seed({
-      todos: [sampleTodo({ id: 't_wait:0', line: '等老板拍板', answered_at: null })],
-      todosStatus: 'loaded',
-      todosLoadedOnce: true,
-      todosRefreshFailed: false,
-    }));
-    const arrivedButton = document.querySelector<HTMLButtonElement>('[data-inbox-unread-arrived]')!;
-    arrivedButton.focus();
-    fireEvent.click(arrivedButton, { detail: 0 });
-    expect(document.querySelector('[data-inbox-unread-waiting]')).toBeNull();
-    expect(screen.getByText('刚到的新消息')).toBeTruthy();
-    expect(document.querySelector('[data-inbox-markall]')).toBeTruthy();
-    await waitFor(() => {
-      expect(document.activeElement).toBe(document.querySelector('[data-inbox-session-id="ses_new"] a[href]'));
-    });
+      // Release and click: original waiting row opens its chat, and then the hold clears.
+      fireEvent.pointerUp(waitLink, { pointerId: 1, pointerType: 'touch', clientX: 80, clientY: 220 });
+      expect(document.querySelector('[data-todo="t_wait:0"]')).toBe(waitRow);
+      fireEvent.click(waitLink, { detail: 1 });
+      expect(document.querySelector('[data-loc]')?.textContent).toBe('/chat/top_wait?msg=m_wait');
+      expect(document.querySelector('[data-inbox-unread-waiting]')).toBeNull();
+      expect(screen.getByText('刚到的新消息')).toBeTruthy();
 
-    // 2d. Tapping the already-active Unread tab while new messages are held releases the pin and shows them.
-    inboxFeed.inboxSessions = [];
-    inboxFeed.unreadBySession = {};
-    inboxFeed.unreadSessions = 0;
-    inboxFeed.totalUnread = 0;
-    rerender(renderInbox());
-    expect(screen.getByText('都看完了，还有这些在等你')).toBeTruthy();
+      // 5. Touch scroll / swipe release without click: pointercancel during active touch keeps holding
+      //    until touchend; after release it swaps to Unread, and any late stray synthetic click is swallowed.
+      unmount();
+      inboxFeed.inboxSessions = [];
+      inboxFeed.unreadBySession = {};
+      inboxFeed.unreadSessions = 0;
+      inboxFeed.totalUnread = 0;
+      const second = render(renderInbox());
+      expect(screen.getByText('都看完了，还有这些在等你')).toBeTruthy();
 
-    inboxFeed.inboxSessions = [unreadSession] as never;
-    inboxFeed.unreadBySession = { ses_new: 1 };
-    inboxFeed.unreadSessions = 1;
-    inboxFeed.totalUnread = 1;
-    rerender(renderInbox());
-    expect(document.querySelector('[data-inbox-unread-arrived]')).toBeTruthy();
-    fireEvent.click(document.querySelector('[data-inbox-filter="unread"]')!);
-    expect(document.querySelector('[data-inbox-unread-waiting]')).toBeNull();
-    expect(screen.getByText('刚到的新消息')).toBeTruthy();
+      const waitRow2 = document.querySelector<HTMLElement>('[data-todo="t_wait:0"]')!;
+      fireEvent.touchStart(waitRow2, { touches: [{ identifier: 1 }] });
+      fireEvent.pointerDown(waitRow2, { pointerId: 2, pointerType: 'touch', clientX: 200, clientY: 220 });
+      // Native scroll cancels pointer while finger is still touching the screen -> stays held.
+      fireEvent.pointerCancel(waitRow2, { pointerId: 2, pointerType: 'touch' });
 
-    // 3. Re-enter empty state -> latch again -> new unread arrives -> leaving to All and returning resets to normal unread list.
-    inboxFeed.inboxSessions = [];
-    inboxFeed.unreadBySession = {};
-    inboxFeed.unreadSessions = 0;
-    inboxFeed.totalUnread = 0;
-    rerender(renderInbox());
-    expect(screen.getByText('都看完了，还有这些在等你')).toBeTruthy();
+      inboxFeed.inboxSessions = [unreadSession] as never;
+      inboxFeed.unreadBySession = { ses_new: 1 };
+      inboxFeed.unreadSessions = 1;
+      inboxFeed.totalUnread = 1;
+      second.rerender(renderInbox());
+      expect(document.querySelector('[data-inbox-unread-waiting]')).toBeTruthy();
 
-    inboxFeed.inboxSessions = [unreadSession] as never;
-    inboxFeed.unreadBySession = { ses_new: 1 };
-    inboxFeed.unreadSessions = 1;
-    inboxFeed.totalUnread = 1;
-    rerender(renderInbox());
-    expect(document.querySelector('[data-inbox-unread-arrived]')).toBeTruthy();
+      // Lift finger (no click emitted) -> swaps after post-lift grace and swallows any stray delayed click.
+      fireEvent.touchEnd(waitRow2, { touches: [] });
+      act(() => {
+        vi.advanceTimersByTime(185);
+      });
+      expect(document.querySelector('[data-inbox-unread-waiting]')).toBeNull();
+      const arrivedLink = document.querySelector<HTMLAnchorElement>('[data-inbox-session-id="ses_new"] a[href]')!;
+      expect(arrivedLink).toBeTruthy();
+      fireEvent.click(arrivedLink, { detail: 1 });
+      expect(document.querySelector('[data-loc]')?.textContent).toBe('/inbox');
 
-    fireEvent.click(document.querySelector('[data-inbox-filter="all"]')!);
-    fireEvent.click(document.querySelector('[data-inbox-filter="unread"]')!);
-    expect(document.querySelector('[data-inbox-unread-waiting]')).toBeNull();
-    expect(screen.getByText('刚到的新消息')).toBeTruthy();
+      // A genuine new press + click after the swap opens the unread row normally.
+      fireEvent.pointerDown(arrivedLink, { pointerId: 3, pointerType: 'touch' });
+      fireEvent.pointerUp(arrivedLink, { pointerId: 3, pointerType: 'touch' });
+      fireEvent.click(arrivedLink, { detail: 1 });
+      expect(document.querySelector('[data-loc]')?.textContent).toBe('/chat/ses_new');
 
-    // 4. Mark last unread read on the same page -> waiting to-dos connect in place.
-    inboxFeed.inboxSessions = [];
-    inboxFeed.unreadBySession = {};
-    inboxFeed.unreadSessions = 0;
-    inboxFeed.totalUnread = 0;
-    rerender(renderInbox());
-    expect(screen.getByText('都看完了，还有这些在等你')).toBeTruthy();
-    expect(screen.getByText('等老板拍板')).toBeTruthy();
-
-    // 5. While todos failed / not loaded -> only "都看完了。", never "还有这些".
-    act(() => store.seed({ todos: [], todosStatus: 'failed', todosLoadedOnce: false }));
-    expect(screen.getByText('都看完了。')).toBeTruthy();
-    expect(screen.queryByText('都看完了，还有这些在等你')).toBeNull();
+      // 6. While todos failed / not loaded -> only "都看完了。", never "还有这些".
+      inboxFeed.inboxSessions = [];
+      inboxFeed.unreadBySession = {};
+      inboxFeed.unreadSessions = 0;
+      inboxFeed.totalUnread = 0;
+      second.rerender(renderInbox());
+      act(() => store.seed({ todos: [], todosStatus: 'failed', todosLoadedOnce: false }));
+      expect(screen.getByText('都看完了。')).toBeTruthy();
+      expect(screen.queryByText('都看完了，还有这些在等你')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('draws 待办 only in active partner chats for managers, while 收藏 is drawn everywhere', () => {
