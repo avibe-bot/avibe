@@ -323,9 +323,15 @@ def _successor(conn, split, at, user_id=None, ordinal=0):
 
     room_numbers.promoted(conn, successor_id)
     # The partner's question follows its newer wording. A reader's marks stay where they were put.
-    conn.exec_driver_sql('''UPDATE message_todos SET message_id=?, answered_delivery_id=NULL, earlier_answers_json=NULL
-        WHERE message_id=? AND n=0 AND struck_at IS NULL''', (successor_id, mid))
-    todo_telling.follow(conn, mid, successor_id)
+    from storage.optional_step import StepFailed, optional_step
+
+    try:
+        with optional_step(conn):
+            conn.exec_driver_sql('''UPDATE message_todos SET message_id=?, answered_delivery_id=NULL, earlier_answers_json=NULL
+                WHERE message_id=? AND n=0 AND struck_at IS NULL''', (successor_id, mid))
+            todo_telling.follow(conn, mid, successor_id)
+    except StepFailed:
+        logging.getLogger(__name__).warning('Could not move a to-do to its newer question', exc_info=True)
     _one(conn.exec_driver_sql("UPDATE message_revision_splits SET state=?,successor_id=? WHERE delivery_id=? AND state='pending'",
                               ('materialized' if user_id else 'retired', successor_id, did)))
     return successor_id

@@ -204,8 +204,6 @@ async def test_words_he_chose_are_named_and_get_a_clearer_line(talk, here, turn,
 
 
 async def test_every_input_that_answers_it_names_it_until_it_is_struck(talk, here, turn):  # noqa: F811
-    from core.message_answers import revision
-
     engine, owner, wakes = talk
     row, ref = await _one(talk, here, turn)
     line = ANSWERS.format(ref, ref)
@@ -216,8 +214,8 @@ async def test_every_input_that_answers_it_names_it_until_it_is_struck(talk, her
     assert told.startswith(line) and todo(engine, row)["state"] == "answered"
     async with turn(here) as vibe:  # noqa: F811
         assert re.search(rf'  to-do {re.escape(ref)}, answered \d\d:\d\d: "choose A or B"', await vibe("topic"))
-    pressed = owner("POST", f"/api/sessions/{here}/messages", payload={
-        "text": "A", "metadata": {"quick_reply_for": row["id"]}, "revision": revision(["A", "B"]), "operation_id": "press"})
+    # As the page sends it. Its buttons still count below newer words, which is what he comes back for from the list.
+    pressed = owner("POST", f"/api/sessions/{here}/messages", payload={"text": "A", "metadata": {"quick_reply_for": row["id"]}})
     assert pressed.status_code in (200, 202), pressed.text
     [told] = await lines(engine, wakes[-1])
     assert told.startswith(line)  # That he was undecided first does not leave the answer that counts without it.
