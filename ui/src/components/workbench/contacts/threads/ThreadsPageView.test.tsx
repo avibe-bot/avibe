@@ -78,4 +78,18 @@ describe('a row of the mail list', () => {
     show([row({ box: 'strangers', reason: 'outside' })], { tab: 'strangers' });
     expect(document.querySelectorAll('[data-thread-strange]')).toHaveLength(0);
   });
+
+  it('offers the way on, not "no letters", when this part of the list is empty and more follows', () => {
+    show([], { hasMore: true, onMore: nothing });
+    expect(document.querySelector('[data-mail-more]')).not.toBeNull();
+    expect(document.querySelector('[data-mail-empty]')).toBeNull();
+    cleanup();
+    show([]);
+    expect(document.querySelector('[data-mail-empty]')).not.toBeNull();
+  });
+
+  it('says a reason of the one who wrote the newest letter that came', () => {
+    show([row({ people: [li, notLi], about: notLi, box: 'strangers', reason: 'outside_posing' })]);
+    expect(rows()[0].querySelector('[data-thread-reason]')?.textContent).toContain('李工');
+  });
 });

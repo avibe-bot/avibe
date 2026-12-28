@@ -2,6 +2,8 @@
 // one, three and twelve letters, an unread one, a friend's partner, strangers, a letter that uses a known name
 // without proof (above that person's real thread), letters of ours that wait for his Send, one that came back, junk.
 // Every name, address and sentence here is made up.
+import { useTranslation } from 'react-i18next';
+
 import { ThreadsPageView, type ThreadsPageViewProps } from '@/components/workbench/contacts/threads/ThreadsPageView';
 import { SendLetterCard, ThreadView } from '@/components/workbench/contacts/threads/ThreadView';
 import {
@@ -41,6 +43,10 @@ const EDITOR: MailParty = { kind: 'address', name: null, address: 'editor@makers
 const RADIO: MailParty = { kind: 'address', name: null, address: 'hello@slowtalk-fm.example', proven: true };
 const TANG: MailParty = { kind: 'person', id: 'p_tang', name: '老唐', address: 'tang@old-partner.example', proven: true };
 const SHU: MailParty = { kind: 'stranger', name: '阿树', address: 'shu@tree-lab', proven: true };
+const BO: MailParty = { kind: 'stranger', name: '阿博', address: 'bo@river-studio', proven: true };
+const SUN: MailParty = { kind: 'person', id: 'p_sun', name: '孙姐', address: 'sun@old-mill.example', proven: false };
+const NOBODY: MailParty = { kind: 'address', name: null, address: 'unknown@unknown.invalid', proven: false, nobody: true };
+const BLOCKED: MailParty = { kind: 'address', name: '快讯周报', address: 'news@fast-weekly.example', proven: true };
 const HANG: MailParty = { kind: 'stranger', name: '周航', address: 'hang@zhou-home', proven: true };
 const SHOP: MailParty = { kind: 'address', name: '悦购商城', address: 'promo@yuegou-deals.example', proven: true };
 const PRIZE: MailParty = { kind: 'address', name: null, address: 'winner-notice@lucky-draw.example', proven: false };
@@ -144,6 +150,16 @@ const THREADS: MailThread[] = [
   thread('t_hang', '', WAIBI, [
     came(HANG, 2 * DAY + HOUR, '我换了一台电脑，之前的信还在吗？'),
   ], { box: 'strangers', reason: 'new_key', deleteOn: ahead(28 * DAY) }),
+  thread('t_bo', '', WAIBI, [
+    ours(BO, 3 * DAY, '你好，看到你们做的河道监测，想问问数据能不能共享一份。', { delivery: 'taken' }),
+    came(BO, 2 * DAY + 4 * HOUR, '可以，上个月的我整理一下发你。'),
+  ]),
+  thread('t_sun', '下周的排班', COO, [
+    came(SUN, 4 * HOUR, '下周三我不在，排班往后挪一天可以吗？'),
+  ], { box: 'strangers', reason: 'outside_waits', deleteOn: ahead(30 * DAY) }),
+  thread('t_nobody', '', COO, [
+    came(NOBODY, 3 * DAY + 5 * HOUR, '请查收。'),
+  ], { box: 'strangers', reason: 'outside', addable: false, deleteOn: ahead(27 * DAY) }),
   thread('t_island', '', WAIBI, [
     came(ISLAND, 8 * HOUR, '周五的演示我这边准备好了。你们那台要不要提前连一下？我下午三点以后都在。'),
     ours(ISLAND, 7 * HOUR + 20 * MIN, '好，周五两点先连一次。我把议程发你，一共三项。', { delivery: 'taken' }),
@@ -177,6 +193,9 @@ const THREADS: MailThread[] = [
   thread('t_shop', '年终最后 6 小时！全场 3 折起，满 300 再减 50', WAIBI, [
     came(SHOP, 40 * MIN, '点击领取你的专属优惠券，仅限今天。'),
   ], { box: 'junk', reason: 'advertising', deleteOn: ahead(30 * DAY) }),
+  thread('t_blocked', '本周快讯：十条你不能错过的消息', WAIBI, [
+    came(BLOCKED, 3 * HOUR, '本周要点如下，点击查看全文。'),
+  ], { box: 'junk', reason: 'blocked', deleteOn: ahead(30 * DAY) }),
   thread('t_prize', '恭喜！您的账户已中奖，请在 24 小时内确认', COO, [
     came(PRIZE, 9 * HOUR, '为保证奖金安全到账，请回复您的姓名、身份证号和银行卡号。', {
       files: [{ name: '领奖须知.pdf', size: 58_112, id: 'letter_00000000000000000000000015_0', picture: null }],
@@ -196,6 +215,8 @@ const rowOf = (each: MailThread): MailThreadRow => {
     box: each.box,
     reason: each.reason,
     deleteOn: each.deleteOn,
+    ours: letters.some((one) => one.mine),
+    about: [...letters].reverse().find((one) => !one.mine)?.who ?? null,
     people: threadPeople(each),
     count: letters.length,
     files: letters.some((one) => one.files.length > 0 || (one.left?.length ?? 0) > 0),
@@ -220,6 +241,10 @@ export interface ThreadsScene {
   why?: 'complained';
   lookalike?: boolean;
   changed?: boolean;
+  /** The partner the thread belongs to is no partner any more. */
+  partnerGone?: boolean;
+  /** The address somebody may be posing with is a long one. */
+  longAddress?: boolean;
 }
 
 const noop = () => undefined;
@@ -234,7 +259,11 @@ function listOf(which: ThreadsCase, week: MailThread[]): MailThreadRow[] {
 }
 
 /** The week, with the letter to the editor as a scene wants it. */
-function weekOf({ state, why, lookalike }: ThreadsScene): MailThread[] {
+function weekOf({ state, why, lookalike, longAddress }: ThreadsScene): MailThread[] {
+  if (longAddress) {
+    const long = (who: MailParty): MailParty => ({ ...who, address: 'li.gong.accounts-receivable@acme-pay-settlement.example' });
+    return THREADS.map((each) => (each.id !== 't_posing' ? each : { ...each, letters: each.letters.map((one) => ({ ...one, who: long(one.who) })) }));
+  }
   if (!state && !why && !lookalike) return THREADS;
   return THREADS.map((each) =>
     each.id !== 't_editor'
@@ -251,8 +280,8 @@ function weekOf({ state, why, lookalike }: ThreadsScene): MailThread[] {
   );
 }
 
-function propsOf(scene: ThreadsScene, phone: boolean): ThreadsPageViewProps {
-  const { which = 'all', open = null, letters = [], unfolded = false, changed = false } = scene;
+function propsOf(scene: ThreadsScene, phone: boolean, title: string): ThreadsPageViewProps {
+  const { which = 'all', open = null, letters = [], unfolded = false, changed = false, partnerGone = false } = scene;
   const week = weekOf(scene);
   const opened = week.find((each) => each.id === open) ?? null;
   return {
@@ -281,12 +310,15 @@ function propsOf(scene: ThreadsScene, phone: boolean): ThreadsPageViewProps {
         onToggle={noop}
         unfolded={unfolded}
         onUnfold={noop}
-        backLabel="邮件"
+        backLabel={title}
         onBack={phone ? noop : undefined}
         onTalk={noop}
         onAddPerson={noop}
         onBlock={noop}
         onNotJunk={noop}
+        // The whole address only where a judgment put it there, as the page passes it.
+        onNotJunkAll={opened.reason === 'spam' || opened.reason === 'advertising' || opened.reason === 'scam' ? noop : undefined}
+        partnerGone={partnerGone}
         onOpenPerson={noop}
         inContacts={(address) => CONTACTS.includes(address)}
         onDecide={noop}
@@ -298,12 +330,14 @@ function propsOf(scene: ThreadsScene, phone: boolean): ThreadsPageViewProps {
 
 /** Mail on a phone: the list, or the thread that was opened from it. */
 export function ThreadsPhoneScene(scene: ThreadsScene) {
-  return <ThreadsPageView {...propsOf(scene, true)} />;
+  const { t } = useTranslation();
+  return <ThreadsPageView {...propsOf(scene, true, t('contacts.mail.title'))} />;
 }
 
 /** Mail in the window: the list on the left at one width, and the open thread on the right. */
 export function ThreadsDeskScene(scene: ThreadsScene) {
-  return <DesktopScreen page={<ThreadsPageView {...propsOf(scene, false)} />} />;
+  const { t } = useTranslation();
+  return <DesktopScreen page={<ThreadsPageView {...propsOf(scene, false, t('contacts.mail.title'))} />} />;
 }
 
 /** The letters that wait, as cards in the partner's chat: one that answers a letter, one long, one he declined. */

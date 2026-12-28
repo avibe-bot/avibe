@@ -5,7 +5,7 @@
 import type { KeyboardEvent, ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { ChevronLeft, Filter, Mail, Paperclip, QuestionMark, X } from 'lucide-react';
+import { ChevronLeft, Filter, Mail, Paperclip, QuestionMark, UserX, X } from 'lucide-react';
 import clsx from 'clsx';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
@@ -61,8 +61,15 @@ export interface ThreadsPageViewProps {
 const BOXES: readonly MailBox[] = ['all', 'strangers', 'junk'];
 
 /** The face of the other side: a friend's partner has its own; an address, its initial; one that uses a name he
- *  knows without proof, a question mark in gold. */
+ *  knows without proof, a question mark in gold; a mail without a sender, nobody's. */
 export function PartyFace({ who, size = 24, inList = false }: { who: MailParty; size?: number; inList?: boolean }) {
+  if (who.nobody) {
+    return (
+      <span aria-hidden="true" data-party-face="nobody" style={{ width: size, height: size }} className="grid shrink-0 place-items-center rounded-full bg-field text-muted">
+        <UserX className={size > 28 ? 'size-4' : 'size-3'} />
+      </span>
+    );
+  }
   if (who.known && !who.proven) {
     return (
       <span
@@ -110,6 +117,8 @@ function ThreadRowItem({
   const language = i18n.resolvedLanguage ?? i18n.language;
   const people = thread.people;
   const first = people[0];
+  // Why it lies where it lies is said of the one who wrote the newest letter that came.
+  const about = thread.about ?? first;
   const last = thread.newest;
   const { head, rest } = threadHead(thread);
   // The one that uses a name he knows without proof stands in gold, in every list: there people are robbed.
@@ -128,13 +137,13 @@ function ThreadRowItem({
   const reasonWords =
     thread.reason && (posing || thread.reason === 'new_key' || tab === 'junk')
       ? t(senderReasonKey(thread.reason), {
-          name: thread.reason === 'no_name' ? thread.partner.name.split('@')[0] : sanitizeStrangerName(first.known ?? first.address).trim(),
-          domain: first.address.split('@').pop() ?? '',
+          name: thread.reason === 'no_name' ? thread.partner.name.split('@')[0] : sanitizeStrangerName(about.known ?? about.address).trim(),
+          domain: about.address.split('@').pop() ?? '',
         })
       : null;
-  const names = people.map((who) => (who.known && !who.proven ? who.address : partyName(who)));
+  const names = people.map((who) => (who.nobody ? t('contacts.mail.thread.noSender') : who.known && !who.proven ? who.address : partyName(who)));
   // Where no name is known the address stands in its place, as an address.
-  const bare = people.every((who) => (who.known && !who.proven) || partyName(who) === who.address);
+  const bare = people.every((who) => !who.nobody && ((who.known && !who.proven) || partyName(who) === who.address));
 
   return (
     <button
@@ -328,7 +337,8 @@ export function ThreadsPageView({
 
           {loading && threads.length === 0 ? (
             <ContactsListSkeleton label={t('common.loading')} />
-          ) : threads.length > 0 ? (
+          ) : threads.length > 0 || hasMore ? (
+            // Also when this page of the list is empty and more follows: then the way on stands there, not "no letters".
             <div className="overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0">
               <div className="flex flex-col gap-0.5 px-2 py-2">
                 {threads.map((thread) => (
