@@ -180,12 +180,41 @@ def test_attested_store_not_caller_provider_controls_independence(existing, new,
     flow = Custody(aaguid=existing.bytes)
     flow.start("add")
     assert flow.post("stage", flow.candidate(new), 409)["code"] == error
+    assert flow.post("stage", {**flow.candidate(new), "confirm_legacy_not_apple": True}, 409)["code"] == error
     keys = flow.post("commit", flow.verify_candidate(flow.candidate(UNKNOWN)))["passkey"]["keys"]
     assert keys[1]["provider_id"] == "unknown" and keys[1]["independence"] == "unverified"
     flow.base = flow.replacement
     flow.new = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"third")
     flow.start("replace", keys[1]["id"])
     assert flow.post("stage", flow.candidate(new), 409)["code"] == error
+
+
+def test_first_setup_persists_registered_store_handle_and_verification_time():
+    flow = Custody(aaguid=MANAGED.bytes)
+    first, = rows(vault_auth_factors)
+    assert first["aaguid"] == str(MANAGED) and first["provider_id"] == "apple_passwords"
+    assert first["user_handle"] == flow.old_user["id"] and first["last_verified_at"] == first["created_at"]
+
+
+@pytest.mark.parametrize("mode", ["add", "replace"])
+def test_legacy_survivor_requires_explicit_confirmation_before_adding_apple(mode):
+    flow = Custody()
+    with api._vault_engine().begin() as conn:
+        conn.execute(vault_auth_factors.update().values(aaguid=None, provider_id=None, user_handle=None))
+    if mode == "replace":
+        _, target = flow.add()
+        flow.new = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"third")
+        assert flow.start(mode, target["id"])["surviving_provider_id"] is None
+    else:
+        assert flow.start(mode)["existing_provider_id"] is None
+    payload = flow.candidate(APPLE)
+    for invalid in (1, "true", None):
+        flow.post("stage", {**payload, "confirm_legacy_not_apple": invalid}, 400)
+    for extra in ({}, {"confirm_legacy_not_apple": False}):
+        assert flow.post("stage", {**payload, **extra}, 409)["code"] == "passkey_legacy_apple_unconfirmed"
+    commit = flow.verify_candidate({**payload, "confirm_legacy_not_apple": True})
+    keys = flow.post("commit", commit)["passkey"]["keys"]
+    assert [key["provider_id"] for key in keys] == [None, "apple_passwords"]
 
 
 def test_root_shape_and_exact_original_copy_are_enforced():
@@ -270,7 +299,8 @@ def test_explicit_single_replace_cannot_downgrade_to_v1(size):
     flow = Custody()
     populate(flow, size)
     flow.start("replace")
-    payload = flow.candidate()
+    # No key stays, so Apple needs no exception even though surviving_provider_id is null.
+    payload = flow.candidate(APPLE)
     flow.post("stage", {k: v for k, v in payload.items() if k != "rewrapped_records"}, 409)
     final = flow.verify_candidate(payload)
     flow.post("commit", {**final, "tag2": "0" * 64}, 409)
@@ -283,7 +313,8 @@ def test_legacy_timestamp_private_verified_counts_and_bounded_surface_enum():
     assert flow.status()["single_key_notice_dismissed"] is True
     with api._vault_engine().begin() as conn:
         conn.execute(state_meta.delete().where(state_meta.c.key == "vault.settings.v1"))
-        conn.execute(vault_auth_factors.update().values(aaguid=None, provider_id=None, status=None, created_at=PAST))
+        conn.execute(vault_auth_factors.update().values(aaguid=None, provider_id=None, status=None,
+                                                         last_verified_at=None, created_at=PAST))
     assert flow.status()["single_key_notice_dismissed"] is False
     key, = flow.status()["keys"]
     assert key == {"id": key["id"], "provider_id": None, "independence": "unverified", "created_at": PAST,

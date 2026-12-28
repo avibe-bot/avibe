@@ -7755,10 +7755,14 @@ def _stage_rotation(conn: Connection, state: dict, payload: dict, count: int, ol
     if not isinstance(transports, list) or not all(isinstance(t, str) for t in transports):
         raise VaultPasskeyChangeError("invalid_request", 400)
     provider = vault_webauthn.passkey_provider(verified, transports)
-    try:
-        vault_webauthn.assert_independent_passkey_provider(state["surviving_provider_id"], provider)
-    except ValueError as exc:
-        raise VaultPasskeyChangeError(str(exc)) from exc
+    if len(base["copies"]) == 2:
+        try:
+            vault_webauthn.assert_independent_passkey_provider(
+                state["surviving_provider_id"], provider,
+                confirm_legacy_not_apple=payload.get("confirm_legacy_not_apple", False),
+            )
+        except ValueError as exc:
+            raise VaultPasskeyChangeError(str(exc)) from exc
     rewraps = _rotation_rewraps(conn, state, payload)
     if not state["legacy_wire"] and state["mode"] == "replace":
         state.update(rewrapped_records=rewraps, rewrapped_digest=rotation.records_digest(rewraps))
@@ -8063,7 +8067,9 @@ def register_webauthn_factor(
     transports = _string_list(response.get("transports"), field="transports") if "transports" in response else []
     label = _optional_string(payload.get("label"), field="label") if "label" in payload else None
     current = _read_persisted_webauthn_user_handle(conn)
-    registration_handle = vault_webauthn.b64encode(current) if current else None
+    if current is None:
+        raise InvalidProtectedAuthzError("WebAuthn registration user handle is missing")
+    registration_handle = vault_webauthn.b64encode(current)
     factor_id = _id("vaf")
     now = _now()
     try:
@@ -8078,6 +8084,7 @@ def register_webauthn_factor(
                 alg=registration.alg,
                 sign_count=registration.sign_count,
                 user_handle=registration_handle,
+                last_verified_at=now,
                 aaguid=registration.aaguid,
                 provider_id=vault_webauthn.passkey_provider(registration, transports),
                 probe_salt=vault_webauthn.b64encode(secrets.token_bytes(32)),

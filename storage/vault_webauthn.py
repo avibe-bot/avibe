@@ -85,7 +85,11 @@ def passkey_provider(registration: VerifiedRegistration, transports: list[str]) 
     return "unknown"
 
 
-def assert_independent_passkey_provider(existing: str | None, new: str) -> None:
+def assert_independent_passkey_provider(
+    existing: str | None, new: str, *, confirm_legacy_not_apple: bool = False,
+) -> None:
+    if existing is None and new == "apple_passwords" and confirm_legacy_not_apple is not True:
+        raise ValueError("passkey_legacy_apple_unconfirmed")
     if existing == new and new in _SYNCED:
         raise ValueError("passkey_same_store_apple" if new == "apple_passwords" else "passkey_same_store")
 
