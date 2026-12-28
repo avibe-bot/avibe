@@ -528,7 +528,8 @@ async def emit_backend_failure(
     error, visible = _failure_texts(backend_name, diagnostic, display_text)
     if reopening:
         logger.warning("%s could not reopen its interrupted Turn", backend_name)
-        error = visible = i18n_t("turn.interrupted.serviceRestart", _controller_language(controller))
+        error = i18n_t("harness.run.interrupted.restarted", _controller_language(controller))
+        visible = i18n_t("turn.interrupted.serviceRestart", _controller_language(controller))
     hub_failure = None if folder_timeout or reopening else _model_hub_failure(controller, context, request, backend_name)
     terminal = _terminal_output(request, output)
     if (hub_failure is not None and terminal.metadata.get("error_kind") == "stalled"

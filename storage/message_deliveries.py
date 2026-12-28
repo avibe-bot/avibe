@@ -1915,6 +1915,7 @@ def bind_native_start(
 
 #: Start-receipt keys of a Turn rerun in place after restarts: the restarts in a row
 #: that cut it, and the context sequence of the last model response then committed.
+RESTART_BACKENDS = frozenset({"vibey", "codex"})
 RESTART_STREAK_KEYS = ("restart_streak", "restart_response_seq", "restart_process")
 
 
@@ -1934,7 +1935,7 @@ def restart_receipt(turn: dict[str, Any]) -> dict[str, Any]:
 
 def recorded_execution(turn: dict[str, Any]) -> dict[str, Any]:
     """Selection at acceptance; Vibey records its full request, native adapters their route."""
-    execution = _start_receipt(turn).get("vibey_execution" if turn.get("backend") == "vibey" else "run_route")
+    execution = _start_receipt(turn).get("vibey_execution" if turn.get("backend", "vibey") == "vibey" else "run_route")
     return dict(execution) if isinstance(execution, dict) else {}
 
 

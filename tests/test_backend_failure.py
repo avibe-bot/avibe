@@ -82,7 +82,7 @@ class BackendFailureTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("internal refusal", shown)
             else:
                 self.assertEqual(shown, t("turn.interrupted.serviceRestart", "zh"))
-                self.assertNotIn("internal refusal", emit.await_args_list[-1].kwargs["terminal_error"])
+                self.assertEqual(emit.await_args_list[-1].kwargs["terminal_error"], t("harness.run.interrupted.restarted", "zh"))
 
     async def test_turn_without_current_runs_preserves_primary_delivery_for_late_runs(
         self,

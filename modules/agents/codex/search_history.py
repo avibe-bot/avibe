@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import shlex
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -159,7 +160,15 @@ def _step_name(item) -> str:
     if name != "exec_command":
         return name if re.fullmatch(r"[a-zA-Z_][\w.-]{0,63}", name) else "tool"
     words = []
-    command = json.loads(item["arguments"])["cmd"].split()
+    raw = json.loads(item["arguments"])["cmd"]
+    if not isinstance(raw, str) or len(raw) > 4096:
+        return name
+    try:
+        lexer = shlex.shlex(raw, posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = True
+        command = list(lexer)
+    except ValueError:
+        return name
     if command[:1] == ["cd"] and command[2:3] in (["&&"], [";"]):
         command = command[3:]
     for word in command:

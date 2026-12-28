@@ -10583,7 +10583,7 @@ class SessionTurnManager:
         if (
             turn is None
             or turn["state"] != "active"
-            or turn.get("backend") not in ("vibey", "codex")
+            or turn.get("backend") not in delivery_store.RESTART_BACKENDS
             or not delivery_store.restart_receipt(turn)
         ):
             return result
@@ -10806,7 +10806,7 @@ class SessionTurnManager:
         if (
             turn is None
             or turn["state"] != "active"
-            or turn.get("backend") not in ("vibey", "codex")
+            or turn.get("backend") not in delivery_store.RESTART_BACKENDS
             or not delivery_store.restart_receipt(turn)
         ):
             return result
@@ -13675,7 +13675,7 @@ class SessionTurnManager:
                     and await self._recover_codex_final(target_session, turn_id, attempt_id)):
                 recovered.append(target_session)
                 continue
-            if backend in ("vibey", "codex") and not is_outage_trial:
+            if backend in delivery_store.RESTART_BACKENDS and not is_outage_trial:
                 # A steer the dead run accepted joins the
                 # Turn first; only a Turn that no longer qualifies takes the notice below.
                 recovered.extend(

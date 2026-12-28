@@ -129,7 +129,8 @@ def restart_resume_plan(conn: Connection, turn: dict[str, Any]) -> Plan:
 
     backend = turn.get("backend")
     if (
-        backend not in ("vibey", "codex")
+        backend not in deliveries.RESTART_BACKENDS
+        or (backend != "vibey" and not deliveries.recorded_execution(turn).get("thread_id"))
         or turn.get("state") != "active"
         or turn.get("start_receipt_outcome") != "accepted"
     ):

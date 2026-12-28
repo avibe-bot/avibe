@@ -799,7 +799,7 @@ class CodexAgent(BaseAgent):
 
             # If a turn is active, interrupt it first
             active_turn = self._turn_registry.get_active_turn(request.base_session_id)
-            restart = (request.context.platform_specific or {}).get("native_restart")
+            restart = (getattr(request.context, "platform_specific", None) or {}).get("native_restart")
             if restart and ((thread_id and thread_id != restart["thread_id"]) or active_turn):
                 raise CodexResumeUnavailableError(restart["thread_id"])
             if active_turn:
@@ -851,7 +851,7 @@ class CodexAgent(BaseAgent):
             # replace that generation and retry once on a working one.
             if (
                 self._is_recoverable_transport_error(e)
-                and not (request.context.platform_specific or {}).get("native_restart")
+                and not (getattr(request.context, "platform_specific", None) or {}).get("native_restart")
                 and backend_dispatch_attempted(request.context) is False
             ):
                 logger.warning(
@@ -5069,7 +5069,8 @@ class CodexAgent(BaseAgent):
         self.record_run_route(getattr(request, "context", None), effective_model, effective_effort)
         # The write fence replaced platform_specific; persist on the live payload.
         spec = getattr(getattr(request, "context", None), "platform_specific", None) or {}
-        if "run_route" in spec and not effective_agent and not spec.get("routing_subagent"):
+        if ("run_route" in spec and not effective_agent and not spec.get("routing_subagent")
+                and getattr(request, "vibe_agent_id", None) and getattr(request, "working_path", None)):
             spec["run_route"].update(
                 thread_id=thread_id, cwd=getattr(request, "working_path", None),
                 agent_id=getattr(request, "vibe_agent_id", None), selection=getattr(request, "vibe_agent_model", None),
