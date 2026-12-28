@@ -75,11 +75,12 @@ def at_hand(conn: Connection, who: str) -> list[str]:
 
 
 def put(conn: Connection, where: Place, chat: str, message_id: str, who: str, emoji: str | None, *,
-        speaker: dict | None = None, words: dict | None = None) -> bool:
+        speaker: dict | None = None, words: dict | None = None, quiet: Callable[[str | None], bool] | None = None) -> bool:
     """``who`` has ``emoji`` on this message from now on, or nothing. In a transaction that holds the write lock.
 
     ``speaker`` says by whom and with what rights the partner is told; without it nobody is. With ``words`` it is an emoji
-    on these, and ``who`` the entry for them (``message_reactions.on_words``).
+    on these, and ``who`` the entry for them (``message_reactions.on_words``). ``quiet`` says, given what the partner believes,
+    whether this can wait for his next words.
     """
     now, kept = _now(), _kept(who)
     entry = {**kept.held(conn, message_id, who), **(words or {})}
@@ -92,6 +93,8 @@ def put(conn: Connection, where: Place, chat: str, message_id: str, who: str, em
         ride["emoji"] = emoji
         if emoji == entry.get("heard"):
             entry["rides"] = None
+        if quiet:
+            entry["quiet"] = quiet(entry.get("heard"))
         kept.write(conn, chat, message_id, who, entry, entry["at"])
         _retell(conn, chat, ride["on"])
         return True
@@ -110,6 +113,8 @@ def put(conn: Connection, where: Place, chat: str, message_id: str, who: str, em
     first, entry["owed"] = (entry.get("owed") or {}).get("since"), None
     if speaker is not None and where.person and emoji != believed:
         entry["owed"] = _owed(now, speaker, who, first)
+    if quiet:
+        entry["quiet"] = quiet(believed)
     kept.write(conn, chat, message_id, who, entry, entry["at"])
     return True
 

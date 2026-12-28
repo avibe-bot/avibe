@@ -42,12 +42,11 @@ def changed(conn: Connection, where: Place, chat: str, message_id: str, n: int, 
 
     key = todo_telling.key(n)
     now = state(message_todos.of(conn, message_id, n), n)
-    held = todo_telling.held(conn, message_id, key)
-    known = {} if held else {"emoji": before, "heard": before}
-    # That its own was struck lets it stop waiting, or go on; so does that it stands again, where it believes that it was struck
-    # or will once it reads his words. The rest can wait for these.
-    loud = n == 0 and "struck" in (now, (held or known).get("heard"), (held.get("rides") or {}).get("emoji"))
-    return reactions.put(conn, where, chat, message_id, key, now, speaker=speaker, words={**known, "who": who, "quiet": not loud})
+    known = {} if todo_telling.held(conn, message_id, key) else {"emoji": before, "heard": before}
+    # That its own was struck lets it stop waiting, or go on; so does that it stands again, where it believes that it was struck.
+    # The rest can wait for his words.
+    return reactions.put(conn, where, chat, message_id, key, now, speaker=speaker, words={**known, "who": who},
+                         quiet=lambda believed: n > 0 or "struck" not in (now, believed))
 
 
 def line(conn: Connection, chat: str, row: dict, n: int, now: str | None, heard: str | None) -> str:
