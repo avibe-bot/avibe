@@ -93,7 +93,7 @@ class JunkJudge:
         return self.controller.session_turns._sqlite_engine()
 
     def scan(self, *, limit: int, occupied: frozenset[str], cursor: str | None) -> tuple[list[RuntimeWorkItem], bool]:
-        if occupied or cursor:
+        if occupied:  # One item, always the same: a cursor says nothing, and after a letter the next one is due at once.
             return [], False
         with self._engine().connect() as conn:
             if not mail_names.outside_released(conn) or not conn.scalar(_oldest()):

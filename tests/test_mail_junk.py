@@ -7,6 +7,7 @@ import pytest
 
 from core import mail_junk
 from core.mail_junk import JunkJudge, verdict
+from core.runtime_work import RuntimeWorkLane, RuntimeWorkSupervisor
 from storage import models
 from tests.test_mail_exchange import homes  # noqa: F401
 from tests.test_mail_outside import _contact, _last, post  # noqa: F401
@@ -110,6 +111,23 @@ def test_one_stranger_never_takes_the_others_share(homes, post, judge):  # noqa:
     post(**{"from": "x@other.example"})
     judge.run()
     assert len(judge.asked) == 81 and judge.asked[-1]["sender"] == "x@other.example"
+
+
+@pytest.mark.asyncio
+async def test_the_service_judges_one_after_the_other_without_being_called_again(homes, post, judge):  # noqa: F811
+    for n in range(4):
+        await asyncio.to_thread(post, **{"from": f"x@d{n}.example"})
+    supervisor = RuntimeWorkSupervisor(reconcile_interval=3600)
+    supervisor.register(RuntimeWorkLane.MAIL_JUNK, judge)
+    try:
+        await supervisor.activate()
+        for _ in range(100):
+            if len(judge.asked) == 4:
+                break
+            await asyncio.sleep(0.05)
+    finally:
+        await supervisor.stop()
+    assert len(judge.asked) == 4
 
 
 def test_the_lane_reads_no_history(homes, post, judge):  # noqa: F811

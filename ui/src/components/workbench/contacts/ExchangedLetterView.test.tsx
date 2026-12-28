@@ -59,13 +59,13 @@ describe('ExchangedLetterView', () => {
     const abroad = { stranger: true, friend: { address: 'qa@harbor', name: null } };
     apiFetchMock.mockImplementation(answer({ ...theirs, ...abroad, address: 'qa@harbor' }));
     await show({ onOpenFriend });
-    expect(await screen.findByText('不是好友。确实是 harbor 这台 Avibe 发出的；是谁写的，没有人担保。')).toBeTruthy();
+    expect(await screen.findByText('不是好友。信确实是从 harbor 这台 Avibe 发出的，但证明不了是谁写的。')).toBeTruthy();
     expect(screen.queryByText(/你的好友/)).toBeNull();
     expect(screen.queryByRole('button', { name: /qa@harbor/ })).toBeNull();
     cleanup();
     apiFetchMock.mockImplementation(answer({ ...raw, ...abroad, state: 'left' }));
     await show({ onOpenFriend });
-    expect(await screen.findByText('放在 avibe.bot 了。对方不是好友，收没收到不会告诉你。')).toBeTruthy();
+    expect(await screen.findByText('放在 avibe.bot 了。对方不是好友，有没有收到，这里看不到。')).toBeTruthy();
   });
 
   it('draws the text of a letter as text, never as a link or markup', async () => {
