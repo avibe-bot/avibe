@@ -53,4 +53,7 @@ def test_only_open_and_recent_rows_reach_message_history(talk):  # noqa: F811
     assert history[0].count('?') < 250 and any('SEARCH messages' in part for part in history[1])
     assert any('ix_todos_open' in part for part in marks) and any('ix_todos_struck' in part for part in marks)
     assert any('SEARCH d ' in part for part in marks)
+    answered, lookup = _capture_plans(engine, lambda conn: message_todos.answered_in(conn, ['answer_'+ids[0]]))
+    assert answered == ['msg_'+ids[0]]
+    assert len(lookup) == 1 and any('SEARCH message_todos USING INDEX ix_todos_answered' in part for part in lookup[0][1])
     print(f'GET /api/todos {elapsed:.2f} ms; Inbox {before:.2f} -> {after:.2f} ms; {marks}; {history[1]}')

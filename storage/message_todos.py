@@ -66,7 +66,7 @@ def put(conn, room, message_id, n, *, by, line=None, hurry=None, ends_topic=Fals
         values = dict(struck_at=None, struck_by=None, why=None)
         if words:
             values.update(words_json=json.dumps(words))
-        if anew and old['struck_at']:
+        if anew and (old['struck_at'] or _aged(conn, old)):
             values.update(put_at=_now().isoformat(), put_by=by, line=None, hurry=None,
                           answered_delivery_id=None, earlier_answers_json=None)
         if by == reactions.AGENT:
@@ -151,11 +151,16 @@ def remember(conn, room, delivery_id, card, whole, passages):
 
 
 def answered_in(conn, delivery_ids) -> list[str]:
-    ids = set(delivery_ids)
-    chats = {rooms.room_of(row) for did in ids if (row := deliveries.get_delivery(conn, did))}
+    """Seek only the input in hand. When two answers queue, the latest carries the reminder."""
     t = message_todos.c
-    return [r.message_id for r in conn.execute(select(message_todos).where(t.session_id.in_(chats), t.n == 0,
-            t.struck_at.is_(None), t.answered_delivery_id.is_not(None))) if ids.intersection(_answers(r))]
+    return list(conn.scalars(select(t.message_id).where(t.answered_delivery_id.in_(delivery_ids), t.n == 0, t.struck_at.is_(None))))
+
+
+def _aged(conn, row):
+    if not row.n or not row.answered_delivery_id:
+        return False
+    at, _ = _answer(conn, row, {}, None)
+    return at and datetime.fromisoformat(at.replace('Z', '+00:00')) <= _now() - timedelta(days=3)
 
 
 def _answer(conn, row, body, source):
