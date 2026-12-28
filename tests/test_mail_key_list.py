@@ -76,6 +76,9 @@ def _valid(lines, at, accepted):
         return line.kind in (NAME, GIVEN_UP, OVER)
     mine = [other for _, other in lines[:at] if other.number == line.number]
     ends = [k for k, other in enumerate(mine) if other.kind in (GIVEN_UP, OVER)]
+    # "A pair that an END has ended never has a meaning again": one that stood there before it, or that it names.
+    if ends and any(other.pair == line.pair and (other.kind in (FIRST, NEW) or k in ends) for k, other in enumerate(mine[:ends[-1] + 1])):
+        return False
     return line.kind != BACK or any(other.kind in (FIRST, NEW) and other.pair == line.pair for other in mine[ends[-1] + 1 if ends else 0:])
 
 
@@ -148,7 +151,7 @@ def test_no_pair_but_his_own_reaches_anybody_new_if_he_answers_within_the_day(se
     draw = random.Random(seed)
     mark, false = rules.mark(KEY, "One", "harbor"), [_pair(100 + n) for n in range(4)]
     for _ in range(25):
-        mine, made = [_pair(0)], 1
+        mine, made, gone = [_pair(0)], 1, {}
         lines, times, now = [Line(FIRST, "One", mine[0], mark)], [0], 10 * WAIT
 
         def write(line):
@@ -162,6 +165,7 @@ def test_no_pair_but_his_own_reaches_anybody_new_if_he_answers_within_the_day(se
             heads.append(Head(heads[-1].n, b"", at))
             said = rules.standing(numbered, Heads(heads), elsewhere=lambda n, line: True)
             assert said.pair is None or said.pair in mine, (lines, times, at)
+            assert at < gone.get(said.pair, at + 1), (lines, times, at)  # What he gave up himself is nobody's any more.
             assert rules.standing(numbered, Heads(heads), elsewhere=lambda n, line: True, pinned=mine[-1]).pair in (None, *mine)
             return said.pair
 
@@ -169,16 +173,20 @@ def test_no_pair_but_his_own_reaches_anybody_new_if_he_answers_within_the_day(se
             for _ in range(draw.randint(1, 3)):  # Its lines, some hours apart.
                 pair = draw.choice([*false, *mine])
                 kind = draw.choice([FIRST, NEW, NEW, BACK, GIVEN_UP, OVER, NAME])
-                if pair in mine and kind in (FIRST, NEW, BACK) and pair != mine[-1]:
-                    pair = draw.choice(false)  # An older pair of his own is his as well. It proves nothing here.
+                if pair in mine and pair not in gone and kind in (FIRST, NEW, BACK) and pair != mine[-1]:
+                    pair = draw.choice(false)  # An older pair of his own that he never gave up is his as well. It proves nothing here.
                 write(Line(kind, "One", None if kind == NAME else pair, None if kind in (GIVEN_UP, OVER) else mark))
                 now += draw.randint(1, 7) * 3600
                 check(now - 1)
             now += draw.randint(0, 2) * 3600  # He has seen it: never more than a day after the first of them.
             ended = max((k for k, line in enumerate(lines) if line.kind in (GIVEN_UP, OVER)), default=-1)
-            if any(line.pair == mine[-1] and line.kind in (FIRST, NEW) for line in lines[ended + 1:]) and draw.random() < 0.7:
+            his = next(k for k, line in enumerate(lines) if line.pair == mine[-1])
+            if ended < his and draw.random() < 0.7:  # Only as long as no END stands behind his own pair.
                 write(Line(BACK, "One", mine[-1], mark))
             else:  # A new pair of his own. The end of the one before may well be left out.
+                if draw.random() < 0.5:
+                    write(Line(GIVEN_UP, "One", mine[-1], None))
+                    gone[mine[-1]] = now
                 mine.append(_pair(made))
                 made += 1
                 write(Line(NEW, "One", mine[-1], mark))
@@ -188,6 +196,23 @@ def test_no_pair_but_his_own_reaches_anybody_new_if_he_answers_within_the_day(se
                 now += WAIT + 1
                 assert check(now) == mine[-1]
             now += draw.randint(1, 10) * 3600
+
+
+@pytest.mark.parametrize("end", [GIVEN_UP, OVER])
+@pytest.mark.parametrize("again", [FIRST, NEW, BACK])
+def test_a_pair_that_was_given_up_never_comes_back(end, again):
+    """The computer is lost, and whoever has it holds the pair. Its owner has given it up: that is the very case the END is made for."""
+    mark, lost = rules.mark(KEY, "One", "harbor"), _pair(1)
+    for named in (True, False) if end == OVER else (True,):
+        lines = [(1, Line(FIRST, "One", lost, mark)), (2, Line(end, "One", lost if named else None, None)), (3, Line(again, "One", lost, mark))]
+        heads = Heads([Head(1, b"", 0), Head(2, b"", 1000), Head(3, b"", 2000), Head(3, b"", 2000 + 9 * WAIT)])
+        for pinned in (None, lost):
+            assert rules.standing(lines, heads, elsewhere=lambda n, line: False, pinned=pinned) == rules.Standing(ended=end)
+        # Nor does it stand in the way of the new one, or bring a name along.
+        after = [*lines, (4, Line(NEW, "One", _pair(2), mark)), (5, Line(again, "One", lost, rules.mark(KEY, "One", "studio")))]
+        heads = Heads([Head(5, b"", 0), Head(5, b"", 2 * WAIT)])
+        assert rules.standing(after, heads, elsewhere=lambda n, line: False).pair == _pair(2)
+        assert rules.holder(after, heads, lambda line: line.mark == mark) == "One"
 
 
 @pytest.mark.parametrize("said", [

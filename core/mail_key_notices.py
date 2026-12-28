@@ -82,6 +82,8 @@ async def deliver(engine, row, translate) -> None:
         if "until" in said:  # In the time of this computer, which is his.
             until, today = (datetime.fromisoformat(said.pop("until")) + timedelta(seconds=59)).astimezone(), mail._now().astimezone().date()
             said["time"] = until.strftime("%H:%M" if until.date() == today else "%m-%d %H:%M")
+        if "name" in said and not said["name"]:  # The main partner, as long as nobody has given it a name.
+            said["name"] = translate("error.bots.mainBotDefaultName")
         return _workspace_session(translate("harness.notice.workspaceSession")), translate(said.pop("text"), **said)
 
     try:
