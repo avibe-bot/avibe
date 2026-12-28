@@ -25,7 +25,7 @@
     },
     "coding-rules": {
       "title": "Runtime guidelines",
-      "hint": "Concise guidelines for tool usage, running independent calls concurrently, session identity, and that only the final reply (plus anything sent with the reply tool, when enabled) is reliably shown to you."
+      "hint": "Concise guidelines for tool usage, running independent calls concurrently, session identity, and which of its words reach you or a room of a chat app."
     },
     "instruction-contract": {
       "title": "How instruction files apply",

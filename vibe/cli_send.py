@@ -15,7 +15,7 @@ import uuid
 
 _HELP = """usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen] [--json]
 Send a message to a Bot or a Session of this Avibe. The text comes from standard input.
-  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), or product/50414 to answer that message
+  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), discord::channel::123 (a room of a chat app bound to you), or product/50414 to answer that message
   --react EMOJI     put 👍 or another emoji on message N of the user, where a word would say no more; takes no text and notifies nobody. A question needs words
   --edit            replace message N of yours to the user, until they write below it in that topic; one they have read notifies again. The earlier words stay readable (--withdraw removes them)
   --withdraw        take message N back: one to the user, until they write below it, or one the other has not read yet
@@ -36,8 +36,8 @@ _HELP_MAILBOX = _HELP.replace(
     "Send a message to a Bot or a Session of this Avibe.",
     "Send a message to a Bot or a Session of this Avibe, or a letter to another one.",
 ).replace(
-    "sesr3l8q5w2n7 (a Session), top... (a topic of yours), or product/50414",
-    "sesr3l8q5w2n7 (a Session), top... (a topic of yours), qa@harbor (on another Avibe), or product/50414",
+    "bound to you), or product/50414",
+    "bound to you), qa@harbor (on another Avibe), or product/50414",
 ).replace("the other has not read yet", "the other has not read yet, a letter only until it leaves this Avibe")
 
 _PARSE_ERROR = "Not sent: {message}. See `vibe send --help`."
@@ -65,6 +65,8 @@ ROOM_REFUSALS = {
     "room_file_unavailable": "{file} was not found or could not be read.",
     "room_file_other": "{file} cannot be attached ({reason}).",
     "room_unavailable": "the message could not be saved. Try again.",
+    "room_not_bound": "{address} is no room of yours. The first line of an input from a chat app shows the address to answer.",
+    "room_unready": "{app} is not connected right now.",
     "room_old_service": "the running Avibe service does not know this way of speaking yet. It will after its next restart; do not restart it for this.",
 }
 #: Refusal codes that rest strictly on the message words/flags themselves (safe to report after an unclear first try).
@@ -272,13 +274,35 @@ def _room_refusal_text(
         if reason in {"unavailable", "not_registered"}:
             return ROOM_REFUSALS["room_file_unavailable"].format(file=file_path)
         return ROOM_REFUSALS["room_file_other"].format(file=file_path, reason=reason or "refused")
-    if code == "room_unavailable":
-        return ROOM_REFUSALS["room_unavailable"]
+    if code in ("room_unavailable", "room_not_bound", "room_unready"):
+        return ROOM_REFUSALS[code].format(address=addr, app=_app(data.get("app")))
     return None
 
 
 def _app(name: Any) -> str:
     return {"avibe": "the page", "wechat": "WeChat"}.get(name) or (_safe(name).capitalize() if isinstance(name, str) and name else "the chat app")
+
+
+#: What became of the files of a word that stands there, each named, and why where the app said so.
+_LOST_FILES = {
+    "lost_files": "But {app} did not take {files}.",
+    "unconfirmed": "But {app} did not confirm {files}: it may be there, so do not send it again.",
+    "unsent": "Not sent after that: {files}.",
+}
+#: How long the command waits where files go along: an app takes a big one in minutes.
+_FILES_SECONDS = 900.0
+
+
+def _partly(payload: Mapping[str, Any], reason: str) -> str:
+    app, there, parts = _app(payload.get("app")), payload.get("there"), payload.get("parts")
+    if payload.get("stopped"):
+        rest = "the rest was not sent, because " + {
+            "room_stopped": "this Turn was stopped", "room_unready": f"{app} is not connected any more",
+        }.get(payload["stopped"], "the room is no longer yours")
+    else:
+        rest = f"{app} refused the next one ({reason})" if payload.get("reason") else f"{app} did not confirm the next one"
+    files = f" Its files were not sent: {', '.join(_safe(name) for name in names)}." if (names := payload.get("unsent")) else ""
+    return f"Not all of it is there: {app} has the first {there} of {parts} parts, and {rest}. Do not send those again.{files}"
 
 
 def _not_confirmed(app: Any) -> int:
@@ -371,10 +395,6 @@ def _uncertain(*, later: bool = False, room_address: str | None = None) -> int:
     )
 
 
-def _is_own_room_target(target_name: str, speech_call: str) -> bool:
-    return bool(speech_call and target_name and _is_own_room(target_name))
-
-
 def _read_words(text_file: str | None) -> tuple[str, str | None]:
     """The words given on standard input or in a file, or why there are none."""
     try:
@@ -428,7 +448,7 @@ def _waiting_line(address: str, waiting: Any, remaining: Any = 0, *, today: date
 
 def _is_letter_address(raw: str) -> bool:
     name = raw.strip().partition("/")[0]
-    return "@" in name and not name.startswith("@")
+    return "@" in name and "::" not in name and not name.startswith("@")
 
 
 def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
@@ -604,6 +624,9 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
     from vibe import internal_client
 
     speech_call = os.environ.get("AVIBE_SPEECH_CALL", "")
+    app_room = "::" in args.address.partition("/")[0]
+    if speech_call.startswith("rooms:") and not app_room:
+        speech_call = ""  # ``core.speech_route.ROOMS_ONLY``: in this Turn a partner speaks to its user with its final message.
     raw_suffix: str | None = None
     try:
         address = parse_address(args.address)
@@ -612,7 +635,9 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
         # core/send_address.py parse partner topics (top...) and old msg_... ids;
         # still refuse obvious foreign IM/mail addresses locally.
         raw_name, _, suffix = args.address.strip().partition("/")
-        if speech_call and (
+        if app_room and _has_caller():  # Whose room it is only the service knows, and why nothing can be said there now.
+            address, raw_suffix = SendAddress(raw_name), suffix or None
+        elif speech_call and (
             (exc.code == "foreign_address" and "::" not in raw_name and "@" not in raw_name)
             or exc.code == "wrong_answer"
         ):
@@ -636,7 +661,7 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
     if speech_call:
         arguments["operation_key"] = uuid.uuid4().hex
         arguments["speech_call"] = speech_call
-    room_target = address.name if _is_own_room_target(address.name, speech_call) else None
+    room_target = address.name if speech_call and (app_room or _is_own_room(address.name)) else None
     if args.reopen:
         from storage.agent_session_rows import is_partner_topic
 
@@ -649,7 +674,7 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
         request = new_request("message.send", arguments)
         try:
             response = internal_client.control_request_sync(
-                request.to_payload(), timeout=ADMISSION_SECONDS + EXECUTION_SECONDS,
+                request.to_payload(), timeout=ADMISSION_SECONDS + EXECUTION_SECONDS + (_FILES_SECONDS if room_target and "file://" in message else 0),
             )
         except internal_client.InternalServerUnavailable:
             if attempt > 0:
@@ -670,9 +695,11 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
         code = payload.get("code", "")
         if code == "room_not_confirmed":
             return _not_confirmed(payload.get("app"))
+        reason = _safe(payload["reason"]).rstrip(".") if isinstance(payload.get("reason"), str) else "no reason given"
         if code == "room_refused":
-            reason = _safe(payload["reason"]).rstrip(".") if isinstance(payload.get("reason"), str) else "no reason given"
             return _error(f"Not sent: {_app(payload.get('app'))} refused this message ({reason}).")
+        if code == "room_partly":
+            return _error(_partly(payload, reason))
         if attempt > 0 and code not in _CONTENT_REFUSAL_CODES:
             return _uncertain(later=later, room_address=room_target)
         number: str | int | None = address.answers if address.answers is not None else raw_suffix
@@ -695,10 +722,13 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
         if not isinstance(room_addr, str) or not room_addr or type(room_num) is not int or room_num <= 0:
             return _uncertain(later=later, room_address=room_target)
         _success(room_addr, room_num, run_id=None, human=format_sent_echo(room_addr, room_num))
+        for kind, line in _LOST_FILES.items():
+            if names := payload.get(kind):
+                # With --json its one line stands alone on stdout, and a file that is not there is still told.
+                print(line.format(app=_app(payload.get("app")), files=", ".join(_safe(name) for name in names)),
+                      file=sys.stderr if _JSON_OUTPUT.get() else sys.stdout)
         if _JSON_OUTPUT.get():
             return 0
-        if lost := payload.get("lost_files"):
-            print(f"But {_app(payload.get('app'))} did not {'confirm' if payload.get('silent') is True else 'take'} {', '.join(_safe(name) for name in lost)}.")
         print_put_away(payload)
         return 0
     run = payload.get("run") if isinstance(payload.get("run"), dict) else None
@@ -842,6 +872,8 @@ def _change(args: argparse.Namespace) -> int:
     if not number:  # ``vibe outbox`` took a bare number, so that is what an older memory gives.
         example = f"ADDRESS/{name}" if name.isdecimal() else f"{name or 'product'}/50434"
         return _error(f"{refused}: say which message, as in {_safe(example)}.")
+    if "::" in name:
+        return _error(f"{refused}: {_UNCHANGED['in_chat_app']}" + (" Say it in a new message." if args.edit else ""))
     if not _is_own_room(name):
         if args.withdraw:
             from vibe.cli_box import cmd_box, parse_withdraw_target
