@@ -1252,7 +1252,7 @@ class VibeAgentStore:
                 from storage.workbench_sessions_service import sync_bot_route
                 from vibe.authorization import require_instance_role
 
-                require_instance_role(resolve_resource_access_context(user_context), "owner")
+                require_instance_role(resolve_resource_access_context(user_context), "member")
                 changes = {key: values[key] for key in ("model", "reasoning_effort") if key in values}
                 if speed is not _UNSET:
                     changes["speed"] = speed

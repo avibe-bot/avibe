@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from http.client import HTTPSConnection
 from pathlib import Path
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, List, Optional, Sequence
 
 import yaml
 from sqlalchemy import select
@@ -221,11 +221,13 @@ def _native_auth_write(
     from functools import wraps
 
     def decorate(function):
-        def acquire(args, kwargs):
+        def requested(args, kwargs):
             target = str(backend or kwargs.get("backend") or (args[0] if args else "")).strip().lower()
             if target not in NATIVE_CLI_BACKENDS:
                 raise NativeMigrationBlockedError("unsupported_backend", ())
-            lease = NativeCredentialLease((target,)).acquire()
+            return target, NativeCredentialLease((target,))
+
+        def admit(target, lease):
             try:
                 if authentication:
                     lease.assert_auth_custody(target)
@@ -238,7 +240,8 @@ def _native_auth_write(
             @wraps(function)
             async def asynchronous(*args, **kwargs):
                 try:
-                    lease = acquire(args, kwargs)
+                    target, lease = requested(args, kwargs)
+                    admit(target, await lease.claim())
                 except NativeMigrationBlockedError as error:
                     return _native_write_blocked(error)
                 try:
@@ -252,7 +255,8 @@ def _native_auth_write(
         @wraps(function)
         def synchronous(*args, **kwargs):
             try:
-                lease = acquire(args, kwargs)
+                target, lease = requested(args, kwargs)
+                admit(target, lease.claim_blocking())
             except NativeMigrationBlockedError as error:
                 return _native_write_blocked(error)
             try:
@@ -774,6 +778,8 @@ def browse_directory(path: str, show_hidden: bool = False) -> dict:
     Returns ``{"ok": True, "path": <abs>, "parent": <abs|None>, "dirs": [...]}``
     where each entry in *dirs* is ``{"name": ..., "path": ...}``.
     """
+    from core.file_browser_work import BrowserTimeout, step
+
     try:
         target = Path(os.path.expanduser(path or "~")).resolve()
 
@@ -785,20 +791,24 @@ def browse_directory(path: str, show_hidden: bool = False) -> dict:
 
         entries: list[dict[str, str]] = []
         try:
-            for entry in sorted(os.scandir(abs_path), key=lambda e: e.name.lower()):
+            for entry in os.scandir(abs_path):
+                step()
                 if not show_hidden and entry.name.startswith("."):
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     entries.append({"name": entry.name, "path": str(target / entry.name)})
+            entries.sort(key=lambda e: e["name"].lower())
         except PermissionError:
             return {"ok": False, "error": "permission_denied"}
 
         return {"ok": True, "path": abs_path, "parent": parent, "dirs": entries}
+    except BrowserTimeout:
+        raise
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 
 
-def browse_favorites() -> dict:
+async def browse_favorites() -> dict:
     """Return OS-appropriate quick-access directories for the directory picker.
 
     Each entry is ``{"key": <stable id>, "path": <abs>}``; only directories that
@@ -809,6 +819,7 @@ def browse_favorites() -> dict:
     Linux file managers seed their sidebar per platform.
     """
     import platform
+    from core.file_browser_work import BrowserTimeout, file_work
 
     home = Path(os.path.expanduser("~"))
     system = platform.system().lower()  # 'darwin' | 'linux' | 'windows'
@@ -844,17 +855,21 @@ def browse_favorites() -> dict:
             ("media", Path("/media")),
         ]
 
+    async def available(candidate):
+        try:
+            return await file_work(candidate.is_dir, root=candidate, quick=True)
+        except (BrowserTimeout, OSError):
+            return False
+
+    # A sleeping volume is not evidence about home or any other shortcut.
+    present = await asyncio.gather(*(available(path) for _, path in candidates))
     seen: set[str] = set()
     favorites: list[dict] = []
-    for key, candidate in candidates:
-        try:
-            abs_path = str(candidate)
-            if abs_path in seen or not candidate.is_dir():
-                continue
-        except OSError:
-            continue
-        seen.add(abs_path)
-        favorites.append({"key": key, "path": abs_path})
+    for (key, candidate), exists in zip(candidates, present):
+        abs_path = str(candidate)
+        if exists and abs_path not in seen:
+            seen.add(abs_path)
+            favorites.append({"key": key, "path": abs_path})
 
     return {"ok": True, "system": system, "favorites": favorites}
 
@@ -2165,7 +2180,7 @@ def get_show_page_access(session_id: str, *, user_context: Any = None) -> dict:
     role alone drives ``can_use``/``can_manage``/``can_publish_public``.
     """
 
-    from core.show_pages import ShowPageError, ShowPageStore
+    from core.show_pages import ShowPageError, ShowPageStore, show_page_rights
     from storage import resource_access_service
 
     context = resource_access_service.resolve_resource_access_context(user_context)
@@ -2175,9 +2190,9 @@ def get_show_page_access(session_id: str, *, user_context: Any = None) -> dict:
         if page is None:
             raise ShowPageError("This session has no Show Page.", code="show_page_not_found")
         reconciliation = store.reconcile_resource_policy(page.session_id)
-        can_use = context.has_role("viewer")
-        can_manage = context.has_role("member")
-        can_publish_public = context.has_role("member")
+        with store.engine.connect() as conn:
+            can_use, can_manage = show_page_rights(conn, page.session_id, context)
+        can_publish_public = can_manage
         if not (can_use or can_manage):
             raise ShowPageError("Show Page access is not permitted.", code="resource_access_forbidden")
     finally:
@@ -2207,7 +2222,7 @@ def require_show_access_settings_control(
     *,
     user_context: Any = None,
 ) -> None:
-    from core.show_pages import ShowPageError, ShowPageStore
+    from core.show_pages import ShowPageError, ShowPageStore, show_page_rights
     from storage import resource_access_service
 
     context = resource_access_service.resolve_resource_access_context(user_context)
@@ -2216,11 +2231,12 @@ def require_show_access_settings_control(
         page = store.get(session_id)
         if page is None:
             raise ShowPageError("This session has no Show Page.", code="show_page_not_found")
-        if not context.has_role("member"):
-            raise ShowPageError(
-                "Show Page access is not permitted.",
-                code="resource_access_forbidden",
-            )
+        with store.engine.connect() as conn:
+            if not show_page_rights(conn, page.session_id, context)[1]:
+                raise ShowPageError(
+                    "Show Page access is not permitted.",
+                    code="resource_access_forbidden",
+                )
     finally:
         store.close()
 
@@ -5989,6 +6005,23 @@ def get_vault_audit(*, secret_name: Optional[str] = None, limit: int = 100) -> d
     return {"ok": True, "events": events}
 
 
+def record_vault_passkey_diagnostic(payload: Any, *, user_context: Any = None) -> dict:
+    from storage import vault_service
+
+    try:
+        vault_service.require_instance_owner_access(user_context=user_context)
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+    try:
+        record = vault_service.validate_passkey_unlock_diagnostic(payload)
+    except ValueError as exc:
+        raise VaultApiError("invalid passkey diagnostic payload", code="invalid_request", status=400) from exc
+    engine = _vault_engine()
+    with engine.begin() as conn:
+        vault_service.record_passkey_unlock_diagnostic(conn, record, user_context=user_context)
+    return {"ok": True}
+
+
 def get_vault_requests(
     *,
     status: Optional[str] = "pending",
@@ -6162,7 +6195,7 @@ def _vault_requester_payload(payload: dict) -> dict:
     if payload.get("skill"):
         out["skill"] = str(payload["skill"])
     if isinstance(requester, dict):
-        for key in ("backend", "native_session_id", "skill", "run_id"):
+        for key in ("backend", "native_session_id", "skill", "run_id", "topic"):
             if requester.get(key) and key not in out:
                 out[key] = str(requester[key])
         if requester.get("callback_disabled") is True:
@@ -8075,7 +8108,7 @@ def patch_scope_settings(payload: dict, *, user_context: Any = None) -> dict:
                 expected_bot_handle=expected_bot_handle,
                 new_topic_require_mention=new_topic_require_mention,
                 default_bot_on_enable=(
-                    payload.get("default_bot_on_enable") is True and user_context is not None and context.is_instance_owner
+                    payload.get("default_bot_on_enable") is True and user_context is not None and context.can_manage_instance
                 ),
                 user_context=user_context,
             )
@@ -8249,7 +8282,7 @@ def _cli_detection_target(binary: str, backend: str | None) -> tuple[str | None,
     expanded = Path(binary).expanduser() if binary else None
     explicit = bool(binary) and (os.path.isabs(binary) or os.sep in binary or (os.altsep and os.altsep in binary))
     if explicit and expanded is not None:
-        if expanded.is_file():
+        if os.path.isfile(expanded):
             return backend, str(expanded.absolute())
         if backend is not None:
             return backend, None
@@ -8262,7 +8295,7 @@ def _cli_detection_target(binary: str, backend: str | None) -> tuple[str | None,
             include_npm_global=True,
             candidate_paths=_candidate_cli_paths,
         )
-        path = next((str(p.absolute()) for p in candidates if p.is_file()), None)
+        path = next((str(p.absolute()) for p in candidates if os.path.isfile(p)), None)
     return backend, path
 
 
@@ -10308,12 +10341,12 @@ def _direct_menu_ids(backend: str, ids, *, removed: bool = False) -> list[str]:
     return [row.id for row in menu.models]
 
 
-def _direct_menu_identity(backend: str) -> Optional[str]:
+def _direct_menu_scope(backend: str) -> Optional[Any]:
     """The current account scope a Claude, Codex or Antigravity Direct menu reads, or None when unproven."""
-    from core.handlers.direct_inventory_identity import inventory_identity
+    from core.handlers.direct_inventory_identity import inventory_scope
 
     try:
-        return inventory_identity(backend, V2Config.load())
+        return inventory_scope(backend, V2Config.load())
     except Exception:
         logger.debug("Direct menu identity unavailable for %s", backend, exc_info=True)
         return None
@@ -10333,6 +10366,7 @@ def direct_model_menu(
     restore list instead. An inventory row's label and efforts come from the backend's answer, falling back
     to the catalog's. Reads only stored state: it never asks the CLI. Storage IO: call off the event loop.
     """
+    from core.handlers.direct_inventory_identity import SUBSCRIPTION
     from core.handlers.direct_model_menu import read_menu
 
     snapshot = snapshot or backend_model_catalog.backend_model_snapshot(
@@ -10348,11 +10382,13 @@ def direct_model_menu(
 
         unavailable = unavailable_public_models()
         fallback = [mid for mid in fallback if mid not in unavailable]
+    scope = _direct_menu_scope(backend)
     menu = read_menu(
         backend,
-        _direct_menu_identity(backend),
+        scope.identity if scope else None,
         fallback=_direct_menu_rows(fallback),
         removed=removed,
+        recommends=scope is not None and scope.mode == SUBSCRIPTION,
     )
     models: list[str] = []
     model_labels: dict[str, str] = {}
@@ -10374,6 +10410,21 @@ def direct_model_menu(
         "reasoning_options": reasoning_options,
         **({"source": "native (last answer)", "sources": ["native"], "observed_at": menu.observed_at} if observed else {}),
     }
+
+
+def direct_reasoning_efforts(backend: str, model: Optional[str]) -> Optional[list[str]]:
+    """The efforts ``model`` is stated to take in Direct mode, on the menu or not: by its backend's last answer, else by
+    our catalog. None when nobody states them; what a menu suggests meanwhile is no statement."""
+    from core.handlers.direct_model_menu import read_inventory, stated_efforts
+
+    if not model:
+        return None
+    scope = _direct_menu_scope(backend)
+    stated = stated_efforts(read_inventory(backend, scope.identity).models) if scope else {}
+    if model not in stated:
+        snapshot = backend_model_catalog.backend_model_snapshot(backend, schedule_refresh=False, catalog_only=True)
+        stated = snapshot.get("stated_efforts") or {}
+    return list(stated[model]) if model in stated else None
 
 
 def _opencode_menu_rows(data: dict) -> list[tuple[str, dict, str, object]]:
@@ -10720,6 +10771,7 @@ def agent_model_options(
                     "reasoning_efforts": (
                         [] if model.supports_reasoning is False else list(model.reasoning_efforts)
                     ),
+                    **_efforts_unstated(model.supports_reasoning, model.reasoning_efforts),
                 }
                 for model in supply.models
             ],
@@ -10776,6 +10828,11 @@ def agent_model_options(
     return result
 
 
+def _efforts_unstated(supports_reasoning: Optional[bool], efforts: Sequence[str]) -> dict:
+    """Marks a menu entry whose empty effort list means that nobody states the levels, not that the model takes none."""
+    return {"efforts_unstated": True} if supports_reasoning is not False and not efforts else {}
+
+
 def _hub_route_menu(hub_agent: Any) -> Optional[list[dict]]:
     """The Web route picker's menu from Model Hub's Agent payload, or None when Hub does not serve the backend.
 
@@ -10798,10 +10855,9 @@ def _hub_route_menu(hub_agent: Any) -> Optional[list[dict]]:
         seen.add(model_id)
         menu = row.get("effort_menu") or {}
         omitted = set(menu.get("omitted") or [])
+        declared = row.get("family_efforts", row.get("reasoning_efforts")) or []
         efforts = (
-            []
-            if row.get("supports_reasoning") is False
-            else [effort for effort in row.get("family_efforts", row.get("reasoning_efforts")) or [] if effort not in omitted]
+            [] if row.get("supports_reasoning") is False else [effort for effort in declared if effort not in omitted]
         )
         # Only selectable equivalences are valid for existing routes. Never restore a refused effort.
         aliases = {alias: target for alias, target in (menu.get("aliases") or {}).items()
@@ -10810,6 +10866,8 @@ def _hub_route_menu(hub_agent: Any) -> Optional[list[dict]]:
                        "reasoning_efforts": [effort for effort in efforts if effort not in aliases]}
         if aliases:
             entry["effort_aliases"] = aliases
+        if hub_agent.get("backend") == "vibey":
+            entry.update(_efforts_unstated(row.get("supports_reasoning"), declared))
         if row.get("fast_mode") is True:
             entry["fast"] = "unconfirmed" if row.get("fast_mode_confirmed") is False else "offered"
         models.append(entry)
@@ -15951,10 +16009,17 @@ def _hub_backend_connection_auth(config: V2Config, backend: str) -> str:
 
 def _assert_direct_claude_custody() -> None:
     """Admit Direct Claude only under the takeover exclusion; read no credential."""
-    with NativeCredentialLease(("claude",)) as lease:
-        # The caller's config may predate an await or a completed takeover.
-        # acquire() checks pending recovery; custody must be reread under lease.
-        lease.assert_auth_custody("claude")
+    lease = NativeCredentialLease(("claude",))
+    try:
+        with lease:
+            # The caller's config may predate an await or a completed takeover.
+            # acquire() checks pending recovery; custody must be reread under lease.
+            lease.assert_auth_custody("claude")
+    except NativeMigrationBlockedError as error:
+        if error.reason != "native_auth_in_progress" or not lease.held_by_listing():
+            raise
+        # A read neither ends a listing nor reports it as a sign-in. No takeover starts while the listing has the lease.
+        lease.assert_custody("claude")
 
 
 async def get_backend_connection(name: str) -> dict:
@@ -19676,7 +19741,12 @@ def _skills_error_message(exc, context, project_id):
 
 
 async def _skills_guarded(call, *, user_context=None, project_id=None):
-    askill = resolve_cli_path("askill")
+    from core.folder_health import read_folder
+
+    # Discovery can include npm's own five-second prefix query.
+    askill = await read_folder(
+        None, lambda: resolve_cli_path("askill"), timeout=8, opaque_key=(resolve_cli_path, "askill"),
+    )
     if not askill:
         return {"ok": False, "error": {"code": "askill_not_found", "message": "askill CLI not found on PATH"}}
     from core.services import skills as skills_service
@@ -19934,17 +20004,21 @@ async def upload_skill_zip(
         shutil.rmtree(workdir, ignore_errors=True)
         return {"ok": False, "error": {"code": "bad_zip", "message": f"could not extract archive: {exc}"}}
 
-    preview = await _skills_guarded(
-        lambda askill, svc: svc.preview_source(
-            askill,
-            unpack,
-            project_dir=project_dir,
-            project_id=project_id,
+    try:
+        preview = await _skills_guarded(
+            lambda askill, svc: svc.preview_source(
+                askill,
+                unpack,
+                project_dir=project_dir,
+                project_id=project_id,
+                user_context=context,
+            ),
             user_context=context,
-        ),
-        user_context=context,
-        project_id=project_id,
-    )
+            project_id=project_id,
+        )
+    except BaseException:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise
     if preview.get("ok"):
         preview["dir"] = unpack
     else:

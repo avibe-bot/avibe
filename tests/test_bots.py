@@ -296,7 +296,7 @@ def test_a_bot_session_is_reserved_from_archive_only_while_its_agent_exists(serv
     from storage.agent_session_rows import hidden_bot_session_ids
     from storage.db import create_sqlite_engine
     from storage.workbench_sessions_service import ReservedSessionError, RestoreError, archive_session, restore_session
-    from vibe.authorization import AuthorizationContext
+    from vibe.authorization import AuthorizationContext, InstanceAuthorizationError
 
     gone = service.create_bot(display_name="Gone")
     kept = service.create_bot(display_name="Kept")
@@ -306,18 +306,17 @@ def test_a_bot_session_is_reserved_from_archive_only_while_its_agent_exists(serv
 
     with create_sqlite_engine().begin() as conn, pytest.raises(ReservedSessionError):
         archive_session(conn, kept.session_id)
-    # It is still the owner's: another member is refused before any write, even if the refusal is caught.
-    editor = AuthorizationContext(instance_role="member", is_remote=True, subject="m1")
-    assert editor.has_role("member") and not editor.is_instance_owner
+    # Somebody who may only read is refused before any write, even if the refusal is caught.
+    viewer, member = (AuthorizationContext(instance_role=role, is_remote=True, subject=role) for role in ("viewer", "member"))
     with create_sqlite_engine().begin() as conn:
-        with pytest.raises(LookupError):
-            archive_session(conn, gone.session_id, authorization_context=editor)
+        with pytest.raises(InstanceAuthorizationError):
+            archive_session(conn, gone.session_id, authorization_context=viewer)
     assert _session(gone.session_id)["status"] == "active"
     with create_sqlite_engine().begin() as conn:
-        archive_session(conn, gone.session_id)
+        archive_session(conn, gone.session_id, authorization_context=member)
         assert gone.session_id in hidden_bot_session_ids(conn, can_read=True)
         for sid in (gone.session_id, kept.session_id):
-            for context in (None, editor):
+            for context in (None, member):
                 with pytest.raises(RestoreError, match="reserved_session"):
                     restore_session(conn, sid, authorization_context=context)
     assert _session(gone.session_id)["status"] == "archived"
@@ -541,14 +540,17 @@ def test_two_adds_racing_for_the_last_place_take_it_once(service):
     assert _limit(service) == {"count": 8, "max": 8}
 
 
-def test_bot_operations_are_the_owners(service):
+def test_bot_operations_are_for_who_manages_the_instance(service):
     from vibe.authorization import AuthorizationContext, InstanceAuthorizationError
 
+    viewer = AuthorizationContext(instance_role="viewer", is_remote=True, subject="v1")
+    with pytest.raises(InstanceAuthorizationError):
+        service.list_bots(authorization_context=viewer)
+    with pytest.raises(InstanceAuthorizationError):
+        service.create_bot(display_name="X", authorization_context=viewer)
     member = AuthorizationContext(instance_role="member", is_remote=True, subject="m1")
-    with pytest.raises(InstanceAuthorizationError):
-        service.list_bots(authorization_context=member)
-    with pytest.raises(InstanceAuthorizationError):
-        service.create_bot(display_name="X", authorization_context=member)
+    made = service.create_bot(display_name="X", authorization_context=member)
+    assert made.handle in {bot.handle for bot in service.list_bots(authorization_context=member)}
 
 
 # --- Bot Sessions -------------------------------------------------------------------------------------------------
@@ -579,20 +581,25 @@ def test_bot_route_writes_rollback_together_and_only_read_the_pair(service):
     assert service.store.require(bot.agent.name).model == _session(bot.session_id)["model"] == "one"
 
 
-def test_bot_route_is_owner_only_even_for_a_manager(service, monkeypatch):
+def test_bot_route_is_for_who_manages_the_instance(service, monkeypatch):
     from storage import resource_access_service, workbench_sessions_service
     from vibe.authorization import AuthorizationContext, InstanceAuthorizationError, invocation_authority
 
     bot = service.create_bot(display_name="Writer", model="initial")
-    member = AuthorizationContext(instance_role="member", is_remote=True, subject="m1")
+    viewer, member = (AuthorizationContext(instance_role=role, is_remote=True, subject=role) for role in ("viewer", "member"))
     monkeypatch.setattr(resource_access_service, "can_manage_resource_acl", lambda *a, **kw: True)
-    with invocation_authority(member):
+    with invocation_authority(viewer):
         for fields in ({"model": "other"}, {"reasoning_effort": "high"}, {"speed": "fast"}):
             with pytest.raises(InstanceAuthorizationError):
                 service.store.update(bot.agent.name, **fields)
             with service.engine.begin() as conn, pytest.raises(InstanceAuthorizationError):
                 workbench_sessions_service.update_session(conn, bot.session_id, **fields)
     assert service.store.require(bot.agent.name).model == _session(bot.session_id)["model"] == "initial"
+    with invocation_authority(member):
+        service.store.update(bot.agent.name, model="other")
+        with service.engine.begin() as conn:
+            assert workbench_sessions_service.update_session(conn, bot.session_id, speed="fast")["speed"] == "fast"
+    assert service.store.require(bot.agent.name).model == "other"
 
 
 def test_bot_session_fork_keeps_even_a_cleared_effort(service):
@@ -632,7 +639,7 @@ def test_bot_route_reconnect_rename_and_seed(service):
     assert restored.agent.model == _session(bot.session_id)["model"] == "chat"
 
 
-def test_bot_sessions_are_reserved_but_members_can_chat(service):
+def test_bot_sessions_are_reserved_but_can_be_talked_to(service):
     from storage.db import create_sqlite_engine
     from storage.workbench_sessions_service import (
         ReservedSessionError,
@@ -643,7 +650,7 @@ def test_bot_sessions_are_reserved_but_members_can_chat(service):
     from vibe.authorization import AuthorizationContext
 
     bot = service.create_bot(display_name="Researcher")
-    member = AuthorizationContext(instance_role="member", is_remote=True, subject="m1")
+    member, viewer = (AuthorizationContext(instance_role=role, is_remote=True, subject=role) for role in ("member", "viewer"))
     with create_sqlite_engine().begin() as conn:
         assert update_session(conn, bot.session_id, model="other-model")["model"] == "other-model"
         for fields in ({"title": "x"}, {"title": "x", "speed": "fast"}, {"title": "x", "reasoning_effort": None},
@@ -659,7 +666,9 @@ def test_bot_sessions_are_reserved_but_members_can_chat(service):
         from storage import project_access_service
 
         assert project_access_service.can_chat_session(conn, member, bot.session_id, bot_conversation=True)
-        assert not project_access_service.can_chat_session(conn, member, bot.session_id)
+        assert project_access_service.can_chat_session(conn, member, bot.session_id)
+        assert not project_access_service.can_chat_session(conn, viewer, bot.session_id)
+        assert not project_access_service.can_chat_session(conn, viewer, bot.session_id, bot_conversation=True)
 
 
 def test_the_inbox_includes_visible_bot_sessions_for_readers(service):
@@ -776,7 +785,7 @@ def test_two_starts_racing_create_one_main_bot(home, monkeypatch):
         store.close()
 
 
-def test_the_cli_session_list_hides_removed_bots_and_other_members_bots(service):
+def test_the_cli_session_list_hides_removed_bots(service):
     from storage.db import create_sqlite_engine
     from storage.workbench_sessions_service import list_sessions_page
     from vibe.authorization import AuthorizationContext, instance_owner_context
@@ -784,12 +793,11 @@ def test_the_cli_session_list_hides_removed_bots_and_other_members_bots(service)
     shown = service.create_bot(display_name="Shown")
     removed = service.create_bot(display_name="Removed")
     service.remove_bot(removed.handle)
-    member = AuthorizationContext(instance_role="member", is_remote=True, subject="m1")
+    member, viewer = (AuthorizationContext(instance_role=role, is_remote=True, subject=role) for role in ("member", "viewer"))
     with create_sqlite_engine().connect() as conn:
-        owner_ids = {row["id"] for row in list_sessions_page(conn, limit=50, authorization_context=instance_owner_context()).items}
-        member_ids = {row["id"] for row in list_sessions_page(conn, limit=50, authorization_context=member).items}
-    assert shown.session_id in owner_ids and removed.session_id not in owner_ids
-    assert not {shown.session_id, removed.session_id} & member_ids
+        seen = [{row["id"] for row in list_sessions_page(conn, limit=50, authorization_context=context).items}
+                & {shown.session_id, removed.session_id} for context in (instance_owner_context(), member, viewer)]
+    assert seen == [{shown.session_id}, {shown.session_id}, set()]
 
 
 def test_bot_roster_change_events_reach_instance_readers():

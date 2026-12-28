@@ -1,7 +1,6 @@
 import type { ReactNode, RefObject } from 'react';
-import { ChevronDown, ChevronLeft, Filter, Loader2, Plus, X } from 'lucide-react';
+import { ChevronDown, Filter, Loader2, Plus, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { Link } from 'react-router-dom';
 
 import type { HarnessWaitCounts, HarnessWaitGroup } from '../../../context/ApiContext';
 import { Button } from '@/components/ui/button';
@@ -16,6 +15,8 @@ import {
   waitKindLabel,
   type WaitRowViewModel,
 } from './waitsModel';
+import { HarnessRowActions } from '../HarnessRowActions';
+import { PageBackLink } from '../PageBackLink';
 import { WaitGroupCard, WaitRowItem, WaitValueRow } from './WaitsPrimitives';
 
 export interface WaitsPageViewProps {
@@ -25,8 +26,10 @@ export interface WaitsPageViewProps {
   onGroupChange: (group: HarnessWaitGroup) => void;
   search: string;
   onSearchChange: (value: string) => void;
-  /** Phone back link to 通讯录 (`/contacts`), hidden on desktop. */
+  /** The way back to the page above, at every width: 通讯录 (`/contacts`), or the partner's card it was opened from. */
   backTo?: string | null;
+  /** Where the way back leads, when not to 通讯录 itself: the partner whose card it was opened from. */
+  backLabel?: string | null;
   /** Active owner/session scope label when ?owner= or ?session= is set. */
   ownerFilterLabel?: string | null;
   onClearOwnerFilter?: () => void;
@@ -45,6 +48,11 @@ export interface WaitsPageViewProps {
   /** Selected row key (`task:<id>` or `watch:<id>`). */
   selectedKey?: string | null;
   onSelect: (kind: 'task' | 'watch', id: string) => void;
+  /** Pause or go on, and delete, on the row itself; absent for a reader who may not. */
+  onRowPause?: (row: WaitRowViewModel) => void;
+  onRowDelete?: (row: WaitRowViewModel) => void;
+  /** The rows (`task:<id>`) whose change is out. */
+  pendingKeys?: ReadonlySet<string>;
   /** Opened detail element (rendered on the right on desktop, full screen on phone). */
   detail?: ReactNode;
   /** Create button action (omitted if viewer cannot create). */
@@ -94,6 +102,7 @@ export function WaitsPageView({
   search,
   onSearchChange,
   backTo = '/contacts',
+  backLabel = null,
   ownerFilterLabel = null,
   onClearOwnerFilter,
   initialLoading = false,
@@ -106,6 +115,9 @@ export function WaitsPageView({
   loadMoreSentinelRef,
   selectedKey = null,
   onSelect,
+  onRowPause,
+  onRowDelete,
+  pendingKeys,
   detail = null,
   onOpenCreate,
   runsTo = '/harness?tab=runs',
@@ -132,15 +144,7 @@ export function WaitsPageView({
   const listColumn = (
     <div className="flex min-w-0 flex-col gap-4">
       {/* Phone back link to 通讯录 (matches PartnerCardView in #6282) */}
-      {backTo ? (
-        <Link
-          to={backTo}
-          className="-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground lg:hidden"
-        >
-          <ChevronLeft aria-hidden="true" className="size-4 shrink-0" />
-          <span>{t('waits.backToContacts')}</span>
-        </Link>
-      ) : null}
+      {backTo ? <PageBackLink to={backTo}>{backLabel ?? t('waits.backToContacts')}</PageBackLink> : null}
 
       {/* Header */}
       <div className="flex items-start gap-3">
@@ -170,7 +174,7 @@ export function WaitsPageView({
         <div
           role="tablist"
           aria-label={t('waits.title')}
-          className="flex gap-1 self-start rounded-lg border border-edge bg-surface p-1 shadow-elevation-0"
+          className="flex max-w-full gap-1 self-start overflow-x-auto rounded-lg border border-edge bg-surface p-1 shadow-elevation-0"
         >
           {WAIT_GROUPS.map((item) => {
             const active = group === item;
@@ -186,7 +190,7 @@ export function WaitsPageView({
                 disabled={problemEmpty}
                 onClick={() => onGroupChange(item)}
                 className={cn(
-                  'rounded-md px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                  'shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                   active
                     ? 'bg-mint-soft text-mint-ink'
                     : problemEmpty
@@ -195,6 +199,9 @@ export function WaitsPageView({
                 )}
               >
                 {waitGroupLabel(item, t)}
+                {hasLoadedOnce ? (
+                  <span className={cn('ml-1 tabular-nums', active ? 'text-mint-ink/70' : 'text-muted/70')}>{counts[item]}</span>
+                ) : null}
               </button>
             );
           })}
@@ -258,6 +265,14 @@ export function WaitsPageView({
                 commandLabel={commandLabel}
                 selected={selectedKey === row.key}
                 onSelect={onSelect}
+                actions={onRowDelete ? (
+                  <HarnessRowActions
+                    enabled={row.pauseAction !== 'resume'}
+                    pending={pendingKeys?.has(row.key) ?? false}
+                    onToggle={row.pauseAction && onRowPause ? () => onRowPause(row) : undefined}
+                    onDelete={() => onRowDelete(row)}
+                  />
+                ) : undefined}
               />
             ))}
             {hasMore ? (
@@ -266,7 +281,7 @@ export function WaitsPageView({
                   type="button"
                   disabled={loadingMore}
                   onClick={onLoadMore}
-                  className="flex w-full items-center justify-center gap-1.5 px-3 py-2.5 text-[12px] font-medium text-cyan-ink transition hover:bg-cyan/[0.06] disabled:cursor-default disabled:opacity-50"
+                  className="flex w-full items-center justify-center gap-1.5 rounded-[inherit] px-3 py-2.5 text-[12px] font-medium text-cyan-ink transition hover:bg-cyan/[0.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-default disabled:opacity-50"
                 >
                   {loadingMore ? (
                     <Loader2 aria-hidden="true" className="size-3.5 animate-spin" />
@@ -286,7 +301,11 @@ export function WaitsPageView({
             handoverClass,
           )}
         >
-          {isTrulyEmpty ? t('waits.emptyAll') : t('harness.noTaskMatches')}
+          {isTrulyEmpty
+            ? t('waits.emptyAll')
+            : group === 'waiting' && !hasActiveFilter
+              ? t('waits.emptyWaiting')
+              : t('harness.noTaskMatches')}
         </div>
       )}
 

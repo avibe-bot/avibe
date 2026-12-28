@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import json
+import re
 import uuid
 
 from sqlalchemy import select
@@ -16,7 +17,7 @@ from sqlalchemy import select
 from core.agent_core.harness.context import MemoItem, _framed, memo_text, messages_tokens, memo_item
 from core.agent_core.harness.projection import context_view, is_reset_payload, open_tool_calls
 from core.agent_core.messages import AssistantMessage, Origin, TextBlock, UserMessage, message_to_dict, text
-from modules.agents.vibey.context_edit import Block, Insertion, conversation, plan
+from modules.agents.vibey.context_edit import ATTACHMENT_SUFFIX_RE, Block, Insertion, conversation, plan
 from modules.agents.vibey.prompt_snapshot import revision
 from storage import agent_transcript, context_boundary, context_return, context_rewrite, message_deliveries, messages_service
 from storage import restore_points
@@ -53,7 +54,8 @@ def _public_text(message, old_message, lead):
         if not typed:
             return ''
         for before, after in zip(reversed(old_parts), reversed(new_parts), strict=True):
-            body, marker, files = before.text.partition('\n\n[User Attachments]\n- File: ')
+            match = re.search(r'\n\n' + ATTACHMENT_SUFFIX_RE.pattern, before.text)
+            body, suffix = (before.text[:match.start()], before.text[match.start():]) if match else (before.text, '')
             if body != typed and not body.endswith('\n' + typed):
                 continue
             if before is after:
@@ -61,12 +63,15 @@ def _public_text(message, old_message, lead):
             # Strip only an unchanged, proven prefix. A full replacement
             # need not retain any of the model-only metadata lines.
             prefix = body[:-len(typed)]
-            return after.text.removesuffix(marker + files).removeprefix(prefix)
+            return after.text.removesuffix(suffix).removeprefix(prefix)
         # Unknown legacy formatting: changing only the environment must
         # never turn that block into the text a person typed.
         if not new_parts or new_parts[-1] is old_parts[-1]:
             return typed
-    return new_parts[-1].text.partition('[User Attachments]\n- File: ')[0].rstrip('\n') if new_parts else ''
+    if not new_parts:
+        return ''
+    match = ATTACHMENT_SUFFIX_RE.search(new_parts[-1].text)
+    return (new_parts[-1].text[:match.start()] if match else new_parts[-1].text).rstrip('\n')
 
 
 def _display_copy(sid, lead, value, now, old, home):

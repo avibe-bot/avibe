@@ -134,7 +134,7 @@
       "react-hooks/set-state-in-effect": 1
     },
     "src/components/settings/models/RouteChainDialog.tsx": {
-      "avibe/localized-user-text": 2,
+      "avibe/localized-user-text": 1,
       "react-hooks/refs": 35,
       "react-hooks/set-state-in-effect": 2
     },
@@ -232,7 +232,7 @@
       "react-hooks/set-state-in-effect": 3
     },
     "src/components/steps/LogsPanel.tsx": {
-      "avibe/localized-user-text": 11,
+      "avibe/localized-user-text": 7,
       "react-hooks/set-state-in-effect": 1
     },
     "src/components/steps/PlatformSelection.tsx": {
@@ -398,7 +398,7 @@
     },
     "src/components/workbench/Composer.tsx": {
       "avibe/localized-user-text": 1,
-      "react-hooks/set-state-in-effect": 3
+      "react-hooks/set-state-in-effect": 2
     },
     "src/components/workbench/EditorApp.tsx": {
       "avibe/localized-user-text": 2,
@@ -434,14 +434,11 @@
       "react-hooks/set-state-in-effect": 1
     },
     "src/components/workbench/HarnessPage.tsx": {
-      "avibe/localized-user-text": 20,
-      "react-hooks/set-state-in-effect": 7
+      "avibe/localized-user-text": 19,
+      "react-hooks/set-state-in-effect": 4
     },
     "src/components/workbench/HostedToolRow.tsx": {
       "avibe/localized-user-text": 14
-    },
-    "src/components/workbench/InboxCard.tsx": {
-      "avibe/localized-user-text": 4
     },
     "src/components/workbench/NewAgentDialog.tsx": {
       "react-hooks/set-state-in-effect": 2
@@ -514,7 +511,7 @@
       "avibe/localized-user-text": 2
     },
     "src/components/workbench/useSessionActions.tsx": {
-      "react-hooks/refs": 5,
+      "react-hooks/refs": 4,
       "react-hooks/set-state-in-effect": 1
     },
     "src/context/ApiContext.tsx": {
@@ -594,14 +591,8 @@
     "src/components/steps/ChannelList.tsx": {
       "react-hooks/exhaustive-deps": 3
     },
-    "src/components/steps/DoctorPanel.tsx": {
-      "react-hooks/exhaustive-deps": 1
-    },
     "src/components/steps/LarkConfig.tsx": {
       "react-hooks/exhaustive-deps": 3
-    },
-    "src/components/steps/LogsPanel.tsx": {
-      "react-hooks/exhaustive-deps": 2
     },
     "src/components/steps/SlackConfig.tsx": {
       "react-hooks/exhaustive-deps": 3
@@ -632,9 +623,6 @@
     },
     "src/components/workbench/GlobalPromptsDialog.tsx": {
       "react-hooks/exhaustive-deps": 1
-    },
-    "src/components/workbench/InboxPage.tsx": {
-      "react-hooks/exhaustive-deps": 2
     },
     "src/components/workbench/MentionEditor.tsx": {
       "react-hooks/exhaustive-deps": 1

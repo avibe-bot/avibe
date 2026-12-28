@@ -10,12 +10,10 @@ from core.backend_failure_retry import has_newer_work
 from storage import message_deliveries as store, messages_service, person_stop
 from storage.agent_activity_service import list_turn_groups
 from storage.models import messages, session_turns, state_meta
-from tests.test_partner_topic_steer_order import _steer
-from tests.test_partner_topic_talk import (  # noqa: F401
-    accept, create, main_delivery, management_http, partner, send, start, talk,
-)
+from tests.test_partner_topic_talk import create, main_delivery, management_http, partner, send, talk  # noqa: F401
 from tests.test_person_stop import _stop
 from tests.test_session_delivery_fsm import _activate, _fsm_schema_template, managers  # noqa: F401
+from tests.two_rooms import begin, hear
 from vibe.message_types import types_with
 
 SID = "ses_fsm"
@@ -90,17 +88,17 @@ def test_a_failed_row_never_undoes_the_stop(managers, caplog):
     assert caplog.text.count("Stop mark failed") == 1
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("opened_by", ["topic", "chat", "topic_then_chat", "chat_then_topic"])
-def test_a_turn_a_private_topic_joined_leaves_no_row(talk, opened_by):  # noqa: F811
+async def test_the_main_chat_alone_tells_of_a_stop(talk, opened_by):  # noqa: F811
+    """It gets the one row, also when only a topic was in the Turn. No topic gets one."""
     engine, owner, wakes = talk
     send(owner, create(owner, "main"))
     chat = main_delivery(engine)
     first, second = (wakes[0], chat) if opened_by.startswith("topic") else (chat, wakes[0])
-    tid = start(engine, [first])
-    with engine.begin() as conn:
-        assert accept(conn, tid)
+    tid = await begin(engine, first)
     if "then" in opened_by:
-        _steer(engine, second, tid, 1)
+        await hear(engine, tid, second)
     with engine.begin() as conn:
         assert _stop(conn, tid)["terminal_outcome"] == "canceled"
-        assert [row["session_id"] for row in _rows(conn)] == (["ses_main"] if opened_by == "chat" else [])
+        assert [row["session_id"] for row in _rows(conn)] == ["ses_main"]

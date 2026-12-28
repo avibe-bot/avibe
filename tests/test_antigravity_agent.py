@@ -529,6 +529,7 @@ async def test_handle_stop_and_mid_turn_crash_emit_single_terminal_and_recover(t
         await h.agent.handle_message(crash_req)
         assert h.controller.events("assistant")[0][1] == "starting before crash"
         assert h.controller.events("assistant")[0][2]["level"] == "unfinished"
+        assert h.controller.events("result")[0][2]["output"].metadata["process_ended"] is True
         assert h.controller.emitted[0][0] == "assistant"
         assert "simulated peer crash" in h.controller.events("notify")[0][1] or "exited with code 2" in h.controller.events("notify")[0][1]
         assert h.controller.events("result")[0][2].get("is_error") is True and crash_req.composite_session_id not in h.agent._sessions
@@ -968,6 +969,80 @@ def test_format_tool_activity_renders_real_diff_hunk_preview() -> None:
     truncated = _render("a\n", f"a\n{long_line}\n")
     plus_lines = [line for line in truncated.splitlines() if line.startswith("+ ")]
     assert len(plus_lines) == 1 and plus_lines[0].endswith("...") and len(plus_lines[0][2:]) <= 200
+
+
+def test_format_tool_activity_displays_paths_lexically_without_filesystem_access(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    from modules.agents.acp.activity import _readable_tool_path
+    from modules.agents.acp.events import AcpToolCallUpdate
+
+    def _forbid(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("tool path formatting must not touch the filesystem")
+
+    update = AcpToolCallUpdate(
+        session_id="sess-1",
+        kind="tool_call_update",
+        tool_call_id="tc-paths",
+        title="File /workspace/proj/src/../src/app.py",
+        tool_kind="read",
+        status="completed",
+        raw_input=None,
+        raw_output=None,
+        content=(),
+        diffs=(),
+        locations=(
+            {"path": "/workspace/proj/lib/util.py", "line": 12},
+            {"path": "../outside/readme.md", "line": 3},
+            {"path": "/workspace/proj2/sibling.py", "line": 7},
+        ),
+        raw={},
+    )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "resolve", _forbid)
+        mp.setattr(os.path, "realpath", _forbid)
+        mp.setattr(os, "stat", _forbid)
+        mp.setattr(os, "lstat", _forbid)
+        mp.setattr(os, "getcwd", _forbid)
+
+        samples = [
+            _readable_tool_path("src/../src/app.py", "/workspace/proj/"),
+            _readable_tool_path("/workspace/proj/dir/file.py", "/workspace/proj"),
+            _readable_tool_path("/workspace/proj", "/workspace/proj"),
+            _readable_tool_path("../other/notes.md", "/workspace/proj"),
+            _readable_tool_path("/workspace/proj2/secret.py", "/workspace/proj"),
+            _readable_tool_path("/etc/a/../hosts", "/workspace/proj"),
+            _readable_tool_path("sub/file.py", None),
+        ]
+        rendered, title = acp_runtime_module._format_tool_activity(
+            update,
+            {
+                "cwd": "/workspace/proj/",
+                "title": update.title,
+                "status": "completed",
+                "locations": update.locations,
+            },
+        )
+
+    assert samples == [
+        "src/app.py",
+        "dir/file.py",
+        ".",
+        "/workspace/other/notes.md",
+        "/workspace/proj2/secret.py",
+        "/etc/hosts",
+        "sub/file.py",
+    ]
+    assert title == "File src/app.py"
+    assert rendered.splitlines() == [
+        "File src/app.py (completed)",
+        "lib/util.py:12",
+        "/workspace/outside/readme.md:3",
+        "/workspace/proj2/sibling.py:7",
+    ]
 
 
 @pytest.mark.asyncio

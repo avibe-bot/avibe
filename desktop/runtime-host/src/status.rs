@@ -44,6 +44,7 @@ pub enum BootstrapNoticeCode {
     RuntimeInstallFailed,
     RuntimeDiscoveryFailed,
     InsufficientDiskSpace,
+    InterruptedFirstStart,
     RuntimeSpawnFailed,
     RuntimeStopped,
     RuntimeOwnershipLost,
@@ -437,6 +438,7 @@ mod tests {
                 BootstrapNoticeCode::DatabaseDiskFullUnconfirmed,
                 "database_disk_full_unconfirmed",
             ),
+            (BootstrapNoticeCode::InterruptedFirstStart, "interrupted_first_start"),
             (
                 BootstrapNoticeCode::RegistryLinkTargetMissing,
                 "registry_link_target_missing",

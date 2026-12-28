@@ -6,10 +6,10 @@ import sys
 
 from fastapi import Request
 from starlette.background import BackgroundTask
-from starlette.responses import JSONResponse
 
 from config.v2_config import V2Config
 from vibe import connection_settings as cs
+from core.json_response import JSONResponse
 from vibe.ui_compat import request as current_request
 
 logger = logging.getLogger(__name__)
@@ -26,9 +26,11 @@ def __getattr__(name: str):
 
 def _owner_binding():
     from vibe import ui_server
+    from vibe.authorization import manages
 
     viewer = ui_server._device_viewer()
-    if viewer and viewer[2]:
+    context = ui_server._request_authorization_context()
+    if viewer and manages(context):
         binding, subject, _, sid = viewer
         if binding and sid and subject:
             return cs.Actor(binding)

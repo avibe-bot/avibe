@@ -2311,6 +2311,7 @@ pub(crate) fn receipt_failure_notice(reason: Option<StartupReceiptReason>) -> Bo
         }
         Some(StartupReceiptReason::HandoverFailed) => BootstrapNoticeCode::RuntimeStopFailed,
         Some(StartupReceiptReason::InsufficientDiskSpace) => BootstrapNoticeCode::InsufficientDiskSpace,
+        Some(StartupReceiptReason::InterruptedFirstStart) => BootstrapNoticeCode::InterruptedFirstStart,
         Some(StartupReceiptReason::RuntimeNotReady) => BootstrapNoticeCode::RuntimeDiscoveryFailed,
         Some(StartupReceiptReason::DatabaseDiskFull) => BootstrapNoticeCode::DatabaseDiskFull,
         Some(StartupReceiptReason::DatabaseDiskFullUnconfirmed) => BootstrapNoticeCode::DatabaseDiskFullUnconfirmed,
@@ -2335,6 +2336,12 @@ pub(crate) fn receipt_failure_notice_from_receipt(receipt: &crate::receipt::Star
             nothing_changed: receipt.nothing_changed,
             path: receipt.path.clone(),
             ..BootstrapNotice::new(BootstrapNoticeCode::InsufficientDiskSpace)
+        },
+        Some(StartupReceiptReason::InterruptedFirstStart) => match receipt.path.as_deref() {
+            Some(path) if crate::receipt::is_valid_receipt_path(path) => {
+                BootstrapNotice::with_path(BootstrapNoticeCode::InterruptedFirstStart, path.to_owned())
+            }
+            _ => BootstrapNotice::new(BootstrapNoticeCode::RuntimeDiscoveryFailed),
         },
         Some(StartupReceiptReason::PartialCutWaitingForProcess) => match (receipt.pid, receipt.label.as_deref()) {
             (Some(pid), Some(label)) if pid > 0 && crate::receipt::is_valid_blocker_label(label) => {

@@ -24,6 +24,7 @@ import aiohttp  # noqa: F401 - kept for tests patching server.aiohttp
 import psutil
 
 from core.backend_restart import finish_native_operation
+from core.folder_health import read_folder
 from config import paths
 from config.atomic_io import write_atomic
 from core.mcp_hub.native import opencode_disabled_mcp
@@ -447,7 +448,7 @@ class OpenCodeGeneration:
 
     async def ensure_directory_ready(self, directory: str) -> None:
         await self.client.ensure_directory_ready(directory)
-        canonical = os.path.realpath(directory)
+        canonical = await read_folder(directory, lambda: os.path.realpath(directory))
         self._picker_ready_directories.pop(canonical, None)
         self._picker_ready_directories[canonical] = None
         if len(self._picker_ready_directories) > 8:

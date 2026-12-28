@@ -59,7 +59,7 @@ export function TopicFace({
   dotWell = 'bg-surface',
   className,
 }: {
-  topic: TopicRowData;
+  topic: Pick<TopicRowData, 'partner' | 'agent_backend'> & Partial<Pick<TopicRowData, 'agent_status'>>;
   size: number;
   /** The surface the state dot is cut out of so it reads as sitting on the face's edge. */
   dotWell?: string;

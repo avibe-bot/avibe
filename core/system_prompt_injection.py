@@ -258,7 +258,7 @@ def _bot_blocks(bot: BotPromptInfo) -> list[RenderedPromptBlock]:
     return blocks
 
 
-def bot_for_turn(store: Any, *, agent_id: Optional[str], cwd: str) -> Optional[BotPromptInfo]:
+def bot_for_turn(store: Any, *, agent_id: Optional[str], cwd: str, resolved_cwd: str | None = None, lexical_only: bool = False) -> Optional[BotPromptInfo]:
     """The Bot a Turn runs as: its Agent is the Bot's, and it runs in the Bot's directory.
 
     This is the one rule for the Bot sections, and it needs no Session id: the Bot's own Session runs there, and so
@@ -272,8 +272,13 @@ def bot_for_turn(store: Any, *, agent_id: Optional[str], cwd: str) -> Optional[B
 
     agent = store.get_by_id(agent_id)
     bot = bot_from_agent(agent) if agent is not None else None
-    if bot is None or os.path.realpath(cwd) != os.path.realpath(bot.directory):
+    if bot is None:
         return None
+    if cwd != str(bot.directory):
+        # Only the Avibe-owned directory can require normalization here.
+        # A Turn supplies its physical cwd from inside the bounded read.
+        if lexical_only or (resolved_cwd or os.path.realpath(cwd)) != os.path.realpath(bot.directory):
+            return None
     return BotPromptInfo(
         handle=bot.handle,
         display_name=bot.display_name,
@@ -316,6 +321,19 @@ def get_enabled_projects_for_prompt() -> list[dict[str, str]]:
         return []
 
 
+def topics_have_names() -> bool:
+    """Whether a Session can name a topic so that it is a link: the interface shows one wherever this Avibe has topics."""
+    try:
+        from storage import topic_list_setting
+        from storage.db import get_cached_sqlite_engine
+
+        with get_cached_sqlite_engine(read_only=True).connect() as conn:
+            return topic_list_setting.enabled(conn)
+    except Exception as exc:
+        logger.warning("Failed to read whether topics are on for prompt injection: %s", exc)
+        return False
+
+
 def _project_row_text(project: Any) -> str:
     if isinstance(project, dict):
         name = project.get("name") or project.get("display_name") or ""
@@ -356,6 +374,36 @@ def _format_project_catalog(projects: Iterable[Any]) -> str:
     return catalog.removesuffix("\n")
 
 
+_SILENT_REPLIES_RE = re.compile(r"## Silent replies\n.*?(?=\n\n## Send files)", re.DOTALL)
+
+
+_MENTIONS = "`@<agent:vibey>` and `#<sesabc1234567>` name a Bot, an Agent and a Session;"
+_TOPIC_MENTIONS = "`@<agent:vibey>`, `#<sesabc1234567>` and `#<topk7m2x9qf4c>` name a Bot, an Agent, a Session and a topic;"
+
+
+def _with_topic_mentions(block: RenderedPromptBlock) -> RenderedPromptBlock:
+    """Where there are topics, anybody can name one so that it is a link."""
+    return RenderedPromptBlock(block.module_id, block.text.replace(_MENTIONS, _TOPIC_MENTIONS))
+
+
+_OWN_STATUS = ", and keep your own status current with `vibe who set '<line>'`"
+
+
+def _without_own_status(block: RenderedPromptBlock) -> RenderedPromptBlock:
+    if _OWN_STATUS not in block.text:
+        raise ValueError("harness-agents missing the words about the own status")
+    return RenderedPromptBlock(block.module_id, block.text.replace(_OWN_STATUS, ""))
+
+
+def _apply_speaks_by_send_capabilities(block: RenderedPromptBlock, handle: str | None, topics: bool, slip: bool) -> RenderedPromptBlock:
+    from core.speaking_texts import speaking_section
+
+    updated, count = _SILENT_REPLIES_RE.subn(lambda _match: speaking_section(handle, topics=topics, slip=slip), block.text, count=1)
+    if count != 1:
+        raise ValueError("base-capabilities-body missing expected '## Silent replies' section")
+    return RenderedPromptBlock(block.module_id, updated)
+
+
 def build_system_prompt_blocks(
     *,
     agent_instructions: str = "",
@@ -366,22 +414,40 @@ def build_system_prompt_blocks(
     fallback_platform: Optional[str] = None,
     enabled_agents: Optional[Iterable[Any]] = None,
     skills_cwd: str | Path | None = None,
+    folder_blocks: Iterable[RenderedPromptBlock] | None = None,
+    skill_candidates: list[Any] | None = None,
     skills_project_base: str | Path | None = None,
     skill_catalog_sink: list[dict[str, Any]] | None = None,
     bot: BotPromptInfo | None = None,
     projects: Optional[Iterable[Any]] = None,
     model: str = "",
+    speaks_by_send: bool = False,
+    topics: bool = False,
+    names_topics: bool = False,
+    slip: bool = False,
 ) -> list[RenderedPromptBlock]:
     """The production composition, also exported by the debug command.
 
     ``bot`` is the Bot a Vibey Turn runs as (``bot_for_turn``); only then are the Bot sections rendered.
     ``model`` is the model the Turn runs on; an OpenAI GPT model also gets the GPT reporting section.
+    ``topics``: this Avibe has topics. Who speaks by send where they are off reads nothing of them.
+    ``names_topics``: what a topic is called is among the mentions (``topics_have_names``), for every Session alike.
+    ``slip``: its final message is a slip for the system, which also says what ``vibe who set`` said.
     """
 
     if isinstance(bot, dict):
         bot = BotPromptInfo(**bot)
+    if backend != "vibey" and context is not None and (context.platform_specific or {}).get("speaks_by_send") is True:
+        speaks_by_send, topics = True, names_topics  # The other backends give the Turn's own context, and nothing else.
+    # A fork of a Bot is still that Agent in that directory, but its chat is its own, and it has no topics.
+    here = ((context.platform_specific or {}) if context is not None else {}).get("agent_session_id")
+    speaks_as = bot.handle if bot is not None and here in (None, bot.session_id) else None
     skills = None
-    if skills_cwd is not None:
+    if skill_candidates is not None:
+        from core.managed_skills import select_skills
+
+        skills = select_skills(skill_candidates, mailbox_session=bot.session_id if bot else "")
+    elif folder_blocks is None and skills_cwd is not None:
         from core.managed_skills import resolve_skills
 
         skills = resolve_skills(
@@ -411,7 +477,10 @@ def build_system_prompt_blocks(
         correction = build_forked_session_correction_prompt(context)
         if correction:
             blocks.append(RenderedPromptBlock("forked-session-prompt", correction))
-    blocks.append(render_prompt_block("base-capabilities-body"))
+    capabilities_block = render_prompt_block("base-capabilities-body")
+    if speaks_by_send:
+        capabilities_block = _apply_speaks_by_send_capabilities(capabilities_block, speaks_as, topics, slip)
+    blocks.append(capabilities_block)
     blocks.append(render_prompt_block("show-pages-prompt"))
     if include_quick_replies:
         blocks.append(render_prompt_block("quick-replies-prompt"))
@@ -423,21 +492,22 @@ def build_system_prompt_blocks(
         agent_rows = _format_enabled_agents_rows(roster)
         bots_rows = _format_bots_rows(roster)
         if agent_rows or bots_rows:
-            blocks.append(
-                render_prompt_block(
-                    "harness-agents-prompt",
-                    bots_rows=bots_rows,
-                    enabled_agents_rows=agent_rows,
-                    own_work="" if bot is not None else _OWN_WORK,
-                )
+            block = render_prompt_block(
+                "harness-agents-prompt",
+                bots_rows=bots_rows,
+                enabled_agents_rows=agent_rows,
+                own_work="" if bot is not None else _OWN_WORK,
             )
+            if slip:
+                block = _without_own_status(block)
+            blocks.append(_with_topic_mentions(block) if names_topics else block)
         if bot is not None and projects is not None:
             blocks.append(render_prompt_block("projects-prompt", project_catalog=_format_project_catalog(projects)))
     if include_context_guidance:
         blocks.append(render_prompt_block("project-context-prompt"))
     from core.mcp_hub.prompt import build_mcp_prompt_blocks
 
-    blocks.extend(build_mcp_prompt_blocks(skills_cwd, skills_project_base))
+    blocks.extend(build_mcp_prompt_blocks(skills_cwd, skills_project_base) if folder_blocks is None else folder_blocks)
     if skills is not None:
         from core.managed_skills import render_skill_catalog_blocks
 
@@ -457,6 +527,25 @@ def build_system_prompt_blocks(
     if agent_instructions:
         blocks.append(render_prompt_block("agent-instructions", agent_instructions=agent_instructions))
     return order_prompt_blocks(blocks)
+
+
+async def native_prompt_folder(cwd: str | Path | None, project_base: str | Path | None) -> dict[str, Any]:
+    """Only filesystem discovery can be abandoned. Switches, caller and catalog stay with the Turn."""
+    from core.folder_health import read_folder
+    from core.managed_skills import discover_skills
+    from core.mcp_hub.prompt import build_mcp_prompt_blocks
+
+    if cwd is None:
+        # An unbound OpenCode shell must not advertise project Skills.
+        return {"skills_cwd": None, "skills_project_base": project_base}
+
+    def discover():
+        return {
+            "skill_candidates": discover_skills(cwd, project_base=project_base),
+            "folder_blocks": build_mcp_prompt_blocks(cwd, project_base),
+        }
+
+    return await read_folder(cwd, discover)
 
 
 def build_system_prompt_injection(**kwargs: Any) -> str:

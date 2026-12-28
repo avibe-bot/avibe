@@ -170,13 +170,17 @@ def start_browser_controller() -> ControllerLifetime | None:
     generation = browser_account_loaded_generation()
     if not isinstance(generation, str):
         return None
+    from storage import browser_channel_lifecycle as lifecycle, browser_publication
     from vibe.system_secrets import remote_config_lock as config_file_lock
-    from storage import browser_channel_lifecycle as lifecycle
     from storage.device_channel_registry import settings_writer
 
-    with config_file_lock(), settings_writer() as db:
-        decision = capture_browser_decision(generation=generation, db=db)
-        return lifecycle.start_controller(db, decision)
+    with browser_publication.registration_lock(), config_file_lock():
+        with settings_writer() as db:
+            decision = capture_browser_decision(generation=generation, db=db)
+            lifetime, reservation = lifecycle.start_controller(db, decision)
+        if reservation is not None:
+            browser_publication.finalize(reservation)
+        return lifetime
 
 
 def stop_browser_controller(lifetime: ControllerLifetime) -> None:

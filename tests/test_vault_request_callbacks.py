@@ -19,8 +19,6 @@ from pathlib import Path
 import pytest
 from sqlalchemy import select
 
-from core.message_mirror import mirror_harness_inbound
-from modules.im import MessageContext
 from storage import vault_service as vs
 from storage import messages_service
 from storage.db import create_sqlite_engine
@@ -814,37 +812,6 @@ def test_legacy_callback_drain_mirrors_completed_waiter_without_second_agent_tur
         "vault_request_type": "access",
         "vault_request_status": terminal_status,
     }
-
-    with engine.connect() as conn:
-        inbox = messages_service.list_inbox_sessions(
-            conn,
-            platform="avibe",
-            only_session="ses_vault_waiter",
-        )
-    assert inbox["sessions"][0]["replied"] is False
-
-    # A later direct/harness input remains unanswered: the Vault outcome is a
-    # transcript notification, not terminal evidence for an unrelated turn.
-    mirror_harness_inbound(
-        MessageContext(
-            user_id="scheduled",
-            channel_id="ses_vault_waiter",
-            platform="avibe",
-            message_id="harness:newer-input",
-            platform_specific={
-                "agent_session_id": "ses_vault_waiter",
-                "task_trigger_kind": "watch",
-            },
-        ),
-        "A newer harness input",
-    )
-    with engine.connect() as conn:
-        inbox = messages_service.list_inbox_sessions(
-            conn,
-            platform="avibe",
-            only_session="ses_vault_waiter",
-        )
-    assert inbox["sessions"][0]["replied"] is True
 
 
 # --- continuation ownership: a synchronous CLI waiter versus the Session callback -------------

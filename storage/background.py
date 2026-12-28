@@ -2134,8 +2134,9 @@ _UNSETTLED_ORDER = (literal_column("+agent_runs.created_at"), literal_column("+a
 class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureNoticeMixin):
     def __init__(
         self, db_path: Optional[Path] = None, *, include_private_metadata: bool = True, read_only: bool = False,
-        track_changes: bool = True, present_harness_agents: bool = False,
+        track_changes: bool = True, present_harness_agents: bool = False, job_reader=None,
     ):
+        self._job_reader = job_reader
         self._idle_scheduled: dict[str, tuple[str | None, datetime]] = {}
         self._present_harness_agents = present_harness_agents
         self._include_private_metadata = include_private_metadata
@@ -2706,6 +2707,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         expected_enabled_agent_id: Optional[str] = None,
         expected_reference_agent_id: Optional[str] = None,
         if_absent: bool = False,
+        advice: dict | None = None,
     ) -> int | None:
         from storage.agent_messages import enqueue_message_run
 
@@ -2733,6 +2735,15 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 values["agent_id"] = identity["id"]
                 values["agent_name"] = identity["name"]
                 values["agent_backend"] = identity["backend"]
+            if values['source_kind'] == 'agent' and values.get('source_actor') and values['run_type'] == 'agent_run':
+                # Sample envelope time after any concurrent change of the receiver's card.
+                from storage.message_when import message_when
+
+                reserve_write_lock(conn)
+                number = enqueue_message_run(conn, values, admitted_at=_utc_now_iso())
+                if number and advice is not None and (line := message_when(conn, number)):
+                    advice['when'] = line
+                return number
             return enqueue_message_run(conn, values)
 
     def enqueue_callback_run(
@@ -2983,6 +2994,16 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                     )
                 ):
                     return None
+                if scheduled_one_shot and expected_run_at is not None and '"plan"' in (definition["metadata_json"] or ""):
+                    from core.session_plans import PLAN, aside, put_off
+
+                    plan = _json_loads(definition["metadata_json"], {}).get(PLAN)
+                    late = False
+                    if isinstance(plan, dict) and definition["session_id"]:
+                        with aside(conn, definition["session_id"]):
+                            late = put_off(conn, definition["session_id"], definition_id)
+                    if late:
+                        return None  # The caller schedules it again.
 
                 if fire and ((definition["cron"], definition["timezone"]) != (fire.clock.cron, fire.clock.timezone)
                              or definition["retired_at"] is not None):
@@ -3016,6 +3037,7 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 metadata.pop("held_for_restart", None)
                 metadata.pop(task_clock.CLOCK_KEY, None)
                 metadata.pop("scheduled_recovery", None)
+                metadata.pop("task_delivery_claim", None)
                 metadata.pop(task_clock.SKIP_KEY, None)
                 if values.get("source_kind") == "scheduler" and (payload.get("metadata") or {}).get("held_for_restart") is True:
                     metadata["held_for_restart"] = True
@@ -4621,18 +4643,25 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
         *,
         pid: int,
         updated_at: Optional[str] = None,
+        awaiting_delivery: bool = False,
     ) -> bool:
         """Fence startup recovery once the claimed request coroutine has entered."""
 
         now = updated_at or _utc_now_iso()
         row_to_publish = None
+        values = dict(pid=pid, updated_at=now)
+        if awaiting_delivery:
+            # Tie the proof to this claim, never to the editable definition or an older writer.
+            raw = agent_runs.c.metadata_json
+            values['metadata_json'] = case((func.json_valid(raw), func.json_set(
+                raw, '$.task_delivery_claim', agent_runs.c.started_at)), else_=raw)
         with self.engine.begin() as conn:
             result = conn.execute(
                 update(agent_runs)
                 .where(agent_runs.c.id == run_id)
                 .where(agent_runs.c.status.in_(_status_query_values("running")))
                 .where(agent_runs.c.pid.is_(None))
-                .values(pid=pid, updated_at=now)
+                .values(**values)
             )
             if result.rowcount:
                 row_to_publish = dict(
@@ -5134,8 +5163,17 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             if result.rowcount:
                 _defer_run_ids_updated_from_connection(conn, [run_id])
 
+    def adopt_waited_runs(self) -> None:
+        """Until 2026-12 a command could wait for a Run itself, and its caller was then told nothing else. No such command
+        outlives the service it asked, so whoever gave a Run that is still live is told of its failure like anybody."""
+        with run_update_event_transaction(self.engine) as conn:
+            conn.execute(update(agent_runs).where(
+                agent_runs.c.status.in_(_status_query_values("queued") + _status_query_values("running")),
+                agent_runs.c.callback_session_id != "", agent_runs.c.callback_status.is_(None),
+            ).values(callback_status="pending"))
+
     def mark_callback_pending(
-        self, run_id: str, *, updated_at: Optional[str] = None, deliver_result: bool = False,
+        self, run_id: str, *, updated_at: Optional[str] = None,
     ) -> None:
         now = updated_at or _utc_now_iso()
         values: dict[str, Any] = {
@@ -5144,13 +5182,6 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
             "callback_completed_at": None,
             "updated_at": now,
         }
-        if deliver_result:
-            # A disconnected sync reader can have committed its receipt already.
-            # Recover its requested full return, preserving all other metadata
-            # (including authority) in the same transaction as callback handoff.
-            metadata = case((func.json_valid(agent_runs.c.metadata_json) == 1,
-                             agent_runs.c.metadata_json), else_="{}")
-            values["metadata_json"] = func.json_remove(metadata, "$.callback_mode")
         with run_update_event_transaction(self.engine) as conn:
             result = conn.execute(
                 update(agent_runs).where(agent_runs.c.id == run_id).values(**values)
@@ -6593,17 +6624,25 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 if row["pid"] is None:
                     requeued_ids.append(run_id)
                     continue
+                # Session admission reserves and binds the Delivery in one writer. A cut
+                # before it leaves the same scheduled Agent Run, not a failure or a new fire.
+                task_claim = (row['run_type'] == 'scheduled' and row['source_kind'] == 'scheduler'
+                              and row['started_at'] and isinstance(row_metadata, dict)
+                              and row_metadata.get('task_delivery_claim') == row['started_at']
+                              and COMMAND_SNAPSHOT_METADATA_KEY not in row_metadata
+                              and 'delivery_outcome' not in row_metadata and OWED_FAILURE_NOTICE_KEY not in row_metadata)
                 # An executing Watch report without a Delivery hasn't crossed
-                # Session admission. Resume this same outbox row, not a fresh
-                # hook (and never re-run the waiter or a user's canceled Run).
-                if (is_watch_failure_report(row["run_type"], row_metadata) and row["session_id"]
-                        and not row["cancel_requested"]):
+                # Session admission either. Never re-run the waiter or a canceled Run.
+                watch_report = is_watch_failure_report(row['run_type'], row_metadata) and row['session_id']
+                if (task_claim or watch_report) and not row['cancel_requested']:
+                    proof = (agent_runs.c.started_at == row['started_at'], agent_runs.c.metadata_json == row['metadata_json']) if task_claim else ()
+                    changes = {'metadata_json': func.json_remove(agent_runs.c.metadata_json, '$.task_delivery_claim')} if task_claim else {}
                     resumed = conn.execute(
                         update(agent_runs).where(
                             agent_runs.c.id == run_id, agent_runs.c.pid == row["pid"],
                             agent_runs.c.status.in_(_status_query_values("running")),
-                            agent_runs.c.delivery_id.is_(None), cancel_not_requested(),
-                        ).values(status="queued", started_at=None, pid=None, updated_at=now)
+                            agent_runs.c.delivery_id.is_(None), cancel_not_requested(), *proof,
+                        ).values(status="queued", started_at=None, pid=None, updated_at=now, **changes)
                     )
                     if resumed.rowcount:
                         _defer_run_ids_updated_from_connection(conn, [run_id])
@@ -7634,6 +7673,10 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 # exit — and the row must not claim a waiter is dead on the
                 # strength of never having looked.
                 row["process_alive"] = None if runtime is None else bool(runtime.get("running"))
+        if definition_type == 'watch':
+            from storage.job_watch_privacy import owner_command
+
+            owner_command(conn, rows, self._job_reader)
         if self._present_harness_agents:
             _present_harness_agents(conn, rows, definition_type=definition_type)
         if not self._include_private_metadata:

@@ -1,9 +1,12 @@
 import type { WorkbenchMessage } from '../context/ApiContext';
+import { isContextReturnedNotice, isConversationResetNotice, isTranscriptMessage } from './chatMessageTypes';
 import {
+  applyMessageUpdateById,
   mergeReadRow,
   patchReadProvenance,
   preserveProvenanceOnReplacement,
   revisionOf,
+  inPlaceOf,
 } from './messageRevision';
 
 const TIME_SORTABLE_MESSAGE_ID_RE = /^msg_([0-9a-f]{15})/i;
@@ -58,6 +61,24 @@ export const byCreatedThenId = (a: WorkbenchMessage, b: WorkbenchMessage): numbe
   if (aTime !== bTime) return aTime < bTime ? -1 : 1;
   if (a.id === b.id) return 0;
   return a.id < b.id ? -1 : 1;
+};
+
+/**
+ * A changed row, at the place it has now: a partner's message that was read and says something else goes to the end,
+ * also from above what is loaded. A window that does not hold the end (`endHidden`) loses it.
+ */
+export const applyMessageUpdate = (current: WorkbenchMessage[], incoming: WorkbenchMessage, endHidden: boolean): WorkbenchMessage[] => {
+  if (!current.some((row) => row.id === incoming.id)) {
+    const comes = !endHidden && incoming.author === 'agent' && Boolean(incoming.delivered_at) && !incoming.removed && !incoming.withdrawn
+      && isTranscriptMessage(incoming) && current.length > 0 && byCreatedThenId(incoming, current[0]) > 0;
+    // One taken back above what is loaded still takes its words out of what quotes it here.
+    return comes ? insertMessageOrdered(current, incoming) : applyMessageUpdateById(current, incoming);
+  }
+  const next = applyMessageUpdateById(current, incoming);
+  if (next === current) return current;
+  const place = (rows: WorkbenchMessage[]) => rows.find((row) => row.id === incoming.id)?.delivered_at ?? null;
+  if (incoming.author !== 'agent' || incoming.removed || place(next) === place(current)) return next;
+  return endHidden ? next.filter((row) => row.id !== incoming.id) : next.sort(byCreatedThenId);
 };
 
 /** Whether a newly fetched tail begins strictly after the loaded window. */
@@ -161,7 +182,7 @@ export const insertMessageOrdered = (
     const hasNewerRevision = heldRev !== null && nextRev !== null && nextRev > heldRev;
     if (!isWorkbenchClaimedDelivery(held) && !hasNewerRevision) return existing;
     const next = existing.slice();
-    next[existingIndex] = msg;
+    next[existingIndex] = inPlaceOf(held, msg);
     next.sort(byCreatedThenId);
     return next;
   }
@@ -183,10 +204,18 @@ export const insertMessageOrdered = (
 export const reconcileWorkbenchClaimedDeliveries = (
   existing: WorkbenchMessage[],
   incoming: WorkbenchMessage[],
+  held: readonly WorkbenchMessage[] = [],
 ): WorkbenchMessage[] => {
   const incomingById = new Map(incoming.map((message) => [message.id, message]));
+  // A line about what the partner remembers goes when that is no longer true: also from a page that missed it.
+  // ``held`` is what the page showed when the read began. A line that came since is not in the read, and stays.
+  const mayBeGone = (message: WorkbenchMessage) => (
+    (isConversationResetNotice(message) || isContextReturnedNotice(message))
+    && held.some((row) => row.id === message.id)
+    && (incoming.length === 0 || byCreatedThenId(incoming[0], message) <= 0)
+  );
   const reconciled = existing.flatMap((message) => {
-    if (!isWorkbenchClaimedDelivery(message)) return [message];
+    if (!isWorkbenchClaimedDelivery(message) && !mayBeGone(message)) return [message];
     const replacement = incomingById.get(message.id);
     return replacement ? [replacement] : [];
   });

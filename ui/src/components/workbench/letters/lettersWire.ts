@@ -175,3 +175,26 @@ export const postLettersJson = <TRefusal extends { error: string }>(
       parseRefusal,
     ),
   );
+
+/** Files of an ordinary mail by name and size. Their place on that computer is never told. */
+export interface LetterAttachments {
+  /** There was more than came along. With no text and no file: the mail could not be read. */
+  cut: boolean;
+  files: { name: string; size: number }[];
+  missing: { name: string; size: number | null }[];
+  /** How many files beyond `missing` stayed behind. */
+  moreMissing: number;
+}
+
+export function parseLetterAttachments(raw: Record<string, unknown>): LetterAttachments {
+  const file = (item: unknown) => {
+    const name = isRecord(item) ? nonEmptyStr(item.name) : null;
+    return name && isRecord(item) ? { name, size: wholeNonNegInt(item.size) } : null;
+  };
+  return {
+    cut: raw.cut === true,
+    files: parseItems(raw.files, file).map((item) => ({ name: item.name, size: item.size ?? 0 })),
+    missing: parseItems(raw.missing, file),
+    moreMissing: wholeNonNegInt(raw.more_missing) ?? 0,
+  };
+}

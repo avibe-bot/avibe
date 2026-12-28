@@ -7,7 +7,6 @@ import { ContactsPageView } from '@/components/workbench/contacts/ContactsPageVi
 import { PartnerCardView } from '@/components/workbench/contacts/PartnerCardView';
 import {
   buildPartnerListRows,
-  resolveContactsHeaderState,
   resolvePartnerCardModel,
   resolveWaitsRowSummary,
 } from '@/components/workbench/contacts/contactsModel';
@@ -102,7 +101,6 @@ export function BookScene({ mode }: { mode: 'book' | 'first-day' | 'rows' }) {
   return (
     <ContactsPageView
       topStrip={<CapabilityTabs />}
-      headerState={resolveContactsHeaderState(counts, true, t)}
       partners={buildPartnerListRows(partners, t, DESIGN_NOW)}
       waitsRow={resolveWaitsRowSummary(counts, true, t)}
       selectedHandle={null}
@@ -187,7 +185,6 @@ export function DesktopContactsScene({ opened = true }: { opened?: boolean }) {
     <DesktopScreen
       page={
         <ContactsPageView
-          headerState={resolveContactsHeaderState(counts, true, t)}
           partners={buildPartnerListRows(partners, t, DESIGN_NOW)}
           waitsRow={resolveWaitsRowSummary(counts, true, t)}
           selectedHandle={opened ? release.handle : null}

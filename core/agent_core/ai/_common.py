@@ -17,6 +17,7 @@ from urllib.parse import parse_qsl, unquote, unquote_to_bytes, urlencode, urlspl
 
 import httpx
 
+from core.anthropic_thread_errors import THREAD_RECOVERY_HEADER
 from core.agent_core.ai.errors import (
     ProviderStalled,
     _is_sensitive_key,
@@ -27,6 +28,7 @@ from core.agent_core.ai.errors import (
 )
 from core.agent_core.ai.hosted import MAX_HOSTED_COUNTERS
 from core.agent_core.ai.image_limits import LoadedImage, fit_image
+from core.agent_core.ai.image_recovery import ImageTrial, stream_refusal, unreadable
 from core.agent_core.ai.request_artifacts import (
     ARTIFACT_WAIT_S,
     RequestAttempt,
@@ -35,6 +37,7 @@ from core.agent_core.ai.request_artifacts import (
     stage_attempt,
 )
 from core.agent_core.ai.sse import SSEEvent, SSEParseError, SSEParser
+from core.agent_core.ai.wire_json import build_request
 from core.agent_core.cancel import CancelToken
 from core.agent_core.messages import (
     AssistantContent,
@@ -62,6 +65,7 @@ from core.agent_core.ai.provider import (
     Done,
     HostedToolRoute,
     MediaLoader,
+    MediaUnavailable,
     MalformedToolCall,
     ModelEndpoint,
     ModelRequest,
@@ -265,6 +269,9 @@ class StreamAssembler:
         self._thinking_details: dict[Hashable, list[dict[str, Any]]] = {}
         self._thinking_detail_buffers: dict[tuple[Hashable, int, str], io.StringIO] = {}
         self._reasoning_items: dict[Hashable, dict[str, Any]] = {}
+        self.served_responses_reasoning: str | None = None
+        self.undeclared_reasoning = False
+        self._plain_reasoning: dict[int, dict[int, io.StringIO]] = {}
         self._reasoning_key_by_id: dict[str, Hashable] = {}
         self._closed_reasoning_keys: set[Hashable] = set()
         self._tool_argument_buffers: dict[Hashable, io.StringIO] = {}
@@ -393,14 +400,35 @@ class StreamAssembler:
 
         for key in tuple(self._thinking_details):
             self._materialize_thinking_details(key)
+        # A relay can stream a thought and then supply a separate public summary for the same slot.
+        # Keep the actual summary, not the combined display buffer, when no ciphertext arrived.
+        if self.undeclared_reasoning and self._plain_reasoning:
+            for key, item in self._reasoning_items.items():
+                index = self._slots.get(("thinking", key))
+                if index not in self._plain_reasoning or item.get("encrypted_content"):
+                    continue
+                parts = item.get("summary") or item.get("content")
+                if not isinstance(parts, list):
+                    continue
+                summary = "\n\n".join(
+                    part["text"] for part in parts if isinstance(part, Mapping) and part.get("type") == "summary_text"
+                    and isinstance(part.get("text"), str) and part["text"]
+                )
+                if summary:
+                    del self._plain_reasoning[index]
+                    self._thinking_buffers[index] = _string_buffer(summary)
         for index, block in enumerate(self.content):
             if isinstance(block, TextBlock):
                 text = self._text_value(index)
                 self.content[index] = TextBlock(text=text, citations=self._text_citations(index, text))
             elif isinstance(block, ThinkingBlock):
+                # Summaries share the visible stream, but are never typed replay data. Only
+                # choose the replay form here, after any terminal ciphertext has arrived.
+                signature = self._thinking_signature_value(index) or None
+                plain = self._plain_reasoning.get(index) if not signature else None
                 self.content[index] = ThinkingBlock(
-                    text=self._thinking_value(index),
-                    signature=self._thinking_signature_value(index) or None,
+                    text="".join(plain[i].getvalue() for i in sorted(plain)) if plain else self._thinking_value(index),
+                    signature="responses.reasoning_text" if plain else signature,
                     redacted=block.redacted,
                 )
 
@@ -744,6 +772,30 @@ class StreamAssembler:
         self.ensure_thinking_slot(key)
         if state["encrypted_content"]:
             self.set_thinking_signature(key, after)
+
+    def record_plain_reasoning(
+        self, key: Hashable, text: str, *, part: int | None = None, delta: bool = False,
+        terminal_backfill: bool = False,
+    ) -> None:
+        """Keep typed text apart from display deltas; terminal snapshots never reopen a block."""
+        if (key in self._closed_reasoning_keys and not terminal_backfill) or not text:
+            return
+        index = self._slots.get(("thinking", key))
+        if index is None or self._reasoning_items.get(key, {}).get("encrypted_content"):
+            return
+        parts = self._plain_reasoning.setdefault(index, {})
+        if part is None:
+            # An item snapshot supersedes all per-content-index delta/done events.
+            self._account_replacement("".join(parts[i].getvalue() for i in sorted(parts)), text)
+            self._plain_reasoning[index] = {0: _string_buffer(text)}
+        elif delta and part in parts:
+            self._account_output(text)
+            parts[part].write(text)
+        else:
+            if part not in parts:
+                self._account_output(BLOCK_SLOT_OVERHEAD_BYTES)
+            self._account_replacement(parts[part].getvalue() if part in parts else "", text)
+            parts[part] = _string_buffer(text)
 
     def reasoning_key_for_id(self, item_id: str | None) -> Hashable | None:
         if not item_id:
@@ -1923,12 +1975,14 @@ async def drive_sse_stream(
     resolver: ServedHopResolver | None,
     gateway: bool,
     translate: WireTranslator,
+    image_trial: ImageTrial | None = None,
     refused: Callable[[ProviderError], bool] | None = None,
+    on_upload: Callable[[], Awaitable[None]] | None = None,
     on_send: Callable[[int], None] | None = None,
     on_encoded: Callable[[bytes], None] | None = None,
     successful_wires: list[dict[str, Any]] | None = None,
     stream_requests: list[dict[str, Any]] | None = None,
-    on_http_error: Callable[[int, str], None] | None = None,
+    on_http_error: Callable[[int, str, Mapping[str, str]], None] | None = None,
     bound_pin_handback: bool = False,
     capture_artifact: bool = True,
     private_failure: Callable[[], bool] | None = None,
@@ -1952,6 +2006,18 @@ async def drive_sse_stream(
     # The request's bytes, kept until it succeeds (``request_artifacts``), when a capture scope is active.
     attempt: RequestAttempt | None = None
     request: httpx.Request | None = None
+    trial = image_trial
+    image_error = None
+
+    async def observe_first(events):
+        # Only a terminal on the very first event qualifies. A lifecycle event also spends the opportunity.
+        nonlocal image_error
+        first = True
+        async for event in events:
+            image_error = stream_refusal(json_object(event.data) or {}, event.event) if first else None
+            first = False
+            yield event
+
     unclassified_http_error = False
 
     receipt = None
@@ -1999,7 +2065,7 @@ async def drive_sse_stream(
                 # A Stop during the encode ends the wait (``None``): nothing is recorded or sent.
                 request = await _await_network(
                     asyncio.to_thread(
-                        client.build_request,
+                        build_request, client.build_request,
                         method,
                         url,
                         json=json_body,
@@ -2010,13 +2076,17 @@ async def drive_sse_stream(
                 )
             # HTTPX now owns the exact bytes used for upload and failure capture.
             del json_body
-            if request is not None and not cancel.cancelled:
+            oversized = bool(request is not None and trial and trial.body and trial.body.over(len(request.content)))
+            if request is not None and not cancel.cancelled and not oversized:
                 if on_encoded is not None:
                     on_encoded(request.content)
                 if on_send is not None:
                     on_send(len(request.content))
             if cancel.cancelled or request is None:
                 candidate = assembler.aborted(cancel.reason)
+            elif oversized:
+                candidate = ProviderError("overflow", "request_too_large", False, oversized_bytes=len(request.content),
+                                          partial=assembler.partial() if assembler.streamed else None)
             else:
                 body_bytes = len(request.content)
                 if capture_artifact:
@@ -2028,6 +2098,8 @@ async def drive_sse_stream(
                 # Retain the opening task even if cancellation wins the await:
                 # its successful result still belongs to this driver's finally.
                 opening = asyncio.create_task(client.send(request, stream=True))
+                if on_upload is not None:
+                    await on_upload()
                 response = await _await_network(
                     opening,
                     cancel,
@@ -2057,12 +2129,13 @@ async def drive_sse_stream(
                         )
                     else:
                         # Only the local engine can attest to a full wait without even a ping.
-                        hop = hops[0] if bound_pin_handback and hops and len(hops) == 1 else None
-                        cut = (hop and not assembler.streamed and hop['source_id'] == headers.get(PIN_SOURCE_HEADER)
+                        hop = hops[-1] if bound_pin_handback and hops and not assembler.streamed else None
+                        portable = PIN_SOURCE_HEADER not in headers and headers.get(THREAD_RECOVERY_HEADER) == 'portable'
+                        cut = (hop and (portable or (len(hops) == 1 and hop['source_id'] == headers.get(PIN_SOURCE_HEADER)))
                                and hop['policy'] == 'full' and hop['cut_ms'] == PROVIDER_SILENCE_TIMEOUT_S * 1000)
                         finish_stream(answered=False)
                         if body is not None and on_http_error is not None:
-                            on_http_error(response.status_code, body)
+                            on_http_error(response.status_code, body, response.headers)
                         if body is None:
                             candidate = assembler.aborted(cancel.reason)
                         elif cut:
@@ -2093,6 +2166,10 @@ async def drive_sse_stream(
                                 await record_failure("http_error", candidate.kind)
                                 yield REFUSED
                                 return
+                            if (trial and trial.sent and response.status_code != 413 and 400 <= response.status_code < 500
+                                    and candidate.kind in ("invalid_request", "overflow")):
+                                error = (json_object(body or "") or {}).get("error")
+                                image_error = error if isinstance(error, dict) else {}
                             refused_payloads = opaque_refusal(body or "") if response.status_code == 400 else ()
                             if refused_payloads:
                                 # A replayed opaque payload this account cannot read, refused before any output: the
@@ -2123,10 +2200,16 @@ async def drive_sse_stream(
                             resolved_origin.source_id,
                             resolved_origin.source_identity,
                         )
+                        shape = response.headers.get("x-avibe-responses-reasoning")
+                        assembler.served_responses_reasoning = (
+                            shape if gateway and resolved_origin.verified and resolved_origin.origin.api == "openai_responses"
+                            and shape in ("part", "parts") else None
+                        )
                         if successful_wires is not None:
                             receipt = upload_receipt(body_bytes, sent_at_us, resolved_origin.source_id, response.headers,
                                                      gateway=gateway, custom_resolver=resolver is not None)
-                        async for item in translate(iter_sse_events(response, cancel, capture=capture)):
+                        events = iter_sse_events(response, cancel, capture=capture)
+                        async for item in translate(observe_first(events) if trial and trial.sent else events):
                             if isinstance(item, (Done, ProviderError)):
                                 candidate = item
                                 break
@@ -2145,6 +2228,12 @@ async def drive_sse_stream(
                                 if cancel.cancelled
                                 else assembler.incomplete()
                             )
+            if (image_error is not None and isinstance(candidate, ProviderError) and not assembler.streamed
+                    and candidate.refusal is None and candidate.kind != "aborted"):
+                images = await asyncio.to_thread(trial.refused, candidate.message, image_error, request.content, endpoint.protocol)
+                if images:
+                    refusal = Refusal("image", endpoint.source_id, endpoint.source_identity, images=images)
+                    candidate = replace(candidate, retryable=False, continuable=False, refusal=refusal)
         except (GeneratorExit, asyncio.CancelledError):
             raise
         except (OutputBudgetExceeded, SSEParseError, ToolIdentityError) as exc:
@@ -2407,6 +2496,8 @@ async def prepare_messages(
     media_loader: MediaLoader | None,
     cancel: CancelToken,
     endpoint: ModelEndpoint | None = None,
+    image_trial: ImageTrial | None = None,
+    speaks_by_send: bool = False,
 ) -> PreparedMessages | ProviderError:
     """Transform history and resolve immutable media snapshots as one safe boundary."""
 
@@ -2419,8 +2510,17 @@ async def prepare_messages(
             supports_images=supports_images,
             protocol=protocol,
             endpoint=endpoint,
+            speaks_by_send=speaks_by_send,
         )
-        loaded_images = await load_images(transformed.messages, media_loader, cancel)
+        messages = transformed.messages
+        budget = image_trial.body if image_trial else None
+        if budget:
+            messages = await _await_injected(asyncio.to_thread(
+                budget.project, messages, media_loader, endpoint.source_identity if endpoint else None,
+            ), cancel)
+        loaded_images = await load_images(messages, media_loader, cancel, endpoint, image_trial)
+        if budget:
+            budget.measured(loaded_images)
     except _CancelledDependency:
         return ProviderError(
             kind="aborted",
@@ -2434,7 +2534,15 @@ async def prepare_messages(
             retryable=False,
             continuable=False,
         )
-    return PreparedMessages(transformed.messages, loaded_images, transformed.hosted_render_omitted)
+    # Project before protocol-specific rendering: some tool formats separate text from images.
+    missing = {token: TextBlock(image.note) for token, image in loaded_images.items() if image.data is None and image.note}
+    if missing:
+        def project(message):
+            content = tuple(missing.get(b.media_token, b) if isinstance(b, ImageBlock) else b for b in message.content)
+            return message if content == message.content else replace(message, content=content)
+
+        messages = tuple(project(message) for message in messages)
+    return PreparedMessages(messages, loaded_images, transformed.hosted_render_omitted)
 
 
 def json_object(data: str) -> dict[str, Any] | None:
@@ -2476,22 +2584,45 @@ async def load_images(
     messages: tuple[Any, ...],
     media_loader: MediaLoader | None,
     cancel: CancelToken,
+    endpoint: ModelEndpoint | None = None,
+    trial: ImageTrial | None = None,
 ) -> dict[str, LoadedImage]:
     """Load every image token once for a request, fitted to the providers' per-image size limit (``image_limits``)."""
 
     if media_loader is None:
         return {}
-    tokens: list[str] = []
+    tokens = {}
+    recent = set()
     for message in messages:
-        content = getattr(message, "content", ())
-        for block in content:
-            if isinstance(block, ImageBlock) and block.media_token not in tokens:
-                tokens.append(block.media_token)
+        if isinstance(message, AssistantMessage):
+            recent.clear()
+        for block in getattr(message, "content", ()):
+            if isinstance(block, ImageBlock):
+                tokens[block.media_token] = block
+                recent.add(block.media_token)
     loaded: dict[str, LoadedImage] = {}
+    known = set()
+    if tokens and trial and endpoint and endpoint.source_identity:
+        trial.records = getattr(media_loader, "refused_images", None)
+        if trial.records:
+            known = await _await_injected(asyncio.to_thread(trial.remember, endpoint.source_identity), cancel)
     jpeg_deadline = time.monotonic() + 4.0 if tokens else None
-    for token in tokens:
-        raw, mime_type = await _await_injected(media_loader.load(token), cancel)
-        loaded[token] = await _await_injected(asyncio.to_thread(fit_image, raw, mime_type, jpeg_deadline), cancel)
+    for token, block in tokens.items():
+        try:
+            raw, mime_type = await _await_injected(media_loader.load(token), cancel)
+        except MediaUnavailable:
+            loaded[token] = unreadable(block)
+            continue
+        copy = getattr(media_loader, "png_model_copy", None) if mime_type == "image/png" else None
+        rendition = await _await_injected(copy(token, raw), cancel) if copy else None
+        if trial:
+            task = asyncio.to_thread(trial.fit, block, raw, mime_type, jpeg_deadline, known, token in recent, rendition)
+        elif rendition:
+            task = asyncio.to_thread(fit_image, rendition[0], "image/webp", jpeg_deadline)
+        else:
+            task = asyncio.to_thread(fit_image, raw, mime_type, jpeg_deadline)
+        image = await _await_injected(task, cancel)
+        loaded[token] = image._replace(note=rendition[1]) if not trial and rendition and image.data else image
     return loaded
 
 
@@ -2568,7 +2699,8 @@ def assistant_message(
         sanitized: list[AssistantContent] = []
         for block in content:
             if isinstance(block, ThinkingBlock):
-                if block.redacted:
+                if block.redacted or block.signature == "responses.reasoning_text":
+                    # Losing the typed marker would make a private thought ordinary assistant text.
                     continue
                 sanitized.append(replace(block, signature=None))
             elif isinstance(block, ToolCallBlock):

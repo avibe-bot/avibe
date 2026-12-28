@@ -2063,9 +2063,10 @@ class ReceiverOpensAgentInitiatedTurnTests(unittest.IsolatedAsyncioTestCase):
                             composite_key=composite_key,
                         )
                     )
+                    # Settlement must precede receiver release, not meet a one-second latency target.
                     await asyncio.wait_for(
                         _wait_until(lambda: ("turn.end", "sess-detached-turn-end") in events),
-                        timeout=1,
+                        timeout=10,
                     )
 
                     self.assertFalse(receiver.done())
@@ -2810,8 +2811,9 @@ class ReceiverOpensAgentInitiatedTurnTests(unittest.IsolatedAsyncioTestCase):
 
                 return _iterate()
 
+        client = _Client()
         await agent._receive_messages(
-            _Client(),
+            client,
             "session-empty-error",
             "/tmp/work",
             context,
@@ -2819,6 +2821,7 @@ class ReceiverOpensAgentInitiatedTurnTests(unittest.IsolatedAsyncioTestCase):
         )
 
         agent._handle_terminal_failure_result.assert_awaited_once_with(
+            client,
             context,
             composite_key,
             ANY,

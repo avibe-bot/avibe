@@ -16,6 +16,7 @@ from sqlalchemy import and_, func, literal_column, or_, select
 
 from storage import context_visibility, message_deliveries as deliveries, messages_service
 from storage.delivery_states import DELIVERY_STATE_MATRIX
+from storage.rooms import TOPIC_INPUT, shown_id
 from storage.models import MESSAGE_TURN_ID_SQL, message_answer_operations as operations, message_deliveries, messages
 
 
@@ -41,7 +42,7 @@ class Answer:
             "outcome": outcome,
             "choice": self.choice if self.quick else None,
             "answer_kind": "choice" if self.quick else "text",
-            "delivery_id": delivery_id,
+            "delivery_id": delivery_id and shown_id(delivery_id),
             **extra,
         }
 
@@ -77,6 +78,9 @@ def parse(payload: dict) -> Answer | None:
     ):
         raise ValueError("invalid_answer")
     fingerprint = [target, rev, bool(quick), text]
+    if payload.get('quote') is not None:
+        from storage.message_quotes import request_key
+        fingerprint.append({'quote': hashlib.sha256(json.dumps(request_key(payload['quote'])).encode()).hexdigest()})
     if files:
         # Same ordered media identity as the composer; preserve released text-only fingerprints byte for byte.
         fingerprint.append(hashlib.sha256(json.dumps([f['token'] for f in files]).encode()).hexdigest())
@@ -99,8 +103,12 @@ def _key(session_id: str, principal: str, answer: Answer):
     )
 
 
-def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=None, reply=None) -> dict | None:
-    """Return refusal/replay or legacy passthrough; None reserves an answer Delivery."""
+def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=None, reply=None, person: str | None = None,
+            ) -> dict | None:
+    """Return refusal/replay or legacy passthrough; None reserves an answer Delivery.
+
+    The question stands in the room ``session_id``; ``person`` is the Session whose Turn takes the answer.
+    """
     existing = conn.execute(select(operations).where(_key(session_id, principal, answer))).mappings().first()
     if existing:
         if existing["fingerprint"] != answer.fingerprint:
@@ -228,6 +236,7 @@ def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=No
         select(messages.c.id)
         .where(
             messages.c.session_id == session_id,
+            messages.c.id.not_like(TOPIC_INPUT + '%'),
             messages.c.author.in_(("user", "agent")),
             messages.c.type.in_(messages_service.TRANSCRIPT_TYPES),
             # Keep an explicit index range even for the equal-time id tie-break.
@@ -242,7 +251,8 @@ def prepare(conn, session_id: str, principal: str, answer: Answer, *, context=No
     pending_query = (
         select(message_deliveries.c.id)
         .where(
-            message_deliveries.c.session_id == session_id,
+            message_deliveries.c.session_id == (person or session_id),
+            message_deliveries.c.room_id.is_(session_id if person not in (None, session_id) else None),
             message_deliveries.c.state.in_(
                 state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.ordering != "terminal"
             ),

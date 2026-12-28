@@ -49,8 +49,10 @@ The guarantees, for every caller:
 
 from __future__ import annotations
 
+import errno
 import io
 import os
+import sys
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
@@ -99,8 +101,11 @@ def replace_snapshot(source: str | Path, destination: Path) -> None:
     """Publish a prepared snapshot; preparation, guards and locks stay with callers.
 
     Unsupported Windows filesystems retain the existing helper's ``os.replace``
-    fallback, which can fail with an open reader. Access errors propagate; there
-    is no retry, destination unlink, or permission relaxation.
+    fallback, which can fail with an open reader. Off an asyncio event loop,
+    Windows ``replace`` retries transient sharing/access errors (32, 5) for up
+    to one second; on a running event loop it tries once. Permanent access
+    errors still propagate; there is no destination unlink or permission
+    relaxation.
     """
     if os.name == "nt":
         from core.agent_core.tools import windows_files
@@ -128,6 +133,23 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+def _require_directory_sync(path: Path) -> None:
+    """Confirm this existing directory's entry change before external effects."""
+    flags = getattr(os, "O_DIRECTORY", None)
+    if flags is None:
+        raise OSError(errno.ENOTSUP, "Directory sync is unavailable", path)
+    descriptor = os.open(path, os.O_RDONLY | flags)
+    try:
+        os.fsync(descriptor)
+        if sys.platform == "darwin":
+            import fcntl
+
+            # Flush the drive cache as well as the filesystem buffers.
+            fcntl.fcntl(descriptor, fcntl.F_FULLFSYNC)
+    finally:
+        os.close(descriptor)
+
+
 def write_atomic(
     path: Path,
     data: str | bytes,
@@ -135,6 +157,7 @@ def write_atomic(
     follow_symlinks: bool = False,
     mode: int = 0o600,
     before_replace: Callable[[], None] | None = None,
+    require_directory_sync: bool = False,
 ) -> None:
     """Replace *path* with *data* atomically, creating parent directories.
 
@@ -153,12 +176,16 @@ def write_atomic(
 
     Failures before publication leave the destination untouched by this writer
     and remove the unpublished temporary file. Callback exceptions propagate.
+    ``require_directory_sync`` requires an existing parent and raises if its
+    entry cannot be confirmed durable. An error after the rename may leave
+    the new entry visible; it must not be taken as durability confirmation.
     """
 
     if isinstance(mode, bool) or not isinstance(mode, int) or not 0 <= mode <= 0o777:
         raise ValueError("invalid publication mode")
     target = Path(os.path.realpath(path)) if follow_symlinks else Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    if not require_directory_sync:
+        target.parent.mkdir(parents=True, exist_ok=True)
     payload = data.encode("utf-8") if isinstance(data, str) else data
 
     # mkstemp starts owner-private. Its creation mode is still filtered by
@@ -183,7 +210,10 @@ def write_atomic(
             before_replace()
         replace_snapshot(temporary_name, target)
         unpublished = None
-        _fsync_directory(target.parent)
+        if require_directory_sync:
+            _require_directory_sync(target.parent)
+        else:
+            _fsync_directory(target.parent)
     finally:
         if descriptor >= 0:
             os.close(descriptor)

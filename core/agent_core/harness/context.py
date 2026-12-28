@@ -188,6 +188,8 @@ MIND_TEMPLATE = "\n\n".join(
 #: and the previous mind is kept (section 10).
 MIND_BUDGET = sum(limit for _, limit, _ in MIND_SECTIONS)
 MIND_REVERT = 2 * MIND_BUDGET
+#: On full-size routes only: room to finish condensing at the next checkpoint, not a new writing target.
+MIND_SHARED = 7_000
 #: The mind's limits and the memo's budget hold whole on a route of this window and up, and shrink with the window
 #: below it (``scaled_limit``, section 7): their full 9,000 tokens would not fit under a small route's threshold.
 BUDGET_FULL_WINDOW = 192_000
@@ -205,6 +207,8 @@ MEMO_EXCERPT = 200
 SKILL_TOKENS = 5_000
 SKILLS_TOTAL = 25_000
 SKILLS_WINDOW_DIVISOR = 10
+
+CHECKPOINT_TRIM_NOTICE = "Older messages were omitted to fit this request."
 
 # The checkpoint request (context.md section 11), verbatim; ``{...}`` fields are filled by ``checkpoint_request``.
 CHECKPOINT_REQUEST = """<context-checkpoint-request>
@@ -242,7 +246,7 @@ The memo carries the user's own words, verbatim, into the next context. Each lin
 - Change only the brackets, for example "- [ ] (#1801)" to "- [x] (#1801)", and nothing else on the line. The checked messages total at most {memo_budget:,} tokens.
 
 4. Write your now in your final reply
-As one block: a line <checkpoint>, then your now, then a line </checkpoint>. Only what is inside that block is kept. Write those two tags only there, once each; if you need to mention them, describe them in words.
+As one block: a line <checkpoint>, then your now, then a line </checkpoint>. Only what is inside that block is kept. Write those two tags only there, once each; if you need to mention them, describe them in words.{full_reply}
 
 What each section of the mind holds:
 
@@ -315,7 +319,7 @@ MEMO_CURRENT = "Current memo.md:"
 #: Where the request says the files are when the Session has no scratch directory (no file can be revised then).
 SCRATCH_UNAVAILABLE = "(unavailable)"
 #: The one corrective follow-up a rejected consolidation gets (sections 6 and 11), verbatim; ``{problem}`` names every
-#: problem the validators found (``checkpoint_block``, ``mind_problems``, ``memo_problems``), joined by "; ".
+#: problem the validators found (``checkpoint_block``, ``mind_problems``), joined by "; ".
 CHECKPOINT_REPAIR = """<context-checkpoint-request>
 This consolidation cannot be used yet: {problem}. Correct it as asked above: revise the files that need it with edit, then give your final reply again, with your now in exactly one <checkpoint> block. Like the request, this message comes from the harness, not the user: keep it, and what it asks, out of your mind, your memo, and your now.
 </context-checkpoint-request>"""
@@ -389,6 +393,12 @@ class ImageSizeHost(Protocol):
         ...
 
 
+class CheckpointStore(Protocol):
+    async def checkpoint_work(self, session_id: str) -> str | None: ...
+
+    async def save_checkpoint_work(self, session_id: str, data: str | None) -> None: ...
+
+
 @dataclass(frozen=True)
 class ContextConfig:
     """Turns C-9 on for an ``Agent``; without it, no context management runs."""
@@ -403,6 +413,9 @@ class ContextConfig:
     #: original results until normal compaction unless an adapter explicitly enables this experiment.
     clear_tool_results: bool = False
     clock: Callable[[], float] = field(default=time.time, repr=False)
+    checkpoint_store: CheckpointStore | None = None
+    #: Shutdown can close the gateway before the running Agent receives cancellation.
+    service_stopping: Callable[[], bool] = field(default=lambda: False, repr=False)
 
 
 # --- token estimate (context.md section 2) -----------------------------------------
@@ -663,17 +676,31 @@ def borrowed_last_anchor(rows: Sequence[ContextEntry], view: ContextView) -> Opt
     return _anchor(rows, view, _borrowed_context_view)
 
 
-def example_query(session_id: str, through_seq: int) -> Optional[str]:
+def record_place(session_id: str, *, partner: bool = False) -> str:
+    """Where a Session's earlier messages are read. A partner's stand in several topics, and only the view has them all."""
+    return f"Avibe's {'transcript view' if partner else 'messages table'}, session_id = '{display(session_id)}'"
+
+
+def example_query(
+    session_id: str, through_seq: int, *, partner: bool = False, until: Optional[str] = None,
+) -> Optional[str]:
     """One runnable ``vibe data query`` line over the user's own earlier messages, in order; None for an id it could
-    not quote as it is."""
+    not quote as it is. A partner's: the latest that was said on both sides, in any topic, ``until`` that time."""
     if re.fullmatch(r"[A-Za-z0-9_-]+", session_id) is None:
         return None
-    sql = (
-        "SELECT context_seq, created_at, substr(content_text,1,300) FROM messages"
-        f" WHERE session_id='{session_id}' AND type='user' AND context_seq <= {int(through_seq)}"
-        " ORDER BY context_seq LIMIT 50"
-    )
-    return f'vibe data query --sql "{sql}" --format text'
+    if partner:
+        until = f" AND at <= '{until}'" if until else ""
+        sql = (
+            "SELECT at, topic, role, substr(text,1,300) AS text, context_seq FROM transcript"
+            f" WHERE session_id='{session_id}' AND kind IN ('user','result'){until} ORDER BY at DESC LIMIT 50"
+        )
+    else:
+        sql = (
+            "SELECT context_seq, created_at, substr(content_text,1,300) FROM messages"
+            f" WHERE session_id='{session_id}' AND type='user' AND context_seq <= {int(through_seq)}"
+            " ORDER BY context_seq LIMIT 50"
+        )
+    return f'vibe data query --sql "{sql}" --limit 50 --format text'
 
 
 def conversation_history(
@@ -1161,6 +1188,7 @@ def checkpoint_request(
     scratch: Optional[str] = None,
     window: Optional[int] = None,
     trimmed: bool = False,
+    speaks_by_send: bool = False,
 ) -> UserMessage:
     """The checkpoint request (section 11). ``memo`` is memo.md's lines (``MemoList.lines``), given whole at the end;
     with none, the file is empty and the request says to leave it so, showing no list. ``mind`` is what mind.md holds,
@@ -1169,10 +1197,15 @@ def checkpoint_request(
     scratch directory, where the two files are (``SCRATCH_UNAVAILABLE`` without one). The limits it states are those of
     a route of ``window`` tokens (``mind_limits``, ``memo_budget``), and with a previous mind it states what each
     section holds now (``mind_sizes``)."""
+    full_reply = ""
+    if speaks_by_send:
+        from core.speaking_texts import T15_CHECKPOINT_FULL_REPLY
+
+        full_reply = f" {T15_CHECKPOINT_FULL_REPLY}"
     limits = {f"limit_{index}": limit for index, limit in enumerate(mind_limits(window), start=1)}
     body = CHECKPOINT_REQUEST.format(
         look_back=(
-            "Older messages were omitted to fit this request. Review the available conversation in order."
+            f"{CHECKPOINT_TRIM_NOTICE} Review the available conversation in order."
             if trimmed else "Go through what happened since the previous checkpoint, in order; "
             "at your first consolidation, go through the whole conversation."
         ),
@@ -1183,6 +1216,7 @@ def checkpoint_request(
         mind_current=f"\n\n{MIND_CURRENT}\n{mind}" if mind else "",
         mind_sizes=mind_sizes(mind, window),
         memo_budget=memo_budget(window),
+        full_reply=full_reply,
         **limits,
     )
     return UserMessage((text(f"{body}\n{CHECKPOINT_REQUEST_END}"),))
@@ -1553,14 +1587,48 @@ CONDENSE_ADVICE: Mapping[str, str] = {
 }
 
 
+def _shared_mind(text: str, blocks: Sequence[MindBlock], window: Optional[int], marker: str) -> Optional[tuple[str, list[str]]]:
+    """Fit the full-size route without cutting live text. None leaves the original section rules in force.
+
+    Use the same decision for validation, settlement and replay. Count the actual file, including the preamble;
+    never let the harness's own marker displace live text. Keep the original spelling of every retained line.
+    """
+    if window is not None and window < BUDGET_FULL_WINDOW:
+        return None
+    room = 4 * MIND_SHARED - _utf8(text)
+    if room >= 0:
+        return text, []
+    if _checkpoint_tokens(text) > MIND_REVERT:
+        return None
+    lines = _lines(text)
+    starts = {line.rstrip(): i for i, line in enumerate(lines) if line.rstrip() in MIND_HEADINGS}
+    gone = set()
+    for name, spans in _finished(blocks).items():
+        first = starts[name] + 1
+        for a, b in spans:
+            entry = range(first + a, first + b)
+            # An indented open task under a checked parent is not safe to leave out with its parent.
+            if any(_BOX.match(lines[i].lstrip()) and not _FINISHED.match(lines[i].lstrip()) for i in entry):
+                continue
+            gone.update(entry)
+            room += sum(_utf8(lines[i]) + 1 for i in entry)
+            if room >= 0:
+                end = starts["# 3. Key decisions"]
+                cut = "\n".join(lines[starts["# 2. Goals"] : end])
+                shown = [line for i, line in enumerate(lines[:end]) if i not in gone]
+                return "\n".join([*shown, marker, *lines[end:]]), [cut]
+    return None
+
+
 @dataclass(frozen=True)
 class MindReview:
     """What the validator found in a mind (section 10): ``structure`` says why it lost the template's structure or a
     live Mission entry, and ``advice`` what to do about it; ``over`` is each section past its limit (its title,
     tokens, limit); ``foldable`` is the tokens of Goals' finished entries the mind already held when the turn began;
     ``waived`` says Goals is past its limit only by entries this turn marked as finished, which have to stay this
-    once; ``tokens`` is the whole mind's. ``empty``: it is still the template, which keeps no mind and asks no
-    repair."""
+    once; ``tokens`` is the whole mind's. A full-size route first shares the room: ``finished_only`` needs just
+    the local Goals cut; ``shared_overflow`` means sharing could not preserve every live line and a repair is due.
+    ``empty``: it is still the template, which keeps no mind and asks no repair."""
 
     structure: Optional[str] = None
     empty: bool = False
@@ -1569,6 +1637,12 @@ class MindReview:
     advice: str = HEADINGS_ADVICE
     foldable: int = 0
     waived: bool = False
+    finished_only: bool = False
+    shared_overflow: bool = False
+
+    @property
+    def needs_cut(self) -> bool:
+        return self.finished_only or self.shared_overflow or bool(self.over)
 
     def problems(self) -> list[str]:
         found = []
@@ -1576,9 +1650,8 @@ class MindReview:
             found.append(f"mind.md lost its structure: {self.structure}; {self.advice}")
         # A waived Goals asks nothing: what the checkpoint shows leaves its finished entries out first (``fit_mind``).
         over = [(title, size, limit) for title, size, limit in self.over if title != "Goals" or not self.waived]
-        # Allow up to 10% extra before spending a full-context repair. The summary still fits the original
-        # limits, and the next checkpoint sees the full excess in ``mind_sizes``.
-        if any(size > limit + limit // 10 for _, size, limit in over):
+        # Only small routes use a 10% tolerance against the separate targets. A full route tried sharing first.
+        if (self.shared_overflow and over) or any(size > limit + limit // 10 for _, size, limit in over):
             # The amount asked for aims a twentieth of the limit under it: a model that takes out just the excess, by
             # its own count, lands a few tokens past the limit again.
             sections = ", ".join(
@@ -1613,11 +1686,33 @@ def review_mind(text: Optional[str], previous: str, window: Optional[int] = None
             since -= 1
         if live + since < had:
             lost = f'its Mission started with {had} live entries and now has {live}, with {since} more newly marked "- [x]"'
+    shared = _shared_mind(text, blocks, window, MIND_CUT_UNSTORED)
+    if shared is not None:
+        # A cut here is exclusively finished Goals entries: keep the full draft and point to its copy, but do
+        # not ask for a repair. A live Mission loss still goes through the ordinary structural check above.
+        return MindReview(
+            structure=lost,
+            advice=MISSION_ADVICE if lost else HEADINGS_ADVICE,
+            empty=lost is None and _normalized(text) == _normalized(MIND_TEMPLATE),
+            tokens=_checkpoint_tokens(text),
+            finished_only=bool(shared[1]),
+        )
     sections = _sections(preamble, blocks, window)
     over = tuple(
         (_section_title(top), size, limit) for top, limit, own in sections if (size := _section_tokens(own)) > limit
     )
     tokens = _checkpoint_tokens(text)
+    full = window is None or window >= BUDGET_FULL_WINDOW
+    # Padding on headings or around placeholders counts toward the whole file but not a section target.
+    # If padding alone forced overflow, name its physical section rather than skipping the length check.
+    if full and not over:
+        lines = _lines(text)
+        ends = [i for i, line in enumerate(lines) if line.rstrip() in MIND_HEADINGS and line.rstrip().startswith("# ")][1:]
+        over = tuple(
+            (_section_title(top), size, limit)
+            for (top, limit, _), a, b in zip(sections, [0, *ends], [*ends, len(lines)])
+            if (size := _checkpoint_tokens("\n".join(lines[a:b]))) > limit
+        )
     foldable, waived = 0, False
     if any(title == "Goals" for title, _, _ in over):
         _, limit, own = next(section for section in sections if _section_title(section[0]) == "Goals")
@@ -1629,7 +1724,13 @@ def review_mind(text: Optional[str], previous: str, window: Optional[int] = None
         # shown of it leaves finished entries out and cuts nothing else (``_without_finished``). Not so
         # for a mind past ``mind_revert``: the loop keeps the previous mind instead of it, and the turn must hear of
         # it while it can still condense.
-        waived = _section_tokens(_without(own, marked)) <= limit and tokens <= mind_revert(window)
+        # On a full route the shared fit failed: still spare freshly finished entries when another section
+        # can take the repair. Never waive the only section that could be named (e.g. a live child under a box).
+        waived = (
+            (not full or len(over) > 1)
+            and _section_tokens(_without(own, marked)) <= limit
+            and tokens <= mind_revert(window)
+        )
     # The one repair names both: a mind that lost a live entry may be past a limit as well.
     return MindReview(
         structure=lost,
@@ -1639,6 +1740,7 @@ def review_mind(text: Optional[str], previous: str, window: Optional[int] = None
         tokens=tokens,
         foldable=foldable,
         waived=waived,
+        shared_overflow=full,
     )
 
 
@@ -1705,7 +1807,8 @@ def _head_lines(lines: Sequence[str], room: int) -> tuple[list[str], bool]:
 
 
 def fit_mind(text: str, marker: str, window: Optional[int] = None) -> tuple[str, list[str]]:
-    """``text`` (a mind with its structure intact) with each section past its limit cut to it (section 10): every
+    """On a full window share the room before cutting. If live text still does not fit or on a smaller window,
+    cut each section past its limit to it (section 10): every
     heading line kept; finished entries of Mission and Workstreams left out first, from the top, while the section is
     past its room; then, unless what is left is within the limit but for ``marker``, the head of what is under each
     heading kept until the room runs out; and ``marker`` once, ending the section. When a head cut is still needed
@@ -1716,6 +1819,9 @@ def fit_mind(text: str, marker: str, window: Optional[int] = None) -> tuple[str,
     if parsed is None:
         raise ValueError(f"not a mind: {problem}")
     preamble, blocks = parsed
+    shared = _shared_mind(text, blocks, window, marker)
+    if shared is not None:
+        return shared
     out: list[str] = []
     cut_sections: list[str] = []
     note = _utf8(marker) + 1
@@ -1779,23 +1885,29 @@ class MemoList:
 
     def _line(self, item: MemoItem, checked: bool) -> str:
         chars = MEMO_EXCERPT if item.seq in self.hidden else MEMO_PREVIEW
-        return f"- [{'x' if checked else ' '}] (#{item.seq}) {_preview(item.text, chars)}"
+        return f"- [{'x' if checked else ' '}] (#{item.seq}) {_preview(item.text, chars)}".rstrip()
 
     def read(self, content: Optional[str]) -> Optional[frozenset[int]]:
-        """The ``context_seq`` of the items checked in ``content``; None unless every non-blank line is one of the
-        two forms this list wrote for its item, in order (only a checkbox may change)."""
+        """Only an exact unchecked candidate can drop a message. Never take text from the file.
+
+        Order and unrelated lines don't matter. Keep missing, edited or conflicting entries;
+        with no recognizable boxes fall back to the whole list, as for a missing file.
+        """
         if content is None:
             return None
-        lines = [line.rstrip() for line in _lines(content) if line.strip()]
-        if len(lines) != len(self.items):
-            return None
-        checked = set()
-        for line, item in zip(lines, self.items):
-            if line == self._line(item, True):
-                checked.add(item.seq)
-            elif line != self._line(item, False):
-                return None
-        return frozenset(checked)
+        lines = {line.rstrip() for line in _lines(content)}
+        # A second, even partially edited checkbox makes an uncheck ambiguous.
+        # Count by the written id, without parsing unbounded input as an integer.
+        boxes = Counter(match[1] for line in lines if (match := re.match(r"\s*-\s*\[[^\]]*\]\s*\(#([0-9]+)\)", line)))
+        keep = set()
+        recognized = False
+        for item in self.items:
+            unchecked = self._line(item, False) in lines
+            if unchecked or self._line(item, True) in lines:
+                recognized = True
+            if not unchecked or boxes[str(item.seq)] != 1:
+                keep.add(item.seq)
+        return frozenset(keep) if recognized or not self.items else None
 
     def select(self, checked: Optional[frozenset[int]]) -> tuple[MemoItem, ...]:
         """The items ``checked`` names; when the file could not be read (None), every item: more is kept, never less."""
@@ -1809,20 +1921,6 @@ def memo_tokens(items: Sequence[MemoItem]) -> int:
 
 def _memo_entry_tokens(item: MemoItem) -> int:
     return _checkpoint_tokens("\n".join(_memo_lines((item,))[1:]) + "\n")
-
-
-def memo_problems(memo: MemoList, content: Optional[str], window: Optional[int] = None) -> list[str]:
-    """What the validator found in the memo.md the checkpoint turn left, on a route of ``window`` tokens (section 10)."""
-    checked = memo.read(content)
-    if checked is None:
-        return ["memo.md was changed beyond its checkboxes: change only a [ ] to [x] or back, and nothing else"]
-    size, budget = memo_tokens(memo.select(checked)), memo_budget(window)
-    if size > budget:
-        return [
-            f"the checked memo messages total about {size:,} tokens, at most {budget:,}: uncheck the ones that "
-            "were superseded or done, or that your mind already holds"
-        ]
-    return []
 
 
 def fit_memo(items: Sequence[MemoItem], budget: int = MEMO_BUDGET) -> tuple[MemoItem, ...]:

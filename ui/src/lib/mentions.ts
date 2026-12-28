@@ -17,6 +17,7 @@
 // Rewriting a marker moves the text after it, so this pass reports what it
 // changed in the form the citation binding carries its measurements across.
 import type { EditedText, TextEdit } from './citations';
+import { isPartnerTopicId } from './partnerTopicId';
 
 export type AgentReference = {
   kind: 'agent';
@@ -31,7 +32,7 @@ export type AgentReference = {
 
 export type SessionReference = {
   kind: 'session';
-  /** Stable `vibe agent run --session-id <id>` handle; carried in the marker. */
+  /** The stable id `vibe send <id>` takes; carried in the marker. */
   session_id: string;
   /** Current title (or send-time snapshot for legacy rows) — the chip label. */
   title?: string | null;
@@ -42,7 +43,7 @@ export type SessionReference = {
 
 export type BotReference = {
   kind: 'bot';
-  /** The frozen handle — the marker and `vibe agent run --bot <handle>` target. */
+  /** The frozen handle: the marker, and what `vibe send <handle>` takes. */
   handle: string;
   /** Snapshot of the display name at send time — the chip's fallback label. */
   display_name?: string | null;
@@ -68,11 +69,12 @@ export type MentionTrigger = (typeof MENTION_TRIGGERS)[number];
 // `>` are disallowed (enforced at insert time) and session ids are token-safe.
 export const MENTION_MARKER_RE = /([@#])<([^>\n]+)>/g;
 
-// Matches bracketed markers OR bare `#ses...` in Agent replies. Lookbehind keeps
-// URL fragments (`/#ses...`, `x#ses...`), doubled hashes, and backslash escapes
-// untouched while matching inside CJK prose and parentheses (`（#ses...）`).
+// Matches bracketed markers OR bare `#ses...` / `#top...` in Agent replies.
+// Lookbehind keeps URL fragments (`/#ses...`, `x#ses...`), doubled hashes, and
+// backslash escapes untouched while matching inside CJK prose and parentheses
+// (`（#ses...）`, `（#top...）`).
 const AGENT_MENTION_RE =
-  /([@#])<([^>\n]+)>|(?<![A-Za-z0-9_/:.?=&@#\\])#(ses(?:_[a-z][a-z0-9-]{1,23}|[A-Za-z0-9][A-Za-z0-9_-]{0,62}))(?![A-Za-z0-9_-])/g;
+  /([@#])<([^>\n]+)>|(?<![A-Za-z0-9_/:.?=&@#\\])#(ses(?:_[a-z][a-z0-9-]{1,23}|[A-Za-z0-9][A-Za-z0-9_-]{0,62})|top[23456789abcdefghjkmnpqrstuvwxyz]{10})(?![A-Za-z0-9_-])/g;
 
 /** The custom link scheme markers are rewritten to before markdown rendering. */
 export const MENTION_LINK_SCHEME = 'avibe-mention';
@@ -121,7 +123,7 @@ const INLINE_CODE_SPAN_RE = /(?<!`)(`+)(?!`)(?:(?!\r?\n\r?\n)[\s\S])*?(?<!`)\1(?
 const MARKER_LINK_DEST_RE = /^\(([#@])<([^>\n]+)>\)$/;
 const SINGLE_BRACKETED_MENTION_RE = /^([@#])<([^><\n]+)>$/;
 const SINGLE_BARE_SESSION_RE =
-  /^#(ses(?:_[a-z][a-z0-9-]{1,23}|[A-Za-z0-9][A-Za-z0-9_-]{0,62}))$/;
+  /^#(ses(?:_[a-z][a-z0-9-]{1,23}|[A-Za-z0-9][A-Za-z0-9_-]{0,62})|top[23456789abcdefghjkmnpqrstuvwxyz]{10})$/;
 
 type CodeSpanMention =
   | { kind: 'bracketed'; trigger: '@' | '#'; inner: string }
@@ -238,7 +240,7 @@ export function linkifyMentions(
 ): EditedText {
   const agentReply = Boolean(options?.agentReply);
   const edits: TextEdit[] = [];
-  if (!text.includes('@<') && !text.includes('#<') && !(agentReply && text.includes('#ses'))) {
+  if (!text.includes('@<') && !text.includes('#<') && !(agentReply && (text.includes('#ses') || text.includes('#top')))) {
     return { text, edits };
   }
   const sessionRefs = new Map<string, SessionReference>();
@@ -273,7 +275,12 @@ export function linkifyMentions(
       // live Bot when there is one.
       label = escapeMarkdownLabel(`@${kind === 'bot' ? botNames.get(value) || value : value}`);
     } else {
-      const sessionRef = sessionRefs.get(inner);
+      const sid = inner.trim();
+      const sessionRef = sessionRefs.get(inner) ?? sessionRefs.get(sid);
+      if (!sessionRef && isPartnerTopicId(sid)) {
+        return `${trigger}\\<${inner}>`;
+      }
+      if (sessionRef) value = sessionRef.session_id;
       label = escapeMarkdownLabel(`#${sessionRef?.title || inner}`);
     }
     return `[${label}](${MENTION_LINK_SCHEME}:${kind}:${encodeURIComponent(value)})`;
@@ -405,12 +412,17 @@ export function linkifyMentions(
       .join('\n');
   };
 
-  // Escape bracketed `<…>` markers inside a skipped Markdown link label in
-  // agentReply mode so CommonMark does not swallow `<ses...>` as raw inline
+  // Escape bracketed `<…>` markers inside a skipped Markdown link label so
+  // CommonMark does not swallow `<ses...>` / stripped `<top...>` as raw inline
   // HTML while keeping the outer link intact and leaving code spans untouched.
-  const escapeLinkLabel = (label: string, base: number): string => {
+  const escapeLinkLabel = (
+    label: string,
+    base: number,
+    shouldEscape: (trigger: string, inner: string) => boolean = () => true,
+  ): string => {
     const escapeSegment = (seg: string, segBase: number): string =>
       seg.replace(MENTION_MARKER_RE, (full: string, trigger: string, inner: string, at: number) => {
+        if (!shouldEscape(trigger, inner)) return full;
         const escaped = `${trigger}\\<${inner}>`;
         edits.push({ start: segBase + at, end: segBase + at + full.length, inserted: escaped.length });
         return escaped;
@@ -476,6 +488,11 @@ export function linkifyMentions(
       } else {
         result += escapeLinkLabel(linkLabel, m.index) + linkDest;
       }
+    } else if (!agentReply && linkLabel !== undefined && linkDest !== undefined && !onCodeLine && linkLabel.includes('#<top')) {
+      result += escapeLinkLabel(linkLabel, m.index, (trigger, inner) => {
+        const sid = inner.trim();
+        return trigger === '#' && !sessionRefs.has(inner) && !sessionRefs.has(sid) && isPartnerTopicId(sid);
+      }) + linkDest;
     } else if (codeSpanBt !== undefined && !onCodeLine) {
       const spanMention = extractSingleMentionCodeSpan(seg, codeSpanBt.length, agentReply);
       let replacement: string | null = null;
@@ -558,7 +575,7 @@ export function formatMentionsPlainText(
   untitledLabel?: string,
 ): string {
   if (!text || !references?.length) return text;
-  if (!text.includes('@<') && !text.includes('#<') && !text.includes('#ses')) return text;
+  if (!text.includes('@<') && !text.includes('#<') && !text.includes('#ses') && !text.includes('#top')) return text;
   const sessionRefs = new Map<string, SessionReference>();
   const botNames = new Map<string, string>();
   const botHandles = new Set<string>();

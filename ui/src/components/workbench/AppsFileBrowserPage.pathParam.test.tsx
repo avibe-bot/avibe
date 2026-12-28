@@ -24,6 +24,7 @@ vi.mock('@/lib/filesApi', async (importOriginal) => ({
   searchNames: (...args: unknown[]) => mocks.searchNames(...args),
 }));
 
+import { FINGER_HELD_ATTRIBUTE } from '../../lib/fingerHold';
 import { AppsFileBrowserPage } from './AppsFileBrowserPage';
 
 beforeEach(() => {
@@ -84,4 +85,17 @@ describe('AppsFileBrowserPage ?path= query parameter and launch search reset', (
     await waitFor(() => expect(searchInput.value).toBe(''));
     await waitFor(() => expect(screen.getByText('SOUL.md')).toBeTruthy());
   });
+});
+
+it('lets nothing be selected while a finger holds a file', async () => {
+  render(
+    <MemoryRouter initialEntries={['/apps/files?path=%2FUsers%2Flin%2F.avibe%2Fbots%2Fcso']}>
+      <AppsFileBrowserPage />
+    </MemoryRouter>,
+  );
+  const row = (await screen.findByText('SOUL.md')).closest('button')!;
+  fireEvent.pointerDown(row, { pointerType: 'touch' });
+  expect(document.documentElement.hasAttribute(FINGER_HELD_ATTRIBUTE)).toBe(true);
+  fireEvent.pointerUp(row, { pointerType: 'touch' });
+  expect(document.documentElement.hasAttribute(FINGER_HELD_ATTRIBUTE)).toBe(false);
 });

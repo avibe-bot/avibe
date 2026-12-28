@@ -97,6 +97,62 @@ test('insufficient_disk_space projects rounded GB, nothing_changed clause, and m
   assert.equal(legacy.origin, origin)
 })
 
+test('interrupted_first_start projects exact copy and selectable mono path in zh and en on macOS and Windows', async () => {
+  const [en, zh, locked] = await Promise.all([loadCatalog('en'), loadCatalog('zh'), loadLockedCopy()])
+  const origin = 'http://127.0.0.1:5123'
+
+  for (const [platform, path] of [
+    ['macos', '/Users/alex/.avibe/state/vibe.sqlite'],
+    ['windows', 'C:\\Users\\alex\\.avibe\\state\\vibe.sqlite'],
+  ] as const) {
+    for (const [locale, catalog] of [['en', en], ['zh', zh]] as const) {
+      const view = projectBootstrapCard(
+        {
+          phase: 'failed',
+          origin,
+          attempt: 1,
+          notice: { code: 'interrupted_first_start', path },
+          retryable: true,
+        },
+        catalog,
+        { platform },
+      )
+      assert.equal(view.message, locked.get(`bootstrap.interrupted_first_start.${locale}`))
+      assert.equal(view.hint, null)
+      assert.equal(view.showHint, false)
+      assert.equal(view.showTrack, false)
+      assert.equal(view.showRetry, true)
+      assert.equal(view.showHelp, false)
+      assert.equal(view.origin, path)
+      assert.equal(view.documentTitle, catalog.notRunningTitle)
+    }
+  }
+
+  // Missing or unsafe path falls back safely instead of rendering a half-sentence or raw control chars.
+  for (const badPath of [undefined, '', '/tmp/bad\npath']) {
+    const fallback = projectBootstrapCard(
+      {
+        phase: 'failed',
+        origin,
+        attempt: 1,
+        notice: badPath === undefined ? { code: 'interrupted_first_start' } : { code: 'interrupted_first_start', path: badPath },
+        retryable: true,
+      },
+      en,
+    )
+    assert.equal(fallback.message, en.genericFailure)
+    assert.equal(fallback.origin, origin)
+  }
+
+  // Older App fallback (runtime_not_ready -> runtime_discovery_failed) and other failures remain unchanged.
+  const olderFallback = projectBootstrapCard(
+    { phase: 'failed', origin, attempt: 1, notice: { code: 'runtime_discovery_failed' }, retryable: true },
+    en,
+  )
+  assert.equal(olderFallback.message, en.notices.runtime_discovery_failed)
+  assert.equal(olderFallback.origin, origin)
+})
+
 test('external_service_unavailable renders the CLI-installed message in zh and en with Retry kept', async () => {
   const [en, zh, locked] = await Promise.all([loadCatalog('en'), loadCatalog('zh'), loadLockedCopy()])
   const origin = 'http://127.0.0.1:5123'
@@ -295,7 +351,9 @@ test('platform-picked takeover cards serve bash on macOS/Linux, PowerShell on Wi
         ? { code, seconds: 60 }
         : code === 'insufficient_disk_space'
           ? { code, need_bytes: 1_000_000_000, path: 'C:\\Users\\Alice\\.avibe\\state', nothing_changed: true }
-          : { code }
+          : code === 'interrupted_first_start'
+            ? { code, path: 'C:\\Users\\Alice\\.avibe\\state\\vibe.sqlite' }
+            : { code }
       const view = projectBootstrapCard(
         { phase: 'failed', origin: 'http://127.0.0.1:5123', attempt: 1, notice, retryable: true },
         catalog,

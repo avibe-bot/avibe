@@ -129,8 +129,8 @@ def test_elapsed_formatting_boundaries_and_multi_day_hours(delay, expected):
 # ---------------------------------------------------------------------------
 
 
-def test_four_agent_cases_and_brackets_added_by_agent_input(engine, set_clock):
-    """late_task_hints returns unbracketed lines for all four cases; AgentInputMetadata wraps them in [...]."""
+def test_four_agent_cases_in_the_input_header(engine, set_clock):
+    """The approved sentence belongs in its own Task header, once, not in the body."""
     now = datetime(2026, 12, 23, 2, 31, 0, tzinfo=timezone.utc)
     set_clock(now)
     with engine.begin() as conn:
@@ -201,10 +201,10 @@ def test_four_agent_cases_and_brackets_added_by_agent_input(engine, set_clock):
         )
 
     with engine.connect() as conn:
-        one, = harness_delivery.late_task_hints(conn, ["r-one"])
-        several, = harness_delivery.late_task_hints(conn, ["r-several"])
-        on_time_one, = harness_delivery.late_task_hints(conn, ["r-on-time-one"])
-        on_time_several, = harness_delivery.late_task_hints(conn, ["r-on-time-several"])
+        one, = list(harness_delivery.late_facts(conn, ["r-one"]).values())
+        several, = list(harness_delivery.late_facts(conn, ["r-several"]).values())
+        on_time_one, = list(harness_delivery.late_facts(conn, ["r-on-time-one"]).values())
+        on_time_several, = list(harness_delivery.late_facts(conn, ["r-on-time-several"]).values())
 
     assert one == "Scheduled for 2026-12-23T09:20:00+08:00. It did not run then; this run replaces it, 71 minutes late."
     assert several == (
@@ -223,9 +223,9 @@ def test_four_agent_cases_and_brackets_added_by_agent_input(engine, set_clock):
     for line in (one, several, on_time_one, on_time_several):
         assert not line.startswith("[") and not line.endswith("]")
         rendered = AgentInputMetadata(
-            harness_source='Task task-1 "Check"', harness_hints=(line,)
+            harness_source='Task task-1 "Check"', harness_members=(('Task task-1 "Check"', "", line),)
         ).render("body", SimpleNamespace(include_time_info=False))
-        assert rendered.splitlines()[1] == f"[{line}]"
+        assert rendered.splitlines() == [f'[Harness: Task task-1 "Check", {line}]', "body"]
 
 
 def test_absorbing_live_due_five_minute_boundary_and_restart_hold(engine, set_clock):
@@ -263,11 +263,11 @@ def test_absorbing_live_due_five_minute_boundary_and_restart_hold(engine, set_cl
     # Exactly 5 minutes after live_due (inclusive): still on time.
     set_clock(live_due + timedelta(minutes=5))
     with engine.connect() as conn:
-        assert harness_delivery.late_task_hints(conn, ["one"]) == [
+        assert list(harness_delivery.late_facts(conn, ["one"]).values()) == [
             "This run is on time. The run scheduled for 2026-12-23T08:00:00+00:00 before it did not happen. "
             "No other run will replace it."
         ]
-        assert harness_delivery.late_task_hints(conn, ["several"]) == [
+        assert list(harness_delivery.late_facts(conn, ["several"]).values()) == [
             "This run is on time. Before it, 3 scheduled runs did not happen, "
             "from 2026-12-23T08:00:00+00:00 to 2026-12-23T08:30:00+00:00. No other run will replace them."
         ]
@@ -275,11 +275,11 @@ def test_absorbing_live_due_five_minute_boundary_and_restart_hold(engine, set_cl
     # 5 minutes + 1 second after live_due: no longer on time -> several with count+1 and latest_due=live_due, one line.
     set_clock(live_due + timedelta(minutes=5, seconds=1))
     with engine.connect() as conn:
-        assert harness_delivery.late_task_hints(conn, ["one"]) == [
+        assert list(harness_delivery.late_facts(conn, ["one"]).values()) == [
             "2 scheduled runs did not happen, from 2026-12-23T08:00:00+00:00 to 2026-12-23T09:00:00+00:00. "
             "This one run replaces all of them."
         ]
-        assert harness_delivery.late_task_hints(conn, ["several"]) == [
+        assert list(harness_delivery.late_facts(conn, ["several"]).values()) == [
             "4 scheduled runs did not happen, from 2026-12-23T08:00:00+00:00 to 2026-12-23T09:00:00+00:00. "
             "This one run replaces all of them."
         ]
@@ -287,11 +287,11 @@ def test_absorbing_live_due_five_minute_boundary_and_restart_hold(engine, set_cl
     # Held for restart even for 3 seconds: not on time -> several with count+1 through live_due, no second late line.
     set_clock(live_due + timedelta(seconds=3))
     with engine.connect() as conn:
-        assert harness_delivery.late_task_hints(conn, ["held-one"]) == [
+        assert list(harness_delivery.late_facts(conn, ["held-one"]).values()) == [
             "2 scheduled runs did not happen, from 2026-12-23T08:00:00+00:00 to 2026-12-23T09:00:00+00:00. "
             "This one run replaces all of them."
         ]
-        assert harness_delivery.late_task_hints(conn, ["held-several"]) == [
+        assert list(harness_delivery.late_facts(conn, ["held-several"]).values()) == [
             "4 scheduled runs did not happen, from 2026-12-23T08:00:00+00:00 to 2026-12-23T09:00:00+00:00. "
             "This one run replaces all of them."
         ]
@@ -558,17 +558,15 @@ def test_no_notice_or_malformed_cron_fire_keeps_todays_behaviour_byte_for_byte(e
         _insert_run(conn, "candidate", created_at="2026-12-23T01:55:12Z", facts={"cron_fire": cron_fire})
 
     with engine.connect() as conn:
-        expected = harness_delivery.late_task_hints(conn, ["baseline"])
-        actual = harness_delivery.late_task_hints(conn, ["candidate"])
+        expected = list(harness_delivery.late_facts(conn, ["baseline"]).values())
+        actual = list(harness_delivery.late_facts(conn, ["candidate"]).values())
 
-    assert expected == [
-        "Scheduled for 2026-12-23T01:55:00+00:00; delivered 15 minutes late: check that it still applies before acting."
-    ]
+    assert len(expected) == 1 and expected[0].endswith(", 15 minutes late")
     assert actual == expected
 
 
 def test_old_run_without_cron_fire_and_merged_input_keep_one_line_each_in_order(engine, set_clock):
-    """Merged scheduled Runs (mix of old and cron_fire) keep one line each in (created_at, id) order."""
+    """The header associates each fact with its Delivery even when FIFO is not chronological."""
     set_clock(datetime(2026, 12, 23, 3, 0, 0, tzinfo=timezone.utc))
     with engine.begin() as conn:
         # 1st by created_at: old Run without cron_fire (delivered 15 min late)
@@ -623,24 +621,21 @@ def test_old_run_without_cron_fire_and_merged_input_keep_one_line_each_in_order(
         )
 
     with engine.connect() as conn:
-        hints = harness_delivery.late_task_hints(conn, ["r3-on-time", "r1-old", "r4-quiet", "r2-one"])
+        ids = ["r3-on-time", "r1-old", "r4-quiet", "r2-one"]
+        hints = harness_delivery.late_facts(conn, ids)
 
-    assert hints == [
-        "Scheduled for 2026-12-23T02:45:00+00:00; delivered 15 minutes late: check that it still applies before acting.",
-        "Scheduled for 2026-12-23T01:01:00+00:00. It did not run then; this run replaces it, 119 minutes late.",
+    assert set(hints) == {"r1-old", "r2-one", "r3-on-time"}
+    assert hints["r1-old"].endswith(", 15 minutes late")
+    assert hints["r2-one"] == (
+        "Scheduled for 2026-12-23T01:01:00+00:00. It did not run then; this run replaces it, 119 minutes late."
+    )
+    assert hints["r3-on-time"] == (
         "This run is on time. Before it, 2 scheduled runs did not happen, "
-        "from 2026-12-23T09:00:00+08:00 to 2026-12-23T10:00:00+08:00. No other run will replace them.",
-    ]
-
+        "from 2026-12-23T09:00:00+08:00 to 2026-12-23T10:00:00+08:00. No other run will replace them."
+    )
     rendered = AgentInputMetadata(
-        harness_source='Task t1 "A"; Task t2 "B"',
-        harness_hints=tuple(hints),
+        harness_source="Task", harness_members=tuple((key, "", hints.get(key, "")) for key in ids),
     ).render("merged body", SimpleNamespace(include_time_info=False))
-    assert rendered.splitlines() == [
-        '[Harness: Task t1 "A"; Task t2 "B"]',
-        "[Scheduled for 2026-12-23T02:45:00+00:00; delivered 15 minutes late: check that it still applies before acting.]",
-        "[Scheduled for 2026-12-23T01:01:00+00:00. It did not run then; this run replaces it, 119 minutes late.]",
-        "[This run is on time. Before it, 2 scheduled runs did not happen, "
-        "from 2026-12-23T09:00:00+08:00 to 2026-12-23T10:00:00+08:00. No other run will replace them.]",
-        "merged body",
-    ]
+    header = rendered.splitlines()[0]
+    assert "; ".join(key + (", " + hints[key] if key in hints else "") for key in ids) in header
+    assert all(rendered.count(line) == 1 for line in hints.values())

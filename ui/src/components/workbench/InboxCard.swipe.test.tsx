@@ -6,38 +6,41 @@ import { MemoryRouter } from 'react-router-dom';
 import type { TFunction } from 'i18next';
 
 import type { InboxSession } from '../../context/ApiContext';
-import { InboxCard } from './InboxCard';
+import { InboxRow } from './InboxRow';
 
-// A finger swipes an unread Inbox card sideways, either way, to mark it read (`useCardSwipe`'s rule), as
-// the card's handlers see a finger: it follows once the finger has gone 10 px more across than down; let
-// go past 30% of its width, or flicked, it marks read through the card's own 「Mark read」 path; any other
+// A finger swipes an unread Inbox row sideways, either way, to mark it read (`useCardSwipe`'s rule), as
+// the row's handlers see a finger: it follows once the finger has gone 10 px more across than down; let
+// go past 30% of its width, or flicked, it marks read through the row's own 「Mark read」 path; any other
 // release springs it back. A touch that goes down first is the page's scroll, the left screen edge is the
-// system's Back, a mouse never swipes, and a card that moved never opens. jsdom has no pointer input or
-// layout, so the events carry their fields as plain properties and the card is given its width.
+// system's Back, a mouse never swipes, and a row that moved never opens. jsdom has no pointer input or
+// layout, so the events carry their fields as plain properties and the row is given its width.
 
 const t = ((key: string) => key) as unknown as TFunction;
 const session = (unread: number): InboxSession => ({
   session_id: 'ses_a', title: 'Fix the cache', scope_id: null, project_id: 'proj', project_name: 'avibe',
-  last_activity_at: '2026-11-06T05:00:00Z', last_message_author: 'agent', replied: false,
+  last_activity_at: '2026-11-06T05:00:00Z', last_message_author: 'agent',
+  summary: { text: 'Opened PR #3141, waiting on review.' },
   preview_text: 'Opened PR #3141, waiting on review.', preview_at: null, unread_count: unread, unread: unread > 0,
 });
 
 const onOpen = vi.fn();
 const onMarkRead = vi.fn();
+const onMarkUnread = vi.fn();
 const card = ({ unread = 2, canChat = true } = {}) => (
   <MemoryRouter>
-    <InboxCard
+    <InboxRow
       session={session(unread)}
       unread={unread}
       quiet={false}
-      inBotSection={false}
       bot={undefined}
       botLabel=""
-      canChat={canChat}
+      canMark={canChat}
+      finePointer={false}
       minute={0}
       t={t}
       onOpen={onOpen}
       onMarkRead={onMarkRead}
+      onMarkUnread={onMarkUnread}
     />
   </MemoryRouter>
 );
@@ -87,6 +90,7 @@ const across = (direction: 1 | -1, ...steps: number[]): [number, number][] => [[
 beforeEach(() => {
   onOpen.mockClear();
   onMarkRead.mockClear();
+  onMarkUnread.mockClear();
 });
 afterEach(() => {
   cleanup();
@@ -193,17 +197,52 @@ describe('a touch on an unread card', () => {
   });
 });
 
+describe.each([
+  ['left', -1],
+  ['right', 1],
+] as const)('a read card swiped %s', (_name, direction) => {
+  it('uncovers the quiet Mark unread side and commits past 30% or on a flick, without opening', () => {
+    mount({ unread: 0 });
+    const side = action()?.querySelector<HTMLElement>('[data-swipe-side="end"]');
+    expect(side?.dataset.swipeMode).toBe('unread');
+    expect(side?.className).toContain('swipe-action-face-quiet');
+    expect(side?.textContent).toContain('workbench.inbox.markUnread');
+
+    // Short release springs back.
+    swipe(across(direction, 12, 60));
+    expect(onMarkUnread).not.toHaveBeenCalled();
+    expect(slider().style.transform).toBe('');
+
+    // Past 30% commits mark-unread and never calls mark-read or opens.
+    swipe(across(direction, 12, 110));
+    expect(onMarkUnread).toHaveBeenCalledTimes(1);
+    expect(onMarkUnread).toHaveBeenCalledWith('ses_a');
+    expect(onMarkRead).not.toHaveBeenCalled();
+    expect(onOpen).not.toHaveBeenCalled();
+
+    // Flick short of 30% commits mark-unread too.
+    onMarkUnread.mockClear();
+    swipe(across(direction, 12, 60), { flick: true });
+    expect(onMarkUnread).toHaveBeenCalledTimes(1);
+    expect(onMarkUnread).toHaveBeenCalledWith('ses_a');
+  });
+});
+
 describe('what does not swipe', () => {
-  it.each([
-    ['a read card', { unread: 0 }],
-    ['a card the reader cannot mark read', { canChat: false }],
-  ])('%s does not move', (_name, options) => {
-    const view = mount(options);
+  it('a card the reader cannot mark read or unread does not move', () => {
+    const view = mount({ canChat: false });
     swipe(across(1, 12, 150));
     expect(slider().style.transform).toBe('');
     expect(action()).toBeNull();
     expect(onMarkRead).not.toHaveBeenCalled();
-    // The same card once it can be marked read.
+    expect(onMarkUnread).not.toHaveBeenCalled();
+    // Read card for a viewer does not move either.
+    view.rerender(card({ unread: 0, canChat: false }));
+    swipe(across(-1, 12, 150));
+    expect(slider().style.transform).toBe('');
+    expect(action()).toBeNull();
+    expect(onMarkUnread).not.toHaveBeenCalled();
+    // Once the reader can mark, the same card swipes.
     view.rerender(card());
     swipe(across(1, 12, 150));
     expect(onMarkRead).toHaveBeenCalledTimes(1);

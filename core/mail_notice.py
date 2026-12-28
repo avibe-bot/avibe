@@ -16,7 +16,7 @@ from core.agent_input import mail_failure_notice_text, mail_notice_text
 from core.bots import bot_session_id
 from core.inbox_events import bus
 from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
-from core.mail import NOTICE_DELIVERED, NOTICE_WAITING, _has_unread, _inbox, _notice_id, _unread, _unread_count, mailbox_enabled
+from core.mail import NOTICE_DELIVERED, NOTICE_WAITING, _has_unread, _notice_id, _telling, _unread_count, _unread_outside, mailbox_enabled, numbered
 from core.runtime_work import RuntimeWorkItem
 from storage import message_deliveries as deliveries
 from storage.agent_session_rows import visible_bot_session_agent_id
@@ -44,9 +44,8 @@ def _count_value(payload: dict, key: str) -> int | None:
 
 
 def _latest_unread_letter(conn: Connection, bot: str) -> dict | None:
-    row = conn.execute(select(letters.c.date, letters.c.id).where(
-        _inbox(bot), _unread(),
-    ).order_by(letters.c.date.desc(), letters.c.id.desc()).limit(1)).first()
+    query = numbered(bot, True).add_columns(letters.c.date).where(_telling())
+    row = conn.execute(query.order_by(letters.c.date.desc(), letters.c.id.desc()).limit(1)).first()
     return {"date": row.date, "id": row.id} if row else None
 
 
@@ -103,26 +102,16 @@ def wake_lane() -> None:
         logger.warning("Mail notice wake deferred (%s)", type(exc).__name__)
 
 
-def _wake(engine: Engine, bot_handle: str) -> None:
+def notify_arrival(engine: Engine, bot_handle: str) -> None:
     # No data in the hint. Losing it is harmless: the supervisor reconciles
     # durable markers on activation and on its normal periodic pass.
     try:
         with engine.connect() as conn:
-            if not mailbox_enabled(conn) or not _owed(conn, bot_handle):
+            if not mailbox_enabled(conn) or not _owed(conn, bot_handle) or not _has_unread(conn, bot_handle):
                 return
         wake_lane()
     except Exception as exc:
         logger.warning("Mail notice wake deferred (%s)", type(exc).__name__)
-
-
-def notify_arrival(engine: Engine, bot_handle: str) -> None:
-    """Post-commit hint only. The letter transaction already armed the marker."""
-    _wake(engine, bot_handle)
-
-
-def after_read(engine: Engine, bot_handle: str) -> None:
-    """Cancellation committed with the read. Never clear a later arrival here."""
-    _wake(engine, bot_handle)
 
 
 def _eligible(conn: Connection, bot: str) -> bool:
@@ -204,7 +193,11 @@ def _reserve(conn: Connection, bot: str) -> dict | None:
             _NOTICE_CYCLE_LAST_LETTER: latest,
         }),
     ))
-    text = mail_failure_notice_text(count) if failed else mail_notice_text(count)
+    if failed:
+        text = mail_failure_notice_text(count)
+    else:
+        outside, unproven = _unread_outside(conn, bot)
+        text = mail_notice_text(count, outside=outside, unproven=unproven)
     return _admit(conn, bot, text, delivery_id)
 
 

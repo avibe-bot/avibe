@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { Check, Copy, GitFork, TextQuote, TextSelect } from 'lucide-react';
+import { Check, Copy, GitFork, MessageSquarePlus, SmilePlus, TextQuote, TextSelect } from 'lucide-react';
 
 import { Button } from '../ui/button';
+import { passageOf, writtenOf, type Passage } from '../../lib/letters';
 import { selectedMarkdown, wholeMarkdownRange } from '../../lib/markdownSource';
+import { useAtHand } from '../../lib/atHand';
 import { copyTextToClipboard } from '../../lib/utils';
+import { Drawing } from './EmojiDrawing';
 
 type SelectionRect = {
   top: number;
@@ -19,11 +22,17 @@ type SelectionRect = {
 type SelectionState = {
   // What Quote and Ask in a new session take; empty for an image or a rule alone.
   text: string;
+  // The same, as the message it stands in has it.
+  /** The same words as they go into the box. */
+  quoted: SelectedWords;
   // What Copy writes: the selected Markdown source, or the plain text when the
   // selection reaches no rendered Markdown.
   copyText: string;
   // The selection widened to the whole bubble(s); null outside any bubble.
   whole: Range | null;
+  from: string | null;
+  // Which of its words, for an emoji on them.
+  passage: Passage | null;
   top: number;
   bottom: number;
   left: number;
@@ -52,8 +61,59 @@ const toSelectionRect = (rect: DOMRect | DOMRectReadOnly): SelectionRect => ({
   height: rect.height,
 });
 
+/** The message whose bubble holds all of the selection, and which of its words. */
+const messageOf = (range: Range): Pick<SelectionState, 'from' | 'passage'> => {
+  const none = { from: null, passage: null };
+  const start = range.startContainer;
+  const bubble = (start instanceof Element ? start : start.parentElement)?.closest<HTMLElement>('[data-message-bubble], [data-own-bubble]');
+  if (!bubble) return none;
+  // A triple click ends at the start of what follows, and has none of it: the words decide, not where the range ends.
+  const inside = range.cloneRange();
+  if (!bubble.contains(range.endContainer)) inside.setEnd(bubble, bubble.childNodes.length);
+  if (inside.toString().trim() !== range.toString().trim()) return none;
+  const from = bubble.closest<HTMLElement>('[data-message-id]')?.dataset.messageId ?? null;
+  return { from, passage: from === null ? null : passageOf(bubble, inside) };
+};
+
+/** Selected words of one message: as he sees them, a line for each line and row, and `source` as the message writes them
+ *  where that differs. A mention is drawn as a name, and written as whom it names: the message is searched for that.
+ *  `nth`: which of the places where they stand there. */
+export type SelectedWords = { text: string; source?: string; nth?: number };
+const LINES = 'address, blockquote, div, dd, dt, h1, h2, h3, h4, h5, h6, li, p, pre, table, tr';
+const NOT_WORDS = 'button, .bot-avatar, .select-none, [aria-hidden="true"], [data-message-marks], [data-message-beside]';
+
+const lines = (text: string) => text.split('\n').map((line) => line.trimEnd()).filter((line) => line.trim()).join('\n').trim();
+
+function selectedWords(range: Range): SelectedWords {
+  const words = range.cloneContents();
+  const within = range.commonAncestorContainer;
+  const code = Boolean((within instanceof Element ? within : within.parentElement)?.closest('pre'));
+  for (const other of words.querySelectorAll(NOT_WORDS)) other.remove();
+  let text = '';
+  const read = (node: Node) => {
+    if (node instanceof Text) text += code || node.parentElement?.closest('pre') ? node.data : node.data.replace(/\s+/g, ' ');
+    const line = node instanceof Element && (node.matches(LINES) || node.tagName === 'BR');
+    if (line) text += '\n';
+    else if (node instanceof Element && node.matches('td, th') && node.previousElementSibling) text += ' | ';
+    node.childNodes.forEach(read);
+    if (line) text += '\n';
+  };
+  read(words);
+  const mentions = words.querySelectorAll<HTMLElement>('[data-bot-mention], [data-agent-mention], [data-session-mention]');
+  for (const chip of mentions) chip.replaceWith(writtenOf(chip));
+  return {
+    text: lines(text),
+    ...(mentions.length ? { source: words.textContent!.trim() } : {}),
+  };
+}
+
+/** The emojis at hand and, as `null`, the way to all of them. Mounted with the toolbar, so their order stays while it is up. */
+const Hand: React.FC<{ children: (emoji: string | null) => React.ReactNode }> = ({ children }) => (
+  <div className="flex items-center justify-between border-b border-border px-1">{[...useAtHand(), null].map(children)}</div>
+);
+
 // A floating toolbar that appears over a text selection inside the chat
-// transcript. "Quote" appends the (quoted) selection to the current composer
+// transcript. "Quote" quotes the selection in the current composer
 // (only offered when the composer can accept it); "Ask in a new session" forks +
 // prefills the fork's draft (only offered when the session is forkable); "Copy"
 // copies the Markdown the selected part of the bubble was written in; "Select
@@ -66,11 +126,16 @@ export const SelectionQuoteToolbar: React.FC<{
   // Both write actions are optional and hidden rather than offered just to fail.
   // ``onQuote`` is omitted for a read-only (archived) transcript, whose composer
   // is disabled — inserting there would only leave an unsendable draft.
-  onQuote?: (text: string) => void;
+  // ``from`` is the message the words stand in, when they stand in one.
+  onQuote?: (words: SelectedWords, from: string | null) => void;
+  /** The emojis at hand above the actions, when the words stand in one message; `null` is the way to all of them. */
+  onReact?: (from: string, emoji: string | null, words: Passage | null) => void;
   // Omitted when the session can't be forked (no native id yet, or archived —
   // archive is terminal, so the fork endpoint refuses it).
   onAskInNew?: (text: string) => void;
-}> = ({ containerRef, onQuote, onAskInNew }) => {
+  /** With a partner it begins a new topic; an ordinary chat is forked into a new session. */
+  newTopic?: boolean;
+}> = ({ containerRef, onQuote, onReact, onAskInNew, newTopic = false }) => {
   const { t } = useTranslation();
   const [sel, setSel] = useState<SelectionState | null>(null);
   const [copied, setCopied] = useState(false);
@@ -125,10 +190,14 @@ export const SelectionQuoteToolbar: React.FC<{
       setSel(null);
       return;
     }
+    const where = messageOf(range);
+    const quoted = where.from ? selectedWords(range) : null;
     setSel({
       text,
+      quoted: quoted?.text ? { ...quoted, ...(where.passage ? { nth: where.passage.nth } : {}) } : { text: lines(text.replace(/ *\t */g, ' | ')) },
       copyText: markdown ?? text,
       whole: wholeMarkdownRange(range, container),
+      ...where,
       top: rect.top,
       bottom: rect.bottom,
       left: rect.left + rect.width / 2,
@@ -216,7 +285,7 @@ export const SelectionQuoteToolbar: React.FC<{
       setWidth(toolbarRef.current.offsetWidth);
       setHeight(toolbarRef.current.offsetHeight || TOOLBAR_H);
     }
-  }, [sel, onQuote, onAskInNew, isTouch]);
+  }, [sel, onQuote, onReact, onAskInNew, isTouch]);
 
   if (!sel) return null;
   // Quote and Ask in a new session carry text, so an image or a rule alone offers neither.
@@ -230,7 +299,7 @@ export const SelectionQuoteToolbar: React.FC<{
     setCopied(false);
   };
   const runQuote = () => {
-    onQuote?.(sel.text);
+    onQuote?.(sel.quoted, sel.from);
     dismiss();
   };
   const runAsk = () => {
@@ -395,6 +464,11 @@ export const SelectionQuoteToolbar: React.FC<{
     ));
   }
 
+  const from = onReact ? sel.from : null;
+  const reactWith = (emoji: string | null) => () => {
+    if (from) onReact?.(from, emoji, sel.passage);
+    dismiss();
+  };
   const itemClass = 'h-9 gap-1.5 rounded-none px-3 text-[13px] font-medium';
 
   return createPortal(
@@ -403,8 +477,27 @@ export const SelectionQuoteToolbar: React.FC<{
       role="toolbar"
       onTouchEnd={handleTouchEnd}
       style={{ position: 'fixed', top, left, maxWidth: 'calc(100vw - 16px)', transform: 'translateX(-50%)', zIndex: 60 }}
-      className="flex items-center overflow-x-auto rounded-lg border border-edge bg-popover shadow-elevation-2"
+      className="flex flex-col overflow-hidden rounded-lg border border-edge bg-popover shadow-elevation-2"
     >
+      {from && (
+        <Hand>
+          {(emoji) => (
+            <Button
+              key={emoji ?? 'more'}
+              variant="ghost"
+              aria-label={emoji ?? t('chat.react.more')}
+              className="grid size-10 place-items-center rounded-full p-0 text-xl leading-none text-muted"
+              onPointerDown={handlePointerDown}
+              onPointerUp={(e) => handlePointerUp(e, reactWith(emoji))}
+              onKeyDown={(e) => handleKeyDown(e, reactWith(emoji))}
+              onClick={(e) => handleClick(e, reactWith(emoji))}
+            >
+              {emoji ? <Drawing emoji={emoji} size={26} /> : <SmilePlus className="size-4" />}
+            </Button>
+          )}
+        </Hand>
+      )}
+      <div className="flex items-center overflow-x-auto">
       {/* Separators sit BEFORE each item after the first, so a hidden action
           never leaves a dangling divider at the edge of the bar. */}
       {quote && (
@@ -431,8 +524,8 @@ export const SelectionQuoteToolbar: React.FC<{
             onKeyDown={(e) => handleKeyDown(e, runAsk)}
             onClick={(e) => handleClick(e, runAsk)}
           >
-            <GitFork className="size-3.5 text-muted" />
-            {t('chat.selection.askInNew')}
+            {newTopic ? <MessageSquarePlus className="size-3.5 text-muted" /> : <GitFork className="size-3.5 text-muted" />}
+            {t(newTopic ? 'chat.selection.askInNewTopic' : 'chat.selection.askInNew')}
           </Button>
         </>
       )}
@@ -464,6 +557,7 @@ export const SelectionQuoteToolbar: React.FC<{
           </Button>
         </>
       )}
+      </div>
     </div>,
     document.body,
   );

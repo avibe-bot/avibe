@@ -63,6 +63,7 @@ MIN_TMPFS_FREE_BYTES = 2 * 1024**3
 DEFAULT_SPLIT_THRESHOLD_SECONDS = 90.0
 DEFAULT_SPLIT_TARGET_SECONDS = 50.0
 DEFAULT_SPLIT_SATURATED_RATIO = 0.42
+DEFAULT_SPLIT_MAX_THRESHOLD_SECONDS = 180.0
 _SHARED_SQLITE_TEMPLATE_ENV_VARS = (
     "AVIBE_CI_SQLITE_STATE_TEMPLATE",
     "AVIBE_CI_SQLITE_SCHEMA_TEMPLATE",
@@ -283,7 +284,12 @@ def _expand_and_order_tasks(planned: list[_PlannedFile], lanes: int) -> list[_Pl
     total_weight = sum(_item_weight(item, weights) for item in planned)
     per_lane_avg = total_weight / lanes if lanes > 0 else total_weight
     effective_threshold = (
-        max(threshold, per_lane_avg * DEFAULT_SPLIT_SATURATED_RATIO) if threshold > 0.0 else 0.0
+        min(
+            max(threshold, per_lane_avg * DEFAULT_SPLIT_SATURATED_RATIO),
+            max(threshold, DEFAULT_SPLIT_MAX_THRESHOLD_SECONDS),
+        )
+        if threshold > 0.0
+        else 0.0
     )
     effective_target = max(target, per_lane_avg * 0.5)
     tasks: list[_PlannedFile] = []

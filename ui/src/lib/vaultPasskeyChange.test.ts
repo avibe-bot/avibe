@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { VaultPasskeyStatus } from '@/context/ApiContext';
 import {
+  passkeyChangeFailureMessage,
   reconcilePasskeyChangeCommit,
   runPasskeyChangeStep1,
   runPasskeyChangeStep2,
@@ -760,5 +761,15 @@ describe('vaultPasskeyChangeWire parsers and root comparator', () => {
 
     expect(samePasskeyRootWrapMeta(OLD_WRAP_META, OLD_WRAP_META)).toBe(true);
     expect(samePasskeyRootWrapMeta(OLD_WRAP_META, NEW_WRAP_META)).toBe(false);
+  });
+
+  it.each([
+    'passkey_wrong_credential',
+    'passkey_uv_missing',
+    'passkey_prf_mismatch',
+  ] as const)('formats %s through the shared errors catalog', (code) => {
+    const t = ((key: string, opts?: { defaultValue?: string }) =>
+      key === `errors.${code}` ? `translated:${code}` : (opts?.defaultValue ?? key)) as unknown as Parameters<typeof passkeyChangeFailureMessage>[0];
+    expect(passkeyChangeFailureMessage(t, { reason: 'failed', code })).toBe(`translated:${code}`);
   });
 });

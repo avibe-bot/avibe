@@ -100,6 +100,8 @@ export const FileEditorPane: React.FC<{
   headerActions?: React.ReactNode;
   /** Report dirty state up (used by the Editor IDE to aggregate one close guard over its tabs). */
   onDirtyChange?: (dirty: boolean) => void;
+  /** Report whether the current file loaded (false on read error, so retrying a kept tab reloads it). */
+  onLoadState?: (loaded: boolean) => void;
   /**
    * Drop the filename + save header strip. The Editor IDE (ui/design: apps/editor/file) shows the
    * filename + dirty dot in the tab and saves via ⌘S, so the per-pane header would
@@ -128,7 +130,7 @@ export const FileEditorPane: React.FC<{
   saveHotkey?: boolean;
   /** False for background tabs or when covered by a dialog so only the visible editor claims focus. */
   active?: boolean;
-}> = ({ path, filename, mtime, readOnly = false, onPopOut, windowId, onOpenFile, headerActions, onDirtyChange, chromeless = false, forceDark = false, onCursor, onSaveAs, reveal, reloadNonce, saveHotkey = false, active = true }) => {
+}> = ({ path, filename, mtime, readOnly = false, onPopOut, windowId, onOpenFile, headerActions, onDirtyChange, onLoadState, chromeless = false, forceDark = false, onCursor, onSaveAs, reveal, reloadNonce, saveHotkey = false, active = true }) => {
   const { t } = useTranslation();
   const { resolvedTheme } = useTheme();
   const [text, setText] = useState<string | null>(null);
@@ -146,6 +148,10 @@ export const FileEditorPane: React.FC<{
   const [comparing, setComparing] = useState(false);
   const [diskText, setDiskText] = useState<string | null>(null);
   const [resolving, setResolving] = useState(false);
+  const onLoadStateRef = useRef(onLoadState);
+  useEffect(() => {
+    onLoadStateRef.current = onLoadState;
+  });
   // Markdown / SVG / HTML can be previewed (rendered) as well as edited, VS-Code-style. `mode` toggles
   // the body between the Monaco source and the rendered FilePreview, using the LIVE buffer so the
   // preview reflects unsaved edits.
@@ -173,7 +179,6 @@ export const FileEditorPane: React.FC<{
     prevPathRef.current = path;
     let cancelled = false;
     setError(null);
-    setSavedMtime(mtime);
     // A fresh read (open / rename adopt / forced reload) clears any prior conflict UI.
     setConflict(false);
     setComparing(false);
@@ -181,9 +186,11 @@ export const FileEditorPane: React.FC<{
     // Untitled buffer (no path yet): start empty with no fetch. Saving opens the save-as picker;
     // once written, the parent re-points this pane at the real path and this effect re-runs to read it.
     if (path === null) {
+      setSavedMtime(null);
       setText('');
       setOriginal('');
       setLoading(false);
+      onLoadStateRef.current?.(true);
       return;
     }
     // A tab's path only changes from one real file to another when the explorer renamed it (this tab
@@ -196,20 +203,29 @@ export const FileEditorPane: React.FC<{
       setLoading(false);
       return;
     }
+    setSavedMtime(mtime);
     setLoading(true);
     setText(null);
-    readText(path)
-      .then((body) => {
+    void (async () => {
+      try {
+        // Stat before reading when mtime is unknown (e.g. a tab kept while its folder was silent)
+        // so savedMtime is at most the bytes loaded and a concurrent disk edit always conflicts.
+        const nextMtime = mtime ?? (await fileMeta(path)).mtime;
+        const body = await readText(path);
         if (cancelled) return;
+        setSavedMtime(nextMtime);
         setText(body);
         setOriginal(body);
-      })
-      .catch((e: unknown) => {
-        if (!cancelled) setError(fileBrowserErrorMessage(e, t, t('apps.fileBrowser.errors.loadFailed')));
-      })
-      .finally(() => {
+        onLoadStateRef.current?.(true);
+      } catch (e: unknown) {
+        if (!cancelled) {
+          setError(fileBrowserErrorMessage(e, t, t('apps.fileBrowser.errors.loadFailed')));
+          onLoadStateRef.current?.(false);
+        }
+      } finally {
         if (!cancelled) setLoading(false);
-      });
+      }
+    })();
     return () => {
       cancelled = true;
     };
@@ -246,6 +262,12 @@ export const FileEditorPane: React.FC<{
     // ⌘S reaches here even when the buffer is clean (the visible Save button is disabled but the
     // Monaco command isn't); skip the no-op PUT so it doesn't bump mtime / wake file watchers.
     if (!dirty) return;
+    // Never send an unguarded PUT (expected_mtime undefined) for an existing file without a known
+    // mtime baseline — surface the conflict bar so the user can Compare, Reload, or Overwrite.
+    if (savedMtime == null) {
+      setConflict(true);
+      return;
+    }
     setSaving(true);
     setError(null);
     try {

@@ -24,7 +24,7 @@ from scripts.ci_targeted_paths import matched_proofs
 LINUX = frozenset(('ruff', 'unit-test-shards', 'ui-checks', 'ui-tests', 'show-router-integration',
                    'npm-wrapper', 'migration-release-guard', 'build-linux-artifacts',
                    'rehearsal-contract'))
-FAST_GATE_PR_ONLY_JOBS = frozenset(('ui-browser-targeted',))
+FAST_GATE_PR_ONLY_JOBS = frozenset(('ui-browser-targeted', 'desktop-clippy'))
 PROOFS = {
     'identity': {'ui-browser-checks', 'windows-control-ipc'},
     'vault': {'ui-browser-checks', 'windows-control-ipc'},
@@ -43,6 +43,7 @@ SENSITIVE_REQUEST_MARKER = re.compile(r'\.github/sensitive-requests/(?!\.)[^/\\\
 # Exact UI source paths read directly by Python unit tests. Any edit to these,
 # ui/src/i18n/, or *.fixture.json keeps unit-test-shards in scope on PRs.
 UI_PYTHON_CONTRACT_FILES = frozenset({
+    'ui/src/lib/reactionEmojis.ts',
     'ui/src/components/onboarding/collaborationTimeline.ts',
     'ui/src/components/settings/PlatformConfigEmbed.tsx',
     'ui/src/components/settings/SettingsPlatformsPage.tsx',
@@ -677,6 +678,17 @@ def verify(gate: str, needs: dict) -> None:
         actual_browser = needs['ui-browser-targeted']['result']
         if actual_browser != expected_browser:
             raise ValueError(f"ui-browser-targeted: {actual_browser} (expected {expected_browser})")
+        clippy_mode = outputs.get('desktop_clippy')
+        if clippy_mode not in ('run', 'skip'):
+            raise ValueError(f"Missing or invalid desktop_clippy disposition: {clippy_mode!r}")
+        if outputs.get('mode', 'PR') != 'PR' and clippy_mode != 'skip':
+            raise ValueError(f"desktop_clippy must be skip outside PR mode, got {clippy_mode!r}")
+        if outputs.get('docs_only') == 'true' and clippy_mode != 'skip':
+            raise ValueError(f"desktop_clippy must be skip on docs-only PRs, got {clippy_mode!r}")
+        expected_clippy = {'run': 'success', 'skip': 'skipped'}[clippy_mode]
+        actual_clippy = needs['desktop-clippy']['result']
+        if actual_clippy != expected_clippy:
+            raise ValueError(f"desktop-clippy: {actual_clippy} (expected {expected_clippy})")
     if gate == 'fast-gate' and routed.get('unit-test-shards') == 'run':
         problems = validate_unit_matrix(outputs, mode='PR', portfolio=outputs['portfolio'] == 'true')
         if problems:

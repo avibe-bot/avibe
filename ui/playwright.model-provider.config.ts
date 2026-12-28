@@ -14,5 +14,7 @@ export default defineConfig({
   projects: [
     { name: 'desktop', use: { ...devices['Desktop Chrome'] } },
     { name: 'mobile', use: { ...devices['iPhone 13'], browserName: 'chromium' } },
+    { name: 'webkit', testMatch: /drag-handles\.spec\.ts/, use: { ...devices['Desktop Safari'] } },
+    { name: 'mobile-webkit', testMatch: /drag-handles\.spec\.ts/, use: { ...devices['iPhone 13'] } },
   ],
 });

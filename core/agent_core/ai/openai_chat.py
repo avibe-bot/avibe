@@ -200,6 +200,8 @@ class OpenAIChatAdapter(ProviderAdapter):
             media_loader=self._media_loader,
             cancel=cancel,
             endpoint=request.endpoint,
+            image_trial=request.image_trial,
+            speaks_by_send=request.speaks_by_send,
         )
         if isinstance(prepared, ProviderError):
             terminal = assembler.terminal(prepared)
@@ -650,11 +652,13 @@ class OpenAIChatAdapter(ProviderAdapter):
                 cancel=cancel,
                 assembler=assembler,
                 endpoint=request.endpoint,
+                image_trial=request.image_trial,
                 resolver=self._served_hop_resolver,
                 gateway=self._gateway,
                 translate=translate,
                 successful_wires=request.successful_wires,
                 stream_requests=request.stream_requests,
+                on_upload=request.on_upload,
             )
             del wire, prepared, transformed_messages, loaded_images
             try:
@@ -728,6 +732,45 @@ def build_chat_payload(
     if effort is not None:
         payload["reasoning_effort"] = effort
     return payload
+
+
+def tool_reasoning_history(payload: Mapping[str, Any], *, other_account: bool) -> list[Any] | None:
+    """Finalize Chat history for an admitted vendor requiring a reasoning field on tool calls.
+
+    Match the engine's Claude-to-Chat compatibility value, never another model's thinking.
+    Copy only changed rows: the original body may be retried on a different Source.
+    """
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return None
+    # Both opted-in vendors think by default. Off/disabled can survive only in the route, not the body.
+    effort = payload.get("reasoning_effort", getattr(payload, "routing_effort", None))
+    thinking = payload.get("thinking")
+    active = not (
+        (isinstance(effort, str) and effort.strip().lower() in {"none", "off", "disabled", "0", "false"})
+        or (isinstance(thinking, Mapping) and thinking.get("type") == "disabled")
+    )
+    history = None
+    for index, row in enumerate(messages):
+        if not isinstance(row, dict) or row.get("role") != "assistant":
+            continue
+        item = row
+        # A field that stood in the row is replaced, never taken away: a new gap could be refused.
+        replaced = other_account and bool(row.get("reasoning_content"))
+        if other_account:
+            item = dict(row)
+            for key in ("reasoning_content", "reasoning", "reasoning_text", "reasoning_details"):
+                item.pop(key, None)
+        calls = item.get("tool_calls")
+        text = item.get("reasoning_content")
+        needed = replaced or (active and isinstance(calls, list) and bool(calls))
+        if needed and not (isinstance(text, str) and text.strip()):
+            item = {**item, "reasoning_content": " "}
+        if item is not row:
+            if history is None:
+                history = list(messages)
+            history[index] = item
+    return history
 
 
 def wire_request(

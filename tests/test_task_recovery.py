@@ -3,7 +3,7 @@ import asyncio
 import json
 import sqlite3
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -1001,6 +1001,67 @@ async def test_skip_during_claim_count_preserves_extended_coverage(service, monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('cut', ['queued', 'claimed', 'marked'])
+async def test_restart_before_task_delivery_runs_original_due_once(service, monkeypatch, cut):
+    """Clock coverage must not hide the original Run at any cut before its first Delivery."""
+    task = _add(service, cron='0 * * * *')
+    await service.prepare_cron_clocks()
+    await _live(service, task, FIRST)
+    pending, = service.request_store.list_pending()
+    if cut != 'queued':
+        claimed = service.request_store.claim(pending.id)
+        assert claimed
+        if cut == 'marked':
+            _, marked = await service._mark_execution_started_for_claimed_request(claimed)
+            assert marked
+    owner = _restart(service)
+    owner.recover_processing_requests()
+    await owner.prepare_cron_clocks()
+    await owner._recovery.poll(LATE)
+    row, = owner.request_store.sqlite_backend.list_runs()
+    assert row['id'] == pending.id and row['status'] == 'queued'
+    assert owner.request_store.sqlite_backend.owed_failure_notice(pending.id) is None
+    assert await _dispatch(owner, monkeypatch) == [('task', False)]
+    await owner._recovery.poll(LATE)
+    row, = owner.request_store.sqlite_backend.list_runs()
+    assert row['id'] == pending.id and row['status'] == 'succeeded'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cut', ['command', 'canceled', 'legacy', 'direct'])
+async def test_restart_never_requeues_an_interrupted_command_or_uncertain_agent(service, cut):
+    """A missing Delivery is normal during command execution and on legacy direct dispatch."""
+    task = _add(service, cron='0 * * * *', policy='agent' if cut == 'command' else None)
+    await service.prepare_cron_clocks()
+    await _live(service, task, FIRST)
+    store = service.request_store
+    pending, = store.list_pending()
+    claimed = store.claim(pending.id)
+    if cut == 'legacy':
+        assert store.mark_execution_started(claimed.id)  # a previous writer has no admission proof
+    else:
+        _, marked = await service._mark_execution_started_for_claimed_request(claimed)
+        assert marked
+        if cut == 'canceled':
+            assert store.cancel_run(claimed.id)
+        else:
+            assert store.record_task_execution_snapshot(claimed, task)
+    for _ in range(2):
+        owner = _restart(service)
+        owner.recover_processing_requests()
+        await owner.prepare_cron_clocks()
+        await owner._recovery.poll(LATE)
+        row, = store.sqlite_backend.list_runs()
+        assert row['id'] == pending.id and not owner.request_store.list_pending()
+        assert row['status'] == ('canceled' if cut == 'canceled' else 'failed')
+        notice = store.sqlite_backend.owed_failure_notice(pending.id)
+        if cut == 'canceled':
+            assert notice is None
+        else:
+            assert notice['state'] == 'pending' and row['metadata']['interrupt_reason'] == 'restarted'
+
+
+@pytest.mark.asyncio
 async def test_restart_mid_resolution_requeues_bare_claim(service, monkeypatch):
     task = _add(service)
     await _live(service, task, FIRST + timedelta(minutes=600))
@@ -1062,3 +1123,100 @@ async def test_missing_target_never_redirects_recovery(service, monkeypatch):
     assert settled['status'] == 'failed' and settled['error']
     assert attempts == ['gone'] and service.store.get_task(task.id).session_id == 'gone'
     assert settled['metadata']['failure_code'] == 'unresolvable_target'
+
+
+@pytest.mark.parametrize('cut', ['reserved', 'vibey', 'codex'])
+def test_restart_keeps_one_scheduled_delivery_before_later_catch_up(service, tmp_path, monkeypatch, cut):
+    """Only the Delivery can resume D. A later poll must not race it, replace D, or lose D+1..3."""
+    from core import internal_server
+    from core.message_dispatcher import ConsolidatedMessageDispatcher
+    from core.session_turns import SessionTurnManager
+    from storage import message_deliveries
+    from tests.backend_failure_retry_helpers import previous_process
+    from tests.scenario_harness.message_delivery import MessageDeliveryController
+    from tests.test_internal_server import _bind_test_native_start
+    from tests.test_session_delivery_fsm import _context
+    from tests.test_ui_session_stream import _make_session
+
+    backend = 'codex' if cut == 'codex' else 'vibey'
+    _, sid = _make_session(tmp_path, agent_backend=backend)
+    engine = service.request_store.sqlite_backend.engine
+    controller = MessageDeliveryController(platform='avibe')
+    controller.scheduled_task_service = service
+    service.controller = controller
+    controller.emit_agent_message = ConsolidatedMessageDispatcher(controller).emit_agent_message
+    controller._session_id_from_context = lambda ctx: ctx.platform_specific['agent_session_id']
+    manager = controller.session_turns = SessionTurnManager(controller)
+    manager._engine = engine
+    internal_server.create_app(controller)
+
+    def context(session_id):
+        ctx = _context(session_id)
+        ctx.platform_specific['agent_session_target']['agent_backend'] = backend
+        return ctx
+
+    manager.bind_context(context)
+    started = []
+
+    async def accept(_sid, ctx, _text, **kwargs):
+        started.append(ctx)
+        _bind_test_native_start(engine, ctx)
+
+    manager._run = accept
+    task = _add(service, cron='0,1,2,3 * * * *', session=sid)
+    asyncio.run(service.prepare_cron_clocks())
+    asyncio.run(_live(service, task, FIRST))
+    requests = service.request_store
+    pending, = requests.list_pending()
+    claimed = requests.claim(pending.id)
+    _, marked = asyncio.run(service._mark_execution_started_for_claimed_request(claimed))
+    assert marked and requests.record_task_execution_snapshot(claimed, task, delivery_gate=True)
+    ctx = context(sid)
+    ctx.platform_specific.update(task_execution_id=pending.id, task_trigger_kind='scheduled', task_definition_id=task.id)
+
+    class PowerCut(BaseException):
+        pass
+
+    async def cut_after_commit(*args, **kwargs):
+        raise PowerCut
+
+    with monkeypatch.context() as local:
+        if cut == 'reserved':
+            local.setattr(manager, 'deliver', cut_after_commit)
+        with pytest.raises(PowerCut) if cut == 'reserved' else nullcontext():
+            asyncio.run(controller.session_turn_gate.submit_scheduled(sid, ctx, 'task'))
+    delivery_id = requests.get_run(pending.id)['delivery_id']
+    assert delivery_id
+    with engine.connect() as conn:
+        original = message_deliveries.get_delivery(conn, delivery_id)
+    if cut == 'reserved':
+        assert original['state'] == 'reserved' and not started
+    elif cut == 'vibey':
+        previous_process('tool')(engine, sid, original['turn_id'])
+    manager._active_identity = lambda *_: None
+    owner = _restart(service)
+    controller.scheduled_task_service = owner
+    asyncio.run(manager.recover_durable_delivery_state(sid, service_restart=True))
+    owner.recover_processing_requests()
+    asyncio.run(owner.prepare_cron_clocks())
+    asyncio.run(owner._recovery.poll(LATE))
+    assert len(started) == (2 if cut == 'vibey' else 1)
+    if cut == 'vibey':
+        assert started[-1].platform_specific['vibey_resume'] is True
+        assert started[-1].platform_specific['turn_token'] == original['turn_id']
+    if cut != 'codex':
+        assert not owner.request_store.list_pending()
+        assert requests.get_run(pending.id)['status'] == 'running'
+        assert requests.sqlite_backend.owed_failure_notice(pending.id) is None
+        asyncio.run(controller.emit_agent_message(started[-1], 'result', 'done'))
+        asyncio.run(owner._recovery.poll(LATE + timedelta(seconds=31)))
+    first = requests.get_run(pending.id)
+    assert first['status'] == ('failed' if cut == 'codex' else 'succeeded')
+    assert first['delivery_id'] == delivery_id
+    assert asyncio.run(_dispatch(owner, monkeypatch)) == [('task', False)]
+    asyncio.run(owner._recovery.poll(LATE + timedelta(seconds=62)))
+    later, = [row for row in requests.sqlite_backend.list_runs() if row['id'] != pending.id and row['run_type'] == 'scheduled']
+    facts = later['metadata']['cron_fire']
+    assert later['status'] == 'succeeded' and facts['missed_count'] == 3
+    assert datetime.fromisoformat(facts['first_due']) == FIRST + timedelta(minutes=1)
+    assert datetime.fromisoformat(facts['latest_due']) == FIRST + timedelta(minutes=3)

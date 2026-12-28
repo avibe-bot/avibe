@@ -91,7 +91,7 @@ def add_main(argv: list[str]) -> int:
     if argv and argv[0] in {"-h", "--help"}:
         print(USAGE, end="")
         return 0
-    denied = _admit("owner")
+    denied = _admit("member")
     if denied is not None:
         return denied
     try:
@@ -105,7 +105,7 @@ def discover_main(argv: list[str]) -> int:
     if argv and argv[0] in {"-h", "--help"}:
         print("usage: vibe mcp-discover\n", end="")
         return 0
-    denied = _admit("owner")
+    denied = _admit("member")
     if denied is not None:
         return denied
     if argv:
@@ -326,9 +326,6 @@ def _server(name: str, args: list[str]) -> int:
     except McpHubError:
         raise McpHubError("not_found", f"Unknown MCP server {name!r}.", hint="vibe mcp --list") from None
     if args and args[0] in {"--approve", "--configure"}:
-        denied = _admit("owner")
-        if denied is not None:
-            return denied
         option = args[0]
         payload = {"name": name}
         if option == "--approve" and len(args) != 1:
@@ -344,9 +341,6 @@ def _server(name: str, args: list[str]) -> int:
                 raise McpHubError("usage", "Secrets must be a JSON object.", usage=True)
         return _owner(option[2:], payload)
     if args and args[0] in {"--login", "--logout", "--login-complete"}:
-        denied = _admit("owner")
-        if denied is not None:
-            return denied
         option = args[0]
         if option == "--login":
             if len(args) != 1:
@@ -368,16 +362,10 @@ def _server(name: str, args: list[str]) -> int:
         return _oauth_owner("oauth_logout", {"name": name})
 
     if args and args[0] == "--refresh":
-        denied = _admit("owner")
-        if denied is not None:
-            return denied
         if len(args) != 1:
             raise McpHubError("usage", "usage: vibe mcp <server> --refresh", usage=True)
         return _owner("refresh", {"name": name, "waitStdio": True})
     if args and args[0] == "--remove":
-        denied = _admit("owner")
-        if denied is not None:
-            return denied
         if len(args) != 1:
             raise McpHubError("usage", "usage: vibe mcp <server> --remove", usage=True)
         return _owner("remove", {"name": name})

@@ -16,7 +16,7 @@ import { invalidateEffortMenus } from '../../lib/modelLabelMemory';
 import { capabilitiesFor, USE_WITHOUT_MANAGE_CAPABILITIES } from '../../lib/testing/instanceRoleCapabilities';
 import { modelsApi } from '../settings/models/modelsApi';
 import type { AgentSupply } from '../settings/models/types';
-import { AgentsPage } from './AgentsPage';
+import { AgentsPage, PartnerAgentDetail } from './AgentsPage';
 
 // The Add model dialog loads on demand (lib/useAddModelDialog); have its code here before a case opens it.
 // cmdk scrolls its highlighted row into view; jsdom implements no scrolling.
@@ -220,6 +220,7 @@ function renderPage(
     capabilities,
     entry = '/agents',
     bots,
+    element = <AgentsPage />,
   }: {
     remote?: boolean;
     instanceKind?: 'organization' | 'personal' | null;
@@ -229,6 +230,7 @@ function renderPage(
     entry?: string;
     /** The Owner's live Bot list; absent, the page has no Bots (as for anyone but the Owner). */
     bots?: BotsState;
+    element?: React.ReactNode;
   } = {},
 ) {
   apiRef.current = api;
@@ -238,7 +240,7 @@ function renderPage(
       value={{ remote, instanceKind, instanceRole, capabilities: effectiveCapabilities }}
     >
       <MemoryRouter initialEntries={[entry]}>
-        <AgentsPage />
+        {element}
       </MemoryRouter>
     </InstanceAuthorizationContext.Provider>
   );
@@ -316,43 +318,6 @@ describe('AgentsPage contextual selection', () => {
     expect(within(row('codex')).queryByText('settings.models.gateway.agentIssues.modelMissing')).toBeNull();
   });
 
-  // A Bot is not an Agent row, but its next turn fails just the same: its card says so.
-  it('marks a Bot whose Agent the gateway reports without a model', async () => {
-    vi.spyOn(modelsApi, 'listAgents').mockResolvedValue([
-      {
-        backend: 'vibey', cli_present: false, mode: 'hub', menu_kind: 'fixed',
-        named_agents: [
-          { name: 'cso', effective_model_id: null, supply_status: null },
-          { name: 'vibey', effective_model_id: 'gpt-6', supply_status: 'ok' },
-        ],
-      },
-    ] as AgentSupply[]);
-    const cso: Bot = { handle: 'cso', display_name: 'Security lead', avatar: null, role: 'audits', agent_name: 'cso', session_id: 'ses_cso', builtin: false };
-    const api = makeApi(vi.fn().mockResolvedValue(listResult([
-      { ...brief('vibey', 'Default Agent'), backend: 'vibey' },
-      { ...brief('cso', 'audits'), backend: 'vibey', bot: { handle: 'cso', display_name: 'Security lead', builtin: false } },
-    ])));
-    renderPage(api, {
-      bots: {
-        enabled: true, bots: [cso], loaded: true, listed: true, mainBot: null, statusBySession: {},
-        botForSession: () => undefined, botForAgent: (name) => (name === 'cso' ? cso : undefined), botForHandle: () => cso,
-        displayName: (bot) => bot.display_name, afterWrite: vi.fn(), moveBot: vi.fn(), openProfile: vi.fn(), canManage: true,
-        profileRequest: null, closeProfile: vi.fn(),
-      },
-    });
-    const card = (name: string) => screen.getAllByText(name).find((node) => node.closest('button') && !node.closest('aside'))!.closest('button')!;
-
-    await waitFor(() => expect(
-      within(card('Security lead')).getByText('settings.models.gateway.agentIssues.modelMissing'),
-    ).toBeTruthy());
-    expect(within(card('Security lead')).getByText('Security lead').getAttribute('title')).toBe('Security lead');
-    expect(within(card('Security lead')).getByText('audits').getAttribute('title')).toBe('audits');
-    expect(
-      within(card('Security lead')).getByText('settings.models.gateway.agentIssues.modelMissing').getAttribute('title'),
-    ).toBe('settings.models.gateway.agentIssues.modelMissing');
-    expect(within(card('vibey')).queryByText('settings.models.gateway.agentIssues.modelMissing')).toBeNull();
-  });
-
   it('lists, selects and edits a Vibey Agent without a native import option or CLI detail', async () => {
     const agent = { ...brief('local-helper', 'before'), backend: 'vibey' };
     const changed = { ...agent, description: 'updated in place' };
@@ -419,6 +384,32 @@ describe('AgentsPage contextual selection', () => {
     view.unmount();
   });
 
+  it('stays among the templates when another one is chosen after ?agent= opened the page', async () => {
+    const agentA = brief('agent-a', 'A');
+    const agentB = brief('agent-b', 'B');
+    apiRef.current = makeApi(
+      vi.fn().mockResolvedValue(listResult([agentA, agentB])),
+      vi.fn().mockImplementation((name: string) => Promise.resolve(fullAgent(name === 'agent-b' ? agentB : agentA, `${name} loaded`))),
+    );
+    const LocationProbe = () => <output data-testid="search">{useLocation().search}</output>;
+    render(
+      <InstanceAuthorizationContext.Provider
+        value={{ remote: false, instanceKind: null, instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+      >
+        <MemoryRouter initialEntries={['/agents?agent=agent-b']}>
+          <AgentsPage />
+          <LocationProbe />
+        </MemoryRouter>
+      </InstanceAuthorizationContext.Provider>,
+    );
+    await waitFor(() => expect(shown('B')).toBeTruthy());
+
+    fireEvent.click(screen.getAllByText('agent-a').find((node) => node.closest('button'))!.closest('button')!);
+    await waitFor(() => expect(shown('A')).toBeTruthy());
+    // A bare `/agents` would be 智能 (`AgentsRoute`), and the chosen template gone with this page.
+    expect(screen.getByTestId('search').textContent).toBe('?tab=definitions');
+  });
+
   it('leaves the default selection alone when ?agent= names an Agent the list does not have', async () => {
     const agentA = brief('agent-a', 'A');
     const getVibeAgent = vi.fn().mockResolvedValue(fullAgent(agentA, 'A loaded'));
@@ -476,8 +467,8 @@ describe('AgentsPage reconnect reconciliation', () => {
     act(() => handlers?.onConnected?.());
     await waitFor(() => expect(screen.getByText('fresh-agent')).toBeTruthy());
 
-    expect(listVibeAgents).toHaveBeenNthCalledWith(1, { includeDisabled: true, cache: false });
-    expect(listVibeAgents).toHaveBeenNthCalledWith(2, { includeDisabled: true, cache: false });
+    expect(listVibeAgents).toHaveBeenNthCalledWith(1, { includeDisabled: true, cache: false, quiet: true });
+    expect(listVibeAgents).toHaveBeenNthCalledWith(2, { includeDisabled: true, cache: false, quiet: true });
     expect(api.getRunningAgents).toHaveBeenCalledTimes(2);
 
     act(() => {
@@ -592,7 +583,7 @@ describe('AgentsPage reconnect reconciliation', () => {
 
     expect(screen.getByText('fresh-agent')).toBeTruthy();
     expect(screen.queryByText('stale-agent')).toBeNull();
-    expect(listVibeAgents).toHaveBeenNthCalledWith(3, { includeDisabled: true, cache: false });
+    expect(listVibeAgents).toHaveBeenNthCalledWith(3, { includeDisabled: true, cache: false, quiet: true });
     expect(api.getRunningAgents).toHaveBeenCalledTimes(2);
   });
 
@@ -3579,21 +3570,35 @@ describe('AgentsPage Bots and Agents', () => {
       .map((node) => (node.closest('aside') ? null : node.closest('button')))
       .find(Boolean) ?? null;
   const agentRow = listItem;
-  const botCard = listItem;
   const panel = () => document.querySelector('aside') as HTMLElement;
 
-  it('shows a Bot once, as a Bot, and its Agent among the Agents only once it is no longer a Bot', async () => {
+  it('leads back to 智能, or to the card of the partner 运行中 was opened from, and has the global prompts on the templates alone', async () => {
+    const back = () => document.querySelector<HTMLAnchorElement>('[data-page-back]')!;
+    const opened = async (entry: string) => {
+      cleanup();
+      renderPage(agentsApi([vibey, csoAgent, reviewer]), { canManageAgents: true, bots: botsState([mainBot, cso]), entry });
+      await waitFor(() => expect(back()).toBeTruthy());
+      return [back().textContent, back().getAttribute('href'), Boolean(screen.queryByRole('button', { name: 'globalPrompts.button' }))];
+    };
+    expect(await opened('/agents?tab=definitions')).toEqual(['intelligence.title', '/agents', true]);
+    expect(await opened('/agents?tab=running')).toEqual(['intelligence.title', '/agents', false]);
+    expect(await opened('/agents?tab=running&from=cso')).toEqual(['Security lead', '/contacts/cso', false]);
+    // A partner that is gone has no card to lead to.
+    expect(await opened('/agents?tab=running&from=gone')).toEqual(['intelligence.title', '/agents', false]);
+  });
+
+  it('draws no partner although the roster has some, and lists a Bot\'s Agent only once it is no longer a Bot', async () => {
     const api = agentsApi([vibey, mainAgent, csoAgent, reviewer]);
     const view = renderPage(api, { canManageAgents: true, bots: botsState([mainBot, cso]) });
 
     await waitFor(() => expect(agentRow('reviewer')).toBeTruthy());
-    expect(botCard('bots.mainDefaultName')!).toBeTruthy();
-    expect(botCard('Security lead')!).toBeTruthy();
     expect(agentRow('vibey')).toBeTruthy();
-    // Neither Bot's Agent is an Agent here, the main Bot's included.
+    // Neither Bot's card nor its Agent is drawn on the templates page.
+    expect(screen.queryByText('bots.sectionLabel')).toBeNull();
+    expect(screen.queryByText('Security lead')).toBeNull();
     expect(agentRow('main')).toBeNull();
     expect(agentRow('cso')).toBeNull();
-    expect(screen.getByText('agents.subtitleWithBots:{"bots":2,"agents":2}')).toBeTruthy();
+    expect(screen.getByText('agents.subtitle:{"count":2}')).toBeTruthy();
 
     // The live list has dropped the Bot before the Agent rows are read again.
     view.rerender(
@@ -3608,7 +3613,7 @@ describe('AgentsPage Bots and Agents', () => {
       </BotsContext.Provider>,
     );
     await waitFor(() => expect(agentRow('cso')).toBeTruthy());
-    expect(botCard('Security lead')).toBeNull();
+    expect(screen.queryByText('Security lead')).toBeNull();
   });
 
   it('has no Bots section for a reader without Bots, and never lists a Bot\'s Agent', async () => {
@@ -3624,10 +3629,12 @@ describe('AgentsPage Bots and Agents', () => {
   it('opens a Bot as itself: its conversation and removal, and none of the Agent controls', async () => {
     const api = agentsApi([vibey, mainAgent, csoAgent]);
     const bots = botsState([mainBot, cso]);
-    renderPage(api, { canManageAgents: true, bots });
-    await waitFor(() => expect(botCard('Security lead')!).toBeTruthy());
+    renderPage(api, {
+      canManageAgents: true,
+      bots,
+      element: <PartnerAgentDetail agentName="cso" onClose={vi.fn()} />,
+    });
 
-    fireEvent.click(botCard('Security lead')!);
     await waitFor(() => expect(within(panel()).getByText('bots.agents.openConversation')).toBeTruthy());
     expect(within(panel()).getByText('audits dependencies')).toBeTruthy();
     expect(within(panel()).getByText('bots.handle:{"handle":"cso"}')).toBeTruthy();
@@ -3653,10 +3660,12 @@ describe('AgentsPage Bots and Agents', () => {
   });
 
   it('gives the main Bot no footer: it is never removed, and its handle is never typed', async () => {
-    renderPage(agentsApi([vibey, mainAgent]), { canManageAgents: true, bots: botsState([mainBot]) });
-    await waitFor(() => expect(botCard('bots.mainDefaultName')!).toBeTruthy());
+    renderPage(agentsApi([vibey, mainAgent]), {
+      canManageAgents: true,
+      bots: botsState([mainBot]),
+      element: <PartnerAgentDetail agentName="main" onClose={vi.fn()} />,
+    });
 
-    fireEvent.click(botCard('bots.mainDefaultName')!);
     await waitFor(() => expect(within(panel()).getByText('bots.agents.openConversation')).toBeTruthy());
     // The built-in description is English; the main Bot reads in the reader's language.
     expect(within(panel()).getByText('bots.mainRole')).toBeTruthy();
@@ -3685,9 +3694,9 @@ describe('AgentsPage Bots and Agents', () => {
     expect(bots.openProfile).toHaveBeenCalledWith({ kind: 'create', tab: 'agent', agentName: 'helper' });
   });
 
-  // docs/plans/bots.md D12; ui/design: agents/bots-redesign/at-limit. The page is where adding
-  // is explained: both ways to add stay in place, disabled, with the reason and the count.
-  it('keeps Add and Set as Bot in place once every place is taken, disabled and saying why', async () => {
+  // docs/plans/bots.md D12; ui/design: agents/bots-redesign/phone-agent-at-limit. Once every place is
+  // taken, Set as Bot stays in place on the template panel, disabled, with the reason and the count.
+  it('keeps Set as Bot in place once every place is taken, disabled and saying why', async () => {
     const bots = botsState([mainBot, cso], { limit: { count: 8, max: 8 }, atLimit: true });
     renderPage(agentsApi([vibey, mainAgent, csoAgent, helper]), { canManageAgents: true, bots });
     await waitFor(() => expect(agentRow('helper')).toBeTruthy());
@@ -3695,9 +3704,6 @@ describe('AgentsPage Bots and Agents', () => {
     // The main Bot is in the list but not in the count, so the reason names it, beside the count.
     const reason = 'bots.limit.reached:{"max":8,"main":"bots.mainDefaultName"}';
     const places = 'bots.limit.places:{"taken":8,"max":8}';
-    const add = screen.getByText('bots.addLabel').closest('button')!;
-    expect(add.disabled).toBe(true);
-    expect(within(add).getByText(places).parentElement).toBe(within(add).getByText(reason));
 
     fireEvent.click(agentRow('helper')!);
     await waitFor(() => expect(within(panel()).getByDisplayValue('helper')).toBeTruthy());
@@ -3710,26 +3716,37 @@ describe('AgentsPage Bots and Agents', () => {
     expect(bots.openProfile).not.toHaveBeenCalled();
   });
 
-  it('adds from the page while a place is free', async () => {
-    const bots = botsState([mainBot, cso], { limit: { count: 7, max: 8 }, atLimit: false });
-    renderPage(agentsApi([vibey, mainAgent, csoAgent, helper]), { canManageAgents: true, bots });
+  it('hides counts and empty state on initial failure, keeps rows on transient refresh error, and clears them on 403 refusal', async () => {
+    const api = agentsApi([vibey, helper]);
+    api.listVibeAgents
+      .mockRejectedValueOnce(Object.assign(new Error('raw backend stack'), { status: 500 }))
+      .mockResolvedValueOnce({ ok: true, agents: [vibey, helper], default_agent_name: 'vibey' })
+      .mockRejectedValueOnce(Object.assign(new Error('transient timeout'), { status: 503 }))
+      .mockRejectedValueOnce(Object.assign(new Error('forbidden'), { status: 403 }));
+    api.getRunningAgents
+      .mockRejectedValueOnce(Object.assign(new Error('unreachable'), { status: 500 }))
+      .mockResolvedValueOnce({ ok: true, counts: { total: 3 } })
+      .mockRejectedValueOnce(Object.assign(new Error('forbidden'), { status: 403 }));
+
+    renderPage(api, { canManageAgents: true, bots: botsState([]) });
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('waits.loadErrorInitial');
+    expect(alert.textContent).not.toContain('raw backend stack');
+    expect(screen.queryByText('agents.empty')).toBeNull();
+    expect(screen.queryByText(/agents\.subtitle/)).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.retry' }));
     await waitFor(() => expect(agentRow('helper')).toBeTruthy());
+    expect(screen.getByText('agents.subtitle:{"count":2}')).toBeTruthy();
 
-    const add = screen.getByText('bots.addLabel').closest('button')!;
-    expect(add.disabled).toBe(false);
-    expect(screen.queryByText(/^bots\.limit\./)).toBeNull();
-    fireEvent.click(add);
-    expect(bots.openProfile).toHaveBeenCalledWith({ kind: 'create' });
-  });
+    fireEvent.click(screen.getByRole('button', { name: 'common.refresh' }));
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('waits.loadError'));
+    expect(agentRow('helper')).toBeTruthy();
 
-  it('hides Bots management and Set as Bot for non-owners even when they can manage Agents', async () => {
-    const bots = botsState([mainBot, cso], { enabled: true, canManage: false, limit: null, atLimit: false });
-    renderPage(agentsApi([vibey, mainAgent, csoAgent, helper]), { canManageAgents: true, bots });
-    await waitFor(() => expect(agentRow('helper')).toBeTruthy());
-
-    expect(screen.queryByText('bots.addLabel')).toBeNull();
-    fireEvent.click(agentRow('helper')!);
-    await waitFor(() => expect(within(panel()).getByDisplayValue('helper')).toBeTruthy());
-    expect(within(panel()).queryByText('bots.agents.setAsBot')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'common.refresh' }));
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('waits.loadErrorInitial'));
+    expect(agentRow('helper')).toBeNull();
+    expect(screen.queryByText(/agents\.subtitle/)).toBeNull();
   });
 });

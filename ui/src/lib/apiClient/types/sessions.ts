@@ -1,4 +1,7 @@
+import type { MentionReference } from '../../mentions';
+import type { QuotedPassage } from '../../passages';
 import type { InboxCategory } from '../../notificationPreferences';
+import type { RowSummary } from '../../conversationRowSummary';
 import type { TopicSentence } from '../../topicList/types';
 import type { WorkbenchEventConnectionState } from '../../workbenchEventConnection';
 import type { VibeAgentBrief } from './botsAgents';
@@ -72,9 +75,10 @@ export type WorkbenchSession = {
    *  ``sessionReadOnlyReason``). Optional because payloads cached by an older client
    *  predate the field; the server always sends it. */
   visibility?: 'foreground' | 'background' | 'system' | 'topic';
-  /** The handle of the partner who answers here (``visibility: 'topic'``): the chat runs
-   *  nothing itself, so nothing about running can be chosen or stopped in it. */
+  /** The handle of the partner who answers here (``visibility: 'topic'``). */
   partner?: string | null;
+  /** In a topic: the partner's own Session, whose Turn, queue and model this room shows. */
+  person_id?: string | null;
   pinned: boolean;
   /** Live agent-runtime status driving the sidebar dot: idle (gray) /
    *  running (green) / failed (red). Distinct from the lifecycle ``status``. */
@@ -91,6 +95,8 @@ export type WorkbenchSession = {
   metadata: Record<string, unknown>;
   /** Optional server-provided restore hint on an archived session. */
   restorable?: boolean;
+  /** True when this archived topic's owning Project is archived. */
+  project_archived?: boolean;
 };
 
 export type ArchivePreview = {
@@ -200,8 +206,9 @@ export type WorkbenchEventHandlers = {
   onConnected?: () => void;
   onProjectsChanged?: () => void;
   /** The Owner's Bots changed (created, set, edited, reordered, removed): refetch
-   *  ``GET /api/bots``. ``handle`` is a hint, not a filter. */
-  onBotsChanged?: (data: { handle?: string }) => void;
+   *  ``GET /api/bots``. ``handle`` is a hint, not a filter; ``order_only`` marks a
+   *  recency or status-line update where route and profile did not change. */
+  onBotsChanged?: (data: { handle?: string; order_only?: boolean }) => void;
   /** This account's notification switches changed, on this device or another.
    *  The server sends it only to the account's own streams; it is taken as a
    *  nudge to re-read, so the read path stays the one place a record is adopted. */
@@ -233,6 +240,8 @@ export type WorkbenchEventHandlers = {
     project_id?: string | null;
     previous_project_id?: string | null;
     sorted_at?: string;
+    /** The words ``sorted_at`` is the time of, null for none. Absent: they are what they were. */
+    sentence?: TopicSentence | null;
   }) => void;
   onInboxUnreadChanged?: (data: {
     session_id?: string;
@@ -240,6 +249,10 @@ export type WorkbenchEventHandlers = {
     delta?: number;
     unread_counts: Record<string, number>;
     unread_by_session?: Record<string, number>;
+    /** Server-classified category for every unread Session (including partner topics). */
+    category_by_session?: Record<string, InboxCategory>;
+    /** Sessions explicitly marked unread by the reader. */
+    marked_unread?: string[];
     /** With the topic list on: the place of every unread chat of that list. */
     unread_projects?: Record<string, string | null>;
   }) => void;
@@ -292,11 +305,60 @@ export type WorkbenchEventHandlers = {
   onError?: (err: Event) => void;
 };
 
+/** `by`: the partner whose chat it is, or a person. `mine`: this reader's own. */
+export type MessageReaction = { emoji: string; by: 'agent' | 'user'; mine?: boolean };
+/** An emoji on some of the words, as the message writes them, at the `nth` place where they stand. */
+export type MessageMark = MessageReaction & { text: string; nth: number };
+
+/** The message another one points at, as this reader may see it now. */
+export type MessageQuote = {
+  message_id: string;
+  number: number | null;
+  author: 'user' | 'agent' | string;
+  author_name: string | null;
+  at: string;
+  state: 'ok' | 'withdrawn';
+  text?: string;
+  /** The same with names where `text` has mentions, as this reader may see them. Absent without any. */
+  shown?: string;
+  kind?: 'image' | 'file';
+  name?: string | null;
+  /** The words are a sentence somebody picked, not the message by its first line. */
+  picked?: boolean;
+  /** The message says more than the words here. */
+  more?: boolean;
+  /** In a draft and in what still waits: the picked words, to send again. */
+  selection?: string | null;
+  /** The partner named the message it answers; nobody chose to show it. Worth showing when something stands between. */
+  answers?: boolean;
+  /** Which `> ` lines of the answer are words of his, and of which message. */
+  sentences?: QuotedSentence[];
+};
+
+/** `lines` lines from `line` on, counted from 0, of the text that quotes. */
+export type QuotedSentence = { line: number; lines: number; text: string; shown?: string; message_id: string };
+
 // One row from the platform-agnostic ``messages`` table.
+/** Where in his text words of a message stand, with their marks, and what else is known of them (`lib/passages`). */
+export type PlacedPassage = { start: number; end: number; message_id: string; source?: string; nth?: number; revision?: number };
+
 export type WorkbenchMessage = {
   id: string;
+  quote?: MessageQuote;
+  passages?: PlacedPassage[];
   /** His message in a topic with a partner, until the partner has received it; then absent. */
   delivery_pending?: boolean;
+  /** When it went out to the model: on the last message of its chat that did, on no other. */
+  seen_at?: string;
+  /** The Turn that took it in has ended. */
+  seen_over?: boolean;
+  /** Emojis put on it, in the order they came. */
+  reactions?: MessageReaction[];
+  marks?: MessageMark[];
+  /** How often they have changed. The higher one is the later one, whichever comes in last. */
+  reactions_count?: number;
+  /** On ``message.updated`` alone: the row was taken away, and no read lists it any more. */
+  removed?: boolean;
   scope_id: string | null;
   session_id: string | null;
   platform: string;
@@ -337,7 +399,8 @@ export type WorkbenchMessage = {
   // Queue read only: a typed message whose Turn ended with its delivery never confirmed. Kept (state
   // `retired`) until the person sends it again or removes it; it holds nothing back.
   unconfirmed?: boolean;
-  /** On an `unconfirmed` row: the server refused it for certain, so it did not go out. */
+  /** On an `unconfirmed` row: the server refused it for certain, so it did not go out. In a partner's topic,
+   *  on his own message: he stopped before the partner had it, and it never goes by itself. */
   unsent?: boolean;
   /** Why, on an `unsent` row, in the reader's language, where a person can do something about it. */
   error?: { message?: string } | null;
@@ -396,8 +459,19 @@ export type MessageSearchSession = {
   // True when the session is archived (only possible with includeArchived) —
   // the group is marked in the results and the chat opens read-only.
   archived: boolean;
+  // Partner handle when this group is a partner's topic.
+  partner?: string | null;
   matches: MessageSearchMatch[];
 };
+
+/** The wordings a partner gave one message, oldest first; `total` counts also those before the first sent. */
+export type MessageVersion = {
+  revision: number;
+  at: string;
+  text: string;
+  content: { quick_replies?: string[]; references?: MentionReference[] };
+};
+export type MessageVersions = { message_id: string; total: number; versions: MessageVersion[] };
 
 export type MessageSearchResult = {
   sessions: MessageSearchSession[];
@@ -471,10 +545,14 @@ export type WorkbenchSessionBootstrap = {
     [key: string]: unknown;
   } | null;
   messages: WorkbenchMessage[];
+  /** ``messages`` leaves out what woke the partner (``isDetailMessage``). */
+  details_hidden?: boolean;
+  /** When the last one left out came: what failed before it can no longer be tried again. */
+  last_detail_at?: string | null;
   next_after_id: string | null;
   next_before_id?: string | null;
   queued: WorkbenchMessage[];
-  draft: { text: string; updated_at: string | null };
+  draft: { text: string; updated_at: string | null; quote?: MessageQuote; passages?: QuotedPassage[] };
   turn_state: SessionRuntimeState;
   unread_count?: number;
   first_unread_message_id?: string | null;
@@ -488,13 +566,10 @@ export type WorkbenchSessionBootstrap = {
 };
 
 // One row of the per-session ("Slack-like") inbox feed from ``GET /api/inbox``.
-// Aggregated per session at query time: ``preview_text`` is the session's latest
-// agent ``result`` (aligned with the avibe chat, which only shows results),
-// ``last_activity_at`` is the most recent message of *any* author (the sort
-// key), and ``replied`` is true when the session is awaiting the agent — the
-// user's latest message is newer than the agent's latest reply, so it stays set
-// for the whole agent turn (even mid-stream) and clears only once the agent
-// replies.
+// Aggregated per session at query time: ``preview_text`` is the latest reply the
+// chat shows, also when somebody has written since; a row says ``summary``. ``last_activity_at`` (the sort key) is the time of the last message
+// a person can see in that chat, theirs or the Agent's: no step, no unseen final
+// text and no machine input moves it. ``last_message_author`` wrote that message.
 export type InboxSession = {
   session_id: string;
   scope_id: string | null;
@@ -503,7 +578,13 @@ export type InboxSession = {
   title: string | null;
   last_activity_at: string;
   last_message_author: string | null;
-  replied: boolean;
+  /** Who answers there, for the face before the title: a topic's partner, else the Agent's backend. */
+  partner?: string | null;
+  agent_backend?: string | null;
+  /** The words of the message ``last_activity_at`` is the time of, short, and who wrote them. */
+  summary?: RowSummary | null;
+  /** Preview message id for bounded `until_message_id` mark-read writes. */
+  preview_message_id?: string | null;
   preview_text: string;
   preview_at: string | null;
   unread_count: number;
@@ -516,6 +597,14 @@ export type InboxFeedResult = {
   sessions: InboxSession[];
   next_cursor: string | null;
   unread_by_session: Record<string, number>;
+  /** Server-classified category for every unread Session (including partner topics). */
+  category_by_session?: Record<string, InboxCategory>;
+  /** Sessions explicitly marked unread by the reader. */
+  marked_unread?: string[];
+  /** The chats whose eyes stand, and since when (`lib/seenChats`). */
+  seen_by_session?: Record<string, string>;
+  /** The emojis in this person's menu (`lib/atHand`). */
+  at_hand?: string[];
   unread_total: number;
   unread_sessions: number;
   /** ``unread_total`` split by category. The page splits its own live map the

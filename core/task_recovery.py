@@ -62,7 +62,14 @@ class TaskRecovery:
         floor = self.baseline if self.confirmed else self.activation
         return due <= floor and floor <= datetime.fromisoformat(task_clock.utc_now_iso())
 
+    @staticmethod
+    def is_plan(task):
+        return task is not None and task.schedule_type == 'at' and isinstance((task.metadata or {}).get('plan'), dict)
+
     def deferred(self, task):
+        # Session plans already have their own unlimited grace and postponement policy.
+        if self.is_plan(task):
+            return False
         # Until a successful read, elapsed dates are neither missed nor runnable.
         if not self.confirmed and task.schedule_type == 'at':
             try:
@@ -78,7 +85,7 @@ class TaskRecovery:
                 continue
             if task.schedule_type == 'cron':
                 active[task.id] = task
-            elif task.schedule_type == 'at' and not task.has_command:
+            elif task.schedule_type == 'at' and not task.has_command and not self.is_plan(task):
                 try:
                     due = resolve_run_at(task.run_at, task.timezone)
                     if due > self.baseline and datetime.fromisoformat(task.updated_at) <= due:

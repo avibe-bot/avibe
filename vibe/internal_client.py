@@ -23,13 +23,14 @@ import logging
 import os
 import stat
 import weakref
+from contextlib import asynccontextmanager
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from pathlib import Path
 from typing import Any, AsyncIterator, Optional
 
 import httpx
 
-from core import control_ipc
+from core import control_ipc, unix_control
 from core.mobile_health_contract import MobileError
 
 logger = logging.getLogger(__name__)
@@ -80,20 +81,7 @@ def _platform_name() -> str:
 
 
 def _resolve_endpoint(socket_path: Optional[Path]) -> control_ipc.ControlIpcClientEndpoint:
-    platform_name = _platform_name()
-    if socket_path is not None or platform_name != "nt":
-        return control_ipc.ControlIpcClientEndpoint(
-            transport="unix",
-            socket_path=_verified_socket_path(socket_path),
-        )
-    try:
-        endpoint = control_ipc.resolve_client_endpoint(
-            platform_name=platform_name,
-            socket_path=socket_path,
-        )
-    except control_ipc.ControlIpcDescriptorError as exc:
-        raise InternalServerUnavailable(str(exc)) from exc
-    return endpoint
+    return _resolve_generation(socket_path)[0]
 
 
 async def _resolve_endpoint_async(
@@ -121,10 +109,12 @@ def _validate_response(
     endpoint: control_ipc.ControlIpcClientEndpoint,
 ) -> None:
     descriptor = endpoint.descriptor
+    # A route may itself return a typed 401. Only the IPC challenge is a
+    # transport failure; preserve handler responses on earlier listeners too.
+    if response.status_code == 401 and response.headers.get("WWW-Authenticate", "").lower() == "bearer":
+        raise InternalServerUnavailable("The controller is unreachable.")
     if descriptor is None:
         return
-    if response.status_code == 401:
-        raise InternalServerUnavailable("control IPC authentication was rejected")
     response_instance = response.headers.get(control_ipc.CONTROL_IPC_INSTANCE_HEADER)
     if not control_ipc.response_instance_matches(descriptor, response_instance):
         raise InternalServerUnavailable("control IPC response came from a stale instance")
@@ -162,14 +152,15 @@ _UnaryKey = tuple[control_ipc.ControlIpcClientEndpoint, tuple[int, int, int] | N
 
 
 def _resolve_generation(socket_path: Optional[Path]) -> _UnaryKey:
-    if socket_path is None and _platform_name() == "nt":
-        # Frozen endpoint equality includes host, port, instance ID and bearer token.
-        return _resolve_endpoint(None), None
-    # Use the same lstat as the owner and mode checks, not a second lookup.
-    target, info = _verified_socket(socket_path)
-    return control_ipc.ControlIpcClientEndpoint(transport="unix", socket_path=target), (
-        info.st_dev, info.st_ino, info.st_ctime_ns,
-    )
+    platform_name = _platform_name()
+    generation = None
+    if socket_path is not None or platform_name != "nt":
+        socket_path, info = _verified_socket(socket_path)
+        generation = unix_control.generation(info)
+    try:
+        return control_ipc.resolve_client_endpoint(platform_name=platform_name, socket_path=socket_path), generation
+    except control_ipc.ControlIpcDescriptorError as exc:
+        raise InternalServerUnavailable(str(exc)) from exc
 
 
 class DiscardCookies(DefaultCookiePolicy):
@@ -612,6 +603,62 @@ async def mcp_request(
     return body
 
 
+@asynccontextmanager
+async def device_voice_stream(action: str, arguments: dict[str, Any]):
+    """Expose only the named voice operation and its response stream to the plugin."""
+    import aiohttp
+    from core.control_requests import new_request
+
+    if os.name == "nt":
+        raise ValueError("unix_host_required")
+    request = new_request("device.voice", {"action": action, **arguments})
+    writers = set()
+
+    class OwnedRequest(aiohttp.ClientRequest):
+        def write_bytes(self, *args, **kwargs):
+            # aiohttp creates its own writer task (also on Python 3.10/3.11).
+            # Register the actual I/O before handing its awaitable to aiohttp,
+            # so cancellation of the caller joins all request publication.
+            task = asyncio.create_task(super().write_bytes(*args, **kwargs))
+            writers.add(task)
+
+            async def wait():
+                return await task
+            return wait()
+
+    try:
+        endpoint = await _resolve_endpoint_async(None)
+        async with aiohttp.ClientSession(
+            connector=aiohttp.UnixConnector(path=str(endpoint.socket_path)),
+            request_class=OwnedRequest,
+            timeout=aiohttp.ClientTimeout(total=65),
+            read_bufsize=3_000_000,
+        ) as client:
+            async with client.post("http://localhost/internal/control", json=request.to_payload(),
+                                   headers=endpoint.headers, allow_redirects=False) as response:
+                instance = response.headers.get(control_ipc.CONTROL_IPC_INSTANCE_HEADER)
+                if response.status != 200 or (endpoint.descriptor is not None and not
+                        control_ipc.response_instance_matches(endpoint.descriptor, instance)):
+                    raise ValueError("host_voice_unavailable")
+                yield response.content_type, response.content
+    except (InternalServerUnavailable, aiohttp.ClientError, asyncio.TimeoutError):
+        raise ValueError("host_voice_unavailable") from None
+    finally:
+        for writer in writers:
+            if not writer.done():
+                writer.cancel()
+        joined = asyncio.gather(*writers, return_exceptions=True)
+        cancelled = False
+        while not joined.done():
+            try:
+                await asyncio.shield(joined)
+            except asyncio.CancelledError:
+                cancelled = True
+        joined.result()
+        if cancelled:
+            raise asyncio.CancelledError
+
+
 def resolve_control_endpoint(
     socket_path: Optional[Path] = None,
 ) -> control_ipc.ControlIpcClientEndpoint:
@@ -638,19 +685,17 @@ def control_endpoint_payload(
     if endpoint.transport == "unix":
         if endpoint.socket_path is None:
             raise InternalServerUnavailable("control IPC Unix endpoint has no socket")
-        return {
-            "transport": "unix",
-            "socket_path": str(endpoint.socket_path),
-        }
-    descriptor = endpoint.descriptor
-    if descriptor is None:
+        address = {"transport": "unix", "socket_path": str(endpoint.socket_path)}
+        if endpoint.descriptor is None:
+            return address
+    elif isinstance(endpoint.descriptor, control_ipc.ControlIpcDescriptor):
+        address = {"transport": "tcp", "host": endpoint.descriptor.host, "port": endpoint.descriptor.port}
+    else:
         raise InternalServerUnavailable("control IPC TCP endpoint has no descriptor")
     return {
-        "transport": "tcp",
-        "host": descriptor.host,
-        "port": descriptor.port,
+        **address,
         "headers": endpoint.headers,
-        "instance_id": descriptor.instance_id,
+        "instance_id": endpoint.descriptor.instance_id,
         "instance_header": control_ipc.CONTROL_IPC_INSTANCE_HEADER,
     }
 

@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import clsx from 'clsx';
-import { ChevronDown, ChevronLeft, RotateCw } from 'lucide-react';
+import { ChevronDown, ChevronLeft, Loader2, RotateCw } from 'lucide-react';
 
+import { Button } from '@/components/ui/button';
 import { SkeletonShimmer } from '@/components/ui/skeleton';
 import { useApi, type ArchivedChatRow } from '@/context/ApiContext';
 import { useBots } from '@/context/BotsContext';
+import { ToastContext } from '@/context/ToastContext';
 import {
   appShellScrollElement,
   holdArchivedForChatReturn,
@@ -69,8 +71,10 @@ function mergeArchivedRows(existing: ArchivedChatRow[], incoming: ArchivedChatRo
  */
 export function ArchivedChatsPage() {
   const { t, i18n } = useTranslation();
+  const idPrefix = useId();
   const api = useApi();
   const { botForHandle, displayName, listed: botsListed } = useBots();
+  const toast = useContext(ToastContext);
   const navigate = useNavigate();
 
   const [rows, setRows] = useState<ArchivedChatRow[] | null>(null);
@@ -80,6 +84,16 @@ export function ArchivedChatsPage() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState(false);
+  const [restoringIds, setRestoringIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [focusTick, setFocusTick] = useState(0);
+  const restoringIdsRef = useRef(new Set<string>());
+  const rowsRef = useRef<ArchivedChatRow[]>([]);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const pendingFocusRef = useRef<{ rowId: string; candidates: string[] } | null>(null);
+
+  useLayoutEffect(() => {
+    rowsRef.current = rows ?? [];
+  }, [rows]);
 
   const generationRef = useRef(0);
   const loadMoreGenRef = useRef(0);
@@ -285,9 +299,11 @@ export function ArchivedChatsPage() {
   }, [api, reloadPages, requestPages, retryFirstPage]);
 
   // Restore scroll position ONLY after rows have landed (not while six skeleton
-  // rows clamp the scroller to 0 and overwrite the saved offset).
+  // rows clamp the scroller to 0 and overwrite the saved offset). Use a layout
+  // effect so scrollTop is written synchronously after DOM commit, before the
+  // browser paints a frame at 0 (matching ProjectsPage, TopicsHome, and ContactsPage).
   const hasLoadedRows = rows !== null;
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!hasLoadedRows) return;
     const top = readArchivedScroll();
     const restore = () => writeAppShellScrollTop(appShellScrollElement(), top);
@@ -336,6 +352,91 @@ export function ArchivedChatsPage() {
     holdArchivedForChatReturn(readAppShellScrollTop(appShellScrollElement()), loadedCountRef.current);
   }, []);
 
+  const handleRestoreRow = useCallback(
+    async (row: ArchivedChatRow) => {
+      if (typeof api.restoreSession !== 'function' || restoringIdsRef.current.has(row.id)) return;
+      const snapshot = rowsRef.current;
+      const clickedIndex = snapshot.findIndex((item) => item.id === row.id);
+      const candidates =
+        clickedIndex >= 0
+          ? [
+              ...snapshot.slice(clickedIndex + 1).map((item) => item.id),
+              ...snapshot.slice(0, clickedIndex).reverse().map((item) => item.id),
+            ]
+          : [];
+      restoringIdsRef.current.add(row.id);
+      setRestoringIds(new Set(restoringIdsRef.current));
+      try {
+        await api.restoreSession(row.id);
+        restoredAtSeqRef.current.set(row.id, readSeqRef.current);
+        pendingFocusRef.current = { rowId: row.id, candidates };
+        setRows((prev) => {
+          if (!prev) return prev;
+          const next = prev.filter((item) => item.id !== row.id);
+          loadedCountRef.current = next.length;
+          rememberArchivedLoadedCount(next.length);
+          return next.length === prev.length ? prev : next;
+        });
+        setFocusTick((n) => n + 1);
+      } catch (err) {
+        const code = (err as { code?: unknown } | null | undefined)?.code;
+        const status = (err as { status?: unknown } | null | undefined)?.status;
+        const projectName = row.project_name?.trim() || null;
+        const terminalRefusal =
+          code === 'project_archived'
+          || code === 'not_found'
+          || code === 'forbidden'
+          || code === 'not_chat'
+          || code === 'reserved_session'
+          || status === 404;
+        const message =
+          code === 'project_archived'
+            ? projectName
+              ? t('chat.archived.projectArchived', { name: projectName })
+              : t('chat.archived.projectArchivedUnnamed')
+            : code === 'archive_unfinished'
+              ? t('chat.archived.archiveUnfinished')
+              : code === 'forbidden' || code === 'not_chat' || code === 'reserved_session'
+                ? t('chat.archived.cannotRestore')
+                : code === 'not_found' || status === 404
+                  ? t('chat.archived.notFound')
+                  : t('chat.archived.restoreFailed');
+        toast?.showToast(message, 'error');
+        if (terminalRefusal) reloadPages(loadedCountRef.current);
+      } finally {
+        restoringIdsRef.current.delete(row.id);
+        setRestoringIds(new Set(restoringIdsRef.current));
+      }
+    },
+    [api, reloadPages, t, toast],
+  );
+
+  // Move keyboard focus smoothly after a user-initiated row restore unmounts its
+  // button (even if SSE `restored` removed the row before the POST returned):
+  // focus the first surviving neighbour without scrolling, or the heading when
+  // the list empties — and leave focus alone if the user moved elsewhere.
+  useEffect(() => {
+    const target = pendingFocusRef.current;
+    if (!target) return;
+    pendingFocusRef.current = null;
+    const active = document.activeElement;
+    const shouldMoveFocus =
+      !active
+      || active === document.body
+      || (active instanceof HTMLElement && active.dataset.archivedRestore === target.rowId);
+    if (!shouldMoveFocus) return;
+    const links = [...document.querySelectorAll<HTMLElement>('[data-archived-row]')];
+    const byId = new Map(links.map((el) => [el.dataset.archivedRow, el]));
+    for (const candidateId of target.candidates) {
+      const nextLink = byId.get(candidateId);
+      if (nextLink) {
+        nextLink.focus({ preventScroll: true });
+        return;
+      }
+    }
+    if (links.length === 0) headingRef.current?.focus({ preventScroll: true });
+  }, [rows, focusTick]);
+
   const listRows = rows ?? [];
   const showSkeleton = loading && listRows.length === 0;
   const listFormatter = new Intl.ListFormat(i18n?.resolvedLanguage ?? i18n?.language ?? 'en', {
@@ -354,7 +455,7 @@ export function ArchivedChatsPage() {
         >
           <ChevronLeft className="size-[18px]" />
         </button>
-        <h2 className="min-w-0 truncate text-sm font-semibold text-foreground">
+        <h2 ref={headingRef} tabIndex={-1} className="min-w-0 truncate text-sm font-semibold text-foreground outline-none">
           {t('archived.title')}
         </h2>
       </div>
@@ -402,37 +503,61 @@ export function ArchivedChatsPage() {
                 (part): part is string => Boolean(part),
               ),
             );
+            const restoring = restoringIds.has(row.id);
+            const canRestore = row.restorable === true;
+            const titleId = `${idPrefix}-title-${row.id}`;
+            const restoreId = `${idPrefix}-restore-${row.id}`;
             return (
-              <Link
+              <div
                 key={row.id}
-                to={`/chat/${encodeURIComponent(row.id)}`}
-                state={{ archivedChat: row }}
-                data-archived-row={row.id}
-                aria-label={ariaLabel}
-                onClick={captureForChatReturn}
-                className="press press-surface flex min-h-[3.375rem] min-w-0 items-center gap-2.5 rounded-lg px-3 py-2 text-left transition-colors hover:bg-wash active:bg-wash-press"
+                className="flex min-w-0 items-center gap-1 rounded-lg transition-colors hover:bg-wash"
               >
-                {partnerBot && partnerName ? (
-                  <span aria-hidden="true" className="inline-grid size-6 shrink-0 place-items-center">
-                    <BotFace avatar={partnerBot.avatar} name={partnerName} size={24} inList />
-                  </span>
-                ) : null}
-                <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  <span className="flex items-center gap-2">
-                    <span className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground">
-                      {displayTitle}
-                    </span>
-                    <span className="shrink-0 text-scope-meta leading-4 text-muted">
-                      {relativeTime}
-                    </span>
-                  </span>
-                  {secondary ? (
-                    <span className="truncate text-scope-body leading-4 text-muted">
-                      {secondary}
+                <Link
+                  to={`/chat/${encodeURIComponent(row.id)}`}
+                  state={{ archivedChat: row }}
+                  data-archived-row={row.id}
+                  aria-label={ariaLabel}
+                  onClick={captureForChatReturn}
+                  className="press press-surface flex min-h-[3.375rem] min-w-0 flex-1 items-center gap-2.5 rounded-lg px-3 py-2 text-left active:bg-wash-press"
+                >
+                  {partnerBot && partnerName ? (
+                    <span aria-hidden="true" className="inline-grid size-6 shrink-0 place-items-center">
+                      <BotFace avatar={partnerBot.avatar} name={partnerName} size={24} inList />
                     </span>
                   ) : null}
-                </span>
-              </Link>
+                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <span className="flex items-center gap-2">
+                      <span id={titleId} className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground">
+                        {displayTitle}
+                      </span>
+                      <span className="shrink-0 text-scope-meta leading-4 text-muted">
+                        {relativeTime}
+                      </span>
+                    </span>
+                    {secondary ? (
+                      <span className="truncate text-scope-body leading-4 text-muted">
+                        {secondary}
+                      </span>
+                    ) : null}
+                  </span>
+                </Link>
+                {canRestore ? (
+                  <Button
+                    id={restoreId}
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    data-archived-restore={row.id}
+                    aria-labelledby={`${restoreId} ${titleId}`}
+                    disabled={restoring}
+                    onClick={() => void handleRestoreRow(row)}
+                    className="mr-2 shrink-0"
+                  >
+                    {restoring ? <Loader2 className="size-3 animate-spin" aria-hidden="true" /> : null}
+                    {t('chat.archived.restore')}
+                  </Button>
+                ) : null}
+              </div>
             );
           })}
 

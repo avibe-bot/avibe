@@ -11,7 +11,8 @@ type Row = { session_id: string; last_activity_at: string };
 const minute = (n: number) => new Date(Date.UTC(2026, 10, 6, 8, 0) - n * 60_000).toISOString();
 const row = (n: number) => ({
   session_id: `ses_${String(n).padStart(3, '0')}`, scope_id: null, project_id: 'proj', project_name: 'Regression',
-  title: `Conversation ${n}`, last_activity_at: minute(n), last_message_author: 'agent', replied: false,
+  title: `Conversation ${n}`, last_activity_at: minute(n), last_message_author: 'agent',
+  summary: { text: `Reply ${n}` },
   preview_text: `Reply ${n}`, preview_at: minute(n), unread_count: 0, unread: false,
 });
 const cursorOf = (r: Row) => `${r.last_activity_at}|${r.session_id}`;
@@ -48,7 +49,7 @@ const serve = async (page: Page, count: number, unread: number[]) => {
 };
 const open = async (page: Page, tab: 'unread' | 'all') => {
   await page.addInitScript((value) => {
-    localStorage.setItem('vibe-remote:inbox-filter', JSON.stringify({ tab: value, leftAt: 0 }));
+    localStorage.setItem('vibe-remote:inbox-filter', JSON.stringify({ tab: value }));
   }, tab);
   await page.goto('/e2e/inbox-return/load-more.html#/inbox');
 };
@@ -92,7 +93,7 @@ test('a click while the feed is being refreshed is answered at once, and its pag
   // A refresh within the read cache's 1.5 s would be answered from it, never reaching the server.
   await page.waitForTimeout(1600);
   server.hold = true;
-  await page.getByRole('button', { name: copy('workbench.inbox.refresh') }).first().click();
+  await page.evaluate(() => { void (window as unknown as { __inboxRefresh?: () => Promise<void> }).__inboxRefresh?.(); });
   await expect.poll(() => server.held()).toBe(1);
   await loadMore(page).click();
   await expect(loadMore(page)).toHaveCount(0);

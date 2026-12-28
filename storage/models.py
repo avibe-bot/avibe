@@ -242,6 +242,9 @@ agent_sessions = Table(
     Column("created_at", String, nullable=False),
     Column("updated_at", String, nullable=False),
     Column("last_active_at", String, nullable=True),
+    Column("marked_unread_at", String),
+    Index("ix_agent_sessions_marked", "marked_unread_at", "id", "scope_id", "status", "visibility",
+          sqlite_where=text("marked_unread_at IS NOT NULL")),
     # A thread is ONE session per (scope, anchor). The invariant shipped in the
     # Alembic revision only (20260601_0011), while ``SQLiteSessionsService.__init__``
     # calls ``metadata.create_all`` — so any DB born from models-only, including
@@ -283,6 +286,9 @@ agent_sessions = Table(
     ),
     Index("ix_agent_sessions_native_session", "native_session_id"),
 )
+
+# Opt in explicitly: legacy readers of select(agent_sessions) also run on pre-0153 databases.
+agent_sessions.c.marked_unread_at._omit_from_statements = True
 
 session_who_lines = Table(
     "session_who_lines", metadata,
@@ -385,6 +391,14 @@ mail_friend_work = Table(
     Index("ix_mail_friend_work_due", "backend_origin", "local_instance_id", "kind", "due_at"),
 )
 
+mail_numbers = Table(
+    "mail_numbers", metadata,
+    Column("number", Integer, primary_key=True),
+    Column("row_id", Text, nullable=False, unique=True),
+    Column("ended_at", String),
+    Index("ix_mail_numbers_ended", "ended_at", "row_id"),
+)
+
 mail_letters = Table(
     "mail_letters",
     metadata,
@@ -406,12 +420,17 @@ mail_letters = Table(
     Column("route", String, nullable=False),
     Column("verified", String, nullable=False),
     Column("read_at", String),
+    # Retain this column and ix_mail_letters_reads for older readers, not for hop inference.
     Column("read_by_session", String),
     Column("created_at", String, nullable=False),
     Column("peer_instance_id", String),
     Column("peer_message_id", String),
     Column("claimed_date", String),
     Column("quiet", String),
+    # Why nobody is woken for it: written by somebody this Bot does not know. Null for everybody else.
+    Column("stranger", String),
+    # Ordinary mail only: what is proven about its sender, his name for himself, and its files (JSON).
+    Column("outside", Text),
     Index("ix_mail_letters_unread", "to_bot", "read_at", "date", "id"),
     Index("ix_mail_letters_inbox", "to_bot", "date", "id"),
     Index("ix_mail_letters_sent", "from_bot", "date", "id"),
@@ -491,11 +510,24 @@ mail_outbox = Table(
     Column("wire_thread", String),
     Column("request", String),
     Column("receipt", String),
+    # To an Avibe that is no friend. Its end is that the relay has it.
+    Column("stranger", Boolean),
     Column("state", String, nullable=False),
     Column("reason", String),
     Index("ix_mail_outbox_state", "state", "backend_origin", "local_instance_id", "row_id"),
     Index("ix_mail_outbox_target", "backend_origin", "local_instance_id", "target_id", "state"),
     Index("ix_mail_outbox_accepted", "backend_origin", "local_instance_id", "state", "accepted_at"),
+)
+
+# Whom a Bot has written to without being friends. Outlives the letters, so that an answer is an answer.
+mail_known = Table(
+    "mail_known", metadata,
+    Column("backend_origin", String, primary_key=True),
+    Column("local_instance_id", String, primary_key=True),
+    Column("bot", String, primary_key=True),
+    Column("who", String, primary_key=True),
+    Column("key_id", String, nullable=False),
+    Column("since", String, nullable=False),
 )
 
 mail_held = Table(
@@ -1255,6 +1287,19 @@ message_search_state = Table(
     Column("cursor", Text, nullable=True),
     Column("ready", Integer, nullable=False, server_default="0"),
 )
+# What messages say, and nothing else of them (``storage.message_search_words``). Triggers on ``messages`` keep it in step.
+message_search_words = Table(
+    "message_search_words", metadata,
+    Column("id", Integer, primary_key=True, nullable=False),
+    Column("message_id", Text, nullable=False, unique=True),
+    Column("text", Text, nullable=False),
+)
+message_search_words_state = Table(
+    "message_search_words_state", metadata,
+    Column("id", Integer, primary_key=True, nullable=False),
+    Column("cursor", Text, nullable=True),
+    Column("ready", Integer, nullable=False, server_default="0"),
+)
 
 messages = Table(
     "messages",
@@ -1728,6 +1773,9 @@ message_deliveries = Table(
     Column("turn_id", String, nullable=True),
     Column("turn_role", String, nullable=True),
     Column("turn_position", Integer, nullable=True),
+    # Where the words were said, when that is a partner's topic. ``session_id`` is
+    # always whose Turn takes them; NULL means they were said in its main chat.
+    Column("room_id", String, nullable=True),
     Column("current_attempt_id", String, nullable=True),
     Column("current_attempt_kind", String, nullable=True),
     Column("current_target_turn_id", String, nullable=True),
@@ -2017,6 +2065,8 @@ browser_handover_grants = Table(
     Column("revision", Integer, nullable=False, server_default="0"),
     Column("ended_reason", String),
     Column("ended_at", Integer),
+    # Where its card stands, when the partner named a topic of its own. Never an authority.
+    Column("topic_id", String),
     Index("ix_browser_handover_grants_device", "device_id", "ended_reason"),
     Index("ix_browser_handover_grants_session", "session_id", "ended_reason"),
     Index("ix_browser_handover_grants_link", "link_epoch", "ended_reason"),

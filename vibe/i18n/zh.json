@@ -189,6 +189,11 @@
       "epoch3BackupSkipped": "磁盘空间快满了，这次更新数据库时没有另存备份。你仍然可以装回 3.2.6；3.2.5 及更早的版本无法再打开这个数据库。建议腾出一些磁盘空间。"
     }
   },
+  "mail": {
+    "notice": {
+      "keyChanged": "{address} 的钥匙换了，和它的信停了。可能是对方换了电脑，也可能是有人在冒充。先用别的办法问问它的主人；是他，就在通讯录里打开它，点「不再是好友」，再加一次。"
+    }
+  },
   "mcp": {
     "configure_owned_only": "仅 Avibe 管理的服务器支持配置。",
     "discovery_failed": "MCP 发现失败；请检查服务器配置后重试。"
@@ -232,6 +237,9 @@
   },
   "session": {
     "untitled": "未命名会话"
+  },
+  "mention": {
+    "topic": "话题"
   },
   "show": {
     "systemEntry": {
@@ -321,6 +329,8 @@
       "outageRetainedWithAction": "你的消息已重新排队。这些运行没有完成，如果还需要结果请重试：{runs}"
     },
     "agentInitiatedContinuation": "Agent 主动发起的续接",
+    "idleOwesAnswer": "它现在闲着，这边发给它的消息还没有回信。",
+    "idleOwesWork": "它现在闲着，这边交给它的事还没有回信。",
     "promptEcho": {
       "scheduled": "⏰ 定时任务",
       "watch": "👀 监听",
@@ -466,7 +476,6 @@
       "failureClass": "失败类型:{failureClass}",
       "lastSucceeded": "上次成功时间:{when}",
       "origin": "创建位置:{origin}",
-      "originLink": "打开创建它的那条消息:{url}",
       "originChannel": "{platform} 频道 {channel}",
       "originChannelThread": "{platform} 频道 {channel}(话题 {thread})",
       "originDirect": "{platform} 上与 {user} 的私聊",
@@ -532,8 +541,8 @@
       "installFailed": "avault 安装失败：{error}",
       "installedNotFound": "avault 已安装，但当前 PATH 找不到它；请重启服务或检查 PATH。",
       "alreadyRunning": "avault 安装或更新正在运行，请稍后重试。",
-      "versionTooOld": "已安装 avault {version}，但 Vaults 需要 >= {required}。",
-      "p2ReleaseUnavailable": "Avibe 托管 avault 安装器当前固定到 {pinned}，但 Vaults 需要 >= {required}。请手动安装兼容版本，或等待 P2 avault 发布版。"
+      "versionTooOld": "已安装 avault {version}，但保险库需要 >= {required}。",
+      "p2ReleaseUnavailable": "Avibe 托管 avault 安装器当前固定到 {pinned}，但保险库需要 >= {required}。请手动安装兼容版本，或等待 P2 avault 发布版。"
     }
   },
   "vault": {
@@ -621,7 +630,7 @@
       "secretLabel": "密钥",
       "sessionLabel": "会话",
       "action": "去网页确认",
-      "noPublicLink": "请在 Web UI 打开 Avibe Vaults 处理此请求。当前实例尚未配置公开 Avibe 链接。",
+      "noPublicLink": "请在 Web UI 打开保险库处理此请求。当前实例尚未配置公开 Avibe 链接。",
       "guidance": "出于安全原因，Vault 请求只能在 Avibe Web UI 中批准、签名或填写。",
       "type": {
         "access": "访问请求",
@@ -700,7 +709,7 @@
     "projectArchived": "这个项目已归档，无法在其中新建会话。",
     "projectNotFound": "找不到这个项目。",
     "rootChatWorkdirUnavailable": "默认的工作文件夹用不了，对话没有开始。请看看它的权限和磁盘空间，或者在一个项目里开始。",
-    "rootChatDefaultAgentMissing": "还没有默认的 Agent，对话没有开始。请到 Agents 里设一个。",
+    "rootChatDefaultAgentMissing": "还没有默认的 Agent，对话没有开始。请到「智能」的「Agent 模板」里设一个。",
     "workbenchAttachment": {
       "session_not_found": "当前会话已不可用。",
       "file_required": "请选择要上传的文件。",
@@ -893,7 +902,13 @@
     "opencodeHistoryDowngrade": "该会话包含较新的 OpenCode 2.x 历史记录，OpenCode 1.x 无法完整读取。请切换回 OpenCode 2.x 打开该会话，或新建一个会话。",
     "opencodeHistoryMigrationIncomplete": "OpenCode 2.x 尚未完成会话历史迁移。请稍后重试或检查 OpenCode 服务日志。",
     "opencodeHistoryContinuityError": "无法验证该 OpenCode 会话的历史连续性。请使用保存有最新历史记录的 OpenCode 版本打开，或新建一个会话。",
-    "opencodeForkBoundaryUnavailable": "无法为正在运行的 OpenCode 会话确定安全的分支截断点。请等待当前轮次结束后重试。"
+    "opencodeForkBoundaryUnavailable": "无法为正在运行的 OpenCode 会话确定安全的分支截断点。请等待当前轮次结束后重试。",
+    "folder_silent": "现在读不到这个文件夹。",
+    "folder_silent_unchanged": "没有改动：这个文件夹现在没有回应。",
+    "outcome_unknown": "不确定有没有成功：这个文件夹没有回应了。先刷新看看，再决定要不要重做。",
+    "folderSilent": "Avibe 现在读不到「{folder}」。",
+    "folderMacQuestion": "请到 Mac 屏幕上看看，是不是有系统提问没回答。",
+    "folderResend": "这条消息没有处理，文件夹恢复后请再发一次。"
   },
   "success": {
     "settingsUpdated": "设置更新成功！",
@@ -1500,6 +1515,10 @@
     "routingCanceled": "已取消更新 Agent 路由设置。"
   },
   "modelHub": {
+    "notice": {
+      "authExpiredOne": "{name} 的登录过期了，重新登录后才能用。",
+      "authExpiredMany": "{names} 的登录过期了，重新登录后才能用。"
+    },
     "errors": {
       "source_not_found": "未找到模型供应商。",
       "flow_not_found": "未找到授权流程。",
@@ -1532,6 +1551,12 @@
       "hosted_content_unpinned": "此请求携带的托管工具内容未固定到其渲染所针对的供应商，因此不能发送给任何供应商。",
       "request_too_large": "请求超过 Avibe 本地网关的 {limit_mib} MiB 大小上限。请减少图片或对话上下文后重试。",
       "engine_down": "本机的模型网关不可用。",
+      "credential_storage_keychain": "API Key 没有保存：运行 Avibe 的 Mac 没能把它存进钥匙串。请在那台 Mac 上解锁钥匙串，弹出确认窗口时点「始终允许」，然后再试一次。",
+      "credential_storage_unavailable": "API Key 没有保存：运行 Avibe 的电脑没能安全地存下它。请再试一次。",
+      "credential_storage_unreadable": "Avibe 读不出保存的凭据。如果运行 Avibe 的 Mac 锁着钥匙串，请先解锁再试一次；还是不行，请重新填写 API Key，或重新登录订阅。",
+      "avault_authorization_required": "avault 需要在运行 Avibe 的 Mac 上完成一次性的 macOS 钥匙串授权。请选择「授权 avault」，然后在那台 Mac 上回应对话框。",
+      "outside_gui_session": "Avibe 运行在桌面会话之外，钥匙串里的凭据（GitHub CLI、Vault）不可用。请在这台 Mac 桌面的终端里重启 Avibe。",
+      "stale_login_session": "Avibe 仍运行在一个已经结束的 macOS 登录会话中。请在 Mac 当前桌面的终端运行 `vibe restart`，然后重试。请不要重复重试此操作。",
       "engine_withdrawn": "本次操作使用的引擎已被撤回。操作已停止，且未被自动重试。",
       "engine_down_streamed": "本机的模型网关不可用。本回合输出可能不完整。",
       "migration_item_conflict": "此迁移项与当前模型网关状态冲突。",
@@ -1558,8 +1583,8 @@
     },
     "hostedTools": {
       "noExecutor": {
-        "web_search": {"one": "当前没有能运行网页搜索的供应商。请在 模型 › 供应商与路由 中把 {vendors} 的 API Key 添加为供应商；存在 Vaults 里的密钥不会用于这里。", "several": "当前没有能运行网页搜索的供应商。请在 模型 › 供应商与路由 中把 {vendors} 其中一家的 API Key 添加为供应商；存在 Vaults 里的密钥不会用于这里。", "refused": "{sources} 拒绝了网页搜索，当前没有能运行它的供应商。在 模型 › 工具 中清除拒绝记录后会再试。"},
-        "x_search": {"one": "当前没有能运行 X 搜索的供应商。请在 模型 › 供应商与路由 中把 {vendors} 的 API Key 添加为供应商；存在 Vaults 里的密钥不会用于这里。", "several": "当前没有能运行 X 搜索的供应商。请在 模型 › 供应商与路由 中把 {vendors} 其中一家的 API Key 添加为供应商；存在 Vaults 里的密钥不会用于这里。", "refused": "{sources} 拒绝了 X 搜索，当前没有能运行它的供应商。在 模型 › 工具 中清除拒绝记录后会再试。"}
+        "web_search": {"one": "当前没有能运行网页搜索的供应商。请在 模型 › 供应商与路由 中把 {vendors} 的 API Key 添加为供应商；存在保险库里的密钥不会用于这里。", "several": "当前没有能运行网页搜索的供应商。请在 模型 › 供应商与路由 中把 {vendors} 其中一家的 API Key 添加为供应商；存在保险库里的密钥不会用于这里。", "refused": "{sources} 拒绝了网页搜索，当前没有能运行它的供应商。在 模型 › 工具 中清除拒绝记录后会再试。"},
+        "x_search": {"one": "当前没有能运行 X 搜索的供应商。请在 模型 › 供应商与路由 中把 {vendors} 的 API Key 添加为供应商；存在保险库里的密钥不会用于这里。", "several": "当前没有能运行 X 搜索的供应商。请在 模型 › 供应商与路由 中把 {vendors} 其中一家的 API Key 添加为供应商；存在保险库里的密钥不会用于这里。", "refused": "{sources} 拒绝了 X 搜索，当前没有能运行它的供应商。在 模型 › 工具 中清除拒绝记录后会再试。"}
       },
       "noSearchSource": "目前没有供应商可以执行网页搜索。请在 模型 › 工具 中添加搜索服务，或在 模型 › 供应商 中添加提供网页搜索的厂商 API Key。",
       "queryLimit": "搜索词超过 {limit} 个字符，请缩短后重试。",
@@ -1977,7 +2002,7 @@
       "nodeNotReady": "安装受支持的 Node.js 版本（^20.19.0 或 >=22.12.0）。",
       "dependencyPlatformUnsupported": "在支持的情况下使用系统依赖，或在发布该运行时的平台上运行 Avibe。",
       "dependencyArchiveUrlUnsupported": "将依赖清单配置为 HTTPS 或 file URL。",
-      "avaultAuthorizationRequired": "在 Avibe 的 Vault 页面选择「授权 avault」，或在运行 Avibe 的 Mac 上执行 `vibe vault key authorize`。macOS 对话框会出现在那台 Mac 上，而不是浏览器里：输入它的登录密码并选择「始终允许」。",
+      "avaultAuthorizationRequired": "在 Avibe 的保险库页面选择「授权 avault」，或在运行 Avibe 的 Mac 上执行 `vibe vault key authorize`。macOS 对话框会出现在那台 Mac 上，而不是浏览器里：输入它的登录密码并选择「始终允许」。",
       "vaultAgentBinaryRepair": "请联网后重启 Avibe，或运行 `vibe doctor repair avault --yes`。",
       "vaultAgentUntrustedSocket": "移除 Avibe 运行时目录下的符号链接并重启 Avibe。",
       "dependencyNotReady": "{retry}",
@@ -2411,9 +2436,13 @@
     "compactDeferred": "离线压缩未完成（{reason}）。",
     "compactFailed": "离线压缩失败：{detail}"
   },
+  "contextReturned": {
+    "topic": "{name}回到了 {time} 的存档点，这之后在这里聊的，它不记得了。"
+  },
   "partnerTopic": {
-    "quota": "{source} 额度已用完。你的消息还没有得到回答，恢复后再发一次。",
-    "personStopped": "这一轮被停止了，你的消息没有得到回答。需要的话再发一次。"
+    "opened": "开了新话题",
+    "notSent": "话题里有消息没有发出。",
+    "startFailed": "没能启动，话题里有消息没有发出。"
   },
   "topicList": {
     "error": {

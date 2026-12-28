@@ -1,5 +1,5 @@
 import type { TranslationKey } from '@/i18n/types';
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -14,6 +14,7 @@ import { Link } from 'react-router-dom';
 import clsx from 'clsx';
 
 import { useApi } from '../../context/ApiContext';
+import { isAuthorizationRefusal } from '../../lib/apiClient/authRefusal';
 import { useToast } from '../../context/ToastContext';
 import { copyTextToClipboard } from '../../lib/utils';
 import { Button } from '../ui/button';
@@ -62,24 +63,41 @@ export const DoctorPanel: React.FC<DoctorPanelProps> = ({
   const { t } = useTranslation();
   const api = useApi();
   const { showToast } = useToast();
-  const [loadingMode, setLoadingMode] = useState<'fast' | 'deep' | null>(null);
+  const [loadingMode, setLoadingMode] = useState<'fast' | 'deep' | null>('fast');
   const [results, setResults] = useState<any>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const runSeqRef = useRef(0);
 
-  const runDoctor = async (deep = false) => {
-    const mode = deep ? 'deep' : 'fast';
-    setLoadingMode(mode);
+  const readDoctor = useCallback(async (deep = false) => {
+    const seq = (runSeqRef.current += 1);
     try {
-      const res = await api.doctor({ deep });
+      const res = await api.doctor({ deep, quiet: true });
+      if (seq !== runSeqRef.current) return;
+      if (!res || typeof res !== 'object' || !Array.isArray(res.groups)) {
+        throw new Error('Invalid doctor response');
+      }
       setResults(res);
+      setLoadFailed(false);
+    } catch (err) {
+      if (seq !== runSeqRef.current) return;
+      if (isAuthorizationRefusal(err)) {
+        setResults(null);
+      }
+      setLoadFailed(true);
     } finally {
-      setLoadingMode(null);
+      if (seq === runSeqRef.current) setLoadingMode(null);
     }
-  };
+  }, [api]);
+
+  const runDoctor = useCallback(async (deep = false) => {
+    setLoadingMode(deep ? 'deep' : 'fast');
+    setLoadFailed(false);
+    await readDoctor(deep);
+  }, [readDoctor]);
 
   useEffect(() => {
-    runDoctor();
-    // eslint-disable-next-line react-hooks-js/exhaustive-deps
-  }, []);
+    void readDoctor(false);
+  }, [readDoctor]);
 
   const copyReport = async () => {
     if (!results) return;
@@ -105,10 +123,18 @@ export const DoctorPanel: React.FC<DoctorPanelProps> = ({
               {t(titleKey)}
             </h2>
             <p className="text-[12px] text-muted">
-              {results?.ok
-                ? t('dashboard.metricHealthHealthy')
-                : t('dashboard.metricHealthIssues')}
-              {totalChecks > 0 && ` · ${summary.pass}/${totalChecks}`}
+              {results ? (
+                <>
+                  {results.ok
+                    ? t('dashboard.metricHealthHealthy')
+                    : t('dashboard.metricHealthIssues')}
+                  {totalChecks > 0 && ` · ${summary.pass}/${totalChecks}`}
+                </>
+              ) : loadFailed ? (
+                t('waits.loadErrorInitial')
+              ) : (
+                t('common.loading')
+              )}
             </p>
           </div>
         </div>
@@ -160,6 +186,30 @@ export const DoctorPanel: React.FC<DoctorPanelProps> = ({
           </Button>
         </div>
       </div>
+
+      {results && loadFailed && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-[12px] text-destructive-ink"
+        >
+          <span>{t('waits.loadError')}</span>
+          <Button type="button" variant="outline" size="xs" onClick={() => void runDoctor(false)} disabled={loadingMode !== null}>
+            {t('common.retry')}
+          </Button>
+        </div>
+      )}
+
+      {!results && loadFailed && loadingMode === null && (
+        <div
+          role="alert"
+          className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-surface px-6 py-10 text-center"
+        >
+          <span className="text-[13px] text-muted">{t('waits.loadErrorInitial')}</span>
+          <Button type="button" variant="outline" size="xs" onClick={() => void runDoctor(false)}>
+            {t('common.retry')}
+          </Button>
+        </div>
+      )}
 
       {results && (
         <div className="flex flex-col gap-4">

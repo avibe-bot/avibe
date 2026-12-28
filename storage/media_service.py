@@ -13,7 +13,7 @@ import logging
 import mimetypes
 import secrets
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -102,11 +102,13 @@ def _fingerprint(local_path):
     return None, None
 
 
-def prepare_reply_file(local_path, kind):
+def prepare_reply_file(local_path, kind, *, keep_unread=False):
     """Filesystem half of registration. The proxy revalidates at open."""
     safe = str(Path(local_path).resolve())
     size, mtime = _fingerprint(safe)
     if size is None:
+        if keep_unread:
+            return [safe, None, None, None, None]
         raise ValueError('Not a regular file')
     mime = mimetypes.guess_type(safe)[0]
     return [safe, size, mtime, *_probe_image_dimensions(kind, mime, safe)]
@@ -124,6 +126,7 @@ def register(
     content_type: Optional[str] = None,
     message_id: Optional[str] = None,
     prepared=None,
+    on_create: Callable[[str], None] | None = None,
 ) -> str:
     """Register *local_path* under a token and return it, reusing an existing
     token for the same file so its proxy URL is stable + cacheable.
@@ -134,7 +137,8 @@ def register(
     change detector: a rewritten file (new size/mtime) mints a fresh token,
     busting the cache. ``content_type`` / ``file_ext`` / ``size_bytes`` are
     derived from the path when not supplied so the proxy response and UI card
-    don't re-compute them.
+    don't re-compute them. ``on_create`` may bind additional metadata inside
+    the transaction only when minting, never when reusing a historical token.
     """
     path = Path(local_path)
     name = file_name or path.name
@@ -197,6 +201,8 @@ def register(
         session_id=session_id,
         created_at=created_at,
     )
+    if on_create is not None:
+        on_create(token)
     return token
 
 

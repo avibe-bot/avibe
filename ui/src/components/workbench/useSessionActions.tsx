@@ -1,7 +1,7 @@
 import type * as React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Archive, Eye, EyeOff, FolderInput, GitFork, Hash, Pencil, Pin, PinOff } from 'lucide-react';
+import { Archive, CircleCheck, Eye, EyeOff, FolderInput, GitFork, Hash, Pencil, Pin, PinOff } from 'lucide-react';
 
 import { useApi } from '../../context/ApiContext';
 import type { WorkbenchSession } from '../../context/ApiContext';
@@ -13,6 +13,7 @@ import { changeSessionVisibility } from '../../lib/sessionVisibilityActions';
 import { archiveRequestIsLive, isSessionReadOnly, isSessionRestorableAfterArchive } from './sessionArchived';
 import { ArchiveSessionDialog } from './ArchiveSessionDialog';
 import type { SessionActionDescriptor } from './sessionActions';
+import { sessionLeaveAction, useEndTopic } from './useEndTopic';
 
 // ── One session action model, four render sites ───────────────────────────────
 // The desktop sidebar row, its right-click menu, the mobile projects row and the
@@ -44,8 +45,9 @@ export interface SessionActionsOptions {
   /** Navigate to a session (the fork target). Always called inside the
    *  unsaved-changes authorization's runner (see below). */
   onOpenSession: (sessionId: string) => void;
-  /** After a successful archive — the chat leaves the dead session, rows just drop. */
-  onArchived?: () => void;
+  /** After a successful archive — the chat leaves the dead session, rows just drop.
+   *  Ending a topic asks nothing first, so he may be in another chat by then: hence the id. */
+  onArchived?: (sessionId: string) => void;
   /** Mirror a write into a surface-local copy of the session (the chat page holds
    *  its own ``session`` state, which the provider cache doesn't feed). The session
    *  id is passed back so a surface that has since moved on can ignore it. */
@@ -106,6 +108,7 @@ export const useSessionActions = ({
   const pinningRef = useRef(false);
   const forkingRef = useRef(false);
   const movingVisibilityRef = useRef(false);
+  const { endTopic: runEndTopic, endingId } = useEndTopic();
 
   // A read-only session (archived, or a runtime-owned ``system`` row) refuses every
   // one of these server-side — 409 archived / 403 reserved_session — so the whole
@@ -124,10 +127,20 @@ export const useSessionActions = ({
     setArchiveRequestId(null);
   }, [targetId]);
 
+  // A topic with a partner is ended, not archived: nothing is lost with it, so it goes at once and can be taken back.
+  const partnerTopic = target?.visibility === 'topic';
+  const leaveAction = sessionLeaveAction(session, { writable, lifecycleWritable, botSession });
+  const ending = targetId !== null && endingId === targetId;
+  const endTopic = useCallback(() => {
+    if (!targetId) return;
+    void runEndTopic(ownerProjectId, targetId, onArchived);
+  }, [onArchived, ownerProjectId, runEndTopic, targetId]);
+
   const requestArchive = useCallback(() => {
     if (!targetId) return;
-    setArchiveRequestId(targetId);
-  }, [targetId]);
+    if (leaveAction === 'end') endTopic();
+    else if (leaveAction === 'archive') setArchiveRequestId(targetId);
+  }, [endTopic, leaveAction, targetId]);
 
   const togglePinned = useCallback(async () => {
     if (!target || pinningRef.current) return;
@@ -170,7 +183,7 @@ export const useSessionActions = ({
     }
   }, [target, ownerProjectId, forkSession, onOpenSession, authorizeNavigation]);
 
-  // A background session is reachable only by id (Agents → Runs, a link), and the
+  // A background session is reachable only by id (智能 → 运行中, a link), and the
   // chat header is where it is then read — so the row offers the way back instead
   // of a second hide.
   const inBackground = target?.visibility === 'background';
@@ -203,9 +216,23 @@ export const useSessionActions = ({
     // cannot reference the session you are already typing in, which is also why
     // the chat header never shows this row for its own session.
     // A topic with a partner runs nothing itself: there is nothing to fork, to hide or to refer to.
-    const partnerTopic = target.visibility === 'topic';
     const canReference = !partnerTopic && insertTarget != null && insertTarget.sessionId !== target.id;
     const rows: SessionActionDescriptor[] = botSession ? [] : [
+      ...(leaveAction === 'end'
+        ? [
+            {
+              id: 'end' as const,
+              group: 'end' as const,
+              icon: CircleCheck,
+              label: t('topics.menu.end'),
+              hint: archiveHint,
+              mint: true,
+              pending: ending,
+              disabled: ending,
+              onSelect: endTopic,
+            },
+          ]
+        : []),
       ...(onMoveStart
         ? [
             {
@@ -269,7 +296,7 @@ export const useSessionActions = ({
       disabled: movingVisibility,
       onSelect: () => void toggleVisibility(),
     });
-    if (lifecycleWritable && !botSession) {
+    if (leaveAction === 'archive') {
       rows.push({
         id: 'archive',
         group: 'lifecycle',
@@ -294,13 +321,17 @@ export const useSessionActions = ({
     inBackground,
     movingVisibility,
     toggleVisibility,
+    partnerTopic,
+    leaveAction,
+    ending,
+    endTopic,
     requestArchive,
     archiveHint,
     lifecycleWritable,
     botSession,
   ]);
 
-  const archiveDialog = lifecycleWritable && target && !botSession ? (
+  const archiveDialog = leaveAction === 'archive' && target ? (
     <ArchiveSessionDialog
       sessionId={archiveOpen ? archiveRequestId : null}
       sessionTitle={target.title}
@@ -309,7 +340,7 @@ export const useSessionActions = ({
       onOpenChange={(open) => setArchiveRequestId(open ? targetId : null)}
       onConfirm={async () => {
         await archiveSession(ownerProjectId, target.id);
-        onArchived?.();
+        onArchived?.(target.id);
       }}
     />
   ) : null;
@@ -318,6 +349,6 @@ export const useSessionActions = ({
     actions,
     archiveDialog,
     requestArchive,
-    canArchive: lifecycleWritable && target != null && !botSession,
+    canArchive: leaveAction !== null,
   };
 };

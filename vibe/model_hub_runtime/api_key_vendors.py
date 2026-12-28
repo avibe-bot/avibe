@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping
 from urllib.parse import urlsplit
 
 from config.v2_config import is_model_hub_source_id, normalize_model_hub_base_url, normalize_model_hub_vendor_id
@@ -167,11 +167,13 @@ class APIKeyVendorCatalogEntry:
     # The models.dev provider whose entries describe what this vendor's
     # official endpoint accepts; ``None`` when no mapping has been verified.
     models_dev_provider: str | None = None
+    chat_tool_reasoning_required: bool = False
     # Built-ins are catalog rows, not addable API-key vendors.
     built_in: bool = False
     source_id: str | None = None
     # Bundled wire metadata, never supplied by a caller or a remote catalog.
     search: dict | None = None
+    responses_reasoning: Literal["part", "parts"] | None = None
 
 
 def _catalog_path() -> Path:
@@ -336,8 +338,11 @@ def api_key_vendor_catalog() -> tuple[APIKeyVendorCatalogEntry, ...]:
         protocol = item.get("protocol")
         official_base_url = normalize_model_hub_base_url(item.get("official_base_url"))
         models_dev_provider = item.get("models_dev_provider")
+        chat_required = item.get("chat_tool_reasoning_required", False)
         if (
-            vendor_id == "custom"
+            not isinstance(chat_required, bool)
+            or (chat_required and protocol != "openai_chat")
+            or vendor_id == "custom"
             or vendor_id in seen_ids
             or not isinstance(label, str)
             or not label.strip()
@@ -350,6 +355,9 @@ def api_key_vendor_catalog() -> tuple[APIKeyVendorCatalogEntry, ...]:
             )
         ):
             raise ValueError("api-key vendor catalog is invalid")
+        reasoning = item.get("responses_reasoning")
+        if reasoning is not None and (protocol != "openai_responses" or reasoning not in ("part", "parts")):
+            raise ValueError("api-key vendor reasoning shape is invalid")
         built_in = item.get("built_in", False)
         if not isinstance(built_in, bool) or (built_in and protocol != "search"):
             raise ValueError("api-key vendor catalog is invalid")
@@ -376,8 +384,10 @@ def api_key_vendor_catalog() -> tuple[APIKeyVendorCatalogEntry, ...]:
                 label=label.strip(),
                 official_base_url=official_base_url,
                 protocol=protocol,
+                chat_tool_reasoning_required=chat_required,
                 models_dev_provider=models_dev_provider.strip() if models_dev_provider else None,
                 search=search,
+                responses_reasoning=reasoning,
                 built_in=built_in,
                 source_id=source_id,
             )
@@ -515,6 +525,16 @@ def is_official_api_key_endpoint(vendor: str, base_url: str) -> bool:
     protocol = pinned_api_key_protocol(vendor)
     identity = _endpoint_identity(base_url, protocol)
     return identity is not None and identity == _endpoint_identity(official, protocol)
+
+
+def responses_reasoning_shape(vendor: str, base_url: str | None) -> Literal["part", "parts"] | None:
+    """Only an official Responses endpoint can opt into plaintext reasoning replay."""
+    entry = api_key_vendor_entry(vendor)
+    if not entry or not entry.responses_reasoning:
+        return None
+    if base_url is not None and not is_official_api_key_endpoint(vendor, base_url):
+        return None
+    return entry.responses_reasoning
 
 
 def official_api_key_hosts() -> frozenset[str]:

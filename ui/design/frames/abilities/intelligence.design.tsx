@@ -347,6 +347,17 @@ const BALANCE_ALL_FORMS: BalanceSummary = {
       ],
     },
     BALANCE_LOW.accounts[1],
+    {
+      id: 'bal_relay_unread',
+      kind: 'relay',
+      host: 'relay-c.example.net',
+      display_name: null,
+      state: 'error',
+      error_key: 'models.balance.error.unavailable',
+      fetched_at: null,
+      balances: [],
+      sources: [],
+    },
   ],
 };
 
@@ -419,6 +430,15 @@ const designFrames = frames([
     title: '智能 · 好的一天（手机）',
     width: 390,
     height: 1120,
+    status: 'shipped',
+    fixtures,
+    render: () => <IntelligenceScene {...sceneDefaults} />,
+  },
+  {
+    name: 'narrow',
+    title: '智能 · 320 px 的手机：标题和按钮都放得下',
+    width: 320,
+    height: 640,
     status: 'shipped',
     fixtures,
     render: () => <IntelligenceScene {...sceneDefaults} />,
@@ -532,7 +552,7 @@ const designFrames = frames([
     name: 'balance-forms',
     title: '余额 · 一行，各种样子',
     width: 390,
-    height: 520,
+    height: 590,
     status: 'shipped',
     fixtures,
     render: () => (

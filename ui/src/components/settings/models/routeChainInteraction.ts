@@ -1,13 +1,19 @@
 import type { RouteHop } from "./types";
 
+let nextRowSeq = 0;
+const makeRowId = (): string => `route-hop-${++nextRowSeq}`;
+
 type GrabState = {
   index: number;
   originIndex: number;
   snapshot: RouteHop[];
+  snapshotIds: string[];
 };
 
 export type RouteChainInteraction = {
   draft: RouteHop[];
+  /** Unique, stable id per draft row so duplicate source+model hops keep distinct identities. */
+  rowIds: string[];
   focusIndex: number;
   grab: GrabState | null;
 };
@@ -39,10 +45,14 @@ const moveGrabbed = (
   const nextIndex = boundedIndex(targetIndex, state.draft.length);
   if (nextIndex === state.grab.index) return state;
   const draft = [...state.draft];
+  const rowIds = [...state.rowIds];
   const [moved] = draft.splice(state.grab.index, 1);
+  const [movedId] = rowIds.splice(state.grab.index, 1);
   draft.splice(nextIndex, 0, moved);
+  rowIds.splice(nextIndex, 0, movedId);
   return {
     draft,
+    rowIds,
     focusIndex: nextIndex,
     grab: { ...state.grab, index: nextIndex },
   };
@@ -52,6 +62,7 @@ export const createRouteChainInteraction = (
   draft: RouteHop[] = [],
 ): RouteChainInteraction => ({
   draft: cloneDraft(draft),
+  rowIds: draft.map(makeRowId),
   focusIndex: 0,
   grab: null,
 });
@@ -64,6 +75,7 @@ export function advanceRouteChainInteraction(
     case "reset":
       return {
         draft: cloneDraft(action.draft),
+        rowIds: action.draft.map(makeRowId),
         focusIndex: boundedIndex(
           action.focusIndex ?? state.focusIndex,
           action.draft.length,
@@ -78,6 +90,7 @@ export function advanceRouteChainInteraction(
     case "append":
       return {
         draft: [...state.draft, { ...action.hop }],
+        rowIds: [...state.rowIds, makeRowId()],
         focusIndex: state.draft.length,
         grab: null,
       };
@@ -87,13 +100,16 @@ export function advanceRouteChainInteraction(
         draft: state.draft.map((hop, index) =>
           index === action.index ? { ...action.hop } : hop,
         ),
+        rowIds: [...state.rowIds],
         focusIndex: action.index,
         grab: null,
       };
     case "remove": {
       const draft = state.draft.filter((_, index) => index !== action.index);
+      const rowIds = state.rowIds.filter((_, index) => index !== action.index);
       return {
         draft,
+        rowIds,
         focusIndex: boundedIndex(action.index, draft.length),
         grab: null,
       };
@@ -108,6 +124,7 @@ export function advanceRouteChainInteraction(
           index,
           originIndex: index,
           snapshot: cloneDraft(state.draft),
+          snapshotIds: [...state.rowIds],
         },
       };
     }
@@ -129,6 +146,7 @@ export function advanceRouteChainInteraction(
       return state.grab
         ? {
             draft: cloneDraft(state.grab.snapshot),
+            rowIds: [...state.grab.snapshotIds],
             focusIndex: boundedIndex(
               state.grab.originIndex,
               state.grab.snapshot.length,

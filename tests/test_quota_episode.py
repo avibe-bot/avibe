@@ -13,6 +13,7 @@ from core.bots import BotService
 from core.handlers.model_hub.provenance import QuotaCutFacts
 from core.agent_core.messages import TextBlock, UserMessage
 from core.session_turns import DeliveryRequest, SessionTurnManager
+from storage import topic_list_setting
 from storage.agent_transcript import SQLiteTranscriptStore
 from storage import message_deliveries as store, messages_service, quota_continuations as quota
 from storage.agent_session_rows import is_bot_session
@@ -42,11 +43,11 @@ def _manager(engine):
     return manager
 
 
-async def _accept(gate, sid, person=None):
+async def _accept(gate, sid, person=None, *, backend="vibey"):
     context = _context(sid)
     spec = context.platform_specific
-    spec["agent_session_target"].update(agent_backend="vibey", id=sid)
-    spec["agent_backend"] = "vibey"
+    spec["agent_session_target"].update(agent_backend=backend, id=sid)
+    spec["agent_backend"] = backend
     if person:
         request = DeliveryRequest(session_id=sid, priority="p3", content=person)
         turn = (await gate.deliver(request, context=context)).turn_id
@@ -58,10 +59,14 @@ async def _accept(gate, sid, person=None):
         with gate._engine.connect() as conn:
             attempt = store.get_turn(conn, turn)["start_attempt_id"]
             row = store.get_delivery(conn, obs.delivery_id)
-            spec.update(store.scheduled_delivery_provenance(store.delivery_payload(row))["platform_specific"])
+            if backend in ("claude", "codex"):
+                gate._prepare_turn_dispatch(context, store.get_turn(conn, turn), [row])
+                spec = context.platform_specific
+            else:
+                spec.update(store.scheduled_delivery_provenance(store.delivery_payload(row))["platform_specific"])
         assert gate._fence_outage_trial_native_start(turn, attempt)
     spec.update(turn_token=turn, agent_runtime_turn_token="rt-" + turn)
-    await gate.schedule_native_start(context, backend="vibey", runtime_key="base", runtime_turn_id="rt-" + turn)
+    await gate.schedule_native_start(context, backend=backend, runtime_key="base", runtime_turn_id="rt-" + turn)
     with gate._engine.connect() as conn:
         assert store.get_turn(conn, turn)["state"] == "active"
     return context, turn
@@ -394,6 +399,30 @@ async def test_joined_question_and_work_after_a_quota_cut(episode, case):
     else:
         assert "Messages that came after it were cut too and are not answered yet.\nThe route" in note
         assert "<silent>" not in note
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('marked', [False, True])
+@pytest.mark.parametrize('joined', [False, True])
+async def test_partner_quota_note_uses_the_claim_policy(episode, marked, joined):
+    from storage import turn_speech
+
+    engine, _ = episode
+    sid = 'ses_main'
+    gate = _manager(engine)
+    for step in range(1 + joined):
+        context, _ = await _accept(gate, sid, 'work' if not step else 'later')
+        await _fail(gate, context, step, wrote=not step)
+    with engine.begin() as conn:
+        topic_list_setting.update_settings(conn, {'enabled': marked})
+    _, trial = await _accept(gate, sid)
+    with engine.connect() as conn:
+        note = store.get_turn(conn, trial)['dispatch_text']
+        assert turn_speech.marked(conn, trial) is marked
+    expected = ('If that work is done by now, send nothing.' if marked else
+                'Messages that came after it were cut too and are not answered yet.' if joined else
+                'If that work is done by now, output only `<silent>reason</silent>`.')
+    assert f'Before the cut it may have begun to write. {expected}\nThe route' in note
 
 
 @pytest.mark.asyncio

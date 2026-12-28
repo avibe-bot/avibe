@@ -577,6 +577,226 @@ def test_request_nonfallback_renders_upstream_detail_verbatim() -> None:
     ) == i18n_t("modelHub.launch.request_incompatible", "en")
 
 
+@pytest.mark.parametrize(
+    "empty_detail",
+    [
+        "",
+        "   \t\n ",
+        "{}",
+        "{ }",
+        "[]",
+        "[ ]",
+        "[{}]",
+        "null",
+        "NULL",
+        " null ",
+        '"null"',
+        "[null]",
+        '""',
+        "''",
+        "()",
+        "{} []",
+        '{"": ""}',
+        '{"": null}',
+        '{"error":{}}',
+        '{"error":null}',
+        '{"error":{"message":""}}',
+        '{"detail":[]}',
+        '{"ok":false}',
+        "...",
+        "---",
+    ],
+)
+def test_request_nonfallback_ignores_unreadable_provider_detail(empty_detail: str) -> None:
+    projection = produce_turn_outcome(
+        "turn.request_nonfallback",
+        upstream_detail=empty_detail,
+    )
+
+    assert projection.upstream_detail is None
+    for language in ("en", "zh"):
+        assert render_turn_outcome_copy(projection, language) == i18n_t(
+            "modelHub.launch.request_incompatible", language
+        )
+    # Direct projection inputs (bypassing produce_turn_outcome) use the same check.
+    from core.handlers.model_hub.provenance import TurnOutcomeProjectionInput
+
+    direct = TurnOutcomeProjectionInput(
+        outcome="failed_terminal",
+        discriminator="request_nonfallback",
+        upstream_detail=empty_detail,
+    )
+    assert render_turn_outcome_copy(direct, "zh") == i18n_t(
+        "modelHub.launch.request_incompatible", "zh"
+    )
+
+
+def test_request_nonfallback_deeply_nested_brackets_do_not_raise() -> None:
+    nested = "[" * 200_000 + "]" * 200_000
+    projection = produce_turn_outcome(
+        "turn.request_nonfallback",
+        upstream_detail=nested,
+    )
+
+    assert projection.upstream_detail is None
+    assert render_turn_outcome_copy(projection, "zh") == i18n_t(
+        "modelHub.launch.request_incompatible", "zh"
+    )
+
+
+def test_request_nonfallback_large_json_int_does_not_overflow() -> None:
+    huge_int = '{"code":' + "9" * 400 + "}"
+    projection = produce_turn_outcome(
+        "turn.request_nonfallback",
+        upstream_detail=huge_int,
+    )
+
+    assert projection.upstream_detail == huge_int
+    assert render_turn_outcome_copy(projection, "en") == i18n_t(
+        "modelHub.launch.request_incompatible_detail", "en", detail=huge_int
+    )
+
+
+@pytest.mark.parametrize(
+    "short_detail",
+    [
+        "400",
+        "E42",
+        "bad_request",
+        "invalid_request_error",
+        "field cannot be null",
+        "额度不足",
+        '{"code":"E42"}',
+        '{"code":400}',
+        '{"error":{"message":"request rejected because context exceeded the limit…',
+    ],
+)
+def test_request_nonfallback_keeps_short_word_or_code_detail(short_detail: str) -> None:
+    projection = produce_turn_outcome(
+        "turn.request_nonfallback",
+        upstream_detail=short_detail,
+    )
+
+    assert projection.upstream_detail == short_detail
+    for language in ("en", "zh"):
+        assert render_turn_outcome_copy(projection, language) == i18n_t(
+            "modelHub.launch.request_incompatible_detail", language, detail=short_detail
+        )
+
+
+@pytest.mark.parametrize(
+    ("http_status", "connection_error"),
+    [
+        (500, False),
+        (None, False),
+        (None, True),
+    ],
+)
+@pytest.mark.parametrize("empty_detail", ["{}", "[]", "null", '""', "   "])
+def test_last_upstream_failure_and_sisters_omit_unreadable_detail(
+    http_status: int | None,
+    connection_error: bool,
+    empty_detail: str,
+) -> None:
+    source = _source("src_empty_detail01", "Pebble")
+    config = _config([source])
+    resolution = _terminal_resolution_facts(
+        config,
+        supply_status="degraded",
+        next_hop=(source.id, "shared-model"),
+    )
+    failure = TurnUpstreamFailure(
+        source="Pebble",
+        http_status=http_status,
+        detail=empty_detail,
+        connection_error=connection_error,
+        source_id=source.id,
+    )
+    projection = produce_turn_outcome(
+        "turn.exhausted",
+        config=config,
+        resolution=resolution,
+        last_upstream_failure=failure,
+    )
+
+    assert projection.last_upstream_failure == failure
+    for language in ("en", "zh"):
+        assert render_turn_outcome_copy(projection, language) == i18n_t(
+            "modelHub.launch.waiting_without_retry", language, model="shared-model"
+        )
+
+
+def test_last_upstream_failure_keeps_short_code_detail() -> None:
+    source = _source("src_code_detail01", "Pebble")
+    config = _config([source])
+    resolution = _terminal_resolution_facts(
+        config,
+        supply_status="degraded",
+        next_hop=(source.id, "shared-model"),
+    )
+    failure = TurnUpstreamFailure(
+        source="Pebble",
+        http_status=502,
+        detail="E_GATEWAY",
+        source_id=source.id,
+    )
+    projection = produce_turn_outcome(
+        "turn.exhausted",
+        config=config,
+        resolution=resolution,
+        last_upstream_failure=failure,
+    )
+
+    assert render_turn_outcome_copy(projection, "zh") == " ".join(
+        (
+            i18n_t("modelHub.launch.waiting_without_retry", "zh", model="shared-model"),
+            i18n_t(
+                "modelHub.launch.last_upstream_failure",
+                "zh",
+                source="Pebble",
+                status=502,
+                detail="E_GATEWAY",
+            ),
+        )
+    )
+
+
+def test_hosted_tool_refusal_omits_unreadable_upstream_detail() -> None:
+    from core.handlers.model_hub.service_hosted_tools import _executor_failure
+
+    def say(key: str, **kw: object) -> str:
+        return i18n_t(key, "zh", **kw)
+
+    outcome = RawCallOutcome(
+        kind=RawOutcomeKind.HTTP_ERROR,
+        source_id="src_hosted01",
+        model_id="img-1",
+        http_status=400,
+        error_code=None,
+        redacted_message="",
+        stream_started=False,
+        upstream_detail="{}",
+    )
+    refusal = _executor_failure(outcome, say, refused=None)
+    assert refusal is not None
+    assert "{}" not in refusal.error
+    assert "HTTP 400" in refusal.error
+
+    readable = RawCallOutcome(
+        kind=RawOutcomeKind.HTTP_ERROR,
+        source_id="src_hosted01",
+        model_id="img-1",
+        http_status=400,
+        error_code=None,
+        redacted_message="",
+        stream_started=False,
+        upstream_detail="bad_prompt",
+    )
+    refusal_readable = _executor_failure(readable, say, refused=None)
+    assert refusal_readable is not None
+    assert "HTTP 400: bad_prompt" in refusal_readable.error
+
+
 def test_upstream_detail_is_ignored_outside_request_nonfallback() -> None:
     projection = produce_turn_outcome(
         "turn.engine_down",
@@ -8471,7 +8691,7 @@ def test_hub_subscription_observation_binds_on_the_engine_declared_protocol(
                 vendor,
                 None,
                 credential_ref,
-                _MODEL_FREE_OBSERVATION_PROTOCOLS,
+                MODEL_PROTOCOLS,
             )
         )
 
@@ -8508,7 +8728,7 @@ def test_hub_subscription_projects_on_its_pin_whatever_the_api_key_pin_is(
         f"{vendor}-test.json",
     )
     protocol = hub_subscription_serving_protocol(vendor)
-    assert protocol in _MODEL_FREE_OBSERVATION_PROTOCOLS
+    assert protocol in MODEL_PROTOCOLS
 
     projected = state_store.sync_sources(
         [

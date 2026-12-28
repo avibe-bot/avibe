@@ -1,15 +1,16 @@
 /* @vitest-environment jsdom */
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
+const dock = vi.hoisted(() => ({ order: [] as string[], pins: [], undock: () => undefined, unpin: () => undefined }));
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
 vi.mock('../../context/DockContext', () => ({
-  useDock: () => ({ order: [], pins: [], undock: vi.fn(), unpin: vi.fn() }),
+  useDock: () => dock,
 }));
 vi.mock('../../lib/useAuthAccount', () => ({ useAuthAccount: () => ({ email: null }) }));
 vi.mock('../useShowPages', () => ({ useShowPageInventory: () => ({ pages: [] }) }));
@@ -20,9 +21,11 @@ vi.mock('../workbench/MorePage', () => ({
 }));
 
 import { MobileDockDrawer } from './MobileDockDrawer';
+import { FINGER_HELD_ATTRIBUTE } from '../../lib/fingerHold';
 
 afterEach(() => {
   cleanup();
+  dock.order = [];
   vi.clearAllMocks();
 });
 
@@ -54,4 +57,14 @@ describe('MobileDockDrawer settings entry', () => {
     expect(screen.queryByText('general-page')).toBeNull();
     expect(onClose).toHaveBeenCalled();
   });
+});
+
+it('lets nothing be selected while a finger holds a tile', () => {
+  dock.order = ['library'];
+  render(<MemoryRouter><MobileDockDrawer open onClose={vi.fn()} /></MemoryRouter>);
+  const tile = document.querySelector('button.select-none')!;
+  fireEvent.pointerDown(tile, { pointerType: 'touch' });
+  expect(document.documentElement.hasAttribute(FINGER_HELD_ATTRIBUTE)).toBe(true);
+  fireEvent.pointerUp(tile, { pointerType: 'touch' });
+  expect(document.documentElement.hasAttribute(FINGER_HELD_ATTRIBUTE)).toBe(false);
 });

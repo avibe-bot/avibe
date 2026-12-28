@@ -1,4 +1,4 @@
-"""Owner-only, private-IPC Session request reconstruction. Never a dispatch entry point."""
+"""Manager-gated, private-IPC Session request reconstruction. Never a dispatch entry point."""
 from __future__ import annotations
 
 import asyncio
@@ -31,7 +31,7 @@ from vibe.authorization import (
 
 def preview_caller(context: AuthorizationContext | None = None) -> dict[str, Any]:
     """Carry the invocation's explicit Web or ambient CLI authority, never the target Session's."""
-    return ipc_caller(context, 'owner')
+    return ipc_caller(context, 'member')
 
 
 def ipc_caller(context: AuthorizationContext | None, minimum: str) -> dict[str, Any]:
@@ -43,7 +43,7 @@ def ipc_caller(context: AuthorizationContext | None, minimum: str) -> dict[str, 
 
 
 def require_preview_owner(caller: object) -> AuthorizationContext:
-    return require_ipc_role(caller, 'owner')
+    return require_ipc_role(caller, 'member')
 
 
 def require_ipc_role(caller: object, minimum: str) -> AuthorizationContext:
@@ -56,7 +56,20 @@ def require_ipc_role(caller: object, minimum: str) -> AuthorizationContext:
     if caller.get("kind") != "remote" or not isinstance(caller.get(RESOURCE_USER_CONTEXT_METADATA_KEY), dict):
         raise InstanceAuthorizationError(minimum)
     authority = resource_user_context_from_metadata(caller)
-    if authority is None:
+    if authority is None or not authority.subject or not authority.instance_id:
+        raise InstanceAuthorizationError(minimum)
+    from storage.resource_access_service import (
+        RESOURCE_BINDING_STATE_PARTIAL,
+        RESOURCE_BINDING_STATE_READY,
+        _configured_resource_state,
+    )
+
+    state = _configured_resource_state()
+    if (
+        state.status not in {RESOURCE_BINDING_STATE_READY, RESOURCE_BINDING_STATE_PARTIAL}
+        or not state.instance_id
+        or state.instance_id != authority.instance_id
+    ):
         raise InstanceAuthorizationError(minimum)
     return require_instance_role(authority, minimum)
 
@@ -79,7 +92,7 @@ def build_preview_request(controller: Any, context: Any) -> AgentRequest:
         raise ValueError("request_preview_requires_vibey")
     cwd = target.get("workdir")
     cwd = os.path.abspath(os.path.expanduser(cwd)) if isinstance(cwd, str) and cwd else ""
-    if not cwd or not Path(cwd).is_dir():
+    if not cwd:
         # get_cwd()/resolve_agent_run_target() can create a missing workdir, even with create_session=False.
         raise ValueError("request_preview_workdir_unavailable")
     model, effort, explicit = session_model_settings(
@@ -177,7 +190,7 @@ def export_preview(preview: RequestPreview, *, requested_context_seq: int | None
 
 async def preview_session_request(controller: Any, context: Any, *, context_seq: int | None) -> Mapping[str, Any]:
     """The private controller boundary; caller authority must already be installed for this operation."""
-    require_instance_role(None, "owner")
+    require_instance_role(None, "member")
     request = await asyncio.to_thread(build_preview_request, controller, context)
     backend = getattr(getattr(controller, "agent_service", None), "agents", {}).get("vibey")
     if backend is None:

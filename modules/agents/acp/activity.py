@@ -1,7 +1,8 @@
 """Render ACP tool details for the shared Activity stream."""
 import difflib
+import os
 from collections.abc import Mapping, Sequence
-from pathlib import Path
+from pathlib import PurePath
 from typing import Any
 
 from .events import AcpToolCallUpdate
@@ -56,14 +57,12 @@ def _format_diff_preview_lines(old_text: str | None, new_text: str) -> list[str]
 def _readable_tool_path(raw_path: str, cwd: str | None) -> str:
     if not cwd:
         return raw_path
+    base = os.path.normpath(cwd)
+    target = os.path.normpath(os.path.join(base, raw_path))
     try:
-        resolved = (Path(cwd) / raw_path).resolve()
-    except OSError:
-        return raw_path
-    try:
-        return str(resolved.relative_to(Path(cwd).resolve()))
-    except (OSError, ValueError):
-        return str(resolved)
+        return str(PurePath(target).relative_to(PurePath(base)))
+    except ValueError:
+        return target
 
 
 def _extract_tool_content_texts(content: Sequence[Mapping[str, Any]]) -> list[str]:

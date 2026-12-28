@@ -164,6 +164,13 @@ const designFrames = frames([
     notice: { code: 'device_recovery_busy' },
     retryable: true,
   }),
+  frame('failed-interrupted-first-start', '失败卡片 · 首次启动中途中断（空数据库，提示移走文件后重启）', {
+    phase: 'failed',
+    origin: LOOPBACK_ORIGIN,
+    attempt: 1,
+    notice: { code: 'interrupted_first_start', path: SAMPLE_DB_PATH },
+    retryable: true,
+  }),
   frame('failed-insufficient-disk-space', '失败卡片 · 磁盘空间不足（未改动数据）', {
     phase: 'failed',
     origin: LOOPBACK_ORIGIN,

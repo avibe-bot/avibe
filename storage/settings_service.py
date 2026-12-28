@@ -90,6 +90,7 @@ def _merge_settings_changes(
 
 def _require_preserved_access_policy(
     current: SettingsState, candidate: SettingsState, *, baseline: bool = False,
+    tightened_rooms: frozenset[tuple[str, str]] = frozenset(),
 ) -> None:
     """Compare access effects against the snapshot held by the SQLite write lock."""
     from vibe.authorization import InstanceAuthorizationError
@@ -161,10 +162,12 @@ def _require_preserved_access_policy(
     changed = changed or any(guild_policy(current, p) != guild_policy(candidate, p) for p in platforms)
     changed = changed or any(
         binding(current, key) != binding(candidate, key)
+        and not (("channel", key) in tightened_rooms and not binding(current, key) and binding(candidate, key))
         for key in current.channels.keys() | candidate.channels.keys()
     )
     changed = changed or any(
         binding(current, key, thread=True) != binding(candidate, key, thread=True)
+        and not (("thread", key) in tightened_rooms and not binding(current, key, thread=True) and binding(candidate, key, thread=True))
         for key in current.threads.keys() | candidate.threads.keys()
     )
     if changed:
@@ -225,10 +228,10 @@ def available_main_bot_handle(conn: Connection) -> str | None:
 
 
 def _check_bot_bindings(
-    conn: Connection, current: SettingsState, candidate: SettingsState, *, explicit_owner: bool, snapshot: bool,
+    conn: Connection, current: SettingsState, candidate: SettingsState, *, explicit_manager: bool, snapshot: bool,
     default_room: ChannelSettings | None = None,
-) -> dict[str, None]:
-    """Check Owner edits under the write lock and collect affected Bots in order.
+) -> tuple[dict[str, None], frozenset[tuple[str, str]]]:
+    """Check manager edits under the write lock and collect affected Bots in order.
 
     A topic override also pins or masks its parent's destination. Protect both
     creating that override and deleting it to expose the parent's Bot again.
@@ -236,6 +239,7 @@ def _check_bot_bindings(
     from vibe.authorization import InstanceAuthorizationError
 
     affected: dict[str, None] = {}
+    tightened: set[tuple[str, str]] = set()
     for kind, before, after in (
         ("channel", current.channels, candidate.channels),
         ("thread", current.threads, candidate.threads),
@@ -246,7 +250,7 @@ def _check_bot_bindings(
                 raise StaleScopeAgentBindingError(scope_id=key)
             old, new = before.get(key), after.get(key)
             default_handle = None
-            if explicit_owner and old is None and new is default_room and isinstance(new, ChannelSettings) and new.enabled:
+            if explicit_manager and old is None and new is default_room and isinstance(new, ChannelSettings) and new.enabled:
                 default_handle = available_main_bot_handle(conn)
                 if default_handle is not None:
                     new.routing = RoutingSettings(bot_handle=default_handle)
@@ -266,8 +270,10 @@ def _check_bot_bindings(
                 parent_key = _make_scoped_key(platform, channel_id) if platform else channel_id
                 parent = (current if old is None else candidate).channels.get(parent_key)
                 changed = changed or bool(parent and parent.routing.bot_handle)
-            if changed and not explicit_owner:
-                raise InstanceAuthorizationError("owner")
+            if changed and not explicit_manager:
+                raise InstanceAuthorizationError("member")
+            if kind != "user" and handle is not None and changed and isinstance(new, ChannelSettings) and new.require_bind:
+                tightened.add((kind, key))
             # A bulk replacement has no Bot CAS token, even for an omitted
             # channel. Only dedicated DELETE removes a user or topic row:
             # the user POST merges, and the topic POST only upserts.
@@ -280,7 +286,7 @@ def _check_bot_bindings(
             if changed and handle is not None and handle != default_handle:
                 if handle not in available_scope_bots(conn):
                     raise ScopeBotUnavailableError(handle)
-    return affected
+    return affected, frozenset(tightened)
 
 
 class ScopeBotUnavailableError(ValueError):
@@ -391,11 +397,12 @@ class SQLiteSettingsService:
             # IM, bind codes and import have ambient local authority for other
             # settings, but never supply the Web caller's explicit identity.
             explicit_owner = user_context is not None and context.can_manage_access_members
-            affected_bots = _check_bot_bindings(
-                conn, current, state, explicit_owner=explicit_owner, snapshot=mutate is None, default_room=default_room,
+            explicit_manager = user_context is not None and context.can_manage_instance
+            affected_bots, tightened_rooms = _check_bot_bindings(
+                conn, current, state, explicit_manager=explicit_manager, snapshot=mutate is None, default_room=default_room,
             )
             if not context.can_manage_access_members:
-                _require_preserved_access_policy(current, state)
+                _require_preserved_access_policy(current, state, tightened_rooms=tightened_rooms)
             # Check all caller-supplied routes first, even on creation. Only the
             # server may supply the default, and only for these exact inserts.
             if new_dm_keys and (mutate is not None or explicit_owner):

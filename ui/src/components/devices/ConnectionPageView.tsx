@@ -382,7 +382,13 @@ export function ConnectionPageView({
             )}
             {/* Refused as not eligible, it is not offered again: nothing here would change that. */}
             {(unbind?.state === 'ready' || unbind?.state === 'failed') && (
-              <Button variant="ghost" size="compact" className="text-destructive-ink" disabled={unbind.busy} onClick={actions.onUnbind}>
+              <Button
+                variant="ghost"
+                size="compact"
+                className={`text-destructive-ink${unbind.busy ? ' cursor-not-allowed opacity-50' : ''}`}
+                aria-disabled={unbind.busy || undefined}
+                onClick={unbind.busy ? undefined : actions.onUnbind}
+              >
                 {unbind.busy && <LoaderCircle className="motion-safe:animate-spin" />}
                 {t('devices.unbind.action')}
               </Button>

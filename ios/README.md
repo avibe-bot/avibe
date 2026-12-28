@@ -2204,7 +2204,14 @@ again (11-28)** for the public build until the owner approves the card on his
 phone (off 11-26, on 11-27). Off, the shell does not announce
 `lockScreenProgress`, so no page shows the setting; the setting reads off (the
 user's stored choice is kept for a later switched-on build), nothing starts a card, and a card an earlier build left ends at launch and
-when the App comes to the front. Switching on again also means adding
+when the App comes to the front. While off, the shell still announces
+`turnObservation: 1` for `liveActivity.observe` alone so leaving a conversation
+runs a dry-run start check and queues up to eight metadata-only `turn_card`
+records for the next direct rendezvous. Only a phone whose stored
+`avibe.liveActivities.enabled` setting is already on sends the read-only
+running-Turn lookup (on observation changes and foreground return); the dry run
+never calls `Activity.request`, registers, ends cards, or writes the setting or
+persisted ledger. Switching on again also means adding
 `lockScreenProgress: 1` to `NativeShellMetadata.capabilities`. The DEBUG Turn
 card fixture (`TurnActivityFixtureLaunch`) starts its card directly, so the
 layout UI test runs either way.

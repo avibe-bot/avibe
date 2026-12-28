@@ -74,6 +74,8 @@ class ScriptedProvider:
 
     async def stream(self, request: ModelRequest, cancel: CancelToken) -> AsyncIterator[ProviderEvent]:
         self.requests.append(deepcopy(request))
+        if request.on_upload is not None:
+            await request.on_upload()  # The scripted transport has accepted it, even if the reply stalls.
         if not self.scripts:
             raise AssertionError("the loop made an unscripted provider call")
         script = self.scripts.popleft()

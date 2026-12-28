@@ -156,6 +156,8 @@ describe('rendered Markdown Find matching parity', () => {
     // The input a Retry press admits draws no row, so Find never lands on it.
     const retryMsg = makeMsg('m4', 'Retried', { author: 'harness', type: 'harness', source: 'harness', author_name: 'retry' });
     expect(buildLocalFindMatches([retryMsg], 'Retried', true)).toEqual([]);
+    // Nor on what a Session goes on with by itself after a failed run.
+    expect(buildLocalFindMatches([{ ...retryMsg, author_name: 'failure_continuation' }], 'Retried', true)).toEqual([]);
   });
 
   it('keeps zero-false-negative prefilter parity on HTML entities, inline markup, image prefix, and contextual Greek sigma', () => {

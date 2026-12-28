@@ -5,7 +5,7 @@ import { hasDesktopClient } from '../desktop/bridge';
 import { DesktopDragRegion } from './DesktopDragRegion';
 import { DesktopWindowChrome } from './DesktopWindowChrome';
 import { canBringDesktopAppForward, desktopDragRegion, isDesktopShell, isNativeAppWindow } from '../lib/desktopShell';
-import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { AlertTriangle, FolderTree, Grid2x2, Inbox, LayoutGrid, RotateCcw, RotateCw, Settings } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -20,6 +20,7 @@ import { ShellSidebarContext } from '../context/ShellSidebarContext';
 import { NewSessionSheetContext, type OpenNewSessionSheet } from '../context/NewSessionSheetContext';
 import { StandaloneAppTabContext } from '../context/StandaloneAppTabContext';
 import { useApi, type MacOSLoginSessionStatus } from '../context/ApiContext';
+import { WorkbenchInboxActionsContext } from '../context/WorkbenchInboxContext';
 import { useStatus } from '../context/StatusContext';
 import { PendingVaultRequestsProvider } from '../context/PendingVaultRequestsProvider';
 import { PendingDeviceRequestsProvider } from '../context/PendingDeviceRequestsProvider';
@@ -68,6 +69,7 @@ import { hasNativeCapability } from '../lib/native';
 import { onPageReactivated } from '../lib/pageActivity';
 import { adoptPersistedLanguage } from '../lib/useLanguageSelection';
 import { isInstanceOwnerOnlyPath, isOwnerOnlyPath } from '../lib/adminNavigation';
+import { firstAbilityPath, isAbilityPath, isAbilityRouteDenied } from '../lib/abilityEntries';
 import { useSettingsResumePath } from '../lib/settingsSectionMemory';
 import {
   closeSettingsOverlay,
@@ -530,8 +532,15 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     capabilities.is_instance_owner,
   );
   const api = useApi();
+  const inboxActions = useContext(WorkbenchInboxActionsContext);
   const location = useLocation();
   const navigate = useNavigate();
+  const lastPathnameRef = useRef(location.pathname);
+  useEffect(() => {
+    if (lastPathnameRef.current === location.pathname) return;
+    lastPathnameRef.current = location.pathname;
+    inboxActions?.commitMarkAllRead();
+  }, [inboxActions, location.pathname]);
   const settingsOverlayOrigin = useSettingsOverlayOrigin(location);
   // Settings owns the foreground surface, even while a retained Workbench
   // origin stays mounted behind it. Keep this distinction at the shell boundary
@@ -743,11 +752,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
     && capabilities.can_use_show_pages;
   const localSystemPath = isOwnerOnlyPath(location.pathname);
   const instanceOwnerPath = isInstanceOwnerOnlyPath(location.pathname);
-  const resourceUseDenied =
-    (location.pathname.startsWith('/agents') && !capabilities.can_use_agents) ||
-    (location.pathname.startsWith('/harness') && !capabilities.can_chat) ||
-    (location.pathname.startsWith('/skills') && !capabilities.can_use_skills) ||
-    (location.pathname.startsWith('/vaults') && !capabilities.can_use_vault_secrets);
+  const resourceUseDenied = isAbilityRouteDenied(location.pathname, capabilities);
   const appAccessDenied = location.pathname.startsWith('/apps/') && !canUseDock && !canUseShowPageApp;
   if (
     (localSystemPath && !capabilities.can_manage_instance) ||
@@ -792,6 +797,7 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
   // is the main Bot for the Owner and the new-session ＋ for everyone else
   // (WorkbenchMobileTabBar). Capabilities routes to Agents and stays active
   // across the four capability pages.
+  const abilityTabTo = firstAbilityPath(capabilities);
   const workbenchTabs: ShellNavItem[] = [
     { to: '/inbox', label: t('nav.inbox'), icon: Inbox },
     {
@@ -800,11 +806,11 @@ export const AppShell: React.FC<AppShellProps> = ({ footer }) => {
       icon: FolderTree,
       match: (p: string) => isWorkbenchTabPath(p, topicListEnabled),
     },
-    ...(capabilities.can_use_agents || capabilities.can_use_skills || capabilities.can_use_vault_secrets ? [{
-      to: capabilities.can_use_agents ? '/agents' : capabilities.can_use_skills ? '/skills' : '/vaults',
+    ...(abilityTabTo ? [{
+      to: abilityTabTo,
       label: t('nav.capabilities'),
       icon: LayoutGrid,
-      match: (p: string) => ['/agents', '/balance', '/skills', '/harness', '/vaults'].some((x) => p.startsWith(x)),
+      match: isAbilityPath,
     }] : []),
     // Apps (§7.1b): replaces the old 更多 route tab. Tapping toggles the Dock
     // drawer (the mobile Dock) rather than navigating; `grid-2x2` distinguishes

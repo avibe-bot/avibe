@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_NOTIFICATION_PREFERENCES,
   badgeTotal,
+  inboxCategory,
   notificationMode,
   parseNotificationPreferences,
   unreadByCategory,
@@ -22,6 +23,16 @@ describe('notification preferences', () => {
 
   it("splits unread by the live Bot list, not by the id's prefix", () => {
     expect(counts).toEqual({ bot: 2, session: 9 });
+  });
+
+  it('prefers server-declared categoryBySession so partner topics count as Bots without an ID-prefix rule', () => {
+    const categories = { top_cso_1: 'bot' as const, ses_ordinary: 'session' as const };
+    expect(inboxCategory('top_cso_1', new Set(['ses_main']), categories)).toBe('bot');
+    expect(inboxCategory('ses_ordinary', new Set(['ses_main']), categories)).toBe('session');
+    const split = unreadByCategory({ top_cso_1: 2, ses_ordinary: 4, ses_main: 1 }, new Set(['ses_main']), categories);
+    expect(split).toEqual({ bot: 3, session: 4 });
+    expect(badgeTotal(split, BOTS_ONLY)).toBe(3);
+    expect(badgeTotal(split, SESSIONS_ONLY)).toBe(4);
   });
 
   // The same fixture runs against the server's split_unread_counts and badge_total

@@ -45,6 +45,7 @@ from core.handlers.model_hub.adapter import (
     RuntimePlatformUnsupportedError,
     RenewalProviderCode,
     SignInRequired,
+    SubscriptionRecovery,
     SearchCredentialCheck,
     SearchResponse,
     MODEL_PROTOCOLS,
@@ -58,6 +59,7 @@ from core.handlers.model_hub.identifiers import model_id_without_credential_addr
 from core.handlers.model_hub import reset_cards
 from core.handlers.model_hub.balance import (
     BALANCE_FETCH_TIMEOUT_SECONDS,
+    BALANCE_PROBE_TIMEOUT_SECONDS,
     RELAY_SITES,
     BalanceError,
     balance_target,
@@ -147,41 +149,13 @@ _OAUTH_ENDPOINTS = {
 }
 
 
-# The local surface the pinned engine serves a hub-held subscription on.
-#
-# A subscription's protocol is not a fact about the vendor's public API — it is a
-# fact about how the engine that holds the credential exposes it to us, the same
-# kind of shipped product knowledge as `vibe/data/api_key_vendors.json`. It is
-# stated for the vendors whose grant no response probe can reach: the credential
-# never leaves the engine, and the upstream behind it is the vendor's CLI plane
-# rather than an endpoint Avibe may synthesize a request against.
-#
-# Read from the engine at the commit `cliproxyapi_manifest.json` pins
-# (v7.3.16, `c404af96`); each row is one of its serving surfaces, not a guess:
-#
-#   gemini  `internal/translator/antigravity/openai/chat-completions/init.go:9`
-#           registers `translator.Register(OpenAI, Antigravity, ...)`, so an
-#           OpenAI-chat request is translated to the antigravity upstream at
-#           `cloudcode-pa.googleapis.com/v1internal:generateContent`.
-#   kimi    `internal/runtime/executor/kimi_executor.go:54` reports
-#           `FormatOpenAI` from `RequestToFormat`, `:119` translates to
-#           `openai`, and `:150` calls the upstream's `/v1/chat/completions`.
-#   xai     `internal/runtime/executor/xai_executor_request.go:517` accepts
-#           `FormatOpenAI` and folds its output controls into the Responses body
-#           the executor sends to `/responses`
-#           (`internal/runtime/executor/xai_executor_execute.go:45`).
-#
-# All three land on `openai_chat`. This table is not required to agree with
-# `vibe/data/api_key_vendors.json`, and for `xai` it no longer does: that catalog
-# pins the protocol Avibe speaks to a vendor's *public* API with a key it holds,
-# while this one names the surface the engine serves a credential it holds
-# itself. The engine reaches xAI's Responses API from either, so the api-key
-# channel is pinned to the surface OpenAI is steering the ecosystem toward and
-# this one keeps the surface the shipped grant path was verified on.
+# CLI grants stay in the engine. Pin its serving surface instead of probing the vendor's public API:
+# Gemini uses the native /v1beta translator (internal/translator/antigravity/gemini/init.go), including
+# non-Gemini models on the same grant. xAI's executor posts to /responses; a Chat hop loses encrypted
+# reasoning between tools. Kimi keeps its existing surface.
 _HUB_SUBSCRIPTION_PROTOCOLS = {
-    "gemini": "openai_chat",
+    **model_hub_config.HUB_SUBSCRIPTION_CHAT_UPGRADES,
     "kimi": "openai_chat",
-    "xai": "openai_chat",
 }
 _SEARCH_BODY_MAX_BYTES = 8 * 1024 * 1024
 _BALANCE_BODY_MAX_BYTES = 256 * 1024
@@ -1584,7 +1558,10 @@ async def _balance_get(url: str, authorization: str | None) -> tuple[int, dict[s
     headers = {"Accept": "application/json", "User-Agent": f"Avibe/{AVIBE_VERSION}"}
     if authorization is not None:
         headers["Authorization"] = authorization
-    timeout = aiohttp.ClientTimeout(total=BALANCE_FETCH_TIMEOUT_SECONDS)
+    timeout = aiohttp.ClientTimeout(
+        total=BALANCE_FETCH_TIMEOUT_SECONDS if authorization is not None else BALANCE_PROBE_TIMEOUT_SECONDS,
+        sock_connect=BALANCE_PROBE_TIMEOUT_SECONDS,
+    )
     try:
         async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
             async with session.get(url, headers=headers, allow_redirects=False) as response:
@@ -1594,7 +1571,13 @@ async def _balance_get(url: str, authorization: str | None) -> tuple[int, dict[s
                     if len(body) > _BALANCE_BODY_MAX_BYTES:
                         raise BalanceError("malformed")
                 return response.status, dict(response.headers), bytes(body)
-    except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError):
+    except aiohttp.ClientError:
+        # Not reached; a connect timeout is one of these.
+        raise BalanceError("unavailable", host_wide=True) from None
+    except asyncio.TimeoutError:
+        # Reached, but slow with this key. The host's other keys may well answer.
+        raise BalanceError("unavailable") from None
+    except (OSError, ValueError):
         raise BalanceError("unavailable", host_wide=True) from None
 
 
@@ -1731,6 +1714,16 @@ class _OAuthFlow:
             error_detail=self.error_detail,
             engine_release=self.engine_release,
         )
+
+
+def _renewal_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return instant if instant.tzinfo is not None else None
 
 
 class CLIProxyEngineAdapter:
@@ -2569,6 +2562,11 @@ class CLIProxyEngineAdapter:
             self.supervisor.reload_config_if_running(previous)
         except EngineConfigLostError:
             # Nothing the engine runs is Avibe's to restore.
+            self.state_store.replace_sources(previous)
+            raise
+        except EngineCredentialHelperUnavailableError:
+            # The render failed before any config reached the engine; restoring
+            # the projection must not re-render the unreadable credential.
             self.state_store.replace_sources(previous)
             raise
         except Exception:
@@ -3539,7 +3537,7 @@ class CLIProxyEngineAdapter:
         """
 
         metadata = await run_owned_in_thread(
-            self.state_store.credential_metadata,
+            self.state_store.read_credential_metadata,
             credential_ref,
         )
         normalized_vendor = vendor.strip().lower()
@@ -3938,7 +3936,7 @@ class CLIProxyEngineAdapter:
 
     async def subscription_sign_in_required(
         self, bindings: Mapping[str, tuple[str, str]],
-    ) -> dict[str, SignInRequired]:
+    ) -> dict[str, SignInRequired | SubscriptionRecovery]:
         # Don't let a passive status read enter lifecycle recovery. Only a running,
         # already-admitted generation can have a current renewal report.
         if self.lifecycle is not None and not self.lifecycle.recovered:
@@ -3946,10 +3944,10 @@ class CLIProxyEngineAdapter:
         return await self._running_subscription_failures(bindings)
 
     @engine_operation
-    async def _running_subscription_failures(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired]:
+    async def _running_subscription_failures(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired | SubscriptionRecovery]:
         return await run_owned_in_thread(self._read_renewal_failures, bindings)
 
-    def _read_renewal_failures(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired]:
+    def _read_renewal_failures(self, bindings: Mapping[str, tuple[str, str]]) -> dict[str, SignInRequired | SubscriptionRecovery]:
         client = self.supervisor.client_if_running()
         if client is None:
             return {}
@@ -3978,7 +3976,7 @@ class CLIProxyEngineAdapter:
                 matched.setdefault((provider, name), []).append(row)
         failures = {}
         for key, rows in matched.items():
-            if len(rows) != 1 or len(names[key]) != 1 or rows[0].get("requires_sign_in") is not True:
+            if len(rows) != 1 or len(names[key]) != 1 or type(rows[0].get("requires_sign_in")) is not bool:
                 continue
             source_id = names[key][0]
             vendor, ref = bindings[source_id]
@@ -3989,15 +3987,19 @@ class CLIProxyEngineAdapter:
             row = rows[0]
             error, event = row.get("refresh_error"), row.get("renewal_event")
             code = error.get("code") if isinstance(error, dict) else None
-            timestamp = event.get("occurred_at") if isinstance(event, dict) else None
-            try:
-                at = datetime.fromisoformat(timestamp.replace("Z", "+00:00")) if isinstance(timestamp, str) else None
-            except ValueError:
-                at = None
-            failures[source_id] = SignInRequired(
-                provider_code=code if code in get_args(RenewalProviderCode) else None,
-                occurred_at=at if at is not None and at.tzinfo is not None else None,
-            )
+            expires = _renewal_time(row.get("access_token_expires_at"))
+            inferred = _renewal_time(row.get("last_inference_verified_at")) if row.get("inference_verified") is True else None
+            if row["requires_sign_in"]:
+                failures[source_id] = SignInRequired(
+                    provider_code=code if code in get_args(RenewalProviderCode) else None,
+                    occurred_at=_renewal_time(event.get("occurred_at")) if isinstance(event, dict) else None,
+                    access_token_expires_at=expires, inference_at=inferred,
+                    access_ended=row.get("renewal_state") == "expired_sign_in_required",
+                )
+            else:
+                renewed = _renewal_time(row.get("last_renewal_verified_at")) if row.get("renewal_verified") is True else None
+                if expires or renewed or inferred:
+                    failures[source_id] = SubscriptionRecovery(expires, renewed, inferred)
         return failures
 
     @engine_operation

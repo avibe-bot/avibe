@@ -421,6 +421,9 @@ async def test_not_active_during_shutdown_is_confirmed_and_consumed_on_restart(m
     await restarted.recover_durable_delivery_state(SID, service_restart=True)
     turn = _turn(engine, tid)
     assert (turn["state"], turn["terminal_outcome"], turn["settled_by"]) == ("terminal", "canceled", "adapter_not_active")
+    from tests.test_person_stop_row import _rows
+    with engine.connect() as conn:
+        assert len(_rows(conn)) == 1
     assert len(starts) == 1 and result["ok"] and result["status"] == "cancel_requested"
 
 

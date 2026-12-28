@@ -830,3 +830,38 @@ def test_installer_helper_failures_keep_only_the_current_errno(tmp_path, monkeyp
     manifest.write_text("{}")
     invalid = manager.ensure()
     assert not invalid["ok"] and "os_errno" not in invalid
+
+@pytest.mark.parametrize("language", ["en", "zh"])
+async def test_credential_storage_error_keeps_the_detail_sentence_in_gateway(tmp_path, language):
+    from tests.test_model_hub_l3 import _service, _source
+
+    service = _service(tmp_path, sources=[_source("src_primary01", "Primary")])
+    service.resolve_with_recovery = AsyncMock(
+        side_effect=ModelHubError(
+            "credential_storage_unavailable",
+            status=503,
+            detail="modelHub.errors.credential_storage_unreadable",
+        )
+    )
+    gateway = ModelHubTurnGateway(service, language_provider=lambda: language)
+    turn_id = f"turn-unreadable-{language}"
+    base_url, token = await gateway.endpoint(
+        "codex", process_scope="/repo", turn_id=turn_id,
+        requested_model_id="shared-model", resolved_model_id="shared-model",
+        source_id="src_primary01",
+    )
+    try:
+        async with aiohttp.ClientSession(trust_env=False) as client:
+            response = await client.post(
+                f"{base_url}/v1/responses",
+                json={"model": "shared-model", "input": "ping", "stream": False},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert response.status == 503
+            payload = await response.json()
+        assert payload["error"]["code"] == "credential_storage_unavailable"
+        assert payload["error"]["message"] == i18n_t(
+            "modelHub.errors.credential_storage_unreadable", language,
+        )
+    finally:
+        await gateway.close()

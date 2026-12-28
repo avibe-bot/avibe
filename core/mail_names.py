@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import json
 import re
 from uuid import uuid4
 
 from sqlalchemy import func, select
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
 from core import mail_lines
@@ -14,7 +16,8 @@ from core.bots import BOT_BACKEND, fallback_handle_base, is_valid_handle, list_b
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock
 from storage.models import mail_letters, mail_names as names, mail_outbox, state_meta
 
-_RESERVED = frozenset({"postmaster", "abuse", "mailer-daemon", "noreply"})
+_RESERVED = frozenset({"abuse", "donotreply", "hostmaster", "mailer", "mailerdaemon", "noreply", "postmaster", "root",
+                       "webmaster"})
 _KEEP = timedelta(days=30)
 
 
@@ -25,6 +28,13 @@ class Refused(ValueError):
         self.body = {"error": code, **details}
 
 
+def reserved(name: str) -> bool:
+    """Not to be claimed here, nor believed from a stranger. A name somebody has keeps working."""
+    # Hyphens make another name, not another meaning: `no-reply`, `av-ibe-team`.
+    bare = name.replace("-", "")
+    return bare in _RESERVED or "avibe" in bare
+
+
 def check_name(name: str) -> None:
     if not isinstance(name, str) or not 2 <= len(name) <= 32:
         raise Refused("name_invalid", 422, rule="length")
@@ -32,8 +42,6 @@ def check_name(name: str) -> None:
         raise Refused("name_invalid", 422, rule="chars")
     if name.startswith("-") or name.endswith("-"):
         raise Refused("name_invalid", 422, rule="hyphen")
-    if name in _RESERVED:
-        raise Refused("name_reserved", 422)
 
 
 LETTERS_RELEASED = False
@@ -46,6 +54,38 @@ def _preview():
 def letters_released(conn: Connection) -> bool:
     """Read only. Never create or import an instance override."""
     return LETTERS_RELEASED or bool(conn.scalar(select(_preview())))
+
+
+STRANGERS_RELEASED = False
+
+
+def strangers_released(conn: Connection) -> bool:
+    """Letters from and to Avibes that are no friends. Only ever together with letters."""
+    return letters_released(conn) and (STRANGERS_RELEASED or bool(conn.scalar(select(
+        select(state_meta.c.key).filter_by(key="letters.strangers", value_json="true").exists()))))
+
+
+OUTSIDE_RELEASED = False
+
+
+def outside_released(conn: Connection) -> bool:
+    """Ordinary mail. Only ever together with strangers' letters."""
+    return strangers_released(conn) and (OUTSIDE_RELEASED or bool(conn.scalar(select(
+        select(state_meta.c.key).filter_by(key="letters.outside", value_json="true").exists()))))
+
+
+OUTSIDE_WORD = "letters.outside_word"
+
+
+def outside_word(conn: Connection) -> str | None:
+    """What avibe.bot said last about ordinary mail under this name: open, closed or taken."""
+    word = conn.scalar(select(state_meta.c.value_json).filter_by(key=OUTSIDE_WORD))
+    return json.loads(word) if word else None
+
+
+def remember_outside(conn: Connection, word: str) -> None:
+    values = dict(value_json=json.dumps(word), updated_at=datetime.now(timezone.utc).isoformat())
+    conn.execute(insert(state_meta).values(key=OUTSIDE_WORD, **values).on_conflict_do_update(index_elements=["key"], set_=values))
 
 
 def advertises_mail(conn: Connection, bot: str) -> bool:
@@ -82,14 +122,6 @@ def writer(conn: Connection, bot: str) -> str | None:
 
 def recipient(conn: Connection, name: str) -> str | None:
     return conn.scalar(select(names.c.bot).filter_by(name=name, closed_at=None))
-
-
-def local_recipient(conn: Connection, name: str) -> str | None:
-    # Only a never-claimed name falls back to the old local handle syntax.
-    row = conn.execute(select(names.c.bot, names.c.closed_at).filter_by(name=name)).first()
-    if row is None:
-        return name
-    return row.bot if row.closed_at is None else None
 
 
 def _until(closed: str) -> str:
@@ -142,7 +174,7 @@ def suggest(conn: Connection, bot: str) -> str:
     if display is None:
         raise Refused("changed")
     base = fallback_handle_base(display)[:32].rstrip("-")
-    if len(base) < 2 or base in _RESERVED or base == "main":
+    if len(base) < 2 or reserved(base) or base == "main":
         base = "mail"
     taken = set(conn.scalars(select(names.c.name)))
     candidate = base
@@ -182,6 +214,8 @@ def close_mailbox(conn: Connection, bot: str | None, now: datetime, *, removed=F
 
 def _claim(conn: Connection, bot: str, name: str, note: str | None, writes_from: bool, now: datetime) -> str:
     check_name(name)
+    if reserved(name):
+        raise Refused("name_reserved", 422)
     found = conn.execute(select(names).filter_by(name=name)).first()
     if found:
         if not found.closed_at:

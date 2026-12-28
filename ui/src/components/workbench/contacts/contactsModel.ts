@@ -36,7 +36,6 @@ export type PartnerListRowModel = {
 };
 
 export type WaitsRowModel = {
-  alert?: string;
   value?: string;
   href: string;
   loading?: boolean;
@@ -335,15 +334,9 @@ export function resolvePartnerRowLine(
     };
   }
 
+  // Written more than a day ago, it is no longer what the partner is doing now: the row reads as if there were none.
   const ownLine = typeof partner.line === 'string' ? normalizeSingleLine(partner.line) : '';
-  if (ownLine) {
-    if (isOlderThanOneDay(partner.line_set_at, now)) {
-      const age = formatRelativeTimestamp(partner.line_set_at, t, now);
-      return {
-        text: age ? `${age} · ${ownLine}` : ownLine,
-        tone: 'default',
-      };
-    }
+  if (ownLine && !isOlderThanOneDay(partner.line_set_at, now)) {
     return { text: ownLine, tone: 'default' };
   }
 
@@ -382,30 +375,10 @@ export function buildPartnerListRows(
 }
 
 /**
- * Sentence under the Contacts title:
- * - Reader cannot read waits, count has not been read yet, or last re-read failed (`stale`): no line (`undefined`).
- * - At least one failing timer (`problem > 0`): "N 个定时出了问题。" / "N timers have a problem.".
- * - Count read with no failing timers (`problem === 0`): "没有新的事。" / "Nothing new.".
- */
-export function resolveContactsHeaderState(
-  counts: HarnessWaitsCounts | null | undefined,
-  canReadWaits: boolean,
-  t: TFunction,
-  options?: { stale?: boolean },
-): string | undefined {
-  if (!canReadWaits || options?.stale) return undefined;
-  const problem = counts?.problem;
-  if (typeof problem !== 'number' || !Number.isFinite(problem)) return undefined;
-  if (problem > 0) {
-    return t('contacts.header.problemWaits', { count: problem });
-  }
-  return t('contacts.header.nothingNew');
-}
-
-/**
  * Summary row for "定时和等待" at the bottom of the Contacts list.
  * Returns null when the reader may not read waits.
  * Missing counts stay unknown (`value: undefined`), never fabricated as "0" or "没有".
+ * How many timers have a problem is not said here (owner, 2026-12-27): the page behind the row shows it.
  */
 export function resolveWaitsRowSummary(
   counts: HarnessWaitsCounts | null | undefined,
@@ -414,18 +387,12 @@ export function resolveWaitsRowSummary(
   options?: { loading?: boolean },
 ): WaitsRowModel | null {
   if (!canReadWaits) return null;
-  const problem = counts?.problem;
   const waiting = counts?.waiting;
-  const alert =
-    typeof problem === 'number' && Number.isFinite(problem) && problem > 0
-      ? t('contacts.waitsRow.problem', { count: problem })
-      : undefined;
   let value: string | undefined;
   if (typeof waiting === 'number' && Number.isFinite(waiting)) {
     value = waiting === 0 ? t('contacts.none') : String(waiting);
   }
   return {
-    alert,
     value,
     href: allWaitsPath(),
     loading: Boolean(options?.loading && value === undefined),
@@ -491,7 +458,7 @@ export function resolvePartnerCardModel({
     : null;
 
   const doingText = typeof activity.line === 'string' ? normalizeMultilinePlainText(activity.line) : '';
-  const doing: PartnerCardOwnLine | null = doingText
+  const doing: PartnerCardOwnLine | null = doingText && !isOlderThanOneDay(activity.line_set_at, now)
     ? {
         text: doingText,
         when: formatRelativeTimestamp(activity.line_set_at, t, now),

@@ -4,10 +4,16 @@ from __future__ import annotations
 from contextlib import contextmanager
 import json
 from secrets import token_hex
+import time
 
 from core.agent_core.tools.base import CallInstance
 
 ENV = 'AVIBE_SPEECH_CALL'
+#: What every shell of another backend than Vibey carries. Nobody can tell there which command belongs to which step, so a
+#: word belongs to the Turn its Session has running, also that of a process in the background (Product, 2026-12-27).
+TURN = 'turn'
+#: In seconds. A program that runs a command has begun; only the record of it can be a moment behind.
+_START_CONFIRMED_WITHIN = 5.0
 _shells: dict[str, tuple[str, CallInstance]] = {}
 
 
@@ -16,11 +22,15 @@ def shell_call(env, turn_id, call):
     # Only the controller loop installs/removes bindings. Workers take a single
     # snapshot after acquiring the writer. Never hold a lock across execution.
     token = json.dumps([token_hex(16), call.session_id, call.response_id, call.response_seq, call.tool_call_id])
+    from storage import turn_speech
+
+    turn_speech.begin_call(turn_id, call)
     _shells[token] = (turn_id, call)
     try:
         yield {**env, ENV: token}
     finally:
         _shells.pop(token, None)
+        turn_speech.end_call(turn_id, call)
 
 
 def release_shell(env):
@@ -36,6 +46,34 @@ def live_shell(token):
     return None
 
 
+def _call_of(engine, token, sid, key) -> tuple[str | None, CallInstance | None]:
+    """The command's token and the call it stands for. Without a Turn that speaks it is a command like any without one.
+
+    One of another backend speaks in the Turn its Session has running; asked again with the same key, in the one it has spoken
+    in. Its first command can be quicker than the record of the start, so it waits a moment for that, and for no other Turn.
+    """
+    if token != TURN:
+        return token, _identity(token) if token else None
+    if not (sid and key):
+        return None, None
+    from storage import turn_speech
+
+    until, waits_for = time.monotonic() + _START_CONFIRMED_WITHIN, None
+    while True:
+        with engine.connect() as conn:
+            spoke_in = conn.exec_driver_sql(
+                'SELECT sender_turn_id FROM agent_messages WHERE operation_key=? AND sender_session_id=?', (key, sid)).scalar()
+            turn, confirmed = (spoke_in, True) if spoke_in else turn_speech.of_a_shell(conn, sid)
+        if not turn or turn != (waits_for or turn):
+            return None, None
+        if confirmed:
+            return TURN, CallInstance(sid, turn, None, key)
+        if time.monotonic() > until:
+            return None, None
+        waits_for = turn
+        time.sleep(0.1)
+
+
 def _identity(token: str) -> CallInstance | None:
     # Untrusted after a restart: enough to check the fingerprint, never to write.
     try:
@@ -48,41 +86,59 @@ def _identity(token: str) -> CallInstance | None:
 
 
 def _denial(conn, sid, handle, *, stale=False):
+    from storage import turn_speech
     from storage.message_deliveries import active_turn
-    from storage.state_switches import enabled_switches
-    from storage.agent_session_rows import is_bot_session
 
     turn = active_turn(conn, sid)
     if turn and json.loads(turn['terminal_evidence_json'] or '{}').get('speaks_by_send') is True:
         return {'ok': False, 'code': 'room_background', 'handle': handle}
-    if stale or (not turn and enabled_switches(conn, {'experimental.speaks_by_send.' + sid}) and is_bot_session(conn, sid)):
+    if stale or (not turn and turn_speech.speaks(conn, sid)):
         return {'ok': False, 'code': 'room_no_live_turn', 'handle': handle}
+    return None
+
+
+def _whose(engine, topic) -> str | None:
+    """The partner who speaks in this topic, told to the owner's Agents alone."""
+    from core.bots import bot_handle_for_session_id
+    from storage import project_access_service as access, rooms
+    from vibe.authorization import default_authorization_context
+
+    with engine.connect() as conn:
+        if access.can_read_partner_topic(conn, default_authorization_context()):
+            return bot_handle_for_session_id(rooms.person_of(conn, topic))
     return None
 
 
 def send_room(controller, request) -> dict | None:
     """Return None only for ordinary Agent Run admission. No room failure falls through."""
-    from core.bots import bot_handle_for_session_id
     from core.caller_context import caller_context_from_env
-    from core.im_reply import Refused
     from core.send_address import AddressError, room_address
-    from storage.agent_session_rows import is_partner_topic, reserve_write_lock
-    from storage.background import run_update_event_transaction
+    from storage import rooms
+    from storage.agent_session_rows import is_bot_session, is_partner_topic
     from storage.db import get_cached_sqlite_engine
 
     args = request.arguments
     caller = caller_context_from_env(request.caller_env)
     sid = caller.session_id if caller else None
-    handle = bot_handle_for_session_id(sid)
+    handle = rooms.address_of(sid) if sid else None
     raw = args['address']
     name, _, suffix = raw.strip().partition('/')
-    token = args.get('speech_call')
-    call = _identity(token) if token else None
+    engine = get_cached_sqlite_engine()
+    token, call = _call_of(engine, args.get('speech_call'), sid, args.get('operation_key'))
     if call and call.session_id != sid:
         return {'ok': False, 'code': 'room_no_live_turn'}
-    if not handle or not (name == handle or is_partner_topic(name)):
-        return None
-    engine = get_cached_sqlite_engine()
+    if name == sid != handle:
+        # ``ses_vibey`` can be an ordinary chat of the Agent vibey, and goes by its own id as every other does. To a partner
+        # its full id names itself as somebody else would: a letter.
+        with engine.connect() as conn:
+            if not is_bot_session(conn, sid):
+                name, raw = handle, handle + raw.strip()[len(sid):]
+    if is_partner_topic(name) and (other := _whose(engine, name)) not in (None, handle):
+        return {'ok': False, 'code': 'room_of_another', 'address': name, 'handle': other}
+    if not rooms.spoken_in(sid, name):
+        return None  # Another Session, or nobody: a letter.
+    if not token and caller.is_a_definitions_command and name == handle:
+        return None  # A script says nothing to a person. Its words wake the Session it belongs to, as they always have.
     if not token:
         with engine.connect() as conn:
             return _denial(conn, sid, handle)
@@ -94,26 +150,46 @@ def send_room(controller, request) -> dict | None:
         return {'ok': False, 'code': 'room_wrong_answer', 'address': name, 'number': suffix}
     if args.get('queue') or args.get('later'):
         return {'ok': False, 'code': 'room_when', 'address': name}
-    from core import speech
-    from core.workbench_media import prepare_reply_media
-
     params = (call, name, address.answers, args['message'], args['operation_key'])
+    return _spoken(engine, handle, token, call, args['message'],
+                   lambda speech, conn, prepared: speech.speak(
+                       conn, *params, prepared=prepared, reopen=args.get('reopen', False),
+                       quick_replies=getattr(getattr(controller, 'config', None), 'reply_enhancements', True)),
+                   lambda speech, conn: speech.prior(conn, *params))
+
+
+def _spoken(engine, handle, token, call, text, say, found) -> dict:
+    """Words of a foreground command: ``say`` while its call lives, later only ``found``, what it said already."""
+    from core import speech
+    from core.im_reply import Refused
+    from core.workbench_media import prepare_reply_media
+    from storage.agent_session_rows import reserve_write_lock
+    from storage.background import run_update_event_transaction
+
     try:
-        prepared = prepare_reply_media(args['message']) if token in _shells else None
+        prepared = prepare_reply_media(text) if token == TURN or token in _shells else None
         with run_update_event_transaction(engine) as conn:
             reserve_write_lock(conn)
-            binding = live_shell(token)
-            if binding and binding[1] == call:
-                saved = speech.speak(conn, *params, prepared=prepared,
-                                     quick_replies=getattr(getattr(controller, 'config', None), 'reply_enhancements', True))
-            else:
-                saved = speech.prior(conn, *params)
-                if not saved:
-                    return _denial(conn, sid, handle, stale=True)
-        return {'ok': True, 'kind': 'room', 'address': name, 'number': saved.number}
+            # ``say`` asks itself whether the Turn still runs; a command of Vibey has to be running too.
+            if token == TURN or ((binding := live_shell(token)) and binding[1] == call):
+                word = say(speech, conn, prepared)
+            elif not (word := found(speech, conn)):
+                return _denial(conn, call.session_id, handle, stale=True)
+        return {'ok': True, 'kind': 'room', 'address': word.ref.partition('/')[0], 'number': word.number}
     except speech.RoomRefused as exc:
         return {'ok': False, 'code': str(exc), **exc.fields}
-    except Refused as exc:
-        if str(exc) == 'not_bound':
-            return {'ok': False, 'code': 'room_not_found', 'address': name}
+    except Refused:
         return {'ok': False, 'code': 'room_unavailable'}
+
+
+def open_topic(engine, sid, handle, args, *, project_id, quick_replies, language) -> dict:
+    """``vibe topic new``: the topic and its first words, or neither."""
+    token, call = _call_of(engine, args.speech_call, sid, args.operation_key)
+    if not call or call.session_id != sid:
+        with engine.connect() as conn:
+            return _denial(conn, sid, handle) or {'ok': False, 'code': 'room_no_live_turn', 'handle': handle}
+    return _spoken(engine, handle, token, call, args.message,
+                   lambda speech, conn, prepared: speech.open_topic(
+                       conn, call, args.title, project_id, args.message, args.operation_key,
+                       language=language, prepared=prepared, quick_replies=quick_replies),
+                   lambda speech, conn: speech.opened(conn, call, args.message, args.operation_key))

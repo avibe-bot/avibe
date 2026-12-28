@@ -253,7 +253,7 @@ export function RenameDialogs({ host, rename, address, devices, rebindOffered = 
           <DomainField
             name={rename.name}
             // A refusal (「已被占用」 among them) is said once, in its sentence below.
-            check={rename.name && !validDomainName(rename.name) ? 'invalid' : null}
+            check={rename.name && !validDomainName(rename.name, reclaiming) ? 'invalid' : null}
             readOnly={!actions.onRenameNameChange}
             onChange={actions.onRenameNameChange}
             label={t('devices.rename.newName')}
@@ -299,7 +299,7 @@ export function RenameDialogs({ host, rename, address, devices, rebindOffered = 
         )}
         <DialogFooter>
           <Button variant="ghost" onClick={actions.onRenameClose}>{t('common.cancel')}</Button>
-          <Button variant="default" disabled={blocking || !validDomainName(rename.name) || rename.busy} onClick={actions.onRenameContinue}>
+          <Button variant="default" disabled={blocking || !validDomainName(rename.name, reclaiming) || rename.busy} onClick={actions.onRenameContinue}>
             {reclaiming ? t('devices.rename.takeBackAction') : t('common.continue')}
           </Button>
         </DialogFooter>

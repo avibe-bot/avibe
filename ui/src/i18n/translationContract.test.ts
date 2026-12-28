@@ -3,7 +3,6 @@ import type { TFunction } from 'i18next';
 import { createInstance } from 'i18next';
 import { describe, expect, it } from 'vitest';
 import type { ProxyUrlField } from '../components/shared/ProxyUrlField';
-import type { WorkbenchModulePlaceholder } from '../components/workbench/WorkbenchModulePlaceholder';
 import type { AppDefinition } from '../apps/registry';
 import type { SourceStatePresentation } from '../components/settings/models/sourceStatePresentation';
 import { FilesApiError, fileBrowserErrorMessage } from '../lib/filesApi';
@@ -13,7 +12,7 @@ import { setTopicListCopyEnabled, type TOPIC_LIST_ONLY_KEYS } from './topicList'
 import type { TopicListOnlyKey } from './i18next';
 import topicListEn from './topicList/en.json';
 import topicListZh from './topicList/zh.json';
-import type { TranslationKey } from './types';
+import type { TranslationKey, TranslationPrefix } from './types';
 import type { ResourceTextPaths, TranslationPaths } from './resourceTypes';
 import type baseEn from './en.json';
 import type accountEn from './desktop/en.json';
@@ -34,7 +33,7 @@ function compilerContract(t: TFunction, key: TranslationKey) {
   const state: Pick<SourceStatePresentation, 'key'> = { key: 'settings.models.upstream.state.standby' };
   // @ts-expect-error a source label must be a text leaf
   state.key = 'settings.models';
-  const module: ComponentProps<typeof WorkbenchModulePlaceholder> = { icon: null, i18nPrefix: 'workbench.modules.skills' };
+  const module: { i18nPrefix: TranslationPrefix<'title'> & TranslationPrefix<'description'> } = { i18nPrefix: 'liveActivity' };
   // @ts-expect-error prefix lacks both required text children
   module.i18nPrefix = 'common';
   // @ts-expect-error a plural-only family requires count, so is not a plain label

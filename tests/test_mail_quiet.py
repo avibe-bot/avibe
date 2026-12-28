@@ -9,12 +9,13 @@ import pytest
 from sqlalchemy import select
 
 from core import inbox_events, mail, mail_notice, mail_quiet
-from core.handlers.mail import _deliver_remote
+from core.handlers.mail import _send_numbered
 from core.mail_exchange import Outcome, State
 from core.mail_exchange_work import ExchangeWork
 from core.mail_friends import Friends
 from storage import models
 from tests import mail_relay_double as wire
+from tests.test_mail import _read_letters, _unread
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_friend_settings import _api
 from tests.test_mail_friends import _ask, _next, _only, _rows
@@ -48,6 +49,12 @@ def _letter(homes, bot="bob"):
     assert homes.send(bot).outcome == Outcome.ACCEPTED
     assert _next(homes, "Two") == State.READY
     return homes.store("Two").store.log(bot=bot, full=True)[0]
+
+
+def _ordinary(homes):
+    from tests.test_mail_peer import OTHER, _from_friend
+
+    return _from_friend(homes.store("Two"), OTHER, to_bot="bob", from_avibe=OTHER.label).arrival
 
 
 def _count(conn, table):
@@ -90,7 +97,7 @@ def test_identical_in_flight_ciphertext_has_identical_wire_outcome_and_timing(ho
                 deepcopy(server.receipts), deepcopy(server.marks), server.friends_state.copy(), homes.use("Two").next_pull)
 
     ordinary = collect()
-    assert book.store.unread_count("bob") == 1
+    assert _unread(book.store, "bob") == 1
     # Rewind the isolated recipient and the double to the same handoff. Block
     # between the real PULL and admission, not before the sender dispatches.
     with book.store.engine.connect() as conn:
@@ -100,7 +107,7 @@ def test_identical_in_flight_ciphertext_has_identical_wire_outcome_and_timing(ho
     calls.clear()
     server.after["pull"] = lambda: _block(homes)
     assert collect() == ordinary
-    assert book.store.unread_count("bob") == 0 and homes.received()[0].quiet == "blocked"
+    assert _unread(book.store, "bob") == 0 and homes.received()[0].quiet == "blocked"
     assert not _rows(book, "blocked") and not _rows(book, "request")
 
 
@@ -154,26 +161,25 @@ def test_quiet_is_history_but_absent_at_every_unread_boundary(homes, monkeypatch
     first = _letter(homes)
     assert first.quiet == "blocked" and first.read_at is None
     assert changes == [True] and not wakes
-    assert store.log(bot="bob", full=True) == [first] and store.list_for("bob")[0].quiet == "blocked"
-    assert store.unread_count("bob") == 0 and not store.list_for("bob", unread=True)
-    assert store.read_batch("bob", 10, "ses_bob") == ([], 0)
+    assert store.log(bot="bob", full=True) == [first]
+    assert _unread(store, "bob") == 0
+    assert not _read_letters(store, "bob")
     with store.engine.begin() as conn:
-        assert not mail._has_unread(conn, "bob") and mail._unread_count(conn, "bob", local_only=True) == 0
+        assert not mail._has_unread(conn, "bob") and mail._unread_count(conn, "bob") == 0
         assert not mail_notice._latest_unread_letter(conn, "bob")
         assert not mail_notice._next_notice(conn, "bob") and not mail_notice._reserve(conn, "bob")
         assert not conn.scalar(select(models.runtime_records.c.id).filter_by(id=mail._notice_id("bob")))
-    local = store.create("ses_carol", "bob", "local", "normal")
+    ordinary = _ordinary(homes)
     newest = _letter(homes)
-    assert [row.id for row in store.list_for("bob", unread=True)] == [local.id]
-    assert store.read("bob", [newest.id], "ses_bob")[0].quiet == "blocked"
-    assert store.unread_count("bob") == 1
+    assert _read_letters(store, "bob", newest.id)[0].quiet == "blocked"
+    assert _unread(store, "bob") == 1
     with store.engine.connect() as conn:
         assert mail_notice._next_notice(conn, "bob") == mail._notice_id("bob")
-        assert mail_notice._latest_unread_letter(conn, "bob") == {"date": local.date, "id": local.id}
-        assert not mail_notice._has_newer_unread_letter(conn, "bob", {"date": local.date, "id": local.id})
-    assert [row.id for row in store.read_unread("bob", 10, "ses_bob")] == [local.id]
+        assert mail_notice._latest_unread_letter(conn, "bob") == {"date": ordinary.date, "id": ordinary.id}
+        assert not mail_notice._has_newer_unread_letter(conn, "bob", {"date": ordinary.date, "id": ordinary.id})
+    assert [row.id for row in _read_letters(store, "bob")] == [ordinary.id]
     with pytest.raises(LookupError):
-        store.read("carol", [newest.id], "ses_carol")
+        _read_letters(store, "carol", newest.id)
 
 
 @pytest.mark.parametrize("read", [(), (1,), (0, 1, 2)])
@@ -189,18 +195,19 @@ def test_unblock_preserves_explicit_reads_and_notifies_once_only_for_unread(home
         reason="blocked", newest=kept[-1].id)])
     view = _api(homes, "Two", "letter", id=kept[0].id)
     assert view == dict(id=kept[0].id, address="alice@one", name="Desk", to=partner, at=kept[0].date, verified=True,
-                        first=True, subject="subject", text="private message", more=2,
+                        reason="blocked", friend=True, first=True, subject="subject", text="private message", more=0, older=None,
+                        gone_at=(mail._now() - timedelta(seconds=270) + timedelta(days=30)).isoformat(),
                         gone_on=(mail._now() - timedelta(seconds=270) + timedelta(days=30)).date().isoformat())
     assert not _api(homes, "Two", "letter", id=kept[-1].id)["first"]
     assert all(row.read_at is None for row in store.log())
-    seen = store.read("bob", [kept[i].id for i in read], "ses_bob") if read else []
+    seen = [_read_letters(store, "bob", kept[i].id)[0] for i in read]
     pending = [letter.id for i, letter in enumerate(kept) if i not in read]
     events = []
     monkeypatch.setattr(inbox_events, "publish_mail_friends_updated", lambda: events.append(True))
     assert _api(homes, "Two", "unblock", id=uid) == {}
     assert events == [True] and _api(homes, "Two", "quiet") == {"count": 0, "senders": []}
     assert _api(homes, "Two")["friends"][0]["id"] == uid
-    assert store.unread_count("bob") == len(pending)
+    assert _unread(store, "bob") == len(pending)
     by_id = {row.id: row for row in store.log()}
     for prior in seen:
         assert by_id[prior.id].read_at == prior.read_at and by_id[prior.id].read_by_session == "ses_bob"
@@ -208,16 +215,34 @@ def test_unblock_preserves_explicit_reads_and_notifies_once_only_for_unread(home
         assert _count(conn, models.runtime_records) == int(bool(pending))
         assert mail_notice._next_notice(conn, "bob") == (mail._notice_id("bob") if pending else None)
         assert not conn.scalar(select(models.mail_friend_work.c.id).filter_by(kind="quiet"))
-    rows, more = store.read_batch("bob", 2, "ses_bob")
-    assert [row.id for row in rows] == pending[:2] and more == len(pending[2:])
+    assert [row.id for row in _read_letters(store, "bob")] == pending
     assert all(not row.quiet for row in store.log()) and not _only(book).blocked_at
+
+
+def test_older_link_counts_only_reachable_letters_and_skips_a_hand_over(homes):
+    _start(homes)
+    _block(homes)
+    first, middle, last = [_letter(homes) for _ in range(3)]
+
+    def link(item):
+        view = _api(homes, "Two", "letter", id=item.id)
+        return view["older"], view["more"]
+
+    assert link(last) == (middle.id, 2) and link(middle) == (first.id, 1)
+    _api(homes, "Two", "hand_over", id=middle.id)
+    assert _api(homes, "Two", "letter", 409, id=middle.id) == {"error": "changed"}
+    assert link(last) == (first.id, 1) and link(first) == (None, 0)
 
 
 def test_hand_over_is_atomic_only_for_the_named_partner_and_only_once(homes, monkeypatch):
     book = _start(homes)
     _block(homes)
     row, other = _letter(homes), _letter(homes, "carol")
-    book.store.read("bob", [row.id], "ses_bob")
+    _read_letters(book.store, "bob", row.id)
+    numbers = models.mail_numbers
+    with book.store.engine.begin() as conn:
+        conn.execute(numbers.delete().filter_by(row_id=row.id))  # Quiet history from before numbering.
+        other_number = conn.scalar(select(numbers.c.number).filter_by(row_id=other.id))
     with monkeypatch.context() as patch:
         def fail(*args, **kwargs):
             raise RuntimeError("notice failed")
@@ -225,16 +250,21 @@ def test_hand_over_is_atomic_only_for_the_named_partner_and_only_once(homes, mon
         patch.setattr(mail, "_arm_notice", fail)
         with pytest.raises(RuntimeError, match="notice failed"):
             _api(homes, "Two", "hand_over", id=row.id)
-    assert _api(homes, "Two", "quiet")["count"] == 2 and not book.store.unread_count("bob")
+    assert _api(homes, "Two", "quiet")["count"] == 2 and not _unread(book.store, "bob")
+    with book.store.engine.connect() as conn:
+        assert not conn.scalar(select(numbers.c.number).filter_by(row_id=row.id))
     assert _api(homes, "Two", "hand_over", id=row.id) == {}
-    assert book.store.unread_count("bob") == 1 and _only(book).blocked_at
+    assert _unread(book.store, "bob") == 1 and _only(book).blocked_at
+    with book.store.engine.connect() as conn:
+        assert conn.scalar(select(numbers.c.number).filter_by(row_id=other.id)) == other_number
+        assert conn.scalar(select(numbers.c.number).filter_by(row_id=row.id)) == other_number + 1
     assert _api(homes, "Two", "hand_over", 409, id=row.id) == {"error": "changed"}
     assert _api(homes, "Two", "letter", 409, id=row.id) == {"error": "changed"}
     with book.store.engine.begin() as conn:
         table = models.agents
         conn.execute(table.update().where(table.c.metadata_json.contains('"handle": "carol"')).values(enabled=False))
     assert _api(homes, "Two", "hand_over", 409, id=other.id) == {"error": "no_partner"}
-    assert _api(homes, "Two", "quiet")["count"] == 1 and not book.store.unread_count("carol")
+    assert _api(homes, "Two", "quiet")["count"] == 1 and not _unread(book.store, "carol")
     assert _api(homes, "Two", "unblock", id=_only(book).entry_id) == {}
     assert book.store.log(bot="carol")[0].quiet is None
     with book.store.engine.connect() as conn:
@@ -248,11 +278,14 @@ def test_sending_and_replying_answer_the_writer_without_revealing_private_state_
     row = _letter(homes)
     service = homes.use("Two")
     target = mail.Address("alice", "one")
-    for verb, address, parent in (("send", target, None), ("reply", None, row.id)):
-        answer = _deliver_remote(service, "ses_bob", address, str(target), "subject", "body", parent, verb)
+    denied = _send_numbered(service, book.store, "ses_bob", target, "body", row.id, 1)
+    assert denied["code"] == "unread_answer"
+    _read_letters(book.store, "bob", row.id)
+    for parent in (None, row.id):
+        answer = _send_numbered(service, book.store, "ses_bob", target, "body", parent, 1 if parent else None)
         assert answer["ok"] and answer["answers_quiet"] is True
     _api(homes, "Two", "unblock", id=uid)
-    result = _deliver_remote(service, "ses_bob", target, str(target), "subject", "body", None, "send")
+    result = _send_numbered(service, book.store, "ses_bob", target, "body", None, None)
     assert result["ok"] and "answers_quiet" not in result and not _only(book).blocked_at
 
 
@@ -273,8 +306,9 @@ def test_expiry_is_sparse_and_exact_with_no_late_release_or_lost_replay_evidence
     assert _api(homes, "Two", "unblock", id=uid) == {}
     book.expire()
     assert [letter.id for letter in book.store.log()] == [later.id]
-    assert book.store.unread_count("bob") == 1
+    assert _unread(book.store, "bob") == 1
     with book.store.engine.connect() as conn:
+        assert conn.scalars(select(models.mail_numbers.c.row_id)).all() == [later.id]
         assert _count(conn, models.mail_peer_refs) == 1 and _count(conn, models.mail_decisions) == 2
         assert not conn.scalar(select(models.mail_friend_work.c.id).filter_by(kind="quiet"))
 
@@ -299,7 +333,7 @@ def test_release_starts_one_notice_cycle_even_when_the_last_notice_was_for_a_new
     quiet = _letter(homes)
     assert quiet.date == ten.isoformat()
     homes.relay.advance(3600)
-    newer = book.store.create("ses_carol", "bob", "local", "ordinary")
+    newer = _ordinary(homes)
     assert newer.date == (ten + timedelta(hours=1)).isoformat()
     monkeypatch.setattr(mail_notice, "_admit", lambda conn, bot, text, uid: {"delivery_id": uid})
     marker = select(models.runtime_records).filter_by(id=mail._notice_id("bob"))
@@ -329,7 +363,7 @@ def test_day_thirty_in_a_paused_round_does_not_require_friend_exchange(homes):
     # identity cannot be registered, so the Friends worker cannot run.
     homes.relay.override["get"] = 404, b"not deployed"
     assert homes.tick("Two", restart=True) == State.ABSENT
-    assert not book.store.list_for("bob", letter_id=row.id)
+    assert all(r.id != row.id for r in book.store.log(bot="bob"))
     with book.store.engine.connect() as conn:
         assert not conn.scalar(select(models.mail_peer_refs.c.row_id))
         assert not conn.scalar(select(models.mail_friend_work.c.id).filter_by(kind="quiet"))

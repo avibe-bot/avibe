@@ -272,6 +272,103 @@ async def test_ambiguous_interrupt_does_not_prevent_release_when_runtime_is_gone
     assert tid not in manager._unknown_interrupts
 
 
+@pytest.mark.parametrize("behind", ["message", "task", "scan", "nothing", "non_person", "crash"])
+async def test_stopping_exited_codex_launches_the_claimed_successor_now(managers, monkeypatch, behind):
+    """HFR-002: releasing a dead program must not leave its successor waiting for a sweep."""
+    from core.session_turns import SessionTurnManager
+    from modules.agents.codex.agent import CodexAgent
+    from storage import person_stop
+    from tests.test_person_stop import _fact
+    from tests.test_person_stop_row import _rows
+    from tests.test_quota_retry_completion import _accept
+    from tests.test_workbench_stop_wait import _queue_task
+
+    manager, _, engine, _, starts = managers
+    tid, ctx = await _activate(manager)
+    entered = asyncio.Event()
+
+    async def dispatch(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("core.session_turns.dispatch_turn_with_outcome", dispatch)
+    await SessionTurnManager._run(manager, SID, ctx, "primary", logical_turn_id=tid, durable_preallocated=True)
+    await asyncio.wait_for(entered.wait(), 3)
+    primary = manager.in_flight[SID].task
+    if behind == "task":
+        _queue_task(engine)
+        expected, text = "next-task", "Daily report"
+    elif behind != "nothing":
+        queued = await manager.deliver(DeliveryRequest(SID, "p3", "next"), context=_context())
+        assert queued.state == "queued"
+        expected, text = queued.delivery_id, "next"
+
+    agent = object.__new__(CodexAgent)
+    agent._session_mgr = SimpleNamespace(get_thread_id=lambda _: "thread")
+    agent._turn_registry = SimpleNamespace(get_active_turn=lambda _: "native")
+    agent._user_stopped_turn_ids = set()
+    transport = SimpleNamespace(is_alive=False, _process=SimpleNamespace(returncode=1), send_request=AsyncMock())
+    agent.transport_for_session = lambda _: transport
+
+    signals = []
+
+    async def stop(_, request):
+        signals.append(request.context.platform_specific["turn_token"])
+        if behind == "crash":
+            await manager._terminalize_durable_turn_async(tid, "failed", settled_by="terminal_result")
+        return await agent.handle_stop(request)
+
+    _im_stop(manager, stop)
+    if behind == "scan":
+        launch = manager._launch_persisted_turn
+        observations = []
+
+        async def race(turn, *args):
+            # Race recovery before the successor has even installed its projection.
+            if not observations:
+                page, _ = manager.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())
+                observations.extend(page)
+                for item in page:
+                    await manager.recover_runtime_delivery_observation(item)
+            return await launch(turn, *args)
+
+        monkeypatch.setattr(manager, "_launch_persisted_turn", race)
+    try:
+        result = await manager.cancel(SID, person_stop=behind != "non_person", wait_for_interrupt=True)
+    finally:
+        if not primary.done():
+            primary.cancel()
+            await asyncio.gather(primary, return_exceptions=True)
+    transport.send_request.assert_not_awaited()
+    with engine.connect() as conn:
+        row = store.get_turn(conn, tid)
+        marks = _rows(conn)
+        if behind == "crash":
+            assert row["terminal_outcome"] == "failed" and not marks
+            assert "ending" not in json.loads(row["terminal_evidence_json"])
+            return
+        assert result["ok"] and (row["terminal_outcome"], row["settled_by"]) == ("canceled", "adapter_not_active")
+        assert len(marks) == int(behind != "non_person")
+        owner = store.active_turn(conn, SID)
+        if behind == "nothing":
+            assert starts == [(tid, "primary")] and owner is None
+            return
+        assert owner["initial_delivery_id"] == expected and not owner["control_state"]
+        assert starts == [(tid, "primary"), (owner["id"], text)]
+        if behind == "scan":
+            assert [item.turn_id for item in observations] == [owner["id"]]
+    assert person_stop.native_context(engine, SID, owner["id"], "codex") == (
+        None if behind == "non_person" else _fact(row)
+    )
+    # A later recovery pass must not replay either the launch or the old Stop.
+    with engine.begin() as conn:
+        _accept(conn, owner["id"])
+    page, _ = manager.scan_runtime_delivery_recovery(limit=10, occupied=frozenset())
+    for item in page:
+        await manager.recover_runtime_delivery_observation(item)
+    assert signals == [tid] and starts == [(tid, "primary"), (owner["id"], text)]
+
+
 @pytest.mark.parametrize("retry", ["free", "busy", "recovery"])
 async def test_codex_retry_after_unclear_interrupt(managers, retry):
     from modules.agents.codex.agent import CodexAgent
@@ -343,13 +440,15 @@ async def _assert_next_stop_fact(manager, engine, tid):
     assert person_stop.native_context(engine, SID, successor.turn_id, row["backend"]) == _fact(row)
 
 
-@pytest.mark.parametrize("case", ["accepted", "retry", "retry_busy", "unknown", "im_unknown", "successor", "replaced"])
+@pytest.mark.parametrize("case", [
+    "accepted", "retry", "retry_busy", "unknown", "im_unknown", "successor", "replaced", "handoff",
+])
 async def test_claude_stop_during_signal(managers, monkeypatch, case):
     """Recovery cannot retry an ambiguous interrupt. A fresh press can, until that Turn ends."""
     from modules.agents.claude_agent import ClaudeAgent
     from tests.test_claude_agent_sessions import _StubController
 
-    manager, _, engine, other, _ = managers
+    manager, _, engine, other, starts = managers
     controller = _StubController()
     agent = ClaudeAgent(controller)
     with engine.begin() as conn:
@@ -423,6 +522,36 @@ async def test_claude_stop_during_signal(managers, monkeypatch, case):
     await manager.recover_durable_delivery_state(SID)
     client.interrupt.assert_awaited_once()
     assert not ends
+    if case == "handoff":
+        # Unlike a handoff inside the adapter, this one precedes dispatch of the retry.
+        next_ctx = claude_context(SID)
+        queued = await manager.deliver(DeliveryRequest(SID, "p3", "next"), context=next_ctx)
+        assert queued.state == "queued"
+        calls.clear()
+        join = manager._join_session_delivery_admission
+
+        async def finish(session_id):
+            monkeypatch.setattr(manager, "_join_session_delivery_admission", join)
+            await join(session_id)
+            await manager._terminalize_durable_turn_async(tid, "completed", settled_by="terminal_result")
+            await manager._resume_post_terminal(SID)
+            next_ctx.platform_specific.update(turn_token=starts[-1][0], agent_runtime_turn_token="new")
+            agent._pending_requests[SID] = [SimpleNamespace(context=next_ctx)]
+            gate = manager.controller.agent_service._turn_gates[SID]
+            gate.token, gate.context = "new", next_ctx
+            await manager.schedule_native_start(next_ctx, backend="claude", runtime_key=SID, runtime_turn_id="new")
+
+        monkeypatch.setattr(manager, "_join_session_delivery_admission", finish)
+        result = await manager.cancel(SID, person_stop=True)
+        assert not calls and not ends
+        client.interrupt.assert_awaited_once()
+        client.disconnect.assert_not_awaited()
+        with engine.connect() as conn:
+            owner = store.active_turn(conn, SID)
+            assert owner and owner["state"] == "active" and not owner["control_state"]
+            assert starts == [(tid, "work"), (owner["id"], "next")]
+        assert result["successor_running"]
+        return
     if case == "replaced":
         assert (await manager.cancel(SID, person_stop=True))["code"] == "stop_unknown"
         assert controller.claude_sessions[SID] is replacement
@@ -969,7 +1098,7 @@ async def test_quota_cut_during_probe_still_retires_its_wait(managers, monkeypat
 
         monkeypatch.setattr(manager, "_probe_stop_writer", handoff)
         result = await asyncio.wait_for(manager.cancel(SID, person_stop=True), 2)
-    assert result["status"] == ("stale_released" if successor else "canceled")
+    assert result["status"] == "canceled"
     with engine.connect() as conn:
         assert store.get_delivery(conn, wait.delivery_id)["state"] == "retired"
         if successor:
@@ -979,7 +1108,7 @@ async def test_quota_cut_during_probe_still_retires_its_wait(managers, monkeypat
     manager.controller.command_handler.handle_stop.assert_not_awaited()
 
 
-async def test_idle_after_probe_repairs_running_projection_and_answers_not_in_flight(managers, monkeypatch):
+async def test_idle_after_probe_repairs_running_projection_without_an_adapter_retry(managers, monkeypatch):
     manager, _, engine, _, _ = managers
     tid, _ = await _activate(manager)
 
@@ -990,10 +1119,151 @@ async def test_idle_after_probe_repairs_running_projection_and_answers_not_in_fl
 
     monkeypatch.setattr(manager, "_probe_stop_writer", finish)
     result = await manager.cancel(SID, person_stop=True)
-    assert result == {"ok": False, "code": "not_in_flight", "session_id": SID, "recovered_agent_status": True}
+    assert result == {"ok": True, "status": "stale_released", "session_id": SID, "successor_running": False}
     with engine.connect() as conn:
         assert not manager._projected_running(conn, SID)
     manager.controller.command_handler.handle_stop.assert_not_awaited()
+
+
+@pytest.mark.parametrize('handoff', ['message', 'message_at_claim', 'quota', 'web'])
+async def test_stop_follows_the_unwritten_delivery_when_a_start_fails(managers, monkeypatch, handoff):
+    from core.input_admission import InputEnvelope, InputProvenance, InputSender, admit_input
+    from core.run_settlement import SETTLED_BY_NO_TERMINAL_RESULT
+
+    manager, _, engine, _, starts = managers
+    quota_trial = handoff == 'quota'
+    if handoff == 'web':
+        # MESSAGE-DELIVERY-022: the re-claimed Web input must be unsent, not the one behind it.
+        envelope = InputEnvelope(SID, None, InputSender('user', 'local'), 'user', InputProvenance('web_composer'),
+                                 text='start', dispatch_text='start', message_kind='original')
+        with engine.begin() as conn:
+            reservation = admit_input(conn, envelope, delivery_id=store.new_delivery_id()).delivery
+        original = (await manager.deliver(manager._request_from_delivery(reservation), context=_context())).turn_id
+    elif quota_trial:
+        source, _ = await _activate(manager)
+        _cut(manager, source)
+        original = _claim(manager, _observe(manager))
+    else:
+        original = (await manager.deliver(DeliveryRequest(SID, 'p3', 'start'), context=_context())).turn_id
+    with engine.connect() as conn:
+        delivery = store.get_turn(conn, original)['initial_delivery_id']
+
+    async def fail_start():
+        result = manager._settle_durable_prewrite_failure(
+            original, outcome=SETTLED_BY_NO_TERMINAL_RESULT,
+            failure_evidence={'reason': SETTLED_BY_NO_TERMINAL_RESULT},
+        )
+        if result.get('successor_turn_id'):
+            await manager._start_persisted_turn(result['successor_turn_id'])
+        elif not quota_trial:
+            await manager.drain_delivery_queue(SID)
+        with engine.connect() as conn:
+            if quota_trial:
+                assert quota.pending(conn, SID)['state'] == 'queued'
+            else:
+                retry = store.active_turn(conn, SID)
+                assert retry['id'] != original and retry['initial_delivery_id'] == delivery
+        if handoff == 'web':
+            queued = await manager.deliver(DeliveryRequest(SID, 'p3', 'next'), context=_context())
+            assert queued.state == 'queued'
+            manager._active_identity = lambda *_: None
+
+    manager._active_identity = lambda backend, sid, tid: (tid, 'native')
+    if handoff == 'message_at_claim':
+        admit = manager._admit_p0
+
+        async def retry_before_claim(*args, **kwargs):
+            await fail_start()
+            return await admit(*args, **kwargs)
+
+        monkeypatch.setattr(manager, '_admit_p0', retry_before_claim)
+    else:
+        monkeypatch.setattr(manager, '_probe_stop_writer', fail_start)
+    result = await manager.cancel(SID, person_stop=True)
+    with engine.connect() as conn:
+        if handoff == 'web':
+            assert result['ok'] and 'successor_running' not in result
+            assert store.get_delivery(conn, delivery)['state'] == 'retired'
+            unsent, = store.list_queued(conn, SID, include_steering=True)
+            assert unsent['id'] == reservation['id'] and unsent['unsent']
+            owner = store.active_turn(conn, SID)
+            assert starts[2:] == [(owner['id'], 'next')] and not owner['control_state']
+            manager.controller.command_handler.handle_stop.assert_not_awaited()
+        elif quota_trial:
+            assert store.get_delivery(conn, delivery)['state'] == 'retired'
+            assert result['status'] == 'canceled'
+        else:
+            assert store.active_turn(conn, SID)['control_state'] == 'pending'
+            assert result['status'] == 'cancel_requested'
+
+
+async def test_stop_follows_a_wait_claimed_during_the_press(managers, monkeypatch):
+    manager, _, engine, _, _ = managers
+    source, _ = await _activate(manager)
+    _cut(manager, source)
+    wait = _observe(manager)
+    original, _ = await _activate(manager, text='other work')
+
+    async def claim_wait():
+        await manager._terminalize_durable_turn_async(original, 'completed', settled_by='result')
+        assert _claim(manager, wait)
+        manager._active_identity = lambda *_: None
+
+    monkeypatch.setattr(manager, '_probe_stop_writer', claim_wait)
+    result = await manager.cancel(SID, person_stop=True)
+    with engine.connect() as conn:
+        assert result['ok'] and store.get_delivery(conn, wait.delivery_id)['state'] == 'retired'
+        assert store.active_turn(conn, SID) is None
+    manager.controller.command_handler.handle_stop.assert_not_awaited()
+
+
+@pytest.mark.parametrize('successor_cut', [False, True])
+async def test_first_wait_read_failure_cannot_hide_or_replace_the_wait(managers, monkeypatch, successor_cut):
+    manager, _, engine, _, _ = managers
+    if not successor_cut:
+        source, _ = await _activate(manager)
+        _cut(manager, source)
+        wait = _observe(manager)
+    original, _ = await _activate(manager, text='other work')
+    pending = quota.pending
+
+    async def handoff():
+        await manager._terminalize_durable_turn_async(original, 'completed', settled_by='result')
+        next_turn, _ = await _activate(manager, text='later')
+        _cut(manager, next_turn)
+
+    def fail_once(*args):
+        monkeypatch.setattr(quota, 'pending', pending)
+        raise RuntimeError('transient read failure')
+
+    monkeypatch.setattr(quota, 'pending', fail_once)
+    if successor_cut:
+        monkeypatch.setattr(manager, '_probe_stop_writer', handoff)
+    result = await manager.cancel(SID, person_stop=True)
+    with engine.connect() as conn:
+        if successor_cut:
+            manager.controller.command_handler.handle_stop.assert_not_awaited()
+            assert quota.pending(conn, SID)['state'] == 'queued'
+        else:
+            manager.controller.command_handler.handle_stop.assert_awaited_once()
+            assert result['ok'] and store.get_delivery(conn, wait.delivery_id)['state'] == 'retired'
+
+
+async def test_stop_follows_a_new_attempt_of_the_same_turn(managers, monkeypatch):
+    manager, _, engine, _, _ = managers
+    tid, _ = await _activate(manager)
+
+    async def reattempt():
+        with engine.begin() as conn:
+            owner = store.active_turn(conn, SID)
+            assert store.cas_turn(conn, tid, expected_version=owner['version'], expected_states=('active',),
+                                  values={'start_attempt_id': store.new_attempt_id()})
+
+    monkeypatch.setattr(manager, '_probe_stop_writer', reattempt)
+    assert (await manager.cancel(SID, person_stop=True))['status'] == 'cancel_requested'
+    signal = manager.controller.command_handler.handle_stop
+    signal.assert_awaited_once()
+    assert signal.await_args.args[0].platform_specific['turn_token'] == tid
 
 
 async def test_changed_owner_during_probe_does_not_wait_or_signal(managers, monkeypatch):

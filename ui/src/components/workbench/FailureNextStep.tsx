@@ -5,7 +5,7 @@ import { useLocation, useNavigate } from 'react-router-dom';
 
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import { useInstanceAuthorization } from '../../context/InstanceAuthorizationContext';
-import { ADMITTED_RETRY_STATES, isBackendFailureNotice, offersContinueOnVibey } from '../../lib/chatMessageTypes';
+import { ADMITTED_RETRY_STATES, isBackendFailureNotice, isModelAuthExpiredNotice, offersContinueOnVibey } from '../../lib/chatMessageTypes';
 import { settingsOverlayContinuationState } from '../../lib/settingsOverlay';
 import { MODEL_HUB_SETTINGS_PATH, modelHubSourcePath } from '../settings/models/modelHubRoutes';
 import { Button } from '../ui/button';
@@ -27,11 +27,11 @@ export function FailureNextStep({
   disabled?: boolean;
   onRetry?: (messageId: string, options?: FailureRetryOptions) => Promise<boolean>;
 }) {
-  if (!isBackendFailureNotice(message)) return null;
-  if (message.metadata?.failure_next_step === 'models') {
+  if (message.metadata?.failure_next_step === 'models' && (isBackendFailureNotice(message) || isModelAuthExpiredNotice(message))) {
     const sourceId = message.metadata?.failure_source_id;
     return <OpenModelsStep sourceId={typeof sourceId === 'string' && sourceId ? sourceId : null} />;
   }
+  if (!isBackendFailureNotice(message)) return null;
   if (!readOnly && onRetry && offersContinueOnVibey(message)) {
     return <ContinueOnVibeyStep message={message} disabled={disabled} onRetry={onRetry} />;
   }

@@ -20,7 +20,6 @@ const LazyBusyBotsMenu = preloadableLazy(() => import('./BusyBotsMenu').then((m)
  * it, what is happening, only when something is. Before the main Bot has a model it introduces
  * itself, since it cannot answer yet; after that it asks what to do. On a phone the face is left
  * out (the tab bar's center is the main Bot), and so is the unread count (the Inbox tab has it).
- * A member has no main Bot: no face, and the greeting asks.
  */
 export function HomeGreeting({ bot, name, introduce }: { bot: Bot | null; name: string; introduce: boolean }) {
   const { t } = useTranslation();

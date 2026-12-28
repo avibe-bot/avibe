@@ -10,6 +10,7 @@ import { BotsContext } from '../../../context/BotsContext';
 import { InstanceAuthorizationContext } from '../../../context/InstanceAuthorizationContext';
 import en from '../../../i18n/en.json';
 import { type Bot } from '@/lib/bots';
+import { FINGER_HELD_ATTRIBUTE } from '@/lib/fingerHold';
 import { loadVoiceRuntime } from '@/lib/voiceRuntimeLoader';
 import { VoiceTranscriptionError } from '@/lib/voiceTranscription';
 import { BotHoldProvider } from './BotHold';
@@ -194,6 +195,7 @@ describe('Bot strip hold on iOS voiceHold 4+ (real useHoldToTalk, no mocked phas
 
     const button = screen.getByRole('button', { name: 'PM' });
     fireEvent.pointerDown(button, { button: 0, pointerId: 1, pointerType: 'touch', clientX: 60, clientY: 120 });
+    expect(document.documentElement.hasAttribute(FINGER_HELD_ATTRIBUTE)).toBe(true);
     await act(async () => {
       vi.advanceTimersByTime(200);
       await Promise.resolve();

@@ -102,6 +102,15 @@ export function buildInFlightGetKey(
   ]);
 }
 
+/** When the request went out that a GET of this path would join now; null when it would send its own. */
+export function inFlightGetSince(path: string): number | null {
+  const now = Date.now();
+  const since = [...inFlightGets.values()]
+    .filter((entry) => entry.path === path && now - entry.startedAt < IN_FLIGHT_GET_MAX_JOIN_AGE_MS)
+    .map((entry) => entry.startedAt);
+  return since.length ? Math.min(...since) : null;
+}
+
 /**
  * Evict matching in-flight GET entries so subsequent callers start a fresh
  * request instead of joining one launched before a mutation, SSE invalidation,

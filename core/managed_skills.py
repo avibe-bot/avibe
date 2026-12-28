@@ -685,7 +685,14 @@ def _resolved_candidate_directory(
     return _absolute_path(target), source_identity, _directory_identity(target_stat)
 
 
-def _scan_root(
+def _scan_root(root: Path, **kwargs) -> list[ManagedSkill]:
+    from core.folder_health import shared_root
+
+    with shared_root(root):
+        return _scan_entries(root, **kwargs)
+
+
+def _scan_entries(
     root: Path,
     *,
     priority: tuple[int, int, int],
@@ -910,7 +917,18 @@ def resolve_skills(
     builtin_catalog_root: str | Path | None = None,
 ) -> list[ManagedSkill]:
     """Resolve the live Skill catalog using Avibe's v1 precedence rules."""
+    candidates = discover_skills(
+        cwd, project_base=project_base, home=home, avibe_home=avibe_home, codex_home=codex_home,
+        claude_home=claude_home, xdg_config_home=xdg_config_home, builtin_catalog_root=builtin_catalog_root,
+    )
+    return select_skills(candidates, mailbox_session=mailbox_session, avibe_home=avibe_home)
 
+
+def discover_skills(
+    cwd: str | Path | None, *, project_base=None, home=None, avibe_home=None, codex_home=None,
+    claude_home=None, xdg_config_home=None, builtin_catalog_root=None,
+) -> list[ManagedSkill]:
+    """Only filesystem discovery. Do not hold a folder slot while querying the switch store."""
     resolved_home = (
         Path(home).expanduser().resolve()
         if home is not None
@@ -1030,6 +1048,12 @@ def resolve_skills(
             )
         )
 
+    return candidates
+
+
+def select_skills(candidates: list[ManagedSkill], *, mailbox_session: str | None, avibe_home=None) -> list[ManagedSkill]:
+    if avibe_home is not None:
+        resolved_avibe_home = Path(avibe_home).expanduser().resolve()
     # A switch controls presence for every source, before precedence. A
     # switched-off candidate must not shadow another Skill of the same name.
     keys = {key for skill in candidates if (key := skill.requires_switch) and _SWITCH_KEY_RE.fullmatch(key)}
@@ -1039,7 +1063,7 @@ def resolve_skills(
     enabled = _enabled_switches(keys, db_path)
     winners: dict[str, ManagedSkill] = {}
     for candidate in candidates:
-        if candidate.name == "use-mail" and candidate.priority[0] == 0:
+        if candidate.name == "use-letters" and candidate.priority[0] == 0:
             session = os.environ.get("AVIBE_SESSION_ID", "") if mailbox_session is None else mailbox_session
             path = resolved_avibe_home / "state/vibe.sqlite" if avibe_home is not None else paths.get_sqlite_state_path()
             if not _has_mailbox(session, path):
@@ -1295,6 +1319,16 @@ def is_skill_name(name: str) -> bool:
     return 1 <= len(name) <= 64 and _PORTABLE_NAME_RE.fullmatch(name) is not None
 
 
+#: Built-in Skills that were renamed: memories and notes keep the old name, and loading it gives the new Skill.
+_RENAMED_SKILLS = {"choose-model": "delegate-work"}
+
+
+def find_skill(name: str, catalog: Sequence[ManagedSkill]) -> ManagedSkill | None:
+    """The Skill ``name`` loads: the one with that name, else the one a renamed built-in became."""
+    by_name = {skill.name: skill for skill in catalog}
+    return by_name.get(name) or by_name.get(_RENAMED_SKILLS.get(name, ""))
+
+
 def load_skill(
     name: str,
     cwd: str | Path | None = None,
@@ -1304,7 +1338,7 @@ def load_skill(
     if not is_skill_name(name):
         return None
     catalog = resolve_skills(cwd) if resolved_skills is None else resolved_skills
-    winner = next((skill for skill in catalog if skill.name == name), None)
+    winner = find_skill(name, catalog)
     if winner is None:
         return None
 
@@ -1319,7 +1353,7 @@ def load_skill(
         )
         if (
             loaded is None
-            or loaded.name != name
+            or loaded.name != winner.name
             or loaded.body is None
             or loaded.requires_switch != winner.requires_switch
             or _body_has_terminal_controls(loaded.body)

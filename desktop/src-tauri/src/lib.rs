@@ -1086,10 +1086,6 @@ fn claim_lifecycle_stop(activity: &AtomicU8, quit: bool) -> bool {
     }
 }
 
-fn claim_runtime_stop(activity: &AtomicU8) -> bool {
-    claim_lifecycle_stop(activity, false)
-}
-
 #[derive(Debug, PartialEq, Eq)]
 enum QuitChoice {
     Stop,
@@ -2681,6 +2677,9 @@ fn build_main_child(
         tauri::webview::WebviewBuilder::new(label, tauri::WebviewUrl::External("about:blank".parse().ok()?))
             .incognito(disposable)
             .auto_resize()
+            // As `dragDropEnabled: false` for the first document: with Tauri's
+            // handler on, no drop reaches the page, a file's or its own.
+            .disable_drag_drop_handler()
             .initialization_script(DESKTOP_SHELL_MARKER)
             .initialization_script(DESKTOP_APP_WINDOWS_MARKER)
             .initialization_script(app_windows::PROTOCOL_SCRIPT)
@@ -4085,12 +4084,12 @@ mod tests {
             let expected = matches!(activity, ACTIVITY_IDLE | ACTIVITY_MONITOR);
             assert_eq!(stop_is_available(true, activity), expected);
             let state = AtomicU8::new(activity);
-            assert_eq!(claim_runtime_stop(&state), expected);
+            assert_eq!(claim_lifecycle_stop(&state, false), expected);
             assert_eq!(
                 state.load(Ordering::SeqCst),
                 if expected { ACTIVITY_STOP } else { activity }
             );
-            assert!(!claim_runtime_stop(&state));
+            assert!(!claim_lifecycle_stop(&state, false));
             assert!(!claim_recreated_window_bootstrap(&AtomicU8::new(ACTIVITY_STOP)));
         }
     }

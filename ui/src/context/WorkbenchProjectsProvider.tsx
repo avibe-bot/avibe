@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { useApi } from './ApiContext';
+import { isAuthorizationRefusal } from '../lib/apiClient/authRefusal';
 import { useToast } from './ToastContext';
 import { WorkbenchInboxStoreContext } from './WorkbenchInboxContext';
 import type { ProjectDefaultAgent, WorkbenchProject, WorkbenchSession, WorkbenchSessionCreate } from './ApiContext';
@@ -51,7 +52,14 @@ import { readStoredTopicList } from '../lib/topicList/snapshot';
 import { keepProjects, keyOf, patchTopic, ROOT, setGroupFlags, topicRowFrom } from '../lib/topicList/state';
 import { isTopicListOn, subscribeTopicListSwitch } from '../lib/topicList/switchStore';
 import type { TopicRowData } from '../lib/topicList/types';
-import { NO_TOPIC_LIST, TopicListContext, type TopicListStore } from '../lib/topicList/useTopicList';
+import {
+  NO_TOPIC_LIST,
+  NO_TOPIC_SEARCH,
+  TopicListContext,
+  TopicListSearchContext,
+  type TopicListStore,
+  type TopicSearchFn,
+} from '../lib/topicList/useTopicList';
 import { useTopicListStore } from '../lib/topicList/useTopicListStore';
 
 // How many sessions to load per page under a project. The server clamps the
@@ -938,9 +946,10 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       }
       setProjectsError(null);
     } catch (err) {
-      // Don't strand consumers on an empty-state for a transient failure — keep
-      // any list we had and surface the error (mobile shows a retry).
+      // On 401/403 refusal drop revoked projects and sessions immediately; on transient
+      // failures keep any list we had and surface the error with retry.
       if (readOwnershipRef.current.isCurrent(read, ['projects', 'projects-bootstrap'])) {
+        if (isAuthorizationRefusal(err)) discardAuthorizedTree();
         setProjectsError(errorMessage(err) ?? String(err));
       } else {
         retryAfterMutation();
@@ -950,7 +959,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       loadRestoredWindows();
       flushBootstrapReadIntent();
     }
-  }, [api, applyBootstrapSessions, applyProjectsSnapshot, flushBootstrapReadIntent, loadRestoredWindows, pendingExpansion, queueFetchProjectsIntent, topics]);
+  }, [api, applyBootstrapSessions, applyProjectsSnapshot, discardAuthorizedTree, flushBootstrapReadIntent, loadRestoredWindows, pendingExpansion, queueFetchProjectsIntent, topics]);
 
   // (Re)connect reconcile: rebuild a project's ALREADY-paged-in window (not just
   // page 1) so a transient SSE reconnect / controller restart doesn't truncate an
@@ -1188,6 +1197,11 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
         retryAfterInvalidation(read);
         return;
       }
+      if (isAuthorizationRefusal(err)) {
+        discardAuthorizedTree();
+        setProjectsError(errorMessage(err) ?? String(err));
+        return;
+      }
       if (readOwnershipRef.current.isCurrent(read, 'projects')) setProjectsError(errorMessage(err) ?? String(err));
       const projectIds = [...bootstrapGroups.values()].flat();
       for (const projectId of [...projectIds, ...largeProjectIds]) {
@@ -1198,7 +1212,7 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       loadRestoredWindows();
       flushBootstrapReadIntent();
     }
-  }, [api, applyBootstrapSessions, applyProjectsSnapshot, canIssueRead, clearAgentActivityReconcileTimer, flushBootstrapReadIntent, isActive, loadRestoredWindows, pendingExpansion, queueProjectTreeIntent, queueReconcile, reconcileSessions, settlePendingReconcile, topics, windowTarget]);
+  }, [api, applyBootstrapSessions, applyProjectsSnapshot, canIssueRead, clearAgentActivityReconcileTimer, discardAuthorizedTree, flushBootstrapReadIntent, isActive, loadRestoredWindows, pendingExpansion, queueProjectTreeIntent, queueReconcile, reconcileSessions, settlePendingReconcile, topics, windowTarget]);
 
   useLayoutEffect(() => topics.connect({
     api: () => api,
@@ -1586,9 +1600,10 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
             [projectId]: { sessions: merged, cursor: res.next_before_id, loading: false, loadingMore: false, error: false },
           };
         });
-      } catch {
+      } catch (err) {
         const currentRead = readOwnershipRef.current.isCurrent(read, `project:${projectId}`);
         retryAfterInvalidation = !currentRead && readOwnershipRef.current.isLatestRead(read);
+        const refused = isAuthorizationRefusal(err);
         setSessions((prev) => {
           const cur = prev[projectId] ?? EMPTY_SESSIONS;
           if (!readOwnershipRef.current.isLatestRead(read)) return prev;
@@ -1597,12 +1612,19 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
               ? { ...prev, [projectId]: { ...cur, loadingMore: false } }
               : { ...prev, [projectId]: { ...cur, loading: false } };
           }
+          if (refused) {
+            return {
+              ...prev,
+              [projectId]: { sessions: null, cursor: null, loading: false, loadingMore: false, error: true },
+            };
+          }
           // Load-more failure: keep the list + cursor so the button stays usable.
-          // First-page failure: flag error (mobile retry; re-expand refetches) and
-          // keep `sessions` non-null so the desktop still renders its empty state.
+          // First-page failure: flag error and leave `sessions` as-is (null on initial
+          // failure, or the previously loaded rows on refresh failure) so no surface
+          // mistakes a failed read for "no conversations yet".
           return append
             ? { ...prev, [projectId]: { ...cur, loadingMore: false } }
-            : { ...prev, [projectId]: { ...cur, sessions: cur.sessions ?? [], loading: false, error: true } };
+            : { ...prev, [projectId]: { ...cur, loading: false, error: true } };
         });
       } finally {
         inFlightRef.current.delete(projectId);
@@ -2411,10 +2433,16 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
       loadMore: (place) => void topics.readPlace(keyOf(place), { more: true }),
       reload: (place) => void (place === null ? topics.readList() : topics.readPlace(place)),
       move: topics.move,
+      search: topics.search,
       activate,
       show: showPlace,
     };
   }, [activate, isExpanded, projects, projectsError, projectsLoaded, showPlace, shownTopics, toggleExpanded, topics, topicsOn]);
+
+  const topicListSearch = useMemo<TopicSearchFn>(
+    () => (topicsOn ? topics.search : NO_TOPIC_SEARCH),
+    [topics, topicsOn],
+  );
 
   const valueRef = useLatestRef(value);
   useLayoutEffect(() => {
@@ -2426,9 +2454,11 @@ export const WorkbenchProjectsProvider: React.FC<{ children: ReactNode }> = ({ c
     <WorkbenchProjectsActionsContext.Provider value={actionsValue}>
       <WorkbenchProjectsSnapshotContext.Provider value={getSnapshot}>
         <WorkbenchProjectsContext.Provider value={value}>
-          <TopicListContext.Provider value={topicList}>
-            <TopicUnreadProvider list={topicsOn ? shownTopics : null}>{children}</TopicUnreadProvider>
-          </TopicListContext.Provider>
+          <TopicListSearchContext.Provider value={topicListSearch}>
+            <TopicListContext.Provider value={topicList}>
+              <TopicUnreadProvider list={topicsOn ? shownTopics : null}>{children}</TopicUnreadProvider>
+            </TopicListContext.Provider>
+          </TopicListSearchContext.Provider>
         </WorkbenchProjectsContext.Provider>
       </WorkbenchProjectsSnapshotContext.Provider>
     </WorkbenchProjectsActionsContext.Provider>

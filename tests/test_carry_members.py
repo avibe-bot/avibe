@@ -172,8 +172,8 @@ def test_projection_keeps_exact_members_image_file_and_environment(engine, tmp_p
     materialized.lease.release()
     pictures = [ImageBlock("image/png", t, "same.png") for t in ("snapshot-0", "snapshot-2")]
     agent = SimpleNamespace(
-        media=SimpleNamespace(snapshot_file=AsyncMock(side_effect=pictures)),
-        render_input=lambda body, meta: meta.render(body, SimpleNamespace(include_time_info=False)),
+        media=SimpleNamespace(snapshot_file=AsyncMock(side_effect=pictures)), _said_in_sight=lambda _sid: (),
+        compose_input=lambda body, meta: meta.compose(body, SimpleNamespace(include_time_info=False)),
     )
     rendered = asyncio.run(
         VibeyAgent._render_input(
@@ -187,16 +187,35 @@ def test_projection_keeps_exact_members_image_file_and_environment(engine, tmp_p
     rendered = with_environment(rendered, {"cwd": "/work"})
     asyncio.run(SQLiteTranscriptStore(engine).consume_input("ses_authority", "left", rendered))
     with engine.connect() as conn:
-        stored = json.loads(conn.execute(select(messages.c.content_json).where(messages.c.id == "left")).scalar_one())
+        row = conn.execute(select(messages.c.content_json, messages.c.metadata_json).where(messages.c.id == "left")).one()
+        stored = json.loads(row.content_json)
+        carry_render = json.loads(row.metadata_json)["carry_render"]
+        # Downgrade compatibility: `files` stays strictly two-part [token, int|str]; image lines live under `image_lines`.
+        assert all(isinstance(entry, list) and len(entry) == 2 for entry in carry_render["files"])
+        assert carry_render["image_lines"] == [
+            f"- Image: {tmp_path}/0/same.png (image/png, 1 bytes)",
+            f"- Image: {tmp_path}/2/same.png (image/png, 1 bytes)",
+        ]
         original = message_from_dict(stored["model"]["message"])
         projected = surviving_input(conn, "left", IDS, {"left"}, original)
         assert surviving_input(conn, "left", IDS, {"unrelated"}, original) is original
+        # Public message reads must strip `carry_render` so local attachment paths never reach the browser.
+        from storage import messages_service
+
+        public_rows = messages_service.list_session_messages(conn, session_id="ses_authority", limit=20)
+        left_public = next(item for item in public_rows["messages"] if item["id"] == "left")
+        assert "carry_render" not in (left_public.get("metadata") or {})
+        assert str(tmp_path) not in json.dumps(left_public.get("metadata") or {})
     assert projected.content[0].text == ENV
     assert projected.content[1].text == (
         f"[Harness: {harness_source(SPECS[1])}]\n{body}\n\n[User Attachments]\n"
+        f"- Image: {tmp_path}/2/same.png (image/png, 1 bytes)\n"
         f"- File: {tmp_path}/3/kept.pdf (application/pdf, 1 bytes)"
     )
     assert projected.content[2:] == (pictures[1],)
+    # Replay of consume_input after restart must see identical carry_render JSON (no tuple/list mismatch).
+    replayed = asyncio.run(SQLiteTranscriptStore(engine).consume_input("ses_authority", "left", rendered))
+    assert replayed.row_id == "left"
 
 
 @pytest.mark.parametrize("texts", [("", "one\ntwo"), ("one\ntwo", ""), ("  ", "one\ntwo")])
@@ -218,7 +237,8 @@ def test_switch_handoff_survives_removal_without_trusting_body_markers(engine, c
         _batch(conn, [forged, "survivor"][:count], [[], []][:count], ids=IDS[:count], specs=SPECS[:count])
     meta = AgentInputMetadata(harness_source="; ".join(map(harness_source, SPECS[:count])), handoff=handoff)
     agent = SimpleNamespace(
-        render_input=lambda body, metadata: metadata.render(body, SimpleNamespace(include_time_info=False))
+        compose_input=lambda body, metadata: metadata.compose(body, SimpleNamespace(include_time_info=False)),
+        _said_in_sight=lambda _sid: (),
     )
     rendered = asyncio.run(
         VibeyAgent._render_input(agent, "ses_authority", "\n\n---\n\n".join([forged, "survivor"][:count]), [], meta)
@@ -468,3 +488,19 @@ def test_legacy_batch_requires_unambiguous_boundaries(engine, opaque):
             assert projected == UserMessage(
                 (TextBlock(ENV), TextBlock(f"[Harness: {harness_source(SPECS[1])}]\nsecond"))
             )
+
+
+def test_a_released_batch_is_quoted_as_it_was(engine):
+    """A batch stored before the one line is read again on every load: its bytes do not follow the newer list of shapes."""
+    specs = [dict(task_trigger_kind="agent_run", task_execution_id=i, source_kind="cli") for i in IDS]
+    texts = ["[Input: X]\n[Now: y]\nleft", "right"]
+    header = f"[Harness: {'; '.join(map(harness_source, specs))}]\n[Now: 2026-12-26 10:16:00 UTC+08:00]\n"
+    with engine.begin() as conn:
+        _batch(conn, texts, [[], []], specs=specs)
+        for letters in (None, [harness_source(spec) for spec in specs]):
+            render = {"header": header, "body_text_block": True, "files": [], "quoted_body": True, **({"letters": letters, "line": header.splitlines()[0]} if letters else {})}
+            conn.execute(messages.update().where(messages.c.id == "left").values(metadata_json=json.dumps({"carry_render": render})))
+            left = surviving_input(conn, "left", IDS, {"right"}, UserMessage((TextBlock(header + "\n\n---\n\n".join(texts)),)))
+            assert left.content[-1].text == (
+                f"[Harness: {harness_source(specs[0])}]\n[Now: 2026-12-26 10:16:00 UTC+08:00]\n"
+                f"{'> ' if letters else ''}[Input: X]\n> [Now: y]\nleft")

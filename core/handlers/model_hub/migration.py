@@ -1834,7 +1834,9 @@ def _validated_source(
     keep_native = item.proposed_action == "keep_native"
     controlled = item.proposed_action == "controlled_import"
     imported_oauth = item.kind == "oauth_native" and item.proposed_action == "import"
-    discovered_at = now.isoformat()
+    created_at = now.isoformat()
+    # This release's own list stands in for an account nobody has asked yet: undated, so it never reads as a listing.
+    discovered_at = created_at if imported_oauth and discovered else None
     models = []
     if keep_native or imported_oauth:
         model_ids = (
@@ -1877,8 +1879,8 @@ def _validated_source(
             })
     payload: dict[str, object] = {
         "id": item.source_id,
-        "created_at": discovered_at,
-        "last_discovered_at": discovered_at if models and (keep_native or imported_oauth) else None,
+        "created_at": created_at,
+        "last_discovered_at": discovered_at,
         "kind": "subscription" if keep_native or controlled or imported_oauth else "api_key",
         "vendor": item.vendor,
         "display_name": item.display_name,

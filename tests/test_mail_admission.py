@@ -11,6 +11,7 @@ from core.mail import Address, MailError
 from core.mail_content import build_content, parse_content
 from core.mail_peer import Decision
 from storage.models import mail_addresses, mail_decisions, mail_friends, mail_names as names, mail_outbox, mail_pins
+from tests.test_mail import _read_letters
 from tests.test_mail_peer import (
     BOB, HEADER, REQUEST, ROTATED, _frame, _friend, _opened, _owner, _receive, client as client, clients as clients,
 )
@@ -44,6 +45,9 @@ def test_reply_uses_the_addressed_name_not_the_handle_or_current_writer(client):
     with pytest.raises(MailError, match="reply_address") as wrong:
         client.queue("ses_alice", BOB, "different", "", "letter", reply_to=parent.row_id)
     assert wrong.value.details == {"to": "different@there.avibe.email"}
+    with pytest.raises(MailError, match="unread_answer"):
+        client.queue("ses_alice", BOB, "other-desk", "", "letter", reply_to=parent.row_id)
+    _read_letters(client.store, "alice", parent.row_id)
     new = client.queue("ses_alice", BOB, "other-desk", "", "letter")
     answer = client.queue("ses_alice", BOB, "other-desk", "", "letter", reply_to=parent.row_id)
     receipts = set()

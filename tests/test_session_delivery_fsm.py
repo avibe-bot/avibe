@@ -868,7 +868,7 @@ def test_fifo_segment_starts_one_turn_and_materializes_one_merged_message(manage
 def test_fifo_segment_never_mixes_dictated_and_typed_inputs(managers) -> None:
     """A batch is dictated or typed, never both: each Turn's input says how its words were entered, and a
     merged Message keeps the voice mark only for words that were spoken."""
-    from core.agent_input import VOICE_INPUT_LINE
+    from core.agent_input import VOICE_HOW
     from core.handlers.message_handler import MessageHandler
 
     manager, _other, engine, _engine_b, starts = managers
@@ -930,9 +930,9 @@ def test_fifo_segment_never_mixes_dictated_and_typed_inputs(managers) -> None:
         "spoken one\nspoken two", "typed three\ntyped four", "spoken five",
     ]
     assert rendered_inputs == [
-        f"[Alice<remote:alice>]\n{VOICE_INPUT_LINE}\n[Source: unknown]\nspoken one\nspoken two",
-        "[Alice<remote:alice>]\n[Source: unknown]\ntyped three\ntyped four",
-        f"[Alice<remote:alice>]\n{VOICE_INPUT_LINE}\n[Source: unknown]\nspoken five",
+        f"[Input: voice, from \"Alice\" <remote:alice>]\n{VOICE_HOW}\nspoken one\nspoken two",
+        "[Input: from \"Alice\" <remote:alice>]\ntyped three\ntyped four",
+        f"[Input: voice, from \"Alice\" <remote:alice>]\n{VOICE_HOW}\nspoken five",
     ]
 
     with engine.connect() as conn:
@@ -7689,7 +7689,7 @@ def test_access_refused_report_handoff_owes_failure_instead_of_silent_cancellati
         with manager._runtime_start_owner("ses_fsm", "codex") as owner, engine.begin() as conn:
             turn_id = manager._claim_fifo_batch_in_transaction(conn, owner=owner, session_id="ses_fsm", backend="codex")
             assert turn_id
-    def deny_remote_delivery(_conn, _delivery, *, web_bot_revision=None):
+    def deny_remote_delivery(_conn, _delivery, *, web_bot_grant=None):
         return "remote_project_access_forbidden"
 
     monkeypatch.setattr(type(manager), "_remote_delivery_execution_denial", staticmethod(deny_remote_delivery))
@@ -8385,7 +8385,7 @@ def test_terminal_harness_fences_release_carry_then_late_task_without_replay(man
     capture = restarted._run
 
     async def record_header(session_id, context, text, **kwargs):
-        hints.extend(context.platform_specific.get("harness_hints") or [])
+        hints.extend(late for _, _, late in context.platform_specific["harness_members"])
         await capture(session_id, context, text, **kwargs)
 
     restarted._run = record_header
@@ -8407,7 +8407,7 @@ def test_terminal_harness_fences_release_carry_then_late_task_without_replay(man
     restarted.on_native_start(ctx, backend="codex", runtime_key="carry-key", runtime_turn_id=f"runtime-{carry_id}")
     assert asyncio.run(restarted.terminalize_turn(carry_id))
     assert len(starts) == 2 and "check status" in starts[1][1]
-    assert any("Scheduled for 2020-01-04T08:30:00+08:00; delivered " in hint for hint in hints)
+    assert any(hint.startswith("due 01-04 ") and hint.endswith(" late") for hint in hints)
     assert all("watch" not in text for _, text in starts)
 
 
@@ -10006,7 +10006,11 @@ def test_browser_wait_uses_exact_live_steer_receipt(managers, browser_wait, monk
                     manager.in_flight["ses_fsm"].cancel_settled_by = SETTLED_BY_STOPPED
                 manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
                 result = await send_now(reply)
-                assert result.admission == "steered"
+                if case in {"other-account", "wrong-instance"}:  # Another person's words do not join this Turn at all.
+                    assert (result.state, result.reason) == ("refused", "ordering_fence")
+                    manager._steer.assert_not_awaited()
+                else:
+                    assert result.admission == "steered"
                 if case == "batch":
                     assert _row(engine, second_reply)["state"] == "accepted"
 
@@ -10763,7 +10767,7 @@ async def test_terminal_commit_publishes_replyless_inbox_settlement(
     updates = [payload for event, payload in published if event == "inbox.session.updated"]
     assert updates
     assert updates[-1]["session_id"] == "ses_fsm"
-    assert updates[-1]["replied"] is False
+    assert updates[-1]["preview_text"] == "prior answer"
     with engine.connect() as conn:
         assert delivery_store.get_turn(conn, turn_id)["state"] == "terminal"
 
@@ -11375,8 +11379,9 @@ def test_fifo_probes_read_an_admitted_layout_without_the_released_fifo_index(man
         assert delivery_store.ordering_head(conn, "ses_fsm")["id"] == first
         assert delivery_store.claimable_fifo_head(conn, "ses_fsm")["id"] == first
         assert [row["id"] for row in delivery_store.claimable_fifo_prefix(conn, "ses_fsm")] == [first, second]
-    # Unpinned on every layout: a session seek, never a scan.
-    assert plans and all("(session_id=?" in plan and "INDEXED BY" not in statement for plan, statement in plans), plans
+    # Unpinned on every layout: a session seek, never a scan. Two indexes hold state and session as equals.
+    assert plans and all("SCAN " not in plan and ("(session_id=?" in plan or "(state=? AND session_id=?" in plan)
+                         and "INDEXED BY" not in statement for plan, statement in plans), plans
     # The refused pinned statement leaves an open write transaction usable.
     with engine.begin() as conn:
         conn.exec_driver_sql("UPDATE message_deliveries SET dispatch_text = 'edited' WHERE id = ?", (second,))
@@ -11914,7 +11919,7 @@ def test_queue_preserves_each_inputs_terminal_at_the_consumer(managers):
         manager.on_native_start(context, backend="codex", runtime_key=f"runtime-key-{previous}",
                                 runtime_turn_id=f"runtime-{previous}")
     assert seen == [
-        "[Source: mac_app; surface=main]\nfrom main",
-        "[Source: mac_app; surface=mini]\nfrom mini",
-        "[Source: iphone_app; surface=main]\nfrom phone",
+        "[Input: mac_app]\nfrom main",
+        "[Input: mac_app, surface=mini]\nfrom mini",
+        "[Input: iphone_app]\nfrom phone",
     ]

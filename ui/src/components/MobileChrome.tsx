@@ -37,7 +37,7 @@ export const MobileNavLink: React.FC<{ item: ShellNavItem }> = ({ item }) => {
   // A tab answers a press like any control (docs/plans/web-ui-motion.md M8); an unselected tab's
   // colour step is the wash a selected one rests on.
   const className = clsx(
-    'press flex min-w-0 flex-1 flex-col items-center justify-center gap-1 rounded-lg px-1 py-2 text-[10px]',
+    'press flex min-w-0 flex-1 flex-col items-center justify-center gap-1 rounded-lg px-1 py-2 text-[10px] max-[359px]:px-0 max-[359px]:tracking-tight',
     active ? 'bg-mint/[0.08] text-mint-ink' : 'text-muted active:bg-mint/[0.08]'
   );
   const inner = (
@@ -205,7 +205,7 @@ export const MobileBotCenter: React.FC<BotCenter> = ({
 // bottom padding (`--mobile-nav-pad-bottom`) is the home indicator's inset where a phone has one
 // (ui/design: home/home/e-native-phone).
 // `data-mobile-tab-bar`: a sheet that ends at that edge draws the bar above itself (index.css).
-const BAR = 'fixed inset-x-0 bottom-0 h-(--mobile-nav-height) border-t border-border bg-surface/96 px-2 pt-2 pb-(--mobile-nav-pad-bottom) backdrop-blur md:hidden';
+const BAR = 'fixed inset-x-0 bottom-0 h-(--mobile-nav-height) border-t border-border bg-surface/96 px-2 pt-2 pb-(--mobile-nav-pad-bottom) max-[359px]:px-1 backdrop-blur md:hidden';
 
 // Workbench mobile tabs flank a raised center: the main Bot for the Owner, a
 // new-session action for everyone else.
@@ -214,7 +214,7 @@ export const MobileTabBar: React.FC<{ items: ShellNavItem[]; center?: CenterButt
   if (!center && !bot) {
     return (
       <nav data-mobile-tab-bar className={clsx(BAR, 'z-40')}>
-        <div className="flex items-end justify-between gap-1">
+        <div className="flex items-end justify-between gap-1 max-[359px]:gap-0">
           {items.map((item) => <MobileNavLink key={item.to ?? item.label} item={item} />)}
         </div>
       </nav>
@@ -230,7 +230,7 @@ export const MobileTabBar: React.FC<{ items: ShellNavItem[]; center?: CenterButt
   const shieldSiblings = raised && bot?.phase !== 'pressed';
   return (
     <nav data-mobile-tab-bar className={clsx(BAR, raised ? 'z-50' : 'z-40')}>
-      <div className="flex items-end justify-between gap-1">
+      <div className="flex items-end justify-between gap-1 max-[359px]:gap-0">
         <div className={clsx('contents', shieldSiblings && '[&>*]:pointer-events-none [&>*]:opacity-35')} inert={shieldSiblings || undefined}>
           {left.map((item) => <MobileNavLink key={item.to ?? item.label} item={item} />)}
         </div>
