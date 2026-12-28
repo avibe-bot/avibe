@@ -210,7 +210,8 @@ def _saying(c, word, shown):
             ~abroad & c.stranger.is_not(None) & among(c.peer_instance_id, [instance for instance, own in called if own]),
             ~abroad & c.stranger.is_(None) & among(func.substr(other, 1, func.instr(other, "@")).concat(c.peer_instance_id), there),
             # His own name for somebody, before what the writer calls himself; neither where the mail only uses the address.
-            c.outside.is_not(None) & sound & among(person, [slot for slot, name in shown["people"] if low in (name or "").lower()]),
+            c.outside.is_not(None) & sound & among(person, named := [slot for slot, name in shown["people"] if low in (name or "").lower()]),
+            mine & among(func.lower(c.to_addr), named),  # To whom one of ours went.
             has(func.json_extract(facts, "$.name")) & ~among(person, [slot for slot, name in shown["people"] if name])
             & (sound | ~among(person, [slot for slot, _ in shown["people"]]))]
     for at, name in (("$.files", "files"), ("$.later.files", "later")):

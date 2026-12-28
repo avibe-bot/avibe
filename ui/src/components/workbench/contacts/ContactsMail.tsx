@@ -110,6 +110,7 @@ export function ContactsMail(props: ContactsMailProps) {
         if (row.id !== open) onGo({ ...selection, open: row.id }, { from: `[data-thread="${row.id}"]` });
       }}
       selectedId={list.threads.find((row) => open === row.id || open === row.newest.id)?.id ?? open}
+      detailId={open}
       detail={open ? <OpenThread key={open} {...props} letterId={open} /> : null}
       onBack={onLeave}
       backLabel={isDesktop || !open ? (home === 'card' ? otherName : home === 'partner' ? partnerName : null) : null}
@@ -158,6 +159,9 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsLis
   const thread: MailThread = { ...read, partner: partner(read.partner) };
   const { bot } = thread.partner;
   const last = thread.last;
+  // The letter he came for stands open. Where it lies in the folded middle, the middle is shown.
+  const place = thread.letters.findIndex((letter) => letter.id === letterId);
+  const named = place > 0 && place < thread.letters.length - 3;
   const partnerGone = botsListed && bot !== '' && !botForHandle(bot);
   /** One at a time. What went wrong stands above the thread, and it is read again: where the answer was lost, what is
    *  read then shows that it was done after all, and nothing went wrong. */
@@ -210,7 +214,7 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsLis
           if (!next.delete(id)) next.add(id);
           return next;
         })}
-        unfolded={unfolded}
+        unfolded={unfolded || named}
         onUnfold={() => setUnfolded(true)}
         backLabel={title}
         onBack={onBack}

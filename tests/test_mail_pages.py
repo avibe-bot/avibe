@@ -509,3 +509,11 @@ def test_as_many_pages_as_anybody_can_ask_for(homes, come, monkeypatch):  # noqa
     _many(homes, 33_000, thread_id=lambda n: f"thread {n}", subject=lambda n: f"Matter {n}")
     page = _api(homes, "Two", "threads", pages="999")
     assert len(page["threads"]) == 999 * mail_pages.PAGE and page["more"] is True
+
+
+def test_ours_is_found_by_the_name_it_shows(out):
+    """Whom it went to stands in the row as Contacts calls him. So he is looked for by that name."""
+    out.send("Nothing of it here.", subject="About Friday")
+    row, = _threads(out.homes)
+    assert row["people"][0]["name"] == "Lee"
+    assert [len(_threads(out.homes, q=word)) for word in ("lee", "Lee", "Leeds")] == [1, 1, 0]
