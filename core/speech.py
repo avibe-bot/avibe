@@ -294,13 +294,30 @@ def publish(engine, row) -> None:
     if 'reopened' in row:
         message_mirror._publish_event('session.activity', row['reopened'])
         return
-    sid = row['session_id']
-    message_mirror._publish_session_message(row)
-    if row['metadata'].get('event') == messages_service.TOPIC_OPENED_EVENT:
-        # The line about a new topic. The topic's row in the list comes before its words.
-        topic = row['content']['references'][0]['session_id']
-        message_mirror._publish_event('session.activity', {'session_id': topic, 'event': 'created'})
+    if row.get('removed') is True:
+        message_mirror._publish_event('message.updated', {
+            'id': row['id'], 'session_id': row['session_id'], 'removed': True,
+        })
         return
+    sid = row['session_id']
+    event = (row.get('metadata') or {}).get('event')
+    if event == messages_service.TOPIC_OPENED_EVENT:
+        announce_created = bool(row.pop('_announce_created', False))
+        message_mirror._publish_session_message(row)
+        if announce_created:
+            # The line about a new topic. The topic's row in the list comes before its words.
+            topic = next(
+                (r['session_id'] for r in (row.get('content') or {}).get('references', ())
+                 if isinstance(r, dict) and r.get('kind') == 'session' and r.get('session_id')),
+                None,
+            )
+            if topic:
+                message_mirror._publish_event('session.activity', {'session_id': topic, 'event': 'created'})
+        return
+    if event == messages_service.TOPIC_ENDED_EVENT:
+        message_mirror._publish_session_message(row)
+        return
+    message_mirror._publish_session_message(row)
     message_mirror._publish_event('session.activity', {'session_id': sid, 'event': 'agent_activity'})
     try:
         with engine.connect() as conn:
@@ -342,13 +359,15 @@ def open_topic(conn: Connection, caller: CallInstance, title: str, project_id: s
     if saved := opened(conn, caller, text, key):
         return saved
     sid = create_partner_topic(conn, agent_id=visible_bot_session_agent_id(conn, caller.session_id), title=title,
-                               project_id=project_id, opened_from=None, title_source='agent')
+                               project_id=project_id, opened_from=None, title_source='agent',
+                               opened_line_emitted=True)
     # Its main chat says so in one quiet line. Which topic it is stands in the reference alone, which only who may
     # read the topic is given: not everybody who reads that chat may.
     line = messages_service.append(
         conn, scope_id=None, session_id=caller.session_id, platform='avibe', author='system', message_type='notify',
         text=t('partnerTopic.opened', language), content={'references': [{'kind': 'session', 'session_id': sid}]},
-        read_on_insert=True, metadata={'event': messages_service.TOPIC_OPENED_EVENT})
+        read_on_insert=True, metadata={'event': messages_service.TOPIC_OPENED_EVENT, 'actor_kind': 'partner'})
+    line['_announce_created'] = True
     conn.info[SPOKEN].append(line)
     return speak(conn, caller, sid, None, text, key, **words)
 

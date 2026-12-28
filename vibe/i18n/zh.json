@@ -2454,6 +2454,7 @@
   },
   "partnerTopic": {
     "opened": "开了新话题",
+    "ended": "结束了话题",
     "notSent": "话题里有消息没有发出。",
     "startFailed": "没能启动，话题里有消息没有发出。"
   },

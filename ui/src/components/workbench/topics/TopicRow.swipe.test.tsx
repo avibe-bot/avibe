@@ -497,7 +497,7 @@ describe('TopicRow swipe to end / archive', () => {
     // Trigger Undo from the toast action -> calls restoreSession.
     const toastAction = showToast.mock.calls[0][2] as { onClick: () => void };
     toastAction.onClick();
-    await waitFor(() => expect(restoreSession).toHaveBeenCalledWith('t_end'));
+    await waitFor(() => expect(restoreSession).toHaveBeenCalledWith('t_end', { undo: true }));
 
     // Now test ordinary chat -> opens ArchiveSessionDialog, does NOT archive until confirmed, holds list.
     archiveSession.mockClear();

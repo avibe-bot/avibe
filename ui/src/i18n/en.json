@@ -7324,6 +7324,13 @@
       "attempting": "Trying again…"
     },
     "topicOpened": "Opened a new topic: <topic>{{topic}}</topic>",
+    "topicOpenedBy": "{{actor}} opened <topic>{{topic}}</topic>",
+    "topicOpenedByPrivate": "{{actor}} opened a topic",
+    "topicEnded": "Ended <topic>{{topic}}</topic>",
+    "topicEndedBy": "{{actor}} ended <topic>{{topic}}</topic>",
+    "topicEndedByPrivate": "{{actor}} ended a topic",
+    "topicActorYou": "You",
+    "topicActorOwner": "Owner",
     "notifyLabel": "Notify",
     "brokeOffLabel": "Interrupted",
     "retryRequested": "Retried",

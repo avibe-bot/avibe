@@ -105,6 +105,20 @@ export function isBotProfileChangedNotice(message: {
   );
 }
 
+/** In a partner's main chat: a topic was opened or ended. The row names it in ``content.references``. */
+export function isTopicLifecycleNotice(message: {
+  type: string;
+  author?: string | null;
+  metadata?: Record<string, unknown> | null;
+}): boolean {
+  const event = message.metadata?.event;
+  return (
+    isNotifyMessageType(message.type)
+    && message.author === 'system'
+    && (event === 'topic_opened' || event === 'topic_ended')
+  );
+}
+
 /** In a partner's main chat: it opened a topic. The row names it in ``content.references``. */
 export function isTopicOpenedNotice(message: {
   type: string;

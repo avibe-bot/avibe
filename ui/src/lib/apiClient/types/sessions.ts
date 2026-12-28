@@ -384,6 +384,12 @@ export type WorkbenchMessage = {
   author_name: string | null;
   /** Read-side author lifecycle state (e.g. ``'removed'`` when the configured assistant was deleted). */
   author_display_state?: string | null;
+  /** Read-side actor on partner-main-chat ``topic_opened`` / ``topic_ended`` lines, resolved per reader. */
+  topic_actor?: {
+    kind: 'you' | 'partner' | 'person' | 'owner';
+    name?: string | null;
+    handle?: string | null;
+  } | null;
   // Read-side display name for a human sender on an Organization instance,
   // resolved from author_id. Absent on a personal instance and whenever the
   // sender cannot be resolved; never carries the underlying email address.
