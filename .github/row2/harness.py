@@ -48,9 +48,11 @@ def main() -> int:
 
     rc35_root = Path(args.rc35_root).resolve()
     rc34_root = Path(args.rc34_root).resolve()
-    rc35_python = Path(args.rc35_python).resolve()
-    rc34_python = Path(args.rc34_python).resolve()
-    ready_file = Path(args.ready_file).resolve()
+    # Do NOT call .resolve() on venv python executables: dereferencing the symlink
+    # to the base interpreter skips pyvenv.cfg and drops installed site-packages.
+    rc35_python = Path(os.path.abspath(args.rc35_python))
+    rc34_python = Path(os.path.abspath(args.rc34_python))
+    ready_file = Path(os.path.abspath(args.ready_file))
 
     smoke = _load_smoke_module(rc35_root)
     smoke.REPO_ROOT = rc35_root
