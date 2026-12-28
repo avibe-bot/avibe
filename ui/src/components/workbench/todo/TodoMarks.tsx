@@ -24,15 +24,17 @@ export const todoPlaces = {
 /** In the line under a bubble: it waits in 待办 (both see that), he keeps it (only he sees that). */
 export function TodoMarks({ messageId, className }: { messageId: string; className?: string }) {
   const { todos, kept } = useTodos();
-  const waits = todos.some((each) => each.messageId === messageId && each.kind === 'message');
+  const todo = todos.find((each) => each.messageId === messageId && each.kind === 'message');
+  const waits = Boolean(todo);
   const keeps = kept.some((each) => each.messageId === messageId);
   if (!waits && !keeps) return null;
   return (
     <span data-todo-marks="" className={clsx('inline-flex shrink-0 select-none items-center gap-2 whitespace-nowrap text-[11px] leading-none', className)}>
       {waits ? (
-        <span data-todo-mark="" className="inline-flex items-center gap-1 font-medium text-foreground/80">
+        // Once he has answered, the sign says so, until the partner strikes it.
+        <span data-todo-mark="" className={clsx('inline-flex items-center gap-1', todo?.answeredAt ? 'text-muted' : 'font-medium text-foreground/80')}>
           <CircleDashed className="size-3 shrink-0" aria-hidden="true" />
-          {WORDS.add}
+          {todo?.answeredAt ? WORDS.answered : WORDS.add}
         </span>
       ) : null}
       {keeps ? (

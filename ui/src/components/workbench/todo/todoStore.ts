@@ -21,13 +21,16 @@ export interface Todo {
   by: 'you' | 'partner';
   at: string;
   hurry: Hurry;
+  /** He pressed one of its buttons or answered it. That does not settle the matter ("let me think" is an
+   *  answer too): the row stays, pale, below all that still waits, until the partner strikes it or asks on. */
+  answeredAt?: string | null;
   /** Made up for the walk-through: it stands under a 演示 label. */
   staged?: boolean;
 }
 
 export interface Crossed extends Todo {
-  /** `answered`: he pressed its button or answered it, and it left by itself. `ended`: its topic was ended. */
-  crossedBy: 'you' | 'partner' | 'answered' | 'ended';
+  /** `ended`: its topic was ended. Nothing is struck because he answered: only he or the partner strikes. */
+  crossedBy: 'you' | 'partner' | 'ended';
   crossedAt: string;
   /** The partner's reason, in its words. */
   why?: string;
@@ -67,9 +70,15 @@ const RANK: Record<string, number> = { urgent: 0, null: 1, later: 2 };
 /** 急 on top, 不急 last; within one degree, what has waited longest first. A proposal to end a topic is no thing to do. */
 export const waiting = (todos: readonly Todo[]) =>
   todos
-    .filter((each) => each.kind !== 'ending')
+    .filter((each) => each.kind !== 'ending' && !each.answeredAt)
     .slice()
     .sort((a, b) => RANK[String(a.hurry)] - RANK[String(b.hurry)] || Date.parse(a.at) - Date.parse(b.at));
+/** What he has answered and nobody has struck yet: below all that waits, the newest answer first. */
+export const answeredOnes = (todos: readonly Todo[]) =>
+  todos
+    .filter((each) => each.kind !== 'ending' && Boolean(each.answeredAt))
+    .slice()
+    .sort((a, b) => Date.parse(b.answeredAt ?? '') - Date.parse(a.answeredAt ?? ''));
 export const endings = (todos: readonly Todo[]) =>
   todos.filter((each) => each.kind === 'ending').slice().sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
 /** The number beside the tab: the rows of the list. One proposal to end a topic is its last row; several stand in a line of their own. */
@@ -119,9 +128,10 @@ export const todoStore = {
       crossed: [{ ...todo, crossedBy: by, crossedAt: now(), why }, ...state.crossed],
     });
   },
-  /** He answered the message, or pressed one of its buttons: what hung on it leaves by itself. */
+  /** He answered the message, or pressed one of its buttons: what hung on it stays, and says that he answered. */
   answered(messageId: string) {
-    for (const todo of state.todos.filter((each) => each.messageId === messageId && each.kind !== 'ending')) todoStore.cross(todo.id, 'answered');
+    const at = now();
+    set({ todos: state.todos.map((each) => (each.messageId === messageId && each.kind !== 'ending' && !each.answeredAt ? { ...each, answeredAt: at } : each)) });
   },
   putBack(id: string) {
     const crossed = state.crossed.find((each) => each.id === id);

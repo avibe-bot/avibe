@@ -68,6 +68,8 @@ interface Waiting {
   at: number | string;
   hurry?: Hurry;
   by?: 'you' | 'partner';
+  /** When he answered it, if he has. */
+  answeredAt?: number | string;
   staged?: boolean;
 }
 interface Gone extends Waiting {
@@ -204,7 +206,7 @@ const pageOf = (id: string): DesignResponder => ({ url }) => {
   return { messages: all, next_after_id: null, next_before_id: null };
 };
 
-/** His send: the row a server answers with. A button of a message, or an answer that quotes it, settles what hung on it. */
+/** His send: the row a server answers with. A button of a message, or an answer that quotes it, is his answer to what hangs on it. */
 const postTo = (id: string): DesignResponder => ({ body }) => {
   const sent = (body ?? {}) as { text?: string; content?: Record<string, unknown>; metadata?: { quick_reply_for?: string }; quote?: { message_id?: string } };
   const all = rows.get(id) ?? [];
@@ -350,6 +352,7 @@ function begin(data: LabData, opening: { form: HurryForm; empty?: boolean; endin
       by: each.by ?? 'partner',
       at: moment(each.at),
       hurry: each.hurry ?? null,
+      ...(each.answeredAt === undefined ? {} : { answeredAt: moment(each.answeredAt) }),
       staged: each.staged,
     };
   };

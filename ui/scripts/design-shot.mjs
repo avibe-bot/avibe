@@ -259,6 +259,7 @@ async function todoWalk(base) {
     what: row.querySelector('a')?.textContent ?? '',
     time: row.querySelector('[data-todo-time]')?.textContent ?? '',
     hurry: row.querySelector('[data-hurry]')?.textContent ?? '',
+    answered: row.hasAttribute('data-todo-answered') ? row.querySelector('[data-todo-answered-word]')?.textContent ?? '?' : '',
     kind: row.getAttribute('data-todo-kind'),
     staged: Boolean(row.querySelector('[data-staged]')),
     top: Math.round(row.getBoundingClientRect().top),
@@ -389,15 +390,27 @@ async function todoWalk(base) {
     seen.reply = reply;
     if (reply) await click(`button:has-text("${reply}")`);
     await page.waitForTimeout(1200);
+    seen.marksAfterAnswer = await page.evaluate(() => [...document.querySelectorAll('[data-todo-marks]')].map((each) => each.textContent));
     await snap('3-after-button');
     await click(`button[aria-label="${await page.evaluate(() => window.__DESIGN__?.t('chat.back') ?? 'Back')}"]`);
     await page.waitForTimeout(900);
-    seen.afterAnswer = { before: first.length, after: (await list()).length };
+    seen.afterAnswer = { before: first.length, after: await list(), tab: await page.evaluate(() => document.querySelector('[data-todo-count]')?.textContent ?? null) };
     await snap('3-back-in-list');
     await click('[data-folded="crossed"] button');
     await page.waitForTimeout(400);
     seen.crossedAfterAnswer = await page.evaluate(() => [...document.querySelectorAll('[data-crossed]')].map((row) => row.textContent));
     await snap('3-crossed-after-answer');
+    // The pale row can still be swiped away: then it is his striking.
+    const pale = await box('[data-todo-answered]');
+    const y = pale.y + pale.height / 2;
+    await finger.down(pale.x + pale.width - 30, y);
+    for (let dx = 0; dx <= 170; dx += 17) {
+      await finger.move(pale.x + pale.width - 30 - dx, y);
+      await page.waitForTimeout(16);
+    }
+    await finger.up();
+    await page.waitForTimeout(900);
+    seen.afterPaleSwipe = { pale: await page.locator('[data-todo-answered]').count(), crossed: await page.evaluate(() => [...document.querySelectorAll('[data-crossed]')].map((row) => row.textContent)) };
   });
   await step('kept in search', async () => {
     await click('[data-inbox-control] >> nth=0');

@@ -20,7 +20,7 @@ import { swallowClickAfterLongPress } from '../topics/longPressGuard';
 import { TOPIC_LONG_PRESS_MS } from '../topics/topicMenuTypes';
 import { useCardOpen } from '../useCardOpen';
 import { useCardSwipe } from '../useCardSwipe';
-import { endings, todoStore, useTodos, waiting, WORDS, type Crossed, type Hurry, type HurryForm, type Todo } from './todoStore';
+import { answeredOnes, endings, todoStore, useTodos, waiting, WORDS, type Crossed, type Hurry, type HurryForm, type Todo } from './todoStore';
 
 const PANEL_CLASS = 'overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0';
 const hrefOf = (todo: Todo) =>
@@ -175,6 +175,8 @@ function TodoRow({ todo, form, finePointer, folded, onOpen }: { todo: Todo; form
     setMenu('sheet');
   });
   const crossLabel = ending ? WORDS.stay : WORDS.cross;
+  // He has answered it: it stays until somebody strikes it, pale, and says so where 急 stands.
+  const answered = Boolean(todo.answeredAt);
   const sheet = <Dialog open={menu === 'sheet'} onOpenChange={(next) => (next ? undefined : setMenu(null))}>
     <DialogContent
       className="max-w-sm gap-1 outline-none max-md:px-3 max-md:pt-3"
@@ -237,6 +239,7 @@ function TodoRow({ todo, form, finePointer, folded, onOpen }: { todo: Todo; form
         <article
           data-todo={todo.id}
           data-todo-kind={todo.kind}
+          data-todo-answered={answered ? '' : undefined}
           {...opens.card}
           className={clsx(
             'group/entry cursor-pointer select-none [-webkit-touch-callout:none]',
@@ -245,13 +248,13 @@ function TodoRow({ todo, form, finePointer, folded, onOpen }: { todo: Todo; form
           )}
         >
           <ConversationRowBody
-            face={<BotAvatar avatar={bot?.avatar ?? null} name={name} size={24} inList />}
+            face={<span className={clsx('inline-flex', answered && 'opacity-60')}><BotAvatar avatar={bot?.avatar ?? null} name={name} size={24} inList /></span>}
             title={(
               <Link
                 to={href}
                 {...opens.link}
                 draggable={false}
-                className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground focus-visible:outline-none"
+                className={clsx('min-w-0 flex-1 truncate text-scope-row leading-5 focus-visible:outline-none', answered ? 'font-normal text-muted' : 'font-medium text-foreground')}
               >
                 {folded ? place : todo.what}
               </Link>
@@ -261,7 +264,11 @@ function TodoRow({ todo, form, finePointer, folded, onOpen }: { todo: Todo; form
                 {todo.staged ? <StagedLabel /> : null}
                 {/* Under the pointer the ⋯ takes the word's place, as it takes the count's on a topic's row. */}
                 <span className={clsx('flex shrink-0 items-center', finePointer && (menu === 'popover' ? 'hidden' : 'group-hover/entry:hidden group-focus-within/entry:hidden'))}>
-                  {folded ? null : <HurryWord hurry={todo.hurry} form={form} />}
+                  {answered ? (
+                    <span data-todo-answered-word="" className="shrink-0 text-scope-meta leading-5 text-muted">{WORDS.answered}</span>
+                  ) : folded ? null : (
+                    <HurryWord hurry={todo.hurry} form={form} />
+                  )}
                 </span>
                 {finePointer ? (
                   <Popover open={menu === 'popover'} onOpenChange={(next) => setMenu(next ? 'popover' : null)}>
@@ -320,9 +327,7 @@ function TodoRow({ todo, form, finePointer, folded, onOpen }: { todo: Todo; form
 const whoCrossed = (crossed: Crossed, name: string) =>
   crossed.crossedBy === 'partner'
     ? WORDS.byPartner(name)
-    : crossed.crossedBy === 'answered'
-      ? WORDS.answered
-      : crossed.crossedBy === 'ended'
+    : crossed.crossedBy === 'ended'
         ? WORDS.byEnding
         : WORDS.byYou;
 
@@ -385,6 +390,7 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
   // An answered proposal to end a topic was no thing to do: it is not among what was crossed out.
   const crossed = useMemo(() => everyCrossed.filter((each) => each.kind !== 'ending'), [everyCrossed]);
   const rows = useMemo(() => waiting(todos), [todos]);
+  const pale = useMemo(() => answeredOnes(todos), [todos]);
   const proposals = useMemo(() => endings(todos), [todos]);
   const open = (todo: Todo) => navigate(hrefOf(todo));
   const ids = useMemo(() => rows.map((each) => each.id), [rows]);
@@ -392,17 +398,21 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
   const single = proposals.length === 1 ? proposals[0] : null;
   return (
     <div data-todo-tab="" className="flex flex-col gap-3">
-      {rows.length === 0 && !single ? (
+      {rows.length === 0 && !single && pale.length === 0 ? (
         <p data-inbox-empty="" className="px-4 py-16 text-center text-scope-lead text-muted">
           {WORDS.empty}
         </p>
       ) : (
         <div className={PANEL_CLASS}>
-          <FlipList ids={single ? [...ids, single.id] : ids} group="todo" className="flex flex-col gap-0.5 px-2 py-2">
+          <FlipList ids={[...ids, ...(single ? [single.id] : []), ...pale.map((each) => each.id)]} group="todo" className="flex flex-col gap-0.5 px-2 py-2">
             {rows.map((todo) => (
               <TodoRow key={todo.id} todo={todo} form={form} finePointer={finePointer} onOpen={open} />
             ))}
             {single ? <TodoRow key={single.id} todo={single} form={form} finePointer={finePointer} onOpen={open} /> : null}
+            {/* What he answered sinks below all that still waits. It is not struck: only he or the partner strikes. */}
+            {pale.map((todo) => (
+              <TodoRow key={todo.id} todo={todo} form={form} finePointer={finePointer} onOpen={open} />
+            ))}
           </FlipList>
         </div>
       )}
