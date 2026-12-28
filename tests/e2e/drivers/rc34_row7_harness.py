@@ -143,7 +143,7 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 engine = get_cached_sqlite_engine()
-topic_list_setting.apply(engine, {{"enabled": True}})
+getattr(topic_list_setting, "ensure_migrated", lambda e: None)(engine)
 with BotService() as bots:
     bots.ensure_main_bot()
     helper_bot = bots.create_bot(
@@ -416,7 +416,7 @@ from storage.agent_session_rows import visible_bot_session_agent_id
 from storage.db import get_cached_sqlite_engine
 
 engine = get_cached_sqlite_engine()
-topic_list_setting.apply(engine, {{"enabled": True}})
+getattr(topic_list_setting, "ensure_migrated", lambda e: None)(engine)
 with BotService() as bots:
     bots.ensure_main_bot()
     helper_bot = bots.create_bot(
@@ -515,7 +515,7 @@ doc_path = media_dir / "quote-doc.txt"
 doc_path.write_bytes(b"Attached document for quote test.\\n")
 
 engine = get_cached_sqlite_engine()
-topic_list_setting.apply(engine, {{"enabled": True}})
+getattr(topic_list_setting, "ensure_migrated", lambda e: None)(engine)
 with BotService() as bots:
     bots.ensure_main_bot()
 

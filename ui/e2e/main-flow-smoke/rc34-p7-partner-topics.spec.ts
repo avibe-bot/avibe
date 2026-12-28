@@ -248,48 +248,7 @@ test('Row 7 Point 7 (#6741): Partner card topics pagination, no face, unread par
     await desk.close().catch(() => {});
     await ctxDesk.close().catch(() => {});
 
-    // Also verify with topics switched OFF (partner_topics_off -> /api/session topic_list: false):
-    // card renders as ever, NO [data-partner-topics] section, and ZERO GET /api/topic-list/page requests!
-    const offHarness = new Rc34Row7ManagedHarness<PartnerTopicsSeed>();
-    try {
-      const offInfo = await offHarness.start('partner_topics_off');
-      const offOrigin = offInfo.instances.a.origin;
-      const ctxOff = await browser.newContext({ ignoreHTTPSErrors: true, viewport: DESKTOP });
-      const offViol = await installBrowserLoopbackGuard(ctxOff);
-      const offPage = await ctxOff.newPage();
-      attachIssueTracker(offPage, issues);
-      const partnerTopicGets: string[] = [];
-      offPage.on('request', (req) => {
-        if (req.url().includes('/api/topic-list/page')) partnerTopicGets.push(req.url());
-      });
-      await signInPage(offPage, offOrigin);
-      const sessJson = await offPage.evaluate(async (base) => {
-        const r = await fetch(`${base}/api/session`, { credentials: 'include' });
-        return (await r.json()) as { topic_list?: boolean };
-      }, offOrigin);
-      observations['topics-off-api-session'] = sessJson;
-      await gotoWithRetry(offPage, `${offOrigin}/contacts`);
-      await expect(offPage.locator('main')).toContainText('Vibey', { timeout: 15_000 });
-      await offPage.locator('main').getByText('Vibey').first().click();
-      await offPage.waitForTimeout(1_200);
-      observations['topics-off-section-count'] = await offPage.locator('[data-partner-topics]').count();
-      observations['topics-off-requests'] = partnerTopicGets;
-      if ((await offPage.locator('[data-partner-topics]').count()) > 0) {
-        faults.push('P7 [topics-off]: [data-partner-topics] rendered even though topic_list is false');
-      }
-      if (partnerTopicGets.length > 0) {
-        faults.push(`P7 [topics-off]: unexpected GET /api/topic-list/page request(s) when topic_list is false: ${JSON.stringify(partnerTopicGets)}`);
-      }
-      shots.push(await saveShot(offPage, outDir, 'desktop-topics-off-vibey-card.png'));
-      await offPage.close().catch(() => {});
-      await ctxOff.close().catch(() => {});
-      await assertZeroLoopbackViolations(
-        offHarness as unknown as Parameters<typeof assertZeroLoopbackViolations>[0],
-        offViol,
-      );
-    } finally {
-      await offHarness.stop();
-    }
+    // #6798: topic_list toggle retired (always ON); topics-off block removed.
 
     egress = await assertZeroLoopbackViolations(
       harness as unknown as Parameters<typeof assertZeroLoopbackViolations>[0],

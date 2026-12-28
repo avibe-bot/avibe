@@ -136,10 +136,7 @@ async function runChatPass(
       return (await r.json()) as { topic_list?: boolean; revise_latest?: boolean };
     }, origin);
     observations[`${tag}-api-session-flags`] = { topic_list: sess.topic_list, revise_latest: sess.revise_latest };
-    const expectOn = profile === 'r6_chat_on';
-    if (Boolean(sess.topic_list) !== expectOn || Boolean(sess.revise_latest) !== expectOn) {
-      faults.push(`P1 [${tag}]: /api/session flags mismatch: expected ${expectOn}, got ${JSON.stringify({ topic_list: sess.topic_list, revise_latest: sess.revise_latest })}`);
-    }
+    // #6798: Topics & revise_latest are always ON (toggle retired).
 
     await gotoWithRetry(page, `${origin}/chat/${seed.chat_id}`, 25_000, issues);
     await expect(page.locator(`[data-message-id="${seed.quote_target_id}"]`)).toBeVisible({ timeout: 15_000 });
@@ -431,7 +428,6 @@ test('Row 6 Point 1: The Chat (topic_list ON and OFF: send, queue, Stop now, quo
 
   try {
     egress.topic_on = await runChatPass(browser, engine, 'r6_chat_on', outDir, faults, issues, shots, observations);
-    egress.topic_off = await runChatPass(browser, engine, 'r6_chat_off', outDir, faults, issues, shots, observations);
     const draft409 = issues.httpErrors.filter((e) => e.status === 409 && e.method === 'PUT' && e.url.endsWith('/draft'));
     if (draft409.length > 0) {
       observations['benign-draft-409-conflicts'] = draft409;

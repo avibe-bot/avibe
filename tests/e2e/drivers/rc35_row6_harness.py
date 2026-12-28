@@ -481,7 +481,7 @@ notes_path.write_bytes(notes_bytes)
 notes_sha256 = hashlib.sha256(notes_bytes).hexdigest()
 
 engine = get_cached_sqlite_engine()
-topic_list_setting.apply(engine, {{"enabled": True}})
+getattr(topic_list_setting, "ensure_migrated", lambda e: None)(engine)
 with BotService() as bots:
     bots.ensure_main_bot()
 
@@ -555,7 +555,7 @@ file_path = media_dir / "report.txt"
 file_path.write_bytes(b"Confidential report for #6759 withdrawal check.\\n")
 
 engine = get_cached_sqlite_engine()
-topic_list_setting.apply(engine, {{"enabled": True}})
+getattr(topic_list_setting, "ensure_migrated", lambda e: None)(engine)
 with BotService() as bots:
     bots.ensure_main_bot()
 

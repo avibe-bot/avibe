@@ -1,0 +1,591 @@
+"""Real-service harness for rc36 Row 9 (Points A-H) verification.
+
+Zero product files modified; strictly loopback-only with zero external egress.
+Adds on top of Rc35Row6Harness:
+  - Topic list always ON (#6798; no topic_list OFF toggle).
+  - Real Viewer OIDC role switching via POST /__control/idp-role (Point C5).
+  - Loopback SearchApi peer (GET /api/v1/me -> 200 for valid key, 401 for bad key)
+    hooked via a scratch sitecustomize.py wrapper on PYTHONPATH (Point H).
+  - Persistent AVIBE_HOME (--existing-avibe-home + --preserve-state) for Point F
+    (rc36 -> rc33 7d612c4bf4 -> rc36 way-back-and-up on the exact same SQLite DB).
+  - Dedicated profiles: r9_b_topics, r9_c_todos, r9_d_ending, r9_e_lifecycle,
+    r9_f_wayback, r9_g_intel_fonts, r9_h_searchapi.
+"""
+
+from __future__ import annotations
+
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import threading
+import time
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tests.e2e.drivers.browser_main_flow_harness import (  # noqa: E402
+    IsolatedAvibeInstance,
+    LOOPBACK_GUARD_SITE,
+)
+from tests.e2e.drivers.rc34_row7_harness import (  # noqa: E402
+    _PARTNER_STANDIN_MODEL,
+    _disable_model_hub,
+    _run_in_instance,
+    _wire_partner_standin_via_local_api,
+)
+from tests.e2e.drivers.rc35_row6_harness import (  # noqa: E402
+    Rc35Row6Harness,
+    Rc35Row6Instance,
+    Row6AnthropicStandin,
+)
+
+SEARCHAPI_VALID_KEY = "sk-searchapi-valid-smoke-key"
+SEARCHAPI_ACCOUNT_BODY = {
+    "account": {"current_month_usage": 4800, "monthly_allowance": 10000},
+    "api_usage": {"searches_this_hour": 2},
+}
+
+
+class SearchApiLoopbackPeer:
+    """Loopback stand-in for https://www.searchapi.io/api/v1/* (Point H, #6195)."""
+
+    def __init__(self, *, valid_key: str = SEARCHAPI_VALID_KEY) -> None:
+        self.valid_key = valid_key
+        self._lock = threading.Lock()
+        self.requests: list[dict[str, Any]] = []
+        peer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args: object) -> None:
+                pass
+
+            def _send_json(self, status: int, obj: dict[str, Any]) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _extract_key(self) -> str:
+                auth = self.headers.get("Authorization") or ""
+                if auth.lower().startswith("bearer "):
+                    return auth[7:].strip()
+                qs = parse_qs(urlparse(self.path).query)
+                vals = qs.get("api_key") or []
+                return vals[0] if vals else ""
+
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urlparse(self.path)
+                key = self._extract_key()
+                ok = key == peer.valid_key
+                with peer._lock:
+                    peer.requests.append({
+                        "method": "GET",
+                        "path": parsed.path,
+                        "key_valid": ok,
+                        "ts": time.time(),
+                    })
+                if not ok:
+                    self._send_json(401, {"error": "Invalid API key."})
+                    return
+                if parsed.path.endswith("/me"):
+                    self._send_json(200, SEARCHAPI_ACCOUNT_BODY)
+                    return
+                if parsed.path.endswith("/search"):
+                    self._send_json(200, {
+                        "search_metadata": {"id": "search_smoke_1", "status": "Success"},
+                        "organic_results": [
+                            {
+                                "position": 1,
+                                "title": "SearchApi Smoke Result",
+                                "link": "https://example.test/smoke",
+                                "domain": "example.test",
+                                "snippet": "Deterministic loopback SearchApi snippet.",
+                            }
+                        ],
+                    })
+                    return
+                self._send_json(404, {"error": "not_found"})
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = int(self._server.server_address[1])
+        self.url = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+def _write_searchapi_site_wrapper(site_dir: Path) -> None:
+    """Create a scratch sitecustomize.py that preserves loopback_guard_site AND reroutes searchapi.io -> loopback peer."""
+    site_dir.mkdir(parents=True, exist_ok=True)
+    (site_dir / "sitecustomize.py").write_text(
+        f"""from __future__ import annotations
+import importlib.util, os, sys
+
+# 1. Load the standard loopback egress guard first so non-loopback egress stays strictly blocked.
+_base = {str(LOOPBACK_GUARD_SITE / "sitecustomize.py")!r}
+_spec = importlib.util.spec_from_file_location("_avibe_base_loopback_guard", _base)
+if _spec and _spec.loader:
+    _mod = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+
+# 2. If AVIBE_SEARCHAPI_PEER_URL is set, reroute https://www.searchapi.io/api/v1/* in aiohttp to the loopback peer.
+_peer_url = os.environ.get("AVIBE_SEARCHAPI_PEER_URL", "").strip().rstrip("/")
+if _peer_url:
+    _ORIGIN = "https://www.searchapi.io"
+
+    def _patch_aiohttp(mod):
+        if getattr(mod, "_avibe_searchapi_patched", False):
+            return
+        orig_req = mod.ClientSession._request
+
+        async def _rerouted_request(self, method, str_or_url, *args, **kwargs):
+            s = str(str_or_url)
+            if s.startswith(_ORIGIN + "/api/v1/"):
+                str_or_url = _peer_url + s[len(_ORIGIN):]
+            return await orig_req(self, method, str_or_url, *args, **kwargs)
+
+        mod.ClientSession._request = _rerouted_request
+        mod._avibe_searchapi_patched = True
+
+    class _AiohttpFinder:
+        def find_spec(self, fullname, path, target=None):
+            return None
+
+    try:
+        import aiohttp
+        _patch_aiohttp(aiohttp)
+    except Exception:
+        pass
+""",
+        encoding="utf-8",
+    )
+
+
+def _seed_r9_b_topics(inst: Rc35Row6Instance) -> dict[str, Any]:
+    """Seed partner topics + ordinary chat in Smoke Workspace for Point B touch swipe + 150ms DELETE + Undo."""
+    seed_code = """
+import json, time
+from core.bots import BotService
+from storage import messages_service as svc, projects_service, workbench_sessions_service as sessions
+from storage.agent_session_rows import visible_bot_session_agent_id
+from storage.db import get_cached_sqlite_engine
+
+engine = get_cached_sqlite_engine()
+with BotService() as bots:
+    bots.ensure_main_bot()
+
+with engine.begin() as conn:
+    main_agent_id = visible_bot_session_agent_id(conn, "ses_main")
+    projects = projects_service.list_projects(conn)
+    proj = projects[0] if projects else None
+    proj_id = proj["id"] if proj else None
+    scope_id = proj["scope_id"] if proj else None
+
+    # Partner topic in root (for left mark/unmark + right End + 150ms DELETE + Undo)
+    top_root = sessions.create_partner_topic(
+        conn, agent_id=main_agent_id, title="Swipe Partner Root Topic", project_id=None, opened_from=None, title_source="user",
+    )
+    svc.append(conn, scope_id=None, session_id=top_root, platform="avibe", author="user", message_type="user", text="Hello root topic")
+    svc.append(conn, scope_id=None, session_id=top_root, platform="avibe", author="agent", message_type="result", text="Partner root answer")
+    svc.mark_session_read(conn, top_root)
+    time.sleep(0.05)
+
+    # Partner topic inside Smoke Workspace project (for Project + Topics + Inbox unread count agreement!)
+    top_proj = sessions.create_partner_topic(
+        conn, agent_id=main_agent_id, title="Swipe Project Partner Topic", project_id=proj_id, opened_from=None, title_source="user",
+    )
+    svc.append(conn, scope_id=scope_id, session_id=top_proj, platform="avibe", author="user", message_type="user", text="Hello project topic")
+    svc.append(conn, scope_id=scope_id, session_id=top_proj, platform="avibe", author="agent", message_type="result", text="Project partner answer")
+    svc.mark_session_read(conn, top_proj)
+    time.sleep(0.05)
+
+    # Ordinary chat in Smoke Workspace (for right Archive -> Cancel no tile stays + focus on row!)
+    chat_ord = sessions.create_session(
+        conn, scope_id=scope_id, agent_backend="claude", agent_name="claude", title="Swipe Ordinary Archive Chat", visibility="foreground",
+    )["id"]
+    svc.append(conn, scope_id=scope_id, session_id=chat_ord, platform="avibe", author="user", message_type="user", text="Ordinary chat prompt")
+    svc.append(conn, scope_id=scope_id, session_id=chat_ord, platform="avibe", author="agent", message_type="result", text="Ordinary chat answer")
+    svc.mark_session_read(conn, chat_ord)
+
+print(json.dumps({
+    "project_id": proj_id,
+    "project_name": proj["name"] if proj else "Smoke Workspace",
+    "top_root_id": top_root,
+    "top_root_title": "Swipe Partner Root Topic",
+    "top_proj_id": top_proj,
+    "top_proj_title": "Swipe Project Partner Topic",
+    "chat_ord_id": chat_ord,
+    "chat_ord_title": "Swipe Ordinary Archive Chat",
+}))
+"""
+    code, out, err = _run_in_instance(inst, [sys.executable, "-c", seed_code], tag="r9_seed_b_topics")
+    if code != 0:
+        raise RuntimeError(f"r9_b_topics seed failed (code={code}): stdout={out!r} stderr={err!r}")
+    return json.loads(out.splitlines()[-1])
+
+
+def _seed_r9_partner_base(inst: Rc35Row6Instance, *, extra_topics: int = 1) -> dict[str, Any]:
+    """Seed main bot + optional partner topics ready for live stand-in Turns (Points C, D, E, F)."""
+    seed_code = f"""
+import json, time
+from core.bots import BotService
+from storage import messages_service as svc, projects_service, workbench_sessions_service as sessions
+from storage.agent_session_rows import visible_bot_session_agent_id
+from storage.db import get_cached_sqlite_engine
+
+engine = get_cached_sqlite_engine()
+with BotService() as bots:
+    bots.ensure_main_bot()
+
+with engine.begin() as conn:
+    main_agent_id = visible_bot_session_agent_id(conn, "ses_main")
+    projects = projects_service.list_projects(conn)
+    proj = projects[0] if projects else None
+    scope_id = proj["scope_id"] if proj else None
+    topics = []
+    for i in range(1, {extra_topics + 1}):
+        tid = sessions.create_partner_topic(
+            conn, agent_id=main_agent_id, title=f"Row9 Partner Topic {{i}}", project_id=None, opened_from=None, title_source="user",
+        )
+        svc.append(conn, scope_id=None, session_id=tid, platform="avibe", author="user", message_type="user", text=f"Opening question in topic {{i}}")
+        msg = svc.append(conn, scope_id=None, session_id=tid, platform="avibe", author="agent", message_type="result", text=f"Alpha reply in topic {{i}}. Beta selectable sentence for todo and keep.")
+        svc.mark_session_read(conn, tid)
+        topics.append({{"id": tid, "title": f"Row9 Partner Topic {{i}}", "msg_id": msg["id"]}})
+        time.sleep(0.05)
+
+    # Also seed one read ordinary chat so Unread tab can start cleanly caught up (0 unread)
+    unread_trigger_chat = sessions.create_session(
+        conn, scope_id=scope_id, agent_backend="claude", agent_name="claude", title="Row9 Unread Arrival Chat", visibility="foreground",
+    )["id"]
+    svc.append(conn, scope_id=scope_id, session_id=unread_trigger_chat, platform="avibe", author="user", message_type="user", text="Initial hello")
+    svc.append(conn, scope_id=scope_id, session_id=unread_trigger_chat, platform="avibe", author="agent", message_type="result", text="Initial reply")
+    svc.mark_session_read(conn, unread_trigger_chat)
+    svc.mark_session_read(conn, "ses_main")
+
+print(json.dumps({{
+    "main_chat_id": "ses_main",
+    "topics": topics,
+    "unread_trigger_chat": unread_trigger_chat,
+}}))
+"""
+    code, out, err = _run_in_instance(inst, [sys.executable, "-c", seed_code], tag="r9_seed_partner_base")
+    if code != 0:
+        raise RuntimeError(f"r9_partner_base seed failed (code={code}): stdout={out!r} stderr={err!r}")
+    return json.loads(out.splitlines()[-1])
+
+
+def _seed_r9_g_intel(inst: Rc35Row6Instance) -> dict[str, Any]:
+    """Seed private relay source + two Gemini quota accounts so Intelligence page renders the privacy eye (#6808)."""
+    seed_code = """
+import json
+from core.bots import BotService
+from storage import messages_service as svc
+from storage.db import get_cached_sqlite_engine
+
+engine = get_cached_sqlite_engine()
+with BotService() as bots:
+    bots.ensure_main_bot()
+with engine.begin() as conn:
+    svc.mark_session_read(conn, "ses_main")
+print(json.dumps({"main_chat_id": "ses_main"}))
+"""
+    code, out, err = _run_in_instance(inst, [sys.executable, "-c", seed_code], tag="r9_seed_g_intel")
+    if code != 0:
+        raise RuntimeError(f"r9_g_intel seed failed: {err}")
+    return json.loads(out.splitlines()[-1])
+
+
+class Rc36Row9Instance(Rc35Row6Instance):
+    _searchapi_peer: SearchApiLoopbackPeer | None = None
+    _site_wrapper_dir: Path | None = None
+    existing_avibe_home: Path | None = None
+    preserve_state: bool = False
+
+    def _want_partner_standin(self) -> bool:
+        return (
+            self.profile in (
+                "r9_c_todos", "r9_d_ending", "r9_e_lifecycle", "r9_f_wayback",
+                "r9_g_intel_fonts", "r9_h_searchapi",
+                "r6_chat_on", "r6_media16", "r6_withdraw", "partner_topics",
+            )
+            and self._staged_engine_dir() is not None
+        )
+
+    def _want_searchapi_peer(self) -> bool:
+        return self.profile == "r9_h_searchapi"
+
+    def _child_env(self, role_tag: str) -> dict[str, str]:
+        env = super()._child_env(role_tag)
+        if self._site_wrapper_dir is not None:
+            env["PYTHONPATH"] = f"{self._site_wrapper_dir}{os.pathsep}{REPO_ROOT}"
+        if self._searchapi_peer is not None:
+            env["AVIBE_SEARCHAPI_PEER_URL"] = self._searchapi_peer.url
+        return env
+
+    def _seed_config_and_state(self) -> None:
+        if self.existing_avibe_home is not None:
+            # Point F (way back to rc33 or back up to rc36): reuse the exact existing AVIBE_HOME/SQLite DB!
+            self.avibe_home = self.existing_avibe_home
+            self.avibe_home.mkdir(parents=True, exist_ok=True)
+            if self.preserve_state:
+                self._install_vibe_shim()
+                # Update only dynamic OIDC issuer & ports in config.json without wiping DB/state!
+                cfg_path = self.avibe_home / "config" / "config.json"
+                if cfg_path.exists():
+                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    cfg.setdefault("ui", {})["setup_port"] = self.ui_port
+                    cfg.setdefault("remote_access", {})["public_url"] = f"https://{self.public_host}:{self.tls_proxy.port}"
+                    cfg.setdefault("remote_access", {})["oidc_issuer"] = self.idp.issuer
+                    cfg.setdefault("remote_access", {})["oidc_client_id"] = self.client_id
+                    cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+                self.seed_meta = {"reused_avibe_home": str(self.avibe_home), "preserve_state": True}
+                return
+
+        if self.profile in ("r9_b_topics", "r9_c_todos", "r9_d_ending", "r9_e_lifecycle", "r9_f_wayback", "r9_g_intel_fonts", "r9_h_searchapi"):
+            IsolatedAvibeInstance._seed_config_and_state(self)
+            self._install_vibe_shim()
+            staged = self._staged_engine_dir() if self._want_partner_standin() else None
+            if staged is not None:
+                dst = self.avibe_home / "runtime" / "model-hub" / "engine"
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.exists():
+                    shutil.rmtree(dst)
+                shutil.copytree(staged, dst)
+                old_prefix = str(staged.resolve())
+                new_prefix = str(dst.resolve())
+                for jf in dst.rglob("*.json"):
+                    try:
+                        raw_j = jf.read_text(encoding="utf-8")
+                    except OSError:
+                        continue
+                    if old_prefix in raw_j or str(staged) in raw_j:
+                        jf.write_text(
+                            raw_j.replace(old_prefix, new_prefix).replace(str(staged), new_prefix),
+                            encoding="utf-8",
+                        )
+            else:
+                _disable_model_hub(self.avibe_home)
+
+            if self.profile == "r9_b_topics":
+                self.seed_meta = _seed_r9_b_topics(self)
+            elif self.profile in ("r9_c_todos", "r9_f_wayback"):
+                self.seed_meta = _seed_r9_partner_base(self, extra_topics=2)
+            elif self.profile == "r9_d_ending":
+                self.seed_meta = _seed_r9_partner_base(self, extra_topics=2)
+            elif self.profile == "r9_e_lifecycle":
+                self.seed_meta = _seed_r9_partner_base(self, extra_topics=0)
+            elif self.profile in ("r9_g_intel_fonts", "r9_h_searchapi"):
+                self.seed_meta = _seed_r9_g_intel(self)
+
+            self.seed_meta["avibe_home"] = str(self.avibe_home)
+            if self._want_partner_standin():
+                py_model = "\n".join([
+                    "from storage.db import get_cached_sqlite_engine",
+                    "eng = get_cached_sqlite_engine()",
+                    "with eng.begin() as c:",
+                    f"    c.exec_driver_sql('UPDATE agents SET model=? WHERE id=(SELECT agent_id FROM agent_sessions WHERE id=?)', ({_PARTNER_STANDIN_MODEL!r}, 'ses_main'))",
+                    f"    c.exec_driver_sql('UPDATE agent_sessions SET model=? WHERE id=?', ({_PARTNER_STANDIN_MODEL!r}, 'ses_main'))",
+                ])
+                code, _out, err = _run_in_instance(self, [sys.executable, "-c", py_model], tag="set_r9_partner_model")
+                if code != 0:
+                    raise RuntimeError(f"set_r9_partner_model failed: {err}")
+        else:
+            super()._seed_config_and_state()
+
+    def start(self) -> None:
+        if self._want_searchapi_peer():
+            peer = SearchApiLoopbackPeer()
+            peer.start()
+            self._searchapi_peer = peer
+            site_dir = self.root_dir / "searchapi_site"
+            _write_searchapi_site_wrapper(site_dir)
+            self._site_wrapper_dir = site_dir
+
+        if self.profile in ("r9_b_topics", "r9_c_todos", "r9_d_ending", "r9_e_lifecycle", "r9_f_wayback", "r9_g_intel_fonts", "r9_h_searchapi"):
+            if self._want_partner_standin():
+                standin = Row6AnthropicStandin()
+                standin.start()
+                self._r6_standin = standin
+            IsolatedAvibeInstance.start(self)
+            sock_deadline = time.monotonic() + 30.0
+            while time.monotonic() < sock_deadline and not self.dispatch_socket_path.exists():
+                time.sleep(0.2)
+            if self._r6_standin is not None and not self.preserve_state:
+                _wire_partner_standin_via_local_api(self.ui_port, self._r6_standin)  # type: ignore[arg-type]
+                self.seed_meta["partner_live_ready"] = True
+            if self._searchapi_peer is not None:
+                self.seed_meta["searchapi_valid_key"] = self._searchapi_peer.valid_key
+                self.seed_meta["searchapi_peer_url"] = self._searchapi_peer.url
+        else:
+            super().start()
+
+    def stop(self) -> None:
+        if self._searchapi_peer is not None:
+            try:
+                self._searchapi_peer.stop()
+            except Exception:
+                pass
+            self._searchapi_peer = None
+        super().stop()
+
+
+class Rc36Row9Harness(Rc35Row6Harness):
+    def __init__(
+        self,
+        *,
+        host_a: str = "inst-a.localhost",
+        profile: str = "r9_b_topics",
+        existing_avibe_home: str = "",
+        preserve_state: bool = False,
+    ) -> None:
+        super().__init__(host_a=host_a, profile=profile)
+        orig = self.instances["a"]
+        inst = Rc36Row9Instance(
+            tag=orig.tag,
+            public_host=orig.public_host,
+            instance_id=orig.instance_id,
+            client_id=orig.client_id,
+            subject=orig.subject,
+            email=orig.email,
+            root_dir=orig.root_dir,
+            idp=orig.idp,
+            cert_path=orig.cert_path,
+            key_path=orig.key_path,
+            egress_log_path=orig.egress_log_path,
+            stop_event=orig.stop_event,
+            sock_prefix=orig.sock_prefix,
+        )
+        inst.profile = profile
+        if existing_avibe_home:
+            inst.existing_avibe_home = Path(existing_avibe_home)
+            inst.avibe_home = Path(existing_avibe_home)
+        inst.preserve_state = preserve_state
+        self.instances["a"] = inst
+
+    def _start_control_server(self) -> None:
+        harness = self
+        super()._start_control_server()
+        assert self._control_server is not None
+        orig_handler_cls = self._control_server.RequestHandlerClass
+
+        class Row9Handler(orig_handler_cls):  # type: ignore[valid-type, misc]
+            def do_GET(self) -> None:  # noqa: N802
+                parsed = urlparse(self.path)
+                if parsed.path == "/__control/searchapi-requests":
+                    inst = harness.instances["a"]
+                    peer: SearchApiLoopbackPeer | None = getattr(inst, "_searchapi_peer", None)
+                    self._send_json(200, {"ok": peer is not None, "requests": list(peer.requests) if peer else []})
+                    return
+                super().do_GET()
+
+            def do_POST(self) -> None:  # noqa: N802
+                parsed = urlparse(self.path)
+                if parsed.path == "/__control/idp-role":
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                    raw = self.rfile.read(length) if length > 0 else b"{}"
+                    body = json.loads(raw.decode("utf-8") or "{}")
+                    inst = harness.instances["a"]
+                    role = str(body.get("role", "owner"))
+                    sub = str(body.get("sub", f"smoke-{role}-sub-a"))
+                    email = str(body.get("email", f"smoke-{role}-a@example.test"))
+                    client = harness.idp._clients.get(inst.client_id)
+                    if client is not None:
+                        client.role = role
+                        client.subject = sub
+                        client.email = email
+                        client.access_source = "member" if role != "owner" else "owner"
+                    self._send_json(200, {"ok": client is not None, "role": role, "sub": sub, "email": email})
+                    return
+
+                if parsed.path == "/__control/append-unread":
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                    raw = self.rfile.read(length) if length > 0 else b"{}"
+                    body = json.loads(raw.decode("utf-8") or "{}")
+                    inst = harness.instances["a"]
+                    sid = str(body["session_id"])
+                    text = str(body.get("text", "Fresh unread reply"))
+                    # Use real trigger-reply CLI on ordinary claude chat or append + notify via API
+                    py_code = "\n".join([
+                        "import json, sys",
+                        "from storage import messages_service as svc, workbench_sessions_service as sessions",
+                        "from storage.db import get_cached_sqlite_engine",
+                        "eng = get_cached_sqlite_engine()",
+                        "with eng.begin() as c:",
+                        "    row = sessions.get_session(c, sys.argv[1])",
+                        "    msg = svc.append(c, scope_id=row.get('scope_id') if row else None, session_id=sys.argv[1], platform='avibe', author='agent', message_type='result', text=sys.argv[2])",
+                        "print(json.dumps({'ok': True, 'id': msg['id']}))",
+                    ])
+                    code, out, err = _run_in_instance(inst, [sys.executable, "-c", py_code, sid, text], tag="append_unread")
+                    self._send_json(200 if code == 0 else 500, {"ok": code == 0, "stdout": out, "stderr": err})
+                    return
+
+                super().do_POST()
+
+        self._control_server.RequestHandlerClass = Row9Handler
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run rc36 Row 9 real-service harness.")
+    parser.add_argument("--host-a", default="inst-a.localhost")
+    parser.add_argument(
+        "--profile",
+        default="r9_b_topics",
+        choices=(
+            "r9_b_topics", "r9_c_todos", "r9_d_ending", "r9_e_lifecycle",
+            "r9_f_wayback", "r9_g_intel_fonts", "r9_h_searchapi",
+            "r6_chat_on", "r6_media16", "r6_withdraw",
+        ),
+    )
+    parser.add_argument("--existing-avibe-home", default="")
+    parser.add_argument("--preserve-state", action="store_true")
+    parser.add_argument("--ready-file", default="")
+    args = parser.parse_args(argv)
+
+    stop_event = threading.Event()
+    harness = Rc36Row9Harness(
+        host_a=args.host_a,
+        profile=args.profile,
+        existing_avibe_home=args.existing_avibe_home,
+        preserve_state=args.preserve_state,
+    )
+
+    def _handle_stop(signum: int, _frame: Any) -> None:
+        stop_event.set()
+        raise KeyboardInterrupt(f"signal {signum}")
+
+    import signal as _sig
+
+    _sig.signal(_sig.SIGTERM, _handle_stop)
+    _sig.signal(_sig.SIGINT, _handle_stop)
+
+    try:
+        harness.start()
+        payload = json.dumps(harness.public_info())
+        if args.ready_file:
+            Path(args.ready_file).write_text(payload, encoding="utf-8")
+        print(payload, flush=True)
+        while not stop_event.is_set():
+            stop_event.wait(0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        harness.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
