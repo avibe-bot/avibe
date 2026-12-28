@@ -5,14 +5,14 @@ import { useTranslation } from 'react-i18next';
 
 import type { Bot } from '@/lib/bots';
 
-import type { ListedLetter } from '../letters/lettersListApi';
 import type { UseFriendsState } from '../letters/useFriends';
 import { useLettersList } from '../letters/useLettersList';
 import type { UseQuietMailState } from '../letters/useQuietMail';
 import { ExchangedLetterView } from './ExchangedLetterView';
 import { resolvePartnerDisplayName, sanitizeStrangerName } from './friendsModel';
 import { LettersListView, type LetterRow } from './LettersListView';
-import type { MailSelection, OpenLetter } from './mailRoute';
+import type { ListedLetter } from '../letters/lettersListApi';
+import { opened, type MailSelection, type OpenLetter } from './mailRoute';
 import { QuietLetterView } from './QuietLetterView';
 
 export interface ContactsMailProps {
@@ -36,6 +36,8 @@ export interface ContactsMailProps {
   onOpenCard: (id: string) => void;
   onOpenPartner: (handle: string) => void;
   onAddFriend: (address: string) => void;
+  /** Hangs this letter above the box of that partner's chat, and goes there. */
+  onTalk: (bot: string, letterId: string, row?: ListedLetter) => void;
 }
 
 /** No letters here at all: why, as everywhere in 通讯录. */
@@ -44,11 +46,6 @@ const UNAVAILABLE = {
   pair_again: 'letters.mailbox.open.pairAgain',
   not_offered: 'letters.mailbox.open.notOffered',
 } as const;
-
-const opened = (row: ListedLetter): OpenLetter | null => {
-  if (row.box !== 'letters') return { box: row.box, id: row.id };
-  return row.who.id && row.partner.bot ? { box: 'letters', id: row.id, card: row.who.id, bot: row.partner.bot } : null;
-};
 
 /** Mount one per tab and narrowing (`key`). */
 export function ContactsMail({
@@ -68,6 +65,7 @@ export function ContactsMail({
   onOpenCard,
   onOpenPartner,
   onAddFriend,
+  onTalk,
 }: ContactsMailProps) {
   const { t } = useTranslation();
   const { tab, card, bot, like = null, open } = selection;
@@ -97,6 +95,8 @@ export function ContactsMail({
 
   const openOlder = (next: OpenLetter) => onGo({ ...selection, open: next }, { replace: true });
   const back = isDesktop ? undefined : onCloseLetter;
+  // Only with a partner who is here. Of junk nobody is told: first it has to be 「不是垃圾」.
+  const talk = (bot: string, id: string) => (botForHandle(bot) ? () => onTalk(bot, id, list.rows.find((item) => item.id === id)) : undefined);
   const boxState = open?.box === 'junk' ? junk : strangers;
 
   const detail = !open ? null : open.box === 'letters' ? (
@@ -112,6 +112,7 @@ export function ContactsMail({
       resolveBotAvatar={(handle) => botForHandle(handle)?.avatar ?? null}
       backLabel={t('contacts.mail.title')}
       onOpenOlder={(older) => openOlder({ ...open, id: older })}
+      onTalk={talk}
       onBack={back}
     />
   ) : (
@@ -139,6 +140,7 @@ export function ContactsMail({
         if (match) onOpenCard(match.id);
       }}
       onOpenQuietBox={onCloseLetter}
+      onTalk={open.box === 'strangers' ? talk : undefined}
       onBack={back}
     />
   );

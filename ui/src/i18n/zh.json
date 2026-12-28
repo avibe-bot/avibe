@@ -7301,6 +7301,8 @@
       "changed": "这条消息刚改过，看过新的再点。"
     },
     "quote": {
+      "letter": "一封信",
+      "letterGone": "信已经不在了",
       "withdrawn": "已撤回",
       "picture": "图片",
       "file": "文件",
@@ -10921,6 +10923,7 @@
       "files_other": "{{count}} 个附件",
       "more": "加载更多",
       "notJunkAll": "这个地址的都不是垃圾",
+      "talk": "和{{partner}}聊这封",
       "searchEmpty": "没有匹配的信。"
     },
     "mailFriends": {

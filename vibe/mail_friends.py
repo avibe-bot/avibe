@@ -120,6 +120,20 @@ def propose(store: MailStore, session_id: str, args) -> dict:
         return settings.propose(conn, book, session_id, args.address, args.note)
 
 
+def quotable(get_engine, context: AuthorizationContext, uid: str, bot: str | None) -> dict | None:
+    """The letter that may hang above the box of this partner's chat, or None: for whoever may open the list of letters,
+    in which it must stand, and only one that this partner got or wrote."""
+    if not bot or len(uid) > 64:
+        return None
+    require_room_owner(context)
+    engine = get_engine()
+    try:
+        with owner_access(engine, context, history=True) as (conn, config):
+            return mail_list.quotable(conn, _book(conn, MailStore(engine, config), config), uid, bot, strangers=mail_names.strangers_released(conn))
+    except (mail_names.Refused, MailError):
+        return None
+
+
 def request_friends(get_engine, context: AuthorizationContext, action: str, data: dict) -> tuple[dict, int]:
     require_room_owner(context)
     reading = action in ("list", "count", "quiet", "letter", "read", "strangers", "stranger", "letters", "file")

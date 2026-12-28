@@ -18,6 +18,7 @@ import { formatRelativeTimestamp } from './contactsModel';
 import { PartnerCardBodySkeleton } from './contactsPrimitives';
 import { resolvePartnerDisplayName, sanitizeStrangerName } from './friendsModel';
 import { LetterPaper } from './LetterPaper';
+import { TalkButton } from './TalkButton';
 import { EXCHANGED_STATE_KEYS } from './lettersListModel';
 
 export interface ExchangedLetterViewProps {
@@ -34,6 +35,8 @@ export interface ExchangedLetterViewProps {
   onOpenFriend?: () => void;
   onOpenPartner?: () => void;
   onOpenOlder?: (id: string) => void;
+  /** Whom he may talk with about this letter, or nothing: then no button. */
+  onTalk?: (bot: string, letterId: string) => (() => void) | undefined;
   onBack?: () => void;
 }
 
@@ -49,6 +52,7 @@ export function ExchangedLetterView({
   onOpenFriend,
   onOpenPartner,
   onOpenOlder,
+  onTalk,
   onBack,
 }: ExchangedLetterViewProps) {
   const { t } = useTranslation();
@@ -129,6 +133,7 @@ export function ExchangedLetterView({
   const partner = resolvePartnerDisplayName(letter.partner.bot, letter.partner.name, resolveBotName);
   const friend = (letter.friend.name && sanitizeStrangerName(letter.friend.name).trim()) || letter.friend.address;
   const { older } = letter;
+  const talk = onTalk?.(letter.partner.bot, letter.id);
 
   return (
     <div className="flex w-full flex-col gap-4">
@@ -152,6 +157,7 @@ export function ExchangedLetterView({
                 )
               : t('contacts.mailFriends.exchanged.fromFriend')
         }
+        actions={talk ? <TalkButton partner={partner} onTalk={talk} /> : null}
         subject={letter.subject}
         text={letter.text}
         attachments={letter.outside}
