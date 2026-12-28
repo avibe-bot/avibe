@@ -98,8 +98,8 @@ from core.services.agent_steering import (
 from core.backend_failure import emit_backend_failure, harness_failure_origin_run_id
 from core.agent_output import Narration, Notice, Reply, ToolActivity, TurnEnd, TurnOutcome, emit_output
 from storage.agent_session_rows import is_bot_session, reserve_write_lock
-from core.im_reply import has_bound_room, recorded_send
-from modules.agents.vibey.reply import ReplyTool, receipt_result
+from core.bots import bot_handle_for_session_id
+from core.im_reply import has_bound_room
 from core.citations import CitationBundle, register_citations, register_text_citations
 from core.hosted_activity import HostedActivity, hosted_line, native_activities, proxy_activity
 from core.message_output import MessageOutput, terminal_output_for
@@ -277,6 +277,8 @@ class _Run:
     stop_requested: bool = False
     #: The texts of this Turn are read for a slip (``turn_speech.keep_slip``).
     slip: bool = False
+    #: Whether its prompt says who writes in a room of a chat app.
+    app_rooms: bool = False
     stop_event: asyncio.Event = field(default_factory=asyncio.Event)
     # When each tool call started (monotonic, ISO-8601), for hosted duration and fallback display facts.
     tool_started: dict[str, tuple[float, str]] = field(default_factory=dict)
@@ -510,11 +512,12 @@ class VibeyAgent(BaseAgent):
             return await self._settle_stopped(turn)
         folder = inputs.result()
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
-        offer_reply = await asyncio.to_thread(has_bound_room, self._engine, session_id)
-        self._start_agent(turn, cwd, folder.environment, offer_reply=offer_reply, speaks_by_send=speaks_by_send)
+        turn.app_rooms = await asyncio.to_thread(has_bound_room, self._engine, session_id)
+        self._start_agent(turn, cwd, folder.environment, speaks_by_send=speaks_by_send)
         turn.agent.defer_command_path = folder.defer_command_path
         prompt_state = (await self._prepare_prompt(
             turn.agent, request, turn.router, folder, builtin_agent=builtin_agent, speaks_by_send=speaks_by_send,
+            app_rooms=turn.app_rooms,
         )).state
         turn.instructions_notice = prompt_state.notice
         if speaks_by_send:
@@ -1139,10 +1142,10 @@ class VibeyAgent(BaseAgent):
                 return steer_result(SteerOutcome.REFUSED, reason="attempt_unknown")
             if not await asyncio.to_thread(self._may_join, request.attempt_id, run.turn_id):
                 return steer_result(SteerOutcome.REFUSED, reason="waits_for_final_message")
-            # A first binding can arrive after this Turn froze its tools and trust rule.
+            # A first binding can arrive after this Turn froze its prompt, which then does not say who writes in such a room.
             # Refuse before admission so the normal queue starts a fresh Turn instead.
-            if bot_im and (run.agent is None or not any(tool.spec.name == "reply" for tool in run.agent.tools)):
-                return steer_result(SteerOutcome.REFUSED, reason="reply_tool_unavailable")
+            if bot_im and not run.app_rooms:
+                return steer_result(SteerOutcome.REFUSED, reason="prompt_without_app_rooms")
             message = await self._render_input(
                 request.target_session_id, request.text, request.files, request.input_metadata
             )
@@ -1431,14 +1434,13 @@ class VibeyAgent(BaseAgent):
         cwd: str,
         environment: Mapping[str, str],
         *,
-        offer_reply: bool,
         speaks_by_send: bool = False,
     ) -> None:
         hooks = self.controller.model_hub_runtime.local_source_filter_hooks(turn.turn_id)
         turn.source_filter = filters_jobs(hooks)
         turn.agent = self._build_agent(
             turn.request, turn.session_id, turn.router, cwd, environment,
-            source_filter_hooks=hooks, offer_reply=offer_reply, speaks_by_send=speaks_by_send,
+            source_filter_hooks=hooks, speaks_by_send=speaks_by_send,
         )
         turn.cwd = cwd
 
@@ -1518,7 +1520,6 @@ class VibeyAgent(BaseAgent):
         cwd: str,
         environment: Mapping[str, str],
         *,
-        offer_reply: bool,
         source_filter_hooks: LocalFilter | None = None,
         speaks_by_send: bool = False,
     ) -> Agent:
@@ -1546,6 +1547,7 @@ class VibeyAgent(BaseAgent):
             discard_blank_final=None if speaks_by_send else discard_blank_final,
             closing=closing if speaks_by_send else None,
             speaks_by_send=speaks_by_send,
+            speaks_in_apps=bot_handle_for_session_id(session_id) is not None,
             models=router,
             tools=(),
             hooks=(),
@@ -1571,18 +1573,12 @@ class VibeyAgent(BaseAgent):
                 *suite.create_tools(agent.jobs, self.media.image_sink(session_id)),
             ), source_filter_hooks, lambda key, **values: i18n_t(key, self._language(), **values),
         ))
-        if offer_reply:
-            def live() -> bool:
-                run = self._run_for(session_id, (request.context.platform_specific or {}).get("turn_token"))
-                return run is not None and run.request is request and not run.stop_requested and not run.settled
-
-            tools = (*tools, ReplyTool(self.controller, self._engine, session_id, live))
         agent.set_tools(tools)
         return agent
 
     async def _prepare_prompt(
         self, agent: Agent, request: AgentRequest, router: HubModelRouter,
-        folder: _FolderInputs, *, builtin_agent: bool, persist: bool = True, speaks_by_send: bool = False,
+        folder: _FolderInputs, *, builtin_agent: bool, persist: bool = True, speaks_by_send: bool = False, app_rooms: bool = False,
     ) -> _PreparedPrompt:
         """Read, compare and publish optional prefix state off the loop, once per Turn."""
         # Preview uses the same carry-aware prefix decisions without publishing a capsule.
@@ -1595,7 +1591,7 @@ class VibeyAgent(BaseAgent):
             candidate = candidate_prefix(
                 tuple(agent.tools), endpoint, folder.sections, folder.files, builtin_agent=builtin_agent,
                 rg=folder.rg, catalog=folder.catalog if persist else None, folder_key=folder.key, reuse=folder.reuse,
-                speaks_by_send=speaks_by_send,
+                speaks_by_send=speaks_by_send, app_rooms=app_rooms,
             )
             previous = self.prompt_snapshots.load(agent.session_id)
             prefix = previous.snapshot.prefix if previous is not None else candidate
@@ -1718,11 +1714,11 @@ class VibeyAgent(BaseAgent):
         builtin_agent = await asyncio.to_thread(self._is_builtin_agent, request)
         agent = self._build_agent(
             request, session_id, router, cwd, folder.environment,
-            offer_reply=await asyncio.to_thread(has_bound_room, self._engine, session_id),
             speaks_by_send=speaks_by_send,
         )
         prepared = await self._prepare_prompt(
             agent, request, router, folder, builtin_agent=builtin_agent, persist=False, speaks_by_send=speaks_by_send,
+            app_rooms=await asyncio.to_thread(has_bound_room, self._engine, session_id),
         )
         return agent, router, prepared
 
@@ -2164,16 +2160,10 @@ class VibeyAgent(BaseAgent):
             self._response_owner, open_calls[0][0].row_id,
         )
 
-        def evidence() -> tuple[dict[CallInstance, str], list[CallInstance], dict[CallInstance, ToolResult]]:
+        def evidence() -> tuple[dict[CallInstance, str], list[CallInstance]]:
             found = {}
             missing = []
-            recorded = {}
             for owner, call in open_calls:
-                if call.name == "reply":
-                    instance = CallInstance(owner.session_id, owner.row_id, owner.context_seq, call.id)
-                    if (receipt := recorded_send(self._engine, instance)) is not None:
-                        recorded[instance] = receipt_result(receipt)
-                    continue
                 if call.name in {"read", "write", "edit"}:
                     continue  # File tools never launch a shell job.
                 if suite.find_legacy_jobs is not None and call.name not in {"bash", "powershell"}:
@@ -2190,9 +2180,9 @@ class VibeyAgent(BaseAgent):
                     instance.session_id, instance.response_id, instance.tool_call_id,
                     "hit" if job_id is not None else "miss", time.monotonic() - started,
                 )
-            return found, missing, recorded
+            return found, missing
 
-        job_ids, missing, recorded = await asyncio.to_thread(evidence)
+        job_ids, missing = await asyncio.to_thread(evidence)
         legacy: dict[CallInstance, asyncio.Future[Optional[str]]] = {}
         if missing:
             if not uses_slot:
@@ -2250,7 +2240,6 @@ class VibeyAgent(BaseAgent):
                 jobs=suite.jobs,
                 job_ids=job_ids,
                 render_result=render_recovered,
-                recorded_results=recorded,
                 wait_running=wait_running,
             )
         for instance in legacy:
@@ -3295,7 +3284,7 @@ class VibeyAgent(BaseAgent):
         return None
 
     def _attempt_leader(self, attempt_id: str, turn_id: str | None = None) -> tuple[Optional[str], bool, bool]:
-        """Steer id, whether it needs ReplyTool, and whether a person sent it."""
+        """Steer id, whether it comes from a room of a chat app, and whether a person sent it."""
         with self._engine.connect() as conn:
             rows = delivery_store.attempt_deliveries(conn, attempt_id) if attempt_id else []
             return (str(rows[0]['id']), *self._sender(conn, rows[0])) if rows else (None, False, False)
