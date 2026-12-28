@@ -16,7 +16,7 @@ import { copyTextToClipboard } from '@/lib/utils';
 
 import { CARD_BUTTON } from '../contactsPrimitives';
 import { EXCHANGED_STATE_KEYS, NOT_DELIVERED } from '../lettersListModel';
-import { sanitizeDisplayText, senderReasonKey } from '../friendsModel';
+import { sanitizeDisplayText, sanitizeStrangerName, senderReasonKey } from '../friendsModel';
 import { LetterFiles } from '../LetterFiles';
 import { LetterText } from '../LetterText';
 import { TalkButton } from '../TalkButton';
@@ -29,11 +29,13 @@ import {
   fileMeta,
   firstLines,
   firstWords,
+  hasCard,
   letterTime,
   nameList,
   partyName,
   threadPeople,
   wholeText,
+  type MailBox,
   type MailLetter,
   type MailParty,
   type MailThread,
@@ -71,6 +73,8 @@ export interface ThreadViewProps {
   inContacts?: (address: string) => boolean;
   /** His answer to a letter of ours that waits, with the signature left in or out. */
   onDecide?: SendAnswer;
+  /** The partner this thread belongs to is no partner any more: nothing can be handed over to it. */
+  partnerGone?: boolean;
   /** The answer that is on its way. */
   deciding?: { letterId: string; answer: 'send' | 'decline' } | null;
   /** The letter was not what stood there any more when he answered: nothing was sent, and it was read anew. */
@@ -159,31 +163,39 @@ const stateTone = (letter: MailLetter) => {
 function LetterHead({
   letter,
   partner,
+  box,
   now,
   onOpenPerson,
   onFold,
 }: {
   letter: MailLetter;
   partner: Partner;
+  /** The box its thread lies in. */
+  box?: MailBox;
   now: number;
   onOpenPerson?: (who: MailParty) => void;
   onFold?: () => void;
 }) {
   const { t } = useTranslation();
-  const name = letter.mine ? partner.name : partyName(letter.who);
+  // A mail without a usable sender: there is no name and no address to show, the thread's head says why.
+  const nobody = !letter.mine && letter.who.nobody === true;
+  const name = letter.mine ? partner.name : nobody ? t('contacts.mail.thread.noSender') : partyName(letter.who);
   const posing = !letter.mine && Boolean(letter.who.known) && !letter.who.proven;
   const domain = letter.who.address.split('@').pop() ?? '';
+  // A name is a way to that one's letters only where it leads somewhere: among all letters, to somebody with a card;
+  // among strangers and junk, to the others of the same writer in that box.
+  const leads = !letter.mine && !posing && !nobody && Boolean(onOpenPerson) && (box !== 'all' || hasCard(letter.who));
   return (
     <div className="flex items-start gap-3">
       {letter.mine ? <BotAvatar avatar={partner.avatar ?? null} name={partner.name} size={32} /> : <PartyFace who={letter.who} size={32} />}
       <div className="flex min-w-0 flex-1 flex-col gap-0.5">
         <div className="flex items-baseline gap-2">
-          {!letter.mine && onOpenPerson && !posing ? (
+          {leads ? (
             <button
               type="button"
               data-letter-name=""
               title={t('contacts.mail.thread.allOf', { name })}
-              onClick={() => onOpenPerson(letter.who)}
+              onClick={() => onOpenPerson?.(letter.who)}
               className="min-w-0 truncate text-left text-sm font-semibold text-foreground underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <bdi>{name}</bdi>
@@ -191,7 +203,7 @@ function LetterHead({
           ) : (
             <bdi className={clsx('min-w-0 truncate text-sm font-semibold text-foreground', posing && 'font-mono')}>{posing ? letter.who.address : name}</bdi>
           )}
-          {!letter.mine && !letter.who.proven ? (
+          {!letter.mine && !letter.who.proven && !nobody ? (
             // The one thing that stays in sight: nobody proved who sent this. Whole on a tap.
             <InfoHint
               hover
@@ -219,7 +231,7 @@ function LetterHead({
             </>
           ) : (
             <>
-              {posing ? null : <Address address={letter.who.address} />}
+              {posing || nobody ? null : <Address address={letter.who.address} />}
               <span>{t('contacts.mail.thread.toPartner', { partner: partner.name })}</span>
             </>
           )}
@@ -269,8 +281,9 @@ function LetterBody({ letter, clamp = false, veiled = false, onFilesChanged }: {
       {/* What stayed behind stands with the files, in their form, and says so itself. */}
       {left.length > 0 || moreLeft > 0 ? (
         <div data-letter-left="" className={clsx('flex flex-col gap-1.5', !filesShown && 'mt-1 border-t border-border pt-3')}>
-          {left.map((file) => (
-            <div key={file.name} title={t('contacts.mail.thread.leftWhy')} className="my-1 flex min-w-0 items-center gap-3">
+          {left.map((file, index) => (
+            // Two files of one name can stay behind.
+            <div key={`${index}:${file.name}`} title={t('contacts.mail.thread.leftWhy')} className="my-1 flex min-w-0 items-center gap-3">
               <span className="grid size-10 shrink-0 place-items-center rounded-lg border border-dashed border-border-strong text-muted">
                 <FileX aria-hidden="true" className="size-5" />
               </span>
@@ -447,7 +460,8 @@ function OpenLetter({
   const [signed, setSigned] = useState(read.signed !== false);
   const letter = read.signature ? { ...read, signed } : read;
   const state = letter.mine ? letter.state ?? null : null;
-  const waits = state === 'asks' || state === 'sending';
+  // Only a letter that asks waits for him. One that is being sent is a letter like the others, with its line.
+  const waits = state === 'asks';
   const tone = stateTone(letter);
   return (
     <li
@@ -466,11 +480,11 @@ function OpenLetter({
         }}
         className={onFold ? 'cursor-pointer' : undefined}
       >
-        <LetterHead letter={letter} partner={thread.partner} now={now} onOpenPerson={onOpenPerson} onFold={onFold} />
+        <LetterHead letter={letter} partner={thread.partner} box={thread.box} now={now} onOpenPerson={onOpenPerson} onFold={onFold} />
       </div>
       {state === 'asks' ? <AsksWhy letter={letter} partner={thread.partner.name} inContacts={inContacts} /> : null}
       {state && !waits && state !== 'sent' ? (
-        <p data-letter-state={state} role="status" className={clsx('text-xs font-medium', tone)}>
+        <p data-letter-state={state} role="status" className={clsx('text-xs font-medium', tone ?? 'text-muted')}>
           {t(SEND_STATE_KEYS[state], { partner: thread.partner.name })}
         </p>
       ) : null}
@@ -510,7 +524,7 @@ function OpenLetter({
 
 function FoldedLetter({ letter, thread, now, onOpen }: { letter: MailLetter; thread: MailThread; now: number; onOpen: () => void }) {
   const { t } = useTranslation();
-  const name = letter.mine ? thread.partner.name : partyName(letter.who);
+  const name = letter.mine ? thread.partner.name : letter.who.nobody ? t('contacts.mail.thread.noSender') : partyName(letter.who);
   return (
     <li data-letter={letter.id}>
       <button
@@ -549,14 +563,20 @@ export function ThreadView({
   onFilesChanged,
   inContacts,
   onDecide,
+  partnerGone = false,
   deciding = null,
   changedLetterId = null,
 }: ThreadViewProps) {
   const { t, i18n } = useTranslation();
   const language = i18n.resolvedLanguage ?? i18n.language;
   const people = threadPeople(thread);
-  const first = people[0];
+  // Why the thread lies where it lies, and every warning, is about the one who wrote the newest letter that came.
+  const about = thread.about ?? [...thread.letters].reverse().find((letter) => !letter.mine)?.who ?? people[0];
+  const aboutDomain = about.address.split('@').pop() ?? '';
+  const nobody = about.nobody === true || thread.addable === false;
   const partner = thread.partner.name;
+  // The name the mail was written to, when nobody here has it.
+  const written = thread.partner.name.split('@')[0];
   const subject = sanitizeDisplayText(thread.subject).trim();
   const strange = thread.box === 'strangers';
   const junk = thread.box === 'junk';
@@ -565,32 +585,46 @@ export function ThreadView({
   const warned = posing || thread.reason === 'new_key';
   // He knows the address, but its domain offers no proof: it lies with the strangers and is in Contacts all the same.
   const waits = thread.reason === 'outside_waits';
-  const outside = first.kind === 'address' || first.kind === 'person';
+  const outside = about.kind === 'address' || about.kind === 'person';
   const last = thread.letters.length - 1;
   // Of a long thread the middle is one line: the first, that line, the two before the newest, the newest.
   const KEEP = 4;
   const folded = !unfolded && thread.letters.length > KEEP + 2 ? thread.letters.length - 1 - 3 : 0;
 
-  // Once our partner has written in it, the thread is his business: nobody can say the partner was not woken,
-  // and it is not deleted by itself any more.
-  const oursIn = thread.letters.some((letter) => letter.mine);
+  // Once our partner has written in it, nobody can say the partner was not woken.
+  const oursIn = thread.ours ?? thread.letters.some((letter) => letter.mine);
   // He added the person from this head: the button says so in its place, and nothing moves under the finger.
   const [addedHere, setAddedHere] = useState<string | null>(null);
-  const headAdds = strange && !posing && !waits && thread.addable !== false && Boolean(onAddPerson);
+  const headAdds = strange && !posing && !waits && !nobody && Boolean(onAddPerson);
   const headAdded = addedHere === thread.id;
 
+  // Under the subject: whole sentences, each on a line of its own, then one line of short facts.
+  const sentences: string[] = [];
   const status: string[] = [];
   // What is said of a stranger is true of this one: an ordinary address is not in Contacts, another Avibe is no
-  // friend yet, and one that waits for proof is in Contacts and says why it lies here.
+  // friend yet, one that waits for proof is in Contacts and says why it lies here, a mail without a sender says so.
   if (strange && !warned) {
-    if (waits) status.push(t('contacts.mailFriends.strangers.outside.facts.waits', { partner }));
-    else if (thread.addable === false) status.push(t('contacts.mailFriends.strangers.outside.facts.nobody', { partner }));
+    if (waits) sentences.push(t('contacts.mailFriends.strangers.outside.facts.waits', { partner }));
+    else if (nobody) sentences.push(t('contacts.mailFriends.strangers.outside.facts.nobody', { partner }));
     else if (outside) status.push(oursIn ? t('contacts.mail.thread.notInContacts') : t('contacts.mail.thread.notWoken', { partner }));
     else status.push(oursIn ? t('contacts.mail.thread.notFriend') : t('contacts.mail.thread.notFriendNotWoken', { partner }));
   }
-  if (junk && thread.reason) status.push(t(senderReasonKey(thread.reason), { name: thread.reason === 'no_name' ? thread.partner.name.split('@')[0] : first.address, domain: first.address.split('@').pop() ?? '' }));
-  if (thread.deleteOn && !(strange && oursIn)) status.push(t('contacts.mail.thread.deletedOn', { day: dayOf(thread.deleteOn, now, t) }));
-  // The parts of the line under the subject, joined as the language joins them.
+  // Our partner wrote to another Avibe that is no friend: its letters lie among all the others, and say what they are.
+  if (thread.box === 'all' && about.kind === 'stranger') sentences.push(t('contacts.mailFriends.exchanged.fromStranger', { avibe: aboutDomain }));
+  // Junk: why it lies here, that no partner was told, and who judged it. What he blocked himself needs no sentence.
+  if (junk) {
+    if (thread.reason === 'spam') sentences.push(t('contacts.mailFriends.quiet.letter.factsSpam', { partner }));
+    else if (thread.reason === 'advertising') sentences.push(t('contacts.mailFriends.quiet.letter.factsAdvertising', { partner }));
+    else if (thread.reason === 'scam') sentences.push(t('contacts.mailFriends.quiet.letter.factsScam', { partner }));
+    else if (thread.reason === 'virus') {
+      sentences.push(thread.partner.bot ? t('contacts.mailFriends.quiet.letter.factsVirus', { partner }) : t('contacts.mailFriends.quiet.letter.factsVirusNoName', { name: written }));
+    } else if (thread.reason === 'no_name') sentences.push(t('contacts.mailFriends.quiet.letter.factsNoName', { name: written }));
+    else if (thread.reason) status.push(t(senderReasonKey(thread.reason), { name: about.address, domain: aboutDomain }));
+  }
+  // Somebody he knows, or somebody posing as him: how to make sure.
+  if (strange && (posing || waits)) sentences.push(t('contacts.mailFriends.strangers.askElsewhere'));
+  if (thread.deleteOn) status.push(t('contacts.mail.thread.deletedOn', { day: dayOf(thread.deleteOn, now, t) }));
+  // The short facts, joined as the language joins them.
   const statusLine = status.reduce((all, each) => (all ? t('contacts.mail.thread.statusJoin', { first: all, second: each }) : each), '');
   const talk = junk ? undefined : onTalk;
 
@@ -610,7 +644,7 @@ export function ThreadView({
           data-thread-act="add"
           onClick={() => {
             // The answer first: to another Avibe a dialog opens, and an address can be refused.
-            void Promise.resolve(onAddPerson(first.address)).then((added) => {
+            void Promise.resolve(onAddPerson(about.address)).then((added) => {
               if (added !== false) setAddedHere(thread.id);
             });
           }}
@@ -628,7 +662,7 @@ export function ThreadView({
       </span>,
     );
   }
-  if (strange && onBlock && thread.blockable !== false) {
+  if (strange && onBlock && thread.blockable !== false && !nobody) {
     hints.push(blockHint);
     // Alone in the row it has no ground of its own: its sign stands on the sheet's left edge, not a padding inside it.
     const alone = acts.length === 0;
@@ -650,11 +684,20 @@ export function ThreadView({
       </Explained>,
     );
   }
-  if (junk && onNotJunk) {
+  if (junk && partnerGone) {
+    // Nobody to hand it over to: the sentence stands where the button would.
+    acts.push(
+      <p key="gone" data-thread-partner-gone="" className="flex min-h-9 items-center text-xs leading-relaxed text-muted md:min-h-8">
+        {t('contacts.mailFriends.quiet.letter.noPartner', { partner })}
+      </p>,
+    );
+  } else if (junk && onNotJunk) {
+    // What he blocked himself, and what had a virus, was not judged to be junk: handing it over says no more than that.
+    const judged = thread.reason !== 'blocked' && thread.reason !== 'virus';
     acts.push(
       <Button key="notjunk" type="button" variant="secondary" size="sm" className={CARD_BUTTON} data-thread-act="notjunk" onClick={onNotJunk}>
         <Forward aria-hidden="true" />
-        {t('contacts.mailFriends.quiet.letter.notJunkHandOver', { partner })}
+        {judged ? t('contacts.mailFriends.quiet.letter.notJunkHandOver', { partner }) : t('contacts.mailFriends.quiet.letter.handOver', { partner })}
       </Button>,
     );
   }
@@ -685,7 +728,7 @@ export function ThreadView({
       <header className="flex flex-col gap-3 px-4 pb-4 pt-4 md:px-5 md:pt-5">
         <div className="flex flex-col gap-1">
           <h2 data-thread-subject="" className="break-words text-xl font-semibold leading-snug text-foreground">
-            <bdi>{subject || t('contacts.mail.thread.between', { people: nameList(people.map(partyName), language), partner })}</bdi>
+            <bdi>{subject || t('contacts.mail.thread.between', { people: nameList(people.map((who) => (who.nobody ? t('contacts.mail.thread.noSender') : partyName(who))), language), partner })}</bdi>
           </h2>
           {warned ? (
             <p data-thread-status={posing ? 'posing' : 'new_key'} className="flex items-start gap-2 text-xs leading-relaxed text-gold-ink">
@@ -693,14 +736,19 @@ export function ThreadView({
               <span>
                 {posing
                   ? t(thread.reason === 'outside_unchecked' ? 'contacts.mailFriends.strangers.outside.facts.unchecked' : 'contacts.mailFriends.strangers.outside.facts.posing', {
-                      name: first.known ?? '',
-                      domain: first.address.split('@').pop() ?? '',
+                      name: sanitizeStrangerName(about.known ?? '').trim(),
+                      domain: aboutDomain,
                       partner,
                     })
                   : t('contacts.mailFriends.strangers.facts.new_key', { partner })}
               </span>
             </p>
           ) : null}
+          {sentences.map((sentence) => (
+            <p key={sentence} data-thread-facts="" className="text-xs leading-relaxed text-muted">
+              {sentence}
+            </p>
+          ))}
           {status.length > 0 ? (
             <p data-thread-status="" className="text-xs leading-relaxed text-muted">
               {statusLine}
@@ -822,7 +870,7 @@ export function SendLetterCard({ letter: read, partner, subject: rawSubject, ans
   const subject = sanitizeDisplayText(rawSubject).trim();
   return (
     <div data-send-card={letter.id} className="flex w-full max-w-xl flex-col gap-3 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0">
-      {state === 'asks' || state === 'sending' ? <p data-letter-asks="" className="text-xs font-semibold text-mint-ink">{t(SEND_STATE_KEYS.asks)}</p> : null}
+      {state === 'asks' ? <p data-letter-asks="" className="text-xs font-semibold text-mint-ink">{t(SEND_STATE_KEYS.asks)}</p> : null}
       <LetterHead letter={letter} partner={partner} now={now} />
       {state === 'asks' ? <AsksWhy letter={letter} partner={partner.name} inContacts={inContacts} /> : null}
       {subject ? (

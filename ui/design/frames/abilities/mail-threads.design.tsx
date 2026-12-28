@@ -43,7 +43,7 @@ const desk = (name: string, title: string, scene: ThreadsScene = {}, more: Parti
 });
 
 const designFrames = frames([
-  phone('phone', '邮件 · 手机 · 全部：一行一件事，1 封、3 封、12 封，没读的加粗', {}, { height: 1200 }),
+  phone('phone', '邮件 · 手机 · 全部：一行一件事，1 封、3 封、12 封，没读的加粗', {}, { height: 1340 }),
   phone('phone-thread', '邮件 · 手机 · 点开：三封，旧的收成一行，最新的打开', { open: 't_chen' }),
   phone('phone-stranger', '邮件 · 手机 · 陌生人的来信：能做的两件事，和一个说明', { open: 't_notion' }),
   phone('phone-stranger-info', '邮件 · 手机 · 点开说明：每个按钮会做什么', { open: 't_notion' }, { click: ['[aria-label="{t:contacts.mail.thread.whatTheButtonsDo}"]'] }),
@@ -52,9 +52,14 @@ const designFrames = frames([
   phone('phone-posing', '邮件 · 手机 · 用了李工的地址，没通过验证', { open: 't_posing' }),
   phone('phone-strange-avibe', '邮件 · 手机 · 另一台 Avibe 上的陌生人：还不是好友', { open: 't_shu' }),
   phone('phone-new-key', '邮件 · 手机 · 写过信，但它的钥匙换了', { open: 't_hang' }),
+  phone('phone-waits', '邮件 · 手机 · 在通讯录里，但域名不提供证明', { open: 't_sun' }),
+  phone('phone-nobody', '邮件 · 手机 · 信里没有能用的寄信地址', { open: 't_nobody' }),
+  phone('phone-strange-avibe-all', '邮件 · 手机 · 伙伴给它写过信的另一台 Avibe，还不是好友', { open: 't_bo' }),
   phone('phone-strangers', '邮件 · 手机 · 陌生人', { which: 'strangers' }),
   phone('phone-junk', '邮件 · 手机 · 垃圾箱', { which: 'junk' }),
-  phone('phone-junk-thread', '邮件 · 手机 · 垃圾箱里的一封', { which: 'junk', open: 't_prize' }),
+  phone('phone-junk-thread', '邮件 · 手机 · 垃圾箱里的一封：为什么在这里，是谁判断的', { which: 'junk', open: 't_prize' }),
+  phone('phone-junk-blocked', '邮件 · 手机 · 垃圾箱里你拉黑的：只说交给伙伴', { which: 'junk', open: 't_blocked' }),
+  phone('phone-junk-partner-gone', '邮件 · 手机 · 垃圾箱：那个伙伴已经不在了', { which: 'junk', open: 't_prize', partnerGone: true }),
   phone('phone-search', '邮件 · 手机 · 搜索', { which: 'search' }),
   phone('phone-search-none', '邮件 · 手机 · 搜不到', { which: 'search-none' }),
   phone('phone-person', '邮件 · 手机 · 只看一个人的', { which: 'person' }),

@@ -11006,6 +11006,7 @@
         "added": "In Contacts",
         "whatTheButtonsDo": "What these buttons do",
         "unproven": "Unverified",
+        "noSender": "No sender address",
         "unprovenWhole": "Nothing proves that {{domain}} sent it. Somebody may be posing as its sender.",
         "allOf": "All letters from {{name}}",
         "toPartner": "to {{partner}}",

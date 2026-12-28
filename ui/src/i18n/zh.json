@@ -11006,6 +11006,7 @@
         "added": "已在通讯录",
         "whatTheButtonsDo": "这几个按钮会做什么",
         "unproven": "没验证",
+        "noSender": "没有寄信地址",
         "unprovenWhole": "证明不了是 {{domain}} 发出的，可能是别人冒充。",
         "allOf": "看{{name}}的全部来信",
         "toPartner": "写给{{partner}}",

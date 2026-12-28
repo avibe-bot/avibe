@@ -1,7 +1,8 @@
 /** @vitest-environment jsdom */
-// One thread, open. What it must hold: a sentence above the letters is true in every state, a long thread is
-// one screen, the answer to a tap stands where the finger is, nobody proved a name gets nothing of that name, and a
-// letter of ours that waits offers each thing once and hands his answer over as he left it.
+// One thread, open. What it must hold: a sentence above the letters is true in every state and is said of the one
+// it is about, a long thread is one screen, the answer to a tap stands where the finger is, nobody proved a name
+// gets nothing of that name, a name is a button only where it leads somewhere, and a letter of ours that waits
+// offers each thing once and hands his answer over as he left it. What the single letters' pages said is not lost.
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -14,6 +15,8 @@ const NOW = Date.parse('2026-11-01T08:00:00Z');
 const partner = { bot: 'main', name: 'Vibey', address: 'vibey@home.example' };
 const zhou: MailParty = { kind: 'address', name: '周琪', address: 'zhouqi@night.example', proven: true };
 const notLi: MailParty = { kind: 'address', name: null, address: 'li@acme.example', proven: false, known: '李工' };
+const chen: MailParty = { kind: 'person', id: 'p1', name: '陈敏', address: 'chen@harbor.example', proven: true };
+const noSender: MailParty = { kind: 'address', name: null, address: 'unknown@unknown.invalid', proven: false, nobody: true };
 
 let made = 0;
 const letter = (mine: boolean, who: MailParty, extra: Partial<MailLetter> = {}): MailLetter => ({
@@ -42,18 +45,88 @@ const view = (thread: MailThread, props: Partial<ThreadViewProps> = {}) => (
   <ThreadView thread={thread} now={NOW} finePointer={false} open={new Set()} onToggle={nothing} unfolded={false} onUnfold={nothing} onAddPerson={nothing} onBlock={nothing} {...props} />
 );
 const status = () => [...document.querySelectorAll('[data-thread-status]')].map((each) => each.textContent).join('|');
+const facts = () => [...document.querySelectorAll('[data-thread-facts]')].map((each) => each.textContent).join('|');
 
 describe('a mail thread, open', () => {
   beforeEach(() => i18n.changeLanguage('zh'));
   afterEach(cleanup);
 
-  it('says that the partner was not woken, and the day of deletion, only until our partner has written in it', () => {
+  it('says that the partner was not woken only until our partner has written in it, and the day of deletion whenever there is one', () => {
     render(view(strange([letter(false, zhou)])));
     expect(status()).toContain('没有叫醒Vibey');
     expect(status()).toContain('自动删除');
     cleanup();
-    render(view(strange([letter(false, zhou), letter(true, zhou, { state: 'asks' })])));
+    render(view(strange([letter(false, zhou), letter(true, zhou, { state: 'sent' })], { deleteOn: null })));
     expect(status()).toBe('不在通讯录里');
+    cleanup();
+    // A letter of ours older than the ones that are loaded counts, and a day of deletion that is there is shown.
+    render(view(strange([letter(false, zhou)], { ours: true })));
+    expect(status()).not.toContain('没有叫醒');
+    expect(status()).toContain('不在通讯录里');
+    expect(status()).toContain('自动删除');
+  });
+
+  it('says a warning of the one who wrote the newest letter that came, not of whoever stands first', () => {
+    render(view(strange([letter(false, zhou), letter(false, notLi)], { reason: 'outside_posing', about: notLi })));
+    expect(status()).toContain('李工');
+    expect(status()).toContain('acme.example');
+    expect(facts()).toContain('用别的办法问一声');
+    expect(document.querySelector('[data-thread-act="add"]')).toBeNull();
+  });
+
+  it('shows a letter that is being sent as a letter with its own line: it does not wait for him, and may be talked about', () => {
+    render(view(strange([letter(false, zhou), letter(true, zhou, { state: 'sending' })], { box: 'all', reason: null, deleteOn: null }), { onTalk: nothing }));
+    expect(document.querySelector('[data-letter-waits]')).toBeNull();
+    expect(document.querySelector('[data-letter-asks]')).toBeNull();
+    expect(document.querySelector('[data-letter-state="sending"]')?.textContent).toContain('正在发送');
+    expect(document.querySelectorAll('[data-letter-talk]')).toHaveLength(1);
+  });
+
+  it('makes a name a way to that one\'s letters only where it leads somewhere', () => {
+    const all = { box: 'all' as const, reason: null, deleteOn: null };
+    render(view(strange([letter(false, zhou)], all), { onOpenPerson: nothing }));
+    expect(document.querySelector('[data-letter-name]')).toBeNull();
+    cleanup();
+    render(view(strange([letter(false, chen)], all), { onOpenPerson: nothing }));
+    expect(document.querySelector('[data-letter-name]')?.textContent).toBe('陈敏');
+    cleanup();
+    // Among strangers a name leads to the other letters of the same writer in that box.
+    render(view(strange([letter(false, zhou)]), { onOpenPerson: nothing }));
+    expect(document.querySelector('[data-letter-name]')?.textContent).toBe('周琪');
+  });
+
+  it('says of junk why it lies there and who judged it, and hands over what he blocked himself without calling it "not junk"', () => {
+    const junk = { box: 'junk' as const, deleteOn: null };
+    render(view(strange([letter(false, zhou)], { ...junk, reason: 'advertising' }), { onNotJunk: nothing, onNotJunkAll: nothing }));
+    expect(facts()).toContain('没有告诉Vibey');
+    expect(facts()).toContain('可能会错');
+    expect(document.querySelector('[data-thread-act="notjunk"]')?.textContent).toBe('不是垃圾，交给Vibey');
+    expect(document.querySelector('[data-thread-act="notjunkall"]')).not.toBeNull();
+    cleanup();
+    render(view(strange([letter(false, zhou)], { ...junk, reason: 'blocked' }), { onNotJunk: nothing }));
+    expect(status()).toBe('你拉黑的');
+    expect(document.querySelector('[data-thread-act="notjunk"]')?.textContent).toBe('交给Vibey');
+    expect(document.querySelector('[data-thread-act="notjunkall"]')).toBeNull();
+    cleanup();
+    render(view(strange([letter(false, zhou)], { ...junk, reason: 'scam' }), { onNotJunk: nothing, partnerGone: true }));
+    expect(document.querySelector('[data-thread-partner-gone]')?.textContent).toContain('已经不是伙伴了');
+    expect(document.querySelector('[data-thread-act="notjunk"]')).toBeNull();
+  });
+
+  it('names nobody on a mail without a sender: no address, no "unverified", nothing to add or to block', () => {
+    render(view(strange([letter(false, noSender)], { addable: false })));
+    expect(facts()).toContain('没有能用的寄信地址');
+    expect(document.body.textContent).not.toContain('unknown.invalid');
+    expect(document.querySelector('[data-unproven]')).toBeNull();
+    expect(document.querySelector('[data-letter-address]')).toBeNull();
+    expect(document.querySelector('[data-thread-act]')).toBeNull();
+  });
+
+  it('says of another Avibe that is no friend what its letters are, also among all the letters', () => {
+    const avibe: MailParty = { kind: 'stranger', name: '阿树', address: 'shu@tree-lab', proven: true };
+    render(view(strange([letter(true, avibe), letter(false, avibe)], { box: 'all', reason: null, deleteOn: null })));
+    expect(facts()).toContain('不是好友');
+    expect(facts()).toContain('tree-lab');
   });
 
   it('folds the middle of a long thread into one line that opens it', () => {
