@@ -1,4 +1,4 @@
-// One of the owner's two boxes (`GET /api/mail/quiet` or `/api/mail/strangers`, one letter of it, `POST /api/mail/quiet/hand_over`)
+// One of the owner's two boxes (`GET /api/mail/quiet` or `/api/mail/strangers`, `POST /api/mail/quiet/hand_over`)
 // and lightweight open-mailbox check (`useHasOpenMailbox`), built on `useLettersResource`.
 // Code-only: returns refusal codes (with optional `timedOut` when no server answer arrived).
 import { useCallback } from 'react';
@@ -7,9 +7,7 @@ import { LettersApiError } from './lettersWire';
 import { defaultPartnerMailboxClient, hasAnyOpenMailbox, type MailboxRefusal, type PartnerMailboxesSnapshot } from './partnerMailboxApi';
 import {
   defaultQuietMailClient,
-  QuietMailApiError,
   type QuietBoxKind,
-  type QuietLetter,
   type QuietRefusal,
   type QuietSender,
   type QuietSnapshot,
@@ -18,10 +16,6 @@ import { useLettersResource, type LettersActionResult } from './useLettersResour
 
 export type QuietActionResult<T = void> =
   | Extract<LettersActionResult<T, QuietRefusal>, { ok: true }>
-  | { ok: false; refusal: QuietRefusal; timedOut?: boolean };
-
-export type QuietLetterResult =
-  | { ok: true; data: QuietLetter }
   | { ok: false; refusal: QuietRefusal; timedOut?: boolean };
 
 const EMPTY_SENDERS: QuietSender[] = [];
@@ -38,23 +32,6 @@ export function useQuietMail(box: QuietBoxKind = 'quiet') {
     shouldRefetchOnRefusal: (refusal) => REFETCH_REFUSALS.has(refusal.error),
   });
   const { act, enabled, pendingMarks, snapshot } = resource;
-
-  const getLetter = useCallback(
-    async (id: string, signal?: AbortSignal): Promise<QuietLetterResult> => {
-      if (!enabled) return { ok: false, refusal: { error: 'forbidden' } };
-      try {
-        const data = await defaultQuietMailClient.getLetter(id, signal, box);
-        return { ok: true, data };
-      } catch (err) {
-        if (signal?.aborted) throw err;
-        if (err instanceof QuietMailApiError && !err.noServerAnswer) {
-          return { ok: false, refusal: err.refusal };
-        }
-        return { ok: false, refusal: { error: 'later' }, timedOut: true };
-      }
-    },
-    [box, enabled],
-  );
 
   const handOver = useCallback(
     async (id: string, nextOlderId?: string | null): Promise<QuietActionResult<void>> => {
@@ -117,7 +94,6 @@ export function useQuietMail(box: QuietBoxKind = 'quiet') {
     refreshError: resource.refreshError,
     isHandingOver,
     refresh: resource.refresh,
-    getLetter,
     handOver,
     handOverAll,
   };

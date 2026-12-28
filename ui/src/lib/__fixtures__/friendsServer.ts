@@ -27,8 +27,8 @@ import {
 import type { LettersUnavailableReason } from '@/components/workbench/letters/lettersWire';
 import {
   QuietMailApiError,
-  type QuietLetter,
   type QuietPartnerRef,
+  type QuietSenderReason,
   type QuietRefusal,
   type QuietSender,
   type QuietSnapshot,
@@ -62,7 +62,7 @@ export interface FakeQuietLetter {
   to: QuietPartnerRef;
   at: string;
   /** Defaults to a blocked friend's. */
-  reason?: QuietLetter['reason'];
+  reason?: QuietSenderReason;
   verified?: boolean;
   first?: boolean;
   subject: string;
@@ -320,9 +320,6 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
       return toCountSnapshot(state);
     },
     // This fake keeps no letters; a test that opens one answers the path itself.
-    readLetter: async () => {
-      throw makeError(409, { error: 'changed' });
-    },
     getFriends: async () => {
       rt.checkRefusal('list', makeError);
       return toFriendsSnapshot(state);
