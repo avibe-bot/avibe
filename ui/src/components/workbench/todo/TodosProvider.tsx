@@ -6,7 +6,7 @@ import { useInstanceAuthorization } from '../../../context/InstanceAuthorization
 import { useToast } from '../../../context/ToastContext';
 import { useLatestRef } from '../../../lib/useLatestRef';
 import { TodosContext, type TodosContextValue } from './TodosContext';
-import { TodoStore, type AddTodoInput, type SetKeepInput } from './todoStore';
+import { TodoStore, type AddTodoInput, type AnswerEndingInput, type SetKeepInput } from './todoStore';
 
 const COALESCED_REFRESH_MS = 300;
 
@@ -31,6 +31,8 @@ export function TodosProvider({ children }: { children: ReactNode }) {
         putMessageTodo: (sessionId, messageId, body) => api.putMessageTodo(sessionId, messageId, body),
         getKeeps: () => api.getKeeps(),
         putMessageKeep: (sessionId, messageId, body) => api.putMessageKeep(sessionId, messageId, body),
+        answerEndTopic: (sessionId, messageId, choice) => api.answerEndTopic(sessionId, messageId, choice),
+        getSessionMessages: (sessionId, params) => api.listSessionMessages(sessionId, params),
       }),
     [api],
   );
@@ -180,6 +182,28 @@ export function TodosProvider({ children }: { children: ReactNode }) {
     store.setTodoHurry(todo, hurry);
   }, [store]);
 
+  const answerEnding = useCallback(async (input: AnswerEndingInput & { onEnded?: () => void }) => {
+    const result = await store.answerEnding(input);
+    if (input.answer === 'end' && result?.outcome === 'accepted') {
+      showToastRef.current(tRef.current('topics.ended'), 'success', {
+        label: tRef.current('common.undo'),
+        onClick: () =>
+          void api.restoreSession(input.sessionId).catch((err: { code?: string }) =>
+            showToastRef.current(
+              tRef.current(
+                err?.code === 'project_archived'
+                  ? 'chat.archived.projectArchivedUnnamed'
+                  : 'chat.archived.restoreFailed',
+              ),
+              'error',
+            ),
+          ),
+      });
+      input.onEnded?.();
+    }
+    return result;
+  }, [api, showToastRef, store, tRef]);
+
   const setKeep = useCallback((input: SetKeepInput) => {
     store.setKeep(input);
   }, [store]);
@@ -239,6 +263,7 @@ export function TodosProvider({ children }: { children: ReactNode }) {
       strikeTodo,
       putBackTodo,
       setTodoHurry,
+      answerEnding,
       setKeep,
       unkeepWithUndo,
       refreshTodos,
@@ -246,6 +271,7 @@ export function TodosProvider({ children }: { children: ReactNode }) {
     }),
     [
       addTodo,
+      answerEnding,
       canManage,
       putBackTodo,
       refreshKeeps,

@@ -487,6 +487,7 @@ export function DesignShell({
       strikeTodo: (todo) => store.strikeTodo(todo),
       putBackTodo: (crossed) => store.putBackTodo(crossed),
       setTodoHurry: (todo, hurry) => store.setTodoHurry(todo, hurry),
+      answerEnding: (input) => store.answerEnding(input),
       setKeep: (input) => store.setKeep(input),
       unkeepWithUndo: (keep) => {
         store.setKeep({
