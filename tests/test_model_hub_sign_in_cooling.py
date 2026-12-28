@@ -259,3 +259,38 @@ def test_in_a_topic_it_is_given_back_the_way_a_topic_tells_it(cooling_chat, monk
     asyncio.run(scenario())
     evidence = prewrite_failure_evidence(context)
     assert evidence["requires_explicit_retry"] is True and "retire_input" not in evidence
+
+
+@pytest.mark.parametrize("case", ["another Turn runs", "the backend is gone after the wait"])
+def test_the_early_bubble_never_touches_a_running_turn_and_never_stays_behind(cooling_chat, monkeypatch, case):
+    chat = cooling_chat
+    service = chat.controller.agent_service
+    bubble = chat.controller.message_dispatcher = SimpleNamespace(
+        begin_status_bubble=AsyncMock(), finish_prewrite_stop_surfaces=AsyncMock(), status_key_for_context=lambda _context: "key")
+    chat.cool(0.3)
+    _backend, model = chat.controller.scheduled_task_service._failure_notice_route(SESSION)
+    context = chat.context()
+    context.platform_specific["turn_token"] = "turn-1"
+    request = AgentRequest(
+        context=context, message="", user_message="", working_path="", base_session_id=SESSION,
+        composite_session_id=SESSION, session_key="", vibe_agent_model=model)
+
+    async def scenario():
+        if case == "another Turn runs":
+            gate = service._get_turn_gate(service._runtime_turn_key(service.get("codex"), request))
+            await gate.lock.acquire()
+            turn = asyncio.create_task(service.handle_message("codex", request))
+            await _until(lambda: chat.controller.model_hub_runtime.own_sign_in_waits)
+            turn.cancel()
+            await asyncio.gather(turn, return_exceptions=True)
+            bubble.begin_status_bubble.assert_not_awaited()
+            bubble.finish_prewrite_stop_surfaces.assert_not_awaited()
+        else:
+            monkeypatch.setattr(service, "wait_backend_ready", AsyncMock(side_effect=KeyError("codex")))
+            with pytest.raises(KeyError):
+                await service.handle_message("codex", request)
+            bubble.begin_status_bubble.assert_awaited_once()
+            bubble.finish_prewrite_stop_surfaces.assert_awaited_once_with(context, consolidated_key="key")
+        await chat.gateway.close()
+
+    asyncio.run(scenario())

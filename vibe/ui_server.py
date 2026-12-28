@@ -13532,10 +13532,11 @@ def _session_runtime_projection(
     if backend:
         projection["backend"] = backend
     waits = payload.get("model_recovery")
-    if foreground == "running" and isinstance(waits, list):
-        # Which provider it is, and why, is for the person at this computer alone. The page draws neither.
-        private = {} if authorization_context is None else {"source_id": None, "reason": None}
-        projection["model_recovery"] = [{**wait, **private} for wait in waits if isinstance(wait, dict)]
+    if foreground == "running" and isinstance(waits, list) and not shared_bot:
+        # The page draws neither the provider nor the reason, so neither leaves this computer.
+        projection["model_recovery"] = [
+            {**wait, "source_id": None, "reason": None} for wait in waits if isinstance(wait, dict)
+        ]
     return projection
 
 

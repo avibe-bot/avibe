@@ -230,12 +230,23 @@ async def test_http_recovery_reaches_live_turn_state_and_clears_without_chat(tmp
         await gateway.close()
 
 
-def test_the_page_is_given_the_wait_and_a_guest_not_the_provider_behind_it():
+def test_the_page_is_given_the_wait_without_the_provider_behind_it():
     from vibe.ui_server import _session_runtime_projection
 
     body = {"foreground": "running", "in_flight": True, "model_recovery": [snapshot()]}
-    assert _session_runtime_projection(body)["model_recovery"] == [snapshot()]
-    guest = SimpleNamespace(has_role=lambda _role: False)
-    assert _session_runtime_projection(body, authorization_context=guest)["model_recovery"] == [
-        snapshot(source_id=None, reason=None)]
+    assert _session_runtime_projection(body)["model_recovery"] == [snapshot(source_id=None, reason=None)]
+    # A partner's work may be in a room this guest cannot see.
+    assert "model_recovery" not in _session_runtime_projection(body, shared_bot=True)
     assert "model_recovery" not in _session_runtime_projection({**body, "foreground": "idle"})
+
+
+@pytest.mark.parametrize("seconds, in_english, in_chinese", [
+    (0, "Waiting for the next model attempt…", "正在等待下一次模型请求…"),
+    (89, "Waiting to retry the model request in about 89s", "正在等待重试模型请求，预计 89 秒后再次尝试"),
+    (90, "Waiting to retry the model request in about 2 minutes", "正在等待重试模型请求，预计 2 分钟后再次尝试"),
+    (91, "Waiting to retry the model request in about 2 minutes", "正在等待重试模型请求，预计 2 分钟后再次尝试"),
+])
+def test_a_chat_app_says_minutes_from_90_seconds_on_and_never_too_early(seconds, in_english, in_chinese):
+    controller = controller_for([snapshot(next_eligible_at=(NOW + timedelta(seconds=seconds)).isoformat())])
+    assert recovery_status_text(controller, "turn-exact", "en", now=NOW) == in_english
+    assert recovery_status_text(controller, "turn-exact", "zh", now=NOW) == in_chinese

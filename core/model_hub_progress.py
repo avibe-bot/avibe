@@ -72,7 +72,10 @@ def recovery_status_text(
             except (ValueError, OverflowError):
                 remaining = 0
             if remaining > 0:
-                return t("modelHub.recovery.waiting", language, seconds=math.ceil(remaining))
+                seconds = math.ceil(remaining)
+                if seconds >= 90:  # Rounded up, as the page does (ui/src/lib/modelHubRecovery.ts).
+                    return t("modelHub.recovery.waiting_minutes", language, minutes=math.ceil(seconds / 60))
+                return t("modelHub.recovery.waiting", language, seconds=seconds)
         # A read-side clock can establish eligibility, never actual recovery.
         return t("modelHub.recovery.pending", language)
     return None
