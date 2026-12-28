@@ -482,6 +482,9 @@ def test_permissions_026_every_cli_command_declares_a_role_floor():
     assert optional_paths and all(path[:2] == ("device", "tab") for path in optional_paths)
     assert not any(path[:2] == ("device", "tab") for path in default_paths)
     assert all(cli._CLI_COMMAND_FLOORS.get(path) == "member" for path in optional_paths & commands)
+    surface_commands = {path for path in commands if path[:1] == ("surface",)}
+    assert surface_commands == {("surface", action) for action in ("invite", "rotate", "revoke")}
+    assert all(cli._CLI_COMMAND_FLOORS[path] == "owner" for path in surface_commands)
     assert commands - set(cli._CLI_COMMAND_FLOORS) == set()
     # And nothing is classified that the parser cannot reach, so a renamed
     # command cannot leave a floor behind that silently guards nothing.

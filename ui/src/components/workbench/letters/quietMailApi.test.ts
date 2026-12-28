@@ -11,7 +11,6 @@ vi.mock('@/lib/apiFetch', async (importOriginal) => {
 
 import {
   createQuietMailClient,
-  parseQuietLetter,
   parseQuietRefusal,
   parseQuietSnapshot,
   QuietMailApiError,
@@ -78,43 +77,7 @@ describe('quietMailApi parsing and refusals', () => {
     expect(parseQuietSnapshot({ count: -1, senders: [] })).toBeNull();
   });
 
-  it('parses GET /api/mail/quiet/letter and refusal codes including no_partner and changed', async () => {
-    const letter = parseQuietLetter({
-      id: 'ql_1',
-      address: 'ops@cedar',
-      name: 'Cedar Ops',
-      to: { bot: 'release', name: 'Release lead' },
-      at: '2026-12-24T14:40:00Z',
-      reason: 'blocked',
-      friend: true,
-      verified: true,
-      first: true,
-      subject: 'Hello',
-      text: 'Body text',
-      more: 2,
-      older: 'ql_0',
-      gone_at: '2027-01-23T14:40:00Z',
-      gone_on: '2027-01-23',
-    });
-    expect(letter).toEqual({
-      id: 'ql_1',
-      address: 'ops@cedar',
-      name: 'Cedar Ops',
-      to: { bot: 'release', name: 'Release lead' },
-      at: '2026-12-24T14:40:00Z',
-      reason: 'blocked',
-      friend: true,
-      verified: true,
-      first: true,
-      subject: 'Hello',
-      text: 'Body text',
-      more: 2,
-      older: 'ql_0',
-      gone_at: '2027-01-23T14:40:00Z',
-      gone_on: '2027-01-23',
-    });
-    expect(parseQuietLetter({ id: 'ql_bad' })).toBeNull();
-
+  it('knows the refusal codes, among them no_partner and changed', async () => {
     expect(parseQuietRefusal(409, { error: 'no_partner' })).toEqual({ error: 'no_partner' });
     expect(parseQuietRefusal(409, { error: 'changed' })).toEqual({ error: 'changed' });
     expect(parseQuietRefusal(403, { error: 'later' })).toEqual({ error: 'forbidden' });
@@ -142,4 +105,5 @@ describe('quietMailApi parsing and refusals', () => {
     apiFetchMock.mockResolvedValueOnce(new Response('not-json', { status: 200 }));
     await expect(client.getQuiet()).rejects.toBeInstanceOf(QuietMailApiError);
   });
+
 });

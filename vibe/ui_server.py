@@ -99,6 +99,7 @@ from modules.agents.catalog import (
 )
 from vibe import direct_path_use
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
+from vibe.ui_surface_routes import is_surface_websocket, refuse_nonlocal_surface, register_surface_routes
 from vibe import declared_proxy, ui_network_access
 from vibe.network_position import BindingState, binding_state, position_snapshot
 from vibe.setup_network_stream import serve_setup_connection
@@ -371,6 +372,8 @@ class _UIApp(CompatApp):
         if scope["type"] == "websocket":
             from vibe.ui_browser_channel_routes import refuse_upgrade
 
+            if await refuse_nonlocal_surface(scope, receive, send):
+                return
             if refuse_upgrade(scope):
                 await send({"type": "websocket.close", "code": 1008})
                 return
@@ -392,6 +395,8 @@ app = _UIApp(title="avibe UI", docs_url=None, redoc_url=None, openapi_url=None)
 if device_channel_release.SHIPS_V1:
     from vibe.ui_device_channel_routes import register_device_channel_routes
     register_device_channel_routes(app)
+
+register_surface_routes(app)
 
 
 def _register_browser_routes(ui_app):
@@ -4351,7 +4356,9 @@ class _MigrationWebSocketGuard:
         self.app = asgi_app
 
     async def __call__(self, scope, receive, send):
-        if scope['type'] == 'websocket' and scope['path'].startswith(('/show/', '/p/', '/api/')):
+        # Surface admission gets the Controller's storage decision before any upgrade.
+        if (scope['type'] == 'websocket' and scope['path'].startswith(('/show/', '/p/', '/api/'))
+                and not is_surface_websocket(scope)):
             from vibe import runtime
 
             if await asyncio.to_thread(runtime.database_migration_in_progress):
@@ -6856,6 +6863,9 @@ def _letter_to_quote(session_id: str, quote) -> dict | None:
 
 @app.get("/api/mail/letters", include_in_schema=False)
 @app.post("/api/mail/letters/fetch", include_in_schema=False)
+@app.get("/api/mail/threads", include_in_schema=False)
+@app.get("/api/mail/threads/thread", include_in_schema=False)
+@app.post("/api/mail/threads/seen", include_in_schema=False)
 @app.get("/api/mail/quiet", include_in_schema=False)
 @app.get("/api/mail/quiet/letter", include_in_schema=False)
 @app.post("/api/mail/quiet/hand_over", include_in_schema=False)
@@ -6893,9 +6903,10 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
             action = path.rsplit("/", 1)[-1]
             query = starlette_request.query_params
             if fields := {"suggest": {"bot"}, "letter": {"id"}, "stranger": {"id"}, "read": {"id", "bot", "at"},
-                          "letters": {"box", "card", "bot", "before", "like", "name", "q"}}.get(action):
-                # `at`, and all of the list's, are optional. Never let a repeated one hide another.
-                needed = set() if action == "letters" else fields - {"at"}
+                          "letters": {"box", "card", "bot", "before", "like", "name", "q"}, "threads": {"box", "card", "bot", "pages", "like", "name", "q"},
+                          "thread": {"id", "before"}}.get(action):
+                # `at`, `before`, and all of a list's, are optional. Never let a repeated one hide another.
+                needed = set() if action in ("letters", "threads") else fields - {"at", "before"}
                 if len(query.multi_items()) != len(query) or not needed <= query.keys() <= fields:
                     raise InstanceAuthorizationError("owner")
             elif query:
@@ -6904,7 +6915,7 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                 if await starlette_request.body():
                     raise InstanceAuthorizationError("owner")
                 data = dict(query)
-                if action not in ("suggest", "count", "quiet", "letter", "read", "strangers", "stranger", "letters"):
+                if action not in ("suggest", "count", "quiet", "letter", "read", "strangers", "stranger", "letters", "threads", "thread"):
                     action = "list"
             else:
                 data = await request.load_json()
@@ -6912,7 +6923,7 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                     raise InstanceAuthorizationError("owner")
                 if path in _HIS_OWN_HAND:
                     road = await asyncio.to_thread(_by_his_own_hand, context, path, starlette_request.scope.get("client"), starlette_request.scope.get("server"))
-            if path.startswith(("/api/mail/friends", "/api/mail/quiet", "/api/mail/strangers", "/api/mail/letters")):
+            if path.startswith(("/api/mail/friends", "/api/mail/quiet", "/api/mail/strangers", "/api/mail/letters", "/api/mail/threads")):
                 from vibe.mail_friends import request_friends
                 result, status = await asyncio.to_thread(request_friends, _projects_engine, context, action, data)
             else:
@@ -16465,7 +16476,8 @@ async def sessions_messages_create(session_id: str):
                     with optional_step(conn):
                         card = reserved_answer.request_id if reserved_answer and not (reply and reply.unverified) else None
                         message_todos.remember(conn, session_id, row['id'], card,
-                                               (stored or {}).get(message_quotes.KEY) if quote else None, certain)
+                                               (stored or {}).get(message_quotes.KEY) if quote else None, certain,
+                                               button=bool(card and reserved_answer.quick))
                 except StepFailed:
                     logger.warning('Could not associate an answer with its to-do', exc_info=True)
             if not (answer_action or retry_for or keep_draft) and message_deliveries.owns_draft(authorization):
@@ -16791,7 +16803,6 @@ app.add_middleware(browser_channel_runtime.AccountOutput, path="/api/sessions/",
                    path_filter=_is_browser_handover_response, refusal_code=_browser_handover_refusal_code)
 app.add_middleware(browser_channel_runtime.AccountOutput, path=browser_channel_runtime.RELAY_CONNECTION_PATH,
                    path_filter=lambda path: path == browser_channel_runtime.RELAY_CONNECTION_PATH, relay=True)
-
 
 @app.route("/api/sessions/<session_id>/browser-handovers", methods=["GET"])
 @app.route("/api/sessions/<session_id>/browser-handovers/<hold_id>/take-back", methods=["POST"])

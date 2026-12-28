@@ -292,10 +292,10 @@ describe('TodoStore', () => {
       .fn<(s: string, m: string, b: PutKeepRequest) => Promise<PutKeepResult>>()
       .mockReturnValueOnce(firstPut.promise)
       .mockReturnValueOnce(secondPut.promise);
-    const keep1 = makeKeep({ id: 'm1', message_id: 'm1', line: 'First' });
-    const keep2 = makeKeep({ id: 'm2', message_id: 'm2', line: 'Second' });
-    const keep3 = makeKeep({ id: 'm3', message_id: 'm3', line: 'Third' });
-    const getKeeps = vi.fn<() => Promise<KeepsResult>>(async () => ({ keeps: [keep2, keep1, keep3] }));
+    const keep1 = makeKeep({ id: 'm1', message_id: 'm1', line: 'First', at: '2026-12-28T12:00:00.000Z' });
+    const keep2 = makeKeep({ id: 'm2', message_id: 'm2', line: 'Second', at: '2026-12-28T11:00:00.000Z' });
+    const keep3 = makeKeep({ id: 'm3', message_id: 'm3', line: 'Third', at: '2026-12-28T10:00:00.000Z' });
+    const getKeeps = vi.fn<() => Promise<KeepsResult>>(async () => ({ keeps: [keep1, keep2, keep3] }));
     const store = new TodoStore(createMockApi({ putMessageKeep, getKeeps }));
     store.seed({ keeps: [keep1, keep2, keep3], keepsStatus: 'loaded', keepsLoadedOnce: true });
 
@@ -304,19 +304,33 @@ describe('TodoStore', () => {
     expect(store.getSnapshot().keeps.map((k) => k.id)).toEqual(['m1', 'm3']);
     await vi.waitFor(() => expect(putMessageKeep).toHaveBeenCalledTimes(1));
 
-    // Undo puts the item back at the top with current time, matching server re-save order without a jump.
-    store.setKeep({ sessionId: 'top_1', messageId: 'm2', kept: true, optimistic: keep2 });
-    expect(store.getSnapshot().keeps.map((k) => k.id)).toEqual(['m2', 'm1', 'm3']);
+    // Undo sends the original `at` and puts the row back at its original middle place at once.
+    store.setKeep({ sessionId: 'top_1', messageId: 'm2', kept: true, at: keep2.at, optimistic: keep2 });
+    expect(store.getSnapshot().keeps.map((k) => k.id)).toEqual(['m1', 'm2', 'm3']);
+    expect(store.getSnapshot().keeps[1].at).toBe(keep2.at);
 
     // Resolve kept: false first — must NOT re-delete the undone row.
     firstPut.resolve({ kept: false });
     await vi.waitFor(() => expect(putMessageKeep).toHaveBeenCalledTimes(2));
-    expect(store.getSnapshot().keeps.map((k) => k.id)).toEqual(['m2', 'm1', 'm3']);
+    expect(store.getSnapshot().keeps.map((k) => k.id)).toEqual(['m1', 'm2', 'm3']);
     expect(putMessageKeep).toHaveBeenNthCalledWith(1, 'top_1', 'm2', { kept: false });
-    expect(putMessageKeep).toHaveBeenNthCalledWith(2, 'top_1', 'm2', { kept: true });
+    expect(putMessageKeep).toHaveBeenNthCalledWith(2, 'top_1', 'm2', { kept: true, at: keep2.at });
 
     secondPut.resolve({ kept: true });
-    await vi.waitFor(() => expect(store.getSnapshot().keeps.map((k) => k.id)).toEqual(['m2', 'm1', 'm3']));
+    await vi.waitFor(() => expect(store.getSnapshot().keeps.map((k) => k.id)).toEqual(['m1', 'm2', 'm3']));
+
+    // Plain Save (no `at`) puts the new item at the top and omits `at` from the PUT body.
+    const plainPut = vi.fn<(s: string, m: string, b: PutKeepRequest) => Promise<PutKeepResult>>(async () => ({ kept: true }));
+    const plainStore = new TodoStore(createMockApi({ putMessageKeep: plainPut }), { now: () => '2026-12-28T13:00:00.000Z' });
+    plainStore.seed({ keeps: [keep1, keep2], keepsStatus: 'loaded', keepsLoadedOnce: true });
+    plainStore.setKeep({
+      sessionId: 'top_1',
+      messageId: 'm4',
+      kept: true,
+      optimistic: makeKeep({ id: 'm4', message_id: 'm4', line: 'Fresh save', at: '2026-12-28T13:00:00.000Z' }),
+    });
+    expect(plainStore.getSnapshot().keeps.map((k) => k.id)).toEqual(['m4', 'm1', 'm2']);
+    await vi.waitFor(() => expect(plainPut).toHaveBeenCalledWith('top_1', 'm4', { kept: true }));
   });
 
   it('re-adding a struck row creates a fresh optimistic row (now, no hurry, unanswered) keeping only id/n', () => {

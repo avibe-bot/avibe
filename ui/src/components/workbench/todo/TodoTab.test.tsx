@@ -20,6 +20,7 @@ import { writeInboxFilter } from '../../../lib/inboxFilterMemory';
 import { TodoBarItems, TodoMarks, type TodoChatPlace } from './TodoMarks';
 import { KeptList, TodoTab } from './TodoTab';
 import { TodosContext, type TodosContextValue } from './TodosContext';
+import { createSessionsApi } from '../../../lib/apiClient/domains/sessionsApi';
 import { TodosProvider } from './TodosProvider';
 import { TodoStore } from './todoStore';
 
@@ -902,13 +903,25 @@ describe('TodosProvider live SSE and Undo toast', () => {
     expect(getKeeps.mock.calls.length).toBe(beforeBotsKeeps + 1);
   });
 
-  it('shows Removed from Saved toast with Undo that restores the kept item', async () => {
-    const keepItem = sampleKeep({ id: 'm_k1', message_id: 'm_k1', line: 'Keep me' });
-    const putMessageKeep = vi.fn(async (_s, _m, body: { kept: boolean }) => ({ kept: body.kept }));
+  it('shows Removed from Saved toast with Undo that restores the kept item at its old time and place', async () => {
+    const keep1 = sampleKeep({ id: 'm_k1', message_id: 'm_k1', line: 'Newest keep', at: '2026-12-28T12:00:00.000Z' });
+    const keep2 = sampleKeep({ id: 'm_k2', message_id: 'm_k2', line: 'Middle keep', at: '2026-12-28T11:00:00.000Z' });
+    const keep3 = sampleKeep({ id: 'm_k3', message_id: 'm_k3', line: 'Oldest keep', at: '2026-12-28T10:00:00.000Z' });
+    let serverKeeps = [keep1, keep2, keep3];
+    const putMessageKeep = vi.fn(async (_s, mid: string, body: { kept: boolean; at?: string }) => {
+      if (body.kept) {
+        const target = [keep1, keep2, keep3].find((k) => k.message_id === mid)!;
+        const restored = { ...target, at: body.at ?? '2026-12-28T13:00:00.000Z' };
+        serverKeeps = [...serverKeeps.filter((k) => k.message_id !== mid), restored].sort((a, b) => (a.at < b.at ? 1 : -1));
+      } else {
+        serverKeeps = serverKeeps.filter((k) => k.message_id !== mid);
+      }
+      return { kept: body.kept };
+    });
     const mockApi = {
       getTodos: vi.fn(async () => ({ todos: [], struck_today: [], server_time: '2026-12-28T12:00:00.000Z' })),
       putMessageTodo: vi.fn(async () => ({ todo: null, changed: true })),
-      getKeeps: vi.fn(async () => ({ keeps: [keepItem] })),
+      getKeeps: vi.fn(async () => ({ keeps: serverKeeps })),
       putMessageKeep,
       connectWorkbenchEvents: vi.fn(() => () => {}),
     } as unknown as ApiContextType;
@@ -933,15 +946,51 @@ describe('TodosProvider live SSE and Undo toast', () => {
       </I18nextProvider>,
     );
 
-    await screen.findByText('Keep me');
-    fireEvent.click(document.querySelector('[data-kept-unkeep]')!);
+    await screen.findByText('Middle keep');
+    const rowIds = () => Array.from(document.querySelectorAll<HTMLElement>('[data-kept]')).map((el) => el.dataset.kept);
+    expect(rowIds()).toEqual(['m_k1', 'm_k2', 'm_k3']);
 
+    // Unsave middle row -> Removed from Saved toast appears.
+    fireEvent.click(document.querySelector('[data-kept="m_k2"] [data-kept-unkeep]')!);
     await screen.findByText('Removed from Saved');
-    expect(screen.queryByText('Keep me')).toBeNull();
+    expect(rowIds()).toEqual(['m_k1', 'm_k3']);
 
+    // Undo restores m_k2 in the middle at once and sends its original `at` to PUT .../keep.
     fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
-    await waitFor(() => expect(screen.getByText('Keep me')).toBeTruthy());
-    await waitFor(() => expect(putMessageKeep).toHaveBeenCalledWith('ses_ord', 'm_k1', { kept: true }));
+    expect(rowIds()).toEqual(['m_k1', 'm_k2', 'm_k3']);
+    await waitFor(() =>
+      expect(putMessageKeep).toHaveBeenCalledWith('ses_ord', 'm_k2', { kept: true, at: '2026-12-28T11:00:00.000Z' }),
+    );
+    await waitFor(() => expect(rowIds()).toEqual(['m_k1', 'm_k2', 'm_k3']));
+
+    // sessionsApi.putMessageKeep forwards `at` only on kept:true with at, and omits `at` on plain keep & unkeep.
+    const requestJson = vi.fn(async () => ({
+      res: { ok: true, status: 200 } as Response,
+      payloadJson: { kept: true },
+    }));
+    const sessionsApi = createSessionsApi({
+      transport: {
+        requestJson,
+        getJson: vi.fn(),
+        getCachedJson: vi.fn(),
+        postJson: vi.fn(),
+        patchJson: vi.fn(),
+        putJson: vi.fn(),
+        deleteJson: vi.fn(),
+        apiFetch: vi.fn(),
+        clearReadCacheMatching: vi.fn(),
+      },
+      drafts: { persistence: { peek: vi.fn() } },
+    } as never);
+    await sessionsApi.api.putMessageKeep('ses_ord', 'm_k2', { kept: true });
+    await sessionsApi.api.putMessageKeep('ses_ord', 'm_k2', { kept: true, at: '2026-12-28T11:00:00.000Z' });
+    await sessionsApi.api.putMessageKeep('ses_ord', 'm_k2', { kept: false, at: '2026-12-28T11:00:00.000Z' });
+    const sentBodies = requestJson.mock.calls.map((call) => JSON.parse((call[1] as { body: string }).body));
+    expect(sentBodies).toEqual([
+      { kept: true },
+      { kept: true, at: '2026-12-28T11:00:00.000Z' },
+      { kept: false },
+    ]);
   });
 
   it('survives React StrictMode effect remount and still loads GET /api/todos', async () => {

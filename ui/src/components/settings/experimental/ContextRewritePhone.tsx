@@ -97,7 +97,7 @@ export const PhoneContextHead: React.FC<PhoneContextHeadProps> = ({
 }) => {
   const { t } = useTranslation();
   return (
-    <header className="sticky top-0 z-20 flex shrink-0 flex-col gap-2 border-b border-border bg-surface/90 px-2 pb-2.5 pt-[calc(0.5rem+env(safe-area-inset-top))] backdrop-blur-xl">
+    <header className="sticky top-0 z-20 flex shrink-0 flex-col gap-2 border-b border-border bg-chrome/90 px-2 pb-2.5 pt-[calc(0.5rem+env(safe-area-inset-top))] backdrop-blur-xl">
       <div className="flex items-center gap-1">
         <Link
           to="/settings/experimental/source-filter/context"
@@ -396,7 +396,7 @@ export const PhoneSaveBar: React.FC<PhoneSaveBarProps> = ({
   return (
     <div
       data-context-phone-save-bar=""
-      className="shrink-0 border-t border-border bg-surface/90 px-4 pb-[calc(0.75rem+env(safe-area-inset-bottom))] pt-3 backdrop-blur-xl"
+      className="shrink-0 border-t border-border bg-chrome/90 px-4 pb-[calc(0.75rem+env(safe-area-inset-bottom))] pt-3 backdrop-blur-xl"
     >
       {stale && (
         <div
