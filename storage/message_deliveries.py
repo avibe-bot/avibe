@@ -2913,7 +2913,7 @@ def terminalize_turn(
         if outcome == "completed" and evidence.get(closing_slip.LAST_WORDS):
             try:
                 with optional_step(conn):
-                    closing_slip.ask_again(conn, settled)
+                    closing_slip.ask_again(conn, settled, evidence[closing_slip.LAST_WORDS])
             except StepFailed:
                 logging.getLogger(__name__).warning("Could not bring back the last words of Turn=%s", turn_id, exc_info=True)
     return {"changed": settled is not None, "turn": settled or turn, "browser_parked": browser_parked, **carried}

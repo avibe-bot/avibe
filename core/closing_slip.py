@@ -236,6 +236,10 @@ def bring_back(conn: Connection, session_id: str, turn_id: str) -> tuple[str, st
 
 #: In the evidence of an end: another program than Vibey has left words in its final message.
 LAST_WORDS = "last_words"
+#: A last message of so many characters says no more than the emoji the Session has put on his. Tried on 2026-12-28 with Claude Code
+#: (Opus 5.6, Sonnet 5.5) and Codex (GPT-6.3), 475 Turns: behind an emoji it had 71 at most, and the line, 27 times, brought no
+#: word; the long answers that were lost had 350 and more.
+EMOJI_SAYS_IT = 200
 
 
 def said_at_last(text: str | None, activities: Iterable[Any]) -> dict[str, Any]:
@@ -273,14 +277,33 @@ def _asked(conn: Connection, turn: Mapping[str, Any]) -> tuple[Mapping[str, Any]
     return None, None
 
 
-def ask_again(conn: Connection, turn: Mapping[str, Any]) -> None:
+def _an_emoji_says_it(conn: Connection, turn_id: str, message_id: str, length: int | bool) -> bool:
+    """Whether the emoji of the Session on the one thing he said in this Turn is its answer, and nothing is lost.
+
+    Where that is not certain it is asked: once too often costs a silent request, once too little an answer. So not where
+    nobody knows how long the last message was, where more came in than this, and where he has asked a question.
+    """
+    from storage import message_reactions
+
+    if type(length) is not int or length > EMOJI_SAYS_IT:
+        return False
+    came_in, words = conn.execute(sql(
+        "SELECT (SELECT count(*) FROM message_deliveries WHERE turn_id = :turn AND state = 'accepted'), content_text FROM messages WHERE id = :id"),
+        {"turn": turn_id, "id": message_id}).one()
+    return came_in == 1 and not {"?", "？"} & set(words or "") and bool(message_reactions.held(conn, message_id, message_reactions.AGENT).get("emoji"))
+
+
+def ask_again(conn: Connection, turn: Mapping[str, Any], length: int | bool) -> None:
     """The same for a program whose Turn ends with its last message: the line is the next input of its Session, read and not
-    shown. Such a program writes no slip, so it always has a last word; it is his where he has asked for it."""
+    shown. Such a program writes no slip, so it always has a last word; it is his where he has asked for it. ``length``: how long
+    that was, True where nobody knows."""
     from storage import message_deliveries as store
 
     session_id = turn["session_id"]
     asked, heard = _asked(conn, turn)
     if asked is None or not reached_nobody(conn, turn["id"], person=True):
+        return
+    if heard and asked["id"] == turn["id"] and _an_emoji_says_it(conn, turn["id"], heard["message_id"], length):
         return
     his = conn.execute(sql(
         "SELECT m.scope_id, m.platform, m.metadata_json FROM message_deliveries d JOIN messages m ON m.id = d.message_id "
