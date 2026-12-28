@@ -378,6 +378,25 @@ async def test_refused_checkpoints_are_silent_and_a_context_that_then_cannot_fit
     assert harness.controller.terminals[-1]["is_error"] is False
 
 
+async def test_reopened_overflow_partials_cannot_authorize_repeated_drops(engine, session, tmp_path):
+    # A provider can attach text with a normal stop to a failed attempt. After reload its content alone
+    # must not count as a successful successor and make another cut possible on the third interruption.
+    partial = assistant("unfinished")
+    overflow = [ProviderError("overflow", "too large", False, partial=partial)]
+    scripts = [[Done(assistant("reply"))]] * 4 + [overflow] * 3
+    harness = _Harness(engine, tmp_path, "avibe", scripts)
+    harness.controller.hub_limits = {"context_window": 1_000_000, "max_output_tokens": 8_000}
+    for _ in range(4):
+        await _turn(harness, tokens(4_000))
+    for _ in range(3):
+        await _turn(harness, "next")
+    rows = await harness.context_rows()
+    assert sum(r.kind == "compaction" for r in rows) == 1
+    assert [r.message.error_kind for r in rows if r.kind == "response" and r.message.content == partial.content] == [
+        "overflow", "overflow", "overflow",
+    ]
+
+
 async def test_a_request_the_provider_keeps_refusing_as_too_long_ends_the_turn_with_the_one_notice(
     engine, session, tmp_path
 ):

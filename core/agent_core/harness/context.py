@@ -1128,19 +1128,24 @@ def normal_cut(
     return cut if _moves(counts, cut, pinned) else None
 
 
-def half_cut(units: Sequence[Unit], *, turn_inputs: Collection[int] = (), pinned: int = 0) -> Optional[int]:
+def half_cut(
+    units: Sequence[Unit], *, turn_inputs: Collection[int] = (), pinned: int = 0, movable: bool = False,
+) -> Optional[int]:
     """The cut nearest to half the tokens, never past the last unit nor inside the ``pinned`` kept inputs; None when
-    nothing but the Turn's kept inputs could move out."""
-    sizes = [unit_tokens(unit) for unit in units]
+    nothing but the Turn's kept inputs could move out. For repeated mechanical relief, a large kept input must not
+    force one upload per tool step: weigh only the other units, and prefer the later cut on a tie.
+    """
     counts, _ = _turn(units, turn_inputs)
+    sizes = [0 if movable and counts[i + 1] > counts[i] else unit_tokens(unit) for i, unit in enumerate(units)]
     half = sum(sizes) / 2
     best: Optional[int] = None
     best_distance = 0.0
     before = 0
     for cut in range(1, len(units)):
         before += sizes[cut - 1]
-        if _moves(counts, cut, pinned) and (best is None or abs(before - half) < best_distance):
-            best, best_distance = cut, abs(before - half)
+        distance = abs(before - half)
+        if _moves(counts, cut, pinned) and (best is None or distance < best_distance or movable and distance == best_distance):
+            best, best_distance = cut, distance
     return best
 
 
