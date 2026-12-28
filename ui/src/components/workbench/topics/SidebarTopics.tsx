@@ -56,6 +56,7 @@ import { TopicRowMenu } from './TopicRowMenu';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
 import { topicsTreeMotion } from './topicsTreeMotion';
+import { useMarkTopic, type TopicMark } from './useMarkTopic';
 import { useTopicPaging } from './useTopicPaging';
 
 
@@ -80,6 +81,7 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
   onNavigate,
   onTopicMenu,
   onTopicLeave,
+  onTopicMark,
   activeMenuSessionId,
   renamingSessionId,
   onRenameDone,
@@ -108,6 +110,7 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
   onNavigate: (path: string) => void;
   onTopicMenu?: TopicMenuHandler;
   onTopicLeave?: (topic: TopicRowData) => void;
+  onTopicMark?: (topic: TopicRowData, mark: TopicMark) => void;
   activeMenuSessionId?: string | null;
   renamingSessionId?: string | null;
   onRenameDone?: () => void;
@@ -362,6 +365,7 @@ const SidebarTopicGroup = memo(function SidebarTopicGroup({
                 onNavigate={onNavigate}
                 onMenu={onTopicMenu}
                 onLeave={onTopicLeave}
+                onMark={onTopicMark}
                 renaming={renamingSessionId === topic.id}
                 onRenameDone={onRenameDone}
               />
@@ -440,6 +444,7 @@ export function SidebarTopics({
 
   const topicList = useTopicList({ active: surfaceActive });
   const unread = useTopicUnread();
+  const markTopic = useMarkTopic();
   const { reorderProjects, isReorderingProjects } = useWorkbenchProjectsActions();
   const [menuState, setMenuState] = useState<{
     topic: TopicRowData;
@@ -668,11 +673,12 @@ export function SidebarTopics({
                       inGroup={false}
                       active={activeSessionId === topic.id}
                       unread={unread.of(topic.id)}
-                      canManageMetadata={canManageProjects || topic.capabilities.can_edit || topic.capabilities.can_move}
+                      canManageMetadata={canManageProjects || topic.capabilities.can_edit || topic.capabilities.can_move || topic.capabilities.can_chat}
                       menuOpen={effectiveActiveMenuSessionId === topic.id}
                       onNavigate={stableNavigate}
                       onMenu={effectiveOnTopicMenu}
                       onLeave={handleLeaveTopic}
+                      onMark={markTopic}
                       renaming={effectiveRenamingId === topic.id}
                       onRenameDone={effectiveOnRenameDone}
                     />
@@ -717,6 +723,7 @@ export function SidebarTopics({
                         onNavigate={stableNavigate}
                         onTopicMenu={effectiveOnTopicMenu}
                         onTopicLeave={handleLeaveTopic}
+                        onTopicMark={markTopic}
                         activeMenuSessionId={effectiveActiveMenuSessionId}
                         renamingSessionId={effectiveRenamingId}
                         onRenameDone={effectiveOnRenameDone}

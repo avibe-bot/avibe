@@ -48,6 +48,7 @@ import { TopicRowMenu } from './TopicRowMenu';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
 import { topicsTreeMotion } from './topicsTreeMotion';
+import { useMarkTopic } from './useMarkTopic';
 import { useTopicPaging } from './useTopicPaging';
 
 export interface TopicsHomeProps {
@@ -82,6 +83,7 @@ export function TopicsHome({
   const { capabilities } = useInstanceAuthorization();
   const topicList = useTopicList();
   const unread = useTopicUnread();
+  const markTopic = useMarkTopic();
   const { reorderProjects, isReorderingProjects } = useWorkbenchProjectsActions();
   const [menuState, setMenuState] = useState<{
     topic: TopicRowData;
@@ -337,6 +339,7 @@ export function TopicsHome({
                       unread={unread.of(topic.id)}
                       onMenu={effectiveOnTopicMenu}
                       onLeave={handleLeaveTopic}
+                      onMark={markTopic}
                       onOpen={captureListForReturn}
                       renaming={effectiveRenamingId === topic.id}
                       onRenameDone={effectiveOnRenameDone}
@@ -377,6 +380,7 @@ export function TopicsHome({
                       onLoadMore={loadMore}
                       onTopicMenu={effectiveOnTopicMenu}
                       onTopicLeave={handleLeaveTopic}
+                      onTopicMark={markTopic}
                       renamingSessionId={effectiveRenamingId}
                       onRenameDone={effectiveOnRenameDone}
                       onNewTopicInProject={effectiveOnNewTopicInProject}
