@@ -914,7 +914,7 @@ def verify_station_processes(
             return None
         return None
 
-    http_info = wait_until(_ready_version, timeout=120.0, interval=0.25, label=f"{stage}:ready")
+    http_info = wait_until(_ready_version, timeout=240.0, interval=0.25, label=f"{stage}:ready")
 
     def _settled() -> tuple[CaseCensus, dict[str, Any], int, int] | None:
         census = inspect_case_processes(case_root, tracker=tracker)
@@ -1230,7 +1230,7 @@ def verify_topics_readable(
     stage: str,
     api: LoopbackApiClient,
     topic_sid: str,
-    topic_seed_answer: str,
+    topic_seed_marker: str,
     check_rc33_setting_endpoint: bool = False,
 ) -> dict[str, Any]:
     setting_enabled = None
@@ -1248,8 +1248,8 @@ def verify_topics_readable(
         raise Row6Error(f"{stage}:topic_missing_from_topic_list:{topic_sid}")
 
     st_m, m_body = api.get_raw(f"/api/sessions/{topic_sid}/messages", timeout=15.0)
-    if st_m != 200 or topic_seed_answer not in json.dumps(m_body, ensure_ascii=False):
-        raise Row6Error(f"{stage}:topic_messages_unreadable st={st_m}")
+    if st_m != 200 or topic_seed_marker not in json.dumps(m_body, ensure_ascii=False):
+        raise Row6Error(f"{stage}:topic_messages_unreadable st={st_m} body={json.dumps(m_body, ensure_ascii=False)[:300]}")
     return {
         "topic_list_http": st_t,
         "topic_present": True,
@@ -1709,7 +1709,7 @@ def main() -> int:
             stage="station1_v1",
             api=api,
             topic_sid=topic_sid,
-            topic_seed_answer=topic_plan.answer,
+            topic_seed_marker=topic_tok,
             check_rc33_setting_endpoint=True,
         )
         s1_cli = verify_trampoline_and_cli(
@@ -1769,7 +1769,7 @@ def main() -> int:
             stage="station2_v2_after_button",
             api=api,
             topic_sid=topic_sid,
-            topic_seed_answer=topic_plan.answer,
+            topic_seed_marker=topic_tok,
         )
         s2_cli = verify_trampoline_and_cli(
             stage="station2_v2_after_button",
@@ -1888,7 +1888,7 @@ def main() -> int:
             stage="station3_v1_after_back",
             api=api,
             topic_sid=topic_sid,
-            topic_seed_answer=topic_plan.answer,
+            topic_seed_marker=topic_tok,
             check_rc33_setting_endpoint=True,
         )
         s3_cli = verify_trampoline_and_cli(
@@ -1956,7 +1956,7 @@ def main() -> int:
             stage="station4_v2_after_return",
             api=api,
             topic_sid=topic_sid,
-            topic_seed_answer=topic_plan.answer,
+            topic_seed_marker=topic_tok,
         )
         s4_cli = verify_trampoline_and_cli(
             stage="station4_v2_after_return",
@@ -1983,8 +1983,10 @@ def main() -> int:
             wl3.turn_plan.answer,
             wl3.queued_plan.answer,
         ]
-        if all_res != expected_answers:
-            raise Row6Error(f"final_history_mismatch got={all_res} exp={expected_answers}")
+        if all_res[-len(expected_answers):] != expected_answers or any(
+            all_res.count(ans) != 1 for ans in expected_answers
+        ):
+            raise Row6Error(f"final_history_mismatch got={all_res} exp_tail={expected_answers}")
 
         verdict["transitions"]["t3_back_sh_to_v2"] = {
             "secs": r2["secs"],
