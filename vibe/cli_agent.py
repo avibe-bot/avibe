@@ -951,10 +951,24 @@ def old_note(args, caller_env) -> str | None:
     from core.send_address import OLD_SEND_GONE_FROM
 
     if old_address(args, caller_env):
-        return f"Old command, gone from {OLD_SEND_GONE_FROM}. This is now {_send_now(args, caller_env)}."
+        return f"Old command, gone from {OLD_SEND_GONE_FROM}. {_this_is_now(args, caller_env)}"
     if idle := _given(args, _IDLE):
         return f"{' and '.join(idle)} {'does' if len(idle) == 1 else 'do'} nothing any more: whoever you bring in answers with a letter."
     return None
+
+
+def _this_is_now(args, caller_env) -> str:
+    """The command to use from now on, as a sentence. An ordinary Session that wrote to itself did so to wake itself: its own id
+    is the address of its chat with the user. The command of a Watch or a Task wakes it there as before."""
+    from core.caller_context import caller_context_from_env
+    from storage.agent_session_rows import is_bot_session_id
+
+    caller = caller_context_from_env(caller_env)
+    itself = caller and old_address(args, caller_env).partition("/")[0] == caller.session_id
+    if itself and not (caller.is_a_definitions_command or is_bot_session_id(caller.session_id)):
+        return ("To wake yourself, use `vibe task add --name again --at TIME --message '...'`: "
+                "`vibe send` to your own id is for your user.")
+    return f"This is now {_send_now(args, caller_env)}."
 
 
 def _send_now(args, caller_env) -> str:
@@ -982,7 +996,8 @@ def old_form(args, caller_env) -> str | None:
     if not gone:
         return None
     if old_address(args, caller_env):
-        return f"Not sent: this is now {_send_now(args, caller_env)}."
+        now = _this_is_now(args, caller_env)
+        return f"Not sent: {now[0].lower()}{now[1:]}"
     words = ["vibe", "agent", "run"]
     for key, flag in _RUN_OPTIONS:
         if value := given(key):

@@ -21,7 +21,7 @@ from sqlalchemy.engine import Engine
 from config.paths import get_state_dir
 from config.v2_config import V2Config
 from vibe.system_secrets import RemoteCredentialUnavailable, remote_config_lock as config_file_lock, resolve_remote_access
-from core import mail, mail_files, mail_key_notices, mail_notice, mail_own, mail_pins
+from core import mail, mail_files, mail_handover, mail_key_notices, mail_notice, mail_own, mail_pins
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
 from core.mail_friend_exchange import FriendExchange
@@ -377,8 +377,14 @@ class _Round:
             self.check()
             return identity.retire_foreign_slot(config=self.config)
 
-    def register(self) -> None:
-        """GET is the recovery path for every uncertain PUT, even with a saved candidate."""
+    def _refusal(self, record, slot) -> str:
+        """Of this very pair, at this state on both sides."""
+        return hashlib.sha256((self.snapshot.revision + record.state + slot.key_id).encode()).hexdigest()
+
+    def register(self, *, refused=False) -> None:
+        """GET is the recovery path for every uncertain PUT, even with a saved candidate.
+
+        ``refused``: the second and last pass, after avibe.bot has refused the current pair for good, whatever state it names now."""
         service = self.exchange
         if service.active == self.snapshot.revision and self.marker.withdraw and not self.marker.deleting:
             return
@@ -389,13 +395,27 @@ class _Round:
         current, candidate = self.snapshot.current, self.snapshot.candidate
         # A registration refused as retired must not be tried again until
         # either side changes, including across a service update.
-        fingerprint = hashlib.sha256((self.snapshot.revision + record.state).encode()).hexdigest()
-        if self.marker.rejected == fingerprint:
+        if candidate and self._refusal(record, candidate) == self.marker.rejected:
             raise _Pause(State.OWNER)
-        if self.marker.rejected:
-            self.marker.rejected = ""
-            self.commit(self.marker.save, self.engine)
-        if current and record.key_id in (None, current.key_id):
+        refused = refused or current is not None and self._refusal(record, current) == self.marker.rejected
+        # Beside a current pair a candidate stands only where a handover made it, and that is written down with it.
+        ours, now = mail_handover.under_way(self, current) if current and candidate else (False, False)
+        if ours and record.key_id == candidate.key_id:
+            target, slot = "candidate", candidate  # avibe.bot has it. The answer was lost.
+        elif now and record.key_id is None:
+            if self.commit(self.store.has_held, current.key_id):
+                raise _Pause(State.OWNER)
+            target, slot = "candidate", candidate  # We stopped before it went out.
+        elif refused:
+            if record.key_id or candidate and not ours or not mail_handover.owed(self, current):
+                raise _Pause(State.OWNER)
+            self.commit(mail_handover.begin, self, current)
+            if not candidate:
+                self.check()
+                self.snapshot = identity.create_candidate(config=self.config)
+                candidate = self.snapshot.candidate
+            target, slot = "candidate", candidate
+        elif current and record.key_id in (None, current.key_id):
             target, slot = "current", current
         elif record.key_id is None:
             if candidate is None:
@@ -407,6 +427,9 @@ class _Round:
             target, slot = "candidate", candidate
         else:
             raise _Pause(State.OWNER)
+        if self.marker.rejected and not refused:
+            self.marker.rejected = ""
+            self.commit(self.marker.save, self.engine)
         self.check()
         proof = identity.attest_snapshot(self.snapshot, target=target, config=self.config)
         self._remember(withdraw=True)  # A crash after dispatch still owes withdrawal on Off.
@@ -414,12 +437,16 @@ class _Round:
             self.relay.put(record.state, slot, proof)
         except RelayError as exc:
             if exc.code == Failure.REPLACE:
-                self.marker.rejected = hashlib.sha256((self.snapshot.revision + record.state).encode()).hexdigest()
+                self.marker.rejected = self._refusal(record, slot)
                 self.marker.withdraw = record.on
                 self.commit(self.marker.save, self.engine)
+                if target == "current" and record.key_id is None and mail_handover.owed(self, current):
+                    return self.register(refused=True)
             raise
         self.check()
         if target == "candidate":
+            if current:
+                mail_handover.taken(self, current, candidate)
             self.snapshot = identity.install_candidate(self.snapshot, config=self.config)
             self.check()
         service.active = self.snapshot.revision
@@ -484,7 +511,7 @@ class _Round:
             self.exchange.in_hand = None
 
     def _receive(self, row: Row):
-        if wait := self.commit(self.store.reserve_open, row.id):
+        if wait := self.commit(self.store.reserve_open, row.id, row.sender and row.sender.instance_id, row.letter and row.letter["letter_id"]):
             return wait
         self.check()
         opened = identity.open_letter(self.snapshot, addressed_key_id=row.key_id, letter=row.letter, config=self.config)
@@ -864,6 +891,7 @@ class _Round:
         self.verify_address()
         if submit:
             return self.queue(*submit)
+        self.work("pair", mail_handover.remember, self)
         self.work("in hand", self.decide)
         self.work("holds", self.release_holds)
         if service.submitting.is_set():
@@ -919,7 +947,7 @@ class MailExchange:
         self.limits: dict[str, float] = {}
         self.misses: dict[str, list[float]] = {}
         self.own_rests: dict[str, tuple[float, str]] = {}
-        self.cleanup_at = self.quiet_until = self.strangers_at = self.outside_at = self.own_at = 0.0
+        self.cleanup_at = self.quiet_until = self.strangers_at = self.outside_at = self.own_at = self.owner_at = 0.0
         self.strangers: Hand | None = None
         self.polled_at: float | None = None
         self.lane_busy = False
@@ -963,7 +991,7 @@ class MailExchange:
             self._scope = scope
             self.active = self.label = None
             self.polled_at = None
-            self.next_pull = self.retry_at = self.address_until = self.cleanup_at = self.strangers_at = self.own_at = 0
+            self.next_pull = self.retry_at = self.address_until = self.cleanup_at = self.strangers_at = self.own_at = self.owner_at = 0
             self.strangers = None
             self.failures = 0
             self.delays.clear()

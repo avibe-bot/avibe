@@ -38,7 +38,7 @@ def test_the_debt_is_written_with_the_stop_and_goes_with_its_reason(client):
     assert mail_key_notices.owed(engine, client.binding) is None
     _stop(client)
     owed = mail_key_notices.owed(engine, client.binding)
-    assert BOB.label in owed.payload_json
+    assert BOB.label in owed.said["address"]
     with pytest.raises(MailError):  # Stopped already: nothing new to tell.
         client.queue("ses_alice", ROTATED, "bob", "", "another")
     assert mail_key_notices.owed(engine, client.binding) == owed

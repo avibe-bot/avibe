@@ -1,4 +1,5 @@
 """「邮件」: one list over everything the owner may open, and nothing else."""
+import json
 import random
 from datetime import timedelta
 
@@ -72,7 +73,7 @@ def _check(homes):
     """Every row opens, by what stands in it. Whatever can be opened has its row."""
     shown = {row["id"]: row for box in ("all", "junk") for row in _all(homes, box=box)}
     for row in shown.values():
-        letter = _opened(homes, row["id"], row["box"], row["who"]["id"], row["partner"]["bot"])
+        letter = _opened(homes, row["id"], row["box"], row["who"]["id"] or row["id"], row["partner"]["bot"])
         assert letter and letter["id"] == row["id"] and letter["at"] == row["at"] and letter["subject"] == row["title"], row
         if row["box"] == "letters":
             assert all(letter[key] == row[key] for key in ("mine", "state")) and letter["friend"]["address"] == row["who"]["address"]
@@ -85,7 +86,7 @@ def _check(homes):
     for row in letters:
         bot = row.to_bot if row.route == "incoming" else row.from_bot
         opens = any(_opened(homes, row.id, box, None, None) for box in ("strangers", "junk")) or bot and any(
-            _opened(homes, row.id, "letters", card, bot) for card in cards if card)
+            _opened(homes, row.id, "letters", card, bot) for card in (*cards, row.id) if card)
         assert bool(opens) == (row.id in shown), row
     return shown
 
@@ -109,6 +110,60 @@ def test_every_row_opens_and_whatever_opens_has_a_row(homes, post):  # noqa: F81
                 created_at="2026-12-26T00:00:00+00:00")],
         ]))
         _check(homes)
+
+
+def test_what_a_partner_writes_with_an_avibe_that_is_no_friend_stands_in_the_list_and_opens(homes):  # noqa: F811
+    """What it told an outsider, and the answer that then woke it."""
+    _open(homes)
+    for body in ("a question", "and another one"):
+        assert _send(homes, body, "Two", to="alice").outcome == "accepted"
+    _pull(homes, "One")
+    for n, body in enumerate(("the answer", "to another partner")):
+        _send(homes, body, "One", to=("bob", "carol")[n])
+    _pull(homes, "Two")
+    rows = _all(homes)
+    assert {(row["first"], row["mine"], row["box"], row["state"], row["reason"]) for row in rows} == {
+        ("a question", True, "letters", "left", None), ("and another one", True, "letters", "left", None),
+        ("the answer", False, "letters", None, None), ("to another partner", False, "strangers", None, "avibe")}
+    assert all(row["who"]["address"] == "alice@one" and row["who"]["name"] is None and row["who"]["id"] is None and row["who"]["kind"] == "stranger" for row in rows)
+    assert len(_all(homes, bot="bob")) == 3 and [row["first"] for row in _all(homes, bot="carol")] == ["to another partner"]
+    answer = next(row for row in rows if row["first"] == "the answer")
+    opened = _opened(homes, answer["id"], "letters", answer["id"], "bob")
+    assert opened["stranger"] and opened["friend"] == dict(address="alice@one", name=None) and opened["more"] == 2
+    older = _opened(homes, opened["older"], "letters", opened["older"], "bob")
+    assert older["mine"] and older["state"] == "left" and older["stranger"]
+    assert _opened(homes, answer["id"], "letters", answer["id"], "carol") is None  # Not this partner's.
+    # Blocked, it goes from here as a friend's letters do, both ways. After that it stands there again.
+    _api(homes, "Two", "block", id=next(row["id"] for row in rows if row["box"] == "strangers"))
+    assert _all(homes) == [] and _opened(homes, answer["id"], "letters", answer["id"], "bob") is None and _check(homes)
+    _api(homes, "Two", "unblock", id=_api(homes, "Two")["blocked"][0]["id"])
+    assert {row["first"] for row in _all(homes)} >= {"a question", "and another one", "the answer"} and _check(homes)
+    homes.relay.advance(40 * 86400)
+    assert next(row for row in _all(homes) if row["mine"])["state"] == "left"  # Nothing ever comes back, so no day makes it a failure.
+    _check(homes)
+    # Without our switch for strangers there is no trace of it.
+    _write(homes, models.state_meta.delete().filter_by(key="letters.strangers"))
+    assert _all(homes) == [] and _opened(homes, answer["id"], "letters", answer["id"], "bob") is None
+
+
+def test_one_that_he_let_through_stands_there_too_and_a_later_friend_keeps_his_own_card(homes):  # noqa: F811
+    _open(homes)
+    _send(homes, "let me in")
+    _pull(homes)
+    row, = _all(homes)
+    assert row["box"] == "strangers"
+    _write(homes, models.mail_letters.update().values(stranger=None), work.delete().where(work.c.kind == "quiet"))  # As a yes to this one letter leaves it.
+    row, = _all(homes)
+    assert (row["box"], row["who"]["kind"]) == ("letters", "stranger") and _check(homes)
+    assert _send(homes, "an answer", "Two", to="alice").outcome == "accepted"
+    with homes.use("Two").engine.begin() as conn:
+        from tests.test_mail_exchange import _friend
+        from core.mail_pins import Binding
+        _friend(conn, homes.relay.keys["One"], Binding("https://backend.test", "Two"))
+        conn.execute(models.mail_friends.update().values(entry_id="entry", nickname="Desk"))
+    # Made a friend by hand here, so that the letters of before stay what they were: under its address, not under his name for it.
+    assert all(row["who"]["name"] is None and row["who"]["id"] is None for row in _all(homes)) and _all(homes, card="entry") == []
+    _check(homes)
 
 
 def test_a_row_says_who_which_way_and_the_first_words(homes, post):  # noqa: F811
@@ -227,6 +282,103 @@ def test_pages_meet_without_a_gap_also_when_the_last_letter_shown_is_gone(homes,
     assert _api(homes, "Two", "letters")["next"] is None
 
 
+def test_every_word_is_looked_for_where_the_row_and_the_letter_say_it(homes, post):  # noqa: F811
+    _mixed(homes, post)
+    whole = {row["id"]: row for row in _all(homes)}
+
+    def found(q, **narrowed):
+        rows = _all(homes, q=q, **narrowed)
+        assert box_free or all(row["id"] in whole for row in rows)
+        return {(row["who"]["address"], row["mine"]) for row in rows}
+
+    box_free = False
+    alice, li, someone = "alice@one", "li@acme.example", "someone@else.example"
+    assert found("desk") == {(alice, False), (alice, True)}  # What he calls a friend, in either case.
+    assert found("ALICE@one") == found("Desk") and found("carol") == {(alice, False)}
+    assert found("second line") == {(alice, True)} and found("line nothere") == set()
+    assert found("Lee") == {(li, False)} and found("Claimed") == {(someone, False)} and found("claimed someone") == {(someone, False)}
+    assert found("%") == found("_") == set() and found("  ") == found("e")
+    assert found("desk", card="entry", bot="bob") == {(alice, False), (alice, True)} and found("else", box="strangers") == {(someone, False)}
+    box_free = True
+    assert found("junk", box="junk") == {("junk@else.example", False)} and found("desk", box="junk") == set()
+
+
+def _found_by_eye(row, letter, words):
+    """What somebody finds who reads every row and every letter."""
+    said = [row["title"], letter["text"], row["who"]["address"], row["who"]["name"] or "", row["partner"]["name"] or "", *(file["name"] for file in letter.get("files") or ())]
+    return all(any(word.lower() in text.lower() for text in said) for word in words)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_a_search_finds_what_the_rows_say_and_nothing_else(homes, post, seed):  # noqa: F811
+    """A name that a row does not show finds nothing: not one behind his own name for somebody, nor of a writer who only uses an address."""
+    draw = random.Random(seed)
+    _mixed(homes, post)
+    _contact(homes, "nameless@else.example")
+    for address, name, proof in (("li@acme.example", "Lee", "failed"), ("li@acme.example", "Lee", "no_rule"), ("nameless@else.example", "\u00c9lodie", "domain"),
+                                 ("nameless@else.example", "\u00c9lodie", "failed"), ("else@third.example", "Desk", "domain")):
+        post(**{"from": address, "from_name": name, "proof": proof})
+        homes.relay.advance(1)
+    with homes.use("Two").engine.begin() as conn:
+        people = conn.execute(select(work).filter_by(kind=mail_people.KIND)).all()
+        assert len(people) == 2
+        for row in people:
+            data = json.loads(row.payload_json)
+            data.update(nickname=draw.choice([None, "Bob from Acme", "\u041e\u0442\u0447\u0451\u0442"]), name=draw.choice([None, data.get("name")]))
+            conn.execute(work.update().filter_by(id=row.id).values(payload_json=json.dumps(data)))
+        conn.execute(models.mail_friends.update().values(nickname=draw.choice(["Desk", None]), display_name=draw.choice(["Alice", "\u00dcber uns", None])))
+        for uid in conn.scalars(select(c.id)).all():
+            values = dict(subject=draw.choice(["subject", "\u00c9t\u00e9 50%", "avibe_mail"]))
+            if draw.random() < 0.2:
+                values["stranger"] = draw.choice([None, "new_key"])
+            conn.execute(models.mail_letters.update().where(c.id == uid).values(**values))
+            if draw.random() < 0.5:  # To a name nobody has here, and to a partner that is gone.
+                conn.execute(models.mail_letters.update().where(c.id == uid, c.route == "incoming", c.quiet.is_not(None)).values(to_bot="", quiet="no_name", to_addr="nobody@two.avibe.email"))
+                conn.execute(models.mail_letters.update().where(c.id == uid, c.to_bot == "carol").values(to_bot="former"))
+            if draw.random() < 0.3:  # Written with that Avibe when it was no friend. An ordinary mail has neither.
+                conn.execute(refs.update().where(refs.c.row_id == uid, refs.c.peer_instance_id == "One").values(peer_instance_id="One#k"))
+                conn.execute(models.mail_outbox.update().where(models.mail_outbox.c.row_id == uid).values(stranger=True))
+    rows = [row for box in ("all", "junk") for row in _all(homes, box=box)]
+    letters = {row["id"]: _opened(homes, row["id"], row["box"], row["who"]["id"] or row["id"], row["partner"]["bot"]) for row in rows}
+    assert all(letters.values()) and len(rows) > 8
+    texts = " ".join(" ".join((row["title"], letters[row["id"]]["text"][:60], row["who"]["address"], row["who"]["name"] or "", row["partner"]["name"] or "")) for row in rows).split()
+    words = {*texts, *(word.upper() for word in texts), *(word.lower() for word in texts), "email", "avibe", "Alice", "Desk", "Lee", "Claimed", "\u00fcber", "\u00c9LODIE",
+             "acme", "bob", "two", "nobody", "former", "Bob from", "\u043e\u0442\u0447\u0451\u0442", "\u041e\u0422\u0427\u0401\u0422", "%", "_", "'", '"', "\\", "e", "x" * 200}
+    queries = [[word] for word in sorted(words)] + [draw.sample(sorted(words), 2) for _ in range(20)]
+    for asked in queries:
+        for box in ("all", "junk"):
+            got = {row["id"] for row in _all(homes, box=box, q=" ".join(asked))}
+            assert got == {row["id"] for row in _all(homes, box=box) if _found_by_eye(row, letters[row["id"]], " ".join(asked).split())}, (box, asked)
+
+
+def test_a_row_that_holds_no_facts_breaks_no_search(homes, post):  # noqa: F811
+    _mixed(homes, post)
+    for broken in ('{"files": "none", "proof": "domain"}', '{"files": ["text", 1, null, {"name": 5}], "later": [], "proof": "domain"}'):
+        with homes.use("Two").engine.begin() as conn:
+            conn.execute(models.mail_letters.update().where(c.from_addr == "li@acme.example").values(outside=broken))
+        from core.mail_list import _found, _names_shown, _saying, _sources
+        with homes.use("Two").engine.connect() as conn:
+            shown = _names_shown(conn, SCOPE, {})
+            assert _found(conn, SCOPE, list(_sources(SCOPE, "all", None, None, True)), None, None, None, lambda at: [_saying(at, "nothere", shown)]) == []
+
+
+def test_a_letter_is_found_by_the_name_of_a_file(homes, post):  # noqa: F811
+    _mixed(homes, post)
+    with homes.use("Two").engine.begin() as conn:
+        for address, facts in (("li@acme.example", '$.files'), ("someone@else.example", '$.later')):
+            uid = conn.scalar(select(c.id).where(c.from_addr == address))
+            held = json.loads(conn.scalar(select(c.outside).where(c.id == uid)))
+            files = [dict(name="\u5408\u540c 2027.pdf", type="application/pdf", size=9)]
+            held.update(files=files if facts == "$.files" else [], **({} if facts == "$.files" else dict(later=dict(files=[dict(files[0], n=0)], until="2099", place="x", letter="y"))))
+            conn.execute(models.mail_letters.update().where(c.id == uid).values(outside=json.dumps(held)))
+
+    def found(q):
+        return {row["who"]["address"] for row in _all(homes, q=q)}
+
+    assert found("\u5408\u540c") == found("2027.PDF") == {"li@acme.example", "someone@else.example"} and found("Lee 2027") == {"li@acme.example"}
+    assert found("application/pdf") == found("size") == set()  # Only what he sees of it.
+
+
 def test_a_letter_that_has_left_avibe_bot_is_not_waiting_there(homes):  # noqa: F811
     _start(homes)
     _answer(homes, "hello")
@@ -325,7 +477,7 @@ def test_only_the_direct_owner_in_his_own_browser(management_http, monkeypatch):
     for wrong in ("?id=entry", "?box=all&box=junk", "?session=ses_main", "?bot=main&session_id=x"):
         assert client.get(path + wrong).status_code == 403
     assert client.request("GET", path, headers={"X-Avibe-Session-Id": "ses_main"}).status_code == 403
-    for wrong in ("?card=" + "x" * 257, "?before=2026|" + "x" * 256, "?box=other", "?box=", "?card=", "?before=2026", "?before=|x", "?bot=%00"):
+    for wrong in ("?card=" + "x" * 257, "?q=" + "x" * 257, "?before=2026|" + "x" * 256, "?box=other", "?box=", "?card=", "?before=2026", "?before=|x", "?bot=%00"):
         assert client.get(path + wrong).status_code == 422, wrong
     response = client.get(path)
     assert response.get_json() == dict(letters=[], next=None) and response.headers["Cache-Control"] == "private, no-store"

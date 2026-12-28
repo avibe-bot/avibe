@@ -7,6 +7,7 @@ capability:
     - tests/test_model_hub_balance.py
     - tests/test_model_hub_vibey_consumer.py
     - tests/test_model_hub_needs_person_launch.py
+    - tests/test_model_hub_final_refusal.py
     - tests/test_model_hub_hosted_pinning.py
     - tests/test_model_hub_hosted_tools_resolution.py
     - tests/test_model_hub_hosted_tools_config.py
@@ -123,6 +124,7 @@ capability:
     - tests/e2e/test_model_hub_migration_persisted.py
     - tests/e2e/test_model_hub_mock_upstream.py
     - tests/e2e/test_model_hub_routing.py
+    - tests/e2e/test_model_hub_refused_key.py
     - tests/e2e/test_model_hub_backend_settings.py
     - tests/e2e/test_model_hub_catalog_consumer.py
     - tests/e2e/test_codex_request_metadata.py
@@ -725,6 +727,21 @@ scenarios:
     test: tests/test_model_hub_failure_presentation.py::test_the_name_of_an_account_never_offers_the_sign_in_of_a_program
     related_tests:
       - tests/test_opencode_model_hub_retry.py::test_a_refusal_of_the_gateway_is_its_sentence_alone_with_the_step_to_models
+  - id: MH-REFUSED-KEY-003
+    name: A refusal that leaves only the person to help is answered once and keeps the provider's own words for the Turn
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_model_hub_final_refusal.py::test_the_answer_that_finds_the_refusal_out_is_final_and_keeps_the_providers_words
+    related_tests:
+      - tests/test_model_hub_final_refusal.py::test_a_route_that_may_serve_again_without_the_person_still_asks_to_come_again
+      - tests/test_model_hub_final_refusal.py::test_a_turn_keeps_the_providers_words_for_a_later_request_refused_for_the_same_account
+  - id: MH-REFUSED-KEY-002
+    name: With one Source whose key is refused each real program says it once and soon, and answers once the key is right
+    status: covered
+    kind: recovery
+    layer: e2e
+    test: tests/e2e/test_model_hub_refused_key.py::test_a_refused_key_is_said_once_and_soon_and_the_chat_goes_on
   - id: MH-VIBEY-013
     name: A chat whose only providers need the person hears it once per message and stays free for the next one
     status: covered

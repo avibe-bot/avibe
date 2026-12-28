@@ -300,16 +300,33 @@ def held_in(text: str) -> set[str]:
 
 
 def _unsupported(row: dict, *, files: bool, secrets: bool) -> str | None:
+    """Why it cannot be changed. A card or a request for a secret comes first: beside one, a file cannot be taken back either."""
     content, metadata, held = row['content'], row['metadata'], held_in(row['text'])
-    if files or content.get('attachments') or metadata.get('attachments') or 'attachment' in held:
-        return 'attachment'
-    if content.get('media') or content.get('images') or metadata.get('hosted_media') or 'media' in held:
-        return 'media'
     if any(key in content or key in metadata for key in ('card', 'cards', 'hosted')):
         return 'card'
     if secrets or metadata.get('vault_request_type') or content.get('secret_requests') or 'vault_marker' in held:
         return 'vault_marker'
+    if files or content.get('attachments') or metadata.get('attachments') or 'attachment' in held:
+        return 'attachment'
+    if content.get('media') or content.get('images') or metadata.get('hosted_media') or 'media' in held:
+        return 'media'
     return None
+
+
+def stays(conn: Connection, sid: str, mid: str, target, cut, reason: str) -> str | None:
+    """Why a message that cannot be changed for this reason cannot be taken back either. None: it can.
+
+    A file or a picture alone does not hold it. It never got a version, so what ``_receipt`` would have asked is asked now.
+    """
+    text, content, metadata = conn.exec_driver_sql(
+        'SELECT content_text, content_json, metadata_json FROM messages WHERE id=?', (mid,)).one()
+    row = dict(session_id=sid, text=text or '', content=json.loads(content or '{}'), metadata=json.loads(metadata or '{}'))
+    if {reason, _unsupported(row, files=False, secrets=False)} - {'attachment', 'media', None}:
+        return 'holds_a_card'
+    turn = row['metadata'].get('turn_id')
+    if visible_revision(target, cut, pending=True) is None or not isinstance(turn, str) or not _was_sent(conn, row):
+        return 'superseded'
+    return None if is_partner_topic(sid) or web_only(conn, sid, turn, require_input=True) else 'in_chat_app'
 
 
 def _was_sent(conn: Connection, row: dict) -> bool:
@@ -379,19 +396,33 @@ def _receipt(conn: Connection, row: dict, *, final: bool, committed: bool, files
             or (turn and not is_partner_topic(sid) and (not isinstance(turn, str) or not web_only(conn, sid, turn)))):
         _replace(conn, sid, mid, agent, generation, root, 'unsupported', reason)
         return
-    display = {**row['content'], 'revision': 1, 'revised_at': None, 'withdrawn': False}
+    display = _first_version(conn, sid, mid, agent, row['updated_at'], row['content'])
+    _replace(conn, sid, mid, agent, generation, root, 'live')
+    return display
+
+
+def _first_version(conn: Connection, sid: str, mid: str, agent: str | None, at: str, content: dict) -> dict:
+    display = {**content, 'revision': 1, 'revised_at': None, 'withdrawn': False}
     display.pop('quick_reply_revision', None)  # derived from the labels on each read
     conn.exec_driver_sql('''
         INSERT INTO message_revisions(message_id,revision,author_session_id,author_agent_id,at,display_json)
         VALUES (?,1,?,?,?,?)
-    ''', (mid, sid, agent or sid, row['updated_at'], json.dumps(display)))
+    ''', (mid, sid, agent or sid, at, json.dumps(display)))
     # Tag the stored display without serializing a public projection over the model.
     conn.exec_driver_sql('''
         UPDATE messages SET content_json=json_set(content_json,'$.revision',1,'$.revised_at',NULL,'$.withdrawn',json('false'))
         WHERE id=? AND session_id=?
     ''', (mid, sid))
-    _replace(conn, sid, mid, agent, generation, root, 'live')
     return display
+
+
+def begin_versions(conn: Connection, sid: str, mid: str) -> None:
+    """A message that ``stays`` let go gets its first version, only to lose it."""
+    text, content, agent, at = conn.exec_driver_sql('''SELECT content_text, content_json, json_extract(metadata_json,'$.author_agent_id'),
+        updated_at FROM messages WHERE id=? AND session_id=?''', (mid, sid)).one()
+    _first_version(conn, sid, mid, agent, at, {**json.loads(content or '{}'), 'text': text or ''})
+    conn.exec_driver_sql('''UPDATE message_revision_heads SET state='live',reason=NULL,revision=1
+        WHERE session_id=? AND message_id=?''', (sid, mid))
 
 
 def display_target(conn: Connection, sid: str, mid: str):
@@ -451,13 +482,15 @@ def change_display(conn: Connection, sid: str, mid: str, source: dict, *, freeze
                    base: int | None = None, op_key: str | None = None) -> int | None:
     """One locked display replacement. Only the owning Delivery may restore a frozen row."""
     from core import revision_events
+    from storage import media_service
     from storage.message_deliveries import turn_now_iso
+    from storage.shown_words import shown_files
 
     def checked(result):
         if result.rowcount != 1:
             raise RuntimeError('Lost display change')
 
-    row = conn.exec_driver_sql('''SELECT content_json,json_extract(metadata_json,'$.author_agent_id'),read_at
+    row = conn.exec_driver_sql('''SELECT content_json,json_extract(metadata_json,'$.author_agent_id'),read_at,content_text
         FROM messages WHERE id=? AND session_id=?''', (mid, sid)).first()
     if not row or not source:
         return None
@@ -490,6 +523,8 @@ def change_display(conn: Connection, sid: str, mid: str, source: dict, *, freeze
         checked(conn.exec_driver_sql('''UPDATE message_revision_heads SET revision=?,state=?
             WHERE session_id=? AND message_id=? AND freeze_delivery_id IS ? AND revision=?''',
             (n, 'withdrawn' if withdrawn else 'live', sid, mid, freeze, current)))
+    if withdrawn:
+        media_service.close_links(conn, sid, shown_files(row[3] or ''))
     revision_events.defer(conn, sid, mid, revision=n, consumed_unread=consumed, unread=unread,
                           words=bool(op_key and not withdrawn and row[2] is None))
     return n

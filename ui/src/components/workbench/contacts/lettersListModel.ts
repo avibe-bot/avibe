@@ -5,6 +5,7 @@ import type { ExchangedLetterState } from '@/components/workbench/letters/friend
 import { sanitizeDisplayText } from './friendsModel';
 
 export const EXCHANGED_STATE_KEYS = {
+  left: 'contacts.mailFriends.exchanged.left',
   waiting: 'contacts.mailFriends.exchanged.waiting',
   uncertain: 'contacts.mailFriends.exchanged.uncertain',
   accepted: 'contacts.mailFriends.exchanged.accepted',
