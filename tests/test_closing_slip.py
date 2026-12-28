@@ -243,7 +243,7 @@ def test_nobody_is_shown_a_slip_written_by_habit(engine, session, said, seen):  
     # The words before it point at it, or it stands inside of what is shown.
     EXPLAINED, f'A slip looks like this:\n\n{SLIP}', f'A slip looks like this:\n\n    {SLIP}', f'长这样：\n```json\n{SLIP}\n```', f'One is {SLIP}', f'{SLIP}\nThat is one.', f'It ended so.\n```\nstarted\n{SLIP}\n```', f'See: {SLIP}',
     f'**A slip looks like this:**\n\n```json\n{SLIP}\n```', f'### Example\n```\n{SLIP}\n```', f'A slip looks like this 👇\n{SLIP}', f'One of them (like this:)\n```\n{SLIP}\n```', f'It looks like this… {SLIP}',
-    f'```json\n{SLIP}', f'{SLIP}\n{{"did": "b"}}', '{}', 'It is 42.\n{}', '{"next": {}}', '{"next": {"page": null}}', 'Here is the page.\n{"next": null}', '{"doing": "build", "did": ["a"]}', '{"doing": 3}',
+    f'```json\n{SLIP}', f'{SLIP}\n{{"did": "b"}}', '{}', 'It is 42.\n{}', '{"next": {}}', '{"next": {"page": null}}', 'Here is the page.\n{"next": null}', '{"doing": "build", "did": ["a"]}', '{"doing": "build", "next": []}', '{"doing": "build", "next": false}', '{"doing": 3}',
     f'```\nIt started.\n{SLIP}\n```',
     'The file contains only this:\n{}', 'class Foo\n{\n}', 'An empty one: {}', 'It is 42.', '',
 ])

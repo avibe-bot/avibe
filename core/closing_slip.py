@@ -145,7 +145,7 @@ def _strictly(value: dict) -> bool:
     def words(of: Mapping[str, Any], *keys: str) -> bool:
         return all(isinstance(of.get(key), (str, type(None))) for key in keys)
 
-    plans = value.get("next") or {}
+    plans = {} if value.get("next") is None else value["next"]
     return (set(value) <= set(KEYS) and words(value, "doing", "did") and isinstance(plans, dict)
             and all(plan is None or isinstance(plan, dict) and set(plan) <= {"at", "after", "message"} and words(plan, *plan) for plan in plans.values())
             and ("doing" in value or "did" in value or any(plans.values())))
