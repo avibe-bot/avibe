@@ -95,6 +95,8 @@ V2_SHA256 = os.environ["ROW6_V2_SHA256"]
 
 TEAM_ID = os.environ.get("ROW6_TEAM_ID", "68B2SQ6YK3")
 EXPECT_DB_SUBSTR = os.environ.get("ROW6_EXPECT_DB_SUBSTR", "").strip()
+REQUIRE_BUTTON = os.environ.get("ROW6_REQUIRE_BUTTON", "0") == "1"
+T1_ONLY = os.environ.get("ROW6_T1_ONLY", "0") == "1"
 EXPECTED_BACK_SH_SHA256 = os.environ.get(
     "ROW6_BACK_SH_SHA256",
     "510faf29972c43a997571e198346cd6fae49da043fe7f87ad55767044fc18300",
@@ -1803,7 +1805,9 @@ def main() -> int:
         log_file = cache_dir / "back.log"
 
         # ---------------- TRANSITION 1: Upgrade V1 -> V2 (button if mirror ready, else signed App in place) ----------------
-        use_button = _mirror_has_desktop_update(V2_TAG, wait_s=15.0)
+        use_button = _mirror_has_desktop_update(V2_TAG, wait_s=60.0 if REQUIRE_BUTTON else 15.0)
+        if REQUIRE_BUTTON and not use_button:
+            raise Row6Error(f"mirror_missing_desktop_update_for_required_button:{V2_TAG}")
         wl1 = stage_partner_turn_and_waiting_message(
             label="t1_upgrade",
             api=api,
@@ -1891,6 +1895,33 @@ def main() -> int:
             f"page_away={upd_away['page_away_seconds']}s db_rev={s2_proc['db_revision']} "
             f"trampoline_byte_equal={s2_cli['trampoline_byte_equal']}"
         )
+
+        if T1_ONLY:
+            with ro_sqlite(avibe_home) as conn:
+                all_res_t1 = [
+                    (r["answer_text"] or "").strip()
+                    for r in conn.execute(
+                        "SELECT coalesce(nullif(trim(content_text), ''), trim(json_extract(content_json, '$.model.message.content[0].text'))) AS answer_text "
+                        "FROM messages WHERE session_id = 'ses_main' "
+                        "AND context_seq IS NOT NULL AND author = 'agent' "
+                        "AND (coalesce(content_text, '') LIKE 'ROW6_ANSWER:%' "
+                        "OR coalesce(json_extract(content_json, '$.model.message.content[0].text'), '') LIKE 'ROW6_ANSWER:%') "
+                        "ORDER BY context_seq, id"
+                    ).fetchall()
+                ]
+            expected_t1 = [warm_plan.answer, wl1.turn_plan.answer, wl1.queued_plan.answer]
+            if all_res_t1[-len(expected_t1):] != expected_t1 or any(
+                all_res_t1.count(ans) != 1 for ans in expected_t1
+            ):
+                raise Row6Error(f"t1_only_history_mismatch got={all_res_t1} exp_tail={expected_t1}")
+            verdict["t1_only"] = True
+            verdict["upstream_total_post_messages"] = upstream.total_post_messages
+            verdict["ok"] = True
+            _log(
+                f"T1-ONLY ({t1_mode}) PASS: wall={upd_wall}s page_away={upd_away['page_away_seconds']}s "
+                f"db_rev={s2_proc['db_revision']} trampoline_sha={trampoline_meta['initial_sha256']}"
+            )
+            return 0
 
         # ---------------- TRANSITION 2: back.sh V2 -> V1 (Agent-like shell) ----------------
         wl2 = stage_partner_turn_and_waiting_message(

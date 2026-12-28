@@ -35,7 +35,7 @@ jobs:
           version: "0.13.7"
           python-version: "3.12"
 
-      - name: Run Row 6 signed macOS App press gate (rc33 <-> rc36)
+      - name: Run Row 6 T1 BY THE BUTTON (rc33 -> rc36)
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
@@ -48,6 +48,8 @@ jobs:
           ROW6_V2_DMG: Avibe_3.2.15-rc.36_aarch64-apple-darwin.dmg
           ROW6_V2_SHA256: 4c784b67e91f081896280a02b2efc9b353d06d7ee902efe6d8a341ccdbd5e5d3
           ROW6_EXPECT_DB_SUBSTR: "0157"
+          ROW6_REQUIRE_BUTTON: "1"
+          ROW6_T1_ONLY: "1"
           ROW6_BACK_SH_SHA256: 510faf29972c43a997571e198346cd6fae49da043fe7f87ad55767044fc18300
           ROW6_EVIDENCE_DIR: ${{ runner.temp }}/row6-evidence
         run: |
