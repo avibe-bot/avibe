@@ -193,6 +193,20 @@ describe('「邮件」 in 通讯录', () => {
     expect(state.asked).toEqual(['box=all', 'box=all', `box=all&before=${encodeURIComponent('2026|a')}`]);
   });
 
+  it('searches the list, and still has the words when he comes back from a letter', async () => {
+    state.pages['box=all'] = { letters: [row('a'), row('b')], next: null };
+    state.pages['box=all&q=wang'] = { letters: [row('b')], next: null };
+    open('/contacts?view=mail');
+    await letterRow('a');
+    fireEvent.change(await element('[data-letters-page] input'), { target: { value: ' wang' } });
+    await waitFor(() => expect(document.querySelectorAll('[data-letter]')).toHaveLength(1));
+    fireEvent.click(await letterRow('b'));
+    expect(await screen.findByText('whole text of b')).toBeTruthy();
+    systemBack();
+    expect(document.querySelector<HTMLInputElement>('[data-letters-page] input')!.value).toBe(' wang');
+    expect(document.querySelectorAll('[data-letter]')).toHaveLength(1);
+  });
+
   it('never begins again while a page is on its way, and says that it is', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const second = `box=all&before=${encodeURIComponent('2026|a')}`;

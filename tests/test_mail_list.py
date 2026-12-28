@@ -1,4 +1,5 @@
 """「邮件」: one list over everything the owner may open, and nothing else."""
+import json
 import random
 from datetime import timedelta
 
@@ -227,6 +228,44 @@ def test_pages_meet_without_a_gap_also_when_the_last_letter_shown_is_gone(homes,
     assert _api(homes, "Two", "letters")["next"] is None
 
 
+def test_every_word_is_looked_for_where_the_row_and_the_letter_say_it(homes, post):  # noqa: F811
+    _mixed(homes, post)
+    whole = {row["id"]: row for row in _all(homes)}
+
+    def found(q, **narrowed):
+        rows = _all(homes, q=q, **narrowed)
+        assert box_free or all(row["id"] in whole for row in rows)
+        return {(row["who"]["address"], row["mine"]) for row in rows}
+
+    box_free = False
+    alice, li, someone = "alice@one", "li@acme.example", "someone@else.example"
+    assert found("desk") == {(alice, False), (alice, True)}  # What he calls a friend, in either case.
+    assert found("ALICE@one") == found("Desk") and found("carol") == {(alice, False)}
+    assert found("second line") == {(alice, True)} and found("line nothere") == set()
+    assert found("Lee") == {(li, False)} and found("Claimed") == {(li, False), (someone, False)} and found("claimed someone") == {(someone, False)}
+    assert found("%") == found("_") == set() and found("  ") == found("e")
+    assert found("desk", card="entry", bot="bob") == {(alice, False), (alice, True)} and found("else", box="strangers") == {(someone, False)}
+    box_free = True
+    assert found("junk", box="junk") == {("junk@else.example", False)} and found("desk", box="junk") == set()
+
+
+def test_a_letter_is_found_by_the_name_of_a_file(homes, post):  # noqa: F811
+    _mixed(homes, post)
+    with homes.use("Two").engine.begin() as conn:
+        for address, facts in (("li@acme.example", '$.files'), ("someone@else.example", '$.later')):
+            uid = conn.scalar(select(c.id).where(c.from_addr == address))
+            held = json.loads(conn.scalar(select(c.outside).where(c.id == uid)))
+            files = [dict(name="\u5408\u540c 2027.pdf", type="application/pdf", size=9)]
+            held.update(files=files if facts == "$.files" else [], **({} if facts == "$.files" else dict(later=dict(files=[dict(files[0], n=0)], until="2099", place="x", letter="y"))))
+            conn.execute(models.mail_letters.update().where(c.id == uid).values(outside=json.dumps(held)))
+
+    def found(q):
+        return {row["who"]["address"] for row in _all(homes, q=q)}
+
+    assert found("\u5408\u540c") == found("2027.PDF") == {"li@acme.example", "someone@else.example"} and found("Lee 2027") == {"li@acme.example"}
+    assert found("application/pdf") == found("size") == set()  # Only what he sees of it.
+
+
 def test_a_letter_that_has_left_avibe_bot_is_not_waiting_there(homes):  # noqa: F811
     _start(homes)
     _answer(homes, "hello")
@@ -325,7 +364,7 @@ def test_only_the_direct_owner_in_his_own_browser(management_http, monkeypatch):
     for wrong in ("?id=entry", "?box=all&box=junk", "?session=ses_main", "?bot=main&session_id=x"):
         assert client.get(path + wrong).status_code == 403
     assert client.request("GET", path, headers={"X-Avibe-Session-Id": "ses_main"}).status_code == 403
-    for wrong in ("?card=" + "x" * 257, "?before=2026|" + "x" * 256, "?box=other", "?box=", "?card=", "?before=2026", "?before=|x", "?bot=%00"):
+    for wrong in ("?card=" + "x" * 257, "?q=" + "x" * 257, "?before=2026|" + "x" * 256, "?box=other", "?box=", "?card=", "?before=2026", "?before=|x", "?bot=%00"):
         assert client.get(path + wrong).status_code == 422, wrong
     response = client.get(path)
     assert response.get_json() == dict(letters=[], next=None) and response.headers["Cache-Control"] == "private, no-store"

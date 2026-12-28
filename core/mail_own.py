@@ -434,6 +434,12 @@ def _names(said) -> list[dict]:
     return list(found.values())
 
 
+def partners(conn, scope) -> list[tuple[str, str, str]]:
+    """(Avibe, name, what it is called there), of each partner in the group that is called something."""
+    names = {row.slot: _data(row)["names"] for row in conn.execute(select(work).filter_by(**scope, kind=NAMES))}
+    return [(row.instance_id, each["name"], each["display"]) for row in conn.execute(_own(scope)) for each in names.get(row.instance_id, []) if each["display"]]
+
+
 def called(conn, scope) -> dict[str, dict]:
     """By the entry of each Avibe in the group: what its partners are called there. What he once called a friend was one of them, not all."""
     names = {row.slot: _data(row)["names"] for row in conn.execute(select(work).filter_by(**scope, kind=NAMES))}

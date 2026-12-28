@@ -653,6 +653,13 @@ def test_what_is_older_is_of_the_same_partner_there(his):
     entry = _group(his, "Two")[0][0]
     rows = _api(his, "Two", "letters", card=entry["id"], name="alice")["letters"]
     assert [row["first"] for row in rows] == ["second", "first"] and rows[0]["who"]["own"]
+    # Found by what each is called there, and by nothing he once called a friend.
+    with his.use("Two").engine.begin() as conn:
+        conn.execute(W.update().filter_by(kind="own_names", slot="One").values(payload_json=json.dumps(dict(names=[
+            dict(name="alice", display="The shop"), dict(name="bob", display=None)]))))
+        conn.execute(F.update().values(nickname="Harbor"))
+    assert [row["first"] for row in _api(his, "Two", "letters", q="shop")["letters"]] == ["second", "first"]
+    assert _api(his, "Two", "letters", q="harbor")["letters"] == []
     newest = _api(his, "Two", "read", id=entry["id"], bot="bob", at=rows[0]["id"])
     assert (newest["more"], newest["older"]) == (1, rows[1]["id"])
     with his.use("Two").engine.begin() as conn:  # Written before that Avibe was renamed.

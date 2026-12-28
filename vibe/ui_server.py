@@ -6858,7 +6858,7 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
             action = path.rsplit("/", 1)[-1]
             query = starlette_request.query_params
             if fields := {"suggest": {"bot"}, "letter": {"id"}, "stranger": {"id"}, "read": {"id", "bot", "at"},
-                          "letters": {"box", "card", "bot", "before", "like", "name"}}.get(action):
+                          "letters": {"box", "card", "bot", "before", "like", "name", "q"}}.get(action):
                 # `at`, and all of the list's, are optional. Never let a repeated one hide another.
                 needed = set() if action == "letters" else fields - {"at"}
                 if len(query.multi_items()) != len(query) or not needed <= query.keys() <= fields:
