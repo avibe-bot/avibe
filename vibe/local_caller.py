@@ -107,8 +107,7 @@ def _kept_with_ours(process: psutil.Process, roots: set[int]) -> bool:
         responsible = _responsible(process.pid)
         if responsible is None or responsible not in {_responsible(root) for root in roots}:
             return False
-        # The window of our own App loads its page through this program of the system, on its own behalf. That is the user.
-        return not _loads_a_window(process, responsible)
+        return not _is_our_window(process, responsible)
     if sys.platform == "linux":
         unit = _unit(process.pid)
         return unit is not None and unit in {_unit(root) for root in roots}
@@ -126,10 +125,15 @@ def _responsible(pid: int) -> int | None:
     return found if found > 0 else None
 
 
-def _loads_a_window(process: psutil.Process, responsible: int) -> bool:
+_WEBKIT = tuple(root + "/System/Library/Frameworks/WebKit.framework/" for root in ("", "/System/Volumes/Preboot/Cryptexes/OS"))
+
+
+def _is_our_window(process: psutil.Process, responsible: int) -> bool:
+    """Our own App, whose window the user sits at: it asks for the page itself, and through the system's web program on its behalf."""
     try:
-        return (process.exe().startswith("/System/Library/Frameworks/WebKit.framework/") and process.name() == "com.apple.WebKit.Networking"
-                and ".app/Contents/MacOS/" in psutil.Process(responsible).exe())
+        if ".app/Contents/MacOS/" not in psutil.Process(responsible).exe():
+            return False
+        return process.pid == responsible or process.name() == "com.apple.WebKit.Networking" and process.exe().startswith(_WEBKIT)
     except (psutil.Error, OSError):
         return False
 
