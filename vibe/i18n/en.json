@@ -1195,6 +1195,7 @@
       "opencodeUnavailable": "OpenCode is currently unavailable. Check that OpenCode is running and try again.",
       "opencodeDisconnectUnconfirmed": "OpenCode login removal not confirmed. Check the provider and try again.",
       "opencodePoliciesManualUpdate": "Existing OpenCode policies are invalid or explicitly restrict tool.use. Update 'policies' in opencode.json to allow tool calls.",
+      "opencodeJsoncManualUpdate": "Your OpenCode configuration uses opencode.jsonc. Edit opencode.jsonc directly so your comments stay intact.",
       "failed": "{backend} setup failed: {detail}",
       "unknownFailure": "Unknown login failure."
     },
