@@ -515,21 +515,23 @@ describe('Two Independent Passkeys unlock failover & none-open screens', () => {
     expect(await screen.findByText(zh.vaults.settings.passkey.lostDialog.twoKeysFactSafe)).toBeTruthy();
   });
 
-  it('offers 改用另一把继续 on 2-key cancel and shows only-fail screen on 1-key PRF mismatch', async () => {
+  it('keeps normal unlock button on repeated 2-key cancels (NEVER claims keys failed), offers other key as secondary option, and shows only-fail screen on 1-key PRF mismatch', async () => {
     vi.stubGlobal('location', new URL('http://127.0.0.1:5123'));
     vi.stubGlobal('isSecureContext', true);
     vi.stubGlobal('crypto', webcrypto);
     const i18n = createInstance();
     await i18n.use(initReactI18next).init({ lng: 'zh', resources: { zh: { translation: zh } } });
 
-    // 2-key cancel -> offers failover to copy 1
+    // Cancel Face ID TWICE with 2 keys -> MUST keep normal unlock button, offer other passkey as
+    // a second choice, and NEVER render 「两把通行密钥都打不开保护档」!
     mockProtectedCopies.current = [
       { credentialId: 'cred-0', index: 0 },
       { credentialId: 'cred-1', index: 1 },
     ];
     const unlockCancel = vi
       .fn()
-      .mockRejectedValueOnce(Object.assign(new Error('cancelled'), { code: 'passkey_cancelled' }))
+      .mockRejectedValueOnce(Object.assign(new Error('cancelled 1'), { code: 'passkey_cancelled' }))
+      .mockRejectedValueOnce(Object.assign(new Error('cancelled 2'), { code: 'passkey_cancelled' }))
       .mockResolvedValueOnce(undefined);
     const view = render(
       <I18nextProvider i18n={i18n}>
@@ -537,9 +539,19 @@ describe('Two Independent Passkeys unlock failover & none-open screens', () => {
       </I18nextProvider>,
     );
     fireEvent.click(screen.getByRole('button', { name: zh.vaults.protectedUnlock.unlockWithPasskey }));
-    const switchBtn = await screen.findByRole('button', { name: /改用另一把继续/ });
-    fireEvent.click(switchBtn);
-    await waitFor(() => expect(unlockCancel).toHaveBeenNthCalledWith(2, { preferredCredentialId: 'cred-1' }));
+    // Normal unlock button stays visible alongside secondary "use other passkey" button!
+    expect(await screen.findByRole('button', { name: /改用另一把继续/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: zh.vaults.protectedUnlock.unlockWithPasskey })).toBeTruthy();
+
+    // Cancel a second time -> STILL never claims keys are broken!
+    fireEvent.click(screen.getByRole('button', { name: zh.vaults.protectedUnlock.unlockWithPasskey }));
+    await waitFor(() => expect(unlockCancel).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText('两把通行密钥都打不开保护档')).toBeNull();
+    expect(screen.getByRole('button', { name: zh.vaults.protectedUnlock.unlockWithPasskey })).toBeTruthy();
+
+    // Choosing the secondary failover button passes preferredCredentialId of the other copy.
+    fireEvent.click(screen.getByRole('button', { name: /改用另一把继续/ }));
+    await waitFor(() => expect(unlockCancel).toHaveBeenNthCalledWith(3, { preferredCredentialId: 'cred-1' }));
     view.unmount();
 
     // 1-key PRF mismatch -> exact only-fail screen

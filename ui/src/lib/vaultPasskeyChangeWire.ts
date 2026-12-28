@@ -12,6 +12,19 @@ export const PASSKEY_ROTATE_RESOLVE_EXPIRED_OP = 'resolvePasskeyRotateExpired' a
 export type PasskeyRotateExpiredOutcome = 'unchanged' | 'unchanged-made' | 'unknown';
 export type PasskeyRotateExpiredFlow = 'add' | 'replace';
 
+/** Display hints passed to `vault-sandbox#72` so the single security window names each passkey accurately. */
+export type PasskeyRotateUiKeyInfo = {
+  providerId?: string | null;
+  createdAt?: string;
+};
+
+export type PasskeyRotateUiContext = {
+  firstKey?: PasskeyRotateUiKeyInfo;
+  targetKey?: PasskeyRotateUiKeyInfo;
+  otherKey?: PasskeyRotateUiKeyInfo | null;
+  newProviderId?: string | null;
+};
+
 // Keep the original 4-op set unchanged so older pinned sandboxes remain compatible for 1-key rotation.
 // `revokePasskeyRotate` is checked separately via `supportsPasskeyRevoke()`.
 export const PASSKEY_ROTATE_OPS = [
@@ -134,6 +147,7 @@ export type PasskeyRotateCreateResult = {
 
 export type PasskeyRotateCreateOrRevokeResult =
   | PasskeyRotateCreateResult
+  | { kind: 'revoke-chosen'; rotationId: string }
   | ({ kind: 'revoke' } & PasskeyRotateRevokeResult);
 
 export type PasskeyRotateVerifyResult = {
@@ -264,6 +278,12 @@ export function parsePasskeyRotateCreateResult(
   return value as PasskeyRotateCreateResult;
 }
 
+export function isPasskeyRotateRevokeChosenResult(
+  value: PasskeyRotateCreateOrRevokeResult,
+): value is { kind: 'revoke-chosen'; rotationId: string } {
+  return 'kind' in value && value.kind === 'revoke-chosen';
+}
+
 export function isPasskeyRotateRevokeResult(
   value: PasskeyRotateCreateOrRevokeResult,
 ): value is { kind: 'revoke' } & PasskeyRotateRevokeResult {
@@ -274,6 +294,14 @@ export function parsePasskeyRotateCreateOrRevokeResult(
   value: unknown,
   expectedRotationId: string,
 ): PasskeyRotateCreateOrRevokeResult | null {
+  if (
+    isRecord(value)
+    && exactKeys(value, ['action', 'rotationId'])
+    && value.action === 'revoke'
+    && value.rotationId === expectedRotationId
+  ) {
+    return { kind: 'revoke-chosen', rotationId: expectedRotationId };
+  }
   const created = parsePasskeyRotateCreateResult(value, expectedRotationId);
   if (created) return created;
   const directRevoke = parsePasskeyRotateRevokeResult(value, expectedRotationId);

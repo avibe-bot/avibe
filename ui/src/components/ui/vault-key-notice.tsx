@@ -5,12 +5,13 @@ import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { KeyRound, TriangleAlert, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
-import { useApi, type VaultPasskeyStatus } from '@/context/ApiContext';
+import { useApi, type VaultPasskeyKeySummary, type VaultPasskeyStatus } from '@/context/ApiContext';
 import { cn } from '@/lib/utils';
 import {
   deriveVaultKeyNoticeState,
   formatVaultPasskeyInText,
   formatVaultPasskeyQuoted,
+  subscribeVaultPasskeyStatusChanged,
   type VaultKeyNoticeState,
 } from '@/lib/vaultPasskeys';
 import { Button } from './button';
@@ -101,14 +102,16 @@ export function VaultKeyNotice({
 export const VaultKeyNoticeBanner = memo(function VaultKeyNoticeBanner({
   enabled,
   externalStatus,
+  actionBusy = false,
   onAddSecond,
   onReplaceKey,
   onOpenSettings,
 }: {
   enabled: boolean;
   externalStatus: VaultPasskeyStatus | null | undefined;
-  onAddSecond: () => void;
-  onReplaceKey: (factorId: string) => void;
+  actionBusy?: boolean;
+  onAddSecond: (firstKey: VaultPasskeyKeySummary | null) => void;
+  onReplaceKey: (targetKey: VaultPasskeyKeySummary, otherKey: VaultPasskeyKeySummary) => void;
   onOpenSettings: () => void;
 }) {
   const api = useApi();
@@ -127,20 +130,25 @@ export const VaultKeyNoticeBanner = memo(function VaultKeyNoticeBanner({
   useEffect(() => {
     if (!enabled || !api || typeof api.getVaultSettings !== 'function') return;
     let alive = true;
-    void Promise.resolve()
-      .then(() => api.getVaultSettings())
-      .then((res) => {
-        if (!alive) return;
-        if (res?.ok && res.passkey) {
-          setLoadedStatus(res.passkey);
-          if (res.passkey.single_key_notice_dismissed) setDismissedLocally(true);
-        }
-      })
-      .catch(() => {
-        // Silent: notice is non-blocking; errors stay in VaultSettingsDialog when opened.
-      });
+    const fetchStatus = () => {
+      void Promise.resolve()
+        .then(() => api.getVaultSettings())
+        .then((res) => {
+          if (!alive) return;
+          if (res?.ok && res.passkey) {
+            setLoadedStatus(res.passkey);
+            if (res.passkey.single_key_notice_dismissed) setDismissedLocally(true);
+          }
+        })
+        .catch(() => {
+          // Silent: notice is non-blocking; errors stay in VaultSettingsDialog when opened.
+        });
+    };
+    fetchStatus();
+    const unsubscribe = subscribeVaultPasskeyStatusChanged(fetchStatus);
     return () => {
       alive = false;
+      unsubscribe();
     };
   }, [api, enabled]);
 
@@ -174,15 +182,20 @@ export const VaultKeyNoticeBanner = memo(function VaultKeyNoticeBanner({
   if (!state) return null;
 
   const handleAction = () => {
-    if (state.kind === 'one') onAddSecond();
-    else if (state.kind === 'stopped') onReplaceKey(state.failed.id);
-    else onOpenSettings();
+    if (state.kind === 'one') {
+      const keys = effectiveWithDismiss?.keys ?? [];
+      onAddSecond(keys[0] ?? null);
+    } else if (state.kind === 'stopped') {
+      onReplaceKey(state.failed, state.other);
+    } else {
+      onOpenSettings();
+    }
   };
 
   return (
     <VaultKeyNotice
       state={state}
-      busy={dismissing}
+      busy={dismissing || actionBusy}
       onAction={handleAction}
       onDismiss={state.kind === 'one' ? () => void handleDismiss() : undefined}
     />

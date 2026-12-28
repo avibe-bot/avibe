@@ -334,7 +334,7 @@ export type VaultPasskeyProviderId =
   | 'unknown';
 
 export type VaultPasskeyIndependence = 'verified' | 'unverified';
-export type VaultPasskeyKeyStatus = 'active' | 'drifted' | 'dead';
+export type VaultPasskeyKeyStatus = 'active' | 'drifted' | 'standard_drifted' | 'dead';
 
 /** Owner-only non-secret summary for one passkey protecting the Protected Vault. */
 export interface VaultPasskeyKeySummary {
@@ -343,6 +343,8 @@ export interface VaultPasskeyKeySummary {
   independence: VaultPasskeyIndependence;
   created_at: string;
   last_verified_at: string | null;
+  /** UTC ISO timestamp when this key was marked failed/drifted, when reported by the server. */
+  drifted_at?: string | null;
   status: VaultPasskeyKeyStatus | string;
   verified_browser_count: number;
   verified_device_count: number;

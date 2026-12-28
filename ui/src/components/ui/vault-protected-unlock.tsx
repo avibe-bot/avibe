@@ -36,9 +36,15 @@ type Vault = ReturnType<typeof useProtectedVault>;
 
 type UnlockFailoverState =
   | {
-      kind: 'offer-other';
-      code: string | null;
+      kind: 'prf-mismatch-other';
       failedIndex: number;
+      otherIndex: number;
+      otherCredentialId: string;
+    }
+  | {
+      /** Non-failure alternative (user cancel, wrong key, UV missing): keeps the normal Unlock button
+       *  and offers the other passkey as a second choice without marking any key as broken. */
+      kind: 'secondary-other';
       otherIndex: number;
       otherCredentialId: string;
     }
@@ -264,25 +270,39 @@ export const VaultProtectedUnlock: React.FC<{
               : failedCopyIndicesRef.current.has(0)
                 ? 1
                 : 0;
-        const failedIndex = triedIndex >= 0 ? triedIndex : 0;
-        failedCopyIndicesRef.current.add(failedIndex);
-        const otherCopy = copies.find(
-          (copy) => copy.index !== failedIndex && !failedCopyIndicesRef.current.has(copy.index) && copy.credentialId,
-        );
+        const currentIdx = triedIndex >= 0 ? triedIndex : 0;
+
+        // ONLY `passkey_prf_mismatch` may mark a passkey as failed, and "neither passkey can open"
+        // requires `passkey_prf_mismatch` from BOTH keys. Cancelling Face ID / wrong key / UV missing
+        // NEVER marks a key as failed — it keeps the normal Unlock button and offers the other key
+        // as a secondary option.
+        if (code === 'passkey_prf_mismatch') {
+          failedCopyIndicesRef.current.add(currentIdx);
+          const otherCopy = copies.find(
+            (copy) => copy.index !== currentIdx && !failedCopyIndicesRef.current.has(copy.index) && copy.credentialId,
+          );
+          if (otherCopy?.credentialId) {
+            setFailover({
+              kind: 'prf-mismatch-other',
+              failedIndex: currentIdx,
+              otherIndex: otherCopy.index,
+              otherCredentialId: otherCopy.credentialId,
+            });
+            return;
+          }
+          setFailover({ kind: 'none-open', only: false });
+          return;
+        }
+
+        const otherCopy = copies.find((copy) => copy.index !== currentIdx && copy.credentialId);
         if (otherCopy?.credentialId) {
           setFailover({
-            kind: 'offer-other',
-            code,
-            failedIndex,
+            kind: 'secondary-other',
             otherIndex: otherCopy.index,
             otherCredentialId: otherCopy.credentialId,
           });
-          if (code !== 'passkey_prf_mismatch') {
-            vault.setError(friendlyError(t, vaultErrorMessage(t, err, String(err)), false));
-          }
-          return;
         }
-        setFailover({ kind: 'none-open', only: false });
+        vault.setError(friendlyError(t, vaultErrorMessage(t, err, String(err)), false));
         return;
       }
 
@@ -431,17 +451,20 @@ export const VaultProtectedUnlock: React.FC<{
 
   // ---- Unlock (locked): ui/design: vault/protected-unlock/unlock, vault/two-passkeys-window/other-key & none-open ----
   const showUnlockPasskey = !inBrowser && vault.hasPasskey() && vault.passkeyUsableHere();
+  const language = i18n?.language ?? 'en';
   const failedKey =
-    failover?.kind === 'offer-other' && knownKeys && knownKeys[failover.failedIndex]
+    failover?.kind === 'prf-mismatch-other' && knownKeys && knownKeys[failover.failedIndex]
       ? knownKeys[failover.failedIndex]
       : null;
   const otherKey =
-    failover?.kind === 'offer-other' && knownKeys && knownKeys[failover.otherIndex]
+    (failover?.kind === 'prf-mismatch-other' || failover?.kind === 'secondary-other')
+      && knownKeys
+      && knownKeys[failover.otherIndex]
       ? knownKeys[failover.otherIndex]
       : null;
-  const failedKeyName = failedKey ? formatVaultPasskeyName(failedKey, t, i18n.language, otherKey) : null;
+  const failedKeyName = failedKey ? formatVaultPasskeyName(failedKey, t, language, otherKey) : null;
   const otherKeyShort = otherKey
-    ? formatVaultPasskeyShort(otherKey, t, i18n.language, failedKey)
+    ? formatVaultPasskeyShort(otherKey, t, language, failedKey)
     : t('vaults.protectedUnlock.failoverOtherGeneric');
 
   return (
@@ -481,7 +504,7 @@ export const VaultProtectedUnlock: React.FC<{
               </button>
             )}
           </>
-        ) : showUnlockPasskey && failover?.kind === 'offer-other' && failover.code === 'passkey_prf_mismatch' ? (
+        ) : showUnlockPasskey && failover?.kind === 'prf-mismatch-other' ? (
           <>
             <div className="flex flex-col gap-1.5">
               <span className="text-balance text-[17px] font-bold leading-snug text-foreground">
@@ -531,24 +554,23 @@ export const VaultProtectedUnlock: React.FC<{
             </div>
 
             {showUnlockPasskey && (
-              <div className="flex flex-col items-center gap-1.5">
-                {failover?.kind === 'offer-other' ? (
+              <div className="flex flex-col items-center gap-2">
+                <Button type="button" variant="brand" className="w-full" onClick={() => void runUnlock()} disabled={busy}>
+                  {busy ? <Loader2 className="size-5 animate-spin" /> : <ScanFace className="size-5" />}
+                  {t('vaults.protectedUnlock.unlockWithPasskey')}
+                </Button>
+                {failover?.kind === 'secondary-other' ? (
                   <Button
                     type="button"
-                    variant="brand"
+                    variant="outline"
                     className="w-full"
                     onClick={() => void runUnlock({ preferredCredentialId: failover.otherCredentialId })}
                     disabled={busy}
                   >
-                    {busy ? <Loader2 className="size-5 animate-spin" /> : <Fingerprint className="size-5" />}
+                    {busy ? <Loader2 className="size-4 animate-spin" /> : <Fingerprint className="size-4" />}
                     {t('vaults.protectedUnlock.failoverAction', { other: otherKeyShort })}
                   </Button>
-                ) : (
-                  <Button type="button" variant="brand" className="w-full" onClick={() => void runUnlock()} disabled={busy}>
-                    {busy ? <Loader2 className="size-5 animate-spin" /> : <ScanFace className="size-5" />}
-                    {t('vaults.protectedUnlock.unlockWithPasskey')}
-                  </Button>
-                )}
+                ) : null}
                 <span className="text-center text-[11px] text-muted-foreground">{t('vaults.protectedUnlock.unlockPasskeyCaption')}</span>
               </div>
             )}

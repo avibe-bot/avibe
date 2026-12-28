@@ -88,20 +88,40 @@ describe('vaultPasskeys dynamic naming, facts, and notice derivation', () => {
     const justNow = makeKey({ last_verified_at: new Date(now - 60_000).toISOString() });
     expect(formatVaultPasskeyFact(justNow, tZh, 'zh', now)).toBe('刚刚验证');
 
-    const usedEarlierToday = makeKey({ last_verified_at: new Date(now - 2 * 3600_000).toISOString() });
-    const usedLine = formatVaultPasskeyFact(usedEarlierToday, tZh, 'zh', now);
-    expect(usedLine).toBe('今天用过');
-    expect(usedLine).not.toContain('浏览器');
-    expect(usedLine).not.toContain('设备');
+    // Uses 验证过 (not 用过) because backend does not distinguish open vs verify.
+    const verifiedEarlierToday = makeKey({ last_verified_at: new Date(now - 2 * 3600_000).toISOString() });
+    const verifiedLine = formatVaultPasskeyFact(verifiedEarlierToday, tZh, 'zh', now);
+    expect(verifiedLine).toBe('今天验证过');
+    expect(verifiedLine).not.toContain('用过');
+    expect(verifiedLine).not.toContain('浏览器');
+    expect(verifiedLine).not.toContain('设备');
 
-    const dead = makeKey({ status: 'dead', last_verified_at: new Date(now - 60_000).toISOString() });
-    expect(formatVaultPasskeyFact(dead, tZh, 'zh', now)).toBe('今天起打不开保护档');
+    // Never-verified date-named key omits the redundant second line (`null`).
+    const neverCheckedLegacy = makeKey({ last_verified_at: null, provider_id: null });
+    expect(formatVaultPasskeyFact(neverCheckedLegacy, tZh, 'zh', now)).toBeNull();
 
-    const drifted = makeKey({ status: 'drifted', last_verified_at: new Date(now - 60_000).toISOString() });
-    expect(formatVaultPasskeyFact(drifted, tZh, 'zh', now)).toBe('今天验证过，但它给的钥匙变了');
+    // Backend status `drifted` renders as stopped, using `drifted_at` (NEVER `last_verified_at`).
+    const driftedWithDate = makeKey({
+      status: 'drifted',
+      last_verified_at: '2026-12-20T06:00:00.000Z',
+      drifted_at: new Date(now - 60_000).toISOString(),
+    });
+    expect(formatVaultPasskeyFact(driftedWithDate, tZh, 'zh', now)).toBe('今天起打不开保护档');
+
+    const driftedUndated = makeKey({
+      status: 'drifted',
+      last_verified_at: '2026-12-20T06:00:00.000Z',
+      drifted_at: null,
+    });
+    expect(formatVaultPasskeyFact(driftedUndated, tZh, 'zh', now)).toBe('已打不开保护档');
+    expect(formatVaultPasskeyFact(driftedUndated, tZh, 'zh', now)).not.toContain('20');
+
+    // Future Standard-tier probe uses `standard_drifted`.
+    const stdDrifted = makeKey({ status: 'standard_drifted', drifted_at: new Date(now - 60_000).toISOString() });
+    expect(formatVaultPasskeyFact(stdDrifted, tZh, 'zh', now)).toBe('今天验证过，但它给的钥匙变了');
   });
 
-  it('enforces Stage-1 vs Stage-2 gate and Owner-only boundary in deriveVaultKeyNoticeState', () => {
+  it('enforces Stage-1 vs Stage-2 gate, Owner-only boundary, drifted-as-stopped, and both-failed suppression in deriveVaultKeyNoticeState', () => {
     const oneKey = makeKey({ id: 'k1', provider_id: 'apple_passwords', independence: 'verified', is_legacy: false });
     const twoKey = makeKey({ id: 'k2', provider_id: '1password', independence: 'verified', is_legacy: false });
 
@@ -123,17 +143,25 @@ describe('vaultPasskeys dynamic naming, facts, and notice derivation', () => {
     // Non-owner Manager NEVER sees the banner.
     expect(deriveVaultKeyNoticeState({ ...singleOwnerStatus, is_owner: false, keys: undefined }, true)).toBeNull();
 
-    // Even in Stage 1 (rollback floor), a 2-key vault with a stopped or drifted key surfaces the alert.
-    const stoppedStatus: VaultPasskeyStatus = {
+    // Even in Stage 1 (rollback floor), a 2-key vault with one `drifted` (stopped) key surfaces the stopped alert.
+    const driftedStatus: VaultPasskeyStatus = {
       ...singleOwnerStatus,
       key_count: 2,
-      keys: [{ ...oneKey, status: 'dead' }, twoKey],
+      keys: [{ ...oneKey, status: 'drifted' }, twoKey],
     };
-    expect(deriveVaultKeyNoticeState(stoppedStatus, false)).toEqual({
+    expect(deriveVaultKeyNoticeState(driftedStatus, false)).toEqual({
       kind: 'stopped',
-      failed: { ...oneKey, status: 'dead' },
+      failed: { ...oneKey, status: 'drifted' },
       other: twoKey,
     });
+
+    // When BOTH keys have failed, NEVER show 「现在用…打开」!
+    const bothFailedStatus: VaultPasskeyStatus = {
+      ...singleOwnerStatus,
+      key_count: 2,
+      keys: [{ ...oneKey, status: 'drifted' }, { ...twoKey, status: 'drifted' }],
+    };
+    expect(deriveVaultKeyNoticeState(bothFailedStatus, true)).toBeNull();
   });
 
   it('parses multi-copy wrap_meta and hashes base root identically with or without record-only fields', async () => {

@@ -7,11 +7,10 @@ import type { VaultEntryIssue } from '@/lib/vaultEntry';
 import { passkeyChangeBlockedMessage } from '@/lib/vaultPasskeyChange';
 import {
   formatVaultPasskeyFact,
-  formatVaultPasskeyInText,
   formatVaultPasskeyName,
-  formatVaultPasskeyShort,
-  hasUnverifiedPasskeyIndependence,
   isPasskeyPlaceUnidentified,
+  isPasskeyStandardDrifted,
+  isPasskeyStopped,
 } from '@/lib/vaultPasskeys';
 import { isTwoPasskeysManagementEnabled } from '@/lib/vaultTwoPasskeysGate';
 import { Badge } from './badge';
@@ -100,6 +99,7 @@ function PasskeyRowItem({
   beside,
   badge,
   canChange,
+  busy,
   showAction,
   onChange,
 }: {
@@ -107,25 +107,28 @@ function PasskeyRowItem({
   beside?: VaultPasskeyKeySummary;
   badge?: string;
   canChange: boolean;
+  busy: boolean;
   showAction: boolean;
   onChange: () => void;
 }) {
   const { t, i18n } = useTranslation();
-  const isDead = vaultKey.status === 'dead';
-  const isDrifted = vaultKey.status === 'drifted';
-  const hasFault = isDead || isDrifted;
-  const faultLabel = isDead
+  const language = i18n?.language ?? 'en';
+  const isStopped = isPasskeyStopped(vaultKey);
+  const isStdDrifted = isPasskeyStandardDrifted(vaultKey);
+  const hasFault = isStopped || isStdDrifted;
+  const faultLabel = isStopped
     ? t('vaults.settings.passkey.faultDeadBadge')
-    : isDrifted
+    : isStdDrifted
       ? t('vaults.settings.passkey.faultDriftedBadge')
       : null;
+  const factLine = formatVaultPasskeyFact(vaultKey, t, language);
 
   return (
     <li className="flex flex-col gap-1.5 py-3">
       <div className="flex items-center gap-3">
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-passkey-body font-medium text-foreground">
-            {formatVaultPasskeyName(vaultKey, t, i18n.language, beside)}
+            {formatVaultPasskeyName(vaultKey, t, language, beside)}
             {badge ? (
               <Badge variant="success" className="px-1.5 py-0 text-2xs">
                 <Check className="size-2.5" />
@@ -138,9 +141,7 @@ function PasskeyRowItem({
               </Badge>
             ) : null}
           </span>
-          <span className="text-xs text-muted">
-            {formatVaultPasskeyFact(vaultKey, t, i18n.language)}
-          </span>
+          {factLine ? <span className="text-xs text-muted">{factLine}</span> : null}
         </div>
         {showAction ? (
           <Button
@@ -148,9 +149,10 @@ function PasskeyRowItem({
             variant={hasFault ? 'default' : 'outline'}
             size="sm"
             className="shrink-0 max-md:h-10"
-            disabled={!canChange}
+            disabled={!canChange || busy}
             onClick={onChange}
           >
+            {busy ? <Loader2 className="size-3.5 animate-spin" /> : null}
             {t('vaults.settings.passkey.change')}
           </Button>
         ) : null}
@@ -180,6 +182,8 @@ export function VaultPasskeySettingsView({
   error,
   twoPasskeysEnabled = isTwoPasskeysManagementEnabled(),
   needsBrowserForAdd = false,
+  entryIssue = null,
+  actionBusy = false,
   onUnlockWindowChange,
   onStrictChange,
   onStartChange,
@@ -198,6 +202,8 @@ export function VaultPasskeySettingsView({
   error: string | null;
   twoPasskeysEnabled?: boolean;
   needsBrowserForAdd?: boolean;
+  entryIssue?: Exclude<VaultEntryIssue, 'desktop'> | null;
+  actionBusy?: boolean;
   onUnlockWindowChange: (next: VaultUnlockWindowChoice) => void;
   onStrictChange: (next: boolean) => void;
   onStartChange: () => void;
@@ -274,7 +280,7 @@ export function VaultPasskeySettingsView({
     ? t('vaults.settings.passkey.addInBrowser')
     : t('vaults.settings.passkey.addSecond');
 
-  const unverifiedPair = hasUnverifiedPasskeyIndependence(keys);
+  const blockedByEntry = Boolean(entryIssue) && !needsBrowserForAdd;
 
   return (
     <>
@@ -374,6 +380,7 @@ export function VaultPasskeySettingsView({
                       variant="outline"
                       size="sm"
                       className="shrink-0 max-md:h-10"
+                      disabled={actionBusy}
                       onClick={onStartReset}
                     >
                       {t('vaults.settings.passkey.reset')}
@@ -391,7 +398,8 @@ export function VaultPasskeySettingsView({
                           vaultKey={key}
                           beside={beside}
                           badge={badge}
-                          canChange={passkey.can_change !== false}
+                          canChange={passkey.can_change !== false && !blockedByEntry}
+                          busy={actionBusy}
                           showAction={allowTwoKeyManagement}
                           onChange={() => {
                             if (onStartChangeKey) onStartChangeKey(key.id);
@@ -402,13 +410,15 @@ export function VaultPasskeySettingsView({
                     })}
                   </ul>
 
+                  {allowTwoKeyManagement && entryIssue ? (
+                    <div className="pb-2">
+                      <VaultEntryNotice issue={entryIssue} />
+                    </div>
+                  ) : null}
+
                   <div className="flex flex-col gap-1 pb-2 text-xs leading-relaxed">
                     {rowNote === 'added' ? (
-                      <span className="text-mint-ink">
-                        {unverifiedPair
-                          ? t('vaults.settings.passkey.noteAddedUnverified')
-                          : t('vaults.settings.passkey.noteAdded')}
-                      </span>
+                      <span className="text-mint-ink">{t('vaults.settings.passkey.noteAdded')}</span>
                     ) : null}
                     {rowNote === 'changed' ? (
                       <span className="text-mint-ink">{t('vaults.settings.passkey.noteReplaced')}</span>
@@ -452,10 +462,10 @@ export function VaultPasskeySettingsView({
                         variant="outline"
                         size="sm"
                         className="mb-1.5 max-md:h-10"
-                        disabled={passkey.can_add === false}
+                        disabled={passkey.can_add === false || blockedByEntry || actionBusy}
                         onClick={onStartAdd}
                       >
-                        <Plus />
+                        {actionBusy ? <Loader2 className="size-3.5 animate-spin" /> : <Plus />}
                         {addButtonLabel}
                       </Button>
                     ) : null}
@@ -587,17 +597,14 @@ export function VaultPasskeySettingsView({
 }
 
 /**
- * Step 1 of Passkey Change (1-key or 2-key targeted replace)
- * (ui/design: vault/passkey/change-intro, vault/two-passkeys-window/replace-1*).
- * Never mentions item counts in any sentence.
+ * Step 1 of Stage-1 legacy 1-for-1 Passkey Change
+ * (ui/design: vault/passkey/change-intro, vault/passkey/phone-change-intro).
+ * Truthful to the Stage-1 legacy wire: keeps the old VMK, NEVER promises re-encryption.
  */
 export function VaultPasskeyChangeIntroView({
   protectedCount,
-  otherKey,
-  targetKey,
   busy,
   error,
-  aside,
   entryIssue,
   browserHandoff,
   onOpenInBrowser,
@@ -605,34 +612,16 @@ export function VaultPasskeyChangeIntroView({
   onStart,
 }: {
   protectedCount: number;
-  otherKey?: VaultPasskeyKeySummary | null;
-  targetKey?: VaultPasskeyKeySummary | null;
   busy: boolean;
   error: string | null;
-  aside?: string | null;
   entryIssue?: Exclude<VaultEntryIssue, 'desktop'> | null;
   browserHandoff?: boolean;
   onOpenInBrowser?: () => void;
   onCancel: () => void;
   onStart: () => void;
 }) {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const title = t('vaults.settings.passkey.changeDialog.title');
-  const otherShort = otherKey ? formatVaultPasskeyShort(otherKey, t, i18n.language, targetKey) : null;
-  const lines = otherShort
-    ? [
-        t('vaults.settings.passkey.changeDialog.introFactConfirmOther', { other: otherShort.trim() }),
-        t('vaults.settings.passkey.changeDialog.introFactBackupTruth'),
-      ]
-    : [
-        t('vaults.settings.passkey.changeDialog.introFactConfirm'),
-        t('vaults.settings.passkey.changeDialog.introFactActiveUntilVerify'),
-        t('vaults.settings.passkey.changeDialog.introFactBackupTruth'),
-      ];
-  const actionLabel = otherShort
-    ? t('vaults.settings.passkey.changeDialog.introActionOther', { other: otherShort })
-    : t('vaults.settings.passkey.changeDialog.introAction');
-
   return (
     <>
       <DialogTitle className="sr-only">{title}</DialogTitle>
@@ -640,10 +629,15 @@ export function VaultPasskeyChangeIntroView({
         icon={KeyRound}
         title={title}
         subtitle={t('vaults.settings.passkey.changeDialog.introSubtitle', { count: protectedCount })}
-        step={otherKey ? t('vaults.settings.passkey.changeDialog.step1of3') : t('vaults.settings.passkey.changeDialog.step1')}
+        step={t('vaults.settings.passkey.changeDialog.step1')}
       />
       <VaultPasskeySection>
-        <VaultPasskeyFacts lines={lines} />
+        <VaultPasskeyFacts
+          lines={[
+            t('vaults.settings.passkey.changeDialog.introFactConfirm'),
+            t('vaults.settings.passkey.changeDialog.introFactActiveUntilVerify'),
+          ]}
+        />
         {entryIssue ? (
           <div className="mt-3">
             <VaultEntryNotice issue={entryIssue} />
@@ -662,7 +656,6 @@ export function VaultPasskeyChangeIntroView({
             {error}
           </div>
         ) : null}
-        {aside ? <p className="mt-2 text-xs leading-relaxed text-muted">{aside}</p> : null}
       </VaultPasskeySection>
       <VaultPasskeyDialogFoot>
         <Button type="button" variant="ghost" onClick={onCancel} disabled={busy}>
@@ -682,7 +675,7 @@ export function VaultPasskeyChangeIntroView({
             disabled={busy || Boolean(entryIssue)}
           >
             {busy ? <Loader2 className="size-4 animate-spin" /> : <Fingerprint className="size-4" />}
-            {actionLabel}
+            {t('vaults.settings.passkey.changeDialog.introAction')}
           </Button>
         )}
       </VaultPasskeyDialogFoot>
@@ -691,270 +684,38 @@ export function VaultPasskeyChangeIntroView({
 }
 
 /**
- * Step 1 of adding a second independent passkey (ui/design: vault/two-passkeys-window/add-1).
- */
-export function VaultPasskeyAddIntroView({
-  busy,
-  error,
-  aside,
-  entryIssue,
-  browserHandoff,
-  onOpenInBrowser,
-  onCancel,
-  onStart,
-}: {
-  busy: boolean;
-  error: string | null;
-  aside?: string | null;
-  entryIssue?: Exclude<VaultEntryIssue, 'desktop'> | null;
-  browserHandoff?: boolean;
-  onOpenInBrowser?: () => void;
-  onCancel: () => void;
-  onStart: () => void;
-}) {
-  const { t } = useTranslation();
-  const title = t('vaults.settings.passkey.addDialog.title');
-  return (
-    <>
-      <DialogTitle className="sr-only">{title}</DialogTitle>
-      <VaultPasskeyDialogHead
-        icon={KeyRound}
-        title={title}
-        step={t('vaults.settings.passkey.addDialog.step1')}
-      />
-      <VaultPasskeySection>
-        <VaultPasskeyFacts
-          lines={[
-            t('vaults.settings.passkey.addDialog.introFactConfirm'),
-            t('vaults.settings.passkey.addDialog.introFactElsewhere'),
-          ]}
-        />
-        {entryIssue ? (
-          <div className="mt-3">
-            <VaultEntryNotice issue={entryIssue} />
-          </div>
-        ) : null}
-        {error ? (
-          <div
-            role="alert"
-            className="mt-3 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive-ink"
-          >
-            {error}
-          </div>
-        ) : null}
-        {aside ? <p className="mt-2 text-xs leading-relaxed text-muted">{aside}</p> : null}
-      </VaultPasskeySection>
-      <VaultPasskeyDialogFoot>
-        <Button type="button" variant="ghost" onClick={onCancel} disabled={busy}>
-          {t('vaults.settings.passkey.changeDialog.cancel')}
-        </Button>
-        {browserHandoff && onOpenInBrowser ? (
-          <Button type="button" variant="default" className="gap-1.5" onClick={onOpenInBrowser}>
-            <ExternalLink className="size-4" />
-            {t('vaults.settings.passkey.addInBrowser')}
-          </Button>
-        ) : (
-          <Button
-            type="button"
-            variant="default"
-            className="gap-1.5"
-            onClick={onStart}
-            disabled={busy || Boolean(entryIssue)}
-          >
-            {busy ? <Loader2 className="size-4 animate-spin" /> : <Fingerprint className="size-4" />}
-            {t('vaults.settings.passkey.addDialog.introAction')}
-          </Button>
-        )}
-      </VaultPasskeyDialogFoot>
-    </>
-  );
-}
-
-/**
- * Step 2 of 2-key Replace (after Tap 1 authorize): create a new replacement passkey OR take the
- * halfway revocation link (`手边没有新的，先让旧的作废`, zero extra WebAuthn tap).
- * (ui/design: vault/two-passkeys-window/replace-2)
- */
-export function VaultPasskeyReplaceStep2View({
-  otherKey,
-  targetKey,
-  busy,
-  error,
-  aside,
-  onCancel,
-  onCreateNew,
-  onChooseRevoke,
-}: {
-  otherKey: VaultPasskeyKeySummary | null;
-  targetKey: VaultPasskeyKeySummary | null;
-  busy: boolean;
-  error: string | null;
-  aside?: string | null;
-  onCancel: () => void;
-  onCreateNew: () => void;
-  onChooseRevoke?: () => void;
-}) {
-  const { t, i18n } = useTranslation();
-  const title = t('vaults.settings.passkey.changeDialog.createTitle');
-  const otherInText = otherKey ? formatVaultPasskeyInText(otherKey, t, i18n.language, targetKey) : null;
-  return (
-    <>
-      <DialogTitle className="sr-only">{title}</DialogTitle>
-      <VaultPasskeyDialogHead
-        icon={KeyRound}
-        title={title}
-        step={t('vaults.settings.passkey.changeDialog.step2of3')}
-      />
-      <VaultPasskeySection>
-        <p className="text-passkey-body leading-relaxed text-foreground">
-          {otherInText
-            ? t('vaults.settings.passkey.changeDialog.createBodyOther', { other: otherInText })
-            : t('vaults.settings.passkey.changeDialog.createBodyOnly')}
-        </p>
-        {error ? (
-          <div
-            role="alert"
-            className="mt-3 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive-ink"
-          >
-            {error}
-          </div>
-        ) : null}
-        {aside ? <p className="mt-2 text-xs leading-relaxed text-muted">{aside}</p> : null}
-        {onChooseRevoke ? (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={onChooseRevoke}
-            className="mt-4 inline-flex min-h-10 w-fit cursor-pointer items-center text-left text-passkey-body font-medium text-cyan-ink hover:underline disabled:opacity-50"
-          >
-            {t('vaults.settings.passkey.revokeDialog.link')}
-          </button>
-        ) : null}
-      </VaultPasskeySection>
-      <VaultPasskeyDialogFoot>
-        <Button type="button" variant="ghost" onClick={onCancel} disabled={busy}>
-          {t('vaults.settings.passkey.changeDialog.cancel')}
-        </Button>
-        <Button type="button" variant="default" className="gap-1.5" onClick={onCreateNew} disabled={busy}>
-          {busy ? <Loader2 className="size-4 animate-spin" /> : <Fingerprint className="size-4" />}
-          {t('vaults.settings.passkey.changeDialog.createAction')}
-        </Button>
-      </VaultPasskeyDialogFoot>
-    </>
-  );
-}
-
-/**
- * Halfway 2 -> 1 revoke confirmation (`手边没有新的，先让旧的作废`, zero extra WebAuthn tap).
- * (ui/design: vault/two-passkeys-window/replace-2-revoke)
- */
-export function VaultPasskeyRevokeConfirmView({
-  targetKey,
-  otherKey,
-  busy,
-  error,
-  onBack,
-  onConfirmRevoke,
-}: {
-  targetKey: VaultPasskeyKeySummary;
-  otherKey: VaultPasskeyKeySummary;
-  busy: boolean;
-  error: string | null;
-  onBack: () => void;
-  onConfirmRevoke: () => void;
-}) {
-  const { t, i18n } = useTranslation();
-  const title = t('vaults.settings.passkey.revokeDialog.title');
-  const oldText = formatVaultPasskeyInText(targetKey, t, i18n.language, otherKey);
-  const otherText = formatVaultPasskeyInText(otherKey, t, i18n.language, targetKey);
-  return (
-    <>
-      <DialogTitle className="sr-only">{title}</DialogTitle>
-      <VaultPasskeyDialogHead icon={KeyRound} title={title} />
-      <VaultPasskeySection>
-        {busy ? (
-          <div role="status" className="flex items-center gap-2.5 text-passkey-body text-foreground">
-            <Loader2 className="size-4 shrink-0 animate-spin text-mint-ink" />
-            {t('vaults.settings.passkey.revokeDialog.working')}
-          </div>
-        ) : (
-          <VaultPasskeyFacts
-            lines={[
-              t('vaults.settings.passkey.revokeDialog.factReencrypt', { old: oldText }),
-              t('vaults.settings.passkey.revokeDialog.factRemaining', { other: otherText }),
-              t('vaults.settings.passkey.revokeDialog.factBackupTruth'),
-            ]}
-          />
-        )}
-        {error ? (
-          <div
-            role="alert"
-            className="mt-3 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive-ink"
-          >
-            {error}
-          </div>
-        ) : null}
-      </VaultPasskeySection>
-      {!busy ? (
-        <VaultPasskeyDialogFoot>
-          <Button type="button" variant="ghost" onClick={onBack}>
-            {t('vaults.settings.passkey.revokeDialog.back')}
-          </Button>
-          <Button type="button" variant="default" onClick={onConfirmRevoke}>
-            {t('vaults.settings.passkey.revokeDialog.confirm')}
-          </Button>
-        </VaultPasskeyDialogFoot>
-      ) : (
-        <div className="h-2" />
-      )}
-    </>
-  );
-}
-
-/**
- * Step 2/3 of Passkey Change or Add: verify the newly created passkey in a fresh sandbox
- * (ui/design: vault/passkey/change-verify, vault/two-passkeys-window/add-3, replace-3).
+ * Step 2 of Stage-1 legacy 1-for-1 Passkey Change: verify the newly created replacement passkey
+ * in a fresh sandbox (ui/design: vault/passkey/change-verify, vault/passkey/phone-change-verify).
  */
 export function VaultPasskeyChangeVerifyView({
-  mode,
   busy,
   error,
   onCancel,
   onVerify,
 }: {
-  mode?: 'add' | 'replace';
   busy: boolean;
   error: string | null;
   onCancel: () => void;
   onVerify: () => void;
 }) {
   const { t } = useTranslation();
-  const isAdd = mode === 'add';
-  const title = isAdd
-    ? t('vaults.settings.passkey.addDialog.verifyTitle')
-    : t('vaults.settings.passkey.changeDialog.title');
-  const step = isAdd
-    ? t('vaults.settings.passkey.addDialog.step3')
-    : mode === 'replace'
-      ? t('vaults.settings.passkey.changeDialog.step3of3')
-      : t('vaults.settings.passkey.changeDialog.step2');
-  const lines = isAdd
-    ? [t('vaults.settings.passkey.addDialog.verifyFactTestOpen')]
-    : [
-        t('vaults.settings.passkey.changeDialog.verifyFactTestOpen'),
-        t('vaults.settings.passkey.changeDialog.verifyFactStillActive'),
-      ];
+  const title = t('vaults.settings.passkey.changeDialog.title');
   return (
     <>
       <DialogTitle className="sr-only">{title}</DialogTitle>
       <VaultPasskeyDialogHead
         icon={KeyRound}
         title={title}
-        subtitle={isAdd ? undefined : t('vaults.settings.passkey.changeDialog.verifySubtitle')}
-        step={step}
+        subtitle={t('vaults.settings.passkey.changeDialog.verifySubtitle')}
+        step={t('vaults.settings.passkey.changeDialog.step2')}
       />
       <VaultPasskeySection>
-        <VaultPasskeyFacts lines={lines} />
+        <VaultPasskeyFacts
+          lines={[
+            t('vaults.settings.passkey.changeDialog.verifyFactTestOpen'),
+            t('vaults.settings.passkey.changeDialog.verifyFactStillActive'),
+          ]}
+        />
         {error ? (
           <div
             role="alert"
@@ -970,9 +731,7 @@ export function VaultPasskeyChangeVerifyView({
         </Button>
         <Button type="button" variant="default" className="gap-1.5" onClick={onVerify} disabled={busy}>
           {busy ? <Loader2 className="size-4 animate-spin" /> : <Fingerprint className="size-4" />}
-          {isAdd
-            ? t('vaults.settings.passkey.addDialog.verifyAction')
-            : t('vaults.settings.passkey.changeDialog.verifyAction')}
+          {t('vaults.settings.passkey.changeDialog.verifyAction')}
         </Button>
       </VaultPasskeyDialogFoot>
     </>
@@ -980,10 +739,9 @@ export function VaultPasskeyChangeVerifyView({
 }
 
 /**
- * Uncertain-commit reconciliation state while checking whether `/commit` landed
+ * Uncertain-commit reconciliation state while checking whether `/commit` or `/revoke` landed
  * (ui/design: vault/passkey/change-confirming). When reconciliation itself cannot confirm the
- * outcome, stays neutral (keep both passkeys) with Close and Check again actions instead of
- * advising removal of either passkey.
+ * outcome, stays neutral (keep both passkeys) with Close and Check again actions.
  */
 export function VaultPasskeyChangeConfirmingView({
   uncertain = false,
@@ -1005,7 +763,6 @@ export function VaultPasskeyChangeConfirmingView({
       <VaultPasskeyDialogHead
         icon={KeyRound}
         title={title}
-        step={t('vaults.settings.passkey.changeDialog.step2')}
       />
       <VaultPasskeySection>
         {showChecking ? (

@@ -38,6 +38,7 @@ import type {
 import { isVaultPasskeyFallback } from './vaultBrowserHandoff';
 import { vaultErrorMessage } from './vaultErrors';
 import {
+  isPasskeyRotateRevokeChosenResult,
   isPasskeyRotateRevokeResult,
   samePasskeyRootWrapMeta,
   type PasskeyRotateAuthorizeContext,
@@ -50,6 +51,7 @@ import {
   type PasskeyRotateRevokeResult,
   type PasskeyRotateRevokeSampleRecord,
   type PasskeyRotateSampleRecord,
+  type PasskeyRotateUiContext,
   type PasskeyRotateVerifyContext,
   type PasskeyRotateVerifyResult,
 } from './vaultPasskeyChangeWire';
@@ -211,6 +213,7 @@ export type PasskeyChangeSandbox = {
       context: PasskeyRotateAuthorizeContext;
       wrapMeta: string;
       existingProviderId?: string | null;
+      uiContext?: PasskeyRotateUiContext;
     },
     authorizationWindow?: string,
   ) => Promise<PasskeyRotateAuthorizeResult>;
@@ -222,6 +225,7 @@ export type PasskeyChangeSandbox = {
       authzRegistrationOptions: Record<string, unknown>;
       records?: PasskeyRotateRecordInput[];
       existingProviderId?: string | null;
+      uiContext?: PasskeyRotateUiContext;
     },
     authorizationWindow?: string,
   ) => Promise<PasskeyRotateCreateOrRevokeResult>;
@@ -230,6 +234,7 @@ export type PasskeyChangeSandbox = {
       context: PasskeyRotateVerifyContext;
       stagedNewWrapMeta: string;
       sampleRecord: PasskeyRotateSampleRecord | null;
+      uiContext?: PasskeyRotateUiContext;
     },
     authorizationWindow?: string,
   ) => Promise<PasskeyRotateVerifyResult>;
@@ -240,7 +245,6 @@ export type PasskeyChangeSandbox = {
     vaultUserHandle?: string;
   }) => Promise<PasskeyRotateRevokeResult>;
   resolvePasskeyRotateExpired?: (payload: {
-    rotationId?: string;
     outcome: PasskeyRotateExpiredOutcome;
     flow: PasskeyRotateExpiredFlow;
   }) => Promise<void>;
@@ -425,9 +429,9 @@ export async function resolvePasskeyRotateExpiry(params: {
   }
 
   if (params.sandbox?.resolvePasskeyRotateExpired) {
+    // Exact 2-key payload required by vault-sandbox#72 (`outcome` and `flow`).
     await params.sandbox
       .resolvePasskeyRotateExpired({
-        rotationId: params.rotationId,
         outcome,
         flow: params.flow,
       })
@@ -698,6 +702,37 @@ export async function runPasskeyChangeCreateAndStage(
       return { ok: false, stage: 'before-create', ...classifySandboxError(error) };
     }
 
+    if (isPasskeyRotateRevokeChosenResult(tap2)) {
+      if (!session.sandbox.revokePasskeyRotate) {
+        return { ok: false, stage: 'before-create', reason: 'sandbox_unavailable', code: 'passkey_rotate_unavailable' };
+      }
+      let revokePayload: PasskeyRotateRevokeResult;
+      try {
+        revokePayload = await session.sandbox.revokePasskeyRotate({
+          rotationId: session.rotationId,
+          records: session.records ?? [],
+          vaultUserHandle: session.vaultUserHandle,
+        });
+      } catch (error) {
+        return { ok: false, stage: 'before-create', ...classifySandboxError(error) };
+      }
+      const outcome = await submitAndReconcileRevoke({
+        api: deps.api,
+        resetSandbox,
+        rotationId: session.rotationId,
+        oldWrapMeta: session.oldWrapMeta,
+        payload: revokePayload,
+      });
+      if (outcome.ok) {
+        completedOk = true;
+        return outcome;
+      }
+      if (outcome.reason === 'commit_uncertain' || outcome.reason === 'commit_uncertain_unchanged') {
+        skipFinallyCancel = true;
+      }
+      return { ...outcome, stage: 'before-create' };
+    }
+
     if (isPasskeyRotateRevokeResult(tap2)) {
       const { kind: _kind, ...revokePayload } = tap2;
       const outcome = await submitAndReconcileRevoke({
@@ -960,6 +995,37 @@ export async function runPasskeyChangeStep1(
       return { ok: false, stage: 'before-create', ...classifySandboxError(error) };
     }
 
+    if (isPasskeyRotateRevokeChosenResult(tap2)) {
+      if (!sandbox1.revokePasskeyRotate) {
+        return { ok: false, stage: 'before-create', reason: 'sandbox_unavailable', code: 'passkey_rotate_unavailable' };
+      }
+      let revokePayload: PasskeyRotateRevokeResult;
+      try {
+        revokePayload = await sandbox1.revokePasskeyRotate({
+          rotationId,
+          records: authz.records ?? [],
+          vaultUserHandle: authz.vault_user_handle,
+        });
+      } catch (error) {
+        return { ok: false, stage: 'before-create', ...classifySandboxError(error) };
+      }
+      const outcome = await submitAndReconcileRevoke({
+        api: deps.api,
+        resetSandbox,
+        rotationId,
+        oldWrapMeta,
+        payload: revokePayload,
+      });
+      if (outcome.ok) {
+        stagedOk = true;
+        return outcome;
+      }
+      if (outcome.reason === 'commit_uncertain' || outcome.reason === 'commit_uncertain_unchanged') {
+        skipFinallyCancel = true;
+      }
+      return { ...outcome, stage: 'before-create' };
+    }
+
     if (isPasskeyRotateRevokeResult(tap2)) {
       const { kind: _kind, ...revokePayload } = tap2;
       const outcome = await submitAndReconcileRevoke({
@@ -1215,6 +1281,398 @@ export async function runPasskeyChangeStep2(
   };
 }
 
+export type TwoPasskeysSingleWindowOutcome =
+  | {
+      ok: true;
+      action: 'added' | 'replaced' | 'revoked';
+      wrapMeta: string;
+      passkey?: VaultPasskeyStatus;
+    }
+  | {
+      ok: false;
+      stage: 'before-create' | 'after-create';
+      reason: PasskeyChangeFailureReason;
+      code?: string;
+      message?: string;
+      passkey?: VaultPasskeyStatus;
+      reconcile?: PendingPasskeyReconcile;
+    };
+
+/**
+ * Approved single-window 4-click flow for Two Independent Passkeys (`mode: "add" | "replace"`):
+ * clicking `[添加第二把]` or `[更换]` synchronously opens ONE top-level sandbox window that carries
+ * Steps 1 -> 2 (including Step-2 retries, legacy-Apple confirmation, and halfway revoke) -> silent
+ * cold Sandbox #2 reload in the SAME open window (`location.replace` with fresh query param) ->
+ * Step 3 verification -> `/commit` (with fenced reconciliation on uncertain responses).
+ *
+ * Guard (`ses9sqtbm8544/23067`): if `/stage` fails or throws before reload runs, `finally` ALWAYS
+ * closes the open `正在准备试开…` popup; the popup stays open ONLY on `passkey_rotate_expired`
+ * (so the user sees the `time-over` screen and clicks `关闭` inside the window).
+ */
+export async function runTwoPasskeysSingleWindowFlow(
+  deps: PasskeyChangeDeps,
+  options: {
+    mode: PasskeyRotateMode;
+    targetFactorId?: string;
+    uiContext?: PasskeyRotateUiContext;
+    onConfirming?: () => void;
+  },
+): Promise<TwoPasskeysSingleWindowOutcome> {
+  const getSandbox = deps.getSandbox ?? getVaultSandboxClient;
+  const resetSandbox = deps.resetSandbox ?? resetVaultSandboxClient;
+  const openAuthWindow = deps.openAuthWindow ?? openVaultAuthorizationWindow;
+
+  let authWindow: VaultAuthorizationWindow | null;
+  try {
+    authWindow = openAuthWindow('passkey_change');
+  } catch (error) {
+    return { ok: false, stage: 'before-create', ...classifySandboxError(error) };
+  }
+  if (!authWindow) {
+    return { ok: false, stage: 'before-create', reason: 'popup_blocked', code: 'authorization_popup_blocked' };
+  }
+
+  let sandbox1: PasskeyChangeSandbox | null = null;
+  let verifyWindow: VaultAuthorizationWindow | null = null;
+  let rotationId: string | undefined;
+  let finishedOk = false;
+  let skipFinallyCancel = false;
+  let keepWindowOpenOnExpired = false;
+
+  try {
+    const beginPayload = buildBeginPayload(options);
+    const begin = await deps.api.beginVaultPasskeyChange(beginPayload).catch((error) => ({
+      ok: false as const,
+      rotation_id: undefined,
+      mode: undefined,
+      target_factor_id: undefined,
+      existing_provider_id: undefined,
+      surviving_provider_id: undefined,
+      context: undefined,
+      wrap_meta: undefined,
+      code: errorCode(error),
+      message: errorText(error),
+    }));
+    if (!begin?.ok || !begin.rotation_id || !begin.context || !begin.wrap_meta) {
+      return { ok: false, stage: 'before-create', ...classifyServerFailure(begin?.code, begin?.message) };
+    }
+    rotationId = begin.rotation_id;
+    const oldWrapMeta = begin.wrap_meta;
+    const existingProviderId =
+      options.mode === 'add' ? (begin.existing_provider_id ?? null) : (begin.surviving_provider_id ?? null);
+
+    // Tap 1: authorize inside the top-level sandbox window (window stays open for Step 2).
+    let tap1: PasskeyRotateAuthorizeResult;
+    try {
+      sandbox1 = await getSandbox();
+      tap1 = await sandbox1.authorizePasskeyRotate(
+        {
+          context: begin.context,
+          wrapMeta: oldWrapMeta,
+          existingProviderId,
+          ...(options.uiContext ? { uiContext: options.uiContext } : {}),
+        },
+        authWindow.id,
+      );
+    } catch (error) {
+      if (errorCode(error) === 'passkey_rotate_expired') {
+        keepWindowOpenOnExpired = true;
+        skipFinallyCancel = true;
+        await resolvePasskeyRotateExpiry({
+          api: deps.api,
+          sandbox: sandbox1,
+          rotationId,
+          flow: options.mode,
+          madePasskey: extractMadePasskeyFlag(error),
+        });
+      }
+      return { ok: false, stage: 'before-create', ...classifySandboxError(error) };
+    }
+
+    const authz = await deps.api
+      .authorizeVaultPasskeyChange({
+        rotation_id: rotationId,
+        challenge_id: tap1.challengeId,
+        assertion: tap1.assertion,
+      })
+      .catch((error) => ({
+        ok: false as const,
+        rotation_id: undefined,
+        server_nonce: undefined,
+        vault_user_handle: undefined,
+        authz_registration_options: undefined,
+        records: undefined,
+        code: errorCode(error),
+        message: errorText(error),
+      }));
+    if (
+      !authz?.ok
+      || !authz.server_nonce
+      || !authz.vault_user_handle
+      || !isRecord(authz.authz_registration_options)
+    ) {
+      return { ok: false, stage: 'before-create', ...classifyServerFailure(authz?.code, authz?.message) };
+    }
+
+    // Tap 2: create passkey, handle retries/legacy-Apple confirm, OR halfway revoke inside the same window.
+    let tap2: PasskeyRotateCreateOrRevokeResult;
+    try {
+      tap2 = await sandbox1.createReplacementPasskey({
+        rotationId,
+        serverNonce: authz.server_nonce,
+        vaultUserHandle: authz.vault_user_handle,
+        authzRegistrationOptions: authz.authz_registration_options as Record<string, unknown>,
+        ...(authz.records !== undefined ? { records: authz.records } : {}),
+        existingProviderId,
+        ...(options.uiContext ? { uiContext: options.uiContext } : {}),
+      });
+    } catch (error) {
+      if (errorCode(error) === 'passkey_rotate_expired') {
+        keepWindowOpenOnExpired = true;
+        skipFinallyCancel = true;
+        await resolvePasskeyRotateExpiry({
+          api: deps.api,
+          sandbox: sandbox1,
+          rotationId,
+          flow: options.mode,
+          madePasskey: extractMadePasskeyFlag(error),
+        });
+      }
+      return { ok: false, stage: 'before-create', ...classifySandboxError(error) };
+    }
+
+    // Outcome A: Halfway revoke chosen inside the sandbox window (zero extra WebAuthn tap).
+    if (isPasskeyRotateRevokeChosenResult(tap2) || isPasskeyRotateRevokeResult(tap2)) {
+      let revokePayload: PasskeyRotateRevokeResult;
+      if (isPasskeyRotateRevokeChosenResult(tap2)) {
+        if (!sandbox1.revokePasskeyRotate) {
+          return { ok: false, stage: 'before-create', reason: 'sandbox_unavailable', code: 'passkey_rotate_unavailable' };
+        }
+        try {
+          revokePayload = await sandbox1.revokePasskeyRotate({
+            rotationId,
+            records: authz.records ?? [],
+            vaultUserHandle: authz.vault_user_handle,
+          });
+        } catch (error) {
+          return { ok: false, stage: 'before-create', ...classifySandboxError(error) };
+        }
+      } else {
+        const { kind: _kind, ...rest } = tap2;
+        revokePayload = rest;
+      }
+
+      const revokeOutcome = await submitAndReconcileRevoke({
+        api: deps.api,
+        resetSandbox,
+        rotationId,
+        oldWrapMeta,
+        payload: revokePayload,
+      });
+      if (revokeOutcome.ok) {
+        finishedOk = true;
+        return {
+          ok: true,
+          action: 'revoked',
+          wrapMeta: revokeOutcome.wrapMeta,
+          passkey: revokeOutcome.passkey,
+        };
+      }
+      if (revokeOutcome.reason === 'commit_uncertain' || revokeOutcome.reason === 'commit_uncertain_unchanged') {
+        skipFinallyCancel = true;
+      }
+      return { ...revokeOutcome, stage: 'before-create' };
+    }
+
+    // Outcome B: New passkey created -> stage on server -> cold reload SAME window -> Tap 3 -> commit.
+    const staged = await deps.api
+      .stageVaultPasskeyChange({
+        rotation_id: rotationId,
+        new_wrap_meta: tap2.newWrapMeta,
+        registration: tap2.registration,
+        tag1: tap2.tag1,
+        ...(tap2.rewrappedRecords !== undefined ? { rewrapped_records: tap2.rewrappedRecords } : {}),
+        ...(tap2.confirmLegacyNotApple === true ? { confirm_legacy_not_apple: true } : {}),
+      })
+      .catch((error) => ({
+        ok: false as const,
+        rotation_id: undefined,
+        verify_context: undefined,
+        staged_new_wrap_meta: undefined,
+        sample_record: undefined,
+        code: errorCode(error),
+        message: errorText(error),
+      }));
+    if (
+      !staged?.ok
+      || !staged.verify_context
+      || typeof staged.staged_new_wrap_meta !== 'string'
+      || !staged.staged_new_wrap_meta
+      || staged.sample_record === undefined
+    ) {
+      // Guard: `finally` closes the open `正在准备试开…` popup so it never strands open.
+      return { ok: false, stage: 'after-create', ...classifyServerFailure(staged?.code, staged?.message) };
+    }
+
+    const stagedRotationId = staged.rotation_id || rotationId;
+    const stagedNewWrapMeta = staged.staged_new_wrap_meta;
+    const stagedInfo: StagedPasskeyChange = {
+      rotationId: stagedRotationId,
+      mode: options.mode,
+      targetFactorId: options.targetFactorId,
+      verifyContext: staged.verify_context,
+      stagedNewWrapMeta,
+      sampleRecord: staged.sample_record,
+      oldWrapMeta,
+      newProviderId: tap2.providerId ?? null,
+    };
+
+    // Detach the still-open popup BEFORE destroying Sandbox #1, then force a full cold document
+    // reload in that SAME window for brand-new Sandbox #2 (zero extra clicks, zero memory carryover).
+    const reloadSameWindow = authWindow.detachForColdReload?.() ?? null;
+    resetSandbox();
+    sandbox1 = null;
+
+    verifyWindow = reloadSameWindow ? reloadSameWindow() : null;
+    if (!verifyWindow) {
+      return {
+        ok: false,
+        stage: 'after-create',
+        reason: 'cancelled',
+        code: 'authorization_window_closed',
+      };
+    }
+
+    let tap3: PasskeyRotateVerifyResult;
+    let sandbox2: PasskeyChangeSandbox | null = null;
+    try {
+      sandbox2 = await getSandbox();
+      tap3 = await sandbox2.verifyReplacementPasskey(
+        {
+          context: stagedInfo.verifyContext,
+          stagedNewWrapMeta: stagedInfo.stagedNewWrapMeta,
+          sampleRecord: stagedInfo.sampleRecord,
+          uiContext: { newProviderId: tap2.providerId ?? null },
+        },
+        verifyWindow.id,
+      );
+    } catch (error) {
+      if (errorCode(error) === 'passkey_rotate_expired') {
+        keepWindowOpenOnExpired = true;
+        skipFinallyCancel = true;
+        const outcome = await resolvePasskeyRotateExpiry({
+          api: deps.api,
+          sandbox: sandbox2,
+          rotationId: stagedRotationId,
+          flow: options.mode,
+          madePasskey: true,
+          staged: stagedInfo,
+        });
+        if (outcome === 'unknown') {
+          return {
+            ok: false,
+            stage: 'after-create',
+            reason: 'commit_uncertain',
+            code: 'passkey_rotate_expired',
+            reconcile: {
+              kind: 'commit',
+              rotationId: stagedRotationId,
+              oldWrapMeta,
+              stagedNewWrapMeta,
+              mode: options.mode,
+            },
+          };
+        }
+      }
+      return { ok: false, stage: 'after-create', ...classifySandboxError(error) };
+    } finally {
+      if (!keepWindowOpenOnExpired) verifyWindow.close();
+    }
+
+    const isDefiniteCommitRefusal = (code: string | undefined): code is string =>
+      Boolean(code && code !== 'state_changed' && SERVER_REASONS[code]);
+
+    try {
+      const committed = await deps.api.commitVaultPasskeyChange({
+        rotation_id: stagedRotationId,
+        challenge_id: tap3.challengeId,
+        assertion: tap3.assertion,
+        tag2: tap3.tag2,
+      });
+      if (committed?.ok) {
+        finishedOk = true;
+        return {
+          ok: true,
+          action: options.mode === 'add' ? 'added' : 'replaced',
+          wrapMeta: committed.wrap_meta || stagedNewWrapMeta,
+          passkey: committed.passkey,
+        };
+      }
+      if (isDefiniteCommitRefusal(committed?.code)) {
+        return { ok: false, stage: 'after-create', ...classifyServerFailure(committed.code, committed.message) };
+      }
+    } catch (error) {
+      const code = errorCode(error);
+      if (isDefiniteCommitRefusal(code)) {
+        return { ok: false, stage: 'after-create', ...classifyServerFailure(code, errorText(error)) };
+      }
+    }
+
+    options.onConfirming?.();
+    skipFinallyCancel = true;
+    const reconciled = await reconcilePasskeyChangeCommit({
+      api: deps.api,
+      rotationId: stagedRotationId,
+      oldWrapMeta,
+      stagedNewWrapMeta,
+    });
+    if (reconciled.ok) {
+      finishedOk = true;
+      return {
+        ok: true,
+        action: options.mode === 'add' ? 'added' : 'replaced',
+        wrapMeta: reconciled.wrapMeta,
+        passkey: reconciled.passkey,
+      };
+    }
+    if (reconciled.outcome === 'unchanged') {
+      return {
+        ok: false,
+        stage: 'after-create',
+        reason: 'commit_uncertain_unchanged',
+        code: 'commit_uncertain_unchanged',
+        passkey: reconciled.passkey,
+      };
+    }
+    return {
+      ok: false,
+      stage: 'after-create',
+      reason: 'commit_uncertain',
+      code: 'commit_uncertain',
+      reconcile: {
+        kind: 'commit',
+        rotationId: stagedRotationId,
+        oldWrapMeta,
+        stagedNewWrapMeta,
+        mode: options.mode,
+      },
+    };
+  } finally {
+    if (!keepWindowOpenOnExpired) {
+      authWindow.close();
+      verifyWindow?.close();
+    }
+    if (!finishedOk) {
+      if (sandbox1) {
+        void sandbox1.cancelPasskeyRotate().catch(() => {});
+      }
+      if (rotationId && !skipFinallyCancel) {
+        void deps.api.cancelVaultPasskeyChange({ rotation_id: rotationId }).catch(() => {});
+      }
+    }
+  }
+}
+
 export function passkeyChangeBlockedMessage(
   t: TFunction,
   reason: VaultPasskeyChangeBlockedReason | VaultPasskeyAddBlockedReason | null | undefined,
@@ -1264,8 +1722,6 @@ export function passkeyChangeFailureMessage(
       return t('vaults.settings.passkey.changeDialog.errors.sameStore');
     case 'same_store_blocked':
       return t('vaults.settings.passkey.changeDialog.errors.sameStoreBlocked');
-    case 'legacy_apple_unconfirmed':
-      return t('vaults.settings.passkey.changeDialog.errors.legacyAppleUnconfirmed');
     case 'owner_only':
       return t('vaults.settings.passkey.noteMember');
     case 'expired':

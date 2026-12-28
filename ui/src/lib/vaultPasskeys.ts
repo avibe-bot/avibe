@@ -171,42 +171,65 @@ export function formatVaultPasskeyShort(
     : t('vaults.settings.passkey.shortFromDate', { day });
 }
 
+/** Whether this passkey has failed a real Protected open attempt (backend records `status: "drifted"` or `"dead"`). */
+export function isPasskeyStopped(key: Pick<VaultPasskeyKeySummary, 'status'>): boolean {
+  return key.status === 'dead' || key.status === 'drifted';
+}
+
+/** Whether a Standard-tier probe flagged potential drift before an actual Protected open failed. */
+export function isPasskeyStandardDrifted(key: Pick<VaultPasskeyKeySummary, 'status'>): boolean {
+  return key.status === 'standard_drifted';
+}
+
 /**
  * The single quiet fact line under a passkey's name in Settings (exact match to approved Show Page,
- * `kit/vault-keys.ts:keyFact`). No timer reminders, no extra browser/device counts on screen.
+ * `kit/vault-keys.ts:keyFact`), or `null` when the name is already the creation date and the key
+ * has never been verified.
+ *
+ * - Never displays `last_verified_at` (the last time it worked) as a failure date; reads `drifted_at`
+ *   when present and omits the date gracefully when absent.
+ * - Uses `验证过` / `Verified` because the server does not distinguish opening from verifying.
  */
 export function formatVaultPasskeyFact(
   key: VaultPasskeyKeySummary,
   t: TFunction,
   language: string,
   now = Date.now(),
-): string {
-  const refIso = key.last_verified_at || key.created_at;
-  const today = isTodayLocal(refIso, now);
-  const day = today ? t('vaults.settings.passkey.factToday') : formatVaultDay(refIso, language, now);
-
-  if (key.status === 'dead') {
-    return today
-      ? t('vaults.settings.passkey.factDeadToday')
-      : t('vaults.settings.passkey.factDeadOnDay', { day });
+): string | null {
+  if (isPasskeyStopped(key)) {
+    if (key.drifted_at) {
+      const today = isTodayLocal(key.drifted_at, now);
+      return today
+        ? t('vaults.settings.passkey.factDeadToday')
+        : t('vaults.settings.passkey.factDeadOnDay', { day: formatVaultDay(key.drifted_at, language, now) });
+    }
+    return t('vaults.settings.passkey.factDeadUndated');
   }
-  if (key.status === 'drifted') {
-    return today
-      ? t('vaults.settings.passkey.factDriftedToday')
-      : t('vaults.settings.passkey.factDriftedOnDay', { day });
+  if (isPasskeyStandardDrifted(key)) {
+    if (key.drifted_at) {
+      const today = isTodayLocal(key.drifted_at, now);
+      return today
+        ? t('vaults.settings.passkey.factDriftedToday')
+        : t('vaults.settings.passkey.factDriftedOnDay', { day: formatVaultDay(key.drifted_at, language, now) });
+    }
+    return t('vaults.settings.passkey.factDriftedUndated');
   }
   if (key.last_verified_at) {
     const elapsed = now - new Date(key.last_verified_at).getTime();
     if (Number.isFinite(elapsed) && elapsed >= 0 && elapsed < 5 * 60_000) {
       return t('vaults.settings.passkey.factVerifiedJustNow');
     }
+    const today = isTodayLocal(key.last_verified_at, now);
     return today
-      ? t('vaults.settings.passkey.factUsedToday')
-      : t('vaults.settings.passkey.factUsedOnDay', { day });
+      ? t('vaults.settings.passkey.factVerifiedToday')
+      : t('vaults.settings.passkey.factVerifiedOnDay', { day: formatVaultDay(key.last_verified_at, language, now) });
   }
+  // When the key's name is already its creation date (no known store), omit the redundant second line.
+  if (!vaultPasskeyPlaceName(key.provider_id, t)) return null;
+  const today = isTodayLocal(key.created_at, now);
   return today
     ? t('vaults.settings.passkey.factCreatedToday')
-    : t('vaults.settings.passkey.factCreatedOnDay', { day });
+    : t('vaults.settings.passkey.factCreatedOnDay', { day: formatVaultDay(key.created_at, language, now) });
 }
 
 export type ParsedWrapMetaCopy = {
@@ -257,15 +280,16 @@ export function deriveVaultKeyNoticeState(
   if (!passkey?.configured || !passkey.is_owner) return null;
   const keys = Array.isArray(passkey.keys) ? passkey.keys : [];
   if (keys.length >= 2) {
-    const dead = keys.find((key) => key.status === 'dead');
-    if (dead) {
-      const other = keys.find((key) => key.id !== dead.id && key.status !== 'dead') ?? keys.find((key) => key.id !== dead.id);
-      if (other) return { kind: 'stopped', failed: dead, other };
+    const stopped = keys.find(isPasskeyStopped);
+    if (stopped) {
+      // Only offer "use <other> for now" when the sibling key is NOT also failed.
+      const healthyOther = keys.find((key) => key.id !== stopped.id && !isPasskeyStopped(key));
+      return healthyOther ? { kind: 'stopped', failed: stopped, other: healthyOther } : null;
     }
-    const drifted = keys.find((key) => key.status === 'drifted');
-    if (drifted) {
-      const other = keys.find((key) => key.id !== drifted.id);
-      if (other) return { kind: 'drifted', failed: drifted, other };
+    const stdDrifted = keys.find(isPasskeyStandardDrifted);
+    if (stdDrifted) {
+      const healthyOther = keys.find((key) => key.id !== stdDrifted.id && !isPasskeyStandardDrifted(key));
+      return healthyOther ? { kind: 'drifted', failed: stdDrifted, other: healthyOther } : null;
     }
     return null;
   }
@@ -274,6 +298,20 @@ export function deriveVaultKeyNoticeState(
     return { kind: 'one' };
   }
   return null;
+}
+
+const vaultPasskeyStatusListeners = new Set<() => void>();
+
+/** Subscribe to passkey drift/verified status updates so top-of-page notices refresh promptly. */
+export function subscribeVaultPasskeyStatusChanged(listener: () => void): () => void {
+  vaultPasskeyStatusListeners.add(listener);
+  return () => {
+    vaultPasskeyStatusListeners.delete(listener);
+  };
+}
+
+export function notifyVaultPasskeyStatusChanged(): void {
+  for (const listener of [...vaultPasskeyStatusListeners]) listener();
 }
 
 /**

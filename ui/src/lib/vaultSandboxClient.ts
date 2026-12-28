@@ -126,6 +126,7 @@ import {
   type PasskeyRotateRevokeResult,
   type PasskeyRotateRevokeSampleRecord,
   type PasskeyRotateSampleRecord,
+  type PasskeyRotateUiContext,
   type PasskeyRotateVerifyContext,
   type PasskeyRotateVerifyResult,
 } from './vaultPasskeyChangeWire';
@@ -274,7 +275,13 @@ type TerminalMessage =
       version: typeof VERSION;
       id: string;
       ok: false;
-      error: { code?: string; message?: string; retryable?: boolean; diagnostics?: unknown } | string;
+      error: {
+        code?: string;
+        message?: string;
+        retryable?: boolean;
+        diagnostics?: unknown;
+        madePasskey?: boolean;
+      } | string;
     };
 
 /** Sandbox→parent one-way notification (protocol v2 §6.4). */
@@ -347,13 +354,21 @@ export class VaultSandboxError extends Error {
   readonly code: string;
   readonly retryable: boolean;
   readonly diagnostics?: VaultPasskeySandboxDiagnostics;
+  readonly madePasskey?: boolean;
 
-  constructor(code: string, message: string, retryable = false, diagnostics?: VaultPasskeySandboxDiagnostics) {
+  constructor(
+    code: string,
+    message: string,
+    retryable = false,
+    diagnostics?: VaultPasskeySandboxDiagnostics,
+    madePasskey?: boolean,
+  ) {
     super(message);
     this.name = 'VaultSandboxError';
     this.code = code;
     this.retryable = retryable;
     if (diagnostics) this.diagnostics = diagnostics;
+    if (typeof madePasskey === 'boolean') this.madePasskey = madePasskey;
   }
 }
 
@@ -401,6 +416,13 @@ function randomId(): string {
 export type VaultAuthorizationWindow = {
   id: string;
   close: () => void;
+  /**
+   * Detaches this still-open popup from Sandbox #1 so `resetVaultSandboxClient()` does not close
+   * it, then returns a launcher that reloads the SAME popup with a fresh random query parameter
+   * (forcing a full document reload into cold Sandbox #2) once called after reset.
+   * Returns `null` if the popup is already closed.
+   */
+  detachForColdReload?: () => (() => VaultAuthorizationWindow | null) | null;
 };
 
 const AUTHORIZATION_WINDOW = { width: 520, height: 760 };
@@ -443,6 +465,57 @@ function showWindowLoading(popup: Window): void {
   }
 }
 
+function bindAuthorizationPopup(popup: Window, forceDocumentReload: boolean): ReservedWindow {
+  const id = randomId();
+  const generation = clientGeneration;
+  const signal = generationController.signal;
+  let closed = false;
+  let detached = false;
+  const close = (): void => {
+    closed = true;
+    authorizationWindows.delete(id);
+    if (detached) return;
+    try { if (!popup.closed) popup.close(); } catch { /* Already closed. */ }
+  };
+  const assertOpen = (): void => {
+    if (closed || detached || popup.closed || generation !== clientGeneration) {
+      throw new VaultSandboxError('sandbox_reset', 'Sandbox authorization was cancelled', true);
+    }
+  };
+  const ready = verifyVaultSandboxIntegrity(signal).then(() => {
+    assertOpen();
+    const url = new URL(VAULT_SANDBOX_IFRAME_URL);
+    // Distinct query parameter forces a true full-document reload when reusing an open popup
+    // already on VAULT_SANDBOX_IFRAME_URL (hash-only replace would not clear volatile memory).
+    if (forceDocumentReload) url.searchParams.set('step', id);
+    url.hash = new URLSearchParams({ mode: 'authorize', id, ...getVaultSandboxAppearance() }).toString();
+    popup.location.replace(url.toString());
+  }).catch((error: unknown) => {
+    const cancelled = closed || detached || popup.closed || generation !== clientGeneration;
+    if (!detached) {
+      try { if (!popup.closed) popup.close(); } catch { /* Already closed. */ }
+    }
+    if (cancelled) throw new VaultSandboxError('sandbox_reset', 'Sandbox authorization was cancelled', true);
+    throw error;
+  });
+  void ready.catch(() => undefined); // The eventual RPC observes this rejection.
+  const windowClosed = (): boolean => {
+    try { return popup.closed; } catch { return true; }
+  };
+  const detachForColdReload = (): (() => VaultAuthorizationWindow | null) | null => {
+    if (closed || detached || windowClosed()) return null;
+    detached = true;
+    authorizationWindows.delete(id);
+    return () => {
+      if (windowClosed()) return null;
+      return bindAuthorizationPopup(popup, true);
+    };
+  };
+  const handle: ReservedWindow = { id, close, ready, assertOpen, windowClosed, detachForColdReload };
+  authorizationWindows.set(id, handle);
+  return handle;
+}
+
 /** Reserve user activation without loading protected code. Each popup is inert
  * until its own verification finishes. The RPC awaits that result by id, so a
  * failed/cancelled popup can never silently fall back to an unverified window. */
@@ -450,9 +523,6 @@ export function openVaultAuthorizationWindow(
   flow: VaultPasskeyDiagnosticFlow = 'approval',
 ): VaultAuthorizationWindow | null {
   assertVaultEntryAvailable();
-  const id = randomId();
-  const generation = clientGeneration;
-  const signal = generationController.signal;
   const popup = openLinkInNewContext('about:blank', authorizationWindowFeatures());
   if (!popup) {
     // A desktop shell that hosts these windows refused one: its passkey steps can't run here.
@@ -462,37 +532,7 @@ export function openVaultAuthorizationWindow(
     return null;
   }
   showWindowLoading(popup);
-  let closed = false;
-  const close = (): void => {
-    closed = true;
-    authorizationWindows.delete(id);
-    try { if (!popup.closed) popup.close(); } catch { /* Already closed. */ }
-  };
-  const assertOpen = (): void => {
-    if (closed || popup.closed || generation !== clientGeneration) {
-      throw new VaultSandboxError('sandbox_reset', 'Sandbox authorization was cancelled', true);
-    }
-  };
-  const ready = verifyVaultSandboxIntegrity(signal).then(() => {
-    assertOpen();
-    const url = new URL(VAULT_SANDBOX_IFRAME_URL);
-    url.hash = new URLSearchParams({ mode: 'authorize', id, ...getVaultSandboxAppearance() }).toString();
-    popup.location.replace(url.toString());
-  }).catch((error: unknown) => {
-    // Keep the failed promise until the caller closes the handle: the RPC must
-    // receive the integrity error, not reinterpret failure as a blocked popup.
-    const cancelled = closed || popup.closed || generation !== clientGeneration;
-    try { if (!popup.closed) popup.close(); } catch { /* Already closed. */ }
-    if (cancelled) throw new VaultSandboxError('sandbox_reset', 'Sandbox authorization was cancelled', true);
-    throw error;
-  });
-  void ready.catch(() => undefined); // The eventual RPC observes this rejection.
-  const windowClosed = (): boolean => {
-    try { return popup.closed; } catch { return true; }
-  };
-  const handle = { id, close, ready, assertOpen, windowClosed };
-  authorizationWindows.set(id, handle);
-  return handle;
+  return bindAuthorizationPopup(popup, false);
 }
 
 function base64(bytes: ArrayBuffer): string {
@@ -599,7 +639,9 @@ export async function verifyVaultSandboxIntegrity(signal?: AbortSignal): Promise
 }
 
 function serializeSandboxError(
-  error: { code?: string; message?: string; retryable?: boolean; diagnostics?: unknown } | string,
+  error:
+    | { code?: string; message?: string; retryable?: boolean; diagnostics?: unknown; madePasskey?: boolean }
+    | string,
 ): VaultSandboxError {
   if (typeof error === 'string') return new VaultSandboxError('sandbox_error', error);
   return new VaultSandboxError(
@@ -607,6 +649,7 @@ function serializeSandboxError(
     typeof error?.message === 'string' ? error.message : 'Sandbox request failed',
     Boolean(error?.retryable),
     parseVaultPasskeySandboxDiagnostics(error?.diagnostics),
+    typeof error?.madePasskey === 'boolean' ? error.madePasskey : undefined,
   );
 }
 
@@ -1539,6 +1582,7 @@ export class VaultSandboxClient {
       context: PasskeyRotateAuthorizeContext;
       wrapMeta: string;
       existingProviderId?: string | null;
+      uiContext?: PasskeyRotateUiContext;
     },
     authorizationWindow?: string,
   ): Promise<PasskeyRotateAuthorizeResult> {
@@ -1551,6 +1595,7 @@ export class VaultSandboxClient {
         context: payload.context,
         wrapMeta: payload.wrapMeta,
         ...(payload.existingProviderId !== undefined ? { existingProviderId: payload.existingProviderId } : {}),
+        ...(payload.uiContext !== undefined ? { uiContext: payload.uiContext } : {}),
       },
       { timeoutMs: INTERACTIVE_TIMEOUT_MS, interactive: true, authorizationWindow },
     );
@@ -1569,6 +1614,7 @@ export class VaultSandboxClient {
       authzRegistrationOptions: Record<string, unknown>;
       records?: PasskeyRotateRecordInput[];
       existingProviderId?: string | null;
+      uiContext?: PasskeyRotateUiContext;
     },
     authorizationWindow?: string,
   ): Promise<PasskeyRotateCreateOrRevokeResult> {
@@ -1586,6 +1632,7 @@ export class VaultSandboxClient {
         authzRegistrationOptions: payload.authzRegistrationOptions,
         ...(payload.records !== undefined ? { records: payload.records } : {}),
         ...(payload.existingProviderId !== undefined ? { existingProviderId: payload.existingProviderId } : {}),
+        ...(payload.uiContext !== undefined ? { uiContext: payload.uiContext } : {}),
       },
       { timeoutMs: INTERACTIVE_TIMEOUT_MS, interactive: true, authorizationWindow },
     );
@@ -1601,6 +1648,7 @@ export class VaultSandboxClient {
       context: PasskeyRotateVerifyContext;
       stagedNewWrapMeta: string;
       sampleRecord: PasskeyRotateSampleRecord | null;
+      uiContext?: PasskeyRotateUiContext;
     },
     authorizationWindow?: string,
   ): Promise<PasskeyRotateVerifyResult> {
@@ -1613,6 +1661,7 @@ export class VaultSandboxClient {
         context: payload.context,
         stagedNewWrapMeta: payload.stagedNewWrapMeta,
         sampleRecord: payload.sampleRecord,
+        ...(payload.uiContext !== undefined ? { uiContext: payload.uiContext } : {}),
       },
       { timeoutMs: INTERACTIVE_TIMEOUT_MS, interactive: true, authorizationWindow },
     );
@@ -1650,13 +1699,12 @@ export class VaultSandboxClient {
   }
 
   async resolvePasskeyRotateExpired(payload: {
-    rotationId?: string;
     outcome: PasskeyRotateExpiredOutcome;
     flow: PasskeyRotateExpiredFlow;
   }): Promise<void> {
     if (!(await this.supports(PASSKEY_ROTATE_RESOLVE_EXPIRED_OP))) return;
+    // Exact 2-key payload required by vault-sandbox#72 (`outcome` and `flow` only).
     await this.request<unknown>(PASSKEY_ROTATE_RESOLVE_EXPIRED_OP, {
-      ...(payload.rotationId ? { rotationId: payload.rotationId } : {}),
       outcome: payload.outcome,
       flow: payload.flow,
     });

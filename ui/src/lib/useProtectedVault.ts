@@ -29,6 +29,7 @@ import { assertVaultEntryAvailable, vaultEntryIssue } from './vaultEntry';
 import { detectVaultPasskeySurface } from './vaultPasskeyDiagnostics';
 import {
   computeVaultRootSha256,
+  notifyVaultPasskeyStatusChanged,
   parseWrapMetaCopies,
   type ParsedWrapMetaCopy,
 } from './vaultPasskeys';
@@ -175,6 +176,16 @@ export function vaultFreshSetup(): boolean {
   return sessionVault.freshSetup;
 }
 
+function extractPrfMismatchCopyIndex(error: unknown): number | undefined {
+  if (typeof error !== 'object' || error === null) return undefined;
+  const code = 'code' in error ? (error as { code?: unknown }).code : undefined;
+  if (code !== 'passkey_prf_mismatch') return undefined;
+  const diag = 'diagnostics' in error ? (error as { diagnostics?: unknown }).diagnostics : undefined;
+  if (typeof diag !== 'object' || diag === null) return undefined;
+  const idx = (diag as { copy_index?: unknown }).copy_index;
+  return typeof idx === 'number' && Number.isInteger(idx) && idx >= 0 ? idx : undefined;
+}
+
 /** Ordered passkey copy descriptors for the currently known Protected Vault root. */
 export function getProtectedVaultCopies(): ParsedWrapMetaCopy[] {
   return parseWrapMetaCopies(sessionVault.wrapMeta);
@@ -217,6 +228,7 @@ async function reportProtectedPasskeyVerified(
           }
         : {}),
     });
+    notifyVaultPasskeyStatusChanged();
   } catch {
     // Best-effort telemetry must never interfere with a completed unlock.
   }
@@ -236,6 +248,7 @@ export async function reportProtectedPasskeyDrifted(
     const factor = passkey.keys[copyIndex];
     if (!factor) return;
     await api.recordVaultPasskeyDrifted({ factor_id: factor.id });
+    notifyVaultPasskeyStatusChanged();
   } catch {
     // Best-effort drift reporting must never mask the user's unlock failover path.
   }
@@ -879,11 +892,15 @@ export function useProtectedVault() {
           material: { name: material.name, envelope: material.envelope },
           scheme, signingContext, context,
         }, authorizationWindow);
+      } catch (err) {
+        const failedIdx = extractPrfMismatchCopyIndex(err);
+        if (failedIdx !== undefined) void reportProtectedPasskeyDrifted(api, failedIdx);
+        throw err;
       } finally {
         void syncProtectedOperationStatus(material.envelope.wrap_meta).catch(() => undefined);
       }
     },
-    [syncProtectedOperationStatus],
+    [api, syncProtectedOperationStatus],
   );
 
   /**
@@ -899,12 +916,16 @@ export function useProtectedVault() {
       try {
         const result = await sandbox.approveRelease({ items }, authorizationWindow);
         return result.blindBoxes;
+      } catch (err) {
+        const failedIdx = extractPrfMismatchCopyIndex(err);
+        if (failedIdx !== undefined) void reportProtectedPasskeyDrifted(api, failedIdx);
+        throw err;
       } finally {
         const wrapMeta = items[0]?.material.envelope.wrap_meta;
         if (wrapMeta) void syncProtectedOperationStatus(wrapMeta).catch(() => undefined);
       }
     },
-    [syncProtectedOperationStatus],
+    [api, syncProtectedOperationStatus],
   );
 
   /**
@@ -923,11 +944,15 @@ export function useProtectedVault() {
       const sandbox = await getVaultSandboxClient();
       try {
         return await sandbox.reveal(items.length === 1 ? items[0] : { items, defaultFieldLabel }, authorizationWindow);
+      } catch (err) {
+        const failedIdx = extractPrfMismatchCopyIndex(err);
+        if (failedIdx !== undefined) void reportProtectedPasskeyDrifted(api, failedIdx);
+        throw err;
       } finally {
         void syncProtectedOperationStatus(items[0].material.envelope.wrap_meta).catch(() => undefined);
       }
     },
-    [syncProtectedOperationStatus],
+    [api, syncProtectedOperationStatus],
   );
 
   const lock = useCallback(() => {

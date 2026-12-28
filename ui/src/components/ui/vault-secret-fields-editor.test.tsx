@@ -980,7 +980,7 @@ describe('2FA auto-detection', () => {
     });
     expect(ok).toBe(false);
     expect(discardAndRefresh).toHaveBeenCalledOnce();
-    expect(screen.getByRole('alert').textContent).toBe('Please unlock again.');
+    expect(screen.getByRole('alert').textContent).toBe('The vault just changed elsewhere. Please unlock again.');
     expect(screen.getByRole('alert').textContent).not.toContain('different Vault setup');
   });
 });

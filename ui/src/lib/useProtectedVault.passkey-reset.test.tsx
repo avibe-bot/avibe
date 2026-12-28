@@ -28,6 +28,7 @@ const sandbox = vi.hoisted(() => ({
   setup: vi.fn(),
   unlock: vi.fn(),
   seal: vi.fn(),
+  approveRelease: vi.fn(),
   resetCount: 0,
 }));
 
@@ -42,6 +43,7 @@ vi.mock('./vaultSandboxClient', async (original) => ({
     setup: sandbox.setup,
     unlock: sandbox.unlock,
     seal: sandbox.seal,
+    approveRelease: sandbox.approveRelease,
   }),
   resetVaultSandboxClient: () => {
     sandbox.active = false;
@@ -463,5 +465,74 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
 
     delete (api as Record<string, unknown>).getVaultSettings;
     delete (api as Record<string, unknown>).recordVaultPasskeyVerified;
+  });
+
+  it('reports /passkey/drifted when approveProtectedRelease fails with passkey_prf_mismatch in the security window', async () => {
+    const { useProtectedVault } = await import('./useProtectedVault');
+    const recordVaultPasskeyDrifted = vi.fn().mockResolvedValue({ ok: true });
+    const getVaultSettings = vi.fn().mockResolvedValue({
+      ok: true,
+      passkey: {
+        configured: true,
+        protected_count: 2,
+        key_count: 2,
+        is_owner: true,
+        can_reset: false,
+        keys: [
+          {
+            id: 'vaf_key_0',
+            provider_id: null,
+            independence: 'unverified',
+            created_at: '2026-12-27T06:00:00.000Z',
+            last_verified_at: '2026-12-28T06:00:00.000Z',
+            status: 'active',
+            verified_browser_count: 1,
+            verified_device_count: 1,
+            is_legacy: true,
+          },
+          {
+            id: 'vaf_key_1',
+            provider_id: '1password',
+            independence: 'verified',
+            created_at: '2026-12-28T08:00:00.000Z',
+            last_verified_at: '2026-12-28T08:00:00.000Z',
+            status: 'active',
+            verified_browser_count: 1,
+            verified_device_count: 1,
+            is_legacy: false,
+          },
+        ],
+      },
+    });
+    Object.assign(api, { getVaultSettings, recordVaultPasskeyDrifted });
+
+    const { result } = renderHook(() => useProtectedVault());
+    await act(async () => {
+      await result.current.refresh();
+    });
+
+    sandbox.approveRelease.mockRejectedValueOnce(
+      Object.assign(new Error('prf mismatch'), {
+        code: 'passkey_prf_mismatch',
+        diagnostics: { factor_match: 'matched', copy_index: 0 },
+      }),
+    );
+
+    await expect(
+      result.current.approveProtectedRelease([
+        {
+          material: {
+            name: 'STRIPE_LIVE_KEY',
+            envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: WRAP_META },
+          },
+          context: {} as never,
+        },
+      ]),
+    ).rejects.toMatchObject({ code: 'passkey_prf_mismatch' });
+
+    await vi.waitFor(() => expect(recordVaultPasskeyDrifted).toHaveBeenCalledWith({ factor_id: 'vaf_key_0' }));
+
+    delete (api as Record<string, unknown>).getVaultSettings;
+    delete (api as Record<string, unknown>).recordVaultPasskeyDrifted;
   });
 });
