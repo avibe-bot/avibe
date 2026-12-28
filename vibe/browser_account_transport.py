@@ -2,51 +2,32 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
 import http.client
 import json
 import re
 import socket
 import time
-from typing import Callable, Iterator
 from urllib.parse import quote, urlsplit
 
 from config.v2_config import V2Config
-from vibe import browser_channel_custody as custody
 from vibe import remote_access
 
 _MAX_PUBLICATION_REPLY_BYTES = 4096
-_MAX_AUTHORIZATION_REPLY_BYTES = 64 * 1024
+# 256 group IDs x 200 code points x 12 JSON bytes for escaped astral
+# characters, plus the remaining authorization fields and structural margin.
+_MAX_AUTHORIZATION_REPLY_BYTES = 768 * 1024
 _MAX_HEADER_BYTES = 32 * 1024
 _MAX_LINE_BYTES = 8192
 _TOKEN = re.compile(rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z")
 _STATUS = re.compile(rb"HTTP/1\.([01]) ([0-9]{3})(?: [\x20-\x7e]*)?\Z")
-_CONTENT_LENGTH = re.compile(r"(?:0|[1-9][0-9]{0,9})\Z")
+_DECIMAL = re.compile(rb"(?:0|[1-9][0-9]{0,9})\Z")
 _CHUNK_SIZE = re.compile(rb"(?:0|[1-9A-Fa-f][0-9A-Fa-f]*)\Z")
-_FORBIDDEN_TRAILERS = frozenset(
+_ALLOWED_TRAILERS = frozenset()
+_ALLOWED_CONTENT_TYPES = frozenset(
     {
-        "age",
-        "authorization",
-        "cache-control",
-        "connection",
-        "content-encoding",
-        "content-length",
-        "content-range",
-        "content-type",
-        "cookie",
-        "host",
-        "location",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "retry-after",
-        "set-cookie",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-        "vary",
+        (b"application/json", ()),
+        (b"application/json", ((b"charset", b"utf-8"),)),
     }
 )
 _BROWSER_ACCOUNT_SUFFIXES = frozenset(
@@ -59,27 +40,16 @@ _REPLY_LIMITS = {
     "browser-channel-key": _MAX_PUBLICATION_REPLY_BYTES,
     "browser-link/authorization": _MAX_AUTHORIZATION_REPLY_BYTES,
 }
-_before_send: ContextVar[Callable[[], None] | None] = ContextVar(
-    "browser_account_before_send",
-    default=None,
-)
-
-
+_REPLY_STATUSES = {
+    ("browser-channel-key", "GET"): frozenset({200, 409}),
+    ("browser-channel-key", "PUT"): frozenset({200, 409}),
+    ("browser-channel-key", "POST"): frozenset({200, 409}),
+    ("browser-link/authorization", "POST"): frozenset({200, 403}),
+}
 @dataclass(frozen=True)
 class Response:
     status: int
     payload: object
-
-
-@contextmanager
-def recheck_before_send(check: Callable[[], None]) -> Iterator[None]:
-    """Install the caller's live-state fence for one synchronous request."""
-
-    token = _before_send.set(check)
-    try:
-        yield
-    finally:
-        _before_send.reset(token)
 
 
 def handles(suffix: str) -> bool:
@@ -128,8 +98,26 @@ class _Reader:
         return value
 
 
-def _headers(reader: _Reader, *, trailer: bool = False) -> dict[str, list[str]]:
-    result: dict[str, list[str]] = {}
+def _field_value(raw: bytes) -> bytes:
+    if any(byte != 0x09 and not 0x20 <= byte <= 0x7E for byte in raw):
+        raise ValueError("Browser account response contains a malformed header")
+    return raw.strip(b" \t")
+
+
+def _field_token(value: bytes, *, field: str) -> bytes:
+    if not _TOKEN.fullmatch(value):
+        raise ValueError(f"Browser account response has an invalid {field}")
+    return value.lower()
+
+
+def _field_decimal(value: bytes, *, field: str) -> int:
+    if not _DECIMAL.fullmatch(value):
+        raise ValueError(f"Browser account response has an invalid {field}")
+    return int(value)
+
+
+def _headers(reader: _Reader, *, trailer: bool = False) -> dict[str, bytes]:
+    result: dict[str, bytes] = {}
     consumed = 0
     while True:
         line = reader.line()
@@ -143,47 +131,74 @@ def _headers(reader: _Reader, *, trailer: bool = False) -> dict[str, list[str]]:
         raw_name, raw_value = line.split(b":", 1)
         if not _TOKEN.fullmatch(raw_name):
             raise ValueError("Browser account response contains a malformed header")
-        if any(byte < 0x20 and byte != 0x09 for byte in raw_value) or 0x7F in raw_value:
-            raise ValueError("Browser account response contains a malformed header")
         try:
             name = raw_name.decode("ascii").lower()
-            value = raw_value.decode("latin-1").strip(" \t")
         except UnicodeDecodeError:
             raise ValueError("Browser account response contains a malformed header") from None
-        if trailer and name in _FORBIDDEN_TRAILERS:
-            raise ValueError("Browser account response contains a forbidden trailer")
+        value = _field_value(raw_value)
+        if trailer and name not in _ALLOWED_TRAILERS:
+            raise ValueError("Browser account response contains an unsupported trailer")
         if name in result:
             raise ValueError("Browser account response contains an ambiguous repeated header")
-        result[name] = [value]
+        result[name] = value
 
 
-def _declared_trailers(headers: dict[str, list[str]]) -> frozenset[str]:
-    values = headers.get("trailer")
-    if values is None:
+def _declared_trailers(headers: dict[str, bytes]) -> frozenset[str]:
+    value = headers.get("trailer")
+    if value is None:
         return frozenset()
     declared: set[str] = set()
-    for raw_name in values[0].split(","):
-        name = raw_name.strip().lower()
-        try:
-            encoded = name.encode("ascii")
-        except UnicodeEncodeError:
-            raise ValueError("Browser account response declares an invalid trailer") from None
-        if not name or not _TOKEN.fullmatch(encoded) or name in _FORBIDDEN_TRAILERS or name in declared:
+    for raw_name in value.split(b","):
+        encoded = _field_value(raw_name)
+        if not encoded:
+            raise ValueError("Browser account response declares an invalid trailer")
+        name = _field_token(encoded, field="trailer").decode("ascii")
+        if name not in _ALLOWED_TRAILERS or name in declared:
             raise ValueError("Browser account response declares an invalid trailer")
         declared.add(name)
     return frozenset(declared)
 
 
-def _fixed_body(reader: _Reader, value: str, *, limit: int) -> bytes:
-    if not _CONTENT_LENGTH.fullmatch(value):
-        raise ValueError("Browser account response has an invalid content length")
-    length = int(value)
+def _content_type(value: bytes) -> tuple[bytes, tuple[tuple[bytes, bytes], ...]]:
+    parts = value.split(b";")
+    media_type = _field_value(parts[0])
+    kind, separator, subtype = media_type.partition(b"/")
+    if (
+        separator != b"/"
+        or not _TOKEN.fullmatch(kind)
+        or not _TOKEN.fullmatch(subtype)
+    ):
+        raise ValueError("Browser account response has an invalid content type")
+    normalized_media_type = kind.lower() + b"/" + subtype.lower()
+    parameters: list[tuple[bytes, bytes]] = []
+    names: set[bytes] = set()
+    for raw_parameter in parts[1:]:
+        name, separator, raw_value = _field_value(raw_parameter).partition(b"=")
+        name = _field_value(name)
+        parameter_value = _field_value(raw_value)
+        if (
+            separator != b"="
+            or not name
+            or not parameter_value
+            or not _TOKEN.fullmatch(name)
+            or not _TOKEN.fullmatch(parameter_value)
+            or name.lower() in names
+        ):
+            raise ValueError("Browser account response has an invalid content type")
+        normalized_name = name.lower()
+        names.add(normalized_name)
+        parameters.append((normalized_name, parameter_value.lower()))
+    return normalized_media_type, tuple(parameters)
+
+
+def _fixed_body(reader: _Reader, value: bytes, *, limit: int) -> bytes:
+    length = _field_decimal(value, field="content length")
     if length > limit:
         raise ValueError("Browser account response exceeds its size limit")
     return reader.exact(length)
 
 
-def _chunked_body(reader: _Reader, headers: dict[str, list[str]], *, limit: int) -> bytes:
+def _chunked_body(reader: _Reader, headers: dict[str, bytes], *, limit: int) -> bytes:
     body = bytearray()
     declared = _declared_trailers(headers)
     while True:
@@ -203,7 +218,30 @@ def _chunked_body(reader: _Reader, headers: dict[str, list[str]], *, limit: int)
             raise ValueError("Browser account response has an invalid chunk terminator")
 
 
-def _response(sock: socket.socket, deadline: float, *, limit: int) -> Response:
+def _parse_json(raw: bytes) -> object:
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("Browser account response repeats a JSON field")
+        return result
+
+    def reject_constant(_value):
+        raise ValueError("Browser account response uses a non-JSON number")
+
+    return json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=unique,
+        parse_constant=reject_constant,
+    )
+
+
+def _response(
+    sock: socket.socket,
+    deadline: float,
+    *,
+    limit: int,
+    allowed_statuses: frozenset[int],
+) -> Response:
     reader = _Reader(sock, deadline)
     match = _STATUS.fullmatch(reader.line())
     if match is None:
@@ -212,33 +250,41 @@ def _response(sock: socket.socket, deadline: float, *, limit: int) -> Response:
     status = int(match.group(2))
     if status < 200:
         raise ValueError("Browser account response contains an unsupported interim status")
+    if status not in allowed_statuses:
+        raise ValueError("Browser account response has an unsupported status")
     headers = _headers(reader)
     content_type = headers.get("content-type")
-    if (
-        content_type is None
-        or content_type[0].split(";", 1)[0].strip().lower() != "application/json"
-    ):
+    if content_type is None or _content_type(content_type) not in _ALLOWED_CONTENT_TYPES:
         raise ValueError("Browser account response is not JSON")
-    if headers.get("age", ["0"])[0].strip() != "0":
+    content_encoding = headers.get("content-encoding")
+    if (
+        content_encoding is not None
+        and _field_token(content_encoding, field="content encoding") != b"identity"
+    ):
+        raise ValueError("Browser account response has an unsupported content encoding")
+    age = headers.get("age")
+    if age is not None and _field_decimal(age, field="age") != 0:
         raise ValueError("Browser account response is stale")
     lengths = headers.get("content-length")
     encodings = headers.get("transfer-encoding")
-    if bool(lengths) == bool(encodings):
+    if (lengths is None) == (encodings is None):
         raise ValueError("Browser account response has ambiguous framing")
-    if lengths:
+    if lengths is not None:
         if "trailer" in headers:
             raise ValueError("Browser account fixed response declares trailers")
-        raw = _fixed_body(reader, lengths[0], limit=limit)
+        raw = _fixed_body(reader, lengths, limit=limit)
     else:
         if minor_version == 0:
             raise ValueError("Browser account HTTP/1.0 response uses transfer encoding")
-        if encodings[0].strip().lower() != "chunked":
+        if _field_token(encodings, field="transfer encoding") != b"chunked":
             raise ValueError("Browser account response has an invalid transfer encoding")
         raw = _chunked_body(reader, headers, limit=limit)
     try:
-        payload = custody.parse_document(raw)
+        payload = _parse_json(raw)
     except (UnicodeDecodeError, ValueError, RecursionError):
         raise ValueError("Browser account response contains invalid JSON") from None
+    if not isinstance(payload, dict) or not payload:
+        raise ValueError("Browser account response is not a nonempty JSON object")
     return Response(status, payload)
 
 
@@ -263,6 +309,7 @@ def _request_bytes(
         f"{method} {path} HTTP/1.1",
         f"Host: {host}",
         "Accept: application/json",
+        "Accept-Encoding: identity",
         "Cache-Control: no-cache, no-store",
         "Connection: close",
         f"X-Vibe-Device-Secret: {secret}",
@@ -275,16 +322,6 @@ def _request_bytes(
             ]
         )
     return ("\r\n".join(headers) + "\r\n\r\n").encode("ascii") + body
-
-
-def _same_pairing(expected: tuple[str, str, str]) -> None:
-    try:
-        current = V2Config.load(recover=False)
-        credentials = current.remote_access.vibe_cloud.runtime_credentials()
-    except (OSError, ValueError, RecursionError):
-        raise ValueError("Browser account pairing changed during connect") from None
-    if current.load_warnings or credentials != expected:
-        raise ValueError("Browser account pairing changed during connect")
 
 
 def request(
@@ -307,9 +344,12 @@ def request(
     proxy = remote_access._validated_backend_proxy_url(target.base_url)
     if target.requires_proxy and not proxy:
         raise ValueError("Browser account issuer unavailable")
+    if proxy and urlsplit(proxy).scheme.lower() == "https":
+        raise RuntimeError("unsupported_https_proxy_transport")
     normalized_suffix = suffix.strip("/")
     try:
         reply_limit = _REPLY_LIMITS[normalized_suffix]
+        allowed_statuses = _REPLY_STATUSES[(normalized_suffix, method)]
     except KeyError:
         raise ValueError("Unsupported browser account endpoint") from None
     path = (
@@ -343,16 +383,17 @@ def request(
             except (OSError, http.client.HTTPException) as exc:
                 last_connect_error = exc
                 continue
-            _same_pairing(credentials)
-            check = _before_send.get()
-            if check is not None:
-                check()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Browser account request timed out")
             connection.sock.settimeout(remaining)
             connection.sock.sendall(wire)
-            return _response(connection.sock, deadline, limit=reply_limit)
+            return _response(
+                connection.sock,
+                deadline,
+                limit=reply_limit,
+                allowed_statuses=allowed_statuses,
+            )
         finally:
             connection.close()
     if last_connect_error is not None:

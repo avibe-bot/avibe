@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
-from typing import Callable
-
 from config.v2_config import V2Config
 from core.mobile_health_contract import MobileError, text
 from vibe.authorization import AuthorizationContext, context_from_session_payload
@@ -14,23 +11,19 @@ _LINK_SOURCES = ("owner", "email", "email_domain", "organization_group")
 
 def check_browser_account(
     config: V2Config, *, subject: str, account_session_id: str, binding_id: str,
-    before_send: Callable[[], None] | None = None,
 ) -> AuthorizationContext:
     from vibe.remote_access import (
         BackendRequestError, OAuthCodeExchangeError, _device_json_request, session_claims_from_oidc,
     )
 
-    from vibe.browser_account_transport import recheck_before_send
-
     try:
-        with recheck_before_send(before_send) if before_send is not None else nullcontext():
-            response = _device_json_request(
-                config,
-                "POST",
-                "browser-link/authorization",
-                {"sub": subject, "account_session_id": account_session_id, "binding_id": binding_id},
-                timeout=5.0,
-            )
+        response = _device_json_request(
+            config,
+            "POST",
+            "browser-link/authorization",
+            {"sub": subject, "account_session_id": account_session_id, "binding_id": binding_id},
+            timeout=5.0,
+        )
     except BackendRequestError as error:
         if error.status == 403 and error.payload.get("error") == "access_denied":
             raise MobileError("invalid_link", 403) from None

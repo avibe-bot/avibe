@@ -225,6 +225,77 @@ def _publish(lifetime, port=19111):
     return identity.register_browser_identity(generation=lifetime, publish_sequence=1, loopback_port=port)
 
 
+def test_non_utf8_ordered_refusal_cannot_clear_the_live_receipt(
+    paired_config,
+    monkeypatch,
+):
+    strict_request = publication_recovery.request
+    _, lifetime, _account = _ordered_publication(monkeypatch)
+    _publish(lifetime)
+    before = identity._key_path().read_bytes()
+    body = json.dumps({"error": "pairing_changed"}).encode("utf-16")
+    response = (
+        b"HTTP/1.1 409 Conflict\r\n"
+        b"Content-Type: application/json\r\n"
+        + f"Content-Length: {len(body)}\r\n\r\n".encode()
+        + body
+    )
+    client, peer = socket.socketpair()
+    received = bytearray()
+
+    def serve():
+        try:
+            peer.settimeout(1)
+            while b"\r\n\r\n" not in received:
+                received.extend(peer.recv(4096))
+            peer.sendall(response)
+        finally:
+            peer.close()
+
+    worker = threading.Thread(target=serve)
+    worker.start()
+
+    class LocalConnection:
+        timeout = None
+        sock = None
+
+        def connect(self):
+            self.sock = client
+
+        def close(self):
+            if self.sock is not None:
+                self.sock.close()
+
+    target = remote_access._ValidatedPairingBackend(
+        base_url="https://backend.test",
+        hostname="backend.test",
+        port=443,
+        host_header="backend.test",
+        connect_hosts=("backend.test",),
+    )
+    monkeypatch.setattr(publication_recovery, "request", strict_request)
+    monkeypatch.setattr(
+        remote_access,
+        "_normalize_pairing_backend_url",
+        lambda _url: (target, None),
+    )
+    monkeypatch.setattr(
+        remote_access,
+        "_validated_backend_proxy_url",
+        lambda _url: None,
+    )
+    monkeypatch.setattr(
+        remote_access,
+        "_validated_backend_connections",
+        lambda *_args: iter([LocalConnection()]),
+    )
+    with pytest.raises(MobileError, match="verification_pending"):
+        _publish(lifetime, 19112)
+    worker.join(timeout=1)
+    assert received.startswith(b"PUT ")
+    assert identity._key_path().read_bytes() == before
+
+
 @pytest.mark.parametrize("method,status,reason,cleared", [
     ("PUT", 409, "pairing_changed", True), ("PUT", 409, "key_version_conflict", True),
     ("PUT", 409, "stale_publication", False), ("PUT", 409, "publication_conflict", False),
@@ -4162,10 +4233,46 @@ def test_real_refresh_timeout_pauses_hold_and_keeps_link(account_socket, monkeyp
         worker = threading.Thread(target=server.serve_forever)
         worker.start()
 
+        target = remote_access._ValidatedPairingBackend(
+            base_url="https://backend.test",
+            hostname="backend.test",
+            port=443,
+            host_header="backend.test",
+            connect_hosts=("backend.test",),
+        )
+
+        class LocalConnection:
+            timeout = None
+            sock = None
+
+            def connect(self):
+                self.sock = socket.create_connection(
+                    ("127.0.0.1", server.server_port),
+                    timeout=self.timeout,
+                )
+
+            def close(self):
+                if self.sock is not None:
+                    self.sock.close()
+
+        monkeypatch.setattr(
+            remote_access,
+            "_normalize_pairing_backend_url",
+            lambda _url: (target, None),
+        )
+        monkeypatch.setattr(
+            remote_access,
+            "_validated_backend_proxy_url",
+            lambda _url: None,
+        )
+        monkeypatch.setattr(
+            remote_access,
+            "_validated_backend_connections",
+            lambda *_args: iter([LocalConnection()]),
+        )
+
         def refresh(config, method, suffix, body, *, timeout):
             assert timeout == 5.0
-            config = deepcopy(config)
-            config.remote_access.vibe_cloud.backend_url = f"http://127.0.0.1:{server.server_port}"
             started_at = time.monotonic()
             try:
                 return state.device_request(config, method, suffix, body, timeout=timeout)
@@ -4194,15 +4301,11 @@ def test_real_refresh_timeout_pauses_hold_and_keeps_link(account_socket, monkeyp
                 assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] is None
                 client.send({"type": "ping", "seq": 1})
                 assert client.receive() == {"type": "pong", "seq": 1}
-                if slow_denial:
-                    assert not refresh_finished.is_set()
-                    finish_response.set()
+                finish_response.set()
                 assert refresh_finished.wait(3)
                 transport_result, elapsed = outcomes[0]
-                if slow_denial:
-                    assert transport_result == 403 and elapsed > 5
-                else:
-                    assert transport_result is remote_access.requests.exceptions.ReadTimeout
+                assert transport_result is TimeoutError
+                assert 4.5 < elapsed < 6
             with settings_writer() as db:
                 assert db.execute(select(registry.links.c.revoked_at)).scalar_one() is None
             monkeypatch.setattr(browser_channel, "time", time)

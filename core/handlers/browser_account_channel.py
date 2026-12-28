@@ -53,14 +53,9 @@ def refresh_browser_account(
     if registration.key_version < key_version:
         raise MobileError("key_changed", 403)
     try:
-        def before_send():
-            device_channel_release.require_browser_account_channel(generation=generation)
-            require_current_registration(registration)
-
         authority = check_browser_account(
             registration.config, subject=admission.link.account_id,
             account_session_id=account_session_id, binding_id=binding_id,
-            before_send=before_send,
         )
     except MobileError as error:
         if error.code == "invalid_link":
@@ -82,15 +77,9 @@ def install_browser_link(
     )
     require_current_registration(registration)
     observation = devices._live_observation(guard=guard)
-
-    def before_send():
-        require_current_registration(registration)
-        devices._live_observation(guard=guard)
-
     check_browser_account(
         registration.config, subject=proof.subject, account_session_id=proof.account_session_id,
         binding_id=proof.binding_id,
-        before_send=before_send,
     )
     with devices._observed_transaction(observation, guard=guard) as (db, owner, now, _):
         evidence = browser_account_links.BrowserInstallation(
@@ -107,16 +96,10 @@ def authenticate_browser_link(registration: RegisteredBrowserIdentity, digest: s
     with devices._observed_transaction(observation, guard=guard) as (db, owner, now, _):
         row, account_session_id = browser_account_links.known(db, owner, digest, registration.binding_id, now)
         admission = Admission(owner, BrowserLink(row["subject"], row["device_id"], row["epoch"], 1), row["credential_hash"])
-
-    def before_send():
-        require_current_registration(registration)
-        devices._live_observation(guard=guard)
-
     try:
         authority = check_browser_account(
             registration.config, subject=admission.link.account_id, account_session_id=account_session_id,
             binding_id=registration.binding_id,
-            before_send=before_send,
         )
     except MobileError as error:
         if error.code == "invalid_link":

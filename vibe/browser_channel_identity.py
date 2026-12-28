@@ -368,17 +368,8 @@ def _register_browser_identity(
         fields["lan_candidates"] = lan_candidates
     if controller_generation is None:
         require_current_scope()
-
-        def before_send():
-            require_current_scope()
-            if endpoints_current is not None and not endpoints_current():
-                raise MobileError(browser_publication.VERIFICATION_PENDING, 503)
-
         try:
-            from vibe.browser_account_transport import recheck_before_send
-
-            with recheck_before_send(before_send):
-                receipt = _device_json_request(config, "PUT", "browser-channel-key", fields, timeout=5.0)
+            receipt = _device_json_request(config, "PUT", "browser-channel-key", fields, timeout=5.0)
         except BackendRequestError as error:
             if error.status == 409 and error.payload.get("error") in {"pairing_changed", "key_version_conflict"}:
                 with config_file_lock(), device_channel_registry.settings_writer() as db:
@@ -393,18 +384,8 @@ def _register_browser_identity(
             if (method == "PUT" and ("loopback_port" in payload or "lan_candidates" in payload)
                     and endpoints_current is not None and not endpoints_current()):
                 raise MobileError(browser_publication.VERIFICATION_PENDING, 503)
-
-            def before_send():
-                require_current_scope()
-                if (method == "PUT" and ("loopback_port" in payload or "lan_candidates" in payload)
-                        and endpoints_current is not None and not endpoints_current()):
-                    raise MobileError(browser_publication.VERIFICATION_PENDING, 503)
-
             try:
-                from vibe.browser_account_transport import recheck_before_send
-
-                with recheck_before_send(before_send):
-                    return browser_publication_recovery.request(config, method, payload)
+                return browser_publication_recovery.request(config, method, payload)
             except BackendRequestError as error:
                 # GET/claim and ordering errors say nothing definitive about a
                 # receipt. Only an exact registrar refusal of this PUT does.

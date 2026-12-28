@@ -9,8 +9,10 @@ from dataclasses import dataclass
 import pytest
 
 from config.v2_config import V2Config
+from core.mobile_health_contract import MobileError
 from vibe import browser_account_transport as transport
 from vibe import remote_access
+from vibe.browser_account_authority import check_browser_account
 
 
 def _fixed(body: bytes, *, status: int = 200, headers: bytes = b"") -> bytes:
@@ -206,13 +208,8 @@ def _route(monkeypatch, server: _Server, connections=None) -> None:
     [
         _fixed(b'{"ok":true}'),
         _chunked(b'{"ok":true}'),
-        _chunked(
-            b'{"ok":true}',
-            trailer_header=b"Trailer: X-Trace\r\n",
-            trailers=b"X-Trace: complete\r\n",
-        ),
     ],
-    ids=["fixed", "chunked", "declared-trailer"],
+    ids=["fixed", "chunked"],
 )
 def test_get_put_and_post_accept_only_complete_frames(
     paired_config,
@@ -233,6 +230,7 @@ def test_get_put_and_post_accept_only_complete_frames(
                 method.encode()
                 + b" /api/v1/instances/instance-1/browser-channel-key HTTP/1.1\r\n"
             )
+            assert b"\r\nAccept-Encoding: identity\r\n" in server.requests[0]
 
 
 @pytest.mark.parametrize(
@@ -292,6 +290,16 @@ def test_early_end_or_valid_json_prefix_is_unknown(
             b"b\r\n{\"ok\":true}\r\n0\r\n"
             b"Content-Length: 11\r\n\r\n"
         ),
+        _chunked(
+            b'{"ok":true}',
+            trailer_header=b"Trailer: X-Trace\r\n",
+            trailers=b"X-Trace: complete\r\n",
+        ),
+        _chunked(
+            b'{"ok":true}',
+            trailer_header=b"Trailer: WWW-Authenticate\r\n",
+            trailers=b'WWW-Authenticate: Bearer realm="account"\r\n',
+        ),
         (
             b"HTTP/1.1 200 Test\r\n"
             b"Content-Type: application/json\r\n"
@@ -299,7 +307,13 @@ def test_early_end_or_valid_json_prefix_is_unknown(
             b"b\r\n{\"ok\":true}\r\n0\r\n\n"
         ),
     ],
-    ids=["malformed", "forbidden-content-length", "bare-lf-final-separator"],
+    ids=[
+        "malformed",
+        "forbidden-content-length",
+        "declared-application-trailer",
+        "declared-authentication-trailer",
+        "bare-lf-final-separator",
+    ],
 )
 def test_bad_or_forbidden_trailers_are_unknown(
     paired_config,
@@ -361,61 +375,6 @@ def test_http_1_0_transfer_encoding_is_unknown(
                 "GET",
                 "browser-channel-key",
             )
-
-
-def test_live_authority_or_endpoint_veto_after_connect_sends_nothing(
-    paired_config,
-    monkeypatch,
-) -> None:
-    first = _Connection(("127.0.0.1", 1))
-    second = _Connection(("127.0.0.1", 1))
-    with _Server(_fixed(b'{"ok":true}')) as server:
-        first.address = server.address
-        second.address = server.address
-        _route(monkeypatch, server, [first, second])
-
-        def veto() -> None:
-            raise OSError("owner, Controller, or endpoint snapshot changed")
-
-        with transport.recheck_before_send(veto), pytest.raises(OSError):
-            transport.request(
-                paired_config,
-                "PUT",
-                "browser-channel-key",
-                {"loopback_port": 15130},
-            )
-        deadline = time.monotonic() + 1
-        while not server.requests and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert server.accepted == 1
-        assert server.requests == [b""]
-        assert first.connected and not second.connected
-
-
-def test_pairing_change_during_connect_sends_nothing(
-    paired_config,
-    monkeypatch,
-) -> None:
-    class PairingChangingConnection(_Connection):
-        def connect(self) -> None:
-            super().connect()
-            changed = V2Config.load(recover=False)
-            changed.remote_access.vibe_cloud.instance_secret = "replacement-secret"
-            changed.save()
-
-    with _Server(_fixed(b'{"ok":true}')) as server:
-        connection = PairingChangingConnection(server.address)
-        _route(monkeypatch, server, [connection])
-        with pytest.raises(ValueError):
-            transport.request(
-                paired_config,
-                "GET",
-                "browser-channel-key",
-            )
-        deadline = time.monotonic() + 1
-        while not server.requests and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert server.requests == [b""]
 
 
 def test_address_fallback_stops_after_the_first_possible_write(
@@ -480,38 +439,52 @@ def test_authorization_response_allows_supported_group_claims_with_a_separate_bo
     paired_config,
     monkeypatch,
 ) -> None:
-    group_ids = [f"group-{index:03d}-" + ("x" * 190) for index in range(256)]
+    paired_config.remote_access.vibe_cloud.instance_kind = "organization"
+    paired_config.save()
+    paired_config = V2Config.load(recover=False)
+    group_ids = [f"{index:03d}" + ("\U0001f642" * 197) for index in range(256)]
     expected = {
+        "sub": "member-1",
+        "account_session_id": "00000000-0000-0000-0000-000000000001",
+        "binding_id": "binding-1",
+        "instance_kind": "organization",
+        "email": "member@example.test",
         "vibe_instance_id": "instance-1",
         "vibe_instance_role": "viewer",
         "vibe_instance_access_source": "organization_group",
-        "vibe_instance_authorization_revision": 1,
+        "vibe_authorization_revision": 1,
         "vibe_organization_id": "org-1",
         "vibe_organization_member_id": "member-1",
         "vibe_organization_role": "member",
         "vibe_group_ids": group_ids,
     }
-    body = json.dumps(expected, separators=(",", ":")).encode()
-    assert len(body) > 4096
+    for ensure_ascii in (False, True):
+        body = json.dumps(
+            expected,
+            separators=(",", ":"),
+            ensure_ascii=ensure_ascii,
+        ).encode("utf-8")
+        assert 200_000 < len(body) < 768 * 1024
+        with _Server(_fixed(body)) as server:
+            _route(monkeypatch, server)
+            authority = check_browser_account(
+                paired_config,
+                subject=expected["sub"],
+                account_session_id=expected["account_session_id"],
+                binding_id=expected["binding_id"],
+            )
+        assert authority.subject == "member-1"
+        assert authority.group_ids == frozenset(group_ids)
 
-    with _Server(_fixed(body)) as server:
+    publication_body = json.dumps(
+        {"value": "\U0001f642" * 1024},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    assert len(publication_body) > 4096
+    with _Server(_fixed(publication_body)) as server:
         _route(monkeypatch, server)
-        response = transport.request(
-            paired_config,
-            "POST",
-            "browser-link/authorization",
-            {"sub": "member-1"},
-        )
-        assert response.payload == expected
-        claims = remote_access.session_claims_from_oidc(
-            paired_config,
-            response.payload,
-        )
-        assert claims["vibe_group_ids"] == group_ids
-
-    with _Server(_fixed(body)) as server:
-        _route(monkeypatch, server)
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="size limit"):
             transport.request(
                 paired_config,
                 "PUT",
@@ -519,15 +492,259 @@ def test_authorization_response_allows_supported_group_claims_with_a_separate_bo
                 {"public_key": "key"},
             )
 
-    with _Server(_fixed(b"x" * ((64 * 1024) + 1))) as server:
+    oversized = b'{"value":"' + (
+        b"x" * ((768 * 1024) + 1 - len(b'{"value":""}'))
+    ) + b'"}'
+    assert len(oversized) == (768 * 1024) + 1
+    with _Server(_fixed(oversized)) as server:
+        _route(monkeypatch, server)
+        with pytest.raises(MobileError, match="authorization_unavailable"):
+            check_browser_account(
+                paired_config,
+                subject=expected["sub"],
+                account_session_id=expected["account_session_id"],
+                binding_id=expected["binding_id"],
+            )
+
+
+@pytest.mark.parametrize(
+    ("suffix", "method", "status", "body", "headers"),
+    [
+        ("browser-channel-key", "GET", 204, b'{"ok":true}', b""),
+        ("browser-channel-key", "PUT", 304, b'{"ok":true}', b""),
+        (
+            "browser-link/authorization",
+            "POST",
+            409,
+            b'{"error":"conflict"}',
+            b"",
+        ),
+        ("browser-link/authorization", "GET", 200, b'{"ok":true}', b""),
+        (
+            "browser-channel-key",
+            "GET",
+            200,
+            b'{"ok":true}',
+            b"Content-Type: application/json; charset=utf-16\r\n",
+        ),
+        (
+            "browser-channel-key",
+            "GET",
+            200,
+            b'{"ok":true}',
+            b"Content-Type: application/json; charset=utf-8; charset=utf-8\r\n",
+        ),
+    ],
+)
+def test_endpoint_status_and_method_contract_is_explicit(
+    paired_config,
+    monkeypatch,
+    suffix,
+    method,
+    status,
+    body,
+    headers,
+) -> None:
+    response = _fixed(body, status=status, headers=headers)
+    if headers:
+        response = response.replace(
+            b"Content-Type: application/json\r\n",
+            b"",
+            1,
+        )
+    with _Server(response) as server:
         _route(monkeypatch, server)
         with pytest.raises(ValueError):
             transport.request(
                 paired_config,
-                "POST",
-                "browser-link/authorization",
-                {"sub": "member-1"},
+                method,
+                suffix,
+                None if method == "GET" else {},
             )
+
+
+@pytest.mark.parametrize(
+    ("content_type", "content_encoding"),
+    [
+        (
+            b"Content-Type: application/json; charset=UTF-8\r\n",
+            b"Content-Encoding: identity\r\n",
+        ),
+        (
+            b"Content-Type:\tapplication/json ;\tcharset = UTF-8\t\r\n",
+            b"Content-Encoding:\tidentity \t\r\n",
+        ),
+    ],
+    ids=["canonical", "ascii-ows"],
+)
+def test_utf8_content_type_and_identity_encoding_are_accepted(
+    paired_config,
+    monkeypatch,
+    content_type,
+    content_encoding,
+) -> None:
+    response = _fixed(
+        b'{"ok":true}',
+        headers=content_encoding,
+    ).replace(
+        b"Content-Type: application/json\r\n",
+        content_type,
+        1,
+    )
+    with _Server(response) as server:
+        _route(monkeypatch, server)
+        result = transport.request(
+            paired_config,
+            "GET",
+            "browser-channel-key",
+        )
+    assert result.payload == {"ok": True}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"",
+        b"[]",
+        b"null",
+        b"{}",
+        b'{"ok":true,"ok":false}',
+        '{"ok":true}'.encode("utf-16"),
+        b'{"ok":true,"extra":NaN}',
+        b'{"ok":true,"extra":Infinity}',
+        b'{"ok":true,"extra":-Infinity}',
+    ],
+    ids=[
+        "empty",
+        "array",
+        "scalar",
+        "empty-object",
+        "duplicate-field",
+        "utf-16",
+        "nan",
+        "positive-infinity",
+        "negative-infinity",
+    ],
+)
+def test_response_requires_one_nonempty_unambiguous_json_object(
+    paired_config,
+    monkeypatch,
+    body,
+) -> None:
+    with _Server(_fixed(body)) as server:
+        _route(monkeypatch, server)
+        with pytest.raises(ValueError):
+            transport.request(
+                paired_config,
+                "GET",
+                "browser-channel-key",
+            )
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        _fixed('{"error":"access_denied"}'.encode("utf-16"), status=403),
+        _fixed(b'{"error":"access_denied","extra":NaN}', status=403),
+        _fixed(
+            b'{"error":"access_denied"}',
+            status=403,
+            headers=b"Content-Encoding: gzip\r\n",
+        ),
+        _fixed(
+            b'{"error":"access_denied"}',
+            status=403,
+            headers=b"Content-Encoding: identity, gzip\r\n",
+        ),
+        _fixed(
+            b'{"error":"access_denied"}',
+            status=403,
+            headers=b"Content-Encoding: \xa0identity\r\n",
+        ),
+        _fixed(
+            b'{"error":"access_denied"}',
+            status=403,
+        ).replace(
+            b"Content-Type: application/json\r\n",
+            b"Content-Type: application/json\xa0\r\n",
+            1,
+        ),
+        _fixed(
+            b'{"error":"access_denied"}',
+            status=403,
+        ).replace(
+            b"Content-Type: application/json\r\n",
+            b"Content-Type: application/json; charset=\x85utf-8\r\n",
+            1,
+        ),
+        (
+            b"HTTP/1.1 403 Test\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Transfer-Encoding: \xa0chunked\r\n\r\n"
+            b"19\r\n"
+            b'{"error":"access_denied"}'
+            b"\r\n0\r\n\r\n"
+        ),
+        _fixed(
+            b'{"error":"access_denied"}',
+            status=403,
+            headers=b"Age: \x850\r\n",
+        ),
+        _fixed(
+            b'{"error":"access_denied"}',
+            status=403,
+        ).replace(
+            b"Content-Length: 25\r\n",
+            b"Content-Length: 25\xa0\r\n",
+            1,
+        ),
+        _fixed(
+            b'{"error":"access_denied"}',
+            status=403,
+            headers=b"Bad Name: value\r\n",
+        ),
+        _fixed(
+            b'{"error":"access_denied"}',
+            status=403,
+            headers=b"Content-Type: application/json\r\n",
+        ),
+        _fixed(
+            b'{"error":"access_denied"}',
+            status=403,
+            headers=b"Content-Length: 25\r\n",
+        ),
+    ],
+    ids=[
+        "utf-16-denial",
+        "nonfinite-denial",
+        "false-gzip-denial",
+        "ambiguous-content-coding-denial",
+        "nbsp-content-coding",
+        "nbsp-content-type",
+        "nel-charset",
+        "nbsp-transfer-coding",
+        "nel-age",
+        "nbsp-content-length",
+        "invalid-header-name",
+        "duplicate-content-type",
+        "duplicate-content-length",
+    ],
+)
+def test_invalid_authorization_response_remains_unknown(
+    paired_config,
+    monkeypatch,
+    response,
+) -> None:
+    with _Server(response) as server:
+        _route(monkeypatch, server)
+        with pytest.raises(MobileError) as refused:
+            check_browser_account(
+                paired_config,
+                subject="member-1",
+                account_session_id="session-1",
+                binding_id="binding-1",
+            )
+    assert refused.value.code == "authorization_unavailable"
 
 
 def test_https_proxy_fails_closed_without_proxy_or_direct_connection(
@@ -552,6 +769,18 @@ def test_https_proxy_fails_closed_without_proxy_or_direct_connection(
             "_validated_backend_proxy_url",
             lambda _url: f"https://127.0.0.1:{proxy.address[1]}",
         )
+        connections_called = False
+
+        def connections(*_args):
+            nonlocal connections_called
+            connections_called = True
+            return iter(())
+
+        monkeypatch.setattr(
+            remote_access,
+            "_validated_backend_connections",
+            connections,
+        )
 
         with pytest.raises(RuntimeError):
             transport.request(
@@ -560,5 +789,6 @@ def test_https_proxy_fails_closed_without_proxy_or_direct_connection(
                 "browser-channel-key",
             )
         time.sleep(0.05)
+        assert not connections_called
         assert proxy.accepted == 0
         assert account.accepted == 0
