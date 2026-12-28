@@ -142,6 +142,14 @@ export type PasskeyChangeAuthorizeOutcome =
       message?: string;
     };
 
+export type PendingPasskeyReconcile = {
+  kind: 'commit' | 'revoke';
+  rotationId: string;
+  oldWrapMeta: string;
+  stagedNewWrapMeta: string;
+  mode?: PasskeyRotateMode;
+};
+
 export type PasskeyChangeStep1Outcome =
   | { ok: true; staged: StagedPasskeyChange }
   | { ok: true; revoked: true; wrapMeta: string; passkey?: VaultPasskeyStatus }
@@ -151,6 +159,8 @@ export type PasskeyChangeStep1Outcome =
       reason: PasskeyChangeFailureReason;
       code?: string;
       message?: string;
+      passkey?: VaultPasskeyStatus;
+      reconcile?: PendingPasskeyReconcile;
     };
 
 export type PasskeyChangeStep2Outcome =
@@ -181,6 +191,7 @@ export type PasskeyChangeRevokeOutcome =
       code?: string;
       message?: string;
       passkey?: VaultPasskeyStatus;
+      reconcile?: PendingPasskeyReconcile;
     };
 
 export type PasskeyChangeApi = Pick<
@@ -577,6 +588,78 @@ export async function abortAuthorizedPasskeySession(
   ]);
 }
 
+async function submitAndReconcileRevoke(params: {
+  api: PasskeyChangeApi;
+  resetSandbox: () => void;
+  rotationId: string;
+  oldWrapMeta: string;
+  payload: PasskeyRotateRevokeResult;
+}): Promise<PasskeyChangeRevokeOutcome> {
+  if (!params.api.revokeVaultPasskeyChange) {
+    return { ok: false, reason: 'sandbox_unavailable', code: 'passkey_rotate_unavailable' };
+  }
+  const isDefiniteRevokeRefusal = (code: string | undefined): code is string =>
+    Boolean(code && code !== 'state_changed' && SERVER_REASONS[code]);
+
+  try {
+    const res = await params.api.revokeVaultPasskeyChange(params.payload);
+    if (res?.ok) {
+      params.resetSandbox();
+      return {
+        ok: true,
+        revoked: true,
+        wrapMeta: res.wrap_meta || params.payload.new_wrap_meta,
+        passkey: res.passkey,
+      };
+    }
+    if (isDefiniteRevokeRefusal(res?.code)) {
+      return { ok: false, ...classifyServerFailure(res.code, res.message) };
+    }
+  } catch (error) {
+    const code = errorCode(error);
+    if (isDefiniteRevokeRefusal(code)) {
+      return { ok: false, ...classifyServerFailure(code, errorText(error)) };
+    }
+  }
+
+  // Ambiguous / lost / `state_changed` revoke response: reconcile with fenced `/cancel` +
+  // uncached `GET /api/vault/vmk` so a committed revocation always adopts and broadcasts the new root.
+  const reconciled = await reconcilePasskeyChangeCommit({
+    api: params.api,
+    rotationId: params.rotationId,
+    oldWrapMeta: params.oldWrapMeta,
+    stagedNewWrapMeta: params.payload.new_wrap_meta,
+  });
+  if (reconciled.ok) {
+    params.resetSandbox();
+    return {
+      ok: true,
+      revoked: true,
+      wrapMeta: reconciled.wrapMeta,
+      passkey: reconciled.passkey,
+    };
+  }
+  if (reconciled.outcome === 'unchanged') {
+    return {
+      ok: false,
+      reason: 'commit_uncertain_unchanged',
+      code: 'commit_uncertain_unchanged',
+      passkey: reconciled.passkey,
+    };
+  }
+  return {
+    ok: false,
+    reason: 'commit_uncertain',
+    code: 'commit_uncertain',
+    reconcile: {
+      kind: 'revoke',
+      rotationId: params.rotationId,
+      oldWrapMeta: params.oldWrapMeta,
+      stagedNewWrapMeta: params.payload.new_wrap_meta,
+    },
+  };
+}
+
 /**
  * Create + Stage on an already-authorized session (Tap 2 -> `/stage` -> destroy Sandbox #1).
  * Step-2 retries, legacy-Apple confirmation (`confirmLegacyNotApple: true`), and sandbox-initiated
@@ -589,6 +672,7 @@ export async function runPasskeyChangeCreateAndStage(
 ): Promise<PasskeyChangeStep1Outcome> {
   const resetSandbox = deps.resetSandbox ?? resetVaultSandboxClient;
   let completedOk = false;
+  let skipFinallyCancel = false;
 
   try {
     let tap2: PasskeyRotateCreateOrRevokeResult;
@@ -615,29 +699,22 @@ export async function runPasskeyChangeCreateAndStage(
     }
 
     if (isPasskeyRotateRevokeResult(tap2)) {
-      if (!deps.api.revokeVaultPasskeyChange) {
-        return { ok: false, stage: 'before-create', reason: 'sandbox_unavailable', code: 'passkey_rotate_unavailable' };
-      }
       const { kind: _kind, ...revokePayload } = tap2;
-      const revoked = await deps.api.revokeVaultPasskeyChange(revokePayload).catch((error) => ({
-        ok: false as const,
-        changed: undefined,
-        wrap_meta: undefined,
-        passkey: undefined,
-        code: errorCode(error),
-        message: errorText(error),
-      }));
-      if (!revoked?.ok) {
-        return { ok: false, stage: 'before-create', ...classifyServerFailure(revoked?.code, revoked?.message) };
+      const outcome = await submitAndReconcileRevoke({
+        api: deps.api,
+        resetSandbox,
+        rotationId: session.rotationId,
+        oldWrapMeta: session.oldWrapMeta,
+        payload: revokePayload,
+      });
+      if (outcome.ok) {
+        completedOk = true;
+        return outcome;
       }
-      completedOk = true;
-      resetSandbox();
-      return {
-        ok: true,
-        revoked: true,
-        wrapMeta: revoked.wrap_meta || revokePayload.new_wrap_meta,
-        passkey: revoked.passkey,
-      };
+      if (outcome.reason === 'commit_uncertain' || outcome.reason === 'commit_uncertain_unchanged') {
+        skipFinallyCancel = true;
+      }
+      return { ...outcome, stage: 'before-create' };
     }
 
     const staged = await deps.api
@@ -688,7 +765,9 @@ export async function runPasskeyChangeCreateAndStage(
     session.authWindow.close();
     if (!completedOk) {
       void session.sandbox.cancelPasskeyRotate().catch(() => {});
-      void deps.api.cancelVaultPasskeyChange({ rotation_id: session.rotationId }).catch(() => {});
+      if (!skipFinallyCancel) {
+        void deps.api.cancelVaultPasskeyChange({ rotation_id: session.rotationId }).catch(() => {});
+      }
     }
   }
 }
@@ -697,7 +776,8 @@ export async function runPasskeyChangeCreateAndStage(
  * Halfway 2 -> 1 revocation (`手边没有新的，先让旧的作废`, zero extra WebAuthn tap):
  * invokes sandbox `revokePasskeyRotate`, forwards exact snake_case payload (`rewrapped_records`,
  * `rewrapped_digest`, `rollback_clear_commitment`, optional `rollback_root_meta`) to
- * `POST /api/vault/passkey/change/revoke`, and immediately destroys Sandbox #1.
+ * `POST /api/vault/passkey/change/revoke`, reconciles ambiguous/lost responses against active root,
+ * and immediately destroys Sandbox #1 once committed.
  */
 export async function runPasskeyChangeRevoke(
   deps: PasskeyChangeDeps,
@@ -705,6 +785,7 @@ export async function runPasskeyChangeRevoke(
 ): Promise<PasskeyChangeRevokeOutcome> {
   const resetSandbox = deps.resetSandbox ?? resetVaultSandboxClient;
   let revokedOk = false;
+  let skipFinallyCancel = false;
 
   try {
     if (!session.sandbox.revokePasskeyRotate || !deps.api.revokeVaultPasskeyChange) {
@@ -721,31 +802,28 @@ export async function runPasskeyChangeRevoke(
       return { ok: false, ...classifySandboxError(error) };
     }
 
-    const res = await deps.api.revokeVaultPasskeyChange(payload).catch((error) => ({
-      ok: false as const,
-      changed: undefined,
-      wrap_meta: undefined,
-      passkey: undefined,
-      code: errorCode(error),
-      message: errorText(error),
-    }));
-    if (!res?.ok) {
-      return { ok: false, ...classifyServerFailure(res?.code, res?.message) };
+    const outcome = await submitAndReconcileRevoke({
+      api: deps.api,
+      resetSandbox,
+      rotationId: session.rotationId,
+      oldWrapMeta: session.oldWrapMeta,
+      payload,
+    });
+    if (outcome.ok) {
+      revokedOk = true;
+      return outcome;
     }
-
-    revokedOk = true;
-    resetSandbox();
-    return {
-      ok: true,
-      revoked: true,
-      wrapMeta: res.wrap_meta || payload.new_wrap_meta,
-      passkey: res.passkey,
-    };
+    if (outcome.reason === 'commit_uncertain' || outcome.reason === 'commit_uncertain_unchanged') {
+      skipFinallyCancel = true;
+    }
+    return outcome;
   } finally {
     session.authWindow.close();
     if (!revokedOk) {
       void session.sandbox.cancelPasskeyRotate().catch(() => {});
-      void deps.api.cancelVaultPasskeyChange({ rotation_id: session.rotationId }).catch(() => {});
+      if (!skipFinallyCancel) {
+        void deps.api.cancelVaultPasskeyChange({ rotation_id: session.rotationId }).catch(() => {});
+      }
     }
   }
 }
@@ -779,6 +857,7 @@ export async function runPasskeyChangeStep1(
   let sandbox1: PasskeyChangeSandbox | null = null;
   let rotationId: string | undefined;
   let stagedOk = false;
+  let skipFinallyCancel = false;
   const explicitMode = options?.mode;
 
   try {
@@ -882,29 +961,22 @@ export async function runPasskeyChangeStep1(
     }
 
     if (isPasskeyRotateRevokeResult(tap2)) {
-      if (!deps.api.revokeVaultPasskeyChange) {
-        return { ok: false, stage: 'before-create', reason: 'sandbox_unavailable', code: 'passkey_rotate_unavailable' };
-      }
       const { kind: _kind, ...revokePayload } = tap2;
-      const revoked = await deps.api.revokeVaultPasskeyChange(revokePayload).catch((error) => ({
-        ok: false as const,
-        changed: undefined,
-        wrap_meta: undefined,
-        passkey: undefined,
-        code: errorCode(error),
-        message: errorText(error),
-      }));
-      if (!revoked?.ok) {
-        return { ok: false, stage: 'before-create', ...classifyServerFailure(revoked?.code, revoked?.message) };
+      const outcome = await submitAndReconcileRevoke({
+        api: deps.api,
+        resetSandbox,
+        rotationId,
+        oldWrapMeta,
+        payload: revokePayload,
+      });
+      if (outcome.ok) {
+        stagedOk = true;
+        return outcome;
       }
-      stagedOk = true;
-      resetSandbox();
-      return {
-        ok: true,
-        revoked: true,
-        wrapMeta: revoked.wrap_meta || revokePayload.new_wrap_meta,
-        passkey: revoked.passkey,
-      };
+      if (outcome.reason === 'commit_uncertain' || outcome.reason === 'commit_uncertain_unchanged') {
+        skipFinallyCancel = true;
+      }
+      return { ...outcome, stage: 'before-create' };
     }
 
     const staged = await deps.api
@@ -959,7 +1031,7 @@ export async function runPasskeyChangeStep1(
       if (sandbox1) {
         void sandbox1.cancelPasskeyRotate().catch(() => {});
       }
-      if (rotationId) {
+      if (rotationId && !skipFinallyCancel) {
         void deps.api.cancelVaultPasskeyChange({ rotation_id: rotationId }).catch(() => {});
       }
     }

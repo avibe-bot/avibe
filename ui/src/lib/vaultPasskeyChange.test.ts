@@ -1082,4 +1082,102 @@ describe('Two Independent Passkeys wire & orchestrator (add, confirmLegacyNotApp
       flow: 'add',
     });
   });
+
+  it('reconciles lost /change/revoke responses: adopts committed root or surfaces commit_uncertain instead of falsely reporting failure', async () => {
+    const revokePayload = {
+      rotation_id: 'rot_rev_lost',
+      new_wrap_meta: NEW_WRAP_META,
+      rewrapped_records: REWRAPPED,
+      rewrapped_digest: REWRAPPED_DIGEST,
+      rollback_clear_commitment: COMMITMENT,
+      rollback_root_meta: ROLLBACK_ROOT_META,
+    };
+    const makeDeps = (vmkWrapMeta: string | null, cancelOk = true) => {
+      const resetSandbox = vi.fn();
+      const api: PasskeyChangeApi = {
+        beginVaultPasskeyChange: vi.fn().mockResolvedValue({
+          ok: true,
+          rotation_id: 'rot_rev_lost',
+          mode: 'replace',
+          target_factor_id: 'vaf_target',
+          authorizing_factor_id: 'vaf_survivor',
+          surviving_provider_id: '1password',
+          context: { ...AUTHZ_CONTEXT, rotationId: 'rot_rev_lost', mode: 'replace' },
+          wrap_meta: OLD_WRAP_META,
+        }),
+        authorizeVaultPasskeyChange: vi.fn().mockResolvedValue({
+          ok: true,
+          rotation_id: 'rot_rev_lost',
+          server_nonce: 'srv_rev_lost',
+          vault_user_handle: 'h_rev',
+          authz_registration_options: { challenge_id: 'reg_rev', webauthn: {} },
+          records: [{ ...REWRAPPED[0], record_meta: null }],
+        }),
+        stageVaultPasskeyChange: vi.fn(),
+        commitVaultPasskeyChange: vi.fn(),
+        revokeVaultPasskeyChange: vi.fn().mockRejectedValue(new Error('network reset')),
+        cancelVaultPasskeyChange: vi.fn().mockResolvedValue({ ok: cancelOk, cancelled: false, passkey: PASSKEY_AFTER }),
+        getVaultVmk: vi.fn().mockResolvedValue(
+          vmkWrapMeta ? { ok: true, exists: true, wrap_meta: vmkWrapMeta } : { ok: false, exists: false, wrap_meta: null },
+        ),
+        getVaultSettings: vi.fn().mockResolvedValue({ ok: true, passkey: PASSKEY_AFTER }),
+      };
+      const sandbox: PasskeyChangeSandbox = {
+        authorizePasskeyRotate: vi.fn().mockResolvedValue({
+          rotationId: 'rot_rev_lost',
+          challengeId: AUTHZ_CONTEXT.challengeId,
+          assertion: ASSERTION,
+        }),
+        createReplacementPasskey: vi.fn().mockResolvedValue({ kind: 'revoke', ...revokePayload }),
+        verifyReplacementPasskey: vi.fn(),
+        revokePasskeyRotate: vi.fn().mockResolvedValue(revokePayload),
+        cancelPasskeyRotate: vi.fn().mockResolvedValue(undefined),
+      };
+      return { api, sandbox, resetSandbox };
+    };
+
+    // Case 1: /change/revoke committed on server before response dropped -> reconciles to ok:true, revoked:true
+    const committed = makeDeps(NEW_WRAP_META, true);
+    const auth1 = await runPasskeyChangeAuthorize(
+      {
+        api: committed.api,
+        getSandbox: async () => committed.sandbox,
+        openAuthWindow: () => ({ id: 'win_lost_1', close: vi.fn() }),
+      },
+      { mode: 'replace', targetFactorId: 'vaf_target' },
+    );
+    expect(auth1.ok).toBe(true);
+    if (auth1.ok) {
+      const outcome = await runPasskeyChangeRevoke({ api: committed.api, resetSandbox: committed.resetSandbox }, auth1.session);
+      expect(outcome).toEqual({ ok: true, revoked: true, wrapMeta: NEW_WRAP_META, passkey: PASSKEY_AFTER });
+      expect(committed.resetSandbox).toHaveBeenCalledTimes(1);
+    }
+
+    // Case 2: sandbox-initiated revoke response lost and reconciliation cannot confirm -> returns commit_uncertain
+    const uncertain = makeDeps(null, false);
+    const auth2 = await runPasskeyChangeAuthorize(
+      {
+        api: uncertain.api,
+        getSandbox: async () => uncertain.sandbox,
+        openAuthWindow: () => ({ id: 'win_lost_2', close: vi.fn() }),
+      },
+      { mode: 'replace', targetFactorId: 'vaf_target' },
+    );
+    expect(auth2.ok).toBe(true);
+    if (auth2.ok) {
+      const outcome = await runPasskeyChangeCreateAndStage({ api: uncertain.api, resetSandbox: uncertain.resetSandbox }, auth2.session);
+      expect(outcome.ok).toBe(false);
+      if (!outcome.ok) {
+        expect(outcome.reason).toBe('commit_uncertain');
+        expect(outcome.reconcile).toEqual({
+          kind: 'revoke',
+          rotationId: 'rot_rev_lost',
+          oldWrapMeta: OLD_WRAP_META,
+          stagedNewWrapMeta: NEW_WRAP_META,
+        });
+      }
+      // Must NOT issue a stray extra /cancel after uncertain reconciliation.
+      expect(uncertain.api.cancelVaultPasskeyChange).toHaveBeenCalledTimes(1);
+    }
+  });
 });

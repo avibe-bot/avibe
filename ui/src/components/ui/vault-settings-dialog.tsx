@@ -27,6 +27,7 @@ import {
   runPasskeyChangeStep2,
   shouldRefreshPasskeyAfterChangeError,
   type AuthorizedPasskeyChangeSession,
+  type PendingPasskeyReconcile,
   type StagedPasskeyChange,
 } from '@/lib/vaultPasskeyChange';
 import { passkeyResetFailureMessage, shouldRefreshPasskeyAfterResetError } from '@/lib/vaultPasskeyReset';
@@ -142,6 +143,7 @@ export const VaultSettingsDialog: React.FC<{
   const [activeTargetFactorId, setActiveTargetFactorId] = useState<string | null>(null);
   const [authorizedSession, setAuthorizedSession] = useState<AuthorizedPasskeyChangeSession | null>(null);
   const [stagedChange, setStagedChange] = useState<StagedPasskeyChange | null>(null);
+  const [pendingRevokeReconcile, setPendingRevokeReconcile] = useState<PendingPasskeyReconcile | null>(null);
 
   // Serialize autosaves: only one PATCH in flight at a time.
   const saveInFlightRef = useRef(false);
@@ -233,6 +235,7 @@ export const VaultSettingsDialog: React.FC<{
       setChangeError(null);
       setConfirmUncertain(false);
       setStagedChange(null);
+      setPendingRevokeReconcile(null);
       return;
     }
     let alive = true;
@@ -246,6 +249,7 @@ export const VaultSettingsDialog: React.FC<{
     setHighlightedKeyId(null);
     setActiveTargetFactorId(null);
     setStagedChange(null);
+    setPendingRevokeReconcile(null);
     api
       .getVaultSettings()
       .then((res) => {
@@ -534,6 +538,19 @@ export const VaultSettingsDialog: React.FC<{
         setView('change-verify');
         return;
       }
+      if (outcome.reason === 'commit_uncertain' && outcome.reconcile) {
+        setPendingRevokeReconcile(outcome.reconcile);
+        setConfirmUncertain(true);
+        setView('change-confirming');
+        return;
+      }
+      if (outcome.reason === 'commit_uncertain_unchanged') {
+        if (outcome.passkey) updatePasskeyState(outcome.passkey);
+        else void refreshSettingsSilently();
+        setRowNote('interrupted');
+        setView('settings');
+        return;
+      }
       if (outcome.reason === 'browser_fallback') {
         setChangeError(null);
         return;
@@ -599,6 +616,19 @@ export const VaultSettingsDialog: React.FC<{
         setView('change-verify');
         return;
       }
+      if (outcome.reason === 'commit_uncertain' && outcome.reconcile) {
+        setPendingRevokeReconcile(outcome.reconcile);
+        setConfirmUncertain(true);
+        setView('change-confirming');
+        return;
+      }
+      if (outcome.reason === 'commit_uncertain_unchanged') {
+        if (outcome.passkey) updatePasskeyState(outcome.passkey);
+        else void refreshSettingsSilently();
+        setRowNote('interrupted');
+        setView('settings');
+        return;
+      }
       if (
         outcome.reason === 'same_store_apple'
         || outcome.reason === 'same_store'
@@ -645,6 +675,19 @@ export const VaultSettingsDialog: React.FC<{
         return;
       }
       if (!openRef.current) return;
+      if (outcome.reason === 'commit_uncertain' && outcome.reconcile) {
+        setPendingRevokeReconcile(outcome.reconcile);
+        setConfirmUncertain(true);
+        setView('change-confirming');
+        return;
+      }
+      if (outcome.reason === 'commit_uncertain_unchanged') {
+        if (outcome.passkey) updatePasskeyState(outcome.passkey);
+        else void refreshSettingsSilently();
+        setRowNote('interrupted');
+        setView('settings');
+        return;
+      }
       setError(passkeyChangeFailureMessage(t, outcome));
       setView('settings');
       void refreshSettingsSilently();
@@ -782,8 +825,16 @@ export const VaultSettingsDialog: React.FC<{
   };
 
   const onRetryConfirmPasskeyChange = async () => {
-    if (reconciling || !stagedChange) return;
-    const active = stagedChange;
+    const active: PendingPasskeyReconcile | null = pendingRevokeReconcile ?? (stagedChange
+      ? {
+          kind: 'commit',
+          rotationId: stagedChange.rotationId,
+          oldWrapMeta: stagedChange.oldWrapMeta,
+          stagedNewWrapMeta: stagedChange.stagedNewWrapMeta,
+          mode: stagedChange.mode,
+        }
+      : null);
+    if (reconciling || !active) return;
     const beforeKeys = passkey?.keys;
     setReconciling(true);
     try {
@@ -797,26 +848,36 @@ export const VaultSettingsDialog: React.FC<{
         applyPasskeyChangedState(reconciled.wrapMeta);
         if (!openRef.current) return;
         setStagedChange(null);
+        setPendingRevokeReconcile(null);
         setConfirmUncertain(false);
         setChangeError(null);
         if (reconciled.passkey) {
-          setHighlightedKeyId(findNewKeyId(beforeKeys, reconciled.passkey.keys));
+          setHighlightedKeyId(
+            active.kind === 'revoke' ? null : findNewKeyId(beforeKeys, reconciled.passkey.keys),
+          );
           updatePasskeyState(reconciled.passkey);
         } else {
           void refreshSettingsSilently();
         }
-        setRowNote(active.mode === 'add' ? 'added' : 'changed');
+        setRowNote(active.kind === 'revoke' ? 'revoked' : active.mode === 'add' ? 'added' : 'changed');
         setView('settings');
         return;
       }
       if (reconciled.outcome === 'unchanged') {
         if (!openRef.current) return;
         setStagedChange(null);
+        setPendingRevokeReconcile(null);
         setConfirmUncertain(false);
         setChangeError(null);
         if (reconciled.passkey) updatePasskeyState(reconciled.passkey);
         else void refreshSettingsSilently();
-        setRowNote(active.mode === 'add' ? 'add-interrupted-created' : 'interrupted-created');
+        setRowNote(
+          active.kind === 'revoke'
+            ? 'interrupted'
+            : active.mode === 'add'
+              ? 'add-interrupted-created'
+              : 'interrupted-created',
+        );
         setView('settings');
         return;
       }

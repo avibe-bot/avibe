@@ -504,10 +504,15 @@ describe('Two Independent Passkeys unlock failover & none-open screens', () => {
     fireEvent.click(failoverBtn);
     await waitFor(() => expect(unlockPasskey).toHaveBeenNthCalledWith(2, { preferredCredentialId: 'cred-1' }));
 
-    // When the second key also fails, shows exact both-fail screen (no delete advice!).
+    // When the second key also fails, shows exact both-fail screen (no delete advice!)
+    // AND keeps the lost-passkey dialog mounted so clicking 通行密钥丢了？ opens it.
     expect(await screen.findByText('两把通行密钥都打不开保护档')).toBeTruthy();
     expect(screen.getByText('先别删任何一把通行密钥。')).toBeTruthy();
     expect(screen.getByRole('button', { name: '再试一次' })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: zh.vaults.settings.passkey.lostLink }));
+    expect(await screen.findByRole('dialog')).toBeTruthy();
+    expect(await screen.findByText(zh.vaults.settings.passkey.lostDialog.twoKeysFactSafe)).toBeTruthy();
   });
 
   it('offers 改用另一把继续 on 2-key cancel and shows only-fail screen on 1-key PRF mismatch', async () => {

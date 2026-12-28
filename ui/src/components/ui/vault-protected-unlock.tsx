@@ -444,57 +444,44 @@ export const VaultProtectedUnlock: React.FC<{
     ? formatVaultPasskeyShort(otherKey, t, i18n.language, failedKey)
     : t('vaults.protectedUnlock.failoverOtherGeneric');
 
-  if (showUnlockPasskey && failover?.kind === 'none-open') {
-    return (
-      <div className="flex flex-col items-center">
-        <div className={`w-full ${PANEL}`}>
-          <div className="flex flex-col gap-2">
-            <span className="text-[17px] font-bold leading-snug text-foreground">
-              {failover.only
-                ? t('vaults.protectedUnlock.noneOpenOnlyTitle')
-                : t('vaults.protectedUnlock.noneOpenBothTitle')}
-            </span>
-            {secretName ? <span className="text-xs text-muted">{secretName}</span> : null}
-          </div>
-          <div className="flex flex-col gap-2 border-t border-border pt-3 text-sm leading-relaxed text-foreground">
-            <p>{t('vaults.protectedUnlock.noneOpenBody')}</p>
-            <p className="font-medium">{t('vaults.protectedUnlock.noneOpenKeepWarning')}</p>
-          </div>
-          <Button
-            type="button"
-            variant="brand"
-            className="w-full"
-            onClick={() => void runUnlock({ resetAttempts: true })}
-            disabled={busy}
-          >
-            {busy ? <Loader2 className="size-5 animate-spin" /> : <Fingerprint className="size-5" />}
-            {t('vaults.protectedUnlock.noneOpenRetry')}
-          </Button>
-          {onDismiss && (
-            <button
-              type="button"
-              onClick={onDismiss}
-              className="text-center text-[12.5px] font-medium text-muted-foreground transition-colors hover:text-foreground"
-            >
-              {t('vaults.protectedUnlock.cancel')}
-            </button>
-          )}
-        </div>
-        <button
-          type="button"
-          onClick={() => handleLostOpenChange(true)}
-          className="mt-4 inline-flex w-fit cursor-pointer items-center text-passkey-body font-medium text-cyan-ink hover:underline max-md:min-h-10 max-md:py-1.5"
-        >
-          {t('vaults.settings.passkey.lostLink')}
-        </button>
-      </div>
-    );
-  }
-
   return (
     <div className="flex flex-col items-center">
       <div className={`w-full ${PANEL}`}>
-        {showUnlockPasskey && failover?.kind === 'offer-other' && failover.code === 'passkey_prf_mismatch' ? (
+        {showUnlockPasskey && failover?.kind === 'none-open' ? (
+          <>
+            <div className="flex flex-col gap-2">
+              <span className="text-[17px] font-bold leading-snug text-foreground">
+                {failover.only
+                  ? t('vaults.protectedUnlock.noneOpenOnlyTitle')
+                  : t('vaults.protectedUnlock.noneOpenBothTitle')}
+              </span>
+              {secretName ? <span className="text-xs text-muted">{secretName}</span> : null}
+            </div>
+            <div className="flex flex-col gap-2 border-t border-border pt-3 text-sm leading-relaxed text-foreground">
+              <p>{t('vaults.protectedUnlock.noneOpenBody')}</p>
+              <p className="font-medium">{t('vaults.protectedUnlock.noneOpenKeepWarning')}</p>
+            </div>
+            <Button
+              type="button"
+              variant="brand"
+              className="w-full"
+              onClick={() => void runUnlock({ resetAttempts: true })}
+              disabled={busy}
+            >
+              {busy ? <Loader2 className="size-5 animate-spin" /> : <Fingerprint className="size-5" />}
+              {t('vaults.protectedUnlock.noneOpenRetry')}
+            </Button>
+            {onDismiss && (
+              <button
+                type="button"
+                onClick={onDismiss}
+                className="text-center text-[12.5px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+              >
+                {t('vaults.protectedUnlock.cancel')}
+              </button>
+            )}
+          </>
+        ) : showUnlockPasskey && failover?.kind === 'offer-other' && failover.code === 'passkey_prf_mismatch' ? (
           <>
             <div className="flex flex-col gap-1.5">
               <span className="text-balance text-[17px] font-bold leading-snug text-foreground">
