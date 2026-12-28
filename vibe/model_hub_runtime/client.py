@@ -939,7 +939,7 @@ class EngineClient:
                         observe_buffered_protocol_response,
                         request_protocol,
                         error_body,
-                        machine_error_codes=UPSTREAM_DIAGNOSTIC_CODES,
+                        machine_error_codes=_WIRE_ERROR_CODES,
                         deadline=time.monotonic() + _LOCAL_PROJECTION_TIMEOUT_SECONDS,
                     )
                     payload = await error_body.prefix_async(_ERROR_OBSERVATION_BYTES)
@@ -1089,7 +1089,7 @@ class EngineClient:
                     observe_buffered_protocol_response,
                     request_protocol,
                     buffered_body,
-                    machine_error_codes=UPSTREAM_DIAGNOSTIC_CODES,
+                    machine_error_codes=_WIRE_ERROR_CODES,
                     deadline=time.monotonic() + _LOCAL_PROJECTION_TIMEOUT_SECONDS,
                 )
                 outcome = _reduce_protocol_observation(
@@ -2671,6 +2671,7 @@ def _reduce_protocol_observation(
                 observation.error_payload or b"",
                 observation.error_envelope_paths or (("error",),),
                 observation.error_message,
+                observation.error_code_candidates,
             ),
         )
     return _outcome(
@@ -2884,6 +2885,13 @@ _GOOGLE_SEARCH_REFUSAL_MESSAGE = re.compile(r"Tool call context circulation is n
 _GOOGLE_THINKING_LEVEL_MESSAGE = re.compile(r"Thinking level ([A-Za-z_]{1,32}) is not supported")
 
 
+# OpenAI's code for a history another account encrypted (openai/codex#13724), and the name the engine gives it on the
+# way (``codexStatusErrorClassification``). A fact of the wire that only ``_upstream_rejection`` reads: no routing rule,
+# no diagnostic code that is kept or shown.
+_FOREIGN_HISTORY_CODES = frozenset({"invalid_encrypted_content", "thinking_signature_invalid"})
+_WIRE_ERROR_CODES = UPSTREAM_DIAGNOSTIC_CODES | _FOREIGN_HISTORY_CODES
+
+
 def _upstream_rejection(
     http_status: int | None,
     stream_started: bool,
@@ -2892,6 +2900,7 @@ def _upstream_rejection(
     payload: bytes,
     envelope_paths: tuple[ErrorEnvelopePath, ...],
     message: str | None,
+    codes: tuple[str, ...] = (),
 ) -> UpstreamRejection | None:
     """Project a 400 before output into the closed tokens the evidence rules read.
 
@@ -2938,6 +2947,7 @@ def _upstream_rejection(
             "google_search" if _GOOGLE_SEARCH_REFUSAL_MESSAGE.search(text) else None
         ),
         invalid_encrypted_content_block=named(_INVALID_ENCRYPTED_CONTENT_MESSAGE),
+        foreign_encrypted_content=not _FOREIGN_HISTORY_CODES.isdisjoint(codes),
     )
 
 
