@@ -1203,15 +1203,16 @@ def test_cli_stop_opencode_server_stops_every_recorded_generation(tmp_path, monk
     records.mkdir()
     monkeypatch.setattr(opencode_server, "generation_records_dir", lambda: records)
     monkeypatch.setattr(paths, "get_logs_dir", lambda: tmp_path)
-    for generation_id, pid, port in (("ocg_a", 321, 50001), ("ocg_b", 322, 50002)):
+    first, second, legacy_pid = fake_pid(1), fake_pid(2), fake_pid(3)
+    for generation_id, pid, port in (("ocg_a", first, 50001), ("ocg_b", second, 50002)):
         (records / f"{generation_id}.json").write_text(
             json.dumps({"generation_id": generation_id, "pid": pid, "port": port, "process_created_at": 7.0}),
             encoding="utf-8",
         )
     # A server a release before generations recorded, in its released shape.
     legacy = tmp_path / "opencode_server.json"
-    legacy.write_text('{"pid": 323, "port": 4096}', encoding="utf-8")
-    ports = {321: 50001, 322: 50002, 323: 4096}
+    legacy.write_text(json.dumps({"pid": legacy_pid, "port": 4096}), encoding="utf-8")
+    ports = {first: 50001, second: 50002, legacy_pid: 4096}
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid in ports)
     monkeypatch.setattr(runtime, "process_create_time", lambda pid: 7.0)
     monkeypatch.setattr(
@@ -1223,7 +1224,7 @@ def test_cli_stop_opencode_server_stops_every_recorded_generation(tmp_path, monk
     )
 
     assert cli._stop_opencode_server() is True
-    assert sorted(stopped) == [321, 322, 323]
+    assert sorted(stopped) == [first, second, legacy_pid]
     assert list(records.iterdir()) == []
     assert not legacy.exists()
 
@@ -6228,16 +6229,17 @@ def test_cli_stop_reports_a_surviving_generation_and_drops_stopped_overlays(tmp_
     records.mkdir()
     monkeypatch.setattr(opencode_server, "generation_records_dir", lambda: records)
     monkeypatch.setattr(paths, "get_logs_dir", lambda: tmp_path)
-    for generation_id, pid, port in (("ocg_a", 331, 50031), ("ocg_b", 332, 50032)):
+    first, second = fake_pid(1), fake_pid(2)
+    for generation_id, pid, port in (("ocg_a", first, 50031), ("ocg_b", second, 50032)):
         (records / f"{generation_id}.json").write_text(
             json.dumps({"generation_id": generation_id, "pid": pid, "port": port}), encoding="utf-8"
         )
         # A Hub generation's overlay carries the gateway credential.
         (records / f"{generation_id}.overlay.json").write_text("{}", encoding="utf-8")
-    ports = {331: 50031, 332: 50032}
+    ports = {first: 50031, second: 50032}
     monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid in ports)
     monkeypatch.setattr(runtime, "get_process_command", lambda pid: f"opencode serve --port={ports[pid]}")
-    monkeypatch.setattr(opencode_server, "terminate_pid_tree_sync", lambda pid, timeout=5: pid == 331)
+    monkeypatch.setattr(opencode_server, "terminate_pid_tree_sync", lambda pid, timeout=5: pid == first)
 
     assert cli._stop_opencode_server() is False
     assert sorted(path.name for path in records.iterdir()) == ["ocg_b.json", "ocg_b.overlay.json"]

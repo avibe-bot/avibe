@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -335,6 +336,40 @@ def test_adoption_keeps_every_proven_serving_process_and_drops_the_rest(isolated
     assert stopped == [fake_pid(13)]
     assert serving.exists()
     assert not dead.exists() and not reused.exists() and not unhealthy.exists()
+
+
+@pytest.mark.parametrize("operation", ["adopt", "stop"])
+async def test_copied_generation_is_neither_adopted_nor_stopped(opencode_home, tmp_path, monkeypatch, operation):
+    original = tmp_path / "original"
+    original.mkdir()
+    monkeypatch.setenv("AVIBE_HOME", str(original))
+    env = await opencode_server._launch_environment(_spec(opencode_home), None, dict(os.environ))
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", "import time; time.sleep(60)", "opencode", "serve", "--port=50200",
+        env=env, **opencode_server.isolated_subprocess_kwargs(),
+    )
+    try:
+        path = _record(opencode_server.generation_records_dir(), "ocg_copy", child.pid, 50200,
+                       process_start_token=opencode_server.runtime.process_start_token(child.pid))
+        assert opencode_server.recorded_servers()[0][0] == child.pid
+        with monkeypatch.context() as m:
+            m.setenv("AVIBE_HOME", str(shutil.copytree(original, tmp_path / "copy")))
+            if operation == "stop":
+                await asyncio.to_thread(opencode_server.stop_recorded_servers_sync)
+            else:
+                probe = AsyncMock(return_value=True)
+                m.setattr(opencode_server, "_serves_after_restart", probe)
+                assert not await opencode_server.adopt_recorded_generations()
+                probe.assert_not_awaited()
+            assert child.returncode is None
+            assert not (opencode_server.generation_records_dir() / path.name).exists()
+        assert path.exists()
+        await asyncio.to_thread(opencode_server.stop_recorded_servers_sync)
+        await asyncio.wait_for(child.wait(), 5)
+    finally:
+        if child.returncode is None:
+            child.kill()
+        await child.wait()
 
 
 @pytest.fixture
