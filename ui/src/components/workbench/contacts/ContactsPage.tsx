@@ -748,8 +748,8 @@ export function ContactsPage({
 
   const headerState = useMemo(
     () =>
-      resolveContactsHeaderState(waitingRequestsCount, lettersEnabled, t),
-    [lettersEnabled, waitingRequestsCount, t],
+      resolveContactsHeaderState(waitingRequestsCount, lettersEnabled, t, friendsState.ownAsks.length > 0),
+    [lettersEnabled, waitingRequestsCount, t, friendsState.ownAsks.length],
   );
 
   const waitsRow = useMemo(

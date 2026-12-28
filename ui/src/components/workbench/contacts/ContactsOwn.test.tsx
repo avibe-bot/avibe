@@ -244,7 +244,7 @@ describe('「我的实例」', () => {
   it('asks once, counts the question, and 「不是我的」 leads to the card that says what followed and takes it back', async () => {
     start({ own_asks: [ASK] });
     fireEvent.click((await found('[data-contacts-door="requests"]')).closest('button')!);
-    expect(await screen.findByText('有 1 件等你决定。')).toBeTruthy();
+    expect(await screen.findAllByText('有 1 件等你决定。')).toHaveLength(2); // Under the title of the page too.
     fireEvent.click(screen.getByRole('button', { name: '不是我的' }));
     await waitFor(() => expect(at()).toBe('/contacts?blocked=out-attic'));
     expect(answers()).toEqual([{ id: 'ask-attic', answer: 'not_mine' }]);

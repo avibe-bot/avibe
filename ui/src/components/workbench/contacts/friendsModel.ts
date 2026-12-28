@@ -268,14 +268,16 @@ export function resolveActorPartnerName(
   return resolvePartnerDisplayName(actor.bot, actor.name, resolveBotName);
 }
 
-/** The line under the Contacts title: only while a friend's request waits, otherwise none. */
+/** The line under the Contacts title: only while something waits for his answer, otherwise none. */
 export function resolveContactsHeaderState(
   waitingRequests: number | null,
   lettersEnabled: boolean,
   t: TFunction,
+  /** Among them a question about an Avibe of his own, which is no request. */
+  asksOwn = false,
 ): string | undefined {
   if (!lettersEnabled || !waitingRequests || !Number.isFinite(waitingRequests)) return undefined;
-  return t('contacts.header.waitingRequests', { count: waitingRequests });
+  return t(asksOwn ? 'contacts.own.ask.waiting' : 'contacts.header.waitingRequests', { count: waitingRequests });
 }
 
 export function buildOutsideFriendRow(
