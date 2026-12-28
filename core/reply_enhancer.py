@@ -2358,6 +2358,12 @@ def _raw_html_end(
     return closer if match is not None and match.end() == closer - start else None
 
 
+def button_block(text: str) -> str:
+    """The block behind a ``---`` line that a text ends with, as it stands there; empty without one."""
+    match = _BUTTON_BLOCK_RE.search(text) if "\n---" in text else None
+    return match.group() if match else ""
+
+
 def _extract_buttons(
     text: str,
     markdown_mask: str | None = None,
