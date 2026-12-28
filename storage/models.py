@@ -1307,6 +1307,7 @@ message_keeps = Table(
     Column("kept_at", Text(), nullable=False),
 )
 Index("ix_keeps_person", message_keeps.c.person, message_keeps.c.kept_at)
+Index("ix_keeps_message", message_keeps.c.message_id)
 
 
 # What messages say, and nothing else of them (``storage.message_search_words``). Triggers on ``messages`` keep it in step.

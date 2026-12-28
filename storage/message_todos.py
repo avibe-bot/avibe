@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from storage import agent_session_rows as sessions, message_quotes as quotes, message_reactions as reactions, rooms
 from storage import message_deliveries as deliveries, project_access_service as access, sender_identity
-from storage.models import message_todos, message_keeps
+from storage.models import agent_sessions, message_todos, message_keeps, scope_settings
 
 
 def _now():
@@ -18,11 +18,13 @@ def _place(words):
     return reactions.on_words('', words['nth'], quotes.letters(words['text'])) if words else ''
 
 
-def _passage(source, words):
+def _passage(source, words, removing):
     if words is None:
         return None
     if not isinstance(words, dict) or type(words.get('nth')) is not int or not isinstance(words.get('text'), str):
         raise ValueError('invalid_words')
+    if removing:
+        return words  # The selection can be removed even when no longer in the source.
     text, nth = quotes.shown(source), words['nth']
     found = quotes.places(text)(words['text'])
     if not 0 <= nth < len(found):
@@ -31,14 +33,20 @@ def _passage(source, words):
     return {'text': ' '.join(text.split())[start:end], 'nth': nth, 'of': len(found)}
 
 
+def _words(source, raw):
+    if raw:
+        words = json.loads(raw)
+        return dict(words, stands=reactions.place(quotes.places(quotes.shown(source)), words) is not None)
+
+
 def _line(conn, source, words, context):
     from core.mention_resolution import render_plain_mentions_in_conn
 
     if words:
         return words['text']
     text = render_plain_mentions_in_conn(conn, quotes.shown(source), authorization_context=context)
-    text = re.sub(r'!?\[([^\]]*)\]\([^)]*\)', r'\1', text)
-    line = next((s.strip() for s in re.sub('[*_`>#|]', '', text).splitlines() if s.strip() and s.strip() != '---'), '')
+    # shown() already parses links and Markdown; leave literal punctuation in names intact.
+    line = next((s.strip() for s in text.replace(' | ', ' ').splitlines() if s.strip() and s.strip() != '---'), '')
     if not line:
         files = json.loads(source['content_json'] or '{}').get('attachments') or []
         return (files[0].get('name') or '') if files else ''
@@ -81,28 +89,33 @@ def better_line(conn, message_id, n, line) -> bool:
                 .values(line=line)).rowcount)
 
 
-def _room(conn, sid, context, *, todo):
+def _rooms(conn, ids, context, *, todo):
     from storage import empty_topic
 
-    row = conn.exec_driver_sql('SELECT status,title,visibility,scope_id,metadata_json FROM agent_sessions WHERE id=?', (sid,)).first()
-    if not row or (context and not empty_topic.visible_to_context(row.metadata_json, context)):
-        return None
-    topic = sessions.is_partner_topic(sid)
-    if topic:
-        person = rooms.person_of(conn, sid)
-        if not person:
-            return None
-    else:
-        person = sid if sessions.visible_bot_session_agent_id(conn, sid) else None
-        if not person and (todo or sessions.is_bot_session(conn, sid)):
-            return None
-    if context and not access.manages(context) and not access.get_effective_session_role(conn, context, sid, bot_conversation=True):
-        return None
-    pid = access.project_id_from_scope_id(row.scope_id)
-    if todo and pid and not access.is_active_project(conn, pid):
-        return None
-    return dict(session_id=sid, partner=rooms.address_of(person) if person else None, topic=row.title if topic else None,
-                title=row.title, ended=row.status == 'archived', archived=json.loads(row.metadata_json).get('archived') or {})
+    visible = {row.bot_agent_id: row.id for row in conn.execute(sessions._visible_bot_sessions())}
+    main = set(visible.values())
+    manager = not context or access.manages(context)
+    topics = not context or not manager or access.can_read_partner_topic(conn, context)
+    result = {}
+    s, p = agent_sessions.c, scope_settings.c
+    rows = conn.execute(select(s.id, s.title, s.status, s.metadata_json, p.enabled).select_from(
+        agent_sessions.outerjoin(scope_settings, p.scope_id == s.scope_id)).where(s.id.in_(ids)))
+    for sid, title, status, raw, enabled in rows:
+        meta, topic = json.loads(raw), sessions.is_partner_topic(sid)
+        if context and not empty_topic.visible_to_context(meta, context):
+            continue
+        person = visible.get(meta.get('partner_agent_id')) if topic else sid if sid in main else None
+        if topic and (not topics or not person):
+            continue
+        if todo and (not person or enabled == 0):
+            continue
+        if not todo and not person and sessions.is_bot_session(conn, sid):
+            continue
+        if not manager and not access.get_effective_session_role(conn, context, sid, bot_conversation=True):
+            continue
+        result[sid] = dict(session_id=sid, partner=rooms.address_of(person) if person else None, topic=title if topic else None,
+                           title=title, ended=status == 'archived', archived=meta.get('archived') or {})
+    return result
 
 
 def _answers(row):
@@ -167,18 +180,18 @@ def _rows(conn, marks, context=None):
     if not targets:
         return
     sources = quotes._sources(conn, targets)
-    chats = {sid: _room(conn, sid, context, todo=True) for sid, _ in targets}
+    chats = _rooms(conn, {sid for sid, _ in targets}, context, todo=True)
     for r in marks:
-        chat, source = chats[r.session_id], sources.get((r.session_id, r.message_id))
+        chat, source = chats.get(r.session_id), sources.get((r.session_id, r.message_id))
         if not chat or not source or (body := json.loads(source['content_json'] or '{}')).get('withdrawn'):
             continue
-        words = json.loads(r.words_json) if r.words_json else None
+        words = _words(source, r.words_json)
         answered, who = _answer(conn, r, body, source)
         state = 'struck' if r.struck_at else 'gone' if chat['ended'] else 'answered' if answered else 'waits'
         yield dict(id=f'{r.message_id}:{r.n}', message_id=r.message_id, n=r.n, room=r.session_id, state=state,
                    session_id=r.session_id, partner=chat['partner'], topic=chat['topic'], kind='ending' if r.ends_topic else 'message',
                    line=r.line or _line(conn, source, words, context), words=words, hurry=r.hurry, by=r.put_by, at=r.put_at,
-                   answered_at=answered, answered_by=who, why=r.why,
+                   answered_at=answered, answered_by=who, why=r.why, note=r.note if r.ends_topic else None,
                    struck_at=r.struck_at or chat['archived'].get('at'), struck_by=r.struck_by or ('ended' if chat['ended'] else None))
 
 
@@ -193,9 +206,16 @@ def open_in(conn, rooms) -> list[dict]:
     return [row for row in _rows(conn, rows) if row['state'] != 'gone']
 
 
-def _public(conn, row, context):
+def _speakers(conn, rows, context):
+    keys = {row.get(k) for row in rows for k in ('by', 'struck_by', 'answered_by')}
+    return sender_identity.row_speakers(conn, {key: (key, {}) for key in keys if key and key.startswith('remote:')}, context)
+
+
+def _public(conn, row, context, speakers=None):
     if not row or row['struck_by'] == 'moved':
         return None
+    if speakers is None:
+        speakers = _speakers(conn, [row], context)
     row.pop('room')
     if row.pop('state') in ('waits', 'answered'):
         for field in ('why', 'struck_at', 'struck_by'):
@@ -207,27 +227,30 @@ def _public(conn, row, context):
             elif key in (reactions.AGENT, 'ended'):
                 row[field] = {'kind': 'partner' if key == reactions.AGENT else 'ended'}
             else:
-                subject = key.removeprefix('remote:')
-                labels = sender_identity.resolve_sender_labels(conn, [subject], instance_id=context.instance_id or '')
-                row[field] = {'kind': 'person', 'name': labels.get(subject, '')}
+                row[field] = speakers.get(key, {'kind': 'owner'})
     return row
 
 
 def listed(conn, context) -> dict:
     now = _now()
     today = now.astimezone().date()
-    t = message_todos.c
-    marks = conn.execute(select(message_todos).where(t.struck_at.is_(None)).union_all(
-        select(message_todos).where(t.struck_at >= (now - timedelta(days=2)).isoformat())))
+    # Exclude old, delivered replies before fetching any of the messages or their rooms.
+    marks = conn.exec_driver_sql('''SELECT t.* FROM message_todos t INDEXED BY ix_todos_open
+        WHERE struck_at IS NULL AND NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.id=t.answered_delivery_id
+            AND d.state!='retired' AND julianday(d.submitted_at)<julianday(?))
+        UNION ALL SELECT * FROM message_todos WHERE struck_at>=?''',
+        ((now - timedelta(days=3)).isoformat(), (now - timedelta(days=2)).isoformat()))
     waiting, pale, struck = [], [], []
-    for row in _rows(conn, marks, context):
+    rows = list(_rows(conn, marks, context))
+    speakers = _speakers(conn, rows, context)
+    for row in rows:
         if row['state'] in ('struck', 'gone'):
             if row['struck_by'] != 'moved' and row['struck_at'] and datetime.fromisoformat(row['struck_at']).astimezone().date() == today:
-                struck.append(_public(conn, row, context))
+                struck.append(_public(conn, row, context, speakers))
         elif not row['answered_at']:
-            waiting.append(_public(conn, row, context))
+            waiting.append(_public(conn, row, context, speakers))
         elif datetime.fromisoformat(row['answered_at']) > now - timedelta(days=3):
-            pale.append(_public(conn, row, context))
+            pale.append(_public(conn, row, context, speakers))
     waiting.sort(key=lambda r: (('urgent', None, 'later').index(r['hurry']), r['at'], r['id']))
     pale.sort(key=lambda r: r['answered_at'], reverse=True)
     struck.sort(key=lambda r: r['struck_at'], reverse=True)
@@ -235,22 +258,22 @@ def listed(conn, context) -> dict:
 
 
 def keeps(conn, context) -> dict:
-    result, chats = [], {}
+    result = []
     rows = conn.exec_driver_sql('''SELECT k.*,m.session_id FROM message_keeps k CROSS JOIN messages m
         ON m.id=k.message_id WHERE k.person=? ORDER BY k.kept_at DESC''', (reactions.person(context),))
-    for r in rows:
-        if r.session_id not in chats:
-            chats[r.session_id] = _room(conn, r.session_id, context, todo=False)
-        if not (chat := chats[r.session_id]):
-            continue
-        source = quotes.source(conn, r.session_id, r.message_id)
-        if not source or json.loads(source['content_json'] or '{}').get('withdrawn'):
-            continue
-        words = json.loads(r.words_json) if r.words_json else None
-        result.append(dict(id=r.message_id+r.place, message_id=r.message_id, session_id=r.session_id, title=chat['title'],
-                           partner=chat['partner'], topic=chat['topic'], line=_line(conn, source, words, context), words=words, at=r.kept_at))
-        if len(result) == 500:
-            break
+    for batch in rows.partitions(500):
+        chats = _rooms(conn, {r.session_id for r in batch}, context, todo=False)
+        for r in batch:
+            chat = chats.get(r.session_id)
+            if not chat or not (source := quotes.source(conn, r.session_id, r.message_id)):
+                continue
+            if json.loads(source['content_json'] or '{}').get('withdrawn'):
+                continue
+            words = _words(source, r.words_json)
+            result.append(dict(id=r.message_id+r.place, message_id=r.message_id, session_id=r.session_id, title=chat['title'],
+                               partner=chat['partner'], topic=chat['topic'], line=_line(conn, source, words, context), words=words, at=r.kept_at))
+            if len(result) == 500:
+                return {'keeps': result}
     return {'keeps': result}
 
 
@@ -258,7 +281,7 @@ def change(conn, context, room, mid, data, *, todo):
     from core.reactions import target
 
     sessions.reserve_write_lock(conn)
-    chat = _room(conn, room, context, todo=todo)
+    chat = _rooms(conn, [room], context, todo=todo).get(room)
     if not chat or not (source := target(conn, room, mid)):
         raise LookupError
     if todo and chat['ended']:
@@ -266,7 +289,7 @@ def change(conn, context, room, mid, data, *, todo):
     if not isinstance(data, dict):
         raise ValueError('invalid_request')
     who = reactions.person(context)
-    words = _passage(source, data.get('words'))
+    words = _passage(source, data.get('words'), data.get('waits' if todo else 'kept') is False)
     place = _place(words)
     if not todo:
         if type(data.get('kept')) is not bool:
