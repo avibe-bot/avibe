@@ -1,9 +1,16 @@
 """One mark per selection, beside the words it belongs to, not on a copy or a stale question."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+import json
+from threading import Barrier
+
+import pytest
 
 from storage import message_todos as todos
 from storage.message_reactions import AGENT
-from tests.test_partner_topic_talk import talk  # noqa: F401
+from tests.test_partner_topic_talk import local_owner, talk  # noqa: F401
+from tests.test_room_revisions import _call, _start, live  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_quotes_both_ways import _say, _spoken
 from tests.test_revision_owner import SID, _accept, _post, bot, isolated_state, question, queue  # noqa: F401
@@ -44,6 +51,15 @@ async def test_mark_a_message_and_its_second_passage(talk, here):  # noqa: F811
         assert len(data['todos']) == 1+waits and len(data['struck_today']) == int(not waits)
     assert len(wakes) == number
     with engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE messages SET content_text='this this this' WHERE id=?", (mid,))
+    stale = owner('GET', '/api/todos').get_json()['todos'][1]
+    assert not stale['words']['stands']
+    for route, key in [('todo', 'waits'), ('keep', 'kept')]:
+        assert owner('PUT', path+route, payload={'words': stale['words'], key: True}).status_code == 200
+    renewed = owner('GET', '/api/todos').get_json()['todos'][1]
+    assert renewed['id'] == second['id'] and renewed['words']['of'] == 3 and renewed['words']['stands']
+    assert owner('GET', '/api/keeps').get_json()['keeps'][0]['words'] == renewed['words']
+    with engine.begin() as conn:
         conn.exec_driver_sql("UPDATE messages SET content_text='my_file_name' WHERE id=?", (mid,))
     first, second = owner('GET', '/api/todos').get_json()['todos']
     assert first['line'] == 'my_file_name' and not second['words']['stands']
@@ -58,7 +74,7 @@ async def test_mark_a_message_and_its_second_passage(talk, here):  # noqa: F811
     assert len(owner('GET', '/api/todos').get_json()['todos']) == 1
 
 
-async def test_only_the_quoted_mark_turns_pale_and_a_new_mark_starts_fresh(talk, here):  # noqa: F811
+async def test_only_the_quoted_mark_turns_pale_and_a_new_mark_starts_fresh(talk, here, management_http):  # noqa: F811
     engine, owner, wakes = talk
     said = await _spoken(engine, owner, wakes, here, 'Choose this or this?')
     mid = said['id']
@@ -71,8 +87,15 @@ async def test_only_the_quoted_mark_turns_pale_and_a_new_mark_starts_fresh(talk,
     def pale():
         return {r['n'] for r in owner('GET', '/api/todos').get_json()['todos'] if r['answered_at']}
 
-    _say(owner, here, 'Yes', 'whole', {'message_id': mid})
+    for n, hurry in [(0, 'later'), (2, 'urgent')]:
+        for changed in (True, False):
+            assert owner('PUT', path, payload={'n': n, 'hurry': hurry}).get_json()['changed'] is changed
+    assert [r['n'] for r in owner('GET', '/api/todos').get_json()['todos']] == [2, 1, 3, 0]
+    second_manager = management_http('member')
+    _say(second_manager, here, 'Yes', 'whole', {'message_id': mid})
     assert pale() == {0, 1}
+    assert owner('GET', '/api/todos').get_json()['todos'][-1]['answered_by']['kind'] in ('person', 'other')
+    assert second_manager('GET', '/api/todos').get_json()['todos'][-1]['answered_by'] == {'kind': 'me'}
     did = wakes[-1]['id']
     with engine.connect() as conn:
         assert todos.answered_in(conn, [did]) == [mid]
@@ -104,15 +127,199 @@ async def test_viewer_keeps_only_for_himself_in_both_rooms(talk, management_http
     viewer = management_http('viewer')
     assert viewer('GET', '/api/todos').status_code == 403
     mid = (await _spoken(engine, owner, wakes, topic))['id']
-    for room in (topic, PERSON):
-        if room == PERSON:
+    from tests.test_inbox_perf import _insert_message
+    ordinary = owner('POST', '/api/sessions', payload={'project_id': pid, 'agent_name': 'vibey'}).get_json()['id']
+    for room in (topic, PERSON, ordinary):
+        if room != topic:
+            mid = f'word_{room}'
             with engine.begin() as conn:
-                copied = 'main_copy'
-                conn.exec_driver_sql('''INSERT INTO messages(id,session_id,platform,author,type,source,content_text,content_json,metadata_json,created_at,updated_at)
-                    SELECT ?,?,platform,author,type,source,content_text,content_json,metadata_json,created_at,updated_at FROM messages WHERE id=?''', (copied, room, mid))
-                mid = copied
+                _insert_message(conn, msg_id=mid, scope_id=None, session_id=room, author='agent', msg_type='output', text='Here',
+                                created_at='2026-06-01T00:00:00.000000Z')
         path = f'/api/sessions/{room}/messages/{mid}/'
         assert viewer('PUT', path+'todo', payload={'waits': True}).status_code in (403, 404)
         assert viewer('PUT', path+'keep', payload={'kept': True}).status_code == 200
-    assert len(viewer('GET', '/api/keeps').get_json()['keeps']) == 2
+    assert len(viewer('GET', '/api/keeps').get_json()['keeps']) == 3
     assert not owner('GET', '/api/keeps').get_json()['keeps']
+
+
+def test_concurrent_managers_share_marks_but_not_private_keeps(talk, management_http, monkeypatch):  # noqa: F811
+    from tests.test_inbox_perf import _insert_message
+    from vibe import ui_server
+    from vibe.authorization import AuthorizationContext, instance_owner_context
+    from vibe.sse_broker import broker
+
+    engine, owner, _ = talk
+    member, local = management_http('member'), local_owner()
+    with engine.begin() as conn:
+        _insert_message(conn, msg_id='one', scope_id=None, session_id=SID, author='agent', msg_type='output', text='Here',
+                        created_at='2026-06-01T00:00:00.000000Z')
+    with engine.begin() as conn:
+        assert todos.put(conn, SID, 'one', 1, by='remote:gone', words={'text': 'He', 'nth': 0, 'of': 1})
+        assert todos.put(conn, SID, 'one', 2, by='owner', words={'text': 're', 'nth': 0, 'of': 1})
+    assert [r['by'] for r in member('GET', '/api/todos').get_json()['todos']] == [{'kind': 'other'}, {'kind': 'owner'}]
+    events = []
+    monkeypatch.setattr(broker, 'publish', lambda name, data: events.append((name, data)))
+    path = f'/api/sessions/{SID}/messages/one/'
+    for waits in (True, False):
+        start = Barrier(2)
+
+        def swipe(client):
+            start.wait(timeout=10)
+            response = client('PUT', path+'todo', payload={'waits': waits})
+            assert response.status_code == 200, response.text
+            return response.get_json()['changed']
+
+        with ThreadPoolExecutor(2) as workers:
+            assert sorted(workers.map(swipe, [member, owner])) == [False, True]
+    assert events == [('todos.changed', {'session_id': SID})]*2
+    assert owner('PUT', path+'keep', payload={'kept': True}).status_code == 200
+    assert local('GET', '/api/keeps').get_json()['keeps'][0]['message_id'] == 'one'
+    assert not member('GET', '/api/keeps').get_json()['keeps']
+    assert events[-1][0] == 'keeps.changed'
+    other = AuthorizationContext(instance_role='member', subject='member', is_remote=True)
+    viewer = AuthorizationContext(instance_role='viewer', subject='viewer', is_remote=True)
+    for name, payload in events:
+        frame = json.dumps({'type': name, 'data': payload})
+        assert not ui_server._local_owner_event_passes_through(instance_owner_context(), name, frame, engine)
+        assert ui_server._workbench_payload_for_delivery(viewer, name, frame) is None
+        assert bool(ui_server._workbench_payload_for_delivery(other, name, frame)) == (name == 'todos.changed')
+        sent = ui_server._workbench_payload_for_delivery(instance_owner_context(), name, frame)
+        assert json.loads(sent)['data'] == ({} if name == 'keeps.changed' else {'session_id': SID})
+
+
+async def test_ending_a_topic_hides_without_striking_or_forgetting(talk, partner, tmp_path):  # noqa: F811
+    from storage import projects_service
+    from tests.test_partner_topic_talk import create
+
+    engine, owner, _ = talk
+    sid = create(owner)
+    from tests.test_inbox_perf import _insert_message
+    with engine.begin() as conn:
+        _insert_message(conn, msg_id='there', scope_id=None, session_id=sid, author='agent', msg_type='output', text='Original',
+                        created_at='2026-06-01T00:00:00.000000Z')
+    path = f'/api/sessions/{sid}'
+    mark = path+'/messages/there/'
+    assert owner('PUT', mark+'todo', payload={'waits': True}).status_code == 200
+    assert owner('PUT', mark+'keep', payload={'kept': True}).status_code == 200
+    assert owner('DELETE', path).status_code == 200
+    data = owner('GET', '/api/todos').get_json()
+    assert not data['todos'] and data['struck_today'][0]['struck_by'] == {'kind': 'ended'}
+    assert owner('PUT', mark+'todo', payload={'waits': True}).status_code == 409
+    assert len(owner('GET', '/api/keeps').get_json()['keeps']) == 1
+    assert owner('POST', path+'/restore', payload={}).status_code == 200
+    assert len(owner('GET', '/api/todos').get_json()['todos']) == 1
+    bots = partner[1]
+    bots.remove_bot('research')
+    assert not owner('GET', '/api/todos').get_json()['todos']
+    assert not owner('GET', '/api/keeps').get_json()['keeps']
+    assert owner('PUT', mark+'todo', payload={'waits': False}).status_code == 404
+    bots.set_bot('research', display_name='Research')
+    assert len(owner('GET', '/api/todos').get_json()['todos']) == 1
+    assert len(owner('GET', '/api/keeps').get_json()['keeps']) == 1
+    with engine.begin() as conn:
+        pid = projects_service.create_project(conn, str(tmp_path))['id']
+        conn.exec_driver_sql('UPDATE agent_sessions SET scope_id=? WHERE id=?', (todos.access.project_scope_id(pid), sid))
+        projects_service.archive_project(conn, pid)
+    assert not owner('GET', '/api/todos').get_json()['todos']
+
+
+async def test_withdrawal_erases_both_marks_but_edits_do_not(live):  # noqa: F811
+    engine, mid = live
+    owner = local_owner()
+    path = f'/api/sessions/{SID}/messages/{mid}/'
+    assert owner('PUT', path+'todo', payload={'waits': True}).status_code == 200
+    assert owner('PUT', path+'keep', payload={'kept': True}).status_code == 200
+    _start(engine)
+    assert _call(engine, f'{mid}@1', 'Revised **my_file_name**! More.')['changed']
+    from storage.message_revisions import move_down
+    with engine.begin() as conn:
+        assert move_down(conn, SID, mid)
+    assert owner('GET', '/api/todos').get_json()['todos'][0]['line'] == 'Revised my_file_name'
+    assert owner('GET', '/api/keeps').get_json()['keeps'][0]['line'] == 'Revised my_file_name'
+    assert _call(engine, f'{mid}@2')['changed']
+    assert not owner('GET', '/api/todos').get_json()['todos']
+    assert not owner('GET', '/api/keeps').get_json()['keeps']
+    with engine.connect() as conn:
+        assert not conn.exec_driver_sql('SELECT * FROM message_todos').all()
+        assert not conn.exec_driver_sql('SELECT * FROM message_keeps').all()
+
+
+@pytest.mark.parametrize('kind', ['button', 'legacy', 'text', 'im'])
+async def test_today_answer_to_old_question_goes_pale_for_three_days(live, queue, kind, monkeypatch):  # noqa: F811
+    from core.message_answers import revision
+    from storage.messages_service import set_quick_reply_chosen
+
+    engine, mid = live
+    owner = local_owner()
+    with engine.begin() as conn:
+        if kind == 'im':
+            conn.exec_driver_sql("UPDATE messages SET created_at='2023-01-01T00:00:00.000000Z' WHERE id=?", (mid,))
+        todos.put(conn, SID, mid, 0, by=AGENT)
+        if kind == 'im':
+            assert set_quick_reply_chosen(conn, SID, mid, 'old')
+    if kind == 'text':
+        response = owner('POST', f'/api/sessions/{SID}/messages', payload={'in_reply_to': mid, 'text': 'In words',
+                         'operation_id': 'written', 'revision': revision(['old'])})
+        assert response.status_code == 202, response.text
+    elif kind != 'im':
+        assert _post(mid, tap='legacy' if kind == 'legacy' else True, held=1, text='old').status_code == 202
+    row, = owner('GET', '/api/todos').get_json()['todos']
+    assert row['answered_at'] and row['answered_by'] == {'kind': 'me'}
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(todos, '_now', lambda: now + timedelta(days=4))
+    assert not owner('GET', '/api/todos').get_json()['todos']
+    with engine.connect() as conn:
+        assert todos.open_in(conn, [SID])[0]['state'] == 'answered'
+
+
+async def test_a_press_and_a_swipe_cannot_undo_each_other(live, queue):  # noqa: F811
+    engine, mid = live
+    owner = local_owner()
+    path = f'/api/sessions/{SID}/messages/{mid}/todo'
+    with engine.begin() as conn:
+        todos.put(conn, SID, mid, 0, by=AGENT, hurry='urgent')
+    start = Barrier(2)
+
+    def act(press):
+        start.wait(timeout=10)
+        if press:
+            return _post(mid, tap=True, held=1, text='old').status_code
+        return owner('PUT', path, payload={'n': 0, 'waits': False}).status_code
+
+    assert await asyncio.gather(asyncio.to_thread(act, True), asyncio.to_thread(act, False)) == [202, 200]
+    data = owner('GET', '/api/todos').get_json()
+    assert not data['todos'] and data['struck_today'][0]['answered_at']
+    back = owner('PUT', path, payload={'n': 0, 'waits': True}).get_json()['todo']
+    assert back['answered_at'] and back['hurry'] == 'urgent'
+
+
+async def test_real_dispatch_rejection_and_retry_then_renew_aged_mark(talk, here, monkeypatch):  # noqa: F811
+    from vibe import internal_client
+
+    engine, owner, wakes = talk
+    mid = (await _spoken(engine, owner, wakes, here))['id']
+    path = f'/api/sessions/{here}/messages'
+    mark = path+f'/{mid}/todo'
+    original = owner('PUT', mark, payload={'waits': True}).get_json()['todo']
+    payload = {'metadata': {'client_message_id': 'retry-me'}, 'text': 'Yes', 'quote': {'message_id': mid}}
+    rejected = []
+
+    async def reject(message):
+        rejected.append(message['user_message_id'])
+        return {'status_code': 500, 'body': {'error': 'controller rejected'}}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(internal_client, 'dispatch_async', reject)
+        assert owner('POST', path, payload=payload).status_code == 502
+    assert not owner('GET', '/api/todos').get_json()['todos'][0]['answered_at']
+    assert owner('POST', path, payload=payload).status_code == 202
+    assert rejected == [wakes[-1]['id']]
+    assert owner('GET', '/api/todos').get_json()['todos'][0]['answered_at']
+    assert not owner('PUT', mark, payload={'waits': True}).get_json()['changed']
+    later = datetime.now(timezone.utc)+timedelta(days=4)
+    monkeypatch.setattr(todos, '_now', lambda: later)
+    assert not owner('GET', '/api/todos').get_json()['todos']
+    fresh = owner('PUT', mark, payload={'waits': True}).get_json()
+    assert fresh['changed'] and fresh['todo']['id'] == original['id']
+    row, = owner('GET', '/api/todos').get_json()['todos']
+    assert row['at'] == later.isoformat() and not row['answered_at']

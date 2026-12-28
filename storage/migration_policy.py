@@ -601,6 +601,8 @@ def _operation_safe(operation: ops.MigrateOperation) -> bool:
             predicate = operation.kw["sqlite_where"]
             if operation.table_name == 'message_todos':
                 return isinstance(predicate, sa.sql.elements.TextClause) and {
+                    'ix_todos_answered': (['answered_delivery_id'], 'answered_delivery_id IS NOT NULL'),
+                    'ix_todos_endings': (['session_id', 'struck_at'], 'ends_topic = 1'),
                     'ix_todos_open': (['session_id'], 'struck_at IS NULL'),
                     'ix_todos_struck': (['struck_at'], 'struck_at IS NOT NULL'),
                 }.get(operation.index_name) == (columns, predicate.text)

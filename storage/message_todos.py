@@ -64,9 +64,11 @@ def put(conn, room, message_id, n, *, by, line=None, hurry=None, ends_topic=Fals
         if old['struck_by'] == 'moved':
             return False
         values = dict(struck_at=None, struck_by=None, why=None)
-        if anew and old['struck_at']:
-            values.update(put_at=_now().isoformat(), put_by=by, line=None, hurry=None, answered_delivery_id=None,
-                          earlier_answers_json=None, words_json=json.dumps(words) if words else None)
+        if words:
+            values.update(words_json=json.dumps(words))
+        if anew and (old['struck_at'] or _aged(conn, old)):
+            values.update(put_at=_now().isoformat(), put_by=by, line=None, hurry=None,
+                          answered_delivery_id=None, earlier_answers_json=None)
         if by == reactions.AGENT:
             values.update(line=line, hurry=hurry, ends_topic=ends_topic, note=note)
         if all(old[k] == v for k, v in values.items()):
@@ -149,11 +151,16 @@ def remember(conn, room, delivery_id, card, whole, passages):
 
 
 def answered_in(conn, delivery_ids) -> list[str]:
-    ids = set(delivery_ids)
-    chats = {rooms.room_of(row) for did in ids if (row := deliveries.get_delivery(conn, did))}
+    """Seek only the input in hand. When two answers queue, the latest carries the reminder."""
     t = message_todos.c
-    return [r.message_id for r in conn.execute(select(message_todos).where(t.session_id.in_(chats), t.n == 0,
-            t.struck_at.is_(None), t.answered_delivery_id.is_not(None))) if ids.intersection(_answers(r))]
+    return list(conn.scalars(select(t.message_id).where(t.answered_delivery_id.in_(delivery_ids), t.n == 0, t.struck_at.is_(None))))
+
+
+def _aged(conn, row):
+    if not row.n or not row.answered_delivery_id:
+        return False
+    at, _ = _answer(conn, row, {}, None)
+    return at and datetime.fromisoformat(at.replace('Z', '+00:00')) <= _now() - timedelta(days=3)
 
 
 def _answer(conn, row, body, source):
@@ -208,7 +215,9 @@ def open_in(conn, rooms) -> list[dict]:
 
 def _speakers(conn, rows, context):
     keys = {row.get(k) for row in rows for k in ('by', 'struck_by', 'answered_by')}
-    return sender_identity.row_speakers(conn, {key: (key, {}) for key in keys if key and key.startswith('remote:')}, context)
+    writers = {key: ('local' if key == reactions.OWNER else key, {}) for key in keys
+               if key and (key == reactions.OWNER or key.startswith('remote:'))}
+    return sender_identity.row_speakers(conn, writers, context)
 
 
 def _public(conn, row, context, speakers=None):
@@ -227,7 +236,8 @@ def _public(conn, row, context, speakers=None):
             elif key in (reactions.AGENT, 'ended'):
                 row[field] = {'kind': 'partner' if key == reactions.AGENT else 'ended'}
             else:
-                row[field] = speakers.get(key, {'kind': 'owner'})
+                speaker = speakers.get(key) or {'kind': 'owner' if key == reactions.OWNER else 'other'}
+                row[field] = {'kind': 'me'} if speaker['kind'] == 'you' else speaker
     return row
 
 
@@ -296,8 +306,12 @@ def change(conn, context, room, mid, data, *, todo, tell=None):
         if type(data.get('kept')) is not bool:
             raise ValueError('invalid_request')
         if data['kept']:
-            stmt = message_keeps.insert().prefix_with('OR IGNORE').values(person=who, message_id=mid, place=place,
+            from sqlalchemy.dialects.sqlite import insert
+
+            stmt = insert(message_keeps).values(person=who, message_id=mid, place=place,
                     kept_at=_now().isoformat(), words_json=json.dumps(words) if words else None)
+            stmt = stmt.on_conflict_do_update(set_={'words_json': stmt.excluded.words_json},
+                    where=message_keeps.c.words_json.is_not(stmt.excluded.words_json))
         else:
             k = message_keeps.c
             stmt = message_keeps.delete().where(k.person == who, k.message_id == mid, k.place == place)

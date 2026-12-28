@@ -22,6 +22,8 @@ def upgrade() -> None:
         sa.Column("answered_delivery_id", sa.Text()), sa.Column("earlier_answers_json", sa.Text()),
         if_not_exists=True,
     )
+    op.create_index("ix_todos_answered", "message_todos", ["answered_delivery_id"], sqlite_where=sa.text("answered_delivery_id IS NOT NULL"), if_not_exists=True)
+    op.create_index("ix_todos_endings", "message_todos", ["session_id", "struck_at"], sqlite_where=sa.text("ends_topic = 1"), if_not_exists=True)
     op.create_index("ix_todos_open", "message_todos", ["session_id"], sqlite_where=sa.text("struck_at IS NULL"), if_not_exists=True)
     op.create_index("ix_todos_struck", "message_todos", ["struck_at"], sqlite_where=sa.text("struck_at IS NOT NULL"), if_not_exists=True)
     op.create_table(
