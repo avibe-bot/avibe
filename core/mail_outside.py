@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from sqlalchemy import func, select
 
-from core import mail, mail_fetch, mail_files, mail_friends, mail_names, mail_quiet
+from core import mail, mail_fetch, mail_files, mail_friends, mail_names, mail_quiet, mail_threads
 from core.mail import Envelope
 from core.mail_content import _UTC, _unique
 from core.ulid import ulid
@@ -38,6 +38,8 @@ _HEAD, _TEXT, _FILES, _ALL = 16_380, 65_536, 10, 1_048_576
 LARGE, PIECE = 25_165_824, 983_040  # Of all files of one mail that do not fit into the letter; of such a file in one piece.
 _FIELDS = frozenset(("v type name label from from_name proof spam virus auto subject date message_id text cut "
                      "files missing more").split())
+_THREADS = frozenset({"refs", "reply_to"})  # What the mail answers, and where he would like the answer. Only from an avibe.bot that knows we know them.
+REFERENCE = re.compile(r"<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,128}@[A-Za-z0-9.-]{1,128}>\Z", re.A)
 _LATER = frozenset({"later", "place", "left_at"})  # Large files that wait at avibe.bot (C4b). A letter without them has none of these.
 _ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 _DIGEST = re.compile(r"[A-Za-z0-9_-]{43}")
@@ -105,6 +107,8 @@ class OutsideLetter:
     place: str | None = None
     left_at: str | None = None
     auto: bool = False
+    refs: tuple[str, ...] = ()
+    reply_to: str | None = None
 
 
 def parse_outside(data: bytes) -> OutsideLetter:
@@ -115,7 +119,7 @@ def parse_outside(data: bytes) -> OutsideLetter:
     if size > _HEAD or 4 + size > len(data):
         raise ValueError
     head = json.loads(data[4:4 + size].decode("utf-8"), object_pairs_hook=_unique)
-    if (not isinstance(head, dict) or head.keys() not in (_FIELDS, _FIELDS | _LATER) or type(head["v"]) is not int or head["v"] != 1
+    if (not isinstance(head, dict) or not _FIELDS <= head.keys() or head.keys() - _FIELDS not in (set(), _LATER, _THREADS, _LATER | _THREADS) or type(head["v"]) is not int or head["v"] != 1
             or head["type"] != "outside"):
         raise ValueError
     sender = head["from"]
@@ -153,11 +157,15 @@ def parse_outside(data: bytes) -> OutsideLetter:
         if not isinstance(item, dict) or item.keys() != {"name", "size"}:
             raise ValueError
         missing.append((_line(item["name"], 100) or "file", None if item["size"] is None else _count(item["size"], 2**53)))
+    refs, reply_to = head.get("refs", []), head.get("reply_to")
+    if (type(refs) is not list or len(refs) > 20 or not all(isinstance(ref, str) and REFERENCE.match(ref) for ref in refs)
+            or reply_to is not None and (not isinstance(reply_to, str) or not domain_address(reply_to))):
+        raise ValueError
     later = _later(head["later"], head["place"], head["left_at"], files) if "later" in head else ()
     return OutsideLetter(
         head["name"].lower(), head["label"], sender, None if head["from_name"] is None else _line(head["from_name"], 64) or None,
         proof, head["spam"], head["virus"], _line(head["subject"], 200), head["date"], message_id, text, head["cut"],
-        tuple(files), tuple(missing), _count(head["more"], 10_000), later, head.get("place"), head.get("left_at"), head["auto"])
+        tuple(files), tuple(missing), _count(head["more"], 10_000), later, head.get("place"), head.get("left_at"), head["auto"], tuple(refs), reply_to)
 
 
 def _later(items: object, place: object, left_at: object, files: list[File]) -> tuple[dict, ...]:
@@ -298,13 +306,18 @@ class OutsideStore:
                      disk=sum(item["size"] for item in arrived.files) + (len(letter.text.encode()) if arrived.whole else 0))
         if letter.auto:
             facts["auto"] = True  # Written by a machine. Two of them could answer each other for ever.
+        if letter.refs:
+            facts["refs"] = list(letter.refs)
+        if letter.reply_to:
+            facts["reply_to"] = letter.reply_to  # Shown. An answer goes to who wrote.
         if letter.virus == "fail":
             facts.update(missing=[], more=0)  # Not for want of room: they were taken out, and that is said.
         elif letter.later:
             facts["later"] = mail_fetch.noted(letter, arrived.letter_id, now)
         message_id = f"{uid}@{letter.label}{mail._SUFFIX}"
+        thread, parent = not quiet and mail_threads.find(conn, self.scope, letter, who, bot or "", known, now) or (message_id, None)
         envelope = Envelope(
-            id=uid, message_id=message_id, in_reply_to=None, thread_id=message_id, route="incoming", verified="gateway",
+            id=uid, message_id=message_id, in_reply_to=parent, thread_id=thread, route="incoming", verified="gateway",
             from_addr=address, to_addr=f"{letter.name}@{letter.label}{mail._SUFFIX}", from_bot=address, to_bot=bot or "",
             subject=letter.subject, date=now.isoformat(), created_at=now.isoformat(), hops=0,
             size_bytes=len(letter.text.encode()), quiet=quiet)
@@ -314,7 +327,7 @@ class OutsideStore:
                                              claimed_date=letter.date, stranger=stranger, outside=json.dumps(facts, ensure_ascii=False)))
         conn.execute(mail_numbers.insert().values(number=reserve_number(conn), row_id=uid))
         conn.execute(refs.insert().values(**self.scope, peer_instance_id=who, row_id=uid, wire_id=letter.message_id or uid))
-        if quiet or stranger:
+        if quiet or stranger and not mail_threads.ours(conn, self.scope, bot, thread):
             mail_quiet.keep(conn, uid, now)
         if stranger == "outside" and not quiet:
             from core import mail_junk
