@@ -101,8 +101,11 @@ def replace_snapshot(source: str | Path, destination: Path) -> None:
     """Publish a prepared snapshot; preparation, guards and locks stay with callers.
 
     Unsupported Windows filesystems retain the existing helper's ``os.replace``
-    fallback, which can fail with an open reader. Access errors propagate; there
-    is no retry, destination unlink, or permission relaxation.
+    fallback, which can fail with an open reader. Off an asyncio event loop,
+    Windows ``replace`` retries transient sharing/access errors (32, 5) for up
+    to one second; on a running event loop it tries once. Permanent access
+    errors still propagate; there is no destination unlink or permission
+    relaxation.
     """
     if os.name == "nt":
         from core.agent_core.tools import windows_files

@@ -20,6 +20,8 @@ export type HeldMarkAllEntry = {
   untilMessageId?: string;
   /** True once the server reported a count strictly higher than `cleared` during the hold. */
   newReplyArrived: boolean;
+  /** True when the held count of 1 came from a manual mark-unread rather than a real unread message. */
+  manualMark?: boolean;
 };
 
 export type HeldMarkAll = {
@@ -34,6 +36,12 @@ export type HeldCommitItem = {
   cleared: number;
 };
 
+/** Active single-session pending mutation projection:
+ *  - `null`: unbounded mark-read (projects to 0);
+ *  - `number`: bounded mark-read with `untilMessageId` (projects to `serverCount - cleared`);
+ *  - `'unread'`: mark-unread (projects to `max(serverCount, 1)`). */
+export type PendingUnreadProjection = number | null | 'unread';
+
 /**
  * Start a new hold or join an active one (a second tap on "Mark all read" after new
  * replies arrived). Returns null when nothing is visibly unread to clear.
@@ -43,7 +51,8 @@ export function startOrJoinMarkAllHold(
   nextToken: number,
   serverUnread: Readonly<Record<string, number>>,
   previewMessageIds: ReadonlyMap<string, string | undefined>,
-  pendingReads?: ReadonlyMap<string, number | null>,
+  pendingReads?: ReadonlyMap<string, PendingUnreadProjection>,
+  serverMarkedUnread?: ReadonlySet<string>,
 ): HeldMarkAll | null {
   const entries = new Map<string, HeldMarkAllEntry>(current ? current.entries : undefined);
   let addedOrRaised = false;
@@ -52,6 +61,7 @@ export function startOrJoinMarkAllHold(
     const serverCount = rawCount || 0;
     if (serverCount <= 0) continue;
     if (pendingReads?.has(sessionId) && pendingReads.get(sessionId) === null) continue;
+    const isManualMark = Boolean(serverMarkedUnread?.has(sessionId));
     const existing = entries.get(sessionId);
     if (existing) {
       if (serverCount > existing.cleared) {
@@ -59,6 +69,7 @@ export function startOrJoinMarkAllHold(
           cleared: serverCount,
           untilMessageId: previewMessageIds.get(sessionId),
           newReplyArrived: false,
+          manualMark: isManualMark,
         });
         addedOrRaised = true;
       }
@@ -68,8 +79,38 @@ export function startOrJoinMarkAllHold(
       cleared: serverCount,
       untilMessageId: previewMessageIds.get(sessionId),
       newReplyArrived: false,
+      manualMark: isManualMark,
     });
     addedOrRaised = true;
+  }
+
+  // Also include sessions with an in-flight mark-unread so clicking "Mark all read"
+  // right after marking a read row unread hides and later clears it too.
+  if (pendingReads) {
+    for (const [sessionId, pending] of pendingReads) {
+      if (pending !== 'unread') continue;
+      const effectiveCount = Math.max(serverUnread[sessionId] ?? 0, 1);
+      const existing = entries.get(sessionId);
+      if (existing) {
+        if (effectiveCount > existing.cleared) {
+          entries.set(sessionId, {
+            cleared: effectiveCount,
+            untilMessageId: previewMessageIds.get(sessionId),
+            newReplyArrived: false,
+            manualMark: true,
+          });
+          addedOrRaised = true;
+        }
+        continue;
+      }
+      entries.set(sessionId, {
+        cleared: effectiveCount,
+        untilMessageId: previewMessageIds.get(sessionId),
+        newReplyArrived: false,
+        manualMark: true,
+      });
+      addedOrRaised = true;
+    }
   }
 
   if (!addedOrRaised) return null;
@@ -78,19 +119,33 @@ export function startOrJoinMarkAllHold(
 
 /**
  * Reconcile an active hold against the latest authoritative server unread counts.
- * Only counts decide whether something is new (never `last_activity_at`).
+ * Only counts decide whether something is new (never `last_activity_at`), except that
+ * when a held manual mark (`entry.manualMark`) is no longer in `serverMarkedUnread`
+ * while still unread (`serverCount >= 1`), a real unread reply replaced the synthetic
+ * mark and the session leaves the hold so the new reply is shown and preserved.
  */
 export function reconcileHoldWithServer(
   hold: HeldMarkAll | null,
   serverUnread: Readonly<Record<string, number>>,
+  pendingReads?: ReadonlyMap<string, PendingUnreadProjection>,
+  serverMarkedUnread?: ReadonlySet<string>,
 ): HeldMarkAll | null {
   if (!hold) return null;
   let changed = false;
   const nextEntries = new Map<string, HeldMarkAllEntry>();
 
   for (const [sessionId, entry] of hold.entries) {
-    const serverCount = serverUnread[sessionId] ?? 0;
+    const rawServer = serverUnread[sessionId] ?? 0;
+    const pendingUnread = pendingReads?.get(sessionId) === 'unread';
+    const serverCount = pendingUnread ? Math.max(rawServer, 1) : rawServer;
     if (serverCount <= 0) {
+      changed = true;
+      continue;
+    }
+    // A real unread reply arrived during the hold and replaced a synthetic manual mark
+    // (count stays 1, but server dropped the chat from `marked_unread`). Drop from hold
+    // so the new reply is immediately shown and never silently marked read on commit.
+    if (entry.manualMark && !pendingUnread && serverMarkedUnread && !serverMarkedUnread.has(sessionId)) {
       changed = true;
       continue;
     }
@@ -125,13 +180,13 @@ export function dropFromHold(hold: HeldMarkAll | null, sessionId: string): HeldM
 
 /**
  * Project the displayed unread map from the server's counts, active single-session
- * in-flight mark-reads (`null` = unbounded clear to 0; `number` = bounded cleared count),
- * and an optional mark-all hold.
+ * in-flight mark-read/mark-unread operations (`null` = unbounded clear to 0; `number` =
+ * bounded cleared count; `'unread'` = mark-unread at least 1), and an optional mark-all hold.
  */
 export function projectDisplayedUnread(
   serverUnread: Readonly<Record<string, number>>,
   hold: HeldMarkAll | null,
-  pendingReads?: ReadonlyMap<string, number | null>,
+  pendingReads?: ReadonlyMap<string, PendingUnreadProjection>,
 ): Record<string, number> {
   const next: Record<string, number> = {};
   for (const [sessionId, rawCount] of Object.entries(serverUnread)) {
@@ -139,9 +194,15 @@ export function projectDisplayedUnread(
     if (serverCount <= 0) continue;
     const held = hold?.entries.get(sessionId);
     if (pendingReads?.has(sessionId)) {
-      const pendingCleared = pendingReads.get(sessionId);
-      if (pendingCleared === null || pendingCleared === undefined) continue;
-      const cleared = held ? Math.max(pendingCleared, held.cleared) : pendingCleared;
+      const pending = pendingReads.get(sessionId);
+      if (pending === 'unread') {
+        const effective = Math.max(serverCount, 1);
+        const visible = held ? effective - held.cleared : effective;
+        if (visible > 0) next[sessionId] = visible;
+        continue;
+      }
+      if (pending === null || pending === undefined) continue;
+      const cleared = held ? Math.max(pending, held.cleared) : pending;
       const remaining = serverCount - cleared;
       if (remaining > 0) next[sessionId] = remaining;
       continue;
@@ -152,6 +213,15 @@ export function projectDisplayedUnread(
       continue;
     }
     next[sessionId] = serverCount;
+  }
+  if (pendingReads) {
+    for (const [sessionId, pending] of pendingReads) {
+      if (pending === 'unread' && !(sessionId in next)) {
+        const held = hold?.entries.get(sessionId);
+        const visible = held ? 1 - held.cleared : 1;
+        if (visible > 0) next[sessionId] = visible;
+      }
+    }
   }
   return next;
 }
