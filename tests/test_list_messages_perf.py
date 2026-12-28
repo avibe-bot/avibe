@@ -135,7 +135,7 @@ def test_activity_covers_keys_and_refills_filtered_pages(engine, session, monkey
                 for i in range(70)]
         rows.extend(_row(session, f"stop:{i}", "080", kind="user") for i in range(8))
         rows.extend(dict(_row(session, f"mirror{i}", "090", kind="assistant"),
-                         metadata_json='{"reply_tool_envelope":true}') for i in range(9))
+                         metadata_json='{"reply_tool_envelope":true}') for i in range(20))
         conn.execute(messages.insert(), rows)
         root = conn.exec_driver_sql("SELECT rootpage FROM sqlite_master WHERE name='messages'").scalar_one()
         calls = _capture(conn)
@@ -165,7 +165,7 @@ def test_activity_covers_keys_and_refills_filtered_pages(engine, session, monkey
                     assert any("sqlite_autoindex_messages_1 (id=?)" in p for p in plan), plan
                     hydrations += 1
             # The index leaves the Stop lines out by itself. Each of the two reads still refills after the mirrors.
-            assert merges == hydrations >= 6
+            assert merges == hydrations >= 8
         conn.exec_driver_sql("DROP INDEX ix_who_messages_legacy")
         assert read() == result
 
