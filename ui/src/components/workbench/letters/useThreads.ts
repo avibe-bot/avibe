@@ -155,6 +155,10 @@ export function useThread(letterId: string) {
     void refresh();
   }, [refresh, shown]);
 
+  const look = useCallback(() => {
+    if (reading.current === 0) void refresh();
+  }, [refresh]);
+
   // It lies open before him: read up to the last one that came. Only while he looks at it, and once for each.
   const last = thread?.unread ? thread.last ?? null : null;
   const told = useRef<string | null>(null);
@@ -174,5 +178,7 @@ export function useThread(letterId: string) {
     loadingEarlier: Boolean(thread?.earlier) && wanted > shown && !refreshError,
     earlier: more,
     refresh,
+    /** Whoever looks again and again (a file on its way) must not cut off a reading that is under way. */
+    look,
   };
 }

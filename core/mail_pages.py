@@ -194,7 +194,8 @@ def thread(conn, book, names, uid, *, before=None, strangers=True) -> dict:
     ordinary = bool(last) and "@" in (last.peer_instance_id or "")
     blockable = bool(last) and summary[0]["box"] == "strangers" and not (
         ordinary and (last.peer_instance_id == NOBODY or mail_people.holds(conn, scope, last.peer_instance_id)))
-    return dict(summary[0], letters=result, earlier=some[0] if some and rows[0].id != some[0] else None, last=last.id if last else None, blockable=blockable)
+    return dict(summary[0], letters=result, earlier=some[0] if some and rows[0].id != some[0] else None, last=last.id if last else None, blockable=blockable,
+                addable=not last or last.peer_instance_id != NOBODY)
 
 
 def look(conn, book, uid, *, strangers=True) -> dict:

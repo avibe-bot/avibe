@@ -128,7 +128,7 @@ function ThreadRowItem({
   const reasonWords =
     thread.reason && (posing || thread.reason === 'new_key' || tab === 'junk')
       ? t(senderReasonKey(thread.reason), {
-          name: sanitizeStrangerName(first.known ?? first.address).trim(),
+          name: thread.reason === 'no_name' ? thread.partner.name.split('@')[0] : sanitizeStrangerName(first.known ?? first.address).trim(),
           domain: first.address.split('@').pop() ?? '',
         })
       : null;

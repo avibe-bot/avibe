@@ -18,6 +18,7 @@ import { CARD_BUTTON } from '../contactsPrimitives';
 import { EXCHANGED_STATE_KEYS, NOT_DELIVERED } from '../lettersListModel';
 import { sanitizeDisplayText, senderReasonKey } from '../friendsModel';
 import { LetterFiles } from '../LetterFiles';
+import { LetterText } from '../LetterText';
 import { TalkButton } from '../TalkButton';
 import { PartyFace } from './ThreadsPageView';
 import {
@@ -247,7 +248,7 @@ function LetterBody({ letter, clamp = false, veiled = false, onFilesChanged }: {
   return (
     <>
       <div data-letter-body="" className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
-        <bdi>{cut ? firstLines(text, SHOWN) : text}</bdi>
+        <LetterText text={cut ? firstLines(text, SHOWN) : text} marked={!letter.mine && (letter.who.kind === 'address' || letter.who.kind === 'person')} />
       </div>
       {letter.cut ? (
         <p data-letter-cut="" className="text-xs leading-relaxed text-muted">
@@ -570,12 +571,22 @@ export function ThreadView({
   const oursIn = thread.letters.some((letter) => letter.mine);
   // He added the person from this head: the button says so in its place, and nothing moves under the finger.
   const [addedHere, setAddedHere] = useState<string | null>(null);
-  const headAdds = strange && !posing && Boolean(onAddPerson);
+  const headAdds = strange && !posing && thread.reason !== 'outside_waits' && thread.addable !== false && Boolean(onAddPerson);
   const headAdded = addedHere === thread.id;
 
   const status: string[] = [];
-  if (strange && !posing) status.push(oursIn ? t('contacts.mail.thread.notInContacts') : t('contacts.mail.thread.notWoken', { partner }));
-  if (junk && thread.reason) status.push(t(senderReasonKey(thread.reason), { name: first.address, domain: first.address.split('@').pop() ?? '' }));
+  // Why it lies here is not always that he is not in Contacts. Where it is something else, today's whole sentence says it.
+  const nobody = thread.addable === false;
+  if (strange && !posing) {
+    status.push(
+      thread.reason === 'outside_waits' ? t('contacts.mailFriends.strangers.outside.facts.waits', { partner })
+      : thread.reason === 'new_key' ? t('contacts.mailFriends.strangers.facts.new_key', { partner })
+      : nobody ? t('contacts.mailFriends.strangers.outside.facts.nobody', { partner })
+      : oursIn ? t('contacts.mail.thread.notInContacts')
+      : t('contacts.mail.thread.notWoken', { partner }),
+    );
+  }
+  if (junk && thread.reason) status.push(t(senderReasonKey(thread.reason), { name: thread.reason === 'no_name' ? thread.partner.name.split('@')[0] : first.address, domain: first.address.split('@').pop() ?? '' }));
   if (thread.deleteOn && !(strange && oursIn)) status.push(t('contacts.mail.thread.deletedOn', { day: dayOf(thread.deleteOn, now, t) }));
   // The parts of the line under the subject, joined as the language joins them.
   const statusLine = status.reduce((all, each) => (all ? t('contacts.mail.thread.statusJoin', { first: all, second: each }) : each), '');
@@ -634,7 +645,11 @@ export function ThreadView({
         <Forward aria-hidden="true" />
         {t('contacts.mailFriends.quiet.letter.notJunkHandOver', { partner })}
       </Button>,
-      <Button key="notjunkall" type="button" variant="ghost" size="sm" className={clsx('text-muted', CARD_BUTTON)} data-thread-act="notjunkall" onClick={onNotJunkAll ?? onNotJunk}>
+    );
+  }
+  if (junk && onNotJunkAll) {
+    acts.push(
+      <Button key="notjunkall" type="button" variant="ghost" size="sm" className={clsx('text-muted', CARD_BUTTON)} data-thread-act="notjunkall" onClick={onNotJunkAll}>
         <MailCheck aria-hidden="true" />
         {t('contacts.mail.notJunkAll')}
       </Button>,

@@ -177,6 +177,8 @@ export interface MailThread extends ThreadFacts {
   last?: string | null;
   /** Its sender can be blocked. */
   blockable?: boolean;
+  /** `false`: the mail names no usable sender, so there is nobody to add. */
+  addable?: boolean;
 }
 
 const oneLine = (raw: string) => sanitizeDisplayText(raw).replace(/\s+/g, ' ').trim();

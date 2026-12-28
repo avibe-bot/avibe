@@ -119,11 +119,11 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, resolve
   ContactsMailProps & { letterId: string }) {
   const { t } = useTranslation();
   const finePointer = useFinePointer();
-  const { thread: read, gone, loadError, loadingEarlier, earlier, refresh } = useThread(letterId);
+  const { thread: read, gone, loadError, loadingEarlier, earlier, look, refresh } = useThread(letterId);
   const partner = usePartner(botForHandle, resolveBotName);
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set([letterId]));
   const [unfolded, setUnfolded] = useState(false);
-  const [failed, setFailed] = useState<string | null>(null);
+  const [failed, setFailed] = useState<{ message: string; box: MailThread['box'] } | null>(null);
   const busy = useRef(false);
   const onBack = isDesktop ? undefined : onCloseLetter;
   const title = t('contacts.mail.title');
@@ -156,19 +156,22 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, resolve
   const thread: MailThread = { ...read, partner: partner(read.partner) };
   const { bot } = thread.partner;
   const last = thread.last;
-  /** One at a time. What went wrong stands above the thread, and it is read again: it may be another one by now. */
+  /** One at a time. What went wrong stands above the thread, and it is read again: where the answer was lost, what is
+   *  read then shows that it was done after all, and nothing went wrong. */
   const act = async (task: () => Promise<{ ok: true } | { ok: false; message: string }>): Promise<boolean> => {
     if (busy.current) return false;
     busy.current = true;
     setFailed(null);
     const result = await task().finally(() => { busy.current = false; });
-    if (!result.ok) setFailed(result.message);
+    if (!result.ok) setFailed({ message: result.message, box: thread.box });
     void refresh();
     return result.ok;
   };
   const notJunk = (id: string, all: boolean) => void act(async () => {
     const done = await (all ? junk.handOverAll(id) : junk.handOver(id));
-    return done.ok ? { ok: true } : { ok: false, message: t('contacts.mailFriends.quiet.letter.handOverFailed', { partner: thread.partner.name }) };
+    if (done.ok) return { ok: true };
+    const why = done.refusal.error === 'no_partner' ? 'noPartner' : done.timedOut ? 'handOverUncertain' : 'handOverFailed';
+    return { ok: false, message: t(`contacts.mailFriends.quiet.letter.${why}`, { partner: thread.partner.name }) };
   });
   const openPerson = (who: MailParty) => {
     // His card, where he has one. A stranger is known by one of his letters. On a phone the list takes the thread's place.
@@ -193,7 +196,7 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, resolve
 
   return (
     <>
-      {failed ? <p role="alert" data-thread-failed="" className="mb-3 text-xs leading-relaxed text-destructive-ink">{failed}</p> : null}
+      {failed && failed.box === thread.box ? <p role="alert" data-thread-failed="" className="mb-3 text-xs leading-relaxed text-destructive-ink">{failed.message}</p> : null}
       <ThreadView
         thread={thread}
         now={now}
@@ -210,7 +213,7 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, resolve
         onBack={onBack}
         onEarlier={earlier}
         loadingEarlier={loadingEarlier}
-        onFilesChanged={() => void refresh()}
+        onFilesChanged={look}
         onOpenPerson={openPerson}
         // Only with a partner who is here. Of junk nobody is told: first it has to be 「不是垃圾」.
         onTalk={bot && botForHandle(bot) ? talk : undefined}
@@ -229,10 +232,12 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, resolve
         inContacts={(address) => friends.friends.some((item) => item.address.toLowerCase() === address.toLowerCase())}
         onBlock={last && thread.blockable ? () => void act(async () => {
           const done = await friends.blockFriend(last);
+          if (done.ok) onCloseLetter(); // It lies in 垃圾箱 now, with all of his.
           return done.ok ? { ok: true } : { ok: false, message: formatFriendsRefusal(done.refusal, t, { context: 'block', timedOut: done.timedOut }) };
         }) : undefined}
-        onNotJunk={last && thread.box === 'junk' && bot ? () => notJunk(last, thread.letters.length > 1) : undefined}
-        onNotJunkAll={last && thread.box === 'junk' && bot ? () => notJunk(last, true) : undefined}
+        // To a partner who was removed nothing can be handed over; others of the same sender may be for somebody who is here.
+        onNotJunk={last && thread.box === 'junk' && bot && botForHandle(bot) ? () => notJunk(last, thread.letters.length > 1) : undefined}
+        onNotJunkAll={last && thread.box === 'junk' ? () => notJunk(last, true) : undefined}
       />
     </>
   );

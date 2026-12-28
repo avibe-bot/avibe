@@ -319,7 +319,7 @@ def _row(row, names, his, first=_FIRST) -> dict:
         who["id"] = row.entry_id if who["kind"] == "friend" and (row.quiet != "blocked" or blocked) else row.block_id
         if facts and row.contact and facts["proof"] not in mail_people.SOUND:
             # His own name for somebody is never lent to a mail that only uses the address. The warning says it, as `known`.
-            who["known"], who["name"] = who["name"], None
+            who["known"], who["name"] = who["name"] or who["address"], None
     return dict(id=row.id, at=row.date, mine=mine, box=place, who=who, partner=partner, title=row.subject,
                 ordinary=ordinary, first=" ".join(row.body.split())[:first], files=len(facts["files"]) + len(facts.get("later", {}).get("files", ())) if facts else 0, read=bool(row.read_at),
                 **(dict(state=page_state(row.sent, row.state, row.reason), reason=None, uncertain=False) if row.sent else
