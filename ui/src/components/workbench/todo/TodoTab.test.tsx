@@ -427,21 +427,81 @@ describe('InboxPage third tab and bar permissions', () => {
     // Unread tab count stays absent (never counts waiting todos).
     expect(document.querySelector('[data-inbox-filter="unread"]')?.textContent?.trim()).toBe('未读');
 
-    // 2. While staying on Unread, a new unread message arrives -> unread card enters ABOVE, waiting to-dos stay BELOW.
+    // 2. While staying on Unread, a new unread message arrives -> do NOT insert cards above;
+    // swap the header line in place to clickable "有 1 条新消息", keep the exact same row DOM node
+    // and open menu, update the tab badge immediately, and keep "全部已读" hidden until switched.
+    const rowBefore = document.querySelector('[data-todo="t_wait:0"]');
+    expect(rowBefore).toBeTruthy();
+    fireEvent.contextMenu(rowBefore!);
+    expect(screen.getByRole('radio', { name: '急' })).toBeTruthy();
+
     inboxFeed.inboxSessions = [unreadSession] as never;
     inboxFeed.unreadBySession = { ses_new: 1 };
     inboxFeed.unreadSessions = 1;
     inboxFeed.totalUnread = 1;
     rerender(renderInbox());
 
-    expect(screen.getByText('刚到的新消息')).toBeTruthy();
+    expect(screen.queryByText('刚到的新消息')).toBeNull();
+    expect(document.querySelector('[data-inbox-unread-waiting]')).toBeTruthy();
+    const arrivedBtn = document.querySelector<HTMLButtonElement>('[data-inbox-unread-arrived]');
+    expect(arrivedBtn?.textContent).toBe('有 1 条新消息');
+    expect(document.querySelector('[data-inbox-filter="unread"]')?.textContent).toContain('1');
+    expect(document.querySelector('[data-inbox-markall]')).toBeNull();
+    // Exact same DOM node & open menu preserved across new-unread arrival.
+    expect(document.querySelector('[data-todo="t_wait:0"]')).toBe(rowBefore);
+    expect(screen.getByRole('radio', { name: '急' })).toBeTruthy();
+
+    // Close the row's action dialog so pointer interactions continue cleanly.
+    fireEvent.click(screen.getByRole('button', { name: '关闭' }));
+
+    // 2b. A second unread arrives -> inline count updates without shifting rows.
+    inboxFeed.unreadSessions = 2;
+    inboxFeed.totalUnread = 2;
+    rerender(renderInbox());
+    expect(document.querySelector<HTMLButtonElement>('[data-inbox-unread-arrived]')?.textContent).toBe('有 2 条新消息');
+    expect(document.querySelector('[data-todo="t_wait:0"]')).toBe(rowBefore);
+
+    // 2c. While the waiting block already stands on this visit, a later refresh failure keeps the rows visible.
+    act(() => store.seed({
+      todos: [sampleTodo({ id: 't_wait:0', line: '等老板拍板', answered_at: null })],
+      todosStatus: 'loaded',
+      todosLoadedOnce: true,
+      todosRefreshFailed: true,
+    }));
     expect(document.querySelector('[data-inbox-unread-waiting]')).toBeTruthy();
     expect(screen.getByText('等老板拍板')).toBeTruthy();
 
-    // 3. Switch away to All and back to Unread while unread > 0 -> waiting to-dos block is gone.
+    // Restore clean todos state and click "有 2 条新消息" -> switches to normal unread list + "全部已读".
+    act(() => store.seed({
+      todos: [sampleTodo({ id: 't_wait:0', line: '等老板拍板', answered_at: null })],
+      todosStatus: 'loaded',
+      todosLoadedOnce: true,
+      todosRefreshFailed: false,
+    }));
+    fireEvent.click(document.querySelector<HTMLButtonElement>('[data-inbox-unread-arrived]')!);
+    expect(document.querySelector('[data-inbox-unread-waiting]')).toBeNull();
+    expect(screen.getByText('刚到的新消息')).toBeTruthy();
+    expect(document.querySelector('[data-inbox-markall]')).toBeTruthy();
+
+    // 3. Re-enter empty state -> latch again -> new unread arrives -> leaving to All and returning resets to normal unread list.
+    inboxFeed.inboxSessions = [];
+    inboxFeed.unreadBySession = {};
+    inboxFeed.unreadSessions = 0;
+    inboxFeed.totalUnread = 0;
+    rerender(renderInbox());
+    expect(screen.getByText('都看完了，还有这些在等你')).toBeTruthy();
+
+    inboxFeed.inboxSessions = [unreadSession] as never;
+    inboxFeed.unreadBySession = { ses_new: 1 };
+    inboxFeed.unreadSessions = 1;
+    inboxFeed.totalUnread = 1;
+    rerender(renderInbox());
+    expect(document.querySelector('[data-inbox-unread-arrived]')).toBeTruthy();
+
     fireEvent.click(document.querySelector('[data-inbox-filter="all"]')!);
     fireEvent.click(document.querySelector('[data-inbox-filter="unread"]')!);
     expect(document.querySelector('[data-inbox-unread-waiting]')).toBeNull();
+    expect(screen.getByText('刚到的新消息')).toBeTruthy();
 
     // 4. Mark last unread read on the same page -> waiting to-dos connect in place.
     inboxFeed.inboxSessions = [];

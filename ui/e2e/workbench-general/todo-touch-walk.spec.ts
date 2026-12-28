@@ -586,4 +586,134 @@ test.describe('Todo and Saved real-touch walk', () => {
     await swipeRowLeft(page, browserName, cdp, '[data-flip-id="m_w2"]:not([data-flip-ghost])');
     await expect(page.locator('[data-flip-id="m_w2"]:not([data-flip-ghost])')).toHaveCount(0);
   });
+
+  test('Unread waiting to-dos stay at the exact same y (0px shift) at 390px phone width when a new unread arrives', async ({ page }) => {
+    await page.setViewportSize(NARROW);
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: async () => undefined, readText: async () => '' },
+      });
+      document.execCommand = () => true;
+
+      const streams = new Set<EventTarget>();
+      class FixtureEvents extends EventTarget {
+        readyState = 1;
+        onopen: ((ev: Event) => void) | null = null;
+        onmessage: ((ev: MessageEvent) => void) | null = null;
+        onerror: ((ev: Event) => void) | null = null;
+        constructor() {
+          super();
+          streams.add(this);
+          queueMicrotask(() => {
+            const ev = new Event('open');
+            this.onopen?.(ev);
+            this.dispatchEvent(ev);
+          });
+        }
+        close() {
+          streams.delete(this);
+          this.readyState = 2;
+        }
+      }
+      Object.defineProperty(window, 'EventSource', { configurable: true, value: FixtureEvents });
+      (window as unknown as { __emitSse: (type: string, data: object) => void }).__emitSse = (type, data) => {
+        for (const stream of streams) {
+          stream.dispatchEvent(new MessageEvent(type, { data: JSON.stringify({ type, data }) }));
+        }
+      };
+    });
+
+    await serveProduct(page, 'zh');
+    await page.route('**/api/inbox**', (route) => route.fulfill({
+      json: { sessions: [], unread_by_session: {}, unread_counts: {}, marked_unread: [], next_cursor: null },
+    }));
+    await page.route('**/api/todos', (route) => route.fulfill({
+      json: {
+        todos: [
+          {
+            id: 'm_w1:0',
+            message_id: 'm_w1',
+            n: 0,
+            session_id: 'top_1',
+            partner: 'main',
+            topic: '发布准备',
+            kind: 'message',
+            line: '定一下发版窗口',
+            words: null,
+            hurry: 'urgent',
+            by: { kind: 'partner' },
+            at: new Date(Date.now() - 10 * 60_000).toISOString(),
+            answered_at: null,
+            answered_by: null,
+          },
+          {
+            id: 'm_w2:0',
+            message_id: 'm_w2',
+            n: 0,
+            session_id: 'top_1',
+            partner: 'main',
+            topic: '发布准备',
+            kind: 'message',
+            line: '核对最后一张截图',
+            words: null,
+            hurry: null,
+            by: { kind: 'me' },
+            at: new Date(Date.now() - 5 * 60_000).toISOString(),
+            answered_at: null,
+            answered_by: null,
+          },
+        ],
+        struck_today: [],
+        server_time: new Date().toISOString(),
+      },
+    }));
+
+    await open(page, '/inbox', { lang: 'zh', theme: 'light' });
+    await expect(page.getByText('都看完了，还有这些在等你')).toBeVisible();
+    const firstRow = page.locator('[data-todo="m_w1:0"]').first();
+    await expect(firstRow).toBeVisible();
+
+    const boxBefore = await firstRow.boundingBox();
+    expect(boxBefore).not.toBeNull();
+
+    // Deliver a new unread message while the reader stays on Unread.
+    const arrivedRow = {
+      session_id: 'ses_new',
+      scope_id: null,
+      project_id: null,
+      project_name: null,
+      title: '新来的消息',
+      last_activity_at: new Date().toISOString(),
+      last_message_author: 'agent',
+      preview_text: '请看一眼',
+      preview_at: new Date().toISOString(),
+      unread_count: 1,
+      unread: true,
+    };
+    await page.evaluate((row) => {
+      const emit = (window as unknown as { __emitSse: (type: string, data: object) => void }).__emitSse;
+      emit('inbox.session.updated', row);
+      emit('inbox.unread.changed', {
+        session_id: row.session_id,
+        unread_counts: {},
+        unread_by_session: { [row.session_id]: 1 },
+      });
+    }, arrivedRow);
+
+    await expect(page.locator('[data-inbox-unread-arrived]')).toHaveText('有 1 条新消息');
+    await expect(page.locator('[data-inbox-filter="unread"]')).toContainText('1');
+    await expect(page.locator('[data-inbox-markall]')).toHaveCount(0);
+
+    // Waiting to-dos must not move a single pixel vertically under the finger.
+    const boxAfter = await firstRow.boundingBox();
+    expect(boxAfter).not.toBeNull();
+    expect(boxAfter!.y).toBe(boxBefore!.y);
+
+    // Clicking "有 1 条新消息" switches to the normal Unread card list and reveals "全部已读".
+    await page.locator('[data-inbox-unread-arrived]').click();
+    await expect(page.getByText('新来的消息')).toBeVisible();
+    await expect(page.locator('[data-inbox-markall]')).toBeVisible();
+    await expect(page.locator('[data-inbox-unread-waiting]')).toHaveCount(0);
+  });
 });
