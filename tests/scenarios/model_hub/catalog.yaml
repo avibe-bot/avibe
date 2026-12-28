@@ -8,6 +8,7 @@ capability:
     - tests/test_model_hub_vibey_consumer.py
     - tests/test_model_hub_needs_person_launch.py
     - tests/test_codex_provider_change.py
+    - tests/test_codex_chat_stays_on_hub.py
     - tests/test_model_hub_compacted_past.py
     - tests/e2e/test_model_hub_foreign_history.py
     - tests/test_model_hub_sign_in_cooling.py
@@ -1355,6 +1356,15 @@ scenarios:
     related_tests:
       - tests/test_model_hub_sign_in_cooling.py::test_after_three_rounds_it_is_told_once_and_the_chat_is_free
       - tests/test_model_hub_sign_in_cooling.py::test_his_stop_ends_the_wait_at_once
+  - id: MH-CODEX-MOVE-003
+    name: A Codex chat its own sign-in refuses to read goes on through the Hub, and no other chat does
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_codex_chat_stays_on_hub.py::test_after_one_refusal_the_chat_goes_on_through_the_hub_and_stays
+    related_tests:
+      - tests/test_codex_chat_stays_on_hub.py::test_a_person_who_chose_the_own_sign_in_is_not_overruled
+      - tests/test_codex_chat_stays_on_hub.py::test_the_hub_is_preferred_only_where_a_source_of_the_route_can_serve
   - id: MH-CODEX-LAUNCH-001
     name: Native Codex provider settings preserve the configured Hub Source and upstream model
     status: covered
