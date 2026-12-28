@@ -112,6 +112,8 @@ export interface MailLetter {
   moreLeft?: number;
   /** The mail was longer than what is taken in: only its beginning is here. */
   cut?: boolean;
+  /** Only for `mine`: the address it is written from. It need not be the thread's. */
+  from?: string | null;
   /** Only for `mine`, to an ordinary address. */
   state?: SendState | null;
   stateAt?: string | null;

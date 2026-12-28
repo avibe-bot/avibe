@@ -93,6 +93,7 @@ function parseLetter(raw: unknown): MailLetter | null {
   if (!id || !who) return null;
   const { cut, files, later, laterUntil, missing, moreMissing } = parseLetterAttachments(raw);
   return {
+    ...(raw.mine ? { from: nonEmptyStr(raw.from) } : {}),
     id, who, at: strOrEmpty(raw.at), mine: raw.mine, text: strOrEmpty(raw.text), files, later, laterUntil, left: missing, moreLeft: moreMissing, cut,
     replyTo: nullableStr(raw.replyTo), ...sent(raw),
   };

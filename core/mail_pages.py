@@ -109,7 +109,7 @@ def page(conn, book, names, *, box="all", card=None, bot=None, pages=1, like=Non
         found = mail_list._found(conn, scope, sources, who, bot, at, lambda c: [
             ~_among(_key(c), passed), *(mail_list._saying(c, word, shown) for word in words)], size=size)
         keys = dict(conn.execute(select(letters.c.id, _key(letters.c)).where(_among(letters.c.id, {uid for _, uid in found}))).all())
-        new = dict.fromkeys(keys[uid] for _, uid in found)
+        new = dict.fromkeys(keys[uid] for _, uid in found if uid in keys)  # One may have been deleted a moment ago.
         there = _heads(conn, whole, new) if new else {}
         # Among the strangers only what is between him and strangers alone.
         threads |= {key: there[key] for key in new if key in there and (box != "strangers" or _box(there[key]) == box)}
@@ -184,7 +184,7 @@ def thread(conn, book, names, uid, *, before=None, strangers=True) -> dict:
     some = [row.id for row in rows[max(0, place - SHOWN):place]]
     full = {row["id"]: row for row in mail_list._rows(conn, scope, names, some)}
     result = []
-    for row in conn.execute(select(c.id, c.body, c.outside, c.in_reply_to, c.peer_instance_id, s.files_json, s.signature, s.signed).outerjoin(
+    for row in conn.execute(select(c.id, c.body, c.outside, c.from_addr, c.peer_instance_id, s.files_json).outerjoin(
             sending, s.row_id == c.id).where(c.id.in_(some)).order_by(c.date, c.id)):
         if not (head := full.get(row.id)):
             continue
@@ -193,7 +193,8 @@ def thread(conn, book, names, uid, *, before=None, strangers=True) -> dict:
         result.append(dict(
             id=row.id, at=head["at"], mine=head["mine"], who=_party(head), text=row.body, files=files, later=facts.get("later", []),
             later_until=facts.get("later_until"), missing=facts.get("missing", []), more_missing=facts.get("more_missing", 0), cut=facts.get("cut", False), **_sent(head),
-            **({} if head["mine"] else dict(reason=head["reason"], replyTo=json.loads(row.outside).get("reply_to") if row.outside else None))))
+            # Of ours, the address it went out from: a partner may have several names.
+            **({"from": row.from_addr.removesuffix(mail._SUFFIX)} if head["mine"] else dict(reason=head["reason"], replyTo=json.loads(row.outside).get("reply_to") if row.outside else None))))
     last = next((row for row in reversed(rows) if row.route == "incoming"), None)
     ordinary = bool(last) and "@" in (last.peer_instance_id or "")
     blockable = bool(last) and summary[0]["box"] == "strangers" and not (
@@ -204,10 +205,13 @@ def thread(conn, book, names, uid, *, before=None, strangers=True) -> dict:
 
 def look(conn, book, uid, *, strangers=True) -> dict:
     """He has it open and has seen everything up to this letter. What comes after it is new again."""
-    key, rows = _find(conn, book.scope, uid, strangers)
-    row = next(row for row in rows if row.id == uid)
-    if row.route != "incoming" or row.quiet:
+    # This one letter and never its thread, however long that is: here everybody else who writes has to wait.
+    at = letters.alias("at").c
+    row = conn.execute(select(_key(at).label("key"), at.id, at.date).where(at.id == uid, at.route == "incoming", at.quiet.is_(None), or_(
+        *(query.where(letters.c.id == uid).exists() for _, query in mail_list._sources(book.scope, "all", None, None, strangers))))).first()
+    if not row:
         raise MailError("changed")  # Only what came can be new, and junk never is.
+    key = row.key
     if (row.date, row.id) > _seen(conn, [key])[key]:
         c, now = state_meta.c, mail._now()
         values = dict(value_json=json.dumps([row.date, row.id]), updated_at=now.isoformat())

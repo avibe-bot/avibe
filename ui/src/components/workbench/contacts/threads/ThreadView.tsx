@@ -223,7 +223,7 @@ function LetterHead({
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted">
           {letter.mine ? (
             <>
-              <bdi className="break-all font-mono">{partner.address}</bdi>
+              <bdi className="break-all font-mono">{letter.from ?? partner.address}</bdi>
               {/* To whom, whole and never a name alone: while it waits, that is what he checks, so it is ink. */}
               <span className={clsx('inline-flex min-w-0 max-w-full items-center gap-1.5', letter.state === 'asks' && '[&_bdi]:text-foreground')}>
                 <span className="shrink-0">{t('contacts.mail.to')}</span>
