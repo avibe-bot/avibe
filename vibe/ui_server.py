@@ -3539,6 +3539,7 @@ def enforce_project_role_capabilities():
     from storage import project_access_service
     from storage.agent_session_rows import is_bot_session, is_bot_session_id
 
+    keeping = request.method == 'PUT' and re.fullmatch(r'/api/sessions/[^/]+/messages/[^/]+/keep', request.path)
     if resource and resource[0] in {"session", "show_page"} and is_partner_topic(resource[1]):
         with _projects_engine().connect() as conn:
             if project_access_service.get_effective_session_role(conn, context, resource[1]) is None:
@@ -3547,7 +3548,7 @@ def enforce_project_role_capabilities():
                 return jsonify({"ok": False, "error": "not_found"}), 404
         if not manages(context):
             suffix = request.path.split('/', 4)
-            if (resource[0] == 'session' and request.method in {'GET', 'HEAD'}
+            if keeping or (resource[0] == 'session' and request.method in {'GET', 'HEAD'}
                     and _BOT_CONVERSATION_READS.fullmatch('/' + suffix[4] if len(suffix) == 5 else '')):
                 return None
             return jsonify({'code': 'not_found'}), 404
@@ -3564,7 +3565,7 @@ def enforce_project_role_capabilities():
                     return jsonify({"ok": False, "error": "not_found"}), 404
                 if manages(context):
                     return None
-                if not (request.method in {"GET", "HEAD"} and _BOT_CONVERSATION_READS.fullmatch(suffix)
+                if not (keeping or request.method in {"GET", "HEAD"} and _BOT_CONVERSATION_READS.fullmatch(suffix)
                         or request.method == "POST" and suffix in {"/mark-read", "/mark-unread"}):
                     return jsonify({"ok": False, "error": "instance_access_forbidden", "required_role": "member"}), 403
                 return None
@@ -14432,12 +14433,19 @@ def _publish_restored(session: dict) -> None:
 
 async def _restore_session(session_id: str, *, wrapped: bool):
     from storage import workbench_sessions_service as sessions
+    from storage.background import run_update_event_transaction
 
+    payload = request.get_json(silent=True) if hasattr(request, "get_json") else request.json
+    undo = bool(isinstance(payload, dict) and payload.get("undo") is True)
+    raw_undo_token = payload.get("undo_token") if isinstance(payload, dict) else None
+    undo_token = raw_undo_token.strip() if isinstance(raw_undo_token, str) and raw_undo_token.strip() else None
     engine = await asyncio.to_thread(_projects_engine)
     try:
         session = await _session_db(
-            engine.begin, sessions.restore_session, session_id,
+            lambda: run_update_event_transaction(engine), sessions.restore_session, session_id,
             authorization_context=getattr(g, "authorization_context", None),
+            undo=undo,
+            undo_token=undo_token,
         )
     except sessions.RestoreError as err:
         return jsonify({"code": err.code}), err.status
@@ -14573,13 +14581,14 @@ async def _archive_publish_run_updates(
 
 
 async def _partner_topic_archive(session_id: str):
+    from storage.background import run_update_event_transaction
     from storage.workbench_sessions_service import set_partner_topic_archived
     from vibe.sse_broker import broker
 
     context = _request_authorization_context()
 
     def commit():
-        with _projects_engine().begin() as conn:
+        with run_update_event_transaction(_projects_engine()) as conn:
             return set_partner_topic_archived(conn, session_id, True, authorization_context=context)
 
     try:
@@ -15834,6 +15843,77 @@ def _person_input_metadata(conn, person: str, given: dict, web_push_user_key: st
     return metadata, resolved_input
 
 
+def _publish_updated(engine, session_id: str, message_ids) -> None:
+    from storage import messages_service
+    from vibe.sse_broker import broker
+
+    with engine.connect() as conn:
+        rows = [messages_service.get_message(conn, each, session_id=session_id, include_local_error_detail=True) for each in message_ids]
+    for row in rows:
+        # A board answer can target a private reply-tool mirror, never a chat update.
+        if row is not None and row.get('type') in messages_service.TRANSCRIPT_TYPES:
+            broker.publish('message.updated', row)
+
+
+@app.route('/api/todos', methods=['GET'])
+@app.route('/api/keeps', methods=['GET'])
+def message_marks():
+    from storage import message_todos
+
+    context = g.authorization_context
+    todo = request.path == '/api/todos'
+    if todo and not manages(context):
+        return jsonify({'error': 'forbidden'}), 403
+    with _projects_engine().connect() as conn:
+        conn.exec_driver_sql('BEGIN')
+        return jsonify((message_todos.listed if todo else message_todos.keeps)(conn, context))
+
+
+@app.route('/api/sessions/<session_id>/messages/<message_id>/todo', methods=['PUT'])
+@app.route('/api/sessions/<session_id>/messages/<message_id>/keep', methods=['PUT'])
+def sessions_message_mark(session_id: str, message_id: str):
+    from storage import message_todos, message_reactions
+    from vibe.sse_broker import broker
+
+    context, engine = g.authorization_context, _projects_engine()
+    todo = request.path.endswith('/todo')
+    if todo and not manages(context):
+        return jsonify({'error': 'forbidden'}), 403
+    web_push_user_key, author_id, settled = _web_push_user_key(), _workbench_author_id(), []
+
+    def tell(n, before):
+        from core import todos
+        from storage.rooms import place
+
+        where = place(conn, session_id)
+        metadata, _ = _person_input_metadata(conn, where.person, {}, web_push_user_key)
+        scope_id = conn.exec_driver_sql('SELECT scope_id FROM agent_sessions WHERE id=?', (where.person,)).scalar()
+        speaker = {'scope_id': scope_id, 'author_id': author_id, 'metadata': metadata, 'steer': _steer_session_messages_enabled()}
+        if before and before['kind'] == 'ending':
+            from core.topic_ending import on_the_list
+
+            if (done := on_the_list(conn, context, session_id, message_id, request.json.get('waits'), lambda *_: speaker)) is not None:
+                return settled.extend(done)
+        todos.changed(conn, where, session_id, message_id, n, todos.state(before, n), message_reactions.person(context), speaker)
+
+    try:
+        with engine.begin() as conn:
+            result, changed = message_todos.change(conn, context, session_id, message_id, request.json, todo=todo, tell=tell if todo else None)
+    except LookupError:
+        return jsonify({'error': 'not_found'}), 404
+    except ValueError as exc:
+        code = str(exc)
+        return jsonify({'error': {'code': code}}), 409 if code in ('message_changed', 'topic_ended', 'already_handled') else 400
+    if changed:
+        if todo:
+            message_todos.publish(engine, session_id)
+            _reaction_teller.wake()
+            _publish_updated(engine, session_id, settled)
+        else:
+            broker.publish('keeps.changed', {'person': message_reactions.person(context)})
+    return jsonify(result)
+
+
 @app.route("/api/sessions/<session_id>/messages/<message_id>/reaction", methods=["PUT"])
 async def sessions_message_reaction(session_id: str, message_id: str):
     """Put an emoji on a message, change it, or take it back (``emoji: null``): one of each person. With ``words``
@@ -16103,17 +16183,8 @@ async def sessions_messages_create(session_id: str):
     from storage.background import run_update_event_transaction
 
     def _publish_answered_message() -> None:
-        if reserved_answer is None:
-            return
-        with engine.connect() as conn:
-            answered = messages_service.get_message(
-                conn, reserved_answer.request_id, session_id=session_id, include_local_error_detail=True,
-            )
-        # A board answer can target a private reply-tool mirror, never a chat update.
-        if answered is not None and answered.get('type') in messages_service.TRANSCRIPT_TYPES:
-            from vibe.sse_broker import broker
-
-            broker.publish("message.updated", answered)
+        if reserved_answer is not None:
+            _publish_updated(engine, session_id, [reserved_answer.request_id])
 
     def _delivery_response_payload(row: dict, conn) -> dict:
         from storage import message_deliveries
@@ -16196,6 +16267,21 @@ async def sessions_messages_create(session_id: str):
                 if authorization is not None and not _session_can_chat(conn, authorization, session_id):
                     raise PermissionError("session chat access denied")
                 _require_workbench_send_target(conn, answers if where.topic else current_session, user_context)
+            if answer is not None and answer.quick and where.topic:
+                from core.topic_ending import press
+
+                def speaker(conn, where):
+                    metadata, _ = _person_input_metadata(conn, where.person, {}, web_push_user_key)
+                    return {"scope_id": answers["scope_id"], "author_id": workbench_author_id, "metadata": metadata,
+                            "steer": steer_user_input}
+
+                if (pressed := press(conn, authorization, session_id, answer.request_id, answer.choice, speaker)) is not None:
+                    done = pressed["outcome"] == "accepted"  # No input for the partner, and no Turn.
+                    # What "Undo" on the page has to hand over, so that an old one takes no later end back.
+                    token = (((pressed.get("session") or {}).get("metadata") or {}).get("archived") or {}).get("token")
+                    return {"_response": {"status": 200 if done else 409, "settled": pressed.get("settled"), "ended": pressed.get("session"),
+                                          "body": {"answer": {**answer.receipt(pressed["outcome"]), "choice": pressed.get("choice"),
+                                                              **({"undo_token": token} if token else {})}}}}
             if answer is not None:
                 refused = message_answers.prepare(
                     conn, session_id, web_push_user_key, answer, context=authorization, reply=reply, person=where.person,
@@ -16344,6 +16430,10 @@ async def sessions_messages_create(session_id: str):
                 if where.topic and topic_list.title_from_first_words(conn, current_session, dispatch_text, attachment_specs):
                     # Every list that shows it hears its first name.
                     switched["session"] = workbench_sessions_service.get_session(conn, session_id, authorization_context=authorization)
+                if where.topic and ((dispatch_text or "").strip() or attachment_specs):
+                    workbench_sessions_service.emit_person_topic_opened_line(
+                        conn, session_id, authorization_context=authorization,
+                    )
                 witnessed = reply is not None and (reply.head is not None or reply.target is not None or bool(reply.older))
                 ticked, bind = [], None
                 try:
@@ -16372,6 +16462,16 @@ async def sessions_messages_create(session_id: str):
             if reserved_answer is not None:
                 message_answers.bind(conn, session_id, web_push_user_key, reserved_answer, row['id'],
                                      unverified=bool(reply and reply.unverified))
+            if not retry_for and (reserved_answer or quote or certain):
+                from storage import message_todos
+
+                try:
+                    with optional_step(conn):
+                        card = reserved_answer.request_id if reserved_answer and not (reply and reply.unverified) else None
+                        message_todos.remember(conn, session_id, row['id'], card,
+                                               (stored or {}).get(message_quotes.KEY) if quote else None, certain)
+                except StepFailed:
+                    logger.warning('Could not associate an answer with its to-do', exc_info=True)
             if not (answer_action or retry_for or keep_draft) and message_deliveries.owns_draft(authorization):
                 message_deliveries.set_draft(conn, session_id, None)
             draft = message_deliveries.get_draft_state(conn, session_id, authorization)
@@ -16422,6 +16522,17 @@ async def sessions_messages_create(session_id: str):
                 await asyncio.to_thread(_publish_answered_message)
             except Exception:
                 logger.warning("Could not publish replayed answer", exc_info=True)
+        if result.get("settled"):
+            from storage import message_todos
+            from vibe.sse_broker import broker
+
+            message_todos.publish(engine, session_id)
+            try:
+                await asyncio.to_thread(_publish_updated, engine, session_id, result["settled"])
+            except Exception:
+                logger.warning("Could not publish a decided question", exc_info=True)
+            if result["ended"]:
+                broker.publish("session.activity", {"session_id": session_id, "scope_id": result["ended"]["scope_id"], "event": "archived"})
         return jsonify(result["body"]), result["status"]
     if message is None:
         # Archived between the pre-flight check and the reservation — stay terminal.
@@ -17311,6 +17422,12 @@ _BOT_CHAT_EVENTS = _BOT_MESSAGE_EVENTS | frozenset({
 
 
 def _workbench_event_visible_to_context(context, event_type: str, payload: str) -> bool:
+    if event_type == 'todos.changed' and not manages(context):
+        return False
+    if event_type == 'keeps.changed':
+        from storage.message_reactions import person
+
+        return bool(context and (_workbench_event_data(payload) or {}).get('person') == person(context))
     if event_type == 'folders.changed':
         return bool(context and context.can_change_owner_machine_settings)
     if event_type in _ACCOUNT_EVENTS:
@@ -17434,6 +17551,8 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
     Returns ``None`` when the event cannot be projected safely for this
     recipient, in which case the caller drops the frame.
     """
+    if event_type == 'keeps.changed':
+        return json.dumps({'type': event_type, 'data': {}})
     if event_type == "bots.changed" and context is not None and not manages(context):
         data = _workbench_event_data(payload)
         stripped = {"order_only": True} if isinstance(data, dict) and data.get("order_only") is True else {}
@@ -17445,6 +17564,8 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
             extract_mention_candidates,
         )
         from storage.message_deliveries import public_message_metadata
+        from storage.messages_service import TOPIC_LIFECYCLE_EVENTS
+        from storage.sender_identity import attach_topic_actors
 
         try:
             envelope = json.loads(payload)
@@ -17454,6 +17575,9 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
             return None
         data = dict(envelope["data"])
         changed = False
+        had_topic_actor = data.pop("topic_actor", None) is not None
+        if had_topic_actor:
+            changed = True
         if data.pop('quote', None) is not None:
             with _projects_engine().connect() as conn:
                 message_quotes.saved(conn, [(data.get('session_id'), data)], context)
@@ -17502,12 +17626,17 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
                 )
             )
         ) or has_refs
-        if needs_resolve:
+        event_name = (data.get("metadata") or {}).get("event") if isinstance(data.get("metadata"), dict) else None
+        is_topic_lifecycle = author == "system" and data.get("type") == "notify" and event_name in TOPIC_LIFECYCLE_EVENTS
+        if needs_resolve or is_topic_lifecycle:
             try:
                 with _projects_engine().connect() as conn:
-                    enrich_message_rows_in_conn(
-                        conn, [data], authorization_context=context
-                    )
+                    if needs_resolve:
+                        enrich_message_rows_in_conn(
+                            conn, [data], authorization_context=context
+                        )
+                    if is_topic_lifecycle:
+                        attach_topic_actors(conn, [data], authorization_context=context)
                 changed = True
             except Exception:
                 logger.debug("workbench event: mention enrichment failed", exc_info=True)
@@ -17675,7 +17804,7 @@ def _workbench_event_payload_for_context(context, event_type: str, payload: str,
 
 def _local_owner_event_passes_through(context, event_type: str, payload: str, topic_engine) -> bool:
     """Only after topic admission, and only for local owners. No I/O here."""
-    if event_type == "folders.changed" or event_type in _ACCOUNT_EVENTS or event_type in _BOT_MESSAGE_EVENTS:
+    if event_type in {'folders.changed', 'keeps.changed', 'todos.changed'} or event_type in _ACCOUNT_EVENTS or event_type in _BOT_MESSAGE_EVENTS:
         return False
     if event_type in {"inbox.session.updated", "inbox.unread.changed"}:
         return False

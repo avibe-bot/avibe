@@ -218,7 +218,7 @@ def test_a_topic_gives_the_message_back_after_one_try(talk, tmp_path):  # noqa: 
     asyncio.run(scenario())
     assert talked.starts == ["Asked in the topic"]
     assert [(row["text"], row["unsent"]) for row in page(owner, room, "queue")["queued"]] == [("Asked in the topic", True)]
-    [told] = page(owner, PERSON)["messages"]
+    [told] = [m for m in page(owner, PERSON)["messages"] if m["metadata"].get("event") != "topic_opened"]
     assert told["text"] == "Couldn't start. A message in a topic was not sent."
     assert told["metadata"]["failure_next_step"] == "models"
 

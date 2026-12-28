@@ -457,8 +457,8 @@ export function useCardSwipe(
       finish();
       return;
     }
-    // Keep the resting pose underneath the animation when opening, or keep `fromOffset` written
-    // while returning to 0 so a list that drops the card meanwhile draws its leaving copy where it was.
+    // Keep the resting pose underneath the animation when opening. While returning to 0 `fromOffset` stays
+    // written; a list that drops the card meanwhile draws its leaving copy where the spring shows it (FlipList).
     if (targetOffset !== 0) {
       place(targetOffset);
     }
