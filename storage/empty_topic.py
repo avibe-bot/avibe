@@ -66,12 +66,12 @@ def note_private(conn: Connection, session_id: str) -> None:
         _private_ids.setdefault(conn.engine, set()).add(session_id)
 
 
-def note_public(conn: Connection, session_id: str) -> None:
-    """Drop a promoted or deleted session id from the in-process private-empty set."""
+def note_public_committed(engine: Engine, session_id: str) -> None:
+    """Drop a session id from the in-process private-empty set ONLY after commit is observed."""
     if not session_id:
         return
     with _private_lock:
-        known = _private_ids.get(conn.engine)
+        known = _private_ids.get(engine)
         if known is not None:
             known.discard(session_id)
 
@@ -478,7 +478,6 @@ def mark_non_empty(conn: Connection, session_id: str) -> bool:
         .values(metadata_json=json.dumps(meta, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
     )
     forget_candidate(conn, owner, session_id)
-    note_public(conn, session_id)
     return True
 
 
@@ -513,5 +512,4 @@ def discard_if_empty(
         conn.execute(delete(table).where(table.c.session_id == session_id))
     conn.execute(delete(agent_sessions).where(c.id == session_id))
     forget_candidate(conn, owner, session_id)
-    note_public(conn, session_id)
     return True, row.scope_id, owner

@@ -14585,6 +14585,7 @@ async def sessions_discard_empty(session_id: str):
 
     deleted, scope_id, owner_key = await asyncio.to_thread(discard)
     if deleted:
+        empty_topic.note_public_committed(_projects_engine(), session_id)
         activity = {"session_id": session_id, "scope_id": scope_id, "event": "deleted"}
         if owner_key:
             activity["only_user_key"] = owner_key
@@ -17304,12 +17305,16 @@ def _workbench_event_visible_to_context(context, event_type: str, payload: str) 
         from storage import empty_topic
         from storage.models import agent_sessions
 
-        with _projects_engine().connect() as conn:
+        engine = _projects_engine()
+        with engine.connect() as conn:
             meta_json = conn.scalar(
                 select(agent_sessions.c.metadata_json).where(agent_sessions.c.id == session_id)
             )
-        if meta_json is not None and not empty_topic.visible_to_context(meta_json, context):
-            return False
+        if meta_json is not None:
+            if empty_topic.opened_empty_by(meta_json) is None:
+                empty_topic.note_public_committed(engine, session_id)
+            elif not empty_topic.visible_to_context(meta_json, context):
+                return False
     step = event_type in _BOT_MESSAGE_EVENTS and data is not None and data.get('type') in ('assistant', 'tool_call')
     if data and event_type in _BOT_MESSAGE_EVENTS and str(data.get('id') or '').startswith(TOPIC_INPUT) and not step:
         return False  # What a partner remembers of a topic. Its steps are told in its main chat, below.

@@ -818,7 +818,19 @@ def test_local_owner_sse_passthrough_blocks_remote_manager_private_chat(manageme
         ]))
         assert frames == []
 
-    # After the remote manager sends the first real message, passthrough & delivery resume for the local owner.
+    # Promoting inside a transaction that rolls back must NEVER drop privacy from the primed cache.
+    try:
+        with engine.begin() as conn:
+            assert empty_topic.mark_non_empty(conn, priv_sid) is True
+            raise RuntimeError("simulated rollback")
+    except RuntimeError:
+        pass
+    for ctx in (None, instance_owner_context()):
+        assert ui_server._local_owner_event_passes_through(ctx, "session.activity", untagged_act, engine) is False
+        assert asyncio.run(collect_local_owner_frames(ctx, [("session.activity", untagged_act)])) == []
+
+    # After the remote manager commits a real first message, the first post-commit delivery verifies
+    # the committed SQLite row, delivers to the local owner, and restores #6117's zero-hop passthrough.
     with engine.begin() as conn:
         message_deliveries.enqueue_queued(
             conn,
@@ -826,8 +838,8 @@ def test_local_owner_sse_passthrough_blocks_remote_manager_private_chat(manageme
             session_id=priv_sid,
             text="first message promotes chat",
         )
-    assert ui_server._local_owner_event_passes_through(instance_owner_context(), "session.activity", untagged_act, engine) is True
     promoted_frames = asyncio.run(collect_local_owner_frames(instance_owner_context(), [
         ("session.activity", untagged_act),
     ]))
     assert len(promoted_frames) == 1 and priv_sid in promoted_frames[0]
+    assert ui_server._local_owner_event_passes_through(instance_owner_context(), "session.activity", untagged_act, engine) is True
