@@ -64,9 +64,11 @@ def put(conn, room, message_id, n, *, by, line=None, hurry=None, ends_topic=Fals
         if old['struck_by'] == 'moved':
             return False
         values = dict(struck_at=None, struck_by=None, why=None)
+        if words:
+            values.update(words_json=json.dumps(words))
         if anew and old['struck_at']:
-            values.update(put_at=_now().isoformat(), put_by=by, line=None, hurry=None, answered_delivery_id=None,
-                          earlier_answers_json=None, words_json=json.dumps(words) if words else None)
+            values.update(put_at=_now().isoformat(), put_by=by, line=None, hurry=None,
+                          answered_delivery_id=None, earlier_answers_json=None)
         if by == reactions.AGENT:
             values.update(line=line, hurry=hurry, ends_topic=ends_topic, note=note)
         if all(old[k] == v for k, v in values.items()):
@@ -208,7 +210,9 @@ def open_in(conn, rooms) -> list[dict]:
 
 def _speakers(conn, rows, context):
     keys = {row.get(k) for row in rows for k in ('by', 'struck_by', 'answered_by')}
-    return sender_identity.row_speakers(conn, {key: (key, {}) for key in keys if key and key.startswith('remote:')}, context)
+    writers = {key: ('local' if key == reactions.OWNER else key, {}) for key in keys
+               if key and (key == reactions.OWNER or key.startswith('remote:'))}
+    return sender_identity.row_speakers(conn, writers, context)
 
 
 def _public(conn, row, context, speakers=None):
@@ -227,7 +231,8 @@ def _public(conn, row, context, speakers=None):
             elif key in (reactions.AGENT, 'ended'):
                 row[field] = {'kind': 'partner' if key == reactions.AGENT else 'ended'}
             else:
-                row[field] = speakers.get(key, {'kind': 'owner'})
+                speaker = speakers.get(key) or {'kind': 'owner' if key == reactions.OWNER else 'other'}
+                row[field] = {'kind': 'me'} if speaker['kind'] == 'you' else speaker
     return row
 
 
@@ -295,8 +300,12 @@ def change(conn, context, room, mid, data, *, todo):
         if type(data.get('kept')) is not bool:
             raise ValueError('invalid_request')
         if data['kept']:
-            stmt = message_keeps.insert().prefix_with('OR IGNORE').values(person=who, message_id=mid, place=place,
+            from sqlalchemy.dialects.sqlite import insert
+
+            stmt = insert(message_keeps).values(person=who, message_id=mid, place=place,
                     kept_at=_now().isoformat(), words_json=json.dumps(words) if words else None)
+            stmt = stmt.on_conflict_do_update(set_={'words_json': stmt.excluded.words_json},
+                    where=message_keeps.c.words_json.is_not(stmt.excluded.words_json))
         else:
             k = message_keeps.c
             stmt = message_keeps.delete().where(k.person == who, k.message_id == mid, k.place == place)
