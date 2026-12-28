@@ -50,6 +50,8 @@ export interface ThreadsPageViewProps {
   selectedId?: string | null;
   /** The open thread. */
   detail?: ReactNode | null;
+  /** By what he opened it. It stays while the list finds another row for it, or none: what he reads does not begin anew. */
+  detailId?: string | null;
   backTo?: string | null;
   /** Back by the history, to exactly where he came from. Instead of `backTo`. */
   onBack?: () => void;
@@ -224,6 +226,7 @@ export function ThreadsPageView({
   onOpen,
   selectedId = null,
   detail = null,
+  detailId = null,
   backTo = '/contacts',
   onBack,
   backLabel = null,
@@ -375,7 +378,7 @@ export function ThreadsPageView({
 
         {detail ? (
           <aside
-            key={selectedId ?? undefined}
+            key={detailId ?? selectedId ?? undefined}
             data-mail-thread-pane=""
             // In the window it stays in sight however far down the list was scrolled, and a long thread scrolls by
             // itself. The room around it is for its shadow and focus rings, which a scrolling box would cut off.

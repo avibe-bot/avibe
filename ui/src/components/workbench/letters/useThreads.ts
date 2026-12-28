@@ -17,6 +17,7 @@ export const LETTERS_SEARCH_MAX = 256;
 const TYPING_MS = 250;
 /** As many pages as the server takes in one question. */
 const PAGES_MAX = 999;
+const NAMED_PAGES = 5;
 
 /** Asks again while the page is looked at, and never into a read that is under way: on a slow line it would begin again and again. */
 function useAgain(refresh: () => Promise<void>, reading: React.RefObject<number>, on: boolean) {
@@ -156,7 +157,10 @@ export function useThread(letterId: string, { card = false }: { card?: boolean }
         if (!first.available) return { ...first, thread: null, pages: 0 };
         let { earlier, letters } = first.thread;
         let pages = 1;
-        while (earlier && pages < wantedRef.current) {
+        // A letter that something names (a quote in a chat) is looked for among the older ones too, so far as anybody scrolls. The
+        // list names a thread by its oldest letter: that one is not meant.
+        const missing = () => letterId !== first.thread.id && pages < NAMED_PAGES && !letters.some((letter: MailLetter) => letter.id === letterId);
+        while (earlier && (pages < wantedRef.current || missing())) {
           const above = await getThread(letterId, earlier, signal);
           if (!above.available) break;
           const known = new Set(letters.map((letter: MailLetter) => letter.id));

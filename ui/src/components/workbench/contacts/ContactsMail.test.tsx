@@ -207,6 +207,45 @@ describe('「邮件」 in 通讯录', () => {
     await waitFor(() => expect(state.seen).toEqual(['b']));
   });
 
+  it('shows the letter a quote names, also in the folded middle and far up in a long thread', async () => {
+    const letter = (n: number) => ({ ...row(`l${n}`).newest, id: `l${n}`, who: LETTER, text: `whole text of l${n}`, files: [], later: [], missing: [], more_missing: 0, cut: false });
+    const part = (from: number, to: number, earlier: string | null) => ({ ...row('l0', { count: 30 }), letters: Array.from({ length: to - from }, (_, n) => letter(from + n)), earlier, last: 'l29', blockable: false });
+    apiFetchMock.mockImplementation(async (path, init) =>
+      path.startsWith('/api/mail/threads/thread') ? answer(path.includes('before=l10') ? part(0, 10, null) : path.includes('before=l20') ? part(10, 20, 'l10') : part(20, 30, 'l20')) : serve(path, init));
+    const view = open('/contacts?view=mail&open=l24');
+    await screen.findByText('whole text of l24');
+    view.unmount();
+    open('/contacts?view=mail&open=l12');
+    await screen.findByText('whole text of l12');
+    cleanup();
+    // The list names a thread by its oldest letter. For that nothing more is read than the newest ones.
+    open('/contacts?view=mail&open=l0');
+    await screen.findByText('whole text of l29');
+    expect(document.querySelector('[data-letter="l12"]')).toBeNull();
+    expect(document.querySelector('[data-thread-earlier]')).toBeTruthy();
+  });
+
+  it('goes on with what he reads when the list finds another row for it', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    desktop.is = true;
+    const letter = (id: string) => ({ ...row(id).newest, who: LETTER, text: `whole text of ${id}`, files: [], later: [], missing: [], more_missing: 0, cut: false });
+    const thread = (unread: boolean, last: string, ...ids: string[]) => ({ ...row('a', { unread }), letters: ids.map(letter), earlier: null, last, blockable: false });
+    state.pages['box=all'] = { threads: [row('a', { newest: { ...row('b').newest } })], more: false };
+    state.threads.b = thread(false, 'b', 'a', 'b');
+    open('/contacts?view=mail&open=b');
+    await screen.findByText('whole text of b');
+    await threadRow('a');
+    const pane = document.querySelector('[data-mail-thread-pane]');
+    // Another one comes, and the list knows this thread by its oldest and its newest letter alone.
+    state.pages['box=all'] = { threads: [row('a', { unread: true, newest: { ...row('c').newest } })], more: false };
+    state.threads.b = thread(true, 'c', 'a', 'b', 'c');
+    await vi.advanceTimersByTimeAsync(15_000);
+    await screen.findByText('whole text of c');
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(document.querySelector('[data-mail-thread-pane]')).toBe(pane);
+    expect(state.seen).toEqual([]);
+  });
+
   it('hands over what stands in this thread, and a whole address only against a judgement that can be wrong', async () => {
     const handed: object[] = [];
     apiFetchMock.mockImplementation(async (path, init) => {
