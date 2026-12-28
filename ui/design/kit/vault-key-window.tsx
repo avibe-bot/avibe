@@ -222,11 +222,23 @@ export function AddCreateWindow({
   );
 }
 
-/** Five minutes from the first confirmation, for all tries together. Then the window can do nothing more. */
-export function TimeOverWindow() {
+/** Five minutes from the first confirmation, for all tries together. Then the window can do nothing more.
+ *  `unchanged` is said only when the Avibe itself has answered that nothing changed; with no answer the window
+ *  claims nothing (`unknown`) and says what the shipped change dialog says then (`changeDialog.confirmingUncertain`),
+ *  where he can check again. `made`: this round created a passkey, which now lies beside the one in use. */
+export function TimeOverWindow({ outcome, flow }: { outcome: 'unchanged' | 'unchanged-made' | 'unknown'; flow: '添加' | '更换' }) {
+  const action = { label: '关闭', icon: false };
+  if (outcome === 'unknown') {
+    return (
+      <KeyWindow title="时间到了" cancel={null} action={action}>
+        <p>暂时无法确认{flow}结果。请先保留新旧两个通行密钥，稍后重新确认。</p>
+      </KeyWindow>
+    );
+  }
   return (
-    <KeyWindow title="时间到了，保险库没有改动" cancel={null} action={{ label: '关闭', icon: false }}>
+    <KeyWindow title="时间到了，保险库没有改动" cancel={null} action={action}>
       <p>这几步要在 5 分钟内做完。现有的通行密钥照常能用，关掉这个窗口再从头来一次就好。</p>
+      {outcome === 'unchanged-made' ? <p>今天建的那把没有用上，留着不碍事，先别去删。</p> : null}
     </KeyWindow>
   );
 }
