@@ -55,6 +55,7 @@ import type { Passage } from '../../lib/letters';
 import { markedPassages, type MarkedPassage } from '../../lib/passages';
 import { QuickReplies } from './QuickReplies';
 import { BubbleRevisionFooter, ChangedMark, HeadStamp, RewrittenMark } from './RewrittenParts';
+import { TodoMarks, WithTodoMarks } from './todo/TodoMarks';
 import {
   createVisitRevisionTracker,
   formatWithdrawnStamp,
@@ -950,11 +951,12 @@ const MessageRowInner = memo(function MessageRowInner({
         {/* A spoken or context-edited message says so under its bubble. */}
         {isVoiceMessage(message.metadata) || message.edited === true ? (
           <div className="flex items-center gap-1.5">
+            <TodoMarks messageId={message.id} className="pr-1" />
             {senderHead ? null : time}
             {isVoiceMessage(message.metadata) && <VoiceMark />}
             {message.edited === true && <ChangedMark kind="edited" className="pr-1" />}
           </div>
-        ) : senderHead ? null : time}
+        ) : <WithTodoMarks messageId={message.id}>{senderHead ? null : time}</WithTodoMarks>}
         {message.unsent ? <UnsentMark />
           : message.delivery_pending ? <UndeliveredMark /> : null}
       </div>
@@ -1157,6 +1159,7 @@ const MessageRowInner = memo(function MessageRowInner({
           />
         )}
         {!isWithdrawn && message.edited === true && <ChangedMark kind="edited" className="pl-1" />}
+        <TodoMarks messageId={message.id} className="pl-1" />
         {time}
       </div>
     </div>

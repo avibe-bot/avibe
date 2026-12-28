@@ -955,6 +955,8 @@ const NON_KEY_LITERALS = [
   'message.new',
   'message.updated',
   'notifications.preferences.updated',
+  'todos.changed',
+  'keeps.changed',
   'projects.changed',
   'queue.updated',
   'remote.authorization',

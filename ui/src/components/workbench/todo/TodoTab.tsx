@@ -1,0 +1,739 @@
+// The third tab of the Inbox (待办) and the personal saved list under search (收藏).
+// Rows follow the shipped Inbox two-line surface (`ConversationRowBody`): first line what awaits
+// or was saved, second line the topic or chat; 急 and 不急 as quiet words at line 1 end.
+// ui/design: todo/states/*
+import { useEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent, type ReactNode } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import { useTranslation } from 'react-i18next';
+import { BookmarkMinus, Check, ChevronRight, Ellipsis } from 'lucide-react';
+import clsx from 'clsx';
+
+import type { KeepItem, StruckTodoItem, TodoHurry, TodoItem } from '../../../context/ApiContext';
+import { useBots } from '../../../context/BotsContext';
+import { CONVERSATION_ROW_SURFACE_CLASS } from '../../../lib/conversationRowSummary';
+import { formatRelativeTime } from '../../../lib/relativeTime';
+import { BotAvatar } from '../../ui/bot-avatar';
+import { Button } from '../../ui/button';
+import { Dialog, DialogContent, DialogTitle } from '../../ui/dialog';
+import { FlipList } from '../../ui/flip-list';
+import { Popover, PopoverContent, PopoverTrigger } from '../../ui/popover';
+import { ConversationRowBody } from '../ConversationRowContent';
+import { swallowClickAfterLongPress } from '../topics/longPressGuard';
+import { TopicFace } from '../topics/TopicFace';
+import { TopicRowsSkeleton } from '../topics/TopicRowsSkeleton';
+import { TOPIC_LONG_PRESS_MS } from '../topics/topicMenuTypes';
+import { useCardOpen } from '../useCardOpen';
+import { useCardSwipe } from '../useCardSwipe';
+import { lightWhenThere } from './lightWhenThere';
+import { useTodos, useTodosContext } from './TodosContext';
+import { answeredTodos, struckMessageTodos, waitingTodos } from './todoStore';
+
+const PANEL_CLASS = 'overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0';
+
+const hrefOf = (sessionId: string, messageId: string | null) =>
+  `/chat/${encodeURIComponent(sessionId)}${messageId ? `?msg=${encodeURIComponent(messageId)}` : ''}`;
+
+function useFinePointerFallback(): boolean {
+  return useMemo(
+    () => typeof window !== 'undefined'
+      && typeof window.matchMedia === 'function'
+      && window.matchMedia('(hover: hover) and (pointer: fine)').matches,
+    [],
+  );
+}
+
+/** 急 and 不急 as quiet words at the end of line 1; nothing for normal priority. */
+export function HurryWord({ hurry }: { hurry: TodoHurry }) {
+  const { t } = useTranslation();
+  if (hurry === 'urgent') {
+    return (
+      <span data-hurry="urgent" className="shrink-0 text-scope-meta font-semibold leading-5 text-gold-ink">
+        {t('todo.urgent')}
+      </span>
+    );
+  }
+  if (hurry === 'later') {
+    return (
+      <span data-hurry="later" className="shrink-0 text-scope-meta leading-5 text-muted">
+        {t('todo.later')}
+      </span>
+    );
+  }
+  return null;
+}
+
+function useTodoWho(todo: Pick<TodoItem, 'partner' | 'topic'>) {
+  const { botForHandle, displayName } = useBots();
+  const bot = botForHandle(todo.partner);
+  const name = bot ? displayName(bot) : todo.partner;
+  return { bot, name, place: todo.topic ?? name };
+}
+
+/** A long press of a finger, as on a topic's row: it gives way to a scroll or a swipe. */
+function useLongPress(onLong: () => void) {
+  const timer = useRef<number | null>(null);
+  const start = useRef<{ x: number; y: number } | null>(null);
+  const clear = () => {
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    timer.current = null;
+    start.current = null;
+  };
+  useEffect(() => clear, []);
+  return {
+    onPointerDown: (event: PointerEvent<HTMLElement>) => {
+      if (event.pointerType !== 'touch') return;
+      start.current = { x: event.clientX, y: event.clientY };
+      timer.current = window.setTimeout(() => {
+        timer.current = null;
+        swallowClickAfterLongPress();
+        onLong();
+      }, TOPIC_LONG_PRESS_MS);
+    },
+    onPointerMove: (event: PointerEvent<HTMLElement>) => {
+      const from = start.current;
+      if (from && Math.hypot(event.clientX - from.x, event.clientY - from.y) > 8) clear();
+    },
+    clear,
+  };
+}
+
+/** Inline read-failure alert matching the shipped mail list (`LettersListView`). */
+function ListLoadError({ message, onRetry }: { message: string; onRetry: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <div
+      role="alert"
+      data-todo-load-error=""
+      className="flex items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/[0.06] px-3 py-2 text-xs text-destructive-ink"
+    >
+      <span>{message}</span>
+      <Button type="button" variant="ghost" size="xs" onClick={onRetry} className="h-6 px-2 text-xs">
+        {t('common.retry')}
+      </Button>
+    </div>
+  );
+}
+
+const SHEET_ROW = 'flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left text-sm text-foreground transition hover:bg-wash active:bg-wash-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+const POPOVER_ROW = 'flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-scope-sentence text-foreground transition hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+
+/** What one can do with a thing that waits: set how urgent it is, or cross it off. */
+function TodoChoices({ todo, sheet, onDone }: { todo: TodoItem; sheet: boolean; onDone: () => void }) {
+  const { t } = useTranslation();
+  const { setTodoHurry, strikeTodo } = useTodosContext();
+  const row = sheet ? SHEET_ROW : POPOVER_ROW;
+  const degrees: [TodoHurry, string][] = [
+    ['urgent', t('todo.urgent')],
+    [null, t('todo.plain')],
+    ['later', t('todo.later')],
+  ];
+  return (
+    <div className="flex flex-col">
+      <div role="radiogroup" aria-label={t('todo.hurryTitle')} className="flex flex-col">
+        {degrees.map(([hurry, label]) => {
+          const on = todo.hurry === hurry;
+          return (
+            <button
+              key={String(hurry)}
+              type="button"
+              role="radio"
+              aria-checked={on}
+              data-hurry-choice={String(hurry)}
+              className={row}
+              onClick={() => {
+                setTodoHurry(todo, hurry);
+                onDone();
+              }}
+            >
+              <span className={clsx('min-w-0 flex-1 truncate', hurry === 'urgent' && 'text-gold-ink', hurry === 'later' && 'text-muted')}>
+                {label}
+              </span>
+              {on ? <Check className={clsx(sheet ? 'size-4.5' : 'size-3.5', 'shrink-0 text-mint-ink')} aria-hidden="true" /> : null}
+            </button>
+          );
+        })}
+      </div>
+      <div aria-hidden="true" className="my-1 h-px shrink-0 bg-border" />
+      <button
+        type="button"
+        data-todo-cross=""
+        className={row}
+        onClick={() => {
+          strikeTodo(todo);
+          onDone();
+        }}
+      >
+        <span className="min-w-0 flex-1 truncate">{t('todo.cross')}</span>
+      </button>
+    </div>
+  );
+}
+
+function TodoRow({
+  todo,
+  finePointer,
+  onOpen,
+}: {
+  todo: TodoItem;
+  finePointer: boolean;
+  onOpen: (todo: TodoItem) => void;
+}) {
+  const { t } = useTranslation();
+  const { strikeTodo } = useTodosContext();
+  const { bot, name, place } = useTodoWho(todo);
+  const [menu, setMenu] = useState<'sheet' | 'popover' | null>(null);
+  const href = hrefOf(todo.session_id, todo.message_id);
+  const opens = useCardOpen(href, () => onOpen(todo));
+  const { row: swipeRow, sliderRef, actionRef, settling, cancel } = useCardSwipe({
+    end: finePointer ? null : { mode: 'commit', onCommit: () => strikeTodo(todo) },
+  });
+  const long = useLongPress(() => {
+    cancel();
+    setMenu('sheet');
+  });
+  const crossLabel = t('todo.cross');
+  const answered = Boolean(todo.answered_at);
+  const answeredLabel = todo.answered_by?.kind === 'owner'
+    ? t('todo.answeredByOwner')
+    : todo.answered_by?.kind === 'other'
+      ? t('todo.answeredByOther')
+      : todo.answered_by?.kind === 'person'
+        ? (todo.answered_by.name ? t('todo.answeredByPerson', { name: todo.answered_by.name }) : t('todo.answeredByOther'))
+        : t('todo.answered');
+
+  const sheet = (
+    <Dialog open={menu === 'sheet'} onOpenChange={(next) => (next ? undefined : setMenu(null))}>
+      <DialogContent
+        className="max-w-sm gap-1 outline-none max-md:px-3 max-md:pt-3"
+        aria-describedby={undefined}
+        closeLabel={t('common.close')}
+        onOpenAutoFocus={(event) => {
+          if (document.activeElement?.matches(':focus-visible')) return;
+          event.preventDefault();
+          (event.currentTarget as HTMLElement).focus();
+        }}
+      >
+        <DialogTitle className="flex items-center gap-2.5 pl-3 pr-9 pb-1.5 text-sm font-semibold">
+          <BotAvatar avatar={bot?.avatar ?? null} name={name} size={24} />
+          <span className="min-w-0 truncate">{todo.line}</span>
+        </DialogTitle>
+        <TodoChoices todo={todo} sheet onDone={() => setMenu(null)} />
+      </DialogContent>
+    </Dialog>
+  );
+
+  return (
+    <div
+      data-flip-id={todo.id}
+      {...swipeRow}
+      onContextMenu={(event: MouseEvent<HTMLElement>) => {
+        event.preventDefault();
+        if (menu === null) setMenu(finePointer ? 'popover' : 'sheet');
+      }}
+      className={clsx('relative', !finePointer && 'touch-pan-y touch-pinch-zoom')}
+    >
+      {(!finePointer || settling) && (
+        <div ref={actionRef} aria-hidden="true" className="swipe-action pointer-events-none absolute inset-0 overflow-hidden rounded-lg">
+          <div
+            data-swipe-side="end"
+            className="swipe-action-face absolute inset-y-0 -right-2 flex w-full items-center justify-start rounded-lg [transform:translateX(100%)]"
+          >
+            <div className="flex w-16 flex-col items-center gap-0.5 whitespace-nowrap text-scope-meta font-semibold">
+              <Check className="size-4.5" />
+              {crossLabel}
+            </div>
+          </div>
+        </div>
+      )}
+      <div
+        ref={sliderRef}
+        onPointerDown={long.onPointerDown}
+        onPointerMove={long.onPointerMove}
+        onPointerUp={() => long.clear()}
+        onPointerCancel={() => long.clear()}
+        className="relative"
+      >
+        <article
+          data-todo={todo.id}
+          data-todo-kind={todo.kind}
+          data-todo-answered={answered ? '' : undefined}
+          {...opens.card}
+          className={clsx(
+            'group/entry cursor-pointer select-none [-webkit-touch-callout:none]',
+            CONVERSATION_ROW_SURFACE_CLASS,
+            '[&:has(button:active)]:[--press-scale:1] has-[a:focus-visible]:ring-2 has-[a:focus-visible]:ring-ring',
+          )}
+        >
+          <ConversationRowBody
+            face={
+              <span className={clsx('inline-flex', answered && 'opacity-60')}>
+                <BotAvatar avatar={bot?.avatar ?? null} name={name} size={24} inList />
+              </span>
+            }
+            title={(
+              <Link
+                to={href}
+                {...opens.link}
+                draggable={false}
+                className={clsx(
+                  'min-w-0 flex-1 truncate text-scope-row leading-5 focus-visible:outline-none',
+                  answered ? 'font-normal text-muted' : 'font-medium text-foreground',
+                )}
+              >
+                {todo.line}
+              </Link>
+            )}
+            line1End={(
+              <>
+                <span
+                  className={clsx(
+                    'flex shrink-0 items-center',
+                    finePointer && (menu === 'popover' ? 'hidden' : 'group-hover/entry:hidden group-focus-within/entry:hidden'),
+                  )}
+                >
+                  {answered ? (
+                    <span data-todo-answered-word="" className="shrink-0 text-scope-meta leading-5 text-muted">
+                      {answeredLabel}
+                    </span>
+                  ) : (
+                    <HurryWord hurry={todo.hurry} />
+                  )}
+                </span>
+                {finePointer ? (
+                  <Popover open={menu === 'popover'} onOpenChange={(next) => setMenu(next ? 'popover' : null)}>
+                    <PopoverTrigger asChild>
+                      <button
+                        type="button"
+                        data-todo-menu=""
+                        aria-label={t('todo.more')}
+                        className={clsx(
+                          'size-5 shrink-0 place-items-center rounded text-muted transition hover:bg-wash hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                          menu === 'popover' ? 'grid' : 'hidden group-hover/entry:grid group-focus-within/entry:grid',
+                        )}
+                      >
+                        <Ellipsis className="size-3.5" />
+                      </button>
+                    </PopoverTrigger>
+                    <PopoverContent align="end" className="w-40 p-1">
+                      <TodoChoices todo={todo} sheet={false} onDone={() => setMenu(null)} />
+                    </PopoverContent>
+                  </Popover>
+                ) : null}
+              </>
+            )}
+            summary={place}
+            time={(
+              <span
+                data-todo-time=""
+                className={clsx(
+                  'shrink-0 text-scope-meta leading-4 text-muted tabular-nums',
+                  finePointer && 'group-hover/entry:hidden group-focus-within/entry:hidden',
+                )}
+              >
+                {formatRelativeTime(todo.at, t)}
+              </span>
+            )}
+            line2End={
+              finePointer ? (
+                <button
+                  type="button"
+                  data-todo-cross=""
+                  onClick={() => strikeTodo(todo)}
+                  className="sr-only pointer-events-none shrink-0 rounded text-scope-meta font-medium leading-4 text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover/entry:not-sr-only group-hover/entry:pointer-events-auto group-hover/entry:whitespace-nowrap group-focus-within/entry:not-sr-only group-focus-within/entry:pointer-events-auto group-focus-within/entry:whitespace-nowrap"
+                >
+                  {crossLabel}
+                </button>
+              ) : null
+            }
+          />
+        </article>
+        {/* Keyboard and screen-reader access on touch screens (matches InboxRow). */}
+        {!finePointer ? (
+          <button
+            type="button"
+            data-todo-menu=""
+            aria-label={t('todo.more')}
+            onClick={() => setMenu('sheet')}
+            className="sr-only pointer-events-none focus-visible:not-sr-only focus-visible:pointer-events-auto focus-visible:absolute focus-visible:right-1.5 focus-visible:top-1/2 focus-visible:z-10 focus-visible:inline-flex focus-visible:h-7 focus-visible:-translate-y-1/2 focus-visible:items-center focus-visible:rounded-md focus-visible:bg-surface focus-visible:px-2 focus-visible:text-scope-meta focus-visible:font-medium focus-visible:text-foreground focus-visible:shadow-elevation-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            {t('todo.more')}
+          </button>
+        ) : null}
+      </div>
+      {sheet}
+    </div>
+  );
+}
+
+function CrossedRow({
+  crossed,
+  onOpen,
+}: {
+  crossed: StruckTodoItem;
+  onOpen: (item: Pick<TodoItem, 'session_id' | 'message_id' | 'words'>) => void;
+}) {
+  const { t } = useTranslation();
+  const { putBackTodo } = useTodosContext();
+  const { bot, name } = useTodoWho(crossed);
+
+  const ended = crossed.struck_by.kind === 'ended';
+  const said =
+    crossed.struck_by.kind === 'partner'
+      ? t('todo.byPartner', { name })
+      : crossed.struck_by.kind === 'owner'
+        ? t('todo.byOwner')
+        : crossed.struck_by.kind === 'other'
+          ? t('todo.byOther')
+          : crossed.struck_by.kind === 'person'
+            ? (crossed.struck_by.name ? t('todo.byPartner', { name: crossed.struck_by.name }) : t('todo.byOther'))
+            : ended
+              ? t('todo.byEnding')
+              : t('todo.byYou');
+  // Another person, owner, or unnamed actor gives no reason; a partner's reason stands behind who crossed it off.
+  const reasonLine =
+    crossed.why && crossed.struck_by.kind !== 'person' && crossed.struck_by.kind !== 'owner' && crossed.struck_by.kind !== 'other'
+      ? t('todo.crossedWithReason', { who: said, why: crossed.why })
+      : said;
+
+  const openable = Boolean(crossed.session_id && crossed.message_id);
+  const href = openable ? hrefOf(crossed.session_id, crossed.message_id) : '';
+  const opens = useCardOpen(href || '/inbox', () => {
+    if (openable) onOpen(crossed);
+  });
+
+  const body = (
+    <>
+      <span className="opacity-60">
+        <BotAvatar avatar={bot?.avatar ?? null} name={name} size={24} inList />
+      </span>
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span className="flex min-w-0 items-center gap-2">
+          {openable ? (
+            <Link
+              to={href}
+              {...opens.link}
+              draggable={false}
+              className="min-w-0 flex-1 truncate text-scope-row leading-5 text-muted line-through decoration-muted/50 focus-visible:outline-none"
+            >
+              {crossed.line}
+            </Link>
+          ) : (
+            <span className="min-w-0 flex-1 truncate text-scope-row leading-5 text-muted line-through decoration-muted/50">
+              {crossed.line}
+            </span>
+          )}
+          {/* Ended-topic rows have no 放回来: restoring the topic brings them back. */}
+          {!ended ? (
+            <button
+              type="button"
+              data-put-back=""
+              onClick={() => putBackTodo(crossed)}
+              className="press shrink-0 rounded px-1 text-scope-meta font-semibold leading-5 text-mint-ink hover:bg-mint-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {t('todo.putBack')}
+            </button>
+          ) : null}
+        </span>
+        <span className="flex min-w-0 items-baseline gap-4">
+          <span data-crossed-why="" className="line-clamp-2 min-w-0 flex-1 text-scope-body leading-4 text-muted">
+            {reasonLine}
+          </span>
+          <span className="shrink-0 text-scope-meta leading-4 text-muted tabular-nums">
+            {formatRelativeTime(crossed.struck_at, t)}
+          </span>
+        </span>
+      </span>
+    </>
+  );
+
+  if (!openable) {
+    return (
+      <div
+        data-crossed={crossed.id}
+        className={clsx(CONVERSATION_ROW_SURFACE_CLASS, '[--press-scale:1] hover:bg-transparent active:bg-transparent')}
+      >
+        {body}
+      </div>
+    );
+  }
+
+  return (
+    <article
+      data-crossed={crossed.id}
+      {...opens.card}
+      className={clsx(
+        'cursor-pointer',
+        CONVERSATION_ROW_SURFACE_CLASS,
+        '[&:has(button:active)]:[--press-scale:1] has-[a:focus-visible]:ring-2 has-[a:focus-visible]:ring-ring',
+      )}
+    >
+      {body}
+    </article>
+  );
+}
+
+/** A line under the list that opens in place: what stands behind it is not what he came for. */
+function Folded({ name, label, count, children }: { name: string; label: string; count?: number; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div data-folded={name} className="flex flex-col gap-1.5">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((was) => !was)}
+        className="press flex h-8 items-center gap-1.5 self-start rounded-md px-1 text-scope-body font-medium text-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <ChevronRight className={clsx('size-3.5 shrink-0 transition-transform', open && 'rotate-90')} aria-hidden="true" />
+        {label}
+        {count !== undefined ? <span className="tabular-nums">{count}</span> : null}
+      </button>
+      {open ? (
+        <div className={PANEL_CLASS}>
+          <div className="flex flex-col gap-0.5 px-2 py-2">{children}</div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export function TodoTab({ finePointer }: { finePointer: boolean }) {
+  const { t } = useTranslation();
+  const navigate = useNavigate();
+  const { todos, struckToday, todosStatus, todosLoadedOnce, todosRefreshFailed } = useTodos();
+  const { refreshTodos } = useTodosContext();
+
+  const crossed = useMemo(() => struckMessageTodos(struckToday), [struckToday]);
+  const rows = useMemo(() => waitingTodos(todos), [todos]);
+  const pale = useMemo(() => answeredTodos(todos), [todos]);
+
+  const open = (item: Pick<TodoItem, 'session_id' | 'message_id' | 'words'>) => {
+    if (item.words && item.words.stands !== false && item.message_id) {
+      lightWhenThere(item.message_id, item.words.text, { text: item.words.text, nth: item.words.nth });
+    }
+    void navigate(hrefOf(item.session_id, item.message_id));
+  };
+
+  const flipIds = useMemo(
+    () => [...rows.map((each) => each.id), ...pale.map((each) => each.id)],
+    [rows, pale],
+  );
+
+  // First load: Inbox's own skeleton rows; failed initial load never looks empty.
+  if (!todosLoadedOnce && (todosStatus === 'idle' || todosStatus === 'loading')) {
+    return (
+      <div data-todo-tab="" className={PANEL_CLASS}>
+        <div className="px-2 py-2">
+          <TopicRowsSkeleton rows={5} />
+        </div>
+      </div>
+    );
+  }
+
+  if (!todosLoadedOnce && todosStatus === 'failed') {
+    return (
+      <div data-todo-tab="" className="flex flex-col gap-3">
+        <ListLoadError message={t('todo.loadError')} onRetry={refreshTodos} />
+      </div>
+    );
+  }
+
+  return (
+    <div data-todo-tab="" className="flex flex-col gap-3">
+      {todosRefreshFailed ? <ListLoadError message={t('todo.loadError')} onRetry={refreshTodos} /> : null}
+      {rows.length === 0 && pale.length === 0 ? (
+        <p data-inbox-empty="" className="px-4 py-16 text-center text-scope-lead text-muted">
+          {t('todo.empty')}
+        </p>
+      ) : (
+        <div className={PANEL_CLASS}>
+          <FlipList ids={flipIds} group="todo" className="flex flex-col gap-0.5 px-2 py-2">
+            {rows.map((todo) => (
+              <TodoRow key={todo.id} todo={todo} finePointer={finePointer} onOpen={open} />
+            ))}
+            {pale.map((todo) => (
+              <TodoRow key={todo.id} todo={todo} finePointer={finePointer} onOpen={open} />
+            ))}
+          </FlipList>
+        </div>
+      )}
+      {crossed.length > 0 ? (
+        <Folded name="crossed" label={t('todo.crossedToday')} count={crossed.length}>
+          {crossed.map((each) => (
+            <CrossedRow key={each.id} crossed={each} onOpen={open} />
+          ))}
+        </Folded>
+      ) : null}
+    </div>
+  );
+}
+
+function KeptRow({
+  keep,
+  finePointer,
+  onOpen,
+  onUnkeep,
+}: {
+  keep: KeepItem;
+  finePointer: boolean;
+  onOpen: (keep: KeepItem) => void;
+  onUnkeep: (keep: KeepItem) => void;
+}) {
+  const { t } = useTranslation();
+  const { botForHandle, botForSession, displayName } = useBots();
+  const partnerBot = keep.partner ? botForHandle(keep.partner) : botForSession(keep.session_id);
+  const partnerName = partnerBot ? displayName(partnerBot) : keep.partner ?? '';
+  const summary = keep.topic ?? (partnerName || keep.title || '');
+  const href = hrefOf(keep.session_id, keep.message_id);
+  const opens = useCardOpen(href, () => onOpen(keep));
+  const { row: swipeRow, sliderRef, actionRef, settling } = useCardSwipe({
+    end: finePointer ? null : { mode: 'commit', onCommit: () => onUnkeep(keep) },
+  });
+  const unkeepLabel = t('todo.unkeep');
+
+  const face = partnerBot ? (
+    <BotAvatar avatar={partnerBot.avatar} name={partnerName} size={24} inList />
+  ) : keep.partner ? (
+    <BotAvatar avatar={null} name={keep.partner} size={24} inList />
+  ) : (
+    <TopicFace topic={{ partner: null, agent_backend: keep.agent_backend ?? null }} size={24} />
+  );
+
+  return (
+    <div
+      data-flip-id={keep.id}
+      {...swipeRow}
+      className={clsx('relative', !finePointer && 'touch-pan-y touch-pinch-zoom')}
+    >
+      {(!finePointer || settling) && (
+        <div ref={actionRef} aria-hidden="true" className="swipe-action pointer-events-none absolute inset-0 overflow-hidden rounded-lg">
+          <div
+            data-swipe-side="end"
+            className="swipe-action-face absolute inset-y-0 -right-2 flex w-full items-center justify-start rounded-lg [transform:translateX(100%)]"
+          >
+            <div className="flex w-16 flex-col items-center gap-0.5 whitespace-nowrap text-scope-meta font-semibold">
+              <BookmarkMinus className="size-4.5" />
+              {unkeepLabel}
+            </div>
+          </div>
+        </div>
+      )}
+      <div ref={sliderRef} className="relative">
+        <article
+          data-kept={keep.id}
+          data-kept-message={keep.message_id}
+          {...opens.card}
+          className={clsx(
+            'group/entry cursor-pointer select-none [-webkit-touch-callout:none]',
+            CONVERSATION_ROW_SURFACE_CLASS,
+            '[&:has(button:active)]:[--press-scale:1] has-[a:focus-visible]:ring-2 has-[a:focus-visible]:ring-ring',
+          )}
+        >
+          <ConversationRowBody
+            face={face}
+            title={(
+              <Link
+                to={href}
+                {...opens.link}
+                draggable={false}
+                className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground focus-visible:outline-none"
+              >
+                {keep.line}
+              </Link>
+            )}
+            summary={summary}
+            time={(
+              <span
+                data-kept-time=""
+                className={clsx(
+                  'shrink-0 text-scope-meta leading-4 text-muted tabular-nums',
+                  finePointer && 'group-hover/entry:hidden group-focus-within/entry:hidden',
+                )}
+              >
+                {formatRelativeTime(keep.at, t)}
+              </span>
+            )}
+            line2End={
+              finePointer ? (
+                <button
+                  type="button"
+                  data-kept-unkeep=""
+                  onClick={() => onUnkeep(keep)}
+                  className="sr-only pointer-events-none shrink-0 rounded text-scope-meta font-medium leading-4 text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover/entry:not-sr-only group-hover/entry:pointer-events-auto group-hover/entry:whitespace-nowrap group-focus-within/entry:not-sr-only group-focus-within/entry:pointer-events-auto group-focus-within/entry:whitespace-nowrap"
+                >
+                  {unkeepLabel}
+                </button>
+              ) : null
+            }
+          />
+        </article>
+        {!finePointer ? (
+          <button
+            type="button"
+            data-kept-unkeep=""
+            onClick={() => onUnkeep(keep)}
+            className="sr-only pointer-events-none focus-visible:not-sr-only focus-visible:pointer-events-auto focus-visible:absolute focus-visible:right-1.5 focus-visible:top-1/2 focus-visible:z-10 focus-visible:inline-flex focus-visible:h-7 focus-visible:-translate-y-1/2 focus-visible:items-center focus-visible:rounded-md focus-visible:bg-surface focus-visible:px-2 focus-visible:text-scope-meta focus-visible:font-medium focus-visible:text-foreground focus-visible:shadow-elevation-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            {unkeepLabel}
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+/** 收藏: personal saved messages shown under an empty search box.
+ *  Swipe left on touch or click Unsave on desktop to take one back (with Undo toast). */
+export function KeptList({
+  finePointer: finePointerProp,
+  onOpen,
+}: {
+  finePointer?: boolean;
+  onOpen?: () => void;
+} = {}) {
+  const { t } = useTranslation();
+  const navigate = useNavigate();
+  const detectedFinePointer = useFinePointerFallback();
+  const finePointer = finePointerProp ?? detectedFinePointer;
+  const { keeps, keepsStatus, keepsLoadedOnce, keepsRefreshFailed } = useTodos();
+  const { unkeepWithUndo, refreshKeeps } = useTodosContext();
+
+  // First read in progress: draw nothing (no heading, no skeleton).
+  if (!keepsLoadedOnce && (keepsStatus === 'idle' || keepsStatus === 'loading')) return null;
+
+  // First read failed: draw heading + inline retry alert so saved items never look gone.
+  if (!keepsLoadedOnce && keepsStatus === 'failed') {
+    return (
+      <section data-kept-list="" className="flex flex-col gap-1.5 pt-2">
+        <h2 className="px-2.5 text-[12px] font-semibold text-muted">{t('todo.keptHeading')}</h2>
+        <ListLoadError message={t('todo.keepLoadError')} onRetry={refreshKeeps} />
+      </section>
+    );
+  }
+
+  // Loaded and empty (and no refresh failure): heading goes away with the last row.
+  if (keeps.length === 0 && !keepsRefreshFailed) return null;
+
+  const open = (keep: KeepItem) => {
+    if (keep.words && keep.words.stands !== false) {
+      lightWhenThere(keep.message_id, keep.words.text, { text: keep.words.text, nth: keep.words.nth });
+    }
+    void navigate(hrefOf(keep.session_id, keep.message_id));
+    onOpen?.();
+  };
+
+  return (
+    <section data-kept-list="" className="flex flex-col gap-1.5 pt-2">
+      <h2 className="px-2.5 text-[12px] font-semibold text-muted">{t('todo.keptHeading')}</h2>
+      {keepsRefreshFailed ? <ListLoadError message={t('todo.keepLoadError')} onRetry={refreshKeeps} /> : null}
+      {keeps.length > 0 ? (
+        <div className={PANEL_CLASS}>
+          <FlipList ids={keeps.map((each) => each.id)} group="kept" className="flex flex-col gap-0.5 px-2 py-2">
+            {keeps.map((each) => (
+              <KeptRow key={each.id} keep={each} finePointer={finePointer} onOpen={open} onUnkeep={unkeepWithUndo} />
+            ))}
+          </FlipList>
+        </div>
+      ) : null}
+    </section>
+  );
+}

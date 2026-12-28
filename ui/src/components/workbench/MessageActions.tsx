@@ -18,6 +18,7 @@ import { keyOf, myReaction } from '../../lib/reactions';
 import { copyTextToClipboard } from '../../lib/utils';
 import { passageAt, passageBoxes } from '../../lib/wordPlaces';
 import { Drawing } from './EmojiDrawing';
+import { TodoBarItems, type TodoChatPlace } from './todo/TodoMarks';
 
 const EmojiCatalog = lazy(() => import('./bots/BotEmojiCatalog'));
 
@@ -43,25 +44,28 @@ const within = (bubble: HTMLElement, box: DOMRect) => {
 const rowOf = (target: EventTarget | null) => (target instanceof Element ? target.closest<HTMLElement>('[data-message-id]') : null);
 
 export type MessageDeeds = {
-  onQuote: (message: WorkbenchMessage) => void;
+  onQuote?: (message: WorkbenchMessage) => void;
   /** Put this emoji there, or on these words of it; the same once more takes it back. */
-  onReact: (message: WorkbenchMessage, emoji: string, words?: Passage | null) => void;
+  onReact?: (message: WorkbenchMessage, emoji: string, words?: Passage | null) => void;
 };
 export type EmojiTarget = { id: string; words?: Passage | null };
 
 /** `pickFor`: the message he looks for another emoji for, in the whole set. */
-export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQuote, onReact }: MessageDeeds & {
+export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQuote, onReact, todoPlace }: MessageDeeds & {
   scrollRef: RefObject<HTMLElement | null>;
   messageById: ReadonlyMap<string, WorkbenchMessage>;
   pickFor: EmojiTarget | null;
   onPickFor: (target: EmojiTarget | null) => void;
+  todoPlace?: TodoChatPlace | null;
 }) {
   const [open, setOpen] = useState<EmojiTarget & { bubble: HTMLElement; emojisOnly?: boolean } | null>(null);
   const [near, setNear] = useState<{ id: string; bubble: HTMLElement; row: HTMLElement } | null>(null);
   const closed = useRef<{ id: string; at: number } | null>(null);
   const messages = useRef(messageById);
+  const canReactRef = useRef(Boolean(onReact));
   useLayoutEffect(() => {
     messages.current = messageById;
+    canReactRef.current = Boolean(onReact);
   });
 
   useEffect(() => {
@@ -77,6 +81,7 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
       if (!message || !bubble || !canBeQuoted(message)) return;
       const key = mark ?? passageAt(bubble, event.clientX, event.clientY);
       const words = key === null ? null : message.marks?.find((each) => keyOf(each) === key) ?? null;
+      if (words && !canReactRef.current) return;
       if (closed.current?.id === nameOf({ id, words }) && performance.now() - closed.current.at < SAME_TAP_MS) return;
       if (words) lightLines(bubble, passageBoxes(bubble, keyOf(words)).map((box) => within(bubble, box)));
       setOpen({ id, bubble, words: words && { text: words.text, nth: words.nth }, emojisOnly: Boolean(words) });
@@ -108,9 +113,10 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
   }, []);
   const message = open ? messageById.get(open.id) : undefined;
   const beside = near ? messageById.get(near.id) : undefined;
+  const hasBarActions = Boolean(onReact || onQuote || todoPlace || message?.text?.trim());
   return (
     <>
-      {open && canBeQuoted(message) && (
+      {open && canBeQuoted(message) && hasBarActions && (
         <MessageBar
           key={nameOf(open)}
           message={message}
@@ -119,12 +125,13 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
           emojisOnly={open.emojisOnly}
           onQuote={onQuote}
           onReact={onReact}
+          todoPlace={todoPlace}
           onMore={() => onPickFor(open)}
           onClose={close}
           onPressedAway={pressedAway}
         />
       )}
-      {near && canBeQuoted(beside) && near.bubble.isConnected && (
+      {onReact && onQuote && near && canBeQuoted(beside) && near.bubble.isConnected && (
         <BesideBubble
           bubble={near.bubble}
           row={near.row}
@@ -132,7 +139,9 @@ export function MessageActions({ scrollRef, messageById, pickFor, onPickFor, onQ
           onEmojis={() => setOpen({ id: near.id, bubble: near.bubble, emojisOnly: true })}
         />
       )}
-      <EmojiPicker message={pickFor ? messageById.get(pickFor.id) : undefined} words={pickFor?.words} onReact={onReact} onClose={() => onPickFor(null)} />
+      {onReact ? (
+        <EmojiPicker message={pickFor ? messageById.get(pickFor.id) : undefined} words={pickFor?.words} onReact={onReact} onClose={() => onPickFor(null)} />
+      ) : null}
     </>
   );
 }
@@ -158,7 +167,7 @@ function EmojiRow({ message, words, onReact, onMore }: { message: WorkbenchMessa
   );
 }
 
-function EmojiPicker({ message, words, onReact, onClose }: { message?: WorkbenchMessage; words?: Passage | null; onReact: MessageDeeds['onReact']; onClose: () => void }) {
+function EmojiPicker({ message, words, onReact, onClose }: { message?: WorkbenchMessage; words?: Passage | null; onReact: NonNullable<MessageDeeds['onReact']>; onClose: () => void }) {
   const { t } = useTranslation();
   return (
     <Dialog open={Boolean(message)} onOpenChange={(open) => (open ? undefined : onClose())}>
@@ -186,11 +195,12 @@ function EmojiPicker({ message, words, onReact, onClose }: { message?: Workbench
   );
 }
 
-function MessageBar({ message, bubble, words = null, emojisOnly = false, onQuote, onReact, onMore, onClose, onPressedAway }: MessageDeeds & {
+function MessageBar({ message, bubble, words = null, emojisOnly = false, onQuote, onReact, todoPlace, onMore, onClose, onPressedAway }: MessageDeeds & {
   message: WorkbenchMessage;
   bubble: HTMLElement;
   words?: Passage | null;
   emojisOnly?: boolean;
+  todoPlace?: TodoChatPlace | null;
   onMore: () => void;
   onClose: () => void;
   onPressedAway: (id: string) => void;
@@ -239,6 +249,8 @@ function MessageBar({ message, bubble, words = null, emojisOnly = false, onQuote
     return () => window.clearTimeout(timer);
   }, [copied, onClose]);
   const item = 'h-9 gap-1.5 rounded-none px-3 text-[13px] font-medium';
+  const hasCopy = Boolean(message.text?.trim());
+  const hasActionRow = !emojisOnly && Boolean(onQuote || hasCopy || todoPlace);
   return createPortal(
     <div
       ref={bar}
@@ -246,39 +258,50 @@ function MessageBar({ message, bubble, words = null, emojisOnly = false, onQuote
       data-message-bar=""
       className="motion-pop-in fixed z-[60] flex w-max max-w-[calc(100vw-16px)] flex-col overflow-hidden rounded-lg border border-edge bg-popover shadow-elevation-2"
     >
-      <EmojiRow
-        message={message}
-        words={words}
-        onReact={(emoji) => {
-          onReact(message, emoji, words);
-          onClose();
-        }}
-        onMore={() => {
-          onMore();
-          onClose();
-        }}
-      />
-      {!emojisOnly && <div className="flex items-center border-t border-border">
-        <Button
-          variant="ghost"
-          className={item}
-          onClick={() => {
-            onQuote(message);
+      {onReact ? (
+        <EmojiRow
+          message={message}
+          words={words}
+          onReact={(emoji) => {
+            onReact(message, emoji, words);
             onClose();
           }}
-        >
-          <TextQuote className="size-3.5 text-muted" />
-          {t('chat.selection.quote')}
-        </Button>
-        {message.text?.trim() && (
+          onMore={() => {
+            onMore();
+            onClose();
+          }}
+        />
+      ) : null}
+      {hasActionRow && <div className={onReact ? 'flex items-center border-t border-border' : 'flex items-center'}>
+        {onQuote ? (
+          <Button
+            variant="ghost"
+            className={item}
+            onClick={() => {
+              onQuote(message);
+              onClose();
+            }}
+          >
+            <TextQuote className="size-3.5 text-muted" />
+            {t('chat.selection.quote')}
+          </Button>
+        ) : null}
+        {hasCopy && (
           <>
-            <span className="h-5 w-px bg-border" />
+            {onQuote ? <span className="h-5 w-px bg-border" /> : null}
             <Button variant="ghost" className={item} onClick={() => void copyTextToClipboard(message.text ?? '').then(setCopied)}>
               {copied ? <Check className="size-3.5 text-mint-ink" /> : <Copy className="size-3.5 text-muted" />}
               {t('chat.selection.copy')}
             </Button>
           </>
         )}
+        <TodoBarItems
+          message={message}
+          place={todoPlace}
+          itemClass={item}
+          hasLeading={Boolean(onQuote || hasCopy)}
+          onDone={onClose}
+        />
       </div>}
     </div>,
     document.body,
