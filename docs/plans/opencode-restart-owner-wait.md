@@ -6,8 +6,10 @@ preserved on `feat/runtime-restart-retirement-full` at `2ee7423309`.
 
 - [x] Before attaching a writer, compare the poll's native session and generation
   with the checkpoint. Record the refused poll in the owning Turn's start receipt
-  under the delivery writer lock. Only the first writer announces the wait. A
-  restart resumes observation, with no abort, attempt budget or reminder.
+  under the delivery writer lock. A matching restore takes no write
+  lock. The old same-session decimal task id provides no generation evidence.
+  Record the wait notice after delivery. A restart retries an undelivered notice
+  and resumes observation, with no abort, attempt budget or reminder.
 - [x] Observe an existing generation only. Require readable inactive status and
   an empty V2 inbox, including after process loss. Missing evidence keeps the
   queue closed. No observer launches a server, consumes inbox work or sends input.
@@ -15,7 +17,19 @@ preserved on `feat/runtime-restart-retirement-full` at `2ee7423309`.
   work in a separate atomic `.stopped` file. An absent record is not proof.
   On a cold controller, inspect the recorded server through a temporary client.
   Ordinary adoption can stop processes and rewrite records; observation never
-  adopts or binds a generation. A person's Stop may interrupt a verified original
+  adopts or binds a generation. Read the inbox first, then check status so a
+  prompt moving out of the inbox cannot look finished. After a proven exit with
+  no possible replacement, read the session, inbox and history in one read-only
+  SQLite snapshot. A missing or unreadable store is not proof. This checks the
+  recorded Avibe generations, not unrelated clients that share the same store.
+  The [V2.0.32 inbox migration](https://github.com/anomalyco/opencode/blob/843a6c514e606b436a7fe713422ace0a93ad3d61/packages/core/src/database/migration/20260812181746_session_inbox.ts)
+  defines `session_inbox.session_id`. The [inbox implementation](https://github.com/anomalyco/opencode/blob/843a6c514e606b436a7fe713422ace0a93ad3d61/packages/core/src/session/inbox.ts)
+  reads that table by session and decodes messages from `data`, `id` and `type`.
+  Recover a completed answer only for an exact latest user request matching
+  both the poll and the Turn's start attempt. Use the existing reply dispatcher
+  and native result key before settlement, outside the Stop lock. The terminal
+  receipt drives Run settlement and callback wakeup, including late attachments.
+  A person's Stop may interrupt a verified original
   process before adoption. Once adoption has declined a live process, leave it
   alone and isolate the session instead. Never interrupt a replacement.
 - [x] The ordinary Turn terminal transaction is the release point. A person's
@@ -23,7 +37,8 @@ preserved on `feat/runtime-restart-retirement-full` at `2ee7423309`.
   record its id as abandoned in `runtime_records` in the same transaction as
   settlement. Use the existing delivery queue. Reject stale native selections
   and writes, including after a restart. Tell the person old work may still run.
-  Disabling the backend is an explicit stop. Refresh and credential rotation
+  An exact Run cancellation, archive of the owning Turn and backend disable are
+  explicit stops. Refresh and credential rotation
   leave the wait intact; a backend drain owns successor scheduling.
 - [x] Exercise the production facade and SQLite with a shared V2 inbox, a legacy
   poll, duplicate recovery, unavailable evidence, Stop racing observation, and

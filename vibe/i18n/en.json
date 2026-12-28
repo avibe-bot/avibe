@@ -1737,7 +1737,7 @@
       "backendDisabled": "⏹ This turn was stopped because {agent} was turned off. Turn it on again in Settings, then send the request again if the work still needs doing.",
       "backendRemoved": "⏹ This turn was stopped because {agent} was removed. Start a new session with another assistant, then send the request again if the work still needs doing.",
       "ownerWaiting": "Work from before the restart may still be running, so later messages are waiting. They continue by themselves once it ends. To end it now, press Stop.",
-      "ownerAbandoned": "The chat can continue in a new session. The old work may still be running.",
+      "ownerAbandoned": "You can go on in this chat. Work from before the restart may still be running, so OpenCode has started afresh and no longer remembers what was said before. Your messages are still here.",
       "serviceRestart": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. To continue, choose Retry if it is shown, or send \"continue\".",
       "browserWait": "Avibe restarted. Your browser is still handed over. Reply here when you’re ready to continue.",
       "serviceRestartWatch": "⚠️ This turn was interrupted — the Avibe service restarted while it was still running. Its running command continues as Watch {watch}, and the result will follow here.",

@@ -1268,6 +1268,25 @@ def other_runtimes_live_records() -> list[Dict[str, Any]]:
     ]
 
 
+def offline_v2_history(session_id: str, directory: str) -> list[dict] | None:
+    """Only a proven exit with no possible replacement can use offline evidence."""
+    from modules.agents.native_sessions.opencode import OpenCodeNativeSessionProvider
+
+    def offline():
+        if legacy_pid_file().exists():
+            return False
+        return all(
+            recorded_generation_process_state(path.stem) == "gone"
+            for path in generation_records_dir().glob("*.json")
+            if not path.name.endswith(".overlay.json")
+        )
+
+    if not offline():
+        return None
+    rows = OpenCodeNativeSessionProvider().offline_v2_history(session_id, directory)
+    return rows if offline() else None
+
+
 def recorded_observation_target(generation_id: str | None) -> OpenCodeGeneration | None:
     """Open a temporary client without adopting, stopping or rewriting any process.
 

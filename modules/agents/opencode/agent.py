@@ -108,7 +108,7 @@ from .poll_loop import (
     restored_platform_from_poll_info,
     restored_session_key_from_poll_info,
 )
-from storage.opencode_owner import native_id, poll_owner
+from storage.opencode_owner import OwnerEnd, native_id, poll_owner
 from .restart_resume import persist as persist_resume_checkpoint
 from .server import (
     OpenCodeDirectoryBootstrapTimeoutError,
@@ -123,6 +123,7 @@ from .server import (
     other_runtimes_live_records,
     recorded_generation_process_state,
     recorded_observation_target,
+    offline_v2_history,
 )
 from .session import (
     OpenCodeResumeUnavailableError,
@@ -233,6 +234,22 @@ def _attempt_messages(messages, baseline) -> dict[str, str]:
             resolved = next(iter(ids))
             found.setdefault(resolved, mid)
     return found
+
+
+def _matched_owner_end(messages: list[dict], attempt: str) -> OwnerEnd:
+    """Only a final reply to the exact latest user request can be recovered."""
+    if not messages:
+        return OwnerEnd()
+    last = messages[-1]
+    info = last.get("info") or {}
+    if (info.get("role") != "assistant" or not info.get("id") or not (info.get("time") or {}).get("completed")
+            or info.get("finish") == "tool-calls" or info.get("error") or info.get("summary")):
+        return OwnerEnd()
+    user = next((m for m in reversed(messages) if m.get("info", {}).get("role") == "user"), None)
+    if not user or _attempt_messages([user], set()).get(attempt) != user["info"].get("id"):
+        return OwnerEnd()
+    text = _SteeringAwareOpenCodeServer._message_text(last)
+    return OwnerEnd(info["id"], text) if text.strip() else OwnerEnd()
 
 
 class _RestoredPollUnrecorded(RuntimeError):
@@ -3271,19 +3288,19 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             # not hold the restore lock, and each task still finishes its own.
             await asyncio.wait(abandoned, timeout=2.0)
 
-    async def observe_restart_owner(self, owner: dict, *, stop: bool = False) -> bool:
+    async def observe_restart_owner(self, owner: dict, *, stop: bool = False) -> OwnerEnd | None:
         """Read an existing owner only. A person's Stop alone may send an abort."""
         sid, generation = owner["native"], owner["generation"]
         if not generation:
-            return False
+            return None
         poll = await asyncio.to_thread(self.sessions.get_active_poll, sid)
         if not poll or poll_owner(poll.to_dict()) != owner:
-            return False
+            return None
         if _poll_runs_in(poll, await asyncio.to_thread(other_runtimes_live_records)):
-            return False
+            return None
         task = self._active_requests.get(owner["base"])
         if task and not task.done():
-            return False
+            return None
         # A refused poll never reaches the ordinary adoption path. Adoption can
         # stop processes and rewrite records, so observation must stay separate.
         server = self._runtime.generation(generation) if self._runtime.adopted else None
@@ -3292,33 +3309,47 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             state = await asyncio.to_thread(recorded_generation_process_state, generation)
             if state == "gone":
                 if owner["protocol"] == PROTOCOL_V1:
-                    return True
+                    return OwnerEnd()
                 if owner["protocol"] != PROTOCOL_V2:
-                    return False
+                    return None
                 original = False
                 server = self._runtime.current() if self._runtime.adopted else None
             elif state != "live" or self._runtime.adopted:
-                return False
+                return None
         temporary = server is None
         if temporary:
             server = await asyncio.to_thread(recorded_observation_target, generation if original else None)
             if server is None:
-                return False
+                if original or (self._runtime.adopted and self._runtime.generations()):
+                    return None
+                from .v2_client import _normalize_v2_messages
+
+                rows = await asyncio.to_thread(offline_v2_history, sid, owner["directory"])
+                if rows is None:
+                    return None
+                if stop or not owner["attempt"]:
+                    return OwnerEnd()
+                return _matched_owner_end(_normalize_v2_messages(rows), owner["attempt"])
         try:
             if server.protocol != owner["protocol"]:
-                return False
+                return None
             if temporary and server.protocol == PROTOCOL_V2 and not server.has_auth:
-                return False
+                return None
             directory = owner["directory"]
             if stop and original:
                 await server.abort_session(sid, directory)
-            # A replacement may already be running this session from the shared inbox.
+            # An item can move from the inbox into a running session between reads.
+            if server.protocol == PROTOCOL_V2 and await server.list_pending_inbox_items(sid, directory) != []:
+                return None
             status = await server.get_session_status(sid, directory)
             if status is not None and status.get("type") != "idle":
-                return False
-            if server.protocol == PROTOCOL_V2:
-                return await server.list_pending_inbox_items(sid, directory) == []
-            return server.protocol == PROTOCOL_V1
+                return None
+            if stop or not owner["attempt"] or not callable(getattr(server, "list_messages", None)):
+                return OwnerEnd()
+            messages = await list_session_messages(
+                server, sid, directory, stop_at_ids={native_message_id_for_attempt(owner["attempt"])},
+            )
+            return _matched_owner_end(messages, owner["attempt"])
         finally:
             if temporary:
                 await server.close_http_session()

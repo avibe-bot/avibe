@@ -1,6 +1,7 @@
 """Durable OpenCode owner identity and the release boundary for refused restores."""
 
 import json
+from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import select
@@ -14,6 +15,14 @@ from storage.turn_resume_checkpoints import get_in_connection
 
 
 ABANDONED = "opencode_abandoned_session"
+
+
+@dataclass(frozen=True)
+class OwnerEnd:
+    """Positive evidence of inactivity, with a reply only when exactly attributable."""
+
+    message_id: str = ""
+    text: str = ""
 
 
 def native_id(session: str, generation: str | None) -> str:
@@ -65,10 +74,12 @@ def _poll(conn: Connection, native: str):
     ).first()
 
 
-def gate(conn: Connection, owner: dict[str, Any]) -> tuple[bool, bool]:
-    """Under the delivery writer lock: block restore, and claim the first notice."""
+def gate(conn: Connection, owner: dict[str, Any], *, write: bool = True) -> tuple[bool, bool]:
+    """Only a new mismatch needs the writer. Recheck it under that lock."""
     turn = deliveries.get_turn(conn, owner["turn"])
-    if waiting(turn) or abandoned(conn, owner["native"]):
+    if waiting(turn):
+        return True, not deliveries._start_receipt(turn).get("opencode_wait_notified")
+    if abandoned(conn, owner["native"]):
         return True, False
     if not turn or turn["backend"] != "opencode":
         return False, False
@@ -77,13 +88,19 @@ def gate(conn: Connection, owner: dict[str, Any]) -> tuple[bool, bool]:
     checkpoint = get_in_connection(conn, turn["id"]) or {}
     expected = checkpoint.get("native_turn_id")
     observed = native_id(owner["native"], owner["generation"])
+    # #6753 used id(task), a decimal process-local number, in this position.
+    prefix = f"opencode:{owner['native']}:"
+    if isinstance(expected, str) and expected.startswith(prefix) and expected[len(prefix):].isdecimal():
+        expected = None
     if (
-        _matches_poll(_poll(conn, owner["native"]), owner)
+        matches_poll(conn, owner)
         and observed
         and (not expected or expected == observed)
         and (not owner["attempt"] or owner["attempt"] == turn["start_attempt_id"])
     ):
         return False, False
+    if not write:
+        return True, False
     receipt = deliveries._start_receipt(turn)
     receipt["opencode_owner_wait"] = owner
     values = {"start_receipt_json": json.dumps(receipt, sort_keys=True)}
@@ -97,6 +114,22 @@ def gate(conn: Connection, owner: dict[str, Any]) -> tuple[bool, bool]:
         values=values,
     )
     return True, saved is not None
+
+
+def mark_notified(conn: Connection, turn_id: str) -> None:
+    turn = deliveries.get_turn(conn, turn_id)
+    if not waiting(turn):
+        return
+    receipt = deliveries._start_receipt(turn)
+    receipt["opencode_wait_notified"] = True
+    deliveries.cas_turn(
+        conn, turn_id, expected_version=turn["version"], expected_states=deliveries.TURN_OWNER_STATES,
+        values={"start_receipt_json": json.dumps(receipt, sort_keys=True)},
+    )
+
+
+def matches_poll(conn: Connection, owner: dict[str, Any]) -> bool:
+    return _matches_poll(_poll(conn, owner["native"]), owner)
 
 
 def _matches_poll(row, owner: dict[str, Any]) -> bool:
