@@ -290,6 +290,118 @@ print(json.dumps({{
 
 
 
+
+
+def _seed_r10_r_topics(inst: Rc35Row6Instance) -> dict[str, Any]:
+    """Seed for rc38 Row 10 Point R (#6862):
+    - 1 Project (Smoke Workspace) containing 14 ordinary chats (so list scrolls for R3 Archive Cancel + 2nd dialog)
+    - 2 root partner topics (top1, top2) with 0 archived chats initially (for R1 0->1 and 1->2 glide & resting gap!)
+    """
+    seed_code = r"""
+import json, time
+from core.bots import BotService
+from storage import messages_service as svc, projects_service, workbench_sessions_service as sessions
+from storage.agent_session_rows import visible_bot_session_agent_id
+from storage.db import get_cached_sqlite_engine
+
+engine = get_cached_sqlite_engine()
+with BotService() as bots:
+    bots.ensure_main_bot()
+
+with engine.begin() as conn:
+    main_agent_id = visible_bot_session_agent_id(conn, "ses_main")
+    projects = projects_service.list_projects(conn)
+    proj = projects[0] if projects else None
+    proj_id = proj["id"] if proj else None
+    scope_id = proj["scope_id"] if proj else None
+
+    top1 = sessions.create_partner_topic(
+        conn, agent_id=main_agent_id, title="R1 Glide Topic One", project_id=None, opened_from=None, title_source="user",
+    )
+    svc.append(conn, scope_id=None, session_id=top1, platform="avibe", author="user", message_type="user", text="Topic 1 msg")
+    svc.mark_session_read(conn, top1)
+    time.sleep(0.05)
+
+    top2 = sessions.create_partner_topic(
+        conn, agent_id=main_agent_id, title="R1 Glide Topic Two", project_id=None, opened_from=None, title_source="user",
+    )
+    svc.append(conn, scope_id=None, session_id=top2, platform="avibe", author="user", message_type="user", text="Topic 2 msg")
+    svc.mark_session_read(conn, top2)
+    time.sleep(0.05)
+
+    proj_chats = []
+    for i in range(1, 15):
+        cid = sessions.create_session(
+            conn, scope_id=scope_id, agent_backend="claude", agent_name="claude", title=f"Scrolled Chat {i:02d}", visibility="foreground",
+        )["id"]
+        svc.append(conn, scope_id=scope_id, session_id=cid, platform="avibe", author="user", message_type="user", text=f"Prompt {i}")
+        svc.mark_session_read(conn, cid)
+        proj_chats.append(cid)
+        time.sleep(0.01)
+
+    svc.mark_session_read(conn, "ses_main")
+
+print(json.dumps({
+    "project_id": proj_id,
+    "project_name": (proj.get("display_name") or proj.get("name") or "Smoke Workspace") if proj else "Smoke Workspace",
+    "top1_id": top1,
+    "top2_id": top2,
+    "lower_chat_id": proj_chats[0],
+}))
+"""
+    code, out, err = _run_in_instance(inst, [sys.executable, "-c", seed_code], tag="r10_seed_r_topics")
+    if code != 0:
+        raise RuntimeError(f"r10_r_topics seed failed (code={code}): stdout={out!r} stderr={err!r}")
+    return json.loads(out.splitlines()[-1])
+
+
+def _seed_r10_r_solo_empty(inst: Rc35Row6Instance) -> dict[str, Any]:
+    """Seed for rc38 Row 10 Point R2 (#6862):
+    - NO active Projects (disable/archive Smoke Workspace)
+    - 1 active root partner topic (solo_top) + 1 already-ended topic so [data-archived-entry] stands before & throughout ending solo_top!
+    """
+    seed_code = r"""
+import json, time
+from core.bots import BotService
+from storage import messages_service as svc, projects_service, workbench_sessions_service as sessions
+from storage.agent_session_rows import visible_bot_session_agent_id
+from storage.db import get_cached_sqlite_engine
+
+engine = get_cached_sqlite_engine()
+with BotService() as bots:
+    bots.ensure_main_bot()
+
+with engine.begin() as conn:
+    main_agent_id = visible_bot_session_agent_id(conn, "ses_main")
+    # Remove default project so there are 0 Projects
+    conn.exec_driver_sql("DELETE FROM scope_settings")
+    conn.exec_driver_sql("DELETE FROM scopes WHERE platform='avibe' AND scope_type='project'")
+
+    already_ended = sessions.create_partner_topic(
+        conn, agent_id=main_agent_id, title="Previously Ended Topic", project_id=None, opened_from=None, title_source="user",
+    )
+    svc.append(conn, scope_id=None, session_id=already_ended, platform="avibe", author="user", message_type="user", text="Old topic")
+    sessions.set_partner_topic_archived(conn, already_ended, True)
+    time.sleep(0.05)
+
+    solo_top = sessions.create_partner_topic(
+        conn, agent_id=main_agent_id, title="Lone Solo Topic", project_id=None, opened_from=None, title_source="user",
+    )
+    svc.append(conn, scope_id=None, session_id=solo_top, platform="avibe", author="user", message_type="user", text="Last remaining topic")
+    svc.mark_session_read(conn, solo_top)
+    svc.mark_session_read(conn, "ses_main")
+
+print(json.dumps({
+    "solo_topic_id": solo_top,
+    "already_ended_id": already_ended,
+}))
+"""
+    code, out, err = _run_in_instance(inst, [sys.executable, "-c", seed_code], tag="r10_seed_r_solo_empty")
+    if code != 0:
+        raise RuntimeError(f"r10_r_solo_empty seed failed (code={code}): stdout={out!r} stderr={err!r}")
+    return json.loads(out.splitlines()[-1])
+
+
 def _seed_r5_l_theme(inst: Rc35Row6Instance) -> dict[str, Any]:
     """Seed rich 10-page data for rc37 Row 5 Point L (#6843 Dark & Light):
     Inbox (unread + read +待办), rich chat (code + markdown table + open EndTopicCard),
@@ -467,7 +579,7 @@ class Rc36Row9Instance(Rc35Row6Instance):
                 self.seed_meta = {"reused_avibe_home": str(self.avibe_home), "preserve_state": True}
                 return
 
-        if self.profile in ("r9_b_topics", "r9_c_todos", "r9_d_ending", "r9_e_lifecycle", "r9_f_wayback", "r9_auth_repro", "r5_t_todos", "r5_l_theme", "r9_g_intel_fonts", "r9_h_searchapi"):
+        if self.profile in ("r9_b_topics", "r9_c_todos", "r9_d_ending", "r9_e_lifecycle", "r9_f_wayback", "r9_auth_repro", "r5_t_todos", "r5_l_theme", "r10_r_topics", "r10_r_solo_empty", "r9_g_intel_fonts", "r9_h_searchapi"):
             IsolatedAvibeInstance._seed_config_and_state(self)
             self._install_vibe_shim()
             staged = self._staged_engine_dir() if self._want_partner_standin() else None
@@ -500,6 +612,10 @@ class Rc36Row9Instance(Rc35Row6Instance):
                 self.seed_meta = _seed_r9_partner_base(self, extra_topics=3)
             elif self.profile == "r5_l_theme":
                 self.seed_meta = _seed_r5_l_theme(self)
+            elif self.profile == "r10_r_topics":
+                self.seed_meta = _seed_r10_r_topics(self)
+            elif self.profile == "r10_r_solo_empty":
+                self.seed_meta = _seed_r10_r_solo_empty(self)
             elif False:
                 self.seed_meta = _seed_r9_partner_base(self, extra_topics=2)
             elif self.profile == "r9_d_ending":
@@ -521,7 +637,7 @@ class Rc36Row9Instance(Rc35Row6Instance):
                 code, _out, err = _run_in_instance(self, [sys.executable, "-c", py_model], tag="set_r9_partner_model")
                 if code != 0:
                     raise RuntimeError(f"set_r9_partner_model failed: {err}")
-            if self.profile in ("r9_e_lifecycle", "r9_f_wayback", "r5_t_todos", "r5_l_theme"):
+            if self.profile in ("r9_e_lifecycle", "r9_f_wayback", "r5_t_todos", "r5_l_theme", "r10_r_topics", "r10_r_solo_empty"):
                 # Match a paired Mac BEFORE the first sign-in by calling the real binding reconciliation
                 # function (never writing any DB row by hand!).
                 py_bind = "\n".join([
@@ -547,7 +663,7 @@ class Rc36Row9Instance(Rc35Row6Instance):
             _write_searchapi_site_wrapper(site_dir)
             self._site_wrapper_dir = site_dir
 
-        if self.profile in ("r9_b_topics", "r9_c_todos", "r9_d_ending", "r9_e_lifecycle", "r9_f_wayback", "r9_auth_repro", "r5_t_todos", "r5_l_theme", "r9_g_intel_fonts", "r9_h_searchapi"):
+        if self.profile in ("r9_b_topics", "r9_c_todos", "r9_d_ending", "r9_e_lifecycle", "r9_f_wayback", "r9_auth_repro", "r5_t_todos", "r5_l_theme", "r10_r_topics", "r10_r_solo_empty", "r9_g_intel_fonts", "r9_h_searchapi"):
             if self._want_partner_standin():
                 standin = Row6AnthropicStandin()
                 standin.start()
@@ -761,7 +877,7 @@ def main(argv: list[str] | None = None) -> int:
         default="r9_b_topics",
         choices=(
             "r9_b_topics", "r9_c_todos", "r9_d_ending", "r9_e_lifecycle",
-            "r9_f_wayback", "r9_auth_repro", "r5_t_todos", "r5_l_theme", "r9_g_intel_fonts", "r9_h_searchapi",
+            "r9_f_wayback", "r9_auth_repro", "r5_t_todos", "r5_l_theme", "r10_r_topics", "r10_r_solo_empty", "r9_g_intel_fonts", "r9_h_searchapi",
             "r6_chat_on", "r6_media16", "r6_withdraw",
         ),
     )

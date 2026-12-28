@@ -262,19 +262,29 @@ async function installSyntheticStubs(page: Page): Promise<void> {
         ok: true,
         secrets: [
           {
-            alias: 'DEMO_SYNTHETIC_KEY',
-            tier: 'standard',
-            kind: 'api_key',
+            name: 'DEMO_SYNTHETIC_KEY',
+            tags: ['demo'],
+            kind: 'secret',
+            protection: 'standard',
+            signer_kind: null,
+            source: 'manual',
             description: 'Synthetic demo secret for theme check',
-            updated_at: new Date().toISOString(),
+            policy: {},
+            last_used_at: null,
+            use_count: 0,
             created_at: new Date().toISOString(),
           },
           {
-            alias: 'DEMO_PROTECTED_TOKEN',
-            tier: 'protected',
-            kind: 'api_key',
+            name: 'DEMO_PROTECTED_TOKEN',
+            tags: ['demo'],
+            kind: 'secret',
+            protection: 'protected',
+            signer_kind: null,
+            source: 'manual',
             description: 'Synthetic protected entry for card audit',
-            updated_at: new Date().toISOString(),
+            policy: {},
+            last_used_at: null,
+            use_count: 0,
             created_at: new Date().toISOString(),
           },
         ],
@@ -407,6 +417,14 @@ test('Row 5 Point L (#6843): Dark & Light on 10 pages, measured RGB ladder, fram
       observations['dark-sidebar-actual-bg'] = sidebarBgActual;
       if (rgbStr(parseRgb(sidebarBgActual)) !== 'rgb(14, 14, 24)') {
         faults.push(`R5 L [dark sidebar]: expected rgb(14, 14, 24), got ${sidebarBgActual}`);
+      }
+      // #6862: sidebar running dot MUST also have its ring cut-out in --sidebar-background rgb(14, 14, 24)!
+      const sideRunDot = dPage.locator(`aside [data-flip-id="${seed.top_run_id}"] [data-topic-running]`).first();
+      await expect(sideRunDot).toBeVisible({ timeout: 10_000 });
+      const sideRunDotBg = await sideRunDot.evaluate((el) => getComputedStyle(el).backgroundColor);
+      observations['dark-sidebar-running-dot-ring-bg'] = sideRunDotBg;
+      if (rgbStr(parseRgb(sideRunDotBg)) !== 'rgb(14, 14, 24)') {
+        faults.push(`R5 L [#6862 dark sidebar running dot ring]: expected rgb(14, 14, 24), got ${sideRunDotBg}`);
       }
 
       // Open real ⋯ popover menu on sidebar topic row & measure its actual background!
