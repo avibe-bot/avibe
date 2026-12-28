@@ -45,9 +45,7 @@ vi.mock('@/lib/useIsDesktop', () => ({
 
 let capturedEventHandlers: WorkbenchEventHandlers[] = [];
 
-import { parseListedLetter } from '../letters/lettersListApi';
 import { ContactsPage } from './ContactsPage';
-import { LettersListView } from './LettersListView';
 
 const BOTS: Bot[] = [
   {
@@ -297,19 +295,6 @@ describe('「我的实例」', () => {
     server.setRefusal('answer', { error: 'later' });
     fireEvent.click(mine);
     await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(before + 1));
-  });
-
-  it('shows in the list of letters whose partner it is, for it can call itself as it likes', () => {
-    const row = parseListedLetter({
-      id: 'L', at: '2026-12-24T14:00:00Z', mine: false, box: 'letters', who: { kind: 'friend', id: 'own-studio', name: 'Tom', address: 'main@studio', own: true },
-      partner: { bot: 'release', name: '发布负责人' }, title: '', first: 'hello', files: 0, read: false, state: null, reason: null, uncertain: false,
-    })!;
-    render(
-      <MemoryRouter>
-        <LettersListView tab="all" counts={{ strangers: 0, junk: 0 }} rows={[row]} now={Date.now()} onTab={() => {}} onOpen={() => {}} narrowed={null} />
-      </MemoryRouter>,
-    );
-    expect(document.querySelector('[data-letter="L"]')!.textContent).toContain('main@studio');
   });
 
   it('says why where the answer did not come through, and keeps the question', async () => {

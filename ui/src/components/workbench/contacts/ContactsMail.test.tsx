@@ -37,7 +37,7 @@ const row = (id: string, more: { who?: object; mine?: boolean; state?: string; d
   const { who, mine = false, state: sent, delivery, ...rest } = more;
   return {
     id, subject: `title ${id}`, partner: { bot: 'release', name: '发布负责人', address: 'release@studio' }, box: 'all', reason: null, deleteOn: null, unread: false,
-    people: [{ ...LETTER, ...who }], count: 1, files: false, asks: null,
+    people: [{ ...LETTER, ...who }], about: mine ? null : { ...LETTER, ...who }, ours: mine, count: 1, files: false, asks: null,
     newest: { id, at: '2026-12-26T01:00:00Z', mine, text: `first words of ${id}`, ...(sent ? { state: sent } : {}), ...(delivery ? { delivery } : {}) }, ...rest,
   };
 };
@@ -57,7 +57,7 @@ function serve(path: string, init?: RequestInit): Response {
   const get = new URLSearchParams(query);
   if (route === '/api/mail/threads') {
     state.asked.push(query);
-    return answer({ threads: [], more: null, tabs: { strangers: state.strangers }, ...state.pages[query] });
+    return answer({ threads: [], more: false, tabs: { strangers: state.strangers }, ...state.pages[query] });
   }
   if (route === '/api/mail/threads/thread') {
     const id = get.get('id')!;
@@ -124,6 +124,7 @@ function open(entry: string) {
 beforeEach(async () => {
   Object.assign(state, { pages: {}, asked: [], strangers: true, blocked: [], threads: {}, seen: [] });
   desktop.is = false;
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
   apiFetchMock.mockImplementation(async (path, init) => serve(path, init));
   await i18n.changeLanguage('zh');
 });
@@ -132,9 +133,9 @@ afterEach(() => { cleanup(); vi.useRealTimers(); vi.clearAllMocks(); });
 describe('「邮件」 in 通讯录', () => {
   it('is reached by one door, and every kind of letter opens where it belongs', async () => {
     state.pages['box=all'] = {
-      threads: [row('a', { unread: true }), row('s', { box: 'strangers', reason: 'avibe', who: STRANGER })], more: null,
+      threads: [row('a', { unread: true }), row('s', { box: 'strangers', reason: 'avibe', who: STRANGER })], more: false,
     };
-    state.pages['box=junk'] = { threads: [row('j', { box: 'junk', reason: 'scam', who: BULK })], more: null };
+    state.pages['box=junk'] = { threads: [row('j', { box: 'junk', reason: 'scam', who: BULK })], more: false };
     open('/contacts');
     fireEvent.click(await element('[data-contacts-door="mail"]'));
     expect(screen.queryByText('陌生人的来信')).toBeNull();
@@ -159,9 +160,51 @@ describe('「邮件」 in 通讯录', () => {
     expect(where()).toBe('/contacts');
   });
 
+  it('does not take a letter for seen that comes while the thread lies open and nobody is there', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    const letter = (id: string) => ({ ...row(id).newest, who: LETTER, text: `whole text of ${id}`, files: [], later: [], missing: [], more_missing: 0, cut: false });
+    const thread = (last: string, ...ids: string[]) => ({ ...row('a', { unread: true }), letters: ids.map(letter), earlier: null, last, blockable: false });
+    state.pages['box=all'] = { threads: [row('a', { unread: true })], more: false };
+    state.threads.a = thread('a', 'a');
+    open('/contacts?view=mail&open=a');
+    await waitFor(() => expect(state.seen).toEqual(['a']));
+    state.threads.a = thread('b', 'a', 'b');
+    await vi.advanceTimersByTimeAsync(15_000);
+    await screen.findByText('whole text of b');
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(state.seen).toEqual(['a']);
+    // Another window has the focus: a mouse that goes across this one says nothing.
+    focus.mockReturnValue(false);
+    fireEvent.pointerMove(window);
+    expect(state.seen).toEqual(['a']);
+    focus.mockReturnValue(true);
+    fireEvent.pointerMove(window);
+    await waitFor(() => expect(state.seen).toEqual(['a', 'b']));
+  });
+
+  it('hands over what stands in this thread, and a whole address only against a judgement that can be wrong', async () => {
+    const handed: object[] = [];
+    apiFetchMock.mockImplementation(async (path, init) => {
+      if (path !== '/api/mail/quiet/hand_over') return serve(path, init);
+      handed.push(JSON.parse(String(init?.body)));
+      return answer({ ok: true });
+    });
+    state.pages['box=junk'] = { threads: [row('j', { box: 'junk', reason: 'scam', who: BULK }), row('v', { box: 'junk', reason: 'virus', who: BULK })], more: false };
+    open('/contacts?view=mail&tab=junk&open=j');
+    fireEvent.click(await element('[data-thread-act="notjunk"]'));
+    await waitFor(() => expect(handed).toEqual([{ id: 'j', thread: true }]));
+    fireEvent.click(await element('[data-thread-act="notjunkall"]'));
+    await waitFor(() => expect(handed).toEqual([{ id: 'j', thread: true }, { id: 'j', all: true }]));
+    cleanup();
+    open('/contacts?view=mail&tab=junk&open=v');
+    await element('[data-thread-act="notjunk"]');
+    expect(document.querySelector('[data-thread-act="notjunkall"]')).toBeNull();
+  });
+
   it('beside the list, one letter takes the place of the other, and one step back closes it', async () => {
     desktop.is = true;
-    state.pages['box=all'] = { threads: [row('a'), row('b')], more: null };
+    state.pages['box=all'] = { threads: [row('a'), row('b')], more: false };
     open('/contacts');
     fireEvent.click(await element('[data-contacts-door="mail"]'));
     fireEvent.click(await threadRow('a'));
@@ -170,7 +213,7 @@ describe('「邮件」 in 通讯录', () => {
     expect(await screen.findByText('whole text of b')).toBeTruthy();
     expect(screen.queryByText('whole text of a')).toBeNull();
     // Also after another tab: one step for whatever is open, one for the list.
-    state.pages['box=junk'] = { threads: [row('j', { box: 'junk', reason: 'scam' })], more: null };
+    state.pages['box=junk'] = { threads: [row('j', { box: 'junk', reason: 'scam' })], more: false };
     fireEvent.click(document.querySelector('[data-mail-tab="junk"]')!);
     fireEvent.click(await threadRow('j'));
     expect(await screen.findByText('whole text of j')).toBeTruthy();
@@ -181,7 +224,7 @@ describe('「邮件」 in 通讯录', () => {
   });
 
   it('is narrowed from a card, and leads back to it', async () => {
-    state.pages['box=all&card=f1&bot=release'] = { threads: [row('a')], more: null };
+    state.pages['box=all&card=f1&bot=release'] = { threads: [row('a')], more: false };
     open('/contacts?friend=f1');
     fireEvent.click((await element('[data-contact-handle="dealing:release"]')).closest('button')!);
     fireEvent.click(await threadRow('a'));
@@ -193,20 +236,20 @@ describe('「邮件」 in 通讯录', () => {
   });
 
   it('reads on from where a page ended, and all of what is shown again', async () => {
-    state.pages['box=all'] = { threads: [row('a')], more: '2026|a' };
-    state.pages[`box=all&before=${encodeURIComponent('2026|a')}`] = { threads: [row('b')], more: null };
+    state.pages['box=all'] = { threads: [row('a')], more: true };
+    state.pages['box=all&pages=2'] = { threads: [row('a'), row('b')], more: false };
     open('/contacts?view=mail');
     await threadRow('a');
     fireEvent.click(document.querySelector('[data-mail-more]')!);
     await threadRow('b');
     expect(document.querySelectorAll('[data-thread]')).toHaveLength(2);
     expect(document.querySelector('[data-mail-more]')).toBeNull();
-    expect(state.asked).toEqual(['box=all', 'box=all', `box=all&before=${encodeURIComponent('2026|a')}`]);
+    expect(state.asked).toEqual(['box=all', 'box=all&pages=2']);
   });
 
   it('searches the list, and still has the words when he comes back from a letter', async () => {
-    state.pages['box=all'] = { threads: [row('a'), row('b')], more: null };
-    state.pages['box=all&q=wang'] = { threads: [row('b')], more: null };
+    state.pages['box=all'] = { threads: [row('a'), row('b')], more: false };
+    state.pages['box=all&q=wang'] = { threads: [row('b')], more: false };
     open('/contacts?view=mail');
     await threadRow('a');
     fireEvent.change(await element('[data-mail-page] input'), { target: { value: ' wang' } });
@@ -219,7 +262,7 @@ describe('「邮件」 in 通讯录', () => {
   });
 
   it('opens a letter to an Avibe that is no friend by the letter itself, for there is no card', async () => {
-    state.pages['box=all'] = { threads: [row('w', { mine: true, delivery: { state: 'left', reason: null, uncertain: false }, who: { ...STRANGER, address: 'qa@harbor' } })], more: null };
+    state.pages['box=all'] = { threads: [row('w', { mine: true, delivery: { state: 'left', reason: null, uncertain: false }, who: { ...STRANGER, address: 'qa@harbor' } })], more: false };
     open('/contacts?view=mail');
     const line = await threadRow('w');
     expect(line.textContent).toContain('qa@harbor');
@@ -230,9 +273,9 @@ describe('「邮件」 in 通讯录', () => {
 
   it('never begins again while a page is on its way, and says that it is', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    const second = `box=all&before=${encodeURIComponent('2026|a')}`;
-    state.pages['box=all'] = { threads: [row('a')], more: '2026|a' };
-    state.pages[second] = { threads: [row('b')], more: '2026|b' };
+    const second = 'box=all&pages=2';
+    state.pages['box=all'] = { threads: [row('a')], more: true };
+    state.pages[second] = { threads: [row('a'), row('b')], more: true };
     let release = () => {};
     const held = new Promise<void>((resolve) => { release = resolve; });
     apiFetchMock.mockImplementation(async (path) => {
@@ -245,16 +288,16 @@ describe('「邮件」 in 通讯录', () => {
     fireEvent.click(button());
     await vi.advanceTimersByTimeAsync(40_000);
     expect(button().disabled).toBe(true);
-    expect(state.asked).toEqual(['box=all', 'box=all']);
+    expect(state.asked).toEqual(['box=all']);
     release();
     await threadRow('b');
     expect(button().disabled).toBe(false);
   });
 
   it('offers the next page again when it could not be read', async () => {
-    const second = `box=all&before=${encodeURIComponent('2026|a')}`;
-    state.pages['box=all'] = { threads: [row('a')], more: '2026|a' };
-    state.pages[second] = { threads: [row('b')], more: null };
+    const second = 'box=all&pages=2';
+    state.pages['box=all'] = { threads: [row('a')], more: true };
+    state.pages[second] = { threads: [row('a'), row('b')], more: false };
     let broken = true;
     apiFetchMock.mockImplementation(async (path) => (path.endsWith(second) && broken ? new Response('', { status: 502 }) : serve(path)));
     open('/contacts?view=mail');
@@ -272,7 +315,7 @@ describe('「邮件」 in 通讯录', () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     open('/contacts?view=mail');
     await waitFor(() => expect(state.asked).toHaveLength(1));
-    state.pages['box=all'] = { threads: [row('new')], more: null };
+    state.pages['box=all'] = { threads: [row('new')], more: false };
     await vi.advanceTimersByTimeAsync(15_000);
     await threadRow('new');
   });
@@ -290,8 +333,8 @@ describe('「邮件」 in 通讯录', () => {
 
   it('leads from a letter to all of the same address, and back step by step', async () => {
     const strange = (id: string) => row(id, { box: 'strangers', reason: 'avibe', who: STRANGER });
-    state.pages['box=all'] = { threads: [strange('s'), row('a'), strange('older')], more: null };
-    state.pages['box=strangers&like=s'] = { threads: [strange('s'), strange('older')], more: null, of: 'li@acme' };
+    state.pages['box=all'] = { threads: [strange('s'), row('a'), strange('older')], more: false };
+    state.pages['box=strangers&like=s'] = { threads: [strange('s'), strange('older')], more: false, of: 'li@acme' };
     open('/contacts?view=mail');
     fireEvent.click(await threadRow('s'));
     // Back names the list, whichever box the letter lies in.
@@ -316,8 +359,8 @@ describe('「邮件」 in 通讯录', () => {
 
   it('shows the whole tab again when the letter it was narrowed by is gone, or when he clears it', async () => {
     const strange = (id: string) => row(id, { box: 'strangers', reason: 'avibe', who: STRANGER });
-    state.pages['box=strangers'] = { threads: [strange('s')], more: null };
-    state.pages['box=strangers&like=s'] = { threads: [strange('s')], more: null, of: 'li@acme' };
+    state.pages['box=strangers'] = { threads: [strange('s')], more: false };
+    state.pages['box=strangers&like=s'] = { threads: [strange('s')], more: false, of: 'li@acme' };
     apiFetchMock.mockImplementation(async (path) => (path.includes('like=gone') ? answer({ error: 'changed' }, 409) : serve(path)));
     open('/contacts?view=mail&tab=strangers&like=gone');
     await threadRow('s');
@@ -332,7 +375,7 @@ describe('「邮件」 in 通讯录', () => {
   it('in the window: another list is another step back, and other letters of it are not', async () => {
     desktop.is = true;
     const strange = (id: string) => row(id, { box: 'strangers', reason: 'avibe', who: STRANGER });
-    state.pages['box=strangers'] = { threads: [strange('s'), strange('older')], more: null };
+    state.pages['box=strangers'] = { threads: [strange('s'), strange('older')], more: false };
     state.pages['box=strangers&like=s'] = { ...state.pages['box=strangers'], of: 'li@acme' };
     open('/contacts?view=mail&tab=strangers');
     fireEvent.click(await threadRow('older'));
@@ -351,7 +394,7 @@ describe('「邮件」 in 通讯录', () => {
   });
 
   it('keeps the letter he reads open when its list has nothing left, and the chip when nothing could be read', async () => {
-    state.pages['box=junk&like=j'] = { threads: [], more: null, of: 'x@bulk.example' };
+    state.pages['box=junk&like=j'] = { threads: [], more: false, of: 'x@bulk.example' };
     open('/contacts?view=mail&tab=junk&like=j&open=j');
     expect(await screen.findByText('whole text of j')).toBeTruthy();
     await waitFor(() => expect(state.asked).toContain('box=junk&like=j'));
@@ -368,8 +411,8 @@ describe('「邮件」 in 通讯录', () => {
 
   it('stays with one address when a search there finds nothing, also while the words are taken away again', async () => {
     const strange = row('s', { box: 'strangers', reason: 'avibe', who: STRANGER });
-    state.pages['box=strangers&like=s'] = { threads: [strange], more: null, of: 'li@acme' };
-    state.pages['box=strangers&like=s&q=nothere'] = { threads: [], more: null, of: 'li@acme' };
+    state.pages['box=strangers&like=s'] = { threads: [strange], more: false, of: 'li@acme' };
+    state.pages['box=strangers&like=s&q=nothere'] = { threads: [], more: false, of: 'li@acme' };
     open('/contacts?view=mail&tab=strangers&like=s');
     await threadRow('s');
     fireEvent.change(await element('[data-mail-page] input'), { target: { value: 'nothere' } });
@@ -384,8 +427,8 @@ describe('「邮件」 in 通讯录', () => {
   it('leads from a junk letter to all of the one who wrote it, and those lie in junk too', async () => {
     state.blocked = [{ ...friend, id: 'b1', address: 'wang@acme', name: '老李', state: 'blocked', blocked_at: '2026-12-20T00:00:00Z' }];
     const his = row('j', { box: 'junk', reason: 'blocked', who: { kind: 'friend', id: 'b1', name: null, address: 'li@acme' } });
-    state.pages['box=junk'] = { threads: [his], more: null };
-    state.pages['box=junk&card=b1'] = { threads: [his, row('older', { box: 'junk', reason: 'blocked', who: { kind: 'friend', id: 'b1', name: null, address: 'wang@acme' } })], more: null };
+    state.pages['box=junk'] = { threads: [his], more: false };
+    state.pages['box=junk&card=b1'] = { threads: [his, row('older', { box: 'junk', reason: 'blocked', who: { kind: 'friend', id: 'b1', name: null, address: 'wang@acme' } })], more: false };
     open('/contacts?view=mail&tab=junk');
     fireEvent.click(await threadRow('j'));
     await screen.findByText('whole text of j');
@@ -396,7 +439,7 @@ describe('「邮件」 in 通讯录', () => {
   });
 
   it('moves between the tabs by the arrow keys, and never loses the focus when a letter is closed', async () => {
-    state.pages['box=junk'] = { threads: [row('j', { box: 'junk', reason: 'scam', who: BULK })], more: null };
+    state.pages['box=junk'] = { threads: [row('j', { box: 'junk', reason: 'scam', who: BULK })], more: false };
     state.pages['box=junk&like=j'] = { ...state.pages['box=junk'], of: 'li@acme' };
     open('/contacts?view=mail');
     const all = await screen.findByRole('tab', { name: '全部' });
@@ -410,7 +453,7 @@ describe('「邮件」 in 通讯录', () => {
     open('/contacts?view=mail&tab=junk&like=j');
     fireEvent.click(await threadRow('j'));
     await screen.findByText('whole text of j');
-    state.pages['box=junk&like=j'] = { threads: [row('older', { box: 'junk', reason: 'scam', who: BULK })], more: null, of: 'li@acme' };
+    state.pages['box=junk&like=j'] = { threads: [row('older', { box: 'junk', reason: 'scam', who: BULK })], more: false, of: 'li@acme' };
     document.querySelector('[data-thread="j"]')?.removeAttribute('data-thread');
     fireEvent.click(screen.getByRole('button', { name: '邮件' }));
     await waitFor(() => expect(document.activeElement?.getAttribute('aria-label')).toBe('清除筛选'));
@@ -420,8 +463,8 @@ describe('「邮件」 in 通讯录', () => {
     drafts.getSessionDraft.mockResolvedValue({ text: 'half a thought' });
     drafts.setSessionDraft.mockResolvedValue({ ok: true });
     const strange = row('s', { box: 'strangers', reason: 'avibe', who: STRANGER });
-    state.pages['box=all'] = { threads: [row('a'), strange, row('w', { mine: true, delivery: { state: 'taken', reason: null, uncertain: false } }), row('gone', { partner: { bot: 'former', name: '前任', address: 'former@studio' } })], more: null };
-    state.pages['box=junk'] = { threads: [row('j', { box: 'junk', reason: 'scam', who: BULK })], more: null };
+    state.pages['box=all'] = { threads: [row('a'), strange, row('w', { mine: true, delivery: { state: 'taken', reason: null, uncertain: false } }), row('gone', { partner: { bot: 'former', name: '前任', address: 'former@studio' } })], more: false };
+    state.pages['box=junk'] = { threads: [row('j', { box: 'junk', reason: 'scam', who: BULK })], more: false };
     for (const id of ['a', 's', 'w']) {
       open('/contacts?view=mail');
       fireEvent.click(await threadRow(id));
@@ -450,7 +493,7 @@ describe('「邮件」 in 通讯录', () => {
 
   it('leaves out a letter whose reason or place it does not know, and never says one of ours arrived when it cannot tell', async () => {
     state.pages['box=all'] = {
-      threads: [row('odd', { box: 'strangers', reason: 'something new' }), row('odd2', { box: 'elsewhere' }), row('mine', { mine: true, state: 'teleported', partner: { bot: 'release', name: 'release', address: 'release@studio' } })], more: null,
+      threads: [row('odd', { box: 'strangers', reason: 'something new' }), row('odd2', { box: 'elsewhere' }), row('mine', { mine: true, state: 'teleported', partner: { bot: 'release', name: 'release', address: 'release@studio' } })], more: false,
     };
     open('/contacts?view=mail');
     const mine = await threadRow('mine');

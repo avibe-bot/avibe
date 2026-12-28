@@ -255,7 +255,7 @@ describe('ordinary mail in 通讯录', () => {
     // Our word about a link is an element of its own. The same sentence in the letter is only its text.
     expect([...document.querySelectorAll('[data-link-remark]')].map((el) => el.textContent)).toEqual(['(实际打开的是 https://avibe-login.example/a7?x=1&y=2)']);
     fireEvent.click(screen.getByRole('button', { name: '不是垃圾，交给发布负责人' }));
-    await waitFor(() => expect(state.posts[1]).toEqual(['quiet/hand_over', { id: 'st_help@avibe-login.example' }]));
+    await waitFor(() => expect(state.posts[1]).toEqual(['quiet/hand_over', { id: 'st_help@avibe-login.example', thread: true }]));
     cleanup();
     // To a partner who was removed: this one cannot be handed over, his others may be for somebody who is here.
     letter('news@bulk.example', 'advertising', { proof: 'domain', known: false }, { to: { bot: 'gone', name: '前任' } });

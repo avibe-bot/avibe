@@ -104,7 +104,7 @@ export function useThreads({ tab, card, name, bot, like, q = '' }: ThreadsQuery)
 const HAND = ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart', 'scroll', 'focus'] as const;
 
 const inSight = (letterId: string) => {
-  const box = document.querySelector(`[data-letter="${CSS.escape(letterId)}"]`)?.getBoundingClientRect();
+  const box = [...document.querySelectorAll<HTMLElement>('[data-letter]')].find((item) => item.dataset.letter === letterId)?.getBoundingClientRect();
   return box !== undefined && box.top < window.innerHeight && box.bottom >= 0;
 };
 
