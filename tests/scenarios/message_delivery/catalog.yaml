@@ -683,29 +683,36 @@ scenarios:
       - tests/test_turn_resume_checkpoints.py::test_restart_budget_has_one_authoritative_record_after_upgrade
   - id: MESSAGE-DELIVERY-353
     name: When restart recovery refuses an OpenCode native owner, one durable exact-owner fence prevents writer revival and distinguishes preflight failure from a native abort whose result is unknown
-    status: planned
+    status: covered
     kind: recovery
     layer: integration
     test:
       - tests/test_turn_resume_checkpoints.py::test_retirement_poll_owner_survives_sqlite_roundtrip_with_optional_fields
+      - tests/test_turn_resume_checkpoints.py::test_sessions_store_delegates_exact_poll_cleanup_once
       - tests/test_turn_resume_checkpoints.py::test_abort_invocation_callback_controls_durable_cross_restart_retry
       - tests/test_turn_resume_checkpoints.py::test_abort_invocation_claim_revalidates_process_identity_and_turn_owner
       - tests/test_turn_resume_checkpoints.py::test_refused_abort_retries_only_in_a_later_runtime_process
+      - tests/test_turn_resume_checkpoints.py::test_pending_abort_retries_in_process_without_spending_force_stop_claim
+      - tests/test_turn_resume_checkpoints.py::test_active_abort_yields_to_dead_generation_proof_in_the_same_process
       - tests/test_opencode_v2_recovery_f3_f6.py::test_retirement_gate_precedes_every_competing_restore_route
       - tests/test_opencode_v2_recovery_f3_f6.py::test_active_abort_receipt_records_whether_native_abort_was_invoked
       - tests/test_opencode_v2_recovery_f3_f6.py::test_active_abort_never_calls_native_when_invocation_claim_did_not_commit
   - id: MESSAGE-DELIVERY-354
     name: Retirement reconciliation keeps foreign owners and shared generations untouched, retries transient database contention, and releases a Turn only after exact cleanup proof
-    status: planned
+    status: covered
     kind: recovery
     layer: integration
     test:
       - tests/test_turn_resume_checkpoints.py::test_foreign_retirement_owner_does_not_claim_restart_budget_or_abort
+      - tests/test_turn_resume_checkpoints.py::test_retirement_fence_precedes_legacy_not_active_recovery
+      - tests/test_turn_resume_checkpoints.py::test_backend_refresh_does_not_settle_a_fenced_retirement_turn
       - tests/test_turn_resume_checkpoints.py::test_passive_retirement_retries_after_one_database_busy_error
       - tests/test_opencode_v2_recovery_f3_f6.py::test_restore_gate_database_busy_defers_one_poll_and_continues_the_pass
       - tests/test_opencode_v2_recovery_f3_f6.py::test_passive_confirmation_cleans_only_the_exact_persisted_poll_owner
       - tests/test_opencode_v2_recovery_f3_f6.py::test_passive_confirmation_treats_unreadable_owner_evidence_as_unknown
       - tests/test_opencode_generations.py::test_retirement_force_stop_rechecks_full_exclusivity_under_the_stop_lock
+      - tests/test_opencode_generations.py::test_reconciler_reselects_a_drained_victim_after_waiting_for_stop_lock
+      - tests/test_opencode_generations.py::test_retirement_stop_claim_prevents_reusing_the_generation
       - tests/test_opencode_generations.py::test_retirement_generation_requires_adoption_and_durable_process_proof
 next_priority:
   - MESSAGE-DELIVERY-342

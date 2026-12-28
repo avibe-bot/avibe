@@ -159,6 +159,39 @@ def require_reservation_access(
     )
 
 
+def normalize_poll_owner(poll_or_owner: Any) -> tuple[str, str, str, str, str]:
+    """Return the one durable owner tuple used by poll fences and cleanup."""
+
+    if isinstance(poll_or_owner, ActivePollInfo):
+        indicator = poll_or_owner.processing_indicator
+        indicator = indicator if isinstance(indicator, dict) else {}
+        steering = indicator.get("opencode_native_steering")
+        steering = steering if isinstance(steering, dict) else {}
+        values = (
+            poll_or_owner.base_session_id,
+            poll_or_owner.started_at,
+            indicator.get("opencode_generation_id"),
+            indicator.get("delivery_start_attempt_id"),
+            steering.get("logical_turn_id"),
+        )
+    elif isinstance(poll_or_owner, Mapping):
+        indicator = poll_or_owner.get("processing_indicator")
+        indicator = indicator if isinstance(indicator, dict) else {}
+        steering = indicator.get("opencode_native_steering")
+        steering = steering if isinstance(steering, dict) else {}
+        values = (
+            poll_or_owner.get("base_session_id"),
+            poll_or_owner.get("started_at"),
+            indicator.get("opencode_generation_id"),
+            indicator.get("delivery_start_attempt_id"),
+            steering.get("logical_turn_id"),
+        )
+    else:
+        values = tuple(poll_or_owner or ())
+    normalized = tuple(str(value or "") for value in values)
+    return (normalized + ("", "", "", "", ""))[:5]
+
+
 def _require_enabled_agent_identity(
     conn: Connection,
     *,
@@ -2084,6 +2117,45 @@ class SQLiteSessionsService:
                 runtime_records.delete()
                 .where(runtime_records.c.record_type == "active_poll")
                 .where(runtime_records.c.record_key == str(opencode_session_id))
+            )
+            return bool(result.rowcount)
+
+    def delete_active_poll_if_owner(
+        self,
+        opencode_session_id: str,
+        expected_owner: tuple[Any, ...],
+        *,
+        stopped: bool = False,
+    ) -> bool:
+        """Delete only the exact persisted poll observed by a retirement pass."""
+
+        with self.engine.begin() as conn:
+            if stopped:
+                deadline = time.monotonic() + 0.15
+                while not try_reserve_write_lock(conn):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Stop poll cleanup still busy")
+                    time.sleep(min(0.01, remaining))
+            row = conn.execute(
+                select(runtime_records.c.payload_json).where(
+                    runtime_records.c.record_type == "active_poll",
+                    runtime_records.c.record_key == str(opencode_session_id),
+                )
+            ).first()
+            if row is None:
+                return True
+            try:
+                payload = json.loads(str(row[0] or "{}"))
+            except (TypeError, ValueError):
+                return False
+            if normalize_poll_owner(payload) != normalize_poll_owner(expected_owner):
+                return False
+            result = conn.execute(
+                runtime_records.delete()
+                .where(runtime_records.c.record_type == "active_poll")
+                .where(runtime_records.c.record_key == str(opencode_session_id))
+                .where(runtime_records.c.payload_json == row[0])
             )
             return bool(result.rowcount)
 

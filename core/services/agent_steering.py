@@ -26,6 +26,14 @@ class SteerOutcome(str, Enum):
     UNKNOWN = "unknown"
 
 
+class RestartOwnerRetireOutcome(str, Enum):
+    """Whether an exact backend owner stopped before core settles its Turn."""
+
+    RETIRED = "retired"
+    REFUSED = "refused"
+    UNKNOWN = "unknown"
+
+
 @dataclass(frozen=True)
 class SteerRequest:
     """One guarded insertion with original text and session-resolved attachments."""
@@ -59,6 +67,15 @@ class SteerResult:
 
 
 @dataclass(frozen=True)
+class RestartOwnerRetireResult:
+    """Typed retirement receipt for one exact restored native owner."""
+
+    outcome: RestartOwnerRetireOutcome
+    reason: str | None = None
+    details: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class ActiveSteerTarget:
     """Live AgentService gate state passed to a backend adapter."""
 
@@ -76,6 +93,19 @@ def result(
     **details: Any,
 ) -> SteerResult:
     return SteerResult(outcome=outcome, reason=reason, details=details)
+
+
+def retire_result(
+    outcome: RestartOwnerRetireOutcome,
+    *,
+    reason: str | None = None,
+    **details: Any,
+) -> RestartOwnerRetireResult:
+    return RestartOwnerRetireResult(
+        outcome=outcome,
+        reason=reason,
+        details=details,
+    )
 
 
 def _context_session_ids(context: Any) -> set[str]:

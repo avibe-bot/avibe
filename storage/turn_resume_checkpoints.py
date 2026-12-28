@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+from dataclasses import dataclass
 from typing import Any, Iterable
 
 from sqlalchemy import delete, select
@@ -22,6 +23,7 @@ from storage.models import runtime_records
 
 RECORD_TYPE = "turn_resume_checkpoint"
 VERSION = 1
+RETIREMENT_STATES = ("requested", "accepted", "proven")
 _COMMITTED_STATES = frozenset({"committed_success", "committed_error"})
 _EFFECT_STATES = frozenset({"started", *_COMMITTED_STATES})
 _SUMMARY_LIMIT = 256
@@ -36,6 +38,14 @@ _OBSOLETE_RESTART_KEYS = frozenset(
         "restart_response_seq",
     }
 )
+
+
+@dataclass(frozen=True)
+class CheckpointRead:
+    """Distinguish absent optional evidence from unreadable persisted evidence."""
+
+    status: str
+    checkpoint: dict[str, Any] | None = None
 
 
 def _bounded(value: Any) -> str | None:
@@ -133,6 +143,56 @@ def compact(checkpoint: dict[str, Any]) -> dict[str, Any]:
     for key in ("model_cursor", "progress_mark", "effects_digest"):
         if key in payload:
             payload[key] = _identity(payload.get(key))
+    for key in ("manual_reason",):
+        if key in payload:
+            payload[key] = _identity(payload.get(key))
+    if "manual_required" in payload:
+        payload["manual_required"] = bool(payload["manual_required"])
+    retirement = payload.get("retirement")
+    if isinstance(retirement, dict):
+        state = str(retirement.get("state") or "")
+        if state not in RETIREMENT_STATES:
+            payload.pop("retirement", None)
+        else:
+            normalized = dict(retirement)
+            normalized["state"] = state
+            normalized["manual_required"] = bool(
+                normalized.get("manual_required", False)
+            )
+            identity = normalized.get("identity")
+            if not isinstance(identity, dict):
+                payload.pop("retirement", None)
+            else:
+                from storage.sessions_service import normalize_poll_owner
+
+                normalized["identity"] = {
+                    str(key): (
+                        list(normalize_poll_owner(value))
+                        if key == "poll_owner" and isinstance(value, (list, tuple))
+                        else _identity(value)
+                    )
+                    for key, value in identity.items()
+                    if value is not None
+                }
+                attempt = normalized.get("attempt")
+                normalized["attempt"] = (
+                    {
+                        str(key): _identity(value)
+                        for key, value in attempt.items()
+                        if value is not None
+                    }
+                    if isinstance(attempt, dict)
+                    else {}
+                )
+                for key in (
+                    "owner_desktop_runtime_id",
+                    "force_stop_last_process",
+                    "last_observation",
+                    "proven_at",
+                ):
+                    if key in normalized:
+                        normalized[key] = _identity(normalized.get(key))
+                payload["retirement"] = normalized
     for key in (
         "observed_effect_count",
         "observed_started_effect_count",
@@ -146,26 +206,34 @@ def compact(checkpoint: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def _decode(payload_json: Any) -> dict[str, Any] | None:
+def _decode(payload_json: Any) -> CheckpointRead:
+    if payload_json is None:
+        return CheckpointRead("absent")
     try:
         payload = json.loads(str(payload_json or "{}"))
     except (TypeError, ValueError, RecursionError):
-        return None
+        return CheckpointRead("corrupt")
+    if not isinstance(payload, dict):
+        return CheckpointRead("corrupt")
+    if payload.get("version") != VERSION:
+        return CheckpointRead("unsupported")
     if (
-        not isinstance(payload, dict)
-        or payload.get("version") != VERSION
-        or not str(payload.get("turn_id") or "").strip()
+        not str(payload.get("turn_id") or "").strip()
         or not str(payload.get("session_id") or "").strip()
         or not str(payload.get("backend") or "").strip()
     ):
-        return None
+        return CheckpointRead("corrupt")
     effects = payload.get("effects")
     if not isinstance(effects, list):
-        return None
-    return compact(payload)
+        return CheckpointRead("corrupt")
+    payload = dict(payload)
+    payload["effects"] = _merge_effects([], effects)
+    for key in _OBSOLETE_RESTART_KEYS:
+        payload.pop(key, None)
+    return CheckpointRead("valid", compact(payload))
 
 
-def get_in_connection(conn: Connection, turn_id: str) -> dict[str, Any] | None:
+def read_in_connection(conn: Connection, turn_id: str) -> CheckpointRead:
     payload_json = conn.scalar(
         select(runtime_records.c.payload_json).where(
             runtime_records.c.record_type == RECORD_TYPE,
@@ -173,6 +241,59 @@ def get_in_connection(conn: Connection, turn_id: str) -> dict[str, Any] | None:
         )
     )
     return _decode(payload_json)
+
+
+def get_in_connection(conn: Connection, turn_id: str) -> dict[str, Any] | None:
+    read = read_in_connection(conn, turn_id)
+    return read.checkpoint if read.status == "valid" else None
+
+
+def _retirement_rank(state: Any) -> int:
+    try:
+        return RETIREMENT_STATES.index(str(state))
+    except ValueError:
+        return -1
+
+
+def _merge_retirement(
+    previous: dict[str, Any] | None,
+    current: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if not isinstance(previous, dict):
+        return dict(current) if isinstance(current, dict) else None
+    if not isinstance(current, dict):
+        return dict(previous)
+    previous_identity = previous.get("identity")
+    current_identity = current.get("identity")
+    if (
+        isinstance(previous_identity, dict)
+        and isinstance(current_identity, dict)
+        and previous_identity != current_identity
+    ):
+        raise ValueError("resume retirement identity is immutable")
+    previous_rank = _retirement_rank(previous.get("state"))
+    current_rank = _retirement_rank(current.get("state"))
+    state = (
+        current.get("state")
+        if current_rank >= previous_rank
+        else previous.get("state")
+    )
+    merged = {**previous, **current, "state": state}
+    merged["identity"] = previous_identity or current_identity
+    merged["manual_required"] = bool(
+        previous.get("manual_required") or current.get("manual_required")
+    )
+    for key in ("accepted_at", "proven_at"):
+        if previous.get(key):
+            merged[key] = previous[key]
+    previous_attempt = previous.get("attempt")
+    current_attempt = current.get("attempt")
+    if isinstance(previous_attempt, dict) or isinstance(current_attempt, dict):
+        merged["attempt"] = {
+            **(previous_attempt if isinstance(previous_attempt, dict) else {}),
+            **(current_attempt if isinstance(current_attempt, dict) else {}),
+        }
+    return merged
 
 
 def upsert_in_connection(
@@ -185,7 +306,8 @@ def upsert_in_connection(
     if not turn_id or not session_id or not backend:
         raise ValueError("resume checkpoint requires turn_id, session_id, and backend")
     checkpoint = compact(checkpoint)
-    previous = get_in_connection(conn, turn_id) or {}
+    read = read_in_connection(conn, turn_id)
+    previous = read.checkpoint or {}
     effects = checkpoint["effects"]
     payload = {
         **previous,
@@ -196,6 +318,12 @@ def upsert_in_connection(
         "backend": backend,
         "effects": _merge_effects(previous.get("effects", []), effects),
     }
+    retirement = _merge_retirement(
+        previous.get("retirement"),
+        checkpoint.get("retirement"),
+    )
+    if retirement is not None:
+        payload["retirement"] = retirement
     for key in _OBSOLETE_RESTART_KEYS:
         payload.pop(key, None)
     now = utc_now_iso()
@@ -223,6 +351,19 @@ def upsert_in_connection(
         )
     )
     return payload
+
+
+def replace_in_connection(
+    conn: Connection,
+    checkpoint: dict[str, Any],
+) -> dict[str, Any]:
+    """Replace corrupt optional evidence after an independent Turn fence proved retirement."""
+
+    turn_id = str(checkpoint.get("turn_id") or "").strip()
+    if not turn_id:
+        raise ValueError("resume checkpoint requires turn_id")
+    delete_in_connection(conn, turn_id)
+    return upsert_in_connection(conn, checkpoint)
 
 
 def delete_in_connection(conn: Connection, turn_id: str) -> bool:

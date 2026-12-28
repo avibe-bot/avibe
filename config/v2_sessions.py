@@ -821,6 +821,25 @@ class SessionsStore:
             removed = True
         return removed
 
+    def remove_active_poll_if_owner(
+        self,
+        opencode_session_id: str,
+        expected_owner: tuple[Any, ...],
+        *,
+        stopped: bool = False,
+    ) -> bool:
+        """Delegate the exact-owner CAS to the SQLite source of truth."""
+
+        self._ensure_service()
+        removed = self._service.delete_active_poll_if_owner(
+            opencode_session_id,
+            expected_owner,
+            stopped=stopped,
+        )
+        if removed:
+            self.state.active_polls.pop(opencode_session_id, None)
+        return removed
+
     def get_active_poll(self, opencode_session_id: str) -> Optional[ActivePollInfo]:
         """Get active poll info by session ID."""
         self._ensure_service()

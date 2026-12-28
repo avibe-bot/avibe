@@ -18,7 +18,8 @@ import secrets
 import time
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import Any, AsyncIterator, Dict, Optional
+from pathlib import Path
+from typing import Any, AsyncIterator, Dict, Mapping, Optional
 from weakref import WeakSet
 
 import aiohttp
@@ -64,10 +65,13 @@ from core.runtime_ownership import (
 )
 from core.services.agent_steering import (
     ActiveSteerTarget,
+    RestartOwnerRetireOutcome,
+    RestartOwnerRetireResult,
     SteerOutcome,
     SteerReconcileRequest,
     SteerRequest,
     SteerResult,
+    retire_result,
     result as steer_result,
 )
 from core.system_prompt_injection import (
@@ -76,6 +80,7 @@ from core.system_prompt_injection import (
     get_enabled_agents_for_prompt,
     topics_have_names,
 )
+from storage.sessions_service import normalize_poll_owner
 from modules.agents.base import AgentRequest, BaseAgent, message_with_files
 from modules.agents.runtime_generations import RuntimeBinding, RuntimeUnitStopping
 from modules.agents.model_hub import (
@@ -95,6 +100,7 @@ from vibe.i18n import t as i18n_t
 
 from .caller_context import (
     bind_session as bind_caller_context_session,
+    binding_is_exclusive,
     refresh_session as refresh_caller_context_session,
     unbind_session as unbind_caller_context_session,
 )
@@ -162,6 +168,7 @@ _ASYNC_PROMPT_RESULT_CONFIRMATION_TIMEOUT_SECONDS = 5.0
 # same-turn steer.
 _STEER_POST_WRITE_STATUS_SETTLE_SECONDS = 0.1
 _RESTORED_IM_REGISTRATION_RETRY_DELAY_SECONDS = 0.25
+_RESTART_OWNER_ABORT_TIMEOUT_SECONDS = 5.0
 _RESTORED_IM_PLATFORMS = {"slack", "discord", "telegram", "lark", "wechat"}
 _CALLER_CONTEXT_BINDING_REFRESH_SECONDS = 60 * 60
 _CALLER_CONTEXT_BINDING_RETRY_SECONDS = 1.0
@@ -2605,6 +2612,355 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             return None
         return state.native_turn_id
 
+    @staticmethod
+    def _persisted_restart_identity(
+        checkpoint: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        retirement = checkpoint.get("retirement")
+        retirement = retirement if isinstance(retirement, dict) else {}
+        identity = retirement.get("identity")
+        return dict(identity) if isinstance(identity, dict) else {}
+
+    async def retire_persisted_restart_owner(
+        self,
+        checkpoint: Mapping[str, Any],
+        *,
+        allow_force_stop: bool = False,
+        before_abort: Any = None,
+    ) -> RestartOwnerRetireResult:
+        """Send the single active abort after core durably fenced this owner."""
+
+        del allow_force_stop
+        identity = self._persisted_restart_identity(checkpoint)
+        native_session_id = str(identity.get("native_session_id") or "")
+        generation_id = str(identity.get("generation_id") or "")
+        expected_owner = tuple(identity.get("poll_owner") or ())
+        if not native_session_id or not generation_id or not expected_owner:
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="retirement_identity_incomplete",
+                abort_invoked=False,
+            )
+        try:
+            foreign_records = await asyncio.to_thread(other_runtimes_live_records)
+        except Exception as exc:
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="foreign_runtime_evidence_unreadable",
+                error_type=type(exc).__name__,
+                abort_invoked=False,
+            )
+        if any(
+            str(record.get("generation_id") or "") == generation_id
+            for record in foreign_records
+        ):
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="foreign_desktop_runtime_owns_generation",
+                abort_invoked=False,
+            )
+        try:
+            poll_info = await asyncio.to_thread(
+                self.sessions.get_active_poll,
+                native_session_id,
+            )
+        except Exception as exc:
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="active_poll_unreadable",
+                error_type=type(exc).__name__,
+                abort_invoked=False,
+            )
+        if poll_info is None or normalize_poll_owner(
+            self._poll_owner(poll_info)
+        ) != normalize_poll_owner(expected_owner):
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="active_poll_owner_changed",
+                abort_invoked=False,
+            )
+        try:
+            await self._ensure_adopted()
+            server = self._runtime.generation(generation_id)
+        except Exception as exc:
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="runtime_generation_unreadable",
+                error_type=type(exc).__name__,
+                abort_invoked=False,
+            )
+        if server is None:
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="original_generation_lost_before_abort",
+                abort_invoked=False,
+            )
+        if not callable(before_abort):
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="abort_invocation_claim_missing",
+                abort_invoked=False,
+            )
+        try:
+            claimed = await before_abort()
+        except Exception as exc:
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="abort_invocation_claim_failed",
+                error_type=type(exc).__name__,
+                abort_invoked=False,
+            )
+        if not claimed:
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="abort_invocation_not_claimed",
+                abort_invoked=False,
+            )
+        try:
+            async with asyncio.timeout(_RESTART_OWNER_ABORT_TIMEOUT_SECONDS):
+                accepted = await server.abort_session(
+                    native_session_id,
+                    poll_info.working_path,
+                )
+        except TimeoutError:
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="native_interrupt_timed_out",
+                abort_invoked=True,
+            )
+        except Exception as exc:
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="native_interrupt_failed",
+                error_type=type(exc).__name__,
+                abort_invoked=True,
+            )
+        if not accepted:
+            return retire_result(
+                RestartOwnerRetireOutcome.REFUSED,
+                reason="native_interrupt_refused",
+                abort_invoked=True,
+            )
+        return retire_result(
+            RestartOwnerRetireOutcome.UNKNOWN,
+            reason="native_interrupt_accepted_cleanup_pending",
+            abort_accepted=True,
+            abort_invoked=True,
+        )
+
+    async def confirm_persisted_restart_owner(
+        self,
+        checkpoint: Mapping[str, Any],
+        *,
+        allow_force_stop: bool = False,
+    ) -> RestartOwnerRetireResult:
+        """Read only until the exact task, generation and durable poll are gone."""
+
+        identity = self._persisted_restart_identity(checkpoint)
+        logical_turn_id = str(identity.get("logical_turn_id") or "")
+        native_turn_id = str(identity.get("native_turn_id") or "")
+        native_session_id = str(identity.get("native_session_id") or "")
+        generation_id = str(identity.get("generation_id") or "")
+        base_session_id = str(identity.get("base_session_id") or "")
+        working_path = str(identity.get("working_path") or "")
+        expected_owner = tuple(identity.get("poll_owner") or ())
+        if not logical_turn_id or not native_session_id or not expected_owner:
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="retirement_identity_incomplete",
+            )
+        if not generation_id:
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="generation_owner_unproven",
+            )
+        try:
+            foreign_records = await asyncio.to_thread(other_runtimes_live_records)
+        except Exception as exc:
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="foreign_runtime_evidence_unreadable",
+                error_type=type(exc).__name__,
+            )
+        if any(
+            str(record.get("generation_id") or "") == generation_id
+            for record in foreign_records
+        ):
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="foreign_desktop_runtime_owns_generation",
+            )
+        task = self._active_requests.get(base_session_id)
+        state = self._steering_states.get(base_session_id)
+        if (
+            task is not None
+            and not task.done()
+            and state is not None
+            and state.task is task
+            and state.logical_turn_id == logical_turn_id
+            and state.native_turn_id == native_turn_id
+        ):
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="restored_owner_cleanup_pending",
+            )
+        try:
+            poll_info = await asyncio.to_thread(
+                self.sessions.get_active_poll,
+                native_session_id,
+            )
+        except Exception as exc:
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="active_poll_unreadable",
+                error_type=type(exc).__name__,
+            )
+        if poll_info is not None and normalize_poll_owner(
+            self._poll_owner(poll_info)
+        ) != normalize_poll_owner(expected_owner):
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="active_poll_owner_changed",
+            )
+        if poll_info is not None:
+            try:
+                if _poll_runs_in(
+                    poll_info,
+                    foreign_records,
+                ):
+                    return retire_result(
+                        RestartOwnerRetireOutcome.UNKNOWN,
+                        reason="foreign_desktop_runtime_owns_poll",
+                    )
+            except Exception as exc:
+                return retire_result(
+                    RestartOwnerRetireOutcome.UNKNOWN,
+                    reason="foreign_runtime_evidence_unreadable",
+                    error_type=type(exc).__name__,
+                )
+        try:
+            await self._ensure_adopted()
+            retirement_generation = getattr(
+                self._runtime,
+                "retirement_generation",
+                None,
+            )
+            if not callable(retirement_generation):
+                return retire_result(
+                    RestartOwnerRetireOutcome.UNKNOWN,
+                    reason="generation_owner_unproven",
+                )
+            generation_state, server = retirement_generation(generation_id)
+        except Exception as exc:
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="runtime_generation_unreadable",
+                error_type=type(exc).__name__,
+            )
+        if generation_state == "stopping":
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="generation_stop_in_progress",
+            )
+        if server is None and generation_state != "gone":
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="generation_owner_unproven",
+            )
+        if server is None:
+            if poll_info is not None:
+                removed = await asyncio.to_thread(
+                    self.sessions.remove_active_poll_if_owner,
+                    native_session_id,
+                    expected_owner,
+                )
+                if not removed:
+                    return retire_result(
+                        RestartOwnerRetireOutcome.UNKNOWN,
+                        reason="dead_generation_poll_owner_changed",
+                    )
+            return retire_result(
+                RestartOwnerRetireOutcome.RETIRED,
+                reason="original_generation_confirmed_gone",
+            )
+        try:
+            native_status = await server.get_session_status(
+                native_session_id,
+                poll_info.working_path if poll_info is not None else working_path,
+            )
+        except Exception as exc:
+            return retire_result(
+                RestartOwnerRetireOutcome.UNKNOWN,
+                reason="native_status_unreadable",
+                error_type=type(exc).__name__,
+            )
+        if (
+            native_status is not None
+            and native_status.get("type") in {"busy", "retry"}
+        ):
+            if not allow_force_stop:
+                return retire_result(
+                    RestartOwnerRetireOutcome.UNKNOWN,
+                    reason="native_owner_still_active",
+                )
+            caller_context_path = _caller_context_path_for_server(server)
+            if caller_context_path is None:
+                return retire_result(
+                    RestartOwnerRetireOutcome.UNKNOWN,
+                    reason="caller_context_unverifiable",
+                )
+            exclusive_binding = await asyncio.to_thread(
+                binding_is_exclusive,
+                Path(caller_context_path),
+                native_session_id,
+                generation_id,
+            )
+            if not exclusive_binding:
+                return retire_result(
+                    RestartOwnerRetireOutcome.UNKNOWN,
+                    reason="caller_context_not_exclusive",
+                )
+            stopped = await self._runtime.force_stop_exclusive(
+                generation_id,
+                native_session_id,
+            )
+            if not stopped:
+                return retire_result(
+                    RestartOwnerRetireOutcome.UNKNOWN,
+                    reason="generation_not_exclusive_or_stop_failed",
+                    force_stop_attempted=True,
+                )
+            server = None
+        if server is not None:
+            try:
+                await server.mark_run_inactive(native_session_id)
+            except Exception as exc:
+                return retire_result(
+                    RestartOwnerRetireOutcome.UNKNOWN,
+                    reason="run_marker_cleanup_failed",
+                    error_type=type(exc).__name__,
+                )
+        if poll_info is not None:
+            removed = await asyncio.to_thread(
+                self.sessions.remove_active_poll_if_owner,
+                native_session_id,
+                expected_owner,
+            )
+            if not removed:
+                return retire_result(
+                    RestartOwnerRetireOutcome.UNKNOWN,
+                    reason="active_poll_owner_changed",
+                )
+        return retire_result(
+            RestartOwnerRetireOutcome.RETIRED,
+            reason=(
+                "exclusive_generation_force_stopped"
+                if server is None
+                else "native_owner_and_poll_confirmed_retired"
+            ),
+            force_stop_attempted=server is None,
+        )
+
     async def steer_active_turn(
         self,
         request: SteerRequest,
@@ -3313,6 +3669,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 str(processing_snapshot.get(_PROTOCOL_SNAPSHOT_KEY) or "").strip()
                 or PROTOCOL_V1
             )
+            generation_id = str(_poll_generation_id(poll_info) or "")
             binding: RuntimeBinding | None = None
             server: OpenCodeGeneration | None = None
             try:
@@ -3384,6 +3741,45 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         continue
 
                 if not can_reattach or server_protocol != poll_protocol:
+                    restore_gate = getattr(
+                        turns,
+                        "gate_opencode_restart_poll",
+                        None,
+                    )
+                    if logical_turn_id and callable(restore_gate):
+                        try:
+                            may_restore = await restore_gate(
+                                {
+                                    "logical_turn_id": logical_turn_id,
+                                    "native_session_id": (
+                                        poll_info.opencode_session_id
+                                    ),
+                                    "generation_id": generation_id,
+                                    "native_turn_id": (
+                                        f"opencode:{poll_info.opencode_session_id}:{generation_id}"
+                                        if generation_id
+                                        else ""
+                                    ),
+                                    "base_session_id": poll_info.base_session_id,
+                                    "working_path": poll_info.working_path,
+                                    "poll_owner": self._poll_owner(poll_info),
+                                    "start_attempt_id": start_attempt_id,
+                                    "completed_exact_attempt": False,
+                                }
+                            )
+                        except Exception:
+                            logger.warning(
+                                "Deferring OpenCode poll %s after its restart gate failed",
+                                session_id,
+                                exc_info=True,
+                            )
+                            await self._release_binding(binding)
+                            self._polls_awaiting_restore.add(session_id)
+                            continue
+                        if not may_restore:
+                            await self._release_binding(binding)
+                            self._polls_awaiting_restore.add(session_id)
+                            continue
                     reason = (
                         "cross_version_restart"
                         if server_protocol != poll_protocol
@@ -3427,7 +3823,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     verification_unknown = True
 
                 found = _attempt_messages(messages, baseline_message_ids)
-                start_attempt_found = start_attempt_id in found
+                start_attempt_in_messages = start_attempt_id in found
+                start_attempt_found = start_attempt_in_messages
                 if start_attempt_id and not start_attempt_found and not verification_unknown:
                     find_pending = getattr(server, "find_pending_attempt", None)
                     if callable(find_pending):
@@ -3511,6 +3908,42 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     or has_post_assistant_user
                     or start_attempt_found
                 )
+                restore_gate = getattr(turns, "gate_opencode_restart_poll", None)
+                if logical_turn_id and callable(restore_gate):
+                    try:
+                        may_restore = await restore_gate(
+                            {
+                                "logical_turn_id": logical_turn_id,
+                                "native_session_id": poll_info.opencode_session_id,
+                                "generation_id": generation_id,
+                                "native_turn_id": (
+                                    f"opencode:{poll_info.opencode_session_id}:{generation_id}"
+                                    if generation_id
+                                    else ""
+                                ),
+                                "base_session_id": poll_info.base_session_id,
+                                "working_path": poll_info.working_path,
+                                "poll_owner": self._poll_owner(poll_info),
+                                "start_attempt_id": start_attempt_id,
+                                "completed_exact_attempt": bool(
+                                    start_attempt_in_messages
+                                    and last_completed_is_terminal
+                                ),
+                            }
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Deferring OpenCode poll %s after its restart gate failed",
+                            session_id,
+                            exc_info=True,
+                        )
+                        await self._release_binding(binding)
+                        self._polls_awaiting_restore.add(session_id)
+                        continue
+                    if not may_restore:
+                        await self._release_binding(binding)
+                        self._polls_awaiting_restore.add(session_id)
+                        continue
                 if not session_still_active:
                     await self._retire_live_missing_start_poll(
                         poll_info,
@@ -4009,15 +4442,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     restoration_ready.set_result(False)
 
     @staticmethod
-    def _poll_owner(poll_info: Any) -> tuple:
-        snapshot = poll_info.processing_indicator
-        snapshot = snapshot if isinstance(snapshot, dict) else {}
-        steering = snapshot.get(_STEERING_SNAPSHOT_KEY)
-        steering = steering if isinstance(steering, dict) else {}
-        return (
-            poll_info.base_session_id, poll_info.started_at, _poll_generation_id(poll_info),
-            snapshot.get("delivery_start_attempt_id"), steering.get("logical_turn_id"),
-        )
+    def _poll_owner(poll_info: Any) -> tuple[str, str, str, str, str]:
+        return normalize_poll_owner(poll_info)
 
     async def _remove_settled_poll(self, poll_info: Any, *, retry: bool = False, stopped: bool = False) -> None:
         """Retry only the delete after settlement and binding release, under admission."""
@@ -4034,7 +4460,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 self._pending_poll_deletes.pop(sid, None)
                 if current is None:
                     return
-                if self._poll_owner(current) != self._poll_owner(poll_info):
+                if normalize_poll_owner(current) != normalize_poll_owner(poll_info):
                     self._polls_awaiting_restore.add(sid)
                     return
             if stopped:
@@ -4043,7 +4469,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             await self._remove_active_poll_off_loop(sid)
         except Exception:
             logger.exception("Deferring settled OpenCode poll deletion for %s", sid)
-            self._pending_poll_deletes[sid] = self._poll_owner(poll_info)
+            self._pending_poll_deletes[sid] = normalize_poll_owner(poll_info)
             self._polls_awaiting_restore.add(sid)
 
     async def _remove_active_poll_off_loop(self, session_id: str) -> None:

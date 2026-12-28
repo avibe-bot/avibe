@@ -1081,6 +1081,28 @@ def _record_proves_process(info: Mapping[str, Any], *, require_port: bool = True
     return has_port and _pid_listens_on(pid, port)
 
 
+def recorded_generation_process_state(generation_id: str) -> str:
+    """Return the durable process proof for one exact generation record."""
+
+    path = generation_records_dir() / f"{generation_id}.json"
+    if not path.exists():
+        return "absent"
+    info = _read_json_object(path)
+    if info is None:
+        return "unknown"
+    if str(info.get("generation_id") or "") != generation_id:
+        return "unknown"
+    pid = _record_pid(info)
+    if pid is None:
+        return "unknown"
+    alive = _ProcessIdentity.from_record(info, pid).names_live_process()
+    if alive is True:
+        return "live"
+    if alive is False:
+        return "gone"
+    return "unknown"
+
+
 def _string_tuple(value: object) -> tuple[str, ...]:
     if not isinstance(value, list):
         return ()

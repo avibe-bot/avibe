@@ -535,16 +535,6 @@ def test_restore_gate_database_busy_defers_one_poll_and_continues_the_pass(
             RuntimeError("database is locked"),
         )
         gate = AsyncMock(side_effect=[busy, False])
-        turns = SimpleNamespace(
-            read_turn_status_async=AsyncMock(return_value=None),
-            gate_opencode_restart_poll=gate,
-            schedule_native_start=lambda *args, **kwargs: None,
-            turn_inbox_attempt_ids_async=AsyncMock(return_value=set()),
-            restore_running=lambda _session_id: None,
-            fail_restored_backend_turn=lambda *args, **kwargs: True,
-            fail_restored_backend_turn_async=AsyncMock(return_value=True),
-            reconcile_start_attempt_not_written=AsyncMock(return_value=True),
-        )
         h = _build_restore_harness(
             {
                 first.opencode_session_id: first,
@@ -553,13 +543,16 @@ def test_restore_gate_database_busy_defers_one_poll_and_continues_the_pass(
             server,
             monkeypatch,
         )
-        h.agent.controller.session_turns = turns
+        h.agent.controller.session_turns.gate_opencode_restart_poll = gate
 
         assert await h.agent.restore_active_polls() == 0
 
         assert gate.await_count == 2
         assert "oc-busy" in h.agent._polls_awaiting_restore
         assert h.sessions.get_active_poll("oc-next") is second
+        assert h.fail_turn_calls == []
+        assert h.not_written_calls == []
+        assert h.restore_running_calls == []
 
     asyncio.run(_run())
 
@@ -794,6 +787,7 @@ def test_passive_confirmation_cleans_only_the_exact_persisted_poll_owner(
     [
         pytest.param("poll", id="poll-record"),
         pytest.param("generation", id="generation-record"),
+        pytest.param("generation-api", id="generation-proof-api"),
         pytest.param("status", id="native-status"),
     ],
 )
@@ -831,6 +825,8 @@ def test_passive_confirmation_treats_unreadable_owner_evidence_as_unknown(
             h.runtime.retirement_generation = lambda _generation_id: (
                 _ for _ in ()
             ).throw(RuntimeError("generation read failed"))
+        elif read_failure == "generation-api":
+            del h.runtime.retirement_generation
         else:
             server.get_session_status = AsyncMock(
                 side_effect=RuntimeError("status read failed")
@@ -840,6 +836,42 @@ def test_passive_confirmation_treats_unreadable_owner_evidence_as_unknown(
 
         assert getattr(receipt.outcome, "value", receipt.outcome) == "unknown"
         assert h.removed == []
+        assert h.marked_inactive == []
+
+    asyncio.run(_run())
+
+
+def test_passive_confirmation_requires_a_durable_generation_identity(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """MESSAGE-DELIVERY-354: legacy polls cannot prove their process is gone."""
+
+    async def _run() -> None:
+        poll = _make_poll(generation_id=None)
+        server = _FakeV1Server(
+            "generation-current",
+            [],
+            {"type": "idle"},
+        )
+        h = _build_restore_harness(
+            {poll.opencode_session_id: poll},
+            server,
+            monkeypatch,
+        )
+        monkeypatch.setattr(agent_mod, "other_runtimes_live_records", lambda: [])
+        checkpoint = _retirement_identity(
+            poll,
+            h.agent,
+            roundtrip_path=tmp_path / "generation-missing.sqlite",
+        )
+
+        receipt = await h.agent.confirm_persisted_restart_owner(checkpoint)
+
+        assert getattr(receipt.outcome, "value", receipt.outcome) == "unknown"
+        assert receipt.reason == "generation_owner_unproven"
+        assert h.sessions.get_active_poll(poll.opencode_session_id) is poll
+        assert h.owner_cas_calls == []
         assert h.marked_inactive == []
 
     asyncio.run(_run())

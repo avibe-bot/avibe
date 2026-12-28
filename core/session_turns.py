@@ -66,6 +66,8 @@ from core.services.dispatch import SOURCE_HUMAN, SOURCE_SCHEDULED, dispatch_turn
 from core.send_address import old_send_fact
 from core.session_handoff import BACKEND_HANDOFF_TURN_KEY
 from core.services.agent_steering import (
+    RestartOwnerRetireOutcome,
+    RestartOwnerRetireResult,
     SteerOutcome,
     SteerReconcileRequest,
     SteerRequest,
@@ -998,6 +1000,8 @@ class SessionTurnManager:
     # period.
     RESTART_RECOVERY_RETRY_DELAYS: tuple[float, ...] = (5.0, 30.0, 120.0)
     RESTART_RECOVERY_RETRY_PERIOD: float = 600.0
+    RESTART_OWNER_PASSIVE_DELAYS: tuple[float, ...] = (0.25, 0.5, 1.0, 2.0, 5.0)
+    RESTART_OWNER_MANUAL_AFTER_SECONDS: float = 120.0
     #: The start of a Turn is written again so long after a busy database refused it. Each attempt has waited for itself before.
     #: Nobody waits for these pauses (``_PendingNativeStart.awaited``).
     NATIVE_START_RECORD_RETRY_DELAYS: tuple[float, ...] = (0.5, 2.0, 5.0)
@@ -1077,6 +1081,9 @@ class SessionTurnManager:
         self._restart_recovery_retries: dict[str, asyncio.Task[None]] = {}
         self._restart_recovery_wakes: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
         self._restart_resume_policy: Any = None
+        self._restart_retirement_tasks: dict[str, asyncio.Task[None]] = {}
+        self._restart_retirement_abort_pending: set[str] = set()
+        self._restart_retirement_now: Callable[[], float] = time.time
         # The live turn sink per TURN SINK KEY. Each is
         # ``{on_chunk, done_event, turn_token}`` — the turn's stream callback +
         # completion event + correlation token. Every dispatched turn registers one,
@@ -1107,6 +1114,7 @@ class SessionTurnManager:
         from storage.turn_resume_checkpoints import (
             compact,
             delete_in_connection,
+            read_in_connection,
             upsert_in_connection,
         )
 
@@ -1126,6 +1134,14 @@ class SessionTurnManager:
             attempt_id = str(checkpoint.get("start_attempt_id") or "")
             if attempt_id and attempt_id != str(turn.get("start_attempt_id") or ""):
                 raise ValueError("resume checkpoint names a stale start attempt")
+            read = read_in_connection(conn, turn_id)
+            if (
+                read.status in {"corrupt", "unsupported"}
+                and self._restart_retirement_fenced(turn)
+            ):
+                raise ValueError(
+                    "fenced retirement checkpoint cannot be replaced by progress"
+                )
             return upsert_in_connection(conn, checkpoint)
 
     async def record_turn_resume_checkpoint(
@@ -7067,10 +7083,19 @@ class SessionTurnManager:
                 if exact_owner
                 else None
             )
-            if identity == (
-                logical_turn_id,
-                str((durable_turn or {}).get("native_turn_id") or "").strip(),
-            ):
+            expected_native_turn_id = str(
+                (durable_turn or {}).get("native_turn_id") or ""
+            ).strip()
+            exact_live_owner = bool(
+                identity
+                and identity[0] == logical_turn_id
+                and (
+                    identity[1] == expected_native_turn_id
+                    or str((durable_turn or {}).get("backend") or "")
+                    == "opencode"
+                )
+            )
+            if exact_live_owner:
                 try:
                     stop_context = self._delivery_context(session_id)
                 except Exception:
@@ -7212,6 +7237,10 @@ class SessionTurnManager:
             if reason == "interrupt_failed" and durable_turn["backend"] == "claude" and durable_turn["state"] != "terminal":
                 self._unknown_interrupts.add(logical_turn_id)
             definitive = self._definitive_interrupt_failure(logical_turn_id, reason, stop_error)
+            if self._restart_retirement_fenced(durable_turn):
+                # Stop, replace and reset record intent, but an adapter's
+                # ``not_active`` cannot prove the fenced native owner ended.
+                definitive = False
             terminal_proven = definitive and reason == "not_active"
             fallback_state: str | None = None
             successor_delivery_id = str(
@@ -13443,6 +13472,878 @@ class SessionTurnManager:
             projected is not None and projected.logical_turn_id == turn_id and not projected.task.done()
         )
 
+    @staticmethod
+    def _restart_retirement_fenced(turn: Mapping[str, Any] | None) -> bool:
+        return bool(
+            turn
+            and delivery_store._start_receipt(dict(turn)).get(
+                "retirement_fenced_at"
+            )
+        )
+
+    @staticmethod
+    def _restart_retirement_runtime_id() -> str:
+        from core.restart_resume import PROCESS_TOKEN
+        from vibe.desktop_runtime import desktop_caller_provenance
+
+        runtime_ids = sorted(desktop_caller_provenance())
+        return runtime_ids[0] if len(runtime_ids) == 1 else f"process:{PROCESS_TOKEN}"
+
+    @staticmethod
+    def _restart_retirement_foreign_records() -> list[dict[str, Any]]:
+        from modules.agents.opencode.server import other_runtimes_live_records
+
+        return list(other_runtimes_live_records())
+
+    def _observe_restart_retirement(
+        self,
+        conn: Connection,
+        turn: dict[str, Any],
+        checkpoint: dict[str, Any] | None,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Count this Runtime once and decide whether a refused abort may retry."""
+
+        from core.restart_resume import PROCESS_TOKEN, RESTART_RESUME_LIMIT, restart_streak
+        from storage.turn_resume_checkpoints import upsert_in_connection
+
+        receipt = delivery_store._start_receipt(turn)
+        if receipt.get("restart_process") == PROCESS_TOKEN:
+            return checkpoint, False
+        streak, response_seq = restart_streak(conn, turn)
+        receipt.update(
+            {
+                "restart_streak": streak,
+                "restart_response_seq": response_seq,
+                "restart_process": PROCESS_TOKEN,
+            }
+        )
+        retirement = (
+            dict(checkpoint.get("retirement") or {})
+            if isinstance(checkpoint, dict)
+            else {}
+        )
+        attempt = (
+            dict(retirement.get("attempt") or {})
+            if isinstance(retirement.get("attempt"), dict)
+            else {}
+        )
+        may_abort = (
+            str(attempt.get("disposition") or "") in {"pending", "refused"}
+            and streak < RESTART_RESUME_LIMIT
+        )
+        if may_abort:
+            attempt.update(
+                {
+                    "last_process": PROCESS_TOKEN,
+                    "disposition": "pending",
+                    "requested_at": receipt.get("retirement_fenced_at"),
+                }
+            )
+            retirement["attempt"] = attempt
+        manual_required = bool(
+            retirement.get("manual_required")
+            or streak >= RESTART_RESUME_LIMIT
+        )
+        retirement["manual_required"] = manual_required
+        receipt["retirement_manual_required"] = manual_required
+        saved = delivery_store.cas_turn(
+            conn,
+            str(turn["id"]),
+            expected_version=int(turn["version"]),
+            expected_states=delivery_store.TURN_OWNER_STATES,
+            values={"start_receipt_json": json.dumps(receipt, sort_keys=True)},
+        )
+        if saved is None:
+            return None, False
+        if checkpoint is not None:
+            checkpoint = upsert_in_connection(
+                conn,
+                {**checkpoint, "retirement": retirement},
+            )
+        return checkpoint, may_abort
+
+    def _gate_opencode_restart_poll(
+        self,
+        poll: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Fence a refused OpenCode poll before any restored writer is created."""
+
+        from core.restart_resume import PROCESS_TOKEN, RESTART_RESUME_LIMIT, restart_streak
+        from storage.turn_resume_checkpoints import (
+            read_in_connection,
+            upsert_in_connection,
+        )
+
+        turn_id = str(poll.get("logical_turn_id") or "")
+        if not turn_id:
+            return {"action": "restore"}
+        with self._sqlite_engine().begin() as conn:
+            reserve_write_lock(conn)
+            turn = delivery_store.get_turn(conn, turn_id)
+            if (
+                turn is None
+                or turn["state"] not in delivery_store.TURN_OWNER_STATES
+                or str(turn.get("backend") or "") != "opencode"
+            ):
+                return {"action": "restore"}
+            read = read_in_connection(conn, turn_id)
+            checkpoint = read.checkpoint if read.status == "valid" else None
+            retirement = (
+                checkpoint.get("retirement")
+                if isinstance(checkpoint, dict)
+                and isinstance(checkpoint.get("retirement"), dict)
+                else None
+            )
+            receipt = delivery_store._start_receipt(turn)
+            if retirement is not None or receipt.get("retirement_fenced_at"):
+                owner_runtime_id = str(
+                    (retirement or {}).get("owner_desktop_runtime_id")
+                    or receipt.get("retirement_owner_runtime_id")
+                    or ""
+                )
+                current_runtime_id = self._restart_retirement_runtime_id()
+                if owner_runtime_id and owner_runtime_id != current_runtime_id:
+                    foreign_records = self._restart_retirement_foreign_records()
+                    if any(
+                        str(record.get("desktop_runtime_id") or "")
+                        == owner_runtime_id
+                        for record in foreign_records
+                    ):
+                        return {
+                            "action": "foreign",
+                            "turn_id": turn_id,
+                            "abort": False,
+                        }
+                observed, abort = self._observe_restart_retirement(
+                    conn,
+                    turn,
+                    checkpoint,
+                )
+                return {
+                    "action": "fenced",
+                    "turn_id": turn_id,
+                    "abort": abort,
+                    "checkpoint_status": read.status,
+                    "checkpoint": observed,
+                }
+            if read.status in {"corrupt", "unsupported"}:
+                return {"action": "restore"}
+            expected_session = str((checkpoint or {}).get("native_session_id") or "")
+            expected_native = str((checkpoint or {}).get("native_turn_id") or "")
+            observed_session = str(poll.get("native_session_id") or "")
+            observed_native = str(poll.get("native_turn_id") or "")
+            mismatch = bool(
+                checkpoint
+                and (
+                    (expected_session and expected_session != observed_session)
+                    or (expected_native and expected_native != observed_native)
+                )
+            )
+            if not mismatch:
+                return {"action": "restore"}
+            exact_completed_attempt = bool(
+                poll.get("completed_exact_attempt")
+                and str(poll.get("start_attempt_id") or "")
+                and str(poll.get("start_attempt_id") or "")
+                == str(turn.get("start_attempt_id") or "")
+            )
+            if exact_completed_attempt:
+                return {"action": "restore"}
+
+            fenced_at = _utc_now_iso()
+            streak, response_seq = restart_streak(conn, turn)
+            owner_runtime_id = self._restart_retirement_runtime_id()
+            identity = {
+                "backend": "opencode",
+                "logical_turn_id": turn_id,
+                "native_turn_id": observed_native,
+                "native_session_id": observed_session,
+                "generation_id": str(poll.get("generation_id") or ""),
+                "poll_owner": list(poll.get("poll_owner") or ()),
+                "base_session_id": str(poll.get("base_session_id") or ""),
+                "working_path": str(poll.get("working_path") or ""),
+            }
+            manual_required = streak >= RESTART_RESUME_LIMIT
+            retirement = {
+                "state": "requested",
+                "identity": identity,
+                "attempt": {
+                    "last_process": PROCESS_TOKEN,
+                    "disposition": "pending",
+                    "requested_at": fenced_at,
+                },
+                "manual_required": manual_required,
+                "owner_desktop_runtime_id": owner_runtime_id,
+                "last_observation": "identity_refused",
+            }
+            receipt.update(
+                {
+                    "restart_streak": streak,
+                    "restart_response_seq": response_seq,
+                    "restart_process": PROCESS_TOKEN,
+                    "retirement_fenced_at": fenced_at,
+                    "retirement_owner_runtime_id": owner_runtime_id,
+                    "retirement_identity": identity,
+                    "retirement_manual_required": manual_required,
+                }
+            )
+            saved = delivery_store.cas_turn(
+                conn,
+                turn_id,
+                expected_version=int(turn["version"]),
+                expected_states=delivery_store.TURN_OWNER_STATES,
+                values={"start_receipt_json": json.dumps(receipt, sort_keys=True)},
+            )
+            if saved is None:
+                return {"action": "defer"}
+            checkpoint = upsert_in_connection(
+                conn,
+                {
+                    **(checkpoint or {}),
+                    "turn_id": turn_id,
+                    "session_id": str(turn["session_id"]),
+                    "backend": "opencode",
+                    "resume_kind": "attach_existing_poll",
+                    "native_session_id": observed_session,
+                    "native_turn_id": observed_native,
+                    "effects": (checkpoint or {}).get("effects", []),
+                    "retirement": retirement,
+                },
+            )
+            return {
+                "action": "fenced",
+                "turn_id": turn_id,
+                "abort": streak < RESTART_RESUME_LIMIT,
+            }
+
+    def _claim_restart_abort_invocation(
+        self,
+        turn_id: str,
+        expected_identity: Mapping[str, Any],
+    ) -> bool:
+        """Commit the one native-abort claim immediately before the adapter call."""
+
+        from core.restart_resume import PROCESS_TOKEN
+        from storage.turn_resume_checkpoints import (
+            read_in_connection,
+            upsert_in_connection,
+        )
+
+        with self._sqlite_engine().begin() as conn:
+            reserve_write_lock(conn)
+            turn = delivery_store.get_turn(conn, turn_id)
+            if (
+                turn is None
+                or turn["state"] not in delivery_store.TURN_OWNER_STATES
+            ):
+                return False
+            read = read_in_connection(conn, turn_id)
+            checkpoint = read.checkpoint if read.status == "valid" else None
+            if checkpoint is None:
+                return False
+            retirement = checkpoint.get("retirement")
+            if not isinstance(retirement, dict):
+                return False
+            identity = retirement.get("identity")
+            if not isinstance(identity, dict) or identity != dict(expected_identity):
+                return False
+            attempt = retirement.get("attempt")
+            if not isinstance(attempt, dict):
+                return False
+            if (
+                str(attempt.get("last_process") or "") != PROCESS_TOKEN
+                or str(attempt.get("disposition") or "")
+                not in {"pending", "refused"}
+            ):
+                return False
+            updated = {
+                **retirement,
+                "attempt": {
+                    **attempt,
+                    "disposition": "unknown",
+                    "invoked_at": _utc_now_iso(),
+                },
+            }
+            upsert_in_connection(
+                conn,
+                {**checkpoint, "retirement": updated},
+            )
+            return True
+
+    def _claim_restart_retirement_force_stop(self, turn_id: str) -> bool:
+        """Claim this Runtime's one strict force-stop attempt for a Stop intent."""
+
+        from core.restart_resume import PROCESS_TOKEN
+        from storage.turn_resume_checkpoints import (
+            read_in_connection,
+            upsert_in_connection,
+        )
+
+        with self._sqlite_engine().begin() as conn:
+            reserve_write_lock(conn)
+            turn = delivery_store.get_turn(conn, turn_id)
+            if (
+                turn is None
+                or turn["state"] not in delivery_store.TURN_OWNER_STATES
+                or delivery_store.pending_control_for_turn(conn, turn_id) is None
+            ):
+                return False
+            read = read_in_connection(conn, turn_id)
+            checkpoint = read.checkpoint if read.status == "valid" else None
+            if checkpoint is None:
+                return False
+            retirement = checkpoint.get("retirement")
+            if not isinstance(retirement, dict):
+                return False
+            if (
+                str(retirement.get("force_stop_last_process") or "")
+                == PROCESS_TOKEN
+            ):
+                return False
+            upsert_in_connection(
+                conn,
+                {
+                    **checkpoint,
+                    "retirement": {
+                        **retirement,
+                        "force_stop_last_process": PROCESS_TOKEN,
+                    },
+                },
+            )
+            return True
+
+    async def gate_opencode_restart_poll(
+        self,
+        poll: dict[str, Any],
+    ) -> bool:
+        """Return whether OpenCode may create a normal restored writer."""
+
+        if not self._durable_schema_available():
+            return True
+        result = await asyncio.to_thread(self._gate_opencode_restart_poll, poll)
+        if result.get("action") == "restore":
+            return True
+        if result.get("action") == "fenced":
+            self._ensure_restart_retirement_task(
+                str(result["turn_id"]),
+                active_abort=bool(result.get("abort")),
+            )
+        return False
+
+    def _restart_retirement_snapshot(
+        self,
+        turn_id: str,
+    ) -> tuple[dict[str, Any], dict[str, Any], str] | None:
+        from storage.turn_resume_checkpoints import read_in_connection
+
+        with self._sqlite_engine().connect() as conn:
+            turn = delivery_store.get_turn(conn, turn_id)
+            if (
+                turn is None
+                or turn["state"] not in delivery_store.TURN_OWNER_STATES
+            ):
+                return None
+            read = read_in_connection(conn, turn_id)
+            checkpoint = read.checkpoint if read.status == "valid" else None
+            receipt = delivery_store._start_receipt(turn)
+            if checkpoint is not None and isinstance(
+                checkpoint.get("retirement"),
+                dict,
+            ):
+                return turn, checkpoint, read.status
+            if not receipt.get("retirement_fenced_at"):
+                return None
+            identity = receipt.get("retirement_identity")
+            identity = (
+                dict(identity)
+                if isinstance(identity, dict)
+                else {
+                    "backend": "opencode",
+                    "logical_turn_id": turn_id,
+                    "native_turn_id": str(turn.get("native_turn_id") or ""),
+                }
+            )
+            synthetic = {
+                "version": 1,
+                "turn_id": turn_id,
+                "session_id": str(turn["session_id"]),
+                "backend": "opencode",
+                "effects": [],
+                "retirement": {
+                    "state": (
+                        "proven"
+                        if receipt.get("retirement_proven_at")
+                        else "requested"
+                    ),
+                    "identity": identity,
+                    "attempt": {
+                        "disposition": str(
+                            receipt.get("retirement_disposition") or "unknown"
+                        ),
+                        "requested_at": receipt.get("retirement_fenced_at"),
+                    },
+                    "manual_required": bool(
+                        receipt.get("retirement_manual_required")
+                    ),
+                    "owner_desktop_runtime_id": receipt.get(
+                        "retirement_owner_runtime_id"
+                    ),
+                    "proven_at": receipt.get("retirement_proven_at"),
+                },
+            }
+            return turn, synthetic, read.status
+
+    def _ensure_restart_retirement_task(
+        self,
+        turn_id: str,
+        *,
+        active_abort: bool = False,
+    ) -> None:
+        if active_abort:
+            self._restart_retirement_abort_pending.add(turn_id)
+        existing = self._restart_retirement_tasks.get(turn_id)
+        if existing is not None and not existing.done():
+            return
+        task = asyncio.get_running_loop().create_task(
+            self._run_restart_retirement(turn_id),
+            name=f"restart-retirement:{turn_id}",
+        )
+        self._restart_retirement_tasks[turn_id] = task
+
+        def done(completed: asyncio.Task[None]) -> None:
+            if self._restart_retirement_tasks.get(turn_id) is completed:
+                self._restart_retirement_tasks.pop(turn_id, None)
+            if not completed.cancelled() and completed.exception() is not None:
+                logger.error(
+                    "Restart retirement failed for Turn=%s",
+                    turn_id,
+                    exc_info=completed.exception(),
+                )
+
+        task.add_done_callback(done)
+
+    def _update_restart_retirement(
+        self,
+        turn_id: str,
+        receipt_result: RestartOwnerRetireResult,
+    ) -> bool:
+        from core.restart_resume import PROCESS_TOKEN
+        from storage.turn_resume_checkpoints import (
+            read_in_connection,
+            upsert_in_connection,
+        )
+
+        with self._sqlite_engine().begin() as conn:
+            reserve_write_lock(conn)
+            turn = delivery_store.get_turn(conn, turn_id)
+            if (
+                turn is None
+                or turn["state"] not in delivery_store.TURN_OWNER_STATES
+            ):
+                return False
+            read = read_in_connection(conn, turn_id)
+            checkpoint = read.checkpoint if read.status == "valid" else None
+            if checkpoint is None or not isinstance(
+                checkpoint.get("retirement"),
+                dict,
+            ):
+                return False
+            retirement = dict(checkpoint["retirement"])
+            attempt = dict(retirement.get("attempt") or {})
+            if str(attempt.get("last_process") or "") != PROCESS_TOKEN:
+                return False
+            if not receipt_result.details.get("abort_invoked"):
+                retirement["last_observation"] = receipt_result.reason
+                upsert_in_connection(
+                    conn,
+                    {**checkpoint, "retirement": retirement},
+                )
+                return True
+            accepted = bool(receipt_result.details.get("abort_accepted"))
+            if accepted:
+                retirement["state"] = "accepted"
+                retirement.setdefault("accepted_at", _utc_now_iso())
+                attempt["disposition"] = "accepted"
+            elif receipt_result.outcome == RestartOwnerRetireOutcome.REFUSED:
+                attempt["disposition"] = "refused"
+            else:
+                attempt["disposition"] = "unknown"
+            retirement["attempt"] = attempt
+            retirement["last_observation"] = receipt_result.reason
+            upsert_in_connection(
+                conn,
+                {**checkpoint, "retirement": retirement},
+            )
+            receipt = delivery_store._start_receipt(turn)
+            receipt["retirement_disposition"] = str(
+                attempt.get("disposition") or "unknown"
+            )
+            return (
+                delivery_store.cas_turn(
+                    conn,
+                    turn_id,
+                    expected_version=int(turn["version"]),
+                    expected_states=delivery_store.TURN_OWNER_STATES,
+                    values={
+                        "start_receipt_json": json.dumps(receipt, sort_keys=True)
+                    },
+                )
+                is not None
+            )
+
+    def _mark_restart_retirement_proven(
+        self,
+        turn_id: str,
+        checkpoint: dict[str, Any],
+        *,
+        read_status: str,
+        reason: str | None,
+    ) -> bool:
+        from storage.turn_resume_checkpoints import (
+            replace_in_connection,
+            upsert_in_connection,
+        )
+
+        with self._sqlite_engine().begin() as conn:
+            reserve_write_lock(conn)
+            turn = delivery_store.get_turn(conn, turn_id)
+            if (
+                turn is None
+                or turn["state"] not in delivery_store.TURN_OWNER_STATES
+            ):
+                return False
+            retirement = dict(checkpoint.get("retirement") or {})
+            retirement["state"] = "proven"
+            retirement["proven_at"] = _utc_now_iso()
+            retirement["last_observation"] = reason
+            payload = {**checkpoint, "retirement": retirement}
+            if read_status == "valid":
+                upsert_in_connection(conn, payload)
+            else:
+                replace_in_connection(conn, payload)
+            receipt = delivery_store._start_receipt(turn)
+            receipt["retirement_proven_at"] = retirement["proven_at"]
+            return (
+                delivery_store.cas_turn(
+                    conn,
+                    turn_id,
+                    expected_version=int(turn["version"]),
+                    expected_states=delivery_store.TURN_OWNER_STATES,
+                    values={
+                        "start_receipt_json": json.dumps(receipt, sort_keys=True)
+                    },
+                )
+                is not None
+            )
+
+    def _claim_restart_retirement_manual(
+        self,
+        turn_id: str,
+        *,
+        force: bool = False,
+    ) -> bool:
+        from core.restart_resume import RESTART_RESUME_LIMIT
+        from storage.turn_resume_checkpoints import (
+            read_in_connection,
+            upsert_in_connection,
+        )
+
+        with self._sqlite_engine().begin() as conn:
+            reserve_write_lock(conn)
+            turn = delivery_store.get_turn(conn, turn_id)
+            if (
+                turn is None
+                or turn["state"] not in delivery_store.TURN_OWNER_STATES
+            ):
+                return False
+            receipt = delivery_store._start_receipt(turn)
+            try:
+                fenced_at = datetime.fromisoformat(
+                    str(receipt.get("retirement_fenced_at") or "")
+                ).timestamp()
+            except (TypeError, ValueError):
+                fenced_at = self._restart_retirement_now()
+            due = (
+                force
+                or int(receipt.get("restart_streak") or 0)
+                >= RESTART_RESUME_LIMIT
+                or self._restart_retirement_now() - fenced_at
+                >= self.RESTART_OWNER_MANUAL_AFTER_SECONDS
+            )
+            if not due or receipt.get("retirement_manual_notified"):
+                return False
+            receipt["retirement_manual_required"] = True
+            receipt["retirement_manual_notified"] = True
+            saved = delivery_store.cas_turn(
+                conn,
+                turn_id,
+                expected_version=int(turn["version"]),
+                expected_states=delivery_store.TURN_OWNER_STATES,
+                values={"start_receipt_json": json.dumps(receipt, sort_keys=True)},
+            )
+            if saved is None:
+                return False
+            read = read_in_connection(conn, turn_id)
+            if read.status == "valid" and read.checkpoint is not None:
+                retirement = dict(read.checkpoint.get("retirement") or {})
+                retirement["manual_required"] = True
+                upsert_in_connection(
+                    conn,
+                    {**read.checkpoint, "retirement": retirement},
+                )
+            return True
+
+    async def _settle_proven_restart_retirement(
+        self,
+        turn: dict[str, Any],
+        checkpoint: dict[str, Any],
+    ) -> bool:
+        turn_id = str(turn["id"])
+        session_id = str(turn["session_id"])
+        identity = dict((checkpoint.get("retirement") or {}).get("identity") or {})
+        if str(identity.get("logical_turn_id") or "") != turn_id:
+            await asyncio.to_thread(
+                self._claim_restart_retirement_manual,
+                turn_id,
+                force=True,
+            )
+            return False
+        with self._sqlite_engine().connect() as conn:
+            current = delivery_store.get_turn(conn, turn_id)
+            pending_control = (
+                delivery_store.pending_control_for_turn(conn, turn_id)
+                if current is not None
+                else None
+            )
+        if current is None or current["state"] == "terminal":
+            return True
+        terminal = await self._terminalize_durable_turn_async(
+            turn_id,
+            "canceled" if pending_control else "failed",
+            settled_by=(
+                SETTLED_BY_STOPPED
+                if pending_control
+                else SETTLED_BY_NO_TERMINAL_RESULT
+            ),
+            evidence_kind="restart_resume_owner_retired",
+            evidence={
+                "backend": "opencode",
+                "reason": "restored_owner_identity_refused",
+            },
+        )
+        successor_turn_id = str(terminal.get("successor_turn_id") or "")
+        if successor_turn_id:
+            await self._start_persisted_turn(successor_turn_id)
+        elif terminal.get("changed") and not terminal.get("defer_queue_resume"):
+            await self._resume_post_terminal(session_id)
+        return bool(terminal.get("changed"))
+
+    async def _run_restart_retirement(self, turn_id: str) -> None:
+        delay_index = 0
+        active_abort = turn_id in self._restart_retirement_abort_pending
+        self._restart_retirement_abort_pending.discard(turn_id)
+        pending_abort_observation: RestartOwnerRetireResult | None = None
+        while not self._shutting_down:
+            try:
+                snapshot = await asyncio.to_thread(
+                    self._restart_retirement_snapshot,
+                    turn_id,
+                )
+                if snapshot is None:
+                    return
+                turn, checkpoint, read_status = snapshot
+                retirement = dict(checkpoint.get("retirement") or {})
+                if str(retirement.get("state") or "") == "proven":
+                    if await self._settle_proven_restart_retirement(
+                        turn,
+                        checkpoint,
+                    ):
+                        return
+                    raise RuntimeError("restart retirement settlement deferred")
+                owner_runtime_id = str(
+                    retirement.get("owner_desktop_runtime_id") or ""
+                )
+                current_runtime_id = self._restart_retirement_runtime_id()
+                if owner_runtime_id and owner_runtime_id != current_runtime_id:
+                    foreign_records = await asyncio.to_thread(
+                        self._restart_retirement_foreign_records
+                    )
+                    if any(
+                        str(record.get("desktop_runtime_id") or "")
+                        == owner_runtime_id
+                        for record in foreign_records
+                    ):
+                        delay = self.RESTART_OWNER_PASSIVE_DELAYS[
+                            min(
+                                delay_index,
+                                len(self.RESTART_OWNER_PASSIVE_DELAYS) - 1,
+                            )
+                        ]
+                        delay_index += 1
+                        await asyncio.sleep(delay)
+                        continue
+                with self._sqlite_engine().connect() as conn:
+                    pending_control = delivery_store.pending_control_for_turn(
+                        conn,
+                        turn_id,
+                    )
+                if await asyncio.to_thread(
+                    self._claim_restart_retirement_manual,
+                    turn_id,
+                    force=bool(pending_control),
+                ):
+                    await self._report_interrupted_turn(
+                        str(turn["session_id"]),
+                        self._turn_origin_native_message_id(turn_id),
+                        turn_id,
+                        "opencode",
+                        message_key=(
+                            "turn.interrupted.resumeRetirementStopPending"
+                            if pending_control
+                            else "turn.interrupted.resumeRetirementUnconfirmed"
+                        ),
+                        notice_name="OpenCode",
+                    )
+                if pending_abort_observation is not None:
+                    await asyncio.to_thread(
+                        self._update_restart_retirement,
+                        turn_id,
+                        pending_abort_observation,
+                    )
+                    observation = pending_abort_observation
+                    pending_abort_observation = None
+                    active_abort = bool(
+                        not observation.details.get("abort_invoked")
+                        and observation.reason
+                        != "abort_invocation_not_claimed"
+                    )
+                else:
+                    service = getattr(self.controller, "agent_service", None)
+                    agent = getattr(service, "agents", {}).get("opencode")
+                    confirm = (
+                        getattr(agent, "confirm_persisted_restart_owner", None)
+                        if agent is not None
+                        else None
+                    )
+                    observation = RestartOwnerRetireResult(
+                        RestartOwnerRetireOutcome.UNKNOWN,
+                        "runtime_unavailable",
+                    )
+                    attempted_active_abort = False
+                    if callable(confirm):
+                        allow_force_stop = bool(
+                            not active_abort
+                            and pending_control
+                            and await asyncio.to_thread(
+                                self._claim_restart_retirement_force_stop,
+                                turn_id,
+                            )
+                        )
+                        try:
+                            observation = await confirm(
+                                checkpoint,
+                                allow_force_stop=allow_force_stop,
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "OpenCode restart retirement observation failed for Turn=%s",
+                                turn_id,
+                                exc_info=True,
+                            )
+                            observation = RestartOwnerRetireResult(
+                                RestartOwnerRetireOutcome.UNKNOWN,
+                                "adapter_retirement_error",
+                                {"error_type": type(exc).__name__},
+                            )
+                    owner_proven_live = observation.reason in {
+                        "native_owner_still_active",
+                        "restored_owner_cleanup_pending",
+                    }
+                    retire = (
+                        getattr(agent, "retire_persisted_restart_owner", None)
+                        if agent is not None
+                        else None
+                    )
+                    if active_abort and owner_proven_live and callable(retire):
+                        attempted_active_abort = True
+                        identity = dict(retirement.get("identity") or {})
+
+                        async def before_abort() -> bool:
+                            return await asyncio.to_thread(
+                                self._claim_restart_abort_invocation,
+                                turn_id,
+                                identity,
+                            )
+
+                        try:
+                            observation = await retire(
+                                checkpoint,
+                                allow_force_stop=False,
+                                before_abort=before_abort,
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "OpenCode restart retirement abort failed for Turn=%s",
+                                turn_id,
+                                exc_info=True,
+                            )
+                            observation = RestartOwnerRetireResult(
+                                RestartOwnerRetireOutcome.UNKNOWN,
+                                "adapter_retirement_error",
+                                {"error_type": type(exc).__name__},
+                            )
+                    if attempted_active_abort:
+                        pending_abort_observation = observation
+                        await asyncio.to_thread(
+                            self._update_restart_retirement,
+                            turn_id,
+                            observation,
+                        )
+                        pending_abort_observation = None
+                        active_abort = bool(
+                            not observation.details.get("abort_invoked")
+                            and observation.reason
+                            != "abort_invocation_not_claimed"
+                        )
+                if observation.reason in {
+                    "active_poll_owner_changed",
+                    "dead_generation_poll_owner_changed",
+                }:
+                    if await asyncio.to_thread(
+                        self._claim_restart_retirement_manual,
+                        turn_id,
+                        force=True,
+                    ):
+                        await self._report_interrupted_turn(
+                            str(turn["session_id"]),
+                            self._turn_origin_native_message_id(turn_id),
+                            turn_id,
+                            "opencode",
+                            message_key="turn.interrupted.resumeRetirementUnconfirmed",
+                            notice_name="OpenCode",
+                        )
+                if observation.outcome == RestartOwnerRetireOutcome.RETIRED:
+                    if await asyncio.to_thread(
+                        self._mark_restart_retirement_proven,
+                        turn_id,
+                        checkpoint,
+                        read_status=read_status,
+                        reason=observation.reason,
+                    ):
+                        continue
+            except Exception as exc:
+                logger.warning(
+                    "Restart retirement will retry Turn=%s after %s",
+                    turn_id,
+                    type(exc).__name__,
+                    exc_info=not _is_sqlite_busy(exc),
+                )
+            delay = self.RESTART_OWNER_PASSIVE_DELAYS[
+                min(delay_index, len(self.RESTART_OWNER_PASSIVE_DELAYS) - 1)
+            ]
+            delay_index += 1
+            await asyncio.sleep(delay)
+
     async def recover_durable_delivery_state(
         self,
         session_id: str | None = None,
@@ -13485,6 +14386,31 @@ class SessionTurnManager:
             from storage.browser_handover_receipts import reconcile
 
             await asyncio.to_thread(reconcile, turn_id, engine=self._sqlite_engine())
+            if (
+                latest is not None
+                and str(latest.get("backend") or "") == "opencode"
+                and self._restart_retirement_fenced(latest)
+            ):
+                receipt = delivery_store._start_receipt(latest)
+                identity = receipt.get("retirement_identity")
+                identity = dict(identity) if isinstance(identity, dict) else {}
+                gate = await asyncio.to_thread(
+                    self._gate_opencode_restart_poll,
+                    {
+                        "logical_turn_id": turn_id,
+                        "native_session_id": identity.get("native_session_id"),
+                        "native_turn_id": identity.get("native_turn_id"),
+                        "generation_id": identity.get("generation_id"),
+                        "base_session_id": identity.get("base_session_id"),
+                        "poll_owner": identity.get("poll_owner"),
+                    },
+                )
+                self._ensure_restart_retirement_task(
+                    turn_id,
+                    active_abort=bool(gate.get("abort")),
+                )
+                recovered.append(target_session)
+                continue
             if terminal_stop_receipt:
                 terminal = await self._terminalize_durable_turn_async(
                     turn_id,
@@ -15062,6 +15988,15 @@ class SessionTurnManager:
         """
 
         self._shutting_down = True
+        retirement_tasks = [
+            task
+            for task in self._restart_retirement_tasks.values()
+            if not task.done()
+        ]
+        for task in retirement_tasks:
+            task.cancel()
+        if retirement_tasks:
+            await asyncio.gather(*retirement_tasks, return_exceptions=True)
         waiting = [note.task for note in self._early_stops.values() if note.task and not note.task.done()]
         for task in waiting:
             task.cancel()
@@ -15354,6 +16289,9 @@ class SessionTurnManager:
         released_restored: set[str] = set()
         for owner in restored_owners:
             owner_id = str(owner["id"])
+            if self._restart_retirement_fenced(owner):
+                self._ensure_restart_retirement_task(owner_id)
+                continue
             # A restored owner has no live context, so read what the notice needs
             # before terminalizing retires the deliveries it is derived from, as
             # the service-restart report does.
@@ -16080,7 +17018,12 @@ class SessionTurnManager:
             }
         person_stop = person_stop and reset_turn_id is None and normalized_agent_run_id is None
         memory_dead = turn is None or turn.task.done()
-        if owner is not None and memory_dead and not normalized_agent_run_id:
+        if (
+            owner is not None
+            and memory_dead
+            and not normalized_agent_run_id
+            and not self._restart_retirement_fenced(owner)
+        ):
             owner_id = str(owner["id"])
             restored_identity = self._active_identity(
                 str(owner["backend"]),

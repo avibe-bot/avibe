@@ -498,10 +498,12 @@ def test_retirement_force_stop_rechecks_full_exclusivity_under_the_stop_lock(
             self._lock = lock
             self._acquires = 0
             self.waiter_started = asyncio.Event()
+            self.expected_waiter: asyncio.Task | None = None
 
         async def acquire(self) -> bool:
             self._acquires += 1
-            if self._acquires > 1:
+            if self._acquires == 2:
+                assert asyncio.current_task() is self.expected_waiter
                 self.waiter_started.set()
             return await self._lock.acquire()
 
@@ -534,31 +536,167 @@ def test_retirement_force_stop_rechecks_full_exclusivity_under_the_stop_lock(
                     "oc-target",
                 )
             )
+            stop_lock.expected_waiter = stopping
             await asyncio.wait_for(stop_lock.waiter_started.wait(), timeout=1)
             await generation.mark_run_active("oc-shared")
 
         shared_stopped = await stopping
+        wrapper = runtime._wrappers[generation.generation_id]
+        reusable = await runtime.acquire(
+            OpenCodeLaunchSpec(digest="v1", binary="opencode")
+        )
+        shared_state = (
+            generation in runtime.generations(),
+            not wrapper.closed,
+            not wrapper.failed,
+            reusable.generation.runtime is generation,
+        )
+        await reusable.release()
         await generation.mark_run_inactive("oc-shared")
         exclusive_stopped = await runtime.force_stop_exclusive(
             generation.generation_id,
             "oc-target",
         )
-        return runtime, generation, shared_stopped, exclusive_stopped
+        return (
+            runtime,
+            generation,
+            shared_stopped,
+            shared_state,
+            exclusive_stopped,
+        )
 
     monkeypatch.setattr(
         client_manager,
         "desktop_caller_provenance",
         lambda: frozenset({"runtime-owner"}),
     )
-    runtime, generation, shared_stopped, exclusive_stopped = asyncio.run(
-        scenario()
-    )
+    (
+        runtime,
+        generation,
+        shared_stopped,
+        shared_state,
+        exclusive_stopped,
+    ) = asyncio.run(scenario())
 
     assert shared_stopped is False
+    assert shared_state == (True, True, True, True)
     assert exclusive_stopped is True
     assert generation not in runtime.generations()
     assert generation in fake_processes.started
     assert generation in fake_processes.stopped
+
+
+def test_reconciler_reselects_a_drained_victim_after_waiting_for_stop_lock(
+    fake_processes,
+) -> None:
+    """A generation rebound while reconciliation waits cannot be detached."""
+
+    async def scenario():
+        runtime = _runtime()
+        first_spec = OpenCodeLaunchSpec(digest="v1", binary="opencode")
+        second_spec = OpenCodeLaunchSpec(digest="v2", binary="opencode")
+        first = await runtime.acquire(first_spec)
+        original = first.generation.runtime
+        second = await runtime.acquire(second_spec)
+
+        async with runtime._generations._stop_lock:
+            await first.release()
+            await asyncio.sleep(0)
+            rebound = await runtime.acquire(first_spec)
+            assert rebound.generation.runtime is original
+
+        await runtime._generations.settled()
+        still_serving = (
+            runtime.current() is original
+            and original in runtime.generations()
+            and original not in fake_processes.stopped
+        )
+        await rebound.release()
+        await second.release()
+        await runtime.reap()
+        return still_serving
+
+    assert asyncio.run(scenario())
+
+
+def test_retirement_stop_claim_prevents_reusing_the_generation(
+    fake_processes,
+    monkeypatch,
+) -> None:
+    """MESSAGE-DELIVERY-354: a claimed generation admits no new binding."""
+
+    stop_started = asyncio.Event()
+    finish_stop = asyncio.Event()
+
+    async def blocked_stop(generation) -> None:
+        stop_started.set()
+        await finish_stop.wait()
+        fake_processes.stopped.append(generation)
+        fake_processes.alive.discard(generation.generation_id)
+
+    monkeypatch.setattr(client_manager, "stop_generation", blocked_stop)
+    monkeypatch.setattr(
+        client_manager,
+        "desktop_caller_provenance",
+        lambda: frozenset({"runtime-owner"}),
+    )
+
+    async def scenario():
+        runtime = _runtime()
+        spec = OpenCodeLaunchSpec(digest="v1", binary="opencode")
+        binding = await runtime.acquire(spec)
+        original = binding.generation.runtime
+        original.desktop_runtime_id = "runtime-owner"
+        await binding.release()
+        await original.mark_run_active("oc-target")
+
+        stopping = asyncio.create_task(
+            runtime.force_stop_exclusive(
+                original.generation_id,
+                "oc-target",
+            )
+        )
+        await asyncio.wait_for(stop_started.wait(), timeout=1)
+        replacement_binding = await runtime.acquire(spec)
+        replacement = replacement_binding.generation.runtime
+        await replacement_binding.release()
+        finish_stop.set()
+        assert await stopping
+        return original, replacement
+
+    original, replacement = asyncio.run(scenario())
+
+    assert replacement is not original
+    assert original in fake_processes.stopped
+    assert replacement in fake_processes.started
+
+
+def test_force_stop_requires_durable_proof_when_generation_is_not_attached(
+    fake_processes,
+    monkeypatch,
+) -> None:
+    """An absent wrapper is not itself proof that the native process ended."""
+
+    runtime = _runtime()
+    runtime._adopted = True
+    monkeypatch.setattr(
+        client_manager,
+        "recorded_generation_process_state",
+        lambda _generation_id: "unknown",
+    )
+
+    assert not asyncio.run(
+        runtime.force_stop_exclusive("generation-detached", "oc-target")
+    )
+
+    monkeypatch.setattr(
+        client_manager,
+        "recorded_generation_process_state",
+        lambda _generation_id: "absent",
+    )
+    assert asyncio.run(
+        runtime.force_stop_exclusive("generation-detached", "oc-target")
+    )
 
 
 @pytest.mark.parametrize(
@@ -568,6 +706,7 @@ def test_retirement_force_stop_rechecks_full_exclusivity_under_the_stop_lock(
         pytest.param("live-record", "unknown", id="live-record-without-wrapper"),
         pytest.param("wrapper-stopping", "stopping", id="wrapper-stopping"),
         pytest.param("adopted-record-absent", "gone", id="adopted-record-absent"),
+        pytest.param("record-proven-ended", "gone", id="record-proven-ended"),
         pytest.param("record-read-failed", "unknown", id="record-read-failed"),
     ],
 )
@@ -610,13 +749,22 @@ def test_retirement_generation_requires_adoption_and_durable_process_proof(
             stopped=True,
             runtime=SimpleNamespace(generation_id=generation_id),
         )
-    elif evidence_case == "record-read-failed":
+    elif evidence_case in {"record-proven-ended", "record-read-failed"}:
         record = _record(
             isolated_launch.records,
             generation_id,
             fake_pid(102),
             50102,
         )
+        if evidence_case == "record-proven-ended":
+            monkeypatch.setattr(
+                opencode_server.runtime,
+                "pid_alive",
+                lambda _candidate: False,
+            )
+            state, _generation = runtime.retirement_generation(generation_id)
+            assert state == expected_state
+            return
         original_read_text = Path.read_text
 
         def unreadable_record(path: Path, *args, **kwargs):

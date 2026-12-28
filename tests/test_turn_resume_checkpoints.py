@@ -3,13 +3,13 @@ from __future__ import annotations
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
 
-from config.v2_sessions import ActivePollInfo
+from config.v2_sessions import ActivePollInfo, SessionsStore
 from core import restart_resume as restart_resume_mod
 from core.restart_resume import restart_streak
 from core.session_turns import DeliveryRequest
@@ -98,6 +98,97 @@ def test_terminal_turn_deletes_checkpoint_and_late_progress_cannot_restore_it(
 
     assert asyncio.run(manager.record_turn_resume_checkpoint(checkpoint)) == {}
     assert SQLiteTurnResumeCheckpointStore(engine).get(turn_id) is None
+
+
+@pytest.mark.parametrize(
+    "damaged_payload",
+    [
+        pytest.param("{", id="corrupt-json"),
+        pytest.param(
+            json.dumps(
+                {
+                    "version": 999,
+                    "turn_id": "placeholder",
+                    "session_id": "ses_fsm",
+                    "backend": "codex",
+                    "effects": [],
+                }
+            ),
+            id="unsupported-version",
+        ),
+    ],
+)
+def test_optional_checkpoint_damage_is_repaired_without_a_retirement_fence(
+    managers,
+    damaged_payload: str,
+) -> None:
+    manager, _other, engine, _engine_b, _starts = managers
+    turn_id, _context_value = asyncio.run(_activate(manager))
+    checkpoint = {
+        "turn_id": turn_id,
+        "session_id": "ses_fsm",
+        "backend": "codex",
+        "effects": [],
+    }
+    asyncio.run(manager.record_turn_resume_checkpoint(checkpoint))
+    payload = damaged_payload.replace("placeholder", turn_id)
+    with engine.begin() as conn:
+        conn.execute(
+            update(runtime_records)
+            .where(runtime_records.c.record_type == "turn_resume_checkpoint")
+            .where(runtime_records.c.record_key == turn_id)
+            .values(payload_json=payload)
+        )
+
+    repaired = asyncio.run(manager.record_turn_resume_checkpoint(checkpoint))
+
+    assert repaired["turn_id"] == turn_id
+    assert SQLiteTurnResumeCheckpointStore(engine).get(turn_id) == repaired
+
+
+def test_retirement_fence_keeps_damaged_checkpoint_from_progress_overwrite(
+    managers,
+) -> None:
+    manager, _other, engine, _engine_b, _starts = managers
+    turn_id, _context_value = asyncio.run(_activate(manager))
+    checkpoint = {
+        "turn_id": turn_id,
+        "session_id": "ses_fsm",
+        "backend": "codex",
+        "effects": [],
+    }
+    asyncio.run(manager.record_turn_resume_checkpoint(checkpoint))
+    with engine.begin() as conn:
+        conn.execute(
+            update(runtime_records)
+            .where(runtime_records.c.record_type == "turn_resume_checkpoint")
+            .where(runtime_records.c.record_key == turn_id)
+            .values(payload_json="{")
+        )
+        turn = message_deliveries.get_turn(conn, turn_id)
+        assert turn is not None
+        receipt = message_deliveries._start_receipt(turn)
+        receipt["retirement_fenced_at"] = "2026-12-28T00:00:00+00:00"
+        assert message_deliveries.cas_turn(
+            conn,
+            turn_id,
+            expected_version=int(turn["version"]),
+            expected_states=message_deliveries.TURN_OWNER_STATES,
+            values={"start_receipt_json": json.dumps(receipt, sort_keys=True)},
+        )
+
+    with pytest.raises(
+        ValueError,
+        match="fenced retirement checkpoint cannot be replaced",
+    ):
+        asyncio.run(manager.record_turn_resume_checkpoint(checkpoint))
+    with engine.connect() as conn:
+        payload = conn.scalar(
+            select(runtime_records.c.payload_json)
+            .where(runtime_records.c.record_type == "turn_resume_checkpoint")
+            .where(runtime_records.c.record_key == turn_id)
+        )
+    assert payload == "{"
 
 
 def test_opencode_checkpoint_distinguishes_running_and_committed_effects() -> None:
@@ -492,6 +583,10 @@ def test_retirement_poll_owner_survives_sqlite_roundtrip_with_optional_fields(
     """MESSAGE-DELIVERY-353: exact owner comparison has one durable normalization."""
 
     service = SQLiteSessionsService(tmp_path / "sessions.sqlite")
+    assert service.delete_active_poll_if_owner(
+        "oc-legacy",
+        ("", "", "", "", ""),
+    )
     poll = ActivePollInfo(
         opencode_session_id="oc-legacy",
         base_session_id="ses-legacy",
@@ -572,6 +667,28 @@ def test_retirement_poll_owner_survives_sqlite_roundtrip_with_optional_fields(
     service.close()
 
 
+def test_sessions_store_delegates_exact_poll_cleanup_once(tmp_path) -> None:
+    """MESSAGE-DELIVERY-353: the wrapper adds no second owner comparison."""
+
+    store = SessionsStore(tmp_path / "sessions.json")
+    store.state.active_polls["oc-owner"] = {
+        "base_session_id": "different-cache-owner",
+    }
+    delegated = Mock(return_value=True)
+    store._service.delete_active_poll_if_owner = delegated
+    expected_owner = ("ses", "", "generation", "", "turn")
+
+    assert store.remove_active_poll_if_owner("oc-owner", expected_owner)
+
+    delegated.assert_called_once_with(
+        "oc-owner",
+        expected_owner,
+        stopped=False,
+    )
+    assert "oc-owner" not in store.state.active_polls
+    store.close()
+
+
 def _seed_foreign_retirement_fence(
     manager,
     engine,
@@ -627,6 +744,91 @@ def _seed_foreign_retirement_fence(
     result = manager._gate_opencode_restart_poll(poll)
     assert result["action"] == "fenced"
     return turn_id, poll
+
+
+def test_retirement_fence_precedes_legacy_not_active_recovery(
+    managers,
+) -> None:
+    """MESSAGE-DELIVERY-354: not_active is intent until exact proof exists."""
+
+    manager, restarted, engine, _engine_b, _starts = managers
+    turn_id, _poll = _seed_foreign_retirement_fence(
+        manager,
+        engine,
+        owner_runtime_id="desktop-current",
+    )
+    with engine.begin() as conn:
+        turn = message_deliveries.get_turn(conn, turn_id)
+        assert turn is not None
+        assert message_deliveries.cas_turn(
+            conn,
+            turn_id,
+            expected_version=int(turn["version"]),
+            expected_states=message_deliveries.TURN_OWNER_STATES,
+            values={
+                "control_mode": "stop_only",
+                "control_state": "waiting_terminal",
+                "control_receipt_outcome": "not_active",
+            },
+        )
+
+    ensured: list[tuple[str, bool]] = []
+    restarted._gate_opencode_restart_poll = lambda _poll: {
+        "action": "fenced",
+        "turn_id": turn_id,
+        "abort": False,
+    }
+    restarted._ensure_restart_retirement_task = (
+        lambda observed_turn_id, *, active_abort=False: ensured.append(
+            (observed_turn_id, active_abort)
+        )
+    )
+
+    asyncio.run(
+        restarted.recover_durable_delivery_state(
+            "ses_fsm",
+            service_restart=True,
+        )
+    )
+
+    with engine.connect() as conn:
+        turn = message_deliveries.get_turn(conn, turn_id)
+    assert turn is not None
+    assert turn["state"] in message_deliveries.TURN_OWNER_STATES
+    assert ensured == [(turn_id, False)]
+
+
+def test_backend_refresh_does_not_settle_a_fenced_retirement_turn(
+    managers,
+) -> None:
+    """MESSAGE-DELIVERY-354: refresh leaves proof-gated retirement to its owner."""
+
+    manager, restarted, engine, _engine_b, _starts = managers
+    turn_id, _poll = _seed_foreign_retirement_fence(
+        manager,
+        engine,
+        owner_runtime_id="desktop-current",
+    )
+    ensured: list[tuple[str, bool]] = []
+    restarted._ensure_restart_retirement_task = (
+        lambda observed_turn_id, *, active_abort=False: ensured.append(
+            (observed_turn_id, active_abort)
+        )
+    )
+
+    released = asyncio.run(
+        restarted.release_for_backend_refresh(
+            backend="opencode",
+            base_session_ids={"ses_fsm"},
+        )
+    )
+
+    with engine.connect() as conn:
+        turn = message_deliveries.get_turn(conn, turn_id)
+    assert released == 0
+    assert turn is not None
+    assert turn["state"] in message_deliveries.TURN_OWNER_STATES
+    assert ensured == [(turn_id, False)]
 
 
 def test_foreign_retirement_owner_does_not_claim_restart_budget_or_abort(
@@ -951,9 +1153,10 @@ def test_passive_retirement_retries_after_one_database_busy_error(
     manager._mark_restart_retirement_proven = mark_proven
     manager._settle_proven_restart_retirement = settle
     monkeypatch.setattr(message_deliveries, "pending_control_for_turn", pending_control)
-    manager._restart_retirement_abort_pending = {turn_id}
+    manager._restart_retirement_abort_pending = (
+        {turn_id} if busy_stage == "disposition_update" else set()
+    )
     manager._restart_retirement_tasks = {}
-    manager._restart_retirement_force_stop_attempted = set()
     abort = AsyncMock(
         return_value=SimpleNamespace(
             outcome="unknown",
@@ -962,11 +1165,27 @@ def test_passive_retirement_retries_after_one_database_busy_error(
         )
     )
     confirm = AsyncMock(
+        side_effect=(
+            [
+                SimpleNamespace(
+                    outcome="unknown",
+                    reason="native_owner_still_active",
+                    details={},
+                ),
+                SimpleNamespace(
+                    outcome="retired",
+                    reason="native_owner_confirmed_gone",
+                    details={},
+                ),
+            ]
+            if busy_stage == "disposition_update"
+            else None
+        ),
         return_value=SimpleNamespace(
             outcome="retired",
             reason="native_owner_confirmed_gone",
             details={},
-        )
+        ),
     )
     manager.controller.agent_service = SimpleNamespace(
         agents={
@@ -988,4 +1207,367 @@ def test_passive_retirement_retries_after_one_database_busy_error(
 
     assert failed == {busy_stage}
     assert settled == [turn_id]
+    assert abort.await_count == (1 if busy_stage == "disposition_update" else 0)
+
+
+def test_pending_abort_retries_in_process_without_spending_force_stop_claim(
+    managers,
+    monkeypatch,
+) -> None:
+    """MESSAGE-DELIVERY-353: preflight retry remains active until native abort."""
+
+    manager, _other, _engine, _engine_b, _starts = managers
+    manager.RESTART_OWNER_PASSIVE_DELAYS = (0.001,)
+    turn_id = "turn-retry-preflight"
+    state = {"value": "requested"}
+    settled: list[str] = []
+    force_stop_claims: list[str] = []
+    update_attempts = 0
+
+    def checkpoint() -> dict[str, object]:
+        return {
+            "turn_id": turn_id,
+            "session_id": "ses_fsm",
+            "backend": "opencode",
+            "effects": [],
+            "retirement": {
+                "state": state["value"],
+                "identity": {"logical_turn_id": turn_id},
+                "attempt": {
+                    "last_process": "process-test",
+                    "disposition": "pending",
+                },
+            },
+        }
+
+    def snapshot(_turn_id: str):
+        if state["value"] == "terminal":
+            return None
+        return (
+            {"id": turn_id, "session_id": "ses_fsm", "state": "active"},
+            checkpoint(),
+            "valid",
+        )
+
+    def mark_proven(
+        _turn_id: str,
+        _checkpoint: dict[str, object],
+        *,
+        read_status: str,
+        reason: str | None,
+    ) -> bool:
+        del read_status, reason
+        state["value"] = "proven"
+        return True
+
+    async def settle(_turn, _checkpoint) -> bool:
+        settled.append(turn_id)
+        state["value"] = "terminal"
+        return True
+
+    def claim_force_stop(observed_turn_id: str) -> bool:
+        force_stop_claims.append(observed_turn_id)
+        return True
+
+    def update_retirement(_turn_id: str, _observation) -> bool:
+        nonlocal update_attempts
+        update_attempts += 1
+        if update_attempts == 1:
+            raise OperationalError(
+                "BEGIN IMMEDIATE",
+                {},
+                RuntimeError("database is locked"),
+            )
+        return True
+
+    manager._restart_retirement_snapshot = snapshot
+    manager._claim_restart_retirement_manual = lambda *_args, **_kwargs: False
+    manager._claim_restart_retirement_force_stop = claim_force_stop
+    manager._update_restart_retirement = update_retirement
+    manager._mark_restart_retirement_proven = mark_proven
+    manager._settle_proven_restart_retirement = settle
+    monkeypatch.setattr(
+        message_deliveries,
+        "pending_control_for_turn",
+        lambda *_args, **_kwargs: {"mode": "stop_only"},
+    )
+    manager._restart_retirement_abort_pending = {turn_id}
+    manager._restart_retirement_tasks = {}
+    abort = AsyncMock(
+        side_effect=[
+            SimpleNamespace(
+                outcome="unknown",
+                reason="active_poll_unreadable",
+                details={"abort_invoked": False},
+            ),
+            SimpleNamespace(
+                outcome="unknown",
+                reason="native_interrupt_timed_out",
+                details={"abort_invoked": True},
+            ),
+        ]
+    )
+    confirm = AsyncMock(
+        side_effect=[
+            SimpleNamespace(
+                outcome="unknown",
+                reason="native_owner_still_active",
+                details={},
+            ),
+            SimpleNamespace(
+                outcome="unknown",
+                reason="native_owner_still_active",
+                details={},
+            ),
+            SimpleNamespace(
+                outcome="retired",
+                reason="native_owner_confirmed_gone",
+                details={},
+            ),
+        ]
+    )
+    manager.controller.agent_service = SimpleNamespace(
+        agents={
+            "opencode": SimpleNamespace(
+                retire_persisted_restart_owner=abort,
+                confirm_persisted_restart_owner=confirm,
+            )
+        }
+    )
+    manager._report_interrupted_turn = AsyncMock()
+
+    asyncio.run(
+        asyncio.wait_for(
+            manager._run_restart_retirement(turn_id),
+            timeout=1,
+        )
+    )
+
+    assert abort.await_count == 2
+    assert confirm.await_count == 3
+    confirm_checkpoint = confirm.await_args_list[-1].args[0]
+    assert confirm_checkpoint["turn_id"] == turn_id
+    assert confirm.await_args_list[0].kwargs == {"allow_force_stop": False}
+    assert confirm.await_args_list[1].kwargs == {"allow_force_stop": False}
+    assert confirm.await_args_list[2].kwargs == {"allow_force_stop": True}
+    assert force_stop_claims == [turn_id]
+    assert update_attempts == 3
+    assert settled == [turn_id]
+
+
+def test_active_abort_yields_to_dead_generation_proof_in_the_same_process(
+    managers,
+    monkeypatch,
+) -> None:
+    """MESSAGE-DELIVERY-353: proof remains available before an abort is invoked."""
+
+    manager, _other, _engine, _engine_b, _starts = managers
+    manager.RESTART_OWNER_PASSIVE_DELAYS = (0.001,)
+    turn_id = "turn-dead-before-abort"
+    state = {"value": "requested"}
+    settled: list[str] = []
+
+    def checkpoint() -> dict[str, object]:
+        return {
+            "turn_id": turn_id,
+            "session_id": "ses_fsm",
+            "backend": "opencode",
+            "effects": [],
+            "retirement": {
+                "state": state["value"],
+                "identity": {"logical_turn_id": turn_id},
+                "attempt": {
+                    "last_process": "process-test",
+                    "disposition": "pending",
+                },
+            },
+        }
+
+    def snapshot(_turn_id: str):
+        if state["value"] == "terminal":
+            return None
+        return (
+            {"id": turn_id, "session_id": "ses_fsm", "state": "active"},
+            checkpoint(),
+            "valid",
+        )
+
+    def mark_proven(
+        _turn_id: str,
+        _checkpoint: dict[str, object],
+        *,
+        read_status: str,
+        reason: str | None,
+    ) -> bool:
+        del read_status, reason
+        state["value"] = "proven"
+        return True
+
+    async def settle(_turn, _checkpoint) -> bool:
+        settled.append(turn_id)
+        state["value"] = "terminal"
+        return True
+
+    manager._restart_retirement_snapshot = snapshot
+    manager._claim_restart_retirement_manual = lambda *_args, **_kwargs: False
+    manager._update_restart_retirement = lambda *_args, **_kwargs: True
+    manager._mark_restart_retirement_proven = mark_proven
+    manager._settle_proven_restart_retirement = settle
+    monkeypatch.setattr(
+        message_deliveries,
+        "pending_control_for_turn",
+        lambda *_args, **_kwargs: None,
+    )
+    manager._restart_retirement_abort_pending = {turn_id}
+    manager._restart_retirement_tasks = {}
+    abort = AsyncMock(
+        return_value=SimpleNamespace(
+            outcome="unknown",
+            reason="original_generation_lost_before_abort",
+            details={"abort_invoked": False},
+        )
+    )
+    confirm = AsyncMock(
+        side_effect=[
+            SimpleNamespace(
+                outcome="unknown",
+                reason="native_owner_still_active",
+                details={},
+            ),
+            SimpleNamespace(
+                outcome="retired",
+                reason="original_generation_confirmed_gone",
+                details={},
+            ),
+        ]
+    )
+    manager.controller.agent_service = SimpleNamespace(
+        agents={
+            "opencode": SimpleNamespace(
+                retire_persisted_restart_owner=abort,
+                confirm_persisted_restart_owner=confirm,
+            )
+        }
+    )
+    manager._report_interrupted_turn = AsyncMock()
+
+    asyncio.run(
+        asyncio.wait_for(
+            manager._run_restart_retirement(turn_id),
+            timeout=1,
+        )
+    )
+
     abort.assert_awaited_once()
+    assert confirm.await_count == 2
+    assert all(
+        call.kwargs == {"allow_force_stop": False}
+        for call in confirm.await_args_list
+    )
+    assert settled == [turn_id]
+
+
+def test_active_abort_waits_when_confirmation_does_not_prove_a_live_owner(
+    managers,
+    monkeypatch,
+) -> None:
+    """MESSAGE-DELIVERY-353: unreadable proof cannot authorize native abort."""
+
+    manager, _other, _engine, _engine_b, _starts = managers
+    manager.RESTART_OWNER_PASSIVE_DELAYS = (0.001,)
+    turn_id = "turn-unreadable-before-abort"
+    state = {"value": "requested"}
+    settled: list[str] = []
+
+    def checkpoint() -> dict[str, object]:
+        return {
+            "turn_id": turn_id,
+            "session_id": "ses_fsm",
+            "backend": "opencode",
+            "effects": [],
+            "retirement": {
+                "state": state["value"],
+                "identity": {"logical_turn_id": turn_id},
+                "attempt": {
+                    "last_process": "process-test",
+                    "disposition": "pending",
+                },
+            },
+        }
+
+    def snapshot(_turn_id: str):
+        if state["value"] == "terminal":
+            return None
+        return (
+            {"id": turn_id, "session_id": "ses_fsm", "state": "active"},
+            checkpoint(),
+            "valid",
+        )
+
+    def mark_proven(
+        _turn_id: str,
+        _checkpoint: dict[str, object],
+        *,
+        read_status: str,
+        reason: str | None,
+    ) -> bool:
+        del read_status, reason
+        state["value"] = "proven"
+        return True
+
+    async def settle(_turn, _checkpoint) -> bool:
+        settled.append(turn_id)
+        state["value"] = "terminal"
+        return True
+
+    manager._restart_retirement_snapshot = snapshot
+    manager._claim_restart_retirement_manual = lambda *_args, **_kwargs: False
+    manager._update_restart_retirement = lambda *_args, **_kwargs: True
+    manager._mark_restart_retirement_proven = mark_proven
+    manager._settle_proven_restart_retirement = settle
+    monkeypatch.setattr(
+        message_deliveries,
+        "pending_control_for_turn",
+        lambda *_args, **_kwargs: None,
+    )
+    manager._restart_retirement_abort_pending = {turn_id}
+    manager._restart_retirement_tasks = {}
+    abort = AsyncMock()
+    confirm = AsyncMock(
+        side_effect=[
+            SimpleNamespace(
+                outcome="unknown",
+                reason="native_status_unreadable",
+                details={},
+            ),
+            SimpleNamespace(
+                outcome="retired",
+                reason="original_generation_confirmed_gone",
+                details={},
+            ),
+        ]
+    )
+    manager.controller.agent_service = SimpleNamespace(
+        agents={
+            "opencode": SimpleNamespace(
+                retire_persisted_restart_owner=abort,
+                confirm_persisted_restart_owner=confirm,
+            )
+        }
+    )
+    manager._report_interrupted_turn = AsyncMock()
+
+    asyncio.run(
+        asyncio.wait_for(
+            manager._run_restart_retirement(turn_id),
+            timeout=1,
+        )
+    )
+
+    abort.assert_not_awaited()
+    assert confirm.await_count == 2
+    assert all(
+        call.kwargs == {"allow_force_stop": False}
+        for call in confirm.await_args_list
+    )
+    assert settled == [turn_id]

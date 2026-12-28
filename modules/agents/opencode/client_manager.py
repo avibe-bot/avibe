@@ -58,6 +58,7 @@ from .server import (
     apply_resource_governance,
     generation_records_dir,
     own_generation,
+    recorded_generation_process_state,
     start_generation,
     stop_generation,
     stop_recorded_servers_sync,
@@ -322,6 +323,7 @@ class OpenCodeRuntime:
         # Processes a failed start could not stop. Every process this runtime
         # spawned is stopped by a later reap or shutdown until it is gone.
         self._start_survivors: dict[str, OpenCodeGeneration] = {}
+        self._retirement_force_stops: set[str] = set()
         # Pid of the last start whose process exited on its own: resource evidence.
         self.last_start_failure_pid: Optional[int] = None
         self.start_failures = 0
@@ -373,6 +375,29 @@ class OpenCodeRuntime:
     def generation(self, generation_id: str) -> Optional[OpenCodeGeneration]:
         wrapper = self._wrappers.get(generation_id)
         return wrapper.runtime if wrapper is not None and not wrapper.stopped else None
+
+    def retirement_generation(
+        self,
+        generation_id: str,
+    ) -> tuple[str, Optional[OpenCodeGeneration]]:
+        """Expose whether an exact generation is live, stopping, or proven gone."""
+
+        wrapper = self._wrappers.get(generation_id)
+        if wrapper is None:
+            if not self._adopted:
+                return "unknown", None
+            state = recorded_generation_process_state(generation_id)
+            return (
+                ("gone", None)
+                if state in {"absent", "gone"}
+                else ("unknown", None)
+            )
+        if wrapper.stopped:
+            # RuntimeGenerationSet detaches before awaiting process teardown.
+            # A detached wrapper is unavailable for new work, but its process
+            # is not proven gone until OpenCodeRuntime._stop removes this row.
+            return "stopping", None
+        return "live", wrapper.runtime
 
     async def ensure_adopted(self, current_spec: Optional[OpenCodeLaunchSpec] = None) -> None:
         """Adopt the generations a previous controller left running, once.
@@ -600,6 +625,57 @@ class OpenCodeRuntime:
         await self._generations.reap()
         return {wrapper.runtime.generation_id: _stop_outcome(wrapper) for wrapper in wrappers}
 
+    async def force_stop_exclusive(
+        self,
+        generation_id: str,
+        native_session_id: str,
+    ) -> bool:
+        """Stop one Avibe-owned generation only when this Turn is its sole work."""
+
+        await self.ensure_adopted()
+        wrapper = self._wrappers.get(generation_id)
+        if wrapper is None:
+            state, _generation = self.retirement_generation(generation_id)
+            return state == "gone"
+        generation = wrapper.runtime
+
+        def claim_if_exclusive() -> bool:
+            runtime_ids = desktop_caller_provenance()
+            desktop_runtime_id = str(generation.desktop_runtime_id or "")
+            owned = (
+                desktop_runtime_id in runtime_ids
+                if desktop_runtime_id
+                else not runtime_ids
+            )
+            exclusive = bool(
+                owned
+                and self._wrappers.get(generation_id) is wrapper
+                and not wrapper.stopped
+                and not wrapper.closed
+                and not wrapper.bindings
+                and not self.outside_turn_acquisitions
+                and not generation.leases
+                and not (
+                    generation.active_run_sessions - {native_session_id}
+                )
+                and not generation.has_requests_in_flight()
+                and not (
+                    self.holds_activities is not None
+                    and self.holds_activities(generation)
+                )
+            )
+            if exclusive:
+                self._retirement_force_stops.add(generation_id)
+            return exclusive
+
+        try:
+            return await self._generations.force_stop(
+                wrapper,
+                predicate=claim_if_exclusive,
+            )
+        finally:
+            self._retirement_force_stops.discard(generation_id)
+
     async def shutdown(self) -> None:
         """Admit nothing more and stop every OpenCode process now, bound work included.
 
@@ -680,7 +756,10 @@ class OpenCodeRuntime:
             # An Activity outlives its turn, so no binding names it any longer.
             if self.holds_activities is not None and self.holds_activities(generation):
                 return False
-        if self.on_generation_stopping is not None:
+        if (
+            self.on_generation_stopping is not None
+            and generation.generation_id not in self._retirement_force_stops
+        ):
             await self.on_generation_stopping(generation, force)
         await stop_generation(generation)
         self._wrappers.pop(generation.generation_id, None)

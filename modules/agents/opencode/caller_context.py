@@ -12,7 +12,7 @@ native configuration merging; Avibe owns both projections.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -153,6 +153,40 @@ def _load_bindings(path: Path) -> dict[str, Any]:
     loaded["version"] = 1
     loaded["sessions"] = sessions
     return loaded
+
+
+def binding_is_exclusive(
+    path: Path,
+    opencode_session_id: str,
+    generation_id: str,
+) -> bool:
+    """Whether every unexpired caller binding belongs to this exact owner."""
+
+    try:
+        with _binding_lock(path):
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return True
+    except Exception:
+        return False
+    if not isinstance(loaded, dict) or not isinstance(loaded.get("sessions"), dict):
+        return False
+    try:
+        sessions = _prune_sessions(
+            loaded["sessions"],
+            datetime.now(timezone.utc),
+        )
+    except Exception:
+        return False
+    if set(sessions) - {opencode_session_id}:
+        return False
+    binding = sessions.get(opencode_session_id)
+    if binding is None:
+        return True
+    if not isinstance(binding, dict):
+        return False
+    recorded_generation = str(binding.get("generation_id") or "")
+    return not recorded_generation or recorded_generation == generation_id
 
 
 def _prune_sessions(sessions: dict[str, Any], now: datetime) -> dict[str, Any]:

@@ -100,6 +100,7 @@ class RuntimeGenerationSet(Generic[_S, _R]):
         self._stop = stop
         self._cap = cap
         self._start_lock = asyncio.Lock()
+        self._stop_lock = asyncio.Lock()
         self._serials = itertools.count(1)
         self._current: RuntimeGeneration[_S, _R] | None = None
         self._retiring: list[RuntimeGeneration[_S, _R]] = []
@@ -175,6 +176,36 @@ class RuntimeGenerationSet(Generic[_S, _R]):
     async def discard(self, generation: RuntimeGeneration[_S, _R]) -> None:
         """Forget a generation whose process already ended or was retired elsewhere."""
         self._detach(generation)
+
+    async def force_stop(
+        self,
+        generation: RuntimeGeneration[_S, _R],
+        *,
+        predicate: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Stop one already-exclusive generation without admitting new bindings."""
+
+        async with self._stop_lock:
+            if generation.stopped:
+                return True
+            if generation.bindings or (
+                predicate is not None and not predicate()
+            ):
+                return False
+            generation.closed = True
+            self._detach(generation)
+            try:
+                stopped = await self._stop(generation, True)
+            except asyncio.CancelledError:
+                self._reattach(generation, failed=True, retry=False)
+                raise
+            except Exception:
+                self._reattach(generation, failed=True, retry=False)
+                return False
+            if stopped is False:
+                self._reattach(generation, failed=True, retry=False)
+                return False
+            return True
 
     async def reap(self) -> None:
         """Retry every retiring generation, then wait for the stops this starts."""
@@ -326,28 +357,36 @@ class RuntimeGenerationSet(Generic[_S, _R]):
     async def _reconcile(self) -> None:
         self._tried_forced.clear()
         self._tried_graceful.clear()
-        while (choice := self._next_victim()) is not None:
-            generation, force = choice
-            (self._tried_forced if force else self._tried_graceful).add(generation.serial)
-            requests = self._retry_requests
-            self._detach(generation)
-            try:
-                stopped = await self._stop(generation, force)
-            except asyncio.CancelledError:
-                self._reattach(generation, failed=True, retry=False)
-                raise
-            except Exception:
-                logger.warning(
-                    "Runtime generation %s failed to stop; keeping it for the next sweep",
-                    generation.serial,
-                    exc_info=True,
+        while True:
+            async with self._stop_lock:
+                choice = self._next_victim()
+                if choice is None:
+                    return
+                generation, force = choice
+                (self._tried_forced if force else self._tried_graceful).add(
+                    generation.serial
                 )
-                self._reattach(generation, failed=True, retry=self._retry_requests != requests)
-                continue
-            if stopped is False:
-                # The adapter still sees work. A forced stop that declines is a
-                # failure; a graceful one is retried by the next sweep or release.
-                self._reattach(generation, failed=force, retry=self._retry_requests != requests)
+                requests = self._retry_requests
+                if generation.stopped:
+                    continue
+                self._detach(generation)
+                try:
+                    stopped = await self._stop(generation, force)
+                except asyncio.CancelledError:
+                    self._reattach(generation, failed=True, retry=False)
+                    raise
+                except Exception:
+                    logger.warning(
+                        "Runtime generation %s failed to stop; keeping it for the next sweep",
+                        generation.serial,
+                        exc_info=True,
+                    )
+                    self._reattach(generation, failed=True, retry=self._retry_requests != requests)
+                    continue
+                if stopped is False:
+                    # The adapter still sees work. A forced stop that declines is a
+                    # failure; a graceful one is retried by the next sweep or release.
+                    self._reattach(generation, failed=force, retry=self._retry_requests != requests)
 
     def _reattach(self, generation: RuntimeGeneration[_S, _R], *, failed: bool, retry: bool) -> None:
         """Track a generation whose stop did not finish.
