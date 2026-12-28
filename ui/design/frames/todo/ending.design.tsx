@@ -287,6 +287,15 @@ const designFrames: FrameSpec[] = frames([
     fixtures: topicCardFixtures(false),
     render: renderChat,
   },
+  {
+    name: 'card-decided-desktop',
+    title: '话题里的卡片 · 已决定（桌面）',
+    ...DESK,
+    status: 'shipped',
+    route: '/chat/top_end_pr',
+    fixtures: topicCardFixtures(true),
+    render: renderChat,
+  },
 ]);
 
 export default designFrames;
