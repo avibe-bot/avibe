@@ -32,17 +32,13 @@ OPENCODE_V2_TOUCHED_MARKER = "opencode_v2_touched"
 
 
 class OpenCodeResumeUnavailableError(RuntimeError):
-    """The OpenCode session associated with this conversation can no longer be
-    validated on the server. Raised instead of silently creating a fresh session,
-    so the user is told the context is gone (product decision: no silent
-    fallbacks)."""
+    """The OpenCode server says that the session of this conversation does not exist.
+    Raised instead of silently creating a fresh session, so the user is told the
+    context is gone (product decision: no silent fallbacks)."""
 
     def __init__(self, session_id: str) -> None:
         self.session_id = session_id
-        super().__init__(
-            f"Could not resume the previous OpenCode session ({session_id}); it may have expired. "
-            "Not creating a new one to avoid silently losing context — start a new session to continue."
-        )
+        super().__init__("OpenCode did not find the conversation of this chat")
 
 
 logger = logging.getLogger(__name__)

@@ -43,13 +43,13 @@ _QUOTED_TEXT_RE = re.compile(
 
 
 def codex_words(error: Exception | str) -> str:
-    """What Codex says is wrong, without what it quotes: a line of its configuration may hold a key."""
+    """What a program says is wrong, without what it quotes: a line of its configuration may hold a key."""
     from core.handlers.model_hub.events import bounded_diagnostic_detail
 
     lines = str(getattr(error, "message", error)).splitlines()
     text = " ".join(line for line in lines if not _QUOTED_LINE_RE.match(line))
     text = _QUOTED_TEXT_RE.sub(lambda found: found[1] or "“…”", text)
-    return bounded_diagnostic_detail(text) or type(error).__name__
+    return bounded_diagnostic_detail(text) or ("" if isinstance(error, str) else type(error).__name__)
 
 
 # Avibe owns the user-facing surface, durable automation, and agent delegation.
