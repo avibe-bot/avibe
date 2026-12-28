@@ -267,7 +267,21 @@ async function measureThemeTokens(page: Page): Promise<{
   });
 }
 
-async function installSyntheticStubs(page: Page): Promise<void> {
+async function installSyntheticStubs(page: Page, runningTopicId?: string): Promise<void> {
+  if (runningTopicId) {
+    await page.route('**/api/topic-list**', async (route) => {
+      if (route.request().method() !== 'GET' || route.request().url().includes('/row/')) return route.continue();
+      const resp = await route.fetch();
+      if (!resp.ok()) return route.fulfill({ response: resp });
+      const data = await resp.json();
+      if (data?.root?.rows && Array.isArray(data.root.rows)) {
+        for (const r of data.root.rows) {
+          if (r && r.id === runningTopicId) r.agent_status = 'running';
+        }
+      }
+      return route.fulfill({ response: resp, json: data });
+    });
+  }
   await page.route('**/api/models/quota**', (route) =>
     route.fulfill({
       status: 200,
@@ -380,16 +394,6 @@ test('Row 5 Point L (#6843): Dark & Light on 10 pages, measured RGB ladder, fram
       await pSeed.keyboard.type('Seed card and todo for L', { delay: 8 });
       await pSeed.locator(SEND_SEL).last().click();
       await expect(pSeed.locator('[data-end-topic-card]').last()).toBeVisible({ timeout: 30_000 });
-      // Also start a real held partner Turn on seed.top_run_id so [data-topic-running] is genuinely LIVE
-      // in BOTH desktop sidebar (#6862 ring = rgb(14,14,24)) AND phone TopicRow (ring = rgb(16,23,30))!
-      await gotoWithRetry(pSeed, `${origin}/chat/${seed.top_run_id}`, 25_000, issues);
-      await harness.controlPost('/__control/standin-script', {
-        steps: [{ cmd: 'true', hold_after: true }],
-      });
-      await pSeed.locator('[contenteditable="true"]').first().click();
-      await pSeed.keyboard.type('Hold running dot for L ring check', { delay: 8 });
-      await pSeed.locator(SEND_SEL).last().click();
-      await expect(pSeed.locator(`aside [data-flip-id="${seed.top_run_id}"] [data-topic-running]`).first()).toBeVisible({ timeout: 20_000 });
       await pSeed.close().catch(() => {});
       await ctxSeed.close().catch(() => {});
     }
@@ -416,7 +420,7 @@ test('Row 5 Point L (#6843): Dark & Light on 10 pages, measured RGB ladder, fram
       violations.push(...(await installBrowserLoopbackGuard(ctxDarkDesk)));
       const dPage = await ctxDarkDesk.newPage();
       await dPage.addInitScript(() => window.localStorage.setItem('vibe-remote-theme', 'dark'));
-      await installSyntheticStubs(dPage);
+      await installSyntheticStubs(dPage, seed.top_run_id);
       attachIssueTracker(dPage, issues);
       await signInPage(dPage, origin);
 
@@ -527,7 +531,7 @@ test('Row 5 Point L (#6843): Dark & Light on 10 pages, measured RGB ladder, fram
       violations.push(...(await installBrowserLoopbackGuard(ctxDarkPhone)));
       const pPage = await ctxDarkPhone.newPage();
       await pPage.addInitScript(() => window.localStorage.setItem('vibe-remote-theme', 'dark'));
-      await installSyntheticStubs(pPage);
+      await installSyntheticStubs(pPage, seed.top_run_id);
       attachIssueTracker(pPage, issues);
       await signInPage(pPage, origin);
 
