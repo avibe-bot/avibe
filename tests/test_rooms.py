@@ -63,7 +63,8 @@ async def test_a_message_waits_is_heard_and_answered_where_it_was_said(talk, her
     assert owner('POST', f'/api/sessions/{here}/mark-read', payload={}).status_code == 200
     assert page(owner, here, 'bootstrap')['unread_count'] == 0
     for sid in {PERSON, other} - {here}:
-        assert shown(owner, sid) == []
+        expected = [('notify', 'Opened a new topic')] if sid == PERSON and here != PERSON else []
+        assert shown(owner, sid) == expected
     found = owner('GET', '/api/search/messages?q=Zebrafink').get_json()['sessions']
     assert [(group['session_id'], len(group['matches'])) for group in found] == [(here, 2)]
     if here != PERSON:
@@ -266,7 +267,7 @@ def test_a_topics_message_that_cannot_start_comes_back_and_the_main_chat_says_so
         for attempt in range(3):
             manager._settle_durable_prewrite_failure(tid, outcome='no_terminal_result', resume_successors=False)
             if attempt < 2:
-                assert not push.called and not shown(owner, PERSON)
+                assert not push.called and [row for row in shown(owner, PERSON) if row != ('notify', 'Opened a new topic')] == []
                 with engine.connect() as conn:
                     again = store.get_delivery(conn, wakes[0]['id'])
                 assert again['state'] == 'queued'
@@ -278,7 +279,10 @@ def test_a_topics_message_that_cannot_start_comes_back_and_the_main_chat_says_so
     assert item['id'] == question['id'] and item['unsent'] and item['text'] == 'A private question'
     with engine.connect() as conn:
         assert store.ordering_head(conn, PERSON)['id'] == behind['id']  # What waited behind it goes on.
-    line, = management_http('member')('GET', f'/api/sessions/{PERSON}/messages').get_json()['messages']
+    line, = [
+        m for m in management_http('member')('GET', f'/api/sessions/{PERSON}/messages').get_json()['messages']
+        if m['metadata'].get('event') != 'topic_opened'
+    ]
     assert line['type'] == 'notify' and line['metadata']['event'] == 'backend_failure'
     assert all(secret not in str(line) for secret in (sid, question['id'], 'private'))
     assert line['metadata'].get('failure_next_step') == ('models' if case == 'model_supply_refusal' else None)
@@ -303,7 +307,7 @@ async def test_words_that_waited_in_a_topic_are_answered_there_with_topics_switc
     with engine.begin() as conn:
         topic_list_setting.update_settings(conn, {'enabled': True})
     assert shown(owner, sid) == [('user', 'Asked before the switch'), ('result', 'Answered after it')]
-    assert shown(owner, PERSON) == []
+    assert shown(owner, PERSON) == [('notify', 'Opened a new topic')]
 
 
 def test_words_given_before_topics_took_this_road_are_still_heard_as_said_there(talk):  # noqa: F811
@@ -872,6 +876,7 @@ async def test_a_return_tells_the_topics_that_have_words_after_the_point(talk, m
     assert asked(point) == (0, 1)
     with engine.connect() as conn:
         inbox = messages_service.list_inbox_sessions(conn, topics=True)['sessions']
+    published.clear()
     result = await back_to(point, save_present=True, language='zh')
     assert 'topic_events' not in result
     line, = lines(spoken)

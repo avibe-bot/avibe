@@ -890,8 +890,14 @@ def emit_person_topic_opened_line(
     already emitted, or if this is a pre-existing topic that already has messages/deliveries.
     """
     from core import speech
+    from sqlalchemy import text
     from storage import empty_topic, messages_service, rooms
-    from storage.models import message_deliveries, messages as messages_table
+    from storage.models import (
+        DELIVERY_SESSION_ORDER_PREDICATE,
+        message_deliveries,
+        messages as messages_table,
+        session_turns,
+    )
     from vibe.i18n import t as i18n_t
 
     if not is_partner_topic(sid):
@@ -913,13 +919,45 @@ def emit_person_topic_opened_line(
     has_msg = conn.scalar(select(1).select_from(messages_table).where(messages_table.c.session_id == sid).limit(1)) is not None
     if has_msg:
         return None
-    has_delivery = conn.scalar(
-        select(1)
-        .select_from(message_deliveries)
-        .where(message_deliveries.c.session_id == partner_sid, message_deliveries.c.room_id == sid)
-        .limit(1)
-    ) is not None
-    if has_delivery:
+    # Accepted deliveries already materialized into ``messages`` above. Bound the pre-materialization
+    # check to live non-terminal deliveries via ``ix_message_deliveries_session_order`` (partial index)
+    # plus at most one ``state = 'waiting'`` successor turn (``uq_session_turns_waiting_successor``),
+    # so historical accepted/retired deliveries on the partner are never scanned.
+    has_live_delivery = (
+        conn.scalar(
+            select(1)
+            .select_from(message_deliveries)
+            .where(
+                message_deliveries.c.session_id == partner_sid,
+                text(DELIVERY_SESSION_ORDER_PREDICATE),
+                message_deliveries.c.room_id == sid,
+            )
+            .order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)
+            .limit(1)
+        )
+        is not None
+    )
+    if has_live_delivery:
+        return None
+    has_waiting_delivery = (
+        conn.scalar(
+            select(1)
+            .select_from(
+                session_turns.join(
+                    message_deliveries,
+                    message_deliveries.c.id == session_turns.c.initial_delivery_id,
+                )
+            )
+            .where(
+                session_turns.c.session_id == partner_sid,
+                text("session_turns.state = 'waiting'"),
+                message_deliveries.c.room_id == sid,
+            )
+            .limit(1)
+        )
+        is not None
+    )
+    if has_waiting_delivery:
         return None
 
     lang = language or _configured_ui_language()

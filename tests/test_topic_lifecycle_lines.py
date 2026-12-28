@@ -22,7 +22,8 @@ def _seed_paired_people(engine, monkeypatch, *, instance_id="inst_123"):
     with engine.begin() as conn:
         for idx, (sub, email, source) in enumerate(
             (
-                ("owner", "boss@example.com", "owner"),
+                ("owner", "owner@example.com", "owner"),
+                ("member", "member@example.com", "email"),
                 ("mgr-sam", "sam@example.com", "email"),
                 ("viewer", "viewer@example.com", "invitation"),
             ),
@@ -318,3 +319,164 @@ async def test_partner_opened_and_legacy_lines_and_ordinary_session_has_none(tal
     send(owner, ord_sid, "Ordinary hello", key="o1")
     with engine.connect() as conn:
         assert len(_lifecycle_lines(conn, context=instance_owner_context())) == before_count
+
+
+def test_emit_person_topic_opened_line_queries_stay_indexed_with_historical_deliveries(talk):  # noqa: F811
+    """First-message check must stay index-bounded even with thousands of historical partner deliveries."""
+    from sqlalchemy import select, text
+    from storage.models import (
+        DELIVERY_SESSION_ORDER_PREDICATE,
+        message_deliveries,
+        messages as messages_table,
+        session_turns,
+    )
+    from storage.workbench_sessions_service import emit_person_topic_opened_line
+
+    engine, owner, _ = talk
+    sid = owner("POST", "/api/sessions", payload={"partner": "main", "reuse_empty": True}).get_json()["id"]
+    sid_inflight = owner("POST", "/api/sessions", payload={"partner": "main"}).get_json()["id"]
+
+    with engine.begin() as conn:
+        conn.exec_driver_sql("PRAGMA foreign_keys = OFF")
+        rows = [
+            (
+                f"dlv_hist_{i}",
+                "ses_main",
+                f"ses_other_{i % 20}",
+                "p1",
+                "accepted",
+                f"msg_hist_{i}",
+                f"turn_hist_{i}",
+                "initial",
+                0,
+                "a" * 64,
+                "b" * 64,
+                "2026-12-28T00:00:00Z",
+                "2026-12-28T00:00:00Z",
+                "2026-12-28T00:00:00Z",
+            )
+            for i in range(5_000)
+        ]
+        conn.exec_driver_sql(
+            "INSERT INTO message_deliveries (id, session_id, room_id, priority, state, message_id, turn_id, "
+            "turn_role, turn_position, snapshot_sha256, dispatch_sha256, submitted_at, materialized_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+        conn.exec_driver_sql("ANALYZE")
+
+        queries = [
+            (
+                "ix_messages_session_created",
+                select(1).select_from(messages_table).where(messages_table.c.session_id == sid).limit(1),
+            ),
+            (
+                "ix_message_deliveries_session_order",
+                select(1)
+                .select_from(message_deliveries)
+                .where(
+                    message_deliveries.c.session_id == "ses_main",
+                    text(DELIVERY_SESSION_ORDER_PREDICATE),
+                    message_deliveries.c.room_id == sid,
+                )
+                .order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)
+                .limit(1),
+            ),
+            (
+                "uq_session_turns_waiting_successor",
+                select(1)
+                .select_from(
+                    session_turns.join(
+                        message_deliveries,
+                        message_deliveries.c.id == session_turns.c.initial_delivery_id,
+                    )
+                )
+                .where(
+                    session_turns.c.session_id == "ses_main",
+                    text("session_turns.state = 'waiting'"),
+                    message_deliveries.c.room_id == sid,
+                )
+                .limit(1),
+            ),
+        ]
+        for expected_index, stmt in queries:
+            compiled = stmt.compile(dialect=engine.dialect, compile_kwargs={"literal_binds": True})
+            details = [row[-1] for row in conn.exec_driver_sql(f"EXPLAIN QUERY PLAN {compiled}").fetchall()]
+            assert all("SCAN " not in d and "USE TEMP B-TREE" not in d for d in details), details
+            assert any(expected_index in d for d in details), (expected_index, details)
+
+        # Unrelated historical deliveries never block emitting the first-words opened line.
+        emitted = emit_person_topic_opened_line(conn, sid, authorization_context=instance_owner_context())
+        assert emitted is not None and emitted["metadata"]["event"] == messages_service.TOPIC_OPENED_EVENT
+
+        # An in-flight queued delivery for a pre-existing topic suppresses duplicate emission.
+        conn.exec_driver_sql(
+            "INSERT INTO message_deliveries (id, session_id, room_id, priority, state, snapshot_sha256, "
+            "dispatch_sha256, submitted_at, updated_at) VALUES (?, ?, ?, 'p1', 'queued', ?, ?, "
+            "'2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')",
+            ("dlv_live_1", "ses_main", sid_inflight, "a" * 64, "b" * 64),
+        )
+        assert emit_person_topic_opened_line(conn, sid_inflight, authorization_context=instance_owner_context()) is None
+
+
+@pytest.mark.asyncio
+async def test_partner_cli_archive_publishes_ended_line_live(talk, vibe, speaking, published):  # noqa: F811
+    engine, owner, _ = talk
+    await vibe("topic", "new", "--title", "CLI end", words="Opening words")
+    with engine.connect() as conn:
+        opened = [
+            l for l in _lifecycle_lines(conn, context=instance_owner_context())
+            if l["metadata"]["event"] == "topic_opened"
+        ][-1]
+    sid = opened["content"]["references"][0]["session_id"]
+
+    published.clear()
+    await vibe("topic", "archive", sid)
+    ended_events = [
+        payload for kind, payload in published
+        if kind == "message.new"
+        and payload.get("session_id") == "ses_main"
+        and (payload.get("metadata") or {}).get("event") == "topic_ended"
+    ]
+    assert len(ended_events) == 1
+    assert ended_events[0]["metadata"]["actor_kind"] == "partner"
+    assert ended_events[0]["content"]["references"][0]["session_id"] == sid
+
+
+@pytest.mark.asyncio
+async def test_restore_point_keeps_quiet_topic_lifecycle_lines_and_reports_zero_removed(talk, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+    from core.handlers import restore_points as handler
+    from storage import context_visibility, restore_points
+
+    engine, owner, wakes = talk
+    with engine.begin() as conn:
+        restore_points.set_enabled(conn, True)
+        point = restore_points.save(conn, "ses_main", handler.capture(conn, "ses_main"), kind="manual", label=None)
+
+    sid = owner("POST", "/api/sessions", payload={"partner": "main", "reuse_empty": True}).get_json()["id"]
+    send(owner, sid, "Topic opened after point", key="rp1")
+
+    with engine.connect() as conn:
+        preview = handler._read(conn, "ses_main", point, None)
+    assert preview["messages_removed"] == 0
+
+    async def fenced(manager, adapter, target_sid, operation, **_):
+        return operation()
+
+    monkeypatch.setattr(handler, "_fenced", fenced)
+    manager = SimpleNamespace(_sqlite_engine=lambda: engine, controller=None)
+    await handler._return_to_point(manager, "ses_main", point, save_present=True, language="en")
+
+    with engine.connect() as conn:
+        after_lines = _lifecycle_lines(conn, context=instance_owner_context())
+        opened = [
+            l for l in after_lines
+            if l["metadata"]["event"] == "topic_opened"
+            and any(r.get("session_id") == sid for r in l["content"]["references"])
+        ]
+        assert len(opened) == 1
+        with context_visibility.scope(conn, "ses_main") as mask:
+            assert mask is not None
+            assert mask.message("ses_main", opened[0]["id"], None, context=False) is True
+            assert mask.message("ses_main", opened[0]["id"], None, context=True) is False

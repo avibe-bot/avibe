@@ -268,6 +268,8 @@ def test_public_surface_is_stable():
         "SessionBackendLockedError",
         # The turn watermark a bound backend switch is verified against:
         "latest_session_turn_id",
+        # Quiet person-opened topic line helper in partner main chat:
+        "emit_person_topic_opened_line",
         # A word spoken in an ended topic brings it back:
         "reopen_topic",
         # Terminal-archive guard raised by update_session on an archived row:
