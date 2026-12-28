@@ -1,0 +1,58 @@
+name: probe-rc35-row7-signed-restart
+
+# Scratch hosted macos-26 signed-App Row 7 (B) restart-prewarm acceptance driver:
+#   Dry-run on signed rc34 baseline today; flip ROW7_CANDIDATE_TAG=gh-v3.2.15rc35
+#   on Tuesday ~12:45 once rc35 is published to dl.avibe.bot.
+on:
+  push:
+    branches:
+      - scratch/rc35-row7-signed-restart
+
+permissions:
+  contents: read
+
+concurrency:
+  group: probe-rc35-row7-signed-restart
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  row7-signed-restart-macos:
+    name: Row 7 (B) signed macOS App restart-prewarm gate
+    if: github.repository == 'avibe-bot/avibe'
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          python-version: "3.12"
+
+      - name: Run signed-App Row 7 (B) restart gate (rc34 baseline dry-run)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONUNBUFFERED: "1"
+          ROW7_BASELINE_TAG: gh-v3.2.15rc34
+          ROW7_CANDIDATE_TAG: ""
+          ROW7_RUNS: "10"
+          ROW7_DRAIN_SECONDS: "62"
+          ROW7_EVIDENCE_DIR: ${{ runner.temp }}/row7-evidence
+        run: |
+          uv run --no-project --python 3.12 \
+            --with sqlalchemy --with alembic --with httpx --with packaging --with pyyaml --with psutil \
+            python scripts/_probe_signed_app_restart_row7.py
+
+      - name: Upload Row 7 (B) signed-App restart evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: row7-signed-restart-macos-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/row7-evidence
+          if-no-files-found: warn
+          retention-days: 7
