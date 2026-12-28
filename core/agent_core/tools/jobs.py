@@ -84,7 +84,9 @@ from core.process_isolation import (
     PROCESS_IDENTITY_ENV,
     PersistedProcessIdentity,
     capture_spawned_process_identity,
+    inspect_process_identity,
     new_process_identity_marker,
+    process_identity_subprocess_env,
     process_group_identity_status,
     process_identity_from_payload,
     serialize_process_identity,
@@ -632,10 +634,9 @@ class LocalJobHost:
         marker = new_process_identity_marker()
         if not _WINDOWS:
             marker += ":" + os.fsencode(job_dir).hex()
-        child_env = dict(env)
+        child_env = process_identity_subprocess_env(marker, env)
         if not child_env.get('AVIBE_SPEECH_CALL'):
             child_env.pop('AVIBE_SPEECH_CALL', None)
-        child_env[PROCESS_IDENTITY_ENV] = marker
         if self._shell.powershell:
             # Python writes a pipe in the ANSI code page otherwise; the bootstrap makes everything else UTF-8. Only
             # its standard streams: UTF-8 mode would also change the encoding of every file it opens.
@@ -1190,7 +1191,20 @@ class LocalJobHost:
             # Gone, a zombie, or unreadable: none of them proves the job still runs.
             return False
         job_dir = self.job_dir(job_id)
-        return any(argv[i : i + 2] == ["avibe-job", job_dir] for i in range(len(argv) - 1))
+        if not any(argv[i : i + 2] == ["avibe-job", job_dir] for i in range(len(argv) - 1)):
+            return False
+        live = inspect_process_identity(identity.pid)
+        return live is None or not live.other_home
+
+    def belongs_to_another_home(self, job_id: str) -> bool:
+        """Tell a copied Watch from a job that actually died without an exit code."""
+        identity = self._identity(job_id)
+        if identity is None:
+            return False
+        live = inspect_process_identity(identity.pid)
+        if live is not None and live.other_home and live.worker_fingerprint == identity.worker_fingerprint:
+            return True
+        return process_group_identity_status(identity.pid, identity, logger, "agent job") == "foreign"
 
     def _orphaned_group_runs(self, job_id: str, inspection: _Inspection | None = None) -> bool:
         """The wrapper was killed on its own (SIGKILL), but its group still provably runs the job.

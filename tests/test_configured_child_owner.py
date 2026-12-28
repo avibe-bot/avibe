@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import shutil
 import sys
 from contextlib import contextmanager, suppress
 from functools import partial
@@ -92,7 +93,8 @@ async def test_next_owner_reaps_survivor_after_definition_deletion(tmp_path, mon
     with engine.begin() as conn:
         backend = registry.create(conn, name="Fixture", verified=registry.CheckedCommand("fixture", False, []))
     owner = child_owner.for_controller(SimpleNamespace())
-    peer = AcpClient(fake_acp_server_command(config={"holdAfterEof": True}), prepare_launch=partial(owner.prepare, backend))
+    peer = AcpClient(fake_acp_server_command(config={"holdAfterEof": True}), env=dict(os.environ),
+                     prepare_launch=partial(owner.prepare, backend))
     control = await asyncio.create_subprocess_exec(sys.executable, "-c", "import time; time.sleep(60)")
     try:
         await peer.start()
@@ -117,6 +119,18 @@ async def test_next_owner_reaps_survivor_after_definition_deletion(tmp_path, mon
         with engine.begin() as conn:
             registry.remove(conn, backend)
         runtime.release_service_instance_lock(verify_owner=True)
+        with monkeypatch.context() as m:
+            copy = tmp_path / "copied-home"
+            m.setenv("AVIBE_HOME", str(copy))
+            runtime.acquire_service_instance_lock()
+            try:
+                copied_owner = child_owner.for_controller(SimpleNamespace())
+                shutil.copytree(owner.root, copied_owner.root)
+                await asyncio.to_thread(copied_owner.sweep)
+                assert not list(copied_owner.root.rglob("*.json"))
+                assert path.exists() and psutil.Process(pid).create_time() == birth
+            finally:
+                runtime.release_service_instance_lock(verify_owner=True)
         next_owner = child_owner.for_controller(SimpleNamespace())
         next_owner.sweep()  # No exclusive ownership yet; cannot signal.
         assert path.exists() and psutil.Process(pid).create_time() == birth
