@@ -1024,6 +1024,12 @@ CI_SCREENTIME_CMD_TIMEOUT_S = 15
 CI_SCREENTIME_CMD_MAX_BYTES = 16 * 1024
 CI_SCREENTIME_POLL_ATTEMPTS = 4
 CI_SCREENTIME_POLL_INTERVAL_S = 0.5
+CI_SCREENTIME_MAX_ROUNDS = 4
+CI_SCREENTIME_RETRY_INTERVAL_S = 15.0
+CI_SCREENTIME_RETRY_BUDGET_S = 180.0
+CI_SCREENTIME_RESTART_SHUTDOWN_TIMEOUT_S = 30
+CI_SCREENTIME_RESTART_BOOT_TIMEOUT_S = 30
+CI_SCREENTIME_RESTART_BOOTSTATUS_TIMEOUT_S = 60
 CI_SCREENTIME_DETAIL_CHARS = 200
 
 
@@ -1066,6 +1072,7 @@ def _safe_ci_screentime_print(line: str) -> None:
 
 
 _ci_screentime_sleep = time.sleep
+_ci_screentime_monotonic = time.monotonic
 
 
 def _run_ci_screentime_cmd(cmd: list[str], *, timeout: float) -> dict[str, object]:
@@ -1147,8 +1154,93 @@ def _classify_screentime_list_result(res: dict[str, object]) -> str:
     return 'unknown'
 
 
-def disable_ci_screentime_agent(simulator_id: str) -> dict[str, object]:
+def _ci_screentime_step_timeout(base_timeout: float, deadline: float | None) -> float:
+    if deadline is None:
+        return base_timeout
+    return min(base_timeout, max(0.0, deadline - _ci_screentime_monotonic()))
+
+
+def _run_ci_screentime_round(
+    sim_id: str,
+    *,
+    deadline: float | None,
+) -> tuple[str, int, list[str], dict[str, dict[str, object]]]:
+    list_cmd = ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'list', CI_SCREENTIME_AGENT_LABEL]
+    results: dict[str, dict[str, object]] = {}
+    step_order: list[str] = []
+
+    def run_step(name: str, cmd: list[str]) -> dict[str, object]:
+        step_order.append(name)
+        res = _run_ci_screentime_cmd(cmd, timeout=_ci_screentime_step_timeout(CI_SCREENTIME_CMD_TIMEOUT_S, deadline))
+        results[name] = res
+        return res
+
+    run_step('before', list_cmd)
+    disable_res = run_step(
+        'disable',
+        ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'disable', CI_SCREENTIME_SERVICE_TARGET],
+    )
+    if _needs_legacy_screentime_target_fallback(disable_res):
+        run_step(
+            'disable_fallback',
+            ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'disable', CI_SCREENTIME_LEGACY_SERVICE_TARGET],
+        )
+    bootout_res = run_step(
+        'bootout',
+        ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'bootout', CI_SCREENTIME_SERVICE_TARGET],
+    )
+    if _needs_legacy_screentime_target_fallback(bootout_res):
+        run_step(
+            'bootout_fallback',
+            ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'bootout', CI_SCREENTIME_LEGACY_SERVICE_TARGET],
+        )
+    run_step('remove', ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'remove', CI_SCREENTIME_AGENT_LABEL])
+
+    after_res = run_step('after', list_cmd)
+    after_state = _classify_screentime_list_result(after_res)
+    polls = 0
+    while after_state == 'present' and polls < CI_SCREENTIME_POLL_ATTEMPTS:
+        if deadline is not None:
+            remaining = deadline - _ci_screentime_monotonic()
+            if remaining <= 0:
+                break
+            _ci_screentime_sleep(min(CI_SCREENTIME_POLL_INTERVAL_S, remaining))
+        else:
+            _ci_screentime_sleep(CI_SCREENTIME_POLL_INTERVAL_S)
+        polls += 1
+        after_res = _run_ci_screentime_cmd(
+            list_cmd,
+            timeout=_ci_screentime_step_timeout(CI_SCREENTIME_CMD_TIMEOUT_S, deadline),
+        )
+        results['after'] = after_res
+        after_state = _classify_screentime_list_result(after_res)
+
+    return after_state, polls, step_order, results
+
+
+def _emit_ci_screentime_not_gone_warning(
+    *,
+    shard_index: int | None,
+    after_state: str,
+    rounds: int,
+    restarted: bool,
+) -> None:
+    shard_prefix = f'Shard {shard_index}: ' if type(shard_index) is int else ''
+    safe_state = after_state if after_state in {'present', 'unknown'} else 'unknown'
+    _safe_ci_screentime_print(
+        f'::warning title=iOS simulator ScreenTime agent not neutralized::'
+        f'{shard_prefix}{CI_SCREENTIME_AGENT_LABEL} still not absent '
+        f'(after_state={safe_state}, rounds={rounds}, restarted={str(restarted).lower()})'
+    )
+
+
+def disable_ci_screentime_agent(simulator_id: str, *, shard_index: int | None = None) -> dict[str, object]:
     """Best-effort bounded neutralization of unmigrated ScreenTimeSettingsAgent in CI simulators.
+
+    Retries up to ``CI_SCREENTIME_MAX_ROUNDS`` rounds spaced ``CI_SCREENTIME_RETRY_INTERVAL_S``
+    apart within ``CI_SCREENTIME_RETRY_BUDGET_S`` (3 minutes). If still not absent, restarts the
+    simulator once (``shutdown``, ``boot``, ``bootstatus -b``) and runs one final round. Emits a
+    visible ``::warning::`` naming the shard if still not absent at the end.
 
     Runs only when ``GITHUB_ACTIONS == 'true'`` and ``simulator_id`` is non-empty.
     Never raises and never touches receipt, evidence, verdict, or exit code.
@@ -1156,50 +1248,67 @@ def disable_ci_screentime_agent(simulator_id: str) -> dict[str, object]:
     sim_id = (simulator_id or '').strip()
     if os.environ.get('GITHUB_ACTIONS') != 'true' or not sim_id:
         return {'skipped': True, 'gone': False, 'steps': {}}
+    rounds = 0
+    restarted = False
     try:
-        list_cmd = ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'list', CI_SCREENTIME_AGENT_LABEL]
-        results: dict[str, dict[str, object]] = {}
-        step_order: list[str] = []
-
-        def run_step(name: str, cmd: list[str]) -> dict[str, object]:
-            step_order.append(name)
-            res = _run_ci_screentime_cmd(cmd, timeout=CI_SCREENTIME_CMD_TIMEOUT_S)
-            results[name] = res
-            return res
-
-        run_step('before', list_cmd)
-        disable_res = run_step(
-            'disable',
-            ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'disable', CI_SCREENTIME_SERVICE_TARGET],
-        )
-        if _needs_legacy_screentime_target_fallback(disable_res):
-            run_step(
-                'disable_fallback',
-                ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'disable', CI_SCREENTIME_LEGACY_SERVICE_TARGET],
-            )
-        bootout_res = run_step(
-            'bootout',
-            ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'bootout', CI_SCREENTIME_SERVICE_TARGET],
-        )
-        if _needs_legacy_screentime_target_fallback(bootout_res):
-            run_step(
-                'bootout_fallback',
-                ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'bootout', CI_SCREENTIME_LEGACY_SERVICE_TARGET],
-            )
-        run_step('remove', ['xcrun', 'simctl', 'spawn', sim_id, 'launchctl', 'remove', CI_SCREENTIME_AGENT_LABEL])
-
-        after_res = run_step('after', list_cmd)
-        after_state = _classify_screentime_list_result(after_res)
+        retry_deadline = _ci_screentime_monotonic() + CI_SCREENTIME_RETRY_BUDGET_S
+        after_state = 'unknown'
         polls = 0
-        while after_state == 'present' and polls < CI_SCREENTIME_POLL_ATTEMPTS:
-            _ci_screentime_sleep(CI_SCREENTIME_POLL_INTERVAL_S)
-            polls += 1
-            after_res = _run_ci_screentime_cmd(list_cmd, timeout=CI_SCREENTIME_CMD_TIMEOUT_S)
-            results['after'] = after_res
-            after_state = _classify_screentime_list_result(after_res)
+        step_order: list[str] = []
+        results: dict[str, dict[str, object]] = {}
+        restart_steps: dict[str, dict[str, object]] = {}
+
+        for round_num in range(1, CI_SCREENTIME_MAX_ROUNDS + 1):
+            if round_num > 1:
+                remaining = retry_deadline - _ci_screentime_monotonic()
+                if remaining <= CI_SCREENTIME_RETRY_INTERVAL_S:
+                    break
+                _ci_screentime_sleep(CI_SCREENTIME_RETRY_INTERVAL_S)
+                if _ci_screentime_monotonic() >= retry_deadline:
+                    break
+            rounds = round_num
+            after_state, polls, step_order, results = _run_ci_screentime_round(
+                sim_id,
+                deadline=retry_deadline,
+            )
+            if after_state == 'absent':
+                break
+
+        if after_state != 'absent':
+            restarted = True
+            restart_steps['restart_shutdown'] = _run_ci_screentime_cmd(
+                ['xcrun', 'simctl', 'shutdown', sim_id],
+                timeout=CI_SCREENTIME_RESTART_SHUTDOWN_TIMEOUT_S,
+            )
+            restart_steps['restart_boot'] = _run_ci_screentime_cmd(
+                ['xcrun', 'simctl', 'boot', sim_id],
+                timeout=CI_SCREENTIME_RESTART_BOOT_TIMEOUT_S,
+            )
+            restart_steps['restart_bootstatus'] = _run_ci_screentime_cmd(
+                ['xcrun', 'simctl', 'bootstatus', sim_id, '-b'],
+                timeout=CI_SCREENTIME_RESTART_BOOTSTATUS_TIMEOUT_S,
+            )
+            rounds += 1
+            after_state, polls, step_order, results = _run_ci_screentime_round(
+                sim_id,
+                deadline=None,
+            )
 
         gone = after_state == 'absent'
-        parts = [f'gone={str(gone).lower()}', f'after_state={after_state}', f'polls={polls}']
+        parts = [
+            f'gone={str(gone).lower()}',
+            f'after_state={after_state}',
+            f'polls={polls}',
+            f'rounds={rounds}',
+            f'restarted={str(restarted).lower()}',
+        ]
+        if type(shard_index) is int:
+            parts.append(f'shard={shard_index}')
+        for name, step in restart_steps.items():
+            rc = step['rc']
+            rc_str = 'timeout' if step['timed_out'] else ('err' if rc is None else str(rc))
+            detail = str(step['detail'] or '')
+            parts.append(f'{name}=rc:{rc_str}({detail})' if detail else f'{name}=rc:{rc_str}')
         for name in step_order:
             step = results[name]
             rc = step['rc']
@@ -1207,6 +1316,13 @@ def disable_ci_screentime_agent(simulator_id: str) -> dict[str, object]:
             detail = str(step['detail'] or '')
             parts.append(f'{name}=rc:{rc_str}({detail})' if detail else f'{name}=rc:{rc_str}')
         _safe_ci_screentime_print(f'[ci-screentime] neutralize {" ".join(parts)}')
+        if not gone:
+            _emit_ci_screentime_not_gone_warning(
+                shard_index=shard_index,
+                after_state=after_state,
+                rounds=rounds,
+                restarted=restarted,
+            )
         return {
             'skipped': False,
             'simulator_id': sim_id,
@@ -1214,17 +1330,29 @@ def disable_ci_screentime_agent(simulator_id: str) -> dict[str, object]:
             'gone': gone,
             'after_state': after_state,
             'polls': polls,
+            'rounds': rounds,
+            'restarted': restarted,
+            'restart_steps': restart_steps,
             'steps': results,
         }
     except Exception as exc:
         reason = _sanitize_ci_screentime_text(f'{type(exc).__name__}: {exc}', limit=CI_SCREENTIME_DETAIL_CHARS)
         _safe_ci_screentime_print(f'[ci-screentime] neutralize skipped: {reason}')
+        _emit_ci_screentime_not_gone_warning(
+            shard_index=shard_index,
+            after_state='unknown',
+            rounds=rounds,
+            restarted=restarted,
+        )
         return {
             'skipped': False,
             'simulator_id': sim_id,
             'label': CI_SCREENTIME_AGENT_LABEL,
             'gone': False,
             'after_state': 'unknown',
+            'rounds': rounds,
+            'restarted': restarted,
+            'restart_steps': {},
             'steps': {},
         }
 
@@ -1380,7 +1508,7 @@ def collect(temp, index):
             # grants/install on fixture-owned devices remain in run_methods.
             subprocess.run(['xcrun', 'simctl', 'bootstatus', os.environ['SIMULATOR_ID'], '-b'], check=True)
             if os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('SIMULATOR_ID'):
-                disable_ci_screentime_agent(os.environ['SIMULATOR_ID'])
+                disable_ci_screentime_agent(os.environ['SIMULATOR_ID'], shard_index=index)
             result = raw / f'{target}.xcresult'
             log_path = raw / f'{target}.log'
             inject_drill_failure = (
@@ -1444,7 +1572,7 @@ def collect(temp, index):
                             check=True,
                         )
                         if os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('SIMULATOR_ID'):
-                            disable_ci_screentime_agent(os.environ['SIMULATOR_ID'])
+                            disable_ci_screentime_agent(os.environ['SIMULATOR_ID'], shard_index=index)
                         r_result = raw / f'{target}-retry-{r_idx}.xcresult'
                         r_log_raw = raw / f'{target}-retry-{r_idx}.log'
                         os.environ.pop(DRILL_ENV_KEY, None)
