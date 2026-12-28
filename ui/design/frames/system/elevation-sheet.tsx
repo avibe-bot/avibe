@@ -93,7 +93,7 @@ export function ElevationSheet() {
           <div className="flex h-[92px] w-64 items-center justify-center gap-3 rounded-xl border border-edge bg-surface shadow-elevation-0">
             <Button variant="outline" size="xs" className="ring-2 ring-ring ring-offset-2 ring-offset-background">
               <Check />
-              标记已读
+              标为已读
             </Button>
           </div>
         </Specimen>

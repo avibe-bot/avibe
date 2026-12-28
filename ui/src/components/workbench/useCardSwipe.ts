@@ -11,6 +11,7 @@ import { useLatestRef } from '../../lib/useLatestRef';
 // - `open` (topic rows, ui/design: topics/swipe/*): pulling toward an enabled side uncovers a button
 //   of a given `width` and stays open once released past half that width or flicked that way; pulling
 //   beyond `width` follows with rising resistance and never commits. From open it can be pulled back,
+//   an open row pulled back stops at rest and never uncovers its other side in the same stroke,
 //   and at most one row stays open at a time (closing on tap on itself/another row/elsewhere, scroll,
 //   pulling another row, pagehide/background, unmount, or Escape).
 //
@@ -904,7 +905,9 @@ export function useCardSwipe(
     }
 
     const raw = current.base + event.clientX - current.x;
-    current.offset = applyResistance(raw, startRef.current, endRef.current);
+    // An open row pulled back stops at rest: closing one side never uncovers the other.
+    const from = openSideRef.current;
+    current.offset = applyResistance(raw, from === 'end' ? null : startRef.current, from === 'start' ? null : endRef.current);
     trackGesture(current.samples, { t: event.timeStamp, at: event.clientX });
     place(current.offset);
 
