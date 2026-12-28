@@ -6,6 +6,7 @@ than before has a day in which its owner can say so. Contract B2, `bfe14e0c`.
 """
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import hashlib
@@ -93,16 +94,17 @@ class Heads:
     """The signed heads that we HAVE: our own copy of the list reaches so far, with this very value."""
 
     def __init__(self, heads: Iterable[Head]):
-        self._heads = sorted(heads, key=lambda head: head.time)
-
-    @property
-    def newest(self) -> int | None:
-        """The one clock of the list. Neither ours nor avibe.bot's."""
-        return self._heads[-1].time if self._heads else None
+        self._reach, self._times, self.newest = [], [], None  # How far it went, and since when: only where it went on.
+        for head in sorted(heads, key=lambda head: head.time):
+            if not self._reach or head.n > self._reach[-1]:
+                self._reach.append(head.n)
+                self._times.append(head.time)
+            self.newest = head.time  # The one clock of the list. Neither ours nor avibe.bot's.
 
     def since(self, n: int) -> int | None:
         """When it was first signed that this line stands there."""
-        return next((head.time for head in self._heads if head.n >= n), None)
+        at = bisect_left(self._reach, n)
+        return self._times[at] if at < len(self._times) else None
 
     def stood(self, n: int, *, waits: bool) -> bool:
         since = self.since(n)
