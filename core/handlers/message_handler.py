@@ -1765,7 +1765,7 @@ class MessageHandler(BaseHandler):
         return AgentInputMetadata(
             im_origin=origin,
             # The line for words that are lost is from nobody. A comment on a page names its kind here (``show_annotation``).
-            user_id=context.user_id if spec.get("author_name") != NET else None,
+            user_id=None if spec.get("delivery_source") == "harness" and spec.get("author_name") == NET else context.user_id,
             user_name=await self._input_user_name(context),
             workbench_owner=is_workbench_owner(context.platform, context.user_id, metadata),
             voice=is_voice_input(metadata),

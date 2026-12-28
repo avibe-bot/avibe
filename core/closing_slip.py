@@ -190,12 +190,12 @@ def came_back(conn: Connection, session_id: str, turn_id: str) -> int | None:
 
 def _heard_last(conn: Connection, turn_id: str) -> Mapping[str, Any] | None:
     """The last input of this Turn that a person said; an emoji on a message is no word and is owed none. A chat app's is
-    kept as a Harness input that names its room."""
+    kept as a Harness input that names its room. Only Vibey counts its context: elsewhere the place in the Turn says who came last."""
     return conn.execute(sql(
         "SELECT d.*, json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.room') AS im_room "
         "FROM message_deliveries d JOIN messages m ON m.id = d.message_id WHERE d.turn_id = :turn AND d.state = 'accepted' "
         "AND json_extract(m.metadata_json, '$.reaction') IS NOT 1 AND (m.author = 'user' OR json_type(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin') = 'object') "
-        "ORDER BY m.context_seq IS NULL DESC, m.context_seq DESC LIMIT 1"), {"turn": turn_id}).mappings().first()
+        "ORDER BY m.context_seq IS NULL DESC, m.context_seq DESC, d.turn_position DESC LIMIT 1"), {"turn": turn_id}).mappings().first()
 
 
 def _line(conn: Connection, session_id: str, heard: Mapping[str, Any] | None) -> str:
@@ -243,7 +243,7 @@ def said_at_last(text: str | None, activities: Iterable[Any]) -> dict[str, Any]:
     where it wrote something about that, whose Runs it was."""
     about = list(activities or ())
     runs = sorted({run for activity in about for run in (activity.run_id, *(activity.metadata.get("run_ids") or ())) if run})
-    began = next((activity.turn_id for activity in reversed(about) if activity.turn_id), None)
+    began = next((turn for activity in reversed(about) if (turn := activity.turn_id or activity.metadata.get("began_in"))), None)
     return {**({"origin_turn": began} if began else {}), **({LAST_WORDS: runs} if strip_silent_blocks(text or "").strip() else {})}
 
 

@@ -258,6 +258,30 @@ def test_the_line_has_the_authority_and_the_place_of_who_asked(chat):
     assert heard['metadata']['resource_user_context'] == asker and heard['platform'] == 'telegram'
 
 
+def test_somebody_called_like_a_line_of_the_system_stays_somebody(chat, monkeypatch):
+    from tests.test_quotes_both_ways import _read
+
+    monkeypatch.setattr('tests.test_quotes_both_ways.QUIET', SimpleNamespace(include_time_info=False, include_user_info=True))
+    tid = begin(chat)
+    with chat.engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE messages SET author_id='u7', author_name='closing_net' WHERE session_id=? AND author='user'", (chat.sid,))
+    assert 'from' in _read(chat.engine, [chat.wakes[-1]], tid)[0]
+
+
+def test_the_line_names_the_last_of_his_questions(chat):
+    tid = begin(chat, 'The first question')
+    send(chat.owner, chat.sid, 'The second one', key='joins')
+    with chat.engine.begin() as conn:
+        row = store.get_delivery(conn, chat.wakes[-1]['id'])
+        opened = store.open_steer_attempt(conn, row['id'], expected_version=row['version'], turn_id=tid, attempt_id='joins',
+                                          expected_native_turn_id=store.get_turn(conn, tid)['native_turn_id'])
+        assert store.mark_attempt_receipt(conn, row['id'], expected_version=opened['version'], outcome='accepted', receipt={})
+        assert store.materialize_steer_acceptance(conn, leader_delivery_id=row['id'], expected_attempt_id='joins', turn_id=tid, evidence={})
+    numbers = {row['text']: row['number'] for row in chat.owner('GET', f'/api/sessions/{chat.sid}/messages').get_json()['messages']}
+    line, = ends_with_words(chat, tid)
+    assert line['dispatch_text'].endswith(f"vibe send {chat.sid}/{numbers['The second one']}]"), (line['dispatch_text'], numbers)
+
+
 @pytest.mark.parametrize('why', ['a word was sent', 'it failed', 'nobody asked', 'it has an answer on a page', 'he put the chat away'])
 @pytest.mark.asyncio
 async def test_words_that_are_not_lost_do_not_come_back(chat, published, monkeypatch, why):  # noqa: F811

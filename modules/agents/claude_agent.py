@@ -4802,6 +4802,7 @@ class ClaudeAgent(BaseAgent):
                 delivery_key_external=delivery_key,
                 phase_id=phase_id,
                 detached=detached,
+                began_in=turn_id if detached and getattr(pending_request, "_claude_synthetic_owner", False) else None,
             )
         except Exception as error:
             # Terminal Result provenance is authoritative even when the
