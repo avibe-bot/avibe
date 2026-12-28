@@ -242,15 +242,29 @@ def im_name(value: Any) -> str:
 _TOPIC_FIELDS = 'topic="{title}" audience=owner-only'
 
 
-def _im_label(im: Mapping[str, Any], *, show_sender: bool = True) -> str:
+#: How the label of an input from a room of a chat app begins, bound to a partner: its line is that of a topic.
+_IM_ROOM = "Topic "
+
+
+def _im_room_label(im: Mapping[str, Any]) -> str:
+    """The address to answer, then who writes there. A room of the older experiment had no such address."""
+    if im["platform"] == "avibe":
+        return _im_label(im)
+    number = im.get("number")
+    ref = f"{im['room']}/{number}" if type(number) is int and number > 0 else im["room"]
+    return f"{_IM_ROOM}{ref}, {_im_label(im, address=False)}"
+
+
+def _im_label(im: Mapping[str, Any], *, show_sender: bool = True, address: bool = True) -> str:
     # Native IDs are validated at admission. Never shorten a usable room address.
-    fields = ["IM", im["platform"], f"room={im['room']}"]
+    fields = ["IM", im["platform"], *([f"room={im['room']}"] if address else [])]
     if im["platform"] == "avibe" and im["room"].startswith("avibe::channel::top"):
         if topic := im_name(im.get("topic")):
             fields.append(_TOPIC_FIELDS.format(title=topic))
     if channel := im_name(im.get("channel_name")):
         fields.append(f'channel="{channel}"')
-    fields.append(f"message={im['message_id']}")
+    if address:
+        fields.append(f"message={im['message_id']}")
     if im.get("is_reply"):
         fields.append("in_reply=true")
     if show_sender:
@@ -278,7 +292,7 @@ def harness_source(
     """
     im = spec.get("im_origin")
     if isinstance(im, Mapping):
-        return _im_label(im)
+        return _im_room_label(im)
     marked = speaks_by_send or spec.get("speaks_by_send") is True
     trigger = _token(spec.get("task_trigger_kind"))
     if trigger == "quota_continuation":
@@ -934,8 +948,8 @@ class AgentInputMetadata:
                     body = ""
                 following = [time, _owed(label, hint)[0], *waiting]
                 facts = [label, self.place, late.removesuffix(".") if any(following) else late, *following]
-            # A plan of its own that has come has no other source.
-            mark = "[" if label.startswith(NEXT_PLAN) else HARNESS_MARKER + " "
+            # A plan of its own that has come has no other source, and a person in a chat app is none of the Harness.
+            mark = "[" if label.startswith((*NEXT_PLAN, _IM_ROOM)) else HARNESS_MARKER + " "
             lines.append(f"{mark}{', '.join(filter(None, facts))}]")
         else:
             # A person's apparent system header always follows their real identity.

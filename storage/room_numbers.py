@@ -74,16 +74,22 @@ def _allocate(conn, sid, row):
     return result.lastrowid if result.rowcount else number_for(conn, sid, row['id'])
 
 
-def reserve(conn: Connection, room: str, message_id: str) -> None:
+def reserve(conn: Connection, room: str, message_id: str) -> int | None:
     """The number of words that are about to be given to a program which keeps its own memory: it reads them only once, so
-    their number has to stand above them then. The Message takes it over when the words are taken in."""
+    their number has to stand above them then. The Message takes it over when the words are taken in. Words from a room of
+    a chat app get it when they come in: no Message of a topic ever does."""
     from config.json_time import utc_now_iso_z
 
     try:
         with optional_step(conn):
-            _allocate(conn, room, {'id': message_id, 'author': 'user', 'type': 'user', 'created_at': utc_now_iso_z()})
+            return _allocate(conn, room, {'id': message_id, 'author': 'user', 'type': 'user', 'created_at': utc_now_iso_z()})
     except StepFailed:
         logging.getLogger(__name__).warning('Room number unavailable ahead of Message=%s', message_id)
+        return None
+
+
+def release(conn: Connection, number: int, message_id: str) -> None:
+    conn.exec_driver_sql('DELETE FROM agent_messages WHERE number=? AND room_message_id=? AND sender_session_id IS NULL', (number, message_id))
 
 
 def give(conn: Connection, sid: str, row: dict) -> None:

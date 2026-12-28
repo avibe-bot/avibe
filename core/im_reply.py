@@ -1,8 +1,7 @@
-"""Room authorization and at-most-once ownership for a Bot's IM send."""
+"""The rooms of chat apps bound to a partner: which it may speak in, and where that is."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import time
@@ -12,15 +11,14 @@ from sqlalchemy import case, func, or_, select
 from sqlalchemy.engine import Connection, Engine
 
 from config.v2_settings import make_thread_native_id
-from core.agent_core.tools.base import CallInstance
 from core.bots import bot_handle_for_session_id
 from core.im_input import _NATIVE_ID
 from core.input_source import IM_PLATFORMS
 from core.scheduled_tasks_models import ParsedSessionKey, parse_session_key
 from modules.im import MessageContext
 from storage.agent_session_rows import visible_bot_session_agent_id
-from storage.message_deliveries import execution_delivery_payload, native_dedupe_key
-from storage.models import message_deliveries, messages, scope_settings, scopes
+from storage.message_deliveries import execution_delivery_payload, native_dedupe_key, scheduled_delivery_provenance
+from storage.models import message_deliveries, scope_settings, scopes
 from storage.settings_service import make_scope_id, room_handles
 
 
@@ -127,7 +125,7 @@ def bound_room_counts(conn: Connection, handles: list[str]) -> dict[str, dict[st
 
 
 def has_bound_room(engine: Engine, session_id: str) -> bool:
-    """Turn-start offer only. Transport readiness and exact send authorization stay live."""
+    """Whether its prompt says what a room of a chat app is. Where it may speak is asked anew before every part (``destination``)."""
     handle = bot_handle_for_session_id(session_id)
     if not handle:
         return False
@@ -140,6 +138,17 @@ def has_bound_room(engine: Engine, session_id: str) -> bool:
 def room_message_id(seq: int = 0) -> str:
     # Sortable across both directions. The sequence is only a lookup hint, not a witness.
     return f"rmsg_{time.time_ns():019d}_{seq}_{uuid.uuid4().hex}"
+
+
+def answered(conn: Connection, session_id: str, room: str, number: int) -> str:
+    """The app's own id of the message with this number, which has to be one of this very room."""
+    row = conn.exec_driver_sql("SELECT d.* FROM agent_messages n CROSS JOIN message_deliveries d ON d.id = n.room_message_id "
+                               "WHERE n.number = ? AND n.receiver_session_id = ? AND d.session_id = ?", (number, session_id, session_id)).mappings().first()
+    provenance = scheduled_delivery_provenance(execution_delivery_payload(conn, dict(row))) if row else None
+    origin = ((provenance or {}).get("platform_specific") or {}).get("im_origin")
+    if not isinstance(origin, dict) or origin.get("room") != room or origin.get("number") != number:
+        raise Refused("room_wrong_answer")
+    return origin["message_id"]
 
 
 def destination(engine: Engine, session_id: str, room: ParsedSessionKey, reply_to: str | None) -> MessageContext:
@@ -178,46 +187,3 @@ def destination(engine: Engine, session_id: str, room: ParsedSessionKey, reply_t
                 thread = None
     return MessageContext(user_id=room.scope_id if room.is_dm else "", channel_id=channel, platform=platform,
                           thread_id=thread, platform_specific={"is_dm": room.is_dm, "exact_room": True})
-
-
-def _claim_path(call: CallInstance) -> str:
-    return "$.im_send_" + hashlib.sha256(call.tool_call_id.encode()).hexdigest()
-
-
-def _public_receipt(saved: str) -> dict:
-    receipt = json.loads(saved)
-    receipt.pop('display_text', None)  # Room projection only, never echo the body in the tool result.
-    receipt.pop('silent_envelope', None)
-    return receipt
-
-
-def recorded_send(engine: Engine, call: CallInstance) -> dict | None:
-    """Read only: a restart after adapter completion must not discard delivery evidence."""
-    with engine.connect() as conn:
-        saved = conn.scalar(select(func.json_extract(messages.c.metadata_json, _claim_path(call))).where(
-            messages.c.id == call.response_id, messages.c.session_id == call.session_id,
-            messages.c.context_seq == call.response_seq, messages.c.author == "agent",
-        ))
-    return _public_receipt(saved) if saved else None
-
-
-def claim(engine: Engine, call: CallInstance, receipt: dict | None = None) -> dict | None:
-    """Reserve before I/O. A crash leaves 'uncertain', never permission to repeat.
-
-    Provider ids can repeat across responses. Keep the claim on the committed
-    response itself, not a synthetic Web result or a separate global ledger.
-    """
-    path = _claim_path(call)
-    meta = messages.c.metadata_json
-    owner = (messages.c.id == call.response_id, messages.c.session_id == call.session_id,
-             messages.c.context_seq == call.response_seq, messages.c.author == "agent")
-    previous = func.json_extract(meta, path)
-    with engine.begin() as conn:
-        value = json.dumps(receipt or {'ok': False, 'code': 'uncertain'})
-        write = messages.update().where(*owner).values(metadata_json=func.json_set(func.coalesce(meta, "{}"), path, value))
-        if receipt is None:
-            write = write.where(previous.is_(None))
-        if conn.execute(write).rowcount != 1:
-            saved = conn.scalar(select(previous).where(*owner))
-            return _public_receipt(saved) if saved else {"ok": False, "code": "bot_unavailable"}
-    return None

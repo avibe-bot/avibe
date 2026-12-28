@@ -153,17 +153,8 @@ def reached_nobody(conn: Connection, turn_id: str, *, person: bool) -> bool:
     """Whether the words of this Turn are lost: a person asked and no person was told, or nothing went out at all."""
     from core.speech import spoken
 
-    if any(word.kind == "room" or not person for word in spoken(conn, turn_id)):
+    if any(word.kind != "session" or not person for word in spoken(conn, turn_id)):  # A room of a chat app is people too.
         return False
-    # ``reply`` keeps its receipt on the response that made the call. A chat app's room is people.
-    for metadata in conn.execute(sql(
-        f"SELECT metadata_json FROM messages WHERE {MESSAGE_TURN_ID_SQL} = :turn AND instr(metadata_json, '\"im_send_') > 0"
-    ), {"turn": turn_id}).scalars().all():
-        for key, value in json.loads(metadata).items():
-            if key.startswith("im_send_") and isinstance(value, str):
-                with suppress(ValueError, AttributeError):
-                    if json.loads(value).get("ok") is True:
-                        return False
     # An answer on a Show Page stands where he asked; a note it put there itself (``vibe show mark``) answers nobody. It keeps
     # no Turn: it is one this Session has given since this one began, on its own page or on that of a topic.
     from storage import rooms
@@ -192,7 +183,8 @@ def _heard_last(conn: Connection, turn_id: str) -> Mapping[str, Any] | None:
     """The last input of this Turn that a person said; an emoji on a message is no word and is owed none. A chat app's is
     kept as a Harness input that names its room. Only Vibey counts its context: elsewhere the place in the Turn says who came last."""
     return conn.execute(sql(
-        "SELECT d.*, json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.room') AS im_room "
+        "SELECT d.*, json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.room') AS im_room, "
+        "json_extract(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin.number') AS im_number "
         "FROM message_deliveries d JOIN messages m ON m.id = d.message_id WHERE d.turn_id = :turn AND d.state = 'accepted' "
         "AND json_extract(m.metadata_json, '$.reaction') IS NOT 1 AND (m.author = 'user' OR json_type(m.metadata_json, '$.scheduled_provenance.platform_specific.im_origin') = 'object') "
         "ORDER BY m.context_seq IS NULL DESC, m.context_seq DESC, d.turn_position DESC LIMIT 1"), {"turn": turn_id}).mappings().first()
@@ -201,11 +193,11 @@ def _heard_last(conn: Connection, turn_id: str) -> Mapping[str, Any] | None:
 def _line(conn: Connection, session_id: str, heard: Mapping[str, Any] | None) -> str:
     """With the command that reaches the person where he spoke last; else the Session's own main chat."""
     from core.agent_input import resolve_room_input
-    from core.speaking_texts import unheard_line, unheard_line_im
+    from core.speaking_texts import unheard_line
     from storage import rooms
 
     if heard and heard["im_room"]:
-        return unheard_line_im(heard["im_room"])
+        return unheard_line(f"{heard['im_room']}/{heard['im_number']}" if heard["im_number"] else heard["im_room"])
     room = resolve_room_input(conn, session_id, dict(heard), {"platform": "avibe", "source": "user"}) if heard else None
     return unheard_line(f"{room.address}/{room.number}" if room and room.number else room.address if room else rooms.address_of(session_id))
 

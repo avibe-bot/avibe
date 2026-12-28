@@ -407,21 +407,26 @@ async def test_the_line_names_where_he_spoke_last(engine, slip, tmp_path, monkey
     assert _inputs(harness)[-1] == unheard_line('top7k2m9/51') and asked == ['dlv_steer_What_is_']
 
 
-@pytest.mark.parametrize('replied', [False, True])
-async def test_a_person_in_a_chat_app_is_answered_there(engine, slip, tmp_path, replied):  # noqa: F811
-    """His words come as a Harness input that names its room, and only ``reply`` reaches him."""
-    origin = {'platform': 'telegram', 'room': 'telegram::-100123', 'sender_id': '7', 'role': 'admin'}
+@pytest.mark.parametrize('became, replied', [
+    (None, False), ({'ok': True}, True), ({'ok': False, 'code': 'room_refused'}, False),
+    ({'ok': False, 'code': 'room_not_confirmed'}, True), ({'ok': False, 'code': 'room_partly'}, True)])
+async def test_a_person_in_a_chat_app_is_answered_there(engine, slip, tmp_path, became, replied):  # noqa: F811
+    """His words come as a Harness input that names its room, and what was said there was said to him."""
+    origin = {'platform': 'telegram', 'room': 'telegram::channel::-100123', 'sender_id': '7', 'role': 'admin', 'number': 50433}
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('It is 42.'))], [Done(assistant(''))]], session_id=SID)
     request = harness.request('What is it?', author='harness', author_name='im_input', metadata={'scheduled_provenance': {'platform_specific': {'im_origin': origin}}})
-    if replied:
+    if became:
         with engine.begin() as conn:
             conn.exec_driver_sql(
-                "INSERT INTO messages (id, session_id, platform, author, type, source, content_text, content_json, metadata_json, created_at, updated_at) VALUES ('msg_r', ?, 'avibe', 'agent', 'assistant', 'agent', '', '{}', ?, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
-                (SID, json.dumps({'turn_id': _turn(request.context), 'im_send_c1': json.dumps({'ok': True, 'room': origin['room']})})))
+                "INSERT INTO messages (id, session_id, platform, author, type, source, content_text, content_json, metadata_json, created_at, updated_at) VALUES ('topic:r', ?, 'avibe', 'agent', 'assistant', 'agent', '', '{}', ?, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
+                (SID, json.dumps({'turn_id': _turn(request.context), 'app_room': origin['room'], 'carried': became})))
+            conn.exec_driver_sql(
+                "INSERT INTO agent_messages (room_message_id, sender_session_id, receiver_session_id, wished, held_state, reply_wanted, created_at, sender_turn_id) "
+                "VALUES ('topic:r', ?, ?, 'room', 'room', 0, '2026-12-27T00:00:00Z', ?)", (SID, SID, _turn(request.context)))
     await harness.agent.handle_message(request)
     assert len(harness.provider.requests) == (1 if replied else 2)
     if not replied:
-        assert _inputs(harness)[-1] == '[Nobody reads the final message. To say this to the user: reply with room=telegram::-100123]'
+        assert _inputs(harness)[-1] == '[Nobody reads the final message. To say this to the user: vibe send telegram::channel::-100123/50433]'
 
 
 @pytest.mark.parametrize('stopped', [False, True])

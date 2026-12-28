@@ -140,10 +140,10 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
 
 # Full detached provider bodies captured independently at gh-v3.2.13rc8 (005ed6fd27); repinned in #5507,
 # #5962, #5981, #6192, #6196, #6279, #6416, #6696, for the `delegate-work` rename, for live disk-precedence
-# wording in PRECEDENCE and bot-memory.md, and for partner-topic media/quick-reply support in ReplyTool.spec.description.
+# wording in PRECEDENCE and bot-memory.md, and since a partner speaks in a room of a chat app with ``vibe send``.
 @pytest.mark.parametrize("case,digest", [
     ("web", "185b2c7e8e3840baea730b786c9c68fdd7e905c61a48b995986c0a35855c4e95"),
-    # The main Bot with a bound DM keeps its room-addressed reply tool and rule.
+    # The main Bot with a bound DM is told who writes there.
     ("main", "49c5a38a6df4020c8bbc29a8fbf5aad8585b6c3fa067ddfeed92dd22614406b2"),
     ("truncated", "8273fa5c3d7bbd79a797f436e511930cdfcc2eb4ba8f6c889ce46923b5f9e390"),
 ])
@@ -187,7 +187,7 @@ async def test_ordinary_detached_wire_matches_rc8(case, digest, engine, session,
             assert preview.status == "ready" and preview.request.tools and preview.request.messages
             assert ("[Truncated:" in preview.request.system) == (case == "truncated")
             assert ("ses_main" in preview.request.system) == (case == "main")
-            assert ("reply" in {tool.name for tool in preview.request.tools}) == (case == "main")
+            assert ("a room of a chat app" in preview.request.system) == (case == "main")
             assert sha256(preview.wire.body).hexdigest() == digest
 
 

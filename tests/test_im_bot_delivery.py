@@ -1,5 +1,6 @@
 """MESSAGE-DELIVERY-317/338/341: IM ingress through the permanent Bot's real Delivery gate."""
 
+import re
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
@@ -140,9 +141,8 @@ async def test_forum_and_dm_join_one_home_then_refusal_queues_with_native_receip
     await send(app)
     turn, execution, text = accept_start(manager)
     meta = await app.message_handler.prepare_input_metadata(execution, human=False)
-    assert meta.render(text, app.config).startswith(
-        '[Harness: IM telegram room=telegram::channel::chat::thread::1 channel="Forum" message=7 sender="Pat"<pat> role=member, 20'
-    )
+    assert re.match(r'\[Topic telegram::channel::chat::thread::1/[0-9]+, IM telegram channel="Forum" sender="Pat"<pat> role=member, 20',
+                    meta.render(text, app.config))
     async with bot_im_indicators(app, execution):
         await send(app)  # duplicate after acceptance
         await send(app, dm=True, number=8)
