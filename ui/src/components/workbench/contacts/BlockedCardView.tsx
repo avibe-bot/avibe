@@ -5,7 +5,7 @@
 //   when quiet letters are kept, reply-also-quiet sentence, and 「取消拉黑」 (restoring friend + kept letters).
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Ban, ChevronLeft, ExternalLink, Undo2 } from 'lucide-react';
+import { Ban, ChevronLeft, Undo2 } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import type { LetterBlockedEntry } from '@/components/workbench/letters/friendsApi';
@@ -14,6 +14,7 @@ import { cn } from '@/lib/utils';
 
 import { CARD_BUTTON, ContactsGroup, ContactsValueRow, PartnerCardBodySkeleton } from './contactsPrimitives';
 import { formatFriendsRefusal, formatShortLocalDate, sanitizeStrangerName } from './friendsModel';
+import { OwnAccountWarning } from './OwnAccountWarning';
 
 export interface BlockedCardViewProps {
   entry: LetterBlockedEntry | null;
@@ -163,15 +164,7 @@ export function BlockedCardView({
         // means somebody else may be signed in.
         <div className="flex flex-col items-start gap-3 rounded-xl border border-gold/40 bg-surface px-4 py-3.5 text-sm leading-relaxed text-foreground shadow-elevation-0">
           <p>{t('contacts.own.gone.what')}</p>
-          <p role="alert" className="text-gold-ink">{t('contacts.own.gone.warning')}</p>
-          {accountHref ? (
-            <Button variant="secondary" size="sm" className={CARD_BUTTON} asChild>
-              <a href={accountHref} target="_blank" rel="noopener noreferrer">
-                <ExternalLink aria-hidden="true" />
-                {t('contacts.own.gone.seeAccount')}
-              </a>
-            </Button>
-          ) : null}
+          <OwnAccountWarning accountHref={accountHref} />
         </div>
       ) : (
         <ContactsGroup>

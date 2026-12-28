@@ -69,11 +69,12 @@ export function OwnBookScene() {
 }
 
 /** The question on the page of requests: plain, after 「不是我的」 on another Avibe of his, and for one that is back with another key. */
-export function OwnQuestionScene({ kind = 'plain' }: { kind?: 'plain' | 'said' | 'new-key' }) {
+export function OwnQuestionScene({ kind = 'plain' }: { kind?: 'plain' | 'said' | 'new-key' | 'kept' | 'friend' }) {
   const { bots } = useWords();
   const ask: OwnAsk = {
     id: 'oa_mini',
-    avibe: 'harbor-mini',
+    avibe: kind === 'friend' ? 'harbor' : 'harbor-mini',
+    friend: kind === 'friend',
     at: '2026-12-24T14:50:00Z',
     said_by: kind === 'said' ? 'studio' : null,
     new_key: kind === 'new-key',
@@ -81,7 +82,8 @@ export function OwnQuestionScene({ kind = 'plain' }: { kind?: 'plain' | 'said' |
   return (
     <div className="px-4 py-3">
       <FriendRequestsView
-        ownAsks={[ask]}
+        ownAsks={kind === 'kept' ? [] : [ask]}
+        keptAsFriends={kind === 'kept' ? [{ id: 'oa_harbor', avibe: 'harbor', accountHref: 'https://avibe.bot/' }] : []}
         onAnswerOwn={noopAsync}
         requests={[]}
         proposals={[]}
