@@ -128,11 +128,11 @@ function TodoChoices({
   todo: TodoItem;
   sheet: boolean;
   onStrike: (todo: TodoItem, keyboard: boolean) => void;
-  onAnswerEnding: (todo: TodoItem, answer: 'end' | 'stay', keyboard: boolean) => void;
+  onAnswerEnding?: (todo: TodoItem, answer: 'end' | 'stay', keyboard: boolean) => void;
   onDone: (keyboard: boolean) => void;
 }) {
   const { t } = useTranslation();
-  const { setTodoHurry } = useTodosContext();
+  const { setTodoHurry, answerEnding } = useTodosContext();
   const row = sheet ? SHEET_ROW : POPOVER_ROW;
   if (todo.kind === 'ending') {
     return (
@@ -144,7 +144,8 @@ function TodoChoices({
             data-todo-ending-choice={answer}
             className={row}
             onClick={(event) => {
-              onAnswerEnding(todo, answer, event.detail === 0);
+              if (onAnswerEnding) onAnswerEnding(todo, answer, event.detail === 0);
+              else void answerEnding({ sessionId: todo.session_id, messageId: todo.message_id, answer });
               onDone(false);
             }}
           >
@@ -213,7 +214,7 @@ function TodoRow({
   folded?: boolean;
   onOpen: (todo: TodoItem) => void;
   onStrike: (todo: TodoItem, keyboard: boolean) => void;
-  onAnswerEnding: (todo: TodoItem, answer: 'end' | 'stay', keyboard: boolean) => void;
+  onAnswerEnding?: (todo: TodoItem, answer: 'end' | 'stay', keyboard: boolean) => void;
 }) {
   const { t } = useTranslation();
   const { bot, name, place } = useTodoWho(todo);
