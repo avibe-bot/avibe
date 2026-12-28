@@ -122,7 +122,7 @@ import {
   updatePendingTopicStagedFiles,
 } from '../../lib/pendingTopicCreate';
 import { useLatestRef } from '../../lib/useLatestRef';
-import { readVoiceTakes } from '../../lib/voiceTakeStore';
+import { readVoiceTakesOrNull } from '../../lib/voiceTakeStore';
 import type { MentionSearchResult } from './MentionEditor';
 import { archiveSessionShortcutLabel, isArchiveSessionChord, isArchiveSessionKeydown } from './chatShortcuts';
 import { ChatFindBar, ChatFindLoadingPill } from './ChatFindBar';
@@ -5999,9 +5999,12 @@ export const ChatPage: React.FC = () => {
           pendingTopicReaderEpoch() !== leavingEpoch
           || emptyTopicDiscardGeneration.get(targetId) !== discardGen
         );
-        void readVoiceTakes(targetId)
+        void readVoiceTakesOrNull(targetId)
           .then((keptTakes) => {
-            if (keptTakes.length > 0 || stillCanceled()) return;
+            if (keptTakes === null || keptTakes.length > 0 || stillCanceled()) {
+              if (!stillCanceled()) emptyTopicDiscardGeneration.delete(targetId);
+              return;
+            }
             emptyTopicDiscardGeneration.delete(targetId);
             void api.discardEmptySession(targetId, { keepalive: true, token });
           })

@@ -1543,7 +1543,7 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
       metadata: { opened_empty_by: 'local', opened_empty_token: 'tok_vrf' },
     });
 
-    vi.spyOn(voiceTakeStore, 'readVoiceTakes').mockRejectedValue(new Error('IndexedDB unavailable'));
+    vi.spyOn(voiceTakeStore, 'readVoiceTakesOrNull').mockResolvedValue(null);
 
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
