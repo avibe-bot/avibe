@@ -81,6 +81,7 @@ capabilities:
       - tests/test_model_hub_needs_person_launch.py
       - tests/test_codex_provider_change.py
       - tests/test_model_hub_compacted_past.py
+      - tests/test_model_hub_sign_in_cooling.py
       - tests/test_model_hub_final_refusal.py
       - tests/test_model_hub_hosted_pinning.py
       - tests/test_model_hub_config.py

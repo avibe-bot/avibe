@@ -1250,6 +1250,7 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         *,
         include_integrations: bool = False,
         include_auth_methods: bool = False,
+        include_picker_proof_fields: bool = False,
     ) -> Dict[str, Any]:
         providers_raw, models_raw, integrations_raw = await self._fetch_raw_provider_catalog(directory)
 
@@ -1302,13 +1303,19 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
                 integration_id in connections_by_integration
                 or (item.get("activation") == "enabled" and not is_public_unauthenticated)
             )
-            by_id[pid] = {
+            provider_entry: Dict[str, Any] = {
                 "id": pid,
                 "name": str(item.get("name") or pid),
                 "models": {},
                 "connected": is_connected,
                 "integrationID": integration_id,
             }
+            if include_picker_proof_fields:
+                if "settings" in item:
+                    provider_entry["settings"] = dict(settings) if isinstance(item.get("settings"), dict) else item.get("settings")
+                if "env" in item:
+                    provider_entry["env"] = list(item["env"]) if isinstance(item.get("env"), list) else item.get("env")
+            by_id[pid] = provider_entry
             if is_connected:
                 connected.append(pid)
 
@@ -1457,7 +1464,12 @@ class OpenCodeV2ServerClient(OpenCodeServerClient):
         return self._merge_config_response(resp)
 
     async def direct_picker_providers(self, directory: str) -> List[Dict[str, Any]]:
-        catalog = await self._fetch_provider_catalog(directory)
+        if self._active_model_hub_provider_ids():
+            raise ValueError("not a direct picker read")
+        catalog = await self._fetch_provider_catalog(
+            directory,
+            include_picker_proof_fields=True,
+        )
         return [p for p in catalog["providers"] if p.get("connected")]
 
     async def get_providers(self) -> Dict[str, Any]:

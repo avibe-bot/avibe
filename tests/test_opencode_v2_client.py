@@ -113,6 +113,7 @@ def _setup_isolated_home(
         (cfg_dir / "opencode.json").write_text(json.dumps(opencode_config, indent=2), encoding="utf-8")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(home / ".local" / "share"))
     monkeypatch.setattr(Path, "home", classmethod(lambda cls, h=home: h))
     return home
 

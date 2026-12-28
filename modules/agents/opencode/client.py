@@ -22,6 +22,7 @@ from vibe.opencode_config import (
     OPENCODE_REASONING_VARIANTS,
     get_opencode_custom_provider_adapter,
     load_first_opencode_user_config,
+    opencode_auth_matches_config_profile,
     read_opencode_provider_auth_entries,
 )
 
@@ -580,6 +581,8 @@ class OpenCodeServerClient:
 
     @staticmethod
     def _auth_json_api_key(provider_id: str) -> Optional[str]:
+        if not opencode_auth_matches_config_profile():
+            return None
         try:
             auth_entries = read_opencode_provider_auth_entries(logger_instance=logger)
         except Exception as exc:
@@ -626,8 +629,9 @@ class OpenCodeServerClient:
 
     def _provider_api_diagnostic_sync(self, provider_id: str, model_id: str) -> Optional[str]:
         probe = load_first_opencode_user_config(logger_instance=logger)
+        raw_config = probe.config if isinstance(probe.config, dict) else {}
         is_v2 = getattr(self, "protocol", PROTOCOL_V1) == PROTOCOL_V2
-        raw_v1 = probe.config.get("provider")
+        raw_v1 = raw_config.get("provider")
         v1_entry = raw_v1.get(provider_id) if isinstance(raw_v1, dict) else None
         if not is_v2:
             if not isinstance(v1_entry, dict):
@@ -639,7 +643,7 @@ class OpenCodeServerClient:
             if not isinstance(api_key, str) or not api_key:
                 api_key = self._auth_json_api_key(provider_id)
         else:
-            raw_v2 = probe.config.get("providers")
+            raw_v2 = raw_config.get("providers")
             v2_entry = raw_v2.get(provider_id) if isinstance(raw_v2, dict) else None
             if isinstance(v1_entry, dict) and isinstance(v2_entry, dict):
                 return None

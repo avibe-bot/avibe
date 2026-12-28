@@ -9,6 +9,7 @@ capability:
     - tests/test_model_hub_needs_person_launch.py
     - tests/test_codex_provider_change.py
     - tests/test_model_hub_compacted_past.py
+    - tests/test_model_hub_sign_in_cooling.py
     - tests/test_model_hub_final_refusal.py
     - tests/test_model_hub_hosted_pinning.py
     - tests/test_model_hub_hosted_tools_resolution.py
@@ -1338,6 +1339,15 @@ scenarios:
     related_tests:
       - tests/test_model_hub_compacted_past.py::test_another_accounts_block_is_refused_once_and_never_sent_again
       - tests/test_model_hub_compacted_past.py::test_a_fall_over_inside_the_hub_from_the_account_that_wrote_it_names_the_gap
+  - id: MH-OWN-SIGN-IN-COOLING-001
+    name: A message sent while a program's own sign-in cools waits as a running Turn, and is told once if it stays away
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_model_hub_sign_in_cooling.py::test_messages_sent_while_the_own_sign_in_cools_wait_in_order_and_start_by_themselves
+    related_tests:
+      - tests/test_model_hub_sign_in_cooling.py::test_after_three_rounds_it_is_told_once_and_the_chat_is_free
+      - tests/test_model_hub_sign_in_cooling.py::test_his_stop_ends_the_wait_at_once
   - id: MH-CODEX-LAUNCH-001
     name: Native Codex provider settings preserve the configured Hub Source and upstream model
     status: covered

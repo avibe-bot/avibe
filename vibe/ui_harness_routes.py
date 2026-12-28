@@ -526,7 +526,7 @@ def _said_in_its_chat(store, run: dict) -> None:
             return
         words, home = spoken(conn, turn_id), run["session_id"]
         reads_topics = can_read_partner_topic(conn, getattr(_ui_server().g, "authorization_context", None))
-        there = next((word for word in words if word.message_id and (word.destination == home or reads_topics)), None)
+        there = next((word for word in words if word.kind == "room" and (word.destination == home or reads_topics)), None)
     run["said"] = {"session_id": there.destination if there else home, "message_id": there and there.message_id} if words else None
 
 

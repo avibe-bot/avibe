@@ -29,11 +29,11 @@ from modules.agents.catalog import AGENT_BACKENDS
 from config.platform_registry import get_platform_descriptor
 from config.v2_config import DEFAULT_AGENT_PROGRESS_STYLE
 from modules.im import MessageContext
-from modules.im.one_try import ONE_TRY, Once
+from modules.im.one_try import NOT_CONFIRMED, ONE_TRY, LostFile, Once, OneTry, refusal
 from modules.im.formatters.base_formatter import to_status_label
 from core.delivery_evidence import STAGE_PERSIST, STAGE_SEND, STAGE_STREAM, DeliveryEvidence
 from core.delivery_target import routed_delivery_context
-from core.citations import CitationBundle, materialize_citations
+from core.citations import CitationBundle, materialize_citations, without_citation_markers
 from core.closing_slip import LAST_WORDS
 from core.mention_resolution import render_im_mentions
 from core import failure_notices
@@ -386,6 +386,8 @@ _ACTION_TIME_HINT_S = 10.0
 # Name the result attachment gets when a platform has no native Markdown upload
 # and the full text has to ride its ordinary file path instead.
 _RESULT_DOCUMENT_NAME = "result.md"
+#: Why a file was not sent, for who sent it.
+_LIVE_DATABASE = "a live database of Avibe is not sent"
 
 
 @dataclass
@@ -4128,7 +4130,7 @@ class ConsolidatedMessageDispatcher:
                         except Exception as err:
                             logger.warning(f"Failed to upload result attachment: {err}")
                             if one_try:  # Who said it hears it, not the room.
-                                one_try.lost_files.append("result.md (the full text)")
+                                one_try.lost_files.append(LostFile("result.md with the full text", refusal(err) or NOT_CONFIRMED))
                             else:
                                 await im_client.send_message(
                                     target_context,
@@ -4919,25 +4921,28 @@ class ConsolidatedMessageDispatcher:
             require_non_database_file(resolved)
             return resolved
 
-        lost = []  # By name, where somebody asks what became of them; each is taken off once it is there.
-        if one_try := ONE_TRY.get():
-            lost = one_try.lost_files
-            lost.extend((fl.label or "").strip() or os.path.basename(fl.path) for fl in files)
+        one_try = ONE_TRY.get() or OneTry()  # Who said such a word hears what became of each file, and the room does not.
+        files = [(fl, LostFile((fl.label or "").strip() or os.path.basename(fl.path))) for fl in files]
+        one_try.lost_files.extend(item for _, item in files)
         if not hasattr(im_client, "upload_file_from_path"):
             logger.debug("IM client does not support upload_file_from_path; skipping file uploads")
             return
 
-        notify_wechat_failure = self._is_wechat_context(context)
+        notify_wechat_failure = self._is_wechat_context(context) and not ONE_TRY.get()
 
-        for fl in files:
-            upload_title = name = (fl.label or "").strip() or os.path.basename(fl.path)
+        for fl, item in files:
+            if one_try.over:
+                return
+            upload_title = item.name
             try:
                 resolved = await read_folder(Path(fl.path).parent, lambda path=fl.path: check(path))
-            except FolderTimeout:
+            except FolderTimeout as err:
+                item.why = refusal(err)
                 if notify_wechat_failure:
                     await self._send_file_upload_failure_notice(im_client, context, file_path=None, file_name=upload_title)
                 continue
-            except (OSError, ValueError):
+            except (OSError, ValueError) as err:
+                item.why = _LIVE_DATABASE if isinstance(err, DatabaseReadDenied) else "there is no such file"
                 logger.warning("Cannot resolve file path, skipping: %s", fl.path)
                 continue
 
@@ -4969,6 +4974,8 @@ class ConsolidatedMessageDispatcher:
                     except NotImplementedError:
                         raise
                     except Exception as image_err:
+                        if refusal(image_err) is None or one_try.over:
+                            raise  # The app may have it already, and would show it a second time.
                         logger.warning(
                             "Image upload failed for %s, fallback to file upload: %r",
                             fl.path,
@@ -4985,8 +4992,8 @@ class ConsolidatedMessageDispatcher:
                         file_path=str(resolved),
                         title=upload_title,
                     )
-                if upload_result and name in lost:
-                    lost.remove(name)
+                if upload_result:
+                    one_try.lost_files.remove(item)
                 if notify_wechat_failure and not upload_result:
                     await self._send_file_upload_failure_notice(
                         im_client,
@@ -4995,14 +5002,20 @@ class ConsolidatedMessageDispatcher:
                         file_name=upload_title,
                     )
             except DatabaseReadDenied:
+                item.why = _LIVE_DATABASE
                 continue  # Registration/notification is not an alternative to admission.
-            except FolderTimeout:
+            except FolderTimeout as err:
+                item.why = refusal(err)
                 if notify_wechat_failure:
                     await self._send_file_upload_failure_notice(im_client, context, file_path=None, file_name=upload_title)
             except NotImplementedError:
                 logger.debug("IM client does not implement file uploads; skipping")
+                for _, rest in files:
+                    rest.why = "it takes no files"
                 return
             except Exception as err:
+                if one_try.stopped is None:
+                    item.why = refusal(err) or NOT_CONFIRMED
                 logger.warning("Failed to upload file %s: %r", fl.path, err)
                 if notify_wechat_failure:
                     await self._send_file_upload_failure_notice(
@@ -5011,6 +5024,29 @@ class ConsolidatedMessageDispatcher:
                         file_path=str(resolved),
                         file_name=upload_title,
                     )
+
+    async def say_in_room(self, im_client, target: MessageContext, words: str, *, reply_to: str | None = None) -> tuple[int, int]:
+        """Words of a partner into a room of a chat app: the text, in as many parts as the app needs, then its files. How many
+        parts of the text are there, and of how many. Call it with ``ONE_TRY`` set, which is asked before each of them."""
+        word = ONE_TRY.get()
+        said = process_reply(without_citation_markers(words), include_quick_replies=False)
+        text = said.text.strip()
+        if target.platform == "wechat":
+            text = await asyncio.to_thread(im_client.format_markdown, text)
+        parts = await asyncio.to_thread(self.split_room_reply, target, text) if text else []  # A file without a name of its own.
+        if reply_to and not parts:  # Nothing but files answers it (Telegram).
+            target.platform_specific["answers_app_message"] = reply_to
+        client, there = Once(im_client, word), 0
+        try:
+            for part in parts:
+                await client.send_message(target, part, parse_mode="markdown", reply_to=reply_to)
+                there += 1
+            await self._upload_file_links(client, target, said.files)
+        except Exception:  # What became of it stands in ``ONE_TRY``. Where nobody said so, it is not certain.
+            word.silent = word.silent or not (word.refused or word.stopped)
+            word.lost_files.extend(LostFile((fl.label or "").strip() or Path(fl.path).name) for fl in said.files)
+            logger.warning("A word could not be said in a room of %s", target.platform, exc_info=True)
+        return there, len(parts)
 
     def _register_public_file_download_url(
         self,
