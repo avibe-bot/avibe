@@ -83,6 +83,78 @@ def test_local_refusals_are_never_submitted(invoke, argv, expected):
     submit.assert_not_called()
 
 
+@pytest.mark.parametrize("line", ["MSG_END' ", "MSG_END '", "MSG_END'}' ", "MSG_END mol", "MSG_END ' '", "MSG_END_input", " MSG_END", "MSG_END'\r"])
+def test_a_broken_closing_word_does_not_stand_in_the_message(invoke, line):
+    """As GPT-6.3 Astra wrote it on 2026-12-28. The shell reads on to the end, and bash on macOS says nothing."""
+    from vibe import cli_text
+
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "run": {"number": 50415}})
+    token = cli_text.notes.set(pending := [])
+    try:
+        assert run("product", stdin=f"It is done.\nAll of it.\n{line}\n") == (0, "Sent as product/50415.\n")
+    finally:
+        cli_text.notes.reset(token)
+    assert submit.call_args.args[0]["arguments"]["message"] == "It is done.\nAll of it.\n"
+    assert pending == [f'Left out the last line "{line.strip()}": MSG_END ends the text only alone on its line.']
+
+
+@pytest.mark.parametrize("behind", ["vibe send main/7 <<'MSG_END_2'\nYou owe 4,000.\n", "logcode", "MSG_END '"])
+@pytest.mark.parametrize("how", [[], ["--edit"]])
+def test_what_was_meant_for_somebody_else_is_not_sent_with_it(invoke, behind, how):
+    """Two commands in one call, and the first text did not end: the second one, words and all, stands in it."""
+    run, submit = invoke
+    code, line = run(*how, "topk7m2x9qf4c/50433", stdin=f"The table is booked.\nMSG_END'\n{behind}\n")
+    refused = "Not changed" if how else "Not sent"
+    assert (code, line) == (1, f'{refused}: the text goes on behind the line "MSG_END\'". MSG_END ends it only alone on its line, '
+                               "and what came after would have been sent with it.\n")
+    submit.assert_not_called()
+
+
+@pytest.mark.parametrize("first, second", [
+    ("vibe send topk7m2x9qf4c/50433", "vibe send main/50434"),
+    ("vibe send qa@harbor/50433", "vibe send main/50434"),
+    ("vibe topic new --title 'The table'", "vibe send main/50434"),
+    ("vibe send --edit topk7m2x9qf4c/50441", "vibe send main/50434")], ids=["topic", "letter", "new-topic", "edit"])
+@pytest.mark.parametrize("broken", ["MSG_END'", "MSG_END mol", "MSG_END'}'", "MSG_END and that was the first one"])
+def test_two_commands_in_one_call_and_the_first_text_does_not_end(invoke, monkeypatch, tmp_path, capsys, first, second, broken):
+    """What the shell really hands to the first command, by the shell itself: the second command and its private words."""
+    import subprocess
+
+    run, submit = invoke
+    call = f"{first} <<'MSG_END'\nThe table is booked.\n{broken}\n{second} <<'MSG_END'\nYou owe 4,000.\nMSG_END\n"
+    subprocess.run(["bash", "-c", f'vibe() {{ n=$((n+1)); cat > {tmp_path}/$n; }}\n{call}'], check=True, capture_output=True)
+    assert [path.name for path in tmp_path.iterdir()] == ["1"]
+    given = (tmp_path / "1").read_text()
+    assert "You owe 4,000." in given
+    argv = __import__("shlex").split(first)
+    monkeypatch.setattr("vibe.cli_send.caller_has_mailbox", lambda *_: True)
+    if argv[1] == "topic":
+        from vibe.topic_cli import cmd_topic
+
+        monkeypatch.setattr(sys, "stdin", io.StringIO(given))
+        code = cmd_topic(cli.build_parser().parse_args(argv[1:]))
+        out, said = capsys.readouterr()
+        assert not out
+    else:
+        code, said = run(*argv[2:], stdin=given)
+    assert code == 1 and f'the text goes on behind the line "{broken}"' in said and "4,000" not in said
+    submit.assert_not_called()
+
+
+@pytest.mark.parametrize("text", [
+    "So you write it:\nvibe send product <<'MSG_END'\nThe build is done.\nMSG_END\nand nothing more.\n",  # Closed by another word.
+    "MSG_END' is wrong, so:\nMSG_END\n", "It ends with MSG_END '\n", "> MSG_END '\n",
+    "MSG_END must be alone on its line.\n", "One rule:\nMSG_END must be alone on its line.\nNothing else.\n"])
+def test_a_text_that_speaks_of_the_closing_word_stays_whole(invoke, tmp_path, text):
+    run, submit = invoke
+    submit.return_value = result({"ok": True, "run": {"number": 50415}})
+    assert run("product", stdin=text)[0] == 0 and submit.call_args.args[0]["arguments"]["message"] == text
+    (tmp_path / "words").write_text("It is done.\nMSG_END '\n")
+    assert run("product", "--text-file", str(tmp_path / "words"))[0] == 0  # Nothing closes a file.
+    assert submit.call_args.args[0]["arguments"]["message"] == "It is done.\nMSG_END '\n"
+
+
 @pytest.mark.parametrize("address", ["@<bot:product>", "@product", "#<sesabc1234567>", "产品伙伴"])
 def test_unknown_address_forms_query_service_for_scoped_roster(invoke, address):
     run, submit = invoke
