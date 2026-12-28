@@ -15160,7 +15160,7 @@ def _authorized_media_row(
             row,
         ):
             row = None
-    if not row or row.get("revoked_at") or not matches_expected_session or not matches_expected_source:
+    if not row or media_service.is_closed(row) or not matches_expected_session or not matches_expected_source:
         return None
     return row
 
@@ -15266,7 +15266,7 @@ def media_meta(token: str):
         row = media_service.get_by_token(conn, token)
         if row and not _request_can_read_media_row(conn, token, row):
             row = None
-    if not row or row.get("revoked_at"):
+    if not row or media_service.is_closed(row):
         return jsonify({"error": "not_found"}), 404
     return jsonify(
         {
