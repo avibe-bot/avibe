@@ -10,6 +10,8 @@ import aiohttp
 import pytest
 
 from core.handlers.model_hub.adapter import RawOutcomeKind, UpstreamRejection
+from core.handlers.model_hub.opaque_provenance import DEFAULT_MAX_ENTRIES
+from core.handlers.model_hub.request import ModelHubRequest
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from modules.agents.model_hub import ModelHubRuntimeRouter
 from tests.test_model_hub_l3 import _canonicalize_fixed_test_routes, _outcome, _service, _source
@@ -23,6 +25,12 @@ AFTER = {"type": "message", "role": "user", "content": [{"type": "input_text", "
 def _subscription(source_id="src_chatgpt01"):
     source = _source(source_id, "ChatGPT")
     source.kind, source.billing = "subscription", "monthly"
+    return source
+
+
+def _relay():
+    source = _source("src_relay0001", "Relay")
+    source.base_url = "https://relay.example.com/v1"
     return source
 
 
@@ -70,7 +78,7 @@ def _sent(service):
 @pytest.mark.parametrize("kind", ["compaction", "compaction_summary", "context_compaction"])
 def test_a_provider_that_cannot_read_it_gets_the_line_in_its_place(tmp_path, kind):
     """MH-CODEX-MOVE-002."""
-    relay = _source("src_relay0001", "Relay")
+    relay = _relay()
     service = _service(tmp_path, sources=[relay], outcomes=[_answer(relay)] * 2)
     assert _send(service, times=2, block={**BLOCK, "type": kind}) == [200, 200]
     line, again = _sent(service)
@@ -83,6 +91,52 @@ def test_a_chatgpt_subscription_gets_the_block_and_keeps_it_while_it_answers(tmp
     service = _service(tmp_path, sources=[source], outcomes=[_answer(source)] * 2)
     assert _send(service, times=2) == [200, 200]
     assert _sent(service) == ["block", "block"]
+
+
+def test_openais_own_key_is_asked_too(tmp_path):
+    source = _source("src_official1", "OpenAI")
+    service = _service(tmp_path, sources=[source], outcomes=[_answer(source)])
+    assert _send(service) == [200]
+    assert _sent(service) == ["block"]
+
+
+def test_two_chats_refused_at_once_are_both_answered(tmp_path):
+    """Two copies of one chat carry the same block; the first refusal must not use up the other's second try."""
+    source = _subscription()
+    service = _service(tmp_path, sources=[source], outcomes=[_answer(source, "account")] * 2 + [_answer(source)] * 2)
+    invoke, both = service.adapter.invoke, asyncio.Event()
+
+    async def together(*args, **kwargs):
+        handle = await invoke(*args, **kwargs)
+        if len(service.adapter.requests) >= 2:
+            both.set()
+        await both.wait()
+        return handle
+
+    service.adapter.invoke = together
+    model = _canonicalize_fixed_test_routes(service)["codex"]
+
+    async def one():
+        return await service._invoke(
+            source=service.store.config.sources[0], model_id="shared-model", stream=False, backend="codex",
+            request=ModelHubRequest({"model": model, "input": [BEFORE, BLOCK, AFTER]}, protocol="openai_responses"),
+            requested_model_id=model, excluded_source_ids=set())
+
+    async def scenario():
+        return await asyncio.wait_for(asyncio.gather(one(), one()), 10)
+
+    assert [outcome.http_status for _handle, outcome, _cancelled in asyncio.run(scenario())] == [200, 200]
+    assert [middle == "block" for middle in _sent(service)] == [True, True, False, False]
+
+
+def test_the_refused_history_itself_is_kept_nowhere(tmp_path):
+    source = _subscription()
+    service = _service(tmp_path, sources=[source], outcomes=[_answer(source, "account"), _answer(source)])
+    assert _send(service) == [200]
+    kept = service.refused_pasts._records
+    assert len(kept) == 1 and BLOCK["encrypted_content"] not in repr(kept)
+    assert service.refused_pasts.max_entries == DEFAULT_MAX_ENTRIES
+    assert not any(BLOCK["encrypted_content"] in repr(value) for name, value in vars(service).items() if name != "adapter")
 
 
 def test_another_accounts_block_is_refused_once_and_never_sent_again(tmp_path):
@@ -103,7 +157,7 @@ def test_any_other_refusal_is_an_ordinary_error_and_nothing_is_tried_a_third_tim
 
 
 def test_a_fall_over_inside_the_hub_from_the_account_that_wrote_it_names_the_gap(tmp_path):
-    first, relay = _subscription(), _source("src_relay0001", "Relay")
+    first, relay = _subscription(), _relay()
     service = _service(tmp_path, sources=[first, relay], outcomes=[
         _outcome(RawOutcomeKind.HTTP_ERROR, status=503, source_id=first.id), _answer(relay)])
     assert _send(service) == [200]

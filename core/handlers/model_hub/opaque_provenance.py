@@ -604,6 +604,8 @@ def compacted_pasts(payload: Mapping[str, Any]) -> frozenset[str]:
 def without_compacted_pasts(payload: Mapping[str, Any], unreadable: frozenset[str]) -> Mapping[str, Any]:
     """Put the line in the place of each of these, so that the model knows of the gap; the same for the same history."""
 
+    if not unreadable:
+        return payload
     fields = {**payload, "input": [
         copy.deepcopy(_COMPACTED_PAST_LINE)
         if _event_type(item) in _COMPACTIONS and item.get("encrypted_content") in unreadable else item

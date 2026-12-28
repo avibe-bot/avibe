@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -64,16 +65,20 @@ def codex_chat(engine, session, tmp_path):  # noqa: F811
             with engine.connect() as conn:
                 return conn.scalar(select(agent_sessions.c.native_session_id).where(agent_sessions.c.id == SESSION))
 
+        def replace(sid, **ids):
+            assert threading.current_thread() is not threading.main_thread(), "a write that blocks every chat"
+            return store.replace_agent_session_native(session_id=sid, **ids)
+
         agent = codex_agent_shell()
         agent.controller = controller
         agent.sessions = SimpleNamespace(
             get_agent_session_id=lambda *_args: bound(),
-            replace_agent_session_native=lambda sid, **ids: store.replace_agent_session_native(session_id=sid, **ids),
+            replace_agent_session_native=replace,
             get_agent_session_runtime_marker=store.get_agent_session_runtime_marker,
             set_agent_session_runtime_marker=store.set_agent_session_runtime_marker,
         )
         chat.now_on, chat.threads, chat.forks, chat.bound = now_on, {"thread-0": began_on}, [], bound
-        chat.refusals, chat.turns_on = list(refusals), []
+        chat.refusals, chat.turns_on, chat.lost = list(refusals), [], []
 
         async def app_server(method, params):
             if method == "config/read":
@@ -94,6 +99,8 @@ def codex_chat(engine, session, tmp_path):  # noqa: F811
 
         async def start_turn(_transport, request, thread_id, *, developer_instructions=None):
             chat.turns_on.append(thread_id)
+            if chat.lost:
+                raise ConnectionError(chat.lost.pop())
             mark_backend_dispatch_attempted(request.context)
             agent._mark_runtime_turn_started(request.context)
             await controller.emit_agent_message(request.context, "result", "answer", output=terminal_turn_output())
@@ -107,7 +114,6 @@ def codex_chat(engine, session, tmp_path):  # noqa: F811
         agent._event_handler = SimpleNamespace(_release_stream_turn=lambda context: controller.mark_turn_complete(context))
         agent.ensure_agent_session_id = agent.bind_agent_session_id = Mock(return_value=SESSION)
         agent._bind_runtime_agent_session_id = Mock()
-        agent._reserved_native_session_id = lambda *_args: bound()
         agent._inject_caller_env_config = Mock(return_value=(None, None))
         agent._process_environment = agent._caller_env_for_request = Mock(return_value={})
         agent._resource_failure_for_transport = Mock(return_value=None)
@@ -120,6 +126,9 @@ def codex_chat(engine, session, tmp_path):  # noqa: F811
         async def handle(context, body, *, lifecycle_snapshot=None):
             chat.starts.append(body)
             set_dispatch_phase(context, DISPATCH_PHASE_PREWRITE)
+            # As dispatch does: a copy of the Session's row, read before the Turn.
+            context.platform_specific = {**(context.platform_specific or {}), "agent_session_target": {
+                "id": SESSION, "agent_backend": "codex", "native_session_id": bound()}}
             await controller.agent_service.handle_message("codex", AgentRequest(
                 context=context, message=body, user_message=body, working_path=str(tmp_path),
                 base_session_id=SESSION, composite_session_id=SESSION, session_key=f"avibe::{SESSION}",
@@ -245,3 +254,17 @@ def test_a_cut_before_the_binding_keeps_the_chat_on_its_old_thread(codex_chat):
     # The unused copy stays behind; the chat went on in one made of the whole old thread.
     assert [fork["threadId"] for fork in chat.forks] == ["thread-0", "thread-0"]
     assert set(chat.turns_on) == {"thread-2"} and chat.bound() == "thread-2"
+
+
+def test_an_app_server_lost_after_the_move_goes_on_in_the_same_copy(codex_chat):
+    chat, _agent, _store = codex_chat(began_on=OWN, now_on=HUB)
+    chat.lost.append("Codex app-server is not running")
+
+    async def scenario():
+        await chat.say("first")
+        await chat.gateway.close()
+
+    asyncio.run(scenario())
+    # The same request again: it knows the copy, not only the thread it came with.
+    assert (chat.turns_on, len(chat.forks), chat.answers()) == (["thread-1", "thread-1"], 1, ["answer"])
+    assert not chat.held() and chat.bound() == "thread-1"

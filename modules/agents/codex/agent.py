@@ -3990,7 +3990,7 @@ class CodexAgent(BaseAgent):
             if not thread_id:
                 raise CodexResumeUnavailableError(persisted, detail="thread/resume returned no thread id")
             if moved_to:
-                self._bind_moved_thread(request, persisted, thread_id, marker)
+                await asyncio.to_thread(self._bind_moved_thread, request, persisted, thread_id, marker)
             self._session_mgr.set_thread_id(request.base_session_id, thread_id)
             self._remember_thread_model_settings_from_response(
                 request.base_session_id,
@@ -4031,6 +4031,13 @@ class CodexAgent(BaseAgent):
             agent_session_id, expected_native_session_id=source_thread_id, replacement_native_session_id=thread_id,
         ):
             raise CodexResumeUnavailableError(source_thread_id, detail="its Session moved to another thread")
+        # A retry of this same request reads its thread from here, not from the store.
+        payload = dict(request.context.platform_specific or {})
+        for key in ("agent_session_target", "agent_run_target"):
+            target = payload.get(key)
+            if isinstance(target, dict) and target.get("native_session_id") == source_thread_id:
+                payload[key] = {**target, "native_session_id": thread_id}
+        request.context.platform_specific = payload
         if marker:
             # The copy has the prompt its source was given.
             self._persist_prompt_strategy(

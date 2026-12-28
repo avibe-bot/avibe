@@ -1069,7 +1069,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # Opaque provider continuations are process-local by design. Unlike turn
         # provenance and capability evidence, this registry never touches disk.
         self.opaque_provenance = opaque_provenance or OpaqueProvenanceRegistry()
-        self._refused_pasts: dict[str, frozenset[str]] = {}  # By account, for this process; a refusal is learned again.
+        # Which account refused which compacted history, by fingerprint. Forgotten, it is learned again by one refusal.
+        self.refused_pasts = OpaqueProvenanceRegistry()
         # Execution identity comes from the adapter/producing admission, never
         # a packaged stamp. The static overlays below are still startup-cached.
         self.engine_stamp = UNKNOWN_ENGINE_RELEASE
@@ -9305,13 +9306,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         registry=self.opaque_provenance,
                     )
                     if pasts := compacted_pasts(attempt_request):
-                        # A ChatGPT account may be the one that wrote it, after a takeover, and says if it is not. Any
-                        # other provider cannot read it, and might not say so.
-                        unreadable = (
-                            self._refused_pasts.get(identity, frozenset()) & pasts
-                            if source.kind == "subscription" and source.vendor == "openai" else pasts
-                        )
-                        attempt_request = without_compacted_pasts(attempt_request, unreadable) if unreadable else attempt_request
+                        attempt_request = without_compacted_pasts(
+                            attempt_request, pasts - self._pasts_to_ask(source, attempt_request))
                 if fast_catalog is not None:
                     # Read on this final snapshot: a hop asks for the fast tier only
                     # where its exact Source and model can carry the field.
@@ -9355,6 +9351,20 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             # Use its existing owner outside the lock, then revalidate the plan.
             await self._prepare_engine_for_demand()
 
+    def _pasts_to_ask(self, source: ModelHubSourceConfig, request: Mapping[str, Any]) -> frozenset[str]:
+        """The compacted histories this Source may read: OpenAI itself says if one is another account's.
+
+        Any other provider cannot read them, and might not say so."""
+
+        if source.vendor != "openai" or not (
+            source.kind == "subscription" or source.base_url is None
+            or is_official_api_key_endpoint(source.vendor, source.base_url)
+        ):
+            return frozenset()
+        identity = identity_digest(source)
+        return frozenset(
+            past for past in compacted_pasts(request) if not self.refused_pasts.accepts(identity, past, identity))
+
     async def _invoke(
         self,
         *,
@@ -9381,6 +9391,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
         acquired_handle: InvokeHandle | None = None
         generation: int | None = None
+        asked_pasts = self._pasts_to_ask(source, request) if backend != "vibey" else frozenset()
 
         def admitted(value: int, listed: bool) -> None:
             nonlocal generation
@@ -9471,12 +9482,13 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 raise cancelled
 
         if (
-            cancelled is None and outcome is not None
+            cancelled is None and asked_pasts and outcome is not None
             and outcome.rejection is not None and outcome.rejection.foreign_encrypted_content
-            and (refused := compacted_pasts(request) - self._refused_pasts.get(identity := identity_digest(source), frozenset()))
         ):
             # Another account compacted this chat. Once more without that part, and without it from now on.
-            self._refused_pasts[identity] = self._refused_pasts.get(identity, frozenset()) | refused
+            identity = identity_digest(source)
+            for past in asked_pasts:
+                self.refused_pasts.observe(identity, past, identity)
             self.recovery.release(source.id, model_id, generation)
             return await self._invoke(
                 source=source, model_id=model_id, request=request, stream=stream, backend=backend,
