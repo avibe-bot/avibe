@@ -783,8 +783,9 @@ async def test_a_run_says_that_its_answer_is_a_letter(chat, tmp_path):
     assert end(engine, tid)
     store_ = SQLiteBackgroundTaskStore(Path(engine.url.database))
     try:
-        shown = cli._cli_run_result_payload(store_, run)
+        shown = cli._cli_run_result_payload(store_, run, include_withheld_reason=True)
         assert shown['answered_with'] == [f'{sid}/501'] and 'vibe send' in shown['note'] and 'result_text' not in shown
+        assert shown['result_withheld_reason'] is None
         assert 'note' not in cli._cli_run_result_payload(store_, {**run, 'status': 'failed', 'error': 'x'})
         assert 'answered_with' not in cli._cli_run_result_payload(store_, {**run, 'source_kind': 'watch'})
     finally:
