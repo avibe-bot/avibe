@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import io
+import json
 import sys
 from unittest.mock import Mock
 
@@ -296,8 +297,32 @@ def test_send_letter_uncertain_outcome_json_is_structured_success(send_invoke, c
 
     assert run("qa@harbor", "--json") == (
         0,
-        '{"address":"qa@harbor","number":50433,"run_id":null}\n',
+        '{"address":"qa@harbor","number":50433,"run_id":null,"outcome":"not_certain"}\n',
     )
+
+
+@pytest.mark.parametrize("payload, outcome", [
+    (dict(outcome="accepted"), "accepted"), (dict(outcome="accepted", stranger=True), "accepted"), (dict(outcome="taken"), "taken"), (dict(outcome="waiting"), "waiting"),
+    (dict(outcome="waiting", attempted_at="2026-12-28T10:00:00+00:00"), "not_certain"), (dict(outcome="not_confirmed"), "not_certain"), (dict(outcome="unknown"), "not_certain")])
+def test_a_program_reads_how_far_a_letter_has_come_as_a_partner_does(send_invoke, payload, outcome):
+    """An address and a number alone would say that it was sent."""
+    run, submit, _ = send_invoke
+    submit.return_value = result(dict(ok=True, address="qa@harbor", number=7, **payload))
+    code, line = run("qa@harbor", "--json")
+    assert code == 0 and json.loads(line) == dict(address="qa@harbor", number=7, run_id=None, outcome=outcome)
+    assert run("qa@harbor")[0] == 0
+
+
+def test_the_help_of_a_partner_with_a_mailbox_names_the_outcomes():
+    from vibe.cli_send import _HELP, _HELP_MAILBOX
+
+    assert "outcome: accepted, taken, waiting or not_certain" in _HELP_MAILBOX and "outcome" not in _HELP
+
+
+def test_an_outcome_of_a_later_version_is_an_error_for_both(send_invoke):
+    run, submit, _ = send_invoke
+    submit.return_value = result(dict(ok=True, address="qa@harbor", number=7, outcome="something_new"))
+    assert run("qa@harbor")[0] == run("qa@harbor", "--json")[0] == 1
 
 
 def test_send_letter_flags_refused_locally_and_never_retries_on_loss(send_invoke, monkeypatch, tmp_path):

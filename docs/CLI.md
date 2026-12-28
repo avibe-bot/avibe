@@ -1250,8 +1250,11 @@ MSG_END
 - `--json` prints exactly one JSON line with `address`, `number`, and `run_id`.
   `run_id` is `null` when the command creates no Run: a message kept with
   `--when later`, a letter to another Avibe, a message spoken directly into a
-  room, or an edit, withdrawal, or reaction. Failures use the CLI's standard
-  JSON error envelope.
+  room, or an edit, withdrawal, or reaction. A letter to another Avibe also has
+  `outcome`, since a number alone does not say that it has left: `accepted`
+  (avibe.bot has it), `taken` (its Avibe has it), `waiting` (kept here, it goes
+  out by itself) or `not_certain` (it may have been sent; `vibe outbox` shows
+  what is known). Failures use the CLI's standard JSON error envelope.
 - On success, stdout prints `Sent as product/50415.` (or `Kept for product
   as 50415, until it reads its inbox.` for `--when later`, with `, answering
   50414` when answering). If the receiver has set a `--when` card (shown once
