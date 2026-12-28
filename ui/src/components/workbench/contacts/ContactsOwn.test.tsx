@@ -217,7 +217,8 @@ describe('「我的实例」', () => {
     expect(within(section).getByText('我的实例')).toBeTruthy();
     const rows = [...section.querySelectorAll('[data-contact-handle]')];
     expect(rows.map((row) => row.getAttribute('data-contact-handle'))).toEqual(['own-studio:ops', 'own-studio:main']);
-    expect(rows[0].textContent).toContain('ops@studio');
+    expect(rows[0].textContent).toMatch(/ops ?studio/);
+    expect(rows[0].textContent).not.toContain('@');
     expect(rows[1].textContent).toContain('小助手');
     expect(rows[1].textContent).not.toContain('刚');
 

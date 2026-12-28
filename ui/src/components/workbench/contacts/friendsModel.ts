@@ -437,7 +437,9 @@ export function buildOwnRows(
   return ownPartners(own).map(({ key, friend }) => {
     // Nobody became friends here: without letters the row says that there are none yet.
     const row = buildOutsideFriendRow({ ...friend, since: '' }, t, now, resolveBotName);
-    return { key, title: row.title, avibe: friend.avibe, line: row.line, tone: row.tone };
+    // Its Avibe stands beside it, so without a name of its own it is the name it writes from, not the whole address.
+    const { name } = readOwnKey(key);
+    return { key, title: row.mono && name ? name : row.title, avibe: name ? friend.avibe : '', line: row.line, tone: row.tone };
   });
 }
 
