@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -88,6 +90,31 @@ def test_it_is_said_once_and_truthfully_and_the_next_message_is_free(unopened, c
     chat.repair()
     chat.write("third")
     assert (chat.answers(), chat.turns_on, chat.bound()) == (["answer"], ["thread-0"], "thread-0")
+
+
+@pytest.mark.parametrize("disk", ["refused", "silent"])
+def test_a_history_that_only_cannot_be_looked_at_is_not_told_as_gone(unopened, monkeypatch, disk):
+    chat = unopened
+    chat.break_("gone")
+    real, answers = os.stat, threading.Event()
+
+    def stat(path, *args, **kwargs):
+        if str(path) != chat.path:
+            return real(path, *args, **kwargs)
+        if disk == "silent":
+            answers.wait(30)
+        raise PermissionError(1, "Operation not permitted", path)
+
+    monkeypatch.setattr(os, "stat", stat)
+    try:
+        (told,) = chat.write("first")
+        assert "Codex error: no rollout found for thread id thread-0" in told and "Start a new chat" not in told
+        assert (chat.held(), len(chat.starts), chat.bound()) == ([], 1, "thread-0")
+        chat.repair()
+        chat.write("second")
+        assert chat.answers() == ["answer"]
+    finally:
+        answers.set()
 
 
 def test_an_archived_conversation_is_taken_out_and_goes_on(unopened):

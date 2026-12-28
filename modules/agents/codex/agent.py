@@ -267,6 +267,17 @@ class CodexResumeUnavailableError(RuntimeError):
         super().__init__(detail or f"thread {thread_id} was not opened")
 
 
+def _is_gone(path: str) -> bool:
+    """Only what the system says is not there. A file it does not let us see may still be."""
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
 class CodexConfigurationError(RuntimeError):
     """Codex cannot read its own configuration, so it opens no thread until that is repaired."""
 
@@ -4060,7 +4071,11 @@ class CodexAgent(BaseAgent):
                 # Whoever writes into this chat wants it to go on. It can be archived in Codex again.
                 await transport.send_request("thread/unarchive", {"threadId": thread_id})
                 return await transport.send_request(method, params)
-            if path and not await asyncio.to_thread(os.path.exists, path):
+            try:
+                gone = bool(path) and await read_folder(os.path.dirname(path), lambda: _is_gone(path))
+            except FolderTimeout:
+                gone = False  # Its disk does not answer: nothing is known about the history.
+            if gone:
                 raise CodexResumeUnavailableError(thread_id, codex_words(refusal), history_unreadable=True) from None
             raise
 
