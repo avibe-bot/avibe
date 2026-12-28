@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import logging
+from contextlib import suppress
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 from sqlalchemy import select, text
 from sqlalchemy.engine import Connection, Engine
@@ -24,24 +26,36 @@ from storage.models import MESSAGE_TURN_ID_SQL, agent_events, agent_sessions, me
 from storage.payload_blobs import PayloadBlobError
 from storage.vibey_recovery import VIBEY_RECOVERY_INPUT_PREDICATE
 
+logger = logging.getLogger(__name__)
+Refusal = Literal[
+    'several_damaged_rows', 'missing_completion_facts', 'open_work', 'fork_or_return', 'lost_race', 'database_busy',
+]
 
-def _idle(conn: Connection, sid: str) -> bool:
+
+def _log_refusal(why: Refusal, sid: str, row_id: str) -> None:
+    """Why the page only says that it did not work. Never what a row holds, nor an exception's text: it can quote it."""
+    with suppress(Exception):
+        logger.warning('Reset over an unreadable history refused: %s, Session=%s, row=%s', why, sid, row_id)
+
+
+def _not_idle(conn: Connection, sid: str) -> Refusal | None:
     raw = conn.execute(select(agent_sessions.c.metadata_json).where(agent_sessions.c.id == sid)).scalar_one_or_none()
     meta = _json_object(raw, sid)
     if 'fork_source_session_id' in meta or 'fork_source_context_seq' in meta:
-        return False
+        return 'fork_or_return'
     if conn.execute(deliveries.open_turn_keys(session_turns.c.session_id == sid).limit(1)).first():
-        return False
+        return 'open_work'
     unresolved = [s for s, policy in DELIVERY_STATE_MATRIX.items() if policy.ordering in ('turn_owned', 'fence')]
     if conn.execute(select(message_deliveries.c.id).where(
         message_deliveries.c.session_id == sid, message_deliveries.c.state.in_(unresolved),
     ).limit(1)).first():
-        return False
+        return 'open_work'
     # T3 must not move an already accepted input to the far side of the cut.
-    return conn.execute(text(
+    accepted = conn.execute(text(
         'SELECT 1 FROM messages CROSS JOIN message_deliveries AS d ON d.message_id = messages.id '
         f"WHERE {VIBEY_RECOVERY_INPUT_PREDICATE} AND messages.session_id = :sid AND d.state = 'accepted' LIMIT 1"
-    ), {'sid': sid}).first() is None
+    ), {'sid': sid}).first()
+    return 'open_work' if accepted else None
 
 
 def _settled(conn: Connection, sid: str, row: Mapping[str, Any]) -> bool:
@@ -219,51 +233,75 @@ def _tool_batch(
 def commit_reset(
     engine: Engine, sid: str, end: int, failed: ModelRowIdentity, work: Callable[[Connection], dict[str, Any]],
 ) -> dict[str, Any]:
+    """Cut past a damaged row, or refuse as busy and log why, after the transaction."""
+    result = _cut_or_why_not(engine, sid, end, failed, work)
+    if isinstance(result, dict):
+        if result.get('code') == 'session_reset_busy':
+            _log_refusal('open_work', sid, failed.row_id)
+        return result
+    _log_refusal(result, sid, failed.row_id)
+    return {'ok': False, 'code': 'session_reset_busy'}
+
+
+def _cut_or_why_not(
+    engine: Engine, sid: str, end: int, failed: ModelRowIdentity, work: Callable[[Connection], dict[str, Any]],
+) -> dict[str, Any] | Refusal:
     """Read off-lock; fence the same Session and every rejected row again at publication."""
-    busy = {'ok': False, 'code': 'session_reset_busy'}
     chain = [(sid, None)]
     try:
         with engine.begin() as conn:
             if not conn.connection.dbapi_connection.in_transaction:
                 conn.exec_driver_sql('BEGIN')
-            if failed.session_id != sid or not _idle(conn, sid) or _next_context_seq(conn, sid) != end:
-                return busy
+            if failed.session_id != sid:
+                return 'fork_or_return'
+            if why := _not_idle(conn, sid):
+                return why
+            if _next_context_seq(conn, sid) != end:
+                return 'lost_race'
             projection = read_projection(conn, chain)
             if projection.boundary is not None:
-                return busy
+                return 'fork_or_return'
             rejected = []
             rows = _range(conn, chain, projection=projection, rejected=rejected)
             seen = [ModelRowIdentity.identify(row) for row in rejected]
             if failed not in seen:
-                return busy
+                return 'lost_race'
             batch = None
             if failed.event or not all('event_type' not in row and _settled(conn, sid, row) for row in rejected):
-                batch = _tool_batch(conn, sid, rows, failed) if len(seen) == 1 else None
+                if len(seen) != 1:
+                    return 'several_damaged_rows'
+                batch = _tool_batch(conn, sid, rows, failed)
                 if batch is None:
-                    return busy
+                    return 'missing_completion_facts'
                 seen = [batch.step, *batch.results, batch.answer]
                 rows = [r for r in rows if not batch.step.seq <= r.context_seq <= batch.results[-1].seq]
             if open_tool_calls(rows):
-                return busy
+                return 'open_work'
 
         # A foreign commit during the long read must not starve this Session.
         # Calls and results are append-only: new work changes the end or its
         # owner. Recheck those, the lineage and the exact exceptions by key.
         with engine.begin() as conn:
             if not try_reserve_write_lock(conn):
-                return busy
-            if not _idle(conn, sid) or _next_context_seq(conn, sid) != end or latest_return(conn, chain) is not None:
-                return busy
+                return 'database_busy'
+            if why := _not_idle(conn, sid):
+                return why
+            if _next_context_seq(conn, sid) != end:
+                return 'lost_race'
+            if latest_return(conn, chain) is not None:
+                return 'fork_or_return'
             if batch is not None and not batch.settled(conn, sid):
-                return busy
+                return 'lost_race'
             for known in seen:
                 row = _raw(conn, agent_events if known.event else messages, known.row_id)
                 if row is None or ModelRowIdentity.identify(row) != known:
-                    return busy
+                    return 'lost_race'
                 if batch is None and row['type'] not in INPUT_TYPES:
                     tid = _json_object(row['metadata_json'], known.row_id)['turn_id']
                     if not _completed(conn, sid, tid, known.seq):
-                        return busy
+                        return 'lost_race'
             return work(conn)
-    except (OperationalError, TranscriptError, ProjectionError, PayloadBlobError):
-        return busy
+    except OperationalError:
+        return 'database_busy'
+    except (TranscriptError, ProjectionError, PayloadBlobError):
+        return 'missing_completion_facts'
