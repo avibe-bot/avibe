@@ -114,6 +114,7 @@ from .poll_loop import (
     restored_session_key_from_poll_info,
 )
 from .restart_resume import persist as persist_resume_checkpoint
+from core.restart_resume import OpenCodeOwnerIdentity
 from .server import (
     OpenCodeDirectoryBootstrapTimeoutError,
     OpenCodeGeneration,
@@ -332,8 +333,15 @@ class _OpenCodeSteerState:
     generation: Any = None
 
     @property
+    def owner_identity(self) -> OpenCodeOwnerIdentity:
+        return OpenCodeOwnerIdentity.create(
+            self.native_session_id,
+            getattr(self.generation, "generation_id", ""),
+        )
+
+    @property
     def native_turn_id(self) -> str:
-        return f"opencode:{self.native_session_id}:{id(self.task)}"
+        return self.owner_identity.native_turn_id
 
 
 def _steering_read_boundary(
@@ -2607,6 +2615,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             or _task_is_stopping(task)
             or state is None
             or state.task is not task
+            or state.logical_turn_id != target.logical_turn_id
             or state.closing
         ):
             return None
@@ -3007,6 +3016,15 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         state = self._steering_states.get(base_session_id)
         if task is None or _task_is_stopping(task) or request_session is None or state is None:
             return steer_result(SteerOutcome.NOT_ACTIVE, reason="no_active_native_run", backend=self.name)
+        if (
+            state.logical_turn_id != target.logical_turn_id
+            or state.logical_turn_id != request.expected_logical_turn_id
+        ):
+            return steer_result(
+                SteerOutcome.NOT_ACTIVE,
+                reason="stale_logical_turn",
+                backend=self.name,
+            )
 
         native_session_id, directory, _session_key = request_session
         native_turn_id = state.native_turn_id
@@ -3775,6 +3793,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         continue
 
                 if not can_reattach or server_protocol != poll_protocol:
+                    owner = OpenCodeOwnerIdentity.create(
+                        poll_info.opencode_session_id,
+                        generation_id,
+                    )
                     restore_gate = getattr(
                         turns,
                         "gate_opencode_restart_poll",
@@ -3786,14 +3808,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                                 {
                                     "logical_turn_id": logical_turn_id,
                                     "native_session_id": (
-                                        poll_info.opencode_session_id
+                                        owner.native_session_id
                                     ),
-                                    "generation_id": generation_id,
-                                    "native_turn_id": (
-                                        f"opencode:{poll_info.opencode_session_id}:{generation_id}"
-                                        if generation_id
-                                        else ""
-                                    ),
+                                    "generation_id": owner.generation_id,
+                                    "native_turn_id": owner.native_turn_id,
                                     "base_session_id": poll_info.base_session_id,
                                     "working_path": poll_info.working_path,
                                     "poll_owner": self._poll_owner(poll_info),
@@ -3944,17 +3962,17 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 )
                 restore_gate = getattr(turns, "gate_opencode_restart_poll", None)
                 if logical_turn_id and callable(restore_gate):
+                    owner = OpenCodeOwnerIdentity.create(
+                        poll_info.opencode_session_id,
+                        generation_id,
+                    )
                     try:
                         may_restore = await restore_gate(
                             {
                                 "logical_turn_id": logical_turn_id,
-                                "native_session_id": poll_info.opencode_session_id,
-                                "generation_id": generation_id,
-                                "native_turn_id": (
-                                    f"opencode:{poll_info.opencode_session_id}:{generation_id}"
-                                    if generation_id
-                                    else ""
-                                ),
+                                "native_session_id": owner.native_session_id,
+                                "generation_id": owner.generation_id,
+                                "native_turn_id": owner.native_turn_id,
                                 "base_session_id": poll_info.base_session_id,
                                 "working_path": poll_info.working_path,
                                 "poll_owner": self._poll_owner(poll_info),

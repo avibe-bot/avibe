@@ -12,10 +12,12 @@ from sqlalchemy.exc import OperationalError
 
 from config.v2_sessions import ActivePollInfo, SessionsStore
 from core import restart_resume as restart_resume_mod
-from core.restart_resume import restart_streak
+from core.restart_resume import OpenCodeOwnerIdentity, restart_streak
 from core.session_turns import DeliveryRequest
-from modules.agents.opencode.agent import OpenCodeAgent
+from modules.agents.opencode import agent as opencode_agent_mod
+from modules.agents.opencode.agent import OpenCodeAgent, _OpenCodeSteerState
 from modules.agents.opencode.restart_resume import checkpoint as opencode_checkpoint
+from modules.sessions_facade import SessionsFacade
 from storage import message_deliveries
 from storage.models import agent_sessions, runtime_records
 from storage.sessions_service import SQLiteSessionsService
@@ -455,6 +457,137 @@ def test_rejected_native_bind_keeps_the_existing_checkpoint_identity(
     assert checkpoint["native_turn_id"] == original_native_turn_id
 
 
+def test_opencode_owner_identity_survives_two_controller_restarts(
+    managers,
+) -> None:
+    """MESSAGE-DELIVERY-353: Python tasks cannot change the durable owner."""
+
+    manager, _other, engine, _engine_b, _starts = managers
+    with engine.begin() as conn:
+        conn.execute(
+            update(agent_sessions)
+            .where(agent_sessions.c.id == "ses_fsm")
+            .values(agent_name="opencode", agent_backend="opencode")
+        )
+    context = _context()
+    context.platform_specific["agent_session_target"]["agent_backend"] = "opencode"
+    admitted = asyncio.run(
+        manager.deliver(
+            DeliveryRequest(
+                session_id="ses_fsm",
+                priority="p3",
+                content="keep running across two restarts",
+            ),
+            context=context,
+        )
+    )
+    assert admitted.turn_id is not None
+    turn_id = admitted.turn_id
+    owner = OpenCodeOwnerIdentity.create("oc-survivor", "generation-survivor")
+    with engine.begin() as conn:
+        turn = message_deliveries.get_turn(conn, turn_id)
+        assert turn is not None
+        bound = message_deliveries.bind_native_start(
+            conn,
+            turn_id,
+            expected_version=int(turn["version"]),
+            runtime_key=owner.native_session_id,
+            runtime_turn_id=owner.native_turn_id,
+            native_turn_id=owner.native_turn_id,
+        )
+        assert bound is not None
+        assert message_deliveries.materialize_start_acceptance(
+            conn,
+            turn_id=turn_id,
+            evidence={"kind": "native_start"},
+        )
+    poll = ActivePollInfo(
+        opencode_session_id=owner.native_session_id,
+        base_session_id="ses_fsm",
+        channel_id="channel",
+        thread_id="thread",
+        settings_key="avibe::ses_fsm",
+        working_path="/tmp/work",
+        processing_indicator={
+            "delivery_start_attempt_id": str(bound["start_attempt_id"]),
+            "opencode_generation_id": owner.generation_id,
+            "opencode_native_steering": {
+                "target_session_id": "ses_fsm",
+                "logical_turn_id": turn_id,
+            },
+        },
+    )
+    projected = opencode_checkpoint(poll)
+    assert projected is not None
+    asyncio.run(manager.record_turn_resume_checkpoint(projected))
+
+    generation = SimpleNamespace(generation_id=owner.generation_id)
+    first_state = _OpenCodeSteerState(
+        task=object(),
+        base_session_id="ses_fsm",
+        target_session_id="ses_fsm",
+        logical_turn_id=turn_id,
+        native_session_id=owner.native_session_id,
+        directory="/tmp/work",
+        agent=None,
+        model=None,
+        reasoning_effort=None,
+        system=None,
+        baseline_message_ids=set(),
+        generation=generation,
+    )
+    second_state = _OpenCodeSteerState(
+        task=object(),
+        base_session_id="ses_fsm",
+        target_session_id="ses_fsm",
+        logical_turn_id=turn_id,
+        native_session_id=owner.native_session_id,
+        directory="/tmp/work",
+        agent=None,
+        model=None,
+        reasoning_effort=None,
+        system=None,
+        baseline_message_ids=set(),
+        generation=generation,
+    )
+    assert first_state.task is not second_state.task
+    assert first_state.owner_identity == second_state.owner_identity == owner
+
+    manager._active_identity = lambda backend, session, logical: (
+        (logical, first_state.native_turn_id)
+        if backend == "opencode"
+        and session == "ses_fsm"
+        and logical == turn_id
+        else None
+    )
+    assert asyncio.run(
+        manager.recover_durable_delivery_state(
+            "ses_fsm",
+            service_restart=True,
+        )
+    ) == ["ses_fsm"]
+
+    gate = manager._gate_opencode_restart_poll(
+        {
+            "logical_turn_id": turn_id,
+            "native_session_id": owner.native_session_id,
+            "generation_id": owner.generation_id,
+            "native_turn_id": second_state.native_turn_id,
+            "base_session_id": "ses_fsm",
+            "working_path": "/tmp/work",
+            "poll_owner": list(OpenCodeAgent._poll_owner(poll)),
+            "start_attempt_id": str(bound["start_attempt_id"]),
+            "completed_exact_attempt": False,
+        }
+    )
+    assert gate["action"] == "restore"
+    checkpoint = SQLiteTurnResumeCheckpointStore(engine).get(turn_id)
+    assert checkpoint is not None
+    assert checkpoint["native_turn_id"] == owner.native_turn_id
+    assert checkpoint["native_generation_id"] == owner.generation_id
+    assert "retirement" not in checkpoint
+
+
 def test_optional_checkpoint_damage_cannot_roll_back_a_valid_native_rebind(
     managers,
     monkeypatch,
@@ -668,10 +801,11 @@ def test_retirement_poll_owner_survives_sqlite_roundtrip_with_optional_fields(
     service.close()
 
 
-def test_sessions_store_delegates_exact_poll_cleanup_once(tmp_path) -> None:
-    """MESSAGE-DELIVERY-353: the wrapper adds no second owner comparison."""
+def test_sessions_facade_delegates_exact_poll_cleanup_once(tmp_path) -> None:
+    """MESSAGE-DELIVERY-353: production wrappers add no owner comparison."""
 
     store = SessionsStore(tmp_path / "sessions.json")
+    facade = SessionsFacade(store)
     store.state.active_polls["oc-owner"] = {
         "base_session_id": "different-cache-owner",
     }
@@ -679,7 +813,7 @@ def test_sessions_store_delegates_exact_poll_cleanup_once(tmp_path) -> None:
     store._service.delete_active_poll_if_owner = delegated
     expected_owner = ("ses", "", "generation", "", "turn")
 
-    assert store.remove_active_poll_if_owner("oc-owner", expected_owner)
+    assert facade.remove_active_poll_if_owner("oc-owner", expected_owner)
 
     delegated.assert_called_once_with(
         "oc-owner",
@@ -687,6 +821,159 @@ def test_sessions_store_delegates_exact_poll_cleanup_once(tmp_path) -> None:
         stopped=False,
     )
     assert "oc-owner" not in store.state.active_polls
+    store.close()
+
+
+def test_active_retirement_uses_the_production_sessions_facade(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """MESSAGE-DELIVERY-353: active abort reads through the real facade."""
+
+    store = SessionsStore(tmp_path / "sessions.json")
+    facade = SessionsFacade(store)
+    poll = ActivePollInfo(
+        opencode_session_id="oc-owner",
+        base_session_id="ses-owner",
+        channel_id="channel",
+        thread_id="thread",
+        settings_key="avibe::ses-owner",
+        working_path="/tmp/work",
+        processing_indicator={
+            "opencode_generation_id": "generation-owner",
+            "opencode_native_steering": {
+                "target_session_id": "ses-owner",
+                "logical_turn_id": "turn-owner",
+            },
+        },
+    )
+    store.add_active_poll(poll)
+    owner = OpenCodeOwnerIdentity.create(
+        poll.opencode_session_id,
+        poll.processing_indicator["opencode_generation_id"],
+    )
+    checkpoint = {
+        "retirement": {
+            "identity": {
+                "logical_turn_id": "turn-owner",
+                "native_session_id": owner.native_session_id,
+                "native_turn_id": owner.native_turn_id,
+                "generation_id": owner.generation_id,
+                "base_session_id": "ses-owner",
+                "working_path": poll.working_path,
+                "poll_owner": list(OpenCodeAgent._poll_owner(poll)),
+            },
+        },
+    }
+    server = SimpleNamespace(
+        abort_session=AsyncMock(return_value=True),
+    )
+    agent = OpenCodeAgent.__new__(OpenCodeAgent)
+    agent.sessions = facade
+    agent._ensure_adopted = AsyncMock()
+    agent._runtime = SimpleNamespace(
+        generation=lambda _generation_id: server,
+    )
+    monkeypatch.setattr(
+        opencode_agent_mod,
+        "other_runtimes_live_records",
+        lambda: [],
+    )
+    before_abort = AsyncMock(return_value=True)
+
+    receipt = asyncio.run(
+        agent.retire_persisted_restart_owner(
+            checkpoint,
+            before_abort=before_abort,
+        )
+    )
+
+    assert getattr(receipt.outcome, "value", receipt.outcome) == "unknown"
+    assert receipt.reason == "native_interrupt_accepted_cleanup_pending"
+    before_abort.assert_awaited_once()
+    server.abort_session.assert_awaited_once_with(
+        poll.opencode_session_id,
+        poll.working_path,
+    )
+    store.close()
+
+
+def test_passive_confirmation_uses_the_production_sessions_facade(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """MESSAGE-DELIVERY-353: the real facade completes exact owner cleanup."""
+
+    store = SessionsStore(tmp_path / "sessions.json")
+    facade = SessionsFacade(store)
+    poll = ActivePollInfo(
+        opencode_session_id="oc-owner",
+        base_session_id="ses-owner",
+        channel_id="channel",
+        thread_id="thread",
+        settings_key="avibe::ses-owner",
+        working_path="/tmp/work",
+        processing_indicator={
+            "opencode_generation_id": "generation-owner",
+            "opencode_native_steering": {
+                "target_session_id": "ses-owner",
+                "logical_turn_id": "turn-owner",
+            },
+        },
+    )
+    store.add_active_poll(poll)
+    owner = OpenCodeOwnerIdentity.create(
+        poll.opencode_session_id,
+        poll.processing_indicator["opencode_generation_id"],
+    )
+    checkpoint_store = SQLiteTurnResumeCheckpointStore(store._service.engine)
+    checkpoint_store.upsert(
+        {
+            "turn_id": "turn-owner",
+            "session_id": "ses-owner",
+            "backend": "opencode",
+            "native_session_id": owner.native_session_id,
+            "native_turn_id": owner.native_turn_id,
+            "native_generation_id": owner.generation_id,
+            "effects": [],
+            "retirement": {
+                "state": "requested",
+                "identity": {
+                    "logical_turn_id": "turn-owner",
+                    "native_session_id": owner.native_session_id,
+                    "native_turn_id": owner.native_turn_id,
+                    "generation_id": owner.generation_id,
+                    "base_session_id": "ses-owner",
+                    "working_path": poll.working_path,
+                    "poll_owner": list(OpenCodeAgent._poll_owner(poll)),
+                },
+                "attempt": {"disposition": "pending"},
+            },
+        }
+    )
+    checkpoint = checkpoint_store.get("turn-owner")
+    assert checkpoint is not None
+
+    agent = OpenCodeAgent.__new__(OpenCodeAgent)
+    agent.sessions = facade
+    agent._active_requests = {}
+    agent._steering_states = {}
+    agent._ensure_adopted = AsyncMock()
+    agent._runtime = SimpleNamespace(
+        retirement_generation=lambda _generation_id: ("gone", None)
+    )
+    monkeypatch.setattr(
+        opencode_agent_mod,
+        "other_runtimes_live_records",
+        lambda: [],
+    )
+
+    receipt = asyncio.run(
+        agent.confirm_persisted_restart_owner(checkpoint)
+    )
+
+    assert getattr(receipt.outcome, "value", receipt.outcome) == "retired"
+    assert facade.get_active_poll(poll.opencode_session_id) is None
     store.close()
 
 

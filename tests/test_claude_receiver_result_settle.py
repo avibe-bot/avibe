@@ -332,9 +332,7 @@ class ResultSettlesTurnOnEmitFailureTests(unittest.IsolatedAsyncioTestCase):
         request = SteerRequest(
             target_session_id="session-steer",
             expected_logical_turn_id="logical-turn",
-            expected_native_turn_id=(
-                f"claude:{composite_key}:{id(client)}:{id(receiver_task)}"
-            ),
+            expected_native_turn_id=agent.interrupt_native_turn_id(target) or "",
             text="补充：`exact`",
         )
 
@@ -428,9 +426,7 @@ class ResultSettlesTurnOnEmitFailureTests(unittest.IsolatedAsyncioTestCase):
         request = SteerRequest(
             target_session_id="session-buffered-result",
             expected_logical_turn_id="logical-turn",
-            expected_native_turn_id=(
-                f"claude:{composite_key}:{id(client)}:{id(receiver_task)}"
-            ),
+            expected_native_turn_id=agent.interrupt_native_turn_id(target) or "",
             text="continue after buffered result",
         )
 
@@ -517,9 +513,7 @@ class ResultSettlesTurnOnEmitFailureTests(unittest.IsolatedAsyncioTestCase):
         request = SteerRequest(
             target_session_id="session-ambiguous",
             expected_logical_turn_id="logical-turn",
-            expected_native_turn_id=(
-                f"claude:{composite_key}:{id(client)}:{id(receiver_task)}"
-            ),
+            expected_native_turn_id=agent.interrupt_native_turn_id(target) or "",
             text="ambiguous input",
         )
 
@@ -597,9 +591,7 @@ class ResultSettlesTurnOnEmitFailureTests(unittest.IsolatedAsyncioTestCase):
         request = SteerRequest(
             target_session_id="session-ambiguous-undelivered",
             expected_logical_turn_id="logical-turn",
-            expected_native_turn_id=(
-                f"claude:{composite_key}:{id(client)}:{id(receiver_task)}"
-            ),
+            expected_native_turn_id=agent.interrupt_native_turn_id(target) or "",
             text="ambiguous input",
         )
 
@@ -730,9 +722,7 @@ class ResultSettlesTurnOnEmitFailureTests(unittest.IsolatedAsyncioTestCase):
         request = SteerRequest(
             target_session_id="session-ambiguous-close-failed",
             expected_logical_turn_id="logical-turn",
-            expected_native_turn_id=(
-                f"claude:{composite_key}:{id(client)}:{id(receiver_task)}"
-            ),
+            expected_native_turn_id=agent.interrupt_native_turn_id(target) or "",
             text="ambiguous input",
         )
 
@@ -795,9 +785,7 @@ class ResultSettlesTurnOnEmitFailureTests(unittest.IsolatedAsyncioTestCase):
         request = SteerRequest(
             target_session_id="session-activity-steer",
             expected_logical_turn_id="logical-turn",
-            expected_native_turn_id=(
-                f"claude:{composite_key}:{id(client)}:{id(receiver_task)}"
-            ),
+            expected_native_turn_id=agent.interrupt_native_turn_id(target) or "",
             text="continue after activity",
         )
 
@@ -950,9 +938,7 @@ class ResultSettlesTurnOnEmitFailureTests(unittest.IsolatedAsyncioTestCase):
         request = SteerRequest(
             target_session_id="session-eof-steer",
             expected_logical_turn_id="logical-turn",
-            expected_native_turn_id=(
-                f"claude:{composite_key}:{id(client)}:{id(receiver_task)}"
-            ),
+            expected_native_turn_id=agent.interrupt_native_turn_id(target) or "",
             text="continue before eof",
         )
 
@@ -1045,9 +1031,7 @@ class ResultSettlesTurnOnEmitFailureTests(unittest.IsolatedAsyncioTestCase):
         request = SteerRequest(
             target_session_id="session-crash-steer",
             expected_logical_turn_id="logical-turn",
-            expected_native_turn_id=(
-                f"claude:{composite_key}:{id(client)}:{id(receiver_task)}"
-            ),
+            expected_native_turn_id=agent.interrupt_native_turn_id(target) or "",
             text="continue before crash",
         )
 
@@ -1128,9 +1112,7 @@ class ResultSettlesTurnOnEmitFailureTests(unittest.IsolatedAsyncioTestCase):
         request = SteerRequest(
             target_session_id="session-end-steer",
             expected_logical_turn_id="logical-turn",
-            expected_native_turn_id=(
-                f"claude:{composite_key}:{id(client)}:{id(receiver_task)}"
-            ),
+            expected_native_turn_id=agent.interrupt_native_turn_id(target) or "",
             text="continue before end",
         )
 
@@ -1295,9 +1277,7 @@ class ResultSettlesTurnOnEmitFailureTests(unittest.IsolatedAsyncioTestCase):
         request = SteerRequest(
             target_session_id="session-system-auth",
             expected_logical_turn_id="logical-turn",
-            expected_native_turn_id=(
-                f"claude:{composite_key}:{id(client)}:{id(receiver_task)}"
-            ),
+            expected_native_turn_id=agent.interrupt_native_turn_id(target) or "",
             text="continue after system error",
         )
 
@@ -1412,9 +1392,7 @@ class ResultSettlesTurnOnEmitFailureTests(unittest.IsolatedAsyncioTestCase):
         request = SteerRequest(
             target_session_id="session-assistant-failure",
             expected_logical_turn_id="logical-turn",
-            expected_native_turn_id=(
-                f"claude:{composite_key}:{id(client)}:{id(receiver_task)}"
-            ),
+            expected_native_turn_id=agent.interrupt_native_turn_id(target) or "",
             text="continue after failure",
         )
 

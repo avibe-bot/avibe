@@ -2729,12 +2729,49 @@ async def test_opencode_rejects_stale_runner_and_unavailable_runtime() -> None:
 
         # The native turn has no generation that could take the steer.
         agent._steering_states[primary.base_session_id].generation = None
+        target = ActiveSteerTarget(
+            runtime_key=primary.base_session_id,
+            logical_turn_id="logical-turn",
+            context=primary.context,
+            agent_request=primary,
+            agent=agent,
+        )
         identity = agent.steering_native_turn_id(
-            SimpleNamespace(runtime_key="runtime-key", agent_request=primary)
+            target
         )
         unavailable = await steer_active_turn(controller, "opencode", _steer_request(identity))
         assert unavailable.outcome is SteerOutcome.REFUSED
         assert unavailable.reason == "runtime_unavailable"
+    finally:
+        await _cancel_tasks(gate_task)
+
+
+@pytest.mark.anyio
+async def test_opencode_adapter_pairs_logical_turn_with_native_owner() -> None:
+    primary = _primary_request(backend="opencode")
+    gate_task = await _held_task()
+    server = _OpenCodeServer()
+    agent = _opencode_agent(primary, gate_task, server)
+    state = agent._steering_states[primary.base_session_id]
+    stale_target = ActiveSteerTarget(
+        runtime_key=primary.base_session_id,
+        logical_turn_id="replacement-turn",
+        context=primary.context,
+        agent_request=primary,
+        agent=agent,
+    )
+    request = _steer_request(
+        state.native_turn_id,
+        logical_turn_id="replacement-turn",
+    )
+    try:
+        assert agent.steering_native_turn_id(stale_target) is None
+
+        receipt = await agent.steer_active_turn(request, stale_target)
+
+        assert receipt.outcome is SteerOutcome.NOT_ACTIVE
+        assert receipt.reason == "stale_logical_turn"
+        assert server.prompt_calls == []
     finally:
         await _cancel_tasks(gate_task)
 
@@ -3123,7 +3160,10 @@ async def test_opencode_coordinator_error_aborts_through_steering_owner(
         agent_request=primary,
         agent=agent,
     )
-    request = _steer_request(state.native_turn_id)
+    request = _steer_request(
+        state.native_turn_id,
+        logical_turn_id=durable.turn_id,
+    )
     steer_task = asyncio.create_task(agent.steer_active_turn(request, target))
     await steer_started.wait()
     fail_poll.set()

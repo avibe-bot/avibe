@@ -696,6 +696,27 @@ class SessionsFacade:
         self.sessions_store.remove_active_poll(opencode_session_id, stopped=stopped)
         logger.debug("Removed active poll: session=%s", opencode_session_id)
 
+    def remove_active_poll_if_owner(
+        self,
+        opencode_session_id: str,
+        expected_owner: tuple[Any, ...],
+        *,
+        stopped: bool = False,
+    ) -> bool:
+        """Delete the exact durable poll owner through the production store."""
+
+        removed = self.sessions_store.remove_active_poll_if_owner(
+            opencode_session_id,
+            expected_owner,
+            stopped=stopped,
+        )
+        if removed:
+            logger.debug(
+                "Removed exact active poll owner: session=%s",
+                opencode_session_id,
+            )
+        return removed
+
     def update_active_poll_state(
         self,
         opencode_session_id: str,

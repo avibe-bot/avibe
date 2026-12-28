@@ -1642,7 +1642,22 @@ class ClaudeAgent(BaseAgent):
             or composite_key not in active_sessions
         ):
             return None
-        return f"claude:{composite_key}:{id(client)}:{id(receiver_task)}"
+        return self._claude_native_turn_id(composite_key, client)
+
+    def _claude_native_turn_id(self, composite_key: str, client: Any) -> str:
+        """Identify a Claude owner by its runtime generation, never a task object."""
+
+        generation = str(
+            getattr(client, "_vibe_native_owner_generation", "") or ""
+        )
+        if not generation:
+            identity = self._client_activation_identity(client)
+            if identity is not None:
+                generation = str(identity.generation)
+            else:
+                generation = uuid.uuid4().hex
+            setattr(client, "_vibe_native_owner_generation", generation)
+        return f"claude:{composite_key}:{generation}"
 
     def _steering_lock(self, composite_key: str) -> _SteeringLock:
         locks = getattr(self, "_steering_locks", None)
@@ -1975,7 +1990,7 @@ class ClaudeAgent(BaseAgent):
                     backend=self.name,
                 )
 
-            native_turn_id = f"claude:{composite_key}:{id(client)}:{id(receiver_task)}"
+            native_turn_id = self._claude_native_turn_id(composite_key, client)
             if native_turn_id != request.expected_native_turn_id:
                 return steer_result(
                     SteerOutcome.NOT_ACTIVE,

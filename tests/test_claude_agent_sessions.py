@@ -20,6 +20,7 @@ from core.native_dispatch_phase import (
 )
 from core.processing_indicator import STOPPED_REACTION_EMOJI
 from core.run_settlement import SETTLED_BY_BACKEND_REFRESH
+from core.runtime_activation import RuntimeActivationIdentity
 from core.session_activities import SessionActivity, activity_completion_output
 from core.services.agent_steering import ActiveSteerTarget, SteerOutcome, SteerRequest
 from modules.agents.claude_agent import ClaudeAgent
@@ -292,6 +293,94 @@ async def test_late_claude_result_after_an_unanswered_interrupt(case):
 
 
 class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
+    def test_claude_owner_identity_stays_frozen_after_activation_attaches(self):
+        controller = _StubController()
+        agent = ClaudeAgent(controller)
+        runtime_key = "session-owner:/tmp/work"
+        client = SimpleNamespace()
+
+        before_activation = agent._claude_native_turn_id(runtime_key, client)
+        client._vibe_runtime_activation_identity = RuntimeActivationIdentity(
+            backend="claude",
+            resource_key=runtime_key,
+            generation=7,
+        )
+        after_activation = agent._claude_native_turn_id(runtime_key, client)
+
+        self.assertEqual(after_activation, before_activation)
+
+    async def test_claude_replacement_client_rejects_the_previous_owner(self):
+        controller = _StubController()
+        agent = ClaudeAgent(controller)
+        runtime_key = "session-owner:/tmp/work"
+        old_client = SimpleNamespace()
+        new_client = SimpleNamespace()
+        receiver_task = asyncio.create_task(asyncio.sleep(10))
+        pending_request = SimpleNamespace(context=SimpleNamespace(platform_specific={}))
+        target = ActiveSteerTarget(
+            runtime_key=runtime_key,
+            logical_turn_id="logical-turn",
+            context=pending_request.context,
+            agent_request=pending_request,
+            agent=agent,
+        )
+        agent.claude_sessions[runtime_key] = old_client
+        agent.receiver_tasks[runtime_key] = receiver_task
+        agent.session_handler.active_sessions = {runtime_key}
+        old_owner = agent.interrupt_native_turn_id(target)
+        agent.claude_sessions[runtime_key] = new_client
+        request = SteerRequest(
+            target_session_id="session-owner",
+            expected_logical_turn_id="logical-turn",
+            expected_native_turn_id=old_owner or "",
+            text="stale owner",
+        )
+        try:
+            receipt = await agent.steer_active_turn(request, target)
+        finally:
+            receiver_task.cancel()
+            await asyncio.gather(receiver_task, return_exceptions=True)
+
+        self.assertIs(receipt.outcome, SteerOutcome.NOT_ACTIVE)
+        self.assertEqual(receipt.reason, "stale_native_turn")
+        self.assertNotEqual(
+            agent._claude_native_turn_id(runtime_key, new_client),
+            old_owner,
+        )
+
+    async def test_claude_owner_identity_does_not_depend_on_receiver_task(self):
+        controller = _StubController()
+        agent = ClaudeAgent(controller)
+        runtime_key = "session-owner:/tmp/work"
+        client = SimpleNamespace()
+        target = ActiveSteerTarget(
+            runtime_key=runtime_key,
+            logical_turn_id="logical-turn",
+            context=SimpleNamespace(platform_specific={}),
+            agent_request=None,
+            agent=agent,
+        )
+        agent.claude_sessions[runtime_key] = client
+        agent.session_handler.active_sessions = {runtime_key}
+        first_receiver = asyncio.create_task(asyncio.sleep(10))
+        second_receiver = asyncio.create_task(asyncio.sleep(10))
+        try:
+            agent.receiver_tasks[runtime_key] = first_receiver
+            first = agent.interrupt_native_turn_id(target)
+            agent.receiver_tasks[runtime_key] = second_receiver
+            second = agent.interrupt_native_turn_id(target)
+        finally:
+            first_receiver.cancel()
+            second_receiver.cancel()
+            await asyncio.gather(
+                first_receiver,
+                second_receiver,
+                return_exceptions=True,
+            )
+
+        self.assertIsNotNone(first)
+        self.assertEqual(first, second)
+
     def assert_backend_failure_emitted(self, emitter, context, display_text, diagnostic):
         self.assertEqual(emitter.await_count, 2)
         notify_call, terminal_call = emitter.await_args_list
@@ -796,9 +885,7 @@ class ClaudeAgentSessionTests(unittest.IsolatedAsyncioTestCase):
         steer_request = SteerRequest(
             target_session_id="wechat_o9",
             expected_logical_turn_id="logical-turn",
-            expected_native_turn_id=(
-                f"claude:{runtime_key}:{id(client)}:{id(receiver_task)}"
-            ),
+            expected_native_turn_id=agent.interrupt_native_turn_id(target) or "",
             text="steer while active",
         )
         stop_request = SimpleNamespace(

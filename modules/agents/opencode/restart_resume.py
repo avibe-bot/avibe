@@ -7,6 +7,8 @@ import json
 import re
 from typing import Any, Iterable
 
+from core.restart_resume import OpenCodeOwnerIdentity
+
 
 _HIGH_RISK_SHELL = re.compile(
     r"\b(?:git\s+(?:push|merge)|gh\s+(?:pr\s+merge|release)|"
@@ -40,10 +42,14 @@ def agent_session_id(poll_info: Any) -> str:
     return str(getattr(poll_info, "base_session_id", "") or "").strip()
 
 
-def native_turn_id(poll_info: Any) -> str:
+def owner_identity(poll_info: Any) -> OpenCodeOwnerIdentity:
     native_session = str(getattr(poll_info, "opencode_session_id", "") or "").strip()
     generation = str(_snapshot(poll_info).get("opencode_generation_id") or "").strip()
-    return f"opencode:{native_session}:{generation}" if native_session and generation else ""
+    return OpenCodeOwnerIdentity.create(native_session, generation)
+
+
+def native_turn_id(poll_info: Any) -> str:
+    return owner_identity(poll_info).native_turn_id
 
 
 def _risk(tool: str, state: dict[str, Any]) -> str:
@@ -174,15 +180,16 @@ def checkpoint(
         json.dumps(effects, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     snapshot = _snapshot(poll_info)
+    owner = owner_identity(poll_info)
     return {
         "turn_id": turn_id,
         "session_id": session_id,
         "backend": "opencode",
         "resume_kind": "attach_existing_poll",
         "start_attempt_id": str(snapshot.get("delivery_start_attempt_id") or ""),
-        "native_session_id": native_session,
-        "native_turn_id": native_turn_id(poll_info),
-        "native_generation_id": str(snapshot.get("opencode_generation_id") or ""),
+        "native_session_id": owner.native_session_id,
+        "native_turn_id": owner.native_turn_id,
+        "native_generation_id": owner.generation_id,
         "native_protocol": str(snapshot.get("opencode_protocol") or ""),
         "model_cursor": cursor or None,
         "progress_mark": progress_mark,

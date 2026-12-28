@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from core.services.agent_steering import ActiveSteerTarget
 from modules.agents.opencode import client_manager
 from modules.agents.opencode import server as opencode_server
 from modules.agents.opencode.agent import OpenCodeAgent, _OpenCodeSteerState
@@ -657,7 +658,7 @@ def test_force_stop_does_not_claim_before_runtime_preflight_succeeds(
 def test_reconciler_reselects_a_drained_victim_after_waiting_for_stop_lock(
     fake_processes,
 ) -> None:
-    """A generation rebound while reconciliation waits cannot be detached."""
+    """MESSAGE-DELIVERY-354: a rebound generation cannot be detached."""
 
     async def scenario():
         runtime = _runtime()
@@ -1056,7 +1057,13 @@ def test_runtime_gen_021_a_steer_reaches_the_generation_running_the_turn():
                     expected_native_turn_id=state.native_turn_id,
                     text="also this",
                 ),
-                SimpleNamespace(agent_request=None, runtime_key="base-old"),
+                ActiveSteerTarget(
+                    runtime_key="base-old",
+                    logical_turn_id="turn",
+                    context=None,
+                    agent_request=None,
+                    agent=agent,
+                ),
             )
         finally:
             task.cancel()

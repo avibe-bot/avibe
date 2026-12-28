@@ -46,6 +46,62 @@ class RestartResumeDecision:
     reason: str
 
 
+@dataclass(frozen=True)
+class OpenCodeOwnerIdentity:
+    """One durable OpenCode owner: native session plus runtime generation."""
+
+    native_session_id: str
+    generation_id: str
+
+    @classmethod
+    def create(
+        cls,
+        native_session_id: Any,
+        generation_id: Any,
+    ) -> "OpenCodeOwnerIdentity":
+        return cls(
+            native_session_id=str(native_session_id or "").strip(),
+            generation_id=str(generation_id or "").strip(),
+        )
+
+    @classmethod
+    def from_native_turn_id(cls, value: Any) -> "OpenCodeOwnerIdentity":
+        rendered = str(value or "").strip()
+        prefix = "opencode:"
+        if not rendered.startswith(prefix):
+            return cls.create("", "")
+        native_session_id, separator, generation_id = rendered[len(prefix) :].partition(":")
+        if not separator:
+            return cls.create("", "")
+        return cls.create(native_session_id, generation_id)
+
+    @classmethod
+    def from_mapping(cls, value: Any) -> "OpenCodeOwnerIdentity":
+        if not isinstance(value, dict):
+            return cls.create("", "")
+        native_session_id = value.get("native_session_id")
+        generation_id = value.get("generation_id") or value.get(
+            "native_generation_id"
+        )
+        identity = cls.create(native_session_id, generation_id)
+        if identity.complete:
+            return identity
+        parsed = cls.from_native_turn_id(value.get("native_turn_id"))
+        if parsed.complete:
+            return parsed
+        return identity
+
+    @property
+    def complete(self) -> bool:
+        return bool(self.native_session_id and self.generation_id)
+
+    @property
+    def native_turn_id(self) -> str:
+        if not self.complete:
+            return ""
+        return f"opencode:{self.native_session_id}:{self.generation_id}"
+
+
 class RestartResumeCoordinator:
     """Choose recovery without taking ownership away from the durable Turn."""
 
@@ -53,11 +109,10 @@ class RestartResumeCoordinator:
         self,
         conn: Connection,
         turn: dict[str, Any],
-        native_turn_id: str,
-        native_session_id: str,
+        owner: OpenCodeOwnerIdentity,
     ) -> None:
         backend = str(turn.get("backend") or "")
-        if backend != "opencode":
+        if backend != "opencode" or not owner.complete:
             return
         try:
             with conn.begin_nested():
@@ -70,8 +125,9 @@ class RestartResumeCoordinator:
                         "session_id": str(turn["session_id"]),
                         "backend": backend,
                         "resume_kind": "attach_existing_poll",
-                        "native_session_id": native_session_id,
-                        "native_turn_id": native_turn_id,
+                        "native_session_id": owner.native_session_id,
+                        "native_turn_id": owner.native_turn_id,
+                        "native_generation_id": owner.generation_id,
                         "effects": (checkpoint or {}).get("effects", []),
                     },
                 )

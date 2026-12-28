@@ -13568,7 +13568,12 @@ class SessionTurnManager:
     ) -> dict[str, Any]:
         """Fence a refused OpenCode poll before any restored writer is created."""
 
-        from core.restart_resume import PROCESS_TOKEN, RESTART_RESUME_LIMIT, restart_streak
+        from core.restart_resume import (
+            OpenCodeOwnerIdentity,
+            PROCESS_TOKEN,
+            RESTART_RESUME_LIMIT,
+            restart_streak,
+        )
         from storage.turn_resume_checkpoints import (
             read_in_connection,
             upsert_in_connection,
@@ -13628,16 +13633,15 @@ class SessionTurnManager:
                 }
             if read.status in {"corrupt", "unsupported"}:
                 return {"action": "restore"}
-            expected_session = str((checkpoint or {}).get("native_session_id") or "")
-            expected_native = str((checkpoint or {}).get("native_turn_id") or "")
-            observed_session = str(poll.get("native_session_id") or "")
-            observed_native = str(poll.get("native_turn_id") or "")
+            expected_owner = OpenCodeOwnerIdentity.from_mapping(checkpoint or {})
+            observed_owner = OpenCodeOwnerIdentity.create(
+                poll.get("native_session_id"),
+                poll.get("generation_id"),
+            )
             mismatch = bool(
                 checkpoint
-                and (
-                    (expected_session and expected_session != observed_session)
-                    or (expected_native and expected_native != observed_native)
-                )
+                and expected_owner.complete
+                and expected_owner != observed_owner
             )
             if not mismatch:
                 return {"action": "restore"}
@@ -13656,9 +13660,9 @@ class SessionTurnManager:
             identity = {
                 "backend": "opencode",
                 "logical_turn_id": turn_id,
-                "native_turn_id": observed_native,
-                "native_session_id": observed_session,
-                "generation_id": str(poll.get("generation_id") or ""),
+                "native_turn_id": observed_owner.native_turn_id,
+                "native_session_id": observed_owner.native_session_id,
+                "generation_id": observed_owner.generation_id,
                 "poll_owner": list(poll.get("poll_owner") or ()),
                 "base_session_id": str(poll.get("base_session_id") or ""),
                 "working_path": str(poll.get("working_path") or ""),
@@ -13704,8 +13708,9 @@ class SessionTurnManager:
                     "session_id": str(turn["session_id"]),
                     "backend": "opencode",
                     "resume_kind": "attach_existing_poll",
-                    "native_session_id": observed_session,
-                    "native_turn_id": observed_native,
+                    "native_session_id": observed_owner.native_session_id,
+                    "native_turn_id": observed_owner.native_turn_id,
+                    "native_generation_id": observed_owner.generation_id,
                     "effects": (checkpoint or {}).get("effects", []),
                     "retirement": retirement,
                 },
@@ -14495,11 +14500,12 @@ class SessionTurnManager:
                             restored_native_turn_id=identity[1],
                         )
                     if bound is not None:
+                        from core.restart_resume import OpenCodeOwnerIdentity
+
                         self._restart_resume_coordinator().record_reattached_identity(
                             conn,
                             bound,
-                            identity[1],
-                            _opencode_native_session_id(identity[1]) or "",
+                            OpenCodeOwnerIdentity.from_native_turn_id(identity[1]),
                         )
                         initial_batch = delivery_store.initial_deliveries_for_turn(
                             conn, turn_id

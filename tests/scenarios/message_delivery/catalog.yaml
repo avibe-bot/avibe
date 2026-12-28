@@ -688,7 +688,10 @@ scenarios:
     layer: integration
     test:
       - tests/test_turn_resume_checkpoints.py::test_retirement_poll_owner_survives_sqlite_roundtrip_with_optional_fields
-      - tests/test_turn_resume_checkpoints.py::test_sessions_store_delegates_exact_poll_cleanup_once
+      - tests/test_turn_resume_checkpoints.py::test_opencode_owner_identity_survives_two_controller_restarts
+      - tests/test_turn_resume_checkpoints.py::test_sessions_facade_delegates_exact_poll_cleanup_once
+      - tests/test_turn_resume_checkpoints.py::test_active_retirement_uses_the_production_sessions_facade
+      - tests/test_turn_resume_checkpoints.py::test_passive_confirmation_uses_the_production_sessions_facade
       - tests/test_turn_resume_checkpoints.py::test_abort_invocation_callback_controls_durable_cross_restart_retry
       - tests/test_turn_resume_checkpoints.py::test_abort_invocation_claim_revalidates_process_identity_and_turn_owner
       - tests/test_turn_resume_checkpoints.py::test_refused_abort_retries_only_in_a_later_runtime_process
