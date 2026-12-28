@@ -8,6 +8,8 @@ import { Bookmark, CircleDashed } from 'lucide-react';
 import clsx from 'clsx';
 
 import type { WorkbenchMessage } from '../../../context/ApiContext';
+import type { Passage } from '../../../lib/letters';
+import { lightUp } from '../../../lib/lightUp';
 import { useToast } from '../../../context/ToastContext';
 import { Button } from '../../ui/button';
 import { firstWords, todoStore, useTodos, WORDS } from './todoStore';
@@ -20,6 +22,23 @@ export const todoPlaces = {
   },
   of: (sessionId: string | null | undefined) => (sessionId ? places.get(sessionId) : undefined),
 };
+
+/** The words he chose light up once where they stand, when the chat has come to their message. */
+export function lightWhenThere(messageId: string, words: string, passage: Passage | null) {
+  let tries = 0;
+  const look = () => {
+    tries += 1;
+    const row = document.querySelector(`[data-message-id="${CSS.escape(messageId)}"]`);
+    const bubble = row?.querySelector<HTMLElement>('[data-message-bubble], [data-own-bubble]');
+    if (bubble) {
+      // After the page has come to rest on the message.
+      window.setTimeout(() => lightUp(bubble, words, passage ?? undefined), 650);
+      return;
+    }
+    if (tries < 30) window.setTimeout(look, 120);
+  };
+  window.setTimeout(look, 120);
+}
 
 /** In the line under a bubble: it waits in 待办 (both see that), he keeps it (only he sees that). */
 export function TodoMarks({ messageId, className }: { messageId: string; className?: string }) {

@@ -412,6 +412,71 @@ async function todoWalk(base) {
     await page.waitForTimeout(900);
     seen.afterPaleSwipe = { pale: await page.locator('[data-todo-answered]').count(), crossed: await page.evaluate(() => [...document.querySelectorAll('[data-crossed]')].map((row) => row.textContent)) };
   });
+  await step('chosen words', async () => {
+    await open();
+    const before = (await list()).length;
+    await click('[data-todo] >> nth=1');
+    await page.waitForTimeout(1200);
+    // Some words of the second message, chosen as a finger would choose them.
+    const choose = (from, to) => page.evaluate(([start, end]) => {
+      const bubbles = document.querySelectorAll('[data-message-bubble]');
+      const bubble = bubbles[bubbles.length - 1];
+      const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT);
+      let node = walker.nextNode();
+      while (node && node.data.trim().length < end) node = walker.nextNode();
+      if (!node) return null;
+      const range = document.createRange();
+      range.setStart(node, start);
+      range.setEnd(node, Math.min(node.data.length, end));
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      return selection.toString();
+    }, [from, to]);
+    const bar = () => page.evaluate(() => {
+      const found = document.querySelector('[role="toolbar"]');
+      const box = found?.getBoundingClientRect();
+      const row = found?.querySelector('[data-selection-items]');
+      return found && box ? {
+        left: Math.round(box.left), right: Math.round(box.right), view: window.innerWidth,
+        items: [...(row?.querySelectorAll('button') ?? [])].map((each) => `${each.textContent || each.getAttribute('aria-label')} ${Math.round(each.getBoundingClientRect().width)}`),
+        scrolls: row ? row.scrollWidth > row.clientWidth + 1 : null,
+      } : null;
+    });
+    seen.chosen = await choose(0, 7);
+    await page.waitForTimeout(500);
+    seen.selectionBar = await bar();
+    await snap('2-selection-bar');
+    if (await page.locator('[data-selection-more]').count()) {
+      await click('[data-selection-more]');
+      await page.waitForTimeout(300);
+      seen.selectionBarMore = await bar();
+      await snap('2-selection-bar-more');
+      await choose(0, 7);
+      await page.waitForTimeout(500);
+    }
+    await click('[data-selection-todo]');
+    await page.waitForTimeout(400);
+    // A second passage of the same message: a second row, and still one sign under the message.
+    seen.chosenAgain = await choose(2, 6);
+    await page.waitForTimeout(500);
+    await click('[data-selection-todo]');
+    await page.waitForTimeout(400);
+    seen.marksAfterChosen = await page.evaluate(() => [...document.querySelectorAll('[data-message-id]')].map((row) => row.querySelectorAll('[data-todo-mark]').length));
+    await click(`button[aria-label="${await page.evaluate(() => window.__DESIGN__?.t('chat.back') ?? 'Back')}"]`);
+    await page.waitForTimeout(900);
+    seen.afterChosen = { before, after: await list() };
+    await snap('2-chosen-in-list');
+    // The row leads to the message, and its words light up once.
+    await page.locator('[data-todo]', { hasText: seen.chosen }).first().click({ timeout: 6_000 });
+    let lit = 0;
+    for (let tries = 0; tries < 25 && lit === 0; tries += 1) {
+      await page.waitForTimeout(120);
+      lit = await page.evaluate(() => document.querySelectorAll('[data-lit]').length);
+    }
+    seen.lit = lit;
+    await snap('2-chosen-lit');
+  });
   await step('kept in search', async () => {
     await click('[data-inbox-control] >> nth=0');
     await page.waitForTimeout(800);

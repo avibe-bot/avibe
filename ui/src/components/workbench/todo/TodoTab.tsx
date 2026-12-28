@@ -20,6 +20,7 @@ import { swallowClickAfterLongPress } from '../topics/longPressGuard';
 import { TOPIC_LONG_PRESS_MS } from '../topics/topicMenuTypes';
 import { useCardOpen } from '../useCardOpen';
 import { useCardSwipe } from '../useCardSwipe';
+import { lightWhenThere } from './TodoMarks';
 import { answeredOnes, endings, todoStore, useTodos, waiting, WORDS, type Crossed, type Hurry, type HurryForm, type Todo } from './todoStore';
 
 const PANEL_CLASS = 'overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0';
@@ -392,7 +393,11 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
   const rows = useMemo(() => waiting(todos), [todos]);
   const pale = useMemo(() => answeredOnes(todos), [todos]);
   const proposals = useMemo(() => endings(todos), [todos]);
-  const open = (todo: Todo) => navigate(hrefOf(todo));
+  const open = (todo: Todo) => {
+    // Words he chose light up once where they stand.
+    if (todo.words && todo.messageId) lightWhenThere(todo.messageId, todo.words.text, todo.words.passage);
+    void navigate(hrefOf(todo));
+  };
   const ids = useMemo(() => rows.map((each) => each.id), [rows]);
   // One proposal is a row like any other, last; several fold into one line, so that they never push down what waits.
   const single = proposals.length === 1 ? proposals[0] : null;

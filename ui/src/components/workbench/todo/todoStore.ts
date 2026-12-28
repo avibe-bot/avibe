@@ -2,6 +2,8 @@
 // things that wait for him, what was crossed out today, and what he keeps for himself (收藏).
 import { useSyncExternalStore } from 'react';
 
+import type { Passage } from '../../../lib/letters';
+
 /** 急, nothing, 不急. */
 export type Hurry = 'urgent' | 'later' | null;
 /** A message that waits for him, a partner's proposal to end a topic, an approval that waits. */
@@ -24,6 +26,8 @@ export interface Todo {
   /** He pressed one of its buttons or answered it. That does not settle the matter ("let me think" is an
    *  answer too): the row stays, pale, below all that still waits, until the partner strikes it or asks on. */
   answeredAt?: string | null;
+  /** He chose some of the message's words: they are the row's line, and light up once when the row is opened. */
+  words?: { text: string; passage: Passage | null };
   /** Made up for the walk-through: it stands under a 演示 label. */
   staged?: boolean;
 }
@@ -109,16 +113,18 @@ export const todoStore = {
   setForm(form: HurryForm) {
     set({ form });
   },
+  /** The message itself as a thing to do; words chosen from it are rows of their own. */
   of(messageId: string): Todo | undefined {
-    return state.todos.find((each) => each.messageId === messageId && each.kind === 'message');
+    return state.todos.find((each) => each.messageId === messageId && each.kind === 'message' && !each.words);
   },
   keptOf(messageId: string): Kept | undefined {
     return state.kept.find((each) => each.messageId === messageId);
   },
-  /** He adds a message himself. */
+  /** He adds a message himself, or some of its words: several from one message are several rows. */
   add(todo: Omit<Todo, 'id' | 'by' | 'at' | 'hurry' | 'kind'>) {
-    if (todo.messageId && todoStore.of(todo.messageId)) return;
-    set({ todos: [...state.todos, { ...todo, id: `todo_${Date.now().toString(36)}`, kind: 'message', by: 'you', at: now(), hurry: null }] });
+    const same = (each: Todo) => each.messageId === todo.messageId && each.kind === 'message' && (each.words?.text ?? null) === (todo.words?.text ?? null);
+    if (todo.messageId && state.todos.some(same)) return;
+    set({ todos: [...state.todos, { ...todo, id: `todo_${Date.now().toString(36)}${state.todos.length}`, kind: 'message', by: 'you', at: now(), hurry: null }] });
   },
   cross(id: string, by: Crossed['crossedBy'], why?: string) {
     const todo = state.todos.find((each) => each.id === id);
@@ -203,5 +209,6 @@ export const WORDS = {
   hurryTitle: '着急程度',
   staged: '演示',
   more: '更多',
+  back: '返回',
   mainChat: '主对话',
 };
