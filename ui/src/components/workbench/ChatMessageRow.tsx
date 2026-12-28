@@ -14,7 +14,8 @@ import { VoiceMark } from '../voice/VoiceMark';
 import { isVoiceMessage } from '../../lib/voiceMessage';
 import type { QuotedSentence, VaultRequest, WorkbenchMessage, WorkbenchSession } from '../../context/ApiContext';
 import { normalizeChatMessageFontSize } from '../../lib/chatDisplay';
-import { isBackendFailureNotice, isBotProfileChangedNotice, isContextReturnedNotice, isConversationResetNotice, isTopicLifecycleNotice, offersContinueOnVibey, pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
+import { isBotProfileChangedNotice, isContextReturnedNotice, isConversationResetNotice, isTopicLifecycleNotice, offersContinueOnVibey, pendingQuotaContinuationId } from '../../lib/chatMessageTypes';
+import { isBrokeOffNotice, stripBrokeOffLeadingCross } from '../../lib/brokeOffNotice';
 import { TopicOpenedLine } from './TopicOpenedLine';
 import { chatRowKind, drawsEmptyBodyPlaceholder, isAgentAuthored } from '../../lib/chatRowKind';
 import { readMessageAttachments } from '../../lib/messageAttachments';
@@ -848,16 +849,13 @@ const MessageRowInner = memo(function MessageRowInner({
     const failureSource = workspaceNoticeSource(message);
     const continuationPending = pendingQuotaContinuationId(message) !== null;
     const quotaBody = formatQuotaNoticeBody(message, t, i18n?.language ?? '');
-    const notifyBody = findQuery ? resultPresentation.body : (quotaBody ?? resultPresentation.body);
     // This chat's own work, ended by an error. The others stay notices: a used-up quota may go on by
     // itself, a restart says in its own words what became of the work, a notice from another Session or
     // a task in the background is not about this work, and one that names no Turn is about a message
     // in a topic that never started.
-    const brokeOff = isBackendFailureNotice(message)
-      && typeof message.metadata?.turn_id === 'string'
-      && message.metadata?.replayed !== true
-      && message.metadata?.detached !== true
-      && !failureSource && !continuationPending && quotaBody === null;
+    const brokeOff = isBrokeOffNotice(message);
+    const rawNotifyBody = findQuery ? resultPresentation.body : (quotaBody ?? resultPresentation.body);
+    const notifyBody = brokeOff ? stripBrokeOffLeadingCross(rawNotifyBody) : rawNotifyBody;
     return (
       <div data-message-id={message.id} className={rowClass('justify-start')}>
         <div className="group/message flex max-w-[min(92%,860px)] flex-col items-start gap-1">
