@@ -177,10 +177,11 @@ test('Row 9 Point B: Topic rows touch swipe (phone + iPad sidebar), counts parit
     await expect(projMarkBtn).toBeVisible({ timeout: 8_000 });
     await projMarkBtn.click();
     await expect(phone.locator(`[data-flip-id="${seed.top_proj_id}"] [data-unread-count]`)).toHaveText('1', { timeout: 10_000 });
-    // Go back to /projects and check Project row & Inbox both show 1
-    await gotoWithRetry(phone, `${origin}/projects`, 25_000, issues);
+    await expect(phone.locator('a[href="/inbox"]')).toContainText('1', { timeout: 10_000 });
+    // Reload /projects and verify Project row & Inbox STILL agree (1)
+    await reloadWithRetry(phone, 25_000, issues);
     await expect(phone.locator('main')).toContainText(seed.project_name, { timeout: 12_000 });
-    await expect(phone.locator('a[href="/inbox"]')).toContainText('1', { timeout: 8_000 });
+    await expect(phone.locator('a[href="/inbox"]')).toContainText('1', { timeout: 10_000 });
 
     // 1c. Ordinary chat right swipe -> 归档 -> Cancel (取消): no tile stays, focus on the row (#6822)
     if (!(await waitVisible(phone.locator(`a[data-topic="${seed.chat_ord_id}"]`), 2_000))) {
@@ -241,9 +242,13 @@ test('Row 9 Point B: Topic rows touch swipe (phone + iPad sidebar), counts parit
     attachIssueTracker(ipad, issues);
     const cdpIpad = engine === 'chromium' ? await ctxIpad.newCDPSession(ipad) : null;
     await signInPage(ipad, origin);
-    await gotoWithRetry(ipad, `${origin}/contacts`, 25_000, issues);
-    const sidebarTopicSel = `aside a[data-topic="${seed.top_root_id}"]`;
-    await expect(ipad.locator(sidebarTopicSel)).toBeVisible({ timeout: 15_000 });
+    await gotoWithRetry(ipad, `${origin}/inbox`, 25_000, issues);
+    const sidebarTopicSel = `aside [data-topic="${seed.top_root_id}"]`;
+    if (!(await waitVisible(ipad.locator(sidebarTopicSel).first(), 4_000))) {
+      const toggle = ipad.getByRole('button', { name: /侧边栏|展开|Sidebar|Toggle sidebar/i }).first();
+      if (await waitVisible(toggle, 2_000)) await toggle.click();
+    }
+    await expect(ipad.locator(sidebarTopicSel).first()).toBeVisible({ timeout: 15_000 });
     await pullTopicRow(ipad, cdpIpad, sidebarTopicSel, -90);
     const ipadMarkBtn = ipad.locator(`aside [data-flip-id="${seed.top_root_id}"] [data-topic-swipe-action]`).filter({ hasText: /未读/ }).first();
     if (!(await waitVisible(ipadMarkBtn, 6_000))) {

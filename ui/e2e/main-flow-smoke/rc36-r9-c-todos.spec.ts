@@ -387,6 +387,19 @@ test('Row 9 Point C: To-dos full suite (C1 partner CLI, C2 selection/whole + kee
     shots.push(await saveShot(viewer, outDir, 'desktop-c5-viewer-no-todo-tab.png'));
     await viewer.close().catch(() => {});
     await ctxViewer.close().catch(() => {});
+    // Filter expected Viewer-role 403s on owner-only macOS login-session & ASR status endpoints
+    const viewer403 = issues.httpErrors.filter(
+      (e) => e.status === 403 && (e.url.includes('/api/macos/login-session') || e.url.includes('/api/asr/status')),
+    );
+    if (viewer403.length > 0) {
+      observations['viewer-expected-403s'] = viewer403.map((e) => `${e.status} ${new URL(e.url).pathname}`);
+      issues.httpErrors = issues.httpErrors.filter(
+        (e) => !(e.status === 403 && (e.url.includes('/api/macos/login-session') || e.url.includes('/api/asr/status'))),
+      );
+      issues.consoleErrors = issues.consoleErrors.filter(
+        (m) => !m.includes('status of 403') && !m.includes('/api/macos/login-session') && !m.includes('/api/asr/status'),
+      );
+    }
     await harness.controlPost('/__control/idp-role', { role: 'owner', sub: 'smoke-owner-sub-a', email: 'smoke-owner-a@example.test' });
 
     await win1.close().catch(() => {});

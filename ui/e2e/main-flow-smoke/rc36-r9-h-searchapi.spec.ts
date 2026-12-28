@@ -100,15 +100,27 @@ test('Row 9 Point H (#6195): Settings Models Tools SearchApi last in list, 401 r
     issues.httpErrors = issues.httpErrors.filter((e) => !(e.url.includes('/api/models/sources') && (e.status === 400 || e.status === 401 || e.status === 422)));
     issues.consoleErrors = issues.consoleErrors.filter((c) => !c.includes('/api/models/sources') && !c.includes('status of 401') && !c.includes('status of 400') && !c.includes('status of 422'));
 
-    // 3. Enter VALID key -> peer returns 200 -> added to Search order list!
+    // 3. Enter VALID key -> peer returns 200 -> SearchApi detail dialog opens automatically & row added to Search order list!
     await keyInput.fill(seed.searchapi_valid_key);
     await saveBtn.click();
-    await expect(page.locator('main')).toContainText(/SearchApi/i, { timeout: 15_000 });
+    // Wait for the post-add SearchApi detail dialog (showing 移除), capture it, then close it so Tools order list is interactive
+    const autoDetail = page.getByRole('dialog').last();
+    await expect(autoDetail).toContainText(/SearchApi/i, { timeout: 15_000 });
+    await expect(autoDetail.getByRole('button', { name: /移除|Remove/i }).first()).toBeVisible({ timeout: 10_000 });
+    shots.push(await saveShot(page, outDir, 'desktop-searchapi-detail-after-add.png'));
+    const closeDetailBtn = autoDetail.getByRole('button', { name: /关闭|Close/i }).first();
+    if (await closeDetailBtn.isVisible().catch(() => false)) {
+      await closeDetailBtn.click();
+    } else {
+      await page.keyboard.press('Escape');
+    }
+    await expect(page.getByRole('dialog')).toHaveCount(0, { timeout: 8_000 });
+
     const searchApiRow = page.locator('[data-executor]').filter({ hasText: /SearchApi/i }).first();
     await expect(searchApiRow).toBeVisible({ timeout: 12_000 });
     shots.push(await saveShot(page, outDir, 'desktop-searchapi-added.png'));
 
-    // 4. Move SearchApi up (or down) in order, then open detail & remove it cleanly!
+    // 4. Move SearchApi up (or down) in order, then re-open detail & remove it cleanly!
     const moveUp = searchApiRow.getByRole('button', { name: /上移|Move .* up/i }).first();
     if (await moveUp.isEnabled().catch(() => false)) {
       await moveUp.click();
@@ -116,7 +128,7 @@ test('Row 9 Point H (#6195): Settings Models Tools SearchApi last in list, 401 r
     }
     shots.push(await saveShot(page, outDir, 'desktop-searchapi-moved.png'));
 
-    // Open SearchApi service detail & remove
+    // Re-open SearchApi service detail & remove
     await searchApiRow.locator('button[data-search-source]').first().click();
     const removeBtn = page.getByRole('dialog').last().getByRole('button', { name: /移除|删除|Remove|Delete/i }).first();
     await expect(removeBtn).toBeVisible({ timeout: 10_000 });

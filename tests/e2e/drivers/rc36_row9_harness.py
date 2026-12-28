@@ -509,9 +509,15 @@ class Rc36Row9Harness(Rc35Row6Harness):
                 if parsed.path == "/__control/diag-dump":
                     import sqlite3
                     inst = harness.instances["a"]
-                    db_path = inst.avibe_home / "state" / "avibe.db"
-                    if not db_path.exists():
-                        db_path = inst.avibe_home / "avibe.db"
+                    db_path = inst.avibe_home / "state" / "vibe.sqlite"
+                    for cand in (
+                        inst.avibe_home / "state" / "vibe.sqlite",
+                        inst.avibe_home / "state" / "avibe.db",
+                        inst.avibe_home / "vibe.sqlite",
+                    ):
+                        if cand.exists():
+                            db_path = cand
+                            break
                     dump: dict[str, Any] = {
                         "avibe_home": str(inst.avibe_home),
                         "root_dir": str(inst.root_dir),
@@ -545,6 +551,10 @@ class Rc36Row9Harness(Rc35Row6Harness):
                         p = inst.root_dir / lf
                         if p.exists():
                             logs[lf] = p.read_text(encoding="utf-8", errors="replace")[-12000:]
+                    log_dir = inst.avibe_home / "logs"
+                    if log_dir.exists():
+                        for p in sorted(log_dir.glob("*.log")):
+                            logs[f"logs/{p.name}"] = p.read_text(encoding="utf-8", errors="replace")[-20000:]
                     dump["logs"] = logs
                     self._send_json(200, dump)
                     return
@@ -604,10 +614,15 @@ class Rc36Row9Harness(Rc35Row6Harness):
                         if src.exists():
                             shutil.copy2(src, dest / lf)
                             copied.append(lf)
-                    for cand in (inst.avibe_home / "state" / "avibe.db", inst.avibe_home / "avibe.db"):
+                    log_dir = inst.avibe_home / "logs"
+                    if log_dir.exists():
+                        for p in sorted(log_dir.glob("*.log")):
+                            shutil.copy2(p, dest / p.name)
+                            copied.append(p.name)
+                    for cand in (inst.avibe_home / "state" / "vibe.sqlite", inst.avibe_home / "state" / "avibe.db"):
                         if cand.exists():
-                            shutil.copy2(cand, dest / "avibe.db")
-                            copied.append("avibe.db")
+                            shutil.copy2(cand, dest / cand.name)
+                            copied.append(cand.name)
                             break
                     self._send_json(200, {"ok": True, "copied": copied})
                     return
