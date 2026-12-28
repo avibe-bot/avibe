@@ -47,6 +47,7 @@ from core.processing_indicator import STOPPED_REACTION_EMOJI
 from core.speech_route import TURN as SPEAKS_IN_ITS_TURN
 from core.native_dispatch_phase import (
     mark_backend_dispatch_attempted,
+    mark_prewrite_input_retired,
     prewrite_user_stop_requested,
 )
 from core.resource_governance import (
@@ -1880,13 +1881,20 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             resource_failure = resource_failure or self._resource_failure_for_server(server)
             # The previous session is gone server-side — surface it as a terminal
             # ERROR result (outbound chokepoint turns the dot red), don't silently
-            # fork a fresh session and lose context.
+            # fork a fresh session and lose context. OpenCode answers the same every
+            # time: held, the input would block every later one.
+            logger.warning("OpenCode session %s not found", e.session_id)
+            mark_prewrite_input_retired(request.context, "native_session_not_found", unsent=True)
+            message = i18n_t(
+                "vibeyAgent.error.historyUnreadable", getattr(self.controller.config, "language", "en"),
+                backend=display_name_for_backend(self.name),
+            )
             await emit_backend_failure(
                 self.controller,
                 request.context,
                 self.name,
                 str(e),
-                display_text=f"❌ {e}{self._resource_failure_suffix(resource_failure)}",
+                display_text=f"❌ {message}{self._resource_failure_suffix(resource_failure)}",
                 request=request,
             )
             await self._remove_ack_reaction(request)

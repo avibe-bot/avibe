@@ -228,11 +228,14 @@ scenarios:
     layer: contract
     test: tests/test_backend_failure_retry.py::test_failure_retry_queue_drain_rechecks_the_boundary
   - id: MESSAGE-DELIVERY-029
-    name: Missing Claude transcript retains unwritten input until explicit recovery
+    name: A chat whose conversation is gone in Claude Code, Antigravity or OpenCode says why once, gives the message back and stays free
     status: covered
     kind: recovery
     layer: contract
-    test: tests/test_claude_session_recovery.py::test_missing_session_queue_waits_for_explicit_recovery
+    test: tests/test_unopened_chats.py::test_it_is_said_once_and_the_next_message_is_free
+    related_tests:
+      - tests/test_claude_session_recovery.py::test_missing_session_gives_the_input_back_and_never_replays_it
+      - tests/test_unopened_chats.py::test_a_letter_that_meets_it_fails_once_for_its_sender
   - id: MESSAGE-DELIVERY-030
     name: Restart interruption retains its failed Turn binding through delivery and one Web continuation
     status: covered
