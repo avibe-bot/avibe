@@ -760,8 +760,11 @@ def main() -> int:
             log(f"Created sender session {sender_sid}")
 
             # Enable topic-list up front so `#<topic_id>` mention facts (#6688) resolve in all 4 chats,
-            # and create one titled partner topic ("Deploy Plan") to mention across all 4 chats.
+            # materialize the main Bot via /api/bots, and create one titled partner topic ("Deploy Plan").
             api("PUT", "/api/settings/experimental/topic-list", {"enabled": True})
+            bots_resp = api("GET", "/api/bots")
+            main_bot = next((b for b in (bots_resp.get("bots") or []) if b.get("handle") == "main"), None)
+            assert main_bot is not None, f"main Bot missing from /api/bots: {bots_resp}"
             ref_topic_sid = api("POST", "/api/sessions", {"partner": "main", "project_id": project_id})["id"]
             api("PATCH", f"/api/sessions/{ref_topic_sid}", {"title": "Deploy Plan"})
             log(f"Enabled topic-list and created reference topic {ref_topic_sid} ('Deploy Plan')")
