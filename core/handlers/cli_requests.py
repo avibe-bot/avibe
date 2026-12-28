@@ -442,6 +442,13 @@ async def handle_control_request(
             from core.handlers.vault_requests import handle_vault_control_request
 
             return await handle_vault_control_request(request, run_sync=run_sync)
+        if request.operation == "show-git.refresh":
+            if request.arguments:
+                raise ValueError("Show Git refresh takes no arguments")
+            if request.expired:
+                return failure("deadline_expired", "Control request expired before execution")
+            active = await controller.show_git_checkpoint_service.refresh_managed_git()
+            return result({"ok": active})
         path = OPERATIONS.get(request.operation)
         if path is None:
             return failure("unsupported_operation", "This service does not support the requested operation")
