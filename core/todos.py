@@ -11,7 +11,7 @@ import re
 
 from sqlalchemy.engine import Connection
 
-from storage import message_reactions, message_todos, todo_telling
+from storage import message_deliveries, message_reactions, message_todos, todo_telling
 from storage.room_numbers import number_for
 from storage.rooms import Place, address_of
 
@@ -44,9 +44,12 @@ def changed(conn: Connection, where: Place, chat: str, message_id: str, n: int, 
     now = state(message_todos.of(conn, message_id, n), n)
     held = todo_telling.held(conn, message_id, key)
     known = {} if held else {"emoji": before, "heard": before}
-    # That its own was struck lets it stop waiting, or go on; so does that it stands again, where it believes that it was struck
-    # or will once it reads his words. The rest can wait for these.
-    loud = n == 0 and "struck" in (now, (held or known).get("heard"), (held.get("rides") or {}).get("emoji"))
+    believes, ride = (held or known).get("heard"), held.get("rides")
+    if ride and message_deliveries.words_of_his(conn, ride["on"]) in ("read", "away"):
+        believes = ride["emoji"]  # It has read that, or is about to.
+    # That its own was struck lets it stop waiting, or go on; so does that it stands again, where it believes that it was struck.
+    # The rest can wait for his words.
+    loud = n == 0 and "struck" in (now, believes)
     return reactions.put(conn, where, chat, message_id, key, now, speaker=speaker, words={**known, "who": who, "quiet": not loud})
 
 
@@ -118,7 +121,6 @@ def _locked(conn: Connection, sid: str, args) -> dict:
     from core.send_address import AddressError, parse_todo
     from core.speech import stopped
     from core.vibe_agents import VibeAgentAccessError
-    from storage import message_deliveries
     from storage.agent_session_rows import is_bot_session
     from storage.rooms import as_called, person_of, spoken_in
     from vibe.authorization import InstanceAuthorizationError
