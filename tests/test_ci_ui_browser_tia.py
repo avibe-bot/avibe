@@ -20,7 +20,9 @@ from scripts.ci_ui_browser_tia import (
     MAX_SELECTED_SPECS,
     SPEC_EST_SEC,
     SUITE_CONFIGS,
+    UI_BROWSER_CHECKS_SPECS,
     _extract_runtime_specifiers,
+    _suite_config_specs,
     build_fixture_reverse_map,
     is_safe_spec_filename,
     run_selected_specs,
@@ -203,6 +205,15 @@ def _fast_gate_needs(
                 "ui/src/lib/botReset.ts",
             ),
             ("workbench-general", "bots.spec.ts"),
+        ),
+        (
+            "#6805",
+            (
+                "ui/design/frames/vault/approval.design.tsx",
+                "ui/e2e/vault-integrity/entry.spec.ts",
+                "ui/src/components/ui/vault-approval-card.tsx",
+            ),
+            ("vault-integrity", "entry.spec.ts"),
         ),
     ],
 )
@@ -450,18 +461,191 @@ def test_direct_edits_dedup_and_non_pr_modes() -> None:
 def test_every_allowlisted_playwright_config_and_session_dot_fixture_selects_at_least_one_spec() -> None:
     for suite in SUITE_CONFIGS:
         config_path = f"ui/playwright.{suite}.config.ts"
+        suite_specs = set(_suite_config_specs(suite, ROOT))
+        assert suite_specs, f"{config_path} resolved 0 suite specs"
         for checks_route in ("skip", "run"):
             selected = select_ui_browser_specs_for_paths(
                 [config_path],
                 repo_root=ROOT,
                 ui_browser_checks_route=checks_route,
             )
+            if checks_route == "run" and suite_specs <= UI_BROWSER_CHECKS_SPECS:
+                assert selected == (), f"{config_path} should deduplicate when fully covered by ui-browser-checks"
+                continue
             assert selected, f"{config_path} (ui-browser-checks={checks_route}) selected 0 specs"
             assert all(item.suite == suite for item in selected), (suite, selected)
 
     # Editing session-dot fixture directly also selects session-dot:dot.spec.ts.
     sd = select_ui_browser_specs_for_paths(["ui/e2e/session-dot/fixture.tsx"], repo_root=ROOT)
     assert [(s.suite, s.spec) for s in sd] == [("session-dot", "dot.spec.ts")]
+
+
+def test_vault_components_and_direct_browser_specs_separately_and_together(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Direct browser spec edits select that exact spec at Priority 1 across newly allowlisted suites.
+    for path, expected in (
+        ("ui/e2e/vault-integrity/entry.spec.ts", ("vault-integrity", "entry.spec.ts")),
+        ("ui/e2e/vault-integrity/integrity.spec.ts", ("vault-integrity", "integrity.spec.ts")),
+        ("ui/e2e/vault-integrity/entry-save-layout.spec.ts", ("vault-integrity", "entry-save-layout.spec.ts")),
+        ("ui/e2e/address-retired/retired.spec.ts", ("address-retired", "retired.spec.ts")),
+        ("ui/e2e/pet-mini/layout.spec.ts", ("pet-mini", "layout.spec.ts")),
+    ):
+        selected = select_ui_browser_specs_for_paths([path], repo_root=ROOT, ui_browser_checks_route="skip")
+        assert [(s.suite, s.spec, s.priority) for s in selected] == [(*expected, 1)], path
+
+    # Specs already run by ui-browser-checks deduplicate when that job runs; non-overlapping specs still run.
+    assert select_ui_browser_specs_for_paths(
+        ["ui/e2e/vault-integrity/entry.spec.ts"],
+        repo_root=ROOT,
+        ui_browser_checks_route="run",
+    ) == ()
+    assert [(s.suite, s.spec) for s in select_ui_browser_specs_for_paths(
+        ["ui/e2e/vault-integrity/entry-save-layout.spec.ts"],
+        repo_root=ROOT,
+        ui_browser_checks_route="run",
+    )] == [("vault-integrity", "entry-save-layout.spec.ts")]
+
+    # vault-*.tsx components alone select vault-integrity:entry.spec.ts at Priority 2 (Chromium enough).
+    for comp in (
+        "ui/src/components/ui/vault-approval-card.tsx",
+        "ui/src/components/ui/vault-secret-form.tsx",
+    ):
+        selected = select_ui_browser_specs_for_paths([comp], repo_root=ROOT, ui_browser_checks_route="skip")
+        assert [(s.suite, s.spec, s.priority) for s in selected] == [("vault-integrity", "entry.spec.ts", 2)], comp
+        assert select_ui_browser_specs_for_paths([comp], repo_root=ROOT, ui_browser_checks_route="run") == ()
+
+    # Vitest files and design frames alone do not trigger browser specs.
+    assert select_ui_browser_specs_for_paths(
+        [
+            "ui/src/components/ui/vault-approval-card.test.tsx",
+            "ui/design/frames/vault/approval.design.tsx",
+        ],
+        repo_root=ROOT,
+    ) == ()
+
+    # Together: #6805 exact paths deduplicate to a single Priority 1 entry.spec.ts selection.
+    combined_6805 = select_ui_browser_specs_for_paths(
+        [
+            "ui/design/frames/vault/approval.design.tsx",
+            "ui/e2e/vault-integrity/entry.spec.ts",
+            "ui/src/components/ui/vault-approval-card.tsx",
+        ],
+        repo_root=ROOT,
+        ui_browser_checks_route="skip",
+    )
+    assert [(s.suite, s.spec, s.priority) for s in combined_6805] == [("vault-integrity", "entry.spec.ts", 1)]
+
+    # Together: vault-*.tsx component + a different vault-integrity spec run both in priority order.
+    combined_two = select_ui_browser_specs_for_paths(
+        [
+            "ui/src/components/ui/vault-approval-card.tsx",
+            "ui/e2e/vault-integrity/integrity.spec.ts",
+        ],
+        repo_root=ROOT,
+        ui_browser_checks_route="skip",
+    )
+    assert [(s.suite, s.spec, s.priority) for s in combined_two] == [
+        ("vault-integrity", "integrity.spec.ts", 1),
+        ("vault-integrity", "entry.spec.ts", 2),
+    ]
+
+    # Runner executes vault-integrity with Chromium only (--project=chromium).
+    invocations: list[list[str]] = []
+
+    def _fake_run(cmd, *, cwd, check):
+        assert check is False
+        invocations.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    rc = run_selected_specs(
+        json.dumps([{"suite": "vault-integrity", "spec": "entry.spec.ts"}]),
+        ui_dir=ROOT / "ui",
+    )
+    assert rc == 0
+    assert invocations == [[
+        "npx",
+        "--no-install",
+        "playwright",
+        "test",
+        "--config",
+        "playwright.vault-integrity.config.ts",
+        "--project=chromium",
+        "e2e/vault-integrity/entry.spec.ts",
+    ]]
+
+    # Every standalone Playwright test:* suite in ui/package.json (except always-covered main-flow-smoke)
+    # is allowlisted in SUITE_CONFIGS.
+    pkg = json.loads((ROOT / "ui/package.json").read_text(encoding="utf-8"))
+    pw_scripts = {
+        name.removeprefix("test:")
+        for name, cmd in pkg["scripts"].items()
+        if name.startswith("test:") and "playwright." in cmd
+    }
+    assert pw_scripts - {"main-flow-smoke"} == set(SUITE_CONFIGS)
+
+
+def test_deleted_renamed_and_untrusted_paths_handled_safely(tmp_path: Path) -> None:
+    # Deleted spec is never selected.
+    assert select_ui_browser_specs_for_paths(
+        ["ui/e2e/vault-integrity/deleted-spec.spec.ts"],
+        repo_root=ROOT,
+    ) == ()
+
+    # Renamed spec (git diff --no-renames reports both old and new paths) selects only the existing target.
+    renamed_spec = select_ui_browser_specs_for_paths(
+        [
+            "ui/e2e/vault-integrity/old-name.spec.ts",
+            "ui/e2e/vault-integrity/entry.spec.ts",
+        ],
+        repo_root=ROOT,
+    )
+    assert [(s.suite, s.spec, s.priority) for s in renamed_spec] == [("vault-integrity", "entry.spec.ts", 1)]
+
+    # Deleted or renamed vault-*.tsx components still select vault-integrity:entry.spec.ts (deduplicated).
+    deleted_comp = select_ui_browser_specs_for_paths(
+        ["ui/src/components/ui/vault-deleted-component.tsx"],
+        repo_root=ROOT,
+    )
+    assert [(s.suite, s.spec, s.priority) for s in deleted_comp] == [("vault-integrity", "entry.spec.ts", 2)]
+    renamed_comp = select_ui_browser_specs_for_paths(
+        [
+            "ui/src/components/ui/vault-old-card.tsx",
+            "ui/src/components/ui/vault-new-card.tsx",
+        ],
+        repo_root=ROOT,
+    )
+    assert [(s.suite, s.spec, s.priority) for s in renamed_comp] == [("vault-integrity", "entry.spec.ts", 2)]
+
+    # Untrusted paths (traversal, backslash, NUL, shell metacharacters, nested dirs, flag-like names) are ignored.
+    untrusted_paths = [
+        "ui/e2e/vault-integrity/../model-catalog/catalog.spec.ts",
+        "ui/e2e/vault-integrity\\entry.spec.ts",
+        "ui/e2e/vault-integrity/entry.spec.ts\x00",
+        "ui/e2e/vault-integrity/-badflag.spec.ts",
+        "ui/e2e/vault-integrity/.hidden.spec.ts",
+        "ui/e2e/vault-integrity/a$(id).spec.ts",
+        "ui/e2e/vault-integrity/sub/entry.spec.ts",
+        "ui/src/components/ui/vault-../escape.tsx",
+        "ui/src/components/ui/vault-nested/card.tsx",
+        "ui/src/components/ui/vault-foo\x00.tsx",
+    ]
+    assert select_ui_browser_specs_for_paths(untrusted_paths, repo_root=ROOT) == ()
+
+    # Symlinked spec is rejected by both selector and runner.
+    _write(tmp_path, "ui/playwright.vault-integrity.config.ts", "export default {};\n")
+    _write(tmp_path, "ui/e2e/vault-integrity/entry.spec.ts", "export {};\n")
+    sym = tmp_path / "ui/e2e/vault-integrity/symlink.spec.ts"
+    sym.symlink_to(tmp_path / "ui/e2e/vault-integrity/entry.spec.ts")
+    assert select_ui_browser_specs_for_paths(
+        ["ui/e2e/vault-integrity/symlink.spec.ts"],
+        repo_root=tmp_path,
+    ) == ()
+    assert run_selected_specs(
+        json.dumps([{"suite": "vault-integrity", "spec": "symlink.spec.ts"}]),
+        ui_dir=tmp_path / "ui",
+    ) == 2
 
 
 def test_priority_ordering_and_budget_caps() -> None:
