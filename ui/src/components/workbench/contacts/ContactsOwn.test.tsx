@@ -234,7 +234,7 @@ describe('「我的实例」', () => {
     expect(at()).toBe('/contacts?friend=own-studio&name=ops');
     fireEvent.click(screen.getByText('发布负责人', { selector: '[data-contact-handle^="dealing"] *, [data-contacts-detail] *' }));
     await waitFor(() => expect(at()).toBe('/contacts?view=mail&friend=own-studio&name=ops&with=release'));
-    await waitFor(() => expect(asked('/api/mail/letters?').at(-1)![0]).toBe('/api/mail/letters?box=all&card=own-studio&name=ops&bot=release'));
+    await waitFor(() => expect(asked('/api/mail/threads?').at(-1)![0]).toBe('/api/mail/threads?box=all&card=own-studio&name=ops&bot=release'));
   });
 
   it('stands on the card of the partner here that writes with one of them, and leads to those letters', async () => {

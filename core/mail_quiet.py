@@ -1,6 +1,7 @@
 """Local notification policy: letters nobody is told about, and letters of strangers.
 
-No relay, pin, decision or receipt mutations. Every row here has an end, `KEEP` after it came.
+No relay, pin, decision or receipt mutations. Every row here has an end, `KEEP` after it came, but for a thread in which a
+partner here has written: of that nothing is deleted by itself.
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ from storage.agent_messages import reserve_number
 from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_numbers, mail_peer_refs as refs
 
 KEEP = timedelta(days=30)
+FOR_GOOD = "9999-12-31T00:00:00+00:00"  # The row stays all the same: the boxes find their letters by it.
 _LOCAL = dict(backend_origin="", local_instance_id="", kind="quiet")
 
 
@@ -22,6 +24,11 @@ def keep(conn, uid, now):
     conn.execute(work.insert().values(**_LOCAL, slot=uid, id=uid, created_at=now.isoformat(),
                                       due_at=(now + KEEP).isoformat(), payload_json="{}"))
     conn.execution_options(mail_friends_changed=True)
+
+
+def stay(conn, ids):
+    if conn.execute(work.update().filter_by(**_LOCAL).where(work.c.slot.in_(ids), work.c.due_at != FOR_GOOD).values(due_at=FOR_GOOD)).rowcount:
+        conn.execution_options(mail_friends_changed=True)
 
 
 def forget(conn, ids):
@@ -52,7 +59,7 @@ def trim(conn):
     order = dict(order_by=(c.date.desc(), c.id.desc()))
     weight = c.size_bytes + func.coalesce(func.json_extract(c.outside, "$.disk"), 0)  # With the files that came along.
     kept = select(c.id, func.row_number().over(**order).label("place"), func.sum(weight).over(**order).label("size")).join(
-        work, work.c.slot == c.id).filter_by(**_LOCAL)
+        work, work.c.slot == c.id).filter_by(**_LOCAL).where(work.c.due_at != FOR_GOOD)
     friend = select(f.instance_id).where(f.instance_id == c.peer_instance_id, f.blocked_at.is_not(None)).exists()
     junk = c.quiet.is_not(None) & ~((c.quiet == "blocked") & c.stranger.is_(None) & friend)
     for box, count, size in ((junk, 500, 100 << 20), (c.quiet.is_(None), 20_000, 500 << 20)):
@@ -143,7 +150,8 @@ def read(conn, book, names, uid=None, *, strangers=False):
                     reason=row.stranger if strangers else row.quiet, friend=row.state in ("friend", "stopped"),
                     first=not row.stranger and not conn.scalar(earlier.limit(1)), subject=row.subject, text=row.body,
                     older=older, more=others,
-                    gone_at=row.due_at, gone_on=datetime.fromisoformat(row.due_at).date().isoformat(), **facts)
+                    **(dict(gone_at=None, gone_on=None) if row.due_at == FOR_GOOD else dict(
+                        gone_at=row.due_at, gone_on=datetime.fromisoformat(row.due_at).date().isoformat())), **facts)
     senders, count = {}, 0
     for row in conn.execute(query.order_by(c.date.desc(), c.id.desc())):
         count += 1
@@ -244,8 +252,12 @@ def _block_stranger(conn, book, uid, now):
 def _hush(conn, scope, peer):
     """What a stranger wrote goes with the block on him."""
     c = letters.c
-    mine = _current(scope, c.id, box=_STRANGERS).where(c.peer_instance_id == peer)
-    conn.execute(letters.update().where(c.id.in_(mine)).values(quiet="blocked"))
+    mine = list(conn.scalars(_current(scope, c.id, box=_STRANGERS).where(c.peer_instance_id == peer)))
+    for start in range(0, len(mine), 500):
+        part = mine[start:start + 500]
+        conn.execute(letters.update().where(c.id.in_(part)).values(quiet="blocked"))
+        # Junk has an end, whoever answered it once.
+        conn.execute(work.update().filter_by(**_LOCAL, due_at=FOR_GOOD).where(work.c.slot.in_(part)).values(due_at=(mail._now() + KEEP).isoformat()))
     conn.execution_options(mail_friends_changed=True)
 
 
@@ -259,9 +271,13 @@ def put_away(conn, ids, now):
 
 
 def _unblock_stranger(conn, book, uid, candidates, now):
+    from core.mail_threads import keep_ours
+
     peer = conn.scalar(select(work.c.slot).filter_by(**book.scope, kind="blocked", id=uid))
     book.unblock_in(conn, uid)
-    _release(conn, conn.execute(candidates.where(letters.c.peer_instance_id == peer)).all(), now)
+    rows = conn.execute(candidates.where(letters.c.peer_instance_id == peer)).all()
+    _release(conn, rows, now)
+    keep_ours(conn, book.scope, {row.id for row in rows})
 
 
 def _all_of(conn, book, uid):

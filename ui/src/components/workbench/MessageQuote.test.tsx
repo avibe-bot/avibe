@@ -381,6 +381,6 @@ describe('a tap on a bubble', () => {
     expect(shown.map((each) => [each.textContent, each.disabled])).toEqual([['小王 · 周五的验收', false], ['wang@harbor · 周五的验收', false], ['一封信', true], ['信已经不在了', true]]);
     fireEvent.click(shown[0]);
     expect(goTo).not.toHaveBeenCalled();
-    expect(screen.getByTestId('path').textContent).toBe('/contacts?view=mail&of=f1&by=release&read=L1');
+    expect(screen.getByTestId('path').textContent).toBe('/contacts?view=mail&open=L1');
   });
 });

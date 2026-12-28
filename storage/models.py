@@ -438,6 +438,8 @@ mail_letters = Table(
     Index("ix_mail_letters_reads", "read_by_session", "read_at"),
     Index("ix_mail_letters_date", "date", "id"),
     Index("ix_mail_letters_peer", "peer_instance_id", "date", "id", "to_bot", "from_bot"),
+    # Whose letter it is that a mail says it answers.
+    Index("ix_mail_letters_wire", "peer_message_id", sqlite_where=text("peer_message_id IS NOT NULL")),
 )
 
 mail_pins = Table(
@@ -518,6 +520,38 @@ mail_outbox = Table(
     Index("ix_mail_outbox_state", "state", "backend_origin", "local_instance_id", "row_id"),
     Index("ix_mail_outbox_target", "backend_origin", "local_instance_id", "target_id", "state"),
     Index("ix_mail_outbox_accepted", "backend_origin", "local_instance_id", "state", "accepted_at"),
+)
+
+# Ordinary mail that goes out, beside its letter and its receipt in the outbox, which names no pairing.
+mail_sending = Table(
+    "mail_sending", metadata,
+    Column("row_id", String, primary_key=True),
+    # What avibe.bot knows it by. The same number never goes out twice.
+    Column("letter_id", String, nullable=False, unique=True),
+    Column("backend_origin", String, nullable=False),
+    Column("local_instance_id", String, nullable=False),
+    # Paired again, also under the same number, somebody else may be its owner. Nothing goes out in another one's name.
+    Column("pairing_epoch", String, nullable=False),
+    # As they were when it was written, and as his user would see them.
+    Column("name", String, nullable=False),
+    Column("label", String, nullable=False),
+    Column("display", String, nullable=False),
+    Column("refs_json", Text, nullable=False),
+    Column("files_json", Text, nullable=False),
+    Column("digest", String, nullable=False),
+    # Who writes, in one line, where his user wants that said. Apart from the text, for he can leave it out.
+    Column("signature", Text),
+    Column("signed", Boolean),
+    Column("state", String, nullable=False),
+    Column("reason", String),
+    # The number of avibe.bot's last word about it.
+    Column("change", Integer),
+    Column("tries", Integer, nullable=False),
+    Column("due_at", String, nullable=False),
+    Column("until", String, nullable=False),
+    # When his user said yes to this very mail. Null where nobody had to be asked.
+    Column("approved_at", String),
+    Index("ix_mail_sending_until", "until"),
 )
 
 # Whom a Bot has written to without being friends. Outlives the letters, so that an answer is an answer.

@@ -1,0 +1,5 @@
+[
+  ["report.pdf", "report.pdf"], ["照片 (1).jpeg", "照片 (1).jpeg"], ["a;b.txt", "a;b.txt"], [".hidden", "hidden"], ["end. ", "end"],
+  ["=?UTF-8?B?YQ==?=.txt", "=_UTF-8_B_YQ==_=.txt"], ["x\u200b.txt", "x.txt"], ["Setup.exe\u200b", "Setup.exe"], ["Setup.exe\u00a0", "Setup.exe"], ["空 格\u3000", "空 格"],
+  ["a:b/c\\d.txt", "a_b_c_d.txt"], ["\u202egpj.exe", "gpj.exe"], ["👨\u200d👩\u200d👧.png", "👨👩👧.png"], ["\u0000\u0007.txt", "__.txt"], ["", "file"], ["...", "file"], ["con.txt", "file_con.txt"]
+]

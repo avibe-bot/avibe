@@ -927,20 +927,19 @@ describe('ContactsPage Friends slice', () => {
       },
     });
     apiFetchMock.mockImplementation(async (path, init) => {
-      if (path === '/api/mail/letters?box=all&card=fr_a&bot=product') {
-        return Response.json({ next: null, letters: [{
-          id: 'l1', at: '2026-12-24T14:00:00Z', mine: false, box: 'letters', who: { kind: 'friend', id: 'fr_a', name: 'Friend A', address: 'qa@harbor' },
-          partner: { bot: 'product', name: '产品伙伴' }, title: '', first: 'A letter', files: 0, read: true, state: null, reason: null,
-        }] });
+      const thread = {
+        id: 'l1', subject: '', partner: { bot: 'product', name: '产品伙伴', address: 'product@studio' }, box: 'all', reason: null, deleteOn: null, unread: false,
+        people: [{ kind: 'friend', id: 'fr_a', name: 'Friend A', address: 'qa@harbor', proven: true, known: null }], count: 1, files: false, asks: null,
+        newest: { id: 'l1', at: '2026-12-24T14:00:00Z', mine: false, text: 'A letter' },
+      };
+      if (path.startsWith('/api/mail/threads?')) {
+        return Response.json({ more: null, tabs: { strangers: false }, threads: path.includes('card=fr_a') ? [thread] : [] });
+      }
+      if (path === '/api/mail/threads/thread?id=l1') {
+        return Response.json({ ...thread, earlier: null, last: 'l1', blockable: false, letters: [{ ...thread.newest, who: thread.people[0], files: [], missing: [], more_missing: 0 }] });
       }
       const res = await server.handleRequest(path, init);
       if (res) return res;
-      if (path === '/api/mail/friends/read?id=fr_a&bot=product&at=l1') {
-        return Response.json({
-          id: 'l1', mine: false, partner: { bot: 'product', name: null }, friend: { address: 'qa@harbor', name: 'Friend A' },
-          address: 'qa@harbor', at: '2026-12-24T14:00:00Z', subject: '', text: 'A letter', state: null, older: null, more: 0,
-        });
-      }
       if (path === "/api/mail/mailboxes") {
         return new Response(JSON.stringify({ available: true, avibe: "studio", bots: [] }), {
           status: 200,
@@ -994,7 +993,7 @@ describe('ContactsPage Friends slice', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
     // 4. #12 Phone history navigation:
-    // list (key L) -> partner card (depth 1) -> their letters (2) -> the friend's card (3) -> `< 通讯录` jumps back 3 steps to key L!
+    // list (key L) -> partner card (depth 1) -> their letters (2) -> one of them (3) -> back to them, to the card, and to key L.
     cleanup();
     renderContacts({ initialEntry: '/contacts', letters: true, isDesktop: false });
     await waitFor(() => expect(screen.getByText('产品伙伴')).toBeTruthy());
@@ -1004,13 +1003,13 @@ describe('ContactsPage Friends slice', () => {
     fireEvent.click(document.querySelector('[data-contact-handle="partner-dealing:fr_a"]')!.closest('button')!);
     await waitFor(() => expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?view=mail&friend=fr_a&with=product'));
     fireEvent.click(await waitFor(() => screen.getByText('A letter').closest('button')!));
-    // The list's way back names the card it came from, the letter's head the friend.
-    fireEvent.click(await screen.findByRole('button', { name: 'Friend A' }));
-    expect(screen.queryByRole('button', { name: '产品伙伴' })).toBeNull();
-    expect(screen.getByRole('heading', { name: 'Friend A' })).toBeTruthy();
-    expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?friend=fr_a');
+    expect(await screen.findByRole('button', { name: 'Friend A' })).toBeTruthy(); // The letter's head names the friend.
+    fireEvent.click(screen.getByRole('button', { name: '邮件' }));
+    await waitFor(() => expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?view=mail&friend=fr_a&with=product'));
+    fireEvent.click(await screen.findByRole('button', { name: '产品伙伴' })); // The list's way back names the card it came from.
+    await waitFor(() => expect(screen.getByRole('heading', { name: '产品伙伴' })).toBeTruthy());
 
-    // Clicking `< 通讯录` jumps straight back over BOTH cards to the original list entry (same key, no duplicate list!).
+    // Clicking `< 通讯录` leads to the original list entry (same key, no duplicate list!).
     fireEvent.click(screen.getByRole('button', { name: '通讯录' }));
     expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts');
     expect(screen.getByTestId('location-spy').getAttribute('data-key')).toBe(originalListKey);

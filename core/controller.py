@@ -485,6 +485,7 @@ class Controller:
         from core.mail_fetch import LargeFiles
         from core.mail_junk import JunkJudge
         from core.mail_notice import MailNoticeHandler
+        from core.mail_sending_lane import OutgoingMail
         from core.session_turns import SessionTurnManager
 
         self.runtime_activation = RuntimeActivationRegistry()
@@ -512,6 +513,7 @@ class Controller:
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_EXCHANGE, self.mail_exchange),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_JUNK, JunkJudge(self)),
             self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_FILES, LargeFiles(self.mail_exchange)),
+            self.runtime_work_supervisor.register(RuntimeWorkLane.MAIL_SENDING, OutgoingMail(self.mail_exchange)),
         ]
         # The internal server publishes the Session gate before waiting on this
         # event. Controller startup owns backend restoration, durable owner
