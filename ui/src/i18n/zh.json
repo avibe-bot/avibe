@@ -11209,6 +11209,7 @@
         "reallyOpens": "(实际打开的是 {{url}})",
         "fetch": "取回来",
         "fetching": "正在取…",
+        "fetchingPart": "正在取，{{part}}%",
         "fetchGone": "已经取不到了",
         "fetchFailed": "没取成，再试一次。",
         "fetchUntilToday": "不到一天就取不到了。",
