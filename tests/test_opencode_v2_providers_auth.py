@@ -1635,7 +1635,7 @@ async def test_disconnect_cannot_confirm_removal_while_login_remains(monkeypatch
 async def test_v2_offline_auth_and_custom_provider_delete_ignore_stale_v1_auth_json(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Contract: V2 offline provider auth/custom-provider deletion ignores stale V1 auth.json while V1 still revokes it."""
+    """Contract: Provider auth/custom-provider deletion checks the running server protocol first (so a running 1.x server still revokes auth.json even when 2.x is on PATH), and ignores stale V1 auth.json when running V2 or disabled on V2."""
     stale_auth = {
         "openai": {"type": "api", "key": "sk-stale-oai"},
         "my-relay": {"type": "api", "key": "sk-stale-relay"},
@@ -1662,28 +1662,51 @@ async def test_v2_offline_auth_and_custom_provider_delete_ignore_stale_v1_auth_j
         ),
         encoding="utf-8",
     )
-    lease = AsyncMock(side_effect=AssertionError("offline V2 delete must not require lease for stale auth.json"))
-    monkeypatch.setattr(api, "_opencode_lease", lease)
 
     res_auth = await api.delete_opencode_provider_auth_async("openai")
     assert res_auth["ok"] is True
     res_custom = await api.delete_opencode_custom_provider_async("my-relay")
     assert res_custom["ok"] is True
-    lease.assert_not_awaited()
     assert json.loads(opencode_config.get_opencode_auth_path().read_text(encoding="utf-8")) == stale_auth
     saved = opencode_config.load_first_opencode_user_config().config or {}
     assert "my-relay" not in (saved.get("providers") or {})
+
+    v2_server = SimpleNamespace(protocol=PROTOCOL_V2, remove_provider_auth=AsyncMock(return_value=True))
+    v2_release = AsyncMock()
+    monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=SimpleNamespace(server=v2_server, release=v2_release)))
+    res_live_v2 = await api.delete_opencode_provider_auth_async("openai")
+    assert res_live_v2["ok"] is True
+    v2_server.remove_provider_auth.assert_not_awaited()
+    v2_release.assert_awaited_once()
+
+    v1_server = SimpleNamespace(protocol="v1", remove_provider_auth=AsyncMock(return_value=True))
+    v1_release = AsyncMock()
+    monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=SimpleNamespace(server=v1_server, release=v1_release)))
+    res_live_v1 = await api.delete_opencode_provider_auth_async("openai")
+    assert res_live_v1["ok"] is True
+    v1_server.remove_provider_auth.assert_awaited_once_with("openai")
+    v1_release.assert_awaited_once()
+
+    v1_fail_server = SimpleNamespace(
+        protocol="v1",
+        remove_provider_auth=AsyncMock(side_effect=RuntimeError("v1 delete failed")),
+    )
+    monkeypatch.setattr(
+        api,
+        "_opencode_lease",
+        AsyncMock(return_value=SimpleNamespace(server=v1_fail_server, release=AsyncMock())),
+    )
+    res_live_v1_fail = await api.delete_opencode_provider_auth_async("openai")
+    assert res_live_v1_fail["ok"] is False
 
     monkeypatch.setattr(
         api,
         "detect_cli_async",
         AsyncMock(return_value={"found": True, "status": "ok", "version": "1.19.6", "path": "opencode"}),
     )
-    v1_lease = AsyncMock(return_value=None)
-    monkeypatch.setattr(api, "_opencode_lease", v1_lease)
-    res_v1 = await api.delete_opencode_provider_auth_async("openai")
-    assert res_v1["ok"] is False
-    v1_lease.assert_awaited_once()
+    monkeypatch.setattr(api, "_opencode_lease", AsyncMock(return_value=None))
+    res_offline_v1 = await api.delete_opencode_provider_auth_async("openai")
+    assert res_offline_v1["ok"] is False
 
 
 @pytest.mark.asyncio
@@ -1810,17 +1833,20 @@ async def test_v2_direct_picker_providers_guards_hub_and_preserves_proof_fields_
         await runner.cleanup()
 
 
-def test_opencode_permission_status_and_setup_honor_jsonc_and_xdg_or_config_dir(
+@pytest.mark.asyncio
+async def test_opencode_permission_and_settings_read_jsonc_refuse_jsonc_overwrite_and_align_xdg_profile(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Contract: OpenCode config path discovery and permission status/setup honor opencode.jsonc, XDG_CONFIG_HOME, and OPENCODE_CONFIG_DIR."""
+    """Contract: opencode.jsonc is read cleanly under XDG_CONFIG_HOME without being overwritten by Settings, and V1 diagnostics align XDG config and data profiles."""
+    from modules.agents.opencode.client import OpenCodeServerClient
+
     _setup_direct_opencode_env(monkeypatch, tmp_path, enabled=True)
     custom_xdg = tmp_path / "custom-xdg"
     xdg_jsonc = custom_xdg / "opencode" / "opencode.jsonc"
     xdg_jsonc.parent.mkdir(parents=True, exist_ok=True)
-    xdg_jsonc.write_text('// user jsonc\n{"permission": "prompt"}\n', encoding="utf-8")
+    initial_jsonc = '// keep my comment\n{"permission": "prompt"}\n'
+    xdg_jsonc.write_text(initial_jsonc, encoding="utf-8")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(custom_xdg))
-    monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
     monkeypatch.setattr(
         api,
         "detect_cli",
@@ -1832,26 +1858,74 @@ def test_opencode_permission_status_and_setup_honor_jsonc_and_xdg_or_config_dir(
     assert status["permission_allowed"] is False
     assert status["config_path"] == str(xdg_jsonc)
 
-    updated = api.setup_opencode_permission()
-    assert updated["ok"] is True
-    assert updated["config_path"] == str(xdg_jsonc)
-    assert api.opencode_permission_status()["permission_allowed"] is True
+    refused = api.setup_opencode_permission()
+    assert refused["ok"] is False
+    assert "opencode.jsonc" in refused["message"]
+    assert xdg_jsonc.read_text(encoding="utf-8") == initial_jsonc
 
-    override_dir = tmp_path / "override-dir"
-    override_jsonc = override_dir / "opencode.jsonc"
-    override_jsonc.parent.mkdir(parents=True, exist_ok=True)
-    override_jsonc.write_text(
-        '// v2 policy\n{"policies": [{"action": "tool.use", "resource": "*", "effect": "allow"}]}\n',
-        encoding="utf-8",
+    monkeypatch.setattr(
+        api,
+        "detect_cli_async",
+        AsyncMock(return_value={"found": True, "status": "ok", "version": "2.0.32", "path": "opencode"}),
     )
-    monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(override_dir))
+    save_refused = await api.save_opencode_provider_auth_async("openai", {"api_key": "sk-test-jsonc"})
+    assert save_refused["ok"] is False
+    assert "opencode.jsonc" in save_refused["message"]
+    assert xdg_jsonc.read_text(encoding="utf-8") == initial_jsonc
+
+    allowed_jsonc = '// v2 policy\n{"policies": [{"action": "tool.use", "resource": "*", "effect": "allow"}]}\n'
+    xdg_jsonc.write_text(allowed_jsonc, encoding="utf-8")
     monkeypatch.setattr(
         api,
         "detect_cli",
         lambda *_a, **_kw: {"found": True, "status": "ok", "version": "2.0.32", "path": "opencode"},
     )
+    allowed_status = api.opencode_permission_status()
+    assert allowed_status["ok"] is True
+    assert allowed_status["permission_allowed"] is True
+    noop_setup = api.setup_opencode_permission()
+    assert noop_setup["ok"] is True
+    assert xdg_jsonc.read_text(encoding="utf-8") == allowed_jsonc
 
-    override_status = api.opencode_permission_status()
-    assert override_status["ok"] is True
-    assert override_status["permission_allowed"] is True
-    assert override_status["config_path"] == str(override_jsonc)
+    hits: list[str] = []
+
+    async def handle_chat(req):
+        hits.append(req.headers.get("authorization", ""))
+        return web.Response(text="<!doctype html><html><body>Login</body></html>", content_type="text/html")
+
+    runner, base_url = await _start_mock_v2_server({"routes": [("POST", "/chat/completions", handle_chat)]})
+    try:
+        xdg_jsonc.unlink()
+        xdg_json = custom_xdg / "opencode" / "opencode.json"
+        xdg_json.write_text(
+            json.dumps(
+                {
+                    "provider": {
+                        "my-relay": {
+                            "npm": "@ai-sdk/openai-compatible",
+                            "options": {"baseURL": base_url},
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        default_auth = tmp_path / "home" / ".local" / "share" / "opencode" / "auth.json"
+        default_auth.parent.mkdir(parents=True, exist_ok=True)
+        default_auth.write_text(json.dumps({"my-relay": {"type": "api", "key": "sk-home-old"}}), encoding="utf-8")
+        monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+
+        v1_client = OpenCodeServerClient(base_url=base_url)
+        assert await v1_client.get_provider_api_diagnostic("my-relay", "gpt-test") is None
+        assert hits == []
+
+        alt_data = tmp_path / "custom-data"
+        alt_auth = alt_data / "opencode" / "auth.json"
+        alt_auth.parent.mkdir(parents=True, exist_ok=True)
+        alt_auth.write_text(json.dumps({"my-relay": {"type": "api", "key": "sk-alt-profile"}}), encoding="utf-8")
+        monkeypatch.setenv("XDG_DATA_HOME", str(alt_data))
+        diag = await v1_client.get_provider_api_diagnostic("my-relay", "gpt-test")
+        assert diag is not None and "HTML page" in diag
+        assert hits == ["Bearer sk-alt-profile"]
+    finally:
+        await runner.cleanup()

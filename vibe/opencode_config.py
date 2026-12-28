@@ -133,6 +133,10 @@ class OpenCodeRuntimeConfigInvalidError(RuntimeError):
     """The inherited OpenCode runtime override cannot be safely managed."""
 
 
+class OpenCodeJsoncWriteUnsupportedError(ValueError):
+    """Refusing to overwrite an opencode.jsonc file with plain JSON."""
+
+
 def _project_v2_hub_providers(
     payload: dict[str, Any],
     policies: list[dict[str, str]],
@@ -331,20 +335,12 @@ def _env_matches_resolved_home(resolved_home: Path) -> bool:
 
 def get_opencode_config_paths(home: Path | None = None) -> list[Path]:
     resolved_home = home or Path.home()
-    dirs: list[Path] = []
+    primary_dir = resolved_home / ".config" / "opencode"
     if home is None and _env_matches_resolved_home(resolved_home):
-        env_dir = os.environ.get("OPENCODE_CONFIG_DIR", "").strip()
-        if env_dir:
-            dirs.append(Path(env_dir).expanduser())
         xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
         if xdg_config:
-            dirs.append(Path(xdg_config).expanduser() / "opencode")
-    dirs.extend(
-        [
-            resolved_home / ".config" / "opencode",
-            resolved_home / ".opencode",
-        ]
-    )
+            primary_dir = Path(xdg_config).expanduser() / "opencode"
+    dirs = [primary_dir, resolved_home / ".opencode"]
     paths: list[Path] = []
     seen_dirs: set[Path] = set()
     for directory in dirs:
@@ -896,6 +892,10 @@ def _provider_write_targets(
 def _write_opencode_config(config: Dict[str, Any], target_path: Path, *, ensure_schema: bool = True) -> Path:
     from config.atomic_io import write_atomic
 
+    if target_path.suffix.lower() == ".jsonc":
+        raise OpenCodeJsoncWriteUnsupportedError(
+            f"Cannot overwrite {target_path.name} from Settings because comments would be lost; edit {target_path.name} directly."
+        )
     if ensure_schema and "$schema" not in config:
         config["$schema"] = "https://opencode.ai/config.json"
     write_atomic(
@@ -1550,14 +1550,41 @@ def get_opencode_auth_path(home: Path | None = None) -> Path:
     """Return the absolute path to OpenCode's per-provider auth bundle.
 
     OpenCode stores ``{providerId: {type: "api"|"oauth", key?, ...}}`` at
-    ``~/.local/share/opencode/auth.json``. The Settings UI uses this to
-    render a masked preview ("``sk-proj-•••H8mN``") for each configured
-    cloud provider — mirroring the Claude / Codex pages so the user can
-    see at a glance which providers carry a stored key without having to
-    expand each card.
+    ``$XDG_DATA_HOME/opencode/auth.json`` (default ``~/.local/share/opencode/auth.json``).
+    The Settings UI uses this to render a masked preview ("``sk-proj-•••H8mN``")
+    for each configured cloud provider — mirroring the Claude / Codex pages so
+    the user can see at a glance which providers carry a stored key without
+    having to expand each card.
     """
     resolved_home = home or Path.home()
+    if home is None and _env_matches_resolved_home(resolved_home):
+        xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+        if xdg_data:
+            return Path(xdg_data).expanduser() / "opencode" / "auth.json"
     return resolved_home / ".local" / "share" / "opencode" / "auth.json"
+
+
+def opencode_auth_matches_config_profile(home: Path | None = None) -> bool:
+    """Return False when XDG_CONFIG_HOME redirects config away from home while XDG_DATA_HOME stays default."""
+    resolved_home = home or Path.home()
+    if home is not None or not _env_matches_resolved_home(resolved_home):
+        return True
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if not xdg_cfg:
+        return True
+    try:
+        cfg_is_custom = Path(xdg_cfg).expanduser().resolve() != (resolved_home / ".config").resolve()
+    except OSError:
+        cfg_is_custom = Path(xdg_cfg).expanduser() != (resolved_home / ".config")
+    if not cfg_is_custom:
+        return True
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    if not xdg_data:
+        return False
+    try:
+        return Path(xdg_data).expanduser().resolve() != (resolved_home / ".local" / "share").resolve()
+    except OSError:
+        return Path(xdg_data).expanduser() != (resolved_home / ".local" / "share")
 
 
 def read_opencode_provider_keys(
