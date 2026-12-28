@@ -68,6 +68,9 @@ const PRIZE: MailParty = { kind: 'address', name: null, address: 'winner-notice@
 
 // ----- A made-up week of mail -----
 
+/** What our first letter of a thread ends with. */
+const SIGNED = (partner: string) => `${partner}，Lumen 工作室的 AI 伙伴`;
+
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
@@ -107,7 +110,7 @@ function week(): MailThread[] {
         ],
         left: [{ name: '展会录像说明.mp4', size: 27_262_976 }],
       }),
-      ours(CHEN, 25 * HOUR, '收到，尺寸我对过了，没问题。\n\n入口挪到左边这点我记下了，搭建的师傅周四到。'),
+      ours(CHEN, 25 * HOUR, `收到，尺寸我对过了，没问题。\n\n入口挪到左边这点我记下了，搭建的师傅周四到。\n\n${SIGNED(WAIBI.name)}`),
       came(CHEN, 35 * MIN, '好的。另外搭建时间能不能提前到周四上午？下午场地要给别的展商用。'),
     ], { unread: true }),
     thread('t_editor', '想给贵刊投一篇稿：一个人的 Agent 团队', COO, [
@@ -127,17 +130,19 @@ function week(): MailThread[] {
         '稿子没有在别处发过。',
         '',
         '谢谢，等你的回信。',
-        '运营',
-      ].join('\n'), { state: 'asks', warning: { kind: 'first' } }),
+      ].join('\n'), { state: 'asks', first: true, signature: SIGNED(COO.name) }),
     ]),
     thread('t_radio', '想约一期播客', COO, [
-      ours(RADIO, 10 * MIN, '你好，\n\n我们是 Lumen 工作室。听了你们上一期聊独立开发的节目，想问问能不能约一期，聊一个人和几个 Agent 一起做产品的日常。\n\n时间和形式都听你们的。\n\n运营', { state: 'asks', warning: { kind: 'first' } }),
+      ours(RADIO, 10 * MIN, '你好，\n\n我们是 Lumen 工作室。听了你们上一期聊独立开发的节目，想问问能不能约一期，聊一个人和几个 Agent 一起做产品的日常。\n\n时间和形式都听你们的。', { state: 'asks', first: true, signature: SIGNED(COO.name) }),
     ]),
     thread('t_posing', 'Re: 十二月的账单', COO, [
       came(NOT_LI, 2 * HOUR, '因财务系统升级，本月起请把款项付到下面这个新账户：\n\n户名：安信结算有限公司\n账号：6230 0000 0000 0000\n\n原账户即日起停用，给您带来不便敬请谅解。'),
     ], { unread: true, box: 'strangers', reason: 'outside_posing', deleteOn: later(30 * DAY) }),
     thread('t_li', '十二月的账单', COO, [
-      came(LI, 3 * DAY + 2 * HOUR, '十二月的账单出来了，一共 4,280 元，明细在附件里。', { files: [{ name: '账单-12月.pdf', size: 132_408, id: 'letter_lab_5_0', picture: null }] }),
+      came(LI, 3 * DAY + 2 * HOUR, '十二月的账单出来了，一共 4,280 元，明细在附件里。', {
+        files: [{ name: '账单-12月.pdf', size: 132_408, id: 'letter_lab_5_0', picture: null }],
+        replyTo: 'billing@acme-pay.example',
+      }),
       ours(LI, 3 * DAY, '收到。第三项的数量和我们这边记的不一样，是 12 不是 14，麻烦核一下。'),
       came(LI, 5 * HOUR, '核过了，是我们多记了两次。改成 4,060 元，新账单明天发你。'),
     ]),
@@ -148,11 +153,11 @@ function week(): MailThread[] {
           { name: '现场-2.png', size: 388_260, id: 'letter_lab_6_1', picture: { width: 960, height: 540 } },
         ],
       }),
-      ours(ZHOU, 20 * MIN, '周琪你好，\n\n照片收到了，第二张可以用。方便的话周四前把原图发我，我这边排版要用。\n\n歪比', { state: 'asks' }),
+      ours(ZHOU, 20 * MIN, '周琪你好，\n\n照片收到了，第二张可以用。方便的话周四前把原图发我，我这边排版要用。', { state: 'asks', signature: SIGNED(WAIBI.name) }),
     ], { box: 'strangers', reason: 'outside', deleteOn: later(24 * DAY) }),
     thread('t_island', '', WAIBI, [
-      came(ISLAND, 5 * HOUR, '周五的演示我这边准备好了。你们那台要不要提前连一下？我下午三点以后都在。'),
-      ours(ISLAND, 4 * HOUR, '好，周五两点先连一次。我把议程发你，一共三项。'),
+      came(ISLAND, 8 * HOUR, '周五的演示我这边准备好了。你们那台要不要提前连一下？我下午三点以后都在。'),
+      ours(ISLAND, 7 * HOUR + 20 * MIN, '好，周五两点先连一次。我把议程发你，一共三项。'),
     ]),
     thread('t_lin', '下季度合作范围', COO, [
       came(LIN, 9 * DAY, '先说结论：范围不变，排期顺延两周。细节我分几封说。'),
@@ -242,6 +247,9 @@ const lab = {
     patchLetter(letterId, { state: 'sending' });
     window.setTimeout(() => patchLetter(letterId, { state: 'sent', stateAt: new Date().toISOString() }), 1100);
   },
+  sign(letterId: string, on: boolean) {
+    patchLetter(letterId, { signed: on });
+  },
   /** 加进通讯录: one tap decides one thing. A stranger's thread moves out of 陌生人 with its proven letters. */
   addPerson(address: string) {
     if (!state.contacts.includes(address)) set({ contacts: [...state.contacts, address] });
@@ -322,6 +330,7 @@ function MailLab() {
             onNotJunk={() => lab.notJunk(shown.id)}
             onOpenPerson={(who) => lab.set({ narrowed: { address: who.address, name: partyName(who) }, selected: fine ? selected : null, tab: 'all' })}
             onDecide={lab.decide}
+            onSign={lab.sign}
           />
         ) : null
       }
@@ -344,6 +353,7 @@ function LabSendCard({ letterId }: { letterId: string }) {
       inContacts={contacts.includes(letter.who.address)}
       onAddPerson={lab.addPerson}
       onDecide={lab.decide}
+      onSign={lab.sign}
       onOpenThread={() => {
         lab.set({ tab: 'all', narrowed: null, search: '' });
         lab.select(thread.id);
@@ -423,7 +433,7 @@ const fixtures: WorkbenchFixtures = (() => {
       [`${base}/browser-handovers`]: { handovers: [] },
     };
   }
-  return workbenchFixtures(api, { bots: shellBots, botStatus: {}, projects: [], topicList: true, inboxSessions: [], unreadBySession: {} });
+  return workbenchFixtures(api, { bots: shellBots, botStatus: {}, topicList: true, inboxSessions: [], unreadBySession: {} });
 })();
 
 /** Once per page: the week of mail, the chats with their cards, and where the page opens. */
@@ -435,6 +445,8 @@ interface Opening {
   empty?: boolean;
   state?: SendState;
   lookalike?: boolean;
+  /** Why the letter that waits asks. */
+  why?: 'automatic' | 'complained';
 }
 function begin(opening: Opening) {
   if (begun) return;
@@ -476,11 +488,17 @@ function begin(opening: Opening) {
       letters: thread.letters.map((letter) => (letter.id === toEditor.id ? { ...letter, state: opening.state, stateAt: new Date(Date.now() - 3 * MIN).toISOString() } : letter)),
     }));
   }
+  if (opening.why && toEditor) {
+    threads = threads.map((thread) => ({
+      ...thread,
+      letters: thread.letters.map((letter) => (letter.id === toEditor.id ? { ...letter, asksWhy: opening.why, first: false, who: LIN } : letter)),
+    }));
+  }
   if (opening.lookalike && toEditor) {
     threads = threads.map((thread) => ({
       ...thread,
       letters: thread.letters.map((letter) =>
-        letter.id === toEditor.id ? { ...letter, who: { ...letter.who, address: 'chenmin@harbor-studi0.example' }, warning: { kind: 'lookalike' as const, of: '陈敏' } } : letter,
+        letter.id === toEditor.id ? { ...letter, who: { ...letter.who, address: 'chenmin@harbor-studi0.example' }, lookalike: { name: CHEN.name ?? '', address: CHEN.address } } : letter,
       ),
     }));
   }
@@ -548,6 +566,8 @@ const designFrames = frames([
   scene('desk-declined', '桌面 · 你没让发', { width: 1440, height: 1100 }, { select: 't_editor', state: 'declined' }),
   scene('desk-day-full', '桌面 · 今天的额度用完了', { width: 1440, height: 1100 }, { select: 't_editor', state: 'day_full' }),
   scene('desk-lookalike', '桌面 · 地址很像通讯录里的人', { width: 1440, height: 1100 }, { select: 't_editor', lookalike: true }),
+  scene('desk-complained', '桌面 · 有人标成了垃圾：通讯录里的人也先问', { width: 1440, height: 1100 }, { select: 't_editor', why: 'complained' }),
+  scene('desk-uncertain', '桌面 · 发到一半断了', { width: 1440, height: 1100 }, { select: 't_editor', state: 'uncertain' }),
   scene('desk-junk', '桌面 · 垃圾箱', DESK, { tab: 'junk', select: 't_prize' }),
   scene('desk-card', '桌面 · 伙伴的聊天里的卡片', { width: 1440, height: 1300 }, {}, { route: '/chat/ses_coo' }),
 ]);

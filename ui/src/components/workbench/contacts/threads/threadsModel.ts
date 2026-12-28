@@ -27,6 +27,8 @@ export type SendState =
   /** It waits for him. */
   | 'asks'
   | 'sending'
+  /** Cut off while sending: it may have gone out, and can still turn into sent. */
+  | 'uncertain'
   /** Amazon has it. Never "arrived". */
   | 'sent'
   /** He said no. */
@@ -38,6 +40,8 @@ export type SendState =
   | 'stopped'
   | 'known_dead'
   | 'too_large'
+  | 'virus'
+  | 'label_changed'
   // It came back.
   | 'no_such_address'
   | 'not_taken'
@@ -45,7 +49,7 @@ export type SendState =
   /** It arrived, and the receiver marked it as spam. */
   | 'complained';
 
-export const NOT_GONE: ReadonlySet<SendState> = new Set<SendState>(['day_full', 'stopped', 'known_dead', 'too_large']);
+export const NOT_GONE: ReadonlySet<SendState> = new Set<SendState>(['day_full', 'stopped', 'known_dead', 'too_large', 'virus', 'label_changed']);
 export const CAME_BACK: ReadonlySet<SendState> = new Set<SendState>(['no_such_address', 'not_taken', 'rejected', 'complained']);
 
 /** A file that stayed behind: too many or too large. */
@@ -67,9 +71,22 @@ export interface MailLetter {
   /** Only for `mine`, to an ordinary address. */
   state?: SendState | null;
   stateAt?: string | null;
-  /** True only when it is: he never had to do with this address; it looks like somebody of his 通讯录 and is another. */
-  warning?: { kind: 'first' } | { kind: 'lookalike'; of: string } | null;
+  /** Why a letter of ours asks him first: the address is not in 通讯录; it answers an automatic mail; somebody
+   *  marked this partner's mail as spam, and for thirty days every one asks. */
+  asksWhy?: 'stranger' | 'automatic' | 'complained' | null;
+  /** With `stranger`, only when it is true: nobody here ever exchanged mail with this address. */
+  first?: boolean;
+  /** Its address or name looks like somebody's who stands in 通讯录, and is another: that one. */
+  lookalike?: { name: string; address: string } | null;
+  /** The line our first letter of a thread ends with, and whether he leaves it in. Part of the text. */
+  signature?: string | null;
+  signed?: boolean;
+  /** A letter that came and wants its answers elsewhere. Ours goes to the sender all the same. */
+  replyTo?: string | null;
 }
+
+/** The words of a letter as they go out: with the signature while he leaves it in. */
+export const wholeText = (letter: MailLetter) => (letter.signature && letter.signed !== false ? `${letter.text}\n\n${letter.signature}` : letter.text);
 
 export type MailBox = 'all' | 'strangers' | 'junk';
 
@@ -102,8 +119,6 @@ export function threadPeople(thread: MailThread): MailParty[] {
 }
 
 export const newest = (thread: MailThread) => thread.letters[thread.letters.length - 1];
-/** The newest that came: what 「和伙伴聊这封」 hangs above the box from the thread's head. */
-export const newestThatCame = (thread: MailThread) => [...thread.letters].reverse().find((letter) => !letter.mine) ?? null;
 /** The letter that waits for him, if one does. */
 export const asking = (thread: MailThread) => thread.letters.find((letter) => letter.mine && letter.state === 'asks') ?? null;
 export const firstWords = (letter: MailLetter) => oneLine(letter.text);
@@ -173,13 +188,21 @@ export const WORDS = {
   inContacts: '已在通讯录',
   addPersonHint: '加进通讯录以后，给这个地址的信不用再问你。这一封还是等你点。',
   cannotEdit: (partner: string) => `要改内容，告诉${partner}。`,
-  firstTime: (partner: string) => `${partner}第一次给这个地址写信。`,
-  lookalike: (name: string) => `这个地址很像通讯录里的${name}，但不是同一个。`,
+  asksWhy: {
+    stranger: '这个地址不在通讯录里。',
+    strangerFirst: '这个地址不在通讯录里，以前也没有通过信。',
+    automatic: '这是给一封自动邮件的回信。',
+    complained: (partner: string) => `有人把${partner}的信标成了垃圾，30 天内每封都先问你。`,
+  },
+  lookalike: (name: string, address: string) => `很像通讯录里的${name}（${address}），但这是另一个地址。`,
+  signature: '署名',
+  replyTo: (address: string) => `回信想寄到 ${address}`,
   answersTo: (name: string, day: string) => `回的是${name} ${day}的信`,
   wholeText: (lines: number) => `展开全文（还有 ${lines} 行）`,
   state: {
     asks: '等你发送',
     sending: '正在发送…',
+    uncertain: '发到一半断了，不知道有没有发出去',
     sent: '已发出',
     declined: '你没让发',
     undecided: '七天没有人决定，没有发',
@@ -187,11 +210,12 @@ export const WORDS = {
     stopped: '没发：这台 Avibe 的发信停了',
     known_dead: '没发：这个地址上次就不存在',
     too_large: '没发：信太大',
+    virus: '没发：亚马逊在附件里查出了病毒',
+    label_changed: '没发：这台 Avibe 改过名字，要重写一封',
     no_such_address: '退回来了：没有这个地址',
     not_taken: '退回来了：对方的服务器两天都没有收下',
     rejected: '退回来了：对方的服务器当成不想要的信拒收了',
     complained: '对方把这封标成了垃圾邮件',
   } satisfies Record<SendState, string>,
-  cardTitle: (partner: string) => `${partner}想发一封信`,
   staged: '演示',
 };

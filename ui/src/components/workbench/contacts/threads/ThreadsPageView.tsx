@@ -125,6 +125,8 @@ function ThreadRow({
         })
       : null;
   const names = people.map((who) => (who.known && !who.proven ? who.address : partyName(who)));
+  // Where no name is known the address stands in its place, as an address.
+  const bare = people.every((who) => (who.known && !who.proven) || partyName(who) === who.address);
 
   return (
     <button
@@ -140,15 +142,16 @@ function ThreadRow({
         face={<PartyFace who={first} inList />}
         title={
           <span className="flex min-w-0 flex-1 items-baseline gap-1.5 overflow-hidden text-scope-row leading-5">
-            <bdi className={clsx('min-w-0 truncate text-foreground', thread.unread ? 'font-semibold' : 'font-medium', posing && 'font-mono text-scope-body')}>
+            <bdi className={clsx('min-w-0 truncate text-foreground', thread.unread ? 'font-semibold' : 'font-medium', bare && 'font-mono text-scope-body')}>
               {names.join('、')}
             </bdi>
-            {narrowed?.kind === 'partner' ? null : (
-              <bdi className="shrink-0 font-normal text-muted">· {thread.partner.name}</bdi>
-            )}
+            {/* How many letters, right after who: the two are read as one. */}
             {thread.letters.length > 1 ? (
               <span data-thread-count="" className="shrink-0 text-scope-meta font-normal tabular-nums text-muted">{thread.letters.length}</span>
             ) : null}
+            {narrowed?.kind === 'partner' ? null : (
+              <bdi className="shrink-0 font-normal text-muted">· {thread.partner.name}</bdi>
+            )}
           </span>
         }
         line1End={
@@ -346,7 +349,9 @@ export function ThreadsPageView({
           <aside
             key={selectedId ?? undefined}
             data-mail-thread-pane=""
-            className="min-w-0 md:sticky md:top-0 md:max-h-[calc(100dvh-2rem)] md:overflow-y-auto md:rounded-xl md:border md:border-edge md:bg-surface md:shadow-elevation-0"
+            // In the window it stays in sight however far down the list was scrolled, and a long thread scrolls by
+            // itself. The room around it is for its shadow and focus rings, which a scrolling box would cut off.
+            className="min-w-0 md:sticky md:top-0 md:-mx-2 md:-mt-2 md:max-h-dvh md:overflow-y-auto md:px-2 md:pb-4 md:pt-2"
           >
             {detail}
           </aside>

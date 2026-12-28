@@ -261,7 +261,13 @@ async function mailWalk(base) {
     subject: document.querySelector('[data-thread-subject]')?.textContent ?? null,
     status: [...document.querySelectorAll('[data-thread-status]')].map((each) => each.textContent),
     acts: [...document.querySelectorAll('[data-thread-acts] button')].map((each) => each.textContent || each.getAttribute('aria-label')),
-    actsRows: new Set([...document.querySelectorAll('[data-thread-acts] > *')].map((each) => Math.round(each.getBoundingClientRect().top / 8))).size,
+    // One row: every act's middle on one height.
+    actsRows: new Set([...document.querySelectorAll('[data-thread-acts] > *')].map((each) => { const box = each.getBoundingClientRect(); return Math.round((box.top + box.height / 2) / 6); })).size,
+    talk: document.querySelectorAll('[data-letter-talk] button').length,
+    why: [...document.querySelectorAll('[data-asks-why]')].map((each) => each.textContent),
+    signature: document.querySelector('[data-send-signature]')?.textContent ?? null,
+    lastWords: [...document.querySelectorAll('[data-letter-open] [data-letter-body]')].map((each) => (each.textContent ?? '').slice(-18)).pop() ?? null,
+    sheet: (() => { const box = document.querySelector('[data-thread-open]')?.getBoundingClientRect(); return box ? { left: Math.round(box.left), width: Math.round(box.width) } : null; })(),
     open: document.querySelectorAll('[data-letter-open]').length,
     folded: document.querySelectorAll('[data-letter-folded]').length,
     earlier: document.querySelector('[data-thread-earlier]')?.textContent ?? null,
@@ -322,6 +328,13 @@ async function mailWalk(base) {
     await page.waitForTimeout(300);
     await page.locator('[data-send-decision]').scrollIntoViewIfNeeded({ timeout: 5_000 });
     await snap('3-waiting-decision');
+    // The signature: left out, and in again; the text above follows.
+    await click('[data-send-signature] button');
+    await page.waitForTimeout(300);
+    seen.unsigned = (await thread()).lastWords;
+    await click('[data-send-signature] button');
+    await page.waitForTimeout(300);
+    seen.signedAgain = (await thread()).lastWords;
     await click('[data-send="add"]');
     await page.waitForTimeout(400);
     seen.afterAdd = await thread();
