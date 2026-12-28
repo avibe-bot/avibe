@@ -90,6 +90,36 @@ async def test_restart_continues_the_exact_checkpoint_step_and_keeps_later_input
     assert await harness.agent._transcript.checkpoint_work(SESSION) is None
 
 
+@pytest.mark.parametrize("another_batch", [False, True])
+async def test_stop_during_refusal_recovery_does_not_restore_the_private_result_or_reset_retry(
+    engine, session, tmp_path, another_batch,
+):
+    boundary = Barrier()
+    first = [Done(assistant("", calls=[mind_edit(tmp_path)]))]
+    refused = [Done(assistant("", stop_reason="refusal"))]
+    edit = ToolCallBlock("check", "edit", {
+        "path": mind_edit(tmp_path).arguments["path"],
+        "edits": [{"oldText": "blue umbrella", "newText": "blue raincoat"}],
+    })
+    more = [[Done(assistant("", calls=[edit]))]] if another_batch else []
+    harness = setup_checkpoint(engine, tmp_path, first, refused, refused, *more, boundary.stream)
+    await interrupt(harness, boundary)
+    changed = harness.provider.requests[-1].messages
+    results = [m for m in changed if isinstance(m, ToolResultMessage)]
+    assert results[0].content == (text("[A result was left out here: the provider refused to answer it.]"),)
+    if another_batch:
+        assert results[-1].tool_call_id == "check" and not results[-1].is_error
+        assert results[-1].content != results[0].content
+    harness.new_agent()
+    count = len(harness.provider.requests)
+    harness.provider.scripts.extend([refused, [Done(assistant("ordinary answer"))]])
+    await _turn(harness, "later input")
+    assert len(harness.provider.requests) == count + 2
+    assert harness.provider.requests[-2].messages == changed
+    assert _texts(harness, "result") == ["noted", "ordinary answer"]
+    assert await harness.agent._transcript.checkpoint_work(SESSION) is None
+
+
 async def test_stopped_after_the_final_step_resumes_publication_not_the_model(engine, session, tmp_path, monkeypatch):
     boundary = Barrier()
     harness = setup_checkpoint(engine, tmp_path, [Done(assistant(CHECKPOINT))])

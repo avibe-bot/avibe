@@ -89,6 +89,7 @@ from core.process_isolation import (
     process_identity_subprocess_env,
     process_group_identity_status,
     process_identity_from_payload,
+    process_identity_is_foreign,
     serialize_process_identity,
 )
 
@@ -1202,7 +1203,7 @@ class LocalJobHost:
         if identity is None:
             return False
         live = inspect_process_identity(identity.pid)
-        if live is not None and live.other_home and live.worker_fingerprint == identity.worker_fingerprint:
+        if live is not None and process_identity_is_foreign(identity, live):
             return True
         return process_group_identity_status(identity.pid, identity, logger, "agent job") == "foreign"
 

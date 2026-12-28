@@ -445,6 +445,9 @@ export function VaultSecretFieldsEditor({
         }, { handleError: false });
       } catch (writeError) {
         if (hasErrorCode(writeError, 'record_mismatch')) return { ok: false, code: 'record_mismatch' };
+        if (isProtected && hasErrorCode(writeError, 'vault_already_initialized')) {
+          return { ok: false, code: 'vault_already_initialized' };
+        }
         throw writeError;
       }
     };
@@ -460,6 +463,11 @@ export function VaultSecretFieldsEditor({
           }
           result = await write(refreshed.entry);
           if (hasErrorCode(result, 'record_mismatch')) throw conflict();
+        }
+        if (isProtected && hasErrorCode(result, 'vault_already_initialized')) {
+          await vault.discardAndRefresh?.();
+          setError(t('vaults.protectedUnlock.errors.alreadyInitialized'));
+          return result;
         }
         if (result.ok && result.secret) {
           clearAll();

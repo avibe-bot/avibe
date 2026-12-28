@@ -3377,6 +3377,7 @@ def _new_vault_daemon_binding_key() -> dict[str, str]:
 
 
 def _load_or_create_vault_daemon_binding_key(conn) -> dict[str, str]:
+    from storage import vault_service
     from storage.models import state_meta
 
     raw = conn.execute(
@@ -3392,19 +3393,20 @@ def _load_or_create_vault_daemon_binding_key(conn) -> dict[str, str]:
         value_json=json.dumps(payload, sort_keys=True),
         updated_at=_utc_now_iso(),
     )
-    conn.execute(stmt.on_conflict_do_nothing(index_elements=[state_meta.c.key]))
-    raw = conn.execute(
-        select(state_meta.c.value_json).where(state_meta.c.key == _VAULT_DAEMON_AGENT_BINDING_KEY)
-    ).scalar_one_or_none()
-    existing = _parse_vault_daemon_binding_key(raw)
-    if existing is not None:
-        return existing
+    with vault_service._secure_delete(conn):
+        conn.execute(stmt.on_conflict_do_nothing(index_elements=[state_meta.c.key]))
+        raw = conn.execute(
+            select(state_meta.c.value_json).where(state_meta.c.key == _VAULT_DAEMON_AGENT_BINDING_KEY)
+        ).scalar_one_or_none()
+        existing = _parse_vault_daemon_binding_key(raw)
+        if existing is not None:
+            return existing
 
-    conn.execute(
-        state_meta.update()
-        .where(state_meta.c.key == _VAULT_DAEMON_AGENT_BINDING_KEY)
-        .values(value_json=json.dumps(payload, sort_keys=True), updated_at=_utc_now_iso())
-    )
+        conn.execute(
+            state_meta.update()
+            .where(state_meta.c.key == _VAULT_DAEMON_AGENT_BINDING_KEY)
+            .values(value_json=json.dumps(payload, sort_keys=True), updated_at=_utc_now_iso())
+        )
     return payload
 
 
@@ -4160,7 +4162,7 @@ def get_vault_settings(*, user_context: Any = None, owner_session_ok: bool | Non
     if not vault_service.resolve_resource_access_context(user_context).can_manage_instance:
         raise VaultApiError("Vault settings access is not permitted.", code="resource_access_forbidden", status=403)
     engine = _vault_engine()
-    with engine.begin() as conn:
+    with _vault_passkey_transaction(engine) as conn:
         settings = vault_service.get_vault_settings(conn)
         passkey = vault_service.get_vault_passkey_status(conn, user_context=user_context, owner_session_ok=owner_session_ok)
     return {"ok": True, "settings": settings, "policy": vault_service.vault_session_policy(settings), "passkey": passkey}
@@ -4779,7 +4781,10 @@ def run_pending_vault_wal_cleanup(engine=None) -> dict:
         return {"pending": False}
     completed = _truncate_vault_wal(engine)
     if completed and not _acknowledge_vault_wal_checkpoint(engine, owed):
-        return {"pending": False}
+        # An overlapping passkey cutover can leave a newer generation with
+        # no secret names. An empty set is not acknowledgement of that debt.
+        with engine.connect() as conn:
+            return {"pending": vault_service.read_wal_cleanup_owed(conn) is not None}
     # A reused name can still have a Standard row even after a successful
     # checkpoint. Count that retry without diagnosing the WAL as busy.
     with engine.begin() as conn:
@@ -5096,12 +5101,29 @@ def complete_vault_setup(payload: dict, *, origin: str | None = None, user_conte
     return result
 
 
+@contextlib.contextmanager
+def _vault_passkey_transaction(engine):
+    """Checkpoint only after commit; never ask the caller to replay a durable change."""
+    from storage import vault_service
+
+    with engine.begin() as conn:
+        yield conn
+        owed = vault_service.read_wal_cleanup_owed(conn) if conn.connection.driver_connection.in_transaction else None
+    if owed and owed.get("passkey"):
+        try:
+            if run_pending_vault_wal_cleanup(engine)["pending"]:
+                schedule_vault_wal_cleanup_retry(engine)
+        except Exception:
+            # The controller also retries persisted debt, including on restart.
+            logger.debug("Vault passkey WAL cleanup deferred")
+
+
 def record_vault_passkey_status(action: str, payload: Any, *, user_context: Any = None) -> dict:
     from storage import vault_service
 
     try:
         vault_service.require_instance_owner_access(user_context=user_context)
-        with _vault_engine().begin() as conn:
+        with _vault_passkey_transaction(_vault_engine()) as conn:
             return vault_service.record_passkey_status(conn, action, payload, user_context=user_context)
     except vault_service.VaultSecretAccessError as exc:
         raise _vault_secret_access_forbidden(exc) from exc
@@ -5117,7 +5139,7 @@ def change_vault_passkey(
     try:
         vault_service.require_instance_owner_access(user_context=user_context)
         context = _vault_webauthn_context(origin)
-        with _vault_engine().begin() as conn:
+        with _vault_passkey_transaction(_vault_engine()) as conn:
             result = vault_service.change_vault_passkey(
                 conn, action, payload, origin=context.origin, rp_id=context.rp_id, vault_host=vault_host,
                 load_binding_key=_load_or_create_vault_daemon_binding_key, user_context=user_context,
@@ -5141,7 +5163,7 @@ def reset_vault_passkey(payload: Any = None, *, user_context: Any = None) -> dic
     try:
         if payload is not None and (not isinstance(payload, dict) or payload):
             raise vault_service.InvalidRequestError("Passkey reset takes an empty object only")
-        with _vault_engine().begin() as conn:
+        with _vault_passkey_transaction(_vault_engine()) as conn:
             result = vault_service.reset_vault_passkey(conn, user_context=user_context)
     except vault_service.VaultPasskeyResetError as exc:
         with _vault_engine().begin() as conn:
@@ -5831,7 +5853,7 @@ def update_vault_secret_field(
 
     release_scopes: list[dict[str, str]] = []
     try:
-        with engine.begin() as conn:
+        with _vault_passkey_transaction(engine) as conn:
             meta = vault_service.update_secret_field(
                 conn,
                 secret_name,
@@ -5907,7 +5929,7 @@ def update_vault_secret_fields(name: str, payload: dict, *, user_context: Any = 
 
     release_scopes: list[dict[str, str]] = []
     try:
-        with engine.begin() as conn:
+        with _vault_passkey_transaction(engine) as conn:
             updated = vault_service.update_secret_fields(
                 conn, secret_name, expected_updated_at=expected_updated_at,
                 expected_default_field=str(meta.get("default_field") or "value"),
@@ -5971,7 +5993,7 @@ def delete_vault_secret_field(
         raise _vault_field_service_error(vault_service.SecretConflictError(f"secret '{secret_name}' changed before field removal"))
     release_scopes: list[dict[str, str]] = []
     try:
-        with engine.begin() as conn:
+        with _vault_passkey_transaction(engine) as conn:
             updated = vault_service.remove_secret_field(
                 conn,
                 secret_name,
@@ -5993,7 +6015,7 @@ def delete_vault_secret(name: str) -> dict:
     engine = _vault_engine()
     release_scopes: list[dict[str, str]] = []
     try:
-        with engine.begin() as conn:
+        with _vault_passkey_transaction(engine) as conn:
             grant_rows = vault_service.active_grant_rows_for_secret(conn, name)
             vault_service.delete_secret(conn, name)
             release_scopes = vault_service.agent_release_scopes_after_rows(conn, grant_rows)
@@ -6487,7 +6509,7 @@ def approve_vault_delete_request(request_id: str, *, user_context: Any = None) -
     release_scopes: list[dict[str, str]] = []
     engine = _vault_engine()
     try:
-        with engine.begin() as conn:
+        with _vault_passkey_transaction(engine) as conn:
             request = vault_service.approve_delete_request(
                 conn,
                 str(request_id),

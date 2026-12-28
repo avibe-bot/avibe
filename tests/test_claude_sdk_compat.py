@@ -33,7 +33,7 @@ async def test_launch_env_stays_out_of_argv_and_is_cleaned_after_disconnect(monk
         files.append(path)
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
-        assert json.loads(path.read_text()) == {**payload, "sandbox": {"enabled": False}}
+        assert json.loads(path.read_text()) == {**payload, "cleanupPeriodDays": 3650, "sandbox": {"enabled": False}}
         transport = SubprocessCLITransport(prompt="", options=client.options)
         argv = transport._build_command()
         assert argv[argv.index("--settings") + 1] == str(path)
@@ -88,7 +88,8 @@ async def test_launch_settings_preserve_native_options_without_env(monkeypatch):
     options = compat.ClaudeAgentOptions(settings='{"autoMemoryEnabled":false}', sandbox={"enabled": False})
 
     async def connect(client, prompt=None):
-        assert client.options is options
+        assert json.loads(client.options.settings) == {"autoMemoryEnabled": False, "cleanupPeriodDays": 3650}
+        assert client.options.sandbox == {"enabled": False}
 
     monkeypatch.setattr(compat._ClaudeSDKClient, "connect", connect)
     await compat.ClaudeSDKClient(options=options).connect()

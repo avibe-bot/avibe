@@ -65,10 +65,15 @@ def fingerprint_process_marker(marker: str) -> str:
     return f"sha256:{hashlib.sha256(marker.encode('ascii')).hexdigest()}"
 
 
+def stamp_process_home(env: dict[str, str]) -> None:
+    """Bind a managed child to the launcher's physical home, not an inherited override."""
+    env[PROCESS_HOME_ENV] = str(paths.physical_home(paths.get_vibe_remote_dir()))
+
+
 def process_identity_subprocess_env(marker: str, base: Mapping[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ if base is None else base)
     env[PROCESS_IDENTITY_ENV] = marker
-    env[PROCESS_HOME_ENV] = str(paths.physical_home(paths.get_vibe_remote_dir()))
+    stamp_process_home(env)
     return env
 
 
@@ -90,6 +95,15 @@ def process_belongs_to_another_home(env: Mapping[str, str]) -> bool:
         owner.st_ino and here.st_ino and stat.S_ISDIR(owner.st_mode) and stat.S_ISDIR(here.st_mode)
         and not os.path.samestat(owner, here)
     )
+
+
+def pid_belongs_to_another_home(pid: int) -> bool:
+    """For recorded servers with their own identity proofs, apply just the live-home veto."""
+    try:
+        env = psutil.Process(pid).environ()
+    except (psutil.Error, OSError, ValueError):
+        return False
+    return process_belongs_to_another_home(env)
 
 
 def capture_spawned_process_identity(
@@ -194,6 +208,11 @@ def process_identity_matches(
     return expected.pid == live.pid and not live.other_home and _marker_matches(expected, live)
 
 
+def process_identity_is_foreign(expected: PersistedProcessIdentity, live: ProcessIdentity) -> bool:
+    """Only our recorded marker in another home proves a copy, not a recycled pid."""
+    return live.other_home and expected.pid == live.pid and _marker_matches(expected, live)
+
+
 def process_identity_recycled(expected: PersistedProcessIdentity, live: ProcessIdentity) -> bool:
     """Whether the recorded pid now provably belongs to another process.
 
@@ -246,7 +265,9 @@ def inspect_process_identity(pid: int) -> ProcessIdentity | None:
     return identity
 
 
-def probe_process_liveness(pid: int) -> ProcessLivenessStatus:
+def probe_process_liveness(
+    pid: int, *, expected_identity: PersistedProcessIdentity | None = None,
+) -> ProcessLivenessStatus:
     """Say whether a pid is occupied, free, or unanswerable right now.
 
     ``inspect_process_identity`` collapses the third answer into ``None``, and for
@@ -272,7 +293,9 @@ def probe_process_liveness(pid: int) -> ProcessLivenessStatus:
         return "gone"
     except (psutil.Error, OSError, ValueError):
         return "unknown"
-    return "foreign" if identity.other_home else "alive"
+    if expected_identity is not None and process_identity_is_foreign(expected_identity, identity):
+        return "foreign"
+    return "alive"
 
 
 def isolated_subprocess_kwargs(*, console: bool = True) -> dict[str, Any]:
@@ -762,7 +785,7 @@ def orphaned_process_tree_presence(
         # Nothing trustworthy was recorded, so there is no tree this can vouch for.
         return "gone"
     pid = expected_identity.pid
-    liveness = probe_process_liveness(pid)
+    liveness = probe_process_liveness(pid, expected_identity=expected_identity)
     if liveness == "foreign":
         return "gone"
     if liveness == "unknown":
@@ -819,7 +842,7 @@ def reap_orphaned_process_tree(
     if not isinstance(expected_identity, PersistedProcessIdentity):
         return "gone"
     pid = expected_identity.pid
-    liveness = probe_process_liveness(pid)
+    liveness = probe_process_liveness(pid, expected_identity=expected_identity)
     if liveness == "foreign":
         return "foreign"
     if liveness == "unknown":

@@ -44,6 +44,7 @@ from core.process_isolation import (
     process_group_exists,
     process_group_identity_status,
     process_identity_from_payload,
+    process_identity_is_foreign,
     process_identity_matches,
     process_identity_recycled,
     serialize_process_identity,
@@ -1922,7 +1923,7 @@ class ManagedWatchService:
                 )
                 block(watch_id, entry)
                 continue
-            if live_identity.other_home:
+            if process_identity_is_foreign(expected_identity, live_identity):
                 continue
             if process_identity_recycled(expected_identity, live_identity):
                 logger.info(
@@ -2019,7 +2020,9 @@ class ManagedWatchService:
                             live_identity.create_time,
                         )
                     else:
-                        worker_is_gone = live_identity.other_home or process_identity_recycled(expected_identity, live_identity)
+                        worker_is_gone = process_identity_is_foreign(
+                            expected_identity, live_identity
+                        ) or process_identity_recycled(expected_identity, live_identity)
             except Exception:
                 logger.debug(
                     "Failed to recheck blocked stale watch pid=%s watch_id=%s",

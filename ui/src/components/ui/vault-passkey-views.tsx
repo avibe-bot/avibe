@@ -1,10 +1,18 @@
 import clsx from 'clsx';
-import { Check, ExternalLink, Fingerprint, KeyRound, Loader2, ShieldCheck } from 'lucide-react';
+import { Check, ExternalLink, Fingerprint, KeyRound, Loader2, Plus, ShieldCheck } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
-import type { VaultPasskeyStatus } from '@/context/ApiContext';
+import type { VaultPasskeyKeySummary, VaultPasskeyStatus } from '@/context/ApiContext';
 import type { VaultEntryIssue } from '@/lib/vaultEntry';
 import { passkeyChangeBlockedMessage } from '@/lib/vaultPasskeyChange';
+import {
+  formatVaultPasskeyFact,
+  formatVaultPasskeyName,
+  isPasskeyPlaceUnidentified,
+  isPasskeyStandardDrifted,
+  isPasskeyStopped,
+} from '@/lib/vaultPasskeys';
+import { isTwoPasskeysManagementEnabled } from '@/lib/vaultTwoPasskeysGate';
 import { Badge } from './badge';
 import { Button } from './button';
 import { DialogTitle } from './dialog';
@@ -13,7 +21,16 @@ import { Switch } from './switch';
 import { VaultEntryNotice } from './vault-entry-notice';
 
 export type VaultUnlockWindowChoice = '300' | '600' | '1800';
-export type VaultPasskeyRowNote = 'reset' | 'changed' | 'interrupted' | 'interrupted-created' | null;
+export type VaultPasskeyRowNote =
+  | 'reset'
+  | 'added'
+  | 'changed'
+  | 'revoked'
+  | 'interrupted'
+  | 'interrupted-created'
+  | 'add-interrupted'
+  | 'add-interrupted-created'
+  | null;
 
 export function VaultPasskeyDialogHead({
   icon: Icon = ShieldCheck,
@@ -77,10 +94,82 @@ export function VaultPasskeyDialogFoot({ children }: { children: React.ReactNode
   );
 }
 
+function PasskeyRowItem({
+  vaultKey,
+  beside,
+  badge,
+  canChange,
+  busy,
+  showAction,
+  onChange,
+}: {
+  vaultKey: VaultPasskeyKeySummary;
+  beside?: VaultPasskeyKeySummary;
+  badge?: string;
+  canChange: boolean;
+  busy: boolean;
+  showAction: boolean;
+  onChange: () => void;
+}) {
+  const { t, i18n } = useTranslation();
+  const language = i18n?.language ?? 'en';
+  const isStopped = isPasskeyStopped(vaultKey);
+  const isStdDrifted = isPasskeyStandardDrifted(vaultKey);
+  const hasFault = isStopped || isStdDrifted;
+  const faultLabel = isStopped
+    ? t('vaults.settings.passkey.faultDeadBadge')
+    : isStdDrifted
+      ? t('vaults.settings.passkey.faultDriftedBadge')
+      : null;
+  const factLine = formatVaultPasskeyFact(vaultKey, t, language);
+
+  return (
+    <li className="flex flex-col gap-1.5 py-3">
+      <div className="flex items-center gap-3">
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-passkey-body font-medium text-foreground">
+            {formatVaultPasskeyName(vaultKey, t, language, beside)}
+            {badge ? (
+              <Badge variant="success" className="px-1.5 py-0 text-2xs">
+                <Check className="size-2.5" />
+                {badge}
+              </Badge>
+            ) : null}
+            {faultLabel ? (
+              <Badge variant="warning" className="px-1.5 py-0 text-2xs">
+                {faultLabel}
+              </Badge>
+            ) : null}
+          </span>
+          {factLine ? <span className="text-xs text-muted">{factLine}</span> : null}
+        </div>
+        {showAction ? (
+          <Button
+            type="button"
+            variant={hasFault ? 'default' : 'outline'}
+            size="sm"
+            className="shrink-0 max-md:h-10"
+            disabled={!canChange || busy}
+            onClick={onChange}
+          >
+            {busy ? <Loader2 className="size-3.5 animate-spin" /> : null}
+            {t('vaults.settings.passkey.change')}
+          </Button>
+        ) : null}
+      </div>
+      {isPasskeyPlaceUnidentified(vaultKey) ? (
+        <p className="text-xs leading-relaxed text-muted">
+          {t('vaults.settings.passkey.noteUnplaced')}
+        </p>
+      ) : null}
+    </li>
+  );
+}
+
 /**
  * Main Protected Vault settings view (unlock window, strict approvals, passkey status/actions)
- * rendered inside `VaultSettingsDialog` (ui/design: vault/passkey/settings-*, vault/passkey/change-done,
- * vault/passkey/change-left-*, vault/passkey/reset-done).
+ * rendered inside `VaultSettingsDialog` (ui/design: vault/passkey/settings-*,
+ * vault/two-passkeys/settings-*).
  */
 export function VaultPasskeySettingsView({
   loading,
@@ -89,10 +178,17 @@ export function VaultPasskeySettingsView({
   strict,
   passkey,
   rowNote,
+  highlightedKeyId,
   error,
+  twoPasskeysEnabled = isTwoPasskeysManagementEnabled(),
+  needsBrowserForAdd = false,
+  entryIssue = null,
+  actionBusy = false,
   onUnlockWindowChange,
   onStrictChange,
   onStartChange,
+  onStartChangeKey,
+  onStartAdd,
   onStartReset,
   onOpenLost,
 }: {
@@ -102,16 +198,60 @@ export function VaultPasskeySettingsView({
   strict: boolean;
   passkey: VaultPasskeyStatus | null;
   rowNote: VaultPasskeyRowNote;
+  highlightedKeyId?: string | null;
   error: string | null;
+  twoPasskeysEnabled?: boolean;
+  needsBrowserForAdd?: boolean;
+  entryIssue?: Exclude<VaultEntryIssue, 'desktop'> | null;
+  actionBusy?: boolean;
   onUnlockWindowChange: (next: VaultUnlockWindowChoice) => void;
   onStrictChange: (next: boolean) => void;
   onStartChange: () => void;
+  onStartChangeKey?: (factorId: string) => void;
+  onStartAdd?: () => void;
   onStartReset: () => void;
   onOpenLost: () => void;
 }) {
   const { t } = useTranslation();
 
-  const passkeyStatusLine = passkey
+  const keys = passkey?.is_owner && Array.isArray(passkey.keys) ? passkey.keys : [];
+  const keyCount = passkey?.key_count ?? keys.length;
+  const maxKeys = passkey?.max_keys ?? 2;
+  const extraAuthzCount = passkey?.is_owner ? (passkey.extra_authz_factor_count ?? 0) : 0;
+
+  // Owner sees the multi-passkey list when management is enabled (Stage 2 / test-app) and the
+  // backend supplied `keys[]`. In Stage 1 (gate off), if a rolled-back vault already has 2 keys,
+  // render the two keys read-only so rollback stays honest without exposing `[添加第二把]`.
+  const showOwnerKeyList = Boolean(
+    passkey
+      && passkey.configured
+      && passkey.is_owner
+      && keys.length > 0
+      && (twoPasskeysEnabled || keys.length >= 2),
+  );
+  const allowTwoKeyManagement = showOwnerKeyList && twoPasskeysEnabled;
+
+  // Coarse non-owner Manager view (ui/design: vault/two-passkeys/settings-member):
+  // zero key rows, zero action buttons, zero lost-passkey link.
+  const isMemberConfigured = Boolean(passkey && passkey.configured && !passkey.is_owner);
+
+  const memberStatusLine = passkey
+    ? keyCount > 0
+      ? passkey.protected_count > 0
+        ? t('vaults.settings.passkey.statusMemberCountProtected', { keyCount, count: passkey.protected_count })
+        : t('vaults.settings.passkey.statusMemberCountEmpty', { keyCount })
+      : passkey.protected_count > 0
+        ? t('vaults.settings.passkey.statusProtected', { count: passkey.protected_count })
+        : t('vaults.settings.passkey.statusEmpty')
+    : null;
+
+  const ownerListStatusLine = passkey
+    ? passkey.protected_count > 0
+      ? t('vaults.settings.passkey.statusProtecting', { count: passkey.protected_count })
+      : t('vaults.settings.passkey.statusEmptyShort')
+    : null;
+
+  const legacyPasskeyStatusLine = passkey
     ? !passkey.configured
       ? t('vaults.settings.passkey.statusNone')
       : passkey.protected_count > 0
@@ -119,14 +259,28 @@ export function VaultPasskeySettingsView({
         : t('vaults.settings.passkey.statusEmpty')
     : null;
 
-  const showChangeButton = Boolean(
+  const showLegacyChangeButton = Boolean(
     passkey
+      && !showOwnerKeyList
       && passkey.configured
       && passkey.is_owner
       && passkey.protected_count > 0
       && passkey.can_change !== undefined,
   );
-  const changeDisabled = showChangeButton && passkey?.can_change === false;
+  const legacyChangeDisabled = showLegacyChangeButton && passkey?.can_change === false;
+
+  const keyRowBadgeText =
+    rowNote === 'added'
+      ? t('vaults.settings.passkey.addedBadge')
+      : rowNote === 'changed'
+        ? t('vaults.settings.passkey.changedBadge')
+        : undefined;
+
+  const addButtonLabel = needsBrowserForAdd
+    ? t('vaults.settings.passkey.addInBrowser')
+    : t('vaults.settings.passkey.addSecond');
+
+  const blockedByEntry = Boolean(entryIssue) && !needsBrowserForAdd;
 
   return (
     <>
@@ -189,102 +343,240 @@ export function VaultPasskeySettingsView({
             </div>
           </VaultPasskeySection>
 
-          {/* Passkey status, change (when Protected items exist), & reset (when empty). */}
+          {/* Passkey section: Member coarse status, Owner multi-key list, or legacy 1-key row. */}
           {passkey ? (
-            <VaultPasskeySection>
-              <div className="flex items-center gap-3">
-                <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-field text-mint-ink">
-                  <KeyRound className="size-4" />
-                </span>
-                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  <span className="flex items-center gap-2 text-passkey-body font-semibold text-foreground">
-                    {t('vaults.settings.passkey.title')}
-                    {rowNote === 'reset' && (
-                      <Badge variant="success" className="px-1.5 py-0 text-2xs">
-                        <Check className="size-2.5" />
-                        {t('vaults.settings.passkey.resetBadge')}
-                      </Badge>
-                    )}
-                    {rowNote === 'changed' && (
-                      <Badge variant="success" className="px-1.5 py-0 text-2xs">
-                        <Check className="size-2.5" />
-                        {t('vaults.settings.passkey.changedBadge')}
-                      </Badge>
-                    )}
+            isMemberConfigured ? (
+              <VaultPasskeySection>
+                <div className="flex items-center gap-3">
+                  <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-field text-mint-ink">
+                    <KeyRound className="size-4" />
                   </span>
-                  <span className="text-xs text-muted">{passkeyStatusLine}</span>
+                  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <span className="text-passkey-body font-semibold text-foreground">
+                      {t('vaults.settings.passkey.title')}
+                    </span>
+                    <span className="text-xs text-muted">{memberStatusLine}</span>
+                  </div>
                 </div>
-                {showChangeButton ? (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="shrink-0 max-md:h-10"
-                    disabled={changeDisabled}
-                    onClick={onStartChange}
-                  >
-                    {t('vaults.settings.passkey.change')}
-                  </Button>
-                ) : passkey.can_reset ? (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="shrink-0 max-md:h-10"
-                    onClick={onStartReset}
-                  >
-                    {t('vaults.settings.passkey.reset')}
-                  </Button>
-                ) : null}
-              </div>
-              <div className="mt-2 flex flex-col gap-1 pl-12 text-xs leading-relaxed">
-                {!passkey.configured && (
-                  <span className="text-muted">{t('vaults.settings.passkey.noteNone')}</span>
-                )}
-                {passkey.configured && !passkey.is_owner && (
-                  <span className="text-muted">{t('vaults.settings.passkey.noteMember')}</span>
-                )}
-                {changeDisabled && (
-                  <span className="text-muted">
-                    {passkeyChangeBlockedMessage(t, passkey.change_blocked_reason)}
+                <p className="mt-2 pl-12 text-xs leading-relaxed text-muted">
+                  {t('vaults.settings.passkey.noteMember')}
+                </p>
+              </VaultPasskeySection>
+            ) : showOwnerKeyList ? (
+              <VaultPasskeySection>
+                <div className="flex items-center gap-3">
+                  <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-field text-mint-ink">
+                    <KeyRound className="size-4" />
                   </span>
-                )}
-                {passkey.configured
-                  && passkey.is_owner
-                  && passkey.protected_count === 0
-                  && passkey.reset_blocked_reason === 'conversion_in_flight' && (
-                  <span className="text-muted">
-                    {t('vaults.settings.passkey.noteConversionInFlight')}
+                  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <span className="text-passkey-body font-semibold text-foreground">
+                      {t('vaults.settings.passkey.title')}
+                    </span>
+                    <span className="text-xs text-muted">{ownerListStatusLine}</span>
+                  </div>
+                  {passkey.can_reset ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="shrink-0 max-md:h-10"
+                      disabled={actionBusy}
+                      onClick={onStartReset}
+                    >
+                      {t('vaults.settings.passkey.reset')}
+                    </Button>
+                  ) : null}
+                </div>
+                <div className="pl-12">
+                  <ul className="mt-3 flex flex-col divide-y divide-border border-t border-border">
+                    {keys.map((key) => {
+                      const beside = keys.find((other) => other.id !== key.id);
+                      const badge = keyRowBadgeText && highlightedKeyId === key.id ? keyRowBadgeText : undefined;
+                      return (
+                        <PasskeyRowItem
+                          key={key.id}
+                          vaultKey={key}
+                          beside={beside}
+                          badge={badge}
+                          canChange={passkey.can_change !== false && !blockedByEntry}
+                          busy={actionBusy}
+                          showAction={allowTwoKeyManagement}
+                          onChange={() => {
+                            if (onStartChangeKey) onStartChangeKey(key.id);
+                            else onStartChange();
+                          }}
+                        />
+                      );
+                    })}
+                  </ul>
+
+                  {allowTwoKeyManagement && entryIssue ? (
+                    <div className="pb-2">
+                      <VaultEntryNotice issue={entryIssue} />
+                    </div>
+                  ) : null}
+
+                  <div className="flex flex-col gap-1 pb-2 text-xs leading-relaxed">
+                    {rowNote === 'added' ? (
+                      <span className="text-mint-ink">{t('vaults.settings.passkey.noteAdded')}</span>
+                    ) : null}
+                    {rowNote === 'changed' ? (
+                      <span className="text-mint-ink">{t('vaults.settings.passkey.noteReplaced')}</span>
+                    ) : null}
+                    {rowNote === 'revoked' ? (
+                      <span className="text-mint-ink">{t('vaults.settings.passkey.noteRevoked')}</span>
+                    ) : null}
+                    {(rowNote === 'interrupted' || rowNote === 'interrupted-created') ? (
+                      <span className="text-mint-ink">{t('vaults.settings.passkey.noteInterrupted')}</span>
+                    ) : null}
+                    {rowNote === 'interrupted-created' ? (
+                      <span className="text-muted">{t('vaults.settings.passkey.noteInterruptedCreated')}</span>
+                    ) : null}
+                    {(rowNote === 'add-interrupted' || rowNote === 'add-interrupted-created') ? (
+                      <span className="text-mint-ink">{t('vaults.settings.passkey.noteAddInterrupted')}</span>
+                    ) : null}
+                    {rowNote === 'add-interrupted-created' ? (
+                      <span className="text-muted">{t('vaults.settings.passkey.noteAddInterruptedCreated')}</span>
+                    ) : null}
+                    {passkey.revoke_rollback_pending ? (
+                      <span className="text-muted">
+                        {t('vaults.settings.passkey.noteRevokeRollbackPending')}
+                      </span>
+                    ) : null}
+                    {allowTwoKeyManagement && !passkey.revoke_rollback_pending && passkey.can_change === false ? (
+                      <span className="text-muted">
+                        {passkeyChangeBlockedMessage(t, passkey.change_blocked_reason)}
+                      </span>
+                    ) : null}
+                    {extraAuthzCount > 0 ? (
+                      <span className="text-muted">
+                        {t('vaults.settings.passkey.noteExtraAuthz', { count: extraAuthzCount })}
+                      </span>
+                    ) : null}
+                  </div>
+
+                  <div className="flex flex-col items-start gap-1">
+                    {allowTwoKeyManagement && keys.length < maxKeys && onStartAdd ? (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="mb-1.5 max-md:h-10"
+                        disabled={passkey.can_add === false || blockedByEntry || actionBusy}
+                        onClick={onStartAdd}
+                      >
+                        {actionBusy ? <Loader2 className="size-3.5 animate-spin" /> : <Plus />}
+                        {addButtonLabel}
+                      </Button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={onOpenLost}
+                      className="inline-flex w-fit cursor-pointer items-center text-left text-xs font-medium text-cyan-ink hover:underline max-md:min-h-10 max-md:py-1.5"
+                    >
+                      {t('vaults.settings.passkey.lostLink')}
+                    </button>
+                  </div>
+                </div>
+              </VaultPasskeySection>
+            ) : (
+              <VaultPasskeySection>
+                <div className="flex items-center gap-3">
+                  <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-field text-mint-ink">
+                    <KeyRound className="size-4" />
                   </span>
-                )}
-                {passkey.configured
-                  && passkey.is_owner
-                  && passkey.protected_count === 0
-                  && passkey.reset_blocked_reason === 'passkey_change_in_flight' && (
-                  <span className="text-muted">
-                    {t('vaults.settings.passkey.notePasskeyChangeInFlight')}
-                  </span>
-                )}
-                {rowNote === 'changed' && (
-                  <span className="text-mint-ink">{t('vaults.settings.passkey.noteChanged')}</span>
-                )}
-                {(rowNote === 'interrupted' || rowNote === 'interrupted-created') && (
-                  <span className="text-mint-ink">{t('vaults.settings.passkey.noteInterrupted')}</span>
-                )}
-                {rowNote === 'interrupted-created' && (
-                  <span className="text-muted">{t('vaults.settings.passkey.noteInterruptedCreated')}</span>
-                )}
-                {passkey.configured && passkey.is_owner && (
-                  <button
-                    type="button"
-                    onClick={onOpenLost}
-                    className="inline-flex w-fit cursor-pointer items-center text-left font-medium text-cyan-ink hover:underline max-md:min-h-10 max-md:py-1.5"
-                  >
-                    {t('vaults.settings.passkey.lostLink')}
-                  </button>
-                )}
-              </div>
-            </VaultPasskeySection>
+                  <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <span className="flex items-center gap-2 text-passkey-body font-semibold text-foreground">
+                      {t('vaults.settings.passkey.title')}
+                      {rowNote === 'reset' && (
+                        <Badge variant="success" className="px-1.5 py-0 text-2xs">
+                          <Check className="size-2.5" />
+                          {t('vaults.settings.passkey.resetBadge')}
+                        </Badge>
+                      )}
+                      {rowNote === 'changed' && (
+                        <Badge variant="success" className="px-1.5 py-0 text-2xs">
+                          <Check className="size-2.5" />
+                          {t('vaults.settings.passkey.changedBadge')}
+                        </Badge>
+                      )}
+                    </span>
+                    <span className="text-xs text-muted">{legacyPasskeyStatusLine}</span>
+                  </div>
+                  {showLegacyChangeButton ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="shrink-0 max-md:h-10"
+                      disabled={legacyChangeDisabled}
+                      onClick={onStartChange}
+                    >
+                      {t('vaults.settings.passkey.change')}
+                    </Button>
+                  ) : passkey.can_reset ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="shrink-0 max-md:h-10"
+                      onClick={onStartReset}
+                    >
+                      {t('vaults.settings.passkey.reset')}
+                    </Button>
+                  ) : null}
+                </div>
+                <div className="mt-2 flex flex-col gap-1 pl-12 text-xs leading-relaxed">
+                  {!passkey.configured && (
+                    <span className="text-muted">{t('vaults.settings.passkey.noteNone')}</span>
+                  )}
+                  {legacyChangeDisabled && (
+                    <span className="text-muted">
+                      {passkeyChangeBlockedMessage(t, passkey.change_blocked_reason)}
+                    </span>
+                  )}
+                  {passkey.configured
+                    && passkey.is_owner
+                    && passkey.protected_count === 0
+                    && passkey.reset_blocked_reason === 'conversion_in_flight' && (
+                    <span className="text-muted">
+                      {t('vaults.settings.passkey.noteConversionInFlight')}
+                    </span>
+                  )}
+                  {passkey.configured
+                    && passkey.is_owner
+                    && passkey.protected_count === 0
+                    && passkey.reset_blocked_reason === 'passkey_change_in_flight' && (
+                    <span className="text-muted">
+                      {t('vaults.settings.passkey.notePasskeyChangeInFlight')}
+                    </span>
+                  )}
+                  {extraAuthzCount > 0 && (
+                    <span className="text-muted">
+                      {t('vaults.settings.passkey.noteExtraAuthz', { count: extraAuthzCount })}
+                    </span>
+                  )}
+                  {rowNote === 'changed' && (
+                    <span className="text-mint-ink">{t('vaults.settings.passkey.noteChanged')}</span>
+                  )}
+                  {(rowNote === 'interrupted' || rowNote === 'interrupted-created') && (
+                    <span className="text-mint-ink">{t('vaults.settings.passkey.noteInterrupted')}</span>
+                  )}
+                  {rowNote === 'interrupted-created' && (
+                    <span className="text-muted">{t('vaults.settings.passkey.noteInterruptedCreated')}</span>
+                  )}
+                  {passkey.configured && passkey.is_owner && (
+                    <button
+                      type="button"
+                      onClick={onOpenLost}
+                      className="inline-flex w-fit cursor-pointer items-center text-left font-medium text-cyan-ink hover:underline max-md:min-h-10 max-md:py-1.5"
+                    >
+                      {t('vaults.settings.passkey.lostLink')}
+                    </button>
+                  )}
+                </div>
+              </VaultPasskeySection>
+            )
           ) : null}
         </>
       )}
@@ -305,8 +597,9 @@ export function VaultPasskeySettingsView({
 }
 
 /**
- * Step 1 of 1-for-1 Passkey Change
+ * Step 1 of Stage-1 legacy 1-for-1 Passkey Change
  * (ui/design: vault/passkey/change-intro, vault/passkey/phone-change-intro).
+ * Truthful to the Stage-1 legacy wire: keeps the old VMK, NEVER promises re-encryption.
  */
 export function VaultPasskeyChangeIntroView({
   protectedCount,
@@ -391,8 +684,8 @@ export function VaultPasskeyChangeIntroView({
 }
 
 /**
- * Step 2 of 1-for-1 Passkey Change: verify the newly created replacement passkey in a fresh sandbox
- * (ui/design: vault/passkey/change-verify, vault/passkey/phone-change-verify).
+ * Step 2 of Stage-1 legacy 1-for-1 Passkey Change: verify the newly created replacement passkey
+ * in a fresh sandbox (ui/design: vault/passkey/change-verify, vault/passkey/phone-change-verify).
  */
 export function VaultPasskeyChangeVerifyView({
   busy,
@@ -446,24 +739,28 @@ export function VaultPasskeyChangeVerifyView({
 }
 
 /**
- * Uncertain-commit reconciliation state while checking whether `/commit` landed
+ * Uncertain-commit reconciliation state while checking whether `/commit` or `/revoke` landed
  * (ui/design: vault/passkey/change-confirming). When reconciliation itself cannot confirm the
- * outcome, stays neutral (keep both passkeys) with Close and Check again actions instead of
- * advising removal of either passkey.
+ * outcome, stays neutral (keep both passkeys) with Close and Check again actions.
  */
 export function VaultPasskeyChangeConfirmingView({
+  mode = 'replace',
   uncertain = false,
   checking = false,
   onClose,
   onRetry,
 }: {
+  mode?: 'add' | 'replace';
   uncertain?: boolean;
   checking?: boolean;
   onClose?: () => void;
   onRetry?: () => void;
 } = {}) {
   const { t } = useTranslation();
-  const title = t('vaults.settings.passkey.changeDialog.title');
+  const title =
+    mode === 'add'
+      ? t('vaults.settings.passkey.addSecond')
+      : t('vaults.settings.passkey.changeDialog.title');
   const showChecking = !uncertain || checking;
   return (
     <>
@@ -471,7 +768,6 @@ export function VaultPasskeyChangeConfirmingView({
       <VaultPasskeyDialogHead
         icon={KeyRound}
         title={title}
-        step={t('vaults.settings.passkey.changeDialog.step2')}
       />
       <VaultPasskeySection>
         {showChecking ? (
@@ -481,7 +777,9 @@ export function VaultPasskeyChangeConfirmingView({
           </div>
         ) : (
           <div role="status" className="text-passkey-body leading-relaxed text-foreground">
-            {t('vaults.settings.passkey.changeDialog.confirmingUncertain')}
+            {mode === 'add'
+              ? t('vaults.settings.passkey.changeDialog.confirmingUncertainAdd')
+              : t('vaults.settings.passkey.changeDialog.confirmingUncertain')}
           </div>
         )}
       </VaultPasskeySection>
@@ -558,23 +856,35 @@ export function VaultPasskeyResetConfirmView({
 
 /**
  * Shared answer for "Lost your passkey?" opened from Vault Settings or the Protected unlock panel
- * (ui/design: vault/passkey/lost-protected, vault/passkey/lost-empty, vault/passkey/phone-lost-protected).
+ * (ui/design: vault/passkey/lost-protected, vault/two-passkeys/lost-two, vault/two-passkeys/lost-two-in-settings).
  */
 export function VaultPasskeyLostView({
   passkey,
   onClose,
   onProceedReset,
+  onOpenSettings,
 }: {
   passkey: VaultPasskeyStatus;
   onClose: () => void;
   onProceedReset: () => void;
+  onOpenSettings?: () => void;
 }) {
   const { t } = useTranslation();
   const title = t('vaults.settings.passkey.lostDialog.title');
+  const keyCount = passkey.key_count ?? passkey.keys?.length ?? 0;
 
   let lines: string[];
   let showResetAction = false;
-  if (passkey.protected_count > 0) {
+  let showSettingsAction = false;
+  if (passkey.protected_count > 0 && keyCount >= 2) {
+    const canManageTwoKeys = isTwoPasskeysManagementEnabled() && passkey.is_owner;
+    lines = [
+      t('vaults.settings.passkey.lostDialog.twoKeysFactSafe'),
+      ...(canManageTwoKeys ? [t('vaults.settings.passkey.lostDialog.twoKeysFactReplace')] : []),
+      t('vaults.settings.passkey.lostDialog.twoKeysFactBothLost'),
+    ];
+    showSettingsAction = Boolean(onOpenSettings) && canManageTwoKeys;
+  } else if (passkey.protected_count > 0) {
     lines = [
       t('vaults.settings.passkey.lostDialog.protectedFactOnlyKey', { count: passkey.protected_count }),
       t('vaults.settings.passkey.lostDialog.protectedFactSynced'),
@@ -608,6 +918,15 @@ export function VaultPasskeyLostView({
             </Button>
             <Button type="button" variant="default" onClick={onProceedReset}>
               {t('vaults.settings.passkey.lostDialog.resetAction')}
+            </Button>
+          </>
+        ) : showSettingsAction && onOpenSettings ? (
+          <>
+            <Button type="button" variant="ghost" onClick={onClose}>
+              {t('vaults.settings.passkey.lostDialog.gotIt')}
+            </Button>
+            <Button type="button" variant="default" onClick={onOpenSettings}>
+              {t('vaults.settings.passkey.lostDialog.openSettings')}
             </Button>
           </>
         ) : (

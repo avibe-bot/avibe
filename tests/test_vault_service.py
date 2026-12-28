@@ -1329,6 +1329,10 @@ def test_protected_vault_establishment_is_atomic_under_concurrency(vault):
         return "FROM VAULT_SECRETS" in normalized and "WHERE VAULT_SECRETS.PROTECTION =" in normalized
 
     def synchronize_before_guard(_conn, _cursor, statement, parameters, _context, _executemany):
+        # These connection settings must precede even the lock-row write. They
+        # read no application data and cannot establish a stale Vault snapshot.
+        if statement in ("PRAGMA secure_delete", "PRAGMA secure_delete = ON"):
+            return
         if is_init_lock(statement, parameters):
             first_lock = not getattr(thread_state, "init_lock_seen", False)
             thread_state.init_lock_seen = True

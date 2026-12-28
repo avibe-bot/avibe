@@ -21312,7 +21312,7 @@ def test_a_probe_that_cannot_read_the_process_keeps_its_identity(
         return True
 
     monkeypatch.setattr(
-        process_isolation, "probe_process_liveness", lambda _pid: "unknown"
+        process_isolation, "probe_process_liveness", lambda _pid, **kw: "unknown"
     )
     monkeypatch.setattr(
         process_isolation, "terminate_process_tree_by_pid", _record_kill

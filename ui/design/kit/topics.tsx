@@ -85,7 +85,7 @@ export function SidebarDragProposal({
           selected ? 'session-row-selected font-semibold text-foreground' : 'hover:bg-wash',
         )}
       >
-        <TopicFace topic={topic} size={18} dotWell="bg-sidebar" />
+        <TopicFace topic={topic} size={18} dotWell="bg-[var(--sidebar-background)]" />
         <span className="min-w-0 flex-1 truncate text-scope-body font-medium text-foreground">
           {topic.title}
         </span>

@@ -2209,6 +2209,11 @@
       "modelHubRoute": "Model Hub could not route this step of {backend} to a model. Try again; if it happens again, the service log names the cause.",
       "historyUnreadable": "This chat's history can't be loaded, so {backend} can't continue it. Start a new chat (in a chat app, send /new).",
       "generic": "{backend}'s run failed."
+    },
+    "refusalNotice": {
+      "other": "{provider} refused to answer this message from {who}. It was skipped, and the chat goes on.",
+      "own": "{provider} refused to answer this message. It was skipped. Say it another way, or choose another model.",
+      "mixed": "{provider} refused to answer these messages. They were skipped together. Say it another way, or choose another model."
     }
   },
   "desktopMini": {

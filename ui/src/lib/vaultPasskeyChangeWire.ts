@@ -1,17 +1,40 @@
-// Wire contract for 1-for-1 Protected Vault Passkey replacement on sandbox.avibe.bot.
+// Wire contract for Protected Vault Passkey management (1-for-1 replace, add 2nd passkey,
+// and halfway 2 -> 1 revoke) on sandbox.avibe.bot.
 import type { VaultWebAuthnSerializedCredential } from '@/context/ApiContext';
 
 export const PASSKEY_ROTATE_AUTHORIZE_OP = 'authorizePasskeyRotate' as const;
 export const PASSKEY_ROTATE_CREATE_OP = 'createReplacementPasskey' as const;
 export const PASSKEY_ROTATE_VERIFY_OP = 'verifyReplacementPasskey' as const;
 export const PASSKEY_ROTATE_CANCEL_OP = 'cancelPasskeyRotate' as const;
+export const PASSKEY_ROTATE_REVOKE_OP = 'revokePasskeyRotate' as const;
+export const PASSKEY_ROTATE_RESOLVE_EXPIRED_OP = 'resolvePasskeyRotateExpired' as const;
 
+export type PasskeyRotateExpiredOutcome = 'unchanged' | 'unchanged-made' | 'unknown';
+export type PasskeyRotateExpiredFlow = 'add' | 'replace';
+
+/** Display hints passed to `vault-sandbox#72` so the single security window names each passkey accurately. */
+export type PasskeyRotateUiKeyInfo = {
+  providerId?: string | null;
+  createdAt?: string;
+};
+
+export type PasskeyRotateUiContext = {
+  firstKey?: PasskeyRotateUiKeyInfo;
+  targetKey?: PasskeyRotateUiKeyInfo;
+  otherKey?: PasskeyRotateUiKeyInfo | null;
+  newProviderId?: string | null;
+};
+
+// Keep the original 4-op set unchanged so older pinned sandboxes remain compatible for 1-key rotation.
+// `revokePasskeyRotate` is checked separately via `supportsPasskeyRevoke()`.
 export const PASSKEY_ROTATE_OPS = [
   PASSKEY_ROTATE_AUTHORIZE_OP,
   PASSKEY_ROTATE_CREATE_OP,
   PASSKEY_ROTATE_VERIFY_OP,
   PASSKEY_ROTATE_CANCEL_OP,
 ] as const;
+
+export type PasskeyRotateMode = 'add' | 'replace';
 
 export type PasskeyRotateFactor = {
   factorId: string;
@@ -26,6 +49,7 @@ export type PasskeyRotateDaemonSignature = {
 
 type PasskeyRotateBaseContext = {
   v: 1;
+  mode?: PasskeyRotateMode;
   rotationId: string;
   challengeId: string;
   nonce: string;
@@ -47,7 +71,31 @@ export type PasskeyRotateVerifyContext = PasskeyRotateBaseContext & {
   purpose: 'vault-passkey-rotate-verify';
   serverNonce: string;
   newRootSha256: string;
+  rewrappedDigest?: string;
   factor: PasskeyRotateFactor;
+};
+
+export type PasskeyRotateRecordInput = {
+  record_key: string;
+  name: string;
+  field: string | null;
+  dek_nonce: string;
+  wrapped_dek: string;
+  record_meta?: Record<string, unknown> | null;
+};
+
+export type PasskeyRotateRewrappedRecord = {
+  record_key: string;
+  name: string;
+  field: string | null;
+  dek_nonce: string;
+  wrapped_dek: string;
+};
+
+export type PasskeyRotateRollbackRootMeta = {
+  v: 1;
+  nonce: string;
+  ciphertext: string;
 };
 
 export type PasskeyRotateSampleRecord = {
@@ -55,6 +103,10 @@ export type PasskeyRotateSampleRecord = {
   ciphertext: string;
   nonce: string;
   wrap_meta: string;
+};
+
+export type PasskeyRotateRevokeSampleRecord = PasskeyRotateSampleRecord & {
+  record_key?: string;
 };
 
 export type PasskeyRotateSerializedAssertion = VaultWebAuthnSerializedCredential & {
@@ -85,13 +137,37 @@ export type PasskeyRotateCreateResult = {
   newWrapMeta: string;
   registration: PasskeyRotateRegistration;
   tag1: string;
+  rewrappedRecords?: PasskeyRotateRewrappedRecord[];
+  rewrappedDigest?: string;
+  confirmLegacyNotApple?: boolean;
+  aaguid?: string | null;
+  providerId?: string | null;
+  independence?: 'verified' | 'unverified';
 };
+
+export type PasskeyRotateCreateOrRevokeResult =
+  | PasskeyRotateCreateResult
+  | { kind: 'revoke-chosen'; rotationId: string }
+  | ({ kind: 'revoke' } & PasskeyRotateRevokeResult);
 
 export type PasskeyRotateVerifyResult = {
   rotationId: string;
   challengeId: string;
   assertion: PasskeyRotateSerializedAssertion;
   tag2: string;
+};
+
+/**
+ * Exact locked snake_case wire result from sandbox `revokePasskeyRotate`,
+ * matching `POST /api/vault/passkey/change/revoke` 1:1.
+ */
+export type PasskeyRotateRevokeResult = {
+  rotation_id: string;
+  new_wrap_meta: string;
+  rewrapped_records: PasskeyRotateRewrappedRecord[];
+  rewrapped_digest: string;
+  rollback_clear_commitment: string;
+  rollback_root_meta?: PasskeyRotateRollbackRootMeta;
 };
 
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
@@ -136,6 +212,21 @@ function isRegistration(value: unknown): value is PasskeyRotateRegistration {
   return isRecord(credential.response);
 }
 
+function isRewrappedRecord(value: unknown): value is PasskeyRotateRewrappedRecord {
+  if (!isRecord(value) || !exactKeys(value, ['record_key', 'name', 'field', 'dek_nonce', 'wrapped_dek'])) {
+    return false;
+  }
+  if (typeof value.record_key !== 'string' || !value.record_key) return false;
+  if (typeof value.name !== 'string' || !value.name) return false;
+  if (value.field !== null && (typeof value.field !== 'string' || !value.field)) return false;
+  return isBase64(value.dek_nonce) && isBase64(value.wrapped_dek);
+}
+
+function isRollbackRootMeta(value: unknown): value is PasskeyRotateRollbackRootMeta {
+  if (!isRecord(value) || !exactKeys(value, ['v', 'nonce', 'ciphertext'])) return false;
+  return value.v === 1 && isBase64(value.nonce) && isBase64(value.ciphertext);
+}
+
 export function parsePasskeyRotateAuthorizeResult(
   value: unknown,
   context: Pick<PasskeyRotateAuthorizeContext, 'rotationId' | 'challengeId'>,
@@ -146,16 +237,80 @@ export function parsePasskeyRotateAuthorizeResult(
   return value as PasskeyRotateAuthorizeResult;
 }
 
+const CREATE_ALLOWED_KEYS = new Set([
+  'rotationId',
+  'newWrapMeta',
+  'registration',
+  'tag1',
+  'rewrappedRecords',
+  'rewrappedDigest',
+  'confirmLegacyNotApple',
+  'aaguid',
+  'providerId',
+  'independence',
+]);
+
 export function parsePasskeyRotateCreateResult(
   value: unknown,
   expectedRotationId: string,
 ): PasskeyRotateCreateResult | null {
-  if (!isRecord(value) || !exactKeys(value, ['rotationId', 'newWrapMeta', 'registration', 'tag1'])) return null;
+  if (!isRecord(value)) return null;
+  const ownKeys = Object.keys(value);
+  if (ownKeys.some((key) => !CREATE_ALLOWED_KEYS.has(key))) return null;
   if (value.rotationId !== expectedRotationId) return null;
   if (typeof value.newWrapMeta !== 'string' || !value.newWrapMeta) return null;
   if (!isRegistration(value.registration)) return null;
   if (typeof value.tag1 !== 'string' || !SHA256_HEX.test(value.tag1)) return null;
+
+  const hasRewrapped = value.rewrappedRecords !== undefined;
+  const hasDigest = value.rewrappedDigest !== undefined;
+  if (hasRewrapped !== hasDigest) return null;
+  if (hasRewrapped) {
+    if (!Array.isArray(value.rewrappedRecords) || !value.rewrappedRecords.every(isRewrappedRecord)) return null;
+    if (typeof value.rewrappedDigest !== 'string' || !SHA256_HEX.test(value.rewrappedDigest)) return null;
+  }
+  if (value.confirmLegacyNotApple !== undefined && typeof value.confirmLegacyNotApple !== 'boolean') return null;
+  if (value.aaguid !== undefined && value.aaguid !== null && typeof value.aaguid !== 'string') return null;
+  if (value.providerId !== undefined && value.providerId !== null && typeof value.providerId !== 'string') return null;
+  if (value.independence !== undefined && value.independence !== 'verified' && value.independence !== 'unverified') {
+    return null;
+  }
   return value as PasskeyRotateCreateResult;
+}
+
+export function isPasskeyRotateRevokeChosenResult(
+  value: PasskeyRotateCreateOrRevokeResult,
+): value is { kind: 'revoke-chosen'; rotationId: string } {
+  return 'kind' in value && value.kind === 'revoke-chosen';
+}
+
+export function isPasskeyRotateRevokeResult(
+  value: PasskeyRotateCreateOrRevokeResult,
+): value is { kind: 'revoke' } & PasskeyRotateRevokeResult {
+  return 'kind' in value && value.kind === 'revoke';
+}
+
+export function parsePasskeyRotateCreateOrRevokeResult(
+  value: unknown,
+  expectedRotationId: string,
+): PasskeyRotateCreateOrRevokeResult | null {
+  if (
+    isRecord(value)
+    && exactKeys(value, ['action', 'rotationId'])
+    && value.action === 'revoke'
+    && value.rotationId === expectedRotationId
+  ) {
+    return { kind: 'revoke-chosen', rotationId: expectedRotationId };
+  }
+  const created = parsePasskeyRotateCreateResult(value, expectedRotationId);
+  if (created) return created;
+  const directRevoke = parsePasskeyRotateRevokeResult(value, expectedRotationId);
+  if (directRevoke) return { kind: 'revoke', ...directRevoke };
+  if (isRecord(value) && 'revoke' in value) {
+    const wrapped = parsePasskeyRotateRevokeResult(value.revoke, expectedRotationId);
+    if (wrapped) return { kind: 'revoke', ...wrapped };
+  }
+  return null;
 }
 
 export function parsePasskeyRotateVerifyResult(
@@ -167,6 +322,34 @@ export function parsePasskeyRotateVerifyResult(
   if (!isSerializedAssertion(value.assertion)) return null;
   if (typeof value.tag2 !== 'string' || !SHA256_HEX.test(value.tag2)) return null;
   return value as PasskeyRotateVerifyResult;
+}
+
+const REVOKE_REQUIRED_KEYS = [
+  'rotation_id',
+  'new_wrap_meta',
+  'rewrapped_records',
+  'rewrapped_digest',
+  'rollback_clear_commitment',
+] as const;
+
+export function parsePasskeyRotateRevokeResult(
+  value: unknown,
+  expectedRotationId: string,
+): PasskeyRotateRevokeResult | null {
+  if (!isRecord(value)) return null;
+  const keys = Object.keys(value);
+  const allowed = new Set<string>([...REVOKE_REQUIRED_KEYS, 'rollback_root_meta']);
+  if (keys.some((key) => !allowed.has(key))) return null;
+  if (REVOKE_REQUIRED_KEYS.some((key) => !(key in value))) return null;
+  if (value.rotation_id !== expectedRotationId) return null;
+  if (typeof value.new_wrap_meta !== 'string' || !value.new_wrap_meta) return null;
+  if (!Array.isArray(value.rewrapped_records) || !value.rewrapped_records.every(isRewrappedRecord)) return null;
+  if (typeof value.rewrapped_digest !== 'string' || !SHA256_HEX.test(value.rewrapped_digest)) return null;
+  if (typeof value.rollback_clear_commitment !== 'string' || !SHA256_HEX.test(value.rollback_clear_commitment)) {
+    return null;
+  }
+  if (value.rollback_root_meta !== undefined && !isRollbackRootMeta(value.rollback_root_meta)) return null;
+  return value as PasskeyRotateRevokeResult;
 }
 
 function canonicalJson(value: unknown): string {

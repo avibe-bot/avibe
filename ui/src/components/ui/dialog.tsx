@@ -118,7 +118,7 @@ export const DialogContent = React.forwardRef<
               ? document.activeElement.closest('[role="dialog"][data-state="open"]')
               : null;
             if (focusedDialog) return;
-            if (previousFocus.isConnected) previousFocus.focus();
+            if (previousFocus.isConnected) previousFocus.focus({ preventScroll: true });
           });
         }}
       >

@@ -15,6 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from config.atomic_io import write_atomic
+from modules import claude_old_chats
 
 logger = logging.getLogger("modules.claude_sdk_compat")
 
@@ -69,25 +70,31 @@ try:
         return isinstance(data, dict) and data.get("type") == "rate_limit_event"
 
     class ClaudeSDKClient(_ClaudeSDKClient):
-        def _prepare_launch_settings(self) -> None:
+        """The one way Avibe starts Claude Code for a conversation: each start is told how long to keep the old ones."""
+
+        async def _prepare_launch_settings(self) -> None:
             if getattr(self, "_launch_settings", None) is not None:
                 return
-            raw = self.options.settings
-            if not raw or not raw.lstrip().startswith("{"):
-                return
-            settings = json.loads(raw)
+            options = self.options
+            if options.settings and not options.settings.lstrip().startswith("{"):
+                return  # The path of a file. No start by Avibe passes one.
+            settings = json.loads(options.settings or "{}")
+            settings[claude_old_chats.SETTING] = await claude_old_chats.days_to_keep(
+                options.cwd, options.env, options.setting_sources
+            )
+            resources = ExitStack()
+            self._launch_settings = resources
+            resources.callback(setattr, self, "options", options)
             if not settings.get("env"):
+                self.options = replace(options, settings=json.dumps(settings))
                 return
             # SDK sandbox merging otherwise expands even a settings file back
             # into argv. Merge here and pass only the private file's path.
-            if self.options.sandbox is not None:
-                settings["sandbox"] = self.options.sandbox
-            resources = ExitStack()
-            self._launch_settings = resources
+            if options.sandbox is not None:
+                settings["sandbox"] = options.sandbox
             directory = resources.enter_context(tempfile.TemporaryDirectory(prefix="avibe-claude-settings-"))
             path = Path(directory) / "settings.json"
             write_atomic(path, json.dumps(settings))
-            resources.callback(setattr, self, "options", self.options)
             self.options = replace(self.options, settings=str(path), sandbox=None)
 
         def _close_launch_settings(self) -> None:
@@ -98,7 +105,7 @@ try:
 
         async def connect(self, prompt=None) -> None:
             try:
-                self._prepare_launch_settings()
+                await self._prepare_launch_settings()
                 await super().connect(prompt)
             except BaseException:
                 self._close_launch_settings()

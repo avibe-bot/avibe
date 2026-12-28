@@ -587,6 +587,113 @@ describe('VaultSandboxClient in a desktop shell that runs passkey steps', () => 
     liveClient.destroy();
   });
 
+  it('preserves boolean madePasskey across postMessage RPC error serialization', async () => {
+    const webPage = await freshPage('browser');
+    stubReleaseFetch();
+    const build = { buildHash: VAULT_SANDBOX_EXPECTED_BUILD_HASH, sandboxVersion: VAULT_SANDBOX_VERSION };
+    const ready = {
+      channel: 'avibe.vault.crypto',
+      version: 2,
+      type: 'ready',
+      build,
+      capabilities: { operations: ['status', 'setup', 'unlock', 'lock', 'seal', 'reveal', 'sign', 'approveRelease'] },
+    };
+    const accepted = { accepted: true, channel: 'avibe.vault.crypto', version: 2, sandboxOrigin: VAULT_SANDBOX_ORIGIN, build };
+    const clientPromise = webPage.client.VaultSandboxClient.create();
+    await vi.waitFor(() => expect(document.querySelectorAll('iframe').length).toBeGreaterThanOrEqual(2));
+    const iframes = document.querySelectorAll('iframe');
+    const iframe = iframes[iframes.length - 1] as HTMLIFrameElement;
+    vi.spyOn(iframe.contentWindow!, 'postMessage').mockImplementation((message) => {
+      if (message.op === 'handshake') {
+        queueMicrotask(() => sandboxMessage(iframe, {
+          channel: 'avibe.vault.crypto', version: 2, id: message.id, ok: true, result: accepted,
+        }));
+      } else if (message.op === 'unlock') {
+        queueMicrotask(() => sandboxMessage(iframe, {
+          channel: 'avibe.vault.crypto',
+          version: 2,
+          id: message.id,
+          ok: false,
+          error: {
+            code: 'passkey_rotate_expired',
+            message: 'passkey rotation expired',
+            retryable: true,
+            madePasskey: true,
+          },
+        }));
+      }
+    });
+    sandboxMessage(iframe, ready);
+    const liveClient = await clientPromise;
+    await expect(liveClient.unlock({ wrapMeta: '{"v":1,"copies":[]}' })).rejects.toMatchObject({
+      code: 'passkey_rotate_expired',
+      retryable: true,
+      madePasskey: true,
+    });
+    liveClient.destroy();
+  });
+
+  it('preserves driftedCopyIndices and sanitized driftedDiagnostics on VaultSandboxError and logs every diagnostic to vault_audit', async () => {
+    const webPage = await freshPage('browser');
+    stubReleaseFetch();
+    const build = { buildHash: VAULT_SANDBOX_EXPECTED_BUILD_HASH, sandboxVersion: VAULT_SANDBOX_VERSION };
+    const ready = {
+      channel: 'avibe.vault.crypto',
+      version: 2,
+      type: 'ready',
+      build,
+      capabilities: { operations: ['status', 'setup', 'unlock', 'lock', 'seal', 'reveal', 'sign', 'approveRelease'] },
+    };
+    const accepted = { accepted: true, channel: 'avibe.vault.crypto', version: 2, sandboxOrigin: VAULT_SANDBOX_ORIGIN, build };
+    const clientPromise = webPage.client.VaultSandboxClient.create();
+    await vi.waitFor(() => expect(document.querySelectorAll('iframe').length).toBeGreaterThanOrEqual(2));
+    const iframes = document.querySelectorAll('iframe');
+    const iframe = iframes[iframes.length - 1] as HTMLIFrameElement;
+    vi.spyOn(iframe.contentWindow!, 'postMessage').mockImplementation((message) => {
+      if (message.op === 'handshake') {
+        queueMicrotask(() => sandboxMessage(iframe, {
+          channel: 'avibe.vault.crypto', version: 2, id: message.id, ok: true, result: accepted,
+        }));
+      } else if (message.op === 'approveRelease') {
+        queueMicrotask(() => sandboxMessage(iframe, {
+          channel: 'avibe.vault.crypto',
+          version: 2,
+          id: message.id,
+          ok: false,
+          error: {
+            code: 'passkey_prf_mismatch',
+            message: 'both passkeys failed',
+            driftedCopyIndices: [0, 1],
+            driftedDiagnostics: [
+              { factor_match: 'matched', copy_index: 0, auth_flags: { up: true, uv: true, be: true, bs: true }, prf_output: 'secret' },
+              { factor_match: 'matched', copy_index: 1, auth_flags: { up: true, uv: true, be: true, bs: true } },
+            ],
+          },
+        }));
+      }
+    });
+    sandboxMessage(iframe, ready);
+    const liveClient = await clientPromise;
+    await expect(liveClient.approveRelease({ items: [] })).rejects.toMatchObject({
+      code: 'passkey_prf_mismatch',
+      driftedCopyIndices: [0, 1],
+      driftedDiagnostics: [
+        { factor_match: 'matched', copy_index: 0, auth_flags: { up: true, uv: true, be: true, bs: true } },
+        { factor_match: 'matched', copy_index: 1, auth_flags: { up: true, uv: true, be: true, bs: true } },
+      ],
+    });
+    await vi.waitFor(() => {
+      const diagCalls = webPage.diagnostics.mock.calls.filter(([url]) => url === '/api/vault/passkey-diagnostics');
+      expect(diagCalls).toHaveLength(2);
+    });
+    const bodies = webPage.diagnostics.mock.calls
+      .filter(([url]) => url === '/api/vault/passkey-diagnostics')
+      .map(([, init]) => JSON.parse(String(init?.body)));
+    expect(bodies.map((b) => b.copy_index)).toEqual([0, 1]);
+    expect(bodies[0]).not.toHaveProperty('prf_output');
+    liveClient.destroy();
+  });
+
   it.each(['browser', 'desktop'] as const)('does not report failures from %s', async (shell) => {
     const page = await freshPage(shell);
     await page.step('setup', failure('setup_failed'));
@@ -930,5 +1037,106 @@ describe('VaultSandboxClient authorizeStandardReveal', () => {
     await expect(instance.authorizeStandardReveal({ context }, 'win-std')).rejects.toMatchObject({
       code: 'standard_reveal_result_invalid',
     });
+  });
+
+  it('serializes failover passkeyKeys as strict uiContext.keys ONLY when sandbox advertises resolvePasskeyRotateExpired (omitting null createdAt and omitting uiContext on older pins)', async () => {
+    const passkeyKeys = [
+      { providerId: 'apple_passwords', createdAt: null },
+      { providerId: '1password', createdAt: '2026-12-27T00:00:00Z' },
+    ];
+    const expectedUiContext = {
+      keys: [
+        { providerId: 'apple_passwords' },
+        { providerId: '1password', createdAt: '2026-12-27T00:00:00Z' },
+      ],
+    };
+
+    // Newer sandbox (#72): advertises resolvePasskeyRotateExpired -> attaches strict uiContext.keys.
+    const newer = client(
+      ['status', 'unlock', 'approveRelease', 'reveal', 'sign', 'resolvePasskeyRotateExpired'],
+      { state: 'unlocked', blindBoxes: [], completed: true, signature: '0x12' },
+    );
+
+    await newer.instance.unlock({ wrapMeta: '{"v":1,"copies":[]}', passkeyKeys });
+    expect(newer.request.mock.calls[0]?.[0]).toBe('unlock');
+    expect(newer.request.mock.calls[0]?.[1]).toMatchObject({ uiContext: expectedUiContext });
+    expect(newer.request.mock.calls[0]?.[1]).not.toHaveProperty('passkeyKeys');
+
+    await newer.instance.approveRelease({ items: [], passkeyKeys }, 'win-1');
+    expect(newer.request.mock.calls[1]?.[0]).toBe('approveRelease');
+    expect(newer.request.mock.calls[1]?.[1]).toEqual({ items: [], uiContext: expectedUiContext });
+
+    await newer.instance.reveal({ items: [], defaultFieldLabel: 'Secret', passkeyKeys }, 'win-2');
+    expect(newer.request.mock.calls[2]?.[0]).toBe('reveal');
+    expect(newer.request.mock.calls[2]?.[1]).toEqual({
+      items: [],
+      defaultFieldLabel: 'Secret',
+      uiContext: expectedUiContext,
+    });
+
+    await newer.instance.sign(
+      {
+        material: { name: 'KEY', envelope: { ciphertext: 'c', nonce: 'n', wrap_meta: '{}' } },
+        scheme: 'secp256k1',
+        signingContext: {},
+        context: {} as never,
+        passkeyKeys,
+      },
+      'win-3',
+    );
+    expect(newer.request.mock.calls[3]?.[0]).toBe('sign');
+    expect(newer.request.mock.calls[3]?.[1]).toMatchObject({ uiContext: expectedUiContext });
+    expect(newer.request.mock.calls[3]?.[1]).not.toHaveProperty('passkeyKeys');
+
+    // Older / rolled-back sandbox (06c70f76): lacks resolvePasskeyRotateExpired -> OMITS uiContext
+    // completely so strict signRequest/revealRequest never reject unknown fields.
+    const older = client(
+      ['status', 'unlock', 'approveRelease', 'reveal', 'sign'],
+      { state: 'unlocked', blindBoxes: [], completed: true, signature: '0x12' },
+    );
+    await older.instance.unlock({ wrapMeta: '{"v":1,"copies":[]}', passkeyKeys });
+    await older.instance.approveRelease({ items: [], passkeyKeys }, 'win-1');
+    await older.instance.reveal({ items: [], defaultFieldLabel: 'Secret', passkeyKeys }, 'win-2');
+    await older.instance.sign(
+      {
+        material: { name: 'KEY', envelope: { ciphertext: 'c', nonce: 'n', wrap_meta: '{}' } },
+        scheme: 'secp256k1',
+        signingContext: {},
+        context: {} as never,
+        passkeyKeys,
+      },
+      'win-3',
+    );
+    for (const call of older.request.mock.calls) {
+      expect(call[1]).not.toHaveProperty('uiContext');
+      expect(call[1]).not.toHaveProperty('passkeyKeys');
+    }
+
+    // Strips unknown/untrusted fields from `driftedDiagnostics` on successful failover responses.
+    const diagClient = client(
+      ['status', 'approveRelease', 'resolvePasskeyRotateExpired'],
+      {
+        blindBoxes: [],
+        copyIndex: 1,
+        driftedCopyIndices: [0],
+        driftedDiagnostics: [
+          {
+            factor_match: 'matched',
+            copy_index: 0,
+            auth_flags: { up: true, uv: true, be: true, bs: true, raw_secret: 'drop-me' },
+            prf_output: 'deadbeef',
+          },
+        ],
+      },
+    );
+    const res = await diagClient.instance.approveRelease({ items: [] }, 'win-diag');
+    expect(res.copyIndex).toBe(1);
+    expect(res.driftedDiagnostics).toEqual([
+      {
+        factor_match: 'matched',
+        copy_index: 0,
+        auth_flags: { up: true, uv: true, be: true, bs: true },
+      },
+    ]);
   });
 });

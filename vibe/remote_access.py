@@ -37,6 +37,7 @@ from config import paths
 from config.atomic_io import write_atomic
 from config.home_record import rebase_into_home
 from config.v2_config import CONFIG_LOCK, V2Config, config_recovery_refusal
+from core.process_isolation import pid_belongs_to_another_home
 from vibe.system_secrets import remote_config_lock as config_file_lock, require_remote_access, resolve_remote_access
 from vibe import api, cloudflare_network, desktop_redeem_evidence, runtime
 from vibe import instance_address, tunnel_quality
@@ -595,7 +596,7 @@ def _cloudflared_pid_state(pid: int | None) -> str:
         return "unknown"
     if not command:
         return "unknown"
-    if _command_starts_with_cloudflared(command):
+    if _command_starts_with_cloudflared(command) and not pid_belongs_to_another_home(pid):
         return "cloudflared"
     return "other"
 
@@ -724,6 +725,17 @@ def _connector_environment(config: V2Config, protocol: str) -> dict[str, str]:
     else:
         environment.pop("TUNNEL_EDGE_BIND_ADDRESS", None)
     return environment
+
+
+def _spawn_connector(config: V2Config, protocol: str, command: list[str], *, candidate: bool = False) -> int:
+    return runtime.spawn_background(
+        command,
+        _candidate_pid_path() if candidate else _pid_path(),
+        _candidate_cloudflared_stdout_path().name if candidate else "remote_access_cloudflared_stdout.log",
+        _candidate_cloudflared_stderr_path().name if candidate else "remote_access_cloudflared_stderr.log",
+        env=_connector_environment(config, protocol),
+        bind_process_home=True,
+    )
 
 
 def _connector_command(binary: str, metrics_url: str) -> list[str]:
@@ -3981,13 +3993,7 @@ def _start_candidate_connector(
     if reason := connector_start_denial(config):
         raise RuntimeError(reason)
     metrics_url = _allocate_metrics_url()
-    candidate_pid = runtime.spawn_background(
-        _connector_command(binary, metrics_url),
-        _candidate_pid_path(),
-        _candidate_cloudflared_stdout_path().name,
-        _candidate_cloudflared_stderr_path().name,
-        env=_connector_environment(config, requested_protocol),
-    )
+    candidate_pid = _spawn_connector(config, requested_protocol, _connector_command(binary, metrics_url), candidate=True)
     candidate = _connector_record(
         candidate_pid,
         metrics_url,
@@ -5524,13 +5530,7 @@ def _start(
         def spawn_connector(protocol: str) -> tuple[int, str, dict[str, Any]]:
             _clear_cloudflared_logs()
             metrics_url = _allocate_metrics_url()
-            pid = runtime.spawn_background(
-                _connector_command(binary, metrics_url),
-                _pid_path(),
-                "remote_access_cloudflared_stdout.log",
-                "remote_access_cloudflared_stderr.log",
-                env=_connector_environment(config, protocol),
-            )
+            pid = _spawn_connector(config, protocol, _connector_command(binary, metrics_url))
             _write_state(
                 pid,
                 config,

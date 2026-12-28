@@ -78,13 +78,15 @@ def test_a_slip_nobody_can_read_eats_no_answer_and_is_told(said, prose):
 @pytest.mark.parametrize('final', [
     '```json' + '\n' * 100_000 + 'x', '```json\n{"did":\n```\n' * 40_000, '{"a":\n' * 100_000, '[[' * 200_000, '{"a": {"did": 1}}\n' * 50_000, '{"did": 1}\n' * 50_000, '{"next": {"a": null}}' * 50_000, '{"did": "' + '\\"' * 300_000, '{"did": ' * 50_000 + '}' * 50_000,
     ('{"did":' + ' ' * 50) * 10_000, '{ ' * 100_000, '```\n' * 100_000, '{"did": x}' * 50_000, '\n'.join(f'{{"next": {{"p{n}": null}}}}' for n in range(30_000)),
-    '{"a":' * 10_000, '[' * 100_000, '{' * 50_000, '{"doing": "' + 'x' * 1_000_000 + '"}', 'word ' * 200_000])
+    '{"next": "/a"}\n' * 50_000, '{"next": 1}\nx\n' * 50_000, '{}\n' * 50_000, '\n'.join(f'{{"next": {{"p{n}": {{"at": "1"}}}}}}' for n in range(30_000)), '{"next": ' * 20_000 + '{}' + '}' * 20_000, '.{"did": "x"}' * 50_000, '{"did": "x"}\n---\n[Go] ' * 20_000, '{"a":' * 10_000, '[' * 100_000, '{' * 50_000, '{"doing": "' + 'x' * 1_000_000 + '"}', 'word ' * 200_000])
 def test_no_final_message_can_harm_the_end_of_a_turn(final):
     """Its own processor time: a quarter of a second for the worst of these, however busy the machine is. A real slip takes 12 µs."""
     import time
 
     begun = time.thread_time()
     closing_slip.read(final)
+    closing_slip.by_habit(final)
+    closing_slip.by_habit(f'Words.\n{final}')
     assert time.thread_time() - begun < 2
 
 
@@ -193,6 +195,128 @@ def test_the_words_take_the_place_of_two_sentences_and_change_nothing_else(topic
     assert 'is lost' not in body and '"after": "product/50434"' in body and '{{' not in body
     example = body[body.index('{"doing"'):body.index('\nnext holds')]
     assert set(json.loads(example)) == set(closing_slip.KEYS)
+
+
+EXPLAINED = f'Only partners are asked for it. It looks like this:\n\n```\n{SLIP}\n```\n\nIt is off here.'
+BUTTONS = '\n---\n[Go] | [Stop]'
+
+
+def _wrote_slips(engine, session_id, seq=None, metadata=None):  # noqa: F811
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "INSERT INTO messages (id, session_id, platform, author, source, type, content_text, content_json, metadata_json, context_seq, created_at, updated_at) "
+            "VALUES (?, ?, 'avibe', 'agent', 'agent', 'assistant', '', '{}', ?, ?, '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')",
+            (f'msg_old_{session_id}_{seq}', session_id, metadata or json.dumps({closing_slip.TAKEN: {'did': 'x'}}), seq))
+
+
+def _seen(engine, session_id, said, *, final=True, raw=None):  # noqa: F811
+    return closing_slip.for_people(engine, session_id, said, assistant(raw or said), final=final)
+
+
+@pytest.mark.parametrize('said,seen', [
+    # Nothing else: what it says in words is left. In a fence too.
+    (SLIP, 'read the letter'), (f'```json\n{SLIP}\n```', 'read the letter'), ('{"doing": "waits for X", "next": null}', 'waits for X'),
+    ('{"did": "half \\ud83d"}', 'half ?'), ('{"doing": "", "next": {"did": {"at": "1", "after": "main/3", "message": "x"}}}', ''),
+    # Behind words, as the real models did it: on its own line, in a fence, straight behind the sentence.
+    *((f'It is 42.{gap}{SLIP}{end}', 'It is 42.') for gap, end in (('\n\n', ''), ('\n', ' \n'), ('\n```json\n', '\n```'), (' ', ''), ('', ''))),
+    (f'**It is (about) 42.**\n{SLIP}', '**It is (about) 42.**'),
+    (f'It is 42.\n{SLIP}{BUTTONS}', f'It is 42.{BUTTONS}'), (f'{SLIP}{BUTTONS}', f'read the letter{BUTTONS}'), (f'It is 42.{BUTTONS}\n{SLIP}', f'It is 42.{BUTTONS}'),
+    (f'{{"doing": ""}}{BUTTONS}', ''),
+])
+def test_nobody_is_shown_a_slip_written_by_habit(engine, session, said, seen):  # noqa: F811
+    # An answer is an answer, whatever it looks like, in a Session that was never asked for a slip.
+    assert _seen(engine, session, said) == said
+    _wrote_slips(engine, session)
+    assert _seen(engine, session, said) == seen
+    # Beside a command, or where the partner has chosen silence, it says nothing in its place.
+    nothing_else = 'It is' not in said
+    for quiet in (dict(final=False), dict(raw=f'<silent>x</silent>\n{said}')):
+        assert _seen(engine, session, said, **quiet) == ('' if nothing_else else seen)
+
+
+@pytest.mark.parametrize('said', [
+    # Somebody's answer: another key beside ours, or ours in another shape.
+    '{"next": {"cursor": "abc"}, "items": [1, 2]}', '{"doing": "build", "status": "green", "eta": 5}', '{"did": "did:plc:abc", "handle": "alice.example"}',
+    'Here is the page.\n{"next": {"cursor": "abc"}}', '{"next": "/page/2"}', '{"next": null}', '{"next": {"a": {"href": "/b"}}}', '{"next": {"a": {"at": {"x": 1}}}}', '{"did": ["a"]}', '{"answer": {"did": "x"}}',
+    # Broken: nobody can tell.
+    '{"next": "/a", items: [1]}', '{"doing": "the quo', '{"did": "a",}', 'It is 42.\n{"did": "a',
+    # The words before it point at it, or it stands inside of what is shown.
+    EXPLAINED, f'A slip looks like this:\n\n{SLIP}', f'A slip looks like this:\n\n    {SLIP}', f'长这样：\n```json\n{SLIP}\n```', f'One is {SLIP}', f'{SLIP}\nThat is one.', f'It ended so.\n```\nstarted\n{SLIP}\n```', f'See: {SLIP}',
+    f'**A slip looks like this:**\n\n```json\n{SLIP}\n```', f'### Example\n```\n{SLIP}\n```', f'A slip looks like this 👇\n{SLIP}', f'One of them (like this:)\n```\n{SLIP}\n```', f'It looks like this… {SLIP}',
+    f'```json\n{SLIP}', f'{SLIP}\n{{"did": "b"}}', '{}', 'It is 42.\n{}', '{"next": {}}', '{"next": {"page": null}}', 'Here is the page.\n{"next": null}', '{"doing": "build", "did": ["a"]}', '{"doing": "build", "next": []}', '{"doing": "build", "next": false}', '{"doing": 3}',
+    f'```\nIt started.\n{SLIP}\n```',
+    'The file contains only this:\n{}', 'class Foo\n{\n}', 'An empty one: {}', 'It is 42.', '',
+])
+def test_an_answer_is_never_taken_for_a_slip(engine, session, said):  # noqa: F811
+    with engine.begin() as conn:
+        turn_speech.set_slip(conn, True)
+    assert _seen(engine, session, said) == said
+
+
+@pytest.mark.parametrize('how', ['a fork', 'on now'])
+def test_whose_slips_are_a_habit(engine, speech_partner, how):  # noqa: F811
+    """A fork has the memory of its source up to where it left it. With the switch on, the first slip of a Session may come
+    where its words are read."""
+    from tests.test_vibey_agent import SESSION
+
+    assert _seen(engine, SESSION, SLIP) == SLIP
+    if how == 'a fork':
+        with engine.begin() as conn:
+            conn.exec_driver_sql('UPDATE agent_sessions SET metadata_json = ? WHERE id = ?',
+                                 (json.dumps({'fork_source_session_id': SID, 'fork_source_context_seq': 5}), SESSION))
+        _wrote_slips(engine, SID, 6)
+        assert _seen(engine, SESSION, SLIP) == SLIP
+        _wrote_slips(engine, SID, 5)
+    else:
+        with engine.begin() as conn:
+            turn_speech.set_slip(conn, True)
+    assert _seen(engine, SESSION, SLIP) == 'read the letter'
+
+
+async def test_the_record_is_asked_before_the_lock_is_taken(engine, session, tmp_path, monkeypatch):  # noqa: F811
+    """It goes through all the Session ever wrote, and others wait for the lock."""
+    asked = []
+
+    def look(conn, session_id):
+        asked.append('locked')
+        with engine.connect() as other:
+            other.exec_driver_sql('PRAGMA busy_timeout = 0')
+            other.exec_driver_sql('BEGIN IMMEDIATE')
+            other.rollback()
+        asked[-1] = 'free'
+        return True
+
+    monkeypatch.setattr(closing_slip, '_writes_slips', look)
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(f'It is 42.\n{SLIP}'))]])
+    await harness.agent.handle_message(harness.request('What is it?'))
+    assert asked == ['free', 'free']  # For the row, and for what is sent.
+    assert [row['content_text'] for row in harness.rows('result')] == ['It is 42.']
+
+
+async def test_a_damaged_row_costs_no_answer(engine, session, tmp_path):  # noqa: F811
+    harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant(f'It is 42.\n{SLIP}'))]])
+    _wrote_slips(engine, session, metadata='{broken')
+    await harness.agent.handle_message(harness.request('What is it?'))
+    assert not harness.controller.terminals[0]['is_error'] and harness.rows('result')[0]['content_text'].startswith('It is 42.')
+
+
+@pytest.mark.parametrize('platform', ['avibe', 'telegram'])
+@pytest.mark.parametrize('final,seen', [(SLIP, 'read the letter'), (f'It is 42.\n{SLIP}', 'It is 42.'), (EXPLAINED, EXPLAINED), (f'<silent>nothing</silent>\n{SLIP}', None), ('{"did": "half \\ud83d"}', 'half ?'), (f'**So:**\n```json\n{SLIP}\n```', f'**So:**\n```json\n{SLIP}\n```'), ('{"doing": ""}', None)])
+async def test_with_the_switch_off_again_no_slip_stands_before_a_person(engine, session, tmp_path, published, platform, final, seen):  # noqa: F811
+    """A partner had been asked for slips the day before; a script's letter began this Turn, and its final message was shown
+    as it was (test machine, 2026-12-29)."""
+    harness = _Harness(engine, tmp_path, platform, [
+        [Done(assistant(f'I look first.\n{SLIP}', calls=(ToolCallBlock('c1', 'read', {'path': '/nowhere'}),)))], [Done(assistant(final))]])
+    _wrote_slips(engine, session)
+    await harness.agent.handle_message(harness.request('Is the backup through?'))
+    [terminal] = harness.controller.terminals
+    assert not terminal['is_error']
+    assert [row['content_text'] for row in harness.rows('result')] == ([seen] if seen else [])
+    assert 'I look first.' in _steps(harness) and SLIP not in _steps(harness)
+    shown = repr(published) + repr(harness.controller.im_client.sent)
+    assert ('"doing"' in shown) is (final == seen)
+    if platform == 'telegram' and seen:
+        assert harness.controller.im_client.sent[-1].startswith(seen[:20])
 
 
 async def test_off_is_nothing(engine, speech_partner, tmp_path):  # noqa: F811

@@ -1,10 +1,19 @@
 import type { VaultSessionPolicy } from '../../vaultSandboxPolicy';
 import type {
   PasskeyRotateAuthorizeContext,
+  PasskeyRotateMode,
+  PasskeyRotateRecordInput,
   PasskeyRotateRegistration,
+  PasskeyRotateRewrappedRecord,
+  PasskeyRotateRollbackRootMeta,
   PasskeyRotateSampleRecord,
   PasskeyRotateVerifyContext,
 } from '../../vaultPasskeyChangeWire';
+import type {
+  VaultPasskeyBrowserFamily,
+  VaultPasskeyDeviceClass,
+  VaultPasskeySourceSurface,
+} from '../../vaultPasskeyDiagnostics';
 
 /** Receive addresses derived from a keypair secret's secp256k1 public key. */
 export type SigningAddresses = {
@@ -308,6 +317,40 @@ export type VaultSettings = {
   last_grant_ttl: VaultGrantDuration;
 };
 
+export type VaultSettingsUpdatePayload = Partial<VaultSettings> & {
+  single_key_notice_dismissed?: boolean;
+};
+
+export type VaultPasskeyProviderId =
+  | 'apple_passwords'
+  | '1password'
+  | 'bitwarden'
+  | 'dashlane'
+  | 'proton_pass'
+  | 'keepassxc'
+  | 'google_password_manager'
+  | 'chrome_mac'
+  | 'security_key'
+  | 'unknown';
+
+export type VaultPasskeyIndependence = 'verified' | 'unverified';
+export type VaultPasskeyKeyStatus = 'active' | 'drifted' | 'standard_drifted' | 'dead';
+
+/** Owner-only non-secret summary for one passkey protecting the Protected Vault. */
+export interface VaultPasskeyKeySummary {
+  id: string;
+  provider_id: VaultPasskeyProviderId | null;
+  independence: VaultPasskeyIndependence;
+  created_at: string;
+  last_verified_at: string | null;
+  /** UTC ISO timestamp when this key was marked failed/drifted, when reported by the server. */
+  drifted_at?: string | null;
+  status: VaultPasskeyKeyStatus | string;
+  verified_browser_count: number;
+  verified_device_count: number;
+  is_legacy: boolean;
+}
+
 export type VaultPasskeyResetBlockedReason =
   | 'not_owner'
   | 'protected_items_exist'
@@ -320,20 +363,37 @@ export type VaultPasskeyChangeBlockedReason =
   | 'conversion_in_flight'
   | 'sandbox_unsupported'
   | 'factor_unavailable'
-  | 'legacy_registration_missing';
+  | 'legacy_registration_missing'
+  | 'revoke_rollback_pending';
+
+export type VaultPasskeyAddBlockedReason =
+  | VaultPasskeyChangeBlockedReason
+  | 'max_keys';
 
 export type VaultPasskeyStagedChangeState = 'pending' | 'authorized' | 'staged';
 
 export interface VaultPasskeyStatus {
   configured: boolean;
   protected_count: number;
+  key_count?: number;
+  max_keys?: number;
+  /** Owner-only list of active passkeys; omitted by backend for non-owner Managers. */
+  keys?: VaultPasskeyKeySummary[];
+  /** Owner-only count of non-custody WebAuthn authorization factors; omitted for Managers. */
+  extra_authz_factor_count?: number;
+  /** Owner-only flag when a 2->1 revoke rollback slot is still awaiting a real unlock proof. */
+  revoke_rollback_pending?: boolean;
+  /** Owner-only persistent dismissal for the one-time single-key backup banner. */
+  single_key_notice_dismissed?: boolean;
+  can_add?: boolean;
+  add_blocked_reason?: VaultPasskeyAddBlockedReason | null;
   can_reset: boolean;
-  reset_blocked_reason: VaultPasskeyResetBlockedReason | null;
+  reset_blocked_reason?: VaultPasskeyResetBlockedReason | null;
   can_change?: boolean;
   change_blocked_reason?: VaultPasskeyChangeBlockedReason | null;
   staged_change_state?: VaultPasskeyStagedChangeState | null;
   is_owner: boolean;
-  legacy: boolean;
+  legacy?: boolean;
 }
 
 export interface VaultPasskeyResetResult {
@@ -344,9 +404,19 @@ export interface VaultPasskeyResetResult {
   message?: string;
 }
 
+export type VaultPasskeyChangeBeginPayload =
+  | Record<string, never>
+  | { mode: 'add' }
+  | { mode: 'replace'; target_factor_id?: string };
+
 export interface VaultPasskeyChangeBeginResult {
   ok: boolean;
   rotation_id?: string;
+  mode?: PasskeyRotateMode;
+  target_factor_id?: string;
+  authorizing_factor_id?: string;
+  existing_provider_id?: VaultPasskeyProviderId | null;
+  surviving_provider_id?: VaultPasskeyProviderId | null;
   context?: PasskeyRotateAuthorizeContext;
   wrap_meta?: string;
   code?: string;
@@ -359,6 +429,7 @@ export interface VaultPasskeyChangeAuthorizeResult {
   server_nonce?: string;
   vault_user_handle?: string;
   authz_registration_options?: VaultWebAuthnRegistrationOptions;
+  records?: PasskeyRotateRecordInput[];
   code?: string;
   message?: string;
 }
@@ -368,7 +439,7 @@ export interface VaultPasskeyChangeStageResult {
   rotation_id?: string;
   verify_context?: PasskeyRotateVerifyContext;
   staged_new_wrap_meta?: string;
-  sample_record?: PasskeyRotateSampleRecord;
+  sample_record?: PasskeyRotateSampleRecord | null;
   code?: string;
   message?: string;
 }
@@ -382,10 +453,49 @@ export interface VaultPasskeyChangeCommitResult {
   message?: string;
 }
 
+export interface VaultPasskeyChangeRevokePayload {
+  rotation_id: string;
+  new_wrap_meta: string;
+  rewrapped_records: PasskeyRotateRewrappedRecord[];
+  rewrapped_digest: string;
+  rollback_clear_commitment: string;
+  rollback_root_meta?: PasskeyRotateRollbackRootMeta;
+}
+
+export interface VaultPasskeyChangeRevokeResult {
+  ok: boolean;
+  changed?: boolean;
+  wrap_meta?: string;
+  passkey?: VaultPasskeyStatus;
+  code?: string;
+  message?: string;
+}
+
 export interface VaultPasskeyChangeCancelResult {
   ok: boolean;
   cancelled?: boolean;
   passkey?: VaultPasskeyStatus;
+  code?: string;
+  message?: string;
+}
+
+export interface VaultPasskeyVerifiedPayload {
+  factor_id: string;
+  device_class: VaultPasskeyDeviceClass;
+  source_surface: VaultPasskeySourceSurface;
+  browser_family: VaultPasskeyBrowserFamily;
+  probe_fp?: string;
+  rollback_clear_proof?: string;
+  root_sha256?: string;
+}
+
+export interface VaultPasskeyDriftedPayload {
+  factor_id: string;
+}
+
+export interface VaultPasskeyStatusRecordResult {
+  ok: boolean;
+  key?: VaultPasskeyKeySummary;
   code?: string;
   message?: string;
 }

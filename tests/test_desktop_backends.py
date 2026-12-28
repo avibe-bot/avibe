@@ -348,6 +348,24 @@ desktop_backends.install_desktop_backend("claude", base_env=json.loads(sys.argv[
 )
 
 
+def test_installer_uses_its_own_home_and_marker(monkeypatch, tmp_path):
+    home = tmp_path / "local"
+    home.mkdir()
+    monkeypatch.setenv("AVIBE_HOME", str(home))
+    inherited = {"AVIBE_PROCESS_HOME": "/caller", "AVIBE_PROCESS_IDENTITY": "parent"}
+    captured = {}
+
+    def capture(command, *, env, **kwargs):
+        captured.update(env)
+        raise FileNotFoundError("fixture")
+
+    monkeypatch.setattr(subprocess, "Popen", capture)
+    with pytest.raises(FileNotFoundError, match="fixture"):
+        desktop_backends._spawn_owned_installer(["fixture"], cwd=tmp_path, env=inherited)
+    assert captured["AVIBE_PROCESS_HOME"] == str(home.resolve())
+    assert captured["AVIBE_PROCESS_IDENTITY"] != "parent"
+
+
 def _installer_env(tmp_path: Path, npm_script: str) -> dict[str, str]:
     env = _desktop_env(tmp_path)
     node = Path(env["VIBE_SHOW_RUNTIME_NODE_BIN"])
