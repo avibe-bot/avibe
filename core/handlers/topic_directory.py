@@ -30,6 +30,7 @@ _FIELDS = {
     'topic.new': {'title', 'project', 'message', 'operation_key', 'speech_call'},
     'topic.title': {'address', 'title', 'if_untitled'},
     'topic.move': {'address', 'project'},
+    'topic.end': {'address', 'message', 'operation_key', 'speech_call'},
     'topic.archive': {'address'},
     'topic.restore': {'address'},
 }
@@ -150,14 +151,29 @@ def _list(engine, caller, args, invocation) -> dict:
         shown = ids if args.archived else [main, *ids]
         unread = messages_service.unread_counts_by_session(
             conn, platform='avibe', topics=True, include_visible_bots=True, session_ids=shown)
+        todos = _todos(conn, shown) if handle == caller.handle and not args.archived else {}
         rows = []
         for sid in shown:
             row = {'address': handle, 'main': True} if sid == main else _facts(
                 conn, sessions.get_session(conn, sid, authorization_context=caller.authority))
             if last := _words(conn, caller, sid, limit=1, tail=True):
                 row.update(who=_who(last[0], handle == caller.handle, handle), at=last[0]['created_at'])
-            rows.append({**row, 'unseen': unread.get(sid, 0)})
+            rows.append({**row, 'unseen': unread.get(sid, 0), 'todos': todos.get(sid, [])})
     return {'own': handle == caller.handle, 'handle': handle, 'topics': rows, 'older': total - len(ids), 'archived': archived}
+
+
+def _todos(conn, rooms_: list[str]) -> dict[str, list[dict]]:
+    """What is on the user's to-do list from each of these rooms, the longest waiting first; also what they have answered."""
+    from core.todos import named
+    from storage import message_reactions, message_todos
+    from storage.room_numbers import number_for
+
+    out: dict[str, list[dict]] = {}
+    for todo in message_todos.open_in(conn, rooms_):
+        out.setdefault(todo['room'], []).append({
+            'ref': named(todo['room'], number_for(conn, todo['room'], todo['message_id']), todo['n']), 'line': todo['line'],
+            'hurry': todo.get('hurry'), 'answered_at': todo.get('answered_at'), 'theirs': todo['by'] != message_reactions.AGENT})
+    return out
 
 
 def _read(engine, caller, args, invocation) -> dict:
@@ -271,23 +287,46 @@ def _active(conn, session) -> None:
         raise TopicRefused('topic_archived', **topic_list.put_away(conn, [session['id']])[0])
 
 
-def _shelve(engine, caller, args, invocation, *, archived: bool) -> dict:
+def _end(engine, caller, args, invocation) -> dict:
+    """The user is asked whether the topic can end, and decides (``core.topic_ending``)."""
+    from core.mention_resolution import _configured_language
+    from core.speech_route import ask_to_end
+
+    sentence = ' '.join(args.message.split())
+    if not re.search(r'\w', sentence):
+        raise TopicRefused('no_sentence')
+    language = _configured_language()  # Read the configuration before any write lock.
+    with engine.connect() as conn:
+        session = _own(conn, caller, args)
+        # Asked again because the answer was lost, it finds its question, also where he has ended the topic since.
+        if not conn.exec_driver_sql('SELECT 1 FROM agent_messages WHERE operation_key=? AND sender_session_id=?',
+                                    (args.operation_key, caller.sid)).first():
+            _active(conn, session)
+    outcome = ask_to_end(engine, caller.sid, caller.handle, args, room=session['id'], sentence=sentence, language=language)
+    if not outcome.pop('ok'):
+        raise TopicRefused(outcome.pop('code'), **{'address': session['id'], **outcome})
+    return {**outcome, 'title': session['title']}
+
+
+def _only_the_user(engine, caller, args, invocation) -> dict:
+    with engine.connect() as conn:
+        raise TopicRefused('ask_the_user', address=_own(conn, caller, args)['id'])
+
+
+def _restore(engine, caller, args, invocation) -> dict:
     with engine.begin() as conn:
         reserve_write_lock(conn)
         session = _own(conn, caller, args)
         facts = _facts(conn, session)
-        unseen = messages_service.unread_counts_by_session(
-            conn, platform='avibe', topics=True, session_ids=[session['id']]).get(session['id'], 0) if archived else 0
         try:
-            if (session['status'] == 'archived') != archived:
-                sessions.set_partner_topic_archived(
-                    conn, session['id'], archived, authorization_context=caller.authority, by_partner=True)
+            if session['status'] == 'archived':
+                sessions.set_partner_topic_archived(conn, session['id'], False, authorization_context=caller.authority, by_partner=True)
         except sessions.RestoreError:
             raise TopicRefused('project_archived', address=session['id'], project=facts['project']) from None
     _publish_event('session.activity', {
-        'session_id': session['id'], 'scope_id': session['scope_id'], 'event': 'archived' if archived else 'restored',
-        **({} if archived else {'visibility': session['visibility'], 'project_id': session['project_id']})})
-    return {'address': session['id'], 'title': session['title'], 'unseen': unseen}
+        'session_id': session['id'], 'scope_id': session['scope_id'], 'event': 'restored',
+        'visibility': session['visibility'], 'project_id': session['project_id']})
+    return {'address': session['id'], 'title': session['title']}
 
 
 _VERBS = {
@@ -296,6 +335,7 @@ _VERBS = {
     'topic.new': _new,
     'topic.title': _rename,
     'topic.move': _move,
-    'topic.archive': lambda *given: _shelve(*given, archived=True),
-    'topic.restore': lambda *given: _shelve(*given, archived=False),
+    'topic.end': _end,
+    'topic.archive': _only_the_user,
+    'topic.restore': _restore,
 }

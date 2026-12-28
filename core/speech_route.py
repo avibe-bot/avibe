@@ -137,8 +137,9 @@ def send_room(controller, request) -> dict | None:
     token, call = _call_of(engine, args.get('speech_call'), sid, args.get('operation_key'))
     if call and call.session_id != sid:
         return {'ok': False, 'code': 'room_no_live_turn'}
+    todo = args.get('todo')
     if '::' in name:
-        return _to_a_room(engine, sid, handle, token, call, name, suffix, args)
+        return {'ok': False, 'code': 'todo_elsewhere'} if todo else _to_a_room(engine, sid, handle, token, call, name, suffix, args)
     if token and token.startswith(ROOMS_ONLY):
         token = call = None
     if name == sid != handle:
@@ -170,7 +171,7 @@ def send_room(controller, request) -> dict | None:
     there = (live.logical_turn_id, live.context.platform) if live and live.context else None
     return _spoken(engine, handle, token, call, args['message'],
                    lambda speech, conn, prepared: speech.speak(
-                       conn, *params, prepared=prepared, reopen=args.get('reopen', False), there=there,
+                       conn, *params, prepared=prepared, reopen=args.get('reopen', False), there=there, todo=todo,
                        quick_replies=getattr(getattr(controller, 'config', None), 'reply_enhancements', True)),
                    lambda speech, conn: speech.prior(conn, *params), live.context if there else None)
 
@@ -227,7 +228,8 @@ def _spoken(engine, handle, token, call, text, say, found, context=None) -> dict
             elif not (word := found(speech, conn)):
                 return _denial(conn, call.session_id, handle, stale=True)
             new = [row for row in conn.info[speech.SPOKEN] if row.get(speech.TO_CARRY)]
-            said = {'ok': True, 'kind': 'room', 'address': word.ref.rpartition('/')[0], 'number': word.number}
+            said = {'ok': True, 'kind': 'room', 'address': word.ref.rpartition('/')[0], 'number': word.number,
+                    **({'instead': word.instead} if word.instead else {})}
             if not new and (became := speech.became_of(conn, word.message_id)):
                 return {**said, **became} if became['ok'] else became
         return {**said, OUTWARD: (new[0], context)} if new else said
@@ -249,6 +251,30 @@ async def carry(controller, answer: dict) -> dict:
     else:
         became = {'address': answer['address'], **await speech.send_to_room(controller, engine, row, *room)}
     return {**answer, **became} if became['ok'] else became
+
+
+def ask_to_end(engine, sid, handle, args, *, room, sentence, language) -> dict:
+    """``vibe topic end``: the question to the user, on his to-do list, or nothing."""
+    from core import topic_ending
+
+    text, line = topic_ending.question(sentence, language)
+    token, call = _call_of(engine, args.speech_call, sid, args.operation_key)
+    if not call or call.session_id != sid:
+        with engine.connect() as conn:
+            return _denial(conn, sid, handle) or {'ok': False, 'code': 'room_no_live_turn', 'handle': handle}
+
+    def ask(speech, conn, prepared):
+        if saved := speech.prior(conn, call, room, None, text, args.operation_key):
+            return saved
+        topic_ending.make_way(conn, room)
+        return speech.speak(conn, call, room, None, text, args.operation_key, prepared=prepared,
+                            todo={'line': line, 'hurry': None, 'ends': sentence})
+
+    try:
+        return _spoken(engine, handle, token, call, text, ask,
+                       lambda speech, conn: speech.prior(conn, call, room, None, text, args.operation_key))
+    except topic_ending.NotNow as exc:
+        return {'ok': False, 'code': str(exc), **exc.fields}
 
 
 def open_topic(engine, sid, handle, args, *, project_id, quick_replies, language) -> dict:

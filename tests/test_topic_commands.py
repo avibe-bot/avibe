@@ -165,8 +165,11 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
 
     last = (await vibe('send', speaking, words='not seen')).split()[2].rstrip('.')
     assert await vibe('topic', 'archive', speaking) == (
-        f'Ended {speaking} "Voice cards". 1 of your messages there was not seen yet. '
-        f'Its messages stay; `vibe topic restore {speaking}` brings it back.')
+        f'Not ended: only the user ends a topic. `vibe topic end {speaking}` asks them, with one sentence on standard input.')
+    assert speaking in await vibe('topic')
+    with engine.begin() as conn:  # As an earlier version let its partner do.
+        workbench_sessions_service.set_partner_topic_archived(
+            conn, speaking, True, authorization_context=instance_owner_context(), by_partner=True)
     assert speaking not in await vibe('topic') and '1 ended: vibe topic --archived' in await vibe('topic')
     # Whoever names it or writes to it is told once who put it away and when; what follows is its own decision.
     when = r'on \d\d-\d\d \d\d:\d\d'
@@ -205,7 +208,7 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
     assert speaking in await vibe('topic')
     assert re.fullmatch(r'Sent as main/\d+\.', await vibe('send', 'main', words=f'Again in #<{speaking}>.'))
     kinds = [data['event'] for kind, data in published if kind == 'session.activity' and data['session_id'] == speaking]
-    assert {'updated', 'moved', 'archived', 'restored'} <= set(kinds)
+    assert {'updated', 'moved', 'restored'} <= set(kinds)
 
 
 @pytest.mark.asyncio
@@ -236,11 +239,11 @@ async def test_only_its_own_topics_change_and_those_of_other_partners_are_read(t
     send(owner, other, 'For research', key='other')
     assert await vibe('send', other, words='hi') == (
         f'Not sent: {other} is a topic of research, and only research speaks there. To reach research: vibe send research')
-    for verb, not_done in (('title', 'Not changed'), ('move', 'Not moved'), ('archive', 'Not ended')):
+    for verb, not_done in (('title', 'Not changed'), ('move', 'Not moved'), ('end', 'Not asked')):
         rest = {'title': ['x'], 'move': ['--no-project']}.get(verb, [])
-        assert await vibe('topic', verb, other, *rest) == (
+        assert await vibe('topic', verb, other, *rest, words='Done.') == (
             f'{not_done}: {other} is a topic of research, and only research changes it.')
-        assert await vibe('topic', verb, 'main', *rest) == (
+        assert await vibe('topic', verb, 'main', *rest, words='Done.') == (
             f'{not_done}: main is your main topic. It carries your name and stays where it is.')
     assert other in await vibe('topic --bot research') and other not in await vibe('topic')
     assert (await vibe('topic', 'read', other)).startswith(f'{other} no title yet')
@@ -358,7 +361,7 @@ async def test_a_turn_for_who_only_reads_gets_nothing(talk, vibe, speaking, monk
         snapshot = {**_snapshot(role), 'vibe_instance_access_source': source}
         for key, value in CallerContext(session_id='ses_main', is_remote=True, resource_user_context=snapshot).to_env().items():
             monkeypatch.setenv(key, value)
-        for argv in (['topic'], ['topic', 'read', speaking], ['topic', 'new', '--title', role], ['topic', 'archive', speaking]):
+        for argv in (['topic'], ['topic', 'read', speaking], ['topic', 'new', '--title', role], ['topic', 'end', speaking]):
             said = await vibe(*argv, words='x')
             assert said.endswith('and this Turn runs for somebody who is neither.') == (role == 'viewer'), (role, argv, said)
 
@@ -435,7 +438,7 @@ async def test_old_ways_name_the_new_command(talk, vibe, speaking):  # noqa: F81
     for argv, answer in (
         (['--title', 'Voice cards', '--if-untitled'], f"This is now: vibe topic title {speaking} 'Voice cards' --if-untitled"),
         (['--visible'], f'This is now: vibe topic restore {speaking}'),
-        (['--hidden'], f'This is now: vibe topic archive {speaking}'),
+        (['--hidden'], f'This is now: vibe topic end {speaking}'),
         (['--scope-id', 'none'], f'This is now: vibe topic move {speaking} --no-project'),
         (['--model', 'claude-opus-5-6'], 'those of the Bot who answers there count in all its topics.'),
     ):
