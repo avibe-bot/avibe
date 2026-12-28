@@ -673,13 +673,6 @@ scenarios:
     layer: integration
     test:
       - tests/test_opencode_v2_recovery_f3_f6.py::test_surviving_generation_resumes_same_turn_at_all_cut_points[tool-result-committed]
-  - id: MESSAGE-DELIVERY-351
-    name: If a restored OpenCode identity no longer matches its Turn, recovery never leaves the chat working; a pending Stop ends quietly, otherwise the Turn ends with the last observed step named for inspection, and queued input runs afterward
-    status: covered
-    kind: recovery
-    layer: contract
-    test:
-      - tests/test_turn_resume_checkpoints.py::test_refused_live_identity_settles_turn_and_releases_queued_input
   - id: MESSAGE-DELIVERY-352
     name: Restart checkpoints keep one restart budget and a bounded effect tail; hundreds of tool calls cannot grow the SQLite payload without limit, while aggregate counts and a digest retain the full projection shape
     status: covered

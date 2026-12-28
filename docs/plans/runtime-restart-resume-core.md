@@ -33,10 +33,9 @@ effect.
   existing generation and never submits the original prompt again.
 - Automatic recovery is visible through the existing running status. It does
   not send a recovery chat message.
-- Unsupported, corrupt, or unverified recovery evidence remains fail closed.
-  A rejected live identity settles the Turn instead of leaving it busy: an
-  existing Stop wins quietly; otherwise Avibe names the last observed step and
-  asks the person to inspect it before retrying.
+- Unsupported, corrupt, or lost-generation recovery evidence keeps the existing
+  fallback behavior. Identity-refused retirement is deferred to a follow-up
+  change with one owner gate across restore and settlement paths.
 
 ## Backend boundary
 
@@ -62,14 +61,13 @@ Behavior coverage must prove:
 - A committed fake effect remains counted once.
 - Recovery emits one final result and no recovery notification.
 - Terminal Turn settlement removes its checkpoint atomically.
-- A refused live identity settles the Turn, honors a pending Stop, and releases
-  queued input instead of leaving the chat working.
 - A 400-effect projection writes a checkpoint smaller than 25 KB while its
   aggregate counts retain the full projection size.
 
 ## Non-goals
 
 - OpenCode lost-generation continuation.
+- Identity-refused owner retirement and reconciliation.
 - Codex, Claude, or ACP continuation adapters.
 - Schema migrations.
 - Update confirmation or idle-update behavior.

@@ -2,16 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-from unittest.mock import AsyncMock
 
-import pytest
-from sqlalchemy import select, update
+from sqlalchemy import select
 
 from core.restart_resume import restart_streak
-from core.session_turns import DeliveryRequest
 from modules.agents.opencode.restart_resume import checkpoint as opencode_checkpoint
 from storage import message_deliveries
-from storage.models import agent_sessions, runtime_records
+from storage.models import runtime_records
 from storage.turn_resume_checkpoints import (
     MAX_EFFECTS,
     SQLiteTurnResumeCheckpointStore,
@@ -20,7 +17,6 @@ from storage.turn_resume_checkpoints import (
 )
 from tests.test_session_delivery_fsm import (  # noqa: F401
     _activate,
-    _context,
     _fsm_schema_template,
     managers,
 )
@@ -277,125 +273,3 @@ def test_restart_budget_has_one_authoritative_record_after_upgrade(
     }
     with engine.connect() as conn:
         assert restart_streak(conn, turn)[0] == 3
-
-
-@pytest.mark.parametrize("pending_stop", [False, True])
-def test_refused_live_identity_settles_turn_and_releases_queued_input(
-    managers,
-    pending_stop,
-) -> None:
-    """MESSAGE-DELIVERY-351: failed reattachment settles or honors Stop."""
-
-    manager, _other, engine, _engine_b, starts = managers
-    with engine.begin() as conn:
-        conn.execute(
-            update(agent_sessions)
-            .where(agent_sessions.c.id == "ses_fsm")
-            .values(agent_name="opencode", agent_backend="opencode")
-        )
-    context = _context()
-    context.platform_specific["agent_session_target"]["agent_backend"] = "opencode"
-    admitted = asyncio.run(
-        manager.deliver(
-            DeliveryRequest(
-                session_id="ses_fsm",
-                priority="p3",
-                content="perform one effect",
-            ),
-            context=context,
-        )
-    )
-    assert admitted.turn_id is not None
-    turn_id = admitted.turn_id
-    native_turn_id = "opencode:oc-live:generation-live"
-    context.platform_specific["turn_token"] = turn_id
-    context.platform_specific["agent_runtime_turn_token"] = f"runtime-{turn_id}"
-    manager._active_identity = lambda _backend, _session, logical: (
-        logical,
-        native_turn_id,
-    )
-    manager.on_native_start(
-        context,
-        backend="opencode",
-        runtime_key="oc-live",
-        runtime_turn_id=native_turn_id,
-    )
-    asyncio.run(
-        manager.record_turn_resume_checkpoint(
-            {
-                "turn_id": turn_id,
-                "session_id": "ses_fsm",
-                "backend": "opencode",
-                "native_session_id": "oc-different",
-                "native_turn_id": "opencode:oc-different:generation-old",
-                "effects": [
-                    {
-                        "effect_id": "effect-write",
-                        "tool": "write",
-                        "state": "started",
-                        "risk": "local_change",
-                        "input_summary": '{"file_path":"/tmp/result"}',
-                    }
-                ],
-            }
-        )
-    )
-    queued_context = _context()
-    queued_context.platform_specific["agent_session_target"][
-        "agent_backend"
-    ] = "opencode"
-    queued = asyncio.run(
-        manager.deliver(
-            DeliveryRequest(
-                session_id="ses_fsm",
-                priority="p3",
-                content="queued after recovery",
-            ),
-            context=queued_context,
-        )
-    )
-    assert queued.state == "queued"
-    if pending_stop:
-        with engine.begin() as conn:
-            turn = message_deliveries.get_turn(conn, turn_id)
-            assert turn is not None
-            assert message_deliveries.cas_turn(
-                conn,
-                turn_id,
-                expected_version=int(turn["version"]),
-                expected_states=("active",),
-                values={
-                    "control_mode": "stop_only",
-                    "control_state": "pending",
-                    "control_attempt_id": message_deliveries.new_attempt_id(),
-                    "control_expected_native_turn_id": native_turn_id,
-                },
-            )
-        manager._run_pending_interrupt = AsyncMock(return_value=False)
-    manager._report_interrupted_turn = AsyncMock()
-
-    assert asyncio.run(
-        manager.recover_durable_delivery_state(
-            "ses_fsm",
-            service_restart=True,
-        )
-    ) == ["ses_fsm"]
-
-    with engine.connect() as conn:
-        terminal = message_deliveries.get_turn(conn, turn_id)
-        queued_row = message_deliveries.get_delivery(conn, str(queued.delivery_id))
-    assert terminal is not None and terminal["state"] == "terminal"
-    assert terminal["terminal_outcome"] == ("canceled" if pending_stop else "failed")
-    assert queued_row is not None and queued_row["state"] == "claimed"
-    assert starts[-1][1] == "queued after recovery"
-    if pending_stop:
-        manager._run_pending_interrupt.assert_awaited_once_with("ses_fsm", turn_id)
-        manager._report_interrupted_turn.assert_not_awaited()
-    else:
-        assert (
-            manager._report_interrupted_turn.await_args.kwargs["message_key"]
-            == "turn.interrupted.resumeIdentityMismatch"
-        )
-        assert manager._report_interrupted_turn.await_args.kwargs["notice_name"].startswith(
-            "write:"
-        )

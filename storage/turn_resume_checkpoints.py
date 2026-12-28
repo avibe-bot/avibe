@@ -262,18 +262,6 @@ def restart_effects(checkpoint: dict[str, Any] | None) -> list[dict[str, Any]]:
     ]
 
 
-def latest_effect_step(checkpoint: dict[str, Any] | None) -> str:
-    """Describe the last bounded effect without claiming whether it completed."""
-
-    effects = restart_effects(checkpoint)
-    if not effects:
-        return "OpenCode"
-    effect = effects[-1]
-    tool = str(effect.get("tool") or "tool")
-    summary = str(effect.get("input_summary") or "").strip()
-    return f"{tool}: {summary}" if summary else tool
-
-
 class SQLiteTurnResumeCheckpointStore:
     """Small engine-bound facade for checkpoint reads and writes."""
 

@@ -32,7 +32,6 @@ Disposition = Literal[
     "reattach_live",
     "continue_native",
     "wait",
-    "requires_user",
     "unavailable",
 ]
 
@@ -53,20 +52,11 @@ class RestartResumeCoordinator:
         conn: Connection,
         turn: dict[str, Any],
         native_turn_id: str,
-        *,
-        verified_live: bool,
     ) -> RestartResumeDecision:
         backend = str(turn.get("backend") or "")
         if backend != "opencode":
             return RestartResumeDecision("reattach_live", "backend_reported_live_identity")
-        if not verified_live:
-            return RestartResumeDecision("requires_user", "native_generation_not_verified")
         checkpoint = get_in_connection(conn, str(turn["id"]))
-        if checkpoint is not None:
-            checkpoint_session = str(checkpoint.get("native_session_id") or "")
-            observed_session = _opencode_native_session(native_turn_id)
-            if checkpoint_session and observed_session and checkpoint_session != observed_session:
-                return RestartResumeDecision("requires_user", "native_session_identity_changed")
         upsert_in_connection(
             conn,
             {

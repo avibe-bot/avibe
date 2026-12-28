@@ -13443,65 +13443,6 @@ class SessionTurnManager:
             projected is not None and projected.logical_turn_id == turn_id and not projected.task.done()
         )
 
-    async def _settle_refused_restart_reattach(
-        self,
-        session_id: str,
-        turn_id: str,
-        *,
-        backend: str,
-        reason: str,
-        effect_step: str,
-        pending_control: bool,
-    ) -> bool:
-        """A refused live identity cannot leave the durable Turn looking busy."""
-
-        if pending_control:
-            try:
-                await self._run_pending_interrupt(session_id, turn_id)
-            except Exception:
-                logger.exception(
-                    "Pending Stop failed while refusing restart reattach for Turn=%s",
-                    turn_id,
-                )
-            with self._sqlite_engine().connect() as conn:
-                current = delivery_store.get_turn(conn, turn_id)
-            if current is None or current["state"] == "terminal":
-                return True
-            terminal = await self._terminalize_durable_turn_async(
-                turn_id,
-                "canceled",
-                settled_by="adapter_not_active",
-                evidence_kind="restart_resume_identity_refused",
-                evidence={"backend": backend, "reason": reason},
-            )
-        else:
-            owning_run_ids = self.accepted_agent_run_ids_for_turn(turn_id)
-            origin_message_id = self._turn_origin_native_message_id(turn_id)
-            terminal = await self._terminalize_durable_turn_async(
-                turn_id,
-                "failed",
-                settled_by=SETTLED_BY_NO_TERMINAL_RESULT,
-                evidence_kind="restart_resume_identity_refused",
-                evidence={"backend": backend, "reason": reason},
-            )
-            if (
-                terminal.get("changed")
-                and not owning_run_ids
-                and not terminal.get("browser_wait_prompt")
-            ):
-                await self._report_interrupted_turn(
-                    session_id,
-                    origin_message_id,
-                    turn_id,
-                    backend,
-                    message_key="turn.interrupted.resumeIdentityMismatch",
-                    notice_name=effect_step,
-                )
-        successor_turn_id = str(terminal.get("successor_turn_id") or "")
-        if successor_turn_id:
-            await self._start_persisted_turn(successor_turn_id)
-        return bool(terminal.get("changed"))
-
     async def recover_durable_delivery_state(
         self,
         session_id: str | None = None,
@@ -13526,9 +13467,6 @@ class SessionTurnManager:
             turns = delivery_store.recovery_turns(conn, session_id)
         pending_interrupts: list[tuple[str, str]] = []
         pending_steers: list[tuple[str, str]] = []
-        refused_live_identities: list[
-            tuple[str, str, str, str, str, bool]
-        ] = []
         unresolved_starts: list[tuple[str, str, str]] = []
         lost_active_turns: list[tuple[str, str, str, str, bool]] = []
         recovered: list[str] = []
@@ -13586,44 +13524,11 @@ class SessionTurnManager:
                     # this same pass. Its native start is live now, not crash residue.
                     continue
                 if identity and identity[0] == turn_id:
-                    decision = self._restart_resume_coordinator().live_identity(
+                    self._restart_resume_coordinator().live_identity(
                         conn,
                         latest,
                         identity[1],
-                        # OpenCode publishes this identity only after its adapter
-                        # proved the persisted generation and protocol survive.
-                        verified_live=str(latest.get("backend") or "") == "opencode",
                     )
-                    if decision.disposition != "reattach_live":
-                        from storage.turn_resume_checkpoints import (
-                            get_in_connection,
-                            latest_effect_step,
-                        )
-
-                        logger.warning(
-                            "Refusing restart reattach for Turn=%s backend=%s: %s",
-                            turn_id,
-                            latest.get("backend"),
-                            decision.reason,
-                        )
-                        refused_live_identities.append(
-                            (
-                                target_session,
-                                turn_id,
-                                str(latest.get("backend") or ""),
-                                decision.reason,
-                                latest_effect_step(
-                                    get_in_connection(conn, turn_id)
-                                ),
-                                bool(
-                                    delivery_store.pending_control_for_turn(
-                                        conn,
-                                        turn_id,
-                                    )
-                                ),
-                            )
-                        )
-                        continue
                     bound = delivery_store.bind_native_start(
                         conn,
                         turn_id,
@@ -13726,24 +13631,6 @@ class SessionTurnManager:
                             is_outage_trial,
                         )
                     )
-
-        for (
-            target_session,
-            turn_id,
-            backend,
-            reason,
-            effect_step,
-            pending_control,
-        ) in refused_live_identities:
-            if await self._settle_refused_restart_reattach(
-                target_session,
-                turn_id,
-                backend=backend,
-                reason=reason,
-                effect_step=effect_step,
-                pending_control=pending_control,
-            ):
-                recovered.append(target_session)
 
         for target_session, turn_id, attempt_id, backend, is_outage_trial in lost_active_turns:
             if self._start_is_live(target_session, turn_id, attempt_id):
