@@ -26,7 +26,7 @@ import { useCardOpen } from '../useCardOpen';
 import { useCardSwipe } from '../useCardSwipe';
 import { lightWhenThere } from './lightWhenThere';
 import { useTodos, useTodosContext } from './TodosContext';
-import { answeredTodos, struckMessageTodos, waitingTodos } from './todoStore';
+import { answeredTodos, endingTodos, struckMessageTodos, waitingTodos } from './todoStore';
 
 const PANEL_CLASS = 'overflow-hidden rounded-xl border border-edge bg-surface shadow-elevation-0';
 
@@ -117,7 +117,7 @@ function ListLoadError({ message, onRetry }: { message: string; onRetry: () => v
 const SHEET_ROW = 'flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left text-sm text-foreground transition hover:bg-wash active:bg-wash-press focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
 const POPOVER_ROW = 'flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-scope-sentence text-foreground transition hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
 
-/** What one can do with a thing that waits: set how urgent it is, or cross it off. */
+/** What one can do with a thing that waits: set how urgent it is, or cross it off (or answer a topic ending). */
 function TodoChoices({
   todo,
   sheet,
@@ -130,8 +130,28 @@ function TodoChoices({
   onDone: (keyboard: boolean) => void;
 }) {
   const { t } = useTranslation();
-  const { setTodoHurry } = useTodosContext();
+  const { setTodoHurry, answerEnding } = useTodosContext();
   const row = sheet ? SHEET_ROW : POPOVER_ROW;
+  if (todo.kind === 'ending') {
+    return (
+      <div role="group" aria-label={t('todo.endTopic')} className="flex flex-col">
+        {(['end', 'stay'] as const).map((answer) => (
+          <button
+            key={answer}
+            type="button"
+            data-todo-ending-choice={answer}
+            className={row}
+            onClick={() => {
+              void answerEnding({ sessionId: todo.session_id, messageId: todo.message_id, answer });
+              onDone(false);
+            }}
+          >
+            <span className="min-w-0 flex-1 truncate">{answer === 'end' ? t('todo.end') : t('todo.stay')}</span>
+          </button>
+        ))}
+      </div>
+    );
+  }
   const degrees: [TodoHurry, string][] = [
     ['urgent', t('todo.urgent')],
     [null, t('todo.plain')],
@@ -181,11 +201,13 @@ function TodoChoices({
 function TodoRow({
   todo,
   finePointer,
+  folded = false,
   onOpen,
   onStrike,
 }: {
   todo: TodoItem;
   finePointer: boolean;
+  folded?: boolean;
   onOpen: (todo: TodoItem) => void;
   onStrike: (todo: TodoItem, keyboard: boolean) => void;
 }) {
@@ -196,6 +218,7 @@ function TodoRow({
   const restoreFocusOnCloseRef = useRef(true);
   const href = hrefOf(todo.session_id, todo.message_id);
   const opens = useCardOpen(href, () => onOpen(todo));
+  const ending = todo.kind === 'ending';
   const { row: swipeRow, sliderRef, actionRef, settling, cancel } = useCardSwipe({
     end: finePointer ? null : { mode: 'commit', onCommit: () => onStrike(todo, false) },
   });
@@ -203,7 +226,8 @@ function TodoRow({
     cancel();
     setMenu('sheet');
   });
-  const crossLabel = t('todo.cross');
+  const crossLabel = ending ? t('todo.stay') : t('todo.cross');
+  const titleText = ending ? (folded ? place : t('todo.endOne', { topic: place })) : todo.line;
   const answered = Boolean(todo.answered_at);
   const answeredLabel = todo.answered_by?.kind === 'owner'
     ? t('todo.answeredByOwner')
@@ -227,7 +251,7 @@ function TodoRow({
       >
         <DialogTitle className="flex items-center gap-2.5 pl-3 pr-9 pb-1.5 text-sm font-semibold">
           <BotAvatar avatar={bot?.avatar ?? null} name={name} size={24} />
-          <span className="min-w-0 truncate">{todo.line}</span>
+          <span className="min-w-0 truncate">{ending ? t('todo.endOne', { topic: place }) : todo.line}</span>
         </DialogTitle>
         <TodoChoices todo={todo} sheet onStrike={onStrike} onDone={() => setMenu(null)} />
       </DialogContent>
@@ -296,7 +320,7 @@ function TodoRow({
                   answered ? 'font-normal text-muted' : 'font-medium text-foreground',
                 )}
               >
-                {todo.line}
+                {titleText}
               </Link>
             )}
             line1End={(
@@ -311,7 +335,7 @@ function TodoRow({
                     <span data-todo-answered-word="" className="shrink-0 text-scope-meta leading-5 text-muted">
                       {answeredLabel}
                     </span>
-                  ) : (
+                  ) : folded ? null : (
                     <HurryWord hurry={todo.hurry} />
                   )}
                 </span>
@@ -332,7 +356,7 @@ function TodoRow({
                 ) : null}
               </>
             )}
-            summary={place}
+            summary={ending ? (todo.note || name) : place}
             time={(
               <span
                 data-todo-time=""
@@ -625,7 +649,7 @@ export function TodoWaitingList({ finePointer }: { finePointer: boolean }) {
 export function TodoTab({ finePointer }: { finePointer: boolean }) {
   const { t } = useTranslation();
   const { todos, struckToday, todosStatus, todosLoadedOnce, todosRefreshFailed } = useTodos();
-  const { refreshTodos, strikeTodo, putBackTodo } = useTodosContext();
+  const { refreshTodos, strikeTodo, putBackTodo, answerEnding } = useTodosContext();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const leavingTodoRef = useRef<{ id: string; next: string[] } | null>(null);
   const leavingCrossedRef = useRef<{ id: string; next: string[] } | null>(null);
@@ -633,11 +657,13 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
   const crossed = useMemo(() => struckMessageTodos(struckToday), [struckToday]);
   const rows = useMemo(() => waitingTodos(todos), [todos]);
   const pale = useMemo(() => answeredTodos(todos), [todos]);
+  const proposals = useMemo(() => endingTodos(todos), [todos]);
+  const single = proposals.length === 1 ? proposals[0] : null;
   const open = useOpenTodoItem();
 
   const flipIds = useMemo(
-    () => [...rows.map((each) => each.id), ...pale.map((each) => each.id)],
-    [rows, pale],
+    () => [...rows.map((each) => each.id), ...(single ? [single.id] : []), ...pale.map((each) => each.id)],
+    [rows, single, pale],
   );
 
   const handleStrike = (todo: TodoItem, keyboard: boolean) => {
@@ -650,7 +676,11 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
     } else {
       leavingTodoRef.current = null;
     }
-    strikeTodo(todo);
+    if (todo.kind === 'ending') {
+      void answerEnding({ sessionId: todo.session_id, messageId: todo.message_id, answer: 'stay' });
+    } else {
+      strikeTodo(todo);
+    }
   };
 
   const handlePutBack = (item: StruckTodoItem, keyboard: boolean) => {
@@ -735,7 +765,7 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
   return (
     <div ref={rootRef} data-todo-tab="" className="flex flex-col gap-3">
       {todosRefreshFailed ? <ListLoadError message={t('todo.loadError')} onRetry={refreshTodos} /> : null}
-      {rows.length === 0 && pale.length === 0 ? (
+      {rows.length === 0 && !single && pale.length === 0 ? (
         <p data-inbox-empty="" className="px-4 py-16 text-center text-scope-lead text-muted">
           {t('todo.empty')}
         </p>
@@ -745,12 +775,20 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
             {rows.map((todo) => (
               <TodoRow key={todo.id} todo={todo} finePointer={finePointer} onOpen={open} onStrike={handleStrike} />
             ))}
+            {single ? <TodoRow key={single.id} todo={single} finePointer={finePointer} onOpen={open} onStrike={handleStrike} /> : null}
             {pale.map((todo) => (
               <TodoRow key={todo.id} todo={todo} finePointer={finePointer} onOpen={open} onStrike={handleStrike} />
             ))}
           </FlipList>
         </div>
       )}
+      {proposals.length > 1 ? (
+        <Folded name="endings" label={t('todo.endings', { count: proposals.length })}>
+          {proposals.map((todo) => (
+            <TodoRow key={todo.id} todo={todo} finePointer={finePointer} folded onOpen={open} onStrike={handleStrike} />
+          ))}
+        </Folded>
+      ) : null}
       {crossed.length > 0 ? (
         <Folded name="crossed" label={t('todo.crossedToday')} count={crossed.length}>
           {crossed.map((each) => (

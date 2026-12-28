@@ -11296,6 +11296,14 @@
     "keepLoadError": "Couldn't load saved items.",
     "saveFailed": "Couldn't update the to-do.",
     "keepSaveFailed": "Couldn't update Saved.",
-    "topicEnded": "This topic has ended."
+    "topicEnded": "This topic has ended.",
+    "endTopic": "End this topic?",
+    "endOne": "End “{{topic}}”?",
+    "end": "End it",
+    "stay": "Not yet",
+    "ended": "Ended",
+    "stays": "Not yet",
+    "endings_one": "{{count}} topic can end",
+    "endings_other": "{{count}} topics can end"
   }
 }

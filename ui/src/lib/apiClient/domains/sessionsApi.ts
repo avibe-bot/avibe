@@ -31,6 +31,7 @@ import type { Stands } from '../../reactions';
 import { isPartnerTopicId } from '../../partnerTopicId';
 import { ApiError, INBOX_READ_CACHE_TTL_MS, type ApiTransport } from '../transport';
 import type {
+  AnswerEndTopicResult,
   ArchivePreview,
   ArchivedChatsPage,
   InboxFeedResult,
@@ -701,6 +702,44 @@ export function createSessionsApi(deps: SessionsApiDeps) {
         throw new ApiError(parsed?.fallback ?? fallback, res.status, parsed?.code ?? null);
       }
       return { kept: Boolean(payloadJson?.kept) };
+    },
+    /** Answer a partner's proposal to end a topic (`content.end_topic`).
+     *  200 returns `{ answer: { outcome: "accepted", choice } }` with no user bubble;
+     *  409 `already_handled` settles quietly without a failure toast. */
+    answerEndTopic: async (
+      sessionId: string,
+      messageId: string,
+      choice: string,
+    ): Promise<AnswerEndTopicResult> => {
+      const path = `/api/sessions/${encodeURIComponent(sessionId)}/messages`;
+      const { res, payloadJson } = await requestJson<{
+        answer?: { outcome?: string; choice?: string | null };
+        error?: { code?: string; message?: string } | string;
+        code?: string;
+      }>(
+        path,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: choice, metadata: { quick_reply_for: messageId } }),
+        },
+        `POST ${path}`,
+        { handleError: false },
+      );
+      const outcome = payloadJson?.answer?.outcome;
+      const returnedChoice = typeof payloadJson?.answer?.choice === 'string' ? payloadJson.answer.choice : null;
+      if (res.ok && outcome === 'accepted') {
+        return { outcome: 'accepted', choice: returnedChoice ?? choice };
+      }
+      if (res.status === 409 && (outcome === 'already_handled' || outcome === 'stale')) {
+        return { outcome, choice: returnedChoice };
+      }
+      const fallback = `Request failed: ${path} (${res.status})`;
+      const parsed = payloadJson && typeof payloadJson === 'object'
+        ? selectApiErrorFields(payloadJson, fallback)
+        : null;
+      const code = parsed?.code ?? (typeof payloadJson?.code === 'string' ? payloadJson.code : null);
+      throw new ApiError(parsed?.fallback ?? fallback, res.status, code);
     },
     getCachedSessionDraft: (sessionId: string): string | null => {
       const draft = drafts.persistence.peek(sessionId);

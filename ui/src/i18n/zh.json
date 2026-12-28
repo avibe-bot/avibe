@@ -11296,6 +11296,14 @@
     "keepLoadError": "读不到收藏。",
     "saveFailed": "待办没有保存。",
     "keepSaveFailed": "收藏没有保存。",
-    "topicEnded": "话题已经结束了。"
+    "topicEnded": "话题已经结束了。",
+    "endTopic": "结束这个话题？",
+    "endOne": "结束「{{topic}}」？",
+    "end": "结束",
+    "stay": "还要聊",
+    "ended": "已结束",
+    "stays": "还要聊",
+    "endings_one": "{{count}} 个话题可以结束",
+    "endings_other": "{{count}} 个话题可以结束"
   }
 }

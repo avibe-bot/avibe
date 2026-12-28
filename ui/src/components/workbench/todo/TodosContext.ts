@@ -1,7 +1,14 @@
 import { createContext, useContext, useSyncExternalStore } from 'react';
 
-import type { KeepItem, StruckTodoItem, TodoHurry, TodoItem } from '../../../lib/apiClient/types';
-import { INERT_TODO_STORE, type AddTodoInput, type SetKeepInput, type TodoStore, type TodoStoreSnapshot } from './todoStore';
+import type { AnswerEndTopicResult, KeepItem, StruckTodoItem, TodoHurry, TodoItem } from '../../../lib/apiClient/types';
+import {
+  INERT_TODO_STORE,
+  type AddTodoInput,
+  type AnswerEndingInput,
+  type SetKeepInput,
+  type TodoStore,
+  type TodoStoreSnapshot,
+} from './todoStore';
 
 export interface TodosContextValue {
   store: TodoStore;
@@ -11,6 +18,7 @@ export interface TodosContextValue {
   strikeTodo: (todo: TodoItem) => void;
   putBackTodo: (crossed: StruckTodoItem) => void;
   setTodoHurry: (todo: TodoItem, hurry: TodoHurry) => void;
+  answerEnding: (input: AnswerEndingInput & { onEnded?: () => void }) => Promise<AnswerEndTopicResult | null>;
   setKeep: (input: SetKeepInput) => void;
   /** Remove a saved item from the list and offer a one-tap Undo toast that restores its old spot. */
   unkeepWithUndo: (keep: KeepItem) => void;
@@ -27,6 +35,7 @@ export const INERT_TODOS_CONTEXT: TodosContextValue = {
   strikeTodo: noop,
   putBackTodo: noop,
   setTodoHurry: noop,
+  answerEnding: () => Promise.resolve(null),
   setKeep: noop,
   unkeepWithUndo: noop,
   refreshTodos: noop,

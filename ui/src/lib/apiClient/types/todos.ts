@@ -39,6 +39,19 @@ export type TodoItem = {
   at: string;
   answered_at: string | null;
   answered_by?: TodoWho | null;
+  /** Partner's one-sentence summary for `kind: 'ending'` rows. */
+  note?: string | null;
+};
+
+export type EndTopicContent = {
+  why: string;
+  ended?: boolean;
+  at?: string;
+};
+
+export type AnswerEndTopicResult = {
+  outcome: 'accepted' | 'already_handled' | 'stale';
+  choice: string | null;
 };
 
 export type StruckTodoItem = TodoItem & {

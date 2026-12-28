@@ -102,6 +102,7 @@ function contextFor(store: TodoStore, overrides: Partial<TodosContextValue> = {}
     strikeTodo: (todo) => store.strikeTodo(todo),
     putBackTodo: (crossed) => store.putBackTodo(crossed),
     setTodoHurry: (todo, hurry) => store.setTodoHurry(todo, hurry),
+    answerEnding: vi.fn(async (input) => store.answerEnding(input)),
     setKeep: (input) => store.setKeep(input),
     unkeepWithUndo: vi.fn((keep) => store.setKeep({ sessionId: keep.session_id, messageId: keep.message_id, kept: false })),
     refreshTodos: vi.fn(),
@@ -270,6 +271,42 @@ describe('TodoTab and CrossedRow', () => {
     // Ended topic: reason 「话题结束了」, NO 「放回来」 button!
     expect(document.querySelector('[data-crossed="x_ended:0"] [data-crossed-why]')?.textContent).toBe('话题结束了');
     expect(document.querySelector('[data-crossed="x_ended:0"] [data-put-back]')).toBeNull();
+  });
+
+  it('shows one ending proposal as the last row with 结束「topic」？ and folds 2+ into N 个话题可以结束', () => {
+    const store = new TodoStore();
+    const end1 = sampleTodo({ id: 'e1:0', message_id: 'e1', n: 0, kind: 'ending', topic: '社区 PR', note: '已经合进去了。', hurry: 'later' });
+    const end2 = sampleTodo({ id: 'e2:0', message_id: 'e2', n: 0, kind: 'ending', topic: '周报格式', note: '每周五发。', hurry: 'later' });
+    store.seed({ todos: [sampleTodo({ id: 'w1:0', line: '先办的事' }), end1], todosStatus: 'loaded', todosLoadedOnce: true });
+    const ctx = contextFor(store);
+    const i18n = makeI18n('zh');
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter>
+          <BotsContext.Provider value={botsState}>
+            <TodosContext.Provider value={ctx}>
+              <TodoTab finePointer />
+            </TodosContext.Provider>
+          </BotsContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    // Single ending stands in the main list as 「结束「社区 PR」？」 with partner's note on line 2.
+    expect(screen.getByText('结束「社区 PR」？')).toBeTruthy();
+    expect(screen.getByText('已经合进去了。')).toBeTruthy();
+    expect(document.querySelector('[data-folded="endings"]')).toBeNull();
+
+    // Two endings fold into 「2 个话题可以结束」, and expanding shows topic names without 「结束「…」？」.
+    act(() => store.seed({ todos: [sampleTodo({ id: 'w1:0', line: '先办的事' }), end1, end2], todosStatus: 'loaded', todosLoadedOnce: true }));
+    expect(screen.queryByText('结束「社区 PR」？')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '2 个话题可以结束' }));
+    expect(screen.getByText('社区 PR')).toBeTruthy();
+    expect(screen.getByText('周报格式')).toBeTruthy();
+    // Hover action on ending row sends answerEnding('stay').
+    fireEvent.click(document.querySelector('[data-todo="e1:0"] [data-todo-cross]')!);
+    expect(ctx.answerEnding).toHaveBeenCalledWith({ sessionId: 'top_1', messageId: 'e1', answer: 'stay' });
   });
 });
 

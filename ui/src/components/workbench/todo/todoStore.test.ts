@@ -14,6 +14,7 @@ import type {
 } from '../../../lib/apiClient/types';
 import {
   answeredTodos,
+  endingTodos,
   listedTodoCount,
   struckMessageTodos,
   TodoStore,
@@ -108,7 +109,11 @@ describe('TodoStore', () => {
     // Exact server order preserved even when synthetic server order differs from hurry rank.
     expect(waitingTodos(snap.todos).map((t) => t.id)).toEqual(['m_z:0', 'm_a:1']);
     expect(answeredTodos(snap.todos).map((t) => t.id)).toEqual(['m_pale:0']);
-    expect(listedTodoCount(snap.todos)).toBe(2);
+    expect(endingTodos(snap.todos).map((t) => t.id)).toEqual(['m_end:0']);
+    // 2 waiting + 1 single ending row standing at the bottom of the list = 3; pale never counted.
+    expect(listedTodoCount(snap.todos)).toBe(3);
+    // When 2+ endings fold into one line, they do not add to the tab count.
+    expect(listedTodoCount([...snap.todos, makeTodo({ id: 'm_end_2:0', message_id: 'm_end_2', n: 0, kind: 'ending' })])).toBe(2);
     expect(struckMessageTodos(snap.struckToday).map((t) => t.id)).toEqual(['s1:0']);
   });
 
@@ -529,5 +534,30 @@ describe('TodoStore', () => {
     await vi.waitFor(() => expect(putMessageTodo).toHaveBeenCalledTimes(2));
     expect(putMessageTodo).toHaveBeenNthCalledWith(2, 'top_1', 'm1', { n: 3, hurry: 'urgent' });
     hurryPut.resolve({ todo: makeTodo({ id: 'm1:3', n: 3, hurry: 'urgent' }), changed: true });
+  });
+
+  it('resolves stored quick_replies label via getSessionMessages when answering an ending row from TodoTab', async () => {
+    const answerEndTopic = vi.fn(async () => ({ outcome: 'accepted' as const, choice: 'Not yet' }));
+    const getSessionMessages = vi.fn(async () => ({
+      messages: [
+        {
+          id: 'm_end_1',
+          session_id: 'top_end',
+          content: { quick_replies: ['End it', 'Not yet'], end_topic: { why: 'Done.' } },
+        } as unknown as import('../../../lib/apiClient/types').WorkbenchMessage,
+      ],
+    }));
+    const store = new TodoStore(createMockApi({ answerEndTopic, getSessionMessages }));
+    store.seed({
+      todos: [makeTodo({ id: 'm_end_1:0', message_id: 'm_end_1', n: 0, session_id: 'top_end', kind: 'ending', note: 'Done.' })],
+      todosStatus: 'loaded',
+      todosLoadedOnce: true,
+    });
+
+    const result = await store.answerEnding({ sessionId: 'top_end', messageId: 'm_end_1', answer: 'stay' });
+    expect(result).toEqual({ outcome: 'accepted', choice: 'Not yet' });
+    expect(getSessionMessages).toHaveBeenCalledWith('top_end', { aroundId: 'm_end_1', limit: 1, cache: false });
+    expect(answerEndTopic).toHaveBeenCalledWith('top_end', 'm_end_1', 'Not yet');
+    expect(store.getSnapshot().todos).toHaveLength(0);
   });
 });
