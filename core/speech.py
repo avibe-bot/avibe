@@ -236,6 +236,10 @@ async def send_to_room(controller, engine, row, room, reply_to) -> dict:
     sid, turn, app = row['session_id'], row['metadata']['turn_id'], room.platform
     client, word = controller.im_clients.get(app), OneTry()
 
+    def connected():
+        if client is None or controller.im_clients.get(app) is not client or not controller.is_im_transport_ready(app):
+            raise Refused('room_unready')
+
     def still():
         there = destination(engine, sid, room, reply_to)
         with engine.connect() as conn:
@@ -245,14 +249,14 @@ async def send_to_room(controller, engine, row, room, reply_to) -> dict:
         return there
 
     async def may_go():
-        if client is None or controller.im_clients.get(app) is not client or not controller.is_im_transport_ready(app):
-            raise Refused('room_unready')
+        connected()
         if (await asyncio.to_thread(still)).channel_id != target.channel_id:
             raise Refused('room_not_bound')
 
     this = ONE_TRY.set(word)
     there, parts = 0, 1
     try:
+        connected()
         target = await asyncio.to_thread(destination, engine, sid, room, reply_to)
         if app in ('slack', 'lark'):  # Both hang an answer below the first message of its thread, files too.
             target.thread_id, reply_to_there = target.thread_id or reply_to, None

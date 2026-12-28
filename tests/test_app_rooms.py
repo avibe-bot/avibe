@@ -1,4 +1,4 @@
-"""MESSAGE-DELIVERY-335: a partner speaks in a room of a chat app with ``vibe send``, once, and never as an answer on the page."""
+"""A partner speaks in a room of a chat app with ``vibe send``, once, and never as an answer on the page."""
 
 import asyncio
 import json
@@ -784,7 +784,7 @@ async def test_discord_never_redirects_an_exact_thread(monkeypatch, tmp_path, pa
 
 @pytest.mark.parametrize("recovered", [False, True], ids=["down", "reconnected"])
 async def test_lark_room_reply_follows_receiver_health(send, engine, monkeypatch, recovered):
-    """MESSAGE-DELIVERY-335: a fresh command uses the live Lark transport gate."""
+    """A fresh command uses the live Lark transport gate."""
     from tests.feishu_fake import FakeFeishu, supervised_adapter
 
     invoke, client, controller = send

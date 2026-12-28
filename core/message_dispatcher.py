@@ -33,7 +33,7 @@ from modules.im.one_try import NOT_CONFIRMED, ONE_TRY, LostFile, Once, OneTry, r
 from modules.im.formatters.base_formatter import to_status_label
 from core.delivery_evidence import STAGE_PERSIST, STAGE_SEND, STAGE_STREAM, DeliveryEvidence
 from core.delivery_target import routed_delivery_context
-from core.citations import CitationBundle, materialize_citations
+from core.citations import CitationBundle, materialize_citations, without_citation_markers
 from core.closing_slip import LAST_WORDS
 from core.mention_resolution import render_im_mentions
 from core import failure_notices
@@ -5028,18 +5028,20 @@ class ConsolidatedMessageDispatcher:
     async def say_in_room(self, im_client, target: MessageContext, words: str, *, reply_to: str | None = None) -> tuple[int, int]:
         """Words of a partner into a room of a chat app: the text, in as many parts as the app needs, then its files. How many
         parts of the text are there, and of how many. Call it with ``ONE_TRY`` set, which is asked before each of them."""
-        said = process_reply(words, include_quick_replies=False)
+        word = ONE_TRY.get()
+        said = process_reply(without_citation_markers(words), include_quick_replies=False)
         text = said.text.strip()
         if target.platform == "wechat":
             text = await asyncio.to_thread(im_client.format_markdown, text)
         parts = await asyncio.to_thread(self.split_room_reply, target, text)
-        client, there = Once(im_client, ONE_TRY.get()), 0
+        client, there = Once(im_client, word), 0
         try:
             for part in parts:
                 await client.send_message(target, part, parse_mode="markdown", reply_to=reply_to)
                 there += 1
             await self._upload_file_links(client, target, said.files)
-        except Exception:  # What became of it stands in ``ONE_TRY``.
+        except Exception:  # What became of it stands in ``ONE_TRY``. Where nobody said so, it is not certain.
+            word.silent = word.silent or not (word.refused or word.stopped)
             logger.warning("A word could not be said in a room of %s", target.platform, exc_info=True)
         return there, len(parts)
 
