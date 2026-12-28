@@ -20,19 +20,25 @@ def files(tmp_path):
     return "Both at once.\n" + f"![plot](file://{tmp_path}/plot.png)\n[notes](file://{tmp_path}/notes.pdf)"
 
 
+quoted = []  # What each of Telegram's own messages answers.
+
+
 def telegram(monkeypatch, breaks):
     from config.v2_config import TelegramConfig
     from modules.im.telegram import TelegramBot, telegram_api
 
     seen = []
+    quoted.clear()
 
     async def call_api(_token, method, payload=None, **_):
         seen.append(("text", payload.get("message_thread_id")))
+        quoted.append(payload.get("reply_parameters"))
         return {"result": {"message_id": len(seen)}}
 
     async def multipart(_token, method, payload, path, field, **_):
         breaks(field)
         seen.append((field, payload.get("message_thread_id")))
+        quoted.append(payload.get("reply_parameters"))
         return {"result": {"message_id": len(seen)}}
 
     monkeypatch.setattr(telegram_api, "call_api", call_api)
@@ -163,12 +169,13 @@ async def test_words_a_picture_and_a_file_go_where_he_asked(app, files):
     said = await app.say(files)
     assert said["ok"] and not {"lost_files", "unconfirmed", "unsent"} & said.keys()
     assert app.seen == [("text", app.place), (app.picture, app.place), ("document", app.place)]
+    assert app.name != "telegram" or quoted == [{"message_id": 172}, None, None]
 
 
 async def test_a_picture_without_a_name_goes_alone(app, tmp_path):
     (tmp_path / "plot.png").write_bytes(PNG)
     assert (await app.say(f"![](file://{tmp_path}/plot.png)"))["ok"]
-    assert app.seen == [(app.picture, app.place)]
+    assert app.seen == [(app.picture, app.place)] and (app.name != "telegram" or quoted == [{"message_id": 172}])
 
 
 @pytest.mark.parametrize("silent", [False, True])

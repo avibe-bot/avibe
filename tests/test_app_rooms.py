@@ -256,6 +256,18 @@ def test_merged_im_witness_checks_the_later_room_and_message_together(engine, bo
         destination(engine, sid, room, "M1")
 
 
+def test_what_is_said_in_a_room_never_shares_an_input(engine, bot):
+    """Two people, or two rooms, in one input: nobody could tell any more who asked what, and the closing net goes by it."""
+    from core.session_turns import _collect_delivery_segment
+
+    with engine.begin() as conn:
+        rows = [admit_bot_im_input(conn, MessageContext(who, room, "discord", None, who + room), session_id=bot[0].session_id, sender_name=who, text="hi").delivery
+                for who, room in (("A", "C"), ("A", "C"), ("B", "C"), ("A", "D"))]
+    distinct = list({row["id"]: row for row in rows}.values())
+    payloads = [{**message_deliveries.delivery_payload(row), "submitted_at": row["submitted_at"]} for row in distinct]
+    assert len(payloads) == 3 and all(_collect_delivery_segment(payloads[n:]) == [payloads[n]] for n in range(3))
+
+
 def heard(engine, sid, context, words="hello", name="A"):
     """Something said in a room: the number in the line above it."""
     with engine.begin() as conn:

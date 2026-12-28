@@ -5034,6 +5034,8 @@ class ConsolidatedMessageDispatcher:
         if target.platform == "wechat":
             text = await asyncio.to_thread(im_client.format_markdown, text)
         parts = await asyncio.to_thread(self.split_room_reply, target, text) if text else []  # A file without a name of its own.
+        if reply_to and not parts:  # Nothing but files answers it (Telegram).
+            target.platform_specific["answers"] = reply_to
         client, there = Once(im_client, word), 0
         try:
             for part in parts:
