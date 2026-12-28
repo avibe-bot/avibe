@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { Check, ChevronLeft, CircleDashed, Copy, Ellipsis, GitFork, MessageSquarePlus, SmilePlus, TextQuote, TextSelect } from 'lucide-react';
+import { Bookmark, Check, CircleDashed, Copy, GitFork, MessageSquarePlus, SmilePlus, TextQuote, TextSelect } from 'lucide-react';
 
 import { Button } from '../ui/button';
 import { passageOf, writtenOf, type Passage } from '../../lib/letters';
@@ -141,8 +141,6 @@ export const SelectionQuoteToolbar: React.FC<{
   const { t } = useTranslation();
   const [sel, setSel] = useState<SelectionState | null>(null);
   const [copied, setCopied] = useState(false);
-  // SCRATCH (the 待办 lab): what does not fit in the row on a phone stands behind ⋯, in the row's own place.
-  const [more, setMore] = useState(false);
   // Counts selection changes, so work finishing later (the clipboard write, the
   // dismissal after it) applies only to the selection it was started for.
   const generationRef = useRef(0);
@@ -245,7 +243,6 @@ export const SelectionQuoteToolbar: React.FC<{
     const onSelectionChange = () => {
       generationRef.current += 1;
       setCopied(false);
-      setMore(false);
       const press = pressRef.current;
       const currentText = window.getSelection()?.toString().trim() ?? '';
       if (press && (!currentText || currentText === press.selectionText)) {
@@ -473,14 +470,21 @@ export const SelectionQuoteToolbar: React.FC<{
   const chatId = todoPlaces.chatOf(sel.from) ?? '';
   const place = todoPlaces.of(chatId);
   const todoFrom = sel.text && place ? sel.from : null;
+  const words = sel.text.replace(/\s+/g, ' ').trim();
   const runTodo = () => {
     if (todoFrom && place) {
-      todoStore.add({ what: sel.text.replace(/\s+/g, ' ').trim(), sessionId: chatId, messageId: todoFrom, topic: place.topic, partner: place.partner, words: { text: sel.text, passage: sel.passage } });
+      todoStore.add({ what: words, sessionId: chatId, messageId: todoFrom, topic: place.topic, partner: place.partner, words: { text: sel.text, passage: sel.passage } });
     }
     dismiss();
   };
-  // Five do not fit on a phone, and none is made smaller: the one that begins something new goes behind ⋯.
-  const behind = Boolean(quote && ask && todoFrom && sel.whole) && window.innerWidth < 480;
+  // 收藏 takes the chosen words as 待办 does: they are the line under the search box. His alone.
+  const keptAlready = todoFrom ? todoStore.keptWords(todoFrom, sel.text) : undefined;
+  const runKeep = () => {
+    if (todoFrom && place) {
+      todoStore.toggleKept({ messageId: todoFrom, sessionId: chatId, text: words, partner: place.partner, topic: place.topic, at: new Date().toISOString(), words: { text: sel.text, passage: sel.passage } });
+    }
+    dismiss();
+  };
   const from = onReact ? sel.from : null;
   const reactWith = (emoji: string | null) => () => {
     if (from) onReact?.(from, emoji, sel.passage);
@@ -517,20 +521,7 @@ export const SelectionQuoteToolbar: React.FC<{
       <div data-selection-items="" className="flex items-center overflow-x-auto">
       {/* Separators sit BEFORE each item after the first, so a hidden action
           never leaves a dangling divider at the edge of the bar. */}
-      {more && (
-        <Button
-          variant="ghost"
-          aria-label={TODO_WORDS.back}
-          className="h-9 rounded-none px-2.5"
-          onPointerDown={handlePointerDown}
-          onPointerUp={(e) => handlePointerUp(e, () => setMore(false))}
-          onKeyDown={(e) => handleKeyDown(e, () => setMore(false))}
-          onClick={(e) => handleClick(e, () => setMore(false))}
-        >
-          <ChevronLeft className="size-3.5 text-muted" />
-        </Button>
-      )}
-      {!more && quote && (
+      {quote && (
         <Button
           variant="ghost"
           className={itemClass}
@@ -543,9 +534,9 @@ export const SelectionQuoteToolbar: React.FC<{
           {t('chat.selection.quote')}
         </Button>
       )}
-      {ask && more === behind && (
+      {ask && (
         <>
-          {(quote || more) && <span className="h-5 w-px bg-border" />}
+          {quote && <span className="h-5 w-px bg-border" />}
           <Button
             variant="ghost"
             className={itemClass}
@@ -559,8 +550,6 @@ export const SelectionQuoteToolbar: React.FC<{
           </Button>
         </>
       )}
-      {!more && (
-      <>
       {(quote || ask) && <span className="h-5 w-px bg-border" />}
       <Button
         variant="ghost"
@@ -573,23 +562,6 @@ export const SelectionQuoteToolbar: React.FC<{
         {copied ? <Check className="size-3.5 text-mint-ink" /> : <Copy className="size-3.5 text-muted" />}
         {t('chat.selection.copy')}
       </Button>
-      {todoFrom && (
-        <>
-          <span className="h-5 w-px bg-border" />
-          <Button
-            variant="ghost"
-            data-selection-todo=""
-            className={itemClass}
-            onPointerDown={handlePointerDown}
-            onPointerUp={(e) => handlePointerUp(e, runTodo)}
-            onKeyDown={(e) => handleKeyDown(e, runTodo)}
-            onClick={(e) => handleClick(e, runTodo)}
-          >
-            <CircleDashed className="size-3.5 text-muted" />
-            {TODO_WORDS.add}
-          </Button>
-        </>
-      )}
       {sel.whole && (
         <>
           <span className="h-5 w-px bg-border" />
@@ -606,26 +578,39 @@ export const SelectionQuoteToolbar: React.FC<{
           </Button>
         </>
       )}
-      {behind && (
-        <>
+      </div>
+      {/* SCRATCH (the 待办 lab): a row of their own under today's, so that nothing of today's row moves and each
+          is one tap away. Six do not fit in one row on a phone. */}
+      {todoFrom && (
+        <div data-selection-keep="" className="flex items-center border-t border-border">
+          <Button
+            variant="ghost"
+            data-selection-todo=""
+            className={itemClass}
+            onPointerDown={handlePointerDown}
+            onPointerUp={(e) => handlePointerUp(e, runTodo)}
+            onKeyDown={(e) => handleKeyDown(e, runTodo)}
+            onClick={(e) => handleClick(e, runTodo)}
+          >
+            <CircleDashed className="size-3.5 text-muted" />
+            {TODO_WORDS.add}
+          </Button>
           <span className="h-5 w-px bg-border" />
           <Button
             variant="ghost"
-            data-selection-more=""
-            aria-label={TODO_WORDS.more}
-            className="h-9 rounded-none px-2.5"
+            data-selection-kept=""
+            aria-pressed={Boolean(keptAlready)}
+            className={itemClass}
             onPointerDown={handlePointerDown}
-            onPointerUp={(e) => handlePointerUp(e, () => setMore(true))}
-            onKeyDown={(e) => handleKeyDown(e, () => setMore(true))}
-            onClick={(e) => handleClick(e, () => setMore(true))}
+            onPointerUp={(e) => handlePointerUp(e, runKeep)}
+            onKeyDown={(e) => handleKeyDown(e, runKeep)}
+            onClick={(e) => handleClick(e, runKeep)}
           >
-            <Ellipsis className="size-3.5 text-muted" />
+            <Bookmark className={keptAlready ? 'size-3.5 fill-current text-mint-ink' : 'size-3.5 text-muted'} />
+            {keptAlready ? TODO_WORDS.unkeep : TODO_WORDS.keep}
           </Button>
-        </>
+        </div>
       )}
-      </>
-      )}
-      </div>
     </div>,
     document.body,
   );

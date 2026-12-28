@@ -1121,7 +1121,7 @@ const MessageRowInner = memo(function MessageRowInner({
       </div>
       {/* SCRATCH (the 待办 lab): a partner's proposal to end the topic is a card, not a bubble. */}
       {(message.content as { end_topic?: boolean } | null)?.end_topic === true ? (
-        <EndTopicCard messageId={message.id} />
+        <EndTopicCard messageId={message.id} sentence={message.text ?? ''} />
       ) : !isWithdrawn && (bodyNode || attachmentsNode) ? (
         <div
           data-message-bubble=""

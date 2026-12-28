@@ -48,7 +48,7 @@ interface Said {
   replies?: string[];
   /** The one of them he pressed. */
   chosen?: string;
-  /** The card with which a partner proposes to end the topic. */
+  /** The card with which a partner proposes to end the topic; `text` is its one sentence, what came of the matter. */
   end?: boolean;
 }
 interface Chat {
@@ -119,7 +119,7 @@ const STAND_IN: LabData = {
       id: 'toplab0000005', partner: 'release', title: '社区的那个 PR',
       messages: [
         { id: 'm_pr_1', by: 'agent', at: 200, text: '两处都按你说的定了：合进去，作者那边我回过了。' },
-        { id: 'm_pr_end', by: 'agent', at: 95, text: '', end: true },
+        { id: 'm_pr_end', by: 'agent', at: 95, text: '合进去了，排在最后，默认不开。', end: true },
       ],
     },
     // What follows is made up for the walk-through and says so on its rows.
@@ -127,14 +127,14 @@ const STAND_IN: LabData = {
       id: 'toplab0000006', partner: 'main', title: '演示话题：周报的格式',
       messages: [
         { id: 'm_demo_1', by: 'agent', at: 240, text: '周报按你定的三段写好了，以后每周五发。' },
-        { id: 'm_end_demo_1', by: 'agent', at: 238, text: '', end: true },
+        { id: 'm_end_demo_1', by: 'agent', at: 238, text: '周报的格式定了，以后每周五发。', end: true },
       ],
     },
     {
       id: 'toplab0000007', partner: 'pm', title: '演示话题：图标的颜色',
       messages: [
         { id: 'm_demo_2', by: 'agent', at: 330, text: '图标换成你选的那版了，三处都改好。' },
-        { id: 'm_end_demo_2', by: 'agent', at: 329, text: '', end: true },
+        { id: 'm_end_demo_2', by: 'agent', at: 329, text: '图标换好了，三处都改了。', end: true },
       ],
     },
   ],
@@ -353,6 +353,8 @@ function begin(data: LabData, opening: { form: HurryForm; empty?: boolean; endin
       by: each.by ?? 'partner',
       at: moment(each.at),
       hurry: each.hurry ?? null,
+      // A proposal to end a topic carries the partner's own sentence: the words of its card.
+      ...(each.kind === 'ending' ? { note: chat?.messages.find((said) => said.id === each.message)?.text ?? '' } : {}),
       ...(each.answeredAt === undefined ? {} : { answeredAt: moment(each.answeredAt) }),
       staged: each.staged,
     };
@@ -433,6 +435,8 @@ const designFrames = frames([
   lab('bar', '点一下气泡：待办和收藏在引用、复制后面', PHONE, { click: ['[data-todo] >> nth=1', '[data-message-bubble] >> nth=0'], wait: 600 }),
   lab('endings-open', '待办 · 三个话题可以结束，折成一行，点开', PHONE, { click: ['[data-folded="endings"] button'] }),
   lab('end-card', '话题里的卡片：结束这个话题？', PHONE, { click: ['[data-folded="endings"] button', '[data-todo-kind="ending"] >> nth=0'], wait: 600 }),
+  lab('end-card-answered', '话题里的卡片：答过以后留在话题里', PHONE, { click: ['[data-folded="endings"] button', '[data-todo-kind="ending"] >> nth=0', '[data-end-topic="stay"]'], wait: 600 }),
+  lab('end-card-desk', '桌面 · 话题里的卡片', DESK, { click: ['[data-folded="endings"] button', '[data-todo-kind="ending"] >> nth=0'], wait: 600 }),
   lab('desk', '桌面 · 待办', DESK),
   lab('all', '收件箱 · 全部（今天的样子）', PHONE, {}, {}, 'all'),
 ]);

@@ -191,7 +191,7 @@ function TodoRow({ todo, form, finePointer, folded, onOpen }: { todo: Todo; form
     >
       <DialogTitle className="flex items-center gap-2.5 pl-3 pr-9 pb-1.5 text-sm font-semibold">
         <BotAvatar avatar={bot?.avatar ?? null} name={name} size={24} />
-        <span className="min-w-0 truncate">{todo.what}</span>
+        <span className="min-w-0 truncate">{ending ? WORDS.endOne(place) : todo.what}</span>
       </DialogTitle>
       <TodoChoices todo={todo} sheet onDone={() => setMenu(null)} />
     </DialogContent>
@@ -257,7 +257,8 @@ function TodoRow({ todo, form, finePointer, folded, onOpen }: { todo: Todo; form
                 draggable={false}
                 className={clsx('min-w-0 flex-1 truncate text-scope-row leading-5 focus-visible:outline-none', answered ? 'font-normal text-muted' : 'font-medium text-foreground')}
               >
-                {folded ? place : todo.what}
+                {/* A proposal to end a topic names its topic: alone in the list it asks, under the fold's line the line asks. */}
+                {ending ? (folded ? place : WORDS.endOne(place)) : todo.what}
               </Link>
             )}
             line1End={(
@@ -293,7 +294,7 @@ function TodoRow({ todo, form, finePointer, folded, onOpen }: { todo: Todo; form
                 ) : null}
               </>
             )}
-            summary={folded ? name : place}
+            summary={ending ? todo.note || name : place}
             time={(
               <span
                 data-todo-time=""
@@ -456,10 +457,14 @@ export function KeptList() {
             const name = bot ? displayName(bot) : each.partner ?? '';
             return (
               <button
-                key={each.messageId}
+                key={`${each.messageId}:${each.words?.text ?? ''}`}
                 type="button"
                 data-kept={each.messageId}
-                onClick={() => navigate(`/chat/${encodeURIComponent(each.sessionId)}?msg=${encodeURIComponent(each.messageId)}`)}
+                onClick={() => {
+                  // Words he chose light up once where they stand.
+                  if (each.words) lightWhenThere(each.messageId, each.words.text, each.words.passage);
+                  void navigate(`/chat/${encodeURIComponent(each.sessionId)}?msg=${encodeURIComponent(each.messageId)}`);
+                }}
                 className={clsx(CONVERSATION_ROW_SURFACE_CLASS, 'w-full')}
               >
                 <ConversationRowBody

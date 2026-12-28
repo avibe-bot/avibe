@@ -412,12 +412,22 @@ async function todoWalk(base) {
     await page.waitForTimeout(900);
     seen.afterPaleSwipe = { pale: await page.locator('[data-todo-answered]').count(), crossed: await page.evaluate(() => [...document.querySelectorAll('[data-crossed]')].map((row) => row.textContent)) };
   });
+  await step('kept in search', async () => {
+    await click('[data-inbox-control] >> nth=0');
+    await page.waitForTimeout(800);
+    seen.kept = await page.evaluate(() => [...document.querySelectorAll('[data-kept]')].map((row) => row.textContent));
+    await snap('7-search-kept');
+    await click('[data-kept] >> nth=0');
+    await page.waitForTimeout(1200);
+    seen.keptOpens = await page.evaluate(() => document.querySelectorAll('[data-message-bubble]').length);
+    await snap('7-kept-opens');
+  });
   await step('chosen words', async () => {
     await open();
     const before = (await list()).length;
     await click('[data-todo] >> nth=1');
     await page.waitForTimeout(1200);
-    // Some words of the second message, chosen as a finger would choose them.
+    // Some words of the last message, chosen as a finger would choose them.
     const choose = (from, to) => page.evaluate(([start, end]) => {
       const bubbles = document.querySelectorAll('[data-message-bubble]');
       const bubble = bubbles[bubbles.length - 1];
@@ -433,28 +443,23 @@ async function todoWalk(base) {
       selection.addRange(range);
       return selection.toString();
     }, [from, to]);
+    // The bar over the words: today's row as it is, and under it the row of the two new ones.
     const bar = () => page.evaluate(() => {
       const found = document.querySelector('[role="toolbar"]');
       const box = found?.getBoundingClientRect();
-      const row = found?.querySelector('[data-selection-items]');
+      const row = (selector) => [...(found?.querySelector(selector)?.querySelectorAll('button') ?? [])].map((each) => `${each.textContent || each.getAttribute('aria-label')} ${Math.round(each.getBoundingClientRect().width)}`);
+      const first = found?.querySelector('[data-selection-items]');
       return found && box ? {
-        left: Math.round(box.left), right: Math.round(box.right), view: window.innerWidth,
-        items: [...(row?.querySelectorAll('button') ?? [])].map((each) => `${each.textContent || each.getAttribute('aria-label')} ${Math.round(each.getBoundingClientRect().width)}`),
-        scrolls: row ? row.scrollWidth > row.clientWidth + 1 : null,
+        left: Math.round(box.left), right: Math.round(box.right), height: Math.round(box.height), view: window.innerWidth,
+        today: row('[data-selection-items]'),
+        added: row('[data-selection-keep]'),
+        scrolls: first ? first.scrollWidth > first.clientWidth + 1 : null,
       } : null;
     });
     seen.chosen = await choose(0, 7);
     await page.waitForTimeout(500);
     seen.selectionBar = await bar();
     await snap('2-selection-bar');
-    if (await page.locator('[data-selection-more]').count()) {
-      await click('[data-selection-more]');
-      await page.waitForTimeout(300);
-      seen.selectionBarMore = await bar();
-      await snap('2-selection-bar-more');
-      await choose(0, 7);
-      await page.waitForTimeout(500);
-    }
     await click('[data-selection-todo]');
     await page.waitForTimeout(400);
     // A second passage of the same message: a second row, and still one sign under the message.
@@ -462,7 +467,13 @@ async function todoWalk(base) {
     await page.waitForTimeout(500);
     await click('[data-selection-todo]');
     await page.waitForTimeout(400);
-    seen.marksAfterChosen = await page.evaluate(() => [...document.querySelectorAll('[data-message-id]')].map((row) => row.querySelectorAll('[data-todo-mark]').length));
+    // And words he keeps for himself.
+    seen.keptChosen = await choose(1, 9);
+    await page.waitForTimeout(500);
+    await click('[data-selection-kept]');
+    await page.waitForTimeout(400);
+    seen.marksAfterChosen = await page.evaluate(() => [...document.querySelectorAll('[data-message-id]')].map((row) => ({ todo: row.querySelectorAll('[data-todo-mark]').length, kept: row.querySelectorAll('[data-kept-mark]').length })));
+    await snap('2-chosen-marks');
     await click(`button[aria-label="${await page.evaluate(() => window.__DESIGN__?.t('chat.back') ?? 'Back')}"]`);
     await page.waitForTimeout(900);
     seen.afterChosen = { before, after: await list() };
@@ -476,16 +487,20 @@ async function todoWalk(base) {
     }
     seen.lit = lit;
     await snap('2-chosen-lit');
-  });
-  await step('kept in search', async () => {
+    await click(`button[aria-label="${await page.evaluate(() => window.__DESIGN__?.t('chat.back') ?? 'Back')}"]`);
+    await page.waitForTimeout(900);
+    // The kept words stand under the search box, and lead back the same way.
     await click('[data-inbox-control] >> nth=0');
     await page.waitForTimeout(800);
-    seen.kept = await page.evaluate(() => [...document.querySelectorAll('[data-kept]')].map((row) => row.textContent));
-    await snap('7-search-kept');
+    seen.keptWords = await page.evaluate(() => [...document.querySelectorAll('[data-kept]')].map((row) => row.textContent));
+    await snap('7-search-kept-words');
     await click('[data-kept] >> nth=0');
-    await page.waitForTimeout(1200);
-    seen.keptOpens = await page.evaluate(() => document.querySelectorAll('[data-message-bubble]').length);
-    await snap('7-kept-opens');
+    lit = 0;
+    for (let tries = 0; tries < 25 && lit === 0; tries += 1) {
+      await page.waitForTimeout(120);
+      lit = await page.evaluate(() => document.querySelectorAll('[data-lit]').length);
+    }
+    seen.keptLit = lit;
   });
   await step('the card, and adding himself', async () => {
     await open();
@@ -495,7 +510,16 @@ async function todoWalk(base) {
     await snap('6-list-endings-open');
     await click('[data-todo-kind="ending"] >> nth=0');
     await page.waitForTimeout(1200);
-    seen.endCard = await page.evaluate(() => document.querySelector('[data-end-topic-card]')?.textContent ?? null);
+    seen.endCard = await page.evaluate(() => {
+      const card = document.querySelector('[data-end-topic-card]');
+      const box = card?.getBoundingClientRect();
+      return card && box ? {
+        words: card.textContent,
+        sentence: card.querySelector('[data-end-topic-sentence]')?.textContent ?? null,
+        buttons: [...card.querySelectorAll('button')].map((each) => each.textContent),
+        width: Math.round(box.width), height: Math.round(box.height),
+      } : null;
+    });
     await snap('6-end-card');
     const bubble = await box('[data-message-bubble] >> nth=0');
     await page.mouse.click(bubble.x + 40, bubble.y + 16);

@@ -28,6 +28,8 @@ export interface Todo {
   answeredAt?: string | null;
   /** He chose some of the message's words: they are the row's line, and light up once when the row is opened. */
   words?: { text: string; passage: Passage | null };
+  /** A proposal to end a topic: the one sentence the partner wrote itself, what came of the matter. */
+  note?: string;
   /** Made up for the walk-through: it stands under a 演示 label. */
   staged?: boolean;
 }
@@ -48,6 +50,8 @@ export interface Kept {
   partner: string | null;
   topic: string | null;
   at: string;
+  /** He chose some of the message's words: they are the line, and light up once when it is opened. */
+  words?: { text: string; passage: Passage | null };
 }
 
 /** How 急 looks in a row: a word in warm ink, or the product's small tag. */
@@ -58,8 +62,8 @@ export interface TodoState {
   crossed: Crossed[];
   kept: Kept[];
   form: HurryForm;
-  /** His answer to a proposal to end a topic, by the message that carries the card. */
-  endings: Record<string, 'end' | 'stay'>;
+  /** His answer to a proposal to end a topic and when he gave it, by the message that carries the card. */
+  endings: Record<string, { answer: 'end' | 'stay'; at: string }>;
 }
 
 let state: TodoState = { todos: [], crossed: [], kept: [], form: 'word', endings: {} };
@@ -117,8 +121,12 @@ export const todoStore = {
   of(messageId: string): Todo | undefined {
     return state.todos.find((each) => each.messageId === messageId && each.kind === 'message' && !each.words);
   },
+  /** The message itself, kept; words chosen from it are lines of their own. */
   keptOf(messageId: string): Kept | undefined {
-    return state.kept.find((each) => each.messageId === messageId);
+    return state.kept.find((each) => each.messageId === messageId && !each.words);
+  },
+  keptWords(messageId: string, text: string): Kept | undefined {
+    return state.kept.find((each) => each.messageId === messageId && each.words?.text === text);
   },
   /** He adds a message himself, or some of its words: several from one message are several rows. */
   add(todo: Omit<Todo, 'id' | 'by' | 'at' | 'hurry' | 'kind'>) {
@@ -148,19 +156,17 @@ export const todoStore = {
   setHurry(id: string, hurry: Hurry) {
     set({ todos: state.todos.map((each) => (each.id === id ? { ...each, hurry } : each)) });
   },
+  /** Kept, or taken back: the message itself, or these words of it. */
   toggleKept(kept: Kept) {
-    set({
-      kept: todoStore.keptOf(kept.messageId)
-        ? state.kept.filter((each) => each.messageId !== kept.messageId)
-        : [{ ...kept }, ...state.kept],
-    });
+    const same = (each: Kept) => each.messageId === kept.messageId && (each.words?.text ?? null) === (kept.words?.text ?? null);
+    set({ kept: state.kept.some(same) ? state.kept.filter((each) => !same(each)) : [{ ...kept }, ...state.kept] });
   },
   /** His answer to the card 「结束这个话题？」: either way the proposal is settled and leaves the list.
    *  Ending the topic takes along what still waited in it. */
   answerEnding(messageId: string, answer: 'end' | 'stay') {
     const isProposal = (each: Todo) => each.messageId === messageId && each.kind === 'ending';
     const proposal = state.todos.find(isProposal) ?? state.crossed.find(isProposal);
-    set({ endings: { ...state.endings, [messageId]: answer } });
+    set({ endings: { ...state.endings, [messageId]: { answer, at: now() } } });
     if (!proposal) return;
     todoStore.cross(proposal.id, 'you');
     if (answer !== 'end') return;
@@ -196,11 +202,12 @@ export const WORDS = {
   byEnding: '话题结束了',
   byPartner: (name: string) => `${name}划掉的`,
   endTopic: '结束这个话题？',
-  endCard: '这件办完了，结束这个话题？',
+  /** In the list, where the row stands alone: which topic. */
+  endOne: (topic: string) => `结束「${topic}」？`,
   end: '结束',
   stay: '还要聊',
-  ended: '话题结束了。',
-  stays: '好，接着聊。',
+  ended: '已结束',
+  stays: '还要聊',
   endings: (count: number) => `${count} 个话题可以结束`,
   add: '待办',
   keep: '收藏',
@@ -209,6 +216,5 @@ export const WORDS = {
   hurryTitle: '着急程度',
   staged: '演示',
   more: '更多',
-  back: '返回',
   mainChat: '主对话',
 };

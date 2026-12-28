@@ -4,7 +4,7 @@
 import type { ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { Bookmark, CircleDashed } from 'lucide-react';
+import { Bookmark, CircleCheck, CircleDashed } from 'lucide-react';
 import clsx from 'clsx';
 
 import type { WorkbenchMessage } from '../../../context/ApiContext';
@@ -127,25 +127,40 @@ export function TodoBarItems({ message, itemClass, onDone }: { message: Workbenc
   );
 }
 
-/** A partner thinks the matter is done. It may say so; ending is his. Two answers of equal standing, the same button. */
-export function EndTopicCard({ messageId }: { messageId: string }) {
+/** A partner thinks the matter is done. It may say so; ending is his. One of the family of the cards that ask
+ *  him something in a chat (the shell of `VaultRequestCard`): the mark in its tinted square, what is asked, one line
+ *  below it, a first button and a second. Mint, the colour of a thing done: ending is undone with one tap.
+ *  Answered, it keeps standing in the topic as what happened. */
+export function EndTopicCard({ messageId, sentence }: { messageId: string; sentence: string }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const { showToast } = useToast();
   const { endings } = useTodos();
-  const answer = endings[messageId];
+  const answered = endings[messageId];
+  const hour = (at: string) => {
+    const then = new Date(at);
+    return `${String(then.getHours()).padStart(2, '0')}:${String(then.getMinutes()).padStart(2, '0')}`;
+  };
   return (
-    <div data-end-topic-card="" className="flex max-w-full flex-col items-start gap-3 rounded-xl border border-edge bg-surface px-4 py-3.5 shadow-elevation-0">
-      <p className="text-sm leading-relaxed text-foreground">{WORDS.endCard}</p>
-      {answer ? (
-        <p role="status" className="text-xs leading-relaxed text-muted">
-          {answer === 'end' ? WORDS.ended : WORDS.stays}
-        </p>
+    <div data-end-topic-card="" className="flex w-full max-w-xl flex-wrap items-center gap-x-3 gap-y-2.5 rounded-xl border border-edge bg-surface px-3.5 py-3 shadow-elevation-0">
+      <div className="flex min-w-0 flex-1 basis-52 items-center gap-3">
+        <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-mint/15 text-mint-ink">
+          <CircleCheck className="size-4" aria-hidden="true" />
+        </div>
+        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="text-[12px] text-muted">{WORDS.endTopic}</span>
+          {/* The partner's own sentence: what came of the matter. */}
+          {sentence ? <bdi data-end-topic-sentence="" className="text-[13px] font-semibold leading-snug text-foreground">{sentence}</bdi> : null}
+        </div>
+      </div>
+      {answered ? (
+        <span role="status" data-end-topic-answer={answered.answer} className="ml-auto shrink-0 text-xs text-muted">
+          {answered.answer === 'end' ? WORDS.ended : WORDS.stays} <span className="tabular-nums">{hour(answered.at)}</span>
+        </span>
       ) : (
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">
           <Button
             type="button"
-            variant="secondary"
             size="sm"
             data-end-topic="end"
             onClick={() => {
@@ -157,7 +172,7 @@ export function EndTopicCard({ messageId }: { messageId: string }) {
           >
             {WORDS.end}
           </Button>
-          <Button type="button" variant="secondary" size="sm" data-end-topic="stay" onClick={() => todoStore.answerEnding(messageId, 'stay')}>
+          <Button type="button" variant="ghost" size="sm" className="text-muted" data-end-topic="stay" onClick={() => todoStore.answerEnding(messageId, 'stay')}>
             {WORDS.stay}
           </Button>
         </div>
