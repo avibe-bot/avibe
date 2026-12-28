@@ -26,15 +26,15 @@ import shlex
 import threading
 import uuid
 from collections.abc import Iterable
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache
+from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from sqlalchemy import and_, case, func, or_, select, text, tuple_
+from sqlalchemy import and_, case, func, or_, select, tuple_
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -676,6 +676,38 @@ def get_vault_settings(conn: Connection) -> dict[str, Any]:
     return _normalize_vault_settings(_loads(raw))
 
 
+@contextmanager
+def _secure_delete(conn: Connection):
+    # INSERTs and metadata-only updates can move adjacent records during a
+    # B-tree split. Secure the write from the start, not just the final DELETE:
+    # SQLite cannot reach already freed copies retroactively at cutover.
+    previous = conn.exec_driver_sql("PRAGMA secure_delete").scalar_one()
+    if previous == 1:
+        yield
+        return
+    conn.exec_driver_sql("PRAGMA secure_delete = ON")
+    try:
+        yield
+    finally:
+        # SQLite spells its third mode FAST, not a numeric boolean.
+        try:
+            conn.exec_driver_sql("PRAGMA secure_delete = FAST" if previous == 2 else "PRAGMA secure_delete = OFF")
+        except Exception:
+            conn.invalidate()
+            raise
+
+
+def _secure_vault_write(operation):
+    """Scope secure deletion to a Vault operation, never to the pooled connection."""
+    @wraps(operation)
+    def guarded(conn: Connection, *args, **kwargs):
+        with _secure_delete(conn):
+            return operation(conn, *args, **kwargs)
+
+    return guarded
+
+
+@_secure_vault_write
 def save_vault_settings(conn: Connection, payload: dict[str, Any], *, user_context: Any = None) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise VaultServiceError("vault settings payload must be an object")
@@ -853,7 +885,7 @@ def read_wal_cleanup_owed(conn: Connection, *, for_update: bool = False) -> dict
     if type(state.get("generation")) is not int or state["generation"] < 1:
         return None
     names = state.get("secrets")
-    if not isinstance(names, list) or not names or not all(
+    if not isinstance(names, list) or (not names and state.get("passkey") is not True) or not all(
         isinstance(n, str) and vault_crypto.is_valid_secret_name(n) for n in names
     ):
         return None
@@ -878,13 +910,15 @@ def read_wal_cleanup_owed(conn: Connection, *, for_update: bool = False) -> dict
     return state
 
 
+@_secure_vault_write
 def _save_wal_cleanup_meta(conn: Connection, key: str, value: dict | int) -> None:
     values = {"value_json": json.dumps(value), "updated_at": _now()}
     stmt = sqlite_insert(state_meta).values(key=key, **values)
     conn.execute(stmt.on_conflict_do_update(index_elements=[state_meta.c.key], set_=values))
 
 
-def mark_wal_cleanup_owed(conn: Connection, secret_name: str, *, now: datetime | None = None) -> dict:
+def mark_wal_cleanup_owed(conn: Connection, secret_name: str | None, *, now: datetime | None = None) -> dict:
+    """A passkey cutover (None) needs a checkpoint even in an empty Vault."""
     state = read_wal_cleanup_owed(conn, for_update=True)
     stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
     if state is None:
@@ -900,7 +934,9 @@ def mark_wal_cleanup_owed(conn: Connection, secret_name: str, *, now: datetime |
         }
     state["generation"] += 1
     _save_wal_cleanup_meta(conn, WAL_CLEANUP_GENERATION_META_KEY, state["generation"])
-    if secret_name not in state["secrets"]:
+    if secret_name is None:
+        state["passkey"] = True
+    elif secret_name not in state["secrets"]:
         state["secrets"].append(secret_name)
     state.update(last_busy=True, last_attempt_at=stamp)
     _save_wal_cleanup_meta(conn, WAL_CLEANUP_OWED_META_KEY, state)
@@ -924,6 +960,7 @@ def record_wal_cleanup_attempt(
     return state, should_warn
 
 
+@_secure_vault_write
 def clear_wal_cleanup_owed(conn: Connection, *, secret_names: Iterable[str] | None = None) -> list[str]:
     state = read_wal_cleanup_owed(conn, for_update=True)
     if not state:
@@ -931,7 +968,7 @@ def clear_wal_cleanup_owed(conn: Connection, *, secret_names: Iterable[str] | No
     names = state["secrets"]
     verified = set(names if secret_names is None else secret_names)
     cleared = [n for n in names if n in verified]
-    if cleared:
+    if state.pop("passkey", False) or cleared:
         state["secrets"] = [n for n in names if n not in verified]
         if state["secrets"]:
             _save_wal_cleanup_meta(conn, WAL_CLEANUP_OWED_META_KEY, state)
@@ -4161,6 +4198,7 @@ def _establish_vault_setup(
     return stored
 
 
+@_secure_vault_write
 def complete_vault_setup(
     conn: Connection, payload: dict[str, Any], *, rp_id: str, origin: str, user_context: Any = None,
 ) -> dict[str, Any]:
@@ -4216,10 +4254,11 @@ def purge_expired_passkey_change(conn: Connection) -> None:
     # writer: a different tab may already have replaced the expired slot.
     state = _read_rotation(conn)
     if state and state["expires_at"] <= _standard_upgrade_now_iso():
-        _reserve_vault_setup(conn)
-        state = _read_rotation(conn)
-        if state and state["expires_at"] <= _standard_upgrade_now_iso():
-            _clear_rotation(conn)
+        with _secure_delete(conn):
+            _reserve_vault_setup(conn)
+            state = _read_rotation(conn)
+            if state and state["expires_at"] <= _standard_upgrade_now_iso():
+                _clear_rotation(conn)
 
 
 def _reserve_upgrade_target(conn: Connection, name: str) -> None:
@@ -4310,7 +4349,33 @@ def _rotation_root(conn: Connection, rp_id: str, count: int, target: str | None 
 
 def _passkey_settings(conn: Connection) -> dict:
     value = _loads(conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == PASSKEY_SETTINGS_KEY)))
-    return value if isinstance(value, dict) else {}
+    if not isinstance(value, dict):
+        return {}
+    drift = value.get("drifted_since")
+    if not isinstance(drift, dict):
+        value.pop("drifted_since", None)
+    else:
+        value["drifted_since"] = {
+            fid: ts for fid, ts in drift.items()
+            if isinstance(ts, str) and ts.endswith(("+00:00", "Z")) and _parse_iso_datetime(ts)
+        }
+    return value
+
+
+def _save_passkey_drift(conn: Connection, settings: dict, drift: dict[str, str]) -> None:
+    if settings.get("drifted_since", {}) == drift:
+        return
+    if drift:
+        settings["drifted_since"] = drift
+    else:
+        settings.pop("drifted_since", None)
+    _save_rotation_meta(conn, PASSKEY_SETTINGS_KEY, settings)
+
+
+def _prune_passkey_drift(conn: Connection, survivor: str | None = None) -> None:
+    settings = _passkey_settings(conn)
+    drift = settings.get("drifted_since", {})
+    _save_passkey_drift(conn, settings, {fid: ts for fid, ts in drift.items() if fid == survivor})
 
 
 def _verified_surface(value: Any) -> bool:
@@ -4325,13 +4390,14 @@ def _verified_surfaces(row) -> list[dict]:
     return [s for s in saved[-32:] if _verified_surface(s)] if isinstance(saved, list) else []
 
 
-def _passkey_summary(row) -> dict:
+def _passkey_summary(row, drift: dict[str, str]) -> dict:
     surfaces = _verified_surfaces(row)
     provider = row["provider_id"] if row["aaguid"] else None
     return {
         "id": row["id"], "created_at": row["created_at"], "last_verified_at": row["last_verified_at"],
         "provider_id": provider, "independence": "unverified" if provider in (None, "unknown") else "verified",
         "status": row["status"] or "active", "is_legacy": row["aaguid"] is None,
+        "drifted_at": drift.get(row["id"]) if row["status"] == "drifted" else None,
         "verified_browser_count": len({s["browser_family"] for s in surfaces}),
         "verified_device_count": len({s["device_class"] for s in surfaces}),
     }
@@ -4341,11 +4407,55 @@ def _rollback_pending(conn: Connection) -> bool:
     return conn.scalar(select(state_meta.c.key).where(state_meta.c.key == rotation.REVOKE_ROLLBACK)) is not None
 
 
-def _clear_revoke_rollback(conn: Connection) -> bool:
+@_secure_vault_write
+def _clear_revoke_rollback(conn: Connection, *, superseded: dict | None = None) -> bool:
     deleted = conn.execute(state_meta.delete().where(state_meta.c.key == rotation.REVOKE_ROLLBACK))
     if deleted.rowcount:
-        audit(conn, "vault-passkey-revoke-rollback-cleared", delivery={})
+        mark_wal_cleanup_owed(conn, None)
+        if superseded:
+            audit(conn, "vault-passkey-revoke-rollback-superseded", delivery=superseded)
+        else:
+            audit(conn, "vault-passkey-revoke-rollback-cleared", delivery={})
     return bool(deleted.rowcount)
+
+
+def _expire_superseded_rollback(conn: Connection, rp_id: str) -> None:
+    # An older binary can rotate the root without knowing about the rollback
+    # slot. Never infer supersession from missing setup or unusable custody.
+    def mismatch() -> tuple[str, str] | None:
+        raw = conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == rotation.REVOKE_ROLLBACK))
+        if not isinstance(raw, str):
+            return None
+        try:
+            expected = _parse_json_no_duplicate_keys(raw, max_bytes=rotation.MAX_ROLLBACK_BYTES)["new_root_sha256"]
+            if not rotation.TAG.fullmatch(expected):
+                return None
+            setup = _read_vault_setup(conn)
+            if not setup:
+                return None
+            base = _parse_json_no_duplicate_keys(setup["wrap_meta"])
+            rotation.validate_base(base, rp_id)
+            active = vault_policy.identity_hash(base)
+            return (expected, active) if active != expected else None
+        except (KeyError, TypeError, ValueError, RecursionError, SigningPolicyError):
+            return None
+
+    # Keep ordinary status reads read-only. Recheck both sides under the same
+    # writer reservation as the delete and audit, before opening a read snapshot.
+    if not mismatch():
+        return
+    with _secure_delete(conn):
+        _reserve_vault_setup(conn)
+        changed = mismatch()
+        if not changed:
+            return
+        expected, active = changed
+        try:
+            root = _rotation_root(conn, rp_id, _protected_item_count(conn))
+        except (VaultPasskeyChangeError, SigningPolicyError):
+            return
+        if not root.requires_root_attestation and root.root_sha256 == active:
+            _clear_revoke_rollback(conn, superseded={"old_new_root_sha256": expected, "active_root_sha256": active})
 
 
 def _verify_revoke_open(conn: Connection, payload: dict) -> None:
@@ -4381,8 +4491,10 @@ def _prune_revoke_headers(conn: Connection, secret_id: str, fields: list[str] | 
         headers.pop(key, None)
     if len(headers) != previous:
         _save_rotation_meta(conn, rotation.REVOKE_ROLLBACK, backup)
+        mark_wal_cleanup_owed(conn, None)
 
 
+@_secure_vault_write
 def record_passkey_status(conn: Connection, action: str, payload: Any, *, user_context: Any = None) -> dict:
     require_instance_owner_access(user_context=user_context)
     if not isinstance(payload, dict) or not isinstance(payload.get("factor_id"), str) or not payload["factor_id"]:
@@ -4414,8 +4526,16 @@ def record_passkey_status(conn: Connection, action: str, payload: Any, *, user_c
             changes["probe_fp"] = payload["probe_fp"]
         if "rollback_clear_proof" in payload:
             _verify_revoke_open(conn, payload)
+    # Assertions and repeat reports both move updated_at, not the onset of drift.
+    settings = _passkey_settings(conn)
+    drift = dict(settings.get("drifted_since", {}))
+    if action == "verified":
+        drift.pop(factor["id"], None)
+    elif factor["status"] != "drifted" or factor["id"] not in drift:
+        drift[factor["id"]] = now
+    _save_passkey_drift(conn, settings, drift)
     conn.execute(vault_auth_factors.update().where(c.id == factor["id"]).values(**changes))
-    return {"ok": True, "key": _passkey_summary({**factor, **changes})}
+    return {"ok": True, "key": _passkey_summary({**factor, **changes}, drift)}
 
 
 def get_vault_passkey_status(
@@ -4427,6 +4547,7 @@ def get_vault_passkey_status(
     is_owner = context.is_instance_owner and (owner_session_ok is None or owner_session_ok is True)
     if is_owner:
         purge_expired_passkey_change(conn)
+        _expire_superseded_rollback(conn, "sandbox.avibe.bot")
     # Pin one read snapshot even on SQLite connections where SELECT alone doesn't begin a transaction.
     with conn.begin_nested():
         protected_count = _protected_item_count(conn)
@@ -4474,17 +4595,20 @@ def get_vault_passkey_status(
                 reason = "passkey_change_in_flight"
             elif _conversion_in_flight(conn, _standard_upgrade_now_iso()):
                 reason = "conversion_in_flight"
+        settings = _passkey_settings(conn)
+        drift = settings.get("drifted_since", {})
         return {
-            **status, "keys": [_passkey_summary(f) for f in factors], "max_keys": 2,
+            **status, "keys": [_passkey_summary(f, drift) for f in factors], "max_keys": 2,
             "extra_authz_factor_count": active_count - len(factors), "revoke_rollback_pending": pending,
             "can_add": add_reason is None, "add_blocked_reason": add_reason,
-            "single_key_notice_dismissed": configured and _passkey_settings(conn).get("single_key_notice_dismissed") is True,
+            "single_key_notice_dismissed": configured and settings.get("single_key_notice_dismissed") is True,
             "can_reset": configured and reason is None, "reset_blocked_reason": reason,
             "can_change": change_reason is None, "change_blocked_reason": change_reason,
             "staged_change_state": staged["state"] if staged else None, "legacy": legacy,
         }
 
 
+@_secure_vault_write
 def reset_vault_passkey(conn: Connection, *, user_context: Any = None) -> dict[str, Any]:
     """Forget enrollment only under the same writer reservation as setup and Protected writes."""
     require_instance_owner_access(user_context=user_context)
@@ -4509,6 +4633,9 @@ def reset_vault_passkey(conn: Connection, *, user_context: Any = None) -> dict[s
         cleared_rollback = _clear_revoke_rollback(conn)
         setup = conn.execute(state_meta.delete().where(state_meta.c.key == vault_setup.META_KEY))
         factors = conn.execute(vault_auth_factors.delete().where(vault_auth_factors.c.kind == "webauthn"))
+        if not cleared_rollback and (setup.rowcount > 0 or factors.rowcount > 0):
+            mark_wal_cleanup_owed(conn, None)
+        _prune_passkey_drift(conn)
         challenges = conn.execute(
             vault_operation_challenges.delete().where(vault_operation_challenges.c.consumed_at.is_(None))
         )
@@ -4595,6 +4722,7 @@ def _read_persisted_webauthn_user_handle(conn: Connection) -> bytes | None:
     return _parse_persisted_webauthn_user_handle(raw)
 
 
+@_secure_vault_write
 def _load_or_create_webauthn_user_handle(conn: Connection) -> bytes:
     candidate = vault_webauthn.b64encode(secrets.token_bytes(WEBAUTHN_USER_HANDLE_BYTES))
     statement = sqlite_insert(state_meta).values(
@@ -4746,6 +4874,7 @@ def _create_webauthn_assertion_challenge(
     }
 
 
+@_secure_vault_write
 def _verify_webauthn_operation_authz(
     conn: Connection,
     payload: dict[str, Any] | None,
@@ -4807,6 +4936,7 @@ def _verify_webauthn_operation_authz(
     return factor_id, challenge
 
 
+@_secure_vault_write
 def _reserve_signing_policy_target(conn: Connection, name: str) -> None:
     # First access: reserve SQLite's writer before any target/factor snapshot.
     conn.execute(vault_secrets.update().where(vault_secrets.c.name == name).values(updated_at=vault_secrets.c.updated_at))
@@ -4932,6 +5062,7 @@ def _verify_signing_policy_downgrade(
         raise SigningPolicyError("authz_expired", "This policy authorization expired during verification")
 
 
+@_secure_vault_write
 def complete_signing_policy_downgrade(
     conn: Connection, name: str, payload: dict[str, Any], *, rp_id: str, origin: str,
     user_context: Any = None,
@@ -5223,6 +5354,7 @@ def verify_standard_reveal_authorization(
         }
 
 
+@_secure_vault_write
 def record_standard_reveal_use(
     conn: Connection,
     name: str,
@@ -5815,9 +5947,7 @@ def purge_expired_standard_upgrade_staged(
 ) -> int:
     """Purge expired staged conversion rows under PRAGMA secure_delete = ON."""
     cutoff = now_iso or _standard_upgrade_now_iso()
-    secure_delete = conn.exec_driver_sql("PRAGMA secure_delete").scalar_one()
-    conn.exec_driver_sql("PRAGMA secure_delete=ON")
-    try:
+    with _secure_delete(conn):
         stmt = vault_standard_upgrade_staged.delete().where(
             vault_standard_upgrade_staged.c.expires_at <= cutoff
         )
@@ -5829,8 +5959,6 @@ def purge_expired_standard_upgrade_staged(
             stmt = stmt.where(vault_standard_upgrade_staged.c.verify_challenge_id.in_(verify_challenge_ids))
         res = conn.execute(stmt)
         return int(res.rowcount or 0)
-    finally:
-        conn.exec_driver_sql(f"PRAGMA secure_delete={int(secure_delete)}")
 
 
 def _purge_expired_standard_upgrade_staged(conn: Connection, *, now_iso: str | None = None) -> int:
@@ -5975,7 +6103,6 @@ def create_standard_upgrade_challenge(
     _reserve_upgrade_target(conn, name)
     row = _require_row(conn, name)
     if str(row.get("kind") or "") == "keypair":
-        conn.execute(text("PRAGMA secure_delete = ON"))
         _purge_expired_standard_upgrade_staged(conn)
         key_info = _require_standard_upgrade_key_target(conn, row)
         root_state = _resolve_standard_upgrade_root_and_factors(conn, rp_id=rp_id)
@@ -6476,8 +6603,8 @@ def _decode_canonical_b64(value: Any, *, exact_len: int | None = None, min_len: 
     return raw
 
 
-def _parse_json_no_duplicate_keys(raw: str) -> Any:
-    if len(raw.encode("utf-8")) > vault_protected_hd.MAX_WRAP_BYTES:
+def _parse_json_no_duplicate_keys(raw: str, *, max_bytes: int = vault_protected_hd.MAX_WRAP_BYTES) -> Any:
+    if len(raw.encode("utf-8")) > max_bytes:
         raise ValueError("JSON payload exceeds maximum allowed size")
 
     def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -6556,6 +6683,7 @@ def _validate_protected_upgrade_envelope(
     return Sealed(ciphertext=ciphertext, nonce=nonce, wrap_meta=canonical_wrap_meta)
 
 
+@_secure_vault_write
 def commit_standard_upgrade(
     conn: Connection,
     name: str,
@@ -6594,7 +6722,6 @@ def commit_standard_upgrade(
         raise InvalidRequestError(f"envelopes must contain 1 to {MAX_PROTECTED_SECRET_FIELDS} items")
 
     session_binding = _resolve_owner_session_binding(owner_ctx, owner_session_binding)
-    conn.execute(text("PRAGMA secure_delete = ON"))
     _reserve_upgrade_target(conn, name)
     with conn.begin_nested():
         row = _require_row(conn, name)
@@ -6960,6 +7087,7 @@ def _validate_protected_upgrade_key_envelope(
     return Sealed(ciphertext=ciphertext, nonce=nonce, wrap_meta=canonical_wrap_meta), expected_public
 
 
+@_secure_vault_write
 def stage_standard_upgrade_key(
     conn: Connection,
     name: str,
@@ -6991,7 +7119,6 @@ def stage_standard_upgrade_key(
         raise InvalidRequestError(str(exc)) from exc
 
     session_binding = _resolve_owner_session_binding(owner_ctx, owner_session_binding)
-    conn.execute(text("PRAGMA secure_delete = ON"))
     _reserve_upgrade_target(conn, name)
     with conn.begin_nested():
         _purge_expired_standard_upgrade_staged(conn)
@@ -7162,6 +7289,7 @@ def stage_standard_upgrade_key(
         }
 
 
+@_secure_vault_write
 def cancel_standard_upgrade_key(
     conn: Connection,
     name: str,
@@ -7181,7 +7309,6 @@ def cancel_standard_upgrade_key(
     except vault_standard_upgrade.StandardUpgradeContextError as exc:
         raise InvalidRequestError(str(exc)) from exc
     session_binding = _resolve_owner_session_binding(owner_ctx, owner_session_binding)
-    conn.execute(text("PRAGMA secure_delete = ON"))
     with conn.begin_nested():
         _purge_expired_standard_upgrade_staged(conn)
         stmt = vault_standard_upgrade_staged.delete().where(
@@ -7302,6 +7429,7 @@ def _verify_key_upgrade_proof_slot(
     raise ValueError(f"unsupported hd proof slot {slot}")
 
 
+@_secure_vault_write
 def commit_standard_upgrade_key(
     conn: Connection,
     name: str,
@@ -7343,7 +7471,6 @@ def commit_standard_upgrade_key(
         raise InvalidRequestError("signatures must be a non-empty object")
 
     session_binding = _resolve_owner_session_binding(owner_ctx, owner_session_binding)
-    conn.execute(text("PRAGMA secure_delete = ON"))
     _reserve_upgrade_target(conn, name)
     with conn.begin_nested():
         staged_row = conn.execute(
@@ -8042,6 +8169,7 @@ def _commit_rotation(conn: Connection, state: dict, payload: dict, count: int, o
         removed = conn.execute(retire)
         if not removed.rowcount:
             raise VaultPasskeyChangeError("state_changed")
+        _prune_passkey_drift(conn, survivor if survivor != target else None)
         registrations = {survivor: registrations[survivor]} if survivor != target and survivor in registrations else {}
     if survivor != target:
         c = vault_auth_factors.c
@@ -8079,6 +8207,7 @@ def _commit_rotation(conn: Connection, state: dict, payload: dict, count: int, o
     return {"changed": True, "wrap_meta": state["new_wrap_meta"]}
 
 
+@_secure_vault_write
 def change_vault_passkey(
     conn: Connection, action: str, payload: dict, *, rp_id: str, origin: str, vault_host: str,
     load_binding_key, user_context: Any = None,
@@ -8099,6 +8228,8 @@ def change_vault_passkey(
                 _clear_rotation(conn)
             status = get_vault_passkey_status(conn, user_context=owner, owner_session_ok=True)
             return {"ok": True, "cancelled": matched, "passkey": status}
+        if action == "begin":
+            _expire_superseded_rollback(conn, rp_id)
         if _rollback_pending(conn):
             raise VaultPasskeyChangeError("revoke_rollback_pending")
         count = _protected_item_count(conn)
@@ -8168,6 +8299,8 @@ def change_vault_passkey(
                 result = _stage_rotation(conn, state, payload, count, base, load_binding_key)
             else:
                 result = _commit_rotation(conn, state, payload, count, base, revoke=action == "revoke")
+                if state["mode"] == "replace":
+                    mark_wal_cleanup_owed(conn, None)
                 status = get_vault_passkey_status(conn, user_context=owner, owner_session_ok=True)
                 return {"ok": True, **result, "passkey": status}
         except (InvalidProtectedAuthzError, vault_webauthn.WebAuthnVerificationError) as exc:
@@ -8177,6 +8310,7 @@ def change_vault_passkey(
         return {"ok": True, "rotation_id": state["rotation_id"], **result}
 
 
+@_secure_vault_write
 def register_webauthn_factor(
     conn: Connection,
     payload: dict[str, Any],
@@ -8302,6 +8436,7 @@ def fulfill_pending_provision_requests_for_secret(
     return int(result.rowcount or 0)
 
 
+@_secure_vault_write
 def create_secret(
     conn: Connection,
     *,
@@ -8612,6 +8747,7 @@ def _create_secret(
     return _meta_payload(_require_row(conn, name))
 
 
+@_secure_vault_write
 def link_secret_to_skills(conn: Connection, secret_name: str, skills: list[str], *, source: str = "agent") -> None:
     if not skills:
         return
@@ -8628,6 +8764,7 @@ def link_secret_to_skills(conn: Connection, secret_name: str, skills: list[str],
     audit(conn, "tags-updated", secret_name=secret_name, delivery={"source": source, "tags": updated})
 
 
+@_secure_vault_write
 def update_secret_tags(
     conn: Connection,
     secret_name: str,
@@ -8647,6 +8784,7 @@ def update_secret_tags(
     return _meta_payload(dict(row) | {"tags": json.dumps(normalized) if normalized else None})
 
 
+@_secure_vault_write
 def update_secret_metadata(
     conn: Connection,
     secret_name: str,
@@ -8778,6 +8916,7 @@ def update_secret_metadata(
     return _meta_payload(_require_row(conn, secret_name))
 
 
+@_secure_vault_write
 def update_secret_classification(
     conn: Connection,
     secret_name: str,
@@ -8912,6 +9051,7 @@ def capture_hd_bitcoin_types(conn: Connection, name: str, *, user_context: Any =
             "base": base, "prepared": meta.get("bitcoin_profile") == vault_hd.BITCOIN_PROFILE}
 
 
+@_secure_vault_write
 def commit_hd_bitcoin_types(
     conn: Connection, snapshot: dict[str, Any], accounts: list[dict[str, Any]], *, user_context: Any = None,
 ) -> dict[str, Any]:
@@ -8950,6 +9090,7 @@ def commit_hd_bitcoin_types(
         return _meta_payload(_require_row(conn, row["name"]))
 
 
+@_secure_vault_write
 def update_hd_account(
     conn: Connection, name: str, *, account: int | None = None,
     changes: dict[str, Any] | None = None, user_context: Any = None,
@@ -9004,6 +9145,7 @@ def update_hd_account(
     return _meta_payload(_require_row(conn, name))
 
 
+@_secure_vault_write
 def store_pubkey_pin(
     conn: Connection,
     name: str,
@@ -9187,6 +9329,7 @@ def _legacy_protected_vmk_wrap_meta(conn: Connection) -> str | None:
     ).scalar_one_or_none()
 
 
+@_secure_vault_write
 def rotate_secret(
     conn: Connection,
     name: str,
@@ -9225,6 +9368,8 @@ def rotate_secret(
     )
     if result.rowcount != 1:
         raise SecretConflictError(f"secret {name!r} changed while its value was being updated")
+    if row["protection"] == "protected":
+        _prune_revoke_headers(conn, row["id"], [""])
     _expire_pending_requests_for_secret(conn, name, reason="request-expired-envelope-changed")
     _expire_active_grants_for_secret(conn, name, cache=cache, reason="grant-expired-envelope-changed")
     audit(conn, "updated", secret_name=name)
@@ -9255,6 +9400,7 @@ def _require_field_record(row: dict[str, Any], field_name: str, record: str) -> 
         raise RecordMismatchError(f"record does not match field {field_name!r} on {row['name']}")
 
 
+@_secure_vault_write
 def update_secret_field(
     conn: Connection,
     secret_name: str,
@@ -9327,6 +9473,8 @@ def update_secret_field(
         if current.get("id") == row.get("id"):
             _require_field_record(current, field_name, record)
         raise SecretConflictError(f"secret {secret_name!r} changed while the field was being updated")
+    if op == "replace" and row["protection"] == "protected":
+        _prune_revoke_headers(conn, row["id"], ["" if field_name == default_field else field_name])
     _expire_envelope_change(conn, secret_name, cache=cache, release_scopes=release_scopes)
     audit(conn, "updated", secret_name=secret_name, delivery={"field": field_name, "op": op})
     return _meta_payload(_require_row(conn, secret_name))
@@ -9381,6 +9529,7 @@ def validate_secret_field_changes(
     return final_default
 
 
+@_secure_vault_write
 def update_secret_fields(
     conn: Connection,
     secret_name: str,
@@ -9495,8 +9644,11 @@ def update_secret_fields(
             if current is not None and _default_field_name(dict(current)) != old_default:
                 raise RecordMismatchError(f"default field changed on {secret_name}")
             raise SecretConflictError(f"secret {secret_name!r} changed while fields were being updated")
-        if remove and row["protection"] == "protected":
-            _prune_revoke_headers(conn, row["id"], remove)
+        if events and row["protection"] == "protected":
+            # The primary record key has an empty suffix even after a label change.
+            stale = ["" if e["field"] == final_default else e["field"] for e in events if e["op"] != "add"]
+            if stale:
+                _prune_revoke_headers(conn, row["id"], stale)
         if final_default != old_default:
             audit(conn, "metadata-updated", secret_name=secret_name, delivery={"fields": ["default_field"]})
         if field_types_changed:
@@ -9511,6 +9663,7 @@ def update_secret_fields(
     return meta
 
 
+@_secure_vault_write
 def remove_secret_field(
     conn: Connection,
     secret_name: str,
@@ -9559,6 +9712,7 @@ def remove_secret_field(
     return _meta_payload(_require_row(conn, secret_name))
 
 
+@_secure_vault_write
 def delete_secret(
     conn: Connection,
     name: str,
@@ -9572,6 +9726,7 @@ def delete_secret(
     _delete_secret_row(conn, row, cache=cache, reason="owner_deleted")
 
 
+@_secure_vault_write
 def _delete_secret_row(
     conn: Connection, row: dict[str, Any], *, reason: str, cache: VaultGrantRuntimeCache = GRANT_RUNTIME_CACHE,
 ) -> None:
@@ -9610,39 +9765,20 @@ def _delete_secret_row(
     _expire_pending_requests_for_secret(conn, name, reason="request-expired-envelope-changed")
     _expire_active_grants_for_secret(conn, name, cache=cache, reason="grant-expired-envelope-changed")
     history = None
-    secure_delete = None
     if _is_temporary(row):
         history = {"temporary": True, "secret_id": row["id"], "reason": reason,
                    "created_at": row["created_at"], "use_count": row["use_count"]}
-        # Do not keep sealed bytes in freed SQLite cells or in history. This
-        # cannot revoke a copy that was already handed off or backed up.
-        secure_delete = conn.exec_driver_sql("PRAGMA secure_delete").scalar_one()
-        conn.exec_driver_sql("PRAGMA secure_delete=ON")
-    try:
-        conn.execute(vault_secrets.delete().where(vault_secrets.c.id == row["id"]))
-        if row.get("protection") == "protected":
-            _prune_revoke_headers(conn, row["id"])
-        if _is_temporary(row):
-            conn.execute(vault_temporary_lifetimes.delete().where(vault_temporary_lifetimes.c.secret_id == row["id"]))
-        # Remove any orphaned staged Standard->Protected candidate under secure_delete=ON.
-        staged_match = (
-            (vault_standard_upgrade_staged.c.secret_id == row["id"])
-            | (vault_standard_upgrade_staged.c.secret_name == row["name"])
-        )
-        has_staged = conn.execute(select(vault_standard_upgrade_staged.c.verify_challenge_id).where(staged_match).limit(1)).first() is not None
-        if has_staged:
-            if secure_delete is None:
-                staged_sd = conn.exec_driver_sql("PRAGMA secure_delete").scalar_one()
-                conn.exec_driver_sql("PRAGMA secure_delete=ON")
-                try:
-                    conn.execute(vault_standard_upgrade_staged.delete().where(staged_match))
-                finally:
-                    conn.exec_driver_sql(f"PRAGMA secure_delete={int(staged_sd)}")
-            else:
-                conn.execute(vault_standard_upgrade_staged.delete().where(staged_match))
-    finally:
-        if secure_delete is not None:
-            conn.exec_driver_sql(f"PRAGMA secure_delete={int(secure_delete)}")
+    conn.execute(vault_secrets.delete().where(vault_secrets.c.id == row["id"]))
+    if row.get("protection") == "protected":
+        _prune_revoke_headers(conn, row["id"])
+    if _is_temporary(row):
+        conn.execute(vault_temporary_lifetimes.delete().where(vault_temporary_lifetimes.c.secret_id == row["id"]))
+    # Remove any orphaned staged Standard->Protected candidate under secure_delete=ON.
+    staged_match = (
+        (vault_standard_upgrade_staged.c.secret_id == row["id"])
+        | (vault_standard_upgrade_staged.c.secret_name == row["name"])
+    )
+    conn.execute(vault_standard_upgrade_staged.delete().where(staged_match))
     resource_access_service.delete_resource_policy(conn, "vault_secret", str(row["id"]))
     audit(conn, "deleted", secret_name=name, delivery=history, access_snapshot=audit_snapshot)
 
@@ -9699,12 +9835,8 @@ def expire_temporary_secret(conn: Connection, secret_id: str) -> None:
             return
         # An older writer legitimately added an ordinary default envelope to
         # this parent. Erase only the obsolete temporary bundle, not its value.
-        secure_delete = conn.exec_driver_sql("PRAGMA secure_delete").scalar_one()
-        conn.exec_driver_sql("PRAGMA secure_delete=ON")
-        try:
+        with _secure_delete(conn):
             conn.execute(vault_secrets.update().where(vault_secrets.c.id == secret_id).values(fields=None))
-        finally:
-            conn.exec_driver_sql(f"PRAGMA secure_delete={int(secure_delete)}")
     conn.execute(vault_temporary_lifetimes.delete().where(where_id))
 
 
@@ -9791,6 +9923,7 @@ def get_protected_record_envelope(conn: Connection, name: str, *, user_context: 
     return get_protected_envelope(conn, name, user_context=user_context)
 
 
+@_secure_vault_write
 def _increment_confirmed_use(conn: Connection, identity: DeliveryIdentity) -> None:
     changed = conn.execute(
         vault_secrets.update()
@@ -9819,6 +9952,7 @@ def record_proxy_use(conn: Connection, identity: DeliveryIdentity, *, requester:
     audit(conn, "proxied", secret_name=identity.name, requester=requester, delivery=delivery_payload, access_snapshot=identity.access_snapshot)
 
 
+@_secure_vault_write
 def record_signing_use(
     conn: Connection,
     name: str,
@@ -9854,6 +9988,7 @@ def record_signing_use(
     audit(conn, "signed", secret_name=name, requester=requester, delivery=delivery, request_id=request_id)
 
 
+@_secure_vault_write
 def record_reveal_use(
     conn: Connection,
     name: str,
@@ -10857,6 +10992,7 @@ def _create_sign_request(
     return _request_row_payload(dict(row), conn=conn, audience=payload_audience)
 
 
+@_secure_vault_write
 def create_delete_request(
     conn: Connection,
     name: str,
