@@ -14,7 +14,7 @@ import shutil
 from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, Optional, cast
+from typing import Any, Awaitable, Callable, Literal, Mapping, Optional, cast
 from urllib.parse import urlsplit
 
 from config import paths
@@ -658,11 +658,14 @@ def _hold_unrunnable_input(context: Any, error: ModelHubError) -> None:
         hold_refused_input(context)  # Held in a topic means given back there as not sent, after this one try.
 
 
-async def wait_for_own_sign_in(controller: Any, backend: str, request: Any) -> None:
+async def wait_for_own_sign_in(
+    controller: Any, backend: str, request: Any, *, on_wait: Callable[[], Awaitable[None]] | None = None,
+) -> None:
     """Hold the Turn while nothing can serve it but a program's own sign-in that cools, for three rounds at most.
 
     A Hub source is waited for by the gateway, inside the model request; the program's own sign-in has none.
-    As a running Turn it keeps its place, shows the wait, and ends with a Stop, like that one.
+    As a running Turn it keeps its place, shows the wait, and ends with a Stop, like that one. ``on_wait`` runs once,
+    when the wait begins.
     """
 
     router = getattr(controller, "model_hub_runtime", None)
@@ -697,6 +700,8 @@ async def wait_for_own_sign_in(controller: Any, backend: str, request: Any) -> N
                         "next_eligible_at": hop.retry_at, "window_end": hop.retry_at,
                     }
                     publish_recovery_changed(controller, turn_id)
+                if len(rounds) == 1 and on_wait is not None:
+                    await on_wait()
             remaining = (parse_model_hub_timestamp(hop.retry_at) - router.service.now()).total_seconds()
             # Another source may come back, or be added, before the deadline.
             await asyncio.sleep(min(max(remaining, 0.05), _OWN_SIGN_IN_RECHECK_SECONDS))

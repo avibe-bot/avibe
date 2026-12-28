@@ -437,9 +437,12 @@ class AgentService:
         try:
             # Before the gate: a Turn that holds it counts as running, so nobody could sign in again meanwhile and a
             # restart of the backend would wait for it.
-            await wait_for_own_sign_in(self.controller, agent.name, request)
+            await wait_for_own_sign_in(
+                self.controller, agent.name, request, on_wait=lambda: self._begin_turn_status(request.context),
+            )
         except BaseException:
             await self._finish_unhanded_indicator(indicator, request, queued_reaction_task)
+            await self._retire_status_bubble(request.context)
             raise
         if indicator is not None and gate.lock.locked():
             # Contended: show the queued 👌. Fire it as a CONCURRENT task instead of
@@ -1523,6 +1526,16 @@ class AgentService:
                 await begin_status_bubble(context)
             except Exception:
                 logger.debug("begin_status_bubble failed at turn start", exc_info=True)
+
+    async def _retire_status_bubble(self, context: Any) -> None:
+        """Take back the bubble of a Turn that was stopped before it had a runtime."""
+        dispatcher = getattr(self.controller, "message_dispatcher", None)
+        finish = getattr(dispatcher, "finish_prewrite_stop_surfaces", None)
+        if callable(finish):
+            try:
+                await finish(context, consolidated_key=dispatcher.status_key_for_context(context))
+            except Exception:
+                logger.debug("Failed to retire the status bubble of a stopped wait", exc_info=True)
 
     async def _wait_for_show_checkpoint(self, context: Any) -> None:
         """Wait for the Session's PRE_TURN Show checkpoint, if one is queued."""

@@ -175,12 +175,19 @@ def test_after_three_rounds_it_is_told_once_and_the_chat_is_free(cooling_chat, m
 def test_his_stop_ends_the_wait_at_once(cooling_chat):
     chat = cooling_chat
     chat.cool(60)
+    # Slack and Discord draw the wait in the Turn's status bubble, which begins with the wait and goes with it.
+    bubble = chat.controller.message_dispatcher = SimpleNamespace(
+        begin_status_bubble=AsyncMock(), finish_prewrite_stop_surfaces=AsyncMock(), status_key_for_context=lambda _context: "key")
 
     async def scenario():
         saying = asyncio.create_task(chat.say("first"))
-        await _until(lambda: _shown(chat))
+        await _until(lambda: _shown(chat) and bubble.begin_status_bubble.await_count)
+        # Its heartbeat runs on: it asks whether this is still the current Turn.
+        assert chat.controller.agent_service.emit_matches_runtime_turn(bubble.begin_status_bubble.await_args.args[0])
+        bubble.finish_prewrite_stop_surfaces.assert_not_awaited()
         await chat.turns.cancel(SESSION, person_stop=True)
         await saying
+        bubble.finish_prewrite_stop_surfaces.assert_awaited_once()
         assert not _shown(chat) and not chat.turns.in_flight
         chat.cool(0)
         await chat.say("second")
