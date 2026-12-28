@@ -8,14 +8,16 @@ import { Navigate, Route, Routes, useNavigate } from 'react-router-dom';
 import { AppShell } from '@/components/AppShell';
 import { ChatPage } from '@/components/workbench/ChatPage';
 import { InboxPage } from '@/components/workbench/InboxPage';
+import { ProjectsPage } from '@/components/workbench/ProjectsPage';
 import { SearchPage } from '@/components/workbench/SearchPage';
 import { todoPlaces } from '@/components/workbench/todo/TodoMarks';
 import { todoStore, type Crossed, type Hurry, type HurryForm, type Todo, type TodoKind } from '@/components/workbench/todo/todoStore';
 import type { WorkbenchMessage } from '@/context/ApiContext';
 import type { Bot, BotAvatar } from '@/lib/bots';
+import type { TopicRowData } from '@/lib/topicList/types';
 
 import { frames, type FrameSpec } from '../../frame';
-import { bot, botConversationApi, inboxRow, type WorkbenchFixtures } from '../../shell/fixtures';
+import { bot, botConversationApi, inboxRow, session, type WorkbenchFixtures } from '../../shell/fixtures';
 import { designNetwork, type DesignResponder } from '../../shell/network';
 import { agentsApi } from '../../shell/teamFixtures';
 import { chatFixtures, idleTurn, message } from '../chat/fixtures';
@@ -111,6 +113,25 @@ const STAND_IN: LabData = {
         { id: 'm_pr_end', by: 'agent', at: 95, text: '', end: true },
       ],
     },
+    // What follows is made up for the walk-through and says so on its rows.
+    {
+      id: 'toplab0000006', partner: 'main', title: '演示话题：周报的格式',
+      messages: [
+        { id: 'm_demo_1', by: 'agent', at: 240, text: '周报按你定的三段写好了，以后每周五发。' },
+        { id: 'm_end_demo_1', by: 'agent', at: 238, text: '', end: true },
+      ],
+    },
+    {
+      id: 'toplab0000007', partner: 'pm', title: '演示话题：图标的颜色',
+      messages: [
+        { id: 'm_demo_2', by: 'agent', at: 330, text: '图标换成你选的那版了，三处都改好。' },
+        { id: 'm_end_demo_2', by: 'agent', at: 329, text: '', end: true },
+      ],
+    },
+    {
+      id: 'toplab0000008', partner: 'release', title: '演示话题：发布脚本',
+      messages: [{ id: 'm_demo_3', by: 'agent', at: 18, text: '推送这一步要用 GitHub 令牌，等你批准一次。' }],
+    },
   ],
   todos: [
     { id: 't_a', what: '回一句：今天发不发', chat: 'ses_main', message: 'm_main_1', at: 62, hurry: 'urgent' },
@@ -120,6 +141,9 @@ const STAND_IN: LabData = {
     { id: 't_e', what: '在笔记本上拖一个文件进聊天框', chat: 'toplab0000003', message: 'm_drag_1', at: 470, hurry: 'later' },
     { id: 't_f', what: '看看通讯录分组对不对', chat: 'toplab0000004', message: 'm_group_1', at: 300, hurry: 'later' },
     { id: 't_end', kind: 'ending', what: '结束这个话题？', chat: 'toplab0000005', message: 'm_pr_end', at: 95, hurry: 'later' },
+    { id: 't_end_1', kind: 'ending', what: '结束这个话题？', chat: 'toplab0000006', message: 'm_end_demo_1', at: 238, hurry: 'later', staged: true },
+    { id: 't_end_2', kind: 'ending', what: '结束这个话题？', chat: 'toplab0000007', message: 'm_end_demo_2', at: 329, hurry: 'later', staged: true },
+    { id: 't_ok', kind: 'approval', what: '批准一次：用 GitHub 令牌推代码', chat: 'toplab0000008', message: 'm_demo_3', at: 18, staged: true },
   ],
   crossed: [
     { id: 't_x', what: '下单一台 8 核的机器', chat: 'ses_main', message: 'm_main_1', at: 150, crossedBy: 'partner', crossedAt: 30, why: '已经有一台空着的，先不用买' },
@@ -244,10 +268,42 @@ function fixturesOf(data: LabData, tab: 'todo' | 'all' = 'todo'): WorkbenchFixtu
       };
     })
     .sort((a, b) => Date.parse(b.last_activity_at) - Date.parse(a.last_activity_at));
+  // The topic list of today: the lab's topics, newest first, in no Project.
+  const topics: TopicRowData[] = data.chats
+    .filter((chat) => chat.title !== null)
+    .map((chat) => {
+      const id = chatId(chat);
+      const last = [...chat.messages].reverse().find((each) => !each.end) ?? chat.messages[chat.messages.length - 1];
+      const when = moment(last?.at ?? 0);
+      return {
+        ...session(id, '', chat.title ?? '', {
+          scope_id: `avibe::topic::${id}`,
+          project_id: null,
+          agent_id: null,
+          agent_name: null,
+          agent_backend: null,
+          agent_variant: null,
+          model: null,
+          reasoning_effort: null,
+          visibility: 'topic',
+          agent_status: 'idle',
+          native_session_id: null,
+          updated_at: when,
+          last_active_at: when,
+          pinned: false,
+        }),
+        partner: chat.partner,
+        sentence: last ? { text: (last.text ?? '').split('\n')[0].replace(/[*_`]/g, ''), message_id: last.id, at: when, ...(last.by === 'user' ? { speaker: { kind: 'you' as const } } : {}) } : null,
+        sorted_at: when,
+        capabilities: { can_chat: true, can_move: true, can_edit: true },
+      };
+    })
+    .sort((a, b) => Date.parse(b.sorted_at) - Date.parse(a.sorted_at));
   return workbenchFixtures(api, {
     bots,
     botStatus: {},
-    topicList: true,
+    projects: [],
+    topicList: { root: topics, rootTotal: topics.length },
     inboxSessions: inbox,
     unreadBySession: {},
     storage: { 'vibe-remote:inbox-filter': JSON.stringify({ tab }) },
@@ -281,24 +337,21 @@ function begin(data: LabData, opening: { form: HurryForm; empty?: boolean; endin
       staged: each.staged,
     };
   };
-  let todos = opening.empty ? [] : data.todos.map(todoOf);
-  // Made up for the walk-through, each under its label: more partners that think they are done, an approval that waits.
-  const anyTopic = data.chats.find((each) => each.title !== null);
-  if (anyTopic && !opening.empty) {
-    for (let more = 1; more < (opening.endings ?? 1); more += 1) {
-      const other = data.chats.filter((each) => each.title !== null)[more] ?? anyTopic;
-      todos = [...todos, { ...todoOf({ id: `t_end_${more}`, kind: 'ending', what: '结束这个话题？', chat: chatId(other), message: `m_end_${more}`, at: 30 + more * 25, hurry: 'later', staged: true }) }];
-    }
-    if (opening.approval) {
-      todos = [...todos, todoOf({ id: 't_approve', kind: 'approval', what: '批准一次：用 GitHub 令牌推代码', chat: chatId(anyTopic), message: anyTopic.messages[0]?.id ?? '', at: 18, staged: true })];
-    }
-  }
+  // What is made up for the walk-through can be left out: how many proposals to end a topic, the approval that waits.
+  let endingsLeft = opening.endings ?? 99;
+  const todos = opening.empty ? [] : data.todos.filter((each) => {
+    if (each.kind === 'approval') return opening.approval !== false;
+    if (each.kind !== 'ending') return true;
+    endingsLeft -= 1;
+    return endingsLeft >= 0;
+  }).map(todoOf);
   todoStore.seed({
     todos,
     crossed: opening.empty ? [] : data.crossed.map((each) => ({ ...todoOf(each), crossedBy: each.crossedBy, crossedAt: moment(each.crossedAt), why: each.why })),
     kept: [],
     form: opening.form,
     endings: {},
+    chooser: HOLDING,
   });
 }
 
@@ -309,12 +362,13 @@ function InboxRoute() {
   return <InboxPage onOpenSearch={() => void navigate('/search')} />;
 }
 
-/** The shipped shell with the three pages the lab walks through; any other door leads back to the Inbox. */
+/** The shipped shell with the pages the lab walks through; any other door leads back to the Inbox. */
 const App = () => (
   <Routes>
     <Route element={<AppShell />}>
       <Route path="/inbox" element={<InboxRoute />} />
       <Route path="/search" element={<SearchPage />} />
+      <Route path="/projects" element={<ProjectsPage />} />
       <Route path="/chat/:sessionId" element={<ChatPage />} />
       <Route path="*" element={<Navigate to="/inbox" replace />} />
     </Route>
@@ -326,7 +380,7 @@ const query = new URLSearchParams(typeof window === 'undefined' ? '' : window.lo
 const opening = {
   form: given.form,
   empty: given.empty,
-  endings: Number(query.get('endings') ?? '1') || 1,
+  endings: query.has('endings') ? Number(query.get('endings')) : 99,
   approval: query.get('approval') !== '0',
 };
 
@@ -354,12 +408,13 @@ const designFrames = frames([
   lab('list', '收件箱第三栏 · 待办', PHONE),
   lab('list-chip', '收件箱第三栏 · 急写成小标签', PHONE, {}, { form: 'chip' }),
   lab('list-empty', '待办 · 都办完了', PHONE, {}, { empty: true }),
-  lab('list-endings', '待办 · 三个话题可以结束，折成一行', PHONE, {}, { endings: 3 }),
+  lab('list-one-ending', '待办 · 只有一个话题可以结束：它就是最后一行', PHONE, {}, { endings: 1, approval: false }),
   lab('crossed', '待办 · 今天划掉的，展开', PHONE, { click: ['[data-folded="crossed"] button'] }),
   lab('sheet', '待办 · 长按一行：着急程度', PHONE, { click: [{ rightClick: FIRST }] }),
   lab('chat', '点一行：回到那句话', PHONE, { click: ['[data-todo] >> nth=1'], wait: 600 }),
   lab('bar', '点一下气泡：待办和收藏在引用、复制后面', PHONE, { click: ['[data-todo] >> nth=1', '[data-message-bubble] >> nth=0'], wait: 600 }),
-  lab('end-card', '话题里的卡片：结束这个话题？', PHONE, { click: ['[data-todo-kind="ending"]'], wait: 600 }),
+  lab('endings-open', '待办 · 三个话题可以结束，折成一行，点开', PHONE, { click: ['[data-folded="endings"] button'] }),
+  lab('end-card', '话题里的卡片：结束这个话题？', PHONE, { click: ['[data-folded="endings"] button', '[data-todo-kind="ending"] >> nth=0'], wait: 600 }),
   lab('desk', '桌面 · 待办', DESK),
   lab('all', '收件箱 · 全部（今天的样子）', PHONE, {}, {}, 'all'),
 ]);

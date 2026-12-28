@@ -198,15 +198,33 @@ async function todoWalk() {
   await mkdir(dir, { recursive: true });
   const seen = {};
   const notes = [];
-  const walkTheme = theme === 'dark' ? 'dark' : 'light';
-  const page = await context.newPage();
   const errors = [];
-  page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
-  page.on('pageerror', (error) => errors.push(String(error)));
+  const walkTheme = theme === 'dark' ? 'dark' : 'light';
+  const watch = (page) => {
+    page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
+    page.on('pageerror', (error) => errors.push(String(error)));
+  };
+  // The phone: the page is told that its pointer is a finger, and gestures are real touch events (never the
+  // mouse-to-touch emulator: with it a mouse call does not return).
+  let page = await context.newPage();
+  watch(page);
+  await page.addInitScript(() => {
+    const real = window.matchMedia.bind(window);
+    window.matchMedia = (query) => {
+      const found = real(query);
+      const fine = /pointer:\s*fine|hover:\s*hover/.test(query);
+      const coarse = /pointer:\s*coarse|hover:\s*none/.test(query);
+      if (!fine && !coarse) return found;
+      return { matches: coarse && !fine, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false };
+    };
+  });
   const cdp = await context.newCDPSession(page);
-  const touch = async (on) => {
-    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: on, maxTouchPoints: 5 });
-    await cdp.send('Emulation.setEmitTouchEventsForMouse', { enabled: on, configuration: 'mobile' });
+  await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+  const finger = {
+    down: (x, y) => cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: Math.round(x), y: Math.round(y), id: 1 }] }),
+    move: (x, y) => cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: Math.round(x), y: Math.round(y), id: 1 }] }),
+    up: () => cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }),
+    cancel: () => cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] }),
   };
   const open = async (extra = '', size = { width: 390, height: 844 }) => {
     await page.setViewportSize(size);
@@ -228,32 +246,41 @@ async function todoWalk() {
     if (!found) throw new Error(`not found: ${selector}`);
     return found;
   };
+  const click = (selector) => page.click(selector, { timeout: 6_000 });
+  const save = () => writeFile(join(dir, `todo.${walkTheme}.json`), JSON.stringify({ seen, notes, errors: [...new Set(errors)].slice(0, 30) }, null, 2));
+  // No step may hold the run: each has its time, and what was seen so far is written after every one.
   const step = async (name, run) => {
+    let timer;
     try {
-      await run();
+      await Promise.race([
+        run(),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('took longer than 60 s')), 60_000); }),
+      ]);
     } catch (error) {
       notes.push(`${name}: ${String(error).split('\n')[0]}`);
-      await snap(`failed-${name}`).catch(() => {});
+      await Promise.race([finger.cancel().catch(() => {}), new Promise((resolve) => setTimeout(resolve, 2_000))]);
+      await Promise.race([snap(`failed-${name.replace(/[^a-z0-9]+/gi, '-')}`).catch(() => {}), new Promise((resolve) => setTimeout(resolve, 5_000))]);
+    } finally {
+      clearTimeout(timer);
+      await save().catch(() => {});
     }
   };
-  await touch(true);
   await step('list', async () => {
     await open();
-    seen.coarse = await page.evaluate(() => ({ coarse: matchMedia('(pointer: coarse)').matches, fine: matchMedia('(hover: hover) and (pointer: fine)').matches }));
+    seen.pointer = await page.evaluate(() => ({ fine: matchMedia('(hover: hover) and (pointer: fine)').matches, touchPoints: navigator.maxTouchPoints }));
     seen.tabs = await page.evaluate(() => [...document.querySelectorAll('[data-inbox-filter]')].map((tab) => tab.textContent));
     seen.list = await list();
     await snap('1-list');
   });
   await step('long press', async () => {
     const row = await box('[data-todo] >> nth=1');
-    await page.mouse.move(row.x + row.width / 2, row.y + row.height / 2);
-    await page.mouse.down();
+    await finger.down(row.x + row.width / 2, row.y + row.height / 2);
     await page.waitForTimeout(750);
-    await page.mouse.up();
+    await finger.up();
     await page.waitForTimeout(450);
     seen.sheet = await page.evaluate(() => [...document.querySelectorAll('[role="dialog"] button')].map((each) => `${each.textContent}${each.getAttribute('aria-checked') === 'true' ? ' ✓' : ''}`));
     await snap('5-sheet');
-    await page.click('[data-hurry-choice="urgent"]');
+    await click('[data-hurry-choice="urgent"]');
     await page.waitForTimeout(700);
     seen.afterHurry = await list();
     await snap('5-after-urgent');
@@ -262,43 +289,57 @@ async function todoWalk() {
     const rows = await list();
     const row = await box(`[data-todo] >> nth=${rows.length - 2}`);
     const y = row.y + row.height / 2;
-    await page.mouse.move(row.x + row.width - 30, y);
-    await page.mouse.down();
+    await finger.down(row.x + row.width - 30, y);
     for (let dx = 0; dx <= 170; dx += 17) {
-      await page.mouse.move(row.x + row.width - 30 - dx, y + (dx > 60 ? 3 : 0));
+      await finger.move(row.x + row.width - 30 - dx, y + (dx > 60 ? 3 : 0));
       await page.waitForTimeout(16);
     }
     await page.waitForTimeout(200);
     await snap('4-swipe-held');
-    await page.mouse.up();
+    await finger.up();
     await page.waitForTimeout(900);
     seen.afterSwipe = { before: rows.length, after: (await list()).length };
     await snap('4-after-swipe');
-    await page.click('[data-folded="crossed"] button');
+    await click('[data-folded="crossed"] button');
     await page.waitForTimeout(400);
     seen.crossed = await page.evaluate(() => [...document.querySelectorAll('[data-crossed]')].map((row) => row.textContent));
     await snap('4-crossed-open');
-    await page.click('[data-put-back] >> nth=0');
+    await click('[data-put-back] >> nth=0');
     await page.waitForTimeout(700);
     seen.afterPutBack = (await list()).length;
   });
-  await step('vertical scroll is not a swipe', async () => {
+  await step('a short swipe comes back', async () => {
+    const before = (await list()).length;
+    const row = await box('[data-todo] >> nth=2');
+    const y = row.y + row.height / 2;
+    await finger.down(row.x + row.width - 30, y);
+    for (let dx = 0; dx <= 50; dx += 10) {
+      await finger.move(row.x + row.width - 30 - dx, y);
+      await page.waitForTimeout(30);
+    }
+    await page.waitForTimeout(250);
+    await finger.up();
+    await page.waitForTimeout(700);
+    seen.afterShortSwipe = { before, after: (await list()).length };
+  });
+  await step('down, then across, is a scroll', async () => {
     const row = await box('[data-todo] >> nth=0');
     const before = (await list()).length;
-    await page.mouse.move(row.x + row.width / 2, row.y + row.height / 2);
-    await page.mouse.down();
+    const x = row.x + row.width / 2;
+    const y = row.y + row.height / 2;
+    await finger.down(x, y);
     for (let dy = 0; dy <= 120; dy += 12) {
-      await page.mouse.move(row.x + row.width / 2 - (dy > 40 ? 30 : 0), row.y + row.height / 2 + dy);
+      await finger.move(x - (dy > 40 ? 60 : 0), y + dy);
       await page.waitForTimeout(16);
     }
-    await page.mouse.up();
+    await finger.up();
     await page.waitForTimeout(500);
     seen.afterDownThenAcross = { before, after: (await list()).length, dialog: await page.locator('[role="dialog"]').count() };
   });
   await step('open and answer', async () => {
     await open();
     const first = await list();
-    await page.click('[data-todo] >> nth=1');
+    await click('[data-todo] >> nth=1');
     await page.waitForTimeout(1200);
     seen.chat = await page.evaluate(() => ({
       bubbles: document.querySelectorAll('[data-message-bubble]').length,
@@ -314,79 +355,131 @@ async function todoWalk() {
       return bar ? { width: Math.round(bar.getBoundingClientRect().width), left: Math.round(bar.getBoundingClientRect().left), items: [...bar.querySelectorAll('button')].map((each) => `${each.textContent || each.getAttribute('aria-label')}${each.getAttribute('aria-pressed') === 'true' ? ' ✓' : ''}`) } : null;
     });
     await snap('2-bar');
-    await page.click('[data-bar-keep]');
+    await click('[data-bar-keep]');
     await page.waitForTimeout(400);
     seen.marksAfterKeep = await page.evaluate(() => [...document.querySelectorAll('[data-todo-marks]')].map((each) => `${each.textContent}${each.querySelector('[data-kept-mark]') ? ' +kept' : ''}`));
     await snap('2-kept');
-    const reply = await page.evaluate(() => [...document.querySelectorAll('button')].find((each) => /^👍/.test(each.textContent ?? ''))?.textContent ?? null);
+    const reply = await page.evaluate(() => [...document.querySelectorAll('button')].find((each) => /^(👍|✅)/.test(each.textContent ?? ''))?.textContent ?? null);
     seen.reply = reply;
-    if (reply) await page.click(`button:has-text("${reply}")`);
+    if (reply) await click(`button:has-text("${reply}")`);
     await page.waitForTimeout(1200);
     await snap('3-after-button');
-    await page.click(`button[aria-label="${await page.evaluate(() => window.__DESIGN__?.t('chat.back') ?? 'Back')}"]`);
+    await click(`button[aria-label="${await page.evaluate(() => window.__DESIGN__?.t('chat.back') ?? 'Back')}"]`);
     await page.waitForTimeout(900);
     seen.afterAnswer = { before: first.length, after: (await list()).length };
     await snap('3-back-in-list');
-    await page.click('[data-folded="crossed"] button');
+    await click('[data-folded="crossed"] button');
     await page.waitForTimeout(400);
     seen.crossedAfterAnswer = await page.evaluate(() => [...document.querySelectorAll('[data-crossed]')].map((row) => row.textContent));
     await snap('3-crossed-after-answer');
   });
   await step('kept in search', async () => {
-    await page.click('[data-inbox-control] >> nth=0');
+    await click('[data-inbox-control] >> nth=0');
     await page.waitForTimeout(800);
     seen.kept = await page.evaluate(() => [...document.querySelectorAll('[data-kept]')].map((row) => row.textContent));
     await snap('7-search-kept');
-    await page.click('[data-kept] >> nth=0');
+    await click('[data-kept] >> nth=0');
     await page.waitForTimeout(1200);
     seen.keptOpens = await page.evaluate(() => document.querySelectorAll('[data-message-bubble]').length);
     await snap('7-kept-opens');
   });
-  await step('add himself', async () => {
+  await step('the card, and adding himself', async () => {
     await open();
-    await page.click('[data-todo-kind="ending"]');
+    seen.endings = await page.evaluate(() => document.querySelector('[data-folded="endings"]')?.textContent ?? null);
+    await click('[data-folded="endings"] button');
+    await page.waitForTimeout(400);
+    await snap('6-list-endings-open');
+    await click('[data-todo-kind="ending"] >> nth=0');
     await page.waitForTimeout(1200);
     seen.endCard = await page.evaluate(() => document.querySelector('[data-end-topic-card]')?.textContent ?? null);
     await snap('6-end-card');
     const bubble = await box('[data-message-bubble] >> nth=0');
     await page.mouse.click(bubble.x + 40, bubble.y + 16);
     await page.waitForTimeout(450);
-    await page.click('[data-bar-todo]');
+    await click('[data-bar-todo]');
     await page.waitForTimeout(500);
     seen.marksAfterAdd = await page.evaluate(() => [...document.querySelectorAll('[data-todo-marks]')].map((each) => each.textContent));
     await snap('2-added');
-    await page.click('[data-end-topic="end"]');
-    await page.waitForTimeout(1500);
+    await click('[data-end-topic="end"]');
+    await page.waitForTimeout(500);
+    await snap('6-ended-toast');
+    await page.waitForTimeout(1200);
     seen.afterEnd = await list();
     await snap('6-after-end');
+  });
+  await step('an approval that waits', async () => {
+    await open();
+    await click('[data-todo-kind="approval"] >> nth=0');
+    await page.waitForTimeout(1500);
+    seen.approval = await page.evaluate(() => ({ bubbles: document.querySelectorAll('[data-message-bubble]').length, text: document.querySelector('main')?.textContent?.slice(0, 200) ?? null }));
+    await snap('8-approval-chat');
   });
   await step('variants', async () => {
     await open('&form=b');
     await snap('1-list-chip');
-    await open('&endings=3');
-    seen.endings = await page.evaluate(() => document.querySelector('[data-folded="endings"]')?.textContent ?? null);
-    await snap('6-list-endings-folded');
-    await page.click('[data-folded="endings"] button');
-    await page.waitForTimeout(400);
-    await snap('6-list-endings-open');
+    await open('&endings=1&approval=0');
+    seen.oneEnding = await list();
+    await snap('6-list-one-ending');
     await open('&empty=1');
     await snap('1-list-empty');
   });
+  await step('the two forms, and a list handed in by the address', async () => {
+    await open();
+    seen.chooser = await page.evaluate(() => [...document.querySelectorAll('[data-form-choice]')].map((each) => `${each.getAttribute('data-form-choice')}${each.getAttribute('aria-checked') === 'true' ? ' ✓' : ''}`));
+    await page.locator('[data-form-chooser]').scrollIntoViewIfNeeded({ timeout: 5_000 });
+    await snap('1-chooser');
+    await click('[data-form-choice="chip"]');
+    await page.waitForTimeout(300);
+    seen.afterChooser = await page.evaluate(() => document.querySelector('[data-todo] [data-hurry="urgent"]')?.className ?? null);
+    await snap('1-chooser-chip');
+    // The private page hands its list in by the fragment; here a made-up one goes the same way.
+    const at = new Date(Date.now() - 40 * 60_000).toISOString();
+    const handed = {
+      cast: [{ handle: 'main', name: '', avatar: { kind: 'mascot' } }],
+      chats: [{ id: 'topwalk000001', partner: 'main', title: '走查：地址里交来的清单', messages: [{ id: 'm_walk_1', by: 'agent', text: '**这一条是从地址里来的。** 回一句就行。', at, replies: ['👍 看到了', '没看到'] }] }],
+      todos: [{ id: 't_walk', what: '看看这一条在不在', chat: 'topwalk000001', message: 'm_walk_1', at, hurry: 'urgent' }],
+      crossed: [],
+    };
+    const packed = Buffer.from(JSON.stringify(handed), 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    await page.goto('about:blank');
+    await open(`#real=${packed}`);
+    seen.handed = await list();
+    await snap('0-handed-in');
+    await click('[data-todo] >> nth=0');
+    await page.waitForTimeout(1200);
+    seen.handedChat = await page.evaluate(() => ({ bubbles: document.querySelectorAll('[data-message-bubble]').length, title: document.querySelector('header')?.textContent ?? null }));
+    await snap('0-handed-in-chat');
+  });
+  await page.close().catch(() => {});
+  // The desk: a page of its own, with the pointer the machine has.
+  page = await context.newPage();
+  watch(page);
   await step('desktop', async () => {
-    await touch(false);
     await open('', { width: 1280, height: 800 });
     seen.desk = await page.evaluate(() => ({ fine: matchMedia('(hover: hover) and (pointer: fine)').matches, rows: document.querySelectorAll('[data-todo]').length, sidebar: Boolean(document.querySelector('aside')) }));
     await snap('9-desk');
-    const row = await box('[data-todo] >> nth=1');
+    const row = await box('[data-todo] >> nth=0');
     await page.mouse.move(row.x + row.width / 2, row.y + row.height / 2);
     await page.waitForTimeout(350);
     await snap('9-desk-hover');
-    await page.click('[data-todo] >> nth=1 >> [data-todo-menu]');
+    await click('[data-todo] >> nth=0 >> [data-todo-menu]');
     await page.waitForTimeout(400);
     await snap('9-desk-menu');
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(300);
+    const before = await page.locator('[data-todo]').count();
+    const second = await box('[data-todo] >> nth=1');
+    await page.mouse.move(second.x + second.width / 2, second.y + second.height / 2);
+    await page.waitForTimeout(300);
+    await click('[data-todo] >> nth=1 >> [data-todo-cross]');
+    await page.waitForTimeout(800);
+    seen.deskCross = { before, after: await page.locator('[data-todo]').count() };
+    await click('[data-todo] >> nth=1');
+    await page.waitForTimeout(1200);
+    await snap('9-desk-chat');
   });
-  await writeFile(join(dir, `todo.${walkTheme}.json`), JSON.stringify({ seen, notes, errors: [...new Set(errors)].slice(0, 30) }, null, 2));
-  await page.close();
+  await save();
+  await page.close().catch(() => {});
 }
 
 let failed = false;
@@ -419,8 +512,16 @@ try {
   };
   await Promise.all(Array.from({ length: Math.min(jobs, tasks.length) }, worker));
   if (completedCount !== selectedCount) throw new Error(`completed ${completedCount} of ${selectedCount} selected shots`);
-  // SCRATCH (the 待办 lab): the prototype walked by a finger, with pictures and what was measured.
-  if (lang === 'zh' && prefixes.length > 0 && prefixes.every((each) => each.startsWith('todo/lab'))) await todoWalk();
+  // SCRATCH (the 待办 lab): the page to hold as a small static app beside the pictures, then the prototype
+  // walked by a finger, with pictures and what was measured. The walk has its time and never holds the run.
+  if (lang === 'zh' && prefixes.length > 0 && prefixes.every((each) => each.startsWith('todo/lab'))) {
+    const built = spawnSync(process.execPath, [join(uiRoot, 'scripts', 'design-build-todo.scratch.mjs'), join(out, '_todo')], { cwd: uiRoot, stdio: 'inherit', timeout: 300_000 });
+    if (built.status !== 0) failed = true;
+    await Promise.race([
+      todoWalk().catch((error) => console.error(`todo walk: ${String(error)}`)),
+      new Promise((resolve) => setTimeout(resolve, 420_000)),
+    ]);
+  }
 } catch (error) {
   failed = true;
   console.error(String(error));
@@ -452,11 +553,6 @@ if (manifestPath && shots.length) {
   const merged = [...kept, ...fresh.values()].sort((a, b) => key(a).localeCompare(key(b)));
   await mkdir(dirname(manifestPath), { recursive: true });
   await writeFile(manifestPath, JSON.stringify({ generatedAt: new Date().toISOString(), lang, shots: merged }, null, 2));
-}
-// SCRATCH (the 待办 lab): the page to hold, as a small static app beside the pictures.
-if (lang === 'zh' && prefixes.length > 0 && prefixes.every((each) => each.startsWith('todo/lab'))) {
-  const built = spawnSync(process.execPath, [join(uiRoot, 'scripts', 'design-build-todo.scratch.mjs'), join(out, '_todo')], { cwd: uiRoot, stdio: 'inherit' });
-  if (built.status !== 0) failed = true;
 }
 console.error(`DESIGN_SHOT_SUMMARY ${JSON.stringify({
   shard: shard ? `${shard.index}/${shard.total}` : '1/1',

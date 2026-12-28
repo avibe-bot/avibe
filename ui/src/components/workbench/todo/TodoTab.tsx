@@ -258,7 +258,10 @@ function TodoRow({ todo, form, finePointer, onOpen }: { todo: Todo; form: HurryF
             line1End={(
               <>
                 {todo.staged ? <StagedLabel /> : null}
-                <HurryWord hurry={todo.hurry} form={form} />
+                {/* Under the pointer the ⋯ takes the word's place, as it takes the count's on a topic's row. */}
+                <span className={clsx('flex shrink-0 items-center', finePointer && (menu === 'popover' ? 'hidden' : 'group-hover/entry:hidden group-focus-within/entry:hidden'))}>
+                  <HurryWord hurry={todo.hurry} form={form} />
+                </span>
                 {finePointer ? (
                   <Popover open={menu === 'popover'} onOpenChange={(next) => setMenu(next ? 'popover' : null)}>
                     <PopoverTrigger asChild>
@@ -267,8 +270,8 @@ function TodoRow({ todo, form, finePointer, onOpen }: { todo: Todo; form: HurryF
                         data-todo-menu=""
                         aria-label={WORDS.more}
                         className={clsx(
-                          'grid size-5 shrink-0 place-items-center rounded text-muted transition hover:bg-wash hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                          menu === 'popover' ? 'opacity-100' : 'opacity-0 group-hover/entry:opacity-100 group-focus-within/entry:opacity-100',
+                          'size-5 shrink-0 place-items-center rounded text-muted transition hover:bg-wash hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                          menu === 'popover' ? 'grid' : 'hidden group-hover/entry:grid group-focus-within/entry:grid',
                         )}
                       >
                         <Ellipsis className="size-3.5" />
@@ -321,15 +324,14 @@ function CrossedRow({ crossed }: { crossed: Crossed }) {
   const { bot, name } = useWho(crossed);
   const said = whoCrossed(crossed, name);
   return (
-    <div data-crossed={crossed.id} className={clsx(CONVERSATION_ROW_SURFACE_CLASS, 'hover:bg-transparent active:bg-transparent')}>
-      <ConversationRowBody
-        face={<span className="opacity-60"><BotAvatar avatar={bot?.avatar ?? null} name={name} size={24} inList /></span>}
-        title={(
+    <div data-crossed={crossed.id} className={clsx(CONVERSATION_ROW_SURFACE_CLASS, '[--press-scale:1] hover:bg-transparent active:bg-transparent')}>
+      <span className="opacity-60"><BotAvatar avatar={bot?.avatar ?? null} name={name} size={24} inList /></span>
+      {/* The row of the list above, with one difference: who and why is read whole, on two lines if it must. */}
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span className="flex min-w-0 items-center gap-2">
           <span className="min-w-0 flex-1 truncate text-scope-row leading-5 text-muted line-through decoration-muted/50">
             {crossed.what}
           </span>
-        )}
-        line1End={(
           <button
             type="button"
             data-put-back=""
@@ -338,10 +340,14 @@ function CrossedRow({ crossed }: { crossed: Crossed }) {
           >
             {WORDS.putBack}
           </button>
-        )}
-        summary={crossed.why ? `${said}：${crossed.why}` : said}
-        time={<span className="shrink-0 text-scope-meta leading-4 text-muted tabular-nums">{formatRelativeTime(crossed.crossedAt, t)}</span>}
-      />
+        </span>
+        <span className="flex min-w-0 items-baseline gap-4">
+          <span data-crossed-why="" className="line-clamp-2 min-w-0 flex-1 text-scope-body leading-4 text-muted">
+            {crossed.why ? `${said}：${crossed.why}` : said}
+          </span>
+          <span className="shrink-0 text-scope-meta leading-4 text-muted tabular-nums">{formatRelativeTime(crossed.crossedAt, t)}</span>
+        </span>
+      </span>
     </div>
   );
 }
@@ -366,9 +372,36 @@ function Folded({ name, label, count, children }: { name: string; label: string;
   );
 }
 
+/** Only on the page to hold: the two forms of 急 side by side, each a button; the list above follows the tap. */
+function FormChooser({ form }: { form: HurryForm }) {
+  const forms: HurryForm[] = ['word', 'chip'];
+  return (
+    <div data-form-chooser="" role="radiogroup" aria-label={WORDS.twoForms} className="flex items-center gap-2 px-1 pt-1 text-scope-meta text-muted">
+      <StagedLabel />
+      <span className="min-w-0 truncate">{WORDS.twoForms}</span>
+      {forms.map((each) => (
+        <button
+          key={each}
+          type="button"
+          role="radio"
+          aria-checked={form === each}
+          data-form-choice={each}
+          onClick={() => todoStore.setForm(each)}
+          className={clsx(
+            'press grid h-8 w-12 shrink-0 place-items-center rounded-lg border transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+            form === each ? 'border-mint/50 bg-mint-soft' : 'border-edge bg-surface hover:bg-wash',
+          )}
+        >
+          <HurryWord hurry="urgent" form={each} />
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export function TodoTab({ finePointer }: { finePointer: boolean }) {
   const navigate = useNavigate();
-  const { todos, crossed, form } = useTodos();
+  const { todos, crossed, form, chooser } = useTodos();
   const rows = useMemo(() => waiting(todos), [todos]);
   const proposals = useMemo(() => endings(todos), [todos]);
   const open = (todo: Todo) => navigate(hrefOf(todo));
@@ -405,6 +438,7 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
           ))}
         </Folded>
       ) : null}
+      {chooser && rows.some((each) => each.hurry === 'urgent') ? <FormChooser form={form} /> : null}
     </div>
   );
 }

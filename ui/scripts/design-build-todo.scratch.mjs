@@ -33,3 +33,5 @@ await build({
   build: { outDir, emptyOutDir: true, chunkSizeWarningLimit: 20000, rollupOptions: { input: join(uiRoot, 'design.html') } },
 });
 console.log(outDir);
+// A plugin's open handle must not keep the run waiting.
+process.exit(0);

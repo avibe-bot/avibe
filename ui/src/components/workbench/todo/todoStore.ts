@@ -53,6 +53,8 @@ export interface TodoState {
   form: HurryForm;
   /** His answer to a proposal to end a topic, by the message that carries the card. */
   endings: Record<string, 'end' | 'stay'>;
+  /** The page to hold offers the two forms of 急 at the foot of the list, under the 演示 label. */
+  chooser?: boolean;
 }
 
 let state: TodoState = { todos: [], crossed: [], kept: [], form: 'word', endings: {} };
@@ -72,6 +74,8 @@ export const waiting = (todos: readonly Todo[]) =>
     .sort((a, b) => RANK[String(a.hurry)] - RANK[String(b.hurry)] || Date.parse(a.at) - Date.parse(b.at));
 export const endings = (todos: readonly Todo[]) =>
   todos.filter((each) => each.kind === 'ending').slice().sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+/** The number beside the tab: the rows of the list. One proposal to end a topic is its last row; several stand in a line of their own. */
+export const listed = (todos: readonly Todo[]) => waiting(todos).length + (endings(todos).length === 1 ? 1 : 0);
 
 /** The first sentence of a message, without its Markdown: what a row says of it. */
 export function firstWords(text: string): string {
@@ -180,6 +184,7 @@ export const WORDS = {
   keep: '收藏',
   kept: '收藏',
   hurryTitle: '着急程度',
+  twoForms: '「急」的两种样子',
   staged: '演示',
   more: '更多',
   mainChat: '主对话',

@@ -38,7 +38,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { Presence } from '../ui/presence';
 import { useInboxScrollRestoration } from './useInboxScrollRestoration';
 import { TodoTab } from './todo/TodoTab';
-import { useTodos, waiting, WORDS as TODO_WORDS } from './todo/todoStore';
+import { listed, useTodos, WORDS as TODO_WORDS } from './todo/todoStore';
 import { useChatPrefetch } from './useChatPrefetch';
 import { Skeleton } from '../ui/skeleton';
 import { useSkeletonHandover } from '../ui/skeleton-handover';
@@ -302,7 +302,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   }, [location.key]);
 
   const unreadOf = (s: InboxSession) => unreadBySession[s.session_id] ?? 0;
-  const todoCount = waiting(useTodos().todos).length;
+  const todoCount = listed(useTodos().todos);
 
   const visible = useMemo(() => {
     if (filter === 'all') return inboxSessions;
