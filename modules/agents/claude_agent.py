@@ -369,27 +369,30 @@ class ClaudeAgent(BaseAgent):
         )
         return captured
 
-    @staticmethod
-    def _output_context(session: MessageContext, activities=()) -> MessageContext:
-        """A fresh frame starts on the Session route, never the receiver's first Turn.
-
-        FIFO output adopts the matched request at emission. An Activity instead
-        brings its own destination, but keeps the emitting Turn's runtime tokens.
-        """
+    def _output_context(self, session: MessageContext, activities=None) -> MessageContext:
+        """Start a frame on the Session route. Only a matched request or Activity can redirect it."""
         if not isinstance(session, MessageContext):
             return session
         spec = session.platform_specific or {}
-        # A synthetic Turn has its own tokens, not the originating Run's. Keep
-        # only Session identity and visibility when nobody owns the output.
+        # The running program keeps its prompt and shell, hence its speech mark.
         keys = (
             "platform", "is_dm", "agent_session_id", "workbench_session_id", "agent_session_target",
-            "agent_backend", "suppress_delivery", "speaks_by_send", "session_key_external",
+            "agent_backend", "vibe_agent_backend", "suppress_delivery", "speaks_by_send", "session_key_external",
             AGENT_RUNTIME_TURN_KEY, AGENT_RUNTIME_TURN_TOKEN, AGENT_TURN_TOKEN,
         )
         payload = {key: spec[key] for key in keys if key in spec}
         origin = activities[0].delivery_origin if activities else None
         if origin and all(a.delivery_origin == origin for a in activities):
             return replace(origin, platform_specific={**payload, **origin.platform_specific})
+        # Only resolve visibility at ownerless delivery, not for every SDK frame.
+        lookup = getattr(self.sessions, "get_agent_session_by_id", None)
+        if activities is not None and callable(lookup) and (sid := self._activity_session_id(session)):
+            try:
+                row = lookup(sid)
+                payload["suppress_delivery"] = not row or row.get("visibility") == "background"
+            except Exception:
+                logger.warning("Cannot determine Claude Session visibility", exc_info=True)
+                payload["suppress_delivery"] = True
         return MessageContext(
             session.user_id, session.channel_id, session.platform, session.thread_id, platform_specific=payload,
         )
@@ -4824,12 +4827,13 @@ class ClaudeAgent(BaseAgent):
             if not detached and pending_request is not None and isinstance(source, MessageContext):
                 spec = source.platform_specific or {}
                 keys = (
-                    "is_dm", "delivery_override", "suppress_delivery", "delivery_key_external",
+                    "is_dm", "delivery_override", "delivery_key_external",
                     "delivery_scope_session_key", "scheduled_delivery_alias", "turn_source", "delivery_id",
                 )
+                route = {key: copy(spec[key]) for key in keys if key in spec}
+                route["suppress_delivery"] = bool(spec.get("suppress_delivery"))
                 delivery_origin = MessageContext(
-                    source.user_id, source.channel_id, source.platform, source.thread_id, source.message_id,
-                    {key: copy(spec[key]) for key in keys if key in spec},
+                    source.user_id, source.channel_id, source.platform, source.thread_id, source.message_id, route,
                 )
             classified = registry.classify_provisional_provenance(
                 self.name,
@@ -5969,7 +5973,7 @@ class ClaudeAgent(BaseAgent):
                     )
                 elif record.text:
                     receipt = await self.emit_result_message(
-                        record.context or context, record.text,
+                        self._output_context(record.context or context, ()), record.text,
                         subtype=record.subtype, duration_ms=record.duration_ms,
                         parse_mode="markdown", output=record.output,
                     )

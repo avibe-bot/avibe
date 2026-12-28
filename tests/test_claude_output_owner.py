@@ -54,6 +54,11 @@ def _context(target, number):
         ([POST, HUMAN], "activity"),
         ([OTHER, POST], "activity"),
         ([POST], "unsolicited"),
+        ([POST, HUMAN], "promoted"),
+        ([POST, HUMAN], "promoted-wake"),
+        ([HUMAN], "backgrounded-wake"),
+        ([HUMAN], "marked-program"),
+        ([HUMAN], "unmarked-program"),
         ([POST, HUMAN], "failure"),
         ([HUMAN, POST, HUMAN], "quiet"),
         ([POST, HUMAN], "file"),
@@ -87,6 +92,12 @@ async def test_output_owner(turns, late, tmp_path):
     contexts = [_context(target, i) for i, target in enumerate(turns)]
     if late == "quiet":
         contexts[1].platform_specific["suppress_delivery"] = True
+    if late in ("promoted", "promoted-wake"):
+        contexts[0].platform_specific["suppress_delivery"] = True
+    if late == "marked-program":
+        contexts[0].platform_specific.update(speaks_by_send=True, vibe_agent_backend="claude")
+    visibility = "background" if late == "backgrounded-wake" else "foreground"
+    agent.sessions = SimpleNamespace(get_agent_session_by_id=lambda sid: {"visibility": visibility})
 
     async def frames():
         for i, context in enumerate(contexts):
@@ -97,7 +108,7 @@ async def test_output_owner(turns, late, tmp_path):
                 yield AssistantMessage(_agent("tool", "check"))
                 yield TaskStartedMessage("build", tool_use_id="tool")
                 yield TaskNotificationMessage("build", "done")
-            if late == "activity" and i == 0:
+            if (late == "activity" and i == 0) or (late == "promoted" and i == 1):
                 yield AssistantMessage(_agent("tool", "check"))
                 yield TaskStartedMessage("background", tool_use_id="tool")
             result = ResultMessage(f"answer {i}", origin={"kind": "human"})
@@ -107,14 +118,16 @@ async def test_output_owner(turns, late, tmp_path):
                 result.subtype = "error_during_execution"
                 result.errors = ["transport failed"]
             yield result
-        if late == "activity":
+        if late in ("activity", "promoted"):
             yield TaskNotificationMessage("background", "done")
             yield ResultMessage("finished", origin={"kind": "task-notification"})
-        if late == "unsolicited":
+        if late in ("unsolicited", "promoted-wake", "backgrounded-wake"):
             yield ResultMessage("wake", origin={"kind": "wakeup"})
+        if late in ("marked-program", "unmarked-program"):
+            yield ResultMessage("program continues")
 
     with (
-        patch("core.message_dispatcher.persist_agent_message", return_value=None),
+        patch("core.message_dispatcher.persist_agent_message", return_value=None) as persist,
         patch("core.message_dispatcher.agent_message_exists", return_value=False),
         patch("core.message_dispatcher.persist_silent_terminal"),
     ):
@@ -122,8 +135,17 @@ async def test_output_owner(turns, late, tmp_path):
     expected = [(f"answer {i}", target, str(i)) for i, target in enumerate(turns)]
     if late == "activity":
         expected.append(("finished", turns[0], "0"))
-    if late == "unsolicited":
+    if late in ("promoted", "promoted-wake"):
+        expected.pop(0)
+    if late == "promoted":
+        expected.append(("finished", HUMAN, "1"))
+    if late in ("unsolicited", "promoted-wake"):
         expected.append(("wake", ("C", "thread", "scheduled"), None))
+    if late == "marked-program":
+        assert any(call.args[1:3] == ("assistant", "program continues") for call in persist.await_args_list)
+        expected.clear()
+    if late == "unmarked-program":
+        expected.append(("program continues", HUMAN, None))
     if late == "failure":
         expected[-1] = ("❌ Claude error: answer 1", HUMAN, "1")
     if late == "quiet":
