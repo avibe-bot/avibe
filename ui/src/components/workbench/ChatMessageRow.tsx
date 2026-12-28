@@ -55,6 +55,8 @@ import type { Passage } from '../../lib/letters';
 import { markedPassages, type MarkedPassage } from '../../lib/passages';
 import { QuickReplies } from './QuickReplies';
 import { BubbleRevisionFooter, ChangedMark, HeadStamp, RewrittenMark } from './RewrittenParts';
+import { EndTopicCard } from './todo/EndTopicCard';
+import { parseEndTopicContent } from './todo/endTopic';
 import { TodoMarks, WithTodoMarks } from './todo/TodoMarks';
 import {
   createVisitRevisionTracker,
@@ -577,12 +579,15 @@ const MessageRowInner = memo(function MessageRowInner({
     </div>
   ) : null;
 
+  const endTopic = !isWithdrawn && isAgent ? parseEndTopicContent(message.content) : null;
+
   // Agent quick-reply buttons: the options AND the chosen answer both live on
   // THIS message's ``content`` (parsed server-side; the chosen answer recorded on
   // the same message is the single source of truth for the lock — no correlating
   // a separate user reply). IM channels render native buttons from the same parse.
+  // Suppressed on `content.end_topic` cards, which render those two buttons themselves.
   const quickRepliesNode =
-    !isWithdrawn && quickReplyOptions.length > 0 && onQuickReply ? (
+    !isWithdrawn && !endTopic && quickReplyOptions.length > 0 && onQuickReply ? (
       <QuickReplies
         messageId={message.id}
         revision={revisionOf(message)}
@@ -1120,7 +1125,9 @@ const MessageRowInner = memo(function MessageRowInner({
         )}
         {headStamp ? <HeadStamp title={changedAt}>{headStamp}</HeadStamp> : null}
       </div>
-      {!isWithdrawn && (bodyNode || attachmentsNode) ? (
+      {endTopic ? (
+        <EndTopicCard message={message} endTopic={endTopic} readOnly={Boolean(readOnly)} />
+      ) : !isWithdrawn && (bodyNode || attachmentsNode) ? (
         <div
           data-message-bubble=""
           className={clsx(isAgent ? AGENT_BUBBLE : SYSTEM_BUBBLE, 'relative')}

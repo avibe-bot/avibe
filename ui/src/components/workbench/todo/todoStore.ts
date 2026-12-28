@@ -3,6 +3,7 @@
 // immediately as an optimistic overlay, serializes per target key so an older response never
 // overwrites a newer act (mirroring lib/reactions.ts), and quietly reverts on server refusal.
 import type {
+  AnswerEndTopicResult,
   KeepItem,
   KeepsResult,
   PutKeepRequest,
@@ -14,10 +15,12 @@ import type {
   TodoItem,
   TodosResult,
   TodoWords,
+  WorkbenchMessage,
 } from '../../../lib/apiClient/types';
 import { ApiError } from '../../../lib/apiClient/transport';
 import type { Passage } from '../../../lib/letters';
 import { keyOf } from '../../../lib/reactions';
+import { endTopicChoices, parseEndTopicContent } from './endTopic';
 
 export type ListStatus = 'idle' | 'loading' | 'loaded' | 'failed';
 export type TodosStatus = ListStatus | 'forbidden';
@@ -39,6 +42,19 @@ export interface TodoStoreApi {
   putMessageTodo: (sessionId: string, messageId: string, body: PutTodoRequest) => Promise<PutTodoResult>;
   getKeeps: () => Promise<KeepsResult>;
   putMessageKeep: (sessionId: string, messageId: string, body: PutKeepRequest) => Promise<PutKeepResult>;
+  answerEndTopic?: (sessionId: string, messageId: string, choice: string) => Promise<AnswerEndTopicResult>;
+  getSessionMessages?: (
+    sessionId: string,
+    params: { aroundId: string; limit: number; cache: false },
+  ) => Promise<{ messages: WorkbenchMessage[] }>;
+}
+
+export interface AnswerEndingInput {
+  sessionId: string;
+  messageId: string;
+  answer: 'end' | 'stay';
+  /** Exact stored quick-reply label when already known (e.g. from EndTopicCard). */
+  choice?: string | null;
 }
 
 export interface TodoStoreHooks {
@@ -84,8 +100,13 @@ export const waitingTodos = (todos: readonly TodoItem[]): TodoItem[] =>
 export const answeredTodos = (todos: readonly TodoItem[]): TodoItem[] =>
   todos.filter((each) => each.kind !== 'ending' && Boolean(each.answered_at));
 
-/** Tab badge count: waiting to-dos only (answered/pale rows are never in the number). */
-export const listedTodoCount = (todos: readonly TodoItem[]): number => waitingTodos(todos).length;
+/** Partner proposals to end a topic in server order. */
+export const endingTodos = (todos: readonly TodoItem[]): TodoItem[] =>
+  todos.filter((each) => each.kind === 'ending');
+
+/** Tab badge count: waiting to-dos, plus 1 when a single ending proposal stands as the last row. */
+export const listedTodoCount = (todos: readonly TodoItem[]): number =>
+  waitingTodos(todos).length + (endingTodos(todos).length === 1 ? 1 : 0);
 
 /** Today's struck message to-dos in server order (seam: excludes `ending` rows). */
 export const struckMessageTodos = (struck: readonly StruckTodoItem[]): StruckTodoItem[] =>
@@ -150,7 +171,8 @@ type TodoOverlay =
   | { kind: 'add'; tap: number; todo: TodoItem }
   | { kind: 'strike'; tap: number; todoId: string; messageId: string; wordsKey: string; struck: StruckTodoItem }
   | { kind: 'putBack'; tap: number; todo: TodoItem }
-  | { kind: 'hurry'; tap: number; todo: TodoItem; hurry: TodoHurry };
+  | { kind: 'hurry'; tap: number; todo: TodoItem; hurry: TodoHurry }
+  | { kind: 'answerEnding'; tap: number; sessionId: string; messageId: string; answer: 'end' | 'stay' };
 
 type KeepOverlay =
   | { kind: 'add'; tap: number; messageId: string; wordsKey: string; keep: KeepItem }
@@ -582,7 +604,7 @@ export class TodoStore {
   }
 
   putBackTodo(crossed: StruckTodoItem): void {
-    if (crossed.struck_by.kind === 'ended') return;
+    if (crossed.struck_by.kind === 'ended' || crossed.kind === 'ending') return;
     const queueKey = this.todoQueueKeyFor(crossed);
     const { struck_by: _by, struck_at: _at, why: _why, ...restored } = crossed;
 
@@ -634,6 +656,90 @@ export class TodoStore {
         }
       },
     );
+  }
+
+  async answerEnding(input: AnswerEndingInput): Promise<AnswerEndTopicResult | null> {
+    const queueKey = `ending:${input.sessionId}:${input.messageId}`;
+    const entry: QueueEntry<TodoOverlay> = this.todoQueues.get(queueKey) ?? {
+      taps: 0,
+      latestTap: 0,
+      overlay: null,
+      line: Promise.resolve(),
+    };
+    this.todoQueues.set(queueKey, entry);
+    const gen = this.authGen;
+    const tap = (entry.taps += 1);
+    entry.latestTap = tap;
+    entry.overlay = {
+      kind: 'answerEnding',
+      tap,
+      sessionId: input.sessionId,
+      messageId: input.messageId,
+      answer: input.answer,
+    };
+    this.todosMutationEpoch += 1;
+    this.recompute();
+
+    let resolved: AnswerEndTopicResult | null = null;
+    const run = entry.line.then(async () => {
+      if (this.disposed || gen !== this.authGen || this.todoQueues.get(queueKey) !== entry || entry.latestTap !== tap) return;
+      let failedError: unknown = null;
+      try {
+        let choice = input.choice ?? null;
+        if (!choice && this.api.getSessionMessages) {
+          const page = await this.api.getSessionMessages(input.sessionId, {
+            aroundId: input.messageId,
+            limit: 1,
+            cache: false,
+          });
+          if (this.disposed || gen !== this.authGen || this.todoQueues.get(queueKey) !== entry) return;
+          const msg = page.messages.find((each) => each.id === input.messageId);
+          const parsed = parseEndTopicContent(msg?.content);
+          if (parsed && typeof parsed.ended === 'boolean') {
+            resolved = { outcome: 'already_handled', choice: null };
+          } else {
+            const choices = endTopicChoices(msg?.content);
+            choice = choices ? choices[input.answer === 'end' ? 0 : 1] : null;
+          }
+        }
+        if (!resolved) {
+          if (choice && this.api.answerEndTopic) {
+            resolved = await this.api.answerEndTopic(input.sessionId, input.messageId, choice);
+          } else if (input.answer === 'stay') {
+            await this.api.putMessageTodo(input.sessionId, input.messageId, { n: 0, waits: false });
+            resolved = { outcome: 'accepted', choice: null };
+          } else {
+            throw new Error('end_topic_choice_unavailable');
+          }
+        }
+        if (this.disposed || gen !== this.authGen || this.todoQueues.get(queueKey) !== entry) return;
+        this.todosMutationEpoch += 1;
+        if (resolved.outcome === 'accepted' || resolved.outcome === 'already_handled') {
+          this.serverTodos = this.serverTodos.filter(
+            (each) =>
+              !(each.kind === 'ending' && each.session_id === input.sessionId)
+              && !(input.answer === 'end' && resolved?.outcome === 'accepted' && each.session_id === input.sessionId),
+          );
+        }
+      } catch (error) {
+        if (this.disposed || gen !== this.authGen || this.todoQueues.get(queueKey) !== entry) return;
+        failedError = error;
+        this.todosMutationEpoch += 1;
+      }
+      if (this.disposed || gen !== this.authGen || this.todoQueues.get(queueKey) !== entry || entry.latestTap !== tap) return;
+      entry.overlay = null;
+      this.todoQueues.delete(queueKey);
+      this.recompute();
+      if (failedError) {
+        this.hooks.onTodoError?.(failedError);
+        resolved = null;
+      } else if (this.todoQueues.size === 0) {
+        this.scheduleTodosRefresh(0);
+      }
+    });
+    entry.line = run;
+    await run;
+    return resolved;
   }
 
   setKeep(input: SetKeepInput): void {
@@ -863,6 +969,12 @@ export class TodoStore {
             (each) => each.id === op.todo.id || (isOptimistic && each.message_id === op.todo.message_id && wordsKey(each.words) === pKey),
           );
           todos = insertOptimisticTodo(todos, { ...(current ?? op.todo), hurry: op.hurry });
+        } else if (op.kind === 'answerEnding') {
+          todos = todos.filter(
+            (each) =>
+              !(each.kind === 'ending' && each.session_id === op.sessionId)
+              && !(op.answer === 'end' && each.session_id === op.sessionId),
+          );
         }
       }
     }
