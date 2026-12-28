@@ -1,0 +1,207 @@
+name: Scratch Linux wheel proof (refusal-memory)
+
+on:
+  push:
+    branches: [scratch/refusal-memory-wheel]
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_REVISION: 9a658ef6f3ca1acf4f37a1aa4bac6a48508c80d9
+  SOURCE_TREE: 32ac8f83c776e7c5df8f4cdc433ddeb4427e9fea
+  SOURCE_PARENT: 9a32ed0e064241e873f9ac733b91627dc1706b2f
+  BASE_REVISION: 2a42061a76b7979214775086c39a01f97f7a620b
+  PACKAGE_VERSION: 3.0.99rc1
+
+jobs:
+  wheel:
+    if: github.repository == 'avibe-bot/avibe' && github.ref == 'refs/heads/scratch/refusal-memory-wheel'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout pinned source commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: avibe-bot/avibe
+          ref: ${{ env.SOURCE_REVISION }}
+          fetch-depth: 0
+          path: product
+          persist-credentials: false
+
+      - name: Verify pinned commit, tree, parent, and master ancestor
+        working-directory: product
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+
+          def git(*args: str) -> str:
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          commit = git("rev-parse", "HEAD")
+          tree = git("rev-parse", "HEAD^{tree}")
+          parents = git("show", "-s", "--format=%P", "HEAD").split()
+          expected_commit = os.environ["SOURCE_REVISION"]
+          expected_tree = os.environ["SOURCE_TREE"]
+          expected_parents = os.environ["SOURCE_PARENT"].split()
+          base_rev = os.environ["BASE_REVISION"]
+
+          assert commit == expected_commit, f"commit mismatch: {commit} != {expected_commit}"
+          assert tree == expected_tree, f"tree mismatch: {tree} != {expected_tree}"
+          assert parents == expected_parents, f"parent mismatch: {parents} != {expected_parents}"
+          assert git("rev-parse", "--verify", f"{base_rev}^{{commit}}") == base_rev
+          subprocess.run(["git", "merge-base", "--is-ancestor", base_rev, "HEAD"], check=True)
+          assert git("status", "--porcelain") == "", "checkout is not clean before build"
+          print(f"verified commit={commit} tree={tree} parent={parents[0]} ancestor={base_rev}")
+          PY
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
+        with:
+          node-version: "26.13.1"
+          cache: "npm"
+          cache-dependency-path: product/ui/package-lock.json
+
+      - name: Build packaged UI assets
+        working-directory: product/ui
+        env:
+          CI: "true"
+        run: |
+          npm ci --silent
+          npm run build
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Build Linux wheel and record provenance
+        working-directory: product
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          AVIBE_PACKAGE_CONTRACT_VERSION: ${{ env.PACKAGE_VERSION }}
+          SETUPTOOLS_SCM_PRETEND_VERSION: ${{ env.PACKAGE_VERSION }}
+          SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AVIBE_OS: ${{ env.PACKAGE_VERSION }}
+          PYTHONUTF8: "1"
+        run: |
+          python -m pip install --disable-pip-version-check --quiet build
+          python scripts/prepare_local_show_runtime_manifest.py
+          mkdir -p "${RUNNER_TEMP}/wheel-proof"
+          python -m build --wheel --outdir "${RUNNER_TEMP}/wheel-proof"
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import zipfile
+          from email.parser import BytesParser
+          from pathlib import Path
+
+          out = Path(os.environ["RUNNER_TEMP"]) / "wheel-proof"
+          product = Path.cwd()
+
+          def git(*args: str) -> str:
+              return subprocess.check_output(["git", *args], text=True, cwd=product).strip()
+
+          def digest(path: Path) -> dict[str, object]:
+              h = hashlib.sha256()
+              size = 0
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                      h.update(chunk)
+                      size += len(chunk)
+              return {"bytes": size, "sha256": h.hexdigest()}
+
+          commit = git("rev-parse", "HEAD")
+          tree = git("rev-parse", "HEAD^{tree}")
+          parents = git("show", "-s", "--format=%P", "HEAD").split()
+          base_rev = os.environ["BASE_REVISION"]
+          version = os.environ["PACKAGE_VERSION"]
+
+          assert commit == os.environ["SOURCE_REVISION"]
+          assert tree == os.environ["SOURCE_TREE"]
+          assert parents == os.environ["SOURCE_PARENT"].split()
+          subprocess.run(["git", "merge-base", "--is-ancestor", base_rev, "HEAD"], cwd=product, check=True)
+          assert git("status", "--porcelain", "--untracked-files=no") == "", "tracked files mutated during build"
+
+          (wheel,) = list(out.glob("*.whl"))
+          wheel_digest = digest(wheel)
+          with zipfile.ZipFile(wheel) as zf:
+              (meta_path,) = [name for name in zf.namelist() if name.endswith(".dist-info/METADATA")]
+              meta = BytesParser().parsebytes(zf.read(meta_path))
+              assert meta["Name"] == "avibe-os", f"unexpected package name: {meta['Name']}"
+              assert meta["Version"] == version, f"unexpected version: {meta['Version']}"
+              assert zf.read("vibe/ui/dist/index.html") == (product / "ui/dist/index.html").read_bytes()
+              assert zf.read("vibe/dependency_constraints.txt") == (product / "vibe/dependency_constraints.txt").read_bytes()
+              assert zf.read("vibe/show_runtime_manifest.json") == (product / "vibe/show_runtime_manifest.json").read_bytes()
+              assert zf.read("vibe/show_router.tsx") == (product / "vibe/show_router.tsx").read_bytes()
+              manifest = json.loads(zf.read("vibe/show_runtime_manifest.json").decode("utf-8"))
+
+          name_status = git("diff", "--name-status", f"{base_rev}..HEAD")
+          commits_since_base = int(git("rev-list", "--count", f"{base_rev}..HEAD"))
+
+          (out / "producer-commit.txt").write_text(commit + "\n", encoding="utf-8")
+          (out / "producer-tree.txt").write_text(tree + "\n", encoding="utf-8")
+          (out / "producer-parent.txt").write_text(" ".join(parents) + "\n", encoding="utf-8")
+          (out / "base-ancestor.txt").write_text(base_rev + "\n", encoding="utf-8")
+          (out / "wheel.sha256").write_text(f"{wheel_digest['sha256']}  {wheel.name}\n", encoding="utf-8")
+
+          lock_files = (
+              "pyproject.toml",
+              "uv.lock",
+              "vibe/dependency_constraints.txt",
+              "ui/package-lock.json",
+              "vibe/show_router.tsx",
+              "scripts/show_runtime_source_pin.json",
+              "vibe/model_hub_runtime/cliproxyapi_manifest.json",
+              "hatch_build.py",
+          )
+          provenance = {
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "ref": os.environ["GITHUB_REF"],
+              "workflow_ref": os.environ["GITHUB_WORKFLOW_REF"],
+              "workflow_sha": os.environ["GITHUB_WORKFLOW_SHA"],
+              "head_sha": os.environ["GITHUB_SHA"],
+              "run_id": int(os.environ["GITHUB_RUN_ID"]),
+              "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+              "source": {
+                  "commit": commit,
+                  "tree": tree,
+                  "parents": parents,
+                  "base_ancestor": base_rev,
+                  "commits_since_base": commits_since_base,
+                  "diff_name_status_sha256": hashlib.sha256((name_status + "\n").encode("utf-8")).hexdigest(),
+                  "tracked_clean_before_build": True,
+                  "tracked_clean_after_build": True,
+              },
+              "wheel": {
+                  "name": wheel.name,
+                  "version": version,
+                  **wheel_digest,
+              },
+              "ui_index": digest(product / "ui/dist/index.html"),
+              "show_runtime_manifest": {
+                  "runtime_version": manifest["runtime_version"],
+                  **digest(product / "vibe/show_runtime_manifest.json"),
+              },
+              "locks": {rel: digest(product / rel) for rel in lock_files},
+          }
+          (out / "provenance.json").write_text(json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+          sums = []
+          for item in sorted(p for p in out.iterdir() if p.is_file() and p.name != "SHA256SUMS"):
+              rec = digest(item)
+              sums.append(f"{rec['sha256']}  {rec['bytes']}  {item.name}")
+          (out / "SHA256SUMS").write_text("\n".join(sums) + "\n", encoding="utf-8")
+          print(json.dumps({"ok": True, "wheel": provenance["wheel"], "source": provenance["source"]}, sort_keys=True))
+          PY
+
+      - name: Upload wheel and provenance
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: linux-wheel-${{ env.SOURCE_REVISION }}
+          path: ${{ runner.temp }}/wheel-proof/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
