@@ -169,3 +169,15 @@ multi-platform runtime and Slack DM tests passed all 831 tests. Before fixes,
 the new state/WeChat cases produced 16 intended failures and 6 uncertainty
 passes; Slack produced one intended 4xx failure and one 5xx uncertainty pass.
 Changed-file Ruff 0.4.9, the core SQLite result check and whitespace check passed.
+
+The closing-net consumer counts confirmed text parts and sent file entries as
+delivery even when the overall reply receipt reports attachment failure. It
+does not request another model round just to repeat an already delivered answer.
+The existing closing-slip IM regression now covers successful, partially sent,
+uncertain, failed, refused and not-sent receipts; the two partial-delivery cases
+fail before this consumer fix. Overall failure receipts remain unchanged.
+
+Every test cited by `MESSAGE-DELIVERY-348` names that ID in its own docstring;
+module docstrings and adjacent comments do not meet the catalog's evidence
+contract. The catalog citations remain unchanged: the focused review
+regressions stay uncited rather than expanding the scenario's evidence list.

@@ -407,17 +407,25 @@ async def test_the_line_names_where_he_spoke_last(engine, slip, tmp_path, monkey
     assert _inputs(harness)[-1] == unheard_line('top7k2m9/51') and asked == ['dlv_steer_What_is_']
 
 
-@pytest.mark.parametrize('replied', [False, True])
-async def test_a_person_in_a_chat_app_is_answered_there(engine, slip, tmp_path, replied):  # noqa: F811
-    """His words come as a Harness input that names its room, and only ``reply`` reaches him."""
+@pytest.mark.parametrize('receipt,replied', [
+    (None, False), ({'ok': True}, True),
+    ({'ok': False, 'code': 'failed', 'parts_sent': 1, 'message_id': 'out'}, True),
+    ({'ok': False, 'code': 'uncertain', 'files': [{'status': 'sent', 'id': 'F1'}, {'status': 'uncertain'}]}, True),
+    ({'ok': False, 'code': 'failed', 'parts_sent': 0, 'files': [{'status': 'failed'}]}, False),
+    ({'ok': False, 'code': 'uncertain', 'files': [{'status': 'uncertain'}]}, False),
+    ({'ok': False, 'code': 'attachment_refused', 'files': [{'status': 'refused'}]}, False),
+    ({'ok': False, 'code': 'failed', 'files': [{'status': 'not_sent'}]}, False),
+])
+async def test_a_person_in_a_chat_app_is_answered_there(engine, slip, tmp_path, receipt, replied):  # noqa: F811
+    """MESSAGE-DELIVERY-348: confirmed text/files suppress the closing net even after attachment failure."""
     origin = {'platform': 'telegram', 'room': 'telegram::-100123', 'sender_id': '7', 'role': 'admin'}
     harness = _Harness(engine, tmp_path, 'avibe', [[Done(assistant('It is 42.'))], [Done(assistant(''))]], session_id=SID)
     request = harness.request('What is it?', author='harness', author_name='im_input', metadata={'scheduled_provenance': {'platform_specific': {'im_origin': origin}}})
-    if replied:
+    if receipt is not None:
         with engine.begin() as conn:
             conn.exec_driver_sql(
                 "INSERT INTO messages (id, session_id, platform, author, type, source, content_text, content_json, metadata_json, created_at, updated_at) VALUES ('msg_r', ?, 'avibe', 'agent', 'assistant', 'agent', '', '{}', ?, '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z')",
-                (SID, json.dumps({'turn_id': _turn(request.context), 'im_send_c1': json.dumps({'ok': True, 'room': origin['room']})})))
+                (SID, json.dumps({'turn_id': _turn(request.context), 'im_send_c1': json.dumps({**receipt, 'room': origin['room']})})))
     await harness.agent.handle_message(request)
     assert len(harness.provider.requests) == (1 if replied else 2)
     if not replied:

@@ -903,6 +903,7 @@ def _write(path, data):
 
 
 async def test_discord_reply_sends_its_text_then_an_image_and_a_file(discord_room):
+    """MESSAGE-DELIVERY-348: text precedes image and file delivery."""
     chart, report = _write(discord_room.out / "chart.png", b"png"), _write(discord_room.out / "report.pdf", b"pdf")
     receipt = await discord_room.invoke(f"Here it is:\n![chart]({chart.as_uri()})\n[the report]({report.as_uri()})")
     assert discord_room.delivered == [
@@ -918,6 +919,7 @@ async def test_discord_reply_sends_its_text_then_an_image_and_a_file(discord_roo
     ("directory", "directory"), ("large", "too_large"),
 ])
 async def test_discord_reply_with_a_refused_file_sends_nothing(discord_room, tmp_path, case, reason):
+    """MESSAGE-DELIVERY-348: a refused attachment prevents the entire send."""
     ok = _write(discord_room.out / "ok.txt", b"ok")
     bad = {
         "secret": lambda: _write(discord_room.out / "machine.key", b"secret bytes"),
@@ -945,6 +947,7 @@ async def test_discord_reply_with_a_refused_file_sends_nothing(discord_room, tmp
 
 
 async def test_discord_partial_failure_reports_each_file_and_a_retry_sends_only_the_failed_one(discord_room):
+    """MESSAGE-DELIVERY-348: retry preserves text and successful attachments."""
     first, second = _write(discord_room.out / "a.txt", b"a"), _write(discord_room.out / "b.pdf", b"b")
     discord_room.failures["b.pdf"] = aiohttp.ClientResponseError(None, (), status=413, message="Request entity too large")
     body = f"Done.\n[a]({first.as_uri()})\n[b]({second.as_uri()})"
@@ -965,6 +968,7 @@ async def test_discord_partial_failure_reports_each_file_and_a_retry_sends_only_
 
 
 async def test_an_uncertain_image_is_never_sent_again_as_a_file(discord_room):
+    """MESSAGE-DELIVERY-348: uncertain image delivery never retries as a file."""
     chart = _write(discord_room.out / "chart.png", b"png")
     discord_room.failures["chart.png"] = TimeoutError()
     receipt = await discord_room.invoke(f"![]({chart.as_uri()})")
@@ -974,6 +978,7 @@ async def test_an_uncertain_image_is_never_sent_again_as_a_file(discord_room):
 
 @pytest.mark.parametrize("client", ["without_upload", "removed_platform"])
 async def test_a_room_that_cannot_take_files_refuses_before_sending_text(send, engine, tmp_path, client):
+    """MESSAGE-DELIVERY-348: unsupported attachments prevent text delivery."""
     from core.controller import RemovedPlatformIMClient
 
     invoke, fake, controller = send
@@ -990,6 +995,7 @@ async def test_a_room_that_cannot_take_files_refuses_before_sending_text(send, e
 
 
 async def test_slack_reply_files_go_into_the_thread_the_reply_opens(send, engine, bot, tmp_path):
+    """MESSAGE-DELIVERY-348: attachments retain the Slack reply thread."""
     from config.v2_config import SlackConfig
     from modules.im.slack import SlackBot
 

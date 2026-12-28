@@ -162,7 +162,11 @@ def reached_nobody(conn: Connection, turn_id: str, *, person: bool) -> bool:
         for key, value in json.loads(metadata).items():
             if key.startswith("im_send_") and isinstance(value, str):
                 with suppress(ValueError, AttributeError):
-                    if json.loads(value).get("ok") is True:
+                    receipt = json.loads(value)
+                    parts = receipt.get("parts_sent")
+                    files = receipt.get("files")
+                    if (receipt.get("ok") is True or (type(parts) is int and parts > 0)
+                            or (isinstance(files, list) and any(isinstance(entry, dict) and entry.get("status") == "sent" for entry in files))):
                         return False
     # An answer on a Show Page stands where he asked; a note it put there itself (``vibe show mark``) answers nobody. It keeps
     # no Turn: it is one this Session has given since this one began, on its own page or on that of a topic.

@@ -41,6 +41,7 @@ def _refusal(path, max_bytes=None):
     "runtime/status.json", "config/config.json", "logs/vibe_remote.log", "show-git/ses1.git/HEAD",
 ])
 def test_avibe_internal_directories_are_refused(home, relative):
+    """MESSAGE-DELIVERY-348: internal runtime files are refused as attachments."""
     assert _refusal(_file(home / relative)).reason == "protected_path"
 
 
@@ -83,6 +84,7 @@ def test_relative_and_empty_vault_homes_protect_the_launchers_store(tmp_path, ho
     (".ssh/config", "protected_path"), (".gnupg/pubring.kbx", "protected_path"),
 ])
 def test_secret_files_are_refused_anywhere(tmp_path, home, name, reason):
+    """MESSAGE-DELIVERY-348: credential names are refused in any directory."""
     assert _refusal(_file(tmp_path / "work" / name)).reason == reason
 
 
@@ -90,6 +92,7 @@ def test_secret_files_are_refused_anywhere(tmp_path, home, name, reason):
     ("avibe/state/settings.json", "protected_path"), ("elsewhere/machine.key", "secret_file"),
 ])
 def test_a_symlink_is_judged_by_its_real_target(tmp_path, home, target, reason):
+    """MESSAGE-DELIVERY-348: symlink targets retain attachment protection."""
     real = _file(tmp_path / target)
     link = tmp_path / "out" / "report.txt"
     link.parent.mkdir()
@@ -175,6 +178,7 @@ def test_each_state_root_enforces_its_own_media_exceptions(home, outer_home, med
 
 
 def test_missing_paths_directories_and_special_files_are_refused(tmp_path, home):
+    """MESSAGE-DELIVERY-348: only existing regular files can be attached."""
     assert _refusal(tmp_path / "missing.txt").reason == "not_found"
     (tmp_path / "dangling.txt").symlink_to(tmp_path / "gone.txt")
     assert _refusal(tmp_path / "dangling.txt").reason == "not_found"
@@ -185,6 +189,7 @@ def test_missing_paths_directories_and_special_files_are_refused(tmp_path, home)
 
 
 def test_a_file_over_the_limit_is_refused_with_its_size(tmp_path, home):
+    """MESSAGE-DELIVERY-348: oversized files report their size and limit."""
     big = _file(tmp_path / "big.bin", b"x" * 11)
     refusal = _refusal(big, max_bytes=10)
     assert (refusal.reason, refusal.size, refusal.limit) == ("too_large", 11, 10)
