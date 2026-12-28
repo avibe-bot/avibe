@@ -7301,6 +7301,8 @@
       "changed": "这条消息刚改过，看过新的再点。"
     },
     "quote": {
+      "letter": "一封信",
+      "letterGone": "信已经不在了",
       "withdrawn": "已撤回",
       "picture": "图片",
       "file": "文件",
@@ -10960,6 +10962,7 @@
       "files_other": "{{count}} 个附件",
       "more": "加载更多",
       "notJunkAll": "这个地址的都不是垃圾",
+      "talk": "和{{partner}}聊这封",
       "searchEmpty": "没有匹配的信。"
     },
     "mailFriends": {
@@ -11136,8 +11139,8 @@
       },
       "listLoadFailed": "暂时读不到好友名单，稍后再试。",
       "exchanged": {
-        "fromStranger": "不是好友。确实是 {{avibe}} 这台 Avibe 发出的；是谁写的，没有人担保。",
-        "left": "放在 avibe.bot 了。对方不是好友，收没收到不会告诉你。",
+        "fromStranger": "不是好友。信确实是从 {{avibe}} 这台 Avibe 发出的，但证明不了是谁写的。",
+        "left": "放在 avibe.bot 了。对方不是好友，有没有收到，这里看不到。",
         "fromFriend": "你的好友 · 地址经过验证。",
         "waiting": "还没寄出。",
         "uncertain": "还不知道有没有寄到。",
@@ -11250,6 +11253,7 @@
         "reallyOpens": "(实际打开的是 {{url}})",
         "fetch": "取回来",
         "fetching": "正在取…",
+        "fetchingPart": "正在取，{{part}}%",
         "fetchGone": "已经取不到了",
         "fetchFailed": "没取成，再试一次。",
         "fetchUntilToday": "不到一天就取不到了。",

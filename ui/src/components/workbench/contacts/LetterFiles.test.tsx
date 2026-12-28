@@ -143,4 +143,16 @@ describe('LetterFiles', () => {
     show(files);
     expect(drawn()).toEqual([`/api/media/${id(0)}`, `/api/media/${id(1)}`]);
   });
+
+  it('says how far a large file is, and never that all of it is here before it stands there', () => {
+    const at = (here?: number) => parseLetterAttachments({ later: [{ ...large('coming'), ...(here === undefined ? {} : { here }) }] }).later;
+    const { size } = large('coming');
+    const { rerender } = render(<LetterFiles files={[]} later={at()} letterId="L" />);
+    const said = () => screen.getByRole('status').textContent;
+    expect(said()).toBe('正在取…');
+    for (const [here, words] of [[0, '正在取…'], [Math.floor(size / 2), '正在取，50%'], [size, '正在取，99%']] as const) {
+      rerender(<LetterFiles files={[]} later={at(here)} letterId="L" />);
+      expect(said()).toBe(words);
+    }
+  });
 });

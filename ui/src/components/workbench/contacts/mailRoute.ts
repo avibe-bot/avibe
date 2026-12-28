@@ -1,5 +1,6 @@
 // Where in 「邮件」 the reader is, as an address: which tab, narrowed to which card or partner, and which letter is open.
 // The addresses from before there was one list (`?view=quiet`, `?letter=`, `?friend=&with=`, ...) open the same thing in it.
+import type { ListedLetter } from '../letters/lettersListApi';
 import type { LettersTab } from './LettersListView';
 
 export type OpenLetter =
@@ -17,6 +18,13 @@ export interface MailSelection {
   like?: string | null;
   open: OpenLetter | null;
 }
+
+/** Where a row of the list opens. `null`: nowhere, its card is gone. */
+export const opened = (row: ListedLetter): OpenLetter | null => {
+  if (row.box !== 'letters') return { box: row.box, id: row.id };
+  // An Avibe that is no friend has no card: there the letter itself names its correspondence.
+  return row.partner.bot ? { box: 'letters', id: row.id, card: row.who.id ?? row.id, bot: row.partner.bot } : null;
+};
 
 export function readMailSelection(params: URLSearchParams): MailSelection | null {
   const get = (key: string) => params.get(key) || null;

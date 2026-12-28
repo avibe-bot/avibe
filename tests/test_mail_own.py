@@ -1,12 +1,14 @@
 """「我的实例」: his other Avibes stand in Contacts by themselves. Both machines run here, against the double of avibe.bot."""
 from dataclasses import replace
+from datetime import timedelta
 import json
+import random
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
 
-from core import mail_box, mail_friends as grants, mail_names, mail_own, mail_own_exchange, mail_quiet
+from core import mail_box, mail_friends as grants, mail_key_notices, mail_names, mail_own, mail_own_exchange, mail_quiet
 from core.mail import Address
 from core.mail_content import Content
 from core.mail_exchange import Outcome, State
@@ -14,6 +16,7 @@ from storage import models
 from tests.test_mail import _read_letters
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_friend_settings import _api
+from tests.test_mail_strangers import _open, _wakes
 from vibe import cli_box
 from vibe.who_output import _friends_section
 
@@ -58,6 +61,13 @@ def _kinds(homes, name):  # noqa: F811
 def _notices(homes, name):  # noqa: F811
     with homes.use(name).engine.connect() as conn:
         return [json.loads(raw).get("text") for raw in conn.scalars(select(W.c.payload_json).filter_by(kind="key_notice"))]
+
+
+def _told_next(homes, name):  # noqa: F811
+    """What would go out now, not what lies there."""
+    store = homes.store(name)
+    owed = mail_key_notices.owed(homes.use(name).engine, store.binding)
+    return owed and owed.said["text"].removeprefix("mail.notice.")
 
 
 def _write(homes, sender, session, to, avibe, body="hello"):  # noqa: F811
@@ -424,6 +434,104 @@ def test_whom_he_has_blocked_stays_blocked_whatever_avibe_bot_says(homes, his): 
     assert sorted(entry["avibe"] for entry in _api(his, "Two")["own"]) == ["one", "three"]
 
 
+@pytest.mark.parametrize("act", ["block", "remove"])
+def test_whom_he_blocks_or_takes_out_while_the_question_stands_is_not_asked_about(homes, his, act):  # noqa: F811
+    his.open = set()
+    _friends_of_old(his, homes)
+    his.rounds(2)
+    ask, = _api(his, "Two")["own_asks"]
+    _api(his, "Two", act, id="entry")
+    assert _told_next(his, "Two") == (None if act == "block" else "ownAsk")  # Before the next round has cleared it away.
+    if act == "block":
+        assert "own_asks" not in _api(his, "Two") and _api(his, "Two", "count") == {"waiting": 0}
+        for answer in ("mine", "not_mine"):  # From a page left open.
+            assert _api(his, "Two", "own", 409, id=ask["id"], answer=answer) == {"error": "changed"}
+    his.rounds(3)
+    page = _api(his, "Two")
+    if act == "block":
+        assert [each["was"] for each in page["blocked"]] == ["friend"] and not page.keys() & {"own", "own_asks"} and "own_ask" not in {kind for kind, _ in _kinds(his, "Two")}
+    else:
+        assert not page["friends"] and [(each["avibe"], each["friend"]) for each in page["own_asks"]] == [("one", False)]  # As any new one.
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_whatever_he_does_in_whatever_order_nothing_wrong_is_asked_and_nothing_goes_round_for_ever(homes, his, seed):  # noqa: F811
+    """Every act there is, at random. A question is one he can answer, about somebody he has not decided on; and all comes to rest."""
+    from vibe.authorization import instance_owner_context
+    from vibe.mail_friends import request_friends
+
+    draw = random.Random(seed)
+    if draw.random() < 0.5:
+        _friends_of_old(his, homes)
+    _others(his, "Three")
+
+    def act(name, action, **data):
+        engine = his.use(name).engine
+        value, code = request_friends(lambda: engine, instance_owner_context(), action, data)
+        assert code in (200, 409, 422), (action, data, value)
+        return code
+
+    def look():
+        page = _api(his, "Two")
+        asks = page.get("own_asks", [])
+        places = [each["avibe"] for key in ("friends", "own", "sent", "blocked") for each in page.get(key, [])]
+        assert len(places) == len(set(places)), page
+        for ask in asks:
+            assert ask["avibe"] not in {each["avibe"] for key in ("own", "sent", "blocked") for each in page.get(key, [])}, page
+            assert ask["friend"] == (ask["avibe"] in {each["avibe"] for each in page["friends"]}), page
+        assert _api(his, "Two", "count")["waiting"] == len(page["requests"]) + len(page["proposals"]) + len(asks)
+        told = _told_next(his, "Two")
+        assert not (told or "").startswith("ownAsk") or asks and (told == "ownAskFriend") <= any(ask["friend"] for ask in asks), page
+        return page
+
+    def asks_to_be_a_friend(name):
+        with his.use("Two").engine.begin() as conn:
+            book, peer = grants.Friends(his.store("Two")), his.relay.keys[name]
+            row = grants._friend(conn, book.scope, name)
+            if not (row and row.state in grants._ACTIVE or grants._entry(conn, book.scope, "blocked", name)):
+                grants._put(conn, book.scope, "incoming", name, {"peer": vars(peer), "from": "qa", "to": "bob", "subject": "", "note": "", "same_owner": False,
+                                                                 "request": str(uuid4()), "receipt": "r", "bot": "bob"}, his.relay.now, due=his.relay.now + timedelta(days=14))
+
+    for _ in range(40):
+        page = look()
+        his.open = {name for name in ("One", "Two") if draw.random() < 0.2}
+        choice = draw.choice(["round", "round", "round", "owner", "ask", "card", "card", "add", "add", "other adds", "other adds", "request", "request", "word"])
+        if choice == "round":
+            his.rounds(draw.choice([1, 2]), "One", "Two", seconds=draw.choice([310, 310, 25 * 3600]))
+        elif choice == "owner":
+            his.relay.owned[draw.choice(["One", "Three"])] = draw.choice(["he", "nobody"])
+        elif choice == "ask" and page.get("own_asks"):
+            assert act("Two", "own", id=draw.choice(page["own_asks"])["id"], answer=draw.choice(["mine", "mine", "not_mine"])) == 200
+        elif choice == "card" and (cards := [(key, each) for key in ("friends", "own", "sent", "blocked") for each in page.get(key, [])]):
+            key, each = draw.choice(cards)
+            if key == "own":
+                act("Two", "own", id=each["id"], answer="not_mine")
+            elif key == "blocked":
+                act("Two", "unblock", id=each["id"]) if draw.random() < 0.5 or each["was"] != "own" else act("Two", "own", id=each["id"], answer="mine")
+            else:
+                act("Two", "withdraw" if key == "sent" else draw.choice(["remove", "block"]), id=each["id"])
+        elif choice == "add":
+            act("Two", "add", address=draw.choice(["alice@one", "qa@three"]), confirmed=True)
+        elif choice == "other adds":
+            asks_to_be_a_friend(draw.choice(sorted({"One", "Three"} & his.relay.keys.keys())))
+        elif choice == "request" and page["requests"]:
+            act("Two", "answer", id=page["requests"][0]["id"], answer=draw.choice(["agree", "dismiss", "block"]))
+        elif choice == "word" and "Three" in {row.instance_id for row in _own_rows(his)}:
+            _say_not_mine(his, "Three", "One")
+    his.relay.owned.update(One="he", Three="he")
+    his.rounds(6)
+    look()
+    assert not his.services["Two"].friends_dirty()
+    with his.use("One").engine.connect() as conn:
+        taken_in = conn.scalar(select(F.c.state).filter_by(instance_id="Two", added_by=mail_own.OWN)) == "friend"
+    assert not taken_in or "one" not in {each["avibe"] for each in _api(his, "Two")["sent"]}  # A request to one that has us already has no end.
+
+
+def _own_rows(his):
+    with his.use("Two").engine.connect() as conn:
+        return conn.execute(select(F).filter_by(added_by=mail_own.OWN, state="friend")).all()
+
+
 def test_after_another_avibes_word_it_does_not_move_in_again_before_he_answers(homes, his):  # noqa: F811
     _friends_of_old(his, homes)
     _others(his, "Three")
@@ -604,7 +712,7 @@ def test_what_he_called_a_friend_outlives_a_changed_key(homes, his):  # noqa: F8
     with his.use("Two").engine.begin() as conn:  # Its key changed, and he says that it is his.
         conn.execute(F.update().filter_by(instance_id="One").values(state="stopped", key_changed="2026-12-28"))
         row = conn.execute(select(F).filter_by(instance_id="One")).one()
-        mail_own.another_key(conn, dict(backend_origin=row.backend_origin, local_instance_id=row.local_instance_id), row, his.relay.keys["One"], his.relay.now)
+        mail_own.another_key(conn, dict(backend_origin=row.backend_origin, local_instance_id=row.local_instance_id), row, his.relay.keys["One"].key_id, his.relay.now)
     _api(his, "Two", "own", id="entry", answer="mine")
     his.rounds(3)
     assert _friend(his, "Two") == ([], [("one", True)])
@@ -744,3 +852,118 @@ def test_one_that_always_says_it_has_no_names_is_told_once_an_hour_at_most(his):
         if his.relay.calls["send"] > calls:
             sent.append(minute)
     assert sent[0] == 0 and 3 <= len(sent) <= 4 and all(later - earlier >= 60 for earlier, later in zip(sent, sent[1:]))
+
+
+def _bodies(homes, name, bot):  # noqa: F811
+    return [letter.body for letter in _read_letters(homes.store(name).store, bot)]
+
+
+@pytest.mark.parametrize("door", ["open", "shut"])
+@pytest.mark.parametrize("before", [None, "dismiss"])
+def test_a_request_between_two_that_are_his_ends_when_one_takes_the_other_in(his, door, before):
+    """One has asked and Two has not answered when they find out. Two takes it in by itself, and One may not wait for a yes for ever."""
+    his.relay.owned["Two"] = "nobody"
+    his.rounds(1)
+    _api(his, "One", "add", address="bob@two")
+    his.rounds(2)
+    request, = _api(his, "Two")["requests"]
+    if before:
+        _api(his, "Two", "answer", id=request["id"], answer=before)
+    his.relay.owned["Two"] = "he"
+    his.open = {"One", "Two"} if door == "open" else {"Two"}
+    his.rounds(6)
+    page = _api(his, "One")
+    assert not page["sent"] and [entry["avibe"] for entry in _api(his, "Two")["own"]] == ["one"] and not _api(his, "Two")["requests"]
+    if door == "shut":
+        assert [each["avibe"] for each in page["friends"]] == ["two"] and page["own_asks"][0]["friend"]
+        _api(his, "One", "own", id=page["own_asks"][0]["id"], answer="mine")
+        his.rounds(3)
+    group, = _api(his, "One")["own"]
+    assert group["avibe"] == "two" and [each["name"] for each in group["names"]]
+    _write(his, "One", "ses_alice", "bob", "two", "from the one that asked")
+    _write(his, "Two", "ses_bob", "alice", "one", "from the other")
+    assert _bodies(his, "Two", "bob") == ["from the one that asked"] and _bodies(his, "One", "alice") == ["from the other"]
+
+
+def test_a_letter_that_is_there_before_the_names_is_a_yes_to_the_request(his, monkeypatch):
+    his.relay.owned["Two"] = "nobody"
+    his.rounds(1)
+    _api(his, "One", "add", address="bob@two")
+    his.rounds(2)
+    his.relay.owned["Two"] = "he"
+    monkeypatch.setattr(mail_own_exchange.OwnExchange, "_tell", lambda *args: None)
+    his.rounds(1, "Two")
+    result = his.use("Two").send("ses_bob", Address("alice", "one"), "subject", "early")
+    his.rounds(2, seconds=10)
+    assert _bodies(his, "One", "alice") == ["early"] and result.letter_id and not _api(his, "One")["sent"]
+
+
+def test_a_request_that_has_run_out_is_no_friendship_by_a_list_of_names(his):
+    his.relay.owned["Two"] = "nobody"
+    his.rounds(1)
+    _api(his, "One", "add", address="bob@two")
+    his.rounds(2)
+    his.relay.owned["Two"] = "he"
+    his.rounds(1, "Two")  # The names are at avibe.bot.
+    with his.use("One").engine.begin() as conn:
+        conn.execute(F.update().values(since=(his.relay.now - timedelta(days=90)).isoformat()))
+        book = grants.Friends(his.store("One"))
+        assert grants.expired(grants._friend(conn, book.scope, "Two"), his.relay.now)
+    his.open = set()
+    his.rounds(1, "One", seconds=10)
+    assert not _api(his, "One")["friends"]
+
+
+def test_what_one_that_is_missing_leaves_as_a_stranger_wakes_nobody_until_it_is_back(his):
+    """Two has taken One in, and One has not been told yet whether Two is his: so it writes on the strangers' road."""
+    _open(his)
+    his.open = {"Two"}
+    his.rounds(3)
+    assert _group(his, "Two")[0] and not _api(his, "One").get("own")
+    his.relay.owned["One"] = "nobody"
+    his.rounds(1, "Two")
+    assert _group(his, "Two") == ([], [])
+    assert his.use("One").send("ses_alice", Address("bob", "two"), "subject", "while it is missing").outcome == Outcome.ACCEPTED
+    looked = his.relay.calls["strangers/lookup"]
+    his.rounds(1, "Two")
+    with his.use("Two").engine.connect() as conn:
+        letter, = conn.execute(select(L).filter_by(route="incoming")).all()
+    assert (letter.body, letter.stranger, letter.quiet) == ("while it is missing", "avibe", None) and not _wakes(his, "Two")
+    assert his.relay.calls["strangers/lookup"] == looked  # We know its pair.
+    his.relay.owned["One"] = "he"
+    his.rounds(2, "Two")
+    with his.use("Two").engine.connect() as conn:
+        assert conn.execute(select(L.c.stranger, L.c.quiet).filter_by(route="incoming")).all() == [(None, None)]
+
+
+@pytest.mark.parametrize("box, change", [("strangers", dict(stranger="new_key")), ("junk", dict(stranger="new_key", quiet="blocked"))])
+def test_one_partner_of_an_avibe_is_one_in_every_box(his, box, change):
+    _open(his)
+    his.rounds(5)
+    for sender, text in (("ses_alice", "of alice"), ("ses_bob", "of bob")):
+        _write(his, "One", sender, "bob", "two", text)
+    with his.use("Two").engine.begin() as conn:
+        conn.execute(L.update().filter_by(route="incoming").values(**change))
+        for uid in conn.scalars(select(L.c.id).filter_by(route="incoming")).all():
+            mail_quiet.keep(conn, uid, his.relay.now)
+    entry = _group(his, "Two")[0][0]
+    said = lambda **which: [row["first"] for row in _api(his, "Two", "letters", box=box, card=entry["id"], **which)["letters"]]  # noqa: E731
+    assert said() == ["of bob", "of alice"] and said(name="alice") == ["of alice"]
+
+
+def test_a_key_that_changes_while_he_is_asked_is_asked_about_on_the_card(homes, his):  # noqa: F811
+    his.open = set()
+    _friends_of_old(his, homes)
+    his.rounds(2)
+    ask, = _api(his, "Two")["own_asks"]
+    _others(his, "One")  # The same Avibe with another pair.
+    his.use("Two").send("ses_bob", Address("alice", "one"), "subject", "looks it up")
+    his.rounds(2, "Two", seconds=10)
+    assert _api(his, "Two")["friends"][0]["state"] == "stopped"
+    _api(his, "Two", "own", id=ask["id"], answer="mine")
+    card, = _api(his, "Two")["own"]
+    assert card["state"] == "stopped"
+    _api(his, "Two", "own", id=card["id"], answer="mine")
+    his.rounds(2, "Two")
+    card, = _api(his, "Two")["own"]
+    assert card["state"] == "friend" and his.relay.keys["One"].key_id in {key for _, key in his.relay.marks["Two"]}

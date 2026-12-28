@@ -21,6 +21,8 @@ vi.mock('@/lib/apiFetch', async (importOriginal) => ({
 }));
 vi.mock('@/lib/useIsDesktop', () => ({ useIsDesktop: () => desktop.is }));
 
+import { sessionDraftQuotes } from '@/lib/sessionDraftQuotes';
+
 import { ContactsPage } from './ContactsPage';
 import { mailPath, readMailSelection } from './mailRoute';
 
@@ -39,6 +41,7 @@ const friend = {
   added_by: { kind: 'owner', bot: null }, key_changed: null, same_owner: false, last: '2026-12-26T01:00:00Z',
   with: [{ bot: 'release', name: '发布负责人', letters: 2, last: '2026-12-26T01:00:00Z' }],
 };
+const drafts = { getSessionDraft: vi.fn(), getCachedSessionDraft: vi.fn(), setSessionDraft: vi.fn() };
 const state = { pages: {} as Record<string, object>, asked: [] as string[], strangers: true, more: 0, blocked: [] as object[] };
 const answer = (body: object, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
@@ -89,7 +92,7 @@ const letterRow = (id: string) => element(`[data-letter="${id}"]`);
 function open(entry: string) {
   const api = {
     getHarnessWaitsCounts: vi.fn().mockResolvedValue({ ok: true, counts: { waiting: 0, problem: 0 } }),
-    getBotCard: vi.fn().mockRejectedValue(new Error('off')), connectWorkbenchEvents: vi.fn(() => () => {}),
+    getBotCard: vi.fn().mockRejectedValue(new Error('off')), connectWorkbenchEvents: vi.fn(() => () => {}), ...drafts,
   } as unknown as ApiContextType;
   const bots = {
     bots: [RELEASE], loaded: true, listed: true, rosterReadOrder: 1, limit: { count: 1, max: 10 }, mainUnavailable: null,
@@ -102,7 +105,7 @@ function open(entry: string) {
         <ApiContext.Provider value={api}>
           <InstanceAuthorizationContext.Provider value={{ capabilities: OWNER_INSTANCE_CAPABILITIES, letters: true } as never}>
             <BotsContext.Provider value={bots}>
-              <Routes><Route path="/contacts/:handle?" element={<ContactsPage />} /></Routes>
+              <Routes><Route path="/contacts/:handle?" element={<ContactsPage />} /><Route path="*" element={null} /></Routes>
               <Where />
             </BotsContext.Provider>
           </InstanceAuthorizationContext.Provider>
@@ -386,6 +389,38 @@ describe('「邮件」 in 通讯录', () => {
     document.querySelector('[data-letter="j"]')?.removeAttribute('data-letter');
     fireEvent.click(screen.getByRole('button', { name: '邮件' }));
     await waitFor(() => expect(document.activeElement?.getAttribute('aria-label')).toBe('清除筛选'));
+  });
+
+  it('hangs a letter above the box of its partner, keeps what stood there, sends nothing, and never one of junk', async () => {
+    drafts.getSessionDraft.mockResolvedValue({ text: 'half a thought' });
+    drafts.setSessionDraft.mockResolvedValue({ ok: true });
+    const strange = row('s', { box: 'strangers', reason: 'avibe', who: { kind: 'stranger', id: null, name: null, address: 'li@acme' } });
+    state.pages['box=all'] = { letters: [row('a'), strange, row('w', { mine: true, state: 'taken' }), row('gone', { partner: { bot: 'former', name: '前任' } })], next: null };
+    state.pages['box=junk'] = { letters: [row('j', { box: 'junk', reason: 'scam', who: { kind: 'address', id: null, name: null, address: 'x@bulk.example' } })], next: null };
+    for (const id of ['a', 's', 'w']) {
+      open('/contacts?view=mail');
+      fireEvent.click(await letterRow(id));
+      fireEvent.click(await screen.findByRole('button', { name: '和发布负责人聊这封' }));
+      await waitFor(() => expect(where()).toBe('/chat/ses_release?view=chat'));
+      expect(sessionDraftQuotes.get('ses_release')).toMatchObject({ message_id: `letter:${id}`, kind: 'letter', state: 'ok', letter: { id, title: `title ${id}` } });
+      expect(drafts.setSessionDraft).toHaveBeenLastCalledWith('ses_release', 'half a thought');
+      cleanup();
+    }
+    expect(apiFetchMock.mock.calls.filter(([, init]) => init?.method && init.method !== 'GET')).toEqual([]);
+    // Offline: with what this device holds.
+    drafts.getSessionDraft.mockRejectedValue(new Error('offline'));
+    drafts.getCachedSessionDraft.mockReturnValue('typed here');
+    open('/contacts?view=mail&stranger=s');
+    fireEvent.click(await screen.findByRole('button', { name: '和发布负责人聊这封' }));
+    await waitFor(() => expect(drafts.setSessionDraft).toHaveBeenLastCalledWith('ses_release', 'typed here'));
+    cleanup();
+    for (const [entry, id] of [['/contacts?view=mail&tab=junk', 'j'], ['/contacts?view=mail', 'gone']]) {
+      open(entry);
+      fireEvent.click(await letterRow(id));
+      await screen.findByText(id === 'j' ? 'whole text of j' : /whole text of/);
+      if (id === 'j') expect(screen.queryByRole('button', { name: /聊这封/ })).toBeNull();
+      cleanup();
+    }
   });
 
   it('leaves out a letter whose reason or place it does not know, and never says one of ours arrived when it cannot tell', async () => {

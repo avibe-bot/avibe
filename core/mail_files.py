@@ -165,17 +165,40 @@ def _webp(head: bytes):
 
 def _jpeg(data):
     data.seek(2)
+    turned = None
     for _ in range(1000):  # Each step is one segment. The size stands in the one that begins the frame.
         mark, kind, length = struct.unpack(">BBH", data.read(4))
         if mark != 0xFF or length < 2:
             return None
         if 0xC0 <= kind <= 0xCF and kind not in (0xC4, 0xC8, 0xCC):
             _, high, wide = struct.unpack(">BHH", data.read(5))
-            return wide, high
+            return (high, wide) if turned else (wide, high)
         if kind not in (0xC4, 0xCC, 0xDB, 0xDD, 0xFE) and not 0xE0 <= kind <= 0xEF:
             return None  # A marker without a length, or a byte to fill up: a decoder goes on elsewhere than we would.
-        data.seek(length - 2, os.SEEK_CUR)
+        if kind == 0xE1 and turned is None:
+            turned = _turned(data.read(length - 2))
+        else:
+            data.seek(length - 2, os.SEEK_CUR)
     return None
+
+
+def _turned(notes: bytes) -> bool | None:
+    """Whether the camera lay on its side: a phone writes every upright photo lying, and that it is to be turned.
+    None when these notes are not the camera's. No more is read of them."""
+    if notes[:6] != b"Exif\0\0":
+        return None
+    order = {b"II*\0": "<", b"MM\0*": ">"}.get(notes[6:10])
+    if not order:
+        return False
+    try:
+        at = 6 + struct.unpack_from(order + "I", notes, 10)[0]
+        for n in range(min(struct.unpack_from(order + "H", notes, at)[0], 500)):
+            tag, form, count, value = struct.unpack_from(order + "HHIH", notes, at + 2 + 12 * n)
+            if tag == 0x0112:
+                return form == 3 and count == 1 and 5 <= value <= 8
+    except struct.error:
+        pass
+    return False
 
 
 def sweep(engine) -> None:

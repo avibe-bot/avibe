@@ -11,6 +11,7 @@ import asyncio
 from dataclasses import asdict
 import json
 import logging
+from typing import NamedTuple
 
 from sqlalchemy import select
 
@@ -20,6 +21,11 @@ from storage.db import retry_sqlite_write
 from storage.models import mail_friend_work as work
 
 KIND = "key_notice"
+
+
+class Owed(NamedTuple):
+    id: str
+    said: dict
 
 
 def owe(conn, scope, friend, now) -> None:
@@ -45,9 +51,13 @@ def settle(conn, scope, instance) -> None:
 
 def owed(engine, binding):
     """At most one a round, so that a ring never waits for more than one message."""
+    from core import mail_own
+
     with engine.connect() as conn:
-        return conn.execute(select(work.c.id, work.c.payload_json).filter_by(**asdict(binding), kind=KIND).order_by(
-            work.c.due_at).limit(1)).first()
+        for row in conn.execute(select(work.c.id, work.c.slot, work.c.payload_json).filter_by(**asdict(binding), kind=KIND).order_by(work.c.due_at)).all():
+            said = json.loads(row.payload_json)
+            if text := mail_own.notice(conn, asdict(binding), row.slot, said.get("text", "mail.notice.keyChanged")):
+                return Owed(row.id, dict(said, text=text))
 
 
 def _paid(engine, uid) -> None:
@@ -66,9 +76,9 @@ async def deliver(engine, row, translate) -> None:
     from modules.im.base import MessageContext
 
     def prepare():
-        said = json.loads(row.payload_json)
+        said = row.said
         return (_workspace_session(translate("harness.notice.workspaceSession")),
-                translate(said.get("text", "mail.notice.keyChanged"), address=said["address"]))
+                translate(said["text"], address=said["address"]))
 
     try:
         session, text = await asyncio.to_thread(prepare)

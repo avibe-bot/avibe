@@ -6624,13 +6624,22 @@ class SQLiteBackgroundTaskStore(_BackgroundDefinitionsMixin, _BackgroundFailureN
                 if row["pid"] is None:
                     requeued_ids.append(run_id)
                     continue
-                # Session admission reserves and binds the Delivery in one writer. A cut
-                # before it leaves the same scheduled Agent Run, not a failure or a new fire.
-                task_claim = (row['run_type'] == 'scheduled' and row['source_kind'] == 'scheduler'
-                              and row['started_at'] and isinstance(row_metadata, dict)
+                # Session admission reserves and binds the Delivery in one writer.
+                safe_claim = (row['started_at'] and isinstance(row_metadata, dict)
                               and row_metadata.get('task_delivery_claim') == row['started_at']
                               and COMMAND_SNAPSHOT_METADATA_KEY not in row_metadata
                               and 'delivery_outcome' not in row_metadata and OWED_FAILURE_NOTICE_KEY not in row_metadata)
+                task_claim = safe_claim and row['run_type'] == 'scheduled' and row['source_kind'] == 'scheduler'
+                if (safe_claim and row['run_type'] == 'agent_run' and row['source_kind'] in ('agent', 'cli')
+                        and row_metadata.get('message_number')):
+                    # Only the intact, unanswered letter admits the same Run again.
+                    reserve_write_lock(conn)
+                    task_claim = conn.exec_driver_sql("""SELECT m.number FROM agent_messages m
+                        JOIN agent_sessions s ON s.id=m.receiver_session_id AND s.status='active'
+                        JOIN agent_runs r ON r.id=m.run_id AND r.session_id=m.receiver_session_id
+                        WHERE m.run_id=? AND r.source_actor IS m.sender_session_id AND m.held_state IS NULL
+                          AND NOT EXISTS (SELECT 1 FROM agent_messages WHERE answers=m.number)""",
+                        (run_id,)).scalar_one_or_none() == row_metadata['message_number']
                 # An executing Watch report without a Delivery hasn't crossed
                 # Session admission either. Never re-run the waiter or a canceled Run.
                 watch_report = is_watch_failure_report(row['run_type'], row_metadata) and row['session_id']
