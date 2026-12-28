@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 
 import { type ReactNode } from 'react';
-import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
+import { act, cleanup, render, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiContext } from '@/context/apiContextInstance';
@@ -654,6 +654,162 @@ describe('usePartnerTopics', () => {
       expect(result.current?.rows.map((r) => r.id)).toEqual(['top3333333333', 'top2222222222']);
     } finally {
       invalidateInFlightGets();
+    }
+  });
+
+  it('drops an already-pending refresh when loadMore begins (even if refresh resolves after page 2) and refreshes the expanded window afterwards', async () => {
+    const t0 = makeRow('top1111111111', 'main', 'Arrived during refresh', '2026-12-28T04:00:00Z');
+    const t1 = makeRow('top2222222222', 'main', 'One', '2026-12-28T03:00:00Z');
+    const t2 = makeRow('top3333333333', 'main', 'Two', '2026-12-28T02:00:00Z');
+    const t3 = makeRow('top4444444444', 'main', 'Three', '2026-12-28T01:00:00Z');
+    const t4 = makeRow('top5555555555', 'main', 'Four', '2026-12-28T00:30:00Z');
+
+    let handlers: WorkbenchEventHandlers | null = null;
+    const pendingRefresh = deferred<PartnerTopicsPageAnswer>();
+    const pendingMore = deferred<PartnerTopicsPageAnswer>();
+    let page1Calls = 0;
+
+    const readPartnerTopicsPage = vi.fn(
+      async ({ cursor, limit }: { partner: string; cursor?: string | null; limit?: number }): Promise<PartnerTopicsPageAnswer> => {
+        if (cursor) return pendingMore.promise;
+        page1Calls += 1;
+        if (page1Calls === 1) return { rows: [t1, t2, t3], next: 'cur_2', total: 4 };
+        if (page1Calls === 2) return pendingRefresh.promise;
+        // Post-loadMore refresh preserves the expanded 4-row window and brings t0 without losing t3/t4.
+        return { rows: [t0, t1, t2, t3].slice(0, limit ?? 3), next: 'cur_3', total: 5 };
+      },
+    );
+    const api = {
+      readPartnerTopicsPage,
+      connectWorkbenchEvents: vi.fn((h: WorkbenchEventHandlers) => {
+        handlers = h;
+        return () => undefined;
+      }),
+    } as unknown as ApiContextType;
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <InstanceAuthorizationContext.Provider
+        value={{
+          remote: false,
+          instanceKind: 'personal',
+          instanceRole: 'owner',
+          capabilities: OWNER_INSTANCE_CAPABILITIES,
+          topicList: true,
+        }}
+      >
+        <ApiContext.Provider value={api}>{children}</ApiContext.Provider>
+      </InstanceAuthorizationContext.Provider>
+    );
+
+    const { result } = renderHook(() => usePartnerTopics('main'), { wrapper });
+    await waitFor(() => expect(result.current?.rows.map((r) => r.id)).toEqual(['top2222222222', 'top3333333333', 'top4444444444']));
+
+    // 1. Start a background refresh (e.g. reconnect or revisit) that stays pending.
+    act(() => handlers?.onConnected?.());
+    await waitFor(() => expect(page1Calls).toBe(2));
+
+    // 2. Click Load more while that refresh is still pending.
+    act(() => result.current?.onLoadMore());
+    await waitFor(() => expect(readPartnerTopicsPage).toHaveBeenCalledWith({ partner: 'main', cursor: 'cur_2', limit: 3 }));
+
+    // 3. Force the bad order: page 2 answers FIRST, then the older 3-row refresh answers AFTER it.
+    await act(async () => {
+      pendingMore.resolve({ rows: [t4], next: null, total: 4 });
+    });
+    expect(result.current?.rows.map((r) => r.id)).toEqual([
+      'top2222222222',
+      'top3333333333',
+      'top4444444444',
+      'top5555555555',
+    ]);
+
+    await act(async () => {
+      pendingRefresh.resolve({ rows: [t0, t1, t2], next: 'cur_after_t0', total: 5 });
+    });
+    // The superseded refresh must NOT fold the 4-row list back to 3 rows.
+    expect(result.current?.rows.map((r) => r.id)).toEqual([
+      'top2222222222',
+      'top3333333333',
+      'top4444444444',
+      'top5555555555',
+    ]);
+
+    // 4. One fresh refresh runs after loadMore with the expanded 4-row window, catching t0 cleanly.
+    await waitFor(() => expect(readPartnerTopicsPage).toHaveBeenLastCalledWith({ partner: 'main', limit: 4 }));
+    await waitFor(() => expect(result.current?.rows.map((r) => r.id)).toEqual([
+      'top1111111111',
+      'top2222222222',
+      'top3333333333',
+      'top4444444444',
+    ]));
+  });
+
+  it('honors onLoadMore invoked immediately upon DOM commit before passive effects flush', async () => {
+    const t1 = makeRow('top2222222222', 'main', 'One', '2026-12-28T03:00:00Z');
+    const t2 = makeRow('top3333333333', 'main', 'Two', '2026-12-28T02:00:00Z');
+    const t3 = makeRow('top4444444444', 'main', 'Three', '2026-12-28T01:00:00Z');
+    const t4 = makeRow('top5555555555', 'main', 'Four', '2026-12-28T00:30:00Z');
+
+    const readPartnerTopicsPage = vi.fn(
+      async ({ cursor }: { partner: string; cursor?: string | null; limit?: number }): Promise<PartnerTopicsPageAnswer> => (
+        cursor
+          ? { rows: [t4], next: null, total: 4 }
+          : { rows: [t1, t2, t3], next: 'cur_2', total: 4 }
+      ),
+    );
+    const api = {
+      readPartnerTopicsPage,
+      connectWorkbenchEvents: vi.fn(() => () => undefined),
+    } as unknown as ApiContextType;
+
+    // Trigger onLoadMore directly inside a MutationObserver callback fired on the exact DOM commit
+    // where the Load more button first appears (before passive `useEffect` flushes).
+    let clicked = false;
+    function Probe() {
+      const topics = usePartnerTopics('main');
+      return (
+        <div>
+          {topics?.rows.map((r) => <span key={r.id}>{r.title}</span>)}
+          {topics?.hasMore ? (
+            <button type="button" data-testid="instant-more" onClick={topics.onLoadMore}>
+              more
+            </button>
+          ) : null}
+        </div>
+      );
+    }
+
+    const { container } = render(
+      <InstanceAuthorizationContext.Provider
+        value={{
+          remote: false,
+          instanceKind: 'personal',
+          instanceRole: 'owner',
+          capabilities: OWNER_INSTANCE_CAPABILITIES,
+          topicList: true,
+        }}
+      >
+        <ApiContext.Provider value={api}>
+          <Probe />
+        </ApiContext.Provider>
+      </InstanceAuthorizationContext.Provider>,
+    );
+
+    const observer = new MutationObserver(() => {
+      if (clicked) return;
+      const btn = container.querySelector('[data-testid="instant-more"]') as HTMLButtonElement | null;
+      if (btn) {
+        clicked = true;
+        btn.click();
+      }
+    });
+    observer.observe(container, { childList: true, subtree: true });
+
+    try {
+      await waitFor(() => expect(container.textContent).toContain('Four'));
+      expect(readPartnerTopicsPage).toHaveBeenCalledWith({ partner: 'main', cursor: 'cur_2', limit: 3 });
+    } finally {
+      observer.disconnect();
     }
   });
 });
