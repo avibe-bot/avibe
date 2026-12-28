@@ -72,8 +72,6 @@ export interface SetKeepInput {
     line: string;
     at: string;
   };
-  /** Preferred index when putting a just-removed item back via Undo. */
-  restoreAtIndex?: number;
 }
 
 const HURRY_RANK: Record<string, number> = { urgent: 0, null: 1, later: 2 };
@@ -155,7 +153,7 @@ type TodoOverlay =
   | { kind: 'hurry'; tap: number; todo: TodoItem; hurry: TodoHurry };
 
 type KeepOverlay =
-  | { kind: 'add'; tap: number; messageId: string; wordsKey: string; keep: KeepItem; restoreAtIndex?: number }
+  | { kind: 'add'; tap: number; messageId: string; wordsKey: string; keep: KeepItem }
   | { kind: 'remove'; tap: number; messageId: string; wordsKey: string };
 
 type QueueEntry<O> = {
@@ -373,10 +371,6 @@ export class TodoStore {
     return this.snapshot.keeps.find(
       (each) => each.message_id === messageId && each.words !== null && wordsKey(each.words) === target,
     );
-  }
-
-  indexOfKeep(keepId: string): number {
-    return this.snapshot.keeps.findIndex((each) => each.id === keepId);
   }
 
   scheduleTodosRefresh(delayMs = 300): void {
@@ -685,7 +679,6 @@ export class TodoStore {
           messageId: input.messageId,
           wordsKey: passageKey,
           keep: optimisticKeep,
-          restoreAtIndex: input.restoreAtIndex,
         }
       : {
           kind: 'remove',
@@ -714,12 +707,7 @@ export class TodoStore {
           const without = this.serverKeeps.filter(
             (each) => !(each.message_id === input.messageId && wordsKey(each.words) === passageKey),
           );
-          const at = input.restoreAtIndex;
-          if (at !== undefined && at >= 0 && at <= without.length) {
-            this.serverKeeps = [...without.slice(0, at), optimisticKeep, ...without.slice(at)];
-          } else {
-            this.serverKeeps = [optimisticKeep, ...without];
-          }
+          this.serverKeeps = [optimisticKeep, ...without];
         } else {
           this.serverKeeps = this.serverKeeps.filter(
             (each) => !(each.message_id === input.messageId && wordsKey(each.words) === passageKey),
@@ -890,12 +878,7 @@ export class TodoStore {
           keeps = keeps.filter((each) => !matches(each));
         } else {
           const without = keeps.filter((each) => !matches(each));
-          const at = op.restoreAtIndex;
-          if (at !== undefined && at >= 0 && at <= without.length) {
-            keeps = [...without.slice(0, at), op.keep, ...without.slice(at)];
-          } else {
-            keeps = [op.keep, ...without];
-          }
+          keeps = [op.keep, ...without];
         }
       }
     }

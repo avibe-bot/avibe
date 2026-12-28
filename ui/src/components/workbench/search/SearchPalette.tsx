@@ -210,6 +210,18 @@ const SearchPresentation = ({ query, setQuery, includeArchived, setIncludeArchiv
             if (presented.current) inputRef.current?.focus();
           }}
           onCloseAutoFocus={onCloseAutoFocus}
+          onPointerDownOutside={(event) => {
+            const target = (event.detail?.originalEvent?.target ?? event.target);
+            if (target instanceof Element && target.closest('[data-toast-region]')) {
+              event.preventDefault();
+            }
+          }}
+          onInteractOutside={(event) => {
+            const target = (event.detail?.originalEvent?.target ?? event.target);
+            if (target instanceof Element && target.closest('[data-toast-region]')) {
+              event.preventDefault();
+            }
+          }}
           aria-describedby={undefined}
           className="fixed left-1/2 top-[120px] z-50 flex max-h-[min(640px,calc(100dvh-160px))] w-[720px] max-w-[calc(100vw-2rem)] -translate-x-1/2 flex-col overflow-hidden rounded-2xl border border-edge bg-popover shadow-elevation-3 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=open]:fade-in-0 data-[state=closed]:fade-out-0 data-[state=open]:zoom-in-95 data-[state=closed]:zoom-out-95"
         >

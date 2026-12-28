@@ -11291,11 +11291,10 @@
     "unsaved": "Removed from Saved",
     "hurryTitle": "How urgent",
     "more": "More",
-    "mainChat": "Main chat",
     "loadError": "Couldn't load to-dos.",
     "keepLoadError": "Couldn't load saved items.",
-    "saveFailed": "Couldn't save the to-do.",
-    "keepSaveFailed": "Couldn't save that.",
+    "saveFailed": "Couldn't update the to-do.",
+    "keepSaveFailed": "Couldn't update Saved.",
     "topicEnded": "This topic has ended."
   }
 }

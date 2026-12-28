@@ -49,7 +49,11 @@ export function TodosProvider({ children }: { children: ReactNode }) {
         }
         showToastRef.current(tRef.current('todo.saveFailed'), 'error');
       },
-      onKeepError: (_error, keepId) => {
+      onKeepError: (error, keepId) => {
+        if (error instanceof ApiError && error.code === 'message_changed') {
+          showToastRef.current(tRef.current('chat.react.changed'));
+          return;
+        }
         showToastRef.current(
           tRef.current('todo.keepSaveFailed'),
           'error',
@@ -174,7 +178,6 @@ export function TodosProvider({ children }: { children: ReactNode }) {
   }, [store]);
 
   const unkeepWithUndo = useCallback((keep: KeepItem) => {
-    const prevIndex = store.indexOfKeep(keep.id);
     const words = keep.words ? { text: keep.words.text, nth: keep.words.nth } : null;
     const optimistic = {
       id: keep.id,
@@ -198,13 +201,14 @@ export function TodosProvider({ children }: { children: ReactNode }) {
       {
         label: tRef.current('common.undo'),
         onClick: () => {
+          // Put the row back at the top with the current time at once so it matches the server's
+          // re-saved kept_at without jumping on refresh.
           store.setKeep({
             sessionId: keep.session_id,
             messageId: keep.message_id,
             words,
             kept: true,
-            optimistic,
-            restoreAtIndex: prevIndex >= 0 ? prevIndex : 0,
+            optimistic: { ...optimistic, at: new Date().toISOString() },
           });
         },
       },

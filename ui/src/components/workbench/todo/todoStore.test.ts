@@ -290,7 +290,7 @@ describe('TodoStore', () => {
     const keep1 = makeKeep({ id: 'm1', message_id: 'm1', line: 'First' });
     const keep2 = makeKeep({ id: 'm2', message_id: 'm2', line: 'Second' });
     const keep3 = makeKeep({ id: 'm3', message_id: 'm3', line: 'Third' });
-    const getKeeps = vi.fn<() => Promise<KeepsResult>>(async () => ({ keeps: [keep1, keep2, keep3] }));
+    const getKeeps = vi.fn<() => Promise<KeepsResult>>(async () => ({ keeps: [keep2, keep1, keep3] }));
     const store = new TodoStore(createMockApi({ putMessageKeep, getKeeps }));
     store.seed({ keeps: [keep1, keep2, keep3], keepsStatus: 'loaded', keepsLoadedOnce: true });
 
@@ -299,18 +299,19 @@ describe('TodoStore', () => {
     expect(store.getSnapshot().keeps.map((k) => k.id)).toEqual(['m1', 'm3']);
     await vi.waitFor(() => expect(putMessageKeep).toHaveBeenCalledTimes(1));
 
-    store.setKeep({ sessionId: 'top_1', messageId: 'm2', kept: true, optimistic: keep2, restoreAtIndex: 1 });
-    expect(store.getSnapshot().keeps.map((k) => k.id)).toEqual(['m1', 'm2', 'm3']);
+    // Undo puts the item back at the top with current time, matching server re-save order without a jump.
+    store.setKeep({ sessionId: 'top_1', messageId: 'm2', kept: true, optimistic: keep2 });
+    expect(store.getSnapshot().keeps.map((k) => k.id)).toEqual(['m2', 'm1', 'm3']);
 
     // Resolve kept: false first — must NOT re-delete the undone row.
     firstPut.resolve({ kept: false });
     await vi.waitFor(() => expect(putMessageKeep).toHaveBeenCalledTimes(2));
-    expect(store.getSnapshot().keeps.map((k) => k.id)).toEqual(['m1', 'm2', 'm3']);
+    expect(store.getSnapshot().keeps.map((k) => k.id)).toEqual(['m2', 'm1', 'm3']);
     expect(putMessageKeep).toHaveBeenNthCalledWith(1, 'top_1', 'm2', { kept: false });
     expect(putMessageKeep).toHaveBeenNthCalledWith(2, 'top_1', 'm2', { kept: true });
 
     secondPut.resolve({ kept: true });
-    await vi.waitFor(() => expect(store.getSnapshot().keeps.map((k) => k.id)).toEqual(['m1', 'm2', 'm3']));
+    await vi.waitFor(() => expect(store.getSnapshot().keeps.map((k) => k.id)).toEqual(['m2', 'm1', 'm3']));
   });
 
   it('re-adding a struck row creates a fresh optimistic row (now, no hurry, unanswered) keeping only id/n', () => {
@@ -407,7 +408,7 @@ describe('TodoStore', () => {
 
     keepStore.setKeep({ sessionId: 'top_1', messageId: 'm1', kept: false, optimistic: k1 });
     await vi.waitFor(() => expect(keepApi).toHaveBeenCalledTimes(1));
-    keepStore.setKeep({ sessionId: 'top_1', messageId: 'm1', kept: true, optimistic: k1, restoreAtIndex: 0 });
+    keepStore.setKeep({ sessionId: 'top_1', messageId: 'm1', kept: true, optimistic: k1 });
     expect(keepStore.getSnapshot().keeps).toHaveLength(1);
 
     deletePut.resolve({ kept: false });

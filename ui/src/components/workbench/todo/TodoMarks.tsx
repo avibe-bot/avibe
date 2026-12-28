@@ -121,7 +121,6 @@ export function TodoBarItems({
           <Button
             variant="ghost"
             className={itemClass}
-            aria-pressed={Boolean(waits)}
             data-bar-todo=""
             onClick={() => {
               if (waits) {
@@ -147,7 +146,6 @@ export function TodoBarItems({
       <Button
         variant="ghost"
         className={itemClass}
-        aria-pressed={Boolean(keeps)}
         data-bar-keep=""
         onClick={() => {
           setKeep({
