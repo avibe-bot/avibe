@@ -72,7 +72,8 @@ async def test_the_words_of_an_old_command_arrive_and_say_that_it_is_old(home, c
     now = " ".join(["vibe send", address, *(["--when next"] if "--queue" in flags else []), *(["--no-reply"] if "--no-reply" in flags else [])])
     assert code == 0 and said.err == f"Old command, gone from 3.2.17. This is now `{now}`, with the text on standard input.\n"
     run = store.get_run(payload["run"]["id"])  # What scripts read from the answer is still there.
-    assert run["prompt"] == "It burns" and payload["run"]["number"] == run["metadata"]["message_number"]
+    assert run["prompt"] == "It burns" and payload["run"]["number"] == run["metadata"]["message_number"] and payload["ok"] is True
+    assert payload["run"]["session_id"] == run["session_id"] == "ses_receiver"
     service = ScheduledTaskService(controller, store=ScheduledTaskStore(home / "tasks.json"), request_store=store)
     result = await service._execute_agent_run(
         session_key=None, post_to=None, deliver_key=None, message=run["prompt"], execution_id=run["id"], session_id=run["session_id"],
