@@ -357,7 +357,7 @@ async def test_who_is_not_the_user_is_named_so_also_after_the_room_was_taken_awa
     invoke, _, _ = send
     room = "discord::channel::C"
     bind(engine, room)
-    bind(engine, "discord::user::B")
+    bind(engine, "discord::user::B", handle=None)  # An administrator of this Avibe, whose own chat is another's.
     lines = {}
     with engine.begin() as conn:
         conn.execute(scope_settings.update().where(scope_settings.c.scope_id == "discord::user::B").values(role="admin"))
