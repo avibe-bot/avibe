@@ -1,5 +1,6 @@
 """A new key pair after a change of owner: made by the Avibe itself, once, and only where the new owner paired it on this computer."""
 import json
+from datetime import timedelta
 
 import pytest
 from sqlalchemy import func, select
@@ -145,6 +146,30 @@ def test_whoever_cannot_be_asked_for_the_owner_changes_nothing_and_is_asked_agai
     assert two.made() == made + 1
 
 
+def test_nothing_else_of_the_owner_before_speaks_in_the_new_ones_name(two):
+    from core import mail_friends as grants, mail_own
+
+    F, now = models.mail_friends, two.relay.now
+    with two.use("Two").engine.begin() as conn:
+        book = grants.Friends(two.store("Two"))
+        friend = conn.execute(select(F).filter_by(instance_id="One")).mappings().one()
+        for name, state, more in (("Asked", "asked", {}), ("Agreed", "friend", {}), ("His", "friend", dict(added_by=mail_own.OWN)), ("Hand", "friend", dict(added_by=mail_own.OWN))):
+            conn.execute(F.insert().values({**friend, "instance_id": name, "label": name.lower(), "request": name, "entry_id": name, "state": state, "note": "from the first owner", **more}))
+        grants._put(conn, book.scope, "request", "Asked", dict(request="Asked", receipt="r", letter_id=uid()), now, due=now + timedelta(days=9))
+        grants._put(conn, book.scope, "yes", "Agreed", dict(request="Agreed", receipt="r", letter_id=uid()), now, due=now + timedelta(days=9))
+        grants._put(conn, book.scope, mail_own.HAND, "Hand", dict(added_by=None, name="hand", display_name=None), now)
+        for kind in (mail_own.ASK, mail_own.NO, mail_own.SAID):
+            grants._put(conn, book.scope, kind, "x", dict(label="x", key_id="k", wary=True), now)
+    _hand_over(two)
+    sent = two.relay.calls["send"]
+    _until(two)
+    with two.use("Two").engine.connect() as conn:
+        there = {row.instance_id: (row.state, row.added_by) for row in conn.execute(select(F).where(F.c.state != "ended"))}
+        kinds = set(conn.scalars(select(W.c.kind)))
+    assert there == {"One": ("friend", None), "Hand": ("friend", None)} and two.relay.calls["send"] == sent
+    assert not kinds & {"request", "yes"} and not {kind for kind in kinds if kind.startswith("own_")}
+
+
 @pytest.mark.parametrize("cut", ["before the PUT", "after the PUT", "before it is installed", "before the old letters are ended"])
 def test_a_cut_anywhere_ends_with_one_new_pair(two, monkeypatch, cut):
     made = two.made()
@@ -184,6 +209,8 @@ def test_a_cut_anywhere_ends_with_one_new_pair(two, monkeypatch, cut):
     saved = identity.read_snapshot()
     assert two.made() == made + 1 and two.relay.keys["Two"].key_id == saved.current.key_id != two.first.key_id and saved.candidate is None
     # The version before reads the file in between: the same fields as always.
+    with two.use("Two").engine.connect() as conn:
+        assert conn.scalar(select(func.count()).select_from(W).filter_by(kind="key_notice")) == 1
     assert between.keys() == json.loads(identity.mail_key_path().read_text()).keys()
 
 
