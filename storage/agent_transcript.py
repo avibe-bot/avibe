@@ -250,6 +250,10 @@ class _TurnOrigin:
     topic_start: bool = False
 
 
+def first_omission_key(session_id: str) -> str:
+    return f"vibey_first_omission:{session_id}"
+
+
 def _work_id(session_id: str) -> str:
     return f"checkpoint_work:{session_id}"
 
@@ -644,6 +648,16 @@ class SQLiteTranscriptStore:
                 content={"model": stored_model},
                 metadata=row_metadata_for_write or None,
             )
+            if stored_message.refusal_omitted:
+                # An older binary can later certify a checkpoint without this
+                # response. Keep the earliest binding in the same transaction,
+                # independent of any one checkpoint and of later rollbacks.
+                conn.exec_driver_sql(
+                    "INSERT INTO state_meta(key,value_json,updated_at) VALUES (?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at "
+                    "WHERE CAST(state_meta.value_json AS INTEGER) > ?",
+                    (first_omission_key(session_id), str(seq), utc_now_iso_z(), seq),
+                )
             if kind in ('result', 'error'):
                 from storage.message_revisions import pending
 

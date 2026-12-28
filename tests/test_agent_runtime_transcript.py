@@ -115,6 +115,91 @@ async def _history(engine, *, anchor=True, legacy=False):
     return store, scope, discarded, response, checkpoint
 
 
+def _released_capsule(engine, *, session="ses_main", dropped=()):
+    # Released readers didn't keep refusal evidence behind the cut. An older
+    # writer may also replace our refs without clearing sibling metadata.
+    _, (publication,) = _read(engine, session, publish=False)
+    row_id, _, raw = publication
+    metadata = json.loads(raw)
+    capsule = metadata[CAPSULE_KEY]
+    capsule["version"] = 1
+    for key in ("base_refs", "anchor_refs"):
+        capsule[key] = [ref for ref in capsule[key] if ref[3] not in dropped]
+    capsule["digest"] = _digest({k: v for k, v in capsule.items() if k != "digest"})
+    if not dropped:
+        metadata.pop("vibey_refusal_digest", None)
+    with engine.begin() as conn:
+        conn.execute(agent_events.update().where(agent_events.c.id == row_id).values(metadata_json=json.dumps(metadata)))
+    return capsule
+
+
+async def test_released_capsule_certified_once_without_replaying_history_or_changing_old_refs(engine, monkeypatch):
+    store, _, discarded, _, _ = await _history(engine)
+    capsule = _released_capsule(engine)
+    assert capsule["anchor_refs"]
+    await store.append_response("ses_main", _assistant("replacement anchor"), final=True, request={"tokens": 30})
+    canonical = await store.load("ses_main")
+    decoded = _decodes(monkeypatch)
+    statements = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append((" ".join(statement.split()), parameters))
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        first, (publication,) = _read(engine)
+        warm, writes = _read(engine)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    assert not writes and set(decoded).isdisjoint(row.row_id for row in discarded)
+    for runtime in (first, warm):
+        _assert_equivalent(canonical, runtime)
+    updated = json.loads(publication[2])
+    assert updated[CAPSULE_KEY] == capsule
+    assert updated["vibey_refusal_digest"] == capsule["digest"]
+    # Even a response metadata scan visits the pages of every old message.
+    # Across both loads allow only PK reads and the post-checkpoint suffix.
+    checkpoint_seq = capsule["binding"]["checkpoint"][2]
+    for sql, params in statements:
+        if "FROM messages " in sql and "WHERE messages.id = ?" not in sql:
+            assert "messages.context_seq > ?" in sql and params == ("ses_main", checkpoint_seq), sql
+    (sql, params), = [(sql, p) for sql, p in statements if "FROM state_meta " in sql]
+    with engine.connect() as conn:
+        plan = " ".join(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params))
+    assert "SEARCH state_meta" in plan and "(key=?)" in plan
+
+
+@pytest.mark.parametrize("mode", ["hidden-binding", "no-answer", "after-fork"])
+async def test_released_capsule_checks_omitted_evidence_across_capped_ancestry(engine, monkeypatch, mode):
+    with engine.begin() as conn:
+        scope = _scope(conn, "C-released")
+        _session(conn, "ses_main", scope)
+    store = SQLiteTranscriptStore(engine)
+    pinned = await _input(engine, store, scope, "pinned")
+    message = replace(_assistant(""), stop_reason="refusal")
+    if mode == "hidden-binding":
+        message = replace(message, refusal_omitted=(pinned.row_id,))
+    hidden = await store.append_response("ses_main", message, final=True)
+    with engine.begin() as conn:
+        _fork(conn, "ses_child", scope, "ses_main", as_of=hidden.context_seq)
+    await store.append_response("ses_main", replace(message, refusal_omitted=(pinned.row_id,)), final=True)
+    current = await _input(engine, store, scope, "current", session="ses_child")
+    await store.append_response("ses_child", _assistant("" if mode == "no-answer" else "reply"), final=True)
+    await store.append_payload("ses_child", "compaction", {
+        **COMPACTION, "memo": [], "first_kept_seq": current.context_seq,
+        "summarized_to_seq": current.context_seq - 1, "kept_inputs": [pinned.context_seq],
+    })
+    _released_capsule(engine, session="ses_child", dropped={hidden.row_id} if mode != "after-fork" else ())
+    canonical = await store.load("ses_child")
+    decoded = _decodes(monkeypatch)
+    runtime, (publication,) = _read(engine, "ses_child")
+    assert (hidden.row_id in decoded) == (mode != "after-fork")
+    assert json.loads(publication[2])[CAPSULE_KEY]["version"] == 1
+    for entries in (runtime.entries, _read(engine, "ses_child")[0].entries):
+        assert project(entries) == project(canonical)
+        assert (pinned.row_id in context_view(entries).omitted) == (mode != "after-fork")
+
+
 async def test_first_checkpoint_anchor_is_optional_after_new_response(engine, monkeypatch):
     # Regression: storing only one closure permanently decodes first-checkpoint
     # history even after a new response has replaced that old usage anchor.
