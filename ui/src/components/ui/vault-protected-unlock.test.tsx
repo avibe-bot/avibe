@@ -28,8 +28,8 @@ vi.mock('@/context/apiContextInstance', async (original) => ({
 const mockProtectedCopies = vi.hoisted(() => ({ current: [] as Array<{ credentialId: string | null; index: number }> }));
 const mockReportDrifted = vi.hoisted(() => vi.fn());
 
-vi.mock('@/lib/useProtectedVault', async (original) => ({
-  ...await original<typeof import('@/lib/useProtectedVault')>(),
+vi.mock('@/lib/vaultPasskeys', async (original) => ({
+  ...await original<typeof import('@/lib/vaultPasskeys')>(),
   getProtectedVaultCopies: () => mockProtectedCopies.current,
   getProtectedVaultWrapMeta: () => '{"v":1,"copies":[{"kind":"passkey","credential_id":"cred-0"},{"kind":"passkey","credential_id":"cred-1"}]}',
   reportProtectedPasskeyDrifted: mockReportDrifted,
@@ -515,6 +515,7 @@ describe('Two Independent Passkeys unlock failover & none-open screens', () => {
     unlockPasskey.mockReset();
     unlockPasskey
       .mockRejectedValueOnce(Object.assign(new Error('cancelled'), { code: 'passkey_cancelled' }))
+      .mockRejectedValueOnce(Object.assign(new Error('operation-cancelled'), { code: 'unlock_failed' }))
       .mockRejectedValueOnce(Object.assign(new Error('timed out'), { code: 'sandbox_timeout' }))
       .mockRejectedValueOnce(
         Object.assign(new Error('second key drifted'), {
@@ -530,16 +531,23 @@ describe('Two Independent Passkeys unlock failover & none-open screens', () => {
     expect(screen.queryByRole('button', { name: zh.vaults.protectedUnlock.unlockWithPasskey })).toBeNull();
     expect(setError).not.toHaveBeenCalledWith(expect.any(String));
 
-    // Non-cancel failure on Key B keeps prf-mismatch-other AND reports the error on the card.
+    // Clicking Cancel on the security window's own unlock card (`unlock_failed: operation-cancelled`)
+    // also stays silent on prf-mismatch-other (never leaks raw English `operation-cancelled`).
     fireEvent.click(stillOtherBtn);
     await waitFor(() => expect(unlockPasskey).toHaveBeenNthCalledWith(2, { preferredCredentialId: 'cred-1' }));
+    expect(await screen.findByRole('button', { name: /改用 1Password 继续/ })).toBeTruthy();
+    expect(setError).not.toHaveBeenCalledWith(expect.any(String));
+
+    // Non-cancel failure on Key B keeps prf-mismatch-other AND reports the error on the card.
+    fireEvent.click(screen.getByRole('button', { name: /改用 1Password 继续/ }));
+    await waitFor(() => expect(unlockPasskey).toHaveBeenNthCalledWith(3, { preferredCredentialId: 'cred-1' }));
     expect(await screen.findByRole('button', { name: /改用 1Password 继续/ })).toBeTruthy();
     expect(setError).toHaveBeenCalledWith(expect.any(String));
 
     // Pressing it again STILL targets Key B (`cred-1`), NEVER Key A (`cred-0`), and when Key B
     // also fails with `passkey_prf_mismatch`, transitions to "两把通行密钥都打不开保护档".
     fireEvent.click(screen.getByRole('button', { name: /改用 1Password 继续/ }));
-    await waitFor(() => expect(unlockPasskey).toHaveBeenNthCalledWith(3, { preferredCredentialId: 'cred-1' }));
+    await waitFor(() => expect(unlockPasskey).toHaveBeenNthCalledWith(4, { preferredCredentialId: 'cred-1' }));
     expect(unlockPasskey).not.toHaveBeenCalledWith({ preferredCredentialId: 'cred-0' });
 
     // When the second key also fails, shows exact both-fail screen (no delete advice!)

@@ -57,6 +57,7 @@ import {
   runTwoPasskeysSingleWindowFlow,
   type VaultSettingsInitialFlowOutcome,
 } from '../../lib/vaultPasskeyChange';
+import { isTwoPasskeysManagementEnabled } from '../../lib/vaultTwoPasskeysGate';
 import {
   revealStandardSecret,
   type RevealedStandardField,
@@ -933,6 +934,10 @@ export const VaultsPage: React.FC = () => {
       otherKey: VaultPasskeyKeySummary | null,
     ) => {
       if (bannerFlowBusy) return;
+      if (!isTwoPasskeysManagementEnabled()) {
+        openSettingsDialog(null);
+        return;
+      }
       if (vaultPasskeyNeedsBrowser()) {
         openVaultsInBrowser({ kind: mode === 'add' ? 'passkey-add' : 'passkey-change' });
         return;

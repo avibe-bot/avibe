@@ -13,15 +13,13 @@ import { vaultErrorMessage } from '@/lib/vaultErrors';
 import {
   formatVaultPasskeyName,
   formatVaultPasskeyShort,
-  type ParsedWrapMetaCopy,
-} from '@/lib/vaultPasskeys';
-import { passkeyResetFailureMessage, shouldRefreshPasskeyAfterResetError } from '@/lib/vaultPasskeyReset';
-import {
   getProtectedVaultCopies,
   getProtectedVaultWrapMeta,
   reportProtectedPasskeyDrifted,
-  type useProtectedVault,
-} from '@/lib/useProtectedVault';
+  type ParsedWrapMetaCopy,
+} from '@/lib/vaultPasskeys';
+import { passkeyResetFailureMessage, shouldRefreshPasskeyAfterResetError } from '@/lib/vaultPasskeyReset';
+import type { useProtectedVault } from '@/lib/useProtectedVault';
 import { isTwoPasskeysManagementEnabled } from '@/lib/vaultTwoPasskeysGate';
 import { Badge } from './badge';
 import { Button } from './button';
@@ -79,7 +77,12 @@ function friendlyError(t: TFunction, raw: string, setup: boolean): string {
   if (raw.includes('passkey-prf-unavailable')) {
     return t(setup ? 'vaults.protectedUnlock.errors.prfUnavailable' : 'vaults.protectedUnlock.errors.prfUnavailableUnlock');
   }
-  if (raw.includes('passkey-cancelled') || raw.includes('NotAllowed') || raw.includes('AbortError')) {
+  if (
+    raw.includes('passkey-cancelled')
+    || raw.includes('operation-cancelled')
+    || raw.includes('NotAllowed')
+    || raw.includes('AbortError')
+  ) {
     return t('vaults.protectedUnlock.errors.cancelled');
   }
   if (raw.includes('passkey-not-configured')) return t('vaults.protectedUnlock.errors.noPasskey');
@@ -317,10 +320,12 @@ export const VaultProtectedUnlock: React.FC<{
           } else {
             setFailover({ kind: 'none-open', only: false });
           }
+          const rawMessage = err instanceof Error ? err.message : String(err ?? '');
           const isCancel =
             code === 'passkey_cancelled'
             || code === 'authorization_cancelled'
-            || code === 'authorization_window_closed';
+            || code === 'authorization_window_closed'
+            || (code === 'unlock_failed' && rawMessage.includes('operation-cancelled'));
           if (!isCancel) {
             vault.setError(friendlyError(t, vaultErrorMessage(t, err, String(err)), false));
           }
@@ -452,7 +457,13 @@ export const VaultProtectedUnlock: React.FC<{
             </span>
             <label className="flex items-start gap-2 text-[11.5px] leading-snug text-muted-foreground">
               <input type="checkbox" checked={ackLoss} onChange={(e) => setAckLoss(e.target.checked)} className="mt-0.5 shrink-0" />
-              <span>{t('vaults.protectedUnlock.passkeyAck')}</span>
+              <span>
+                {t(
+                  isTwoPasskeysManagementEnabled()
+                    ? 'vaults.protectedUnlock.passkeyAckTwoKeys'
+                    : 'vaults.protectedUnlock.passkeyAck',
+                )}
+              </span>
             </label>
           </div>
         )}

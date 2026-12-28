@@ -1,6 +1,11 @@
 import type { TFunction } from 'i18next';
 
-import type { VaultPasskeyKeySummary, VaultPasskeyProviderId, VaultPasskeyStatus } from '@/context/ApiContext';
+import type {
+  ApiContextType,
+  VaultPasskeyKeySummary,
+  VaultPasskeyProviderId,
+  VaultPasskeyStatus,
+} from '@/context/ApiContext';
 import { isTwoPasskeysManagementEnabled } from './vaultTwoPasskeysGate';
 
 const LATIN_EDGE = { start: /^(?=\w)/, end: /(?<=\w)$/ };
@@ -343,6 +348,113 @@ export function getCachedProtectedPasskeyKeys(expectedCopyCount: number): Cached
 
 export function clearCachedProtectedPasskeyKeys(): void {
   cachedFailoverKeys = null;
+}
+
+let activeProtectedWrapMeta: string | null = null;
+let activeProtectedRootEpoch = 0;
+
+/** Sync the active Protected Vault root identity from `useProtectedVault` so UI modules avoid importing runtime hooks directly. */
+export function setActiveProtectedVaultRoot(wrapMeta: string | null, epoch: number): void {
+  activeProtectedWrapMeta = wrapMeta;
+  activeProtectedRootEpoch = epoch;
+}
+
+/** Ordered passkey copy descriptors for the currently known Protected Vault root. */
+export function getProtectedVaultCopies(): ParsedWrapMetaCopy[] {
+  return parseWrapMetaCopies(activeProtectedWrapMeta);
+}
+
+/** Current base Protected Vault root `wrap_meta` held by this tab, if known. */
+export function getProtectedVaultWrapMeta(): string | null {
+  return activeProtectedWrapMeta;
+}
+
+function canonicalBaseRoot(wrapMeta: string | null | undefined): string | null {
+  if (!wrapMeta) return null;
+  try {
+    const parsed = JSON.parse(wrapMeta) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const base: Record<string, unknown> = { ...parsed };
+    for (const field of RECORD_ONLY_FIELDS) delete base[field];
+    return canonicalJson(base);
+  } catch {
+    return wrapMeta;
+  }
+}
+
+export function sameProtectedVaultRoot(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return a === b;
+  return canonicalBaseRoot(a) === canonicalBaseRoot(b);
+}
+
+/**
+ * Verify that `attemptedWrapMeta` still matches BOTH this tab's local root AND the server's
+ * uncached active VMK root before mapping a `copyIndex` onto `passkey.keys[]`. Prevents a delayed
+ * report after a concurrent replace/revoke from addressing the wrong factor at the same index.
+ */
+export async function resolveBoundProtectedFactorId(
+  api: Partial<Pick<ApiContextType, 'getVaultSettings' | 'getVaultVmk'>>,
+  attemptedWrapMeta: string | null | undefined,
+  copyIndex: number | undefined,
+  expectedRootEpoch: number,
+  allowSingleKeyFallback: boolean,
+): Promise<string | null> {
+  if (!attemptedWrapMeta || typeof api.getVaultSettings !== 'function') return null;
+  if (activeProtectedRootEpoch !== expectedRootEpoch) return null;
+  if (activeProtectedWrapMeta && !sameProtectedVaultRoot(activeProtectedWrapMeta, attemptedWrapMeta)) return null;
+
+  const [settings, liveVmk] = await Promise.all([
+    api.getVaultSettings(),
+    typeof api.getVaultVmk === 'function'
+      ? api.getVaultVmk({ cache: false }).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+
+  if (activeProtectedRootEpoch !== expectedRootEpoch) return null;
+  if (activeProtectedWrapMeta && !sameProtectedVaultRoot(activeProtectedWrapMeta, attemptedWrapMeta)) return null;
+  if (typeof api.getVaultVmk === 'function') {
+    if (
+      !liveVmk?.ok
+      || !liveVmk.exists
+      || !liveVmk.wrap_meta
+      || !sameProtectedVaultRoot(liveVmk.wrap_meta, attemptedWrapMeta)
+    ) {
+      return null;
+    }
+  }
+
+  const passkey = settings?.ok ? settings.passkey : undefined;
+  if (!passkey?.is_owner || !Array.isArray(passkey.keys) || passkey.keys.length === 0) return null;
+  setCachedProtectedPasskeyKeys(passkey.keys);
+  if (typeof copyIndex === 'number' && copyIndex >= 0 && copyIndex < passkey.keys.length) {
+    return passkey.keys[copyIndex].id;
+  }
+  if (allowSingleKeyFallback && passkey.keys.length === 1) {
+    return passkey.keys[0].id;
+  }
+  return null;
+}
+
+/**
+ * Best-effort Owner-only drift notice when a matched passkey copy fails with `passkey_prf_mismatch`.
+ * Bound to `attemptedWrapMeta` so a concurrent replace/revoke cannot mark the surviving key drifted.
+ */
+export async function reportProtectedPasskeyDrifted(
+  api: Partial<Pick<ApiContextType, 'getVaultSettings' | 'getVaultVmk' | 'recordVaultPasskeyDrifted'>>,
+  copyIndex: number | undefined,
+  attemptedWrapMeta: string | null = activeProtectedWrapMeta,
+  expectedRootEpoch = activeProtectedRootEpoch,
+): Promise<void> {
+  if (typeof copyIndex !== 'number' || copyIndex < 0) return;
+  if (typeof api.recordVaultPasskeyDrifted !== 'function') return;
+  try {
+    const factorId = await resolveBoundProtectedFactorId(api, attemptedWrapMeta, copyIndex, expectedRootEpoch, false);
+    if (!factorId) return;
+    await api.recordVaultPasskeyDrifted({ factor_id: factorId });
+    notifyVaultPasskeyStatusChanged();
+  } catch {
+    // Best-effort drift reporting must never mask the user's unlock failover path.
+  }
 }
 
 /**

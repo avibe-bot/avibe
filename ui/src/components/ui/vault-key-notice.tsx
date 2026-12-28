@@ -15,6 +15,7 @@ import {
   subscribeVaultPasskeyStatusChanged,
   type VaultKeyNoticeState,
 } from '@/lib/vaultPasskeys';
+import { isTwoPasskeysManagementEnabled } from '@/lib/vaultTwoPasskeysGate';
 import { Button } from './button';
 
 export function VaultKeyNotice({
@@ -43,7 +44,13 @@ export function VaultKeyNotice({
     const other = formatVaultPasskeyInText(state.other, t, language, state.failed);
     if (state.kind === 'stopped') {
       text = t('vaults.settings.passkey.notice.stoppedText', { failed, other });
-      actionLabel = t('vaults.settings.passkey.notice.stoppedAction');
+      // In Stage 1 (management gate off, e.g. rollback floor with a 2-copy drifted vault), route
+      // the banner to read-only Settings instead of launching the disabled Stage-2 replace flow.
+      actionLabel = t(
+        isTwoPasskeysManagementEnabled()
+          ? 'vaults.settings.passkey.notice.stoppedAction'
+          : 'vaults.settings.passkey.notice.driftedAction',
+      );
     } else {
       text = t('vaults.settings.passkey.notice.driftedText', { failed, other });
       actionLabel = t('vaults.settings.passkey.notice.driftedAction');
@@ -201,6 +208,10 @@ export const VaultKeyNoticeBanner = memo(function VaultKeyNoticeBanner({
   if (!state) return null;
 
   const handleAction = () => {
+    if (!isTwoPasskeysManagementEnabled()) {
+      onOpenSettings();
+      return;
+    }
     if (state.kind === 'one') {
       const keys = effectiveWithDismiss?.keys ?? [];
       onAddSecond(keys[0] ?? null);
