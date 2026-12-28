@@ -46,7 +46,9 @@ export function TopicSwipeAction({
       ref={ref}
       aria-hidden={!open || undefined}
       className={clsx(
-        'pointer-events-none absolute inset-0 overflow-hidden',
+        // Clip, not hidden: a dialog gives the focus back to the covered button, and a hidden box
+        // would be scrolled sideways to show it, leaving the button under the row's words.
+        'pointer-events-none absolute inset-0 overflow-clip',
         isPhone ? 'rounded-lg' : 'rounded-md',
       )}
     >
