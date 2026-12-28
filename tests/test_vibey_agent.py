@@ -185,6 +185,9 @@ class _IMClient:
         self.uploads.append(file_path)
         return f"file-{len(self.uploads)}"
 
+    async def upload_image_from_path(self, context, file_path, title=None):
+        return await self.upload_file_from_path(context, file_path, title=title)  # As ``BaseIMClient``.
+
     async def send_message_with_buttons(self, context, text, keyboard, parse_mode=None, subtext=None):
         self.keyboards.append(keyboard)
         return await self.send_message(context, text, parse_mode=parse_mode)

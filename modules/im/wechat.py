@@ -846,7 +846,7 @@ class WeChatBot(BaseIMClient):
         )
         if cdn_meta is None:
             logger.error("Failed to upload file to CDN: %s", file_path)
-            return ""
+            raise SendRejected("the upload failed")  # Before anything was posted.
 
         context_token = self._get_context_token(context)
         display_name = title or Path(file_path).name
@@ -880,7 +880,7 @@ class WeChatBot(BaseIMClient):
             _raise_if_wechat_api_error(resp, "send file message")
         except Exception as exc:
             logger.error("WeChat send file message error: %s", exc)
-            return ""
+            raise
 
         return cdn_meta.get("file_id", f"wc-file-{uuid.uuid4().hex[:8]}")
 
@@ -905,7 +905,7 @@ class WeChatBot(BaseIMClient):
         )
         if cdn_meta is None:
             logger.error("Failed to upload image to CDN: %s", file_path)
-            return ""
+            raise SendRejected("the upload failed")  # Before anything was posted.
 
         context_token = self._get_context_token(context)
 
@@ -937,7 +937,7 @@ class WeChatBot(BaseIMClient):
             _raise_if_wechat_api_error(resp, "send image message")
         except Exception as exc:
             logger.error("WeChat send image message error: %s", exc)
-            return ""
+            raise
 
         return cdn_meta.get("file_id", f"wc-img-{uuid.uuid4().hex[:8]}")
 
@@ -960,7 +960,7 @@ class WeChatBot(BaseIMClient):
         )
         if cdn_meta is None:
             logger.error("Failed to upload video to CDN: %s", file_path)
-            return ""
+            raise SendRejected("the upload failed")  # Before anything was posted.
 
         context_token = self._get_context_token(context)
         display_name = title or Path(file_path).name
@@ -994,7 +994,7 @@ class WeChatBot(BaseIMClient):
             _raise_if_wechat_api_error(resp, "send video message")
         except Exception as exc:
             logger.error("WeChat send video message error: %s", exc)
-            return ""
+            raise
 
         return cdn_meta.get("file_id", f"wc-video-{uuid.uuid4().hex[:8]}")
 

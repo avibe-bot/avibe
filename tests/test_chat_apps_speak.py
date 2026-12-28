@@ -149,7 +149,7 @@ async def test_while_a_part_of_it_is_on_its_way_nobody_knows(there, published, t
     there.app.upload_file_from_path = holds
     said = await ask(there, request)
     assert meanwhile == [dict(ok=False, code='room_not_confirmed', app='telegram')]
-    assert said['ok'] and said['lost_files'] == ['note.txt'] and not said['silent'] and await ask(there, request) == said and len(meanwhile) == 1
+    assert said['ok'] and said['lost_files'] == ['note.txt (too big)'] and await ask(there, request) == said and len(meanwhile) == 1
 
 
 @pytest.mark.asyncio
@@ -170,7 +170,7 @@ async def test_a_long_text_whose_document_got_no_id_is_not_said_to_be_there(ther
     monkeypatch.setattr(dispatcher, '_should_split_long_result', lambda *_: False)
     said = await ask(there, asks(SID))
     assert given.count('the document') == 1 and given[-1] == 'the document'
-    assert (said['silent'] and said['lost_files'] == ['result.md (the full text)']) if text_there else said['code'] == 'room_not_confirmed'
+    assert said['unconfirmed'] == ['result.md with the full text'] if text_there else said['code'] == 'room_not_confirmed'
 
 
 @pytest.mark.asyncio
@@ -195,7 +195,7 @@ async def test_a_file_that_did_not_get_there_is_named(there, published, tmp_path
     there.app.fail_uploads = 0 if taken else 5
     request = asks(SID, message=f'Here [note.txt](file://{note})')
     said = await ask(there, request)
-    assert said['ok'] and said.get('lost_files') == (None if taken else ['note.txt']) and len(there.app.sent) == 1
+    assert said['ok'] and said.get('unconfirmed') == (None if taken else ['note.txt']) and len(there.app.sent) == 1
     assert await ask(there, request) == said and len(there.app.sent) == 1  # Asked again: the same, and nothing is sent.
 
 
@@ -309,12 +309,31 @@ def test_what_the_command_says_of_what_the_app_did(invoke, monkeypatch):  # noqa
     for answer, code, line in (
         ({'ok': False, 'code': 'room_not_confirmed', 'app': 'slack'}, 1, 'Not certain: Slack did not confirm this message. It may have arrived, so do not send it again.'),
         ({'ok': False, 'code': 'room_refused', 'app': 'wechat', 'reason': 'chat is closed.'}, 1, 'Not sent: WeChat refused this message (chat is closed).'),
-        ({'ok': True, 'kind': 'room', 'address': SID, 'number': 7, 'app': 'lark', 'lost_files': ['note.txt', 'b.png']}, 0, f'Sent as {SID}/7.\nBut Lark did not take note.txt, b.png.'),
-        ({'ok': True, 'kind': 'room', 'address': SID, 'number': 7, 'app': 'slack', 'lost_files': ['note.txt'], 'silent': True}, 0, f'Sent as {SID}/7.\nBut Slack did not confirm note.txt.'),
+        ({'ok': True, 'kind': 'room', 'address': SID, 'number': 7, 'app': 'lark', 'lost_files': ['note.txt (too big)', 'b.png (HTTP 413)']}, 0, f'Sent as {SID}/7.\nBut Lark did not take note.txt (too big), b.png (HTTP 413).'),
+        ({'ok': True, 'kind': 'room', 'address': SID, 'number': 7, 'app': 'slack', 'unconfirmed': ['note.txt'], 'unsent': ['b.png']}, 0,
+         f'Sent as {SID}/7.\nBut Slack did not confirm note.txt: it may be there, so do not send it again.\nNot sent after that: b.png.'),
     ):
         submit.reset_mock()
         submit.return_value = result(answer)
         assert run(SID) == (code, line + '\n') and submit.call_count == 1
+
+
+def test_a_script_that_reads_the_json_line_is_told_of_a_missing_file_beside_it(invoke, monkeypatch, capsys):  # noqa: F811
+    import io
+    import sys
+
+    from core.control_requests import result
+    from vibe.cli import build_parser
+    from vibe.cli_send import cmd_send
+
+    monkeypatch.setenv('AVIBE_SPEECH_CALL', TURN)
+    monkeypatch.setenv('AVIBE_SESSION_ID', SID)
+    monkeypatch.setattr(sys, 'stdin', io.StringIO('With a file'))
+    invoke[1].return_value = result({'ok': True, 'kind': 'room', 'address': SID, 'number': 7, 'app': 'lark', 'lost_files': ['note.txt (too big)']})
+    assert cmd_send(build_parser().parse_args(['send', SID, '--json'])) == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out) == {'address': SID, 'number': 7, 'run_id': None} and out.count('\n') == 1
+    assert err == 'But Lark did not take note.txt (too big).\n'
 
 
 @pytest.mark.asyncio

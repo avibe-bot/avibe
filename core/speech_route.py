@@ -16,16 +16,19 @@ TURN = 'turn'
 OUTWARD = 'outward'
 #: In seconds. A program that runs a command has begun; only the record of it can be a moment behind.
 _START_CONFIRMED_WITHIN = 5.0
+#: Before the token of a shell in a Turn whose final message is what the user reads. It opens the rooms of chat apps and nothing else.
+ROOMS_ONLY = 'rooms:'
 #: What a command waits for where nothing runs.
 ALONE = object()
 _shells: dict[str, tuple[str, CallInstance]] = {}
 
 
 @contextmanager
-def shell_call(env, turn_id, call):
+def shell_call(env, turn_id, call, *, to_user=True):
     # Only the controller loop installs/removes bindings. Workers take a single
     # snapshot after acquiring the writer. Never hold a lock across execution.
-    token = json.dumps([token_hex(16), call.session_id, call.response_id, call.response_seq, call.tool_call_id])
+    token = ('' if to_user else ROOMS_ONLY) + json.dumps(
+        [token_hex(16), call.session_id, call.response_id, call.response_seq, call.tool_call_id])
     from storage import turn_speech
 
     turn_speech.begin_call(turn_id, call)
@@ -84,7 +87,7 @@ def _call_of(engine, token, sid, key) -> tuple[str | None, CallInstance | None]:
 def _identity(token: str) -> CallInstance | None:
     # Untrusted after a restart: enough to check the fingerprint, never to write.
     try:
-        _, sid, response, seq, tool = json.loads(token)
+        _, sid, response, seq, tool = json.loads(token.removeprefix(ROOMS_ONLY))
         if all(isinstance(s, str) and s for s in (sid, response, tool)) and type(seq) is int:
             return CallInstance(sid, response, seq, tool)
     except (ValueError, TypeError, RecursionError):
@@ -137,6 +140,10 @@ def send_room(controller, request) -> dict | None:
     token, call = _call_of(engine, args.get('speech_call'), sid, args.get('operation_key'))
     if call and call.session_id != sid:
         return {'ok': False, 'code': 'room_no_live_turn'}
+    if '::' in name:
+        return _to_a_room(engine, sid, handle, token, call, name, suffix, args)
+    if token and token.startswith(ROOMS_ONLY):
+        token = call = None
     if name == sid != handle:
         # ``ses_vibey`` can be an ordinary chat of the Agent vibey, and goes by its own id as every other does. To a partner
         # its full id names itself as somebody else would: a letter.
@@ -173,6 +180,39 @@ def send_room(controller, request) -> dict | None:
                    lambda speech, conn: speech.prior(conn, *params), live.context if there else None)
 
 
+def _to_a_room(engine, sid, handle, token, call, name, suffix, args) -> dict | None:
+    """A partner speaks in a room of a chat app bound to it, by the address in the line above what was said there."""
+    from core.im_reply import Refused, destination, parse_room
+    from storage.agent_session_rows import is_bot_session
+    from storage.message_deliveries import active_turn
+
+    with engine.connect() as conn:
+        if not sid or not is_bot_session(conn, sid):
+            return None  # Nobody else has such rooms.
+        turn = active_turn(conn, sid)
+    late = {'ok': False, 'code': 'room_background', 'handle': name} if turn else {'ok': False, 'code': 'room_no_live_turn', 'handle': handle}
+    if not call:
+        return late
+    wrong = {'ok': False, 'code': 'room_wrong_answer', 'address': name, 'number': suffix}
+    if suffix and not (suffix.isdecimal() and 0 < int(suffix) < 2**63):
+        return wrong
+    if args.get('queue') or args.get('later'):
+        return {'ok': False, 'code': 'room_when', 'address': name}
+    number = int(suffix) if suffix else None
+    try:
+        room = parse_room(name)
+        destination(engine, sid, room, None)  # Before anything is kept. Asked again before every part (``send_to_room``).
+    except Refused:
+        return {'ok': False, 'code': 'room_not_bound', 'address': name}
+    said = _spoken(engine, handle, token, call, args['message'],
+                   lambda speech, conn, prepared: speech.speak_in_app(conn, call, room, number, args['message'], args['operation_key'], prepared=prepared),
+                   lambda speech, conn: speech.prior(conn, call, name, number, args['message'], args['operation_key']))
+    code = (said or {}).get('code', '')
+    if said is None or code in ('room_background', 'room_no_live_turn'):
+        return late
+    return wrong if code == 'room_wrong_answer' else {'address': name, **said}
+
+
 def _spoken(engine, handle, token, call, text, say, found, context=None) -> dict:
     """Words of a foreground command: ``say`` while its call lives, later only ``found``, what it said already."""
     from core import speech
@@ -192,14 +232,14 @@ def _spoken(engine, handle, token, call, text, say, found, context=None) -> dict
             elif not (word := found(speech, conn)):
                 return _denial(conn, call.session_id, handle, stale=True)
             new = [row for row in conn.info[speech.SPOKEN] if row.get(speech.TO_CARRY)]
-            said = {'ok': True, 'kind': 'room', 'address': word.ref.partition('/')[0], 'number': word.number}
+            said = {'ok': True, 'kind': 'room', 'address': word.ref.rpartition('/')[0], 'number': word.number}
             if not new and (became := speech.became_of(conn, word.message_id)):
                 return {**said, **became} if became['ok'] else became
         return {**said, OUTWARD: (new[0], context)} if new else said
     except speech.RoomRefused as exc:
         return {'ok': False, 'code': str(exc), **exc.fields}
-    except Refused:
-        return {'ok': False, 'code': 'room_unavailable'}
+    except Refused as exc:
+        return {'ok': False, 'code': str(exc) if str(exc).startswith('room_') else 'room_unavailable'}
 
 
 async def carry(controller, answer: dict) -> dict:
@@ -207,8 +247,12 @@ async def carry(controller, answer: dict) -> dict:
     from core import speech
     from storage.db import get_cached_sqlite_engine
 
-    row, context = answer.pop(OUTWARD)
-    became = await speech.send_out(controller, get_cached_sqlite_engine(), row, context)
+    (row, context), engine = answer.pop(OUTWARD), get_cached_sqlite_engine()
+    room = row[speech.TO_CARRY]
+    if room is True:
+        became = await speech.send_out(controller, engine, row, context)
+    else:
+        became = {'address': answer['address'], **await speech.send_to_room(controller, engine, row, *room)}
     return {**answer, **became} if became['ok'] else became
 
 

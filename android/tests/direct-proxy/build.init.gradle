@@ -1,0 +1,11 @@
+gradle.beforeProject { project ->
+    project.pluginManager.withPlugin('com.android.application') {
+        project.androidComponents.finalizeDsl { android ->
+            android.buildTypes.create('proxyProbe') {
+                initWith(android.buildTypes.debug)
+                applicationIdSuffix = '.proxyprobe'
+            }
+            android.sourceSets.getByName('proxyProbe').res.srcDir(System.getenv('AVIBE_PROXY_PROBE_RES'))
+        }
+    }
+}

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
+import json
 import os
 from pathlib import Path
 import sys
@@ -11,9 +13,9 @@ from typing import Any, Mapping
 import unicodedata
 import uuid
 
-_HELP = """usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen]
+_HELP = """usage: vibe send [--react EMOJI | --edit | --withdraw] ADDRESS[/N] [--text-file FILE] [--no-reply] [--when {now,next,later}] [--reopen] [--json]
 Send a message to a Bot or a Session of this Avibe. The text comes from standard input.
-  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), or product/50414 to answer that message
+  ADDRESS           product (a Bot), sesr3l8q5w2n7 (a Session), top... (a topic of yours), discord::channel::123 (a room of a chat app bound to you), or product/50414 to answer that message
   --react EMOJI     put 👍 or another emoji on message N of the user, where a word would say no more; takes no text and notifies nobody. A question needs words
   --edit            replace message N of yours to the user, until they write below it in that topic; one they have read notifies again. The earlier words stay readable (--withdraw removes them)
   --withdraw        take message N back: one to the user, until they write below it, or one the other has not read yet
@@ -23,6 +25,7 @@ Send a message to a Bot or a Session of this Avibe. The text comes from standard
   --when next       waits until the running Turn has ended
   --when later      kept up to 30 days, until the other one reads its inbox; wakes nobody
   --reopen          into a topic that was ended: it comes back to the user, unread
+  --json            print one JSON line with address, number, and run_id (null when no Run is created)
 example:
   vibe send product <<'MSG_END'
   The build is done.
@@ -30,11 +33,13 @@ example:
 """
 
 _HELP_MAILBOX = _HELP.replace(
+    "and run_id (null when no Run is created)", "run_id (null when no Run is created) and, for a letter, outcome: accepted, taken, waiting or not_certain",
+).replace(
     "Send a message to a Bot or a Session of this Avibe.",
     "Send a message to a Bot or a Session of this Avibe, or a letter to another one.",
 ).replace(
-    "sesr3l8q5w2n7 (a Session), top... (a topic of yours), or product/50414",
-    "sesr3l8q5w2n7 (a Session), top... (a topic of yours), qa@harbor (on another Avibe), or product/50414",
+    "bound to you), or product/50414",
+    "bound to you), qa@harbor (on another Avibe), or product/50414",
 ).replace("the other has not read yet", "the other has not read yet, a letter only until it leaves this Avibe")
 
 _PARSE_ERROR = "Not sent: {message}. See `vibe send --help`."
@@ -63,6 +68,8 @@ ROOM_REFUSALS = {
     "room_file_unavailable": "{file} was not found or could not be read.",
     "room_file_other": "{file} cannot be attached ({reason}).",
     "room_unavailable": "the message could not be saved. Try again.",
+    "room_not_bound": "{address} is no room of yours. The first line of an input from a chat app shows the address to answer.",
+    "room_unready": "{app} is not connected right now.",
     "room_old_service": "the running Avibe service does not know this way of speaking yet. It will after its next restart; do not restart it for this.",
 }
 #: Refusal codes that rest strictly on the message words/flags themselves (safe to report after an unclear first try).
@@ -77,6 +84,7 @@ _CONTENT_REFUSAL_CODES = frozenset({
 })
 _UNSENT_LIMIT = 20_000
 _UNSENT_CODES = frozenset({"room_background", "room_no_live_turn", "room_no_live_turn_generic", "room_final_is_read"})
+_JSON_OUTPUT: ContextVar[bool] = ContextVar("vibe_send_json_output", default=False)
 ROOM_UNCERTAIN = (
     "Not certain: no clear answer came from the service. "
     "These words may already stand in {address}; if you send them again, they may stand there twice."
@@ -145,6 +153,7 @@ def add_send_parser(subparsers: Any) -> None:
     parser.add_argument("--no-reply", action="store_true")
     parser.add_argument("--when", choices=("now", "next", "later"), default="now")
     parser.add_argument("--reopen", action="store_true")
+    parser.add_argument("--json", action="store_true")
 
 
 def _safe(text: str) -> str:
@@ -183,7 +192,28 @@ def print_put_away(payload: Mapping[str, Any]) -> None:
         print(f"{archived_fact(topic)}.{way_back(topic)}")
 
 
-def _error(line: str, *, unsent: str | None = None) -> int:
+def _success(address: str, number: int, *, run_id: str | None = None, human: str, outcome: str | None = None) -> None:
+    """``outcome``: how far a letter to another Avibe has come. A number alone does not say that it has left."""
+    if _JSON_OUTPUT.get():
+        print(json.dumps(
+            {"address": address, "number": number, "run_id": run_id, **({"outcome": outcome} if outcome else {})},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ))
+        return
+    print(human)
+
+
+def _error(line: str, *, unsent: str | None = None, code: str = "send_failed") -> int:
+    if _JSON_OUTPUT.get():
+        from vibe import cli
+
+        cli._print_task_error(cli.TaskCliError(
+            _safe(" ".join(line.splitlines())),
+            code=code,
+            help_command="vibe send --help",
+        ))
+        return 1
     print(_safe(" ".join(line.splitlines())), file=sys.stderr)
     if unsent is not None:
         body = unsent[:-2] if unsent.endswith("\r\n") else unsent.removesuffix("\n")
@@ -250,13 +280,35 @@ def _room_refusal_text(
         if reason in {"unavailable", "not_registered"}:
             return ROOM_REFUSALS["room_file_unavailable"].format(file=file_path)
         return ROOM_REFUSALS["room_file_other"].format(file=file_path, reason=reason or "refused")
-    if code == "room_unavailable":
-        return ROOM_REFUSALS["room_unavailable"]
+    if code in ("room_unavailable", "room_not_bound", "room_unready"):
+        return ROOM_REFUSALS[code].format(address=addr, app=_app(data.get("app")))
     return None
 
 
 def _app(name: Any) -> str:
     return {"avibe": "the page", "wechat": "WeChat"}.get(name) or (_safe(name).capitalize() if isinstance(name, str) and name else "the chat app")
+
+
+#: What became of the files of a word that stands there, each named, and why where the app said so.
+_LOST_FILES = {
+    "lost_files": "But {app} did not take {files}.",
+    "unconfirmed": "But {app} did not confirm {files}: it may be there, so do not send it again.",
+    "unsent": "Not sent after that: {files}.",
+}
+#: How long the command waits where files go along: an app takes a big one in minutes.
+_FILES_SECONDS = 900.0
+
+
+def _partly(payload: Mapping[str, Any], reason: str) -> str:
+    app, there, parts = _app(payload.get("app")), payload.get("there"), payload.get("parts")
+    if payload.get("stopped"):
+        rest = "the rest was not sent, because " + {
+            "room_stopped": "this Turn was stopped", "room_unready": f"{app} is not connected any more",
+        }.get(payload["stopped"], "the room is no longer yours")
+    else:
+        rest = f"{app} refused the next one ({reason})" if payload.get("reason") else f"{app} did not confirm the next one"
+    files = f" Its files were not sent: {', '.join(_safe(name) for name in names)}." if (names := payload.get("unsent")) else ""
+    return f"Not all of it is there: {app} has the first {there} of {parts} parts, and {rest}. Do not send those again.{files}"
 
 
 def _not_confirmed(app: Any) -> int:
@@ -325,7 +377,11 @@ def _refusal(
     msg = refusal_text(
         code, name, number, error, bots, later=later, payload=payload, speech_call=speech_call,
     )
-    return _error(f"Not sent: {msg}", unsent=unsent if code in _UNSENT_CODES else None) if msg is not None else None
+    return _error(
+        f"Not sent: {msg}",
+        unsent=unsent if code in _UNSENT_CODES else None,
+        code=code or "send_failed",
+    ) if msg is not None else None
 
 
 def _has_caller() -> bool:
@@ -336,14 +392,13 @@ def _has_caller() -> bool:
 
 def _uncertain(*, later: bool = False, room_address: str | None = None) -> int:
     if room_address:
-        return _error(ROOM_UNCERTAIN.format(address=room_address))
+        return _error(ROOM_UNCERTAIN.format(address=room_address), code="execution_unknown")
     word = "kept" if later else "sent"
     tail = " `vibe outbox --all` shows it if so." if _has_caller() else ""
-    return _error(f"Not certain: no clear answer came from the service, so this may have been {word}.{tail}")
-
-
-def _is_own_room_target(target_name: str, speech_call: str) -> bool:
-    return bool(speech_call and target_name and _is_own_room(target_name))
+    return _error(
+        f"Not certain: no clear answer came from the service, so this may have been {word}.{tail}",
+        code="execution_unknown",
+    )
 
 
 def _read_words(text_file: str | None) -> tuple[str, str | None]:
@@ -399,7 +454,7 @@ def _waiting_line(address: str, waiting: Any, remaining: Any = 0, *, today: date
 
 def _is_letter_address(raw: str) -> bool:
     name = raw.strip().partition("/")[0]
-    return "@" in name and not name.startswith("@")
+    return "@" in name and "::" not in name and not name.startswith("@")
 
 
 def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
@@ -474,7 +529,13 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
         if sentence.startswith(("Not confirmed", "It is not known")):
             number = payload.get("number")
             if type(number) is int and number > 0:
-                print(f"Not certain: {shown}/{number} may have been sent. `vibe outbox` shows what is known.")
+                _success(
+                    shown,
+                    number,
+                    run_id=None,
+                    outcome="not_certain",
+                    human=f"Not certain: {shown}/{number} may have been sent. `vibe outbox` shows what is known.",
+                )
                 return 0
             return _uncertain()
         if sentence.startswith("Not delivered:"):
@@ -534,6 +595,12 @@ def _send_letter(args: argparse.Namespace) -> int:
     shown = _shown_addr(payload.get("address") or args.address.strip().partition("/")[0])
     answers = payload.get("answers")
     answering = f", answering {answers}" if type(answers) is int and answers > 0 else ""
+    if outcome not in {"accepted", "taken", "waiting", "not_confirmed", "unknown"}:
+        return _uncertain()
+    if _JSON_OUTPUT.get():
+        uncertain = outcome in {"not_confirmed", "unknown"} or outcome == "waiting" and payload.get("attempted_at")
+        _success(shown, number, run_id=None, human="", outcome="not_certain" if uncertain else outcome)
+        return 0
     if outcome == "accepted" and payload.get("stranger") is True:
         avibe = shown.rpartition("@")[2]
         line = (
@@ -551,10 +618,8 @@ def _send_letter(args: argparse.Namespace) -> int:
         )
     elif outcome == "waiting":
         line = f"Kept as {shown}/{number}{answering}: it could not go out yet. This Avibe keeps trying by itself for up to 14 days."
-    elif outcome in {"not_confirmed", "unknown"}:
-        line = f"Not certain: {shown}/{number} may have been sent. `vibe outbox` shows what is known."
     else:
-        return _uncertain()
+        line = f"Not certain: {shown}/{number} may have been sent. `vibe outbox` shows what is known."
     print(line)
     if payload.get("answers_quiet") is True:
         print(ANSWERS_QUIET.format(avibe=shown.rpartition("@")[2]))
@@ -567,6 +632,9 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
     from vibe import internal_client
 
     speech_call = os.environ.get("AVIBE_SPEECH_CALL", "")
+    app_room = "::" in args.address.partition("/")[0]
+    if speech_call.startswith("rooms:") and not app_room:
+        speech_call = ""  # ``core.speech_route.ROOMS_ONLY``: in this Turn a partner speaks to its user with its final message.
     raw_suffix: str | None = None
     try:
         address = parse_address(args.address)
@@ -575,7 +643,9 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
         # core/send_address.py parse partner topics (top...) and old msg_... ids;
         # still refuse obvious foreign IM/mail addresses locally.
         raw_name, _, suffix = args.address.strip().partition("/")
-        if speech_call and (
+        if app_room and _has_caller():  # Whose room it is only the service knows, and why nothing can be said there now.
+            address, raw_suffix = SendAddress(raw_name), suffix or None
+        elif speech_call and (
             (exc.code == "foreign_address" and "::" not in raw_name and "@" not in raw_name)
             or exc.code == "wrong_answer"
         ):
@@ -599,7 +669,7 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
     if speech_call:
         arguments["operation_key"] = uuid.uuid4().hex
         arguments["speech_call"] = speech_call
-    room_target = address.name if _is_own_room_target(address.name, speech_call) else None
+    room_target = address.name if speech_call and (app_room or _is_own_room(address.name)) else None
     if args.reopen:
         from storage.agent_session_rows import is_partner_topic
 
@@ -612,7 +682,7 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
         request = new_request("message.send", arguments)
         try:
             response = internal_client.control_request_sync(
-                request.to_payload(), timeout=ADMISSION_SECONDS + EXECUTION_SECONDS,
+                request.to_payload(), timeout=ADMISSION_SECONDS + EXECUTION_SECONDS + (_FILES_SECONDS if room_target and "file://" in message else 0),
             )
         except internal_client.InternalServerUnavailable:
             if attempt > 0:
@@ -633,9 +703,11 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
         code = payload.get("code", "")
         if code == "room_not_confirmed":
             return _not_confirmed(payload.get("app"))
+        reason = _safe(payload["reason"]).rstrip(".") if isinstance(payload.get("reason"), str) else "no reason given"
         if code == "room_refused":
-            reason = _safe(payload["reason"]).rstrip(".") if isinstance(payload.get("reason"), str) else "no reason given"
             return _error(f"Not sent: {_app(payload.get('app'))} refused this message ({reason}).")
+        if code == "room_partly":
+            return _error(_partly(payload, reason))
         if attempt > 0 and code not in _CONTENT_REFUSAL_CODES:
             return _uncertain(later=later, room_address=room_target)
         number: str | int | None = address.answers if address.answers is not None else raw_suffix
@@ -657,19 +729,34 @@ def _send_local(args: argparse.Namespace, *, message: str | None = None) -> int:
         room_addr, room_num = payload.get("address"), payload.get("number")
         if not isinstance(room_addr, str) or not room_addr or type(room_num) is not int or room_num <= 0:
             return _uncertain(later=later, room_address=room_target)
-        print(format_sent_echo(room_addr, room_num))
-        if lost := payload.get("lost_files"):
-            print(f"But {_app(payload.get('app'))} did not {'confirm' if payload.get('silent') is True else 'take'} {', '.join(_safe(name) for name in lost)}.")
+        _success(room_addr, room_num, run_id=None, human=format_sent_echo(room_addr, room_num))
+        for kind, line in _LOST_FILES.items():
+            if names := payload.get(kind):
+                # With --json its one line stands alone on stdout, and a file that is not there is still told.
+                print(line.format(app=_app(payload.get("app")), files=", ".join(_safe(name) for name in names)),
+                      file=sys.stderr if _JSON_OUTPUT.get() else sys.stdout)
+        if _JSON_OUTPUT.get():
+            return 0
         print_put_away(payload)
         return 0
+    run = payload.get("run") if isinstance(payload.get("run"), dict) else None
     number = (payload.get("number") if payload.get("kept") is True else None) if later else (
-        payload["run"].get("number") if isinstance(payload.get("run"), dict) else None
+        run.get("number") if run is not None else None
     )
     if type(number) is not int or number <= 0:
         return _uncertain(later=later, room_address=room_target)
     answering = f", answering {address.answers}" if address.answers is not None else ""
-    print(f"Kept for {address.name} as {number}{answering}, until it reads its inbox."
-          if later else format_sent_echo(address.name, number, answers=address.answers))
+    _success(
+        address.name,
+        number,
+        run_id=(str(run.get("id")).strip() or None) if run is not None and run.get("id") is not None else None,
+        human=(
+            f"Kept for {address.name} as {number}{answering}, until it reads its inbox."
+            if later else format_sent_echo(address.name, number, answers=address.answers)
+        ),
+    )
+    if _JSON_OUTPUT.get():
+        return 0
     when_card = payload.get("when")
     if isinstance(when_card, str) and when_card.strip():
         print(f"{address.name}'s when: {_safe(when_card.strip())}")
@@ -763,7 +850,15 @@ def _react(args: argparse.Namespace) -> int:
     if response["execution"] == "execution_unknown" or code == "execution_unknown":
         return _error("Not certain: no clear answer came from the service. The same command again is safe.")
     if payload.get("ok"):
-        print(f"{payload['emoji']} is on {ref}. Nobody was notified." if payload.get("changed") else f"{payload['emoji']} is on {ref} already.")
+        if _JSON_OUTPUT.get():
+            if not number.isdecimal():
+                return _uncertain()
+            _success(name, int(number), run_id=None, human="")
+        else:
+            print(
+                f"{payload['emoji']} is on {ref}. Nobody was notified."
+                if payload.get("changed") else f"{payload['emoji']} is on {ref} already."
+            )
         return 0
     sentence = _NOT_REACTED.get(code) or _UNCHANGED.get(code)
     if sentence is None:
@@ -785,6 +880,8 @@ def _change(args: argparse.Namespace) -> int:
     if not number:  # ``vibe outbox`` took a bare number, so that is what an older memory gives.
         example = f"ADDRESS/{name}" if name.isdecimal() else f"{name or 'product'}/50434"
         return _error(f"{refused}: say which message, as in {_safe(example)}.")
+    if "::" in name:
+        return _error(f"{refused}: {_UNCHANGED['in_chat_app']}" + (" Say it in a new message." if args.edit else ""))
     if not _is_own_room(name):
         if args.withdraw:
             from vibe.cli_box import cmd_box, parse_withdraw_target
@@ -793,7 +890,12 @@ def _change(args: argparse.Namespace) -> int:
                 address, message = parse_withdraw_target(ref)
             except argparse.ArgumentTypeError as exc:
                 return _error(f"{refused}: {exc}.")
-            return cmd_box(argparse.Namespace(box_op="outbox.withdraw", address=address, number=message))
+            return cmd_box(argparse.Namespace(
+                box_op="outbox.withdraw",
+                address=address,
+                number=message,
+                json=_JSON_OUTPUT.get(),
+            ))
         return _error(f"{refused}: a message to a Bot or a Session cannot be changed. "
                       f"While it is unread, vibe send --withdraw {_safe(ref)} takes it back.")
     operation = "room.withdraw" if args.withdraw else "room.rewrite"
@@ -817,6 +919,16 @@ def _change(args: argparse.Namespace) -> int:
         what = "withdrawn" if args.withdraw else "changed"
         return _error(f"Not certain: no clear answer came from the service. Whether {_safe(ref)} was {what} is unknown; the same command again is safe.")
     if payload.get("ok"):
+        if _JSON_OUTPUT.get():
+            if not number.isdecimal():
+                return _uncertain()
+            _success(
+                name,
+                int(number),
+                run_id=None,
+                human="",
+            )
+            return 0
         if payload.get("replayed"):
             print(f"{ref} is withdrawn already." if args.withdraw else f"{ref} says that already.")
         else:
@@ -853,10 +965,14 @@ def cmd_retired_room(args: argparse.Namespace) -> int:
 
 
 def cmd_send(args: argparse.Namespace) -> int:
-    if args.react is not None:
-        return _react(args)
-    if args.edit or args.withdraw:
-        return _change(args)
-    if _is_letter_address(args.address) and (not (args.extra or args.when != "now" or args.no_reply) or caller_has_mailbox()):
-        return _send_letter(args)
-    return _send_local(args)
+    token = _JSON_OUTPUT.set(bool(getattr(args, "json", False)))
+    try:
+        if args.react is not None:
+            return _react(args)
+        if args.edit or args.withdraw:
+            return _change(args)
+        if _is_letter_address(args.address) and (not (args.extra or args.when != "now" or args.no_reply) or caller_has_mailbox()):
+            return _send_letter(args)
+        return _send_local(args)
+    finally:
+        _JSON_OUTPUT.reset(token)

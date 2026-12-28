@@ -99,8 +99,13 @@ def _probe_binary_version(binary: str) -> Optional[str]:
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    match = _VERSION_RE.search(f"{result.stdout or ''} {result.stderr or ''}")
-    return match.group(0) if match else None
+    if result.returncode != 0:
+        return None
+    for stream in (result.stdout or "", result.stderr or ""):
+        match = _VERSION_RE.search(stream)
+        if match:
+            return match.group(0)
+    return None
 
 
 def _binary_identity(configured: str) -> tuple[str, dict[str, Any]]:
@@ -211,9 +216,12 @@ def _binary_version(inputs: OpenCodeLaunchInputs) -> Optional[str]:
     if stat is None:
         return None
     key = (inputs.binary_identity["path"], *stat)
-    if key not in _binary_versions:
-        _binary_versions[key] = _probe_binary_version(inputs.executable)
-    return _binary_versions[key]
+    if key in _binary_versions:
+        return _binary_versions[key]
+    probed = _probe_binary_version(inputs.executable)
+    if probed is not None:
+        _binary_versions[key] = probed
+    return probed
 
 
 def compute_launch_spec(inputs: OpenCodeLaunchInputs, overlay: Any | None) -> OpenCodeLaunchSpec:

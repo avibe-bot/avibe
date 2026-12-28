@@ -9478,7 +9478,7 @@ class SessionTurnManager:
                                 conn,
                                 str(initial["id"]),
                                 user_canceled=retire_unwritten and attempt_outcome == "canceled",
-                                unsent=unsent or topic_exhausted,
+                                unsent=unsent or topic_exhausted or receipt.get("unsent") is True,
                                 expected_version=int(initial["version"]),
                                 expected_states=("claimed",),
                                 outcome=attempt_outcome if retire_unwritten else "not_written",
