@@ -386,7 +386,7 @@ def by_itself(chat, tid, author='harness'):
 
 
 @pytest.mark.parametrize('case, comes', [
-    ('as much as an emoji says', False), ('a report', True), ('nobody knows how long', True), ('on another message', True), ('put there before it went on by itself', True),
+    ('as much as an emoji says', False), ('no emoji', True), ('a report', True), ('nobody knows how long', True), ('on another message', True), ('put there before it went on by itself', True),
     ('he said two things', True), ('a question', True), ('eine Frage？', True)])
 def test_an_emoji_of_its_own_on_what_he_said_last_is_its_answer(chat, case, comes):
     """After "thank you", or where a thumbs-up was asked for. Where it is not certain, it is asked: that costs a moment, and an
@@ -397,7 +397,7 @@ def test_an_emoji_of_its_own_on_what_he_said_last_is_its_answer(chat, case, come
     if case == 'he said two things':  # The emoji stands on the second one, and the answer to the first was only written.
         joins(chat, first, 'Thanks')
     number = chat.owner('GET', f'/api/sessions/{chat.sid}/messages').get_json()['messages'][-1]['number']
-    assert _react(chat.engine, chat.sid, f'{chat.sid}/{number}')['ok']
+    assert case == 'no emoji' or _react(chat.engine, chat.sid, f'{chat.sid}/{number}')['ok']
     ending = dict(tid=first, words=True if case == 'nobody knows how long' else 71)
     if case == 'a report':
         ending['words'] = 201
