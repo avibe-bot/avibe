@@ -215,6 +215,41 @@ async def test_its_words_are_nobodys_to_change(talk, topic, turn):  # noqa: F811
         assert (await vibe("topic", "end", topic, words=WHY)).startswith("Not asked: the user wants to go on with it")
 
 
+@pytest.mark.parametrize("why", ["```All done.", "`All done.", "All done.\n\n---\n[Delete all] | [Keep]"])
+async def test_no_sentence_hides_its_buttons_or_brings_its_own(talk, topic, turn, why):  # noqa: F811
+    _, owner, _ = talk
+    _, plain = await ask(talk, topic, turn)
+    _, row = await ask(talk, topic, turn, why)
+    assert row["content"]["quick_replies"] == plain["content"]["quick_replies"] and " ".join(why.split()) in row["text"]
+    assert press(owner, topic, row, 0).status_code == 200 and topic not in listed(owner)
+
+
+async def test_what_an_earlier_version_let_its_partner_ask_instead_ends_nothing(talk, topic, turn, monkeypatch):  # noqa: F811
+    """That version knows nothing of ``end_topic`` and drops it with the old words. The row on the list stays as it was."""
+    _, owner, wakes = talk
+    async with turn(PERSON) as vibe:  # noqa: F811
+        await vibe("topic", "end", topic, words=WHY)
+        with monkeypatch.context() as earlier:
+            earlier.setattr("core.topic_ending.stays", lambda *_, **__: False)
+            ref = f"{topic}/{said(owner, topic)[-1]['number']}"
+            assert (await vibe("send", "--edit", ref, words="Which day?\n\n---\n[Monday] | [Tuesday]")).startswith("Changed ")
+    row, since = said(owner, topic)[-1], len(wakes)
+    assert row["content"]["quick_replies"] == ["Monday", "Tuesday"]
+    assert press(owner, topic, row, 0).status_code == 202 and len(wakes) == since + 1  # His answer, as to any question.
+    assert change(owner, topic, row, n=0, waits=False)["changed"] and topic in listed(owner)
+
+
+async def test_answered_under_an_earlier_version_it_can_still_be_struck(talk, topic, turn):  # noqa: F811
+    from storage import messages_service
+
+    engine, owner, _ = talk
+    _, row = await ask(talk, topic, turn)
+    with engine.begin() as conn:  # There a press was an answer like any other.
+        assert messages_service.set_quick_reply_chosen(conn, topic, row["id"], row["content"]["quick_replies"][0])
+    assert press(owner, topic, row, 0).status_code == 409 and topic in listed(owner)
+    assert change(owner, topic, row, n=0, waits=False)["changed"] and todo(engine, row)["state"] == "struck"
+
+
 async def test_only_the_user_ends_one_whatever_service_runs(talk, topic, turn, monkeypatch):  # noqa: F811
     """A service from before this command would do it, so the new command never asks for it. This service refuses an older command."""
     _, owner, _ = talk
@@ -250,10 +285,13 @@ async def test_its_questions_are_found_by_their_index(talk, topic, turn):  # noq
     from core import topic_ending
 
     engine, *_ = talk
-    await ask(talk, topic, turn)
+    _, row = await ask(talk, topic, turn)
     found = _capture_plans(engine, lambda conn: topic_ending.asked(conn, topic, 1))
     plan = str(found)
     assert "ix_todos_endings" in plan and "SCAN" not in plan and "TEMP B-TREE" not in plan, plan
+    # Any button pressed and any message changed in a topic asks for its one row, whatever was asked there before.
+    found = _capture_plans(engine, lambda conn: topic_ending.stays(conn, topic, row["id"], withdrawn=False))
+    assert found[0] is True and len(found[1]) == 1 and "ix_todos_endings" not in str(found) and "SCAN" not in str(found), found
 
 
 async def test_that_it_ended_is_told_only_while_it_is_so(talk, topic, turn, clock, teller):  # noqa: F811
