@@ -153,6 +153,7 @@ class OutgoingMail(Beside):
                 store.after_no(letters, uid, never=not earlier, reason="failed")
             elif exc.code.uncertain_after_write:
                 store.later(letters, uid, wait)
+                self.asked_at = 0.0  # avibe.bot may know already what became of it.
             else:
                 store.after_no(letters, uid, never=not earlier, wait=3600 if exc.code == Failure.ABSENT else max(wait, exc.retry_after))
         else:

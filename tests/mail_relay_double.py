@@ -224,6 +224,12 @@ class RelayDouble:
         if key != "own" or self.owned is not None:
             self.calls[key] += 1
         loss = self.losses.pop(key, None)
+        if isinstance(loss, list):  # One for each call, None for one that goes through.
+            loss, rest = loss[0], loss[1:]
+            if rest:
+                self.losses[key] = rest
+        if loss == "silent":  # avibe.bot answers, and has not heard yet what the test knows.
+            return 200, dict(outcomes=[], last=body["after"], more=False, stopped=None, ask_until=self.ask_until)
         if loss == "before":
             raise OSError
         if key in self.override:
