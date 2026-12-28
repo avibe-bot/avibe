@@ -83,12 +83,16 @@ def answers(conn: Connection, delivery_ids: list[str]) -> tuple[str, ...]:
     return tuple(lines)
 
 
-def put_with(conn: Connection, room: str, message_id: str, parent: str | None, todo: dict) -> int | None:
+def put_with(conn: Connection, room: str, row: dict, parent: str | None, todo: dict) -> int | None:
     """The message the partner has just said is a to-do. One of its own that it names and that is not struck gives way: its number."""
     from core import reactions
 
+    message_id = row["id"]
     if "ends" in todo:
+        from core.topic_ending import mark
+
         message_todos.put(conn, room, message_id, 0, by=message_reactions.AGENT, line=todo["line"], ends_topic=True, note=todo["ends"])
+        row["content"] = {**(row.get("content") or {}), "end_topic": mark(conn, message_id, {"why": todo["ends"]})}
         return None
     old = message_todos.of(conn, parent, 0) if parent else None
     old = old if old and old["state"] in ("waits", "answered") else None

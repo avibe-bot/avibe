@@ -484,5 +484,5 @@ def speak(conn: Connection, caller: CallInstance, address: str, number: int | st
     if todo:
         from core.todos import put_with
 
-        row[ON_THE_LIST], word = True, replace(word, instead=put_with(conn, sid, row['id'], parent, todo))
+        row[ON_THE_LIST], word = True, replace(word, instead=put_with(conn, sid, row, parent, todo))
     return word

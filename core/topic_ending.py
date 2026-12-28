@@ -6,9 +6,10 @@ Turn: the partner reads what became of it above the user's next words, there or 
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.engine import Connection
 
 from storage import message_reactions, message_todos, todo_telling
@@ -53,6 +54,13 @@ def make_way(conn: Connection, room: str) -> None:
         message_todos.strike(conn, row["message_id"], 0, by="moved")
 
 
+def mark(conn: Connection, message_id: str, facts: dict) -> dict:
+    """What a page knows the question by, beside its words: ``why``, and once it is decided ``ended`` and ``at``."""
+    conn.execute(messages.update().where(messages.c.id == message_id).values(
+        content_json=func.json_patch(func.coalesce(messages.c.content_json, "{}"), json.dumps({"end_topic": facts}, ensure_ascii=False))))
+    return facts
+
+
 def press(conn: Connection, context, room: str, message_id: str, choice: str, speaker) -> dict | None:
     """He has pressed a button of such a question, an older one too. None: this message asks something else. In his transaction,
     which holds the write lock. ``speaker`` is asked only where there is a partner to tell."""
@@ -73,6 +81,7 @@ def press(conn: Connection, context, room: str, message_id: str, choice: str, sp
     ends, who = options.index(choice) == END, message_reactions.person(context)
     for each in {message_id, *(one["message_id"] for one in message_todos.open_in(conn, [room]) if one["kind"] == "ending")}:
         message_todos.strike(conn, each, 0, by=who)
+    mark(conn, message_id, {"ended": ends, "at": datetime.now(timezone.utc).isoformat()})
     session = set_partner_topic_archived(conn, room, True, authorization_context=context) if ends else None
     where = place(conn, room)
     if where.person:

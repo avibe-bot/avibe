@@ -49,12 +49,16 @@ async def test_he_decides_and_nobody_is_woken(talk, topic, turn, clock, teller, 
     assert row["text"].endswith(WHY) and len(row["content"]["quick_replies"]) == 2
     on_the_list = todo(engine, row)
     assert (on_the_list["kind"], on_the_list["state"]) == ("ending", "waits")
+    assert row["content"]["end_topic"] == {"why": WHY}  # What the page draws its card from, not from the words.
     _say(owner, topic, "One more thing", "more")  # Something newer below it does not make the question a stale one.
     assert end(engine, await begin(engine, wakes[-1], "turn_more"))
     since = len(wakes)
     answer = press(owner, topic, row, place, from_a_notice=place == 0)
     assert answer.status_code == 200 and answer.get_json()["answer"]["outcome"] == "accepted", answer.text
     assert press(owner, topic, row, 1 - place).status_code == 409
+    card = next(each for each in said(owner, topic) if each["id"] == row["id"])["content"]
+    assert card["end_topic"]["why"] == WHY and card["end_topic"]["ended"] is (place == 0) and card["end_topic"]["at"]
+    assert card["quick_reply_chosen"] == card["quick_replies"][place]
     clock(600)
     assert await teller() is None and len(wakes) == since
     assert todo(engine, row)["state"] != "waits" and (topic in listed(owner)) is (place == 1)
