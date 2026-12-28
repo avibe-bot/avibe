@@ -7325,6 +7325,13 @@
       "attempting": "正在重试…"
     },
     "topicOpened": "开了新话题「<topic>{{topic}}</topic>」",
+    "topicOpenedBy": "{{actor}}开了话题「<topic>{{topic}}</topic>」",
+    "topicOpenedByPrivate": "{{actor}}开了新话题",
+    "topicEnded": "结束了话题「<topic>{{topic}}</topic>」",
+    "topicEndedBy": "{{actor}}结束了话题「<topic>{{topic}}</topic>」",
+    "topicEndedByPrivate": "{{actor}}结束了话题",
+    "topicActorYou": "你",
+    "topicActorOwner": "所有者",
     "notifyLabel": "通知",
     "brokeOffLabel": "中断了",
     "retryRequested": "已重试",

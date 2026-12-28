@@ -57,7 +57,7 @@ from storage.models import (
     vault_requests,
 )
 from storage.pagination import PageRequest, PageResult, page_result_from_limit_plus_one
-from storage.sender_identity import attach_sender_labels
+from storage.sender_identity import attach_sender_labels, attach_topic_actors
 from storage.sessions_service import session_agent_display_label
 from vibe.authorization import AuthorizationContext, require_instance_role
 from vibe.message_identity import HARNESS_TYPE, NOTIFY_TYPE, VAULT_TYPE
@@ -91,6 +91,8 @@ def canonical_message_timestamp(value: Any) -> str | None:
 
 BOT_PROFILE_EVENT = "bot_profile_changed"
 TOPIC_OPENED_EVENT = "topic_opened"
+TOPIC_ENDED_EVENT = "topic_ended"
+TOPIC_LIFECYCLE_EVENTS = frozenset({TOPIC_OPENED_EVENT, TOPIC_ENDED_EVENT})
 # Like stop: IDs, these transcript-only rows can be excluded using the
 # covering inbox indexes, without parsing message bodies for every Session.
 BOT_PROFILE_ID_PREFIX = "bot-profile:"
@@ -504,6 +506,7 @@ def _attach_transcript_identity(
     enrich_message_rows_in_conn(
         conn, enriched, authorization_context=authorization_context
     )
+    attach_topic_actors(conn, enriched, authorization_context=authorization_context)
     message_quotes.project(conn, enriched, authorization_context)
     seen_messages.attach(conn, enriched)
     message_reactions.attach(conn, enriched, authorization_context)
@@ -1163,8 +1166,8 @@ def _is_searchable_transcript_row(
         and isinstance(metadata.get("mobile_request"), Mapping)
     ):
         return False
-    # The page draws this line in its own words and leaves it out of find (``ui/src/lib/chatFind.ts``).
-    return metadata.get("event") != TOPIC_OPENED_EVENT
+    # The page draws these lifecycle lines in its own words and leaves them out of find (``ui/src/lib/chatFind.ts``).
+    return metadata.get("event") not in TOPIC_LIFECYCLE_EVENTS
 
 
 @context_visibility.masked
@@ -1401,7 +1404,7 @@ def append(
         "read_at": now if read_on_insert and read_at is None else read_at,
     }
     if author == "system" and resolved_type == NOTIFY_TYPE and (
-        row_metadata.get("event") in (BOT_PROFILE_EVENT, TOPIC_OPENED_EVENT)
+        row_metadata.get("event") in (BOT_PROFILE_EVENT, TOPIC_OPENED_EVENT, TOPIC_ENDED_EVENT)
         or (row_metadata.get("event") in ROOM_LINE_EVENTS and is_partner_topic(session_id))
     ):
         payload["id"] = BOT_PROFILE_ID_PREFIX + payload["id"]
@@ -1451,6 +1454,7 @@ def get_message(
     message_quotes.project(conn, [row], authorization_context)
     seen_messages.attach(conn, [row])
     message_reactions.attach(conn, [row], authorization_context)
+    attach_topic_actors(conn, [row], authorization_context=authorization_context)
     return assistant_history.present_message_authors(conn, attach_sender_labels(conn, [row]))[0]
 
 

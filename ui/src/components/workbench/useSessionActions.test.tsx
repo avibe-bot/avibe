@@ -311,7 +311,7 @@ describe('a topic with a partner', () => {
     expect(onArchived).toHaveBeenCalledWith(topic.id);
     expect([message, undo.label]).toEqual(['topics.ended', 'common.undo']);
     undo.onClick();
-    expect(mocks.restoreSession).toHaveBeenCalledWith(topic.id);
+    expect(mocks.restoreSession).toHaveBeenCalledWith(topic.id, { undo: true });
   });
 
   it('is ended by the keyboard too, and stays when the server refuses', async () => {
