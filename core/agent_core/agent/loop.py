@@ -3315,7 +3315,7 @@ class Agent:
                 if scratch and None in scratch.values():
                     raise ValueError("incomplete checkpoint scratch")
                 return Step(turn.freeze, stamp, tuple(so_far), rounds, repaired, closed, scratch, total_usage(), complete,
-                            refusal_recovery=recovering).encode()
+                            refusal_recovery=recovering, recovery_spent=changed_results).encode()
 
             try:
                 data = await self._scope.call(lambda: to_thread_joined(encode), interruptible=False)
@@ -3350,7 +3350,8 @@ class Agent:
                     reply = SideReply(so_far[-1], rounds, saved.usage, saved.files, closed)
                 elif saved and seeds and not seeded:
                     raise _ResumeUnavailable("cannot restore checkpoint scratch")
-                recovering = changed_results = bool(saved and saved.refusal_recovery)
+                recovering = bool(saved and saved.refusal_recovery)
+                changed_results = recovering or bool(saved and saved.recovery_spent)
                 while turn.refused is None and reply is None and error is None:
                     # A checkpoint owns only its private suffix. Never indict its
                     # conversation prefix, the memo, or an earlier answered step.
