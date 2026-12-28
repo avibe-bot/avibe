@@ -43,16 +43,19 @@ def encode_frame(frame: dict) -> str:
     return encoded
 
 
+class _StopConnection(Exception):
+    """End the connection task group after settling public waiters."""
+
+
 class TextClient:
     """One socket; caller-owned polling and recovery, independent sequential TTS."""
 
-    def __init__(self, uri: str, bearer: str, *, seen_path: Path, speech_timeout: float = 60):
+    def __init__(self, uri: str, bearer: str, *, speech_timeout: float = 60):
         address = urlsplit(uri)
         if (address.scheme != "ws" or not address.hostname or address.username or address.password
                 or address.query or address.fragment or not ipaddress.ip_address(address.hostname).is_loopback):
             raise ValueError("Use a numeric loopback ws:// URL without credentials or query parameters")
-        self.uri, self.bearer, self.seen_path = uri, bearer, seen_path
-        self.seen = set(json.loads(seen_path.read_text()) if seen_path.exists() else [])
+        self.uri, self.bearer = uri, bearer
         self.pending = {}
         self.timings = {}
         self.interval = .225
@@ -67,35 +70,26 @@ class TextClient:
         return task
 
     def _fail(self, error):
-        """One connection owner settles all work before stopping its children."""
-        self.failure = self.failure or error
+        """Settle once; TaskGroup alone cancels and joins connection workers."""
+        if self.failure is not None:
+            return
+        self.failure = error
         self.failed_event.set()
         for future in [*self.receipts.values(), *self.pending.values()]:
             if not future.done():
                 future.set_exception(self.failure)
-        for task in self.tasks:
-            if task is not asyncio.current_task():
-                task.cancel()
 
     async def _worker(self, run):
         try:
             await run()
         except asyncio.CancelledError:
-            if not self.closing:
+            if not self.closing and self.failure is None:
                 self._fail(ConnectionError("Surface worker cancelled"))
+                raise _StopConnection() from None
             raise
         except Exception as error:
             self._fail(error)
-
-    async def _save_seen(self):
-        # Cancelling an executor await cannot stop an already-started file write.
-        # Keep it owned until completion before allowing the connection to close.
-        write = asyncio.get_running_loop().run_in_executor(None, save, self.seen_path, sorted(self.seen))
-        try:
-            await asyncio.shield(write)
-        except asyncio.CancelledError:
-            await write
-            raise
+            raise _StopConnection() from None
 
     async def submit(self, request_id: str, text: str | None = None):
         """Submit live STT, or recover by status when text is None; never blocks reads."""
@@ -113,9 +107,11 @@ class TextClient:
             if self.submissions[request_id] != frame:
                 raise ValueError("Request is already active with another payload")
             return
+        live_retry = request_id in self.live and self.submissions.get(request_id) == frame
         self.submissions[request_id] = frame
         self.tokens[request_id] = object()
-        self.live.discard(request_id)
+        if not live_retry:
+            self.live.discard(request_id)
         self.pending[request_id] = asyncio.get_running_loop().create_future()
         if text is not None:
             self.timings["transcript_final"] = time.monotonic()
@@ -149,7 +145,8 @@ class TextClient:
                 if event.get("stream_request_id"):
                     self.anchors[rid] = event["stream_request_id"]
                 if event["type"] == "input.accepted":
-                    self.live.add(rid)
+                    if not event.get("duplicate"):
+                        self.live.add(rid)
                     self.timings["accepted"] = time.monotonic()
                 for row in event["outputs"]:
                     self.revisions[row["output_id"]] = row["revision"]
@@ -159,8 +156,7 @@ class TextClient:
                             part = sentence["text"]
                             occurrence = occurrences.get(part, 0)
                             occurrences[part] = occurrence + 1
-                            digest = hashlib.sha256(part.encode("utf-8")).hexdigest()
-                            key = json.dumps(["sentence-v2-sha256", row["output_id"], digest, occurrence])
+                            key = (row["output_id"], part, occurrence)
                             if key not in self.seen or key == self.active_speech_key:
                                 previous = self.queued.get(key)
                                 if (previous and previous["revision"] == row["revision"]
@@ -254,7 +250,7 @@ class TextClient:
     async def open(self, say, *, bot: str = "main", observe=None):
         self.pending, self.receipts, self.drivers, self.submissions = {}, {}, {}, {}
         self.anchors, self.revisions, self.live, self.queued = {}, {}, set(), {}
-        self.tokens = {}
+        self.tokens, self.seen = {}, set()
         self.failure, self.observe = None, observe
         self.speech_failure = self.speech_choice = self.failed_speech = None
         self.active_speech_key = None
@@ -296,10 +292,9 @@ class TextClient:
                         if key in self.seen or not self._current_speech(event):
                             continue
                         self.active_speech_key = key
-                        # Persist initiation before TTS; only an explicit retry
-                        # may repeat it, including across process restarts.
+                        # Progress belongs only to this connection. Ambiguous
+                        # provider failures require an explicit retry or skip.
                         self.seen.add(key)
-                        await self._save_seen()
                         event = self.queued.get(key, event)
                         self.timings.setdefault("first_sentence", time.monotonic())
                         while self._current_speech(event):
@@ -330,20 +325,25 @@ class TextClient:
                         self.speech.task_done()
 
             body_error = None
+            owner = asyncio.current_task()
+            initial_cancels = owner.cancelling()
             self.socket = socket
             try:
-                async with asyncio.TaskGroup() as self.scope:
-                    for run in (heartbeat, receive, speak):
-                        self._task(self._worker(run))
-                    try:
-                        yield self
-                    except BaseException as error:
-                        # Preserve the caller's exception after joining children,
-                        # rather than wrapping it in TaskGroup's ExceptionGroup.
-                        body_error = error
-                    finally:
-                        self.closing = True
-                        self._fail(ConnectionError("Surface connection closed"))
+                try:
+                    async with asyncio.TaskGroup() as self.scope:
+                        for run in (heartbeat, receive, speak):
+                            self._task(self._worker(run))
+                        try:
+                            yield self
+                        except BaseException as error:
+                            # Re-raise the caller's error after children are joined.
+                            body_error = error
+                        finally:
+                            self.closing = True
+                            self._fail(ConnectionError("Surface connection closed"))
+                            raise _StopConnection()
+                except* _StopConnection:
+                    pass
             finally:
                 for future in [*self.receipts.values(), *self.pending.values()]:
                     if future.done() and not future.cancelled():
@@ -351,8 +351,19 @@ class TextClient:
                     else:
                         future.cancel()
                 self.socket = None
+                self.seen.clear()
+                self.live.clear()
+                self.queued.clear()
+                self.tokens.clear()
+                self.revisions.clear()
+                self.speech = asyncio.Queue()
+                self.failed_speech = self.speech_choice = None
             if body_error is not None:
+                if isinstance(body_error, asyncio.CancelledError) and owner.cancelling() == initial_cancels:
+                    raise self.failure  # TaskGroup interrupted the body for a transport failure.
                 raise body_error
+            if owner.cancelling() > initial_cancels:
+                raise asyncio.CancelledError()
 
     async def run(self, request_id: str, text: str | None, say, *, bot: str = "main", observe=None):
         async with self.open(say, bot=bot, observe=observe):
@@ -368,7 +379,6 @@ def main():
     parser.add_argument("--request-id")
     parser.add_argument("--text", help="Final STT transcript; omit to query an existing request")
     parser.add_argument("--bot", default="main", help="Protocol binding from the Owner invitation")
-    parser.add_argument("--seen", type=Path, default=Path("surface-spoken.json"))
     args = parser.parse_args()
     if args.init:
         if args.credential.exists():
@@ -380,7 +390,7 @@ def main():
     if not args.request_id:
         parser.error("--request-id is required; preserve it for retries")
     credential = json.loads(args.credential.read_text())
-    client = TextClient(args.uri, credential["bearer"], seen_path=args.seen)
+    client = TextClient(args.uri, credential["bearer"])
 
     async def say(text):
         print(text, flush=True)

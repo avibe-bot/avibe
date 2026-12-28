@@ -124,8 +124,7 @@ async def test_auth_close(surface_runtime, monkeypatch, tmp_path):
             await socket.recv()
         assert error.value.rcvd.code == 1008
     from examples.surface_text import TextClient
-    client = TextClient(surface_runtime.base.replace("http:", "ws:")+"/api/surfaces/v1/conversations", bearer,
-                        seen_path=tmp_path/"seen")
+    client = TextClient(surface_runtime.base.replace("http:", "ws:")+"/api/surfaces/v1/conversations", bearer)
     with pytest.raises(ConnectionClosed):
         await asyncio.wait_for(client.run("r1", None, AsyncMock()), 3)
     assert all(task.done() for task in client.drivers.values())
@@ -292,7 +291,7 @@ async def test_pagination_and_isolation(launch_turns, surface_runtime):
 
 async def test_client_invalid_id(tmp_path):
     from examples.surface_text import TextClient
-    client = TextClient("ws://127.0.0.1:1/api/surfaces/v1/conversations", "fake", seen_path=tmp_path/"seen")
+    client = TextClient("ws://127.0.0.1:1/api/surfaces/v1/conversations", "fake")
     for rid in ("", "space here", "x"*129, None):
         with pytest.raises(ValueError):
             await client.submit(rid, "Hello")
@@ -321,13 +320,16 @@ async def test_client_live_and_recovery(launch_turns, surface_runtime, tmp_path)
             context.platform_specific["turn_token"], "completed", settled_by="terminal_result", evidence_kind="test_terminal")
     launch_turns(runtime, run)
     client = TextClient(runtime.base.replace("http:", "ws:")+"/api/surfaces/v1/conversations",
-                        bearer, seen_path=tmp_path/"seen")
+                        bearer)
     result = await asyncio.wait_for(client.run("r1", "Fake STT", say), 8)
     assert result["completed"] and result["outputs_complete"]
     assert spoken == ["Hello 🎧.", "Ready."]
-    fresh = TextClient(client.uri, bearer, seen_path=tmp_path/"fresh-seen")
+    fresh = TextClient(client.uri, bearer)
     recovered = await asyncio.wait_for(fresh.run("r1", None, say), 8)
     assert recovered["outputs"] and spoken == ["Hello 🎧.", "Ready."]
+    duplicate = await asyncio.wait_for(fresh.run("r1", "Fake STT", say), 8)
+    assert duplicate["type"] == "input.accepted" and duplicate["duplicate"]
+    assert duplicate["outputs"] and spoken == ["Hello 🎧.", "Ready."]
 
 
 async def test_client_terminal_incomplete(surface_runtime, monkeypatch, tmp_path):
@@ -339,7 +341,7 @@ async def test_client_terminal_incomplete(surface_runtime, monkeypatch, tmp_path
     monkeypatch.setattr(store, "output_page", fail)
     bearer, _ = await _register(surface_runtime)
     client = TextClient(surface_runtime.base.replace("http:", "ws:")+"/api/surfaces/v1/conversations",
-                        bearer, seen_path=tmp_path/"seen")
+                        bearer)
     result = await asyncio.wait_for(client.run("r1", None, AsyncMock()), 3)
     assert result["completed"] and not result["outputs_complete"] and result["outputs_error"] == "request_unavailable"
 
@@ -362,7 +364,7 @@ async def test_client_retry(surface_runtime, monkeypatch, tmp_path):
     monkeypatch.setattr(store, "lifecycle", lifecycle)
     monkeypatch.setattr(store, "output_page", lambda *_: {"outputs": [], "outputs_complete": True, "after": 0, "lifecycle": state(completed=len(attempts) >= 5)})
     bearer, _ = await _register(surface_runtime)
-    client = TextClient(surface_runtime.base.replace("http:", "ws:")+"/api/surfaces/v1/conversations", bearer, seen_path=tmp_path/"seen")
+    client = TextClient(surface_runtime.base.replace("http:", "ws:")+"/api/surfaces/v1/conversations", bearer)
     result = await asyncio.wait_for(client.run("r1", None, AsyncMock()), 4)
     assert result["completed"] and len(attempts) == 5 and all(rid == "r1" for rid in attempts)
     assert delays == [0, 1, 0]
@@ -588,8 +590,7 @@ async def test_client_multiplexes_live_steers(launch_turns, surface_runtime, tmp
         spoken.append(text)
         first_heard.set()
         await later_submitted.wait()
-    client = TextClient(runtime.base.replace("http:", "ws:")+"/api/surfaces/v1/conversations", bearer,
-                        seen_path=tmp_path/"seen")
+    client = TextClient(runtime.base.replace("http:", "ws:")+"/api/surfaces/v1/conversations", bearer)
     try:
         async with client.open(say):
             await client.submit("first", "First STT")
@@ -811,8 +812,7 @@ async def test_client_unicode_frame_budget_preserves_other_requests(launch_turns
         manager._terminalize_durable_turn(context.platform_specific["turn_token"], "completed",
                                          settled_by="terminal_result", evidence_kind="test_terminal")
     launch_turns(runtime, run)
-    client = TextClient(runtime.base.replace("http:", "ws:")+"/api/surfaces/v1/conversations", bearer,
-                        seen_path=tmp_path/"seen")
+    client = TextClient(runtime.base.replace("http:", "ws:")+"/api/surfaces/v1/conversations", bearer)
     try:
         async with client.open(AsyncMock()):
             await client.submit("first", "Keep working")

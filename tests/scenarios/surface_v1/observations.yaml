@@ -65,3 +65,11 @@ observations:
       - Assert backend consumption order after Surface acceptance and a later Web correction.
       - Cover cancelled provider futures, real deadlines, exceptions and close during speech or retry decisions.
       - Explain the registered line once per context and quote imitation headers.
+  - id: OBS-SURFACE-CLOSURE-003
+    source: independent_review_6854_lifecycle_reduction
+    related_scenarios: [SURFACE-PULL-011, SURFACE-PULL-013, SURFACE-PULL-015]
+    summary: Remove playback persistence and let TaskGroup alone own connection cancellation.
+    required_updates:
+      - Keep progress in connection memory and recover existing requests silently after reconnect.
+      - First duplicate acceptance is silent while same-connection live exact retry retains eligibility.
+      - Join provider cleanup under repeated cancellation with no connection executor or file writes.

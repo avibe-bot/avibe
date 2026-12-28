@@ -34,7 +34,7 @@ redeem, account tunnel, provider changes or firmware integration.
 ## Local example
 
 Use the repository Python environment (the existing `websockets` dependency is
-sufficient). Keep the credential and spoken-ID files private. `--init` creates a
+sufficient). Keep the credential file private. `--init` creates a
 mode-0600 file and prints only the digest; the Owner keeps the local CLI authority.
 
 ```bash
@@ -62,7 +62,7 @@ from examples.surface_text import TextClient
 async def conversation(stt_finals, tts_say):
     credential = json.loads(Path('surface-credential.json').read_text())
     client = TextClient('ws://127.0.0.1:5123/api/surfaces/v1/conversations',
-                        credential['bearer'], seen_path=Path('surface-spoken.json'))
+                        credential['bearer'])
     async with client.open(tts_say):
         request_ids = []
         async for request_id, text in stt_finals:
@@ -154,7 +154,10 @@ The adapter alone owns recovery. It polls every 225 ms while active and fetches
 remaining pages immediately; polling adds at most one interval before the next
 read (transport, projection and TTS latency are additional). Sends, receives and
 TTS are independent. Speech eligibility starts only when a live submission has
-received `input.accepted`; a conflict grants none. Within an `output_id`, exact
+received a new, non-duplicate `input.accepted`; a conflict grants none. An exact
+retry retains speech eligibility only for work already accepted live on this
+connection. The first accepted receipt being `duplicate:true` is silent recovery,
+even when the caller supplied text. Within an `output_id`, exact
 sentence text plus its occurrence number identifies speech already initiated or
 explicitly skipped. Unchanged sentences are not spoken again after an edit,
 including repeated identical sentences and moved prefixes/suffixes. Changed
@@ -174,11 +177,14 @@ receives every page; `wait()` returns the terminal page/receipt and drains TTS.
 Status-only submissions are silent even when the same socket previously
 submitted that request ID live or received a conflict for it.
 
-The local spoken-ID file stores a fixed-size SHA-256 identifier of each exact
-UTF-8 sentence with its output ID and occurrence, rather than the sentence text.
-The digest is an identifier, not encryption. It records an initiation before calling TTS, so a crash
-can lose speech rather than replay it. Revised queued sentences are discarded;
-already-started speech is not interrupted. A callback failure raises from
+Playback progress is held only in connection memory and is discarded on close.
+There is no spoken-ID file, `--seen` option, executor, or background file writer.
+Reopen the same request with status to recover text silently; submitting the same
+payload on a new connection also stays silent when the receipt is duplicate.
+A new request accepted on that connection can speak. Output IDs, revisions and
+Unicode scalar offsets describe the text, but cannot establish what an earlier
+connection actually played. This example does not automatically resume unheard
+audio. Revised queued sentences are discarded; already-started speech is not interrupted. A callback failure raises from
 `wait()` promptly and refuses new submissions until the caller resolves it.
 The connection owns its reader, heartbeat, request drivers, speaker and wait
 helpers in one task group. A provider exception, cancelled provider future, or
@@ -203,8 +209,8 @@ except Exception:
 
 Each failed explicit retry requires another decision. `skip` retains the spoken
 identity; exiting `client.open(...)` aborts the client. A sentence withdrawn or
-superseded before retry is discarded. A crash can lose an initiated sentence;
-this is not an audio delivery or playback acknowledgment protocol.
+superseded before retry is discarded. A disconnect can leave unheard text, which remains available through silent
+status recovery. This is not an audio delivery or playback acknowledgment protocol.
 
 ## Connection and management authority
 

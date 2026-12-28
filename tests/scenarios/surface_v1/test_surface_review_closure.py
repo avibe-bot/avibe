@@ -162,7 +162,7 @@ def output(texts, revision='one'):
 
 
 @asynccontextmanager
-async def adapter(monkeypatch, tmp_path, reply, say):
+async def adapter(monkeypatch, tmp_path, reply, say, *, client=None):
     """A scripted wire peer; the real adapter owns eligibility, queue and TTS."""
     import examples.surface_text as example
     class Socket:
@@ -190,7 +190,7 @@ async def adapter(monkeypatch, tmp_path, reply, say):
     async def connect(*_, **__):
         yield socket
     monkeypatch.setattr(example, 'connect', connect)
-    client = example.TextClient('ws://127.0.0.1:1/api/surfaces/v1/conversations', 'test', seen_path=tmp_path/'seen')
+    client = client or example.TextClient('ws://127.0.0.1:1/api/surfaces/v1/conversations', 'test')
     client.interval = .01
     async with client.open(say):
         yield client, socket
@@ -413,22 +413,79 @@ async def test_explicit_tts_retry_uses_latest_unchanged_sentence(monkeypatch, tm
     assert calls == ['Same.', 'Same.', 'Added.']
 
 
-async def test_live_retry_after_reopen_keeps_dedup_without_plaintext(monkeypatch, tmp_path):
-    """SURFACE-PULL-011: persisted identity survives restart without retaining replies."""
-    sentence = 'Private sentence sentinel 83e1f07c.'
+@pytest.mark.parametrize('recovery', ['status', 'duplicate'])
+async def test_immediate_reconnect_recovers_text_silently(monkeypatch, tmp_path, recovery):
+    """SURFACE-PULL-015: a new connection cannot infer previous playback."""
+    accepted = set()
     async def reply(frame):
-        assert frame['type'] == 'input.text'
-        assert frame['request_id'] == 'r1' and frame['text'] == 'Speak'
-        return receipt(frame, [output([sentence, sentence])])
+        rid = frame['request_id']
+        result = receipt(frame, [{**output(['Recovered.', 'Recovered.']),
+                                  'request_id': rid, 'output_id': rid}])
+        if frame['type'] == 'input.text':
+            result['duplicate'] = rid in accepted
+            accepted.add(rid)
+        return result
     say = AsyncMock()
     async with adapter(monkeypatch, tmp_path, reply, say) as (client, _):
         await client.submit('r1', 'Speak')
         await asyncio.wait_for(client.wait('r1'), 1)
-    assert say.await_count == 2  # Repeated identical sentences remain distinct.
-    assert sentence not in (tmp_path / 'seen').read_text()
+    assert say.await_count == 2
+    assert not client.seen and not client.live and not client.queued
     say.reset_mock()
     async with adapter(monkeypatch, tmp_path, reply, say) as (client, _):
+        await client.submit('r1', None if recovery == 'status' else 'Speak')
+        event = await asyncio.wait_for(client.wait('r1'), 1)
+        assert event['outputs'][0]['text'] == 'Recovered. Recovered.'
+        assert 'r1' not in client.live
+        say.assert_not_called()
+        await client.submit('r2', 'New speech')
+        await asyncio.wait_for(client.wait('r2'), 1)
+        assert say.await_count == 2
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_same_connection_live_exact_retry_retains_eligibility(monkeypatch, tmp_path):
+    count = 0
+    async def reply(frame):
+        nonlocal count
+        count += 1
+        return {**receipt(frame, [output(['First.'] if count == 1 else ['First.', 'Added.'], str(count))]),
+                'duplicate': count > 1}
+    say = AsyncMock()
+    async with adapter(monkeypatch, tmp_path, reply, say) as (client, _):
         await client.submit('r1', 'Speak')
-        assert (await asyncio.wait_for(client.wait('r1'), 1))['type'] == 'input.accepted'
-        assert 'r1' in client.live  # Silence must come from durable deduplication.
+        await asyncio.wait_for(client.wait('r1'), 1)
+        await client.submit('r1', 'Speak')
+        await asyncio.wait_for(client.wait('r1'), 1)
+        assert 'r1' in client.live
+    assert [call.args[0] for call in say.await_args_list] == ['First.', 'Added.']
+
+
+async def test_first_duplicate_is_silent_even_without_prior_local_progress(monkeypatch, tmp_path):
+    async def reply(frame):
+        return {**receipt(frame, [output(['Never played here.'])]), 'duplicate': True}
+    say = AsyncMock()
+    async with adapter(monkeypatch, tmp_path, reply, say) as (client, _):
+        await client.submit('r1', 'Original payload')
+        assert (await asyncio.wait_for(client.wait('r1'), 1))['duplicate']
+        assert 'r1' not in client.live
     say.assert_not_called()
+
+
+async def test_reopening_same_client_forgets_live_progress(monkeypatch, tmp_path):
+    async def reply(frame):
+        return receipt(frame, [output(['First.'])])
+    say = AsyncMock()
+    async with adapter(monkeypatch, tmp_path, reply, say) as (client, socket):
+        await client.submit('r1', 'Speak')
+        await asyncio.wait_for(client.wait('r1'), 1)
+    # The same instance can be reopened, but acceptance on a prior socket is not live.
+    async def duplicate(frame):
+        return {**receipt(frame, [output(['First.', 'Later.'], 'two')]), 'duplicate': True}
+    # Install another scripted peer, then reuse the original TextClient on it.
+    async with adapter(monkeypatch, tmp_path, duplicate, say, client=client):
+        await client.submit('r1', 'Speak')
+        event = await asyncio.wait_for(client.wait('r1'), 1)
+        assert event['duplicate'] and 'r1' not in client.live
+        assert not client.seen
+    say.assert_awaited_once_with('First.')

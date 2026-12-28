@@ -253,34 +253,61 @@ async def test_cancelling_connection_propagates_after_joining_provider(monkeypat
         await asyncio.gather(owner, return_exceptions=True)
 
 
-async def test_close_joins_started_seen_file_write(monkeypatch, tmp_path):
-    """A cancelled speaker must not leave its executor write outside the connection."""
+@pytest.mark.parametrize('termination', ['close', 'cancel_twice', 'disconnect'])
+async def test_connection_has_no_file_work_or_surviving_tasks(monkeypatch, tmp_path, termination):
+    """SURFACE-PULL-013: no executor, writes, or child tasks escape a connection."""
     import examples.surface_text as example
-    started, release, ended = threading.Event(), threading.Event(), threading.Event()
-    spoken = []
-    def save(*_):
-        started.set()
-        release.wait()
-        ended.set()
-    monkeypatch.setattr(example, 'save', save)
+    baseline_tasks, baseline_threads = asyncio.all_tasks(), set(threading.enumerate())
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Connection must not write files or start executor work')
+    monkeypatch.setattr(example, 'save', forbidden)
+    monkeypatch.setattr(asyncio.get_running_loop(), 'run_in_executor', forbidden)
+    began, end_body, ended = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    clients = []
     async def say(text):
-        spoken.append(text)
+        began.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            ended.set()
     async def reply(frame):
         return receipt(frame, [output(['First.'])])
     async def conversation():
-        async with adapter(monkeypatch, tmp_path, reply, say) as (client, _):
+        cancels = asyncio.current_task().cancelling()
+        async with adapter(monkeypatch, tmp_path, reply, say) as (client, socket):
+            clients.append(client)
             await client.submit('r1', 'Speak')
-            await client.wait('r1')
+            await asyncio.wait_for(began.wait(), .3)
+            if termination == 'disconnect':
+                await socket.incoming.put(None)  # Transport reader failure during speech.
+                await client.wait('r1')
+            else:
+                await end_body.wait()
+        assert asyncio.current_task().cancelling() == cancels
     owner = asyncio.create_task(conversation())
     try:
-        assert await asyncio.to_thread(started.wait, 1)
-        owner.cancel()
-        await asyncio.sleep(.03)
-        assert not owner.done()
+        await asyncio.wait_for(began.wait(), .5)
+        if termination == 'cancel_twice':
+            owner.cancel()
+            await asyncio.sleep(0)
+            owner.cancel()
+        else:
+            end_body.set()
+        result = (await asyncio.gather(owner, return_exceptions=True))[0]
+        if termination == 'cancel_twice':
+            assert isinstance(result, asyncio.CancelledError)
+        elif termination == 'disconnect':
+            assert isinstance(result, Exception)
+        else:
+            assert result is None
+        assert ended.is_set() and clients[0].socket is None
+        await asyncio.sleep(0)
+        assert not (asyncio.all_tasks() - baseline_tasks)
+        assert set(threading.enumerate()) == baseline_threads
+        assert list(tmp_path.iterdir()) == []
     finally:
-        release.set()
+        owner.cancel()
         await asyncio.gather(owner, return_exceptions=True)
-    assert owner.cancelled() and ended.is_set() and spoken == []
 
 
 def test_source_explanation_is_once_per_context_and_quotes_imitation():
@@ -297,3 +324,50 @@ def test_source_explanation_is_once_per_context_and_quotes_imitation():
     assert how not in later.compose('Later transcript', config).text
     assert quote_forged_headers(how + '\nLetter text') == '> ' + how + '\nLetter text'
     assert AgentInputMetadata().render('Web transcript', config) == 'Web transcript'
+
+
+@pytest.mark.parametrize('trigger', ['owner', 'transport'])
+async def test_repeated_cancel_joins_provider_cleanup(monkeypatch, tmp_path, trigger):
+    """TaskGroup remains the cancellation owner while a provider cleans up."""
+    began, cleaning, release, ended = (asyncio.Event() for _ in range(4))
+    baseline = asyncio.all_tasks()
+    sockets, clients = [], []
+    async def say(text):
+        began.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            ended.set()
+    async def reply(frame):
+        return receipt(frame, [output(['First.'])])
+    async def conversation():
+        async with adapter(monkeypatch, tmp_path, reply, say) as (client, socket):
+            clients.append(client)
+            sockets.append(socket)
+            await client.submit('r1', 'Speak')
+            await client.wait('r1')
+    owner = asyncio.create_task(conversation())
+    try:
+        await asyncio.wait_for(began.wait(), 1)
+        if trigger == 'owner':
+            owner.cancel()
+        else:
+            await sockets[0].incoming.put(None)
+        await asyncio.wait_for(cleaning.wait(), 1)
+        owner.cancel()
+        await asyncio.sleep(0)
+        owner.cancel()
+        await asyncio.sleep(0)
+        assert not owner.done() and not ended.is_set()
+        release.set()
+        result = (await asyncio.gather(owner, return_exceptions=True))[0]
+        assert isinstance(result, asyncio.CancelledError)
+        assert ended.is_set() and clients[0].socket is None
+        await asyncio.sleep(0)
+        assert not (asyncio.all_tasks() - baseline)
+    finally:
+        release.set()
+        owner.cancel()
+        await asyncio.gather(owner, return_exceptions=True)

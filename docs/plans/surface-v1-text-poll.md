@@ -82,10 +82,10 @@ dispatch/admission owner once, never follows output or retries on a timer.
 Status is read-only. Unknown TCP process identity fails closed only for Surface
 management; adapter bearer policy and general local_caller defaults remain.
 
-Client live speech begins on acceptance. Status-only is silent on reused IDs.
+Client live speech begins on non-duplicate acceptance in this connection. Status-only is silent on reused IDs.
 TTS failures pause one speaker and return visibly; callers explicitly retry once,
 skip or abort. Exact sentence text+occurrence within an output preserves spoken
-identities across revisions; revisions still invalidate queued stale work.
+identities across revisions within this connection; revisions still invalidate queued stale work.
 Windows has not been verified on a real machine. Polling-cost optimization is
 outside this round. Tests-first evidence: closure-red.txt, 9failed/2passed on
 unchanged ecde02c4; all review requirements retain their consuming regression.
@@ -97,3 +97,13 @@ cannot identify. Provider cancellation, timeout and exception use the explicit
 retry/skip path; intentional close cancels/joins the scope and settles waits.
 The shared Delivery/Turn core is unchanged. Red/green evidence and the complete
 finding inventory remain in ERRORS.md; independent clean review precedes push.
+
+PM1434/orchestrator1436 reduces the example after repeated executor cancellation
+findings at b2c88b3. Playback progress is memory-only for each connection. Remove
+spoken-ID files, seen-path/--seen and connection executors entirely. Status
+reconnect and a first duplicate acceptance recover durable text silently; exact
+retries of work already accepted live in the same connection retain eligibility.
+TaskGroup alone cancels and joins connection tasks, including repeated caller
+cancellation during provider cleanup. No server fields or Delivery/Turn changes.
+Another lifecycle recurrence stops example remediation for PM to remove it from
+the PR. Fresh independent clean review is required before push.
