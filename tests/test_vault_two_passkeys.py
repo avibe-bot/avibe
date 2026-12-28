@@ -139,7 +139,9 @@ class Custody(PasskeyChange):
             header = next(r for r in self.wraps if r["name"] == sample["name"] and r["field"] is None)
             wrap = json.loads(sample["wrap_meta"])
             assert wrap["wrapped_dek"] == header["wrapped_dek"] and wrap["dek_nonce"] == header["dek_nonce"]
-        return {**self.assertion(staged["verify_context"], verify=True), "tag2": self.proof()}
+        self.verify = staged["verify_context"]
+        assert self.verify["factor"]["credentialId"] == self.new.credential_id_b64
+        return {**self.assertion(self.verify, verify=True), "tag2": self.proof()}
 
     def add(self, provider=ONE_PASSWORD):
         self.start("add")
@@ -294,6 +296,33 @@ def test_all_headers_atomic_at_scale_and_rollback_after_nine_writes(operation):
         assert after[key][:2] == before[key][:2]
         assert after[key][2] == {**before[key][2], **flow.replacement,
                                  "wrapped_dek": item["wrapped_dek"], "dek_nonce": item["dek_nonce"]}
+
+
+@pytest.mark.parametrize("revoke", [False, True], ids=["replace", "revoke"])
+def test_stale_unlocked_tab_cannot_write_after_vmk_renewal_even_with_current_edit_token(revoke):
+    flow = Custody()
+    _, target = flow.add()
+    stale = envelope(flow.base)
+    flow.new = WebAuthnTestCredential(rp_id=RP, origin=ORIGIN, credential_id=b"fresh")
+    flow.start("replace", target["id"])
+    payload = flow.candidate(revoke=revoke)
+    if revoke:
+        flow.post("revoke", payload)
+    else:
+        commit = flow.verify_candidate(payload)
+        surviving_tap = flow.assertion(flow.verify, verify=True, credential=flow.old, count=7)
+        surviving_tap["assertion"]["response"]["userHandle"] = flow.old_user["id"]
+        assert flow.post("commit", {**commit, **surviving_tap}, 403)["code"] == "authz_invalid"
+        flow.post("commit", commit)
+
+    current, = rows(vault_secrets)
+    create = {"name": "STALE", "protection": "protected", "sealed": stale}
+    edit = {"expected_updated_at": current["updated_at"],
+            "values": [{"field": "value", "record": "ACCOUNT", "sealed": stale}]}
+    for path, request in (("/api/vault/secrets", create), ("/api/vault/secrets/ACCOUNT/fields", edit)):
+        assert flow.post(path, request, 409)["code"] == "vault_already_initialized"
+    assert rows(vault_secrets) == [current]
+    flow.post("/api/vault/secrets", {**create, "sealed": envelope(flow.replacement)})
 
 
 @pytest.mark.parametrize("size", [0, 1])
