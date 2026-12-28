@@ -11269,6 +11269,8 @@
     "tab": "待办",
     "empty": "都办完了。",
     "unreadWaiting": "都看完了，还有这些在等你",
+    "unreadNewArrived_one": "有 {{count}} 条新消息",
+    "unreadNewArrived_other": "有 {{count}} 条新消息",
     "urgent": "急",
     "later": "不急",
     "plain": "平常",
