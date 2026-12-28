@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from types import SimpleNamespace
+from typing import Any, Mapping
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -1265,8 +1266,12 @@ def test_pending_abort_retries_in_process_without_spending_force_stop_claim(
         state["value"] = "terminal"
         return True
 
-    def claim_force_stop(observed_turn_id: str) -> bool:
+    def claim_force_stop(
+        observed_turn_id: str,
+        expected_identity: Mapping[str, Any],
+    ) -> bool:
         force_stop_claims.append(observed_turn_id)
+        assert expected_identity == {"logical_turn_id": turn_id}
         return True
 
     def update_retirement(_turn_id: str, _observation) -> bool:
@@ -1307,8 +1312,8 @@ def test_pending_abort_retries_in_process_without_spending_force_stop_claim(
             ),
         ]
     )
-    confirm = AsyncMock(
-        side_effect=[
+    confirm_results = iter(
+        [
             SimpleNamespace(
                 outcome="unknown",
                 reason="native_owner_still_active",
@@ -1326,6 +1331,22 @@ def test_pending_abort_retries_in_process_without_spending_force_stop_claim(
             ),
         ]
     )
+
+    async def confirm_owner(
+        _checkpoint,
+        *,
+        allow_force_stop: bool,
+        before_force_stop=None,
+    ):
+        result = next(confirm_results)
+        if allow_force_stop:
+            assert callable(before_force_stop)
+            assert await before_force_stop()
+        else:
+            assert before_force_stop is None
+        return result
+
+    confirm = AsyncMock(side_effect=confirm_owner)
     manager.controller.agent_service = SimpleNamespace(
         agents={
             "opencode": SimpleNamespace(
@@ -1349,7 +1370,8 @@ def test_pending_abort_retries_in_process_without_spending_force_stop_claim(
     assert confirm_checkpoint["turn_id"] == turn_id
     assert confirm.await_args_list[0].kwargs == {"allow_force_stop": False}
     assert confirm.await_args_list[1].kwargs == {"allow_force_stop": False}
-    assert confirm.await_args_list[2].kwargs == {"allow_force_stop": True}
+    assert confirm.await_args_list[2].kwargs["allow_force_stop"] is True
+    assert callable(confirm.await_args_list[2].kwargs["before_force_stop"])
     assert force_stop_claims == [turn_id]
     assert update_attempts == 3
     assert settled == [turn_id]

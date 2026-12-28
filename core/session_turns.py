@@ -13770,7 +13770,11 @@ class SessionTurnManager:
             )
             return True
 
-    def _claim_restart_retirement_force_stop(self, turn_id: str) -> bool:
+    def _claim_restart_retirement_force_stop(
+        self,
+        turn_id: str,
+        expected_identity: Mapping[str, Any],
+    ) -> bool:
         """Claim this Runtime's one strict force-stop attempt for a Stop intent."""
 
         from core.restart_resume import PROCESS_TOKEN
@@ -13794,6 +13798,9 @@ class SessionTurnManager:
                 return False
             retirement = checkpoint.get("retirement")
             if not isinstance(retirement, dict):
+                return False
+            identity = retirement.get("identity")
+            if not isinstance(identity, dict) or identity != dict(expected_identity):
                 return False
             if (
                 str(retirement.get("force_stop_last_process") or "")
@@ -14234,15 +14241,27 @@ class SessionTurnManager:
                         allow_force_stop = bool(
                             not active_abort
                             and pending_control
-                            and await asyncio.to_thread(
+                        )
+                        identity = dict(retirement.get("identity") or {})
+
+                        async def before_force_stop() -> bool:
+                            return await asyncio.to_thread(
                                 self._claim_restart_retirement_force_stop,
                                 turn_id,
+                                identity,
                             )
-                        )
+
                         try:
+                            confirm_kwargs: dict[str, Any] = {
+                                "allow_force_stop": allow_force_stop,
+                            }
+                            if allow_force_stop:
+                                confirm_kwargs["before_force_stop"] = (
+                                    before_force_stop
+                                )
                             observation = await confirm(
                                 checkpoint,
-                                allow_force_stop=allow_force_stop,
+                                **confirm_kwargs,
                             )
                         except Exception as exc:
                             logger.warning(

@@ -2753,6 +2753,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
         checkpoint: Mapping[str, Any],
         *,
         allow_force_stop: bool = False,
+        before_force_stop: Any = None,
     ) -> RestartOwnerRetireResult:
         """Read only until the exact task, generation and durable poll are gone."""
 
@@ -2919,6 +2920,24 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 return retire_result(
                     RestartOwnerRetireOutcome.UNKNOWN,
                     reason="caller_context_not_exclusive",
+                )
+            if not callable(before_force_stop):
+                return retire_result(
+                    RestartOwnerRetireOutcome.UNKNOWN,
+                    reason="force_stop_claim_missing",
+                )
+            try:
+                force_stop_claimed = await before_force_stop()
+            except Exception as exc:
+                return retire_result(
+                    RestartOwnerRetireOutcome.UNKNOWN,
+                    reason="force_stop_claim_failed",
+                    error_type=type(exc).__name__,
+                )
+            if not force_stop_claimed:
+                return retire_result(
+                    RestartOwnerRetireOutcome.UNKNOWN,
+                    reason="force_stop_not_claimed",
                 )
             stopped = await self._runtime.force_stop_exclusive(
                 generation_id,
