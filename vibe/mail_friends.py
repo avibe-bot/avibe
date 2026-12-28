@@ -187,7 +187,7 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
                     raise MailError("not_offered")
                 names = settings._partners(conn)
                 if action == "thread":
-                    return mail_pages.thread(conn, book, names, data["id"], before=data.get("before"), alone="alone" in data, strangers=strangers)
+                    return mail_pages.thread(conn, book, names, data["id"], before=data.get("before"), alone=data.get("alone") == "1", strangers=strangers)
                 if action == "threads":
                     return dict(mail_pages.page(conn, book, names, strangers=strangers, **data), tabs=dict(strangers=strangers))
                 return mail_list.page(conn, book, names, strangers=strangers, **data)

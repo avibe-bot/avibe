@@ -539,6 +539,7 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
         "only_ordinary": "--subject and --file are for ordinary mail; a letter to another Avibe has only its text.",
         "no_subject": "an ordinary mail needs a subject: --subject 'What it is about'.",
         "too_many_waiting": f"{payload.get('limit')} mails of yours already wait for your user to press Send. Let them look at those first.",
+        "unproven_answer": f"nothing proves that {shown} wrote that mail, so it cannot be answered. To write to them anew: `vibe send {shown} --subject 'What it is about'`.",
         "too_many_files": f"at most {payload.get('limit')} files go with one mail.",
         "files_too_large": "the files are larger than 3 MB together.",
         "no_such_file": f"the file {_quote_subject(str(payload.get('name')))} cannot be read.",

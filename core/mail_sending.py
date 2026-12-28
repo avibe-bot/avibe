@@ -28,6 +28,7 @@ from core.folder_health import read_folder_sync
 from core.mail import Address, Envelope, MailError
 from core.mail_content import _CONTROL
 from core.mail_outside import _DIRECTION, _TYPE, REFERENCE, File, contact, person
+from core.mail_people import SOUND
 from core.mail_people import ordinary
 from core.mail_pins import Binding
 from core.mail_threads import ANSWER
@@ -54,6 +55,8 @@ KINDS = frozenset(("ade adp app asp bas bat cer chm cmd com cpl crt csh der exe 
 #: refused for good.
 _RANK = {"asks": 0, "ready": 0, "sending": 1, "uncertain": 2, "sent": 3, "not_taken": 4, "complained": 6}
 FINAL = frozenset({"refused", "no_such_address", "rejected", "not_taken", "virus", "known_dead", "complained"})
+#: Amazon took it, whatever became of it then.
+OUT = ("sent", "no_such_address", "rejected", "not_taken", "complained")
 STATES = FINAL | {"sending", "uncertain", "sent"}
 
 
@@ -122,6 +125,22 @@ def asked_lately(conn) -> bool:
     return (word(conn).get("ask_until") or "") > mail._now().isoformat()
 
 
+def _unproven(conn, scope: dict, address: str, facts: dict) -> bool:
+    """It only uses the address of somebody in Contacts. An answer would reach him, about a matter that a forger has chosen, and unseen by
+    his user. To a stranger's address the user is asked in any case, and sees what is proven."""
+    return facts.get("proof") not in SOUND and bool(contact(conn, scope, address))
+
+
+def answer(conn, scope: dict, bot: str, address: str, name: str, facts: dict) -> str | None:
+    """What becomes of an answer to this mail, written now: it `goes`, his user `asks` to see it first, or it does not go, for the mail is
+    `unproven`, or for whatever else. `draft` asks the same again when one is written."""
+    if not ordinary(address) or forbidden(conn, scope, bot, name, address):
+        return None
+    if _unproven(conn, scope, address, facts):
+        return "unproven"
+    return "asks" if asks(conn, scope, address, bool(facts.get("auto"))) else "goes"
+
+
 def _clean(text: str, limit: int, without: str = "") -> str:
     kept = "".join(" " if ch.isspace() else ch for ch in text if ch not in _DIRECTION and ch not in without)
     # "=?" begins an encoded word, and then the reader would see other words than stand here.
@@ -136,16 +155,18 @@ def draft(conn, binding: Binding, label: str, session_id: str, address: str, bod
     name = mail_names.writer(conn, bot)
     if not name:
         raise MailError("no_own_mailbox")
-    parent, automatic = None, False
+    parent, facts = None, {}
     if answers:
         parent = conn.execute(select(letters).where(letters.c.id == mail_box.parent(conn, bot, address, answers))).one()
         name = parent.to_addr.partition("@")[0]
         if mail_names.recipient(conn, name) != bot:
             raise MailError("reply_name_closed", name=name)
-        automatic = bool(json.loads(parent.outside or "{}").get("auto"))
+        facts = json.loads(parent.outside or "{}")
     if refused := forbidden(conn, scope, bot, name, address):
         raise MailError(refused)
-    why = asks(conn, scope, address, automatic)
+    if parent is not None and _unproven(conn, scope, address, facts):
+        raise MailError("unproven_answer")
+    why = asks(conn, scope, address, bool(facts.get("auto")))
     if why and conn.scalar(select(func.count()).select_from(_open(scope, "asks").add_columns(letters.c.id).join(
             letters, letters.c.id == sending.c.row_id).where(letters.c.from_bot == bot).subquery())) >= ASKING:
         raise MailError("too_many_waiting", limit=ASKING)
@@ -489,11 +510,13 @@ def after_no(store: mail.MailStore, uid: str, *, never: bool, reason: str | None
 
 
 def _heard_of_the_stop(conn, uid: str) -> bool:
-    """This partner has been asked to tell its user since the last mail of its own that went out. Once is enough."""
-    mine, c = letters.alias("mine"), letters.c
-    last = select(outbox.c.reason).join(sending, sending.c.row_id == outbox.c.row_id).join(letters, c.id == outbox.c.row_id).join(mine, mine.c.id == uid).where(
-        c.id != uid, c.from_bot == mine.c.from_bot, (outbox.c.state != "failed") & (outbox.c.state != "waiting") | outbox.c.reason.in_(("stopped", "stopped_still")))
-    return conn.scalar(last.order_by(c.date.desc(), c.id.desc()).limit(1)) is not None
+    """This partner has been asked to tell its user since the last mail of its own that went out. Once is enough. One that went out and came
+    back, or was reported, went out all the same: it is what the next stop comes from."""
+    mine, ours, c, s, told = letters.alias("mine"), sending.alias("ours"), letters.c, sending.c, outbox.c.reason.in_(("stopped", "stopped_still"))
+    last = select(told).join(sending, s.row_id == outbox.c.row_id).join(letters, c.id == s.row_id).join(mine, mine.c.id == uid).join(ours, ours.c.row_id == uid).where(
+        c.id != uid, c.from_bot == mine.c.from_bot, s.backend_origin == ours.c.backend_origin, s.local_instance_id == ours.c.local_instance_id,
+        told | s.state.in_(OUT))
+    return bool(conn.scalar(last.order_by(c.date.desc(), c.id.desc()).limit(1)))
 
 
 def later(store: mail.MailStore, uid: str, wait: float) -> None:

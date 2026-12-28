@@ -232,7 +232,8 @@ def _outside_source(address: str, facts: dict[str, Any], junk: Any, number: str)
     lines = [line]
     if address != "unknown@unknown.invalid" and not junk:
         how = f"You can answer it: `vibe send {address}/{number}`."
-        lines.append({"goes": how, "asks": f"{how} Your user sees the answer first and presses Send, or does not."}.get(
+        lines.append({"goes": how, "asks": f"{how} Your user sees the answer first and presses Send, or does not.",
+                      "unproven": f"It cannot be answered, because nothing proves who wrote it. To write to that person: `vibe send {address} --subject 'What it is about'`."}.get(
             str(facts.get("answer")), "No answer can go out to this address from here yet."))
     if junk:
         lines.append(f"It lies in Junk and came without a notice: {_JUNK.get(junk, 'it was taken for junk')}. "

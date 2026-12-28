@@ -384,7 +384,7 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
         if row.own:
             item["own"] = True
         if row.outside:
-            _outside(conn, row.id, item, dict(json.loads(row.outside), known=bool(row.known)), row.quiet)
+            _outside(conn, bot, row.id, item, dict(json.loads(row.outside), known=bool(row.known)), row.quiet)
         elif row.quiet:
             item["blocked"] = True
         items.append(item)
@@ -397,7 +397,7 @@ def add_read(conn, bot, result, *, address, number, now, budget, sid):
     return _ordered(result)
 
 
-def _outside(conn, uid, item, facts, quiet):
+def _outside(conn, bot, uid, item, facts, quiet):
     """Ordinary mail: what is proven, where its files lie, and as much of a long text as one reading shows."""
     shown = item["text"].encode()
     if facts["whole"] and len(shown) > mail_files.SHOWN:
@@ -405,11 +405,12 @@ def _outside(conn, uid, item, facts, quiet):
     else:
         facts["whole"] = None
     item["outside"] = {key: facts[key] for key in ("proof", "known", "name", "cut", "files", "whole", "missing", "more")}
-    if not quiet and mail_names.sending_released(conn, item["address"]):
-        from core.mail_sending import asked_lately
+    if not quiet:
+        from core.mail_sending import answer
 
-        # Whether his user sees the answer first. When it is written all of this is asked again.
-        item["outside"]["answer"] = "goes" if facts["known"] and not facts.get("auto") and not asked_lately(conn) else "asks"
+        pairing, to = select(refs.c.backend_origin, refs.c.local_instance_id).where(refs.c.row_id == uid), select(letters.c.to_addr).where(letters.c.id == uid)
+        if scope := conn.execute(pairing).first():
+            item["outside"]["answer"] = answer(conn, scope._asdict(), bot, item["address"], conn.scalar(to).partition("@")[0], facts)
     if later := mail_fetch.states(conn, uid, facts):
         item["outside"].update(later=later, until=facts["later"]["until"])
     if quiet:

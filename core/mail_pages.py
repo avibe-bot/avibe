@@ -87,6 +87,11 @@ def _house(domain: str) -> str:
     return parts[-1] if parts else domain
 
 
+def _words(domain: str) -> set[str]:
+    """Every name that somebody reads in it."""
+    return {_skeleton(word) for part in domain.split(".")[:-1] for word in (part, *part.split("-"))}
+
+
 def _slip(a: str, b: str) -> bool:
     """One letter added, left out or changed, or two that changed places."""
     if abs(len(a) - len(b)) > 1:
@@ -105,7 +110,8 @@ def _alike(mine: str, there: str) -> int:
     one, other = _house(at), _house(bt)
     if _skeleton(one) == _skeleton(other):
         return 2 if same_name else 1 if slip else 0
-    borrowed = one in other.split("-") or other in one.split("-")  # acme-pay beside acme.
+    # acme-pay.example and acme.example.evil.com beside acme.example, whoever of the two stands in Contacts.
+    borrowed = _skeleton(other) in _words(at) or _skeleton(one) in _words(bt)
     return 1 if same_name and min(len(one), len(other)) > 3 and (borrowed or _slip(one, other)) else 0
 
 

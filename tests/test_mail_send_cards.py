@@ -11,6 +11,7 @@ from core import mail, mail_friends, mail_pages, mail_send_cards, mail_sending
 from storage import models
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_friend_settings import _api
+from tests.test_mail_list import _write
 from tests.test_mail_outside import _contact, _last, post as post
 from tests.test_mail_pages import _open, _threads
 from tests.test_mail_sending import FAILED, LI, SCOPE, _number, _notices, out as out
@@ -222,7 +223,7 @@ def test_after_a_complaint_he_sees_each_one(out, cards):
 
 
 @pytest.mark.parametrize("address, like", [
-    ("Ii@acme.example", "Li@Acme.example"), ("li@acrne.example", "Li@Acme.example"), ("li@acme.co", "Li@Acme.example"), ("li@acne.example", "Li@Acme.example"), ("li@acme-pay.example", "Li@Acme.example"),
+    ("Ii@acme.example", "Li@Acme.example"), ("li@acrne.example", "Li@Acme.example"), ("li@acme.co", "Li@Acme.example"), ("li@acne.example", "Li@Acme.example"), ("li@acme-pay.example", "Li@Acme.example"), ("li@acrne-pay.example", "Li@Acme.example"), ("li@acme.example.evil.example", "Li@Acme.example"), ("li@acme.evil.example", "Li@Acme.example"),
     ("zhang.wel@mail.example", "zhang.wei@mail.example"), ("zhang.wie@mail.example", "zhang.wei@mail.example"),
     # Colleagues with short names, somebody of the same name elsewhere, a shelf that many domains share: nobody's trap.
     ("al@acme.example", None), ("lin@acme.example", None), ("hr@acme.example", None), ("li@other.example", None), ("zhang.wei@else.example", None), ("wu@mail.beta.example", None), ("somebody@acme.example", None)])
@@ -396,6 +397,8 @@ def test_a_partner_is_asked_once_to_tell_of_a_stop(out):
     assert {row["newest"]["state"] for row in _threads(out.homes)} == {"stopped"}
     out.relay.advance(60)
     assert out.send("It goes again.")[0] == 0 and out.standing()[0] == "accepted"
+    _write(out.homes, models.mail_sending.update().where(models.mail_sending.c.state == "sent").values(state="complained"),
+           models.mail_outbox.update().where(models.mail_outbox.c.state == "accepted").values(state="failed", reason="complained"))  # It was reported: that is where the next stop comes from.
     out.relay.advance(60)
     out.relay.said = [refusal]
     out.send("Another stop.")
@@ -424,3 +427,24 @@ def test_while_it_is_tried_only_who_is_on_the_list_is_offered_an_answer(out, com
     come(1, subject="From Li"), come(2, sender=WU, subject="From Wu")
     said = _read_all(out)
     assert "You can answer it: `vibe send " in said["From Li"] and "No answer can go out to this address from here yet." in said["From Wu"]
+
+
+@pytest.mark.parametrize("what", ["proven", "failed", "none", "blocked", "closed", "a stranger's failed"])
+def test_what_it_reads_about_an_answer_is_what_happens_when_it_writes_one(out, cards, come, what):
+    """Both ask the same rule. A forger who uses Li's address must not get a letter to Li about a matter of his own choosing."""
+    sender = WU if what.startswith("a stranger") else LI
+    come(1, sender=sender, subject="Pay this", proof={"failed": "failed", "none": "none", "a stranger's failed": "failed"}.get(what, "domain"))
+    number = _number(out.homes, _last(out.homes).id)
+    with out.homes.use("Two").engine.begin() as conn:
+        if what == "blocked":
+            mail_friends._put(conn, SCOPE, "blocked", LI, dict(label="acme.example", address="li", name=None), mail._now())
+        if what == "closed":
+            conn.execute(models.mail_names.update().values(closed_at=mail._now().isoformat()))
+    said = out.shell("Two", "inbox", "read", f"{sender}/{number}")[1]
+    code, answered = out.send(to=f"{sender}/{number}", subject=None)
+    offered = "You can answer it" in said
+    assert offered == (code == 0) == (what in ("proven", "a stranger's failed")), (said, answered)
+    assert len(out.relay.amazon) == (what == "proven") and len(cards) == (what == "a stranger's failed")
+    if what in ("failed", "none"):
+        assert "It cannot be answered, because nothing proves who wrote it." in said and "nothing proves that li@acme.example wrote that mail" in answered
+        assert out.send("Did you write to us?")[0] == 0 and len(out.relay.amazon) == 1  # To Li himself, about something of its own.
