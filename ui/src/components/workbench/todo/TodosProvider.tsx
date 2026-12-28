@@ -253,14 +253,14 @@ export function TodosProvider({ children }: { children: ReactNode }) {
       {
         label: tRef.current('common.undo'),
         onClick: () => {
-          // Put the row back at the top with the current time at once so it matches the server's
-          // re-saved kept_at without jumping on refresh.
+          // Put the row back at its original saved timestamp and position right away.
           store.setKeep({
             sessionId: keep.session_id,
             messageId: keep.message_id,
             words,
             kept: true,
-            optimistic: { ...optimistic, at: new Date().toISOString() },
+            at: keep.at,
+            optimistic,
           });
         },
       },

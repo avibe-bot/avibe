@@ -16472,7 +16472,8 @@ async def sessions_messages_create(session_id: str):
                     with optional_step(conn):
                         card = reserved_answer.request_id if reserved_answer and not (reply and reply.unverified) else None
                         message_todos.remember(conn, session_id, row['id'], card,
-                                               (stored or {}).get(message_quotes.KEY) if quote else None, certain)
+                                               (stored or {}).get(message_quotes.KEY) if quote else None, certain,
+                                               button=bool(card and reserved_answer.quick))
                 except StepFailed:
                     logger.warning('Could not associate an answer with its to-do', exc_info=True)
             if not (answer_action or retry_for or keep_draft) and message_deliveries.owns_draft(authorization):

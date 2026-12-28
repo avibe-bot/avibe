@@ -76,6 +76,21 @@ async def test_he_decides_and_nobody_is_woken(talk, topic, turn, clock, teller, 
         f"The user ended the topic {topic}." if place == 0 else f"The user wants to go on with the topic {topic}."]
 
 
+async def test_a_members_choice_answers_the_whole_mark_in_their_own_name(talk, topic, turn, management_http):  # noqa: F811
+    _, owner, _ = talk
+    _, row = await ask(talk, topic, turn)
+    path = f"/api/sessions/{topic}/messages/{row['id']}/todo"
+    assert owner("PUT", path, payload={"waits": True}).get_json()["todo"]["n"] == 1
+    member = management_http("member")
+    assert press(member, topic, row, 1).status_code == 200
+    for client in (member, owner):
+        data = client("GET", "/api/todos").get_json()
+        mark, = data["todos"]
+        decision, = data["struck_today"]
+        assert mark["answered_at"] and mark["answered_by"] == decision["struck_by"]
+        assert (mark["answered_by"]["kind"] == "me") is (client is member)
+
+
 async def test_struck_off_his_list_it_means_that_he_goes_on(talk, topic, turn, clock, teller):  # noqa: F811
     engine, owner, wakes = talk
     _, row = await ask(talk, topic, turn)

@@ -217,6 +217,9 @@ async def test_every_input_that_answers_it_names_it_until_it_is_struck(talk, her
     line = ANSWERS.format(ref, ref)
     _say(owner, here, "Something else", "else")
     assert await lines(engine, wakes[-1]) == []
+    _say(owner, here, "Maybe A", "part", {"message_id": row["id"], "text": "A or B"})
+    [told] = await lines(engine, wakes[-1])
+    assert told.startswith(line) and todo(engine, row)["state"] == "answered"
     _say(owner, here, "Let me think", "think", {"message_id": row["id"], "text": None})
     [told] = await lines(engine, wakes[-1])
     assert told.startswith(line) and todo(engine, row)["state"] == "answered"
