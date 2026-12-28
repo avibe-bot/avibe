@@ -1299,9 +1299,10 @@ MSG_END
   The earlier words stay readable behind the mark under the message; to remove
   them, use `--withdraw`.
 - `--todo LINE` keeps the message on the user's to-do list until it is settled; `LINE` says in one line, 200 characters
-  at most, what they have to do. It is for what only they can do or decide and the Bot cannot go on without; a message with
-  buttons is not one by itself, and news never is. `--urgent` says that something goes wrong if they do not do it today,
-  `--no-rush` that it can lie for a week. Only messages in the Bot's own chats on the page can be on the list. Sent as
+  at most, what they have to do. It is for what they ask the Bot to note for them, and for what only they can do or decide
+  and the Bot cannot go on without; not for what a card asks them already. A message with buttons is not one by itself, and
+  news never is. `--urgent` says that something goes wrong if they do not do it today, `--no-rush` that it can lie for a
+  week. Only messages in the Bot's own chats on the page can be on the list. Sent as
   `ADDRESS/NUMBER`, the number being an open to-do of the Bot's own, the new one takes the old one's place.
 - `--done ADDRESS/NUMBER` strikes a to-do off the list, with the reason on standard input, which the user can read. An answer
   of the user does not strike it. To-dos the user put on a message themselves are `ADDRESS/NUMBER-1`, `-2` and so on: the Bot
