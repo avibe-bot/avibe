@@ -668,7 +668,7 @@ async def test_a_vibey_turn_that_moves_to_another_model_is_routed_and_recorded_u
 
     Once its previous request has ended, a resolution that names another model replaces the Turn's route: the next
     request is served on that model's Source, and the Turn's record names the model it asked for last. A model
-    nothing can serve is refused there as at any resolution, and the record says which model that was.
+    whose Source needs the person is refused by the gateway, and the record says which model that was.
     """
     primary = _source("src_primary01", "Primary", vendor="anthropic", protocol="anthropic")
     other = _source("src_other0001", "Other", model_id="other-upstream")
@@ -699,21 +699,17 @@ async def test_a_vibey_turn_that_moves_to_another_model_is_routed_and_recorded_u
                 assert response.status == 200
                 await response.read()
                 assert _served_hop(response)["source"] == primary.id
-            if moved_to == "blocked-alias":
-                with pytest.raises(ModelHubError) as refused:
-                    await router.resolve_hop(moved_to, process_scope="vibey:moved-model", turn_id=turn_id)
-                assert refused.value.status == 409 and refused.value.turn_outcome is not None
-            else:
-                moved = await router.resolve_hop(moved_to, process_scope="vibey:moved-model", turn_id=turn_id)
-                assert (moved["requested_model"], moved["source_id"]) == (moved_to, other.id)
-                async with client.post(
-                    f'{moved["base_url"]}/responses',
-                    headers={"Authorization": f'Bearer {moved["token"]}', **moved["request_headers"]},
-                    json={"model": moved["runtime_model"], "input": "next"},
-                ) as response:
-                    assert response.status == 200
-                    await response.read()
-                    origin = _served_hop(response)
+            moved = await router.resolve_hop(moved_to, process_scope="vibey:moved-model", turn_id=turn_id)
+            serving = blocked if moved_to == "blocked-alias" else other
+            assert (moved["requested_model"], moved["source_id"]) == (moved_to, serving.id)
+            async with client.post(
+                f'{moved["base_url"]}/responses',
+                headers={"Authorization": f'Bearer {moved["token"]}', **moved["request_headers"]},
+                json={"model": moved["runtime_model"], "input": "next"},
+            ) as response:
+                assert response.status == (424 if serving is blocked else 200)
+                await response.read()
+                origin = _served_hop(response) if serving is other else None
         completion = router.settle_turn(turn_id, settled_by=SETTLED_BY_TERMINAL_RESULT, ts=NOW.isoformat())
         if completion:
             await completion

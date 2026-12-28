@@ -289,7 +289,8 @@ class _Controller:
         self.terminal_evidence.append(terminal_evidence)
 
     async def _resolve(
-        self, backend, requested_model, *, process_scope=None, turn_id=None, speed=None, reasoning_effort=None
+        self, backend, requested_model, *, process_scope=None, turn_id=None, speed=None, reasoning_effort=None,
+        in_topic=False,
     ) -> ModelHubLaunch:
         self.hub_calls.append(requested_model)
         self.hub_speeds.append(speed)

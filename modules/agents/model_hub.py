@@ -71,6 +71,7 @@ from core.handlers.model_hub.service import (
 from core.services.settings import load_config_or_default
 from core.handlers.model_hub.turn_gateway import VIBEY_TURN_HEADER, ModelHubTurnGateway
 from core.native_dispatch_phase import mark_prewrite_recovery_required
+from storage.rooms import TOPIC_INPUT
 from modules.agents.catalog import display_name_for_backend
 from vibe.codex_config import format_toml_basic_string
 from vibe.i18n import t
@@ -407,6 +408,7 @@ async def resolve_model_hub_launch(
                 **snapshot,
                 **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}),
                 **({"speed": speed} if speed is not None else {}),
+                **({"in_topic": True} if _said_in_a_topic(context) else {}),
             )
             # Only live dispatch has the typed initiator and claimed Delivery. Generic hop resolution
             # (previews, catalogs, hooks) cannot mint a native grant from a Session/turn string.
@@ -648,6 +650,13 @@ def _hold_unrunnable_input(context: Any, error: ModelHubError) -> None:
     outcome = error.turn_outcome
     if context is not None and outcome_holds_input(outcome):
         mark_prewrite_recovery_required(context, f"model_hub_{outcome.discriminator}")
+    elif error.supply_state == "interrupted" and _said_in_a_topic(context):
+        hold_refused_input(context)  # Held in a topic means given back there as not sent, after this one try.
+
+
+def _said_in_a_topic(context: Any) -> bool:
+    payload = getattr(context, "platform_specific", None) or {}
+    return str(payload.get("delivery_id") or "").startswith(TOPIC_INPUT)
 
 
 def _language(controller: Any) -> str:
@@ -977,6 +986,7 @@ class ModelHubRuntimeRouter:
         *,
         supply_channel: Literal["hub"] | None = None,
         reasoning_effort: str | None = None,
+        in_topic: bool = False,
     ) -> tuple[ModelHubConfig, ModelHubTurnResolution]:
         now = self.service.now()
         unavailable_source_ids = self._unavailable_native_source_ids(config, backend)
@@ -993,9 +1003,12 @@ class ModelHubRuntimeRouter:
                 live_recovery=live_recovery,
             )
         )
-        # An unreadable credential is said once, by the gateway: refused here, the input would be held.
+        # What needs the person is said once, by the gateway: refused here, the input would be tried again and held.
+        # A topic shows no failure of a Turn, so there the message comes back as not sent instead.
         waitable = resolution.self_healing_hops("hub") or tuple(
-            hop for hop in resolution.inspected_hops if str(hop.reason).endswith(".credential_unreadable")
+            hop for hop in resolution.inspected_hops if not in_topic
+            and hop.source is not None and hop.source.supply_channel == "hub" and not hop.structural_blocker
+            and hop.source.state_for(hop.model_id).status in {"needs_action", "error"}
         )
         if self.turn_gateway is not None and resolution.source is None and waitable:
             # Preflight prepares the existing native delivery. Its first model
@@ -1477,6 +1490,7 @@ class ModelHubRuntimeRouter:
         config: ModelHubConfig | None = None,
         speed: Optional[str] = None,
         reasoning_effort: str | None = None,
+        in_topic: bool = False,
     ) -> ModelHubLaunch:
         """``speed`` is the processing tier this resolution asks for (``"fast"`` or None).
 
@@ -1498,6 +1512,7 @@ class ModelHubRuntimeRouter:
             backend,
             requested_model,
             reasoning_effort=reasoning_effort,
+            in_topic=in_topic,
         )
         if resolution.channel == "direct":
             launch = self._direct_launch(backend, requested_model)
