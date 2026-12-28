@@ -128,16 +128,18 @@ class _Shown:
         self.others = False  # Whether the number had another pair before that one.
         self._ever: set[Pair] = set()
         self._stood: set[Pair] = set()  # On a line 01 or 02 since the last end. Only these can be brought back.
+        self._over: set[Pair] = set()  # Ended, for good. Whoever found the lost computer has it too.
 
     def take(self, n: int, line: Line, accepts: Callable[[Pair], bool]) -> bool:
         """False: the line has no meaning."""
         good = line.pair is not None and accepts(line.pair)
         if line.kind in _ENDS:
+            self._over |= self._stood | ({line.pair} - {None})
             self.last, self.ended, self._stood = None, line.kind, set()
         elif line.kind in _PAIRS:
             if not good:
                 return False
-            if line.kind == BACK and line.pair not in self._stood:
+            if line.pair in self._over or line.kind == BACK and line.pair not in self._stood:
                 self._ever.add(line.pair)  # It brings nothing back. That it was shown is reason enough to wait with another one.
                 return False
             if line.kind != BACK:
