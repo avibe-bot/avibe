@@ -60,6 +60,7 @@ class Record:
     key_id: str | None
     on: bool
     state: str
+    list_key: bytes | None = field(default=None, repr=False)
 
 
 class RelayError(Exception):
@@ -103,6 +104,13 @@ class Stranger:
 class Pull:
     letters: tuple[Row, ...]
     poll_after_seconds: int
+
+
+@dataclass(frozen=True)
+class KeyPage:
+    lines: tuple[bytes, ...] = field(repr=False)
+    heads: tuple
+    more: bool
 
 
 @dataclass(frozen=True)
@@ -156,7 +164,9 @@ def _uuid(value) -> str:
 
 
 def _record(obj, *, changed=False) -> Record:
-    _exact(obj, "key_id", "on", "state", *(["error"] if changed else []))
+    # The key that names stand under in the public list comes along where avibe.bot has that list.
+    listed = "list_key" in obj if isinstance(obj, dict) and not changed else False
+    _exact(obj, "key_id", "on", "state", *(["error"] if changed else []), *(["list_key"] if listed else []))
     key, on, state = obj["key_id"], obj["on"], obj["state"]
     _require(type(on) is bool and type(state) is str and (not on or key is not None))
     _require((state == "none" and key is None) or re.fullmatch("[0-9a-f]{32}", state))
@@ -165,7 +175,10 @@ def _record(obj, *, changed=False) -> Record:
             custody.decode_field(key, 32)
         except ValueError:
             raise RelayError(Failure.PROTOCOL) from None
-    return Record(key, on, state)
+    try:
+        return Record(key, on, state, custody.decode_field(obj["list_key"], 32) if listed else None)
+    except ValueError:
+        raise RelayError(Failure.PROTOCOL) from None
 
 
 def _friends_state(value: object) -> str:
@@ -438,6 +451,8 @@ class Relay:
     def _request(self, action: str, payload, before_write):
         method = action.upper() if action in ("get", "put", "delete") else "GET" if action == "own" else "POST"
         path = self.prefix + ("key" if action in ("get", "put", "delete") else action)
+        if action == "list":  # Public. Who asks for it is nobody's business, so no secret goes along.
+            method, path, payload = "GET", f"/api/v1/mail/list?from={payload}", None
         if action == "friends":
             method = "PUT"
         data = None if payload is None else json.dumps(payload, separators=(",", ":")).encode("ascii")
@@ -456,8 +471,9 @@ class Relay:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise RelayError(Failure.NETWORK)
-            headers = {"Host": host, "X-Vibe-Device-Secret": self.secret, "Connection": "close",
-                       "X-Avibe-Mail-Client": "3"}
+            headers = {"Host": host, "Connection": "close"}
+            if action != "list":
+                headers |= {"X-Vibe-Device-Secret": self.secret, "X-Avibe-Mail-Client": "3"}
             if data is not None:
                 headers["Content-Type"] = "application/json"
             watchdog = threading.Timer(remaining, _interrupt, args=(conn.sock,))
@@ -475,7 +491,7 @@ class Relay:
                     status = response.status
                     try:
                         # NOTES carries up to two full, independently capped batches.
-                        limit = {"pull": PULL_BYTES, "friends": PULL_BYTES, "piece": PULL_BYTES, "notes": 32_768}.get(
+                        limit = {"pull": PULL_BYTES, "friends": PULL_BYTES, "piece": PULL_BYTES, "list": PULL_BYTES, "notes": 32_768}.get(
                             action.removeprefix("strangers/"), 16_384)
                         obj = _read(response, limit, deadline)
                     except (RelayError, OSError, http.client.HTTPException):
@@ -498,6 +514,25 @@ class Relay:
 
     def get(self) -> Record:
         return _record(self._call("get")[1])
+
+    def key_list(self, start: int) -> KeyPage:
+        """The lines of the public list after this one, and what was signed about them."""
+        from core.mail_key_file import Signed
+        from core.mail_key_list import Head
+
+        _, obj = self._call("list", start)
+        _exact(obj, "lines", "heads", "more")
+        lines, heads = obj["lines"], obj["heads"]
+        _require(type(obj["more"]) is bool and type(lines) is list and type(heads) is list and len(lines) <= 2048 and len(heads) <= 4096)
+        signed = []
+        try:
+            for each in heads:
+                _exact(each, "n", "head", "time", "key", "sig")
+                _require(all(type(each[k]) is int and 0 <= each[k] < 1 << 53 for k in ("n", "time", "key")))
+                signed.append(Signed(Head(each["n"], custody.decode_field(each["head"], 32), each["time"]), each["key"], custody.decode_field(each["sig"], 64)))
+            return KeyPage(tuple(custody.decode_field(line, len(line) * 3 // 4) for line in lines), tuple(signed), obj["more"])
+        except (ValueError, TypeError):
+            raise RelayError(Failure.PROTOCOL) from None
 
     def put(self, state: str, slot: custody.MailSlot, proof: str) -> Record:
         result = _record(self._call("put", dict(state=state, seal_key=slot.seal_key, sign_key=slot.sign_key,

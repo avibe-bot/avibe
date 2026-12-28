@@ -25,6 +25,7 @@ from core import mail, mail_files, mail_handover, mail_key_notices, mail_notice,
 from core.mail import Address, MailError, MailStore
 from core.inbox_events import publish_mailboxes_updated
 from core.mail_friend_exchange import FriendExchange
+from core.mail_key_exchange import KeyListExchange
 from core.mail_own_exchange import OwnExchange
 from core.mail_stranger_exchange import Hand, StrangerExchange
 from core.mail_exchange_work import binding_tag, read_marker
@@ -267,6 +268,7 @@ class _Round:
         self.friends = FriendExchange(self)
         self.strangers = StrangerExchange(self)
         self.own = OwnExchange(self)
+        self.key_list = KeyListExchange(self)
         self.state = State.READY
         self.attested = False
         self.submission: Result | None = None
@@ -915,6 +917,8 @@ class _Round:
         self.work("outbox", self.outbox)
         if not self.network_failed and not service.submitting.is_set():
             self.work("strangers", self.strangers.run)
+        if not self.network_failed and not service.submitting.is_set():
+            self.work("key list", self.key_list.run)
         if not self.network_failed:
             self.work("expiry", self.expire)
         return None
@@ -948,6 +952,8 @@ class MailExchange:
         self.misses: dict[str, list[float]] = {}
         self.own_rests: dict[str, tuple[float, str]] = {}
         self.cleanup_at = self.quiet_until = self.strangers_at = self.outside_at = self.own_at = self.owner_at = 0.0
+        self.list_at = self.list_forgot = 0.0
+        self.list_key: bytes | None = None
         self.strangers: Hand | None = None
         self.polled_at: float | None = None
         self.lane_busy = False
@@ -991,7 +997,8 @@ class MailExchange:
             self._scope = scope
             self.active = self.label = None
             self.polled_at = None
-            self.next_pull = self.retry_at = self.address_until = self.cleanup_at = self.strangers_at = self.own_at = self.owner_at = 0
+            self.next_pull = self.retry_at = self.address_until = self.cleanup_at = self.strangers_at = self.own_at = self.owner_at = self.list_at = 0
+            self.list_key = None
             self.strangers = None
             self.failures = 0
             self.delays.clear()

@@ -112,6 +112,16 @@ class KeyFile:
         with self._open() as db:
             return Heads(Head(n, value, time) for time, n, value in db.execute("SELECT time, n, value FROM heads"))
 
+    def newest(self) -> Head | None:
+        with self._open() as db:
+            row = db.execute("SELECT n, value, time FROM heads ORDER BY time DESC LIMIT 1").fetchone()
+            return Head(*row) if row else None
+
+    def value(self, n: int) -> bytes | None:
+        """What our own arithmetic says of the list up to this line, if we have it."""
+        with self._open() as db:
+            return (db.execute("SELECT value FROM lines WHERE n=?", (n,)).fetchone() or (None,))[0] if n else START
+
     def of(self, number: str) -> list[tuple[int, Line]]:
         with self._open() as db:
             return [(n, parse(raw)) for n, raw in db.execute("SELECT n, raw FROM lines WHERE number=? ORDER BY n", (number,))]
