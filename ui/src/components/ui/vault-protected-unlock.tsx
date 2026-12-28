@@ -300,7 +300,8 @@ export const VaultProtectedUnlock: React.FC<{
         // If an earlier attempt already proved one passkey drifted (`passkey_prf_mismatch`),
         // cancelling or failing a retry on the remaining key MUST keep the `prf-mismatch-other`
         // card (pointing to the remaining working key) instead of forgetting the failure and
-        // offering the drifted passkey back.
+        // offering the drifted passkey back. Stay silent ONLY on user cancel; display real errors
+        // (timeout, popup load failure, etc.) on the card so the button doesn't silently stop.
         if (failedCopyIndicesRef.current.size > 0) {
           const failedIndex = Array.from(failedCopyIndicesRef.current)[0];
           const remainingCopy = copies.find(
@@ -315,6 +316,13 @@ export const VaultProtectedUnlock: React.FC<{
             });
           } else {
             setFailover({ kind: 'none-open', only: false });
+          }
+          const isCancel =
+            code === 'passkey_cancelled'
+            || code === 'authorization_cancelled'
+            || code === 'authorization_window_closed';
+          if (!isCancel) {
+            vault.setError(friendlyError(t, vaultErrorMessage(t, err, String(err)), false));
           }
           return;
         }
@@ -558,6 +566,14 @@ export const VaultProtectedUnlock: React.FC<{
               {busy ? <Loader2 className="size-5 animate-spin" /> : <Fingerprint className="size-5" />}
               {t('vaults.protectedUnlock.failoverAction', { other: otherKeyShort })}
             </Button>
+            {vault.error && (
+              <div
+                role="alert"
+                className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-[12px] text-destructive-ink"
+              >
+                {vault.error}
+              </div>
+            )}
             {onDismiss && (
               <button
                 type="button"

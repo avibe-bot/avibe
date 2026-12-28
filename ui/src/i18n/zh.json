@@ -8112,7 +8112,7 @@
           "verifyAction": "用新通行密钥试开",
           "confirming": "正在确认结果…",
           "confirmingUncertain": "暂时无法确认更换结果。请先保留新旧两个通行密钥，稍后重新确认。",
-          "confirmingUncertainAdd": "暂时无法确认添加结果。请先保留两把通行密钥，稍后重新确认。",
+          "confirmingUncertainAdd": "暂时无法确认添加结果。请先保留新旧两个通行密钥，稍后重新确认。",
           "checkAgain": "重新确认",
           "close": "关闭",
           "cancel": "取消",

@@ -116,9 +116,19 @@ export const VaultKeyNoticeBanner = memo(function VaultKeyNoticeBanner({
   onOpenSettings: () => void;
 }) {
   const api = useApi();
-  const [loadedStatus, setLoadedStatus] = useState<VaultPasskeyStatus | null>(null);
+  // Pair each fetched status with the `externalStatus` snapshot that was active when it landed:
+  // a newer fetch supersedes the current `externalStatus`, while a brand-new `externalStatus`
+  // from Settings supersedes any older fetch — without calling setState inside an effect.
+  const [fetched, setFetched] = useState<{
+    status: VaultPasskeyStatus;
+    externalAtFetch: VaultPasskeyStatus | null | undefined;
+  } | null>(null);
   const [dismissedLocally, setDismissedLocally] = useState(false);
   const [dismissing, setDismissing] = useState(false);
+  const externalStatusRef = useRef(externalStatus);
+  useEffect(() => {
+    externalStatusRef.current = externalStatus;
+  }, [externalStatus]);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -137,7 +147,7 @@ export const VaultKeyNoticeBanner = memo(function VaultKeyNoticeBanner({
         .then((res) => {
           if (!alive) return;
           if (res?.ok && res.passkey) {
-            setLoadedStatus(res.passkey);
+            setFetched({ status: res.passkey, externalAtFetch: externalStatusRef.current });
             setCachedProtectedPasskeyKeys(res.passkey.keys);
             if (res.passkey.single_key_notice_dismissed) setDismissedLocally(true);
           }
@@ -154,11 +164,16 @@ export const VaultKeyNoticeBanner = memo(function VaultKeyNoticeBanner({
     };
   }, [api, enabled]);
 
-  const effectiveStatus = externalStatus !== undefined ? externalStatus : loadedStatus;
+  const activeStatus =
+    fetched && fetched.externalAtFetch === externalStatus
+      ? fetched.status
+      : externalStatus !== undefined
+        ? externalStatus
+        : fetched?.status ?? null;
   const effectiveWithDismiss =
-    effectiveStatus && dismissedLocally
-      ? { ...effectiveStatus, single_key_notice_dismissed: true }
-      : effectiveStatus;
+    activeStatus && dismissedLocally
+      ? { ...activeStatus, single_key_notice_dismissed: true }
+      : activeStatus;
 
   const state = enabled ? deriveVaultKeyNoticeState(effectiveWithDismiss) : null;
 
@@ -170,7 +185,9 @@ export const VaultKeyNoticeBanner = memo(function VaultKeyNoticeBanner({
       const res = await api.saveVaultSettings({ single_key_notice_dismissed: true });
       if (!mountedRef.current) return;
       if (res?.ok) {
-        if (res.passkey) setLoadedStatus(res.passkey);
+        if (res.passkey) {
+          setFetched({ status: res.passkey, externalAtFetch: externalStatusRef.current });
+        }
       } else {
         setDismissedLocally(false);
       }

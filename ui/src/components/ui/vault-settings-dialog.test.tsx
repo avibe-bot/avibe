@@ -1076,8 +1076,76 @@ describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 
       </I18nextProvider>,
     );
     expect(await screen.findByRole('heading', { name: '添加第二把' })).toBeTruthy();
-    expect(screen.getByText('暂时无法确认添加结果。请先保留两把通行密钥，稍后重新确认。')).toBeTruthy();
+    expect(screen.getByText('暂时无法确认添加结果。请先保留新旧两个通行密钥，稍后重新确认。')).toBeTruthy();
     expect(screen.getByRole('button', { name: '重新确认' })).toBeTruthy();
+  });
+
+  it('retains beforeKeyIds across banner-entry replace commit_uncertain so Check again highlights the real new passkey even when it is first', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    const i18n = createInstance();
+    await i18n.use(initReactI18next).init({
+      lng: 'zh',
+      fallbackLng: false,
+      resources: { en: { translation: en }, zh: { translation: zh } },
+      interpolation: { escapeValue: false },
+    });
+    const newFirstKey = { ...KEY_LEGACY, id: 'vaf_new_first', is_legacy: false, provider_id: 'google_password_manager' as const };
+    const afterReplacePasskey: VaultPasskeyStatus = {
+      configured: true,
+      protected_count: 2,
+      key_count: 2,
+      // New key is FIRST, surviving KEY_ONEPW is LAST: without preserved beforeKeyIds,
+      // Check again would wrongly fall back to the last row (KEY_ONEPW).
+      keys: [newFirstKey, KEY_ONEPW],
+      can_reset: false,
+      reset_blocked_reason: 'has_protected_items',
+      can_change: true,
+      change_blocked_reason: null,
+      can_add: false,
+      add_blocked_reason: 'max_keys_reached',
+      staged_change_state: null,
+      is_owner: true,
+      legacy: false,
+    };
+    api.getVaultSettings.mockResolvedValue(settingsResponse(afterReplacePasskey));
+    reconcilePasskeyChangeCommit.mockResolvedValue({
+      ok: true,
+      wrapMeta: STAGED_PAYLOAD.stagedNewWrapMeta,
+      passkey: afterReplacePasskey,
+    });
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultSettingsDialog
+          open
+          onOpenChange={vi.fn()}
+          initialFlowOutcome={{
+            id: 99,
+            mode: 'replace',
+            beforeKeyIds: [KEY_LEGACY.id, KEY_ONEPW.id],
+            outcome: {
+              ok: false,
+              stage: 'after-create',
+              reason: 'commit_uncertain',
+              code: 'commit_uncertain',
+              reconcile: {
+                kind: 'commit',
+                mode: 'replace',
+                rotationId: 'rot_rep_unc',
+                oldWrapMeta: '{"v":1,"copies":[1,2]}',
+                stagedNewWrapMeta: STAGED_PAYLOAD.stagedNewWrapMeta,
+              },
+            },
+          }}
+        />
+      </I18nextProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '重新确认' }));
+    const badge = await screen.findByText('已更换');
+    // The 已更换 badge MUST live inside the Google row (vaf_new_first), NOT the 1Password row!
+    expect(badge.closest('li')?.textContent).toContain('Google');
+    expect(badge.closest('li')?.textContent).not.toContain('1Password');
   });
 });
 

@@ -508,11 +508,14 @@ describe('Two Independent Passkeys unlock failover & none-open screens', () => {
     expect(screen.getByText('12 月 27 日建的通行密钥打不开保护档了')).toBeTruthy();
 
     // Clicking failover passes preferredCredentialId of the OTHER copy (`cred-1`).
-    // First simulate cancelling Face ID once on Key B: MUST stay on prf-mismatch-other pointing
-    // to Key B (`cred-1`), NEVER forgetting Key A failed and NEVER offering Key A (`cred-0`)!
+    // 1. Cancelling Face ID once on Key B stays silent on prf-mismatch-other pointing to Key B (`cred-1`),
+    //    NEVER forgetting Key A failed and NEVER offering Key A (`cred-0`)!
+    // 2. A non-cancel failure (e.g. timeout) ALSO keeps prf-mismatch-other pointing to Key B AND
+    //    shows an inline error alert on the card instead of silently stopping.
     unlockPasskey.mockReset();
     unlockPasskey
       .mockRejectedValueOnce(Object.assign(new Error('cancelled'), { code: 'passkey_cancelled' }))
+      .mockRejectedValueOnce(Object.assign(new Error('timed out'), { code: 'sandbox_timeout' }))
       .mockRejectedValueOnce(
         Object.assign(new Error('second key drifted'), {
           code: 'passkey_prf_mismatch',
@@ -525,11 +528,18 @@ describe('Two Independent Passkeys unlock failover & none-open screens', () => {
     const stillOtherBtn = await screen.findByRole('button', { name: /改用 1Password 继续/ });
     expect(screen.getByText('12 月 27 日建的通行密钥打不开保护档了')).toBeTruthy();
     expect(screen.queryByRole('button', { name: zh.vaults.protectedUnlock.unlockWithPasskey })).toBeNull();
+    expect(setError).not.toHaveBeenCalledWith(expect.any(String));
+
+    // Non-cancel failure on Key B keeps prf-mismatch-other AND reports the error on the card.
+    fireEvent.click(stillOtherBtn);
+    await waitFor(() => expect(unlockPasskey).toHaveBeenNthCalledWith(2, { preferredCredentialId: 'cred-1' }));
+    expect(await screen.findByRole('button', { name: /改用 1Password 继续/ })).toBeTruthy();
+    expect(setError).toHaveBeenCalledWith(expect.any(String));
 
     // Pressing it again STILL targets Key B (`cred-1`), NEVER Key A (`cred-0`), and when Key B
     // also fails with `passkey_prf_mismatch`, transitions to "两把通行密钥都打不开保护档".
-    fireEvent.click(stillOtherBtn);
-    await waitFor(() => expect(unlockPasskey).toHaveBeenNthCalledWith(2, { preferredCredentialId: 'cred-1' }));
+    fireEvent.click(screen.getByRole('button', { name: /改用 1Password 继续/ }));
+    await waitFor(() => expect(unlockPasskey).toHaveBeenNthCalledWith(3, { preferredCredentialId: 'cred-1' }));
     expect(unlockPasskey).not.toHaveBeenCalledWith({ preferredCredentialId: 'cred-0' });
 
     // When the second key also fails, shows exact both-fail screen (no delete advice!)

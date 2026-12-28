@@ -977,4 +977,78 @@ describe('VaultSandboxClient authorizeStandardReveal', () => {
       code: 'standard_reveal_result_invalid',
     });
   });
+
+  it('serializes failover passkeyKeys as strict uiContext.keys ONLY when sandbox advertises resolvePasskeyRotateExpired (omitting null createdAt and omitting uiContext on older pins)', async () => {
+    const passkeyKeys = [
+      { providerId: 'apple_passwords', createdAt: null },
+      { providerId: '1password', createdAt: '2026-12-27T00:00:00Z' },
+    ];
+    const expectedUiContext = {
+      keys: [
+        { providerId: 'apple_passwords' },
+        { providerId: '1password', createdAt: '2026-12-27T00:00:00Z' },
+      ],
+    };
+
+    // Newer sandbox (#72): advertises resolvePasskeyRotateExpired -> attaches strict uiContext.keys.
+    const newer = client(
+      ['status', 'unlock', 'approveRelease', 'reveal', 'sign', 'resolvePasskeyRotateExpired'],
+      { state: 'unlocked', blindBoxes: [], completed: true, signature: '0x12' },
+    );
+
+    await newer.instance.unlock({ wrapMeta: '{"v":1,"copies":[]}', passkeyKeys });
+    expect(newer.request.mock.calls[0]?.[0]).toBe('unlock');
+    expect(newer.request.mock.calls[0]?.[1]).toMatchObject({ uiContext: expectedUiContext });
+    expect(newer.request.mock.calls[0]?.[1]).not.toHaveProperty('passkeyKeys');
+
+    await newer.instance.approveRelease({ items: [], passkeyKeys }, 'win-1');
+    expect(newer.request.mock.calls[1]?.[0]).toBe('approveRelease');
+    expect(newer.request.mock.calls[1]?.[1]).toEqual({ items: [], uiContext: expectedUiContext });
+
+    await newer.instance.reveal({ items: [], defaultFieldLabel: 'Secret', passkeyKeys }, 'win-2');
+    expect(newer.request.mock.calls[2]?.[0]).toBe('reveal');
+    expect(newer.request.mock.calls[2]?.[1]).toEqual({
+      items: [],
+      defaultFieldLabel: 'Secret',
+      uiContext: expectedUiContext,
+    });
+
+    await newer.instance.sign(
+      {
+        material: { name: 'KEY', envelope: { ciphertext: 'c', nonce: 'n', wrap_meta: '{}' } },
+        scheme: 'secp256k1',
+        signingContext: {},
+        context: {} as never,
+        passkeyKeys,
+      },
+      'win-3',
+    );
+    expect(newer.request.mock.calls[3]?.[0]).toBe('sign');
+    expect(newer.request.mock.calls[3]?.[1]).toMatchObject({ uiContext: expectedUiContext });
+    expect(newer.request.mock.calls[3]?.[1]).not.toHaveProperty('passkeyKeys');
+
+    // Older / rolled-back sandbox (06c70f76): lacks resolvePasskeyRotateExpired -> OMITS uiContext
+    // completely so strict signRequest/revealRequest never reject unknown fields.
+    const older = client(
+      ['status', 'unlock', 'approveRelease', 'reveal', 'sign'],
+      { state: 'unlocked', blindBoxes: [], completed: true, signature: '0x12' },
+    );
+    await older.instance.unlock({ wrapMeta: '{"v":1,"copies":[]}', passkeyKeys });
+    await older.instance.approveRelease({ items: [], passkeyKeys }, 'win-1');
+    await older.instance.reveal({ items: [], defaultFieldLabel: 'Secret', passkeyKeys }, 'win-2');
+    await older.instance.sign(
+      {
+        material: { name: 'KEY', envelope: { ciphertext: 'c', nonce: 'n', wrap_meta: '{}' } },
+        scheme: 'secp256k1',
+        signingContext: {},
+        context: {} as never,
+        passkeyKeys,
+      },
+      'win-3',
+    );
+    for (const call of older.request.mock.calls) {
+      expect(call[1]).not.toHaveProperty('uiContext');
+      expect(call[1]).not.toHaveProperty('passkeyKeys');
+    }
+  });
 });

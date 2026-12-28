@@ -145,6 +145,7 @@ export const VaultSettingsDialog: React.FC<{
   const saveInFlightRef = useRef(false);
   const verifyStagedIdRef = useRef<string | null>(null);
   const pendingHighlightBeforeIdsRef = useRef<string[] | null>(null);
+  const pendingReconcileBeforeIdsRef = useRef<string[] | null>(null);
   const lastConsumedOutcomeIdRef = useRef<number | null>(null);
   const openRef = useLatestRef(open);
   const initialFlowOutcomeRef = useLatestRef(initialFlowOutcome);
@@ -250,6 +251,7 @@ export const VaultSettingsDialog: React.FC<{
       if (!opts.skipOpenCheck && !openRef.current) return;
       if (outcome.reason === 'browser_fallback') return;
       if (outcome.reason === 'commit_uncertain' && outcome.reconcile) {
+        pendingReconcileBeforeIdsRef.current = [...opts.beforeKeyIds];
         setConfirmMode(opts.mode);
         setPendingReconcile(outcome.reconcile);
         setConfirmUncertain(true);
@@ -299,6 +301,7 @@ export const VaultSettingsDialog: React.FC<{
       verifyStagedIdRef.current = null;
       if (pendingVerifyId) void cancelStagedRotation(pendingVerifyId);
       pendingHighlightBeforeIdsRef.current = null;
+      pendingReconcileBeforeIdsRef.current = null;
       setView('settings');
       setRowNote(null);
       setHighlightedKeyId(null);
@@ -312,6 +315,7 @@ export const VaultSettingsDialog: React.FC<{
     }
     let alive = true;
     pendingHighlightBeforeIdsRef.current = null;
+    pendingReconcileBeforeIdsRef.current = null;
     setLoading(true);
     setError(null);
     setResetError(null);
@@ -676,7 +680,7 @@ export const VaultSettingsDialog: React.FC<{
         }
       : null);
     if (reconciling || !active) return;
-    const beforeKeyIds = (passkey?.keys ?? []).map((key) => key.id);
+    const beforeKeyIds = pendingReconcileBeforeIdsRef.current ?? (passkey?.keys ?? []).map((key) => key.id);
     setReconciling(true);
     try {
       const reconciled = await reconcilePasskeyChangeCommit({
@@ -688,6 +692,7 @@ export const VaultSettingsDialog: React.FC<{
       if (reconciled.ok) {
         applyPasskeyChangedState(reconciled.wrapMeta);
         if (!openRef.current) return;
+        pendingReconcileBeforeIdsRef.current = null;
         setStagedChange(null);
         setPendingReconcile(null);
         setConfirmUncertain(false);
@@ -698,6 +703,7 @@ export const VaultSettingsDialog: React.FC<{
           );
           updatePasskeyState(reconciled.passkey);
         } else {
+          pendingHighlightBeforeIdsRef.current = active.kind === 'revoke' ? null : [...beforeKeyIds];
           void refreshSettingsSilently();
         }
         setRowNote(active.kind === 'revoke' ? 'revoked' : active.mode === 'add' ? 'added' : 'changed');
@@ -706,6 +712,7 @@ export const VaultSettingsDialog: React.FC<{
       }
       if (reconciled.outcome === 'unchanged') {
         if (!openRef.current) return;
+        pendingReconcileBeforeIdsRef.current = null;
         setStagedChange(null);
         setPendingReconcile(null);
         setConfirmUncertain(false);

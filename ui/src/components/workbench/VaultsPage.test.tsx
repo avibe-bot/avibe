@@ -2082,4 +2082,69 @@ describe('VaultsPage single-key backup banner (Stage-1 gate vs Stage-2 Owner-onl
       vi.unstubAllGlobals();
     }
   });
+
+  it('allows later drift/verified status notifications to supersede an earlier Settings snapshot in VaultKeyNoticeBanner', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    const healthyTwoKeys = {
+      ...singleKeySettings,
+      passkey: {
+        ...singleKeySettings.passkey,
+        key_count: 2,
+        can_add: false,
+        keys: [
+          {
+            id: 'vaf_1',
+            provider_id: 'apple_passwords' as const,
+            created_at: '2026-12-27T00:00:00Z',
+            last_verified_at: '2026-12-27T00:00:00Z',
+            verified_surface_count: 1,
+            verified_device_count: 1,
+            is_legacy: false,
+            status: 'ok' as const,
+            drifted_at: null,
+          },
+          {
+            id: 'vaf_2',
+            provider_id: '1password' as const,
+            created_at: '2026-12-28T00:00:00Z',
+            last_verified_at: '2026-12-28T00:00:00Z',
+            verified_surface_count: 1,
+            verified_device_count: 1,
+            is_legacy: false,
+            status: 'ok' as const,
+            drifted_at: null,
+          },
+        ],
+      },
+    };
+    const driftedTwoKeys = {
+      ...healthyTwoKeys,
+      passkey: {
+        ...healthyTwoKeys.passkey,
+        keys: [
+          { ...healthyTwoKeys.passkey.keys[0], status: 'drifted' as const, drifted_at: '2026-12-29T00:00:00Z' },
+          healthyTwoKeys.passkey.keys[1],
+        ],
+      },
+    };
+    const getVaultSettings = vi.fn().mockResolvedValue(healthyTwoKeys);
+    apiRecord.getVaultSettings = getVaultSettings;
+    api.listVaultSecrets.mockResolvedValue({ secrets: [] });
+
+    renderPage(remoteOwner);
+    // Open Settings once and wait for keys to load so VaultsPage sets `passkeyStatusOverride` (`externalStatus`)
+    // to the healthy 2-key snapshot before closing.
+    fireEvent.click(await screen.findByRole('button', { name: en.vaults.settings.title }));
+    expect(await screen.findByText('1Password')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: en.common.close }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+    // Now a background unlock reports drift and fires notifyVaultPasskeyStatusChanged():
+    // the banner MUST supersede the stale externalStatus snapshot and show the drifted warning!
+    getVaultSettings.mockResolvedValue(driftedTwoKeys);
+    const { notifyVaultPasskeyStatusChanged } = await import('../../lib/vaultPasskeys');
+    act(() => notifyVaultPasskeyStatusChanged());
+
+    expect(await screen.findByRole('button', { name: en.vaults.settings.passkey.notice.stoppedAction })).toBeTruthy();
+  });
 });

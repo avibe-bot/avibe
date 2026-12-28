@@ -323,10 +323,53 @@ export type VaultSandboxSetupResult = {
 };
 
 export type VaultSandboxFailoverKeyInfo = {
-  providerId?: string;
+  credentialId?: string;
+  providerId?: string | null;
   createdAt?: string | null;
   label?: string;
 };
+
+type SerializedUnlockUiContext = {
+  keys: Array<{
+    credentialId?: string;
+    label?: string;
+    providerId?: string | null;
+    createdAt?: string;
+  }>;
+};
+
+/**
+ * Serialize optional passkey display metadata into `vault-sandbox#72`'s strict `uiContext` wire shape
+ * (`{ keys: [...] }`, max 2 entries, omitting `createdAt` when null/empty/unparseable so strict
+ * `parseOptionalUnlockUiContext` never rejects it).
+ */
+function serializeUnlockUiContext(
+  passkeyKeys: readonly VaultSandboxFailoverKeyInfo[] | undefined,
+): SerializedUnlockUiContext | undefined {
+  if (!passkeyKeys || passkeyKeys.length === 0) return undefined;
+  const keys = passkeyKeys.slice(0, 2).map((entry) => {
+    const out: SerializedUnlockUiContext['keys'][number] = {};
+    if (typeof entry.credentialId === 'string' && entry.credentialId.length > 0) {
+      out.credentialId = entry.credentialId;
+    }
+    if (typeof entry.label === 'string' && entry.label.length > 0) {
+      out.label = entry.label.slice(0, 128);
+    }
+    if (entry.providerId !== undefined) {
+      out.providerId = entry.providerId;
+    }
+    if (
+      typeof entry.createdAt === 'string'
+      && entry.createdAt.length > 0
+      && entry.createdAt.length <= 64
+      && Number.isFinite(Date.parse(entry.createdAt))
+    ) {
+      out.createdAt = entry.createdAt;
+    }
+    return out;
+  });
+  return { keys };
+}
 
 export type VaultSandboxUnlockResult = {
   state: 'unlocked';
@@ -1205,6 +1248,14 @@ export class VaultSandboxClient {
     );
   }
 
+  private async resolveUnlockUiContext(
+    passkeyKeys: readonly VaultSandboxFailoverKeyInfo[] | undefined,
+  ): Promise<SerializedUnlockUiContext | undefined> {
+    const uiContext = serializeUnlockUiContext(passkeyKeys);
+    if (!uiContext) return undefined;
+    return (await this.supports(PASSKEY_ROTATE_RESOLVE_EXPIRED_OP)) ? uiContext : undefined;
+  }
+
   async unlock(payload: {
     wrapMeta: string;
     preferredCredentialId?: string;
@@ -1218,13 +1269,14 @@ export class VaultSandboxClient {
     // policy tightening like enabling Strict forces a fresh handshake (resetVaultSandboxClient) to
     // re-pin — see the settings dialog. Best-effort: a failed refresh fails closed (strict).
     await refreshVaultSandboxPolicy();
+    const uiContext = await this.resolveUnlockUiContext(payload.passkeyKeys);
     return this.request<VaultSandboxUnlockResult>(
       'unlock',
       {
         wrapMeta: payload.wrapMeta,
         policy: getVaultSandboxPolicy(),
         ...(payload.preferredCredentialId ? { preferredCredentialId: payload.preferredCredentialId } : {}),
-        ...(payload.passkeyKeys?.length ? { passkeyKeys: payload.passkeyKeys } : {}),
+        ...(uiContext ? { uiContext } : {}),
       },
       { timeoutMs: INTERACTIVE_TIMEOUT_MS },
     );
@@ -1255,7 +1307,7 @@ export class VaultSandboxClient {
   /** Shows a protected value in the secure window. One record is the original shape; several (a
    *  whole secret's fields, from a build that lists them) go as `items` with the default field's label
    *  as display text, since the default record name is the secret's own name. */
-  reveal(
+  async reveal(
     payload:
       | {
           material: ProtectedUnlockMaterialLike;
@@ -1270,40 +1322,54 @@ export class VaultSandboxClient {
         },
     authorizationWindow?: string,
   ): Promise<{ completed: boolean; driftedCopyIndices?: number[] }> {
-    return this.request<{ completed: boolean; driftedCopyIndices?: number[] }>('reveal', payload, {
-      timeoutMs: INTERACTIVE_TIMEOUT_MS,
-      interactive: true,
-      authorizationWindow,
-    });
+    const { passkeyKeys, ...rest } = payload;
+    const uiContext = passkeyKeys?.length ? await this.resolveUnlockUiContext(passkeyKeys) : undefined;
+    return this.request<{ completed: boolean; driftedCopyIndices?: number[] }>(
+      'reveal',
+      { ...rest, ...(uiContext ? { uiContext } : {}) },
+      {
+        timeoutMs: INTERACTIVE_TIMEOUT_MS,
+        interactive: true,
+        authorizationWindow,
+      },
+    );
   }
 
-  sign(payload: {
+  async sign(payload: {
     material: ProtectedUnlockMaterialLike;
     scheme: VaultSandboxSignScheme;
     signingContext: VaultSandboxSigningContext;
     context: VaultSignedOperationContext;
     passkeyKeys?: VaultSandboxFailoverKeyInfo[];
   }, authorizationWindow?: string): Promise<SignatureResult & { driftedCopyIndices?: number[] }> {
-    return this.request<SignatureResult & { driftedCopyIndices?: number[] }>('sign', payload, {
-      timeoutMs: INTERACTIVE_TIMEOUT_MS,
-      interactive: true,
-      authorizationWindow,
-    });
+    const { passkeyKeys, ...rest } = payload;
+    const uiContext = passkeyKeys?.length ? await this.resolveUnlockUiContext(passkeyKeys) : undefined;
+    return this.request<SignatureResult & { driftedCopyIndices?: number[] }>(
+      'sign',
+      { ...rest, ...(uiContext ? { uiContext } : {}) },
+      { timeoutMs: INTERACTIVE_TIMEOUT_MS, interactive: true, authorizationWindow },
+    );
   }
 
   /**
    * Batch DEK release: one confirm card lists every member, then the sandbox emits one HPKE blind
    * box per item (order matches `items`). Replaces v1 `releaseDEK`'s per-secret ceremony.
    */
-  approveRelease(
+  async approveRelease(
     payload: { items: ApproveReleaseItem[]; passkeyKeys?: VaultSandboxFailoverKeyInfo[] },
     authorizationWindow?: string,
   ): Promise<{ blindBoxes: BlindBox[]; driftedCopyIndices?: number[] }> {
-    return this.request<{ blindBoxes: BlindBox[]; driftedCopyIndices?: number[] }>('approveRelease', payload, {
-      timeoutMs: INTERACTIVE_TIMEOUT_MS,
-      interactive: true,
-      authorizationWindow,
-    });
+    const { passkeyKeys, ...rest } = payload;
+    const uiContext = passkeyKeys?.length ? await this.resolveUnlockUiContext(passkeyKeys) : undefined;
+    return this.request<{ blindBoxes: BlindBox[]; driftedCopyIndices?: number[] }>(
+      'approveRelease',
+      { ...rest, ...(uiContext ? { uiContext } : {}) },
+      {
+        timeoutMs: INTERACTIVE_TIMEOUT_MS,
+        interactive: true,
+        authorizationWindow,
+      },
+    );
   }
 
   /** Whether the pinned build offers an optional operation (from its `ready` capabilities). */
