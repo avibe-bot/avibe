@@ -29,6 +29,7 @@ def door(monkeypatch):
 
     class Door(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
+            psutil.pids()  # Whoever calls is a real process. What was cut loose from this test is known to its guard only from a list.
             try:
                 seen.append(callers.local_caller(self.client_address, self.connection.getsockname()))
             except Exception as exc:  # Said in the test, not in this thread.
