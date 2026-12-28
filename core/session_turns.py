@@ -14129,6 +14129,21 @@ class SessionTurnManager:
             )
         if current is None or current["state"] == "terminal":
             return True
+
+        def _read_failure_attribution() -> tuple[list[str], str]:
+            owning_run_ids = self.accepted_agent_run_ids_for_turn(turn_id)
+            origin_message_id = (
+                ""
+                if owning_run_ids
+                else self._turn_origin_native_message_id(turn_id)
+            )
+            return owning_run_ids, origin_message_id
+
+        owning_run_ids, origin_message_id = (
+            await asyncio.to_thread(_read_failure_attribution)
+            if not pending_control
+            else ([], "")
+        )
         terminal = await self._terminalize_durable_turn_async(
             turn_id,
             "canceled" if pending_control else "failed",
@@ -14143,6 +14158,18 @@ class SessionTurnManager:
                 "reason": "restored_owner_identity_refused",
             },
         )
+        if (
+            terminal.get("changed")
+            and not pending_control
+            and not owning_run_ids
+            and not terminal.get("browser_wait_prompt")
+        ):
+            await self._report_interrupted_turn(
+                session_id,
+                origin_message_id,
+                turn_id,
+                "opencode",
+            )
         successor_turn_id = str(terminal.get("successor_turn_id") or "")
         if successor_turn_id:
             await self._start_persisted_turn(successor_turn_id)

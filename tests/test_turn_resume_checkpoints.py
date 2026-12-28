@@ -1034,6 +1034,156 @@ def _seed_foreign_retirement_fence(
     return turn_id, poll
 
 
+def test_proven_retirement_reports_failure_before_resuming_the_queue(
+    managers,
+) -> None:
+    """MESSAGE-DELIVERY-353: failed retirement reports before queue resume."""
+
+    manager, _restarted, engine, _engine_b, _starts = managers
+    turn_id, _poll = _seed_foreign_retirement_fence(
+        manager,
+        engine,
+        owner_runtime_id="desktop-current",
+    )
+    checkpoint = SQLiteTurnResumeCheckpointStore(engine).get(turn_id)
+    with engine.connect() as conn:
+        turn = message_deliveries.get_turn(conn, turn_id)
+    assert checkpoint is not None
+    assert turn is not None
+
+    events: list[str] = []
+    manager.accepted_agent_run_ids_for_turn = Mock(
+        side_effect=lambda _turn_id: events.append("runs") or [],
+    )
+    manager._turn_origin_native_message_id = Mock(
+        side_effect=lambda _turn_id: events.append("origin") or "native-message",
+    )
+
+    async def terminalize(*_args, **_kwargs):
+        events.append("terminal")
+        return {
+            "changed": True,
+            "successor_turn_id": "",
+            "defer_queue_resume": False,
+            "browser_wait_prompt": False,
+        }
+
+    async def report(*_args, **_kwargs):
+        events.append("report")
+
+    async def resume(*_args, **_kwargs):
+        events.append("resume")
+
+    manager._terminalize_durable_turn_async = AsyncMock(side_effect=terminalize)
+    manager._report_interrupted_turn = AsyncMock(side_effect=report)
+    manager._resume_post_terminal = AsyncMock(side_effect=resume)
+
+    changed = asyncio.run(
+        manager._settle_proven_restart_retirement(turn, checkpoint)
+    )
+
+    assert changed
+    assert events == ["runs", "origin", "terminal", "report", "resume"]
+    manager._report_interrupted_turn.assert_awaited_once_with(
+        "ses_fsm",
+        "native-message",
+        turn_id,
+        "opencode",
+    )
+
+
+def test_proven_retirement_stop_stays_silent_without_reading_failure_attribution(
+    managers,
+    monkeypatch,
+) -> None:
+    """MESSAGE-DELIVERY-353: an explicit Stop owns the terminal outcome."""
+
+    manager, _restarted, engine, _engine_b, _starts = managers
+    turn_id, _poll = _seed_foreign_retirement_fence(
+        manager,
+        engine,
+        owner_runtime_id="desktop-current",
+    )
+    checkpoint = SQLiteTurnResumeCheckpointStore(engine).get(turn_id)
+    with engine.connect() as conn:
+        turn = message_deliveries.get_turn(conn, turn_id)
+    assert checkpoint is not None
+    assert turn is not None
+
+    monkeypatch.setattr(
+        message_deliveries,
+        "pending_control_for_turn",
+        lambda *_args, **_kwargs: {"mode": "stop"},
+    )
+    manager.accepted_agent_run_ids_for_turn = Mock(
+        side_effect=AssertionError("Stop must not read Agent Run attribution"),
+    )
+    manager._turn_origin_native_message_id = Mock(
+        side_effect=AssertionError("Stop must not read message attribution"),
+    )
+    manager._terminalize_durable_turn_async = AsyncMock(
+        return_value={
+            "changed": True,
+            "successor_turn_id": "",
+            "defer_queue_resume": True,
+            "browser_wait_prompt": False,
+        }
+    )
+    manager._report_interrupted_turn = AsyncMock()
+
+    changed = asyncio.run(
+        manager._settle_proven_restart_retirement(turn, checkpoint)
+    )
+
+    assert changed
+    manager._terminalize_durable_turn_async.assert_awaited_once()
+    assert manager._terminalize_durable_turn_async.await_args.args[1] == "canceled"
+    manager.accepted_agent_run_ids_for_turn.assert_not_called()
+    manager._turn_origin_native_message_id.assert_not_called()
+    manager._report_interrupted_turn.assert_not_awaited()
+
+
+def test_proven_retirement_agent_run_owner_suppresses_duplicate_failure_report(
+    managers,
+) -> None:
+    """MESSAGE-DELIVERY-353: an owning Agent Run reports its own failure."""
+
+    manager, _restarted, engine, _engine_b, _starts = managers
+    turn_id, _poll = _seed_foreign_retirement_fence(
+        manager,
+        engine,
+        owner_runtime_id="desktop-current",
+    )
+    checkpoint = SQLiteTurnResumeCheckpointStore(engine).get(turn_id)
+    with engine.connect() as conn:
+        turn = message_deliveries.get_turn(conn, turn_id)
+    assert checkpoint is not None
+    assert turn is not None
+
+    manager.accepted_agent_run_ids_for_turn = Mock(return_value=["run-1"])
+    manager._turn_origin_native_message_id = Mock(
+        side_effect=AssertionError("Run-owned failures do not need IM attribution"),
+    )
+    manager._terminalize_durable_turn_async = AsyncMock(
+        return_value={
+            "changed": True,
+            "successor_turn_id": "",
+            "defer_queue_resume": True,
+            "browser_wait_prompt": False,
+        }
+    )
+    manager._report_interrupted_turn = AsyncMock()
+
+    changed = asyncio.run(
+        manager._settle_proven_restart_retirement(turn, checkpoint)
+    )
+
+    assert changed
+    manager.accepted_agent_run_ids_for_turn.assert_called_once_with(turn_id)
+    manager._turn_origin_native_message_id.assert_not_called()
+    manager._report_interrupted_turn.assert_not_awaited()
+
+
 def test_retirement_fence_precedes_legacy_not_active_recovery(
     managers,
 ) -> None:
