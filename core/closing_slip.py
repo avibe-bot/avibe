@@ -30,8 +30,8 @@ NET = "closing_net"
 #: the empty one. Anything else is words with all that stands in it: ``{"answer": {"next": 1}}`` is an answer.
 _OPENS = re.compile(r'\{(?=\s*["\[{}])|\[(?=\s*(?:["\[\]{}\d-]|true\b|false\b|null\b))')
 _SLIP = re.compile(r'\{\s*"(?:doing|did|next)"\s*:|(?:(?<=\n)|(?<!.))\{\s*\}(?=[ \t]*(?:\n|\Z))', re.DOTALL)
-#: Where one may begin that a text ends with; the empty one only on a line of its own.
-_HABIT = re.compile(r'\{\s*"(?:doing|did|next)"\s*:|(?<![^\n])\{\}(?=[ \t]*(?:\n|\Z))')
+#: Where one may begin that a text ends with.
+_HABIT = re.compile(r'\{\s*"(?:doing|did|next)"\s*:')
 _JSON = json.JSONDecoder(strict=False)
 _FENCE = re.compile(r'(?:(?<=\n)|(?<![\s\S]))[ \t]*```[A-Za-z]*\Z')
 #: The end of a sentence, in bold or in brackets too. Words that end otherwise point at what follows: "like this:", "### Example".
@@ -138,16 +138,17 @@ def joined(slips: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     return facts
 
 
-def _nothing_else(value: Any) -> bool:
-    """A slip has our keys alone, each in its own shape. Whatever else opens with one of them is somebody's answer."""
-    if not isinstance(value, dict) or not set(value) <= set(KEYS) or value == {"next": None}:
-        return False
+def _strictly(value: dict) -> bool:
+    """A slip has our keys alone, each in its own shape, and says something of the Session. Whatever else opens with one of
+    them is somebody's answer, ``{"next": null}`` too."""
+
     def words(of: Mapping[str, Any], *keys: str) -> bool:
         return all(isinstance(of.get(key), (str, type(None))) for key in keys)
 
-    plans = value.get("next")
-    return words(value, "doing", "did") and (plans is None or isinstance(plans, dict) and all(
-        plan is None or isinstance(plan, dict) and set(plan) <= {"at", "after", "message"} and words(plan, *plan) for plan in plans.values()))
+    plans = value.get("next") or {}
+    return (set(value) <= set(KEYS) and words(value, "doing", "did") and isinstance(plans, dict)
+            and all(plan is None or isinstance(plan, dict) and set(plan) <= {"at", "after", "message"} and words(plan, *plan) for plan in plans.values())
+            and ("doing" in value or "did" in value or any(plans.values())))
 
 
 def by_habit(said: str) -> tuple[str, str, dict[str, Any]] | None:
@@ -170,7 +171,7 @@ def by_habit(said: str) -> tuple[str, str, dict[str, Any]] | None:
             value, stop = _JSON.raw_decode(said, start)
         except (ValueError, RecursionError):
             continue
-        if stop != (_back(said, end - 3) if fence else end) or not _nothing_else(value):
+        if stop != (_back(said, end - 3) if fence else end) or not _strictly(value):
             continue
         lead = _back(said, start)
         if fence:
@@ -211,8 +212,6 @@ def for_people(engine: Engine, session_id: str, said: str, message: Any, *, fina
         return said
     words, buttons, facts = found
     if not words and final and "<silent" not in render_text(message).lower():
-        if not ("did" in facts or "doing" in facts or any(facts.get("next", {}).values())):
-            return said  # ``{}`` says nothing of the Session: a script may have asked for just that.
         words = facts.get("did") or facts.get("doing") or ""
     return words and words + buttons
 

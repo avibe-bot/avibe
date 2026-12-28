@@ -216,10 +216,10 @@ def _seen(engine, session_id, said, *, final=True, raw=None):  # noqa: F811
 @pytest.mark.parametrize('said,seen', [
     # Nothing else: what it says in words is left. In a fence too.
     (SLIP, 'read the letter'), (f'```json\n{SLIP}\n```', 'read the letter'), ('{"doing": "waits for X", "next": null}', 'waits for X'),
-    ('{"did": "half \\ud83d"}', 'half ?'), ('{"doing": "", "next": {"a": null, "next": {"at": "1", "after": "main/3", "message": "x"}}}', ''),
+    ('{"did": "half \\ud83d"}', 'half ?'), ('{"doing": "", "next": {"did": {"at": "1", "after": "main/3", "message": "x"}}}', ''),
     # Behind words, as the real models did it: on its own line, in a fence, straight behind the sentence.
     *((f'It is 42.{gap}{SLIP}{end}', 'It is 42.') for gap, end in (('\n\n', ''), ('\n', ' \n'), ('\n```json\n', '\n```'), (' ', ''), ('', ''))),
-    ('It is 42.\n{}', 'It is 42.'), (f'**It is (about) 42.**\n{SLIP}', '**It is (about) 42.**'),
+    (f'**It is (about) 42.**\n{SLIP}', '**It is (about) 42.**'),
     (f'It is 42.\n{SLIP}{BUTTONS}', f'It is 42.{BUTTONS}'), (f'{SLIP}{BUTTONS}', f'read the letter{BUTTONS}'), (f'It is 42.{BUTTONS}\n{SLIP}', f'It is 42.{BUTTONS}'),
     (f'{{"doing": ""}}{BUTTONS}', ''),
 ])
@@ -243,7 +243,8 @@ def test_nobody_is_shown_a_slip_written_by_habit(engine, session, said, seen):  
     # The words before it point at it, or it stands inside of what is shown.
     EXPLAINED, f'A slip looks like this:\n\n{SLIP}', f'A slip looks like this:\n\n    {SLIP}', f'长这样：\n```json\n{SLIP}\n```', f'One is {SLIP}', f'{SLIP}\nThat is one.', f'It ended so.\n```\nstarted\n{SLIP}\n```', f'See: {SLIP}',
     f'**A slip looks like this:**\n\n```json\n{SLIP}\n```', f'### Example\n```\n{SLIP}\n```', f'A slip looks like this 👇\n{SLIP}', f'One of them (like this:)\n```\n{SLIP}\n```', f'It looks like this… {SLIP}',
-    f'```json\n{SLIP}', f'{SLIP}\n{{"did": "b"}}', '{}', '{"next": {}}', '{"next": {"page": null}}', '```json\n{}\n```',
+    f'```json\n{SLIP}', f'{SLIP}\n{{"did": "b"}}', '{}', 'It is 42.\n{}', '{"next": {}}', '{"next": {"page": null}}', 'Here is the page.\n{"next": null}', '{"doing": "build", "did": ["a"]}', '{"doing": 3}',
+    f'```\nIt started.\n{SLIP}\n```',
     'The file contains only this:\n{}', 'class Foo\n{\n}', 'An empty one: {}', 'It is 42.', '',
 ])
 def test_an_answer_is_never_taken_for_a_slip(engine, session, said):  # noqa: F811
