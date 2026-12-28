@@ -206,7 +206,7 @@ def befriended(conn, scope, peer, now):
 
 
 def _block_stranger(conn, book, uid, now):
-    from core import mail_people
+    from core import mail_own, mail_people
     from core.mail_friends import _friend, _put
     from core.mail_outside import NOBODY
 
@@ -224,7 +224,11 @@ def _block_stranger(conn, book, uid, now):
     name, _, label = row.from_addr.removesuffix(mail._SUFFIX).partition("@")
     friend = _friend(conn, book.scope, row.peer_instance_id)
     if friend and friend.added_by == "@own":
-        raise mail.MailError("changed")  # One of his own Avibes by now. Its card has the one way out, 「不是我的」.
+        if not mail_own.missing(conn, book.scope, friend.instance_id):
+            raise mail.MailError("changed")  # One of his own Avibes by now. Its card has the one way out, 「不是我的」.
+        # Its card is hidden, and it wrote as a stranger. It goes as after its day, and is blocked like one. He has not said whose it is.
+        mail_own.OwnAvibes(book).leave(conn, friend, now)
+        friend = None
     if friend and friend.state in ("friend", "stopped"):
         # It wrote under an older key and is a friend by now. One Avibe has one block.
         if not friend.blocked_at:
