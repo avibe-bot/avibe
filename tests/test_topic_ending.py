@@ -238,6 +238,8 @@ async def test_what_an_earlier_version_let_its_partner_ask_instead_ends_nothing(
         assert await vibe("topic", "end", topic, words=WHY) == f"Not asked: a to-do of it is not struck yet: {ref}."  # It still waits for a day.
     row, since = said(owner, topic)[-1], len(wakes)
     assert row["content"]["quick_replies"] == ["Monday", "Tuesday"]
+    # On his list too it is a to-do like any other: "End it" there would send Monday.
+    assert [each["kind"] for each in owner("GET", "/api/todos").get_json()["todos"]] == ["message"]
     assert press(owner, topic, row, 0).status_code == 202 and len(wakes) == since + 1  # His answer, as to any question.
     assert change(owner, topic, row, n=0, waits=False)["changed"] and topic in listed(owner)
 

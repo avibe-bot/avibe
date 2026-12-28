@@ -196,7 +196,7 @@ def _rows(conn, marks, context=None):
         answered, who = _answer(conn, r, body, source)
         state = 'struck' if r.struck_at else 'gone' if chat['ended'] else 'answered' if answered else 'waits'
         yield dict(id=f'{r.message_id}:{r.n}', message_id=r.message_id, n=r.n, room=r.session_id, state=state,
-                   session_id=r.session_id, partner=chat['partner'], topic=chat['topic'], kind='ending' if r.ends_topic else 'message',
+                   session_id=r.session_id, partner=chat['partner'], topic=chat['topic'], kind='ending' if r.ends_topic and body.get('end_topic') else 'message',
                    line=r.line or _line(conn, source, words, context), words=words, hurry=r.hurry, by=r.put_by, at=r.put_at,
                    answered_at=answered, answered_by=who, why=r.why, note=r.note if r.ends_topic else None,
                    struck_at=r.struck_at or chat['archived'].get('at'), struck_by=r.struck_by or ('ended' if chat['ended'] else None))
@@ -345,6 +345,7 @@ def change(conn, context, room, mid, data, *, todo, tell=None):
 
 
 def publish(engine, room) -> None:
-    from vibe.sse_broker import broker
+    """From the page's process, or from the service, where a partner puts something in or strikes it."""
+    from core.speech import _emit_lifecycle
 
-    broker.publish('todos.changed', {'session_id': room})
+    _emit_lifecycle('todos.changed', {'session_id': room})

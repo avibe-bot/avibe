@@ -19530,6 +19530,8 @@ _CLI_COMMAND_FLOORS: dict[tuple[str, ...], Optional[str]] = {
     ("mail", "log"): "owner",
     ("mail", "purge"): "owner",
     ("room",): None,
+    ("room", "strike"): "member",  # A to-do is struck and worded anew by whoever can send one.
+    ("room", "line"): "member",
     ("bot", "list"): "member",
     ("bot", "show"): "member",
     ("bot", "create"): "member",

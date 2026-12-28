@@ -891,7 +891,9 @@ def test_route_dispatch_failure_classifies_unclaimed_delivery_outside_transcript
     assert queued == []
     assert visible["messages"] == []
     assert delivery is not None and delivery["state"] == "reserved"
-    assert "message.new" not in [event_type for event_type, _data in published]
+    # A topic's first words also write in the partner's main chat that it was opened. In this chat nothing is new.
+    assert not [data for event_type, data in published if event_type == "message.new" and data["session_id"] == session_id]
+    assert all(data["metadata"]["event"] == "topic_opened" for event_type, data in published if event_type == "message.new")
 
     if error_kind == "unavailable":
         from tests.test_internal_server import _reserve_submission
@@ -1018,7 +1020,9 @@ def test_route_timeout_observes_controller_queue_without_republishing(
         assert [row["id"] for row in message_deliveries.list_queued(conn, hearer(session_id), include_steering=True)] == [
             heard_id(session_id, body["id"])
         ]
-    assert "message.new" not in [event_type for event_type, _data in published]
+    # A topic's first words also write in the partner's main chat that it was opened. In this chat nothing is new.
+    assert not [data for event_type, data in published if event_type == "message.new" and data["session_id"] == session_id]
+    assert all(data["metadata"]["event"] == "topic_opened" for event_type, data in published if event_type == "message.new")
     assert [event_type for event_type, _data in published].count("queue.updated") == 1
 
 

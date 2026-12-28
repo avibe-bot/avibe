@@ -6,12 +6,14 @@ import re
 import pytest
 
 from core import reactions
+from core.caller_context import CallerContext
 from core.agent_core.messages import ToolCallBlock
 from core.agent_core.tools.base import CallInstance
 from core.speech_route import ENV, shell_call
 from storage import message_deliveries, message_todos, todo_telling
 from storage.agent_transcript import SQLiteTranscriptStore
 from tests.agent_core.fakes import assistant
+from tests.scenarios.permissions.test_cli_invocation_authority import _pair_instance, _snapshot
 from tests.test_partner_topic_talk import create, end, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_quotes_both_ways import _read, _say
@@ -428,3 +430,44 @@ async def test_struck_before_it_reads_that_it_stands_again(talk, here, turn, clo
         assert (await vibe("send", "--done", ref, words="It was settled.")).startswith("Struck: ")
         with engine.connect() as conn:
             assert message_deliveries.words_of_his(conn, wakes[-1]["id"]) == ("waits" if beside else "back")
+
+
+async def test_what_a_partner_does_there_reaches_the_page(talk, here, turn, published, monkeypatch):  # noqa: F811
+    """It does so in the service, and browsers listen to the page's process: without the bus he would see it after a reload."""
+    monkeypatch.setattr("core.inbox_events._CONTROLLER_PROCESS", True)
+    engine, owner, _ = talk
+
+    def told():
+        events = [data for name, data in published if name == "todos.changed"]
+        published.clear()
+        return events
+
+    async with turn(here) as vibe:  # noqa: F811
+        published.clear()
+        await vibe("send", address(here), "--todo", "choose A or B", words="A or B?")
+        assert told() == [{"session_id": here}]
+        ref = f"{address(here)}/{said(owner, here)[-1]['number']}"
+        await vibe("send", "--edit", ref, "--todo", "choose A or B by noon")
+        assert told() == [{"session_id": here}]
+        await vibe("send", "--done", ref, words="You took A.")
+        assert told() == [{"session_id": here}]
+        await vibe("send", "--done", ref, words="Again.")
+        assert told() == []
+
+
+@pytest.mark.parametrize("role", ["member", "viewer"])
+async def test_a_turn_of_a_member_strikes_and_words_anew_as_it_puts_in(talk, turn, monkeypatch, role):  # noqa: F811
+    engine, owner, _ = talk
+    row, ref = await _one(talk, PERSON, turn)
+    async with turn(PERSON) as vibe:  # noqa: F811
+        _pair_instance()
+        for key, value in CallerContext(session_id=PERSON, is_remote=True, resource_user_context={
+                **_snapshot(role), "vibe_instance_access_source": "email"}).to_env().items():
+            monkeypatch.setenv(key, value)
+        changed = await vibe("send", "--edit", ref, "--todo", "choose A or B by noon")
+        struck = await vibe("send", "--done", ref, words="You took A.")
+    if role == "member":
+        assert changed.startswith(f"{ref} now reads ") and struck.startswith("Struck: ") and todo(engine, row)["state"] == "struck"
+    else:
+        why = "this Turn runs for somebody who is neither the owner nor a Member of this Avibe."
+        assert (changed, struck, todo(engine, row)["state"]) == (f"Not changed: {why}", f"Not struck: {why}", "waits")
