@@ -98,7 +98,7 @@ def page(conn, book, names, *, box="all", card=None, bot=None, before=None, like
     at, passed, rows = tuple(before.split("|", 1)) if before else None, set(), []
     while len(rows) <= PAGE:
         found = mail_list._found(conn, scope, sources, who, bot, at, lambda c: [
-            *saying(c), _key(c).not_in(select(func.json_each(json.dumps(sorted(passed))).table_valued("value").c.value))])
+            *saying(c), _key(c).not_in(select(func.json_each(json.dumps(sorted(passed))).table_valued("value").c.value))], size=4 * (PAGE + 1))
         if not found:
             break
         places = {uid: (date, uid) for date, uid in found}
