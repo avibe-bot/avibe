@@ -144,6 +144,7 @@ from storage.agent_transcript import (
     MESSAGE_TURN_ID_SQL,
     RESPONSE_TYPES,
     SQLiteTranscriptStore,
+    TranscriptError,
     call_instance_result,
     committed_final,
     final_outcome,
@@ -828,7 +829,15 @@ class VibeyAgent(BaseAgent):
         async with self._held(session_id, wait=False) as runtime:
             if runtime is None:
                 return {"ok": False, "code": "session_reset_busy"}
-            if not await self._settle_left_open(runtime):
+            try:
+                settled = await self._settle_left_open(runtime, resetting=True)
+            except TranscriptError as error:
+                # Never infer that T2/T3 are empty from a failed read. Storage
+                # must prove both independently before it can accept this cut.
+                if error.model_row is None:
+                    return {"ok": False, "code": "session_reset_busy"}
+                return await self.store.reset_conversation(session_id, notice=notice, unreadable=error)
+            if not settled:
                 return {"ok": False, "code": "session_reset_busy"}
             # An accepted input may not have entered the old transcript yet (T3). It belongs before the cut.
             for item in await self._recovered_inputs(session_id):
@@ -2169,7 +2178,7 @@ class VibeyAgent(BaseAgent):
             logger.exception("Vibey could not rebuild sender facts for input %s", delivery.get("id"))
             return None
 
-    async def _settle_left_open(self, runtime: _SessionRuntime) -> bool:
+    async def _settle_left_open(self, runtime: _SessionRuntime, *, resetting: bool = False) -> bool:
         """T2 as soon as a run ends without completing (a Stop, a failure), not at the Session's next resume.
 
         The calls the run was executing then carry what their jobs recorded, such as a
@@ -2178,7 +2187,9 @@ class VibeyAgent(BaseAgent):
         try:
             if await self._settle_open_calls(runtime) is True:
                 return True
-        except Exception:
+        except Exception as exc:
+            if resetting and isinstance(exc, TranscriptError) and exc.model_row is not None:
+                raise
             # The calls stay open, and the recovery owner settles them once this Turn releases the Session.
             logger.exception("Vibey could not settle the calls a run left open in Session %s", runtime.session_id)
         self._schedule_recovery()

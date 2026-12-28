@@ -72,11 +72,12 @@ it committed.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, Optional, Sequence, TypeVar
+from typing import Any, Awaitable, Callable, Literal, Mapping, Optional, Sequence, TypeVar
 
 from sqlalchemy import and_, bindparam, func, literal, or_, select, text
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -236,8 +237,29 @@ def render_text(
     return "".join(separator + block.text for separator, block in text_parts(message))
 
 
+@dataclass(frozen=True)
+class UnreadableModelRow:
+    session_id: str
+    seq: int
+    row_id: str
+    digest: bytes
+
+    @classmethod
+    def identify(cls, row: Mapping[str, Any]) -> UnreadableModelRow:
+        facts = [row.get(k) for k in ('type', 'author', 'source', 'content_json', 'metadata_json')]
+        digest = hashlib.sha256()
+        for value in facts:
+            digest.update(repr(value).encode())
+        return cls(row['session_id'], row['context_seq'], row['id'], digest.digest())
+
+
 class TranscriptError(RuntimeError):
     """A write the context rules refuse, or rows that cannot form a context."""
+
+    # Only a model decode failure can qualify for an explicit recovery cut.
+    # Keep the public error kind (historyUnreadable) unchanged.
+    model_row: UnreadableModelRow | None = None
+    model_end: int | None = None
 
 
 @dataclass(frozen=True)
@@ -334,7 +356,12 @@ class SQLiteTranscriptStore:
         with self._engine.begin() as conn:
             if not conn.connection.dbapi_connection.in_transaction:
                 conn.exec_driver_sql("BEGIN")
-            runtime, publications = read_runtime(conn, session_id)
+            try:
+                runtime, publications = read_runtime(conn, session_id)
+            except TranscriptError as exc:
+                if exc.model_row is not None:
+                    exc.model_end = _next_context_seq(conn, session_id)
+                raise
             # Session-local, never inherited. Read only the tiny metadata, not a checkpoint's entire
             # thinking/tool transcript. The newest audit without a retry hint supersedes all older ones.
             raw = conn.execute(text(CHECKPOINT_LENGTHS_SQL), {"session_id": session_id}).scalar()
@@ -807,7 +834,9 @@ class SQLiteTranscriptStore:
 
         await self._write(session_id, write)
 
-    async def reset_conversation(self, session_id: str, *, notice: str) -> dict[str, Any]:
+    async def reset_conversation(
+        self, session_id: str, *, notice: str, unreadable: TranscriptError | None = None,
+    ) -> dict[str, Any]:
         """Commit a silent C-9 drop and its display-only divider in one write."""
         from core.agent_core.harness.context import compaction_payload, messages_tokens
         from core.agent_core.harness.projection import context_view
@@ -818,12 +847,18 @@ class SQLiteTranscriptStore:
                 return _next_context_seq(conn, session_id)
 
         # Read before the view, whose own last row may not be the end: an input that is carried on is left out of it.
-        end = await asyncio.to_thread(next_seq)
-        runtime = await self.load_for_preview(session_id)
+        end = unreadable.model_end if unreadable is not None else await asyncio.to_thread(next_seq)
+        if unreadable is None:
+            runtime = await self.load_for_preview(session_id)
+            entries = runtime.entries
+        else:
+            # The exceptional write verifies settlement in its own snapshot.
+            # No part of the discarded context is needed to build a reset.
+            entries = ()
 
         def prepare():
-            view = context_view(runtime.entries)
-            return view, messages_tokens(view.messages), bool(open_tool_calls(runtime.entries))
+            view = context_view(entries)
+            return view, messages_tokens(view.messages), bool(open_tool_calls(entries))
 
         view, tokens_before, has_open_calls = await asyncio.to_thread(prepare)
 
@@ -872,6 +907,15 @@ class SQLiteTranscriptStore:
             invalidate(conn, session_id)
             return {"ok": True, "changed": True, "message": message, "topics": _divide_topics(conn, session_id, notice)}
 
+        if unreadable is not None:
+            from storage.unreadable_reset import commit_reset
+
+            failed = unreadable.model_row
+            if end is None or failed is None:
+                return {"ok": False, "code": "session_reset_busy"}
+            return await self._serialized(session_id, lambda: asyncio.to_thread(
+                commit_reset, self._engine, session_id, end, failed, work,
+            ))
         return await self._write(session_id, work)
 
     async def append_audit(
@@ -917,6 +961,9 @@ class SQLiteTranscriptStore:
                 await _prepare_images(*images)
             return await asyncio.to_thread(self._commit, work)
 
+        return await self._serialized(session_id, land)
+
+    async def _serialized(self, session_id: str, land: Callable[[], Awaitable[_T]]) -> _T:
         lock = self._locks.setdefault(session_id, asyncio.Lock())
         async with lock:
             commit = asyncio.ensure_future(land())
@@ -1824,8 +1871,13 @@ def _message_entry(session_id: str, row: Mapping[str, Any]) -> ContextEntry:
         kind, expected = "response", AssistantMessage
     else:
         raise TranscriptError(f"context row {row_id} has message type {row['type']!r}")
-    payload = _versioned(_json_object(row["content_json"], row_id).get("model"), row_id)
-    message = _message(payload.get("message"), expected, row_id)
+    try:
+        payload = _versioned(_json_object(row["content_json"], row_id).get("model"), row_id)
+        message = _message(payload.get("message"), expected, row_id)
+    except TranscriptError as exc:
+        if 'session_id' in row and row['session_id'] == session_id:
+            exc.model_row = UnreadableModelRow.identify(row)
+        raise
     try:
         metadata = _json_object(row.get("metadata_json"), row_id)
     except TranscriptError:
