@@ -354,6 +354,8 @@ export function AddFriendDialog({
       }),
       tone: 'plain',
       canRetry,
+      // How an address is written is no finding, here as for an address with one half.
+      ...(currentFindRefusal.error === 'invalid_address' ? { sign: false as const } : {}),
     };
   }
 
@@ -402,12 +404,13 @@ export function AddFriendDialog({
               spellCheck={false}
               className="font-mono"
             />
-            {findLine ? (
+            {/* While the question below asks about the same thing, the line above it is silent: a warning stands once. */}
+            {findLine && !isConfirm ? (
               <div className="flex flex-wrap items-center gap-2">
                 <p
                   role="status"
                   className={cn(
-                    'flex min-w-0 items-start gap-1.5 text-xs leading-relaxed',
+                    'flex min-w-0 items-start gap-2 text-xs leading-relaxed [overflow-wrap:anywhere]',
                     findLine.tone === 'ok' ? 'text-mint-ink' : findLine.tone === 'warning' ? 'text-gold-ink' : 'text-muted',
                   )}
                 >
