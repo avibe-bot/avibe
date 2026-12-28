@@ -22327,6 +22327,10 @@ def run_ui_server(host: str, port: int) -> None:
             # from another process; policy workers must notice before any UI restart.
             from vibe import connection_runtime, remote_access
             connection_runtime.start()  # an external Link does not call the UI setup hook
+            try:
+                remote_access.start_tunnel_quality_monitor()  # also owns CLI connector requests
+            except Exception:
+                logger.warning("Failed to start the tunnel monitor", exc_info=True)
             remote_access.start_authorization_revision_polling()
             remote_access.start_resource_acl_sync_polling()
             # The pollers above forward address hints; without its worker a

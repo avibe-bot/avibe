@@ -4,10 +4,12 @@ from datetime import datetime, timedelta, timezone
 import ipaddress
 import json
 import os
+import queue
 import re
 import socket
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.parse
@@ -23,6 +25,7 @@ import pytest
 import yaml
 from aiohttp import web
 from cryptography.hazmat.primitives.asymmetric import rsa
+from tests import hang_guard
 from tests.codex_generation_support import init_generation_state, install_codex_transport
 from tests.test_browser_channel import browser as browser_channel_origin  # noqa: F401
 from tests.test_browser_channel_identity import account_socket, link_assertion, paired_config, synthetic_custody  # noqa: F401
@@ -57,11 +60,14 @@ from core.show_pages import ShowPageStore
 from modules.agents.codex.agent import CodexAgent
 from tests.scenario_harness.auth_setup import AuthSetupScenarioHarness, CliCommandObservations, FakeProcess, save_direct_auth_config
 from tests.fixtures.device_fresh_paired import fresh_paired_home  # noqa: F401
+from tests.fake_pid_helpers import PID_LIMIT
 from tests.scenario_harness.core import ScenarioExpect, ScenarioRunner, ScenarioStep
 from tests.ui_server_test_helpers import _save_config, csrf_headers, remote_session_cookie
 from tests.test_desktop_local_instance import desktop_host as desktop_host
 from tests.test_personal_claims import claim_peer as claim_peer, owner_browser as owner_browser, service_adoptions as service_adoptions
 from tests.test_pairing_recovery import pairing_host as pairing_host
+from tests.test_pairing_recovery import _response as pairing_redeem_response
+from tests.test_cloudflared_runtime import _pin_test_cloudflared
 from tests.test_claim_wire_rebind import issuer as issuer
 from tests.test_device_health_consent import phones as phones
 from tests.test_device_health_cleanup import install as install
@@ -1869,6 +1875,128 @@ def test_cloud_pairing_recovery_closed_loop(monkeypatch, tmp_path, capsys, consu
             "verify_durable_identity_and_binding",
         ],
     )
+
+
+@pytest.mark.parametrize("outcome", ["background", "stopped", "foreground-failure"])
+def test_cli_pairing_reports_binding_while_connector_download_is_blocked(
+    monkeypatch, tmp_path, capfd, outcome,
+):
+    """AUTH-SETUP-959: observe the binding while cloudflared has only partial bytes."""
+    from core import cloudflared_runtime, managed_runtime
+
+    V2Config.default().save()
+    redeem = pairing_redeem_response()
+    monkeypatch.setattr(remote_access, "_resolve_pairing_backend_addresses",
+                        lambda *args: (ipaddress.ip_address("93.184.216.34"),))
+    monkeypatch.setattr(remote_access, "_json_request", lambda *args, **kwargs: redeem)
+    monkeypatch.setattr(remote_access, "_report_runtime_status_async", lambda *args, **kwargs: None)
+    # Use the real PID-file admission with a simulated UI process.
+    ui_running = outcome != "foreground-failure"
+    ui_pid = os.getpid()
+    connector_pid = PID_LIMIT + 1
+    if ui_running:
+        runtime._write_runtime_pid(paths.get_runtime_ui_pid_path(), ui_pid)
+        commands = {
+            ui_pid: "python -c from vibe.ui_server import run_ui_server; run_ui_server()",
+            connector_pid: "cloudflared tunnel run",
+        }
+        monkeypatch.setattr(runtime, "pid_alive", lambda pid: pid in commands)
+        monkeypatch.setattr(runtime, "get_process_command", commands.get)
+        monkeypatch.setattr(remote_access, "live_direct_status", lambda *args: None)
+
+    version = "2026.10.0"
+    binary = _pin_test_cloudflared(tmp_path, monkeypatch, version=version).read_bytes()
+    monkeypatch.setattr(cloudflared_runtime, "_probe_cloudflared_version", lambda path: version)
+    events = queue.SimpleQueue()
+    release = threading.Event()
+
+    def slow_download(url, target, **kwargs):
+        target.write_bytes(binary[:16])
+        events.put("download")
+        hang_guard.wait(release, "the test to release the download")
+        if not ui_running:
+            raise OSError("simulated network loss")
+        target.write_bytes(binary)
+
+    monkeypatch.setattr(managed_runtime, "fetch_to_path", slow_download)
+
+    def spawn_connector(command, pid_path, *args, **kwargs):
+        runtime._write_runtime_pid(pid_path, connector_pid)
+        return connector_pid
+
+    spawn = Mock(side_effect=spawn_connector)
+    monkeypatch.setattr(runtime, "spawn_background", spawn)
+
+    def exit_code():
+        with pytest.raises(SystemExit) as stopped:
+            cli.main()
+        return stopped.value.code
+
+    def pair():
+        try:
+            events.put(exit_code())
+        except BaseException as exc:
+            events.put(exc)
+
+    pair_argv = ["vibe", "remote", "pair", "fixture-key", "--backend-url", "https://backend.test"]
+    if outcome != "background":
+        pair_argv.append("--json")
+    monkeypatch.setattr(sys, "argv", pair_argv)
+    command = threading.Thread(target=pair, daemon=True)
+    worker = None
+    command.start()
+    try:
+        assert hang_guard.get(events, "pairing return or download start") == (0 if ui_running else "download")
+        bound = V2Config.load().remote_access.vibe_cloud
+        assert bound.instance_id == redeem["instance_id"]
+        assert remote_access_authorization_service.load_instance_binding_state(ensure=False)["instance_id"] == bound.instance_id
+        output = capfd.readouterr()
+        assert "Binding saved" in (output.out if outcome == "background" else output.err)
+        if ui_running:
+            if outcome == "background":
+                assert "prepare and start the tunnel in the background" in output.out
+                assert redeem["public_url"] in output.out
+            else:
+                pairing = json.loads(output.out)
+                assert pairing["ok"] and pairing["pairing"]["ok"]
+                assert pairing["start"]["pending"] and not pairing["start"]["started"]
+                assert not pairing["running"]
+
+            def monitor():
+                # Run the production UI monitor's retry step under its real request
+                # and lifecycle locks. Advance the retry clock without a wall-clock sleep.
+                current = V2Config.load()
+                schedule = remote_access._ConnectorRestartSchedule()
+                remote_access._restart_exited_connector(current, schedule, 0)
+                remote_access._restart_exited_connector(current, schedule, schedule.delay_seconds)
+
+            worker = threading.Thread(target=monitor, daemon=True)
+            worker.start()
+            assert hang_guard.get(events, "the UI monitor to start the download") == "download"
+        else:
+            assert not output.out
+
+        monkeypatch.setattr(sys, "argv", ["vibe", "remote", "status"])
+        assert exit_code() == 0
+        assert f"downloading cloudflared (16 of {len(binary)} bytes)" in capfd.readouterr().out
+        if outcome == "stopped":
+            monkeypatch.setattr(sys, "argv", ["vibe", "remote", "stop"])
+            assert exit_code() == 0
+            assert not remote_access.connector_requested()
+    finally:
+        release.set()
+        hang_guard.join_all([command, worker] if worker else [command], "download and pairing to finish")
+    if outcome == "background":
+        spawn.assert_called_once()
+        assert exit_code() == 0
+        assert "Tunnel: running" in capfd.readouterr().out
+    else:
+        spawn.assert_not_called()
+    if outcome == "foreground-failure":
+        assert hang_guard.get(events, "foreground failure") == 1
+        result = json.loads(capfd.readouterr().out)
+        assert result["ok"] is False and result["pairing"]["ok"] is True
+        assert result["error"] == "cloudflared_install_failed"
 
 
 def test_remote_web_oauth_cold_launch_retry_is_single_owner(monkeypatch, tmp_path):
