@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
   type KeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
 } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate } from 'react-router-dom';
@@ -299,6 +300,40 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
 
   const capturePosition = useInboxScrollRestoration(listRef, location.key, filter, visible);
 
+  const leavingRef = useRef<{ id: string; next: string[] } | null>(null);
+  const onListClickCapture = (event: ReactMouseEvent<HTMLDivElement>) => {
+    leavingRef.current = null;
+    if (filter !== 'unread' || event.detail !== 0) return;
+    const row = (event.target as Element | null)?.closest('[data-inbox-mark]')?.closest<HTMLElement>('[data-flip-id]:not([data-flip-ghost])');
+    const id = row?.dataset.flipId;
+    if (!row || !id || !row.contains(document.activeElement)) return;
+    const idx = visible.findIndex((s) => s.session_id === id);
+    if (idx !== -1) {
+      leavingRef.current = {
+        id,
+        next: [...visible.slice(idx + 1), ...visible.slice(0, idx).reverse()].map((s) => s.session_id),
+      };
+    }
+  };
+  useLayoutEffect(() => {
+    const leaving = leavingRef.current;
+    if (!leaving) return;
+    if (filter !== 'unread') { leavingRef.current = null; return; }
+    if (visible.some((s) => s.session_id === leaving.id)) return;
+    leavingRef.current = null;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    const root = listRef.current;
+    if (!root) return;
+    const byId = new Map(
+      Array.from(root.querySelectorAll<HTMLElement>('[data-inbox-session-id]:not([data-flip-ghost] *)'))
+        .map((el) => [el.dataset.inboxSessionId, el]),
+    );
+    const nextId = leaving.next.find((id) => byId.has(id));
+    const target = (nextId ? byId.get(nextId)?.querySelector<HTMLElement>('a[href]') : null)
+      ?? root.querySelector<HTMLElement>('[data-inbox-filter="unread"]');
+    target?.focus();
+  }, [visible, filter]);
+
   const unsavedChanges = useContext(UnsavedChangesContext);
   const openSession = useCallback((s: InboxSession) => {
     const authorization = unsavedChanges ? unsavedChanges.authorizeRouteAction() : { runNavigation: (go: () => void) => go() };
@@ -386,6 +421,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   return (
     <div
       ref={listRef}
+      onClickCapture={onListClickCapture}
       className="mx-auto flex w-full max-w-2xl flex-col gap-4 pb-2 sm:gap-6 md:pt-2"
     >
       {/* Desktop header: title and counts, without Refresh (live feed + reconnect catch-up). */}

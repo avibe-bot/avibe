@@ -1143,12 +1143,16 @@ Use `vibe task add --help` and `vibe task update --help` for the full command su
   with `--on-failure {none,agent}`, a per-run `--timeout` (default 21600
   seconds, 0 = none), and `--cwd` for the directory the command runs in
 
-One-shot `--at` Tasks tolerate up to five minutes of scheduler lateness, including
-service restarts. An older missed fire is retired without executing its message
-or command and records a failed Run with a durable notice through the normal
-failure-delivery route to its creator (with the workspace inbox as fallback).
-Inspect the Task before manually running time-sensitive work. This grace does
-not change recurring `--cron` schedules.
+Tasks tolerate up to five minutes of lateness. If an Agent Task missed its time by
+more than that, because Avibe was stopped, the machine was asleep or a firing was
+lost, it runs once when Avibe is back, however many firings it missed. The Agent is
+told when the Task was due and how many runs did not happen. After a long outage these
+runs start a few at a time.
+
+A command is not run later than five minutes after its time. For a recurring `--cron`
+command the miss is recorded as one failed Run per outage and reported by its
+`--on-failure` setting. A missed one-shot `--at` command is retired with a failed Run
+and a notice; check it before you run it by hand. Watches are not affected.
 
 A planned restart, such as `vibe restart --delay-seconds 60` or the restart after an
 upgrade, holds scheduled work until it is over. A `--cron` or `--at` fire, Agent turn or
@@ -1158,7 +1162,7 @@ due and how late it is. If the restart fails, held fires can start again; if its
 disappears without recording a result, the hold expires five minutes after its last update.
 Work that had already started is not held and may be interrupted by the restart.
 `vibe task run` and Watches are not held. A fire that comes due while the service is
-stopped is not held: the one-shot grace above applies, and a missed `--cron` fire is not made up.
+stopped is not held; the rules above apply.
 
 When `vibe task add` runs inside an Avibe-injected Agent shell, `--session-id`
 may be omitted. Avibe defaults the task target to the caller Session from
@@ -1169,7 +1173,7 @@ an IM channel or thread that has no Session yet, create one with
 
 For a new recurring command, no failure flag is needed. The first failure stays in Run history. The second consecutive matching failure is handed to the creating Session, or the maintainer named by `--session-id`. With no maintainer, or if the handoff fails, Avibe uses a failure notice. Further matches do not repeat the report. Success resets the count; a different failure starts a new pair. One-shot commands notify immediately.
 
-Explicit `--on-failure none` sends a notice on every failure; `--on-failure agent` starts a turn on every failure. Existing tasks keep their stored policy. Older versions recorded `none` even when the flag was omitted.
+Explicit `--on-failure none` only records failures in Run history and sends nothing; `--on-failure agent` starts a turn on every failure. Existing tasks keep their stored policy. Older versions recorded `none` even when the flag was omitted.
 
 `vibe task update` can change a command task's `--shell`,
 argv, `--timeout`, or `--cwd`, but switching a task between message and command

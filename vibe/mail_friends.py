@@ -122,7 +122,7 @@ def propose(store: MailStore, session_id: str, args) -> dict:
 
 def request_friends(get_engine, context: AuthorizationContext, action: str, data: dict) -> tuple[dict, int]:
     require_room_owner(context)
-    reading = action in ("list", "count", "quiet", "letter", "read", "strangers", "stranger", "letters")
+    reading = action in ("list", "count", "quiet", "letter", "read", "strangers", "stranger", "letters", "file")
 
     @contextmanager
     def admitted(*, write=False, expected=None):
@@ -156,6 +156,9 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
                 if data.get("box") == "strangers" and not strangers:
                     raise MailError("not_offered")
                 return mail_list.page(conn, book, settings._partners(conn), strangers=strangers, **data)
+            if action == "file":
+                settings.validate(action, data)
+                return mail_list.file(conn, book, data["id"], strangers=mail_names.strangers_released(conn))
             if action == "read":
                 settings.validate(action, data)
                 return settings.letter(conn, book, data["id"], data["bot"], data.get("at"))
