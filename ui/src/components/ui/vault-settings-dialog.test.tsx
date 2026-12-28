@@ -321,7 +321,7 @@ describe('VaultSettingsDialog passkey section states', () => {
       await renderDialog('zh');
 
       expect(await screen.findByText('上次更换没有完成，旧通行密钥照常能用。')).toBeTruthy();
-      expect(screen.queryByText('那次新建的通行密钥没有用上，可以删掉。')).toBeNull();
+      expect(screen.queryByText('那次新建的那把没有用上，留着不碍事。先别去删，免得删错原来那把。')).toBeNull();
     },
   );
 
@@ -383,7 +383,7 @@ describe('VaultSettingsDialog passkey change flow', () => {
 
     // Returned to Settings with Changed badge & note
     expect(await screen.findByText('已更换')).toBeTruthy();
-    expect(screen.getByText('新的通行密钥已经在用。先在你的每台设备上打开一次保险库，都没问题再删旧的。')).toBeTruthy();
+    expect(screen.getByText('新的通行密钥已经在用，旧的留着不碍事。请在你的每台设备上都打开一次保险库，确认能用。')).toBeTruthy();
     expect(applyPasskeyChangedState).toHaveBeenCalledExactlyOnceWith(STAGED_PAYLOAD.stagedNewWrapMeta);
   });
 
@@ -401,7 +401,7 @@ describe('VaultSettingsDialog passkey change flow', () => {
     fireEvent.click(screen.getByRole('button', { name: '用旧通行密钥确认' }));
 
     expect(await screen.findByText('上次更换没有完成，旧通行密钥照常能用。')).toBeTruthy();
-    expect(screen.queryByText('那次新建的通行密钥没有用上，可以删掉。')).toBeNull();
+    expect(screen.queryByText('那次新建的那把没有用上，留着不碍事。先别去删，免得删错原来那把。')).toBeNull();
   });
 
   it('cancels Step 2 -> shows interrupted-created when /cancel returns ok:true, and falls back to interrupted (no delete advice) when /cancel fails', async () => {
@@ -419,7 +419,7 @@ describe('VaultSettingsDialog passkey change flow', () => {
       rotation_id: STAGED_PAYLOAD.rotationId,
     });
     expect(await screen.findByText('上次更换没有完成，旧通行密钥照常能用。')).toBeTruthy();
-    expect(screen.getByText('那次新建的通行密钥没有用上，可以删掉。')).toBeTruthy();
+    expect(screen.getByText('那次新建的那把没有用上，留着不碍事。先别去删，免得删错原来那把。')).toBeTruthy();
 
     // Now simulate /cancel failing: MUST fall back to neutral `interrupted` without delete advice.
     cleanup();
@@ -432,7 +432,7 @@ describe('VaultSettingsDialog passkey change flow', () => {
     fireEvent.click(screen.getByRole('button', { name: '取消' }));
 
     expect(await screen.findByText('上次更换没有完成，旧通行密钥照常能用。')).toBeTruthy();
-    expect(screen.queryByText('那次新建的通行密钥没有用上，可以删掉。')).toBeNull();
+    expect(screen.queryByText('那次新建的那把没有用上，留着不碍事。先别去删，免得删错原来那把。')).toBeNull();
   });
 
   it('handles uncertain unchanged commit -> returns to Settings with interrupted-created note', async () => {
@@ -453,7 +453,7 @@ describe('VaultSettingsDialog passkey change flow', () => {
     fireEvent.click(screen.getByRole('button', { name: '用新通行密钥试开' }));
 
     expect(await screen.findByText('上次更换没有完成，旧通行密钥照常能用。')).toBeTruthy();
-    expect(screen.getByText('那次新建的通行密钥没有用上，可以删掉。')).toBeTruthy();
+    expect(screen.getByText('那次新建的那把没有用上，留着不碍事。先别去删，免得删错原来那把。')).toBeTruthy();
     expect(applyPasskeyChangedState).not.toHaveBeenCalled();
   });
 
@@ -481,7 +481,7 @@ describe('VaultSettingsDialog passkey change flow', () => {
 
     // Must stay in Confirming view with neutral "keep both" warning — NEVER delete advice!
     expect(await screen.findByText('暂时无法确认更换结果。请先保留新旧两个通行密钥，稍后重新确认。')).toBeTruthy();
-    expect(screen.queryByText('那次新建的通行密钥没有用上，可以删掉。')).toBeNull();
+    expect(screen.queryByText('那次新建的那把没有用上，留着不碍事。先别去删，免得删错原来那把。')).toBeNull();
     expect(screen.queryByText('上次更换没有完成，旧通行密钥照常能用。')).toBeNull();
     expect(applyPasskeyChangedState).not.toHaveBeenCalled();
     expect(api.cancelVaultPasskeyChange).not.toHaveBeenCalled();
@@ -490,7 +490,7 @@ describe('VaultSettingsDialog passkey change flow', () => {
     fireEvent.click(screen.getByRole('button', { name: '重新确认' }));
 
     expect(await screen.findByText('已更换')).toBeTruthy();
-    expect(screen.getByText('新的通行密钥已经在用。先在你的每台设备上打开一次保险库，都没问题再删旧的。')).toBeTruthy();
+    expect(screen.getByText('新的通行密钥已经在用，旧的留着不碍事。请在你的每台设备上都打开一次保险库，确认能用。')).toBeTruthy();
     expect(reconcilePasskeyChangeCommit).toHaveBeenCalledExactlyOnceWith({
       api,
       rotationId: STAGED_PAYLOAD.rotationId,
@@ -533,7 +533,7 @@ describe('VaultSettingsDialog passkey change flow', () => {
     fireEvent.click(screen.getByRole('button', { name: '用新通行密钥试开' }));
 
     expect(await screen.findByText('上次更换没有完成，旧通行密钥照常能用。')).toBeTruthy();
-    expect(screen.getByText('那次新建的通行密钥没有用上，可以删掉。')).toBeTruthy();
+    expect(screen.getByText('那次新建的那把没有用上，留着不碍事。先别去删，免得删错原来那把。')).toBeTruthy();
     expect(api.cancelVaultPasskeyChange).toHaveBeenCalledExactlyOnceWith({
       rotation_id: STAGED_PAYLOAD.rotationId,
     });
@@ -724,4 +724,16 @@ describe('VaultSettingsDialog lost passkey flow', () => {
     expect(screen.queryByRole('button', { name: en.vaults.settings.passkey.lostDialog.resetAction })).toBeNull();
     expect(screen.getByRole('button', { name: en.vaults.settings.passkey.lostDialog.gotIt })).toBeTruthy();
   });
+});
+
+// Passkeys of every Avibe lie together in a password manager under names nobody can tell apart, and one of
+// them may be the only key to the Protected entries. So none of these sentences tells anyone to delete one.
+it.each([
+  ['zh', zh, /删/, /先别去删/],
+  ['en', en, /\b(delete|remove)\b/i, /don't delete/i],
+] as const)('never advises deleting a passkey (%s)', (_lang, locale, mentions, warnsAgainst) => {
+  const sentences = (value: object): string[] =>
+    Object.values(value).flatMap((entry) => (typeof entry === 'string' ? [entry] : sentences(entry)));
+  const about = sentences(locale.vaults.settings.passkey).filter((sentence) => mentions.test(sentence));
+  expect(about.filter((sentence) => !warnsAgainst.test(sentence))).toEqual([]);
 });
