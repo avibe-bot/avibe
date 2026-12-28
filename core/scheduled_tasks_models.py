@@ -526,6 +526,7 @@ def classify_turn_result(
     if store is None:
         # Without the store, a referenced Delivery cannot be classified as queued or accepted.
         return TurnResultPrivacy.UNKNOWN
+    from storage import turn_speech
     from storage.message_deliveries import get_delivery, get_turn, turn_has_unresolved_steer
 
     with store.engine.connect() as conn:
@@ -543,7 +544,8 @@ def classify_turn_result(
                     return TurnResultPrivacy.UNKNOWN
                 return TurnResultPrivacy.SHAREABLE
         turn_id = str(turn["id"])
-        if run.get('status') == 'succeeded' and json.loads(turn['terminal_evidence_json']).get('speaks_by_send'):
+        if (run.get('status') == 'succeeded' and json.loads(turn['terminal_evidence_json']).get('speaks_by_send')
+                and not turn_speech.reads_the_final_message(conn, [str(run.get('id') or '')])):
             return TurnResultPrivacy.QUIET
         # Check unresolved steers before accepted inputs, so a late acceptance
         # cannot slip between those reads. A snapshot does not wait, but it

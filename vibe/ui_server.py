@@ -4495,10 +4495,12 @@ class _ShowOpeningLog:
         via = 'direct' if scope.get(DIRECT_INGRESS_SCOPE_KEY) is not None else 'tunnel' if remote else 'local'
         mode = mode if mode in ('navigate', 'cors', 'no-cors', 'same-origin') else 'other' if mode else 'none'
         dest = dest if dest in ('document', 'iframe', 'empty') else 'other' if dest else 'none'
+        raw_purpose = ','.join(headers.getlist('sec-purpose')).strip().lower()
+        purpose = 'prefetch' if raw_purpose.startswith('prefetch') else 'other' if raw_purpose else 'none'
         sensitive = page in name or re.search(r'[@%?#:]|(?:\d{1,3}\.){3}\d{1,3}|(?:^|/)p/', name)
         safe = '<redacted>' if sensitive else repr(name[:120])[1:-1][:120]
-        logger.info('Show opening page=%s name=%s status=%s accept=%s mode=%s dest=%s client=%s via=%s ms=%d skipped=%d',
-                    key, safe or '<entry>', status, accept, mode, dest, client, via, elapsed * 1000, skipped)
+        logger.info('Show opening page=%s name=%s status=%s accept=%s mode=%s dest=%s client=%s via=%s ms=%d skipped=%d purpose=%s',
+                    key, safe or '<entry>', status, accept, mode, dest, client, via, elapsed * 1000, skipped, purpose)
 
 
 app.add_middleware(_ShowOpeningLog)
@@ -12755,6 +12757,11 @@ async def topic_list_read(starlette_request: FastAPIRequest):
             if sid is not None:
                 return topic_list.read_row(conn, context, sid)
             if starlette_request.url.path.endswith("/page"):
+                if "partner" in args:
+                    if "place" in args:
+                        raise topic_list.ListError(400, "invalid_place")
+                    return topic_list.partner_page(conn, context, args["partner"],
+                                                   limit=args.get("limit", "3"), cursor=args.get("cursor"))
                 return topic_list.snapshot(conn, context, place=args.get("place", ""),
                                            limit=args.get("limit", "30"), cursor=args.get("cursor"))
             if starlette_request.url.path.endswith("/search"):

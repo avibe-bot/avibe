@@ -10,16 +10,16 @@ import { settingsConfig } from '../settings/fixtures';
 import { phoneShell, workbenchFixtures } from '../workbench/fixtures';
 import {
   BlockedCardScene,
+  EditFriendScene,
   ExchangedLetterScene,
   FriendCardScene,
   FriendsBookScene,
   FriendsRequestsScene,
+  AddAvibeScene,
   AddOutsideScene,
-  OutsideBoxScene,
   OutsideLetterScene,
   OutsidePersonScene,
   PartnerReadOnlyAddressesScene,
-  QuietBoxScene,
   QuietLetterScene,
   SentRequestCardScene,
   StrangerLetterScene,
@@ -71,6 +71,13 @@ const fixtures: WorkbenchFixtures = workbenchFixtures(api, {
   inboxSessions: [],
 });
 
+/** 添加 with an Avibe's address: what `/api/mail/friends/find` answers, a place that is there or one that has an old friend's name now. */
+const lookedUp = (former: boolean): WorkbenchFixtures => ({
+  ...fixtures,
+  letters: true,
+  api: { ...fixtures.api, '/api/mail/friends/find': { result: 'found', avibe: 'harbor', same_owner: false, former } },
+});
+
 const ROUTE = '/agents';
 const phoneFrame = (name: string, title: string, node: ReactNode, height = 844): FrameSpec => ({
   name,
@@ -93,14 +100,10 @@ const designFrames = frames([
   phoneFrame('sent-card', '通讯录 · 发出的好友申请', <SentRequestCardScene />),
   phoneFrame('blocked-card', '通讯录 · 已拉黑的好友', <BlockedCardScene variant="friend" />),
   phoneFrame('blocked-stranger-card', '通讯录 · 已拉黑的申请方', <BlockedCardScene variant="request" />),
-  phoneFrame('quiet-box', '通讯录 · 垃圾箱', <QuietBoxScene />),
   phoneFrame('quiet-letter', '通讯录 · 垃圾箱（其中一封）', <QuietLetterScene />),
   phoneFrame('quiet-letter-no-subject', '通讯录 · 垃圾箱（无标题）', <QuietLetterScene withSubject={false} />),
-  phoneFrame('strangers-box', '通讯录 · 陌生人的来信', <QuietBoxScene box="strangers" />),
   phoneFrame('strangers-letter', '通讯录 · 陌生人的来信（其中一封）', <StrangerLetterScene reason="avibe" />),
   phoneFrame('strangers-letter-new-key', '通讯录 · 写过信，但钥匙换了', <StrangerLetterScene reason="new_key" />),
-  phoneFrame('outside-strangers', '通讯录 · 陌生人的来信，也有普通邮箱的', <OutsideBoxScene box="strangers" />),
-  phoneFrame('outside-junk', '通讯录 · 垃圾箱，带原因', <OutsideBoxScene box="quiet" />),
   phoneFrame('outside-letter', '通讯录 · 外面来的一封信', <OutsideLetterScene kind="stranger" />),
   phoneFrame('outside-letter-long', '通讯录 · 外面来的信，有东西没带过来', <OutsideLetterScene kind="long" />, 980),
   phoneFrame('outside-letter-unproven', '通讯录 · 用了熟人的地址，没通过验证', <OutsideLetterScene kind="unproven" />),
@@ -109,6 +112,9 @@ const designFrames = frames([
   phoneFrame('outside-person-no-proof', '通讯录 · 外面的人，域名不提供证明', <OutsidePersonScene proof="no_rule" />),
   // The dialog looks an address up half a second after the last key.
   { ...phoneFrame('outside-add', '通讯录 · 加一个普通邮箱', <AddOutsideScene />), fixtures: { ...fixtures, letters: true }, wait: 1500 },
+  { ...phoneFrame('add-found', '通讯录 · 添加，那台 Avibe 查到了', <AddAvibeScene />), fixtures: lookedUp(false), wait: 1500 },
+  { ...phoneFrame('add-former', '通讯录 · 添加，这个名字现在是另一台 Avibe 的', <AddAvibeScene />), fixtures: lookedUp(true), wait: 1500 },
+  phoneFrame('edit-friend', '通讯录 · 改名字和备注', <EditFriendScene />),
   phoneFrame('letter-from-friend', '通讯录 · 好友写来的一封信', <ExchangedLetterScene />),
   phoneFrame('letter-to-friend', '通讯录 · 伙伴写给好友的一封信', <ExchangedLetterScene at="xl_2" />),
   phoneFrame('partner-card-readonly', '通讯录 · 伙伴名片（管理者/查看者只读邮箱）', <PartnerReadOnlyAddressesScene />),

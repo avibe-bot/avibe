@@ -14,6 +14,8 @@ ENV = 'AVIBE_SPEECH_CALL'
 TURN = 'turn'
 #: In seconds. A program that runs a command has begun; only the record of it can be a moment behind.
 _START_CONFIRMED_WITHIN = 5.0
+#: What a command waits for where nothing runs.
+ALONE = object()
 _shells: dict[str, tuple[str, CallInstance]] = {}
 
 
@@ -47,15 +49,16 @@ def live_shell(token):
 
 
 def _call_of(engine, token, sid, key) -> tuple[str | None, CallInstance | None]:
-    """The command's token and the call it stands for. Without a Turn that speaks it is a command like any without one.
+    """The command's token and the call it stands for; the token alone is a command that came in no Turn it could speak in.
 
     One of another backend speaks in the Turn its Session has running; asked again with the same key, in the one it has spoken
-    in. Its first command can be quicker than the record of the start, so it waits a moment for that, and for no other Turn.
+    in. Its first command can be quicker than the record of the start, so it waits a moment for that, and for no other Turn:
+    also not for one he begins meanwhile, where nothing was running.
     """
     if token != TURN:
         return token, _identity(token) if token else None
     if not (sid and key):
-        return None, None
+        return TURN, None
     from storage import turn_speech
 
     until, waits_for = time.monotonic() + _START_CONFIRMED_WITHIN, None
@@ -64,13 +67,15 @@ def _call_of(engine, token, sid, key) -> tuple[str | None, CallInstance | None]:
             spoke_in = conn.exec_driver_sql(
                 'SELECT sender_turn_id FROM agent_messages WHERE operation_key=? AND sender_session_id=?', (key, sid)).scalar()
             turn, confirmed = (spoke_in, True) if spoke_in else turn_speech.of_a_shell(conn, sid)
-        if not turn or turn != (waits_for or turn):
-            return None, None
+            if turn and waits_for == ALONE and not turn_speech.begun_by_its_program(conn, turn):
+                return TURN, None
+        if turn != (waits_for or turn) and waits_for != ALONE:
+            return TURN, None
         if confirmed:
             return TURN, CallInstance(sid, turn, None, key)
         if time.monotonic() > until:
-            return None, None
-        waits_for = turn
+            return TURN, None
+        waits_for = turn or ALONE  # Nothing runs: only a program that goes on by itself can be about to begin a Turn.
         time.sleep(0.1)
 
 

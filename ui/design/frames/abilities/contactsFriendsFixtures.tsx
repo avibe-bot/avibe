@@ -3,6 +3,7 @@
 import { DESIGN_NOW } from '../../shell/clock';
 import { useTranslation } from 'react-i18next';
 import { AddFriendDialog } from '@/components/workbench/contacts/AddFriendDialog';
+import { EditFriendDialog } from '@/components/workbench/contacts/EditFriendDialog';
 import { useFriends } from '@/components/workbench/letters/useFriends';
 import { Plus } from 'lucide-react';
 
@@ -19,7 +20,6 @@ import {
   FriendRequestsView,
   PartnerAddressesReadOnly,
   PartnerCardView,
-  QuietBoxView,
   QuietLetterView,
   resolveContactsHeaderState,
   resolvePartnerCardModel,
@@ -33,7 +33,7 @@ import type {
   LetterIncomingRequest,
   LetterSentRequest,
 } from '@/components/workbench/letters/friendsApi';
-import type { QuietLetter, QuietSender } from '@/components/workbench/letters/quietMailApi';
+import type { QuietLetter } from '@/components/workbench/letters/quietMailApi';
 import type { Bot } from '@/lib/bots';
 
 import { bot } from '../../shell/fixtures';
@@ -209,73 +209,11 @@ function buildBlockedEntries(en: boolean): LetterBlockedEntry[] {
   ];
 }
 
-function buildQuietSenders(en: boolean): QuietSender[] {
-  return [
-    {
-      id: 'fr_blocked_cedar',
-      avibe: 'cedar',
-      address: 'ops@cedar',
-      name: en ? 'Cedar Ops' : 'Cedar 运维',
-      to: [{ bot: 'release', name: en ? 'Release lead' : '发布负责人' }],
-      letters: 2,
-      last: '2026-12-24T14:40:00Z',
-      reason: 'blocked',
-      newest: 'ql_1',
-    },
-    {
-      id: 'ql_hr',
-      avibe: 'nimbus',
-      address: 'zhao@nimbus',
-      name: null,
-      to: [{ bot: '', name: 'hr@studio' }],
-      letters: 1,
-      last: '2026-12-23T15:00:00Z',
-      reason: 'no_name',
-      newest: 'ql_hr',
-    },
-  ];
-}
-
-function buildStrangers(en: boolean): QuietSender[] {
-  const row = (id: string, avibe: string, name: string, bot: string, called: string, letters: number, last: string,
-    reason: QuietSender['reason']): QuietSender => ({
-    id, avibe, address: `${name}@${avibe}`, name: null, to: [{ bot, name: called }], letters, last, reason, newest: id,
-  });
-  return [
-    row('st_1', 'nimbus', 'outreach', 'main', '', 1, '2026-12-24T14:30:00Z', 'avibe'),
-    row('st_2', 'harbor', 'wang', 'pm', en ? 'Product manager' : '产品经理', 2, '2026-12-24T14:00:00Z', 'avibe'),
-    row('st_3', 'acme', 'li', 'release', en ? 'Release lead' : '发布负责人', 1, '2026-12-24T13:00:00Z', 'new_key'),
-  ];
-}
-
 type Draft = (zh: string, en: string) => string;
 const outsideTo = (d: Draft, who: 'main' | 'release' | 'pm') => ({
   bot: who,
   name: who === 'main' ? '' : who === 'release' ? d('发布负责人', 'Release lead') : d('产品经理', 'Product manager'),
 });
-
-/** Ordinary mail beside a stranger from another Avibe, and what was judged junk. */
-function buildOutsideSenders(box: 'quiet' | 'strangers', d: Draft): QuietSender[] {
-  const row = (address: string, name: string | null, who: 'main' | 'release' | 'pm', letters: number, last: string,
-    reason: QuietSender['reason'], outside?: QuietSender['outside']): QuietSender => ({
-    id: address, newest: address, avibe: address.split('@')[1], address, name, to: [outsideTo(d, who)], letters, last, reason, outside,
-  });
-  const proven = { proven: true, known: false };
-  if (box === 'strangers') {
-    return [
-      row('no-reply@atlas.example', 'Atlas', 'release', 1, '2026-12-24T15:00:00Z', 'outside', proven),
-      row('outreach@nimbus', null, 'main', 1, '2026-12-24T14:30:00Z', 'avibe'),
-      row('wang@harbor.example', null, 'pm', 2, '2026-12-24T14:00:00Z', 'outside', proven),
-      row('li@acme.example', d('李工', 'Lee'), 'release', 1, '2026-12-24T13:00:00Z', 'outside_posing', { proven: false, known: true }),
-    ];
-  }
-  return [
-    row('deals@bulk.example', 'Mega Deals', 'main', 6, '2026-12-24T12:00:00Z', 'advertising', proven),
-    row('help@avibe-login.example', d('Avibe 安全中心', 'Avibe Security'), 'release', 1, '2026-12-24T10:00:00Z', 'scam', proven),
-    { ...row('zhao@nimbus.example', null, 'main', 1, '2026-12-23T15:00:00Z', 'no_name', proven), to: [{ bot: '', name: 'hr@studio' }] },
-    { ...row('ops@cedar', d('Cedar 运维', 'Cedar Ops'), 'release', 2, '2026-12-22T14:40:00Z', 'blocked') },
-  ];
-}
 
 export type OutsideLetterKind = 'stranger' | 'unproven' | 'junk' | 'long';
 
@@ -501,28 +439,6 @@ export function BlockedCardScene({ variant = 'friend' }: { variant?: 'friend' | 
   );
 }
 
-export function QuietBoxScene({ box = 'quiet' }: { box?: 'quiet' | 'strangers' }) {
-  const { t, i18n } = useTranslation();
-  const en = i18n.language.startsWith('en');
-  const bots = buildPublicBots(en);
-  const senders = box === 'quiet' ? buildQuietSenders(en) : buildStrangers(en);
-  return (
-    <div className="px-4 py-3">
-      <QuietBoxView
-        box={box}
-        senders={senders}
-        loaded
-        now={NOW}
-        resolveBotName={(h) => bots.find((b) => b.handle === h)?.display_name || (h === 'main' ? t('bots.mainDefaultName') : '')}
-        onSelectLetter={() => {}}
-        onUnblockSender={noopAsync}
-        onAddFriend={() => {}}
-        onBack={() => {}}
-      />
-    </div>
-  );
-}
-
 export function QuietLetterScene({ withSubject = true }: { withSubject?: boolean }) {
   const { t, i18n } = useTranslation();
   const en = i18n.language.startsWith('en');
@@ -580,27 +496,6 @@ const useDraftWords = () => {
     botFor: (h: string) => bots.find((b) => b.handle === h),
   };
 };
-
-export function OutsideBoxScene({ box }: { box: 'quiet' | 'strangers' }) {
-  const { d, called } = useDraftWords();
-  return (
-    <div className="px-4 py-3">
-      <QuietBoxView
-        box={box}
-        senders={buildOutsideSenders(box, d)}
-        loaded
-        now={NOW}
-        resolveBotName={called}
-        onSelectLetter={() => {}}
-        onUnblockSender={noopAsync}
-        onAddFriend={() => {}}
-        onAddPerson={noopAsync}
-        onNotJunk={noopAsync}
-        onBack={() => {}}
-      />
-    </div>
-  );
-}
 
 export function OutsideLetterScene({ kind }: { kind: OutsideLetterKind }) {
   const { d, called } = useDraftWords();
@@ -664,6 +559,26 @@ export function AddOutsideScene() {
       onAddPerson={addPerson}
     />
   );
+}
+
+/** 添加 with an Avibe's address typed in. What the look-up says comes from `fixtures.api`, as for an ordinary one. */
+export function AddAvibeScene() {
+  const { findFriend, addFriend } = useFriends();
+  return (
+    <AddFriendDialog
+      open
+      initialAddress="qa@harbor"
+      onOpenChange={() => {}}
+      onFindFriend={findFriend}
+      onAddFriend={addFriend}
+    />
+  );
+}
+
+export function EditFriendScene() {
+  const { i18n } = useTranslation();
+  const friend = buildFriends(i18n.language.startsWith('en'))[0];
+  return <EditFriendDialog open onOpenChange={() => {}} friend={friend} onSave={noopAsync} />;
 }
 
 export function ExchangedLetterScene({ at }: { at?: string }) {

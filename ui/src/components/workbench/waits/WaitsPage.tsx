@@ -20,6 +20,7 @@ import { useToast } from '../../../context/ToastContext';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
 import type { Bot } from '@/lib/bots';
 import { errorMessage } from '@/lib/errorMessage';
+import { appShellIntersectionRoot } from '@/lib/mobileProjectsListMemory';
 import { useKnownEffortMenus } from '../../../lib/modelLabelMemory';
 import { useLatestRef } from '../../../lib/useLatestRef';
 import { useVisibleNow } from '../../../lib/useVisibleNow';
@@ -57,18 +58,6 @@ const EMPTY_COUNTS: HarnessWaitCounts = {
 };
 
 const SETTLED_RUN_STATUSES = new Set(['succeeded', 'failed', 'canceled']);
-
-function findScrollParent(node: HTMLElement | null): HTMLElement | null {
-  let current = node?.parentElement ?? null;
-  while (current) {
-    const style = window.getComputedStyle(current);
-    if (style.overflowY === 'auto' || style.overflowY === 'scroll') {
-      return current;
-    }
-    current = current.parentElement;
-  }
-  return (document.scrollingElement as HTMLElement | null) ?? null;
-}
 
 function selectionFromParams(params: URLSearchParams): WaitKey | null {
   const taskId = params.get('task');
@@ -247,7 +236,7 @@ function WaitsPageContent() {
     prevSelectionKeyRef.current = selectionKey;
     if (previousKey !== null && selectionKey === null) {
       openedFromListRef.current = false;
-      const scroller = findScrollParent(rootRef.current);
+      const scroller = appShellIntersectionRoot() ?? document.scrollingElement;
       if (scroller) scroller.scrollTop = savedScrollTopRef.current;
       if (window.innerWidth < 1024 && rootRef.current) {
         const escaped = previousKey.replace(/"/g, '\\"');
@@ -635,7 +624,7 @@ function WaitsPageContent() {
           triggerLoadMore('auto');
         }
       },
-      { root: findScrollParent(rootRef.current), rootMargin: '200px 0px' },
+      { root: appShellIntersectionRoot(), rootMargin: '200px 0px' },
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
@@ -785,7 +774,11 @@ function WaitsPageContent() {
       onDefinitionsUpdated: () => {
         scheduleCoalescedRefresh(true);
       },
-      onRunsUpdated: () => {
+      onRunsUpdated: (data) => {
+        // Ordinary Agent turns carry `run_id` without `definition_id` and never change
+        // Tasks or Watches. Bare frames (no `run_id`, e.g. Member refetch signals or
+        // session-archive cancellations) still refresh.
+        if (data?.run_id && !data.definition_id) return;
         scheduleCoalescedRefresh(true);
       },
       onConnected: () => {
@@ -923,7 +916,7 @@ function WaitsPageContent() {
 
   const handleSelect = useCallback(
     (kind: 'task' | 'watch', id: string) => {
-      const scroller = findScrollParent(rootRef.current);
+      const scroller = appShellIntersectionRoot() ?? document.scrollingElement;
       if (scroller) {
         savedScrollTopRef.current = scroller.scrollTop;
         if (window.innerWidth < 1024) scroller.scrollTop = 0;

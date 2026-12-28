@@ -466,6 +466,7 @@ async def handle_control_request(
                 if not isinstance(token, str) or not 0 < len(token) <= 8192:
                     raise ValueError('Invalid Agent Run arguments')
             args = _agent_run_arguments(arguments)
+            args.no_reply = False  # Whoever is brought in answers with a letter: the option does nothing here, and its note says so.
     except ValueError as exc:
         return failure("invalid_control_request", str(exc))
     if request.expired:
@@ -590,6 +591,15 @@ def _error_payload(cli, request: ControlRequest, exc: Exception, help_command) -
     return payload
 
 
+def _wakes_itself(args, request: ControlRequest) -> bool:
+    """An old ``agent run --session-id`` with its own id has always waked the Session that gave it. ``vibe send`` to that id can
+    be a word to the user."""
+    from core.caller_context import caller_context_from_env
+
+    caller = caller_context_from_env(request.caller_env)
+    return bool(args.old_command and caller and request.arguments["address"].partition("/")[0] == caller.session_id)
+
+
 async def _agent_run(controller, request: ControlRequest, args, run_sync) -> dict[str, Any]:
     loop = asyncio.get_running_loop()
     # Admission, file access, configuration and SQLite all run off the loop. The
@@ -615,7 +625,7 @@ async def _agent_run(controller, request: ControlRequest, args, run_sync) -> dic
                 if request.operation == 'message.send':
                     from core.speech_route import send_room
                     try:
-                        room = send_room(controller, request)
+                        room = None if _wakes_itself(args, request) else send_room(controller, request)
                     except Exception:
                         # A commit may already have landed. Never serialize SQL parameters or tool text.
                         return failure('execution_unknown', 'execution_unknown', execution='execution_unknown')
