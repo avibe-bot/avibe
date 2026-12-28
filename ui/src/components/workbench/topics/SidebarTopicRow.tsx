@@ -16,7 +16,7 @@ import { TextLine } from '../mobileProjectCardsSkeleton';
 import { SessionActionsTrigger } from '../sessionActions';
 import { SessionPinIndicator } from '../SessionPinIndicator';
 import { SESSION_ROW_INDENT_CLASS } from '../sessionRowLayout';
-import { closeActiveSwipe, useCardSwipe, wasSwipeDismissedPointer } from '../useCardSwipe';
+import { closeActiveSwipe, wasSwipeDismissedPointer } from '../useCardSwipe';
 import { topicRowLeaveAction } from '../useEndTopic';
 import { RowSign } from './RowSign';
 import { TopicFace } from './TopicFace';
@@ -24,6 +24,8 @@ import { SIDEBAR_TOPIC_ROW_SWIPE_WIDTH, TopicSwipeAction } from './TopicSwipeAct
 import { swallowClickAfterLongPress } from './longPressGuard';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import { TOPIC_LONG_PRESS_MS, type TopicMenuHandler } from './topicMenuTypes';
+import type { TopicMark } from './useMarkTopic';
+import { useTopicRowSwipe } from './useTopicRowSwipe';
 
 const LONG_PRESS_MOVE_TOLERANCE_PX = 8;
 const TITLE_WIDTHS = ['w-[72%]', 'w-[52%]', 'w-[64%]', 'w-[44%]', 'w-[58%]'];
@@ -121,6 +123,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
   onNavigate,
   onMenu,
   onLeave,
+  onMark,
   renaming = false,
   onRenameDone,
 }: {
@@ -133,12 +136,14 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
   onNavigate: (path: string) => void;
   onMenu?: TopicMenuHandler;
   onLeave?: (topic: TopicRowData) => void;
+  onMark?: (topic: TopicRowData, mark: TopicMark) => void;
   renaming?: boolean;
   onRenameDone?: () => void;
 }) {
   const { t } = useTranslation();
   const seen = useSeenChat(topic.id);
 
+  const openRef = useRef<HTMLButtonElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const startRef = useRef<{ x: number; y: number } | null>(null);
@@ -147,19 +152,25 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
   const clickSwallowCleanupRef = useRef<(() => void) | null>(null);
 
   const leaveAction = !renaming && onLeave ? topicRowLeaveAction(topic, { canManageMetadata }) : null;
+  const { swipe, start, end, trigger: handleSwipeAction, focusRow } = useTopicRowSwipe({
+    topic,
+    unread,
+    width: SIDEBAR_TOPIC_ROW_SWIPE_WIDTH,
+    leaveAction,
+    onLeave,
+    onMark: renaming ? undefined : onMark,
+    rowRef: openRef,
+  });
   const {
     sliderRef,
     actionRef,
+    openSide: swipeSide,
     open: swipeOpen,
     dragging: swipeDragging,
-    close: closeSwipe,
     cancel: cancelSwipe,
     isOpenNow: isSwipeOpenNow,
     row: swipeRow,
-  } = useCardSwipe({
-    end: leaveAction ? { mode: 'open', width: SIDEBAR_TOPIC_ROW_SWIPE_WIDTH } : null,
-  });
-  useHoldTopicList(swipeOpen || swipeDragging);
+  } = swipe;
 
   const cancelLongPress = useCallback(() => {
     if (timerRef.current !== null) {
@@ -269,25 +280,21 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
     </span>
   ) : null;
 
-  const handleLeaveClick = () => {
-    if (!isSwipeOpenNow()) return;
-    closeSwipe();
-    onLeave?.(topic);
-  };
-
   return (
     <div
       data-flip-id={topic.id}
       {...swipeRow}
-      className={clsx('relative', leaveAction && 'touch-pan-y touch-pinch-zoom')}
+      className={clsx('relative', (start || end) && 'touch-pan-y touch-pinch-zoom')}
     >
-      {leaveAction && (
+      {(start || end) && (
         <TopicSwipeAction
           ref={actionRef}
           variant="sidebar"
-          action={leaveAction}
-          open={swipeOpen}
-          onTrigger={handleLeaveClick}
+          start={start}
+          end={end}
+          openSide={swipeSide}
+          onTrigger={handleSwipeAction}
+          onCoveredFocus={focusRow}
         />
       )}
       <div
@@ -311,6 +318,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
         )}
       >
         <button
+          ref={openRef}
           type="button"
           data-settings-interaction-owner="true"
           onPointerDown={handlePointerDown}
