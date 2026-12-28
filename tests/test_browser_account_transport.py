@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import socket
 import threading
 import time
@@ -472,6 +473,60 @@ def test_response_time_and_size_are_bounded(
                 paired_config,
                 "GET",
                 "browser-channel-key",
+            )
+
+
+def test_authorization_response_allows_supported_group_claims_with_a_separate_bound(
+    paired_config,
+    monkeypatch,
+) -> None:
+    group_ids = [f"group-{index:03d}-" + ("x" * 190) for index in range(256)]
+    expected = {
+        "vibe_instance_id": "instance-1",
+        "vibe_instance_role": "viewer",
+        "vibe_instance_access_source": "organization_group",
+        "vibe_instance_authorization_revision": 1,
+        "vibe_organization_id": "org-1",
+        "vibe_organization_member_id": "member-1",
+        "vibe_organization_role": "member",
+        "vibe_group_ids": group_ids,
+    }
+    body = json.dumps(expected, separators=(",", ":")).encode()
+    assert len(body) > 4096
+
+    with _Server(_fixed(body)) as server:
+        _route(monkeypatch, server)
+        response = transport.request(
+            paired_config,
+            "POST",
+            "browser-link/authorization",
+            {"sub": "member-1"},
+        )
+        assert response.payload == expected
+        claims = remote_access.session_claims_from_oidc(
+            paired_config,
+            response.payload,
+        )
+        assert claims["vibe_group_ids"] == group_ids
+
+    with _Server(_fixed(body)) as server:
+        _route(monkeypatch, server)
+        with pytest.raises(ValueError):
+            transport.request(
+                paired_config,
+                "PUT",
+                "browser-channel-key",
+                {"public_key": "key"},
+            )
+
+    with _Server(_fixed(b"x" * ((64 * 1024) + 1))) as server:
+        _route(monkeypatch, server)
+        with pytest.raises(ValueError):
+            transport.request(
+                paired_config,
+                "POST",
+                "browser-link/authorization",
+                {"sub": "member-1"},
             )
 
 

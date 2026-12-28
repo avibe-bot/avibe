@@ -17,7 +17,8 @@ from config.v2_config import V2Config
 from vibe import browser_channel_custody as custody
 from vibe import remote_access
 
-_MAX_REPLY_BYTES = 4096
+_MAX_PUBLICATION_REPLY_BYTES = 4096
+_MAX_AUTHORIZATION_REPLY_BYTES = 64 * 1024
 _MAX_HEADER_BYTES = 32 * 1024
 _MAX_LINE_BYTES = 8192
 _TOKEN = re.compile(rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z")
@@ -54,6 +55,10 @@ _BROWSER_ACCOUNT_SUFFIXES = frozenset(
         "browser-link/authorization",
     }
 )
+_REPLY_LIMITS = {
+    "browser-channel-key": _MAX_PUBLICATION_REPLY_BYTES,
+    "browser-link/authorization": _MAX_AUTHORIZATION_REPLY_BYTES,
+}
 _before_send: ContextVar[Callable[[], None] | None] = ContextVar(
     "browser_account_before_send",
     default=None,
@@ -169,16 +174,16 @@ def _declared_trailers(headers: dict[str, list[str]]) -> frozenset[str]:
     return frozenset(declared)
 
 
-def _fixed_body(reader: _Reader, value: str) -> bytes:
+def _fixed_body(reader: _Reader, value: str, *, limit: int) -> bytes:
     if not _CONTENT_LENGTH.fullmatch(value):
         raise ValueError("Browser account response has an invalid content length")
     length = int(value)
-    if length > _MAX_REPLY_BYTES:
+    if length > limit:
         raise ValueError("Browser account response exceeds its size limit")
     return reader.exact(length)
 
 
-def _chunked_body(reader: _Reader, headers: dict[str, list[str]]) -> bytes:
+def _chunked_body(reader: _Reader, headers: dict[str, list[str]], *, limit: int) -> bytes:
     body = bytearray()
     declared = _declared_trailers(headers)
     while True:
@@ -191,14 +196,14 @@ def _chunked_body(reader: _Reader, headers: dict[str, list[str]]) -> bytes:
             if not set(trailers).issubset(declared):
                 raise ValueError("Browser account response contains an undeclared trailer")
             return bytes(body)
-        if len(body) + size > _MAX_REPLY_BYTES:
+        if len(body) + size > limit:
             raise ValueError("Browser account response exceeds its size limit")
         body.extend(reader.exact(size))
         if reader.exact(2) != b"\r\n":
             raise ValueError("Browser account response has an invalid chunk terminator")
 
 
-def _response(sock: socket.socket, deadline: float) -> Response:
+def _response(sock: socket.socket, deadline: float, *, limit: int) -> Response:
     reader = _Reader(sock, deadline)
     match = _STATUS.fullmatch(reader.line())
     if match is None:
@@ -223,13 +228,13 @@ def _response(sock: socket.socket, deadline: float) -> Response:
     if lengths:
         if "trailer" in headers:
             raise ValueError("Browser account fixed response declares trailers")
-        raw = _fixed_body(reader, lengths[0])
+        raw = _fixed_body(reader, lengths[0], limit=limit)
     else:
         if minor_version == 0:
             raise ValueError("Browser account HTTP/1.0 response uses transfer encoding")
         if encodings[0].strip().lower() != "chunked":
             raise ValueError("Browser account response has an invalid transfer encoding")
-        raw = _chunked_body(reader, headers)
+        raw = _chunked_body(reader, headers, limit=limit)
     try:
         payload = custody.parse_document(raw)
     except (UnicodeDecodeError, ValueError, RecursionError):
@@ -302,12 +307,17 @@ def request(
     proxy = remote_access._validated_backend_proxy_url(target.base_url)
     if target.requires_proxy and not proxy:
         raise ValueError("Browser account issuer unavailable")
+    normalized_suffix = suffix.strip("/")
+    try:
+        reply_limit = _REPLY_LIMITS[normalized_suffix]
+    except KeyError:
+        raise ValueError("Unsupported browser account endpoint") from None
     path = (
         urlsplit(target.base_url).path.rstrip("/")
         + "/api/v1/instances/"
         + quote(instance, safe="")
         + "/"
-        + suffix.strip("/")
+        + normalized_suffix
     )
     wire = _request_bytes(
         method=method,
@@ -342,7 +352,7 @@ def request(
                 raise TimeoutError("Browser account request timed out")
             connection.sock.settimeout(remaining)
             connection.sock.sendall(wire)
-            return _response(connection.sock, deadline)
+            return _response(connection.sock, deadline, limit=reply_limit)
         finally:
             connection.close()
     if last_connect_error is not None:
