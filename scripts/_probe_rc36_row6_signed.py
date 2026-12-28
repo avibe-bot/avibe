@@ -1646,19 +1646,21 @@ def main() -> int:
         configure_loopback_route(api, upstream_port=upstream_port, dummy_key=dummy_key)
 
         # Ensure main partner (`ses_main`), pin model, turn Topics ON, create partner topic + sender session.
-        main_sess = api.call("GET", "/api/sessions/main")
+        main_resp = api.call("GET", "/api/sessions/main")
+        main_sess = main_resp.get("session") if isinstance(main_resp.get("session"), dict) else main_resp
         if main_sess.get("id") != "ses_main":
-            raise Row6Error(f"unexpected_main_session:{main_sess}")
+            raise Row6Error(f"unexpected_main_session:{main_resp}")
         api.call("PATCH", "/api/sessions/ses_main", {"model": MID})
 
         topic_on = api.call("PUT", "/api/settings/experimental/topic-list", {"enabled": True})
         if topic_on.get("enabled") is not True:
             raise Row6Error(f"failed_to_enable_topic_list:{topic_on}")
 
-        topic_sess = api.call("POST", "/api/sessions", {"partner": "main"})
+        topic_resp = api.call("POST", "/api/sessions", {"partner": "main"})
+        topic_sess = topic_resp.get("session") if isinstance(topic_resp.get("session"), dict) else topic_resp
         topic_sid = str(topic_sess.get("id") or "")
         if not topic_sid:
-            raise Row6Error(f"create_partner_topic_failed:{topic_sess}")
+            raise Row6Error(f"create_partner_topic_failed:{topic_resp}")
 
         topic_tok = f"row6_topic_seed_{uuid.uuid4().hex[:8]}"
         topic_plan = upstream.register(topic_tok, hold_on_first_hit=False)
