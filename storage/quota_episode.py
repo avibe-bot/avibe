@@ -337,12 +337,15 @@ def failed_topic_start(conn, turn, delivery, reason, lang):
     try:
         with optional_step(conn):
             key = {'model_hub_disabled': 'errors.modelHubDisabled', 'agent_unavailable': 'errors.assistantRecoveryPending',
-                   'agent_unavailable_no_alternative': 'errors.assistantRecoveryPending'}.get(reason)
+                   'agent_unavailable_no_alternative': 'errors.assistantRecoveryPending',
+                   'history_unreadable': 'vibeyAgent.error.historyUnreadablePartner'}.get(reason)
             text = t('partnerTopic.startFailed', lang)
             if key:
                 text = t(key, lang, backend=display_name_for_backend(turn['backend'])) + ' ' + t('partnerTopic.notSent', lang)
             supply = reason in ('model_supply_refusal', 'model_hub_route_unconfigured', 'model_hub_model_unlisted')
             meta = {'failure_next_step': 'models'} if supply else {}
+            if reason == 'history_unreadable':
+                meta = {'error_kind': 'TranscriptError'}  # The page offers the reset by it.
             asked = shown_id(delivery['id'])  # Address the push to who asked, never to an earlier main-chat author.
             row = messages_service.append(
                 conn, scope_id=None, session_id=turn['session_id'], platform='avibe', author='agent', source='agent',

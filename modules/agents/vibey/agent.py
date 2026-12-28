@@ -104,7 +104,9 @@ from core.citations import CitationBundle, register_citations, register_text_cit
 from core.hosted_activity import HostedActivity, hosted_line, native_activities, proxy_activity
 from core.message_output import MessageOutput, terminal_output_for
 from core.tool_activity import PROJECTION_KEY, PROJECTION_VERSION, SOURCE_KEY, relative_to as _relative_to, source_link
-from core.native_dispatch_phase import mark_backend_dispatch_attempted
+from core.native_dispatch_phase import (
+    mark_backend_dispatch_attempted, mark_prewrite_input_retired, mark_prewrite_recovery_required,
+)
 from core.seen import inputs_went_out
 from core.processing_indicator import STOPPED_REACTION_EMOJI
 from core.message_dispatcher import turn_owes_direct_reply
@@ -115,7 +117,7 @@ from modules.agents.vibey.context import (
     budgeted,
     mark_skill_loads,
 )
-from modules.agents.vibey.errors import error_text, refusal_notice_text
+from modules.agents.vibey.errors import RESET_HELPS, error_key, error_text, refusal_notice_text
 from core.folder_health import FolderFlushing, FolderTimeout, read_folder
 from core.prompt_registry import RenderedPromptBlock
 from modules.agents.vibey.instructions import InstructionFile, load_instruction_files
@@ -1927,7 +1929,7 @@ class VibeyAgent(BaseAgent):
             if failed and not body.strip():
                 # A silent final whose run failed after the commit: like a final without text
                 # of its own (``_display_source``), its row carries the explanation.
-                body = error_text(kind or "empty_response", self._language(), reason=reason)
+                body = await self._failure_copy(context, kind or "empty_response", reason)
             if failed and source:
                 await self.record_model_hub_native_failure(
                     context, diagnostic or (kind or "failed final"), error_kind=_hub_error_kind(kind)
@@ -1947,11 +1949,7 @@ class VibeyAgent(BaseAgent):
                     elif run.committed_display and error_kind == "refusal" and not has_reply(final):
                         terminal_error = run.committed_display
                     else:
-                        terminal_error = error_text(
-                            error_kind,
-                            self._language(),
-                            reason=reason,
-                        )
+                        terminal_error = await self._failure_copy(context, error_kind, reason)
                 await self.emit_result_message(
                     context,
                     body,
@@ -3244,6 +3242,20 @@ class VibeyAgent(BaseAgent):
         except Exception:
             logger.debug("Vibey token note failed", exc_info=True)
 
+    async def _failure_copy(self, context: Any, kind: Optional[str], reason: Optional[str]) -> str:
+        """The failure's words. Whether the chat is a partner's is only looked up where a reset would help it."""
+        partner = False
+        if error_key(kind, reason=reason) in RESET_HELPS:
+            def look() -> bool:
+                with self._engine.connect() as conn:
+                    return is_bot_session(conn, self._session_id(context))
+
+            try:
+                partner = await asyncio.to_thread(look)
+            except Exception:
+                logger.warning("Could not tell whether a failed chat is a partner's", exc_info=True)
+        return error_text(kind, self._language(), reason=reason, partner=partner)
+
     async def _fail(
         self,
         request: AgentRequest,
@@ -3271,8 +3283,17 @@ class VibeyAgent(BaseAgent):
             output = replace(output, metadata={**output.metadata, "error_kind": kind})
         if lost:
             output = replace(output, metadata={**output.metadata, "connection_lost": True})
-        user_copy = refusal or error_text(kind, self._language(), reason=reason)
         context = request.context
+        user_copy = refusal or await self._failure_copy(context, kind, reason)
+        if kind == "TranscriptError":
+            from modules.agents.model_hub import said_in_a_topic
+
+            # Each start would read the same rows. Told once, the input goes back as not sent and holds up no other; of a
+            # topic the Turn's owner tells it, in the main chat.
+            if said_in_a_topic(context):
+                mark_prewrite_recovery_required(context, "history_unreadable")
+            else:
+                mark_prewrite_input_retired(context, "history_unreadable", unsent=True)
         turn_id = (context.platform_specific or {}).get("turn_token")
         # Watch/Task-only failures are routed by Harness as before. An exhausted
         # empty reply to a person who steered such a Turn also owes them a notice.

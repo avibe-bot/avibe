@@ -415,7 +415,7 @@ async def resolve_model_hub_launch(
                 **snapshot,
                 **({"reasoning_effort": reasoning_effort} if reasoning_effort else {}),
                 **({"speed": speed} if speed is not None else {}),
-                **({"in_topic": True} if _said_in_a_topic(context) else {}),
+                **({"in_topic": True} if said_in_a_topic(context) else {}),
                 **({"prefer_hub": True} if prefer_hub else {}),
             )
             # Only live dispatch has the typed initiator and claimed Delivery. Generic hop resolution
@@ -658,7 +658,7 @@ def _hold_unrunnable_input(context: Any, error: ModelHubError) -> None:
     outcome = error.turn_outcome
     if context is not None and outcome_holds_input(outcome):
         mark_prewrite_recovery_required(context, f"model_hub_{outcome.discriminator}")
-    elif error.supply_state == "interrupted" and _said_in_a_topic(context):
+    elif error.supply_state == "interrupted" and said_in_a_topic(context):
         hold_refused_input(context)  # Held in a topic means given back there as not sent, after this one try.
 
 
@@ -692,7 +692,7 @@ async def wait_for_own_sign_in(
                 rounds.append(hop.retry_at)
                 if len(rounds) > _OWN_SIGN_IN_ROUNDS:
                     # The launch says what is wrong, once, and the message goes back to be sent again.
-                    if _said_in_a_topic(context):
+                    if said_in_a_topic(context):
                         hold_refused_input(context)
                     else:
                         mark_prewrite_input_retired(context, "own_sign_in_cooling", unsent=True)
@@ -714,7 +714,7 @@ async def wait_for_own_sign_in(
             publish_recovery_changed(controller, turn_id)
 
 
-def _said_in_a_topic(context: Any) -> bool:
+def said_in_a_topic(context: Any) -> bool:
     payload = getattr(context, "platform_specific", None) or {}
     return str(payload.get("delivery_id") or "").startswith(TOPIC_INPUT)
 
