@@ -245,10 +245,19 @@ function fixturesOf(data: LabData, tab: 'todo' | 'all' = 'todo'): WorkbenchFixtu
           messages: [],
         }).api ?? {};
     const bootstrap = drawn[`${base}/bootstrap`] as Record<string, unknown>;
+    // Which model a partner runs on is its own fact: the lab names none, in a main chat as in a topic.
+    const noModel = { model: null, reasoning_effort: null };
+    const unnamed = chat.title === null
+      ? {
+          session: { ...(bootstrap.session as object), ...noModel },
+          agents: ((bootstrap.agents as Record<string, unknown>[] | undefined) ?? []).map((each) => ({ ...each, ...noModel })),
+        }
+      : {};
     api = {
       ...api,
       ...drawn,
-      [`${base}/bootstrap`]: () => ({ ...bootstrap, messages: rows.get(id) ?? [], turn_state: idleTurn }),
+      ...(chat.title === null ? { [base]: { ...(drawn[base] as object), ...noModel } } : {}),
+      [`${base}/bootstrap`]: () => ({ ...bootstrap, ...unnamed, messages: rows.get(id) ?? [], turn_state: idleTurn }),
       [`${base}/turn-state`]: idleTurn,
       [`${base}/messages`]: pageOf(id),
       [`POST ${base}/messages`]: postTo(id),
