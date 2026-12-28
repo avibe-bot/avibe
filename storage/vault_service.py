@@ -4349,7 +4349,33 @@ def _rotation_root(conn: Connection, rp_id: str, count: int, target: str | None 
 
 def _passkey_settings(conn: Connection) -> dict:
     value = _loads(conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == PASSKEY_SETTINGS_KEY)))
-    return value if isinstance(value, dict) else {}
+    if not isinstance(value, dict):
+        return {}
+    drift = value.get("drifted_since")
+    if not isinstance(drift, dict):
+        value.pop("drifted_since", None)
+    else:
+        value["drifted_since"] = {
+            fid: ts for fid, ts in drift.items()
+            if isinstance(ts, str) and ts.endswith(("+00:00", "Z")) and _parse_iso_datetime(ts)
+        }
+    return value
+
+
+def _save_passkey_drift(conn: Connection, settings: dict, drift: dict[str, str]) -> None:
+    if settings.get("drifted_since", {}) == drift:
+        return
+    if drift:
+        settings["drifted_since"] = drift
+    else:
+        settings.pop("drifted_since", None)
+    _save_rotation_meta(conn, PASSKEY_SETTINGS_KEY, settings)
+
+
+def _prune_passkey_drift(conn: Connection, survivor: str | None = None) -> None:
+    settings = _passkey_settings(conn)
+    drift = settings.get("drifted_since", {})
+    _save_passkey_drift(conn, settings, {fid: ts for fid, ts in drift.items() if fid == survivor})
 
 
 def _verified_surface(value: Any) -> bool:
@@ -4364,13 +4390,14 @@ def _verified_surfaces(row) -> list[dict]:
     return [s for s in saved[-32:] if _verified_surface(s)] if isinstance(saved, list) else []
 
 
-def _passkey_summary(row) -> dict:
+def _passkey_summary(row, drift: dict[str, str]) -> dict:
     surfaces = _verified_surfaces(row)
     provider = row["provider_id"] if row["aaguid"] else None
     return {
         "id": row["id"], "created_at": row["created_at"], "last_verified_at": row["last_verified_at"],
         "provider_id": provider, "independence": "unverified" if provider in (None, "unknown") else "verified",
         "status": row["status"] or "active", "is_legacy": row["aaguid"] is None,
+        "drifted_at": drift.get(row["id"]) if row["status"] == "drifted" else None,
         "verified_browser_count": len({s["browser_family"] for s in surfaces}),
         "verified_device_count": len({s["device_class"] for s in surfaces}),
     }
@@ -4499,8 +4526,16 @@ def record_passkey_status(conn: Connection, action: str, payload: Any, *, user_c
             changes["probe_fp"] = payload["probe_fp"]
         if "rollback_clear_proof" in payload:
             _verify_revoke_open(conn, payload)
+    # Assertions and repeat reports both move updated_at, not the onset of drift.
+    settings = _passkey_settings(conn)
+    drift = dict(settings.get("drifted_since", {}))
+    if action == "verified":
+        drift.pop(factor["id"], None)
+    elif factor["status"] != "drifted" or factor["id"] not in drift:
+        drift[factor["id"]] = now
+    _save_passkey_drift(conn, settings, drift)
     conn.execute(vault_auth_factors.update().where(c.id == factor["id"]).values(**changes))
-    return {"ok": True, "key": _passkey_summary({**factor, **changes})}
+    return {"ok": True, "key": _passkey_summary({**factor, **changes}, drift)}
 
 
 def get_vault_passkey_status(
@@ -4560,11 +4595,13 @@ def get_vault_passkey_status(
                 reason = "passkey_change_in_flight"
             elif _conversion_in_flight(conn, _standard_upgrade_now_iso()):
                 reason = "conversion_in_flight"
+        settings = _passkey_settings(conn)
+        drift = settings.get("drifted_since", {})
         return {
-            **status, "keys": [_passkey_summary(f) for f in factors], "max_keys": 2,
+            **status, "keys": [_passkey_summary(f, drift) for f in factors], "max_keys": 2,
             "extra_authz_factor_count": active_count - len(factors), "revoke_rollback_pending": pending,
             "can_add": add_reason is None, "add_blocked_reason": add_reason,
-            "single_key_notice_dismissed": configured and _passkey_settings(conn).get("single_key_notice_dismissed") is True,
+            "single_key_notice_dismissed": configured and settings.get("single_key_notice_dismissed") is True,
             "can_reset": configured and reason is None, "reset_blocked_reason": reason,
             "can_change": change_reason is None, "change_blocked_reason": change_reason,
             "staged_change_state": staged["state"] if staged else None, "legacy": legacy,
@@ -4596,6 +4633,7 @@ def reset_vault_passkey(conn: Connection, *, user_context: Any = None) -> dict[s
         cleared_rollback = _clear_revoke_rollback(conn)
         setup = conn.execute(state_meta.delete().where(state_meta.c.key == vault_setup.META_KEY))
         factors = conn.execute(vault_auth_factors.delete().where(vault_auth_factors.c.kind == "webauthn"))
+        _prune_passkey_drift(conn)
         challenges = conn.execute(
             vault_operation_challenges.delete().where(vault_operation_challenges.c.consumed_at.is_(None))
         )
@@ -8129,6 +8167,7 @@ def _commit_rotation(conn: Connection, state: dict, payload: dict, count: int, o
         removed = conn.execute(retire)
         if not removed.rowcount:
             raise VaultPasskeyChangeError("state_changed")
+        _prune_passkey_drift(conn, survivor if survivor != target else None)
         registrations = {survivor: registrations[survivor]} if survivor != target and survivor in registrations else {}
     if survivor != target:
         c = vault_auth_factors.c

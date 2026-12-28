@@ -702,8 +702,12 @@ def test_pending_revoke_blocks_custody_prunes_deletions_and_clears_on_empty_rese
     flow = Custody()
     _, target = flow.add()
     populate(flow, 6)
+    survivor = flow.status()["keys"][0]["id"]
+    for fid in (survivor, target["id"]):
+        flow.post("/api/vault/passkey/drifted", {"factor_id": fid})
     flow.start("replace", target["id"])
     status = flow.post("revoke", flow.candidate(revoke=True))["passkey"]
+    assert meta("vault.settings.v1")["drifted_since"] == {survivor: status["keys"][0]["drifted_at"]}
     assert status["revoke_rollback_pending"] and not status["can_change"] and not status["can_add"]
     assert status["change_blocked_reason"] == status["add_blocked_reason"] == "revoke_rollback_pending"
     for payload in ({}, {"mode": "add"}, {"mode": "replace"}):
@@ -731,6 +735,7 @@ def test_pending_revoke_blocks_custody_prunes_deletions_and_clears_on_empty_rese
     assert meta(ROLLBACK) is None
     event, = [r for r in rows(vault_audit) if r["event"] == "vault-passkey-reset"]
     assert json.loads(event["delivery"])["cleared_revoke_rollback"] is True
+    assert "drifted_since" not in meta("vault.settings.v1")
 
 
 @pytest.mark.parametrize("revoke", [False, True], ids=["replace", "revoke"])
@@ -774,6 +779,27 @@ def test_explicit_single_replace_cannot_downgrade_to_v1(size):
     assert result["passkey"]["key_count"] == 1 and rows(vault_auth_factors)[0]["user_handle"] == flow.handle
 
 
+def test_drifted_at_tracks_first_report_not_assertions_or_repeat_reports():
+    flow = Custody()
+    factor_id = flow.status()["keys"][0]["id"]
+    payload = {"factor_id": factor_id}
+    drifted = "/api/vault/passkey/drifted"
+    first = flow.post(drifted, payload)["key"]["drifted_at"]
+    assert first and first == rows(vault_auth_factors)[0]["updated_at"]
+    # Add accepts a real assertion from the original factor, updating its
+    # counter and timestamp without proving that the reported drift is gone.
+    original, other = flow.add()
+    factor = next(row for row in rows(vault_auth_factors) if row["id"] == factor_id)
+    assert factor["sign_count"] == 3 and factor["updated_at"] != first
+    assert original["drifted_at"] == first and other["drifted_at"] is None
+    assert flow.post(drifted, payload)["key"]["drifted_at"] == first
+    assert flow.status()["keys"][0]["drifted_at"] == first
+    verified = flow.post("/api/vault/passkey/verified", {**payload, "device_class": "macos",
+                         "browser_family": "chrome", "source_surface": "web"})
+    assert verified["key"]["drifted_at"] is None and flow.status()["keys"][0]["drifted_at"] is None
+    assert "drifted_since" not in meta("vault.settings.v1")
+
+
 def test_legacy_timestamp_private_verified_counts_and_bounded_surface_enum():
     flow = Custody()
     assert flow.status()["single_key_notice_dismissed"] is True
@@ -784,7 +810,7 @@ def test_legacy_timestamp_private_verified_counts_and_bounded_surface_enum():
     assert flow.status()["single_key_notice_dismissed"] is False
     key, = flow.status()["keys"]
     assert key == {"id": key["id"], "provider_id": None, "independence": "unverified", "created_at": PAST,
-                   "last_verified_at": None, "status": "active", "verified_device_count": 0,
+                   "last_verified_at": None, "drifted_at": None, "status": "active", "verified_device_count": 0,
                    "verified_browser_count": 0, "is_legacy": True}
     verified = "/api/vault/passkey/verified"
     drifted = "/api/vault/passkey/drifted"
