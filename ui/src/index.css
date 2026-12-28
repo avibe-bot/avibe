@@ -447,7 +447,7 @@ body:has([data-tab-bar-sheet]) [data-mobile-tab-bar] {
      installed would draw every weight with that cut. */
   --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
     Helvetica, Arial, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo,
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo,
     Consolas, monospace;
   --font-display: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto,
     Helvetica, Arial, sans-serif;
