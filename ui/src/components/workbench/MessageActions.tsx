@@ -272,7 +272,7 @@ function MessageBar({ message, bubble, words = null, emojisOnly = false, onQuote
           }}
         />
       ) : null}
-      {hasActionRow && <div className={onReact ? 'flex items-center border-t border-border' : 'flex items-center'}>
+      {hasActionRow && <div className={onReact ? 'flex items-center overflow-x-auto border-t border-border' : 'flex items-center overflow-x-auto'}>
         {onQuote ? (
           <Button
             variant="ghost"

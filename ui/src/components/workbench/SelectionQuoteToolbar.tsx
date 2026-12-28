@@ -655,7 +655,6 @@ export const SelectionQuoteToolbar: React.FC<{
           <Button
             variant="ghost"
             data-selection-kept=""
-            aria-pressed={Boolean(keptAlready)}
             className={itemClass}
             onPointerDown={handlePointerDown}
             onPointerUp={(e) => handlePointerUp(e, runKeep)}

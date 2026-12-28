@@ -2,7 +2,7 @@
 // Rows follow the shipped Inbox two-line surface (`ConversationRowBody`): first line what awaits
 // or was saved, second line the topic or chat; 急 and 不急 as quiet words at line 1 end.
 // ui/design: todo/states/*
-import { useEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { BookmarkMinus, Check, ChevronRight, Ellipsis, RefreshCw } from 'lucide-react';
@@ -118,9 +118,19 @@ const SHEET_ROW = 'flex w-full items-center gap-3 rounded-lg px-3 py-3 text-left
 const POPOVER_ROW = 'flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-scope-sentence text-foreground transition hover:bg-wash focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
 
 /** What one can do with a thing that waits: set how urgent it is, or cross it off. */
-function TodoChoices({ todo, sheet, onDone }: { todo: TodoItem; sheet: boolean; onDone: () => void }) {
+function TodoChoices({
+  todo,
+  sheet,
+  onStrike,
+  onDone,
+}: {
+  todo: TodoItem;
+  sheet: boolean;
+  onStrike: (todo: TodoItem, keyboard: boolean) => void;
+  onDone: () => void;
+}) {
   const { t } = useTranslation();
-  const { setTodoHurry, strikeTodo } = useTodosContext();
+  const { setTodoHurry } = useTodosContext();
   const row = sheet ? SHEET_ROW : POPOVER_ROW;
   const degrees: [TodoHurry, string][] = [
     ['urgent', t('todo.urgent')],
@@ -129,15 +139,14 @@ function TodoChoices({ todo, sheet, onDone }: { todo: TodoItem; sheet: boolean; 
   ];
   return (
     <div className="flex flex-col">
-      <div role="radiogroup" aria-label={t('todo.hurryTitle')} className="flex flex-col">
+      <div role="group" aria-label={t('todo.hurryTitle')} className="flex flex-col">
         {degrees.map(([hurry, label]) => {
           const on = todo.hurry === hurry;
           return (
             <button
               key={String(hurry)}
               type="button"
-              role="radio"
-              aria-checked={on}
+              aria-pressed={on}
               data-hurry-choice={String(hurry)}
               className={row}
               onClick={() => {
@@ -158,8 +167,8 @@ function TodoChoices({ todo, sheet, onDone }: { todo: TodoItem; sheet: boolean; 
         type="button"
         data-todo-cross=""
         className={row}
-        onClick={() => {
-          strikeTodo(todo);
+        onClick={(event) => {
+          onStrike(todo, event.detail === 0);
           onDone();
         }}
       >
@@ -173,19 +182,22 @@ function TodoRow({
   todo,
   finePointer,
   onOpen,
+  onStrike,
 }: {
   todo: TodoItem;
   finePointer: boolean;
   onOpen: (todo: TodoItem) => void;
+  onStrike: (todo: TodoItem, keyboard: boolean) => void;
 }) {
   const { t } = useTranslation();
-  const { strikeTodo } = useTodosContext();
   const { bot, name, place } = useTodoWho(todo);
   const [menu, setMenu] = useState<'sheet' | 'popover' | null>(null);
+  const rowLinkRef = useRef<HTMLAnchorElement | null>(null);
+  const closedByOutsidePointerRef = useRef(false);
   const href = hrefOf(todo.session_id, todo.message_id);
   const opens = useCardOpen(href, () => onOpen(todo));
   const { row: swipeRow, sliderRef, actionRef, settling, cancel } = useCardSwipe({
-    end: finePointer ? null : { mode: 'commit', onCommit: () => strikeTodo(todo) },
+    end: finePointer ? null : { mode: 'commit', onCommit: () => onStrike(todo, false) },
   });
   const long = useLongPress(() => {
     cancel();
@@ -217,18 +229,21 @@ function TodoRow({
           <BotAvatar avatar={bot?.avatar ?? null} name={name} size={24} />
           <span className="min-w-0 truncate">{todo.line}</span>
         </DialogTitle>
-        <TodoChoices todo={todo} sheet onDone={() => setMenu(null)} />
+        <TodoChoices todo={todo} sheet onStrike={onStrike} onDone={() => setMenu(null)} />
       </DialogContent>
     </Dialog>
   );
 
-  return (
+  const rowSurface = (
     <div
       data-flip-id={todo.id}
       {...swipeRow}
       onContextMenu={(event: MouseEvent<HTMLElement>) => {
         event.preventDefault();
-        if (menu === null) setMenu(finePointer ? 'popover' : 'sheet');
+        if (menu === null) {
+          closedByOutsidePointerRef.current = false;
+          setMenu(finePointer ? 'popover' : 'sheet');
+        }
       }}
       className={clsx('relative', !finePointer && 'touch-pan-y touch-pinch-zoom')}
     >
@@ -272,6 +287,7 @@ function TodoRow({
             }
             title={(
               <Link
+                ref={rowLinkRef}
                 to={href}
                 {...opens.link}
                 draggable={false}
@@ -300,24 +316,19 @@ function TodoRow({
                   )}
                 </span>
                 {finePointer ? (
-                  <Popover open={menu === 'popover'} onOpenChange={(next) => setMenu(next ? 'popover' : null)}>
-                    <PopoverTrigger asChild>
-                      <button
-                        type="button"
-                        data-todo-menu=""
-                        aria-label={t('todo.more')}
-                        className={clsx(
-                          'size-5 shrink-0 place-items-center rounded text-muted transition hover:bg-wash hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
-                          menu === 'popover' ? 'grid' : 'hidden group-hover/entry:grid group-focus-within/entry:grid',
-                        )}
-                      >
-                        <Ellipsis className="size-3.5" />
-                      </button>
-                    </PopoverTrigger>
-                    <PopoverContent align="end" className="w-40 p-1">
-                      <TodoChoices todo={todo} sheet={false} onDone={() => setMenu(null)} />
-                    </PopoverContent>
-                  </Popover>
+                  <PopoverTrigger asChild>
+                    <button
+                      type="button"
+                      data-todo-menu=""
+                      aria-label={t('todo.more')}
+                      className={clsx(
+                        'size-5 shrink-0 place-items-center rounded text-muted transition hover:bg-wash hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                        menu === 'popover' ? 'grid' : 'hidden group-hover/entry:grid group-focus-within/entry:grid',
+                      )}
+                    >
+                      <Ellipsis className="size-3.5" />
+                    </button>
+                  </PopoverTrigger>
                 ) : null}
               </>
             )}
@@ -338,7 +349,7 @@ function TodoRow({
                 <button
                   type="button"
                   data-todo-cross=""
-                  onClick={() => strikeTodo(todo)}
+                  onClick={(event) => onStrike(todo, event.detail === 0)}
                   className="sr-only pointer-events-none shrink-0 rounded text-scope-meta font-medium leading-4 text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover/entry:not-sr-only group-hover/entry:pointer-events-auto group-hover/entry:whitespace-nowrap group-focus-within/entry:not-sr-only group-focus-within/entry:pointer-events-auto group-focus-within/entry:whitespace-nowrap"
                 >
                   {crossLabel}
@@ -360,20 +371,59 @@ function TodoRow({
           </button>
         ) : null}
       </div>
-      {sheet}
     </div>
+  );
+
+  // Render PopoverContent and sheet as siblings of rowSurface (outside <article> and swipeRow)
+  // so portaled React clicks never bubble to useCardOpen and sheet drags never reach useCardSwipe.
+  return (
+    <>
+      {finePointer ? (
+        <Popover
+          open={menu === 'popover'}
+          onOpenChange={(next) => {
+            if (next) closedByOutsidePointerRef.current = false;
+            setMenu(next ? 'popover' : null);
+          }}
+        >
+          {rowSurface}
+          <PopoverContent
+            align="end"
+            className="w-40 p-1"
+            onPointerDownOutside={() => {
+              closedByOutsidePointerRef.current = true;
+            }}
+            onCloseAutoFocus={(event) => {
+              // The "More" trigger returns to display:none once closed; focus the visible row link instead.
+              event.preventDefault();
+              const outside = closedByOutsidePointerRef.current;
+              closedByOutsidePointerRef.current = false;
+              if (!outside && rowLinkRef.current?.isConnected) {
+                rowLinkRef.current.focus();
+              }
+            }}
+          >
+            <TodoChoices todo={todo} sheet={false} onStrike={onStrike} onDone={() => setMenu(null)} />
+          </PopoverContent>
+        </Popover>
+      ) : (
+        rowSurface
+      )}
+      {sheet}
+    </>
   );
 }
 
 function CrossedRow({
   crossed,
   onOpen,
+  onPutBack,
 }: {
   crossed: StruckTodoItem;
   onOpen: (item: Pick<TodoItem, 'session_id' | 'message_id' | 'words'>) => void;
+  onPutBack: (crossed: StruckTodoItem, keyboard: boolean) => void;
 }) {
   const { t } = useTranslation();
-  const { putBackTodo } = useTodosContext();
   const { bot, name } = useTodoWho(crossed);
 
   const ended = crossed.struck_by.kind === 'ended';
@@ -427,7 +477,7 @@ function CrossedRow({
             <button
               type="button"
               data-put-back=""
-              onClick={() => putBackTodo(crossed)}
+              onClick={(event) => onPutBack(crossed, event.detail === 0)}
               className="press shrink-0 rounded px-1 text-scope-meta font-semibold leading-5 text-mint-ink hover:bg-mint-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               {t('todo.putBack')}
@@ -500,7 +550,10 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const { todos, struckToday, todosStatus, todosLoadedOnce, todosRefreshFailed } = useTodos();
-  const { refreshTodos } = useTodosContext();
+  const { refreshTodos, strikeTodo, putBackTodo } = useTodosContext();
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const leavingTodoRef = useRef<{ id: string; next: string[] } | null>(null);
+  const leavingCrossedRef = useRef<{ id: string; next: string[] } | null>(null);
 
   const crossed = useMemo(() => struckMessageTodos(struckToday), [struckToday]);
   const rows = useMemo(() => waitingTodos(todos), [todos]);
@@ -517,6 +570,69 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
     () => [...rows.map((each) => each.id), ...pale.map((each) => each.id)],
     [rows, pale],
   );
+
+  const handleStrike = (todo: TodoItem, keyboard: boolean) => {
+    if (keyboard) {
+      const idx = flipIds.indexOf(todo.id);
+      leavingTodoRef.current = {
+        id: todo.id,
+        next: idx >= 0 ? [...flipIds.slice(idx + 1), ...flipIds.slice(0, idx).reverse()] : [],
+      };
+    } else {
+      leavingTodoRef.current = null;
+    }
+    strikeTodo(todo);
+  };
+
+  const handlePutBack = (item: StruckTodoItem, keyboard: boolean) => {
+    if (keyboard) {
+      const crossedIds = crossed.map((each) => each.id);
+      const idx = crossedIds.indexOf(item.id);
+      leavingCrossedRef.current = {
+        id: item.id,
+        next: idx >= 0 ? [...crossedIds.slice(idx + 1), ...crossedIds.slice(0, idx).reverse()] : [],
+      };
+    } else {
+      leavingCrossedRef.current = null;
+    }
+    putBackTodo(item);
+  };
+
+  useLayoutEffect(() => {
+    const leaving = leavingTodoRef.current;
+    if (!leaving || flipIds.includes(leaving.id)) return;
+    leavingTodoRef.current = null;
+    const root = rootRef.current;
+    if (!root) return;
+    const byId = new Map(
+      Array.from(root.querySelectorAll<HTMLElement>('[data-todo]:not([data-flip-ghost] *)'))
+        .map((el) => [el.dataset.todo, el]),
+    );
+    const nextId = leaving.next.find((id) => byId.has(id));
+    const target = (nextId ? byId.get(nextId)?.querySelector<HTMLElement>('a[href]') : null)
+      ?? root.querySelector<HTMLElement>('[data-folded="crossed"] > button')
+      ?? document.querySelector<HTMLElement>('[data-inbox-filter="todo"]');
+    target?.focus();
+  }, [flipIds]);
+
+  useLayoutEffect(() => {
+    const leaving = leavingCrossedRef.current;
+    if (!leaving || crossed.some((each) => each.id === leaving.id)) return;
+    leavingCrossedRef.current = null;
+    const root = rootRef.current;
+    if (!root) return;
+    const byId = new Map(
+      Array.from(root.querySelectorAll<HTMLElement>('[data-crossed]'))
+        .map((el) => [el.dataset.crossed, el]),
+    );
+    const nextId = leaving.next.find((id) => byId.has(id));
+    const nextEl = nextId ? byId.get(nextId) : null;
+    const target = nextEl?.querySelector<HTMLElement>('a[href], [data-put-back]')
+      ?? root.querySelector<HTMLElement>('[data-folded="crossed"] > button')
+      ?? root.querySelector<HTMLElement>('[data-todo]:not([data-flip-ghost] *) a[href]')
+      ?? document.querySelector<HTMLElement>('[data-inbox-filter="todo"]');
+    target?.focus();
+  }, [crossed]);
 
   // First load: Inbox's own skeleton rows; failed initial load never looks empty.
   if (!todosLoadedOnce && (todosStatus === 'idle' || todosStatus === 'loading')) {
@@ -548,7 +664,7 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
   }
 
   return (
-    <div data-todo-tab="" className="flex flex-col gap-3">
+    <div ref={rootRef} data-todo-tab="" className="flex flex-col gap-3">
       {todosRefreshFailed ? <ListLoadError message={t('todo.loadError')} onRetry={refreshTodos} /> : null}
       {rows.length === 0 && pale.length === 0 ? (
         <p data-inbox-empty="" className="px-4 py-16 text-center text-scope-lead text-muted">
@@ -558,10 +674,10 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
         <div className={PANEL_CLASS}>
           <FlipList ids={flipIds} group="todo" className="flex flex-col gap-0.5 px-2 py-2">
             {rows.map((todo) => (
-              <TodoRow key={todo.id} todo={todo} finePointer={finePointer} onOpen={open} />
+              <TodoRow key={todo.id} todo={todo} finePointer={finePointer} onOpen={open} onStrike={handleStrike} />
             ))}
             {pale.map((todo) => (
-              <TodoRow key={todo.id} todo={todo} finePointer={finePointer} onOpen={open} />
+              <TodoRow key={todo.id} todo={todo} finePointer={finePointer} onOpen={open} onStrike={handleStrike} />
             ))}
           </FlipList>
         </div>
@@ -569,7 +685,7 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
       {crossed.length > 0 ? (
         <Folded name="crossed" label={t('todo.crossedToday')} count={crossed.length}>
           {crossed.map((each) => (
-            <CrossedRow key={each.id} crossed={each} onOpen={open} />
+            <CrossedRow key={each.id} crossed={each} onOpen={open} onPutBack={handlePutBack} />
           ))}
         </Folded>
       ) : null}
@@ -586,7 +702,7 @@ function KeptRow({
   keep: KeepItem;
   finePointer: boolean;
   onOpen: (keep: KeepItem) => void;
-  onUnkeep: (keep: KeepItem) => void;
+  onUnkeep: (keep: KeepItem, keyboard: boolean) => void;
 }) {
   const { t } = useTranslation();
   const { botForHandle, botForSession, displayName } = useBots();
@@ -596,7 +712,7 @@ function KeptRow({
   const href = hrefOf(keep.session_id, keep.message_id);
   const opens = useCardOpen(href, () => onOpen(keep));
   const { row: swipeRow, sliderRef, actionRef, settling } = useCardSwipe({
-    end: finePointer ? null : { mode: 'commit', onCommit: () => onUnkeep(keep) },
+    end: finePointer ? null : { mode: 'commit', onCommit: () => onUnkeep(keep, false) },
   });
   const unkeepLabel = t('todo.unkeep');
 
@@ -667,7 +783,7 @@ function KeptRow({
                 <button
                   type="button"
                   data-kept-unkeep=""
-                  onClick={() => onUnkeep(keep)}
+                  onClick={(event) => onUnkeep(keep, event.detail === 0)}
                   className="sr-only pointer-events-none shrink-0 rounded text-scope-meta font-medium leading-4 text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover/entry:not-sr-only group-hover/entry:pointer-events-auto group-hover/entry:whitespace-nowrap group-focus-within/entry:not-sr-only group-focus-within/entry:pointer-events-auto group-focus-within/entry:whitespace-nowrap"
                 >
                   {unkeepLabel}
@@ -680,7 +796,7 @@ function KeptRow({
           <button
             type="button"
             data-kept-unkeep=""
-            onClick={() => onUnkeep(keep)}
+            onClick={(event) => onUnkeep(keep, event.detail === 0)}
             className="sr-only pointer-events-none focus-visible:not-sr-only focus-visible:pointer-events-auto focus-visible:absolute focus-visible:right-1.5 focus-visible:top-1/2 focus-visible:z-10 focus-visible:inline-flex focus-visible:h-7 focus-visible:-translate-y-1/2 focus-visible:items-center focus-visible:rounded-md focus-visible:bg-surface focus-visible:px-2 focus-visible:text-scope-meta focus-visible:font-medium focus-visible:text-foreground focus-visible:shadow-elevation-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             {unkeepLabel}
@@ -706,6 +822,25 @@ export function KeptList({
   const finePointer = finePointerProp ?? detectedFinePointer;
   const { keeps, keepsStatus, keepsLoadedOnce, keepsRefreshFailed } = useTodos();
   const { unkeepWithUndo, refreshKeeps } = useTodosContext();
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const leavingKeepRef = useRef<{ id: string; next: string[]; fallback: HTMLElement | null } | null>(null);
+
+  useLayoutEffect(() => {
+    const leaving = leavingKeepRef.current;
+    if (!leaving || keeps.some((each) => each.id === leaving.id)) return;
+    leavingKeepRef.current = null;
+    const section = sectionRef.current;
+    const byId = section
+      ? new Map(
+          Array.from(section.querySelectorAll<HTMLElement>('[data-kept]:not([data-flip-ghost] *)'))
+            .map((el) => [el.dataset.kept, el]),
+        )
+      : new Map<string | undefined, HTMLElement>();
+    const nextId = leaving.next.find((id) => byId.has(id));
+    const target = (nextId ? byId.get(nextId)?.querySelector<HTMLElement>('a[href]') : null)
+      ?? (leaving.fallback?.isConnected ? leaving.fallback : null);
+    target?.focus();
+  }, [keeps]);
 
   // First read in progress: draw nothing (no heading, no skeleton).
   if (!keepsLoadedOnce && (keepsStatus === 'idle' || keepsStatus === 'loading')) return null;
@@ -713,7 +848,7 @@ export function KeptList({
   // First read failed: draw heading + inline retry alert so saved items never look gone.
   if (!keepsLoadedOnce && keepsStatus === 'failed') {
     return (
-      <section data-kept-list="" className="flex flex-col gap-1.5 pt-2">
+      <section ref={sectionRef} data-kept-list="" className="flex flex-col gap-1.5 pt-2">
         <h2 className="px-2.5 text-[12px] font-semibold text-muted">{t('todo.keptHeading')}</h2>
         <ListLoadError message={t('todo.keepLoadError')} onRetry={refreshKeeps} />
       </section>
@@ -731,15 +866,34 @@ export function KeptList({
     onOpen?.();
   };
 
+  const handleUnkeep = (keep: KeepItem, keyboard: boolean) => {
+    if (keyboard) {
+      const keepIds = keeps.map((each) => each.id);
+      const idx = keepIds.indexOf(keep.id);
+      const section = sectionRef.current;
+      const fallback = section?.closest('[role="dialog"]')?.querySelector<HTMLElement>('input')
+        ?? section?.parentElement?.querySelector<HTMLElement>('input')
+        ?? document.querySelector<HTMLElement>('main input, input[type="search"], input');
+      leavingKeepRef.current = {
+        id: keep.id,
+        next: idx >= 0 ? [...keepIds.slice(idx + 1), ...keepIds.slice(0, idx).reverse()] : [],
+        fallback: fallback ?? null,
+      };
+    } else {
+      leavingKeepRef.current = null;
+    }
+    unkeepWithUndo(keep);
+  };
+
   return (
-    <section data-kept-list="" className="flex flex-col gap-1.5 pt-2">
+    <section ref={sectionRef} data-kept-list="" className="flex flex-col gap-1.5 pt-2">
       <h2 className="px-2.5 text-[12px] font-semibold text-muted">{t('todo.keptHeading')}</h2>
       {keepsRefreshFailed ? <ListLoadError message={t('todo.keepLoadError')} onRetry={refreshKeeps} /> : null}
       {keeps.length > 0 ? (
         <div className={PANEL_CLASS}>
           <FlipList ids={keeps.map((each) => each.id)} group="kept" className="flex flex-col gap-0.5 px-2 py-2">
             {keeps.map((each) => (
-              <KeptRow key={each.id} keep={each} finePointer={finePointer} onOpen={open} onUnkeep={unkeepWithUndo} />
+              <KeptRow key={each.id} keep={each} finePointer={finePointer} onOpen={open} onUnkeep={handleUnkeep} />
             ))}
           </FlipList>
         </div>

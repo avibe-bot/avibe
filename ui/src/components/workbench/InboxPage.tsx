@@ -136,36 +136,49 @@ const InboxControlsRow = memo(function InboxControlsRow({
   const leftRef = useRef<HTMLDivElement>(null);
   const rightRef = useRef<HTMLDivElement>(null);
   const probeRef = useRef<HTMLSpanElement>(null);
+  const markAllProbeRef = useRef<HTMLSpanElement>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [roomy, setRoomy] = useState(true);
+  const [compactMarkAll, setCompactMarkAll] = useState(false);
   const unreadLabel = t('workbench.inbox.filterUnread');
   const allLabel = t('workbench.inbox.filterAll');
   const todoLabel = t('todo.tab');
+  const markAllLabel = t('workbench.inbox.markAllRead');
+  const showMarkAll = canChat && totalUnread > 0 && filter !== 'todo';
+  const canCompactMarkAll = showMarkAll && showTodoTab;
+  const isCompactMarkAll = canCompactMarkAll && compactMarkAll;
   const labels: Record<FilterMode, string> = { unread: unreadLabel, all: allLabel, todo: todoLabel };
   const tabs: readonly FilterMode[] = showTodoTab ? MANAGER_FILTER_TABS : BASE_FILTER_TABS;
 
   useLayoutEffect(() => {
-    if (mode === 'all') return undefined;
+    if (mode === 'all' && !canCompactMarkAll) return undefined;
     const whole = rowRef.current;
     const words = leftRef.current;
     const acts = rightRef.current;
-    const word = probeRef.current;
-    if (!whole || !words || !acts || !word) return undefined;
+    const bellWord = probeRef.current;
+    const markAllProbe = markAllProbeRef.current;
+    if (!whole || !words || !acts || !bellWord || !markAllProbe) return undefined;
     const measure = () => {
       const style = getComputedStyle(whole);
       const room = whole.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
       if (room <= 0) return;
-      const shown = acts.querySelector<HTMLElement>('[data-inbox-bell-word]');
-      // Acts without the bell's word; the word with its gap; and 20 px of air between both sides.
-      const bare = acts.offsetWidth - (shown ? shown.offsetWidth + 6 : 0);
-      setRoomy(words.offsetWidth + 20 + bare + word.offsetWidth + 6 <= room);
+      const bellBare = 32;
+      const rightGap = showMarkAll ? 6 : 0;
+      const markAllFull = showMarkAll ? markAllProbe.offsetWidth : 0;
+      const fitsMarkAllWord = !canCompactMarkAll
+        || (words.offsetWidth + 12 + markAllFull + rightGap + bellBare <= room);
+      setCompactMarkAll(!fitsMarkAllWord);
+      if (mode !== 'all') {
+        const markAllWidth = showMarkAll ? (fitsMarkAllWord ? markAllFull : 32) : 0;
+        setRoomy(words.offsetWidth + 20 + markAllWidth + rightGap + bellBare + bellWord.offsetWidth + 6 <= room);
+      }
     };
     measure();
     if (typeof ResizeObserver === 'undefined') return undefined;
     const observer = new ResizeObserver(measure);
     for (const each of [whole, words, acts]) observer.observe(each);
     return () => observer.disconnect();
-  }, [mode, totalUnread, unreadSessions, todoCount, showTodoTab, unreadLabel, allLabel, todoLabel]);
+  }, [mode, showMarkAll, canCompactMarkAll, totalUnread, unreadSessions, todoCount, showTodoTab, unreadLabel, allLabel, todoLabel, markAllLabel]);
 
   const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     let nextIndex: number | null = null;
@@ -229,29 +242,43 @@ const InboxControlsRow = memo(function InboxControlsRow({
       </div>
       <span className="min-w-3 flex-1" />
       <div ref={rightRef} className="flex shrink-0 items-center gap-1.5">
-        <Presence show={canChat && totalUnread > 0 && filter !== 'todo'} kind="fade">
+        <Presence show={showMarkAll} kind="fade">
           {() => (
             <button
               type="button"
               data-inbox-control=""
               data-inbox-markall=""
+              data-compact={isCompactMarkAll ? 'true' : undefined}
+              aria-label={markAllLabel}
+              title={isCompactMarkAll ? markAllLabel : undefined}
               onClick={onMarkAllRead}
-              className="press inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-field px-2.5 text-[12px] font-semibold text-foreground transition hover:bg-field-hover active:bg-field-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className={clsx(
+                'press inline-flex h-8 shrink-0 items-center justify-center whitespace-nowrap rounded-md bg-field text-[12px] font-semibold text-foreground transition hover:bg-field-hover active:bg-field-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                isCompactMarkAll ? 'w-8' : 'gap-1.5 px-2.5',
+              )}
             >
-              <CheckCheck className="size-3.5 shrink-0" />
-              {t('workbench.inbox.markAllRead')}
+              <CheckCheck className="size-3.5 shrink-0" aria-hidden="true" />
+              {isCompactMarkAll ? null : markAllLabel}
             </button>
           )}
         </Presence>
         <InboxBellPopover word={roomy} />
       </div>
-      {/* Bell mode text, measured out of sight without moving the visible row. */}
+      {/* Optional action labels, measured out of sight without moving the visible row. */}
       <span
         ref={probeRef}
         aria-hidden="true"
         className="pointer-events-none invisible absolute left-0 top-0 whitespace-nowrap text-[12px] font-medium"
       >
         {mode === 'all' ? '' : t(`workbench.notifications.mode.${mode}`)}
+      </span>
+      <span
+        ref={markAllProbeRef}
+        aria-hidden="true"
+        className="pointer-events-none invisible absolute left-0 top-0 inline-flex h-8 items-center gap-1.5 whitespace-nowrap px-2.5 text-[12px] font-semibold"
+      >
+        <CheckCheck className="size-3.5 shrink-0" aria-hidden="true" />
+        {markAllLabel}
       </span>
     </div>
   );
@@ -324,7 +351,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   const leavingRef = useRef<{ id: string; next: string[] } | null>(null);
   const onListClickCapture = (event: ReactMouseEvent<HTMLDivElement>) => {
     leavingRef.current = null;
-    if (filter !== 'unread' || event.detail !== 0) return;
+    if (activeFilter !== 'unread' || event.detail !== 0) return;
     const row = (event.target as Element | null)?.closest('[data-inbox-mark]')?.closest<HTMLElement>('[data-flip-id]:not([data-flip-ghost])');
     const id = row?.dataset.flipId;
     if (!row || !id || !row.contains(document.activeElement)) return;
@@ -339,7 +366,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   useLayoutEffect(() => {
     const leaving = leavingRef.current;
     if (!leaving) return;
-    if (filter !== 'unread') { leavingRef.current = null; return; }
+    if (activeFilter !== 'unread') { leavingRef.current = null; return; }
     if (visible.some((s) => s.session_id === leaving.id)) return;
     leavingRef.current = null;
     if (document.activeElement && document.activeElement !== document.body) return;
@@ -353,7 +380,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     const target = (nextId ? byId.get(nextId)?.querySelector<HTMLElement>('a[href]') : null)
       ?? root.querySelector<HTMLElement>('[data-inbox-filter="unread"]');
     target?.focus();
-  }, [visible, filter]);
+  }, [visible, activeFilter]);
 
   const unsavedChanges = useContext(UnsavedChangesContext);
   const openSession = useCallback((s: InboxSession) => {
@@ -415,16 +442,16 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     return ids;
   }, [inboxSessions]);
   const unreadNotLoaded = useMemo(() => {
-    if (!nextCursor || filter === 'all') return false;
+    if (!nextCursor || activeFilter === 'all') return false;
     for (const [id, n] of Object.entries(unreadBySession)) {
       if (n > 0 && !loadedSessionIds.has(id)) return true;
     }
     return false;
-  }, [filter, loadedSessionIds, nextCursor, unreadBySession]);
-  const hasMore = !!nextCursor && (filter === 'all' || unreadNotLoaded);
+  }, [activeFilter, loadedSessionIds, nextCursor, unreadBySession]);
+  const hasMore = !!nextCursor && (activeFilter === 'all' || unreadNotLoaded);
   const onLoadMore = useCallback(() => {
-    void loadMore(filter === 'unread' ? 'unread' : 'any');
-  }, [filter, loadMore]);
+    void loadMore(activeFilter === 'unread' ? 'unread' : 'any');
+  }, [activeFilter, loadMore]);
 
   const flipIds = useMemo(() => [
     ...visible.map((row) => row.session_id),
@@ -433,7 +460,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   // Rows from the device's snapshot can stand here before the counts, and the counts before the
   // rows they count: "all caught up" is said only when both have answered and agree.
   const nothingKnown = inboxSessions.length === 0
-    || (filter === 'unread' && visible.length === 0 && (!countsKnown || unreadSessions > 0));
+    || (activeFilter === 'unread' && visible.length === 0 && (!countsKnown || unreadSessions > 0));
   const showSkeleton = nothingKnown && feedStatus === 'pending';
   const showFailed = nothingKnown && feedStatus === 'failed';
   const rowsHandover = useSkeletonHandover(showSkeleton);
@@ -523,7 +550,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
           </div>
         ) : showEmpty ? (
           <p data-inbox-empty="" className="px-4 py-16 text-center text-scope-lead text-muted">
-            {filter === 'unread' ? t('workbench.inbox.allClearTitle') : t('workbench.inbox.emptyTitle')}
+            {activeFilter === 'unread' ? t('workbench.inbox.allClearTitle') : t('workbench.inbox.emptyTitle')}
           </p>
         ) : (
           <div className="flex flex-col gap-3">
@@ -533,7 +560,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
               </div>
             ) : (
               <div className={PANEL_CLASS}>
-                <FlipList ids={flipIds} group={filter} className={clsx('flex flex-col gap-0.5 px-2 py-2', rowsHandover)}>
+                <FlipList ids={flipIds} group={activeFilter} className={clsx('flex flex-col gap-0.5 px-2 py-2', rowsHandover)}>
                   {visible.map((session) => {
                     const bot = botForSession(session.session_id);
                     const category = session.category ?? inboxCategory(session.session_id, roster.sessionIds, categoryBySession);

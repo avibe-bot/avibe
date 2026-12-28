@@ -6,8 +6,12 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import en from '../../../i18n/en.json';
 import { BotsContext, type BotsState } from '../../../context/BotsContext';
+import { ToastProvider } from '../../../context/ToastProvider';
+import { useToast } from '../../../context/ToastContext';
 import type { Bot } from '../../../lib/bots';
 import { RouteSurfaceActivityBoundary } from '../../RouteSurfaceActivityBoundary';
+import { TodosContext } from '../todo/TodosContext';
+import { TodoStore } from '../todo/todoStore';
 import { SearchPalette } from './SearchPalette';
 
 const api = vi.hoisted(() => ({
@@ -161,5 +165,71 @@ describe('SearchPalette owner and presentation lifetime', () => {
     expect(screen.getByText('旧伙伴话题')).toBeTruthy();
     expect(document.querySelectorAll('.bot-avatar')).toHaveLength(2);
     expect(document.body.textContent).not.toContain('gone_bot');
+  });
+
+  it('keeps Undo toast clickable and does not dismiss the modal palette when Unsave is undone', async () => {
+    const store = new TodoStore();
+    const keptItem = {
+      id: 'k_1',
+      message_id: 'm_1',
+      session_id: 'ses_1',
+      partner: null,
+      topic: null,
+      title: 'Notes',
+      line: 'Important saved note',
+      words: null,
+      at: new Date().toISOString(),
+    };
+    store.seed({ keeps: [keptItem], keepsStatus: 'loaded', keepsLoadedOnce: true });
+    const onClose = vi.fn();
+
+    function PaletteWithUndoToast() {
+      const { showToast } = useToast();
+      return (
+        <TodosContext.Provider
+          value={{
+            store,
+            canManageTodos: true,
+            addTodo: () => {},
+            strikeTodo: () => {},
+            putBackTodo: () => {},
+            setTodoHurry: () => {},
+            setKeep: () => {},
+            unkeepWithUndo: (keep) => {
+              store.seed({ keeps: [], keepsStatus: 'loaded', keepsLoadedOnce: true });
+              showToast('Removed from Saved', 'success', {
+                label: 'Undo',
+                onClick: () => store.seed({ keeps: [keep], keepsStatus: 'loaded', keepsLoadedOnce: true }),
+              });
+            },
+            refreshTodos: () => {},
+            refreshKeeps: () => {},
+          }}
+        >
+          {view(true, true, onClose)}
+        </TodosContext.Provider>
+      );
+    }
+
+    render(
+      <ToastProvider>
+        <PaletteWithUndoToast />
+      </ToastProvider>,
+    );
+
+    await screen.findByText('Important saved note');
+    fireEvent.click(document.querySelector('[data-kept-unkeep]')!);
+
+    const undoBtn = await screen.findByRole('button', { name: 'Undo', hidden: true });
+    const toastCard = undoBtn.closest('[role="status"]');
+    expect(toastCard?.className).toContain('pointer-events-auto');
+    expect(undoBtn.closest('[data-toast-region]')).toBeTruthy();
+
+    // Pointer-down + click on Undo outside the modal dialog must NOT close the palette and MUST restore the item.
+    fireEvent.pointerDown(undoBtn);
+    fireEvent.click(undoBtn);
+
+    await screen.findByText('Important saved note');
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

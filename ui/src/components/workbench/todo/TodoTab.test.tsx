@@ -3,13 +3,13 @@ import { StrictMode } from 'react';
 import { createInstance } from 'i18next';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import en from '../../../i18n/en.json';
 import zh from '../../../i18n/zh.json';
 import { ApiContext } from '../../../context/apiContextInstance';
-import type { ApiContextType, KeepItem, StruckTodoItem, TodoItem, WorkbenchEventHandlers, WorkbenchMessage } from '../../../context/ApiContext';
+import { ApiError, type ApiContextType, type KeepItem, type StruckTodoItem, type TodoItem, type WorkbenchEventHandlers, type WorkbenchMessage } from '../../../context/ApiContext';
 import { BotsContext, type BotsState } from '../../../context/BotsContext';
 import { InstanceAuthorizationContext } from '../../../context/InstanceAuthorizationContext';
 import { ToastProvider } from '../../../context/ToastProvider';
@@ -621,5 +621,272 @@ describe('TodosProvider live SSE and Undo toast', () => {
     );
 
     await screen.findByText('Loaded under StrictMode');
+  });
+
+  it('desktop row menu choices update hurry without navigating and restore focus to the row link on close', async () => {
+    const updatedRow = sampleTodo({ id: 'm1:0', line: 'Review schema', hurry: 'urgent' });
+    const store = new TodoStore({
+      getTodos: async () => ({ todos: [updatedRow], struck_today: [], server_time: '' }),
+      putMessageTodo: async () => ({ todo: updatedRow, changed: true }),
+      getKeeps: async () => ({ keeps: [] }),
+      putMessageKeep: async () => ({ kept: false }),
+    });
+    store.seed({
+      todos: [sampleTodo({ id: 'm1:0', line: 'Review schema', hurry: null })],
+      todosStatus: 'loaded',
+      todosLoadedOnce: true,
+    });
+    const setTodoHurry = vi.fn((todo: TodoItem, hurry: TodoItem['hurry']) => store.setTodoHurry(todo, hurry));
+    function LocationProbe() {
+      const loc = useLocation();
+      return <span data-loc="">{loc.pathname}</span>;
+    }
+
+    render(
+      <I18nextProvider i18n={makeI18n('en')}>
+        <MemoryRouter initialEntries={['/inbox']}>
+          <LocationProbe />
+          <BotsContext.Provider value={botsState}>
+            <TodosContext.Provider value={{ ...contextFor(store), setTodoHurry }}>
+              <TodoTab finePointer />
+            </TodosContext.Provider>
+          </BotsContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    const moreBtn = document.querySelector<HTMLButtonElement>('[data-todo-menu]')!;
+    fireEvent.click(moreBtn);
+    const urgentChoice = await screen.findByRole('button', { name: 'Urgent' });
+    fireEvent.click(urgentChoice);
+
+    expect(setTodoHurry).toHaveBeenCalledWith(expect.objectContaining({ id: 'm1:0' }), 'urgent');
+    // Must NOT navigate away from /inbox when clicking a choice in the portaled popover.
+    expect(document.querySelector('[data-loc]')?.textContent).toBe('/inbox');
+    // Focus restores to the visible row link instead of the display:none More trigger.
+    await waitFor(() => {
+      expect(document.activeElement).toBe(document.querySelector('[data-todo="m1:0"] a[href]'));
+    });
+  });
+
+  it('sideways drag on the open touch sheet does not strike the to-do behind it', async () => {
+    const store = new TodoStore();
+    store.seed({
+      todos: [sampleTodo({ id: 'm1:0', line: 'Touch sheet row' })],
+      todosStatus: 'loaded',
+      todosLoadedOnce: true,
+    });
+    const strikeTodo = vi.fn();
+
+    render(
+      <I18nextProvider i18n={makeI18n('en')}>
+        <MemoryRouter initialEntries={['/inbox']}>
+          <BotsContext.Provider value={botsState}>
+            <TodosContext.Provider value={{ ...contextFor(store), strikeTodo }}>
+              <TodoTab finePointer={false} />
+            </TodosContext.Provider>
+          </BotsContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    // Open the touch sheet via the accessible More button.
+    fireEvent.click(document.querySelector('[data-todo-menu]')!);
+    const dialog = await screen.findByRole('dialog');
+    // Simulate a wide left pointer drag directly on the open sheet.
+    fireEvent.pointerDown(dialog, { pointerId: 1, pointerType: 'touch', clientX: 300, clientY: 200 });
+    fireEvent.pointerMove(dialog, { pointerId: 1, pointerType: 'touch', clientX: 60, clientY: 202 });
+    fireEvent.pointerUp(dialog, { pointerId: 1, pointerType: 'touch', clientX: 60, clientY: 202 });
+
+    expect(strikeTodo).not.toHaveBeenCalled();
+  });
+
+  it('moves keyboard focus to the next row after Cross off and back to the search input after Unsave of the last saved item', async () => {
+    const store = new TodoStore();
+    store.seed({
+      todos: [
+        sampleTodo({ id: 'm1:0', line: 'First waiting' }),
+        sampleTodo({ id: 'm2:0', line: 'Second waiting' }),
+      ],
+      keeps: [sampleKeep({ id: 'k1', line: 'Only saved' })],
+      todosStatus: 'loaded',
+      todosLoadedOnce: true,
+      keepsStatus: 'loaded',
+      keepsLoadedOnce: true,
+    });
+    const i18n = makeI18n('en');
+
+    const { unmount } = render(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter initialEntries={['/inbox']}>
+          <BotsContext.Provider value={botsState}>
+            <TodosContext.Provider value={contextFor(store)}>
+              <TodoTab finePointer />
+            </TodosContext.Provider>
+          </BotsContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    const firstCross = document.querySelector<HTMLButtonElement>('[data-todo="m1:0"] [data-todo-cross]')!;
+    firstCross.focus();
+    // detail: 0 marks keyboard activation (Enter / Space).
+    fireEvent.click(firstCross, { detail: 0 });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(document.querySelector('[data-todo="m2:0"] a[href]'));
+    });
+    unmount();
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <MemoryRouter initialEntries={['/search']}>
+          <main>
+            <input type="search" aria-label="Search" />
+            <BotsContext.Provider value={botsState}>
+              <TodosContext.Provider value={contextFor(store)}>
+                <KeptList finePointer />
+              </TodosContext.Provider>
+            </BotsContext.Provider>
+          </main>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    const unkeepBtn = document.querySelector<HTMLButtonElement>('[data-kept="k1"] [data-kept-unkeep]')!;
+    unkeepBtn.focus();
+    fireEvent.click(unkeepBtn, { detail: 0 });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByRole('searchbox'));
+    });
+  });
+
+  it('gives Viewers with stored todo tab the Unread allClearTitle and compacts Mark all read on narrow English phones', async () => {
+    writeInboxFilter('todo');
+    inboxFeed.inboxSessions = [];
+    inboxFeed.unreadBySession = {};
+    inboxFeed.unreadSessions = 0;
+    inboxFeed.totalUnread = 0;
+    const store = new TodoStore();
+    store.seed({ todosStatus: 'forbidden' });
+
+    const { unmount } = render(
+      <I18nextProvider i18n={makeI18n('en')}>
+        <MemoryRouter initialEntries={['/inbox']}>
+          <InstanceAuthorizationContext.Provider
+            value={{
+              remote: true,
+              instanceKind: 'organization',
+              instanceRole: 'viewer',
+              capabilities: { ...DENIED_INSTANCE_CAPABILITIES, can_read_instance: true },
+            }}
+          >
+            <BotsContext.Provider value={botsState}>
+              <TodosContext.Provider value={contextFor(store, { canManageTodos: false })}>
+                <InboxPage onOpenSearch={() => {}} />
+              </TodosContext.Provider>
+            </BotsContext.Provider>
+          </InstanceAuthorizationContext.Provider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    expect(screen.getByText(en.workbench.inbox.allClearTitle)).toBeTruthy();
+    unmount();
+
+    // Narrow 360px English phone with 12 unread and 12 to-dos: Mark all read collapses to icon-only with aria-label.
+    writeInboxFilter('unread');
+    inboxFeed.inboxSessions = [];
+    inboxFeed.unreadSessions = 12;
+    inboxFeed.totalUnread = 12;
+    const managerStore = new TodoStore();
+    managerStore.seed({
+      todos: Array.from({ length: 12 }, (_, i) => sampleTodo({ id: `t_${i}:0`, line: `Task ${i}` })),
+      todosStatus: 'loaded',
+      todosLoadedOnce: true,
+    });
+
+    const origClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
+    const origOffsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth');
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.hasAttribute('data-inbox-row') ? 328 : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {
+      configurable: true,
+      get(this: HTMLElement) {
+        if (this.getAttribute('role') === 'tablist') return 208;
+        if (this.getAttribute('aria-hidden') === 'true' && this.textContent?.includes('Mark all read')) return 106;
+        return 32;
+      },
+    });
+    try {
+      render(
+        <I18nextProvider i18n={makeI18n('en')}>
+          <MemoryRouter initialEntries={['/inbox']}>
+            <InstanceAuthorizationContext.Provider
+              value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+            >
+              <BotsContext.Provider value={botsState}>
+                <TodosContext.Provider value={contextFor(managerStore, { canManageTodos: true })}>
+                  <InboxPage onOpenSearch={() => {}} />
+                </TodosContext.Provider>
+              </BotsContext.Provider>
+            </InstanceAuthorizationContext.Provider>
+          </MemoryRouter>
+        </I18nextProvider>,
+      );
+
+      await waitFor(() => {
+        const btn = document.querySelector<HTMLButtonElement>('[data-inbox-markall]');
+        expect(btn).toBeTruthy();
+        expect(btn?.getAttribute('data-compact')).toBe('true');
+        expect(btn?.getAttribute('aria-label')).toBe('Mark all read');
+        expect(btn?.textContent?.trim()).toBe('');
+      });
+    } finally {
+      if (origClientWidth) Object.defineProperty(HTMLElement.prototype, 'clientWidth', origClientWidth);
+      if (origOffsetWidth) Object.defineProperty(HTMLElement.prototype, 'offsetWidth', origOffsetWidth);
+      inboxFeed.unreadSessions = 0;
+      inboxFeed.totalUnread = 0;
+    }
+  });
+
+  it('shows chat.react.changed when a keep write fails with message_changed', async () => {
+    const putMessageKeep = vi.fn(async () => {
+      throw new ApiError('Message changed', 409, 'message_changed');
+    });
+    const mockApi = {
+      getTodos: vi.fn(async () => ({ todos: [], struck_today: [], server_time: '' })),
+      putMessageTodo: vi.fn(async () => ({ todo: null, changed: false })),
+      getKeeps: vi.fn(async () => ({ keeps: [sampleKeep({ id: 'm_k1', message_id: 'm_k1', line: 'Stale keep' })] })),
+      putMessageKeep,
+      connectWorkbenchEvents: vi.fn(() => () => {}),
+    } as unknown as ApiContextType;
+
+    render(
+      <I18nextProvider i18n={makeI18n('en')}>
+        <MemoryRouter>
+          <ToastProvider>
+            <ApiContext.Provider value={mockApi}>
+              <InstanceAuthorizationContext.Provider
+                value={{ remote: false, instanceKind: 'personal', instanceRole: 'owner', capabilities: OWNER_INSTANCE_CAPABILITIES }}
+              >
+                <BotsContext.Provider value={botsState}>
+                  <TodosProvider>
+                    <KeptList finePointer />
+                  </TodosProvider>
+                </BotsContext.Provider>
+              </InstanceAuthorizationContext.Provider>
+            </ApiContext.Provider>
+          </ToastProvider>
+        </MemoryRouter>
+      </I18nextProvider>,
+    );
+
+    await screen.findByText('Stale keep');
+    fireEvent.click(document.querySelector('[data-kept-unkeep]')!);
+    await screen.findByText(en.chat.react.changed);
   });
 });
