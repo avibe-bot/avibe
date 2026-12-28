@@ -2093,6 +2093,16 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     appendToDraft(words);
     return true;
   };
+  const prevHoldSessionIdRef = useRef(sessionId);
+  const { retarget: retargetHold } = hold;
+  useEffect(() => {
+    const prev = prevHoldSessionIdRef.current;
+    prevHoldSessionIdRef.current = sessionId;
+    if (prev === undefined && sessionId !== undefined) {
+      retargetHold(sessionId);
+    }
+  }, [retargetHold, sessionId]);
+
   const sendKeptVoiceText = async (
     words: string,
     extraMetadata?: Record<string, unknown> | null,

@@ -5661,34 +5661,29 @@ export const ChatPage: React.FC = () => {
                 metadata: sentMetadata,
               }),
             });
+            const body = await response.json().catch(() => null);
             if (response.ok) {
               if (keepUntilAnswered) settleSend(created.id, clientId);
-              if (liveNextDraft.trim().length > 0 && liveNextDraft !== text) {
-                api.cacheSessionDraft(created.id, liveNextDraft);
-                void api.setSessionDraft(created.id, liveNextDraft).catch(() => undefined);
+              if (body?.draft_advanced === true && body?.draft && typeof body.draft === 'object') {
+                void api.reconcileSessionDraftAfterSend(created.id, body.draft);
               }
               return true;
             }
             if (response.status >= 500) {
-              // 5xx/proxy error: acceptance unknown; leave unacknowledged-send record active.
-              if (liveNextDraft.trim().length > 0 && liveNextDraft !== text) {
-                api.cacheSessionDraft(created.id, liveNextDraft);
-                void api.setSessionDraft(created.id, liveNextDraft).catch(() => undefined);
-              }
+              // 5xx/proxy error: acceptance unknown; leave unacknowledged-send record active
+              // and leave any draft edits made since adoption untouched.
               return false;
             }
             if (keepUntilAnswered) settleSend(created.id, clientId);
           } catch {
             // Network/response error: leave the unacknowledged-send record active so reopening
-            // reconciles against server history by clientId without risking a duplicate send.
-            if (liveNextDraft.trim().length > 0 && liveNextDraft !== text) {
-              api.cacheSessionDraft(created.id, liveNextDraft);
-              void api.setSessionDraft(created.id, liveNextDraft).catch(() => undefined);
-            }
+            // reconciles against server history by clientId without risking a duplicate send
+            // or overwriting newer draft edits.
             return false;
           }
-          const recovered = liveNextDraft.trim().length > 0
-            ? (text.trim().length > 0 && liveNextDraft !== text ? `${text}\n\n${liveNextDraft}` : liveNextDraft)
+          const currentCached = (api.getCachedSessionDraft(created.id) ?? '').trim();
+          const recovered = currentCached.length > 0
+            ? (text.trim().length > 0 && currentCached !== text.trim() ? `${text}\n\n${currentCached}` : currentCached)
             : text;
           persistDeferredDraft(created.id, recovered, uploadedAttachments);
           return false;

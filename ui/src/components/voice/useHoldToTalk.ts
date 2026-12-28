@@ -2692,9 +2692,22 @@ export function useHoldToTalk(options: HoldToTalkOptions) {
     setOutcome(null);
   }, [clearUndo]);
 
+  const retarget = useCallback((sessionId: string) => {
+    const moveTake = (entry: Take | null | undefined) => {
+      if (!entry) return;
+      entry.dictation.retarget(sessionId);
+      entry.priorTakes?.forEach((prior) => prior.dictation.retarget(sessionId));
+    };
+    moveTake(take.current);
+    for (const prior of detachedPriorsRef.current) moveTake(prior);
+    moveTake(undoRef.current?.interruptedTake);
+    undoRef.current?.priorTakes?.forEach((prior) => moveTake(prior));
+  }, []);
+
   return {
     phase,
     over,
+    retarget,
     settleFor,
     interruptReason,
     text,

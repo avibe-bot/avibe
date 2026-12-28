@@ -1,7 +1,7 @@
 // Pending outgoing friend request card (`spec-mailbox.md`: request-out 1-8).
 import { useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, ChevronLeft, Copy } from 'lucide-react';
+import { Check, ChevronLeft, Copy, Send, Undo2 } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import type { LetterSentRequest } from '@/components/workbench/letters/friendsApi';
@@ -264,6 +264,7 @@ export function SentRequestCardView({
             disabled={busy}
             onClick={() => void handleSendAgain(false)}
           >
+            <Send aria-hidden="true" />
             {sendingAgain ? t('contacts.mailFriends.sent.sendingAgain') : t('contacts.mailFriends.sent.sendAgain')}
           </Button>
         ) : null}
@@ -276,6 +277,7 @@ export function SentRequestCardView({
             disabled={busy}
             onClick={() => void handleWithdraw()}
           >
+            <Undo2 aria-hidden="true" />
             {withdrawing ? t('contacts.mailFriends.sent.withdrawing') : t('contacts.mailFriends.sent.withdraw')}
           </Button>
         ) : null}

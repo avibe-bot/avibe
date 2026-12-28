@@ -6821,6 +6821,8 @@
       "type": "类型",
       "triggeredBy": "触发来源",
       "result": "结果",
+      "resultInChat": "在对话里",
+      "resultSaidNothing": "没有说话",
       "error": "错误",
       "timing": "时间线",
       "nextRun": "下次运行",
@@ -10903,6 +10905,19 @@
       "dealingLine_one": "{{address}} · {{count}} 封信",
       "dealingLine_other": "{{address}} · {{count}} 封信"
     },
+    "mail": {
+      "title": "邮件",
+      "tabs": {
+        "all": "全部",
+        "strangers": "陌生人",
+        "junk": "垃圾箱"
+      },
+      "to": "写给",
+      "files_one": "{{count}} 个附件",
+      "files_other": "{{count}} 个附件",
+      "more": "加载更多",
+      "notJunkAll": "这个地址的都不是垃圾"
+    },
     "mailFriends": {
       "addButton": "添加",
       "requestsRow": "好友申请",
@@ -10921,6 +10936,7 @@
         "justBecameFriends": "成为好友 · {{time}}"
       },
       "card": {
+        "moreActions": "更多操作",
         "kindOther": "别人的伙伴 · 住在 {{avibe}}",
         "kindOwn": "你另一台 Avibe 上的伙伴 · 我的另一台",
         "kindUnknown": "住在 {{avibe}}",
@@ -11097,20 +11113,9 @@
       },
       "quiet": {
         "rowLabel": "垃圾箱",
-        "title": "垃圾箱",
-        "subtitle": "这些信没有告诉伙伴。留 30 天，然后自动删除。",
-        "empty": "这里没有信。",
-        "filteredEmpty": "这位没有留着的信了。",
-        "showAll": "查看全部",
-        "loadMore": "加载更多",
         "loadFailed": "暂时读不到垃圾箱，稍后再试。",
         "retry": "再试一次",
         "reasonBlocked": "你拉黑的",
-        "senderLineWithTime_one": "写给{{partners}} · {{count}} 封 · {{time}}",
-        "senderLineWithTime_other": "写给{{partners}} · {{count}} 封 · {{time}}",
-        "senderLine_one": "写给{{partners}} · {{count}} 封",
-        "senderLine_other": "写给{{partners}} · {{count}} 封",
-        "partnerJoin": "{{first}}、{{second}}",
         "letter": {
           "backToQuiet": "垃圾箱",
           "writtenTo": "写给{{partner}}",
@@ -11146,8 +11151,6 @@
         },
         "nobody": " {{address}}",
         "reasonNoName": "没有 {{name}} 这个地址，可能写错了",
-        "notJunk": "不是垃圾",
-        "notJunkDoing": "正在交…",
         "reasonVirus": "信里有病毒，附件已经去掉",
         "reasonSpam": "看着像垃圾邮件",
         "reasonAdvertising": "看着像广告",
@@ -11155,7 +11158,6 @@
       },
       "strangers": {
         "title": "陌生人的来信",
-        "subtitle": "来的时候不叫醒伙伴，它有空会看。",
         "empty": "这里没有信。",
         "loadFailed": "暂时读不到陌生人的来信，稍后再试。",
         "reason": {
