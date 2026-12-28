@@ -9,10 +9,29 @@ APPLICATION_LOG_MAX_BYTES = 20 * 1024 * 1024
 APPLICATION_LOG_BACKUP_COUNT = 5
 
 
+class _WebSocketWireLogs(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        from core.surface_v1 import IPC_PREFIX, PUBLIC_PREFIX
+
+        # Uvicorn passes its logger to websockets, bypassing the library level below.
+        if record.levelno <= logging.DEBUG and "/websockets/" in record.pathname.replace("\\", "/"):
+            if str(record.msg).startswith(("< ", "> ", "! invalid ")):
+                return False
+        if (record.levelno == logging.INFO and ' - "WebSocket %s"' in str(record.msg)
+                and isinstance(record.args, tuple) and len(record.args) >= 2):
+            # Uvicorn includes the caller's query in the accepted/denied path.
+            return not str(record.args[1]).startswith((PUBLIC_PREFIX + "/", IPC_PREFIX + "/"))
+        return True
+
+
+_websocket_wire_logs = _WebSocketWireLogs()
+
+
 def configure_library_logging() -> None:
     """HTTP request lines and WebSocket handshakes/frames can contain credentials and bodies."""
-    for name in ("httpx", "httpx2", "httpcore", "httpcore2", "websockets", "uvicorn.error"):
+    for name in ("httpx", "httpx2", "httpcore", "httpcore2", "websockets"):
         logging.getLogger(name).setLevel(logging.WARNING)
+    logging.getLogger("uvicorn.error").addFilter(_websocket_wire_logs)
 
 
 class RedactingFormatter(logging.Formatter):

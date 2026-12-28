@@ -263,6 +263,7 @@ HEAD_TABLES = (
         "session_prompt_overrides",
         "remote_device_proofs",
         "device_channel_link_kinds",
+        "device_surface_links", "device_surface_credentials", "device_surface_invitations", "device_surface_requests",
         "browser_handover_requests",
         "vault_standard_upgrade_staged",
         "browser_account_links",

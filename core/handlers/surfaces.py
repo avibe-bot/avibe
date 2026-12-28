@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from uuid import uuid4
 
@@ -18,6 +18,7 @@ NO_STORE = {"Cache-Control": "no-store"}
 FENCE_INTERVAL = 5
 ACTIVITY_WRITE_INTERVAL = 60
 SEND_TIMEOUT = 2
+MAX_GATE_OPERATIONS = 8
 
 
 def error_response(error: wire.SurfaceError):
@@ -63,9 +64,9 @@ class Connection:
     id: str = field(default_factory=lambda: "sc_" + uuid4().hex)
     ended: asyncio.Event = field(default_factory=asyncio.Event)
 
-    def ready(self) -> dict:
+    def ready(self, display_name: str) -> dict:
         return {"type": "surface.ready", "surface_id": self.link.surface_id, "connection_id": self.id,
-                "target": wire.target(self.link.bot), "manifest": self.link.manifest,
+                "target": {**wire.target(self.link.bot), "display_name": display_name}, "manifest": self.link.manifest,
                 "context_policy": wire.CONTEXT_POLICY, "limits": {
                     "max_frame_bytes": wire.MAX_FRAME_BYTES,
                     "heartbeat_timeout_seconds": wire.HEARTBEAT_TIMEOUT,
@@ -77,7 +78,19 @@ class Connection:
 class SurfaceService:
     def __init__(self) -> None:
         self._gate = asyncio.Lock()
+        self._gate_operations = 0
         self._connections: dict[str, Connection] = {}
+
+    @asynccontextmanager
+    async def _serialized(self):
+        if self._gate_operations >= MAX_GATE_OPERATIONS:
+            raise wire.SurfaceError("surface_busy", 429)
+        self._gate_operations += 1
+        try:
+            async with self._gate:
+                yield
+        finally:
+            self._gate_operations -= 1
 
     def _end(self, surface_id: str) -> None:
         connection = self._connections.pop(surface_id, None)
@@ -107,23 +120,26 @@ class SurfaceService:
         code, digest = data["code"], _digest(data)
         if not isinstance(code, str) or not wire.TOKEN.fullmatch(code):
             raise wire.SurfaceError("invalid_invitation", 401)
-        async with self._gate:
-            link = await asyncio.to_thread(registry.redeem, code, digest)
+        code_digest = await asyncio.to_thread(registry.precheck_redeem, code, digest)
+        async with self._serialized():
+            link = await asyncio.to_thread(registry.redeem, code_digest, digest)
             self._end(link.surface_id)
             return link.public()
 
     async def revoke(self, surface_id: str, data: dict) -> dict:
         wire.fields(data, set())
-        async with self._gate:
+        async with self._serialized():
             result = await asyncio.to_thread(registry.revoke, surface_id)
             self._end(surface_id)
             return result
 
     async def _admit(self, credential: str) -> Connection:
-        async with self._gate:
+        link = await asyncio.to_thread(registry.authenticate, credential)
+        async with self._serialized():
+            # A verified credential can be rotated or revoked while waiting.
+            await asyncio.to_thread(registry.check, link)
             if len(self._connections) >= wire.MAX_CONNECTIONS:
                 raise wire.SurfaceError("connection_limit", 429)
-            link = await asyncio.to_thread(registry.authenticate, credential)
             if link.surface_id in self._connections:
                 raise wire.SurfaceError("surface_already_connected", 409)
             connection = Connection(link)
@@ -172,8 +188,8 @@ class SurfaceService:
                 frame = _read_frame(incoming.result())
                 if last_touch is None:
                     _open_frame(frame, connection.link.bot)
-                    await asyncio.to_thread(registry.check, connection.link, touch=True)
-                    answer = connection.ready()
+                    display_name = await asyncio.to_thread(registry.record_open, connection.link)
+                    answer = connection.ready(display_name)
                     last_touch = loop.time()
                 elif frame == {"type": "close"}:
                     return

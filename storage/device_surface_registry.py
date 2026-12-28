@@ -22,6 +22,7 @@ from storage.agent_session_rows import visible_bot_session_agent_id
 from storage.db import get_cached_sqlite_engine
 from storage.migrations import DatabaseDiskFullError, UnsafeDefaultStateMigrationError
 from storage.models import (
+    agents,
     device_surface_credentials as credentials,
     device_surface_invitations as invitations,
     device_surface_links as links,
@@ -178,15 +179,29 @@ def _link(row) -> Link:
                 row["kind"], row["display_name"], row["bot"], row["bot_agent_id"], row["generation"], manifest)
 
 
-def redeem(code: str, digest: str) -> Link:
+def _pending_invitation(conn, code_digest: str, digest: str, now: int):
+    row = conn.execute(select(invitations).where(
+        invitations.c.digest == code_digest, invitations.c.expires_at > now,
+    )).mappings().one_or_none()
+    if row is None or not hmac.compare_digest(row["credential_digest"], digest):
+        raise wire.SurfaceError("invalid_invitation", 401)
+    return row
+
+
+def precheck_redeem(code: str, digest: str) -> str:
+    """Refuse guesses without taking the config lock or reserving the writer."""
+    code_digest = registry.digest(code)
+    with _storage_errors(), get_cached_sqlite_engine(read_only=True).connect() as conn:
+        _pending_invitation(conn, code_digest, digest, int(time.time()))
+    return code_digest
+
+
+def redeem(code_digest: str, digest: str) -> Link:
     with _write() as (conn, owner, now):
         if owner is None:
             raise wire.SurfaceError("invalid_invitation", 401)
-        code_digest = registry.digest(code)
-        invitation = conn.execute(select(invitations).filter_by(digest=code_digest, **_scope(owner))
-                                  .where(invitations.c.expires_at > now)).mappings().one_or_none()
-        if (invitation is None or not hmac.compare_digest(invitation["credential_digest"], digest)
-                or _used_credential(conn, digest)):
+        invitation = _pending_invitation(conn, code_digest, digest, now)
+        if any(invitation[key] != value for key, value in _scope(owner).items()) or _used_credential(conn, digest):
             raise wire.SurfaceError("invalid_invitation", 401)
         surface_id = invitation["surface_id"]
         generation = invitation["generation"]
@@ -231,7 +246,7 @@ def _usable(conn, row, generation, now) -> bool:
 
 
 def authenticate(bearer: str) -> Link:
-    with _storage_errors(), get_cached_sqlite_engine().connect() as conn:
+    with _storage_errors(), get_cached_sqlite_engine(read_only=True).connect() as conn:
         now = int(time.time())
         credential = conn.execute(select(credentials).filter_by(digest=registry.digest(bearer))).mappings().one_or_none()
         if credential is not None:
@@ -246,11 +261,30 @@ def check(link: Link, *, touch: bool = False) -> None:
     if touch:
         with _write() as (conn, owner, now):
             _check(conn, owner, link, now)
-            conn.execute(links.update().where(links.c.surface_id == link.surface_id).values(last_seen=now))
+            _touch(conn, link, now)
     else:
-        with _storage_errors(), get_cached_sqlite_engine().connect() as conn:
+        with _storage_errors(), get_cached_sqlite_engine(read_only=True).connect() as conn:
             now = int(time.time())
             _check(conn, _owner(conn, now, create=False), link, now)
+
+
+def record_open(link: Link) -> str:
+    """Record activity and load the current presentation name of the bound Bot."""
+    from core.bots import bot_display_name
+    from core.vibe_agents import VibeAgentStore
+
+    with _write() as (conn, owner, now):
+        _check(conn, owner, link, now)
+        agent = conn.execute(select(agents).where(agents.c.id == link.bot_agent_id)).mappings().one()
+        display_name = bot_display_name(VibeAgentStore._from_row(agent), "en")
+        if not display_name:
+            raise wire.SurfaceError("bot_unavailable", 409)
+        _touch(conn, link, now)
+        return display_name
+
+
+def _touch(conn, link: Link, now: int) -> None:
+    conn.execute(links.update().where(links.c.surface_id == link.surface_id).values(last_seen=now))
 
 
 def _check(conn, owner, link, now) -> None:

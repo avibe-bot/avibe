@@ -18,32 +18,38 @@ only the digest. The bearer first travels in the connection Authorization
 header. Persist the candidate bearer before redeem so a lost acknowledgement
 can be checked by connecting with that candidate.
 
-| Runtime HTTP request | JSON body | Success |
-| --- | --- | --- |
-| `POST /api/surfaces/v1/invitations` | `kind`, `display_name`, `credential_digest`, optional `bot` | `{code, expires_at}` |
-| `POST /api/surfaces/v1/links/{surface_id}/rotation` | `credential_digest` | `{code, expires_at}` |
-| `POST /api/surfaces/v1/redeem` | `code`, `credential_digest` | `{surface_id, kind, display_name, target, manifest}` |
-| `POST /api/surfaces/v1/links/{surface_id}/revoke` | `{}` | `{surface_id, revoked_at}` |
+Run the management commands in the local Owner's terminal. Each command uses
+the existing private Controller control channel and prints a JSON object.
 
-Expiry and revocation timestamps are Unix seconds. The registration kinds are
-`phone`, `voice_box`, `mobile`, `headset`, and `web`. They are labels for this
-transport and do not imply hardware or browser integration. Display names are
-1–120 Unicode characters and do not establish identity. The body is a strict
-JSON object up to 4096 bytes, with no unknown or duplicate fields. URLs are
-canonical and carry no query. All responses have `Cache-Control: no-store`.
+| Owner command | Success |
+| --- | --- |
+| `vibe surface invite --kind phone --name NAME --credential-digest DIGEST [--bot BOT]` | `{code, expires_at}` |
+| `vibe surface rotate SURFACE_ID --credential-digest DIGEST` | `{code, expires_at}` |
+| `vibe surface revoke SURFACE_ID` | `{surface_id, revoked_at}` |
 
-The browser management routes require direct loopback, the existing instance
-Owner context, and the Workbench origin and CSRF checks. The private Controller
-control endpoint grants the same management operations to its local OS Owner
-via authenticated control IPC. An invitation represents the local Owner's
+The only native enrollment HTTP operation is `POST /api/surfaces/v1/redeem`
+with `{code, credential_digest}`. On success it returns `{surface_id, kind,
+display_name, target, manifest}`. Expiry and revocation timestamps are Unix
+seconds. The registration kinds are `phone`, `voice_box`, `mobile`, `headset`,
+and `web`. They are labels for this transport and do not imply hardware or
+browser integration. Display names are 1–120 Unicode characters and do not
+establish identity. The body is a strict JSON object up to 4096 bytes, with no
+unknown or duplicate fields. URLs are canonical and carry no query. The
+redeem response has `Cache-Control: no-store`.
+
+Workbench pages and account Members cannot issue invitations, rotate, or
+revoke. The control endpoints require the current control bearer even when an
+older local process can call other control routes without one.
+An invitation represents the local Owner's
 authority. It carries no verified delegate account subject. The target is
 fixed at issuance to the actual Bot identity and a different Bot that later
 uses the same handle cannot claim the link. The local Owner subject is scoped
 to this installation and is never a remote account subject.
 
 Invalid, expired, consumed, or superseded invitations return `401
-invalid_invitation`. The runtime caps pending invitations at 32. A digest used
-by a Surface cannot be used again. Rotation changes the credential generation
+invalid_invitation`. The runtime caps pending invitations at 32. Bad or expired invitations fail in a read-only
+lookup before access to the registry writer. A pending or previously used
+credential digest cannot be reserved by another invitation. Rotation changes the credential generation
 of the exact link and preserves `surface_id` and its Bot. Revocation is
 idempotent for the exact current link. Both operations end that link's active
 socket after the registry commit. The instance and its pairing epoch must
@@ -77,16 +83,25 @@ binding and derives all trusted authority from the link.
 The server replies with the following shape. `surface_id` remains stable;
 `connection_id` is opaque and fresh for each successful open. `manifest` is a
 server-owned version and capability declaration stored with the link.
+`target.display_name` is the current Bot profile name at open time and is the
+value clients must show or speak. The default main Bot display name in this
+native protocol is `Vibey`. A reconnect after a rename returns the new name
+for the same link. `target.bot` and the conversation selector are protocol
+routing values. Keep them out of labels and speech. The redeem response only
+contains the routing target. The display name is server-supplied presentation
+data and may not be sent in `surface.open`.
 
 ```json
-{"type":"surface.ready","surface_id":"sf_0123456789abcdef0123456789abcdef","connection_id":"sc_0123456789abcdef0123456789abcdef","target":{"bot":"main","conversation":{"kind":"main"}},"manifest":{"protocol":"avibe-surface-v1","capabilities":["heartbeat","close"]},"context_policy":"full_partner_context_v1","limits":{"max_frame_bytes":4096,"heartbeat_timeout_seconds":45,"heartbeat_min_interval_ms":250,"max_connections_per_surface":1}}
+{"type":"surface.ready","surface_id":"sf_0123456789abcdef0123456789abcdef","connection_id":"sc_0123456789abcdef0123456789abcdef","target":{"bot":"main","conversation":{"kind":"main"},"display_name":"Vibey"},"manifest":{"protocol":"avibe-surface-v1","capabilities":["heartbeat","close"]},"context_policy":"full_partner_context_v1","limits":{"max_frame_bytes":4096,"heartbeat_timeout_seconds":45,"heartbeat_min_interval_ms":250,"max_connections_per_surface":1}}
 ```
 
 The client sends `{"type":"heartbeat"}` and receives the same shape. Send at
 least once every 45 seconds and leave at least 250 ms between sends. A client
 can send `{"type":"close"}` for a normal WebSocket close (1000). The server
 allows one active connection per Surface across both routes and at most 32
-Surface connections per instance. Only UTF-8 text JSON objects of up to 4096
+Surface connections per instance. Only authenticated links reserve those
+slots. A full queue of verified operations returns `429 surface_busy`.
+Only UTF-8 text JSON objects of up to 4096
 bytes are accepted. Unknown or duplicate keys, unknown types, incompatible
 versions, and unexpected frames close with 1008. Oversized messages close with
 1009. A revoked, rotated, expired or stale binding closes with 1008. The close

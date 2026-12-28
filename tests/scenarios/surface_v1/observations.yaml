@@ -15,3 +15,16 @@ observations:
     required_updates:
       - Preserve existing registry rows and schema across expansion and explicit test downgrade.
       - Assert concurrent claims, rollback, stable replay, and conflict on changed semantics.
+  - id: OBS-SURFACE-V1-003
+    source: surface_v1_contract
+    related_scenarios: [SURFACE-V1-008]
+    summary: A Bot rename changes what a Surface shows or speaks while its link still targets the same Bot.
+    required_updates:
+      - Resolve the current profile at open and keep presentation outside the authorization binding.
+  - id: OBS-SURFACE-V1-004
+    source: runtime_boundary_review
+    related_scenarios: [SURFACE-V1-009, SURFACE-V1-010, SURFACE-V1-011]
+    summary: Origin and CSRF alone cannot prove Owner consent for durable device authority, and unverified traffic must stay outside the shared mutation gate.
+    required_updates:
+      - Admit management only through authenticated Owner control IPC.
+      - Prove negative traffic leaves verified capacity available and startup diagnostics remain visible.

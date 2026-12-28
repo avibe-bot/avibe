@@ -10,6 +10,8 @@ import os
 import secrets
 import socket
 import sqlite3
+import sys
+import threading
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,6 +39,7 @@ from vibe import internal_client, ui_server
 from vibe.authorization import context_from_session_payload
 
 PREFIX = "/api/surfaces/v1"
+IPC_PREFIX = "/internal/surfaces/v1"
 OPEN = {"type": "surface.open", "protocol": "avibe-surface-v1",
         "target": {"bot": "main", "conversation": {"kind": "main"}}}
 DISPLAY_NAME = "家里的电话 🎧"
@@ -86,12 +89,11 @@ async def surface_runtime(tmp_path, monkeypatch):
     try:
         await _start(control, controller._internal_server_listening)
         await _start(serving, ui.listening)
-        async with httpx.AsyncClient(base_url=base, trust_env=False) as owner, httpx.AsyncClient(
-            base_url=base, trust_env=False,
-        ) as native:
-            csrf = await owner.get("/api/csrf-token")
-            assert csrf.status_code == 200
-            owner.headers.update({"Origin": base, "X-Vibe-CSRF-Token": csrf.json()["csrf_token"]})
+        endpoint = await internal_client._resolve_endpoint_async(None)
+        async with httpx.AsyncClient(
+            base_url=endpoint.base_url, transport=httpx.AsyncHTTPTransport(uds=str(control_socket)),
+            headers=endpoint.headers, trust_env=False,
+        ) as owner, httpx.AsyncClient(base_url=base, trust_env=False) as native:
             yield SimpleNamespace(base=base, owner=owner, native=native, controller=controller)
     finally:
         ui.should_exit = True
@@ -122,7 +124,7 @@ def _headers(bearer):
 
 async def _register(runtime, **overrides):
     bearer, digest = _new_bearer()
-    invitation = await runtime.owner.post(PREFIX + "/invitations", json=_invite(digest, **overrides))
+    invitation = await runtime.owner.post(IPC_PREFIX + "/invitations", json=_invite(digest, **overrides))
     assert invitation.status_code == 200, invitation.text
     code = invitation.json()["code"]
     redemption = await runtime.native.post(PREFIX + "/redeem", json={"code": code, "credential_digest": digest})
@@ -161,22 +163,14 @@ def _business_state():
         return [conn.execute(select(table)).all() for table in (agent_sessions, agent_runs, messages, message_deliveries)]
 
 
-async def test_surface_owner_enrollment_and_empty_transport(surface_runtime, monkeypatch):
+async def test_surface_owner_enrollment_and_empty_transport(surface_runtime):
     """SURFACE-V1-001: enrollment records digest-only authority and open never starts executable work."""
     runtime = surface_runtime
     before = _business_state()
     bearer, digest = _new_bearer()
     invite = _invite(digest)
-    direct = await runtime.native.post(PREFIX + "/invitations", json=invite)
-    assert direct.status_code == 403  # Missing Workbench origin and CSRF.
-    runtime.native.cookies.clear()  # The Workbench refusal may set its CSRF cookie.
-    with monkeypatch.context() as patch:
-        member = context_from_session_payload({"sub": "member-id", "vibe_instance_role": "member"})
-        patch.setattr(ui_server, "_request_authorization_context", lambda *_: member)
-        refused = await runtime.owner.post(PREFIX + "/invitations", json=invite)
-        assert refused.status_code == 403 and refused.json()["code"] == "surface_owner_required"
     # I/O races on the real writer must reserve exactly one invited digest.
-    issued = await asyncio.gather(*[runtime.owner.post(PREFIX + "/invitations", json=invite) for _ in range(2)])
+    issued = await asyncio.gather(*[runtime.owner.post(IPC_PREFIX + "/invitations", json=invite) for _ in range(2)])
     assert sorted(r.status_code for r in issued) == [200, 409]
     assert next(r for r in issued if r.status_code == 409).json() == {"code": "credential_already_used"}
     invitation = next(r for r in issued if r.status_code == 200)
@@ -190,13 +184,13 @@ async def test_surface_owner_enrollment_and_empty_transport(surface_runtime, mon
     redeem = {"code": code, "credential_digest": digest}
     wrong = await runtime.native.post(PREFIX + "/redeem", json={**redeem, "credential_digest": "a" * 64})
     assert wrong.status_code == 401
-    browser = await runtime.owner.post(PREFIX + "/redeem", json=redeem)
+    browser = await runtime.native.post(PREFIX + "/redeem", headers={"Origin": runtime.base}, json=redeem)
     assert browser.status_code == 403
     redeemed = await asyncio.gather(*[runtime.native.post(PREFIX + "/redeem", json=redeem) for _ in range(2)])
     assert sorted(r.status_code for r in redeemed) == [200, 401]
     link = next(r for r in redeemed if r.status_code == 200).json()
     assert link["display_name"] == DISPLAY_NAME and link["target"] == OPEN["target"]
-    assert (await runtime.owner.post(PREFIX + "/invitations", json=invite)).status_code == 409
+    assert (await runtime.owner.post(IPC_PREFIX + "/invitations", json=invite)).status_code == 409
     with get_cached_sqlite_engine().connect() as conn:
         row = conn.execute(select(device_surface_links)).mappings().one()
         assert row["owner_subject"] == "local:owner" and row["instance_id"] and row["pairing_epoch"]
@@ -210,7 +204,7 @@ async def test_surface_owner_enrollment_and_empty_transport(surface_runtime, mon
     async with _socket(runtime, bearer) as websocket:
         ready = await _open(websocket)
         assert ready == {"type": "surface.ready", "surface_id": link["surface_id"],
-                         "connection_id": ready["connection_id"], "target": OPEN["target"],
+                         "connection_id": ready["connection_id"], "target": {**OPEN["target"], "display_name": "Vibey"},
                          "manifest": {"protocol": "avibe-surface-v1", "capabilities": ["heartbeat", "close"]},
                          "context_policy": "full_partner_context_v1", "limits": {
                              "max_frame_bytes": 4096, "heartbeat_timeout_seconds": 45,
@@ -235,7 +229,7 @@ async def test_surface_rotation_and_revocation_share_socket_authority(surface_ru
     b, link_b = await _register(runtime)
     next_a, digest = _new_bearer()
     _, superseded = _new_bearer()
-    path = PREFIX + "/links/" + link_a["surface_id"]
+    path = IPC_PREFIX + "/links/" + link_a["surface_id"]
     rotating = await runtime.owner.post(path + "/rotation", json={"credential_digest": digest})
     stale = await runtime.owner.post(path + "/rotation", json={"credential_digest": superseded})
     assert rotating.status_code == stale.status_code == 200
@@ -287,6 +281,7 @@ async def test_surface_strict_ingress_and_protocol(surface_runtime):
     for frame, code, reason in (
         (json.dumps({**OPEN, "protocol": "avibe-surface-v2"}), 1008, "unsupported_protocol"),
         (json.dumps({**OPEN, "target": {**OPEN["target"], "bot": "partner"}}), 1008, "target_mismatch"),
+        (json.dumps({**OPEN, "target": {**OPEN["target"], "display_name": "spoofed"}}), 1008, "target_mismatch"),
         (json.dumps({**OPEN, "owner_subject": "user"}), 1008, "invalid_payload"),
         ('{"type":"surface.open","type":"surface.open"}', 1008, "invalid_payload"),
         (b"{}", 1008, "invalid_frame"),
@@ -313,13 +308,13 @@ async def test_surface_expired_invitation_and_binding_epoch_are_terminal(surface
     runtime = surface_runtime
     bearer, _ = await _register(runtime)
     _, digest = _new_bearer()
-    issued = await runtime.owner.post(PREFIX + "/invitations", json=_invite(digest))
+    issued = await runtime.owner.post(IPC_PREFIX + "/invitations", json=_invite(digest))
     code = issued.json()["code"]
     with get_cached_sqlite_engine().begin() as conn:
         conn.execute(device_surface_invitations.update().values(expires_at=1))
     denied = await runtime.native.post(PREFIX + "/redeem", json={"code": code, "credential_digest": digest})
     assert denied.status_code == 401
-    assert (await runtime.owner.post(PREFIX + "/invitations", json=_invite(digest))).status_code == 200
+    assert (await runtime.owner.post(IPC_PREFIX + "/invitations", json=_invite(digest))).status_code == 200
     async with _socket(runtime, bearer) as websocket:
         await _open(websocket)
         # Drive the existing durable pairing retirement boundary against the isolated main registry.
@@ -359,7 +354,7 @@ async def test_surface_request_claim_is_atomic_and_replayable(surface_runtime):
     other, _ = await _register(runtime)
     assert claim(device_surface_registry.authenticate(other)).created
     new, digest = _new_bearer()
-    rotating = await runtime.owner.post(PREFIX + "/links/" + link.surface_id + "/rotation", json={"credential_digest": digest})
+    rotating = await runtime.owner.post(IPC_PREFIX + "/links/" + link.surface_id + "/rotation", json={"credential_digest": digest})
     response = await runtime.native.post(PREFIX + "/redeem", json={"code": rotating.json()["code"], "credential_digest": digest})
     assert response.status_code == 200
     with pytest.raises(SurfaceError, match="surface_unauthorized"):
@@ -384,7 +379,7 @@ async def test_surface_lan_ingress_requires_declared_tls_and_private_peer(surfac
     proxy = {"Host": "surface.fixture.test", "X-Forwarded-Host": "surface.fixture.test",
              "X-Forwarded-Proto": "https", "X-Forwarded-For": "192.168.40.6"}
     bearer, digest = _new_bearer()
-    owner = await runtime.owner.post(PREFIX + "/invitations", json=_invite(digest))
+    owner = await runtime.owner.post(IPC_PREFIX + "/invitations", json=_invite(digest))
     data = {"code": owner.json()["code"], "credential_digest": digest}
     for headers in ({**proxy, "X-Forwarded-Proto": "http"}, {**proxy, "X-Forwarded-For": "8.8.8.8"},
                     {**proxy, "X-Forwarded-For": "192.168.40.6, 8.8.8.8"},
@@ -401,3 +396,137 @@ async def test_surface_lan_ingress_requires_declared_tls_and_private_peer(surfac
         additional_headers={**_headers(bearer), **{k: v for k, v in proxy.items() if k != "Host"}},
     ) as websocket:
         assert (await _open(websocket))["surface_id"] == admitted.json()["surface_id"]
+
+
+async def test_surface_ready_uses_current_bot_display_name(surface_runtime):
+    """SURFACE-V1-008: rename follows the profile while the Surface keeps its Bot binding."""
+    runtime = surface_runtime
+    bearer, registered = await _register(runtime, bot="partner")
+    target = registered["target"]
+    with BotService() as bots:
+        original = bots.get_bot("partner")
+        assert original.display_name == "Partner"
+        bots.update_bot("partner", display_name="日程伙伴")
+        async with _socket(runtime, bearer) as first:
+            before = await _open(first, bot="partner")
+            assert before["target"] == {**target, "display_name": "日程伙伴"}
+            await _send(first, {"type": "close"})
+            await _close_code(first, 1000)
+        bots.update_bot("partner", display_name="今天的伙伴")
+    async with _socket(runtime, bearer) as second:
+        after = await _open(second, bot="partner")
+        assert after["target"] == {**target, "display_name": "今天的伙伴"}
+        assert before["surface_id"] == after["surface_id"] == registered["surface_id"]
+        assert before["connection_id"] != after["connection_id"]
+    assert device_surface_registry.authenticate(bearer).bot_agent_id == original.agent.id
+
+
+async def test_surface_management_requires_the_local_cli_and_current_control_bearer(surface_runtime, monkeypatch, capsys):
+    """SURFACE-V1-009: a Workbench origin or a legacy IPC caller cannot manage a Surface."""
+    from vibe import cli
+
+    runtime = surface_runtime
+    _, digest = _new_bearer()
+    fake_id = "sf_" + "f" * 32
+    management = {"/invitations": _invite(digest), "/links/" + fake_id + "/rotation": {"credential_digest": digest},
+                  "/links/" + fake_id + "/revoke": {}}
+    csrf = await runtime.native.get("/api/csrf-token")
+    browser = {"Origin": runtime.base, "X-Vibe-CSRF-Token": csrf.json()["csrf_token"]}
+    for path, data in management.items():
+        denied = await runtime.native.post(PREFIX + path, headers=browser, json=data)
+        assert denied.status_code == 404
+    runtime.native.cookies.clear()
+
+    control = internal_server.create_app(runtime.controller, instance_id="fixture", bearer_token="fixture-token")
+
+    async def earlier_caller(scope, receive, send):
+        scope["state"] = {"avibe_earlier_caller": lambda: True}
+        await control(scope, receive, send)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=earlier_caller), base_url="http://localhost") as earlier:
+        assert (await earlier.get("/internal/health")).status_code == 200
+        for path, data in {**management, "/redeem": {}}.items():
+            denied = await earlier.post(IPC_PREFIX + path, json=data)
+            assert denied.status_code == 401 and denied.headers["www-authenticate"] == "Bearer"
+
+    async def run_cli(args, authority=None):
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "argv", ["vibe", "surface", *args])
+            patch.setattr(cli, "_cli_invocation_authority", lambda *_: authority)
+            with pytest.raises(SystemExit) as exit_code:
+                await asyncio.to_thread(cli.main)
+        output = capsys.readouterr()
+        return exit_code.value.code, output.out, output.err
+
+    invite_args = ["invite", "--kind", "phone", "--name", DISPLAY_NAME, "--credential-digest", digest]
+    member = context_from_session_payload({"sub": "member", "vibe_instance_role": "member"})
+    remote_owner = context_from_session_payload({"sub": "owner", "vibe_instance_role": "owner"})
+    for authority in (member, remote_owner):
+        status, output, _ = await run_cli(invite_args, authority)
+        assert status == 1 and not output
+    status, output, _ = await run_cli(invite_args)
+    assert status == 0
+    enrolled = await runtime.native.post(PREFIX + "/redeem", json={"code": json.loads(output)["code"], "credential_digest": digest})
+    assert enrolled.status_code == 200 and enrolled.json()["display_name"] == DISPLAY_NAME
+    link_id = enrolled.json()["surface_id"]
+    _, new_digest = _new_bearer()
+    status, output, _ = await run_cli(["rotate", link_id, "--credential-digest", new_digest])
+    assert status == 0 and "code" in json.loads(output)
+    status, output, _ = await run_cli(["revoke", link_id])
+    assert status == 0 and json.loads(output)["surface_id"] == link_id
+
+
+async def test_surface_preflight_and_gate_protect_verified_work(surface_runtime, monkeypatch):
+    """SURFACE-V1-010: guesses never take the writer or count as connections, and the gate bounds queued work."""
+    from core.handlers.surfaces import MAX_GATE_OPERATIONS
+
+    runtime = surface_runtime
+    bearer, link = await _register(runtime)
+    _, digest = _new_bearer()
+    invite = await runtime.owner.post(IPC_PREFIX + "/invitations", json=_invite(digest))
+    assert invite.status_code == 200
+
+    def refuse_writer(*_args, **_kwargs):
+        pytest.fail("invalid invitation attempted to take the writer")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(device_surface_registry, "_write", refuse_writer)
+        for data in ({"code": _new_bearer()[0], "credential_digest": digest},
+                     {"code": invite.json()["code"], "credential_digest": "b" * 64}):
+            assert (await runtime.native.post(PREFIX + "/redeem", json=data)).status_code == 401
+
+    async def wrong_socket():
+        with pytest.raises(InvalidStatus) as denial:
+            async with _socket(runtime, _new_bearer()[0]):
+                pytest.fail("unknown credential was accepted")
+        assert denial.value.response.status_code == 401
+
+    async def honest_socket():
+        async with _socket(runtime, bearer) as websocket:
+            assert (await _open(websocket))["surface_id"] == link["surface_id"]
+            await _send(websocket, {"type": "close"})
+            await _close_code(websocket, 1000)
+
+    await asyncio.gather(*(wrong_socket() for _ in range(32)), honest_socket())
+
+    entered, release = threading.Event(), threading.Event()
+    original_revoke = device_surface_registry.revoke
+
+    def held_revoke(*args):
+        entered.set()
+        assert release.wait(5)
+        return original_revoke(*args)
+
+    monkeypatch.setattr(device_surface_registry, "revoke", held_revoke)
+    path = IPC_PREFIX + "/links/" + link["surface_id"] + "/revoke"
+    requests = [asyncio.create_task(runtime.owner.post(path, json={}))]
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        requests.extend(asyncio.create_task(runtime.owner.post(path, json={})) for _ in range(MAX_GATE_OPERATIONS))
+        done, _ = await asyncio.wait(requests, timeout=3, return_when=asyncio.FIRST_COMPLETED)
+        assert done
+        denied = next(iter(done)).result()
+        assert denied.status_code == 429 and denied.json() == {"code": "surface_busy"}
+    finally:
+        release.set()
+        await asyncio.gather(*requests, return_exceptions=True)

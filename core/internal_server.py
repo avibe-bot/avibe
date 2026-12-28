@@ -185,11 +185,12 @@ def _control_auth(instance_id: str, bearer_token: str):
     def middleware(app):
         async def authenticate(scope, receive, send):
             websocket = scope["type"] == "websocket"
-            if scope["type"] != "http" and not (websocket and scope["path"] == surface_v1.IPC_CONVERSATIONS):
+            surface_route = scope.get("path", "").startswith(surface_v1.IPC_PREFIX + "/")
+            if scope["type"] != "http" and not (websocket and surface_route):
                 return await app(scope, receive, send)
             values = Headers(scope=scope).getlist("authorization")
             earlier = scope.get("state", {}).get("avibe_earlier_caller")
-            if not websocket and not values and earlier is not None and earlier():
+            if not surface_route and not values and earlier is not None and earlier():
                 return await app(scope, receive, send)
             scheme, separator, credential = (values[0] if len(values) == 1 else "").partition(" ")
             if not (
@@ -201,7 +202,8 @@ def _control_auth(instance_id: str, bearer_token: str):
                 if websocket:
                     await send({"type": "websocket.close", "code": 1008})
                     return
-                refused.note(scope, "a wrong token" if values else "no token")
+                if not surface_route:
+                    refused.note(scope, "a wrong token" if values else "no token")
                 refusal = JSONResponse(
                     status_code=401, content={"detail": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"}
                 )

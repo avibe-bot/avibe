@@ -16576,6 +16576,7 @@ def build_parser(*, account_browser: bool = False):
     from vibe.cli_box import add_box_parsers
     from vibe.cli_device_channel import add_device_parser
     from vibe.cli_send import add_retired_room_parser, add_send_parser
+    from vibe.cli_surface import add_surface_parser
     from vibe.mail_cli import add_mail_parser
     from vibe.topic_cli import add_topic_parser
 
@@ -16583,6 +16584,7 @@ def build_parser(*, account_browser: bool = False):
     add_box_parsers(subparsers)
     add_topic_parser(subparsers)
     add_device_parser(subparsers, account_browser=account_browser)
+    add_surface_parser(subparsers)
     add_mail_parser(subparsers)
     add_retired_room_parser(subparsers)
     # ``vibe mcp`` is dispatched from raw argv in ``main`` (server and tool names
@@ -19996,6 +19998,10 @@ def _dispatch_parsed_command(parser: argparse.ArgumentParser, args) -> None:
         from vibe.cli_device_channel import cmd_device
 
         sys.exit(cmd_device(args))
+    if args.command == "surface":
+        from vibe.cli_surface import cmd_surface
+
+        sys.exit(cmd_surface(args))
     if args.command == "send":
         from vibe.cli_send import cmd_send
 

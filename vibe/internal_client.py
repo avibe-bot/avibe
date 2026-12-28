@@ -1933,10 +1933,12 @@ def _browser_channel_response(response, endpoint):
 
 
 async def surface_request(path: str, data: dict[str, Any]) -> tuple[int, dict]:
-    """Forward already-admitted enrollment to the local Controller."""
+    """Submit a Surface operation through authenticated local Controller IPC."""
     from core import surface_v1 as wire
 
     endpoint = await _resolve_endpoint_async(None)
+    if endpoint.descriptor is None:
+        raise InternalServerUnavailable("Surface control endpoint unavailable")
     try:
         async with httpx.AsyncClient(
             transport=_async_transport(endpoint), base_url=endpoint.base_url, headers=endpoint.headers,

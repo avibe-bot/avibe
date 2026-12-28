@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 import ipaddress
+import json
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from starlette.responses import JSONResponse
@@ -97,34 +98,6 @@ def register_surface_routes(app) -> None:
     from vibe import runtime
 
     routes = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
-    bridges = 0  # The serving UI has one event loop. Controller limits apply across both ingress paths.
-
-    async def forward(request: Request):
-        try:
-            data = await request_object(request)
-            status, result = await internal_client.surface_request(request.scope["path"].removeprefix(wire.PUBLIC_PREFIX), data)
-            return JSONResponse(result, status_code=status, headers=NO_STORE)
-        except wire.SurfaceError as error:
-            return error_response(error)
-        except internal_client.InternalServerUnavailable:
-            return error_response(wire.SurfaceError("surface_transport_unavailable", 503))
-
-    async def owner(request: Request):
-        from vibe.ui_server import _request_authorization_context
-
-        if not wire.canonical(request.scope, request.scope["path"]) or not _direct_loopback(request):
-            return error_response(wire.SurfaceError("surface_owner_required", 403))
-
-        async def handler():
-            context = _request_authorization_context()
-            if context is None or context.is_remote or not context.is_instance_owner:
-                return error_response(wire.SurfaceError("surface_owner_required", 403))
-            return await forward(request)
-
-        return await app.dispatch_native_request(request, handler, parse_json=False)
-
-    for path in ("/invitations", "/links/{surface_id}/rotation", "/links/{surface_id}/revoke"):
-        routes.add_api_route(wire.VERSION + path, owner, methods=["POST"], include_in_schema=False)
 
     @routes.post(wire.VERSION + "/redeem")
     async def redeem(request: Request):
@@ -133,22 +106,25 @@ def register_surface_routes(app) -> None:
             return error_response(wire.SurfaceError("surface_unauthorized", 403))
         if await asyncio.to_thread(runtime.database_migration_in_progress):
             return error_response(wire.SurfaceError("surface_registry_unavailable", 503))
-        return await forward(request)
+        try:
+            data = await request_object(request)
+            status, result = await internal_client.surface_request(wire.VERSION + "/redeem", data)
+            return JSONResponse(result, status_code=status, headers=NO_STORE)
+        except wire.SurfaceError as error:
+            return error_response(error)
+        except internal_client.InternalServerUnavailable:
+            return error_response(wire.SurfaceError("surface_transport_unavailable", 503))
 
     @routes.websocket(wire.CONVERSATIONS)
     async def conversations(websocket: WebSocket):
-        nonlocal bridges
         try:
             if (not wire.canonical(websocket.scope, wire.PUBLIC_PREFIX + wire.CONVERSATIONS)
                     or not native_headers(websocket) or not await asyncio.to_thread(_local_native, websocket)):
                 raise wire.SurfaceError("surface_unauthorized", 403)
             credential = wire.bearer(websocket.headers.getlist("authorization"))
-            if bridges >= wire.MAX_CONNECTIONS:
-                raise wire.SurfaceError("connection_limit", 429)
         except wire.SurfaceError as error:
             return await refuse(websocket, error)
 
-        bridges += 1
         accepted = False
         try:
             async with internal_client.surface_socket(credential) as control:
@@ -162,11 +138,13 @@ def register_surface_routes(app) -> None:
             status = error.response.status_code
             code = {409: "surface_already_connected", 429: "connection_limit",
                     503: "surface_registry_unavailable"}.get(status, "surface_unauthorized")
+            if status == 429:
+                with suppress(ValueError):
+                    if json.loads(error.response.body or b"") == {"code": "surface_busy"}:
+                        code = "surface_busy"
             await refuse(websocket, wire.SurfaceError(code, status if status in {401, 403, 409, 429, 503} else 503))
         except (InvalidHandshake, OSError, asyncio.TimeoutError, internal_client.InternalServerUnavailable):
             if not accepted:
                 await refuse(websocket, wire.SurfaceError("surface_transport_unavailable", 503))
-        finally:
-            bridges -= 1
 
     app.mount(wire.PUBLIC_PREFIX, routes)

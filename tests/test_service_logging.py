@@ -565,3 +565,22 @@ def test_startup_failure_drains_error_and_cleanup_even_when_cleanup_raises(monke
     assert "final service diagnostics cleanup" in output.getvalue()
     assert service_logging._runtime is None
     assert handler._closed
+
+
+def test_service_logging_keeps_startup_signal_and_omits_websocket_wire_data(monkeypatch, caplog):
+    """SURFACE-V1-011: Desktop still sees readiness while Surface transport data stays out of logs."""
+    from vibe.logging_config import configure_library_logging
+
+    logger = logging.getLogger("uvicorn.error")
+    monkeypatch.setattr(logger, "filters", list(logger.filters))
+    with caplog.at_level(logging.DEBUG, logger=logger.name):
+        configure_library_logging()
+        assert logger.level == logging.DEBUG
+        logger.info("Application startup complete.")
+        logger.info('%s - "WebSocket %s" 403', "fixture", "/api/surfaces/v1/conversations?code=secret-query")
+        logger.info('%s - "WebSocket %s" [accepted]', "fixture", "/api/events")
+        logger.handle(logging.LogRecord(logger.name, logging.DEBUG, "/fixture/websockets/server.py", 1,
+                                        "< %s: %s", ("Authorization", "Bearer secret-header"), None))
+    assert "Application startup complete." in caplog.text
+    assert "/api/events" in caplog.text
+    assert "secret-query" not in caplog.text and "secret-header" not in caplog.text
