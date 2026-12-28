@@ -86,17 +86,18 @@ async def test_it_stays_open_while_another_message_of_the_chat_shows_the_file(ta
 
 
 @pytest.mark.asyncio
-async def test_what_he_sent_himself_and_what_belongs_to_another_chat_stays_open(talk, picture):
+async def test_a_file_of_his_and_what_belongs_to_another_chat_stays_open(talk, picture):
     engine, owner, wakes = talk
     topic = create(owner, 'main')
-    his = upload(owner, topic, 'photo.png', 'image/png', _png_bytes(3, 4))
-    assert post(owner, topic, [his], text='Send it back').status_code == 202
+    sent, waits = [upload(owner, topic, name, 'image/png', _png_bytes(3, 4)) for name in ('photo.png', 'draft.png')]
+    assert post(owner, topic, [sent], text='Send it back').status_code == 202
     tid = await begin(engine, wakes[-1])
-    with engine.connect() as conn:
-        path = media_service.get_by_token(conn, his['token'])['local_path']
-    ref = await told(engine, tid, 'a', f'![photo](file://{path})', topic)
-    assert linked_token(shown(owner, topic, ref)['text']) == his['token']
-    assert _call(engine, ref)['withdrawn'] and opens(owner, his['token'])
+    for name, his in (('a', sent), ('d', waits)):  # One stands in his message, the other still in his box.
+        with engine.connect() as conn:
+            path = media_service.get_by_token(conn, his['token'])['local_path']
+        ref = await told(engine, tid, name, f'![photo](file://{path})', topic)
+        assert linked_token(shown(owner, topic, ref)['text']) == his['token']
+        assert _call(engine, ref)['withdrawn'] and opens(owner, his['token'])
     # A link of another chat, written out by hand.
     other = linked_token(shown(owner, MAIN, await told(engine, tid, 'b', f'![plot]({picture.as_uri()})'))['text'])
     assert _call(engine, await told(engine, tid, 'c', f'![plot](/api/media/{other})', topic))['withdrawn'] and opens(owner, other)

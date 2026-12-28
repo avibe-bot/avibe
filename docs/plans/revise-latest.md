@@ -139,7 +139,7 @@ stays, and so does the Agent's memory, which asks `revoked_at` alone. One file
 has one link in a chat, so the link stays open while another message shows it
 too, and where more than 1,000 rows stand since it was made: then it was made
 for an earlier one. Sending the file again opens the same link again. A link of
-another chat is never touched.
+another chat is never touched, nor that of a file a person gave.
 
 Not undone: who has it open keeps what he sees, and a picture of the work steps
 that had the same link is no longer shown there. A version before this one does

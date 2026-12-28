@@ -247,14 +247,16 @@ def close_links(conn: Connection, session_id: str, tokens: Iterable[str]) -> Non
     """Close what a message showed that was taken back (Product, 2026-12-28). The file on the disk stays.
 
     One file has one link in a chat, so it stays open where another message shows it too, and where more rows than are
-    looked at stand since it was made: then it was made for an earlier one. A link of another chat is never touched.
+    looked at stand since it was made: then it was made for an earlier one. A link of another chat is never touched, nor
+    that of a file a person gave: his message may still wait, or stand in his box.
     """
     from storage.messages_service import TRANSCRIPT_TYPES
 
     m = messages.c
     for token in tokens:
         row = get_by_token(conn, token)
-        if not row or is_closed(row) or referenced_session_ids(conn, token) != [session_id]:
+        if (not row or is_closed(row) or row["source"] not in ("agent_reply", AGENT_CONTEXT_SOURCE)
+                or referenced_session_ids(conn, token) != [session_id]):
             continue
         # The unary plus keeps to the index by type: a long Turn has thousands of other rows.
         shows = or_(func.instr(m.content_text, token) > 0, func.instr(m.content_json, token) > 0).label("shows")
