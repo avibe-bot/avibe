@@ -6892,7 +6892,7 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
             action = path.rsplit("/", 1)[-1]
             query = starlette_request.query_params
             if fields := {"suggest": {"bot"}, "letter": {"id"}, "stranger": {"id"}, "read": {"id", "bot", "at"},
-                          "letters": {"box", "card", "bot", "before", "like", "name", "q"}, "threads": {"box", "card", "bot", "before", "name", "q"},
+                          "letters": {"box", "card", "bot", "before", "like", "name", "q"}, "threads": {"box", "card", "bot", "before", "like", "name", "q"},
                           "thread": {"id", "before"}}.get(action):
                 # `at`, `before`, and all of a list's, are optional. Never let a repeated one hide another.
                 needed = set() if action in ("letters", "threads") else fields - {"at", "before"}

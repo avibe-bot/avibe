@@ -399,6 +399,8 @@ mail_numbers = Table(
     Index("ix_mail_numbers_ended", "ended_at", "row_id"),
 )
 
+#: Ordinary mail that went out: written to an address, not to an Avibe.
+WENT_OUT = "mail_letters.route = 'outgoing' AND instr(mail_letters.peer_instance_id, '@') > 0"
 mail_letters = Table(
     "mail_letters",
     metadata,
@@ -440,6 +442,7 @@ mail_letters = Table(
     Index("ix_mail_letters_peer", "peer_instance_id", "date", "id", "to_bot", "from_bot"),
     # Whose letter it is that a mail says it answers.
     Index("ix_mail_letters_wire", "peer_message_id", sqlite_where=text("peer_message_id IS NOT NULL")),
+    Index("ix_mail_letters_went", "date", "id", sqlite_where=text(WENT_OUT.replace("mail_letters.", ""))),
 )
 
 mail_pins = Table(

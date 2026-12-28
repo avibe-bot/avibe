@@ -11,7 +11,7 @@ import json
 from sqlalchemy import case, func, select
 from sqlalchemy.dialects.sqlite import insert
 
-from core import mail_files, mail_list, mail_people, mail_quiet
+from core import mail, mail_files, mail_list, mail_people, mail_quiet
 from core.mail import MailError
 from core.mail_outside import NOBODY
 from storage.models import mail_friend_work as work, mail_letters as letters, mail_seen as seen, mail_sending as sending, state_meta
@@ -55,6 +55,10 @@ def _other(row) -> str:
     return (row.to_addr if row.route == "outgoing" else row.from_addr).lower()
 
 
+def _ours(row) -> str:
+    return (row.from_addr if row.route == "outgoing" else row.to_addr).removesuffix(mail._SUFFIX)
+
+
 def _box(rows) -> str:
     came = [row for row in rows if row.route == "incoming"]
     return "junk" if rows[0].quiet else "strangers" if came and all(row.stranger for row in came) else "all"
@@ -72,10 +76,11 @@ def _ends(conn, ids) -> dict[str, str]:
             if due != mail_quiet.FOR_GOOD}
 
 
-def page(conn, book, names, *, box="all", card=None, bot=None, before=None, name=None, q="", strangers=True) -> dict:
+def page(conn, book, names, *, box="all", card=None, bot=None, before=None, like=None, name=None, q="", strangers=True) -> dict:
     """`more` is a place in the order of the letters. A thread stands where its newest one does, and only once."""
     scope = book.scope
-    whose = mail_list._whose(conn, scope, card) if card else None
+    writer = mail_list._like(conn, scope, box, like, strangers) if like else None
+    whose = mail_list._whose(conn, scope, card) if card else ("writer", writer.peer_instance_id) if writer else None
     who = whose and (mail_people.person(whose[1]) if whose[0] == mail_people.KIND else whose[1])
     words = q.split()[:mail_list.WORDS]
     shown = mail_list._names_shown(conn, scope, names) if words else None
@@ -105,7 +110,8 @@ def page(conn, book, names, *, box="all", card=None, bot=None, before=None, name
     if box == "strangers":
         threads = {key: there for key, there in threads.items() if _box(there) == box}
     order = [key for _, key in rows[:PAGE] if key in threads]
-    return dict(threads=_rows(conn, scope, names, [(key, threads[key]) for key in order]), more=more)
+    return dict(threads=_rows(conn, scope, names, [(key, threads[key]) for key in order]), more=more,
+                **(dict(of=writer.from_addr.removesuffix(mail._SUFFIX)) if writer else {}))
 
 
 def _rows(conn, scope, names, threads) -> list[dict]:
@@ -122,7 +128,7 @@ def _rows(conn, scope, names, threads) -> list[dict]:
         newest, box, last = full[rows[-1].id], _box(rows), came[key][-1] if came[key] else None
         people = sorted((row for row in first[key].values() if row.id in full), key=lambda row: (row.date, row.id))
         result.append(dict(
-            id=rows[0].id, subject=full[rows[0].id]["title"], partner=full[rows[0].id]["partner"], box=box, count=len(rows),
+            id=rows[0].id, subject=full[rows[0].id]["title"], partner=dict(full[rows[0].id]["partner"], address=_ours(rows[-1])), box=box, count=len(rows),
             people=[_party(full[row.id]) for row in people], files=any(row.files for row in rows),
             reason=full[last.id]["reason"] if last and last.id in full and box != "all" else None,
             deleteOn=max((ends[row.id] for row in came[key] if row.id in ends), default=None),
@@ -177,7 +183,7 @@ def thread(conn, book, names, uid, *, before=None, strangers=True) -> dict:
         files = facts.get("files") or [mail_files.shown(row.id, n, file) for n, file in enumerate(json.loads(row.files_json or "[]"))]
         result.append(dict(
             id=row.id, at=head["at"], mine=head["mine"], who=_party(head), text=row.body, files=files, later=facts.get("later", []),
-            left=facts.get("missing", []), moreLeft=facts.get("more_missing", 0), cut=facts.get("cut", False), **_sent(head),
+            later_until=facts.get("later_until"), missing=facts.get("missing", []), more_missing=facts.get("more_missing", 0), cut=facts.get("cut", False), **_sent(head),
             **({} if head["mine"] else dict(reason=head["reason"], replyTo=json.loads(row.outside).get("reply_to") if row.outside else None))))
     last = next((row for row in reversed(rows) if row.route == "incoming"), None)
     ordinary = bool(last) and "@" in (last.peer_instance_id or "")

@@ -334,7 +334,7 @@ def validate(action, data):
     keys = {"add": {"address", "name", "note", "confirmed"}, "answer": {"id", "answer", "confirmed"},
             "edit": {"id", "name", "remark"}, "find": {"address"}, "again": {"id", "confirmed"},
             "read": {"id", "bot", "at"}, "hand_over": {"id", "all"}, "fetch": {"id", "n"}, "own": {"id", "answer"}, "letters": {"box", "card", "bot", "before", "like", "name", "q"},
-            "threads": {"box", "card", "bot", "before", "name", "q"}, "thread": {"id", "before"}}.get(action, {"id"})
+            "threads": {"box", "card", "bot", "before", "like", "name", "q"}, "thread": {"id", "before"}}.get(action, {"id"})
     listing = action in ("letters", "threads")
     if (not isinstance(data, dict) or data.keys() - keys or type(data.get("confirmed", False)) is not bool
             or type(data.get("all", False)) is not bool

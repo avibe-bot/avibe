@@ -7,14 +7,14 @@ from __future__ import annotations
 
 import json
 
-from sqlalchemy import case, func, or_, select, tuple_
+from sqlalchemy import case, func, or_, select, text, tuple_
 
 from config.v2_config import V2Config
 from core import mail, mail_fetch, mail_files, mail_friend_settings as settings, mail_names, mail_own, mail_people, mail_quiet
 from core.mail import MailError
 from storage.models import (
     mail_friend_work as work, mail_friends as friends, mail_known as known, mail_letters as letters, mail_outbox as outbox, mail_peer_refs as refs,
-    mail_sending as sending,
+    mail_sending as sending, WENT_OUT,
 )
 from vibe.authorization import InstanceAuthorizationError, instance_owner_context
 from vibe.i18n import get_supported_languages, t
@@ -23,6 +23,10 @@ PAGE = 30
 WORDS = 8
 BOXES = ("all", "strangers", "junk")
 _FIRST = 140
+
+
+#: In the very words of its own small index, or the page would walk through every letter there is.
+WENT = text(WENT_OUT)
 
 
 def _of(table, scope):
@@ -61,7 +65,7 @@ def _sources(scope, box, whose, bot, strangers, name=None):
             yield True, query.where(c.to_bot == bot) if bot else query
         if kind in (None, mail_people.KIND):  # What went out to an ordinary address, whoever stands there. Not to one he has blocked, as with friends.
             shut = work.alias("shut_out").c
-            query = select(c.date, c.id).join(sending, sending.c.row_id == c.id).where(*_of(sending, scope), c.route == "outgoing", ~select(shut.id).where(
+            query = select(c.date, c.id).join(sending, sending.c.row_id == c.id).where(*_of(sending, scope), WENT, c.date > "", ~select(shut.id).where(
                 *(shut[k] == v for k, v in scope.items()), shut.kind == "blocked", shut.slot == c.peer_instance_id).exists())
             query = query.where(func.lower(c.to_addr) == who) if who else query
             yield False, query.where(c.from_bot == bot) if bot else query
@@ -104,10 +108,10 @@ def _correspondents(conn, scope, bot, before):
     return sorted((row for row in rows if row.last), key=lambda row: row.last, reverse=True)
 
 
-def _found(conn, scope, sources, who, bot, before, saying, size=PAGE + 1):
+def _found(conn, scope, sources, who, bot, before, saying, size=None):
     """The newest of a page, and one more. Nothing is read of what other correspondents, an earlier pairing or a removed
     friend have left behind: this is asked every few seconds while the page is open, and letters are kept for good."""
-    each, c, found = letters.alias("each"), letters.c, []
+    each, c, found, size = letters.alias("each"), letters.c, [], size or PAGE + 1
 
     def take(query, at):
         query = query.where(*saying(at))

@@ -6,12 +6,13 @@ from sqlalchemy import event, select
 
 from config.v2_config import V2Config
 from core import mail, mail_list, mail_names, mail_pages, mail_quiet
+from core.mail import Address
 from storage import models
+from tests.test_mail import _read_letters
 from tests.test_mail_exchange import homes as homes
 from tests.test_mail_friend_settings import _api
 from tests.test_mail_list import SCOPE, _all, _mixed, _write, c, refs, work
 from tests.test_mail_outside import _contact, _last, post as post
-from tests.test_mail_owner_reads import _answer
 from tests.test_mail_quiet import _letter, _start
 from tests.test_mail_sending import LI, out as out
 from tests.test_mail_strangers import _rows, shell as shell
@@ -54,9 +55,7 @@ def _check(homes):  # noqa: F811
                 assert letter["who"] in row["people"] or letter["who"]["address"].lower() in [who["address"].lower() for who in row["people"]]
                 seen[letter["id"]] = row
         assert listed.keys() == {uid for uid, row in seen.items() if (row["box"] == "junk") == (box == "junk")}
-    strange = {uid for uid, row in seen.items() if row["box"] == "strangers"}
     assert {row["id"] for row in _threads(homes, box="strangers")} == {row["id"] for row in seen.values() if row["box"] == "strangers"}
-    assert strange <= {row["id"] for row in _all(homes, box="strangers")} | {uid for uid in strange if seen[uid]["newest"]["mine"] or True}
     return seen
 
 
@@ -121,7 +120,7 @@ def test_what_he_has_not_seen_is_new_until_he_opens_it(homes, come):  # noqa: F8
 
 def test_what_came_before_there_were_threads_is_not_new(homes, come):  # noqa: F811
     come(1)
-    _write(homes, models.state_meta.update().filter_by(key=mail_pages.SINCE).values(value_json=f'"{homes.relay.now.isoformat()}"'))
+    _write(homes, models.state_meta.insert().values(key=mail_pages.SINCE, value_json=f'"{homes.relay.now.isoformat()}"', updated_at="t"))
     assert not _threads(homes)[0]["unread"]
     come(2, "<1@m.example>")
     assert _threads(homes)[0]["unread"]
@@ -234,7 +233,9 @@ def test_the_files_of_ours_open_too(out, tmp_path):
 def test_letters_between_avibes_keep_what_their_page_told(homes):  # noqa: F811
     _start(homes)
     _letter(homes)
-    _answer(homes, "the answer")
+    came, = _read_letters(homes.store("Two").store, "bob")
+    homes.relay.advance(5)
+    homes.use("Two").send("ses_bob", Address("alice", "one"), "", "the answer", reply_to=came.id)
     row, = _threads(homes)
     asked, answer = _open(homes, row["id"])["letters"]
     assert (asked["mine"], answer["mine"]) == (False, True) and answer["delivery"].keys() == {"state", "reason", "uncertain"} and row["people"][0]["kind"] == "friend"
@@ -274,9 +275,28 @@ def test_only_the_direct_owner_in_his_own_browser(management_http, monkeypatch):
     config.save()
     assert client.get(path).get_json() == dict(available=False, reason="not_offered")
     monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
-    for wrong in ("?id=entry", "?box=all&box=junk", "?like=x", "/thread", "/thread?id=x&session=y"):
+    for wrong in ("?id=entry", "?box=all&box=junk", "/thread", "/thread?id=x&session=y"):
         assert client.get(path + wrong).status_code == 403, wrong
     for wrong in ("?card=" + "x" * 257, "?box=other", "?box=", "?before=2026", "?bot=%00", "/thread?id="):
         assert client.get(path + wrong).status_code == 422, wrong
     assert client.get(path).get_json() == dict(threads=[], more=None, tabs=dict(strangers=False)) and mail_list.PAGE == mail_pages.PAGE
     assert client.get(path + "/thread?id=x").status_code == 409 and client.post(path + "/seen", json=dict(id="x"), headers=csrf_headers(client)).status_code == 409
+
+
+def test_the_table_is_what_the_migration_makes_and_it_marks_the_day(tmp_path):
+    import json
+
+    from storage import migrations
+    from storage.db import create_sqlite_engine
+
+    migrations.run_migrations(tmp_path / "a.sqlite")
+    with create_sqlite_engine(tmp_path / "a.sqlite").connect() as conn:
+        assert conn.exec_driver_sql("SELECT name FROM pragma_table_info('mail_seen')").scalars().all() == [column.name for column in models.mail_seen.columns]
+        assert json.loads(conn.scalar(select(models.state_meta.c.value_json).filter_by(key=mail_pages.SINCE))) > "2026-12-28"
+
+
+def test_all_of_one_stranger_by_one_of_his_letters(homes, come):  # noqa: F811
+    come(1, sender=WU, subject="One"), come(2, sender=LI), come(3, sender=WU, subject="Two")
+    page = _api(homes, "Two", "threads", box="strangers", like=_last(homes).id)
+    assert [row["subject"] for row in page["threads"]] == ["Two", "One"] and page["of"] == WU
+    assert {row["partner"]["address"] for row in page["threads"]} == {"bob@two"}
