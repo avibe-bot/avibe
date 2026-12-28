@@ -23,7 +23,7 @@ import {
   writePointReport,
   type PageIssueLog,
 } from './rc34Row7Client';
-import { Rc36Row9ManagedHarness, waitAllVisibleImagesLoaded } from './rc36Row9Client';
+import { Rc36Row9ManagedHarness, saveDiagnosticBundle, waitAllVisibleImagesLoaded } from './rc36Row9Client';
 
 const SEND_SEL =
   '[data-composer-root] button[type="submit"], [data-composer-root] button[aria-label*="Send" i], [data-composer-root] button[aria-label*="发送"]';
@@ -119,17 +119,13 @@ test('Row 9 Point E (#6834): Quiet opened/ended lines in main chat (+, empty dis
       harness as unknown as Parameters<typeof assertZeroLoopbackViolations>[0],
       violations,
     );
-    const draft409E = issues.httpErrors.filter((e) => e.status === 409 && e.method === 'PUT' && e.url.includes('/draft'));
-    if (draft409E.length > 0) {
-      observations['benign-draft-409-conflicts'] = draft409E;
-      issues.httpErrors = issues.httpErrors.filter((e) => !(e.status === 409 && e.method === 'PUT' && e.url.includes('/draft')));
-      issues.consoleErrors = issues.consoleErrors.filter((c) => !c.includes('status of 409') && !c.includes('/draft'));
-    }
+    observations['draft-conflict-409-count'] = issues.draftConflict409s?.length ?? 0;
     expect(issues.consoleErrors, `R9 E console errors: ${JSON.stringify(issues.consoleErrors)}`).toEqual([]);
     expect(issues.pageErrors, `R9 E page errors: ${JSON.stringify(issues.pageErrors)}`).toEqual([]);
     expect(issues.httpErrors, `R9 E HTTP errors: ${JSON.stringify(issues.httpErrors)}`).toEqual([]);
     expect(faults, `R9 E Lifecycle lines faults:\n${faults.join('\n')}`).toEqual([]);
   } finally {
+    await saveDiagnosticBundle(harness, outDir);
     await writePointReport(outDir, 'r9-e-lifecycle-lines', engine, { faults, issues, observations, shots, egress });
     await harness.stop();
   }

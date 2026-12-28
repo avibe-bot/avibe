@@ -26,7 +26,7 @@ import {
   writePointReport,
   type PageIssueLog,
 } from './rc34Row7Client';
-import { Rc36Row9ManagedHarness, waitAllVisibleImagesLoaded } from './rc36Row9Client';
+import { Rc36Row9ManagedHarness, saveDiagnosticBundle, waitAllVisibleImagesLoaded } from './rc36Row9Client';
 
 type WaybackManifest = {
   main_chat_id: string;
@@ -166,17 +166,13 @@ test('Row 9 Point F: Way back and up (rc36 -> rc33 -> rc36)', async ({ browser }
       harness as unknown as Parameters<typeof assertZeroLoopbackViolations>[0],
       violations,
     );
-    const draft409F = issues.httpErrors.filter((e) => e.status === 409 && e.method === 'PUT' && e.url.includes('/draft'));
-    if (draft409F.length > 0) {
-      observations['benign-draft-409-conflicts'] = draft409F;
-      issues.httpErrors = issues.httpErrors.filter((e) => !(e.status === 409 && e.method === 'PUT' && e.url.includes('/draft')));
-      issues.consoleErrors = issues.consoleErrors.filter((c) => !c.includes('status of 409') && !c.includes('/draft'));
-    }
+    observations['draft-conflict-409-count'] = issues.draftConflict409s?.length ?? 0;
     expect(issues.consoleErrors, `R9 F (${phase}) console errors: ${JSON.stringify(issues.consoleErrors)}`).toEqual([]);
     expect(issues.pageErrors, `R9 F (${phase}) page errors: ${JSON.stringify(issues.pageErrors)}`).toEqual([]);
     expect(issues.httpErrors, `R9 F (${phase}) HTTP errors: ${JSON.stringify(issues.httpErrors)}`).toEqual([]);
     expect(faults, `R9 F (${phase}) faults:\n${faults.join('\n')}`).toEqual([]);
   } finally {
+    await saveDiagnosticBundle(harness, outDir);
     await writePointReport(outDir, `r9-f-${phase}`, engine, { faults, issues, observations, shots, egress });
     await harness.stop();
   }

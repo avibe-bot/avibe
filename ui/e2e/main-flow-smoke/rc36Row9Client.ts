@@ -119,3 +119,20 @@ export async function waitAllVisibleImagesLoaded(page: Page, timeoutMs = 10_000)
     .toBe(true)
     .catch(() => {});
 }
+
+
+export async function saveDiagnosticBundle(
+  harness: Rc36Row9ManagedHarness<unknown>,
+  outDir: string,
+): Promise<void> {
+  try {
+    const fs = await import('node:fs/promises');
+    const pathMod = await import('node:path');
+    await fs.mkdir(outDir, { recursive: true });
+    const dump = await harness.controlGet<Record<string, unknown>>('/__control/diag-dump');
+    await fs.writeFile(pathMod.join(outDir, 'diag-dump.json'), JSON.stringify(dump, null, 2), 'utf8');
+    await harness.controlPost('/__control/copy-diag', { dest_dir: outDir });
+  } catch {
+    // best-effort diagnostic capture
+  }
+}

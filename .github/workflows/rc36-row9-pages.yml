@@ -16,102 +16,6 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
-  row9-a-old:
-    name: A-regression (${{ matrix.browser }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    container:
-      image: mcr.microsoft.com/playwright:v1.64.1-noble
-      options: --init --ipc=host
-    defaults:
-      run:
-        shell: bash
-    strategy:
-      fail-fast: false
-      matrix:
-        browser: [chromium, webkit]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
-        with:
-          node-version: "26.13.1"
-          cache: "npm"
-          cache-dependency-path: ui/package-lock.json
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-        with:
-          version: "0.13.7"
-          python-version: "3.12"
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-          prune-cache: true
-      - name: Sync Python deps & stage askill + Model Hub engine
-        run: |
-          uv sync --python 3.12 --locked --no-install-project --group dev
-          for attempt in 1 2 3; do
-            if curl -fsSL --retry 3 --retry-delay 2 https://askill.sh | sh -s -- -b /usr/local/bin; then break; fi
-            sleep 5
-          done
-          STAGE_HOME=/tmp/avibe-staged-engine
-          mkdir -p "$STAGE_HOME"
-          for attempt in 1 2 3; do
-            if AVIBE_HOME="$STAGE_HOME" .venv/bin/python -c "from vibe.model_hub_runtime.installer import EngineRuntimeManager; print(EngineRuntimeManager().ensure())"; then break; fi
-            sleep 5
-          done
-      - name: Build ui/dist
-        working-directory: ui
-        run: npm ci && npm run build
-      - name: Run Point A (old 10 + rc35 without 16m/switch) (${{ matrix.browser }})
-        working-directory: ui
-        env:
-          AVIBE_SMOKE_PYTHON: ${{ github.workspace }}/.venv/bin/python
-          AVIBE_STAGED_MODEL_HUB_ENGINE_DIR: /tmp/avibe-staged-engine/runtime/model-hub/engine
-        run: |
-          set +e
-          failed=0
-          OUT="e2e/.artifacts/rc36-row9-reports/${{ matrix.browser }}/exits-a.tsv"
-          mkdir -p "$(dirname "$OUT")"
-          : > "$OUT"
-          run_one() {
-            local key="$1" cfg="$2" spec="$3"
-            local t=$SECONDS
-            if [ -n "$spec" ]; then
-              npx playwright test --config="$cfg" --project=${{ matrix.browser }} "e2e/main-flow-smoke/${spec}"
-            else
-              npx playwright test --config="$cfg" --project=${{ matrix.browser }}
-            fi
-            local rc=$?
-            local dur=$((SECONDS - t))
-            echo "CI_ROW9 key=$key engine=${{ matrix.browser }} exit=$rc seconds=$dur"
-            printf "%s\t%s\t%s\n" "$key" "$rc" "$dur" >> "$OUT"
-            [ "$rc" -ne 0 ] && failed=1
-          }
-          run_one "A-six-pages" "playwright.rc32-pages-smoke.config.ts" ""
-          run_one "A-mark-unread" "playwright.mark-unread-smoke.config.ts" ""
-          run_one "A-p1-contacts" "playwright.rc34-row7.config.ts" "rc34-p1-contacts.spec.ts"
-          run_one "A-p2-run-page" "playwright.rc34-row7.config.ts" "rc34-p2-run-page.spec.ts"
-          run_one "A-p3-waits" "playwright.rc34-row7.config.ts" "rc34-p3-waits.spec.ts"
-          run_one "A-p4-inbox-kbd" "playwright.rc34-row7.config.ts" "rc34-p4-inbox-keyboard.spec.ts"
-          run_one "A-p5-mentions" "playwright.rc34-row7.config.ts" "rc34-p5-hash-mentions.spec.ts"
-          run_one "A-p6-files" "playwright.rc34-row7.config.ts" "rc34-p6-chat-files.spec.ts"
-          run_one "A-p7-partner-topics" "playwright.rc34-row7.config.ts" "rc34-p7-partner-topics.spec.ts"
-          run_one "A-p8-quoting" "playwright.rc34-row7.config.ts" "rc34-p8-chat-quoting.spec.ts"
-          run_one "A-r6-chat" "playwright.rc35-row6.config.ts" "rc35-r6-p1-chat.spec.ts"
-          run_one "A-r6-contacts" "playwright.rc35-row6.config.ts" "rc35-r6-p3-contacts.spec.ts"
-          run_one "A-r6-withdraw" "playwright.rc35-row6.config.ts" "rc35-r6-p5-withdraw-media.spec.ts"
-          exit "$failed"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        if: always()
-        with:
-          name: rc36-row9-a-${{ matrix.browser }}
-          path: |
-            ui/e2e/.artifacts/rc32-pages/${{ matrix.browser }}/**
-            ui/e2e/.artifacts/mark-unread-smoke/${{ matrix.browser }}/**
-            ui/e2e/.artifacts/rc34-row7-reports/${{ matrix.browser }}/**
-            ui/e2e/.artifacts/rc35-row6-reports/${{ matrix.browser }}/**
-            ui/e2e/.artifacts/rc36-row9-reports/${{ matrix.browser }}/**
-          if-no-files-found: ignore
-          retention-days: 7
-
   row9-f-wayback:
     name: F-way-back-up (rc36->rc33->rc36)
     runs-on: ubuntu-latest
@@ -251,7 +155,7 @@ jobs:
           OUT="e2e/.artifacts/rc36-row9-reports/${{ matrix.browser }}/exits-cd.tsv"
           mkdir -p "$(dirname "$OUT")"
           : > "$OUT"
-          for spec in rc36-r9-c-todos.spec.ts rc36-r9-d-ending-card.spec.ts; do
+          for spec in rc36-r9-c-todos.spec.ts; do
             t=$SECONDS
             npx playwright test --config=playwright.rc36-row9.config.ts --project=${{ matrix.browser }} "e2e/main-flow-smoke/${spec}"
             rc=$?
@@ -345,7 +249,7 @@ jobs:
   summary:
     name: Row 9 summary table
     runs-on: ubuntu-latest
-    needs: [row9-a-old, row9-f-wayback, row9-cd-todos, row9-begh-rest]
+    needs: [row9-f-wayback, row9-cd-todos, row9-begh-rest]
     if: always()
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8

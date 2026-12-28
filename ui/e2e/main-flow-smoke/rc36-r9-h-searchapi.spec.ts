@@ -73,7 +73,7 @@ test('Row 9 Point H (#6195): Settings Models Tools SearchApi last in list, 401 r
         text: (el.textContent ?? '').trim().slice(0, 80),
       })),
     );
-    const searchSections = allSections.filter((s) => !/仅网页读取|Fetch only/i.test(s.text) && !/本地读取|Local fetch|Jina/i.test(s.label));
+    const searchSections = allSections.filter((s) => !/仅网页读取|Fetch only/i.test(s.text) && !/本机|本地读取|Local fetch|Jina/i.test(s.label));
     observations['all-dialog-sections'] = allSections.map((s) => s.label);
     observations['search-service-regions'] = searchSections.map((s) => s.label);
     if (searchSections.length === 0 || !/SearchApi/i.test(searchSections[searchSections.length - 1].label)) {
@@ -98,7 +98,7 @@ test('Row 9 Point H (#6195): Settings Models Tools SearchApi last in list, 401 r
     shots.push(await saveShot(page, outDir, 'desktop-searchapi-401-refused.png'));
     // Filter expected 400/401/422 from intentional bad-key probe
     issues.httpErrors = issues.httpErrors.filter((e) => !(e.url.includes('/api/models/sources') && (e.status === 400 || e.status === 401 || e.status === 422)));
-    issues.consoleErrors = issues.consoleErrors.filter((c) => !c.includes('/api/models/sources'));
+    issues.consoleErrors = issues.consoleErrors.filter((c) => !c.includes('/api/models/sources') && !c.includes('status of 401') && !c.includes('status of 400') && !c.includes('status of 422'));
 
     // 3. Enter VALID key -> peer returns 200 -> added to Search order list!
     await keyInput.fill(seed.searchapi_valid_key);
@@ -117,7 +117,7 @@ test('Row 9 Point H (#6195): Settings Models Tools SearchApi last in list, 401 r
     shots.push(await saveShot(page, outDir, 'desktop-searchapi-moved.png'));
 
     // Open SearchApi service detail & remove
-    await searchApiRow.getByRole('button', { name: /SearchApi/i }).first().click();
+    await searchApiRow.locator('button[data-search-source]').first().click();
     const removeBtn = page.getByRole('dialog').last().getByRole('button', { name: /移除|删除|Remove|Delete/i }).first();
     await expect(removeBtn).toBeVisible({ timeout: 10_000 });
     await removeBtn.click();

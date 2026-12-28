@@ -35,7 +35,7 @@ import {
   writePointReport,
   type PageIssueLog,
 } from './rc34Row7Client';
-import { Rc36Row9ManagedHarness, waitAllVisibleImagesLoaded } from './rc36Row9Client';
+import { Rc36Row9ManagedHarness, saveDiagnosticBundle, waitAllVisibleImagesLoaded } from './rc36Row9Client';
 
 type TodosSeed = {
   main_chat_id: string;
@@ -290,8 +290,21 @@ test('Row 9 Point C: To-dos full suite (C1 partner CLI, C2 selection/whole + kee
     await win1.keyboard.type(`R9_C3_HEAR_CHECK_${engine}`, { delay: 8 });
     await win1.locator(SEND_SEL).last().click();
     await expect(win1.locator('[data-own-bubble], [data-message-bubble]').filter({ hasText: `R9_C3_HEAR_CHECK_${engine}` }).first()).toBeVisible({ timeout: 25_000 });
+    // Gate deputy check: composer MUST be empty right after send AND stay empty after reload!
+    await expect(win1.locator('[contenteditable="true"]').first()).toHaveText(/^\s*$/, { timeout: 6_000 });
+    await expect.poll(
+      async () => (await harness.controlGet<{ requests: StandinReq[] }>('/__control/standin-requests')).requests.length,
+      { timeout: 20_000 },
+    ).toBeGreaterThan(reqsBeforeTold);
     const reqsAfterTold = (await harness.controlGet<{ requests: StandinReq[] }>('/__control/standin-requests')).requests.slice(reqsBeforeTold);
     observations['c3-partner-heard-prompts'] = reqsAfterTold.filter((r) => !r.is_tool_result).map((r) => r.last_user_text);
+    await win1.reload({ waitUntil: 'domcontentloaded' });
+    await expect(win1.locator('[contenteditable="true"]').first()).toBeVisible({ timeout: 15_000 });
+    const composerAfterReloadC = (await win1.locator('[contenteditable="true"]').first().innerText()).trim();
+    observations['c3-composer-after-reload'] = composerAfterReloadC;
+    if (composerAfterReloadC !== '') {
+      faults.push(`R9 C3 [draft after reload]: sent words came back into composer after reload: ${JSON.stringify(composerAfterReloadC)}`);
+    }
 
     // --- C3 Phone swipe cross-off + C4 Unread caught up -> waiting list -> new unread swaps -> cleared returns ---
     const ctxPhone = await browser.newContext({ ignoreHTTPSErrors: true, viewport: PHONE, hasTouch: true });
@@ -385,17 +398,13 @@ test('Row 9 Point C: To-dos full suite (C1 partner CLI, C2 selection/whole + kee
       harness as unknown as Parameters<typeof assertZeroLoopbackViolations>[0],
       violations,
     );
-    const draft409C = issues.httpErrors.filter((e) => e.status === 409 && e.method === 'PUT' && e.url.includes('/draft'));
-    if (draft409C.length > 0) {
-      observations['benign-draft-409-conflicts'] = draft409C;
-      issues.httpErrors = issues.httpErrors.filter((e) => !(e.status === 409 && e.method === 'PUT' && e.url.includes('/draft')));
-      issues.consoleErrors = issues.consoleErrors.filter((c) => !c.includes('status of 409') && !c.includes('/draft'));
-    }
+    observations['draft-conflict-409-count'] = issues.draftConflict409s?.length ?? 0;
     expect(issues.consoleErrors, `R9 C console errors: ${JSON.stringify(issues.consoleErrors)}`).toEqual([]);
     expect(issues.pageErrors, `R9 C page errors: ${JSON.stringify(issues.pageErrors)}`).toEqual([]);
     expect(issues.httpErrors, `R9 C HTTP errors: ${JSON.stringify(issues.httpErrors)}`).toEqual([]);
     expect(faults, `R9 C To-dos faults:\n${faults.join('\n')}`).toEqual([]);
   } finally {
+    if (faults.length || issues.httpErrors.length || issues.consoleErrors.length || issues.pageErrors.length) await saveDiagnosticBundle(harness, outDir);
     await writePointReport(outDir, 'r9-c-todos', engine, { faults, issues, observations, shots, egress });
     await harness.stop();
   }

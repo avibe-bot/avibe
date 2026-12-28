@@ -25,7 +25,8 @@ export type PageIssueLog = {
   proxyDrops: string[];
   pageErrors: string[];
   knownViewTransitionAborts?: string[];
-  httpErrors: Array<{ url: string; status: number; method: string }>;
+  httpErrors: Array<{ url: string; status: number; method: string; code?: string }>;
+  draftConflict409s?: Array<{ url: string; code: string }>;
   retries?: number;
 };
 
@@ -122,13 +123,19 @@ export class Rc34Row7ManagedHarness<T = Record<string, unknown>> {
 
 export function attachIssueTracker(page: Page, log: PageIssueLog): void {
   if (!log.proxyDrops) log.proxyDrops = [];
+  if (!log.draftConflict409s) log.draftConflict409s = [];
   let expected404Count = 0;
+  let expectedDraft409Count = 0;
   page.on('console', (msg) => {
     if (msg.type() !== 'error') return;
     const text = msg.text();
     if (text.includes('Viewport argument key "interactive-widget"')) return;
     if (expected404Count > 0 && text.includes('status of 404')) {
       expected404Count -= 1;
+      return;
+    }
+    if (expectedDraft409Count > 0 && text.includes('status of 409')) {
+      expectedDraft409Count -= 1;
       return;
     }
     if (
@@ -150,15 +157,37 @@ export function attachIssueTracker(page: Page, log: PageIssueLog): void {
     // On rc35, navigationMotion.ts absorbs skipped ViewTransition AbortErrors; any remaining one is a real pageError.
     log.pageErrors.push(text);
   });
-  page.on('response', (res) => {
+  page.on('response', async (res) => {
     const status = res.status();
     const url = res.url();
+    const method = res.request().method();
     if (status === 404 && (url.includes('/api/show-pages/') || url.includes('/browser-handovers') || url.includes('/api/topic-list/row/'))) {
       expected404Count += 1;
       return;
     }
+    if (status === 409 && method === 'PUT' && url.includes('/draft')) {
+      let code: string | undefined;
+      try {
+        const body = (await res.json()) as { code?: string };
+        code = body?.code;
+      } catch {
+        code = undefined;
+      }
+      if (code === 'draft_conflict') {
+        log.draftConflict409s!.push({ url, code });
+        const idx = log.consoleErrors.findIndex((c) => c.includes('status of 409'));
+        if (idx >= 0) {
+          log.consoleErrors.splice(idx, 1);
+        } else {
+          expectedDraft409Count += 1;
+        }
+        return;
+      }
+      log.httpErrors.push({ url, status, method, code });
+      return;
+    }
     if (status >= 400) {
-      log.httpErrors.push({ url, status, method: res.request().method() });
+      log.httpErrors.push({ url, status, method });
     }
   });
 }

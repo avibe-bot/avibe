@@ -30,7 +30,7 @@ import {
   writePointReport,
   type PageIssueLog,
 } from './rc34Row7Client';
-import { IPAD, Rc36Row9ManagedHarness, waitAllVisibleImagesLoaded } from './rc36Row9Client';
+import { IPAD, Rc36Row9ManagedHarness, saveDiagnosticBundle, waitAllVisibleImagesLoaded } from './rc36Row9Client';
 
 type TopicsSeed = {
   project_id: string;
@@ -143,7 +143,7 @@ test('Row 9 Point B: Topic rows touch swipe (phone + iPad sidebar), counts parit
     if (!(await waitVisible(markUnreadBtn, 6_000))) {
       faults.push('R9 B [phone/left-swipe]: 标为未读 action not uncovered on left swipe');
     } else {
-      const visibleActions = await phone.locator(`[data-flip-id="${seed.top_root_id}"] [data-topic-swipe-action]:visible`).count();
+      const visibleActions = await phone.locator(`[data-flip-id="${seed.top_root_id}"] [data-topic-swipe-action][tabindex="0"]`).count();
       if (visibleActions !== 1) faults.push(`R9 B [phone/left-swipe]: expected 1 visible swipe action, got ${visibleActions}`);
       await waitAllVisibleImagesLoaded(phone);
       shots.push(await saveShot(phone, outDir, 'phone-left-swipe-mark-unread.png'));
@@ -183,7 +183,9 @@ test('Row 9 Point B: Topic rows touch swipe (phone + iPad sidebar), counts parit
     await expect(phone.locator('a[href="/inbox"]')).toContainText('1', { timeout: 8_000 });
 
     // 1c. Ordinary chat right swipe -> 归档 -> Cancel (取消): no tile stays, focus on the row (#6822)
-    await phone.locator('main').getByText(seed.project_name).first().click();
+    if (!(await waitVisible(phone.locator(`a[data-topic="${seed.chat_ord_id}"]`), 2_000))) {
+      await phone.locator('main').getByText(seed.project_name).first().click();
+    }
     await expect(phone.locator(`a[data-topic="${seed.chat_ord_id}"]`)).toBeVisible({ timeout: 12_000 });
     await pullTopicRow(phone, cdpPhone, `a[data-topic="${seed.chat_ord_id}"]`, 100);
     const archiveBtn = phone.locator(`[data-flip-id="${seed.chat_ord_id}"] [data-topic-swipe-action]`).filter({ hasText: /归档/ }).first();
@@ -287,6 +289,7 @@ test('Row 9 Point B: Topic rows touch swipe (phone + iPad sidebar), counts parit
     expect(issues.httpErrors, `R9 B HTTP errors: ${JSON.stringify(issues.httpErrors)}`).toEqual([]);
     expect(faults, `R9 B Topic rows faults:\n${faults.join('\n')}`).toEqual([]);
   } finally {
+    if (faults.length || issues.httpErrors.length || issues.consoleErrors.length || issues.pageErrors.length) await saveDiagnosticBundle(harness, outDir);
     await writePointReport(outDir, 'r9-b-topic-rows', engine, { faults, issues, observations, shots, egress });
     await harness.stop();
   }

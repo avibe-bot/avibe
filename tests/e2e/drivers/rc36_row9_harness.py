@@ -506,6 +506,48 @@ class Rc36Row9Harness(Rc35Row6Harness):
                     peer: SearchApiLoopbackPeer | None = getattr(inst, "_searchapi_peer", None)
                     self._send_json(200, {"ok": peer is not None, "requests": list(peer.requests) if peer else []})
                     return
+                if parsed.path == "/__control/diag-dump":
+                    import sqlite3
+                    inst = harness.instances["a"]
+                    db_path = inst.avibe_home / "state" / "avibe.db"
+                    if not db_path.exists():
+                        db_path = inst.avibe_home / "avibe.db"
+                    dump: dict[str, Any] = {
+                        "avibe_home": str(inst.avibe_home),
+                        "root_dir": str(inst.root_dir),
+                        "db_path": str(db_path),
+                        "db_exists": db_path.exists(),
+                    }
+                    if db_path.exists():
+                        try:
+                            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                            con.row_factory = sqlite3.Row
+                            for tbl, sql in [
+                                ("message_deliveries", "SELECT * FROM message_deliveries ORDER BY rowid DESC LIMIT 30"),
+                                ("session_turns", "SELECT * FROM session_turns ORDER BY rowid DESC LIMIT 30"),
+                                ("agent_sessions", "SELECT id, title, visibility, status, agent_status, agent_name, model, created_at, metadata_json FROM agent_sessions ORDER BY rowid DESC LIMIT 30"),
+                                ("main_messages", "SELECT id, session_id, author, message_type, substr(text,1,160) AS text_head, metadata_json, created_at FROM messages WHERE session_id='ses_main' ORDER BY rowid DESC LIMIT 25"),
+                            ]:
+                                try:
+                                    dump[tbl] = [dict(r) for r in con.execute(sql).fetchall()]
+                                except Exception as exc:
+                                    dump[tbl] = f"ERR: {exc}"
+                            con.close()
+                        except Exception as exc:
+                            dump["sqlite_error"] = str(exc)
+                    st = getattr(inst, "_r6_standin", None)
+                    if st is not None:
+                        with st._lock:
+                            dump["standin_requests"] = list(st.requests)
+                            dump["standin_tool_results"] = list(st.tool_results)
+                    logs: dict[str, str] = {}
+                    for lf in ("controller.log", "ui_server.log"):
+                        p = inst.root_dir / lf
+                        if p.exists():
+                            logs[lf] = p.read_text(encoding="utf-8", errors="replace")[-12000:]
+                    dump["logs"] = logs
+                    self._send_json(200, dump)
+                    return
                 super().do_GET()
 
             def do_POST(self) -> None:  # noqa: N802
@@ -523,7 +565,7 @@ class Rc36Row9Harness(Rc35Row6Harness):
                         client.role = role
                         client.subject = sub
                         client.email = email
-                        client.access_source = "member" if role != "owner" else "owner"
+                        client.access_source = "email" if role != "owner" else "owner"
                     self._send_json(200, {"ok": client is not None, "role": role, "sub": sub, "email": email})
                     return
 
@@ -547,6 +589,27 @@ class Rc36Row9Harness(Rc35Row6Harness):
                     ])
                     code, out, err = _run_in_instance(inst, [sys.executable, "-c", py_code, sid, text], tag="append_unread")
                     self._send_json(200 if code == 0 else 500, {"ok": code == 0, "stdout": out, "stderr": err})
+                    return
+
+                if parsed.path == "/__control/copy-diag":
+                    length = int(self.headers.get("Content-Length", "0") or "0")
+                    raw = self.rfile.read(length) if length > 0 else b"{}"
+                    body = json.loads(raw.decode("utf-8") or "{}")
+                    dest = Path(str(body["dest_dir"]))
+                    dest.mkdir(parents=True, exist_ok=True)
+                    inst = harness.instances["a"]
+                    copied: list[str] = []
+                    for lf in ("controller.log", "ui_server.log"):
+                        src = inst.root_dir / lf
+                        if src.exists():
+                            shutil.copy2(src, dest / lf)
+                            copied.append(lf)
+                    for cand in (inst.avibe_home / "state" / "avibe.db", inst.avibe_home / "avibe.db"):
+                        if cand.exists():
+                            shutil.copy2(cand, dest / "avibe.db")
+                            copied.append("avibe.db")
+                            break
+                    self._send_json(200, {"ok": True, "copied": copied})
                     return
 
                 super().do_POST()
