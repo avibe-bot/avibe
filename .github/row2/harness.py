@@ -53,6 +53,7 @@ def main() -> int:
     ready_file = Path(args.ready_file).resolve()
 
     smoke = _load_smoke_module(rc35_root)
+    smoke.REPO_ROOT = rc35_root
 
     class Row2Instance(smoke.IsolatedAvibeInstance):
         def __init__(self, **kwargs):
@@ -214,12 +215,21 @@ def main() -> int:
                 conn.close()
 
     base_dir = Path(tempfile.mkdtemp(prefix="avibe-row2-"))
+    egress_log_path = base_dir / "non_loopback_egress.jsonl"
+    cert_path, key_path = smoke._generate_loopback_tls_cert(base_dir, (args.host,))
     idp = smoke.LoopbackOIDCProvider()
     instance = Row2Instance(
         tag="inst_a",
         public_host=args.host,
+        instance_id="inst-row2-a",
+        client_id="avibe-row2-client-a",
+        subject="row2-owner-sub",
+        email="owner@row2.local",
         root_dir=base_dir / "inst_a",
         idp=idp,
+        cert_path=cert_path,
+        key_path=key_path,
+        egress_log_path=egress_log_path,
     )
     control_server: ThreadingHTTPServer | None = None
     stop_event = threading.Event()
