@@ -105,6 +105,12 @@ internal class AndroidLanDirect private constructor(
         controller.background()
     }
 
+    fun authenticationEnded() {
+        // Retire credentials even if the Activity is already in the background.
+        controller.authenticationEnded()
+        background()
+    }
+
     override fun close() {
         try {
             monitor.background()

@@ -548,8 +548,8 @@ open class MainActivity : Activity() {
             loading = loading,
             onBrandHeader = { visible -> avatar?.visibility = if (visible) View.VISIBLE else View.GONE },
             onDirectNavigation = { eligible ->
-                if (eligible && isForeground && onboarding == null) directRuntime?.foreground()
-                else directRuntime?.background()
+                if (!eligible) directRuntime?.authenticationEnded()
+                else if (isForeground && onboarding == null) directRuntime?.foreground()
             },
             compatibility = compatibilityChrome,
             onStatusBarColor = { color -> if (onboarding == null) setStatusBarBackdrop(color) },

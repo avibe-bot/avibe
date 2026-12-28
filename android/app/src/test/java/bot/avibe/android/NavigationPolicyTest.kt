@@ -71,7 +71,30 @@ class NavigationPolicyTest {
         assertTrue(policy.usesDirectTransport("https://instance.example/chat/1"))
         assertFalse(policy.usesDirectTransport("https://instance.example/login"))
         assertFalse(policy.usesDirectTransport("https://instance.example/login/?next=/chat"))
+        assertFalse(policy.usesDirectTransport("https://instance.example/auth/login"))
+        assertFalse(policy.usesDirectTransport("https://instance.example/auth/login/"))
+        assertFalse(policy.usesDirectTransport("https://instance.example/auth/callback?code=fixture"))
         assertFalse(policy.usesDirectTransport("https://avibe.bot/login"))
+    }
+
+    @Test
+    fun `silent authentication redirects retire credentials before the final workbench document`() {
+        val events = mutableListOf<Boolean>()
+        val navigation = DirectNavigation(policy) { events.add(it) }
+        navigation.arrived("${origin.url}/")
+        // API 35 delivers these as main-frame navigation requests, with only the final
+        // Workbench URL delivered to onPageStarted and doUpdateVisitedHistory.
+        navigation.requested("${origin.url}/auth/login")
+        navigation.requested("https://avibe.bot/oauth/authorize")
+        navigation.requested("https://avibe.bot/oauth/consent")
+        navigation.requested("https://avibe.bot/oauth/consent/finish")
+        navigation.requested("${origin.url}/auth/callback")
+        navigation.requested("${origin.url}/")
+        assertFalse(navigation.eligible)
+        assertEquals(listOf(false), events)
+        navigation.arrived("${origin.url}/")
+        assertTrue(navigation.eligible)
+        assertEquals(listOf(false, true), events)
     }
 
     @Test

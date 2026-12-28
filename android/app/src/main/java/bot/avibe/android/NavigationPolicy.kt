@@ -115,7 +115,29 @@ internal class NavigationPolicy(
 internal fun isExternalAppUrl(url: String): Boolean = WebOrigin.fromUrl(url) != null || isExternalContactUrl(url)
 
 internal fun NavigationPolicy.usesDirectTransport(url: String): Boolean =
-    destination(url) == Destination.INSTANCE && parseUri(url)?.path?.trimEnd('/') != "/login"
+    destination(url) == Destination.INSTANCE &&
+        parseUri(url)?.path?.trimEnd('/') !in setOf("/login", "/auth/login", "/auth/callback")
+
+internal class DirectNavigation(private val policy: NavigationPolicy, private val changed: (Boolean) -> Unit) {
+    var eligible = true
+        private set
+
+    fun requested(url: String) {
+        // Do not wait for a document callback: an authentication round trip can be all redirects.
+        // Only an arrived Workbench document can restore eligibility.
+        if (policy.isEmbedded(url) && !policy.usesDirectTransport(url)) set(false)
+    }
+
+    fun arrived(url: String) {
+        set(policy.usesDirectTransport(url))
+    }
+
+    private fun set(next: Boolean) {
+        if (eligible == next) return
+        eligible = next
+        changed(next)
+    }
+}
 
 internal fun isExternalContactUrl(url: String): Boolean {
     val uri = parseUri(url) ?: return false

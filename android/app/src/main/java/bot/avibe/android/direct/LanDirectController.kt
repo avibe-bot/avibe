@@ -74,6 +74,41 @@ internal class LanDirectController(
     private enum class RouteMode { DIRECT, DEFAULT }
 
     private data class Session(val launch: DirectLaunch, val rendezvous: DirectRendezvous)
+
+    /** The launch key belongs to an authentication lifetime, including while a probe is running. */
+    private class AuthenticationEpoch : Closeable {
+        private var retired = false
+        private var session: Session? = null
+
+        fun obtain(create: () -> Session): Session? {
+            synchronized(this) {
+                if (retired) return null
+                session?.let { return it }
+            }
+            // The serial probe worker is the only creator. Do not hold the lock across native setup.
+            val created = create()
+            synchronized(this) {
+                if (!retired) {
+                    session = created
+                    return created
+                }
+            }
+            created.launch.close()
+            return null
+        }
+
+        @Synchronized
+        fun owns(candidate: Session?): Boolean = !retired && candidate != null && candidate === session
+
+        override fun close() {
+            val previous = synchronized(this) {
+                retired = true
+                session.also { session = null }
+            }
+            previous?.launch?.close()
+        }
+    }
+
     private data class Result(
         val session: Session?,
         val offer: ValidatedLanOffer?,
@@ -86,6 +121,7 @@ internal class LanDirectController(
      * while an ordinary refresh lets already-open tunnels drain before closing their Iroh link.
      */
     private class ActivePath(
+        private val epoch: AuthenticationEpoch,
         private val session: Session,
         initialOffer: ValidatedLanOffer,
         private val link: DirectLink,
@@ -121,7 +157,7 @@ internal class LanDirectController(
 
         fun open(hostname: String, port: Int): DuplexConnection? {
             synchronized(lock) {
-                if (retired || linkClosed) return null
+                if (retired || linkClosed || !epoch.owns(session)) return null
                 val current = offer.get()
                 if (!session.rendezvous.acceptsPeer(current, link.remoteEndpointId)) return null
                 activeStreams++
@@ -215,7 +251,7 @@ internal class LanDirectController(
         }
     }
 
-    private var session: Session? = null
+    private var authentication = AuthenticationEpoch()
     private val activePath = AtomicReference<ActivePath?>()
     private val allPaths = ConcurrentHashMap.newKeySet<ActivePath>()
     private val routeDialer = DirectCandidateDialer { host, port -> activePath.get()?.open(host, port) }
@@ -285,6 +321,13 @@ internal class LanDirectController(
         retireDirectRoute()
     }
 
+    fun authenticationEnded() {
+        if (closed) return
+        authentication.close()
+        authentication = AuthenticationEpoch()
+        background()
+    }
+
     fun unavailable() {
         if (closed || disabled) return
         foreground = false
@@ -294,8 +337,7 @@ internal class LanDirectController(
         fallback?.close()
         fallback = null
         retireDirectRoute()
-        session?.launch?.close()
-        session = null
+        authentication.close()
         loadDefault()
     }
 
@@ -312,8 +354,7 @@ internal class LanDirectController(
         closeRoute()
         closeAllPaths()
         pendingLoad = null
-        session?.launch?.close()
-        session = null
+        authentication.close()
     }
 
     private fun ensureFallback() {
@@ -326,12 +367,12 @@ internal class LanDirectController(
 
     private fun startProbe(ticket: Long, mode: ProbeMode) {
         probing = true
-        val existing = session
+        val epoch = authentication
         val currentPath = activePath.get().takeIf { mode == ProbeMode.REFRESH }
         try {
             work.execute {
-                val result = probe(existing, currentPath)
-                main.post { completed(ticket, mode, result) }
+                val result = probe(epoch, currentPath)
+                main.post { completed(ticket, mode, epoch, result) }
             }
         } catch (_: RuntimeException) {
             probing = false
@@ -339,31 +380,36 @@ internal class LanDirectController(
         }
     }
 
-    private fun probe(existing: Session?, currentPath: ActivePath?): Result {
-        var current = existing
+    private fun probe(epoch: AuthenticationEpoch, currentPath: ActivePath?): Result {
+        var current: Session? = null
         var offer: ValidatedLanOffer? = null
         var connected: DirectLink? = null
         try {
-            if (current == null) {
+            current = epoch.obtain {
                 val launch = launchFactory.create()
-                current = try {
+                try {
                     Session(launch, rendezvousFactory(launch.endpointId))
                 } catch (error: Exception) {
                     launch.close()
                     throw error
+                } catch (error: LinkageError) {
+                    launch.close()
+                    throw error
                 }
-            }
+            } ?: return Result(null, null, null, null)
+            if (!epoch.owns(current)) return Result(current, null, null, null)
             offer = current.rendezvous.fetch() ?: return Result(current, null, null, null)
+            if (!epoch.owns(current)) return Result(current, offer, null, null)
             if (currentPath != null && currentPath.renew(offer) && currentPath.probe()) {
                 return Result(current, offer, null, currentPath)
             }
             connected = current.launch.connect(offer) ?: return Result(current, offer, null, null)
-            if (!current.rendezvous.acceptsPeer(offer, connected.remoteEndpointId)) {
+            if (!epoch.owns(current) || !current.rendezvous.acceptsPeer(offer, connected.remoteEndpointId)) {
                 return Result(current, offer, null, null)
             }
             val probe = connected.open(hostname, 443) ?: return Result(current, offer, null, null)
             probe.use { }
-            if (!current.rendezvous.acceptsPeer(offer, connected.remoteEndpointId)) {
+            if (!epoch.owns(current) || !current.rendezvous.acceptsPeer(offer, connected.remoteEndpointId)) {
                 return Result(current, offer, null, null)
             }
             return Result(current, offer, connected, null).also { connected = null }
@@ -376,29 +422,24 @@ internal class LanDirectController(
         }
     }
 
-    private fun completed(ticket: Long, mode: ProbeMode, result: Result) {
+    private fun completed(ticket: Long, mode: ProbeMode, epoch: AuthenticationEpoch, result: Result) {
         probing = false
-        val returned = result.session
-        if (session == null && returned != null && !closed) {
-            session = returned
-        } else if (returned != null && returned !== session) {
-            returned.launch.close()
-        }
-
+        val sameAuthentication = epoch === authentication && epoch.owns(result.session)
         val eligibleNow = routes.eligible(systemProxy)
         val accepted = !closed && !disabled && foreground && ticket == generation && eligibleNow &&
-            result.offer != null && result.session === session &&
+            result.offer != null && sameAuthentication &&
             (result.link != null || result.reused != null && activePath.get() === result.reused)
         if (accepted) {
             failures = 0
             fallback?.close()
             fallback = null
             if (result.reused == null) {
-                val activeSession = checkNotNull(session)
+                val activeSession = checkNotNull(result.session)
                 val activeOffer = checkNotNull(result.offer)
                 val activeLink = checkNotNull(result.link)
                 lateinit var replacement: ActivePath
                 replacement = ActivePath(
+                    epoch,
                     activeSession,
                     activeOffer,
                     activeLink,
@@ -412,7 +453,7 @@ internal class LanDirectController(
             scheduleRenewal(checkNotNull(result.offer).deadlineElapsedMillis)
         } else {
             result.link?.close()
-            if (!closed && !disabled && foreground && ticket == generation) {
+            if (!closed && !disabled && foreground && ticket == generation && epoch === authentication) {
                 if (!eligibleNow) {
                     retireDirectRoute()
                     loadDefault()

@@ -53,8 +53,8 @@ internal class InstanceWebView(
     private var visitedAuthentication = false
     private var destroyed = false
     private var rendererGone = false
-    var directNavigationEligible = true
-        private set
+    private val directNavigation = DirectNavigation(policy, onDirectNavigation)
+    val directNavigationEligible get() = directNavigation.eligible
     private var pendingBack: Any? = null
     private val statusBar = PageStatusBar(view, origin, { !destroyed && committedOrigin == origin }, onStatusBarColor)
     val statusBarColor get() = statusBar.color
@@ -116,6 +116,8 @@ internal class InstanceWebView(
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val url = request.url.toString()
                 if (!request.isForMainFrame) return !isFrameUrl(request.url)
+                // Includes request.isRedirect: intermediate auth URLs may never start a document.
+                if (!destroyed && !rendererGone) directNavigation.requested(url)
                 return when (policy.destination(url)) {
                     Destination.INSTANCE -> false
                     Destination.AUTHENTICATION -> {
@@ -216,10 +218,7 @@ internal class InstanceWebView(
 
     private fun updateDirectNavigation(url: String) {
         if (destroyed || rendererGone) return
-        val eligible = policy.usesDirectTransport(url)
-        if (directNavigationEligible == eligible) return
-        directNavigationEligible = eligible
-        onDirectNavigation(eligible)
+        directNavigation.arrived(url)
     }
 
     private fun updateBrandHeader(url: String) {

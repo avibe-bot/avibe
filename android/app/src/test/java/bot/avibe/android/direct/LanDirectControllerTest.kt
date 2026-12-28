@@ -26,6 +26,8 @@ class LanDirectControllerTest {
     private val route = FakeRoute()
     private val rendezvous = FakeRendezvous(initialOffer)
     private var launchCount = 0
+    private val launches = mutableListOf<FakeLaunch>()
+    private val rendezvousSessions = mutableListOf<FakeRendezvous>()
     private var connectCount = 0
     private val links = mutableListOf<FakeLink>()
     private val loads = mutableListOf<String>()
@@ -35,13 +37,15 @@ class LanDirectControllerTest {
         generation: String,
         endpoint: String = server,
         deadline: Long = Long.MAX_VALUE,
+        clientId: String = client,
     ) = ValidatedLanOffer(
-        "instance", host, client, endpoint, generation, 2_000_000_000, "avibe-direct/1",
+        "instance", host, clientId, endpoint, generation, 2_000_000_000, "avibe-direct/1",
         listOf(LanAddress("192.168.1.4", 443)), deadline,
     )
 
     private fun controller(
         eligible: Boolean = true,
+        distinctSessions: Boolean = false,
         connect: (ValidatedLanOffer) -> FakeLink? = { admitted ->
             FakeLink(admitted.serverEndpointId).also(links::add)
         },
@@ -51,14 +55,18 @@ class LanDirectControllerTest {
             host,
             DirectLaunchFactory {
                 launchCount++
-                FakeLaunch(client) {
+                val endpointId = if (distinctSessions) launchCount.toString(16).padStart(64, '0') else client
+                FakeLaunch(endpointId) {
                     connectCount++
                     connect(it)
-                }
+                }.also(launches::add)
             },
             {
-                assertEquals(client, it)
-                rendezvous
+                if (distinctSessions) FakeRendezvous(offer("boot:1", clientId = it)).also(rendezvousSessions::add)
+                else {
+                    assertEquals(client, it)
+                    rendezvous
+                }
             },
             route,
             { SystemProxyStatus.ABSENT },
@@ -67,6 +75,79 @@ class LanDirectControllerTest {
             DirectDelay(delays::add),
             { now },
         ).also { it.start { loads.add("tunnel") } }
+    }
+
+    @Test fun backgroundReusesCredentialsButSignOutClosesThemAndNextLoginCreatesANewSession() {
+        val controller = controller(distinctSessions = true)
+        controller.foreground()
+        controller.reprobe()
+        work.runNext()
+        main.runNext()
+        val firstLaunch = launches.single()
+        val firstRendezvous = rendezvousSessions.single()
+        controller.background()
+        assertFalse(firstLaunch.closed)
+        controller.foreground()
+        controller.reprobe()
+        work.runNext()
+        main.runNext()
+        assertEquals(1, launches.size)
+        assertEquals(1, rendezvousSessions.size)
+
+        controller.authenticationEnded()
+        assertTrue(firstLaunch.closed)
+        assertNull(route.dialer)
+        controller.foreground()
+        controller.reprobe()
+        work.runNext()
+        main.runNext()
+        assertEquals(2, launches.size)
+        assertEquals(2, rendezvousSessions.size)
+        assertTrue(firstLaunch.endpointId != launches.last().endpointId)
+        assertTrue(firstRendezvous !== rendezvousSessions.last())
+        assertTrue(route.dialer!!.open(host, 443) != null)
+        controller.close()
+    }
+
+    @Test fun signOutDuringProbeClosesTheUncommittedSessionAndLateResultCannotReinstallIt() {
+        val controller = controller(distinctSessions = true)
+        controller.foreground()
+        controller.reprobe()
+        work.runNext() // The worker has created the key and link but completion is queued.
+        val firstLaunch = launches.single()
+        val firstLink = links.single()
+        controller.authenticationEnded()
+        assertTrue(firstLaunch.closed)
+        controller.foreground()
+        controller.reprobe()
+        main.runNext()
+        assertTrue(firstLink.closed)
+        assertNull(route.dialer)
+        work.runNext()
+        main.runNext()
+        assertEquals(2, launches.size)
+        assertTrue(firstLaunch.endpointId != launches.last().endpointId)
+        assertTrue(route.dialer!!.open(host, 443) != null)
+        controller.close()
+    }
+
+    @Test fun queuedProbeFromBeforeSignOutCannotCreateCredentialsAfterSignOut() {
+        val controller = controller(distinctSessions = true)
+        controller.foreground()
+        controller.reprobe()
+        controller.authenticationEnded()
+        controller.foreground()
+        controller.reprobe()
+        work.runNext()
+        main.runNext()
+        assertTrue(launches.isEmpty())
+        assertTrue(rendezvousSessions.isEmpty())
+        work.runNext()
+        main.runNext()
+        assertEquals(1, launches.size)
+        assertEquals(1, rendezvousSessions.size)
+        assertTrue(route.dialer!!.open(host, 443) != null)
+        controller.close()
     }
 
     @Test fun ineligibleDeviceLoadsThroughTheAcknowledgedDefaultRouteWithoutStartingIroh() {
