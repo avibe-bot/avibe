@@ -481,7 +481,10 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     && waitingRows.length > 0;
   const unreadVisitKey = `${location.key}:${activeFilter}`;
   const [pinnedWaitingVisitKey, setPinnedWaitingVisitKey] = useState<string | null>(null);
-  const unreadCaughtUp = activeFilter === 'unread' && showEmpty;
+  const unreadCaughtUp = activeFilter === 'unread'
+    && showEmpty
+    && unreadSessions === 0
+    && totalUnread === 0;
   if (
     (activeFilter !== 'unread' || (!unreadCaughtUp && waitingRows.length === 0))
     && pinnedWaitingVisitKey !== null

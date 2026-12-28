@@ -433,7 +433,7 @@ describe('InboxPage third tab and bar permissions', () => {
     const rowBefore = document.querySelector('[data-todo="t_wait:0"]');
     expect(rowBefore).toBeTruthy();
     fireEvent.contextMenu(rowBefore!);
-    expect(screen.getByRole('radio', { name: '急' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '急' })).toBeTruthy();
 
     inboxFeed.inboxSessions = [unreadSession] as never;
     inboxFeed.unreadBySession = { ses_new: 1 };
@@ -449,7 +449,7 @@ describe('InboxPage third tab and bar permissions', () => {
     expect(document.querySelector('[data-inbox-markall]')).toBeNull();
     // Exact same DOM node & open menu preserved across new-unread arrival.
     expect(document.querySelector('[data-todo="t_wait:0"]')).toBe(rowBefore);
-    expect(screen.getByRole('radio', { name: '急' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '急' })).toBeTruthy();
 
     // Close the row's action dialog so pointer interactions continue cleanly.
     fireEvent.click(screen.getByRole('button', { name: '关闭' }));
