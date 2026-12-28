@@ -261,4 +261,32 @@ describe('what does not swipe', () => {
     swipe(across(1, 12, 150));
     expect(onMarkRead).toHaveBeenCalledTimes(1);
   });
+
+  it('commits and returns to 0 when pointerup is delivered to another element (iOS WebKit diagonal release)', () => {
+    mount();
+    const other = document.createElement('div');
+    document.body.appendChild(other);
+    try {
+      pointer('pointerdown', 280, 100, 0);
+      pointer('pointermove', 268, 107, 16);
+      pointer('pointermove', 160, 170, 32);
+      expect(action()!.style.getPropertyValue('--swipe-armed')).toBe('1');
+      const up = new Event('pointerup', { bubbles: true, cancelable: true });
+      Object.defineProperties(up, {
+        pointerId: { value: 1 },
+        pointerType: { value: 'touch' },
+        isPrimary: { value: true },
+        button: { value: 0 },
+        clientX: { value: 160 },
+        clientY: { value: 170 },
+        timeStamp: { value: 532 },
+      });
+      act(() => { other.dispatchEvent(up); });
+      expect(onMarkRead).toHaveBeenCalledTimes(1);
+      expect(onMarkRead).toHaveBeenCalledWith('ses_a');
+      expect(slider().style.transform).toBe('');
+    } finally {
+      other.remove();
+    }
+  });
 });

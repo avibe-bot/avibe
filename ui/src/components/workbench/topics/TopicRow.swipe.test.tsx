@@ -1083,4 +1083,70 @@ describe('TopicRow swipe to end / archive', () => {
     expect(screen.getByTestId('chat-page').textContent).toBe('t_thumb');
     view.unmount();
   });
+
+  it('settles on window capture pointerup/pointercancel elsewhere, ignores foreign pointerIds, recovers from a missing pointerup, and removes window listeners on unmount', () => {
+    const actions = { renameSession: vi.fn() } as unknown as WorkbenchProjectsActions;
+    const view = render(
+      <WorkbenchProjectsActionsContext.Provider value={actions}>
+        <MemoryRouter>
+          <TopicRow topic={makeTopic('t_top')} unread={0} onLeave={vi.fn()} />
+          <TopicRow topic={makeTopic('t_below')} unread={0} onLeave={vi.fn()} />
+        </MemoryRouter>
+      </WorkbenchProjectsActionsContext.Provider>,
+    );
+    mockRowWidths('t_top', 't_below');
+
+    const topLink = rowLink('t_top');
+    const belowLink = rowLink('t_below');
+
+    // 1. Open row pulled past half, foreign pointerId's pointerup does nothing, then real pointerup on t_below opens at width.
+    dispatchPointer(topLink, 'pointerdown', 330, 100, 0, { pointerId: 21 });
+    dispatchPointer(topLink, 'pointermove', 318, 107, 16, { pointerId: 21 });
+    dispatchPointer(topLink, 'pointermove', 250, 147, 32, { pointerId: 21 });
+    const midPullTransform = rowSlider('t_top').style.transform;
+    expect(midPullTransform).not.toBe('');
+
+    dispatchPointer(belowLink, 'pointerup', 250, 147, 40, { pointerId: 99 });
+    expect(rowSlider('t_top').style.transform).toBe(midPullTransform);
+
+    dispatchPointer(belowLink, 'pointerup', 250, 147, 540, { pointerId: 21 });
+    expect(rowSlider('t_top').style.transform).toBe(`translateX(-${TOPIC_ROW_SWIPE_WIDTH}px)`);
+    expect(rowSlider('t_below').style.transform).toBe('');
+    closeActiveSwipe();
+
+    // 2. pointercancel dispatched elsewhere returns the row to rest.
+    dispatchPointer(topLink, 'pointerdown', 330, 100, 0, { pointerId: 22 });
+    dispatchPointer(topLink, 'pointermove', 318, 107, 16, { pointerId: 22 });
+    dispatchPointer(topLink, 'pointermove', 250, 147, 32, { pointerId: 22 });
+    expect(rowSlider('t_top').style.transform).not.toBe('');
+    dispatchPointer(belowLink, 'pointercancel', 250, 147, 48, { pointerId: 22 });
+    expect(rowSlider('t_top').style.transform).toBe('');
+
+    // 3. No pointerup/pointercancel at all, then a new primary touch (new pointerId): row resets and swipes again.
+    dispatchPointer(topLink, 'pointerdown', 330, 100, 0, { pointerId: 23 });
+    dispatchPointer(topLink, 'pointermove', 318, 100, 16, { pointerId: 23 });
+    dispatchPointer(topLink, 'pointermove', 240, 100, 32, { pointerId: 23 });
+    expect(rowSlider('t_top').style.transform).not.toBe('');
+
+    dispatchPointer(topLink, 'pointerdown', 330, 100, 500, { pointerId: 24 });
+    expect(rowSlider('t_top').style.transform).toBe('');
+    dispatchPointer(topLink, 'pointermove', 318, 100, 516, { pointerId: 24 });
+    dispatchPointer(topLink, 'pointermove', 260, 100, 532, { pointerId: 24 });
+    dispatchPointer(topLink, 'pointerup', 260, 100, 1032, { pointerId: 24 });
+    expect(rowSlider('t_top').style.transform).toBe(`translateX(-${TOPIC_ROW_SWIPE_WIDTH}px)`);
+    closeActiveSwipe();
+
+    // 4. Unmount in the middle of a pull leaves no pointerup/pointercancel listener on window.
+    const addWinSpy = vi.spyOn(window, 'addEventListener');
+    const removeWinSpy = vi.spyOn(window, 'removeEventListener');
+    dispatchPointer(topLink, 'pointerdown', 330, 100, 0, { pointerId: 25 });
+    dispatchPointer(topLink, 'pointermove', 318, 100, 16, { pointerId: 25 });
+    const addedEnd = addWinSpy.mock.calls.filter(([type]) => type === 'pointerup' || type === 'pointercancel');
+    expect(addedEnd.length).toBe(2);
+
+    view.unmount();
+    for (const [type, handler, capture] of addedEnd) {
+      expect(removeWinSpy).toHaveBeenCalledWith(type, handler, capture);
+    }
+  });
 });

@@ -82,8 +82,6 @@ export interface CardSwipeHandle {
     ref: (node: HTMLElement | null) => void;
     onPointerDown: (event: PointerEvent<HTMLElement>) => void;
     onPointerMove: (event: PointerEvent<HTMLElement>) => void;
-    onPointerUp: (event: PointerEvent<HTMLElement>) => void;
-    onPointerCancel: (event: PointerEvent<HTMLElement>) => void;
     onClickCapture: (event: MouseEvent<HTMLElement>) => void;
   };
 }
@@ -399,6 +397,7 @@ export function useCardSwipe(
   const touchLock = useRef<TouchLock | null>(null);
   const attachedTouchElRef = useRef<HTMLElement | null>(null);
   const detachTouchRef = useRef<(() => void) | null>(null);
+  const detachWindowEndRef = useRef<(() => void) | null>(null);
   /** The spring under way, so a finger can take the card back from where it is. */
   const settle = useRef<Animation[]>([]);
   /** The last touch moved the card (or tapped it to close), so the click it may end with is not a press. */
@@ -531,9 +530,15 @@ export function useCardSwipe(
     animateTo(fromOffset, 0);
   };
 
+  const detachWindowEnd = () => {
+    detachWindowEndRef.current?.();
+    detachWindowEndRef.current = null;
+  };
+
   const dropToScroll = () => {
     const current = gesture.current;
     gesture.current = null;
+    detachWindowEnd();
     if (current?.active) {
       setDragging(false);
       (slider.current?.firstElementChild as HTMLElement | null)?.style.removeProperty('--press-scale');
@@ -554,6 +559,7 @@ export function useCardSwipe(
     const current = gesture.current;
     if (!current) return;
     gesture.current = null;
+    detachWindowEnd();
     if (current.active) {
       setDragging(false);
       (slider.current?.firstElementChild as HTMLElement | null)?.style.removeProperty('--press-scale');
@@ -702,6 +708,8 @@ export function useCardSwipe(
   }, [hasAction, syncTouchListeners]);
 
   useEffect(() => () => {
+    detachWindowEndRef.current?.();
+    detachWindowEndRef.current = null;
     detachTouchRef.current?.();
     detachTouchRef.current = null;
     attachedTouchElRef.current = null;
@@ -713,108 +721,11 @@ export function useCardSwipe(
     unregisterOpen(entryRef.current);
   }, []);
 
-  const onPointerDown = (event: PointerEvent<HTMLElement>) => {
-    swiped.current = false;
-    outerRef.current = event.currentTarget;
-    if (action.current?.contains(event.target as Node)) return;
-
-    if (event.pointerType !== 'touch') {
-      // Mouse/pen never drags, but clicking an open row's slider closes it without opening the chat.
-      if (openSideRef.current !== null) {
-        close();
-        swiped.current = true;
-      }
-      return;
-    }
-
-    const anyEnabled = Boolean(startRef.current || endRef.current);
-    if ((!anyEnabled && openSideRef.current === null) || !event.isPrimary || gesture.current) return;
-    if (event.clientX < BACK_EDGE && openSideRef.current === null) return;
-
-    let base = openOffsetFor(openSideRef.current);
-    if (settle.current.length > 0 && slider.current) {
-      // Caught on its way back or open: the finger takes it from where it is.
-      base = currentOffset(slider.current);
-      stopSettling();
-      place(base);
-    } else if (base !== 0 && slider.current) {
-      const live = currentOffset(slider.current);
-      if (live !== 0) base = live;
-    }
-
-    gesture.current = {
-      pointer: event.pointerId,
-      x: event.clientX,
-      y: event.clientY,
-      base,
-      offset: base,
-      axis: null,
-      active: false,
-      width: 0,
-      armed: false,
-      samples: [],
-    };
-  };
-
-  const onPointerMove = (event: PointerEvent<HTMLElement>) => {
-    const current = gesture.current;
-    if (!current || current.pointer !== event.pointerId) return;
-    if (!current.active) {
-      const rawDx = event.clientX - current.x;
-      const rawDy = event.clientY - current.y;
-      const dx = Math.abs(rawDx);
-      const lock = touchLock.current;
-      let axis: TouchAxis | null = lock ? lock.axis : current.axis;
-      if (axis === 'y') {
-        dropToScroll();
-        return;
-      }
-      if (axis === null) {
-        if (Math.hypot(rawDx, rawDy) < DECIDE) return;
-        axis = decideSwipeAxis(rawDx, rawDy, current.base !== 0, startRef.current, endRef.current);
-        if (lock) lock.axis = axis;
-        current.axis = axis;
-        if (axis === 'y') {
-          dropToScroll();
-          return;
-        }
-      }
-      if (dx < LOCK) return;
-      if (current.base === 0 && (rawDx > 0 ? !startRef.current : !endRef.current)) return;
-
-      current.active = true;
-      current.x = event.clientX;
-      current.width = event.currentTarget.getBoundingClientRect().width;
-      swiped.current = true;
-      // This touch is now a swipe on this row: close any other open row, release any finger-hold
-      // selection guard, and disarm any pending cross-row dismiss click swallower.
-      closeActiveSwipe(entryRef.current);
-      releaseFingerHold();
-      clearRowClickSwallow();
-      setDragging(true);
-      event.currentTarget.setPointerCapture?.(event.pointerId);
-      // The card is carried, not pressed: it does not sink under the finger while it moves.
-      (slider.current?.firstElementChild as HTMLElement | null)?.style.setProperty('--press-scale', '1');
-      for (const element of [slider.current, ...sides()]) element?.style.setProperty('will-change', 'transform');
-    }
-
-    const raw = current.base + event.clientX - current.x;
-    current.offset = applyResistance(raw, startRef.current, endRef.current);
-    trackGesture(current.samples, { t: event.timeStamp, at: event.clientX });
-    place(current.offset);
-
-    const activeBehavior = current.offset > 0 ? startRef.current : current.offset < 0 ? endRef.current : null;
-    const armed = activeBehavior?.mode === 'commit' && Math.abs(current.offset) >= current.width * COMMIT_FRACTION;
-    if (armed !== current.armed) {
-      current.armed = armed;
-      arm(armed);
-    }
-  };
-
-  const onPointerEnd = (event: PointerEvent<HTMLElement>) => {
+  const finishGesture = (event: { pointerId: number; type: string; timeStamp: number }) => {
     const ended = gesture.current;
     if (!ended || ended.pointer !== event.pointerId) return;
     gesture.current = null;
+    detachWindowEnd();
 
     if (!ended.active) {
       if (openSideRef.current !== null) {
@@ -876,6 +787,136 @@ export function useCardSwipe(
       closeFrom(ended.offset);
     }
   };
+  const finishGestureRef = useLatestRef(finishGesture);
+
+  const attachWindowEnd = () => {
+    if (typeof window === 'undefined') return;
+    detachWindowEnd();
+    const handle = (event: globalThis.PointerEvent) => {
+      finishGestureRef.current(event);
+    };
+    window.addEventListener('pointerup', handle, true);
+    window.addEventListener('pointercancel', handle, true);
+    detachWindowEndRef.current = () => {
+      window.removeEventListener('pointerup', handle, true);
+      window.removeEventListener('pointercancel', handle, true);
+    };
+  };
+
+  const onPointerDown = (event: PointerEvent<HTMLElement>) => {
+    swiped.current = false;
+    outerRef.current = event.currentTarget;
+    if (action.current?.contains(event.target as Node)) return;
+
+    if (event.pointerType !== 'touch') {
+      // Mouse/pen never drags, but clicking an open row's slider closes it without opening the chat.
+      if (openSideRef.current !== null) {
+        close();
+        swiped.current = true;
+      }
+      return;
+    }
+
+    const anyEnabled = Boolean(startRef.current || endRef.current);
+    if ((!anyEnabled && openSideRef.current === null) || !event.isPrimary) return;
+    if (gesture.current) {
+      if (gesture.current.pointer === event.pointerId) return;
+      // A previous touch ended without pointerup/pointercancel: settle it at once so the row never locks.
+      const stale = gesture.current;
+      gesture.current = null;
+      detachWindowEnd();
+      if (stale.active) {
+        setDragging(false);
+        (slider.current?.firstElementChild as HTMLElement | null)?.style.removeProperty('--press-scale');
+        const resting = openOffsetFor(openSideRef.current);
+        if (resting === 0) rest();
+        else place(resting);
+      }
+    }
+    if (event.clientX < BACK_EDGE && openSideRef.current === null) return;
+
+    let base = openOffsetFor(openSideRef.current);
+    if (settle.current.length > 0 && slider.current) {
+      // Caught on its way back or open: the finger takes it from where it is.
+      base = currentOffset(slider.current);
+      stopSettling();
+      place(base);
+    } else if (base !== 0 && slider.current) {
+      const live = currentOffset(slider.current);
+      if (live !== 0) base = live;
+    }
+
+    gesture.current = {
+      pointer: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      base,
+      offset: base,
+      axis: null,
+      active: false,
+      width: 0,
+      armed: false,
+      samples: [],
+    };
+    // iOS WebKit can deliver `pointerup` to a row below the captured one on diagonal swipes;
+    // listen on `window` capture while a touch gesture is in flight so a row never stays stuck.
+    attachWindowEnd();
+  };
+
+  const onPointerMove = (event: PointerEvent<HTMLElement>) => {
+    const current = gesture.current;
+    if (!current || current.pointer !== event.pointerId) return;
+    if (!current.active) {
+      const rawDx = event.clientX - current.x;
+      const rawDy = event.clientY - current.y;
+      const dx = Math.abs(rawDx);
+      const lock = touchLock.current;
+      let axis: TouchAxis | null = lock ? lock.axis : current.axis;
+      if (axis === 'y') {
+        dropToScroll();
+        return;
+      }
+      if (axis === null) {
+        if (Math.hypot(rawDx, rawDy) < DECIDE) return;
+        axis = decideSwipeAxis(rawDx, rawDy, current.base !== 0, startRef.current, endRef.current);
+        if (lock) lock.axis = axis;
+        current.axis = axis;
+        if (axis === 'y') {
+          dropToScroll();
+          return;
+        }
+      }
+      if (dx < LOCK) return;
+      if (current.base === 0 && (rawDx > 0 ? !startRef.current : !endRef.current)) return;
+
+      current.active = true;
+      current.x = event.clientX;
+      current.width = event.currentTarget.getBoundingClientRect().width;
+      swiped.current = true;
+      // This touch is now a swipe on this row: close any other open row, release any finger-hold
+      // selection guard, and disarm any pending cross-row dismiss click swallower.
+      closeActiveSwipe(entryRef.current);
+      releaseFingerHold();
+      clearRowClickSwallow();
+      setDragging(true);
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+      // The card is carried, not pressed: it does not sink under the finger while it moves.
+      (slider.current?.firstElementChild as HTMLElement | null)?.style.setProperty('--press-scale', '1');
+      for (const element of [slider.current, ...sides()]) element?.style.setProperty('will-change', 'transform');
+    }
+
+    const raw = current.base + event.clientX - current.x;
+    current.offset = applyResistance(raw, startRef.current, endRef.current);
+    trackGesture(current.samples, { t: event.timeStamp, at: event.clientX });
+    place(current.offset);
+
+    const activeBehavior = current.offset > 0 ? startRef.current : current.offset < 0 ? endRef.current : null;
+    const armed = activeBehavior?.mode === 'commit' && Math.abs(current.offset) >= current.width * COMMIT_FRACTION;
+    if (armed !== current.armed) {
+      current.armed = armed;
+      arm(armed);
+    }
+  };
 
   const isOpenNow = useCallback(() => openSideRef.current !== null, []);
 
@@ -894,8 +935,6 @@ export function useCardSwipe(
       ref: setRowElement,
       onPointerDown,
       onPointerMove,
-      onPointerUp: onPointerEnd,
-      onPointerCancel: onPointerEnd,
       // A touch that moved the card (or tapped an open row) is not a press on it, nor on anything
       // inside its slider. Taps on the revealed action button (`actionRef`) pass through.
       // A click from the keyboard (detail 0) is never swallowed after a swipe.
