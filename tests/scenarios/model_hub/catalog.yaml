@@ -9,6 +9,7 @@ capability:
     - tests/test_model_hub_needs_person_launch.py
     - tests/test_codex_provider_change.py
     - tests/test_model_hub_compacted_past.py
+    - tests/e2e/test_model_hub_foreign_history.py
     - tests/test_model_hub_sign_in_cooling.py
     - tests/test_model_hub_final_refusal.py
     - tests/test_model_hub_hosted_pinning.py
@@ -1339,6 +1340,12 @@ scenarios:
     related_tests:
       - tests/test_model_hub_compacted_past.py::test_another_accounts_block_is_refused_once_and_never_sent_again
       - tests/test_model_hub_compacted_past.py::test_a_fall_over_inside_the_hub_from_the_account_that_wrote_it_names_the_gap
+  - id: MH-CODEX-MOVE-004
+    name: A ChatGPT subscription in the Hub is asked with the condensed history, and its refusal heals the chat
+    status: covered
+    kind: recovery
+    layer: e2e
+    test: tests/e2e/test_model_hub_foreign_history.py::test_a_subscription_in_the_hub_is_asked_and_its_refusal_heals_the_chat
   - id: MH-OWN-SIGN-IN-COOLING-001
     name: A message sent while a program's own sign-in cools waits as a running Turn, and is told once if it stays away
     status: covered

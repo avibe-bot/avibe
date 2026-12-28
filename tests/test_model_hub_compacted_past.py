@@ -8,15 +8,17 @@ from dataclasses import replace
 
 import aiohttp
 import pytest
+from aiohttp import web
 
 from core.handlers.model_hub.adapter import RawOutcomeKind, UpstreamRejection
+from core.handlers.model_hub.classification import classify_outcome
 from core.handlers.model_hub.opaque_provenance import DEFAULT_MAX_ENTRIES
 from core.handlers.model_hub.request import ModelHubRequest
 from core.handlers.model_hub.retry import RecoveryRequest
 from core.handlers.model_hub.turn_gateway import ModelHubTurnGateway
 from modules.agents.model_hub import ModelHubRuntimeRouter
 from tests.test_model_hub_l3 import _canonicalize_fixed_test_routes, _outcome, _service, _source
-from tests.test_model_hub_runtime import ProtocolObservation, _detail_source, client_module
+from tests.test_model_hub_retry_advice import _engine, _invoke as _invoke_client
 
 BLOCK = {"type": "compaction", "id": "cmp_1", "encrypted_content": "gAAAA-of-the-other-account"}
 BEFORE = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Three names, please"}]}
@@ -184,14 +186,23 @@ def test_a_fall_over_inside_the_hub_from_the_account_that_wrote_it_names_the_gap
     assert to_chatgpt == "block" and to_relay != "block"
 
 
-@pytest.mark.parametrize("code, foreign", [("invalid_encrypted_content", True), ("invalid_value", False), (None, False)])
-def test_the_providers_own_code_is_what_counts(code, foreign):
-    """openai/codex#13724."""
-    body = {"error": {"type": "invalid_request_error", "code": code, "param": None, "message": (
-        "Encrypted content organization_id did not match the target organization.")}}
-    outcome = client_module._reduce_protocol_observation(
-        ProtocolObservation(outcome="failed_terminal", message="upstream returned HTTP 400",
-                            error_envelope_paths=(("error",),), error_payload=json.dumps(body).encode(),
-                            error_code_candidates=(code,) if code else ()),
-        source=_detail_source(), model_id="shared-model", http_status=400, stream_started=False)
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streaming"])
+@pytest.mark.parametrize("error_type", ["invalid_request_error", None])
+@pytest.mark.parametrize("code, foreign", [
+    ("invalid_encrypted_content", True), ("thinking_signature_invalid", True), ("invalid_value", False), (None, False)])
+def test_the_providers_own_code_survives_the_wire_and_is_what_counts(stream, error_type, code, foreign):
+    """openai/codex#13724, through the real client: its observation lets only listed codes pass."""
+    error = {"type": error_type, "code": code, "param": None, "message": (
+        "Encrypted content organization_id did not match the target organization. invalid_encrypted_content")}
+
+    async def respond(_request):
+        return web.json_response({"error": {key: value for key, value in error.items() if value}}, status=400)
+
+    async def scenario():
+        async with _engine(respond) as (client, _requests):
+            return (await _invoke_client(client, "openai_responses", stream))[0]
+
+    outcome = asyncio.run(scenario())
     assert outcome.rejection.foreign_encrypted_content is foreign
+    # A fact for the one resend. The Source is not to blame, and the request is refused as before.
+    assert classify_outcome(outcome).action == "surface"
