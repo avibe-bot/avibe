@@ -133,6 +133,23 @@ def _history(conn, book, names):
     return result
 
 
+def _dealings(conn, book, names, instances) -> dict:
+    """As ``_history``, for each partner of these Avibes by its name there: (instance, name) -> with whom here."""
+    c, result = mail_letters.c, {}
+    if not instances:
+        return result
+
+    def direction(route, bot, address):
+        return _between(book.scope, route, c.peer_instance_id.label("peer"), func.substr(address, 1, func.instr(address, "@") - 1).label("name"),
+                        bot.label("bot"), c.date.label("at")).where(c.peer_instance_id.in_(instances), bot != "")
+
+    both = union_all(direction("incoming", c.to_bot, c.from_addr), direction("outgoing", c.from_bot, c.to_addr)).subquery().c
+    last = func.max(both.at)
+    for peer, name, bot, count, at in conn.execute(select(both.peer, both.name, both.bot, func.count(), last).group_by(both.peer, both.name, both.bot).order_by(last.desc())):
+        result.setdefault((peer, name), []).append(dict(**_bot(names, bot), letters=count, last=at))
+    return result
+
+
 def sent_state(row) -> dict:
     """What is known about a letter of ours, as its page and its row in the list say it."""
     state, reason = row.state or "unknown", row.reason
@@ -235,7 +252,8 @@ def read(conn, book: Friends, *, count: bool) -> dict:
     pending = conn.execute(select(work).filter_by(**book.scope).where(work.c.kind.in_(("incoming", "proposal", "blocked")))).all()
     quiet = mail_quiet.counts(conn, book) if any(r.blocked_at for r in rows) or any(r.kind == "blocked" for r in pending) else {}
     dates = dict(conn.execute(select(pins.c.instance_id, pins.c.key_since).filter_by(**book.scope)).all())
-    result.update((key, found) for key, found in zip(("own", "own_asks"), mail_own.listed(conn, book.scope, history)) if found)
+    dealings = _dealings(conn, book, names, [row.instance_id for row in rows if row.added_by == mail_own.OWN])
+    result.update((key, found) for key, found in zip(("own", "own_asks"), mail_own.listed(conn, book.scope, dealings)) if found)
     refused = set(conn.scalars(select(work.c.slot).filter_by(**book.scope, kind=mail_own.NO)))
     for row in rows:
         if row.added_by == mail_own.OWN:
@@ -279,7 +297,7 @@ class Target:
 def validate(action, data):
     keys = {"add": {"address", "name", "note", "confirmed"}, "answer": {"id", "answer", "confirmed"},
             "edit": {"id", "name", "remark"}, "find": {"address"}, "again": {"id", "confirmed"},
-            "read": {"id", "bot", "at"}, "hand_over": {"id", "all"}, "fetch": {"id", "n"}, "own": {"id", "answer"}, "letters": {"box", "card", "bot", "before", "like"}}.get(action, {"id"})
+            "read": {"id", "bot", "at"}, "hand_over": {"id", "all"}, "fetch": {"id", "n"}, "own": {"id", "answer"}, "letters": {"box", "card", "bot", "before", "like", "name"}}.get(action, {"id"})
     if (not isinstance(data, dict) or data.keys() - keys or type(data.get("confirmed", False)) is not bool
             or type(data.get("all", False)) is not bool
             or any(not isinstance(data[k], str) or _CONTROL.search(data[k]) for k in data.keys() - {"confirmed", "all"})
@@ -291,6 +309,7 @@ def validate(action, data):
             or (action == "edit" and not data.keys() & {"name", "remark"})
             or (action == "read" and not data.get("bot"))
             or (action == "fetch" and not re.fullmatch("[0-9]", data.get("n", "")))
+            or ("name" in data and action == "letters" and ("card" not in data or not re.fullmatch("[a-z0-9-]{2,32}", data["name"])))
             or (action == "own" and data.get("answer") not in ("mine", "not_mine"))
             or (action == "answer" and data.get("answer") not in ("agree", "dismiss", "decline", "block"))):
         raise MailError("invalid_request")

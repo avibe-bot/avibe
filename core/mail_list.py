@@ -36,7 +36,7 @@ def _live(f):
     return f.state.in_(("friend", "stopped"))  # Blocked ones too: they have a card, and junk.
 
 
-def _sources(scope, box, whose, bot, strangers):
+def _sources(scope, box, whose, bot, strangers, name=None):
     """The conditions of the pages that open such a letter; first those under a card, each with True, then those of a box."""
     c = letters.c
     kind, who = whose or (None, None)
@@ -45,6 +45,8 @@ def _sources(scope, box, whose, bot, strangers):
             for route, side in (("incoming", c.to_bot), ("outgoing", c.from_bot)):
                 query = settings._between(scope, route, c.date, c.id).join(friends, friends.c.instance_id == c.peer_instance_id).where(
                     *_of(friends, scope), friends.c.blocked_at.is_(None), _live(friends.c), side == bot if bot else side != "")
+                if name:  # One partner of that Avibe.
+                    query = query.where((c.from_addr if route == "incoming" else c.to_addr).startswith(name + "@", autoescape=True))
                 yield True, query.where(friends.c.instance_id == who) if who else query
         if kind in (None, mail_people.KIND):
             query = mail_people.everybody(scope, c.date, c.id)
@@ -105,14 +107,14 @@ def _like(conn, scope, box, uid, strangers):
     return conn.execute(select(c.peer_instance_id, c.from_addr).where(c.id == uid)).one()
 
 
-def page(conn, book, names, *, box="all", card=None, bot=None, before=None, like=None, strangers=True) -> dict:
+def page(conn, book, names, *, box="all", card=None, bot=None, before=None, like=None, name=None, strangers=True) -> dict:
     """`next` is where the following page begins. It names a place in the order, so a letter that is gone does no harm."""
     c, o, f, p, b = letters.c, outbox.c, friends.c, work.alias("person").c, work.alias("blocked").c
     scope = book.scope
     writer = _like(conn, scope, box, like, strangers) if like else None
     whose = _whose(conn, scope, card) if card else ("writer", writer.peer_instance_id) if writer else None
     who = whose and (mail_people.person(whose[1]) if whose[0] == mail_people.KIND else whose[1])
-    found = _found(conn, scope, list(_sources(scope, box, whose, bot, strangers)), who, bot, tuple(before.split("|", 1)) if before else None)
+    found = _found(conn, scope, list(_sources(scope, box, whose, bot, strangers, name)), who, bot, tuple(before.split("|", 1)) if before else None)
     shown = [uid for _, uid in found[:PAGE]]
     # Whole letters are read for one page only. The names stand beside them as in the two boxes.
     query = select(c.id, c.date, c.route, c.from_addr, c.to_addr, c.from_bot, c.to_bot, c.subject, func.substr(c.body, 1, 600).label("body"),

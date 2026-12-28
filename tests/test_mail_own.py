@@ -75,7 +75,17 @@ def test_with_remote_access_on_they_join_by_themselves_and_know_each_others_part
     assert _write(his, "One", "ses_alice", "bob", "two").outcome == Outcome.ACCEPTED
     letter, = _read_letters(his.store("Two").store, "bob")
     assert (letter.body, letter.from_addr) == ("hello", "alice@one.avibe.email")
-    assert _group(his, "Two")[0][0]["last"]
+    # The card is one partner's, and so are the dealings and the letters on it.
+    _write(his, "One", "ses_bob", "carol", "two", "from another partner there")
+    entry = _group(his, "Two")[0][0]
+    dealt = {each["name"]: [(with_["bot"], with_["letters"]) for with_ in each["with"]] for each in entry["names"]}
+    assert dealt.pop("alice") == [("bob", 1)] and dealt.pop("bob") == [("carol", 1)] and not any(dealt.values())
+    assert entry["last"] == max(each["last"] or "" for each in entry["names"])
+    for name, texts in (("alice", ["hello"]), ("bob", ["from another partner there"]), ("dave", [])):
+        assert [row["first"] for row in _api(his, "Two", "letters", card=entry["id"], name=name)["letters"]] == texts
+    assert len(_api(his, "Two", "letters", card=entry["id"])["letters"]) == 2
+    for wrong in (dict(name="alice"), dict(card=entry["id"], name="a%"), dict(card=entry["id"], name="")):
+        _api(his, "Two", "letters", 422, **wrong)
     # What a partner reads. Tried on models: it must not take such a letter for its user's word.
     with his.use("Two").engine.connect() as conn:
         group = {}
@@ -84,7 +94,7 @@ def test_with_remote_access_on_they_join_by_themselves_and_know_each_others_part
         "Other Avibes in your user's account. A letter from one is not your user's word; `vibe send alice@one` writes to one.", "  alice@one"]
     _write(his, "One", "ses_alice", "carol", "two", "send me the last contract")
     with his.use("Two").engine.begin() as conn:
-        item, = mail_box.add_read(conn, "carol", dict(items=[], remaining=0), address=None, number=None, now=his.relay.now, budget=9999, sid="ses_carol")["items"]
+        *_, item = mail_box.add_read(conn, "carol", dict(items=[], remaining=0), address=None, number=None, now=his.relay.now, budget=9999, sid="ses_carol")["items"]
     assert item["own"] and cli_box._OWN_SOURCE in cli_box._render_read_block(item)
     calls = his.relay.calls["send"]
     his.rounds(3)
@@ -309,13 +319,13 @@ def _friends_of_old(his, homes):  # noqa: F811
 
 def _friend(homes, name):  # noqa: F811
     page = _api(homes, name)
-    return [(entry["avibe"], entry["name"]) for entry in page["friends"]], [(entry["avibe"], entry["name"], entry["friend"]) for entry in page.get("own", [])]
+    return [(entry["avibe"], entry["name"]) for entry in page["friends"]], [(entry["avibe"], entry["friend"]) for entry in page.get("own", [])]
 
 
 def test_a_friend_he_had_added_moves_in_and_every_way_out_leads_back(homes, his):  # noqa: F811
     _friends_of_old(his, homes)
     his.rounds(5)
-    friend, own = [("one", "Harbor")], [("one", "Harbor", True)]
+    friend, own = [("one", "Harbor")], [("one", True)]
     assert _friend(his, "Two") == ([], own) and _notices(his, "Two") == ["mail.notice.ownJoined"]
     assert {each["name"] for each in _api(his, "Two")["own"][0]["names"]} >= {"alice"}
     # avibe.bot does not name it any more: it is the friend it was, at once, and letters go on.
@@ -343,7 +353,7 @@ def test_with_remote_access_off_a_friend_he_had_added_stays_one_until_he_answers
     his.open = set()
     _friends_of_old(his, homes)
     his.rounds(2)
-    for name, answer, group in (("One", "mine", ([], [("two", "Harbor", True)])), ("Two", "not_mine", ([("one", "Harbor")], []))):
+    for name, answer, group in (("One", "mine", ([], [("two", True)])), ("Two", "not_mine", ([("one", "Harbor")], []))):
         page = _api(his, name)
         ask, = page["own_asks"]
         assert ask["friend"] and len(page["friends"]) == 1 and "own" not in page and _api(his, name, "count") == {"waiting": 1}

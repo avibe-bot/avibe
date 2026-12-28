@@ -370,19 +370,22 @@ def _names(said) -> list[dict]:
     return list(found.values())
 
 
-def listed(conn, scope, history) -> tuple[list[dict], list[dict]]:
-    """For the page: the group, and the questions."""
+def listed(conn, scope, dealings) -> tuple[list[dict], list[dict]]:
+    """For the page: the group, and the questions. ``dealings``: with whom here each partner there has written."""
     rest, hand = resting(conn, scope), set(conn.scalars(select(work.c.slot).filter_by(**scope, kind=HAND)))
     names = {row.slot: _data(row)["names"] for row in conn.execute(select(work).filter_by(**scope, kind=NAMES))}
     group = []
     for row in conn.execute(_own(scope)).all():
         if row.instance_id in rest:
             continue
-        people = history.get(row.instance_id, [])
-        group.append(dict(id=row.entry_id, avibe=row.label, since=row.since, state=row.state, last=people[0]["last"] if people else None,
+        partners = []
+        for each in names.get(row.instance_id, []):
+            people = dealings.get((row.instance_id, each["name"]), [])
+            partners.append(dict(each, last=people[0]["last"] if people else None, **{"with": people}))
+        group.append(dict(id=row.entry_id, avibe=row.label, since=row.since, state=row.state, last=max((p["last"] or "" for p in partners), default="") or None,
                           friend=row.instance_id in hand,  # He had added it himself, and it stays that whatever he answers.
                           key_changed=dict(on=row.key_changed, ask_at=None) if row.key_changed else None,
-                          name=row.nickname, remark=row.remark, names=names.get(row.instance_id, []), **{"with": people}))
+                          names=partners))
     group.sort(key=lambda item: (item["last"] or "", item["since"]), reverse=True)
     asks = [dict(id=row.id, avibe=data["label"], at=row.created_at, said_by=data.get("said_by"), new_key=bool(data.get("new_key")), friend=bool(data.get("friend")))
             for row in conn.execute(select(work).filter_by(**scope, kind=ASK).order_by(work.c.created_at)) if not (data := _data(row)).get("yes")]
