@@ -54,6 +54,20 @@ describe('ExchangedLetterView', () => {
     expect(onOpenOlder).toHaveBeenCalledWith('l1');
   });
 
+  it('says of an Avibe that is no friend what is known, and leads to no card', async () => {
+    const onOpenFriend = vi.fn();
+    const abroad = { stranger: true, friend: { address: 'qa@harbor', name: null } };
+    apiFetchMock.mockImplementation(answer({ ...theirs, ...abroad, address: 'qa@harbor' }));
+    await show({ onOpenFriend });
+    expect(await screen.findByText('不是好友。确实是 harbor 这台 Avibe 发出的；是谁写的，没有人担保。')).toBeTruthy();
+    expect(screen.queryByText(/你的好友/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /qa@harbor/ })).toBeNull();
+    cleanup();
+    apiFetchMock.mockImplementation(answer({ ...raw, ...abroad, state: 'left' }));
+    await show({ onOpenFriend });
+    expect(await screen.findByText('放在 avibe.bot 了。对方不是好友，收没收到不会告诉你。')).toBeTruthy();
+  });
+
   it('draws the text of a letter as text, never as a link or markup', async () => {
     apiFetchMock.mockImplementation(answer(theirs));
     await show({ at: 'l1' });
