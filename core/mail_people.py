@@ -114,13 +114,19 @@ def between(scope, address: str, bot: str | None = None):
     return query.where(c.to_bot == bot) if bot else query.where(c.to_bot != "")
 
 
-def everybody(scope, *columns):
-    """`between` for all his people at once: by the entry, not by the address it was asked for. Nobody who is blocked."""
+def let_in(scope, *columns):
+    """Every ordinary mail that lies neither with the strangers nor in junk, whoever wrote it: also one that he handed over, the answer
+    of somebody a partner here wrote to first, and what somebody wrote whom he has taken out of Contacts. Nobody who is blocked."""
     c, shut = letters.c, work.alias("shut")
-    return select(*columns).select_from(letters).join(refs, refs.c.row_id == c.id).join(work, work.c.slot == func.lower(c.from_addr)).where(
-        *(table.c[k] == v for table in (refs, work) for k, v in scope.items()), work.c.kind == KIND, c.route == "incoming", c.to_bot != "",
-        func.json_extract(c.outside, "$.proof").in_(SOUND), c.quiet.is_(None), c.stranger.is_(None),
+    return select(*columns).select_from(letters).join(refs, refs.c.row_id == c.id).where(
+        *(refs.c[k] == v for k, v in scope.items()), c.route == "incoming", c.to_bot != "", c.outside.is_not(None), c.quiet.is_(None), c.stranger.is_(None),
         ~select(shut.c.id).where(*(shut.c[k] == v for k, v in scope.items()), shut.c.kind == "blocked", shut.c.slot == c.peer_instance_id).exists())
+
+
+def everybody(scope, *columns):
+    """`between` for all his people at once: by the entry, not by the address it was asked for."""
+    return let_in(scope, *columns).join(work, work.c.slot == func.lower(letters.c.from_addr)).where(
+        *(work.c[k] == v for k, v in scope.items()), work.c.kind == KIND, func.json_extract(letters.c.outside, "$.proof").in_(SOUND))
 
 
 def listed(conn, scope, names) -> list[dict]:

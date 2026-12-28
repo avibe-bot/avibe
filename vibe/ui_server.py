@@ -6863,6 +6863,9 @@ def _letter_to_quote(session_id: str, quote) -> dict | None:
 
 @app.get("/api/mail/letters", include_in_schema=False)
 @app.post("/api/mail/letters/fetch", include_in_schema=False)
+@app.get("/api/mail/threads", include_in_schema=False)
+@app.get("/api/mail/threads/thread", include_in_schema=False)
+@app.post("/api/mail/threads/seen", include_in_schema=False)
 @app.get("/api/mail/quiet", include_in_schema=False)
 @app.get("/api/mail/quiet/letter", include_in_schema=False)
 @app.post("/api/mail/quiet/hand_over", include_in_schema=False)
@@ -6900,9 +6903,10 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
             action = path.rsplit("/", 1)[-1]
             query = starlette_request.query_params
             if fields := {"suggest": {"bot"}, "letter": {"id"}, "stranger": {"id"}, "read": {"id", "bot", "at"},
-                          "letters": {"box", "card", "bot", "before", "like", "name", "q"}}.get(action):
-                # `at`, and all of the list's, are optional. Never let a repeated one hide another.
-                needed = set() if action == "letters" else fields - {"at"}
+                          "letters": {"box", "card", "bot", "before", "like", "name", "q"}, "threads": {"box", "card", "bot", "pages", "like", "name", "q"},
+                          "thread": {"id", "before"}}.get(action):
+                # `at`, `before`, and all of a list's, are optional. Never let a repeated one hide another.
+                needed = set() if action in ("letters", "threads") else fields - {"at", "before"}
                 if len(query.multi_items()) != len(query) or not needed <= query.keys() <= fields:
                     raise InstanceAuthorizationError("owner")
             elif query:
@@ -6911,7 +6915,7 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                 if await starlette_request.body():
                     raise InstanceAuthorizationError("owner")
                 data = dict(query)
-                if action not in ("suggest", "count", "quiet", "letter", "read", "strangers", "stranger", "letters"):
+                if action not in ("suggest", "count", "quiet", "letter", "read", "strangers", "stranger", "letters", "threads", "thread"):
                     action = "list"
             else:
                 data = await request.load_json()
@@ -6919,7 +6923,7 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                     raise InstanceAuthorizationError("owner")
                 if path in _HIS_OWN_HAND:
                     road = await asyncio.to_thread(_by_his_own_hand, context, path, starlette_request.scope.get("client"), starlette_request.scope.get("server"))
-            if path.startswith(("/api/mail/friends", "/api/mail/quiet", "/api/mail/strangers", "/api/mail/letters")):
+            if path.startswith(("/api/mail/friends", "/api/mail/quiet", "/api/mail/strangers", "/api/mail/letters", "/api/mail/threads")):
                 from vibe.mail_friends import request_friends
                 result, status = await asyncio.to_thread(request_friends, _projects_engine, context, action, data)
             else:
@@ -16472,7 +16476,8 @@ async def sessions_messages_create(session_id: str):
                     with optional_step(conn):
                         card = reserved_answer.request_id if reserved_answer and not (reply and reply.unverified) else None
                         message_todos.remember(conn, session_id, row['id'], card,
-                                               (stored or {}).get(message_quotes.KEY) if quote else None, certain)
+                                               (stored or {}).get(message_quotes.KEY) if quote else None, certain,
+                                               button=bool(card and reserved_answer.quick))
                 except StepFailed:
                     logger.warning('Could not associate an answer with its to-do', exc_info=True)
             if not (answer_action or retry_for or keep_draft) and message_deliveries.owns_draft(authorization):

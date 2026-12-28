@@ -9,7 +9,7 @@ from time import monotonic
 from weakref import WeakKeyDictionary
 
 from config.v2_config import V2Config
-from core import mail, mail_friend_settings as settings, mail_list, mail_names, mail_quiet
+from core import mail, mail_friend_settings as settings, mail_list, mail_names, mail_pages, mail_quiet
 from core.mail import MailError, MailStore
 from core.mail_friends import Friends, another
 from core.mail_peer import PeerMailStore
@@ -136,7 +136,7 @@ def quotable(get_engine, context: AuthorizationContext, uid: str, bot: str | Non
 
 def request_friends(get_engine, context: AuthorizationContext, action: str, data: dict) -> tuple[dict, int]:
     require_room_owner(context)
-    reading = action in ("list", "count", "quiet", "letter", "read", "strangers", "stranger", "letters", "file")
+    reading = action in ("list", "count", "quiet", "letter", "read", "strangers", "stranger", "letters", "file", "threads", "thread")
 
     @contextmanager
     def admitted(*, write=False, expected=None):
@@ -159,10 +159,14 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
         with admitted(write=True) as (conn, book, _, _):
             return mail_list.fetch(conn, book, data["id"], int(data["n"]), strangers=mail_names.strangers_released(conn))
 
+    def look():
+        with admitted(write=True) as (conn, book, _, _):
+            return mail_pages.look(conn, book, data["id"], strangers=mail_names.strangers_released(conn))
+
     def run():
-        if action == "fetch":
+        if action in ("fetch", "seen"):
             settings.validate(action, data)
-            return retry_sqlite_write(fetch)
+            return retry_sqlite_write(fetch if action == "fetch" else look)
         with admitted() as (conn, book, scope, epoch):
             if action in ("quiet", "letter", "strangers", "stranger"):
                 if action in ("letter", "stranger"):
@@ -171,12 +175,17 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
                 if strangers and not mail_names.strangers_released(conn):
                     raise MailError("not_offered")
                 return mail_quiet.read(conn, book, settings._partners(conn), data.get("id"), strangers=strangers)
-            if action == "letters":
+            if action in ("letters", "threads", "thread"):
                 settings.validate(action, data)
                 strangers = mail_names.strangers_released(conn)
                 if data.get("box") == "strangers" and not strangers:
                     raise MailError("not_offered")
-                return mail_list.page(conn, book, settings._partners(conn), strangers=strangers, **data)
+                names = settings._partners(conn)
+                if action == "thread":
+                    return mail_pages.thread(conn, book, names, data["id"], before=data.get("before"), strangers=strangers)
+                if action == "threads":
+                    return dict(mail_pages.page(conn, book, names, strangers=strangers, **data), tabs=dict(strangers=strangers))
+                return mail_list.page(conn, book, names, strangers=strangers, **data)
             if action == "file":
                 settings.validate(action, data)
                 return mail_list.file(conn, book, data["id"], strangers=mail_names.strangers_released(conn))

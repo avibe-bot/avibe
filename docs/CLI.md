@@ -1410,7 +1410,8 @@ vibe inbox fetch li@acme.example/50414
   friend, and `*@harbor` filters) and are printed marked and every line quoted
   in `vibe inbox read`. Where strangers may write (an Avibe that is no friend),
   their letters stand in the same lists as `a stranger`, wake nobody, come after
-  everybody else's in `vibe inbox read`, and are deleted after 30 days; the count
+  everybody else's in `vibe inbox read`, and are deleted after 30 days, but where a
+  partner here has written in the same thread; the count
   line at the start of a Turn names only how many there are (`strangers 1`).
 - Where ordinary mail goes out, `vibe send li@acme.example --subject 'The offer' --file offer.pdf`
   sends one, to somebody in the user's contacts only. `vibe outbox` shows what became

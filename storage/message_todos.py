@@ -66,7 +66,7 @@ def put(conn, room, message_id, n, *, by, line=None, hurry=None, ends_topic=Fals
         values = dict(struck_at=None, struck_by=None, why=None)
         if words:
             values.update(words_json=json.dumps(words))
-        if anew and (old['struck_at'] or _aged(conn, old)):
+        if anew:
             values.update(put_at=_now().isoformat(), put_by=by, line=None, hurry=None,
                           answered_delivery_id=None, earlier_answers_json=None)
         if by == reactions.AGENT:
@@ -124,16 +124,21 @@ def _answers(row):
     return [row.answered_delivery_id, *json.loads(row.earlier_answers_json or '[]')] if row.answered_delivery_id else []
 
 
-def remember(conn, room, delivery_id, card, whole, passages):
+def remember(conn, room, delivery_id, card, whole, passages, *, button: bool):
     """Only claims verified at admission. Keep earlier replies too: the last can be taken back."""
     targets = {(card, 0)} if card else set()
+    if card and button:
+        # A press answers existing whole-message marks, not a selection or a mark added later.
+        t = message_todos.c
+        targets.update((card, n) for n in conn.scalars(select(t.n).where(
+            t.message_id == card, t.session_id == room, t.n > 0, t.words_json.is_(None))))
     for ref in (whole, *(passages or [])):
         if not ref or ref.get('letter'):
             continue
         mid = ref['message_id']
         span = ref['span']
         for row in conn.exec_driver_sql('SELECT n,words_json FROM message_todos WHERE message_id=? AND session_id=?', (mid, room)):
-            if not span and not row.words_json:
+            if not row.n or (not span and not row.words_json):
                 targets.add((mid, row.n))
             elif span and row.words_json:
                 source = quotes.source(conn, room, mid)
@@ -156,14 +161,7 @@ def answered_in(conn, delivery_ids) -> list[str]:
     return list(conn.scalars(select(t.message_id).where(t.answered_delivery_id.in_(delivery_ids), t.n == 0, t.struck_at.is_(None))))
 
 
-def _aged(conn, row):
-    if not row.n or not row.answered_delivery_id:
-        return False
-    at, _ = _answer(conn, row, {}, None)
-    return at and deliveries._utc_instant(at) <= _now() - timedelta(days=3)
-
-
-def _answer(conn, row, body, source):
+def _answer(conn, row, body, source, decided_by):
     from vibe.authorization import context_from_session_payload
 
     ids = _answers(row)
@@ -176,8 +174,14 @@ def _answer(conn, row, body, source):
             snapshot = deliveries.message_for_delivery(conn, delivery) or delivery['snapshot_json']
             context = context_from_session_payload(deliveries.admitted_authority(snapshot) or {})
             return delivery['submitted_at'], reactions.person(context)
+    # A choice without a Delivery has its own clock. Only the partner's row can
+    # fall back to the question's date for older messages with no press time.
+    pressed = body.get('quick_reply_chosen_at')
+    if not row.words_json and pressed and body.get('quick_reply_chosen'):
+        if not row.n or deliveries._utc_instant(pressed) > deliveries._utc_instant(row.put_at):
+            return pressed, (decided_by or 'other') if body.get('end_topic') else reactions.OWNER
     if not row.n and not ids and body.get('quick_reply_chosen') is not None:
-        return body.get('quick_reply_chosen_at') or source['created_at'], reactions.OWNER
+        return pressed or source['created_at'], reactions.OWNER
     return None, None
 
 
@@ -187,13 +191,14 @@ def _rows(conn, marks, context=None):
     if not targets:
         return
     sources = quotes._sources(conn, targets)
+    decisions = {r.message_id: r.struck_by for r in marks if r.ends_topic and not r.n and r.struck_by != 'moved'}
     chats = _rooms(conn, {sid for sid, _ in targets}, context, todo=True)
     for r in marks:
         chat, source = chats.get(r.session_id), sources.get((r.session_id, r.message_id))
         if not chat or not source or (body := json.loads(source['content_json'] or '{}')).get('withdrawn'):
             continue
         words = _words(source, r.words_json)
-        answered, who = _answer(conn, r, body, source)
+        answered, who = _answer(conn, r, body, source, decisions.get(r.message_id))
         state = 'struck' if r.struck_at else 'gone' if chat['ended'] else 'answered' if answered else 'waits'
         yield dict(id=f'{r.message_id}:{r.n}', message_id=r.message_id, n=r.n, room=r.session_id, state=state,
                    session_id=r.session_id, partner=chat['partner'], topic=chat['topic'], kind='ending' if r.ends_topic and body.get('end_topic') else 'message',
@@ -287,6 +292,19 @@ def keeps(conn, context) -> dict:
     return {'keeps': result}
 
 
+def _keep_time(at) -> str:
+    """Undo sends the original GET value. Keep the UTC spelling used by the ordered index."""
+    now = _now()
+    if isinstance(at, str) and len(at) <= 32 and at.endswith('+00:00'):
+        try:
+            then = datetime.fromisoformat(at)
+            if then.isoformat() == at and then <= now:
+                return at
+        except ValueError:
+            pass
+    return now.isoformat()
+
+
 def change(conn, context, room, mid, data, *, todo, tell=None):
     """``tell``: says to the partner what a person has done here, given what it was before (``core.todos.changed``)."""
     from core.reactions import target
@@ -309,9 +327,12 @@ def change(conn, context, room, mid, data, *, todo, tell=None):
             from sqlalchemy.dialects.sqlite import insert
 
             stmt = insert(message_keeps).values(person=who, message_id=mid, place=place,
-                    kept_at=_now().isoformat(), words_json=json.dumps(words) if words else None)
-            stmt = stmt.on_conflict_do_update(set_={'words_json': stmt.excluded.words_json},
-                    where=message_keeps.c.words_json.is_not(stmt.excluded.words_json))
+                    kept_at=_keep_time(data.get('at')), words_json=json.dumps(words) if words else None)
+            if 'at' in data:
+                stmt = stmt.on_conflict_do_nothing()
+            else:
+                stmt = stmt.on_conflict_do_update(set_={'words_json': stmt.excluded.words_json},
+                        where=message_keeps.c.words_json.is_not(stmt.excluded.words_json))
         else:
             k = message_keeps.c
             stmt = message_keeps.delete().where(k.person == who, k.message_id == mid, k.place == place)
@@ -331,12 +352,16 @@ def change(conn, context, room, mid, data, *, todo, tell=None):
             if not data.get('waits'):
                 return {'todo': None, 'changed': False}, False
             n = rows[-1].n+1 if rows else 1
-    before = of(conn, mid, n) if tell else None
+    before = of(conn, mid, n)
     if 'hurry' in data:
         changed = bool(conn.execute(message_todos.update().where(_key(mid, n), message_todos.c.hurry.is_not(data['hurry']))
                                     .values(hurry=data['hurry'])).rowcount)
     elif data['waits']:
-        changed = put(conn, room, mid, n, by=who, words=words, anew='n' not in data)
+        # Re-selecting a finished or expired mark starts over; restoring by number does not.
+        answered = before and before['answered_at']
+        aged = answered and deliveries._utc_instant(answered) <= _now() - timedelta(days=3)
+        anew = 'n' not in data and bool(before and (before['struck_at'] or aged))
+        changed = put(conn, room, mid, n, by=who, words=words, anew=anew)
     else:
         changed = strike(conn, mid, n, by=who)
     if changed and tell:
