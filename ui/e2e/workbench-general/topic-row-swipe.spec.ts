@@ -350,6 +350,12 @@ test('phone topic row swipe opens and stays, End + Undo works, Archive opens con
   await expect(dialog).toHaveCount(0);
   await expect(page.locator('a[data-topic="top_chat_1"]')).toBeVisible();
   await expect.poll(() => settledTx(page, 'top_chat_1')).toBe(0);
+  // The dialog gives the focus back to the covered button; its holder must not scroll to show it.
+  const holderScroll = await archiveBtn.evaluate((button: HTMLElement) => {
+    button.focus();
+    return button.closest('[data-swipe-side]')!.parentElement!.scrollLeft;
+  });
+  expect(holderScroll).toBe(0);
   expect(archiveCalls).toEqual(['top_end_1']);
 
   // 5. Real touch drag in Chromium: 30 deg & 45 deg left-down open the row without scrolling the list,
