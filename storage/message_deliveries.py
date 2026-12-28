@@ -2860,6 +2860,12 @@ def terminalize_turn(
     browser_parked: list[str] = []
     quota_owner = None
     if settled is not None:
+        # The checkpoint is recovery evidence for an open Turn, never a second
+        # owner. Removing it in this writer transaction prevents a late startup
+        # pass from reviving evidence for a terminal Turn.
+        from storage.turn_resume_checkpoints import delete_in_connection
+
+        delete_in_connection(conn, turn_id)
         accepted_inputs = deliveries_for_turn(conn, turn_id)
         if stopped or broke_off and (turn["backend"] == "vibey" or "cut" in evidence):
             try:

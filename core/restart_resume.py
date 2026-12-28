@@ -1,14 +1,15 @@
-"""How startup recovery settles a Vibey Turn an Avibe restart cut.
+"""Shared policy for settling a Turn an Avibe restart cut.
 
-The Turn reruns in place (``docs/plans/vibey-restart-auto-resume.md``): it keeps its
-identity, accepted start, Deliveries, and Runs. This module only decides; the Turn
-owner (``core.session_turns``) writes. Every read is bounded by the Turn or by the
-Session's context tail, since recovery runs it on the controller loop.
+The Turn keeps its identity, accepted start, Deliveries, and Runs. This module
+only decides and records recovery evidence; the Turn owner
+(``core.session_turns``) writes. Backend adapters still own proof that their
+native execution is safe to reattach or continue.
 """
 
 from __future__ import annotations
 
 import secrets
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from sqlalchemy import select
@@ -17,6 +18,7 @@ from sqlalchemy.engine import Connection
 from storage import agent_transcript, message_deliveries as deliveries
 from storage.background import normalize_run_status
 from storage.models import agent_runs, agent_sessions
+from storage.turn_resume_checkpoints import get_in_connection, upsert_in_connection
 
 #: The restart that would be the third in a row to cut a Turn with no committed model
 #: response in between falls back to the restart notice.
@@ -26,6 +28,112 @@ PROCESS_TOKEN = secrets.token_hex(8)
 _PENDING_CONTROL_STATES = frozenset({"pending", "interrupting", "waiting_terminal", "reconciling"})
 
 Plan = Literal["wait", "rerun", "unavailable"]
+Disposition = Literal[
+    "reattach_live",
+    "continue_native",
+    "wait",
+    "requires_user",
+    "unavailable",
+]
+
+
+@dataclass(frozen=True)
+class RestartResumeDecision:
+    """One backend-neutral startup decision for an existing logical Turn."""
+
+    disposition: Disposition
+    reason: str
+
+
+class RestartResumeCoordinator:
+    """Choose recovery without taking ownership away from the durable Turn."""
+
+    def live_identity(
+        self,
+        conn: Connection,
+        turn: dict[str, Any],
+        native_turn_id: str,
+        *,
+        verified_live: bool,
+    ) -> RestartResumeDecision:
+        backend = str(turn.get("backend") or "")
+        if backend != "opencode":
+            return RestartResumeDecision("reattach_live", "backend_reported_live_identity")
+        if not verified_live:
+            return RestartResumeDecision("requires_user", "native_generation_not_verified")
+        checkpoint = get_in_connection(conn, str(turn["id"]))
+        if checkpoint is not None:
+            checkpoint_session = str(checkpoint.get("native_session_id") or "")
+            observed_session = _opencode_native_session(native_turn_id)
+            if checkpoint_session and observed_session and checkpoint_session != observed_session:
+                return RestartResumeDecision("requires_user", "native_session_identity_changed")
+        previous_process = str((checkpoint or {}).get("restart_process") or "")
+        previous_progress = str((checkpoint or {}).get("restart_progress_mark") or "")
+        current_progress = str((checkpoint or {}).get("progress_mark") or "")
+        observations = int((checkpoint or {}).get("restart_observations") or 0)
+        if previous_process != PROCESS_TOKEN:
+            observations = 1 if previous_progress != current_progress else observations + 1
+        upsert_in_connection(
+            conn,
+            {
+                **(checkpoint or {}),
+                "turn_id": str(turn["id"]),
+                "session_id": str(turn["session_id"]),
+                "backend": backend,
+                "resume_kind": "attach_existing_poll",
+                "native_session_id": _opencode_native_session(native_turn_id),
+                "native_turn_id": native_turn_id,
+                "restart_process": PROCESS_TOKEN,
+                "restart_progress_mark": current_progress,
+                "restart_observations": observations,
+                "effects": (checkpoint or {}).get("effects", []),
+            },
+        )
+        return RestartResumeDecision("reattach_live", "verified_native_generation_survives")
+
+    def lost_runtime(
+        self,
+        conn: Connection,
+        turn: dict[str, Any],
+    ) -> RestartResumeDecision:
+        if turn.get("backend") != "vibey":
+            return RestartResumeDecision("unavailable", "backend_has_no_lost_runtime_adapter")
+        plan = restart_resume_plan(conn, turn)
+        if plan == "rerun":
+            return RestartResumeDecision("continue_native", "resume_from_committed_transcript")
+        if plan == "wait":
+            return RestartResumeDecision("wait", "accepted_steer_not_materialized")
+        return RestartResumeDecision("unavailable", "vibey_resume_not_eligible")
+
+    def record_vibey_restart(
+        self,
+        conn: Connection,
+        turn: dict[str, Any],
+        *,
+        streak: int,
+        response_seq: int | None,
+    ) -> None:
+        checkpoint = get_in_connection(conn, str(turn["id"])) or {}
+        upsert_in_connection(
+            conn,
+            {
+                **checkpoint,
+                "turn_id": str(turn["id"]),
+                "session_id": str(turn["session_id"]),
+                "backend": "vibey",
+                "resume_kind": "resume_from_transcript",
+                "restart_process": PROCESS_TOKEN,
+                "restart_observations": streak,
+                "restart_response_seq": response_seq,
+                "progress_mark": str(response_seq) if response_seq is not None else "",
+                "effects": checkpoint.get("effects", []),
+            },
+        )
+
+
+def _opencode_native_session(native_turn_id: str) -> str:
+    parts = str(native_turn_id or "").split(":", 2)
+    return parts[1] if len(parts) == 3 and parts[0] == "opencode" else ""
 
 
 def restart_streak(conn: Connection, turn: dict[str, Any]) -> tuple[int, int | None]:
@@ -34,14 +142,25 @@ def restart_streak(conn: Connection, turn: dict[str, Any]) -> tuple[int, int | N
     The mark is the context sequence of the Session's last committed model response.
     A response committed since the previous restart resets the streak to this one.
     """
+    checkpoint = get_in_connection(conn, str(turn["id"]))
     previous = deliveries.restart_receipt(turn)
-    streak = int(previous.get("restart_streak") or 0)
-    if streak and previous.get("restart_process") == PROCESS_TOKEN:
+    streak = int(
+        (checkpoint or {}).get("restart_observations")
+        or previous.get("restart_streak")
+        or 0
+    )
+    restart_process = (checkpoint or {}).get("restart_process") or previous.get(
+        "restart_process"
+    )
+    response_mark = (checkpoint or {}).get("restart_response_seq")
+    if response_mark is None:
+        response_mark = previous.get("restart_response_seq")
+    if streak and restart_process == PROCESS_TOKEN:
         # This process already counted this restart (its recovery is being retried).
-        return streak, previous.get("restart_response_seq")
+        return streak, response_mark
     responded = agent_transcript.last_response(conn, str(turn["session_id"]))
     response_seq = responded.context_seq if responded is not None else None
-    if streak and previous.get("restart_response_seq") != response_seq:
+    if streak and response_mark != response_seq:
         streak = 0
     return streak + 1, response_seq
 

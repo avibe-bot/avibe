@@ -1076,6 +1076,7 @@ class SessionTurnManager:
         # it before its next pass: that Turn settling (a Stop has no runtime to reach then).
         self._restart_recovery_retries: dict[str, asyncio.Task[None]] = {}
         self._restart_recovery_wakes: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
+        self._restart_resume_policy: Any = None
         # The live turn sink per TURN SINK KEY. Each is
         # ``{on_chunk, done_event, turn_token}`` — the turn's stream callback +
         # completion event + correlation token. Every dispatched turn registers one,
@@ -1094,6 +1095,48 @@ class SessionTurnManager:
         if self._engine is None:
             self._engine = get_cached_sqlite_engine()
         return self._engine
+
+    def _restart_resume_coordinator(self):
+        if self._restart_resume_policy is None:
+            from core.restart_resume import RestartResumeCoordinator
+
+            self._restart_resume_policy = RestartResumeCoordinator()
+        return self._restart_resume_policy
+
+    def _write_turn_resume_checkpoint(self, checkpoint: dict[str, Any]) -> dict[str, Any]:
+        from storage.turn_resume_checkpoints import (
+            delete_in_connection,
+            upsert_in_connection,
+        )
+
+        with self._sqlite_engine().begin() as conn:
+            reserve_write_lock(conn)
+            turn_id = str(checkpoint.get("turn_id") or "")
+            turn = delivery_store.get_turn(conn, turn_id)
+            if turn is None or turn["state"] not in delivery_store.TURN_OWNER_STATES:
+                delete_in_connection(conn, turn_id)
+                return {}
+            if (
+                str(checkpoint.get("session_id") or "") != str(turn["session_id"])
+                or str(checkpoint.get("backend") or "") != str(turn["backend"])
+            ):
+                raise ValueError("resume checkpoint does not match its durable Turn")
+            attempt_id = str(checkpoint.get("start_attempt_id") or "")
+            if attempt_id and attempt_id != str(turn.get("start_attempt_id") or ""):
+                raise ValueError("resume checkpoint names a stale start attempt")
+            return upsert_in_connection(conn, checkpoint)
+
+    async def record_turn_resume_checkpoint(
+        self,
+        checkpoint: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Persist backend progress off the controller loop.
+
+        A backend may keep running when this optional evidence write fails. Its
+        existing native owner and active-poll record remain authoritative.
+        """
+
+        return await asyncio.to_thread(self._write_turn_resume_checkpoint, checkpoint)
 
     def _durable_schema_available(self) -> bool:
         with self._sqlite_engine().connect() as conn:
@@ -13332,15 +13375,13 @@ class SessionTurnManager:
         else keeps today's notice.
         """
 
-        from core.restart_resume import restart_resume_plan
-
         with self._sqlite_engine().connect() as conn:
             turn = delivery_store.get_turn(conn, turn_id)
             if turn is None or str(turn.get("start_attempt_id") or "") != attempt_id:
                 return "unavailable"
-            plan = restart_resume_plan(conn, turn)
-        if plan != "rerun":
-            return plan
+            decision = self._restart_resume_coordinator().lost_runtime(conn, turn)
+        if decision.disposition != "continue_native":
+            return decision.disposition
         session_id = str(turn["session_id"])
         try:
             platform = str(getattr(self._delivery_context(session_id), "platform", "") or "")
@@ -13382,17 +13423,23 @@ class SessionTurnManager:
             ):
                 return False
             streak, response_seq = restart_streak(conn, turn)
-            return (
-                delivery_store.rotate_restart_generation(
-                    conn,
-                    turn_id,
-                    expected_version=int(turn["version"]),
-                    streak=streak,
-                    response_seq=response_seq,
-                    process=PROCESS_TOKEN,
-                )
-                is not None
+            rotated = delivery_store.rotate_restart_generation(
+                conn,
+                turn_id,
+                expected_version=int(turn["version"]),
+                streak=streak,
+                response_seq=response_seq,
+                process=PROCESS_TOKEN,
             )
+            if rotated is None:
+                return False
+            self._restart_resume_coordinator().record_vibey_restart(
+                conn,
+                rotated,
+                streak=streak,
+                response_seq=response_seq,
+            )
+            return True
 
     def _start_is_live(self, session_id: str, turn_id: str, attempt_id: str) -> bool:
         projected = self.in_flight.get(session_id)
@@ -13481,6 +13528,22 @@ class SessionTurnManager:
                     # this same pass. Its native start is live now, not crash residue.
                     continue
                 if identity and identity[0] == turn_id:
+                    decision = self._restart_resume_coordinator().live_identity(
+                        conn,
+                        latest,
+                        identity[1],
+                        # OpenCode publishes this identity only after its adapter
+                        # proved the persisted generation and protocol survive.
+                        verified_live=str(latest.get("backend") or "") == "opencode",
+                    )
+                    if decision.disposition != "reattach_live":
+                        logger.warning(
+                            "Refusing restart reattach for Turn=%s backend=%s: %s",
+                            turn_id,
+                            latest.get("backend"),
+                            decision.reason,
+                        )
+                        continue
                     bound = delivery_store.bind_native_start(
                         conn,
                         turn_id,

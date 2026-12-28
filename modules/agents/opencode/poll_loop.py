@@ -13,7 +13,7 @@ from core.backend_failure import emit_backend_failure
 from core.handlers.model_hub.async_owner import run_owned_in_thread
 from core.handlers.model_hub.retry import RECOVERY_EXHAUSTED_CODE
 from core.message_context import build_context_session_key
-from core.agent_output import Narration, Notice, Reply, ToolActivity, TurnEnd, TurnOutcome, emit_output
+from core.agent_output import Narration, Reply, ToolActivity, TurnEnd, TurnOutcome, emit_output
 from core.message_output import MessageOutput, terminal_output_for, terminal_turn_output
 from core.processing_indicator import STOPPED_REACTION_EMOJI
 from core.reply_enhancer import process_reply
@@ -25,6 +25,7 @@ from modules.im import MessageContext
 from vibe.i18n import t as i18n_t
 
 from .message_processor import is_empty_terminal_opencode_message
+from .restart_resume import checkpoint as project_resume_checkpoint
 from .server import OpenCodeGeneration, list_session_messages
 
 logger = logging.getLogger(__name__)
@@ -600,8 +601,11 @@ class OpenCodePollLoop:
         seen_tool_calls: set[str],
         emitted_assistant_messages: set[str],
         poll_info: Any = None,
+        resume_poll_info: Any = None,
     ) -> tuple[Optional[Dict[str, Any]], list[Dict[str, Any]]]:
         restored = poll_info is not None
+        checkpoint_owner = poll_info or resume_poll_info
+        last_resume_progress_mark: str | None = None
         context = request.context
         poll_iter = 0
         poll_failures = 0
@@ -616,6 +620,29 @@ class OpenCodePollLoop:
                     stop_at_ids=baseline_message_ids or None,
                 )
                 poll_failures = 0
+                if checkpoint_owner is not None:
+                    projected = project_resume_checkpoint(checkpoint_owner, messages)
+                    progress_mark = (
+                        str(projected.get("progress_mark") or "")
+                        if projected is not None
+                        else ""
+                    )
+                    if projected is not None and progress_mark != last_resume_progress_mark:
+                        writer = getattr(
+                            getattr(self._agent.controller, "session_turns", None),
+                            "record_turn_resume_checkpoint",
+                            None,
+                        )
+                        if callable(writer):
+                            try:
+                                await writer(projected)
+                                last_resume_progress_mark = progress_mark
+                            except Exception:
+                                logger.warning(
+                                    "Failed to persist OpenCode resume progress for %s",
+                                    session_id,
+                                    exc_info=True,
+                                )
                 if poll_iter % 5 == 0:
                     last_info = messages[-1].get("info", {}) if messages else {}
                     logger.info(
@@ -849,6 +876,7 @@ class OpenCodePollLoop:
         model_dict: Optional[Dict[str, str]],
         reasoning_effort: Optional[str],
         baseline_message_ids: set[str],
+        poll_info: Any = None,
     ) -> tuple[Optional[str], bool]:
         emitted_assistant_messages: set[str] = set()
         last_message, messages = await self._poll_until_terminal(
@@ -859,6 +887,7 @@ class OpenCodePollLoop:
             baseline_message_ids=baseline_message_ids,
             seen_tool_calls=set(),
             emitted_assistant_messages=emitted_assistant_messages,
+            resume_poll_info=poll_info,
         )
         if last_message is None:
             return None, False
@@ -893,10 +922,6 @@ class OpenCodePollLoop:
             poll_info.processing_indicator if isinstance(poll_info.processing_indicator, dict) else {}
         )
         bind_persisted_launch(context, processing_snapshot.get("model_hub_launch"))
-
-        await emit_output(
-            self._agent.controller, context, Notice("Resuming interrupted OpenCode session after restart...")
-        )
 
         baseline_message_ids = set(poll_info.baseline_message_ids)
         seen_tool_calls = set(poll_info.seen_tool_calls)
