@@ -1,0 +1,65 @@
+name: probe-rc37-row3-signed
+
+# Scratch hosted macos-26 signed-App press gate for rc37 Row 3:
+#   Rehearsal on signed rc34 <-> rc36 (with running Watch + Command Task at every transition) first;
+#   flip ROW3_V1_* to rc36 and ROW3_V2_* to rc37 (ROW3_EXPECT_DB_SUBSTR=0158) the instant rc37 signs.
+on:
+  push:
+    branches:
+      - scratch/rc37-row3-signed
+
+permissions:
+  contents: read
+
+concurrency:
+  group: probe-rc37-row3-signed
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  row3-signed-press-macos:
+    name: Row 3 signed macOS App press gate (V1 <-> V2 + Watch & Command Task)
+    if: github.repository == 'avibe-bot/avibe'
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.7"
+          python-version: "3.12"
+
+      - name: Run Row 3 signed macOS App press gate (rehearsal rc34 <-> rc36 + Watch & Command Task)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONUNBUFFERED: "1"
+          ROW3_V1_LABEL: rc34
+          ROW3_V1_TAG: gh-v3.2.15rc34
+          ROW3_V1_DMG: Avibe_3.2.15-rc.34_aarch64-apple-darwin.dmg
+          ROW3_V1_SHA256: a740ce2f741c5e83b2e0884abbc3a4b460ddfd39df800f3deb3a9e98070fee39
+          ROW3_V2_LABEL: rc36
+          ROW3_V2_TAG: gh-v3.2.15rc36
+          ROW3_V2_DMG: Avibe_3.2.15-rc.36_aarch64-apple-darwin.dmg
+          ROW3_V2_SHA256: 4c784b67e91f081896280a02b2efc9b353d06d7ee902efe6d8a341ccdbd5e5d3
+          ROW3_EXPECT_DB_SUBSTR: "0157"
+          ROW3_REQUIRE_BUTTON: "1"
+          ROW3_BACK_SH_SHA256: 510faf29972c43a997571e198346cd6fae49da043fe7f87ad55767044fc18300
+          ROW3_EVIDENCE_DIR: ${{ runner.temp }}/row3-evidence
+        run: |
+          uv run --no-project --python 3.12 \
+            --with sqlalchemy --with alembic --with httpx --with packaging --with pyyaml --with psutil \
+            python scripts/_probe_rc37_row3_signed.py
+
+      - name: Upload Row 3 signed-App evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: row3-signed-press-macos-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/row3-evidence
+          if-no-files-found: warn
+          retention-days: 7
