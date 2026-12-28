@@ -31,9 +31,17 @@ _MAX_OBSERVED_OPAQUE_BYTES = 512 * 1024
 _MAX_IDENTITIES_PER_FINGERPRINT = 2
 _TYPE_FIELD = "type"
 _COMPACTIONS = frozenset({"compaction", "compaction_summary", "context_compaction"})
-# PLACEHOLDER: the words are Product's. Model-facing, and the same on every later request of the chat.
+# For the model, tried with two models over 140 answers: the words and the command as they stand. The same on every
+# later request of the chat, so that the provider's cache holds.
 _COMPACTED_PAST_LINE = {"type": "message", "role": "developer", "content": [{
-    "type": "input_text", "text": "[PLACEHOLDER: an earlier part of this chat is not shown here]",
+    "type": "input_text",
+    "text": (
+        "[Avibe: this chat moved to another model account. Codex had condensed its earlier part, and that "
+        "summary cannot be read here. Missing at this point: your own answers and tool results. What the "
+        "person wrote is complete. The whole chat, newest first (you are role 'agent' there, your Session id "
+        'stands in Avibe\'s instructions): vibe data query --sql "SELECT at, role, text FROM transcript WHERE '
+        'session_id = \'YOUR_SESSION_ID\' ORDER BY at DESC" --format text]'
+    ),
 }]}
 
 # The finite protocol-owned opaque slots are mirrored by observation and filtering:
