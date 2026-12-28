@@ -405,7 +405,7 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
     expect(await screen.findByText('Oldest letter body.')).toBeTruthy();
 
     // 502 HTML on hand_over: read again, the letter is still there, so he is told and may try again.
-    const give = () => screen.getByRole('button', { name: /^不是垃圾，交给/ });
+    const give = () => screen.getByRole('button', { name: /^交给/ });
     apiFetchMock.mockResolvedValueOnce(new Response('<html>502 Bad Gateway</html>', { status: 502 }));
     fireEvent.click(give());
     expect((await screen.findByRole('alert')).textContent).toContain('奶酪包');
@@ -668,7 +668,7 @@ describe('Contacts Letters next pages (friend block, quiet mail, read-only addre
 
     // (iv) no_partner says why!
     guardServer.queueRefusal('hand_over', { error: 'no_partner' });
-    fireEvent.click(screen.getByRole('button', { name: '不是垃圾，交给发布负责人' }));
+    fireEvent.click(screen.getByRole('button', { name: '交给发布负责人' }));
     expect(await screen.findByText('发布负责人已经不是伙伴了，不能交给它。')).toBeTruthy();
   });
 

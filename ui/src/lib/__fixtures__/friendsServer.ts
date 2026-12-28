@@ -682,7 +682,7 @@ export function createFakeFriendsServer(options: FakeFriendsServerOptions = {}) 
     const threads = ((at === 'junk' ? state.quietLetters : state.strangerLetters) ?? [])
       .filter((l) => (!card || l.senderId === card) && (!writer || l.senderId === writer.senderId))
       .sort((a, b) => (a.at === b.at ? (a.id < b.id ? 1 : -1) : a.at < b.at ? 1 : -1)).map((l) => toThread(l, at));
-    return { threads, more: null, tabs: { strangers: Boolean(state.strangerLetters) }, ...(writer ? { of: writer.address } : {}) };
+    return { threads, more: false, tabs: { strangers: Boolean(state.strangerLetters) }, ...(writer ? { of: writer.address } : {}) };
   };
 
   const getThread = async (id: string) => {

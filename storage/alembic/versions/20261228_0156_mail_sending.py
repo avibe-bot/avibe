@@ -15,7 +15,12 @@ def upgrade() -> None:
         "mail_sending",
         sa.Column("row_id", sa.String(), primary_key=True),
         sa.Column("letter_id", sa.String(), nullable=False, unique=True),
-        *(sa.Column(name, sa.String(), nullable=False) for name in ("backend_origin", "local_instance_id", "pairing_epoch", "name", "label", "display")),
+        sa.Column("backend_origin", sa.String(), nullable=False),
+        sa.Column("local_instance_id", sa.String(), nullable=False),
+        sa.Column("pairing_epoch", sa.String(), nullable=False),
+        sa.Column("name", sa.String(), nullable=False),
+        sa.Column("label", sa.String(), nullable=False),
+        sa.Column("display", sa.String(), nullable=False),
         sa.Column("refs_json", sa.Text(), nullable=False),
         sa.Column("files_json", sa.Text(), nullable=False),
         sa.Column("digest", sa.String(), nullable=False),
@@ -30,7 +35,7 @@ def upgrade() -> None:
         sa.Column("approved_at", sa.String()),
         if_not_exists=True,
     )
-    op.create_index("ix_mail_letters_wire", "mail_letters", ["peer_message_id"], sqlite_where=sa.text("peer_message_id IS NOT NULL"), if_not_exists=True)
+    op.create_index("ix_mail_letters_wire", "mail_letters", ["peer_message_id"], if_not_exists=True)
     op.create_index("ix_mail_sending_until", "mail_sending", ["until"], if_not_exists=True)
 
 

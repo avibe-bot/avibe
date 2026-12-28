@@ -439,7 +439,7 @@ mail_letters = Table(
     Index("ix_mail_letters_date", "date", "id"),
     Index("ix_mail_letters_peer", "peer_instance_id", "date", "id", "to_bot", "from_bot"),
     # Whose letter it is that a mail says it answers.
-    Index("ix_mail_letters_wire", "peer_message_id", sqlite_where=text("peer_message_id IS NOT NULL")),
+    Index("ix_mail_letters_wire", "peer_message_id"),
 )
 
 mail_pins = Table(

@@ -1,4 +1,5 @@
 import { HealthRequestCard } from '../health/HealthRequest';
+import { SendLetterInChat } from './letters/SendLetterInChat';
 import { readHealthRequest } from '../../lib/healthRequests';
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -732,6 +733,17 @@ const MessageRowInner = memo(function MessageRowInner({
     return <div data-message-id={message.id} className={rowClass('justify-start')}>
       <div className="group/message flex w-full flex-col gap-1">
         <HealthRequestCard key={healthRequest.id} request={healthRequest} readOnly={readOnly} />
+        {time}
+      </div>
+    </div>;
+  }
+
+  // ----- A letter of the partner's that waits for 「发送」. The message only names it. -----
+  const waitingLetter = agentAuthored && typeof message.metadata?.mail_send === 'string' ? message.metadata.mail_send : null;
+  if (waitingLetter) {
+    return <div data-message-id={message.id} className={rowClass('justify-start')}>
+      <div className="group/message flex w-full flex-col gap-1">
+        <SendLetterInChat key={waitingLetter} letterId={waitingLetter} line={message.text ?? ''} readOnly={readOnly} />
         {time}
       </div>
     </div>;

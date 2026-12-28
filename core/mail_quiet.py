@@ -31,6 +31,12 @@ def stay(conn, ids):
         conn.execution_options(mail_friends_changed=True)
 
 
+def days_again(conn, ids, now):
+    """It would have stayed, and now has an end like all the others."""
+    if conn.execute(work.update().filter_by(**_LOCAL, due_at=FOR_GOOD).where(work.c.slot.in_(ids)).values(due_at=(now + KEEP).isoformat())).rowcount:
+        conn.execution_options(mail_friends_changed=True)
+
+
 def forget(conn, ids):
     if conn.execute(work.delete().filter_by(**_LOCAL).where(work.c.slot.in_(ids))).rowcount:
         conn.execution_options(mail_friends_changed=True)
@@ -54,16 +60,17 @@ def expire(conn, now):
 
 
 def trim(conn):
-    """What people nobody here knows can fill of this disk. A blocked friend's letters are not counted."""
-    c, f = letters.c, friends.c
-    order = dict(order_by=(c.date.desc(), c.id.desc()))
+    """What people nobody here knows can fill of this disk. A blocked friend's letters are not counted. Whoever was answered
+    once has no more of it for that: what stays by itself has room of its own, in each thread and in all of them together."""
+    c, f, stays = letters.c, friends.c, work.c.due_at == FOR_GOOD
     weight = c.size_bytes + func.coalesce(func.json_extract(c.outside, "$.disk"), 0)  # With the files that came along.
-    kept = select(c.id, func.row_number().over(**order).label("place"), func.sum(weight).over(**order).label("size")).join(
-        work, work.c.slot == c.id).filter_by(**_LOCAL).where(work.c.due_at != FOR_GOOD)
     friend = select(f.instance_id).where(f.instance_id == c.peer_instance_id, f.blocked_at.is_not(None)).exists()
     junk = c.quiet.is_not(None) & ~((c.quiet == "blocked") & c.stranger.is_(None) & friend)
-    for box, count, size in ((junk, 500, 100 << 20), (c.quiet.is_(None), 20_000, 500 << 20)):
-        rows = kept.where(box).subquery().c
+    for box, each, count, size in ((junk & ~stays, None, 500, 100 << 20), (c.quiet.is_(None) & ~stays, None, 20_000, 500 << 20),
+                                   (stays, c.thread_id, 500, 100 << 20), (stays, None, 5_000, 500 << 20)):
+        order = dict(partition_by=each, order_by=(c.date.desc(), c.id.desc()))
+        rows = select(c.id, func.row_number().over(**order).label("place"), func.sum(weight).over(**order).label("size")).join(
+            work, work.c.slot == c.id).filter_by(**_LOCAL).where(box).subquery().c
         while ids := list(conn.scalars(select(rows.id).where((rows.place > count) | (rows.size > size)).limit(500))):
             _delete(conn, ids)
 
@@ -88,10 +95,14 @@ def counts(conn, book):
 
 
 def _sender(row):
+    from core.mail_people import SOUND
+
     facts = json.loads(row.outside) if row.outside else {}
-    # Whom he knows by this address, before what the writer calls himself.
+    # Whom he knows by this address, before what the writer calls himself. Who only uses the address says nothing here at all:
+    # the warning names somebody, and that would be a name of the forger's own.
     contact = json.loads(row.contact) if row.contact else {}
-    name = row.nickname or row.display_name or contact.get("nickname") or contact.get("name") or facts.get("name")
+    claimed = facts.get("name") if not contact or facts["proof"] in SOUND else None
+    name = row.nickname or row.display_name or contact.get("nickname") or contact.get("name") or claimed
     outside = dict(outside=dict(proof=facts["proof"], known=bool(contact))) if facts else {}
     return dict(address=row.from_addr.removesuffix(mail._SUFFIX), name=name, **outside)
 
@@ -256,8 +267,7 @@ def _hush(conn, scope, peer):
     for start in range(0, len(mine), 500):
         part = mine[start:start + 500]
         conn.execute(letters.update().where(c.id.in_(part)).values(quiet="blocked"))
-        # Junk has an end, whoever answered it once.
-        conn.execute(work.update().filter_by(**_LOCAL, due_at=FOR_GOOD).where(work.c.slot.in_(part)).values(due_at=(mail._now() + KEEP).isoformat()))
+        days_again(conn, part, mail._now())  # Junk has an end, whoever answered it once.
     conn.execution_options(mail_friends_changed=True)
 
 
@@ -280,24 +290,25 @@ def _unblock_stranger(conn, book, uid, candidates, now):
     keep_ours(conn, book.scope, {row.id for row in rows})
 
 
-def _all_of(conn, book, uid):
-    """Everything of the same sender that lies there for the same reason."""
+def _all_of(conn, book, uid, thread):
+    """Everything of the same sender that lies there for the same reason, or what of it stands in the same thread."""
     c = letters.c
-    row = conn.execute(_current(book.scope, c.peer_instance_id, c.quiet, box=_JUNK).where(c.id == uid)).first()
+    row = conn.execute(_current(book.scope, c.peer_instance_id, c.quiet, c.thread_id, c.to_bot, box=_JUNK).where(c.id == uid)).first()
     if not row:
         raise mail.MailError("changed")
+    here = (c.thread_id == row.thread_id, c.to_bot == row.to_bot) if thread else ()
     rows = conn.execute(_current(book.scope, c.id, c.to_bot, c.read_at, box=_JUNK).where(
-        c.peer_instance_id == row.peer_instance_id, c.quiet == row.quiet)).all()
+        c.peer_instance_id == row.peer_instance_id, c.quiet == row.quiet, *here)).all()
     kept = [row for row in rows if mail._recipient_enabled(conn, row.to_bot)]
     if not kept:
         raise mail.MailError("no_partner")
     return kept
 
 
-def change(conn, book, action, uid, *, everything=False):
+def change(conn, book, action, uid, *, everything=False, thread=False):
     now = mail._now()
-    if action == "hand_over" and everything:
-        _release(conn, _all_of(conn, book, uid), now, hand_over=True)
+    if action == "hand_over" and (everything or thread):
+        _release(conn, _all_of(conn, book, uid, thread), now, hand_over=True)
         return
     candidates = _current(book.scope, letters.c.id, letters.c.to_bot, letters.c.read_at,
                           box=_JUNK if action == "hand_over" else _BLOCKED)

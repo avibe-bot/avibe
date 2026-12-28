@@ -1,11 +1,13 @@
 """「邮件」 by threads: what the list of letters shows, put together by matters, and nothing more or less."""
+import json
 import random
+from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import event, select
 
 from config.v2_config import V2Config
-from core import mail, mail_list, mail_names, mail_pages, mail_quiet
+from core import mail, mail_friends, mail_list, mail_names, mail_pages, mail_quiet
 from core.mail import Address
 from storage import models
 from tests.test_mail import _read_letters
@@ -20,6 +22,8 @@ from tests.test_mail_threads import WU, come as come
 from tests.test_member_management_parity import management_http  # noqa: F401
 from tests.ui_server_test_helpers import csrf_headers
 from vibe import ui_server
+from vibe.authorization import instance_owner_context
+from vibe.mail_friends import request_friends
 
 
 @pytest.fixture(autouse=True)
@@ -28,12 +32,13 @@ def since_ever(monkeypatch):
 
 
 def _threads(homes, **query):  # noqa: F811
-    rows, before = [], None
+    pages, rows = 0, []
     while True:
-        page = _api(homes, "Two", "threads", **query, **(dict(before=before) if before else {}))
-        assert len(page["threads"]) <= mail_pages.PAGE
-        rows += page["threads"]
-        if not (before := page["more"]):
+        pages += 1
+        page, before = _api(homes, "Two", "threads", **query, **(dict(pages=str(pages)) if pages > 1 else {})), rows
+        rows = page["threads"]
+        assert rows[:len(before)] == before and len(rows) <= pages * mail_pages.PAGE and (not page["more"] or len(rows) == pages * mail_pages.PAGE)
+        if not page["more"]:
             assert len({row["id"] for row in rows}) == len(rows), "One stands there twice"
             return rows
 
@@ -64,25 +69,68 @@ def _check(homes):  # noqa: F811
     return seen
 
 
-def test_whatever_the_list_has_stands_in_one_thread(homes, post, monkeypatch):  # noqa: F811
+def _narrowed(homes):  # noqa: F811
+    """Under a card, with one partner and by a word the threads are those that hold what the list has there. Nothing else opens."""
+    with homes.use("Two").engine.connect() as conn:
+        cards = [*conn.scalars(select(models.mail_friends.c.entry_id)), *conn.scalars(select(work.c.id).filter_by(kind="outside", **SCOPE))]
+        letters = set(conn.scalars(select(c.id)))
+    whole = {row["id"]: row for box in ("all", "junk") for row in _threads(homes, box=box)}
+    for query in (*(dict(card=card) for card in cards), dict(bot="bob"), dict(bot="carol"), dict(q="LINE"), dict(q="claimed"), dict(box="strangers", bot="bob"), dict(box="junk", q="e")):
+        value, code = request_friends(lambda: homes.use("Two").engine, instance_owner_context(), "letters", dict(query))
+        if code == 409:
+            continue  # That card is gone.
+        rows = _threads(homes, **query)
+        assert all(whole.get(row["id"]) == row for row in rows), query
+        if query.get("box") != "strangers":  # There a thread in which somebody he knows writes stands under 「全部」.
+            listed = {row["id"] for row in _all(homes, **query)}
+            assert {row["id"] for row in rows} == {row["id"] for row in whole.values() if listed & {letter["id"] for letter in _open(homes, row["id"])["letters"]}}, query
+    listed = {row["id"] for box in ("all", "junk") for row in _all(homes, box=box)}
+    for uid in letters - listed:
+        assert [_api(homes, "Two", action, 409, id=uid)["error"] for action in ("thread", "seen")] == ["changed"] * 2
+
+
+def test_whatever_the_list_has_stands_in_one_thread(out, post, monkeypatch):
+    homes = out.homes  # noqa: F811
     _mixed(homes, post)
-    assert len(_check(homes)) == 7
+    out.send("The first line."), out.send("Another line.", go=False)
+    assert len(_check(homes)) == 9
+    _narrowed(homes)
     monkeypatch.setattr(mail_pages, "PAGE", 2)
-    draw, table, friend = random.Random(11), models.mail_letters, models.mail_friends
+    monkeypatch.setattr(mail_list, "STEP", 3), monkeypatch.setattr(mail_list, "STEPS", 2)  # Both roads to the newest letters.
+    draw, table, friend, sent, went = random.Random(11), models.mail_letters, models.mail_friends, models.mail_sending, models.mail_outbox
+    ours, others = [SCOPE["backend_origin"]] * 3 + ["https://other.test"], work.c.kind == "outside"
+    facts = [json.dumps(dict(proof=proof, name="Claimed", cut=False, files=[], whole=False, missing=[], more=0, disk=0)) for proof in ("domain", "domain", "no_rule", "failed", "none")]
     with homes.use("Two").engine.connect() as conn:
         ids = list(conn.scalars(select(c.id)))
         threads = list(conn.scalars(select(c.thread_id)))
-    for _ in range(40):
+    for n in range(80):
         uid = draw.choice(ids)
         _write(homes, *draw.choice([
             [table.update().where(c.id == uid).values(thread_id=draw.choice(threads))],
-            [table.update().where(c.id == uid).values(quiet=draw.choice([None, None, "blocked", "junk"]))],
-            [table.update().where(c.id == uid).values(stranger=draw.choice([None, None, "avibe", "outside"]))],
+            [table.update().where(c.id == uid, c.route == "incoming").values(quiet=draw.choice([None, None, "blocked", "junk", "advertising"]))],
+            [table.update().where(c.id == uid, c.route == "incoming").values(stranger=draw.choice([None, None, "avibe", "outside", "outside_posing", "outside_waits", "new_key"]))],
+            [table.update().where(c.id == uid, c.route == "incoming").values(to_bot=draw.choice(["", "bob", "carol"]))],
+            [table.update().where(c.id == uid, c.outside.is_not(None)).values(outside=draw.choice(facts))],
+            [sent.update().where(sent.c.row_id == uid).values(backend_origin=draw.choice(ours))],
+            [went.update().where(went.c.row_id == uid, went.c.backend_origin.is_not(None)).values(backend_origin=draw.choice(ours), stranger=draw.choice([None, True]))],
+            [refs.update().where(refs.c.row_id == uid, ~refs.c.peer_instance_id.contains("@")).values(peer_instance_id=draw.choice(["One", "One#key"]))],
+            [work.delete().where(work.c.kind == "quiet", work.c.slot == uid)],
+            [work.update().where(work.c.kind == "quiet", work.c.slot == uid).values(due_at=draw.choice(["2020-01-01T00:00:00+00:00", mail_quiet.FOR_GOOD, mail_quiet.FOR_GOOD]))],
+            [work.update().where(others).values(slot=draw.choice(["li@acme.example", "wu@other.example"]))],
+            [work.update().where(others).values(kind="blocked"), work.update().where(work.c.kind == "blocked").values(slot=draw.choice(["li@acme.example", "One"]))],
+            [work.update().where(work.c.kind == "blocked").values(kind="outside", slot="li@acme.example")],
             [friend.update().values(state=draw.choice(["friend", "stopped", "asked", "ended"]))],
             [friend.update().values(blocked_at=draw.choice([None, None, "2026-12-26T00:00:00+00:00"]))],
-            [refs.update().where(refs.c.row_id == uid).values(backend_origin=draw.choice([SCOPE["backend_origin"]] * 3 + ["https://other.test"]))],
+            [refs.update().where(refs.c.row_id == uid).values(backend_origin=draw.choice(ours))],
         ]))
         _check(homes)
+        if n % 8 == 0:
+            _narrowed(homes)
+            with monkeypatch.context() as patch:
+                patch.setattr(mail_names, "strangers_released", lambda conn: False)
+                for box in ("all", "junk"):
+                    listed = {row["id"] for row in _all(homes, box=box)}
+                    assert {letter["id"] for row in _threads(homes, box=box) for letter in _open(homes, row["id"])["letters"]} == listed
 
 
 def test_a_matter_is_one_row_with_the_letters_of_both(out, come):
@@ -282,9 +330,9 @@ def test_only_the_direct_owner_in_his_own_browser(management_http, monkeypatch):
     monkeypatch.setattr(mail_names, "LETTERS_RELEASED", True)
     for wrong in ("?id=entry", "?box=all&box=junk", "/thread", "/thread?id=x&session=y"):
         assert client.get(path + wrong).status_code == 403, wrong
-    for wrong in ("?card=" + "x" * 257, "?box=other", "?box=", "?before=2026", "?bot=%00", "/thread?id="):
+    for wrong in ("?card=" + "x" * 257, "?box=other", "?box=", "?pages=0", "?pages=x", "?bot=%00", "/thread?id="):
         assert client.get(path + wrong).status_code == 422, wrong
-    assert client.get(path).get_json() == dict(threads=[], more=None, tabs=dict(strangers=False)) and mail_list.PAGE == mail_pages.PAGE
+    assert client.get(path).get_json() == dict(threads=[], more=False, tabs=dict(strangers=False)) and mail_list.PAGE == mail_pages.PAGE
     assert client.get(path + "/thread?id=x").status_code == 409 and client.post(path + "/seen", json=dict(id="x"), headers=csrf_headers(client)).status_code == 409
 
 
@@ -293,3 +341,179 @@ def test_all_of_one_stranger_by_one_of_his_letters(homes, come):  # noqa: F811
     page = _api(homes, "Two", "threads", box="strangers", like=_last(homes).id)
     assert [row["subject"] for row in page["threads"]] == ["Two", "One"] and page["of"] == WU
     assert {row["partner"]["address"] for row in page["threads"]} == {"bob@two"}
+
+
+def _many(homes, count, **values):  # noqa: F811
+    """As many letters more like the last one, each a second older than the one before."""
+    with homes.use("Two").engine.begin() as conn:
+        row = conn.execute(select(models.mail_letters).order_by(c.date.desc(), c.id.desc()).limit(1)).one()._asdict()
+        ref = conn.execute(select(refs).filter_by(row_id=row["id"])).one()._asdict()
+        quiet = conn.execute(select(work).filter_by(kind="quiet", slot=row["id"])).first()
+        at = datetime.fromisoformat(row["date"])
+        new = [dict(row, id=f"{n:07}", message_id=f"{n}@made", peer_message_id=f"<{n}@made>", date=(at - timedelta(seconds=n + 1)).isoformat(), **{k: v(n) for k, v in values.items()}) for n in range(count)]
+        conn.execute(models.mail_letters.insert(), new)
+        conn.execute(refs.insert(), [dict(ref, row_id=one["id"], wire_id=one["id"]) for one in new])
+        if quiet:
+            conn.execute(work.insert(), [dict(quiet._asdict(), id=one["id"], slot=one["id"]) for one in new])
+
+
+def test_a_thread_he_and_strangers_share_hides_no_other(homes, come, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(mail_pages, "PAGE", 2)
+    come(1, sender="old@else.example", subject="The one that was hidden")
+    for n in range(2, 14, 2):
+        _write(homes, work.delete().where(work.c.kind == "outside"))
+        thread = come(n, subject=f"Matter {n}")
+        _contact(homes, WU)
+        assert come(n + 1, f"<{n}@m.example>", sender=WU) == thread
+    first = _api(homes, "Two", "threads", box="strangers")
+    assert [row["subject"] for row in first["threads"]] == ["The one that was hidden"] and first["more"] is False
+    assert len(_threads(homes)) == 7 and {row["deleteOn"] for row in _threads(homes) if row["box"] == "all"} == {None}
+
+
+def test_junk_for_two_reasons_is_two_matters(homes, come):  # noqa: F811
+    come(1), come(2, "<1@m.example>")
+    ids = [row.id for row in _rows(homes, "Two")]
+    for uid, why in zip(ids, ("advertising", "blocked")):
+        _write(homes, models.mail_letters.update().where(c.id == uid).values(quiet=why))
+    assert {row["reason"]: row["count"] for row in _threads(homes, box="junk")} == dict(advertising=1, blocked=1)
+
+
+def test_not_junk_hands_over_this_thread_and_no_other(homes, come):  # noqa: F811
+    for n in (1, 2):
+        come(n, *(["<1@m.example>"] if n == 2 else []), subject="One")
+    come(3, subject="Another")
+    _write(homes, models.mail_letters.update().values(quiet="advertising"))
+    one = next(row for row in _threads(homes, box="junk") if row["count"] == 2)
+    _api(homes, "Two", "hand_over", id=_open(homes, one["id"])["last"], thread=True)
+    assert [row["subject"] for row in _threads(homes, box="junk")] == ["Another"] and [row["count"] for row in _threads(homes)] == [2]
+
+
+def test_what_was_let_in_is_there_whoever_wrote_it(homes, come):  # noqa: F811
+    """He handed it over, or took its writer out of Contacts since. It is no friend's, and still his to read."""
+    come(1, proof="failed"), come(2, sender=WU, subject="Mine")
+    _write(homes, models.mail_letters.update().values(quiet="advertising"))
+    for row in _threads(homes, box="junk"):
+        _api(homes, "Two", "hand_over", id=row["id"], thread=True)
+    _contact(homes, LI)
+    rows = _threads(homes)
+    assert [(row["about"]["kind"], row["about"]["id"], row["about"]["address"], row["about"].get("known"), row["box"], row["reason"]) for row in rows] == [
+        ("address", None, WU, None, "all", None), ("address", None, LI, "Lee", "all", None)]  # Unproven: his own name for Li is not lent to it.
+    with homes.use("Two").engine.connect() as conn:
+        card = conn.scalar(select(work.c.id).filter_by(kind="outside"))
+    assert not _threads(homes, card=card)
+    _write(homes, work.update().where(work.c.kind == "outside").values(kind="blocked", slot=WU))
+    assert [row["about"]["address"] for row in _threads(homes)] == [LI]
+
+
+def test_a_long_thread_opens_and_stands_in_the_list(homes, come):  # noqa: F811
+    """More letters than SQLite takes values in one question."""
+    come(1)
+    _many(homes, 33_000)
+    row, = _threads(homes)
+    thread = _open(homes, row["id"])
+    assert row["count"] == 33_001 and len(thread["letters"]) == mail_pages.SHOWN and thread["earlier"] and row["deleteOn"]
+
+
+def test_what_he_has_seen_is_told_to_his_other_devices_and_not_kept_for_ever(homes, come, monkeypatch):  # noqa: F811
+    marks = select(models.state_meta.c.key).where(models.state_meta.c.key.startswith(mail_names.SEEN))
+
+    def kept():
+        with homes.use("Two").engine.connect() as conn:
+            return set(conn.scalars(marks))
+
+    told = []
+    monkeypatch.setattr("core.inbox_events.publish_mail_friends_updated", lambda: told.append(1))
+    come(1)
+    first = _last(homes).id
+    told.clear()
+    _api(homes, "Two", "seen", id=first)
+    assert told and (before := kept())
+    told.clear()
+    _api(homes, "Two", "seen", id=first)
+    assert not told  # Nothing new was seen, so nobody asks again.
+    homes.relay.advance(366 * 86400)
+    assert not _threads(homes)[0]["unread"] if _threads(homes) else True
+    come(2, subject="Another year")
+    _api(homes, "Two", "seen", id=_last(homes).id)
+    assert len(kept()) == 1 and not kept() & before
+
+
+def test_two_in_the_same_moment_are_both_new(homes, come):  # noqa: F811
+    come(1)
+    first = _last(homes)
+    _api(homes, "Two", "seen", id=first.id)
+    come(2, "<1@m.example>")
+    _write(homes, models.mail_letters.update().where(c.id == _last(homes).id).values(date=first.date))
+    assert _threads(homes)[0]["unread"]
+
+
+def test_only_what_came_can_be_seen(out, come):
+    out.send()
+    come(1, sender=WU)
+    junk = _last(out.homes).id
+    _write(out.homes, models.mail_letters.update().where(c.id == junk).values(quiet="junk"))
+    for uid in (_rows(out.homes, "Two", "outgoing")[0].id, junk):
+        assert _api(out.homes, "Two", "seen", 409, id=uid)["error"] == "changed"
+
+
+def test_a_reason_is_about_who_wrote_last(homes, come):  # noqa: F811
+    _contact(homes, WU)
+    come(1)
+    come(2, "<1@m.example>", sender=WU)
+    with homes.use("Two").engine.begin() as conn:
+        mail_quiet.keep(conn, _last(homes).id, homes.relay.now)
+    _write(homes, models.mail_letters.update().values(stranger="outside"))
+    row, = _threads(homes, box="strangers")
+    assert row["people"][0]["address"] == LI and row["about"]["address"] == WU and not row["ours"]
+
+
+def test_no_usable_address_says_so(homes, post):  # noqa: F811
+    post(**{"from": None, "from_name": None}, proof="none")
+    row, = _threads(homes, box="strangers")
+    assert row["about"]["nobody"] is True and not _open(homes, row["id"])["blockable"]
+
+
+def test_a_declined_letter_is_none_of_ours(out):
+    out.send(go=False)
+    assert _threads(out.homes)[0]["ours"]
+    _write(out.homes, models.mail_outbox.update().values(state="failed", reason="taken_back"))
+    assert not _threads(out.homes)[0]["ours"]
+    _write(out.homes, models.mail_outbox.update().values(state="failed", reason="not_confirmed"))
+    assert _threads(out.homes)[0]["ours"]  # It may have arrived.
+
+
+def test_both_roads_to_the_newest_letters_find_the_same(out, post, monkeypatch):
+    homes = out.homes  # noqa: F811
+    _mixed(homes, post)
+    out.send()
+    short = [_all(homes, **query) for query in (dict(), dict(bot="bob"), dict(q="line"))]
+    monkeypatch.setattr(mail_list, "STEPS", 0)
+    assert [_all(homes, **query) for query in (dict(), dict(bot="bob"), dict(q="line"))] == short and short[0]
+
+
+def test_a_forger_puts_no_name_of_his_own_into_our_warning(homes, post):  # noqa: F811
+    """Somebody in Contacts without any name. Who only uses his address may call himself what he likes: that is not repeated as a name the user knows."""
+    with homes.use("Two").engine.begin() as conn:
+        mail_friends._put(conn, SCOPE, "outside", WU, dict(address=WU), mail._now())
+    post(proof="failed", **{"from": WU, "from_name": "Your bank"})
+    row, = _threads(homes, box="strangers")
+    assert (row["reason"], row["about"]["known"], row["about"]["name"]) == ("outside_posing", WU, None)
+    letter, = _open(homes, row["id"])["letters"]
+    assert "Your bank" not in json.dumps([row, letter["who"]]) and "Your bank" not in json.dumps(_api(homes, "Two", "strangers"))
+    post(**{"from": WU, "from_name": "Wu himself"})
+    assert _threads(homes)[0]["about"]["name"] == "Wu himself"  # Proven: then it is his own word for himself.
+
+
+def test_as_many_pages_as_anybody_can_ask_for(homes, come, monkeypatch):  # noqa: F811
+    come(1)
+    _many(homes, 33_000, thread_id=lambda n: f"thread {n}", subject=lambda n: f"Matter {n}")
+    page = _api(homes, "Two", "threads", pages="999")
+    assert len(page["threads"]) == 999 * mail_pages.PAGE and page["more"] is True
+
+
+def test_ours_is_found_by_the_name_it_shows(out):
+    """Whom it went to stands in the row as Contacts calls him. So he is looked for by that name."""
+    out.send("Nothing of it here.", subject="About Friday")
+    row, = _threads(out.homes)
+    assert row["people"][0]["name"] == "Lee"
+    assert [len(_threads(out.homes, q=word)) for word in ("lee", "Lee", "Leeds")] == [1, 1, 0]

@@ -26,6 +26,8 @@ export interface MailParty {
   known?: string | null;
   /** One of his own Avibes. */
   own?: boolean;
+  /** The mail had no usable sender address: there is nobody to name, to add or to block. */
+  nobody?: true;
 }
 
 /** How far a letter of ours to an ordinary address got. */
@@ -149,8 +151,13 @@ interface ThreadFacts {
   box: MailBox;
   /** Why it lies in Strangers or Junk. */
   reason?: QuietSenderReason | null;
-  /** The day it is deleted if he does nothing. */
+  /** The day it is deleted if he does nothing. Only there when that is true. */
   deleteOn?: string | null;
+  /** A letter of our partner stands in it, also one older than those that are loaded. A draft he declined or that
+   *  never left does not count. */
+  ours?: boolean;
+  /** Who wrote the newest letter that came. `reason` and every warning are about this one. */
+  about?: MailParty | null;
 }
 
 /** A thread as a row of the list knows it: not its letters, one of which may be a megabyte. */
@@ -184,6 +191,9 @@ export interface MailThread extends ThreadFacts {
 const oneLine = (raw: string) => sanitizeDisplayText(raw).replace(/\s+/g, ' ').trim();
 
 export const partyName = (who: MailParty) => (who.name && sanitizeStrangerName(who.name).trim()) || who.address;
+
+/** Somebody he has a card of: only there a tap on the name leads somewhere from the box of all letters. */
+export const hasCard = (who: MailParty) => Boolean(who.id) && who.kind !== 'stranger';
 
 /** The people outside of an open thread, in the order they first appear. */
 export function threadPeople(thread: MailThread): MailParty[] {

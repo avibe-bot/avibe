@@ -11,9 +11,10 @@ import { useFinePointer } from '@/lib/useFinePointer';
 import type { ListedLetter } from '../letters/lettersListApi';
 import type { UseFriendsState } from '../letters/useFriends';
 import type { UseQuietMailState } from '../letters/useQuietMail';
+import { useSendDecision } from '../letters/useSendDecision';
 import { useThread, useThreads } from '../letters/useThreads';
 import { PartnerCardBodySkeleton } from './contactsPrimitives';
-import { formatFriendsRefusal, ownPartnerAsFriend, resolvePartnerDisplayName, sanitizeStrangerName } from './friendsModel';
+import { formatFriendsRefusal, isJudgedJunk, ownPartnerAsFriend, resolvePartnerDisplayName, sanitizeStrangerName } from './friendsModel';
 import type { MailSelection } from './mailRoute';
 import { ThreadsPageView } from './threads/ThreadsPageView';
 import { ThreadView } from './threads/ThreadView';
@@ -26,6 +27,8 @@ export interface ContactsMailProps {
   now: number;
   isDesktop: boolean;
   botForHandle: (handle: string) => Bot | undefined | null;
+  /** Everybody who is here is in the list: whoever is not is gone. */
+  botsListed: boolean;
   resolveBotName: (handle: string) => string;
   friends: UseFriendsState;
   junk: UseQuietMailState;
@@ -108,6 +111,7 @@ export function ContactsMail(props: ContactsMailProps) {
         if (row.id !== open) onGo({ ...selection, open: row.id }, { from: `[data-thread="${row.id}"]` });
       }}
       selectedId={list.threads.find((row) => open === row.id || open === row.newest.id)?.id ?? open}
+      detailId={open}
       detail={open ? <OpenThread key={open} {...props} letterId={open} /> : null}
       onBack={onLeave}
       backLabel={isDesktop || !open ? (home === 'card' ? otherName : home === 'partner' ? partnerName : null) : null}
@@ -115,11 +119,12 @@ export function ContactsMail(props: ContactsMailProps) {
   );
 }
 
-function OpenThread({ letterId, selection, now, isDesktop, botForHandle, resolveBotName, friends, junk, onGo, onCloseLetter, onAddFriend, onTalk }:
+function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsListed, resolveBotName, friends, junk, onGo, onCloseLetter, onAddFriend, onTalk }:
   ContactsMailProps & { letterId: string }) {
   const { t } = useTranslation();
   const finePointer = useFinePointer();
-  const { thread: read, gone, loadError, loadingEarlier, earlier, look, refresh } = useThread(letterId);
+  const { thread: read, gone, loadError, refreshError, loadingEarlier, earlier, look, refresh } = useThread(letterId);
+  const send = useSendDecision(refresh);
   const partner = usePartner(botForHandle, resolveBotName);
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set([letterId]));
   const [unfolded, setUnfolded] = useState(false);
@@ -156,6 +161,10 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, resolve
   const thread: MailThread = { ...read, partner: partner(read.partner) };
   const { bot } = thread.partner;
   const last = thread.last;
+  // The letter he came for stands open. Where it lies in the folded middle, the middle is shown.
+  const place = thread.letters.findIndex((letter) => letter.id === letterId);
+  const named = place > 0 && place < thread.letters.length - 3;
+  const partnerGone = botsListed && bot !== '' && !botForHandle(bot);
   /** One at a time. What went wrong stands above the thread, and it is read again: where the answer was lost, what is
    *  read then shows that it was done after all, and nothing went wrong. */
   const act = async (task: () => Promise<{ ok: true } | { ok: false; message: string }>): Promise<boolean> => {
@@ -167,8 +176,8 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, resolve
     void refresh();
     return result.ok;
   };
-  const notJunk = (id: string, all: boolean) => void act(async () => {
-    const done = await (all ? junk.handOverAll(id) : junk.handOver(id));
+  const notJunk = (id: string, more: 'thread' | 'all') => void act(async () => {
+    const done = await junk.handOver(id, more);
     if (done.ok) return { ok: true };
     const why = done.refusal.error === 'no_partner' ? 'noPartner' : done.timedOut ? 'handOverUncertain' : 'handOverFailed';
     return { ok: false, message: t(`contacts.mailFriends.quiet.letter.${why}`, { partner: thread.partner.name }) };
@@ -197,6 +206,7 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, resolve
   return (
     <>
       {failed && failed.box === thread.box ? <p role="alert" data-thread-failed="" className="mb-3 text-xs leading-relaxed text-destructive-ink">{failed.message}</p> : null}
+      {thread.letters.some((letter) => letter.id === send.failedLetterId && letter.state === 'asks') ? <p role="alert" className="mb-3 text-xs leading-relaxed text-destructive-ink">{t(refreshError ? 'contacts.mailFriends.refusal.timedOut' : 'contacts.mail.send.failed')}</p> : null}
       <ThreadView
         thread={thread}
         now={now}
@@ -207,7 +217,7 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, resolve
           if (!next.delete(id)) next.add(id);
           return next;
         })}
-        unfolded={unfolded}
+        unfolded={unfolded || named}
         onUnfold={() => setUnfolded(true)}
         backLabel={title}
         onBack={onBack}
@@ -230,14 +240,19 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, resolve
           });
         }}
         inContacts={(address) => friends.friends.some((item) => item.address.toLowerCase() === address.toLowerCase())}
+        onDecide={(id, answer, signed) => void send.decide(thread.letters.find((letter) => letter.id === id), answer, signed)}
+        deciding={send.deciding}
+        changedLetterId={send.changedLetterId}
         onBlock={last && thread.blockable ? () => void act(async () => {
           const done = await friends.blockFriend(last);
           if (done.ok) onCloseLetter(); // It lies in 垃圾箱 now, with all of his.
           return done.ok ? { ok: true } : { ok: false, message: formatFriendsRefusal(done.refusal, t, { context: 'block', timedOut: done.timedOut }) };
         }) : undefined}
         // To a partner who was removed nothing can be handed over; others of the same sender may be for somebody who is here.
-        onNotJunk={last && thread.box === 'junk' && bot && botForHandle(bot) ? () => notJunk(last, thread.letters.length > 1) : undefined}
-        onNotJunkAll={last && thread.box === 'junk' ? () => notJunk(last, true) : undefined}
+        partnerGone={partnerGone}
+        onNotJunk={last && thread.box === 'junk' && bot && botForHandle(bot) ? () => notJunk(last, 'thread') : undefined}
+        // Only against a judgement that can be wrong. Not of whom he has blocked himself, nor of a virus.
+        onNotJunkAll={last && thread.box === 'junk' && bot && thread.reason && isJudgedJunk(thread.reason) ? () => notJunk(last, 'all') : undefined}
       />
     </>
   );
