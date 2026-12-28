@@ -38,6 +38,8 @@ example:
 """
 
 _HELP_MAILBOX = _HELP.replace(
+    "and run_id (null when no Run is created)", "run_id (null when no Run is created) and, for a letter, outcome: accepted, taken, waiting or not_certain",
+).replace(
     "Send a message to a Bot or a Session of this Avibe.",
     "Send a message to a Bot or a Session of this Avibe, or a letter to another one.",
 ).replace(
@@ -200,10 +202,11 @@ def print_put_away(payload: Mapping[str, Any]) -> None:
         print(f"{archived_fact(topic)}.{way_back(topic)}")
 
 
-def _success(address: str, number: int, *, run_id: str | None = None, human: str) -> None:
+def _success(address: str, number: int, *, run_id: str | None = None, human: str, outcome: str | None = None) -> None:
+    """``outcome``: how far a letter to another Avibe has come. A number alone does not say that it has left."""
     if _JSON_OUTPUT.get():
         print(json.dumps(
-            {"address": address, "number": number, "run_id": run_id},
+            {"address": address, "number": number, "run_id": run_id, **({"outcome": outcome} if outcome else {})},
             ensure_ascii=False,
             separators=(",", ":"),
         ))
@@ -540,6 +543,7 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
                     shown,
                     number,
                     run_id=None,
+                    outcome="not_certain",
                     human=f"Not certain: {shown}/{number} may have been sent. `vibe outbox` shows what is known.",
                 )
                 return 0
@@ -601,8 +605,11 @@ def _send_letter(args: argparse.Namespace) -> int:
     shown = _shown_addr(payload.get("address") or args.address.strip().partition("/")[0])
     answers = payload.get("answers")
     answering = f", answering {answers}" if type(answers) is int and answers > 0 else ""
+    if outcome not in {"accepted", "taken", "waiting", "not_confirmed", "unknown"}:
+        return _uncertain()
     if _JSON_OUTPUT.get():
-        _success(shown, number, run_id=None, human="")
+        uncertain = outcome in {"not_confirmed", "unknown"} or outcome == "waiting" and payload.get("attempted_at")
+        _success(shown, number, run_id=None, human="", outcome="not_certain" if uncertain else outcome)
         return 0
     if outcome == "accepted" and payload.get("stranger") is True:
         avibe = shown.rpartition("@")[2]
@@ -621,10 +628,8 @@ def _send_letter(args: argparse.Namespace) -> int:
         )
     elif outcome == "waiting":
         line = f"Kept as {shown}/{number}{answering}: it could not go out yet. This Avibe keeps trying by itself for up to 14 days."
-    elif outcome in {"not_confirmed", "unknown"}:
-        line = f"Not certain: {shown}/{number} may have been sent. `vibe outbox` shows what is known."
     else:
-        return _uncertain()
+        line = f"Not certain: {shown}/{number} may have been sent. `vibe outbox` shows what is known."
     print(line)
     if payload.get("answers_quiet") is True:
         print(ANSWERS_QUIET.format(avibe=shown.rpartition("@")[2]))

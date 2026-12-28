@@ -198,7 +198,7 @@
       "ownAskFriend": "你的好友 {address} 也在你的账号里。这台是你的吗？到通讯录的「好友申请」里回答。回答之前它还是你的好友。",
       "ownKey": "你的另一台 Avibe {address} 换了钥匙，和它的信停了。是你重装过它，就在通讯录里点「是我的」；不是，就点「不是我的」。",
       "newPair": "这台 Avibe（{address}）换了主人，信箱跟着换了新钥匙。请好友重新加你一次，信才会接着通。之前没寄出的信，不会再寄了。",
-      "startedAnew": "这台 Avibe（{address}）的信箱换了新钥匙：旧的在原来那台电脑上，或者已经在这里清掉了。请好友重新加你一次，信才会接着通。还在等旧钥匙的信读不了了：好友寄的，他会看到没送到；别人寄的，寄信的人不会知道。",
+      "startedAnew": "这台 Avibe（{address}）换过电脑或清空过，信箱换了新钥匙。请好友重新加你一次，信才会接着通。还没收到的信读不了了：好友寄的，他会看到没送到；别人寄的，对方不会知道。",
       "dayFull": "{name}今天给 {address} 写满了 {count} 封信，要到 {time} 才能再写。去「邮件」看看它们在聊什么。"
     }
   },
@@ -1195,6 +1195,7 @@
       "opencodeUnavailable": "OpenCode 当前不可用，请确认 OpenCode 已启动后重试。",
       "opencodeDisconnectUnconfirmed": "OpenCode 登录未确认移除，请检查供应商状态后重试。",
       "opencodePoliciesManualUpdate": "现有 OpenCode 的 policies 配置无效或明确限制了 tool.use，请在 opencode.json 中手动更新 policies 以允许工具调用。",
+      "opencodeJsoncManualUpdate": "当前 OpenCode 配置使用 opencode.jsonc。请直接编辑 opencode.jsonc，以保留文件中的注释。",
       "failed": "{backend} 登录修复失败：{detail}",
       "unknownFailure": "未知登录失败。"
     },
