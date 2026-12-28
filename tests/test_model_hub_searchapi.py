@@ -6,6 +6,7 @@ result mapping, and the outcomes SearchApi reports inside a 200 body.
 from __future__ import annotations
 
 import json
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -14,6 +15,7 @@ import pytest
 from aiohttp import web
 from jsonschema import Draft7Validator
 
+from config.v2_config import KEYLESS_EXA_SOURCE_ID as FREE
 from config.v2_config import ModelHubConfig, V2Config
 from core.agent_core.messages import HostedCost
 from core.handlers.model_hub.adapter import SearchResponse
@@ -23,12 +25,17 @@ from core.handlers.model_hub.service import ModelHubError, ModelHubService, V2Mo
 from vibe.model_hub_runtime import api_key_vendors
 from vibe.model_hub_runtime.adapter import CLIProxyEngineAdapter
 from vibe.model_hub_runtime.state import EngineStateStore
+from tests.test_model_hub_api import _service as _hub
+from tests.test_model_hub_search_settings import DEEPSEEK, EXA, MODEL, TAVILY, _config, _source, _web
 
 ORIGIN = "https://www.searchapi.io"
 KEY = "test-secret-value"
 GOTO = "https://www.google.com/goto?url=CAESabc123"
 NO_RESULTS = "Google didn't return any results."
 PROVIDER_TEXT = "provider detail that must stay private"
+
+# The documented answer of GET /api/v1/me, shortened.
+ACCOUNT = {"account": {"current_month_usage": 4800, "monthly_allowance": 10000}, "api_usage": {"searches_this_hour": 2}}
 
 ROW = {
     "position": 1,
@@ -115,61 +122,56 @@ def test_searchapi_maps_organic_results_and_trims_to_the_saved_limit():
     assert mapped.cost == HostedCost(basis="list", usd=_service()["price"]["usd_per_1k"] / 1000)
 
 
-@pytest.mark.parametrize(("change", "title"), [
-    ({"link": GOTO}, "Coroutines and tasks (docs.python.org)"),
-    ({"link": "https://google.com/goto?url=x"}, "Coroutines and tasks (docs.python.org)"),
-    ({"link": GOTO, "domain": None}, "Coroutines and tasks"),
-    ({"link": GOTO, "domain": "  "}, "Coroutines and tasks"),
-    ({"link": GOTO, "domain": 7}, "Coroutines and tasks"),
-    ({"link": GOTO, "title": "T" * 400}, "T" * 282 + " (docs.python.org)"),
-    ({"link": GOTO, "title": None}, None),
-    ({}, "Coroutines and tasks"),
-    ({"link": "https://www.google.com/search?q=x"}, "Coroutines and tasks"),
-    ({"link": "https://notgoogle.com/goto?url=x"}, "Coroutines and tasks"),
-])
-def test_searchapi_names_the_site_of_a_redirect_link(change, title):
-    """A google.com/goto link stays as returned; only its title says which site it belongs to."""
-    row = {**ROW, **change}
-    source, = _map(_body(row)).record["sources"]
-    assert source["url"] == row["link"]
-    assert source.get("title") == title
-    assert len(source.get("title") or "") <= 300
+def test_searchapi_redirect_link_and_title_stay_as_returned():
+    source, = _map(_body({**ROW, "link": GOTO})).record["sources"]
+    assert (source["url"], source["title"]) == (GOTO, ROW["title"])
 
 
-@pytest.mark.parametrize(("body", "code"), [
-    # A finished search that found nothing.
-    ({"search_metadata": {"status": "Success"}, "error": NO_RESULTS}, None),
-    ({"error": NO_RESULTS}, None),
-    ({"search_metadata": {"status": "Success"}}, None),
-    ({"search_metadata": {}}, None),
-    (_body(), None),
-    # A failure reported inside a 200 body.
-    ({"search_metadata": {"status": "Processing"}}, "service_unavailable"),
-    (_body(ROW, status="Error"), "service_unavailable"),
-    ({"search_metadata": {"status": "Error"}, "error": NO_RESULTS}, "service_unavailable"),
-    ({"search_metadata": {"status": "Success"}, "error": PROVIDER_TEXT}, "service_unavailable"),
-    (_body(ROW, error=PROVIDER_TEXT), "service_unavailable"),
-    ({"error": {"message": PROVIDER_TEXT}}, "service_unavailable"),
-    # A body that is not a search response, or holds no usable row.
-    ({}, "service_unreadable"),
-    ({"message": PROVIDER_TEXT}, "service_unreadable"),
-    ([], "service_unreadable"),
-    (b"<html>", "service_unreadable"),
-    ({"search_metadata": {"status": "Success"}, "organic_results": {}}, "service_unreadable"),
-    (_body({**ROW, "link": "javascript:alert(1)"}, {"title": "No link"}), "service_unreadable"),
+@pytest.mark.parametrize("body", [
+    {"search_metadata": {"status": "Success"}, "error": NO_RESULTS},
+    {"error": NO_RESULTS},
+    {"search_metadata": {"status": "Success"}},
+    _body(),
 ])
-def test_searchapi_in_body_outcomes(body, code):
+def test_searchapi_finished_search_that_found_nothing(body):
     mapped = _map(body)
-    if code is None:
-        assert mapped.record == {"status": "completed", "sources": []}
-        assert mapped.billable is True and mapped.cooling is False
-        return
-    assert mapped.record["status"] == "failed" and mapped.record["error_code"] == code
+    assert mapped.record == {"status": "completed", "sources": []}
+    assert (mapped.billable, mapped.uncertain, mapped.cooling, mapped.authenticated) == (True, False, False, True)
+
+
+@pytest.mark.parametrize("body", [
+    {"search_metadata": {}},
+    {"search_metadata": {"status": None}},
+    {"search_metadata": {"status": "Processing"}},
+    {"search_metadata": {"status": ["Success"]}},
+    {"organic_results": [ROW]},
+    _body(ROW, status="Error"),
+    {"search_metadata": {"status": "Error"}, "error": NO_RESULTS},
+    {"search_metadata": {"status": "Success"}, "error": PROVIDER_TEXT},
+    _body(ROW, error=PROVIDER_TEXT),
+    {"error": {"code": PROVIDER_TEXT, "message": PROVIDER_TEXT}},
+    {"message": PROVIDER_TEXT},
+    {},
+    [],
+    b"<html>",
+    b"",
+])
+def test_searchapi_200_without_a_clear_success_is_not_a_finished_search(body):
+    mapped = _map(body)
+    assert mapped.record["status"] == "failed" and mapped.record["error_code"] == "service_unreadable"
     assert mapped.cooling is True and mapped.blocker is None
+    # What the provider charged is unknown, and nothing proved the key.
+    assert (mapped.billable, mapped.uncertain, mapped.cost, mapped.authenticated) == (False, True, None, False)
     assert PROVIDER_TEXT not in json.dumps(mapped.record)
-    if code == "service_unavailable":
-        assert mapped.billable is False and mapped.uncertain is False
-        assert mapped.cost == HostedCost(basis="list", usd=0)
+
+
+@pytest.mark.parametrize("body", [
+    {"search_metadata": {"status": "Success"}, "organic_results": {}},
+    _body({**ROW, "link": "javascript:alert(1)"}, {"title": "No link"}),
+])
+def test_searchapi_finished_search_without_a_usable_row_is_unreadable(body):
+    mapped = _map(body)
+    assert mapped.record["error_code"] == "service_unreadable" and mapped.cooling is True
 
 
 def test_searchapi_skips_an_unusable_row_and_keeps_the_rest():
@@ -191,12 +193,21 @@ def test_searchapi_http_failures_never_quote_the_provider(status, code, blocker,
     assert PROVIDER_TEXT not in json.dumps(mapped.record)
 
 
-def test_searchapi_too_long_query_does_not_cool_the_service():
-    """The query travels in the URL: the edge answers an oversized one with an HTML 414."""
-    mapped = _map(b"<html>Request-URI Too Large</html>", status=414)
-    assert mapped.record["error_code"] == "service_refused"
+@pytest.mark.parametrize("body", [
+    b"<html>Request-URI Too Large</html>",
+    {"error": PROVIDER_TEXT},
+    {"error": {"message": PROVIDER_TEXT}},
+    {"message": PROVIDER_TEXT},
+    {"detail": PROVIDER_TEXT},
+])
+def test_searchapi_too_long_query_does_not_cool_the_service_or_quote_the_answer(body):
+    """The query travels in the URL: an oversized one is answered with a 414."""
+    mapped = _map(body, status=414)
+    assert mapped.record == {
+        "status": "failed", "sources": [],
+        "error": "hostedTools.errorCode.service_refused", "error_code": "service_refused",
+    }
     assert mapped.cooling is False and mapped.billable is False
-    assert "html" not in json.dumps(mapped.record)
 
 
 @pytest.mark.asyncio
@@ -254,13 +265,28 @@ async def test_searchapi_key_that_cannot_be_a_header_sends_nothing(tmp_path, mon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("status", "outcome"), [(200, "pass"), (401, "invalid"), (429, "unknown"), (500, "unknown")])
-async def test_searchapi_key_check_runs_no_search(tmp_path, monkeypatch, status, outcome):
+@pytest.mark.parametrize(("status", "body", "outcome"), [
+    (200, ACCOUNT, "pass"),
+    (200, {"account": {"current_month_usage": 0}}, "pass"),
+    (200, {"error": PROVIDER_TEXT}, "unknown"),
+    (200, {"account": {}}, "unknown"),
+    (200, {"account": {"current_month_usage": None}}, "unknown"),
+    (200, {"account": {"current_month_usage": True}}, "unknown"),
+    (200, {"account": PROVIDER_TEXT}, "unknown"),
+    (200, {}, "unknown"),
+    (200, [], "unknown"),
+    (401, {"error": PROVIDER_TEXT}, "invalid"),
+    (429, {"error": PROVIDER_TEXT}, "unknown"),
+    (500, ACCOUNT, "unknown"),
+])
+async def test_searchapi_key_check_needs_account_information_and_runs_no_search(
+    tmp_path, monkeypatch, status, body, outcome,
+):
     calls = []
 
     async def peer(request):
         calls.append((request.method, request.path, request.headers["Authorization"]))
-        return web.json_response({"error": PROVIDER_TEXT} if status != 200 else {"account": {}}, status=status)
+        return web.json_response(body, status=status)
 
     adapter, ref = _adapter(tmp_path)
     entry = api_key_vendors.api_key_vendor_entry("searchapi")
@@ -279,7 +305,7 @@ async def test_searchapi_is_absent_until_added_then_answers_through_the_chain(tm
         calls.append((request.path, dict(request.query)))
         if request.headers["Authorization"] != f"Bearer {KEY}":
             return web.json_response({"error": PROVIDER_TEXT}, status=401)
-        return web.json_response(_body({**ROW, "link": GOTO}))
+        return web.json_response(ACCOUNT if request.path.endswith("/me") else _body({**ROW, "link": GOTO}))
 
     config = V2Config.default()
     config.model_hub.enabled = True
@@ -310,7 +336,7 @@ async def test_searchapi_is_absent_until_added_then_answers_through_the_chain(tm
         created = await service.create_source({"kind": "api_key", "vendor": "searchapi", "protocol": "search", "key": KEY})
         source_id = created["source"]["id"]
         assert KEY not in json.dumps(created)
-        assert source_id in chain()
+        assert chain() == [*before, source_id]
         assert [path for path, _ in calls] == ["/api/v1/me", "/api/v1/me"]
 
         order = [source_id, "src_exakeyless"]
@@ -322,10 +348,90 @@ async def test_searchapi_is_absent_until_added_then_answers_through_the_chain(tm
     assert calls[-1] == ("/api/v1/search", {"engine": "google", "q": "asyncio"}) and len(calls) == 3
     assert result["record"]["status"] == "completed"
     assert result["record"]["sources"] == [{
-        "url": GOTO, "title": "Coroutines and tasks (docs.python.org)",
+        "url": GOTO, "title": ROW["title"],
         "snippet": ROW["snippet"], "page_age": ROW["date"],
     }]
     assert result["execution"]["executor_origin"] == {
         "provider": "searchapi", "api": "search_api", "model": "searchapi/search",
     }
     assert KEY not in json.dumps(result)
+
+
+SEARCHAPI = "src_searchapi01"
+
+
+def _with_searchapi(web_search=None):
+    """The settings fixture's services plus SearchApi, listed first so that only the rule can put it last."""
+    base = _config().to_payload()
+    return ModelHubConfig.from_payload({
+        **base, "sources": [_source(SEARCHAPI, "searchapi"), *base["sources"]],
+        "hosted_tools": {"web_search": web_search or {}},
+    })
+
+
+@pytest.mark.parametrize(("web_search", "order"), [
+    # No saved order: behind the added services, DeepSeek and the free built-in one, before the models.
+    ({"service_order": [SEARCHAPI, TAVILY, EXA]}, [TAVILY, EXA, DEEPSEEK, FREE, SEARCHAPI, MODEL]),
+    # A saved order keeps every place it gives, also to a service behind a model.
+    ({"executor_order": [EXA, MODEL, TAVILY], "executor_order_kinds": {EXA: "service", MODEL: "model", TAVILY: "service"},
+      "service_order": [SEARCHAPI, TAVILY, EXA]}, [EXA, DEEPSEEK, FREE, MODEL, TAVILY, SEARCHAPI]),
+    # The user's own choice of place wins.
+    ({"executor_order": [SEARCHAPI, EXA], "executor_order_kinds": {SEARCHAPI: "service", EXA: "service"}},
+     [SEARCHAPI, EXA, TAVILY, DEEPSEEK, FREE, MODEL]),
+])
+def test_searchapi_joins_behind_every_other_service_until_the_user_moves_it(tmp_path, web_search, order):
+    service, store, _ = _hub(tmp_path)
+    store.config = _with_searchapi(web_search)
+    web_status = _web(service)
+    assert web_status["effective_order"] == order
+    assert web_status["service_vendors"][-1]["id"] == "searchapi"
+    store.config.sources = [row for row in store.config.sources if row.id != SEARCHAPI]
+    assert _web(service)["effective_order"] == [source_id for source_id in order if source_id != SEARCHAPI]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("response", "code"), [
+    (SearchResponse(200, {}, b'{"search_metadata": {}}'), "service_unreadable"),
+    (SearchResponse(200, {}, json.dumps({"error": {"code": PROVIDER_TEXT}}).encode()), "service_unreadable"),
+    (SearchResponse(200, {}, None, "connection"), "service_unreadable"),
+    (SearchResponse(414, {}, json.dumps({"error": {"code": PROVIDER_TEXT, "message": PROVIDER_TEXT}}).encode()),
+     "service_refused"),
+])
+async def test_searchapi_unfinished_search_asks_the_next_service_and_logs_no_provider_words(
+    tmp_path, monkeypatch, caplog, response, code,
+):
+    service, store, _ = _hub(tmp_path)
+    store.config = _with_searchapi({
+        "executor_order": [SEARCHAPI, EXA], "executor_order_kinds": {SEARCHAPI: "service", EXA: "service"},
+    })
+    pending = store.config.sources[0]
+    service._mark_source_unverified(pending)
+    marked = pending.verification_pending
+    assert marked is not None
+    asked = []
+
+    async def search(source_id, vendor, service_id, credential_ref, request, *, on_sent):
+        asked.append(source_id)
+        await on_sent()
+        if source_id == SEARCHAPI:
+            return response
+        return SearchResponse(200, {}, json.dumps({"results": [{"url": "https://example.test/a", "title": "A"}]}).encode())
+
+    monkeypatch.setattr(service.adapter, "search", search, raising=False)
+    caplog.set_level(logging.WARNING, logger="core.handlers.model_hub.service_diagnostics")
+    result = await service.run_hosted_tool(
+        "web_search", {"arguments": {"query": "asyncio"}}, turn=service.freeze_turn_hosted_tools(store.load()),
+    )
+    assert asked == [SEARCHAPI, EXA]
+    assert result["record"]["status"] == "completed"
+    first = result["record"]["attempts"][0]
+    assert first["error_code"] == code
+    # An uncertain cost is left out; a refusal before the search ran costs nothing.
+    assert first.get("cost") == ({"basis": "list", "usd": 0} if code == "service_refused" else None)
+    usage = next(row for row in service.usage_summary(days=7)["services"] if row["service_id"] == "searchapi/search")
+    assert usage["requests"] == 1 and usage["billable_requests"] == 0
+    assert usage["uncertain_requests"] == (0 if code == "service_refused" else 1)
+    assert next(row for row in store.load().sources if row.id == SEARCHAPI).verification_pending == marked
+    message, = [row.getMessage() for row in caplog.records if row.name == "core.handlers.model_hub.service_diagnostics"]
+    assert f"error_code={code}" in message
+    assert PROVIDER_TEXT not in json.dumps(result) and PROVIDER_TEXT not in caplog.text

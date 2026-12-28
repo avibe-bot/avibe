@@ -183,13 +183,6 @@ def _catalog_path() -> Path:
 _FORBIDDEN_STATIC_HEADERS = frozenset({"authorization", "x-api-key", "cookie", "host", "mcp-session-id"})
 
 
-# Optional result rules: how a 200 body reports its own outcome, and which redirect links name their site elsewhere.
-_RESULT_RULE_KEYS = {
-    "completion": {"metadata", "status", "success", "error", "no_results"},
-    "redirect_site": {"host", "path", "site"},
-}
-
-
 def _valid_static_headers(headers: object) -> bool:
     return isinstance(headers, dict) and not any(
         not isinstance(key, str) or not key.strip() or not isinstance(value, str)
@@ -205,7 +198,7 @@ def _validate_search_catalog(item: object, *, protocol: str, built_in: bool = Fa
     if not isinstance(item, dict):
         raise ValueError("api-key vendor search catalog is invalid")
     required = {"service_id", "endpoint", "auth", "request", "result", "limits", "price", "free_check", "service_refused_statuses", "outcomes", "billing", "tool_only"}
-    optional = {"headers", "privacy"}
+    optional = {"headers", "privacy", "last_in_chain"}
     if protocol != "search":
         required.add("auto_enroll")
     if built_in:
@@ -231,6 +224,8 @@ def _validate_search_catalog(item: object, *, protocol: str, built_in: bool = Fa
                 or not _valid_static_headers(mcp.get("headers"))
             ):
                 raise ValueError("api-key vendor keyless MCP catalog is invalid")
+    if type(item.get("last_in_chain", False)) is not bool:
+        raise ValueError("api-key vendor search catalog order flag is invalid")
     if "headers" in item and not _valid_static_headers(item.get("headers")):
         raise ValueError("api-key vendor search catalog headers are invalid")
     if "privacy" in item:
@@ -269,13 +264,14 @@ def _validate_search_catalog(item: object, *, protocol: str, built_in: bool = Fa
             or not isinstance(reported_cost.get("estimate"), bool)
         ):
             raise ValueError("api-key vendor search catalog reported cost is invalid")
-    for name, keys in _RESULT_RULE_KEYS.items():
-        if name in item["result"]:
-            rule = item["result"][name]
-            if not isinstance(rule, dict) or set(rule) != keys or any(
-                not isinstance(value, str) or not value for value in rule.values()
-            ):
-                raise ValueError(f"api-key vendor search catalog {name} rule is invalid")
+    if "completion" in item["result"]:
+        rule = item["result"]["completion"]
+        if (
+            not isinstance(rule, dict)
+            or set(rule) != {"metadata", "status", "success", "error", "no_results"}
+            or any(not isinstance(value, str) or not value for value in rule.values())
+        ):
+            raise ValueError("api-key vendor search catalog completion rule is invalid")
     results_max = item["limits"].get("results_max")
     # Keep a fixed per-request results ceiling across catalog updates.
     if isinstance(results_max, bool) or not isinstance(results_max, int) or not 1 <= results_max <= 100:

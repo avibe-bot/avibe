@@ -3078,7 +3078,7 @@ def test_search_catalog_maps_only_snippets_without_page_text_or_surcharges(vendo
         | ({"defaults"} if vendor in {"exa", "tavily", "keenable", "keenable-public", "searchapi"} else set())
     )
     assert set(service["result"]) == {"results", "url", "title", "snippet", "page_age"} | (
-        {"reported_cost"} if vendor == "exa" else {"completion", "redirect_site"} if vendor == "searchapi" else set()
+        {"reported_cost"} if vendor == "exa" else {"completion"} if vendor == "searchapi" else set()
     )
     assert service["result"]["snippet"] == snippet
     assert service["price"]["extra"] == []
@@ -3114,7 +3114,6 @@ def test_search_reported_cost_metadata_matches_schema_and_runtime(mapping, valid
             _validate_search_catalog(row["search"], protocol="search")
 
 
-@pytest.mark.parametrize("name", ["completion", "redirect_site"])
 @pytest.mark.parametrize(("change", "valid"), [
     ({}, True),
     ({"drop": True}, False),
@@ -3123,12 +3122,12 @@ def test_search_reported_cost_metadata_matches_schema_and_runtime(mapping, valid
     ({"value": 1}, False),
     ({"value": None}, False),
     (None, False),
-    ("google.com", False),
+    ("Success", False),
 ])
-def test_search_result_rules_match_schema_and_runtime(name, change, valid) -> None:
+def test_search_completion_rule_matches_schema_and_runtime(change, valid) -> None:
     catalog = json.loads(Path("vibe/data/api_key_vendors.json").read_text(encoding="utf-8"))
     row = next(row for row in catalog if row["id"] == "searchapi")
-    rule = row["search"]["result"][name]
+    rule = row["search"]["result"]["completion"]
     if isinstance(change, dict):
         first = next(iter(rule))
         if change.get("drop"):
@@ -3138,13 +3137,13 @@ def test_search_result_rules_match_schema_and_runtime(name, change, valid) -> No
         else:
             rule.update(change)
     else:
-        row["search"]["result"][name] = change
+        row["search"]["result"]["completion"] = change
     schema = json.loads(Path("vibe/data/api_key_vendors.schema.json").read_text(encoding="utf-8"))
     assert Draft7Validator(schema).is_valid([row]) is valid
     if valid:
-        assert _validate_search_catalog(row["search"], protocol="search")["result"][name] == rule
+        assert _validate_search_catalog(row["search"], protocol="search")["result"]["completion"] == rule
     else:
-        with pytest.raises(ValueError, match=f"{name} rule"):
+        with pytest.raises(ValueError, match="completion rule"):
             _validate_search_catalog(row["search"], protocol="search")
 
 

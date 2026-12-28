@@ -65,15 +65,21 @@ the chain until its key is added in Settings → Models → Tools → **Add sear
 service**. It sends `GET https://www.searchapi.io/api/v1/search` with a Bearer
 key, `engine=google` and `q`, so the query text goes to SearchApi. It reads
 `organic_results[]` and trims to the saved result count. No page extraction is
-requested. `GET /api/v1/me` checks the key without running a search.
+requested. Some links are `google.com/goto` redirects and stay as returned.
+`GET /api/v1/me` checks the key without running a search; the check passes only
+when the answer holds the account's usage number.
 
-Two optional `result` rules in the catalog describe this response:
+Two optional catalog fields describe this service:
 
-- `completion`: a 200 body carries its own outcome. An unfinished status or an
-  unknown `error` is a service failure; the "no results" error, or a finished
-  search without the results field, is an empty result.
-- `redirect_site`: some links are `google.com/goto` redirects and stay as
-  returned. Their title gets the publisher's `domain` when the row has one.
+- `result.completion`: a 200 body carries its own outcome. Only the success
+  status or the exact "no results" error is a finished search. Anything else is
+  `service_unreadable`: the next service is asked, the cost is uncertain, and a
+  key waiting for its first real search keeps waiting. The provider's own words
+  stay out of the record and the log.
+- `last_in_chain`: unless the saved order names it, the service follows every
+  other search service, the free built-in ones included, and precedes the model
+  executors that follow them. It is also the last row of the catalog, so the
+  last search service offered.
 
 ## Acceptance and verification
 

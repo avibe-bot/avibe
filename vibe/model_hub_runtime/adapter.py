@@ -191,7 +191,10 @@ def _search_check_matches(body: object, rule: Mapping[str, Any]) -> bool:
         if not isinstance(current, Mapping) or part not in current:
             return False
         current = current[part]
-    return current == rule.get("equals")
+    if "equals" not in rule:
+        # The field itself is the evidence: a number has to be there.
+        return isinstance(current, (int, float)) and not isinstance(current, bool)
+    return current == rule["equals"]
 
 
 def _search_limit_outcome(body: object, rule: Mapping[str, Any]) -> Literal["pass", "limit", "unknown"]:
@@ -2889,8 +2892,6 @@ class CLIProxyEngineAdapter:
                 return SearchCredentialCheck("pass")
             if isinstance(balance, Mapping) and _search_check_matches(body, balance):
                 return SearchCredentialCheck("balance")
-            if balance is None and isinstance(passed, Mapping) and passed.get("status") == 200:
-                return SearchCredentialCheck("pass")
             return SearchCredentialCheck("unknown")
 
         return await run_owned_in_thread(decode)

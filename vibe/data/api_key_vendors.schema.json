@@ -52,6 +52,10 @@
         "properties": {
           "default_enabled": {"type": "boolean"},
           "default_in_chain": {"type": "boolean"},
+          "last_in_chain": {
+            "type": "boolean",
+            "description": "Whether the automatic order puts this service behind every other search service."
+          },
           "mcp": {
             "type": "object", "additionalProperties": false,
             "required": ["tool", "required_arguments", "headers"],
@@ -90,7 +94,7 @@
               },
               "completion": {
                 "type": "object",
-                "description": "How a 200 body reports its own outcome. Any error other than no_results is a failure.",
+                "description": "How a 200 body reports its own outcome. Only success or the no_results error is a finished search; the provider's own words stay out of records and logs.",
                 "required": ["metadata", "status", "success", "error", "no_results"],
                 "additionalProperties": false,
                 "properties": {
@@ -99,17 +103,6 @@
                   "success": {"type": "string", "minLength": 1},
                   "error": {"type": "string", "minLength": 1},
                   "no_results": {"type": "string", "minLength": 1}
-                }
-              },
-              "redirect_site": {
-                "type": "object",
-                "description": "Links on this host and path are redirects; the row field named by site is added to their title.",
-                "required": ["host", "path", "site"],
-                "additionalProperties": false,
-                "properties": {
-                  "host": {"type": "string", "minLength": 1},
-                  "path": {"type": "string", "minLength": 1},
-                  "site": {"type": "string", "minLength": 1}
                 }
               }
             }
