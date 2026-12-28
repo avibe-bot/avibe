@@ -245,6 +245,8 @@ export function FriendRequestsView({
         const rel = formatRelativeTimestamp(ask.at, t, now);
         const appeared = t('contacts.own.ask.appeared');
         const rowError = itemError[ask.id];
+        // A card that warns does not push "mine": under a gold line both answers are plain.
+        const warned = Boolean(ask.said_by) || ask.new_key;
         return (
           <div
             key={ask.id}
@@ -276,7 +278,7 @@ export function FriendRequestsView({
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   type="button"
-                  variant="brand"
+                  variant={warned ? 'secondary' : 'brand'}
                   size="sm"
                   className={CARD_BUTTON}
                   disabled={busy}

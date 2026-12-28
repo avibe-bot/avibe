@@ -2,7 +2,7 @@
 // `partner-elsewhere` without offline/block/remove; `friends-words.md` for `state: "stopped"`).
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Ban, Check, ChevronLeft, Copy, Ellipsis, Mail, Pencil, UserMinus } from 'lucide-react';
+import { Ban, Check, ChevronLeft, Copy, Ellipsis, Mail, Pencil, UserMinus, X } from 'lucide-react';
 
 import { BotAvatar } from '@/components/ui/bot-avatar';
 import { Button } from '@/components/ui/button';
@@ -57,9 +57,14 @@ export interface FriendCardViewProps {
   }) => Promise<FriendsActionResult<FriendsEditOutcome>>;
   onRemoveFriend?: (id: string) => Promise<FriendsActionResult<void>>;
   onBlockFriend?: (id: string) => Promise<FriendsActionResult<void>>;
-  /** A partner on another Avibe of his own, from 「我的实例」: it has no 「不再是好友」 and no 「拉黑」. Its one
-   *  way out is about the whole Avibe: 「不是我的」. */
-  own?: { avibe: string; onNotMine: () => Promise<FriendsActionResult<void>> } | null;
+  /** A partner on another Avibe of his own, from 「我的实例」: it has no 「不再是好友」 and no 「拉黑」, and no name
+   *  or remark of his (its name is its own Avibe's). Its one way out is about the whole Avibe: 「不是我的」.
+   *  Where that Avibe's key changed (`state: "stopped"`), the card asks again: 「是我的」 goes by `onMine`. */
+  own?: {
+    avibe: string;
+    onNotMine: () => Promise<FriendsActionResult<void>>;
+    onMine?: () => Promise<FriendsActionResult<void>>;
+  } | null;
   onBack?: () => void;
 }
 
@@ -192,13 +197,14 @@ export function FriendCardView({
   const askingBlock = confirmBlockForId === friend.id;
   const busy = pending || isRemoving || isBlocking || isDisowning;
 
-  const handleNotMine = async () => {
-    if (!own || busy) return;
+  const handleNotMine = async (answer: 'mine' | 'not_mine' = 'not_mine') => {
+    const act = answer === 'mine' ? own?.onMine : own?.onNotMine;
+    if (!act || busy) return;
     const targetId = friend.id;
     setActionErrorState(null);
     setDisowningId(targetId);
     try {
-      const res = await own.onNotMine();
+      const res = await act();
       if (!mountedRef.current) return;
       if (!res.ok) {
         setActionErrorState({
@@ -400,7 +406,7 @@ export function FriendCardView({
               {t('contacts.mail.title')}
             </Button>
           ) : null}
-          {onEditFriend ? (
+          {onEditFriend && !own ? (
             <Button
               type="button"
               variant="secondary"
@@ -437,8 +443,23 @@ export function FriendCardView({
       {friend.state === 'stopped' ? (
         <div className="flex flex-col items-start gap-3 rounded-xl border border-gold/40 bg-surface px-4 py-3.5 shadow-elevation-0">
           <p role="alert" className="text-sm leading-relaxed text-gold-ink">
-            {t('contacts.mailFriends.card.stoppedNotice')}
+            {t(own ? 'contacts.own.card.keyChanged' : 'contacts.mailFriends.card.stoppedNotice')}
           </p>
+          {own ? (
+            // The same question as when it first appeared, and under a warning both answers are plain.
+            <div className="flex flex-wrap items-center gap-2">
+              {own.onMine ? (
+                <Button type="button" variant="secondary" size="sm" className={CARD_BUTTON} disabled={busy} onClick={() => void handleNotMine('mine')}>
+                  <Check aria-hidden="true" />
+                  {t('contacts.own.mine')}
+                </Button>
+              ) : null}
+              <Button type="button" variant="secondary" size="sm" className={CARD_BUTTON} disabled={busy} onClick={() => void handleNotMine()}>
+                <X aria-hidden="true" />
+                {t('contacts.own.notMine')}
+              </Button>
+            </div>
+          ) : null}
           {removeAtNotice ? (
             <Button
               type="button"
@@ -585,9 +606,10 @@ export function FriendCardView({
         </p>
       ) : null}
 
-      {own ? (
+      {own && friend.state !== 'stopped' ? (
         // The one way out of 「我的实例」, at the card's foot with what it does: it is about the whole Avibe,
-        // and 「弄错了，是我的」 on the card that follows takes it back.
+        // and 「弄错了，是我的」 on the card that follows takes it back. Where the key changed, the notice
+        // above already asks, so it stands there once.
         <div className="flex flex-col items-start gap-2">
           <Button
             type="button"
@@ -610,7 +632,7 @@ export function FriendCardView({
         </div>
       ) : null}
 
-      {onEditFriend ? (
+      {onEditFriend && !own ? (
         <EditFriendDialog
           open={editOpen}
           onOpenChange={(next) => setEditOpenForId(next ? friend.id : null)}

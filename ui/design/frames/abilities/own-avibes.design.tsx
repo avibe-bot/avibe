@@ -40,6 +40,7 @@ const designFrames = frames([
   phoneFrame('question-said', '我的实例 · 在另一台上说过不是', <OwnQuestionScene kind="said" />),
   phoneFrame('question-new-key', '我的实例 · 以前是他的，换了钥匙回来', <OwnQuestionScene kind="new-key" />),
   phoneFrame('card', '我的实例 · 那台上一位伙伴的名片', <OwnCardScene />),
+  phoneFrame('card-new-key', '我的实例 · 那台换了钥匙，再问一次', <OwnCardScene stopped />),
   phoneFrame('not-mine', '我的实例 · 说过「不是我的」之后', <NotMineScene />),
 ]);
 

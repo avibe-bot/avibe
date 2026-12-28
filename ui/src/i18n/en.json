@@ -10923,7 +10923,8 @@
         "kind": "On another Avibe of yours · {{avibe}}",
         "sinceLabel": "Added",
         "notMine": "{{avibe}} is not mine",
-        "notMineHint": "All partners of that Avibe leave, and their letters go to Junk."
+        "notMineHint": "All partners of that Avibe leave, and their letters go to Junk.",
+        "keyChanged": "This Avibe has another key, and letters with it have stopped. You may have reinstalled it, or somebody may be posing as it."
       },
       "gone": {
         "subtitle": "You said that this one is not yours.",
