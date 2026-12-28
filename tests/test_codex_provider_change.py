@@ -16,16 +16,18 @@ import pytest
 from core.backend_failure_retry import notice_retryable
 from core.native_dispatch_phase import DISPATCH_PHASE_PREWRITE, set_dispatch_phase
 from modules.agents.base import AgentRequest
+from modules.agents.codex.transport import CodexRPCError
 from storage import message_deliveries
 from tests.codex_generation_support import acquire_returning, codex_agent_shell
 from tests.test_model_hub_needs_person_launch import _Chat
 from tests.test_model_hub_vibey_consumer import _vibey_service
 from tests.test_vibey_agent import SESSION, engine, session  # noqa: F401
 
-REFUSED = ("Codex RPC error: {'code': -32600, 'message': \"failed to load configuration: Cannot change this thread's model "
-           "provider from `openai` to `avibe_model_hub` on resume.\"}")
-MISSING_DIRECTORY = ("Codex RPC error: {'code': -32600, 'message': "
-                     "'failed to load configuration: No such file or directory (os error 2)'}")
+HUB, OWN = "avibe_model_hub", "openai"
+REFUSED = f"failed to load configuration: Cannot change this thread's model provider from `{OWN}` to `{HUB}` on resume."
+# On the way back the app-server does not know the thread's provider, and says that instead.
+UNKNOWN = f"failed to load configuration: Model provider `{HUB}` not found"
+MISSING_DIRECTORY = "failed to load configuration: No such file or directory (os error 2)"
 
 
 class _Registry:
@@ -35,7 +37,7 @@ class _Registry:
 
 @pytest.fixture
 def codex_chat(engine, session, tmp_path):  # noqa: F811
-    def build(refusal):
+    def build(message, *, began_on, now_on):
         chat = _Chat(engine, tmp_path, _vibey_service(tmp_path, []))
         controller = chat.controller
         controller.resolve_agent_for_context = lambda _context: "codex"
@@ -43,16 +45,16 @@ def codex_chat(engine, session, tmp_path):  # noqa: F811
         agent = codex_agent_shell()
         agent.controller = controller
         agent.sessions = SimpleNamespace(get_agent_session_id=lambda *_args: "thread-old")
-        agent.resumes, agent.refusal = [], refusal
+        agent.resumes = []
 
         async def answer(method, params):
             if method == "config/read":
-                return {"config": {"model_provider": "avibe_model_hub"}}
+                return {"config": {"model_provider": None if now_on == OWN else now_on}}
             if method == "thread/read":
-                return {"thread": {"id": "thread-old", "modelProvider": "openai"}}
-            assert method == "thread/resume" and params["modelProvider"] == "avibe_model_hub"
+                return {"thread": {"id": "thread-old", "modelProvider": began_on}}
+            assert method == "thread/resume" and params["modelProvider"] == now_on
             agent.resumes.append(params["threadId"])
-            raise RuntimeError(agent.refusal)
+            raise CodexRPCError({"code": -32600, "message": message})
 
         transports = [SimpleNamespace(send_request=answer, stop=AsyncMock()) for _ in range(12)]
         agent._acquire_generation = acquire_returning(agent, *transports, session=None)
@@ -86,14 +88,15 @@ def codex_chat(engine, session, tmp_path):  # noqa: F811
     return build
 
 
-def test_a_refused_provider_change_is_said_once_and_the_chat_stays_free(codex_chat):
-    chat, agent = codex_chat(REFUSED)
+@pytest.mark.parametrize("message, began_on, now_on", [(REFUSED, OWN, HUB), (UNKNOWN, HUB, OWN)], ids=["to-hub", "back"])
+def test_a_refused_provider_change_is_said_once_and_the_chat_stays_free(codex_chat, message, began_on, now_on):
+    chat, agent = codex_chat(message, began_on=began_on, now_on=now_on)
 
     async def scenario():
         first = await chat.say("first")
         assert (chat.starts, agent.resumes, chat.held()) == (["first"], ["thread-old"], [])
         [notice] = chat.notices()
-        assert notice["content_text"] == f"❌ Codex error: {REFUSED}"
+        assert message in notice["content_text"]
         assert notice_retryable({**notice, "metadata": json.loads(notice["metadata_json"])})
         with chat.engine.connect() as conn:
             row = message_deliveries.get_delivery(conn, first.delivery_id)
@@ -108,8 +111,8 @@ def test_a_refused_provider_change_is_said_once_and_the_chat_stays_free(codex_ch
 
 
 def test_a_missing_directory_still_gets_a_new_app_server(codex_chat):
-    """The same words begin it, and a restart does help there."""
-    chat, agent = codex_chat(MISSING_DIRECTORY)
+    """The same words begin it, but no change was asked for, and a restart does help there."""
+    chat, agent = codex_chat(MISSING_DIRECTORY, began_on=HUB, now_on=HUB)
 
     async def scenario():
         await chat.say("first")

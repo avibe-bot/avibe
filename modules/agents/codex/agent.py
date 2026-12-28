@@ -267,7 +267,7 @@ class CodexResumeUnavailableError(RuntimeError):
 
 
 class CodexProviderChangeRefusedError(RuntimeError):
-    """Codex 0.168.0 and later keep a thread on the provider it began on and refuse its resume on another one."""
+    """Codex keeps a thread on the provider it began on and refused to resume it on another one."""
 
 
 class CodexAgent(BaseAgent):
@@ -3955,8 +3955,11 @@ class CodexAgent(BaseAgent):
             except Exception as e:
                 if isinstance(e, (CodexPromptRefreshUnavailableError, CodexResponseTooLargeError, FolderTimeout)):
                     raise
-                if "Cannot change this thread's model provider" in str(e):
-                    # It reads "failed to load configuration" too, but no restart changes the answer.
+                if isinstance(e, CodexRPCError) and await self._resolve_resume_model_provider_override(
+                    transport, request, persisted
+                ):
+                    # Avibe asked for another provider. The answer's words differ by direction and version, and some
+                    # begin like a lost directory's, but no restart changes it.
                     raise CodexProviderChangeRefusedError(str(e)) from e
                 if self._is_recoverable_transport_error(e):
                     # Transient: reconnect the SAME thread (handled by the outer
