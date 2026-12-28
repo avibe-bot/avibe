@@ -48,8 +48,7 @@ def _replacement(text, quick_replies):
         block = process_reply('\n' + parsed.text)
         if block.buttons and not block.text.strip():
             return _refused('invalid_text', reason='empty')
-    if (parsed.files or parsed.secret_requests
-            or any(marker in text for marker in ('file://', '/api/media/', '![', '$<'))):
+    if parsed.files or parsed.secret_requests or revisions.held_in(parsed.text):
         return _refused('unsupported_content')
     if not any(not char.isspace() and unicodedata.category(char) not in ('Cc', 'Cf') for char in parsed.text):
         return _refused('invalid_text', reason='empty')

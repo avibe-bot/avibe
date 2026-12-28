@@ -53,7 +53,8 @@ T03_SPEAKING_SECTION = (
 _WHAT_STANDS = (
     "The command prints your message's number. `vibe send --edit {handle}/50434` changes any of yours since the user last wrote; "
     "one they have read notifies again.\n"
-    "`vibe send --react 👍 {handle}/50433` puts an emoji on a message where a word would say no more; it notifies nobody."
+    "`vibe send --react 👍 {handle}/50433` puts an emoji on a message where a word would say no more; it notifies nobody. "
+    "What came out differently than asked needs words."
 )
 
 #: The same for a Session that is no partner. It never names the Session's own id: thousands of Sessions share this

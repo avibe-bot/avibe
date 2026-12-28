@@ -168,20 +168,11 @@ def start_controller(db, decision: Transition):
         db, prior, decision, existing_key=(get_state_dir() / "browser-channel-key.json").exists(),
     )
     if reservation is None:
-        if prior is not None and browser_publication.has_retirement_anchor(prior):
-            # Refuse admission without overwriting the exact witness needed by
-            # a later, independently verified replacement pairing.
-            if prior["active"]:
-                _write_meta(db, _CONTROLLER_KEY, {**prior, "active": False})
-            return None, None
-        # Admission still needs its own fresh fence. With no finalized witness
-        # this lifetime can never send a publication request.
-        number = (prior["number"] if prior else 0) + 1
-        if number > _MAX_SEQUENCE:
-            raise ValueError("Browser Controller sequence exhausted")
-        lifetime = ControllerLifetime(decision, number, secrets.token_hex(16))
-        _write_controller(db, lifetime, active=True)
-        return lifetime, None
+        # A refused start cannot admit a listener or advance SQLite beyond
+        # the evidence needed to diagnose a downgrade or prove retirement.
+        if prior and prior["active"]:
+            _write_meta(db, _CONTROLLER_KEY, {**prior, "active": False})
+        return None, None
     proposed = reservation.proposed
     lifetime = ControllerLifetime(decision, proposed.number, proposed.incarnation)
     _write_controller(db, lifetime, active=True)

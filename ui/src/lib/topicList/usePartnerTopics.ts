@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 
 import { useApi } from '@/context/ApiContext';
 import { WorkbenchInboxStoreContext } from '@/context/WorkbenchInboxContext';
@@ -146,7 +146,8 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
   const nextGenRef = useRef(0);
   const minValidGenRef = useRef(0);
   const genByHandleRef = useRef<Map<string, number>>(new Map());
-  const loadingMoreRef = useRef<Set<string>>(new Set());
+  const inFlightPageGenRef = useRef<Map<string, number>>(new Map());
+  const loadingMoreGenRef = useRef<Map<string, number>>(new Map());
   // Sequence clock & overlay buffer for live events that arrive while a read is in flight.
   const seqRef = useRef(0);
   const inFlightCountRef = useRef(0);
@@ -156,11 +157,13 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
 
   const activeHandle = topicsEnabled && !refused ? handle : null;
 
-  useEffect(() => {
+  // Sync render mirrors in layout effects so clicks arriving immediately after DOM commit
+  // (before passive effects flush) never read stale `entriesRef` / `activeHandleRef`.
+  useLayoutEffect(() => {
     entriesRef.current = entries;
   }, [entries]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     activeHandleRef.current = activeHandle;
   }, [activeHandle]);
 
@@ -179,7 +182,8 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
     const fence = ++nextGenRef.current;
     minValidGenRef.current = fence;
     genByHandleRef.current.clear();
-    loadingMoreRef.current.clear();
+    inFlightPageGenRef.current.clear();
+    loadingMoreGenRef.current.clear();
     liveOpsRef.current = [];
     dirtyWhenHiddenRef.current = false;
     evictPartnerPageGets();
@@ -224,7 +228,7 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
       if (!target || !topicsEnabled) return;
       if (options?.fresh) evictPartnerPageGets(target);
       const existing = entriesRef.current[target];
-      const wasLoadingMore = loadingMoreRef.current.has(target);
+      const wasLoadingMore = loadingMoreGenRef.current.has(target);
       const baseLen =
         options?.preserveWindow && existing
           ? Math.max(existing.rows.length, PARTNER_TOPICS_PAGE_SIZE)
@@ -234,7 +238,8 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
 
       const gen = ++nextGenRef.current;
       genByHandleRef.current.set(target, gen);
-      loadingMoreRef.current.delete(target);
+      inFlightPageGenRef.current.set(target, gen);
+      loadingMoreGenRef.current.delete(target);
 
       const readSeq = ++seqRef.current;
       inFlightCountRef.current += 1;
@@ -287,6 +292,9 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
           };
         });
       } finally {
+        if (inFlightPageGenRef.current.get(target) === gen) {
+          inFlightPageGenRef.current.delete(target);
+        }
         inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
         if (inFlightCountRef.current === 0) liveOpsRef.current = [];
       }
@@ -316,7 +324,7 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
     [readPage],
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     scheduleRefreshRef.current = scheduleRefresh;
   }, [scheduleRefresh]);
 
@@ -530,15 +538,20 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
 
   const onLoadMore = useCallback(() => {
     const target = activeHandleRef.current;
-    if (!target || loadingMoreRef.current.has(target)) return;
+    if (!target || loadingMoreGenRef.current.has(target)) return;
     const entry = entriesRef.current[target];
     if (!entry || !entry.next || entry.loadingMore) return;
 
     const cursor = entry.next;
-    const mineGen = genByHandleRef.current.get(target) ?? 0;
+    // Take our own generation so any already-pending background refresh is dropped on settlement
+    // rather than folding the expanded list back to 3; ask for one fresh refresh once we settle.
+    const supersededRefresh = inFlightPageGenRef.current.has(target);
+    inFlightPageGenRef.current.delete(target);
+    const mineGen = ++nextGenRef.current;
+    genByHandleRef.current.set(target, mineGen);
     const readSeq = ++seqRef.current;
     inFlightCountRef.current += 1;
-    loadingMoreRef.current.add(target);
+    loadingMoreGenRef.current.set(target, mineGen);
     setEntries((prev) => {
       const cur = prev[target];
       if (!cur || cur.loadingMore) return prev;
@@ -552,7 +565,9 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
           cursor,
           limit: PARTNER_TOPICS_PAGE_SIZE,
         });
-        loadingMoreRef.current.delete(target);
+        if (loadingMoreGenRef.current.get(target) === mineGen) {
+          loadingMoreGenRef.current.delete(target);
+        }
         if (!isGenCurrent(target, mineGen)) return;
         const incoming = applyLiveOps(answer.rows, liveOpsRef.current, readSeq);
         setEntries((prev) => {
@@ -571,8 +586,11 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
             },
           };
         });
+        if (supersededRefresh) scheduleRefreshRef.current(target);
       } catch (error) {
-        loadingMoreRef.current.delete(target);
+        if (loadingMoreGenRef.current.get(target) === mineGen) {
+          loadingMoreGenRef.current.delete(target);
+        }
         if (!isGenCurrent(target, mineGen)) return;
         if (isTopicListDisabledError(error)) {
           handleDisabled();
@@ -583,6 +601,7 @@ export function usePartnerTopics(handle: string | null): PartnerTopicsState | nu
           if (!cur) return prev;
           return { ...prev, [target]: { ...cur, loadingMore: false } };
         });
+        if (supersededRefresh) scheduleRefreshRef.current(target);
       } finally {
         inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
         if (inFlightCountRef.current === 0) liveOpsRef.current = [];

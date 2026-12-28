@@ -41,7 +41,7 @@ from core.agent_tool_policy import (
     session_only_background_tool_names,
 )
 from core.agent_session_context import resolve_context_agent_session_target
-from core.caller_context import AVIBE_SESSION_ID_ENV, caller_env_for_platform_payload
+from core.caller_context import AVIBE_NATIVE_SESSION_ID_ENV, AVIBE_SESSION_ID_ENV, caller_env_for_platform_payload
 from core.managed_skills import (
     managed_skill_environment,
     managed_skill_project_base,
@@ -537,9 +537,19 @@ class SessionHandler(BaseHandler):
         caller: then the client is replaced and that work interrupted.
         """
         launch_changed = getattr(client, "_vibe_model_hub_fingerprint", "direct") != model_hub_launch.fingerprint
-        # The caller's identity carries its resource authority, so a different
-        # caller can never run in a process that holds the previous one's.
-        caller_changed = getattr(client, "_vibe_caller_env", {}) != self._caller_env_for_context(context)
+        # A fresh client learns its native id from Claude's init after launch.
+        # Compare against that id without changing the process's baked-in env.
+        launched = getattr(client, "_vibe_caller_env", {})
+        incoming = self._caller_env_for_context(context)
+        native_id = getattr(client, "_vibe_native_session_id", None)
+        if (
+            native_id
+            and AVIBE_NATIVE_SESSION_ID_ENV not in launched
+            and incoming.get(AVIBE_NATIVE_SESSION_ID_ENV) == native_id
+        ):
+            launched = {**launched, AVIBE_NATIVE_SESSION_ID_ENV: native_id}
+        # Every other field, including the caller's resource authority, must match.
+        caller_changed = launched != incoming
         changes = (
             ("model_hub_channel_changed", launch_changed),
             ("caller_env_changed", caller_changed),
