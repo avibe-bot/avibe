@@ -889,13 +889,17 @@ def _provider_write_targets(
     return [("provider", "options", _get_provider_config(config, provider_id, block_key="provider"))]
 
 
-def _write_opencode_config(config: Dict[str, Any], target_path: Path, *, ensure_schema: bool = True) -> Path:
-    from config.atomic_io import write_atomic
-
-    if target_path.suffix.lower() == ".jsonc":
+def ensure_opencode_config_path_writable(target_path: Path | None) -> None:
+    if target_path is not None and target_path.suffix.lower() == ".jsonc":
         raise OpenCodeJsoncWriteUnsupportedError(
             f"Cannot overwrite {target_path.name} from Settings because comments would be lost; edit {target_path.name} directly."
         )
+
+
+def _write_opencode_config(config: Dict[str, Any], target_path: Path, *, ensure_schema: bool = True) -> Path:
+    from config.atomic_io import write_atomic
+
+    ensure_opencode_config_path_writable(target_path)
     if ensure_schema and "$schema" not in config:
         config["$schema"] = "https://opencode.ai/config.json"
     write_atomic(

@@ -18487,6 +18487,7 @@ async def delete_opencode_custom_provider_async(provider_id: str) -> dict:
         }
     try:
         from vibe.opencode_config import (
+            ensure_opencode_config_path_writable,
             is_opencode_custom_provider,
             read_opencode_provider_auth_entries,
             remove_opencode_custom_provider,
@@ -18499,6 +18500,11 @@ async def delete_opencode_custom_provider_async(provider_id: str) -> dict:
         )
         if not custom:
             return {"ok": False, "message": "Only custom providers can be removed"}
+        probe = await asyncio.to_thread(
+            load_first_opencode_user_config,
+            logger_instance=logger,
+        )
+        ensure_opencode_config_path_writable(probe.path)
         auth_entries = await asyncio.to_thread(
             read_opencode_provider_auth_entries,
             logger_instance=logger,
@@ -19149,6 +19155,7 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
     pid = provider_id.strip()
     try:
         from vibe.opencode_config import (
+            ensure_opencode_config_path_writable,
             remove_opencode_provider_api_key,
         )
 
@@ -19158,6 +19165,8 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
             logger_instance=logger,
         )
         has_config_key = pid in state.config_api_key_ids
+        if has_config_key:
+            ensure_opencode_config_path_writable(state.probe.path)
         removed_auth = False
         result = await _revoke_opencode_native_login(
             pid,

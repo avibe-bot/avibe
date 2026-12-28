@@ -1873,6 +1873,34 @@ async def test_opencode_permission_and_settings_read_jsonc_refuse_jsonc_overwrit
     assert "opencode.jsonc" in save_refused["message"]
     assert xdg_jsonc.read_text(encoding="utf-8") == initial_jsonc
 
+    db_path = tmp_path / "data" / "opencode" / "opencode.db"
+    _write_v2_credential_db(
+        db_path,
+        [
+            ("cred_oai", "openai", 1, None, None, '{"type":"key","key":"sk-v2-oai"}'),
+            ("cred_rel", "my-relay", 1, None, None, '{"type":"key","key":"sk-v2-rel"}'),
+        ],
+    )
+    jsonc_with_providers = (
+        '// keep provider comments\n'
+        '{"providers": {"openai": {"settings": {"apiKey": "sk-cfg-oai"}}, '
+        '"my-relay": {"package": "@ai-sdk/openai-compatible", '
+        '"settings": {"baseURL": "https://relay.example/v1", "apiKey": "sk-cfg-rel"}}}}\n'
+    )
+    xdg_jsonc.write_text(jsonc_with_providers, encoding="utf-8")
+    no_revoke_lease = AsyncMock(side_effect=AssertionError("must not revoke login before jsonc writability check"))
+    monkeypatch.setattr(api, "_opencode_lease", no_revoke_lease)
+
+    del_auth_refused = await api.delete_opencode_provider_auth_async("openai")
+    assert del_auth_refused["ok"] is False
+    assert "opencode.jsonc" in del_auth_refused["message"]
+    del_custom_refused = await api.delete_opencode_custom_provider_async("my-relay")
+    assert del_custom_refused["ok"] is False
+    assert "opencode.jsonc" in del_custom_refused["message"]
+    no_revoke_lease.assert_not_awaited()
+    assert xdg_jsonc.read_text(encoding="utf-8") == jsonc_with_providers
+    db_path.unlink()
+
     allowed_jsonc = '// v2 policy\n{"policies": [{"action": "tool.use", "resource": "*", "effect": "allow"}]}\n'
     xdg_jsonc.write_text(allowed_jsonc, encoding="utf-8")
     monkeypatch.setattr(
