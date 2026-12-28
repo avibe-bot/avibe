@@ -825,18 +825,27 @@ def run_bundled_vibe(
 def configure_loopback_route(api: LoopbackApiClient, *, upstream_port: int, dummy_key: str) -> None:
     sources = api.call("GET", "/api/models/sources").get("sources") or []
     if not sources:
-        api.call(
-            "POST",
-            "/api/models/sources",
-            {
-                "kind": "api_key",
-                "vendor": "anthropic",
-                "protocol": "anthropic",
-                "display_name": "Row7 Loopback",
-                "base_url": f"http://127.0.0.1:{upstream_port}",
-                "key": dummy_key,
-            },
-        )
+        deadline = time.monotonic() + 30.0
+        while True:
+            try:
+                api.call(
+                    "POST",
+                    "/api/models/sources",
+                    {
+                        "kind": "api_key",
+                        "vendor": "anthropic",
+                        "protocol": "anthropic",
+                        "display_name": "Row7 Loopback",
+                        "base_url": f"http://127.0.0.1:{upstream_port}",
+                        "key": dummy_key,
+                    },
+                )
+                break
+            except Row7Error as exc:
+                if "engine_down" in str(exc) and time.monotonic() < deadline:
+                    time.sleep(2.0)
+                    continue
+                raise
         sources = api.call("GET", "/api/models/sources").get("sources") or []
     if len(sources) != 1:
         raise Row7Error(f"expected_single_source:{len(sources)}")
@@ -1210,14 +1219,10 @@ def run_signed_release(
         cfg.platforms.primary = "avibe"
         cfg.ui.setup_host = "127.0.0.1"
         cfg.ui.setup_port = PORT
-        cfg.ui.open_browser = False
-        cfg.model_hub.enabled = True
-        cfg.model_hub.runtime_default_applied = True
-        cfg.update.auto_update = False
-        cfg.update.check_interval_minutes = 0
-        cfg.update.model_hub_engine_auto_update = False
         cfg.save(cfg_path)
-        V2Config.load(cfg_path, recover=False)
+        stored = V2Config.load(cfg_path, recover=False)
+        if not stored.model_hub.enabled:
+            raise Row7Error("model_hub_not_enabled_in_default_config")
     finally:
         if prev_avibe_home is None:
             os.environ.pop("AVIBE_HOME", None)
@@ -1619,6 +1624,12 @@ def run_signed_release(
     except Exception as exc:
         evidence["error"] = f"{type(exc).__name__}:{str(exc)[:240]}"
         _log(f"[{label}] FAILED: {evidence['error']}")
+        for log_name in ("vibe_remote.log", "service_stderr.log", "vibe_ui.log"):
+            lp = avibe_home / "logs" / log_name
+            if lp.is_file():
+                lines = lp.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]
+                safe_tail = "\n".join(ln.replace(dummy_key, "<redacted>") for ln in lines)
+                _log(f"[{label}] --- tail {log_name} ---\n{safe_tail}")
         raise
     finally:
         upstream.close()
