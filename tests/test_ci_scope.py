@@ -2506,9 +2506,8 @@ def _trace_ui_entry_graph(repo_root: Path, entry_rels: tuple[str, ...]) -> set[s
                 assert patterns, f"Unparseable import.meta.glob in {rel}"
                 for pat in patterns:
                     clean_pat = pat.lstrip("!")
-                    if rel in ("ui/src/lib/drawings.ts", "ui/src/lib/drawingFiles.ts") and re.fullmatch(
-                            r"\.\./assets/noto/\*\.(webp|json)", clean_pat):
-                        continue  # Pictures and data by their address (`?url`), never code.
+                    if rel == "ui/src/lib/emojiStills.ts" and clean_pat == "../assets/noto/*.webp":
+                        continue  # Pictures by their address (`?url`), never code.
                     assert clean_pat.startswith("/node_modules/"), (
                         f"Non-node_modules import.meta.glob in {rel}: {pat!r} "
                         "(review desktop-shell scope before adding dynamic UI globs)"

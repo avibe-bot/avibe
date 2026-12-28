@@ -459,7 +459,7 @@ FIXTURE_GROUPS: tuple[FixtureGroup, ...] = (
         suite="chat-interactions",
         roots=(
             "src/components/workbench/MessageMarks.tsx",
-            "src/lib/drawings.ts",
+            "src/lib/emojiMotion.ts",
         ),
         specs=(("chat-interactions", "reactions.spec.ts"),),
         fixture_files=(

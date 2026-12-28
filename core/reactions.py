@@ -72,7 +72,7 @@ def target(conn: Connection, chat: str, message_id: str) -> dict | None:
 
 def at_hand(conn: Connection, who: str) -> list[str]:
     """The emojis in ``who``'s menu: those used most of late, of two used as often the one used last, and the usual ones
-    where there are fewer. One this version has no drawing for falls out. No fault here costs anybody what it comes with."""
+    where there are fewer. One this version does not know falls out. No fault here costs anybody what it comes with."""
     try:
         used = [emoji for each in reactions.used(conn, who) if (emoji := known(each))]
     except Exception:
