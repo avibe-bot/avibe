@@ -67,7 +67,7 @@ export function vaultKeyTakes(key: VaultKey): string | null {
   return key.place === undefined ? APPLE_PASSWORDS : key.place && setInto(key.place);
 }
 
-export const isToday = (iso: string, now = Date.now()): boolean => isSameDay(iso, new Date(now).toISOString());
+const isToday = (iso: string, now = Date.now()): boolean => isSameDay(iso, new Date(now).toISOString());
 
 /** 今天, or the day: what a line about a passkey starts with. */
 const onDay = (iso: string, language: string, now: number): string =>

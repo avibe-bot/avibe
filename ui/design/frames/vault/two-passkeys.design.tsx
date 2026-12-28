@@ -82,7 +82,7 @@ const onePasskey = <VaultKeyNotice state={{ kind: 'one' }} />;
 const stopped = <VaultKeyNotice state={{ kind: 'stopped', failed: firstDead, other: secondInUse }} />;
 const drifted = <VaultKeyNotice state={{ kind: 'drifted', failed: firstDrifted, other: second }} />;
 
-const REPLACED = '已重新加密，旧通行密钥已停用。先在你的其他设备上试开一次保险库，再删掉旧的。';
+const REPLACED = '已重新加密，旧通行密钥已停用，留着不碍事。先在你的其他设备上试开一次保险库。';
 const onlyOne: VaultPasskeyStatus = {
   configured: true, protected_count: N, can_reset: false, reset_blocked_reason: 'protected_items_exist',
   can_change: true, change_blocked_reason: null, staged_change_state: null, is_owner: true, legacy: false,
@@ -148,7 +148,7 @@ const designFrames = frames([
   ...both('settings-add-left', '保护档设置 · 添加到一半离开', quiet, page(null, settings(
     <VaultKeysSection
       keys={[first]} protectedCount={N}
-      note={{ done: '上次添加没有完成，原来的通行密钥照常能用。', aside: '那次新建的通行密钥没有用上，可以删掉。' }}
+      note={{ done: '上次添加没有完成，原来的通行密钥照常能用。', aside: '那次新建的那把没有用上，留着不碍事。先别去删，免得删错原来那把。' }}
     />,
   ))),
 
@@ -174,7 +174,7 @@ const designFrames = frames([
       keys={[first, secondInApple]} protectedCount={N} badge={{ keyId: 'second', text: '已添加' }}
       note={{ done: '两把通行密钥都已可用，平时用哪一把都可以打开保险库。' }}
     />,
-  )), { status: 'proposed' }),
+  ))),
   ...both('settings-same-day', '保护档设置 · 两把都只有日期、又是同一天建的：加上时间', quiet, page(null, settings(
     <VaultKeysSection keys={[firstSameDay, secondUnplaced]} protectedCount={N} />,
   ))),
