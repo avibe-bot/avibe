@@ -5,7 +5,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent, type PointerEvent, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { BookmarkMinus, Check, ChevronRight, Ellipsis } from 'lucide-react';
+import { BookmarkMinus, Check, ChevronRight, Ellipsis, RefreshCw } from 'lucide-react';
 import clsx from 'clsx';
 
 import type { KeepItem, StruckTodoItem, TodoHurry, TodoItem } from '../../../context/ApiContext';
@@ -530,9 +530,19 @@ export function TodoTab({ finePointer }: { finePointer: boolean }) {
   }
 
   if (!todosLoadedOnce && todosStatus === 'failed') {
+    // Match InboxPage's centered dashed failure block for Unread/All (one page, one form).
     return (
-      <div data-todo-tab="" className="flex flex-col gap-3">
-        <ListLoadError message={t('todo.loadError')} onRetry={refreshTodos} />
+      <div
+        role="alert"
+        data-todo-tab=""
+        data-todo-load-error=""
+        className="flex flex-col items-center gap-3 rounded-2xl border border-dashed border-border bg-surface px-6 py-8 text-center sm:py-16"
+      >
+        <div className="text-[13px] text-muted">{t('todo.loadError')}</div>
+        <Button type="button" variant="outline" size="sm" onClick={refreshTodos}>
+          <RefreshCw className="size-3.5" />
+          {t('common.retry')}
+        </Button>
       </div>
     );
   }

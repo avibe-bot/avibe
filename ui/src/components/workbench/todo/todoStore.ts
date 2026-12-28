@@ -213,6 +213,8 @@ export class TodoStore {
   private readonly todoQueues = new Map<string, QueueEntry<TodoOverlay>>();
   private readonly keepQueues = new Map<string, QueueEntry<KeepOverlay>>();
 
+  /** Incremented on every authorization reset to fence out detached in-flight writes. */
+  private authGen = 0;
   private snapshot: TodoStoreSnapshot = EMPTY_SNAPSHOT;
   private disposed = false;
 
@@ -296,6 +298,7 @@ export class TodoStore {
   }
 
   resetForAuthorizationChange(): void {
+    this.authGen += 1;
     if (this.todosRefreshTimer !== null) {
       clearTimeout(this.todosRefreshTimer);
       this.todosRefreshTimer = null;
@@ -495,39 +498,24 @@ export class TodoStore {
       ? this.todoQueueKeyFor(struckMatch)
       : `msg:${input.messageId}:${passageKey}`;
 
-    const optimistic: TodoItem = struckMatch
-      ? {
-          id: struckMatch.id,
-          message_id: struckMatch.message_id,
-          n: struckMatch.n,
-          session_id: struckMatch.session_id,
-          partner: struckMatch.partner,
-          topic: struckMatch.topic,
-          kind: struckMatch.kind,
-          line: struckMatch.line,
-          words: struckMatch.words,
-          hurry: struckMatch.hurry,
-          by: struckMatch.by,
-          at: struckMatch.at,
-          answered_at: struckMatch.answered_at,
-          answered_by: struckMatch.answered_by ?? null,
-        }
-      : {
-          id: `optimistic:${input.messageId}:${passageKey}`,
-          message_id: input.messageId,
-          n: -1,
-          session_id: input.sessionId,
-          partner: input.partner,
-          topic: input.topic,
-          kind: 'message',
-          line: input.line,
-          words: input.words ? { text: input.words.text, nth: input.words.nth } : null,
-          hurry: null,
-          by: { kind: 'me' },
-          at: this.now(),
-          answered_at: null,
-          answered_by: null,
-        };
+    // Re-adding a row that was struck today creates a fresh open row on the server (time now,
+    // no hurry, not answered, fresh line); only `id` and `n` carry over from the old row.
+    const optimistic: TodoItem = {
+      id: struckMatch ? struckMatch.id : `optimistic:${input.messageId}:${passageKey}`,
+      message_id: input.messageId,
+      n: struckMatch ? struckMatch.n : -1,
+      session_id: input.sessionId,
+      partner: input.partner,
+      topic: input.topic,
+      kind: 'message',
+      line: input.line,
+      words: input.words ? { text: input.words.text, nth: input.words.nth } : null,
+      hurry: null,
+      by: { kind: 'me' },
+      at: this.now(),
+      answered_at: null,
+      answered_by: null,
+    };
 
     const body: PutTodoRequest = {
       ...(input.words ? { words: { text: input.words.text, nth: input.words.nth } } : {}),
@@ -596,11 +584,18 @@ export class TodoStore {
     this.enqueueTodo(
       queueKey,
       (tap) => ({ kind: 'putBack', tap, todo: restored }),
-      async () =>
-        this.api.putMessageTodo(crossed.session_id, crossed.message_id, {
-          n: crossed.n,
+      async (entry) => {
+        const n = crossed.n >= 0 ? crossed.n : entry.resolvedTodo?.n;
+        const body: PutTodoRequest = {
+          ...(n !== undefined && n >= 0
+            ? { n }
+            : crossed.words
+              ? { words: { text: crossed.words.text, nth: crossed.words.nth } }
+              : {}),
           waits: true,
-        }),
+        };
+        return this.api.putMessageTodo(crossed.session_id, crossed.message_id, body);
+      },
       (result) => {
         if (result.todo && !isStruckTodo(result.todo)) {
           this.applyServerTodo(result.todo);
@@ -669,6 +664,7 @@ export class TodoStore {
       line: Promise.resolve(),
     };
     this.keepQueues.set(queueKey, entry);
+    const gen = this.authGen;
     const tap = (entry.taps += 1);
     entry.latestTap = tap;
     entry.overlay = input.kept
@@ -690,7 +686,7 @@ export class TodoStore {
     this.recompute();
 
     entry.line = entry.line.then(async () => {
-      if (this.disposed) return;
+      if (this.disposed || gen !== this.authGen || this.keepQueues.get(queueKey) !== entry) return;
       if (entry.latestTap !== tap) return;
       let failedError: unknown = null;
       try {
@@ -698,31 +694,32 @@ export class TodoStore {
           ...(input.words ? { words: { text: input.words.text, nth: input.words.nth } } : {}),
           kept: input.kept,
         });
-        if (this.disposed) return;
+        if (this.disposed || gen !== this.authGen || this.keepQueues.get(queueKey) !== entry) return;
         this.keepsMutationEpoch += 1;
-        // Apply confirmed server boolean into base list if no newer tap superseded this one.
-        if (entry.latestTap === tap) {
-          if (res.kept) {
-            const without = this.serverKeeps.filter(
-              (each) => !(each.message_id === input.messageId && wordsKey(each.words) === passageKey),
-            );
-            const at = input.restoreAtIndex;
-            if (at !== undefined && at >= 0 && at <= without.length) {
-              this.serverKeeps = [...without.slice(0, at), optimisticKeep, ...without.slice(at)];
-            } else {
-              this.serverKeeps = [optimisticKeep, ...without];
-            }
+        // Always apply each confirmed serialized server write to the base list while any newer
+        // optimistic overlay stays on top — so if a newer tap (e.g. Undo) fails, rollback lands
+        // on the last confirmed server state rather than pre-delete state.
+        if (res.kept) {
+          const without = this.serverKeeps.filter(
+            (each) => !(each.message_id === input.messageId && wordsKey(each.words) === passageKey),
+          );
+          const at = input.restoreAtIndex;
+          if (at !== undefined && at >= 0 && at <= without.length) {
+            this.serverKeeps = [...without.slice(0, at), optimisticKeep, ...without.slice(at)];
           } else {
-            this.serverKeeps = this.serverKeeps.filter(
-              (each) => !(each.message_id === input.messageId && wordsKey(each.words) === passageKey),
-            );
+            this.serverKeeps = [optimisticKeep, ...without];
           }
+        } else {
+          this.serverKeeps = this.serverKeeps.filter(
+            (each) => !(each.message_id === input.messageId && wordsKey(each.words) === passageKey),
+          );
         }
       } catch (error) {
+        if (this.disposed || gen !== this.authGen || this.keepQueues.get(queueKey) !== entry) return;
         failedError = error;
         this.keepsMutationEpoch += 1;
       }
-      if (this.disposed) return;
+      if (this.disposed || gen !== this.authGen || this.keepQueues.get(queueKey) !== entry) return;
       if (entry.latestTap !== tap) return;
       entry.overlay = null;
       this.keepQueues.delete(queueKey);
@@ -749,6 +746,7 @@ export class TodoStore {
       line: Promise.resolve(),
     };
     this.todoQueues.set(queueKey, entry);
+    const gen = this.authGen;
     const tap = (entry.taps += 1);
     const op = makeOverlay(tap);
     entry.latestTap = tap;
@@ -757,24 +755,25 @@ export class TodoStore {
     this.recompute();
 
     entry.line = entry.line.then(async () => {
-      if (this.disposed) return;
+      if (this.disposed || gen !== this.authGen || this.todoQueues.get(queueKey) !== entry) return;
       // Superseded before sending (e.g. rapid urgent -> later): skip sending the older intent,
-      // unless this was an `add` needed so a following `strike` knows the server's `n`.
+      // unless this was an `add` needed so a following `strike` or `putBack` knows the server's `n`.
       if (entry.latestTap !== tap && op.kind !== 'add') return;
 
       let failedError: unknown = null;
       try {
         const result = await send(entry);
-        if (this.disposed) return;
+        if (this.disposed || gen !== this.authGen || this.todoQueues.get(queueKey) !== entry) return;
         this.todosMutationEpoch += 1;
         if (entry.latestTap === tap || result.todo) {
           onSaved(result, entry);
         }
       } catch (error) {
+        if (this.disposed || gen !== this.authGen || this.todoQueues.get(queueKey) !== entry) return;
         failedError = error;
         this.todosMutationEpoch += 1;
       }
-      if (this.disposed) return;
+      if (this.disposed || gen !== this.authGen || this.todoQueues.get(queueKey) !== entry) return;
       if (entry.latestTap !== tap) return;
       entry.overlay = null;
       this.todoQueues.delete(queueKey);

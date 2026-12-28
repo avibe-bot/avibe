@@ -164,6 +164,10 @@ export const SelectionQuoteToolbar: React.FC<{
   // A receipt for the touch action already run on pointerup, not a selection
   // lock. Only its trailing touchend is consumed; a new gesture clears it.
   const touchActivationRef = useRef<HTMLButtonElement | null>(null);
+  // When a touch activation dismisses this portal at pointerup, the browser can
+  // still dispatch a trailing synthetic click at the same coordinates onto the
+  // bubble underneath (opening MessageActions' bar). Swallow that single click.
+  const pendingTouchClickRef = useRef<{ x: number; y: number; at: number } | null>(null);
   const [width, setWidth] = useState(0);
   const [height, setHeight] = useState(TOOLBAR_H);
   // Touch (coarse pointer — phones AND tablets/iPads) is where the OS selection
@@ -246,7 +250,20 @@ export const SelectionQuoteToolbar: React.FC<{
       // A new gesture invalidates any prior button press, including one whose
       // terminal event was delivered outside the toolbar or not delivered at all.
       touchActivationRef.current = null;
+      pendingTouchClickRef.current = null;
       clearPress();
+    };
+    const onDocumentClick = (e: MouseEvent) => {
+      const pending = pendingTouchClickRef.current;
+      if (!pending) return;
+      pendingTouchClickRef.current = null;
+      // Never swallow keyboard/AT clicks (detail === 0) or clicks elsewhere on the page.
+      if (e.detail === 0) return;
+      if (e.timeStamp - pending.at > CLICK_AFTER_ACTIVATION_MS) return;
+      if (Math.hypot(e.clientX - pending.x, e.clientY - pending.y) > 24) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
     };
     const onSelectionChange = () => {
       generationRef.current += 1;
@@ -277,12 +294,14 @@ export const SelectionQuoteToolbar: React.FC<{
       timer = window.setTimeout(recompute, 150);
     };
     document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('click', onDocumentClick, true);
     document.addEventListener('selectionchange', onSelectionChange);
     container.addEventListener('scroll', onScroll, { passive: true });
     return () => {
       window.clearTimeout(timer);
       clearPress(false);
       document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('click', onDocumentClick, true);
       document.removeEventListener('selectionchange', onSelectionChange);
       container.removeEventListener('scroll', onScroll);
     };
@@ -378,13 +397,19 @@ export const SelectionQuoteToolbar: React.FC<{
     }
     activatedAtRef.current = e.timeStamp;
     touchActivationRef.current = e.pointerType === 'touch' ? e.currentTarget : null;
+    pendingTouchClickRef.current = e.pointerType === 'touch'
+      ? { x: e.clientX, y: e.clientY, at: e.timeStamp }
+      : null;
     run();
   };
   const handleTouchEnd = (e: React.TouchEvent) => {
     // iOS's native tap processing follows pointerup and can clear the range we
     // just widened. Cancelling pointerdown only suppresses compatibility mouse
     // events; consume this touch default too, but only for a completed action.
-    if (touchActivationRef.current?.contains(e.target as Node)) e.preventDefault();
+    if (touchActivationRef.current?.contains(e.target as Node)) {
+      e.preventDefault();
+      pendingTouchClickRef.current = null;
+    }
     touchActivationRef.current = null;
   };
   const handleKeyDown = (e: React.KeyboardEvent, run: () => void) => {
@@ -512,7 +537,7 @@ export const SelectionQuoteToolbar: React.FC<{
           title: todoPlace.title,
           agent_backend: todoPlace.agentBackend ?? null,
           line: wordsText,
-          at: selectedMessage?.created_at ?? new Date().toISOString(),
+          at: new Date().toISOString(),
         },
       });
     }

@@ -97,6 +97,10 @@ async function pointerSwipeLeft(page: Page, selector: string) {
 async function swipeRowLeft(page: Page, browserName: string, cdp: CDPSession | null, selector: string) {
   const locator = page.locator(selector).first();
   await expect(locator).toBeVisible();
+  // Let any in-flight FLIP / settle animation finish before measuring touch coordinates.
+  await locator.evaluate((el) =>
+    Promise.all(el.getAnimations({ subtree: true }).map((a) => a.finished.catch(() => undefined))),
+  );
   if (browserName === 'chromium' && cdp) {
     const box = await locator.boundingBox();
     expect(box).not.toBeNull();
@@ -470,7 +474,8 @@ test.describe('Todo and Saved real-touch walk', () => {
     await tapTouch(page, browserName, cdp, '[data-bar-keep]');
     await expect(page.locator('[data-message-id="m_w2"] [data-kept-mark]')).toBeVisible();
 
-    // 2. Select chosen words ("release checklist") and add to 待办 and 收藏 from SelectionQuoteToolbar.
+    // 2. Select chosen words ("release checklist") and tap 待办 / 收藏 by REAL TOUCH:
+    //    must save AND must NOT open the whole-message bubble bar ([data-message-bar]) underneath!
     await page.evaluate(() => {
       const bubble = document.querySelector('[data-message-id="m_w2"] [data-message-bubble]')!;
       const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT);
@@ -485,8 +490,28 @@ test.describe('Todo and Saved real-touch walk', () => {
       document.dispatchEvent(new Event('selectionchange'));
     });
     await expect(page.locator('[data-selection-todo]')).toBeVisible();
-    await page.locator('[data-selection-todo]').click();
+    // Place [data-selection-todo] squarely over m_w2's bubble so a touch click-through hits the bubble.
+    await page.evaluate(() => {
+      const btn = document.querySelector<HTMLElement>('[data-selection-todo]');
+      const bar = btn?.closest<HTMLElement>('[role="toolbar"]');
+      const bubble = document.querySelector<HTMLElement>('[data-message-id="m_w2"] [data-message-bubble]');
+      if (btn && bar && bubble) {
+        const bRect = bubble.getBoundingClientRect();
+        const barRect = bar.getBoundingClientRect();
+        const btnRect = btn.getBoundingClientRect();
+        const dy = (bRect.top + bRect.height / 2) - (btnRect.top + btnRect.height / 2);
+        const dx = (bRect.left + bRect.width / 2) - (btnRect.left + btnRect.width / 2);
+        bar.style.top = `${Math.round(barRect.top + dy)}px`;
+        bar.style.left = `${Math.round(barRect.left + barRect.width / 2 + dx)}px`;
+      }
+    });
+    await tapTouch(page, browserName, cdp, '[data-selection-todo]');
+    await expect(page.locator('[data-selection-todo]')).toHaveCount(0);
+    await page.waitForTimeout(250);
+    await expect(page.locator('[data-message-bar]')).toHaveCount(0);
 
+    // Position [data-selection-kept] directly over ANOTHER message's bubble (m_q1) and tap by REAL TOUCH:
+    // no whole-message bar may open on m_q1 either.
     await page.evaluate(() => {
       const bubble = document.querySelector('[data-message-id="m_w2"] [data-message-bubble]')!;
       const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT);
@@ -501,7 +526,24 @@ test.describe('Todo and Saved real-touch walk', () => {
       document.dispatchEvent(new Event('selectionchange'));
     });
     await expect(page.locator('[data-selection-kept]')).toBeVisible();
-    await page.locator('[data-selection-kept]').click();
+    await page.evaluate(() => {
+      const btn = document.querySelector<HTMLElement>('[data-selection-kept]');
+      const bar = btn?.closest<HTMLElement>('[role="toolbar"]');
+      const otherBubble = document.querySelector<HTMLElement>('[data-message-id="m_q1"] [data-message-bubble]');
+      if (btn && bar && otherBubble) {
+        const bRect = otherBubble.getBoundingClientRect();
+        const barRect = bar.getBoundingClientRect();
+        const btnRect = btn.getBoundingClientRect();
+        const dy = (bRect.top + bRect.height / 2) - (btnRect.top + btnRect.height / 2);
+        const dx = (bRect.left + bRect.width / 2) - (btnRect.left + btnRect.width / 2);
+        bar.style.top = `${Math.round(barRect.top + dy)}px`;
+        bar.style.left = `${Math.round(barRect.left + barRect.width / 2 + dx)}px`;
+      }
+    });
+    await tapTouch(page, browserName, cdp, '[data-selection-kept]');
+    await expect(page.locator('[data-selection-kept]')).toHaveCount(0);
+    await page.waitForTimeout(250);
+    await expect(page.locator('[data-message-bar]')).toHaveCount(0);
 
     // 3. Press quick-reply button on m_q1 -> its to-do turns pale ("You answered").
     await tapTouch(page, browserName, cdp, '[data-message-id="m_q1"] button:has-text("Go ahead")');
@@ -538,6 +580,7 @@ test.describe('Todo and Saved real-touch walk', () => {
     await tapTouch(page, browserName, cdp, 'button:has-text("Undo")');
     await expect(page.locator('[data-flip-id="m_w2"]:not([data-flip-ghost]) [data-kept="m_w2"]')).toBeVisible();
     await expect(page.locator('[data-flip-ghost]')).toHaveCount(0);
+    await page.waitForTimeout(200);
 
     // Swipe left again without Undo -> stays removed.
     await swipeRowLeft(page, browserName, cdp, '[data-flip-id="m_w2"]:not([data-flip-ghost])');

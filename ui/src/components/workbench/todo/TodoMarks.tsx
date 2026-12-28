@@ -160,7 +160,7 @@ export function TodoBarItems({
               title: place.title,
               agent_backend: place.agentBackend ?? null,
               line: optimisticLineFromText(text),
-              at: message.created_at,
+              at: new Date().toISOString(),
             },
           });
           onDone();

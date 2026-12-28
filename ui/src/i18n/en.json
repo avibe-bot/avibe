@@ -11294,8 +11294,8 @@
     "mainChat": "Main chat",
     "loadError": "Couldn't load to-dos.",
     "keepLoadError": "Couldn't load saved items.",
-    "saveFailed": "Couldn't save the to-do. Try again.",
-    "keepSaveFailed": "Couldn't save that. Try again.",
+    "saveFailed": "Couldn't save the to-do.",
+    "keepSaveFailed": "Couldn't save that.",
     "topicEnded": "This topic has ended."
   }
 }
