@@ -408,8 +408,10 @@ export const Transcript = memo(function Transcript({
     topic: session.visibility === 'topic' ? (session.title ?? null) : null,
     title: session.title ?? null,
     agentBackend: agentBackend ?? session.agent_backend ?? null,
-    readOnly,
-  }), [agentBackend, conversationBot?.handle, readOnly, session.agent_backend, session.id, session.partner, session.title, session.visibility]);
+    // Ended restorable partner topics keep the composer writable so sending restores them,
+    // but to-do mutations are rejected with 409 topic_ended while archived.
+    readOnly: Boolean(readOnly || sessionReadOnlyReason(session) !== null),
+  }), [agentBackend, conversationBot?.handle, readOnly, session]);
   const navigate = useNavigate();
   const launchApp = useAppLaunch('chat-attachment');
   const fileViewer = useFileViewer();

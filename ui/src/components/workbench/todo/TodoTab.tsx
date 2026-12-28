@@ -569,15 +569,53 @@ function useOpenTodoItem() {
 /** Waiting to-dos panel alone (no pale rows, no crossed-off fold), reused under Unread when caught up. */
 export function TodoWaitingList({ finePointer }: { finePointer: boolean }) {
   const { todos } = useTodos();
+  const { strikeTodo } = useTodosContext();
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const leavingTodoRef = useRef<{ id: string; next: string[] } | null>(null);
   const rows = useMemo(() => waitingTodos(todos), [todos]);
   const open = useOpenTodoItem();
   const flipIds = useMemo(() => rows.map((each) => each.id), [rows]);
+
+  useLayoutEffect(() => {
+    const leaving = leavingTodoRef.current;
+    if (!leaving || flipIds.includes(leaving.id)) return;
+    leavingTodoRef.current = null;
+    const root = rootRef.current;
+    const byId = root
+      ? new Map(
+          Array.from(root.querySelectorAll<HTMLElement>('[data-todo]:not([data-flip-ghost] *)'))
+            .map((el) => [el.dataset.todo, el]),
+        )
+      : new Map<string | undefined, HTMLElement>();
+    const nextId = leaving.next.find((id) => byId.has(id));
+    const target = (nextId ? byId.get(nextId)?.querySelector<HTMLElement>('a[href]') : null)
+      ?? document.querySelector<HTMLElement>('[data-inbox-filter="unread"]');
+    target?.focus();
+  }, [flipIds]);
+
+  const handleStrike = (todo: TodoItem, keyboard: boolean) => {
+    if (keyboard) {
+      const idx = flipIds.indexOf(todo.id);
+      const next = idx >= 0 ? [...flipIds.slice(idx + 1), ...flipIds.slice(0, idx).reverse()] : [];
+      if (next.length === 0) {
+        // InboxPage unmounts TodoWaitingList on the same update the last waiting row leaves.
+        leavingTodoRef.current = null;
+        document.querySelector<HTMLElement>('[data-inbox-filter="unread"]')?.focus();
+      } else {
+        leavingTodoRef.current = { id: todo.id, next };
+      }
+    } else {
+      leavingTodoRef.current = null;
+    }
+    strikeTodo(todo);
+  };
+
   if (rows.length === 0) return null;
   return (
-    <div className={PANEL_CLASS}>
+    <div ref={rootRef} className={PANEL_CLASS}>
       <FlipList ids={flipIds} group="todo-unread" className="flex flex-col gap-0.5 px-2 py-2">
         {rows.map((todo) => (
-          <TodoRow key={todo.id} todo={todo} finePointer={finePointer} onOpen={open} />
+          <TodoRow key={todo.id} todo={todo} finePointer={finePointer} onOpen={open} onStrike={handleStrike} />
         ))}
       </FlipList>
     </div>
