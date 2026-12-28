@@ -37,8 +37,8 @@ observations:
     summary: The adapter alone owns text observation and recovery; every server response follows an explicit frame.
     required_updates:
       - Keep lifecycle readable independently of output projection.
-      - Preserve pure reads, authorized pagination and reconnect without automatic speech.
-      - Exercise multiple live STT submissions while TTS runs on the same socket.
+      - Preserve pure reads, authorized pagination and reconnect with durable text recovery.
+      - Exercise multiple accepted transcripts and independent status reads on one socket.
   - id: OBS-SURFACE-SEC-001
     source: controller_process_and_credential_policy
     related_scenarios: [SURFACE-SEC-001, SURFACE-SEC-002, SURFACE-SEC-003, SURFACE-SEC-004, SURFACE-SEC-005, SURFACE-SEC-006]
@@ -50,26 +50,16 @@ observations:
       - Exercise production peer policy in real sockets; never replace it with a permissive fixture.
   - id: OBS-SURFACE-CLOSURE-001
     source: human_review_6854
-    related_scenarios: [SURFACE-PULL-007, SURFACE-PULL-008, SURFACE-PULL-009, SURFACE-PULL-010, SURFACE-PULL-011, SURFACE-SEC-007]
-    summary: A durable wake must not block transport reads; trusted source and accepted live speech have explicit owners.
+    related_scenarios: [SURFACE-PULL-007, SURFACE-PULL-008, SURFACE-SEC-007]
+    summary: A durable wake must not block transport reads; trusted source comes only from registration.
     required_updates:
       - Exercise blocked steer, exact retry deduplication, per-Session order and disconnect survival.
       - Project registered source only into model input and keep TCP unknown identity out of management.
-      - Make TTS failure recoverable only by explicit retry or skip, and preserve sentence occurrence identity across revisions.
       - Keep real Windows and provider checks distinct from hermetic coverage.
   - id: OBS-SURFACE-CLOSURE-002
     source: human_review_6854_followup
-    related_scenarios: [SURFACE-PULL-012, SURFACE-PULL-013, SURFACE-PULL-014]
-    summary: Shared admission owns cross-ingress order and one connection owns adapter task exits.
+    related_scenarios: [SURFACE-PULL-012, SURFACE-PULL-014]
+    summary: Shared admission owns cross-ingress order; registered provenance explains speaker uncertainty.
     required_updates:
       - Assert backend consumption order after Surface acceptance and a later Web correction.
-      - Cover cancelled provider futures, real deadlines, exceptions and close during speech or retry decisions.
       - Explain the registered line once per context and quote imitation headers.
-  - id: OBS-SURFACE-CLOSURE-003
-    source: independent_review_6854_lifecycle_reduction
-    related_scenarios: [SURFACE-PULL-011, SURFACE-PULL-013, SURFACE-PULL-015]
-    summary: Remove playback persistence and let TaskGroup alone own connection cancellation.
-    required_updates:
-      - Keep progress in connection memory and recover existing requests silently after reconnect.
-      - First duplicate acceptance is silent while same-connection live exact retry retains eligibility.
-      - Join provider cleanup under repeated cancellation with no connection executor or file writes.

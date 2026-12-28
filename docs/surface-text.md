@@ -1,4 +1,4 @@
-# Local Surface text adapter
+# Local Surface text protocol
 
 An Owner registers a local adapter once. The adapter then connects over direct
 loopback with its Surface bearer; no adapter process or executable check is
@@ -31,52 +31,76 @@ Final replies remain visible in Web. This path
 has no audio frames, interruption, playback cursor, public/LAN listener, public
 redeem, account tunnel, provider changes or firmware integration.
 
-## Local example
+## Owner enrollment and connection
 
-Use the repository Python environment (the existing `websockets` dependency is
-sufficient). Keep the credential file private. `--init` creates a
-mode-0600 file and prints only the digest; the Owner keeps the local CLI authority.
+Use a native WebSocket client on the Avibe host. Generate a random 32-byte
+base64url bearer without padding, store it privately, and register only its
+lowercase SHA-256 digest. For example, run this one-time preparation in a private
+working directory; it refuses to overwrite the named file and prints no bearer:
 
 ```bash
-python examples/surface_text.py --init --credential surface-credential.json
-# Owner terminal:
+python - <<'PY_CREDENTIAL'
+import hashlib, json, os, secrets
+bearer = secrets.token_urlsafe(32)
+fd = os.open("surface-credential.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, "w") as stream:
+    json.dump({"bearer": bearer}, stream)
+print(hashlib.sha256(bearer.encode("utf-8")).hexdigest())
+PY_CREDENTIAL
+# Run in the Owner's own terminal, using the printed digest:
 vibe surface invite --kind phone --name 'Local phone' --bot main --credential-digest PASTE_DIGEST
-python examples/surface_text.py --request-id call-001 --text 'When is the meeting?'
-# Recovery is a pure read and prints durable receipts without invoking TTS:
-python examples/surface_text.py --request-id call-001
 ```
 
-The default endpoint is `ws://127.0.0.1:5123/api/surfaces/v1/conversations`.
-Override `--uri` for the configured local port. Only numeric loopback addresses
-are accepted by the example. Preserve request IDs across retries. The routing
-handle is protocol data; show the current display name from `surface.ready`.
+The Owner command returns the registered `surface_id`; retain it for management.
+The bearer stays with the adapter. To rotate, prepare a different credential in
+a different private file, register its digest, then use that new bearer:
 
-Embedding supports multiple submissions while receiving and speaking on one
-socket. Supply asynchronous STT/TTS callbacks; the example never captures audio.
+```bash
+vibe surface rotate SURFACE_ID --credential-digest NEW_DIGEST
+vibe surface revoke SURFACE_ID
+```
 
-```python
-import json
-from pathlib import Path
-from examples.surface_text import TextClient
+Connect to `ws://127.0.0.1:5123/api/surfaces/v1/conversations`, adjusting the port
+to the instance configuration. Use the exact path, no query string, and a numeric
+loopback address. Supply `Authorization: Bearer <value from the private file>`;
+disable proxies and omit Origin, cookies, subprotocols and forwarded headers.
+Do not put the bearer in a URL, log, model prompt or shared transcript. A native
+client library supplies the ordinary WebSocket upgrade headers.
 
-async def conversation(stt_finals, tts_say):
-    credential = json.loads(Path('surface-credential.json').read_text())
-    client = TextClient('ws://127.0.0.1:5123/api/surfaces/v1/conversations',
-                        credential['bearer'])
-    async with client.open(tts_say):
-        request_ids = []
-        async for request_id, text in stt_finals:
-            await client.submit(request_id, text)
-            request_ids.append(request_id)
-        for request_id in request_ids:
-            result = await client.wait(request_id)
-            if not result['outputs_complete']:
-                print('Output recovery needed:', result.get('outputs_error'))
+Send this text frame within five seconds of the successful upgrade:
+
+```json
+{"type":"surface.open","protocol":"avibe-surface-v1","target":{"bot":"main","conversation":{"kind":"main"}}}
+```
+
+Wait for `surface.ready`. It contains `surface_id`, `connection_id`, the routing
+`target`, `context_policy`, `limits`, and the current `manifest`. Display the current
+name from `target.display_name`, rather than the routing handle. Check
+that the manifest advertises `input.text`, `request.status` and
+`committed_sentences` before sending text. The target must match the registered
+Bot; only its main conversation is supported.
+
+While connected, send a heartbeat during idle periods (for example every 15
+seconds); each receives the same frame back. Frames reset the 45-second idle
+deadline, and heartbeats must be at least 250 ms apart:
+
+```json
+{"type":"heartbeat"}
+```
+
+There is one active connection per Surface and at most 32 for this instance.
+A stalled old connection can cause `surface_already_connected` (409) on reconnect
+until its deadline expires. End normally with this frame or the WebSocket close
+handshake:
+
+```json
+{"type":"close"}
 ```
 
 ## Explicit-frame protocol
 
-After the existing authenticated `surface.open` handshake, send either:
+After the authenticated open handshake, send final transcript text and request
+its durable state. These are separate frames, each with one correlated reply:
 
 ```json
 {"type":"input.text","request_id":"call-001","text":"Final STT transcript."}
@@ -85,9 +109,8 @@ After the existing authenticated `surface.open` handshake, send either:
 
 IDs match `[A-Za-z0-9_.:-]{1,128}`. Text is nonblank, at most 2,000 characters,
 with no control characters except tab/newline/carriage return; frames are at most
-4,096 UTF-8 bytes. The example encodes Unicode directly and rejects an
-oversized frame locally before allocating pending work, preserving other requests
-on the socket. Text is trimmed before admission and idempotency comparison.
+4,096 UTF-8 bytes. Measure the UTF-8 encoded frame before sending it; a frame above the byte
+limit closes the connection. JSON Unicode escaping can increase its byte size. Text is trimmed before admission and idempotency comparison.
 An exact retry under the same Surface returns the same durable request with
 `duplicate:true`; conflicting content is permanent. Failed dispatch can re-wake
 that same reserved Delivery. Status never submits work or acquires a writer.
@@ -99,8 +122,11 @@ and owns no text follower, poller, baseline, retry timer or observation slot.
 After durable reservation, a bounded Controller dispatcher hands each Delivery
 to the existing admission/Turn owner without blocking socket reads. It retains
 at most 128 in-progress Delivery wakes and deduplicates exact retries.
-Every wake enters the same dispatcher used by Web immediately; only shared
-Delivery admission owns their order, with no Surface-specific queue.
+Every wake enters the same dispatcher used by Web immediately; shared
+Delivery admission owns ordering, with no Surface-specific queue. A slow Session
+lookup before that shared admission can still allow later inputs to reach the
+Bot first; Web has the same gap for concurrent sends. This path does not promise
+strict ordering before shared admission completes.
 Each wake gets one attempt; no timer
 retries it. A full handoff returns the reserved lifecycle plus a retryable
 unconfirmed-dispatch receipt. Status never schedules a wake. Socket disconnect
@@ -148,76 +174,58 @@ permanent `invalid_output_cursor`; explicitly restart without the cursor.
 Lifecycle/carry/completion changes during reads restart internally, or return a
 cursorless incomplete page; `output_context_changed` is never public.
 
-## Client recovery and speech
+## Same-ID recovery and client responsibilities
 
-The adapter alone owns recovery. It polls every 225 ms while active and fetches
-remaining pages immediately; polling adds at most one interval before the next
-read (transport, projection and TTS latency are additional). Sends, receives and
-TTS are independent. Speech eligibility starts only when a live submission has
-received a new, non-duplicate `input.accepted`; a conflict grants none. An exact
-retry retains speech eligibility only for work already accepted live on this
-connection. The first accepted receipt being `duplicate:true` is silent recovery,
-even when the caller supplied text. This includes a new reservation whose first
-successful receipt was lost or failed transiently: a later duplicate cannot tell
-the adapter whether this connection or an earlier one originally submitted it.
-The CLI announces silent recovery and prints that accepted receipt and every
-subsequent status page, including their text and lifecycle, even with `--text`.
-If this invocation already received a non-duplicate acceptance, later duplicate
-retries retain normal live speech without also printing the receipt pages.
-Within an `output_id`, exact
-sentence text plus its occurrence number identifies speech already initiated or
-explicitly skipped. Unchanged sentences are not spoken again after an edit,
-including repeated identical sentences and moved prefixes/suffixes. Changed
-sentence text can be spoken once while live. `revision` and scalar spans still
-identify the exact output; revisions invalidate obsolete queued speech. Status-only reconnects
-expose durable text through receipts/`observe`, without automatic replay. Same
-Surface steers reuse a live initial stream; reconnect does not automatically
-adopt an earlier request as live speech.
+Persist the request ID and exact submitted text before sending. A new ID means
+new work. If a send or its receipt is lost, reconnect with the same bearer,
+repeat `surface.open`, wait for `surface.ready`, then query the same ID:
 
-Permanent request 4xx fails `wait()`. Retryable busy/service failures use the
-exact frame and ID with delays 0.25, 0.5, 1, 2, 4, 5, 5… seconds; success resets
-the sequence. Authentication closes and fails pending waits. There is no
-credential retry loop. Terminal lifecycle plus failed projection resolves
-`wait()` with `completed:true`, `outputs_complete:false`, `outputs_error`.
-Later explicit status recovery can fetch remaining durable text. `observe`
-receives every page; `wait()` returns the terminal page/receipt and drains TTS.
-Status-only submissions are silent even when the same socket previously
-submitted that request ID live or received a conflict for it.
-
-Playback progress is held only in connection memory and is discarded on close.
-There is no spoken-ID file, `--seen` option, executor, or background file writer.
-Reopen the same request with status to recover text silently; submitting the same
-payload on a new connection also stays silent when the receipt is duplicate.
-A request whose first successful acceptance is non-duplicate can speak. Output
-IDs, revisions and Unicode scalar offsets describe the text, but cannot establish what an earlier
-connection actually played. This example does not automatically resume unheard
-audio. Revised queued sentences are discarded; already-started speech is not interrupted. A callback failure raises from
-`wait()` promptly and refuses new submissions until the caller resolves it.
-The connection owns its reader, heartbeat, request drivers, speaker and wait
-helpers in one task group. A provider exception, cancelled provider future, or
-speech deadline uses the same recoverable failure path. `TextClient` accepts
-`speech_timeout` in seconds (default 60); choose it for the TTS provider.
-Callbacks must cooperate with cancellation. Closing the connection cancels and
-joins its tasks and settles waits with a connection error. Deliberate connection
-cancellation propagates after cleanup; it is not a retryable provider failure.
-The sole speaker pauses, keeping later sentences queued. Because the provider
-may have played part of the sentence, there is no automatic retry:
-
-```python
-try:
-    result = await client.wait(request_id)
-except Exception:
-    if client.speech_failure is None:
-        raise  # Transport/request failure, not a TTS decision.
-    # Choose explicitly after consulting the TTS provider or the person:
-    await client.resolve_speech("skip")   # Or "retry" for exactly one attempt.
-    result = await client.wait(request_id)
+```json
+{"type":"request.status","request_id":"call-001"}
 ```
 
-Each failed explicit retry requires another decision. `skip` retains the spoken
-identity; exiting `client.open(...)` aborts the client. A sentence withdrawn or
-superseded before retry is discarded. A disconnect can leave unheard text, which remains available through silent
-status recovery. This is not an audio delivery or playback acknowledgment protocol.
+This reads durable text and lifecycle without submitting work. A permanent
+`request_not_found` means no reservation is visible under that Surface. To submit
+or retry an uncertain reservation, send the identical original input frame:
+
+```json
+{"type":"input.text","request_id":"call-001","text":"Final STT transcript."}
+```
+
+An existing reservation returns `input.accepted` with `duplicate:true` and the
+same `delivery_id`. This includes a reservation created on this connection whose
+first receipt was lost or failed. A duplicate receipt cannot identify which
+connection originally submitted it and says nothing about audio playback.
+Changing the text under that ID produces permanent `request_conflict`.
+When `dispatch_pending` remains true, an exact input retry may re-wake the same
+reserved Delivery; a status read never does.
+
+Poll `request.status` while work is active. Fetch any `outputs_cursor` pages with
+that same request ID; copy the opaque value from the preceding receipt:
+
+```json
+{"type":"request.status","request_id":"call-001","outputs_cursor":"COPY_CURSOR_FROM_RECEIPT"}
+```
+
+Once the page sequence finishes, start the next poll without a cursor to see
+revisions. Cursors do not survive reconnect. `completed:true` ends the lifecycle,
+but inspect `outputs_complete` separately. If projection failed, keep the durable
+receipt and recover text with a later explicit status read. A retryable
+`request.error` is a failed frame, not evidence that the input did not commit.
+Back off boundedly (for example 0.25, 0.5, 1, 2, 4, then 5 seconds) and keep the
+same ID and payload. Permanent errors require caller action. Authorization
+failure closes the socket; obtain a valid Owner-issued credential instead of
+retrying it indefinitely.
+
+This PR supplies the protocol and server, with no bundled playback client.
+Client implementations own polling, receipt correlation, heartbeat scheduling,
+reconnect, provider deadlines and TTS. Recovering text does not authorize or
+acknowledge replay. `output_id`, `revision`, sentence index and Unicode offsets
+identify text, but cannot determine what an earlier connection actually played.
+Choose an explicit playback/replay policy; do not infer it from `duplicate` or
+`completed`. Clients must manage TTS cancellation and any partial playback,
+including exceptions during provider cleanup, without leaving shutdown waiting
+for a retry decision. STT and TTS providers are outside this wire contract.
 
 ## Connection and management authority
 
@@ -227,8 +235,10 @@ little protection. The process boundary is management: Agents cannot issue,
 rotate or revoke their own Surface credentials. Possessing a valid bearer grants
 access to that Surface's bound Bot; keep the credential private.
 
-The UI accepts only direct numeric-loopback peers with local Host and native
-headers. Browser Origin/cookies/subprotocols, forwarded/proxy headers, LAN and
+The Surface route accepts only direct numeric-loopback peers with local Host
+and native headers. This fence runs after uvicorn has parsed headers. The shared
+UI listener may bind LAN/wildcard for other features, and its inherited header
+read has no explicit deadline; this PR does not bound that pre-ASGI exposure. Browser Origin/cookies/subprotocols, forwarded/proxy headers, LAN and
 account-tunnel ingress are refused before relay. The adapter sends only its
 Surface bearer. UI-to-Controller relay additionally uses the current private
 control IPC bearer; Controller middleware records that verified authority in
@@ -274,9 +284,22 @@ no executable allowlist or Agent classification is applied to adapter connection
 Credential revocation fences access but does not automatically retire already
 accepted durable work; changing that policy requires the security owner.
 
-Validation: `python -m pytest tests/scenarios/surface_v1 -q`. The tests use
-isolated homes, SQLite, real local listeners/admission/Turn management and fake
-STT/TTS/backend work. Windows behavior has hermetic contract coverage but has
-not been tested on a real Windows machine. Real backend steer latency, live
-Twilio/provider callbacks and devices remain unverified; no live operation is
-authorized.
+## Validation and limits
+
+Run `python -m pytest tests/scenarios/surface_v1 -q`. Hermetic tests use isolated
+homes, SQLite, real local listeners, raw WebSocket frames, admission/Turn
+management and fake backend responses. They cover protocol recovery, shared
+Surface/Web ordering after admission, provenance, authorization and resource
+handoff. They do not implement or validate an STT/TTS application.
+
+Windows management has contract coverage with simulated TCP endpoints, but no
+native Windows execution has verified it. Slow-header/idle-timeout/connection-limit
+expiry and stale-slot reconnect tests remain gaps in inherited transport coverage.
+Server SQLite/projection work uses `asyncio.to_thread`; a cancelled connection
+does not join its running executor work. Index-bounded statements and atomic
+idempotent reservation reduce the risk, but SQLite busy timeout only bounds lock
+waiting, not total wall-clock time. A backend wake has no deadline and can hold
+one of the 128 handoff slots. Real backend latency, Controller restart/reservation
+recovery, live providers and devices remain unverified. The shared slow Session
+lookup ordering gap is tracked separately; the shared Delivery/Turn core is
+unchanged here.

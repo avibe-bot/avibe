@@ -2,9 +2,10 @@
 
 These boundary tests replace the missing pull protocol on the PR1a baseline.
 Handler tests inject storage failures; socket scenarios exercise real admission,
-Turn management, publication, recipient authorization and the example together.
+Turn management, publication and recipient authorization through raw frames.
 """
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -111,7 +112,7 @@ async def test_context_race(monkeypatch, persistent):
     assert len(calls) == 2
 
 
-async def test_auth_close(surface_runtime, monkeypatch, tmp_path):
+async def test_auth_close(surface_runtime, monkeypatch):
     from storage import surface_text as store
     def fail(*_):
         raise wire.SurfaceError("surface_unauthorized", 401)
@@ -123,11 +124,6 @@ async def test_auth_close(surface_runtime, monkeypatch, tmp_path):
         with pytest.raises(ConnectionClosed) as error:
             await socket.recv()
         assert error.value.rcvd.code == 1008
-    from examples.surface_text import TextClient
-    client = TextClient(surface_runtime.base.replace("http:", "ws:")+"/api/surfaces/v1/conversations", bearer)
-    with pytest.raises(ConnectionClosed):
-        await asyncio.wait_for(client.run("r1", None, AsyncMock()), 3)
-    assert all(task.done() for task in client.drivers.values())
 
 
 async def test_sentences_and_presentation(monkeypatch):
@@ -289,72 +285,67 @@ async def test_pagination_and_isolation(launch_turns, surface_runtime):
         finish.set()
 
 
-async def test_client_invalid_id(tmp_path):
-    from examples.surface_text import TextClient
-    client = TextClient("ws://127.0.0.1:1/api/surfaces/v1/conversations", "fake")
-    for rid in ("", "space here", "x"*129, None):
-        with pytest.raises(ValueError):
-            await client.submit(rid, "Hello")
-    assert not client.pending
 
 
-async def test_client_live_and_recovery(launch_turns, surface_runtime, tmp_path):
-    """SURFACE-PULL-003: live speech precedes completion; recovery never speaks."""
-    from examples.surface_text import TextClient
+async def test_durable_output_and_same_id_recovery(launch_turns, surface_runtime):
+    """SURFACE-PULL-003: committed output survives reconnect and exact input retry."""
     from core.message_mirror import persist_agent_message_async
     runtime = surface_runtime
     bearer, _ = await _register(runtime)
     engine = get_cached_sqlite_engine()
-    spoken = []
-    heard = asyncio.Event()
-    async def say(text):
-        spoken.append(text)
-        if len(spoken) == 2:
-            heard.set()
+    published, finish = asyncio.Event(), asyncio.Event()
     async def run(_sid, context, text, **_):
         _bind_test_native_start(engine, context)
         await persist_agent_message_async(context, "result", "Hello 🎧. Ready.",
                                           metadata={"turn_id": context.platform_specific["turn_token"]}, final_reply=True)
-        await asyncio.wait_for(heard.wait(), 4)
+        published.set()
+        await finish.wait()
         runtime.controller.session_turns._terminalize_durable_turn(
             context.platform_specific["turn_token"], "completed", settled_by="terminal_result", evidence_kind="test_terminal")
     launch_turns(runtime, run)
-    client = TextClient(runtime.base.replace("http:", "ws:")+"/api/surfaces/v1/conversations",
-                        bearer)
-    result = await asyncio.wait_for(client.run("r1", "Fake STT", say), 8)
-    assert result["completed"] and result["outputs_complete"]
-    assert spoken == ["Hello 🎧.", "Ready."]
-    fresh = TextClient(client.uri, bearer)
-    recovered = await asyncio.wait_for(fresh.run("r1", None, say), 8)
-    assert recovered["outputs"] and spoken == ["Hello 🎧.", "Ready."]
-    duplicate = await asyncio.wait_for(fresh.run("r1", "Fake STT", say), 8)
-    assert duplicate["type"] == "input.accepted" and duplicate["duplicate"]
-    assert duplicate["outputs"] and spoken == ["Hello 🎧.", "Ready."]
+    frame = {"type": "input.text", "request_id": "r1", "text": "Final transcript"}
+    try:
+        async with _socket(runtime, bearer) as socket:
+            await _open(socket)
+            await _send(socket, frame)
+            accepted = await _recv(socket)
+            await asyncio.wait_for(published.wait(), 4)
+            await _send(socket, {"type": "request.status", "request_id": "r1"})
+            live = await _recv(socket)
+            assert not live["completed"] and live["outputs_complete"]
+            assert [s["text"] for s in live["outputs"][0]["sentences"]] == ["Hello 🎧.", "Ready."]
+            finish.set()
+            terminal = await _poll(socket, "r1", terminal=True)
+        async with _socket(runtime, bearer) as socket:
+            await _open(socket)
+            await _send(socket, {"type": "request.status", "request_id": "r1"})
+            recovered = await _recv(socket)
+            assert recovered["completed"] and recovered["outputs"] == terminal["outputs"]
+            await _send(socket, frame)
+            duplicate = await _recv(socket)
+            assert duplicate["type"] == "input.accepted" and duplicate["duplicate"]
+            assert duplicate["delivery_id"] == accepted["delivery_id"]
+            assert duplicate["outputs"] == recovered["outputs"]
+    finally:
+        finish.set()
 
 
-async def test_client_terminal_incomplete(surface_runtime, monkeypatch, tmp_path):
-    from examples.surface_text import TextClient
+async def test_socket_terminal_projection_failure(surface_runtime, monkeypatch):
     from storage import surface_text as store
     monkeypatch.setattr(store, "lifecycle", lambda *_: state(completed=True))
     def fail(*_):
         raise wire.SurfaceError("request_unavailable", 503)
     monkeypatch.setattr(store, "output_page", fail)
     bearer, _ = await _register(surface_runtime)
-    client = TextClient(surface_runtime.base.replace("http:", "ws:")+"/api/surfaces/v1/conversations",
-                        bearer)
-    result = await asyncio.wait_for(client.run("r1", None, AsyncMock()), 3)
-    assert result["completed"] and not result["outputs_complete"] and result["outputs_error"] == "request_unavailable"
+    async with _socket(surface_runtime, bearer) as socket:
+        await _open(socket)
+        await _send(socket, {"type": "request.status", "request_id": "r1"})
+        result = await _recv(socket)
+        assert result["completed"] and not result["outputs_complete"] and result["outputs_error"] == "request_unavailable"
 
 
-async def test_client_retry(surface_runtime, monkeypatch, tmp_path):
-    from examples.surface_text import TextClient
+async def test_socket_retryable_status_errors(surface_runtime, monkeypatch):
     from storage import surface_text as store
-    import examples.surface_text as example
-    delays = []
-    def delay(attempt):
-        delays.append(attempt)
-        return .001
-    monkeypatch.setattr(example, "request_retry_delay", delay)
     attempts = []
     def lifecycle(_link, rid):
         attempts.append(rid)
@@ -364,10 +355,17 @@ async def test_client_retry(surface_runtime, monkeypatch, tmp_path):
     monkeypatch.setattr(store, "lifecycle", lifecycle)
     monkeypatch.setattr(store, "output_page", lambda *_: {"outputs": [], "outputs_complete": True, "after": 0, "lifecycle": state(completed=len(attempts) >= 5)})
     bearer, _ = await _register(surface_runtime)
-    client = TextClient(surface_runtime.base.replace("http:", "ws:")+"/api/surfaces/v1/conversations", bearer)
-    result = await asyncio.wait_for(client.run("r1", None, AsyncMock()), 4)
-    assert result["completed"] and len(attempts) == 5 and all(rid == "r1" for rid in attempts)
-    assert delays == [0, 1, 0]
+    async with _socket(surface_runtime, bearer) as socket:
+        await _open(socket)
+        for attempt in range(1, 6):
+            await _send(socket, {"type": "request.status", "request_id": "r1"})
+            result = await _recv(socket)
+            assert result["request_id"] == "r1"
+            if attempt in (1, 2, 4):
+                assert result == {"type": "request.error", "request_id": "r1", "code": "surface_registry_unavailable", "retryable": True}
+            else:
+                assert result["type"] == "request.status" and result["completed"] is (attempt == 5)
+    assert attempts == ["r1"] * 5
     assert [wire.request_retry_delay(i) for i in range(8)] == [.25, .5, 1, 2, 4, 5, 5, 5]
 
 
@@ -568,48 +566,45 @@ async def test_invalid_input_and_failed_storage_never_claim_success(surface_runt
                                 values={}, history_event={"kind": "retire", "reason": "session_archived"})
     assert surface_text.lifecycle(authenticate(bearer), "unconfirmed")["reason"] == "not_delivered"
 
-async def test_client_multiplexes_live_steers(launch_turns, surface_runtime, tmp_path):
-    """SURFACE-PULL-002: the TTS callback and later STT do not block the socket receive loop."""
-    from examples.surface_text import TextClient
+async def test_socket_multiple_steers_share_durable_stream(launch_turns, surface_runtime):
+    """SURFACE-PULL-002: multiple inputs share one Turn and remain independently readable."""
     runtime = surface_runtime
     bearer, _ = await _register(runtime)
     engine = get_cached_sqlite_engine()
-    contexts, spoken = [], []
-    first_heard, later_submitted, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    contexts = []
+    published, release = asyncio.Event(), asyncio.Event()
     manager = runtime.controller.session_turns
     manager._steer = AsyncMock(return_value=steer_result(SteerOutcome.ACCEPTED))
     async def run(_sid, context, text, **_):
         _bind_test_native_start(engine, context)
         contexts.append(context)
         await _foreground(engine, runtime, context, "First sentence.")
+        published.set()
         await release.wait()
         manager._terminalize_durable_turn(context.platform_specific["turn_token"], "completed",
                                          settled_by="terminal_result", evidence_kind="test_terminal")
     launch_turns(runtime, run)
-    async def say(text):
-        spoken.append(text)
-        first_heard.set()
-        await later_submitted.wait()
-    client = TextClient(runtime.base.replace("http:", "ws:")+"/api/surfaces/v1/conversations", bearer)
     try:
-        async with client.open(say):
-            await client.submit("first", "First STT")
-            await asyncio.wait_for(first_heard.wait(), 5)
-            await client.submit("second", "Second STT")
-            await client.submit("third", "Third STT")
+        async with _socket(runtime, bearer) as socket:
+            await _open(socket)
+            for rid, text in (("first", "First transcript"), ("second", "Second transcript"), ("third", "Third transcript")):
+                await _send(socket, {"type": "input.text", "request_id": rid, "text": text})
+                assert (await _recv(socket))["type"] == "input.accepted"
+                if rid == "first":
+                    await asyncio.wait_for(published.wait(), 5)
             async with asyncio.timeout(5):
                 while manager._steer.await_count < 2:
                     await asyncio.sleep(.01)
             assert len(contexts) == 1
             await _foreground(engine, runtime, contexts[0], "Later sentence.")
-            later_submitted.set()
             release.set()
-            results = await asyncio.wait_for(asyncio.gather(*(client.wait(r) for r in ("first", "second", "third"))), 5)
-            assert all(r["completed"] and r["outputs_complete"] for r in results)
-        assert spoken == ["First sentence.", "Later sentence."]
+            receipts = [await _poll(socket, rid, terminal=True) for rid in ("first", "second", "third")]
+            assert all(r["completed"] and r["outputs_complete"] for r in receipts)
+            assert len({r["turn_id"] for r in receipts}) == 1
+            assert all(r["stream_request_id"] == "first" for r in receipts)
+            assert [r["text"] for r in receipts[0]["outputs"]] == ["First sentence.", "Later sentence."]
     finally:
         release.set()
-        later_submitted.set()
 
 
 async def test_active_status_is_read_only_and_indexed(launch_turns, surface_runtime, monkeypatch):
@@ -764,23 +759,6 @@ async def test_projection_exception_preserves_lifecycle(monkeypatch):
     assert receipt["outputs_error"] == "request_unavailable" and not receipt["outputs_complete"]
 
 
-def test_example_init_keeps_bearer_private(tmp_path, monkeypatch, capsys):
-    """The example exposes only a digest and never overwrites an existing credential."""
-    import hashlib
-    import json
-    import sys
-    import examples.surface_text as example
-    path = tmp_path / "credential.json"
-    fixture_bearer = "fixture-only-bearer"
-    monkeypatch.setattr(example.secrets, "token_urlsafe", lambda _: fixture_bearer)
-    monkeypatch.setattr(sys, "argv", ["surface_text.py", "--init", "--credential", str(path)])
-    example.main()
-    assert capsys.readouterr().out.strip() == hashlib.sha256(fixture_bearer.encode()).hexdigest()
-    assert json.loads(path.read_text()) == {"bearer": fixture_bearer}
-    assert path.stat().st_mode & 0o777 == 0o600
-    with pytest.raises(SystemExit):
-        example.main()
-    assert json.loads(path.read_text()) == {"bearer": fixture_bearer}
 
 
 @pytest.mark.parametrize("kind", [["input.text"], {"type": "input.text"}])
@@ -796,9 +774,8 @@ async def test_malformed_type_keeps_valid_id_correlated(surface_runtime, kind):
         assert await _recv(socket) == {"type": "heartbeat"}
 
 
-async def test_client_unicode_frame_budget_preserves_other_requests(launch_turns, surface_runtime, tmp_path):
-    """Reject an oversized STT locally; an in-budget Unicode steer still works."""
-    from examples.surface_text import TextClient
+async def test_socket_unicode_steer_preserves_active_request(launch_turns, surface_runtime):
+    """An in-budget Unicode steer reaches durable admission without replacing active work."""
     runtime = surface_runtime
     bearer, _ = await _register(runtime)
     engine = get_cached_sqlite_engine()
@@ -812,22 +789,21 @@ async def test_client_unicode_frame_budget_preserves_other_requests(launch_turns
         manager._terminalize_durable_turn(context.platform_specific["turn_token"], "completed",
                                          settled_by="terminal_result", evidence_kind="test_terminal")
     launch_turns(runtime, run)
-    client = TextClient(runtime.base.replace("http:", "ws:")+"/api/surfaces/v1/conversations", bearer)
     try:
-        async with client.open(AsyncMock()):
-            await client.submit("first", "Keep working")
+        async with _socket(runtime, bearer) as socket:
+            await _open(socket)
+            await _send(socket, {"type": "input.text", "request_id": "first", "text": "Keep working"})
+            assert (await _recv(socket))["type"] == "input.accepted"
             await asyncio.wait_for(began.wait(), 5)
-            with pytest.raises(ValueError):
-                await client.submit("oversized", "\u4f60"*1500)
-            assert "oversized" not in client.pending and "oversized" not in client.drivers
-            await client.submit("unicode", "\u4f60"*700)
+            await socket.send(json.dumps({"type": "input.text", "request_id": "unicode", "text": "你" * 700}, ensure_ascii=False))
+            assert (await _recv(socket))["type"] == "input.accepted"
             async with asyncio.timeout(5):
                 while manager._steer.await_count < 1:
                     await asyncio.sleep(.01)
             with engine.connect() as conn:
-                assert conn.scalar(select(messages.c.id).where(messages.c.content_text == "\u4f60"*700))
+                assert conn.scalar(select(messages.c.id).where(messages.c.content_text == "你" * 700))
             finish.set()
-            receipts = await asyncio.wait_for(asyncio.gather(client.wait("first"), client.wait("unicode")), 5)
+            receipts = [await _poll(socket, rid, terminal=True) for rid in ("first", "unicode")]
             assert all(receipt["completed"] for receipt in receipts)
     finally:
         finish.set()

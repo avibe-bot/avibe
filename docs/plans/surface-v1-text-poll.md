@@ -14,7 +14,7 @@ references are bounded connection-local data, not observers.
 
 Caller STT -> authenticated input -> ordinary atomic request/Delivery admission
 -> SessionTurnManager -> committed Web result -> authorized page -> adapter
-sentence deduplication -> caller TTS. Later inputs steer like Web. Exact retries
+client-owned presentation or TTS. Later inputs steer like Web. Exact retries
 reuse durable work; status is a pure read and lifecycle survives projection
 failure. Recipient filtering precedes pagination limits. Unaddressed mixed-Turn
 output is withheld conservatively; addressed output needs durable input mapping.
@@ -45,65 +45,41 @@ installation identity preserve rollback/reset fences without migration changes.
 Revocation does not automatically retire accepted durable work; changing that
 policy remains a security-owner decision.
 
-## Evidence and delivery
+## Delivery scope and evidence
 
-Authoritative behavior matrix, exact red/green commands, logs and full review
-inventory: `~/.avibe/scratch/voice-surface/ERRORS.md`. The old push contract and
-pre-decision chronological evidence are archived separately. Runnable contract:
-`docs/surface-text.md`, `examples/surface_text.py`; the scratch QUICKSTART-en.md
-is synchronized from the documentation.
+The delivered interface is the raw text protocol in `docs/surface-text.md`.
+There is no bundled Python playback client. Clients own STT/TTS, polling,
+reconnect and provider cleanup. Durable output identifiers, revisions and scalar
+offsets describe text, not audio delivery. Documentation includes Owner enrollment,
+bearer authentication, open/input/status/heartbeat frames and same-ID recovery.
+The scratch QUICKSTART-en.md mirrors that guide.
 
-Prior independent clean heads: pull `349a751e96`, security `7586378470`, and
-PR1a semantic rebase `ba78916e6e`. The original clean head is preserved at
-`refs/backup/surface-v1-text-poll-pre-rebase-75863784`. The historical findings-bearing heads and their dispositions remain recorded
-for the breaker; the current human-review closure is described below.
-The bearer decision first changes behavior tests on unchanged ba78916e before
-production edits. Real socket tests use production policy, isolated enrollment
-and fake STT/TTS/backend work; no live Twilio call or device is involved.
+The prior client-bearing head is retained locally at
+`refs/backup/surface-v1-text-poll-with-example-24d850`
+(`24d850555353e3ab3d93bc50a1454770749d32bf`). Its implementation and client-only
+scenarios are outside this PR. Mixed tests retain real server consumption using
+raw frames. The removal changes no server code, shared Delivery/Turn behavior,
+authorization, credential policy or wire fields.
 
-Final integration runs Surface/process/IPC/cold imports, relevant broad suites,
-changed-Python Ruff and diff checks, followed by a fresh full-diff exact-head
-Claude review. Only then push/open PR to master, request remote review, and
-track CI/Codex/human review with a durable combined Watch. No merge, deployment,
-installation, service restart or live/device operation is authorized.
+The Controller handoff stays bounded to 128 in-progress attempts, deduplicated
+per Delivery. Each wake enters the shared dispatcher directly, without a private
+FIFO or retry timer. The reserved-work ordering test consumes Surface and Web
+inputs at the backend. A slow Session lookup before shared admission may still
+allow a later input to overtake it; Web shares this gap. That issue is tracked
+separately from this scope and is not claimed fixed.
 
-## Scoped human-review closure
+Registered provenance reaches only the model input header, with the once-per-
+context explanation that Avibe cannot identify the person behind a connected
+line. TCP management requires positively resolved caller identity; adapter
+connections retain bearer-only admission.
 
-PM1353/orchestrator1358 authorized one round for cyh's seven requirements after
-the third findings-bearing head ecde02c4. The complete inventory and decision
-are in scratch PR2-REVIEW-CLOSURE-en.md. A further repeat stops the lane.
+Hermetic server/protocol/process/IPC/cold-import tests, relevant broad validation,
+Ruff and diff checks precede independent exact-head review. The PR checklist
+maps every requirement to code and named behavior tests, distinguishing inherited
+transport limits and native Windows evidence gaps. New-head CI, Codex and human
+acceptance are required after push; previous-head passes do not transfer.
 
-Registered Surface facts project only into the model input header; adapters
-must authenticate speakers independently of caller ID. Controller handoff is
-bounded to128 in-progress Delivery wake attempts, deduplicated per Delivery,
-independent of the connection. Each enters the shared dispatcher immediately;
-only existing Delivery admission owns order across Surface and Web. It calls the existing persisted
-dispatch/admission owner once, never follows output or retries on a timer.
-Status is read-only. Unknown TCP process identity fails closed only for Surface
-management; adapter bearer policy and general local_caller defaults remain.
-
-Client live speech begins on non-duplicate acceptance in this connection. Status-only is silent on reused IDs.
-TTS failures pause one speaker and return visibly; callers explicitly retry once,
-skip or abort. Exact sentence text+occurrence within an output preserves spoken
-identities across revisions within this connection; revisions still invalidate queued stale work.
-Windows has not been verified on a real machine. Polling-cost optimization is
-outside this round. Tests-first evidence: closure-red.txt, 9failed/2passed on
-unchanged ecde02c4; all review requirements retain their consuming regression.
-
-PM1411/orchestrator1413 authorizes the three-item follow-up to human review on
-49bf7a44: remove the Surface-specific FIFO, scope all adapter tasks and waits to
-one connection, and explain registered input as a line whose speaker Avibe
-cannot identify. Provider cancellation, timeout and exception use the explicit
-retry/skip path; intentional close cancels/joins the scope and settles waits.
-The shared Delivery/Turn core is unchanged. Red/green evidence and the complete
-finding inventory remain in ERRORS.md; independent clean review precedes push.
-
-PM1434/orchestrator1436 reduces the example after repeated executor cancellation
-findings at b2c88b3. Playback progress is memory-only for each connection. Remove
-spoken-ID files, seen-path/--seen and connection executors entirely. Status
-reconnect and a first duplicate acceptance recover durable text silently; exact
-retries of work already accepted live in the same connection retain eligibility.
-TaskGroup alone cancels and joins connection tasks, including repeated caller
-cancellation during provider cleanup. No server fields or Delivery/Turn changes.
-Another lifecycle recurrence stops example remediation for PM to remove it from
-the PR. Fresh independent clean review is required before push.
+Authoritative scope decisions, historical findings, red/green evidence and
+verification gaps remain in `~/.avibe/scratch/voice-surface/ERRORS.md` and
+`PR2-REVIEW-CLOSURE-en.md`. No merge, live provider, device or service action is
+authorized by this implementation contract.
