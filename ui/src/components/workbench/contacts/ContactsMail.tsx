@@ -240,7 +240,7 @@ function OpenThread({ letterId, selection, now, isDesktop, botForHandle, botsLis
           });
         }}
         inContacts={(address) => friends.friends.some((item) => item.address.toLowerCase() === address.toLowerCase())}
-        onDecide={(id, answer, signed) => void send.decide(thread.letters.find((letter) => letter.id === id), answer, signed)}
+        onDecide={(id, answer) => void send.decide(thread.letters.find((letter) => letter.id === id), answer)}
         deciding={send.deciding}
         changedLetterId={send.changedLetterId}
         onBlock={last && thread.blockable ? () => void act(async () => {

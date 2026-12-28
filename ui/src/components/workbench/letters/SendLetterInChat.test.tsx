@@ -30,7 +30,7 @@ const state = { letter: {} as Record<string, unknown>, earlier: [] as object[], 
 const answer = (body: object, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 const waits = (more: object = {}) => ({
   id: 'L', at: '2026-12-28T10:00:00Z', mine: true, who: WU, text: '可以用您的照片吗？', files: [], later: [], missing: [], more_missing: 0, cut: false,
-  state: 'asks', asksWhy: 'stranger', first: true, lookalike: null, digest: 'd1', signature: '歪比，studio 的 AI 伙伴', signed: true, ...more,
+  state: 'asks', asksWhy: 'stranger', first: true, lookalike: null, digest: 'd1', ...more,
 });
 
 function serve(path: string, init?: RequestInit): Response | Promise<Response> {
@@ -83,24 +83,23 @@ describe('a letter that waits, in the chat', () => {
   it('goes with his yes, for the words he saw, and says so in the place of the buttons', async () => {
     show();
     expect(await screen.findByText(/可以用您的照片吗/)).toBeTruthy();
-    expect(screen.getByText(/歪比，studio 的 AI 伙伴/)).toBeTruthy();
+    expect(screen.queryByRole('switch')).toBeNull();
     expect(screen.queryByText(LINE)).toBeNull();
     await press('发送');
     await screen.findByText('正在发送…');
-    expect(decided()).toEqual([{ id: 'L', answer: 'send', digest: 'd1', signed: true }]);
+    expect(decided()).toEqual([{ id: 'L', answer: 'send', digest: 'd1' }]);
     expect(screen.queryByRole('button', { name: '发送' })).toBeNull();
     // It was read in a chat. That is not reading the thread.
     expect(state.posts.map(([path]) => path)).not.toContain('/api/mail/threads/seen');
   });
 
-  it('leaves the signature out when he does, and stays when he says no', async () => {
+  it('stays when he says no', async () => {
     show();
-    fireEvent.click(await screen.findByRole('switch', { name: '署名' }));
-    expect(screen.queryByText(/歪比，studio 的 AI 伙伴/)).toBeNull();
+    await screen.findByRole('button', { name: '不发' });
     state.decide = async () => { state.letter = { ...state.letter, state: 'declined' }; return answer({ state: 'declined' }); };
     await press('不发');
     await screen.findByText('你没让发');
-    expect(decided()).toEqual([{ id: 'L', answer: 'decline', digest: 'd1', signed: false }]);
+    expect(decided()).toEqual([{ id: 'L', answer: 'decline', digest: 'd1' }]);
   });
 
   it('sends nothing when the words are not those any more, and shows the new ones', async () => {
@@ -161,13 +160,13 @@ describe('a letter that waits, in the chat', () => {
   it('says how it went as the letter has it, whoever decided it and wherever', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     show();
-    await screen.findByText(/歪比，studio 的 AI 伙伴/);
-    // On his other device he left the signature out and sent it. This card stands open and still has it in.
-    state.letter = { ...state.letter, state: 'sent', signed: false };
+    await screen.findByRole('button', { name: '发送' });
+    // He sent it on his other device. This card still stands open.
+    state.letter = { ...state.letter, state: 'sent' };
     act(() => changed());
     await vi.advanceTimersByTimeAsync(10_000);
     await screen.findByText('已发出');
-    expect(screen.queryByText(/歪比，studio 的 AI 伙伴/)).toBeNull();
+    expect(screen.queryByRole('button', { name: '发送' })).toBeNull();
     expect(apiFetchMock.mock.calls.every(([path]) => !path.includes('/thread?') || path.endsWith('?id=L&alone=1'))).toBe(true);
   });
 

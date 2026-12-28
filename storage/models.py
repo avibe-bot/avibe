@@ -539,7 +539,7 @@ mail_sending = Table(
     Column("refs_json", Text, nullable=False),
     Column("files_json", Text, nullable=False),
     Column("digest", String, nullable=False),
-    # Who writes, in one line, where his user wants that said. Apart from the text, for he can leave it out.
+    # Always empty: nothing is put under a mail. They go with the next migration of this table.
     Column("signature", Text),
     Column("signed", Boolean),
     Column("state", String, nullable=False),

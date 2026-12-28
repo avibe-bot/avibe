@@ -165,7 +165,7 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
 
     def decide():
         with admitted(write=True) as (conn, book, _, epoch):
-            state = mail_sending.decide(conn, book.scope, epoch, data["id"], data["digest"], data["answer"] == "send", data.get("signed", True))
+            state = mail_sending.decide(conn, book.scope, epoch, data["id"], data["digest"], data["answer"] == "send")
             return dict(state=state)
 
     def run():

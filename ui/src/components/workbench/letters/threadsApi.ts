@@ -99,7 +99,6 @@ function parseLetter(raw: unknown): MailLetter | null {
   return {
     ...(why ? { asksWhy: why, first: raw.first === true, digest: nullableStr(raw.digest) } : {}),
     ...(isRecord(raw.lookalike) && like ? { lookalike: { address: like, name: nonEmptyStr(raw.lookalike.name) ?? like } } : {}),
-    ...(nonEmptyStr(raw.signature) ? { signature: nonEmptyStr(raw.signature), signed: raw.signed === true } : {}),
     ...(raw.mine ? { from: nonEmptyStr(raw.from), subject: nonEmptyStr(raw.subject), otherSubject: raw.otherSubject === true } : {}),
     id, who, at: strOrEmpty(raw.at), mine: raw.mine, text: strOrEmpty(raw.text), files, later, laterUntil, left: missing, moreLeft: moreMissing, cut,
     replyTo: nullableStr(raw.replyTo), ...sent(raw),
@@ -155,6 +154,6 @@ export async function seenThread(letterId: string): Promise<void> {
 }
 
 /** His answer to a letter of ours that waits, for exactly the words he saw (`digest`). `changed`: they are not these any more. */
-export async function decideLetter(id: string, answer: 'send' | 'decline', digest: string, signed: boolean): Promise<void> {
-  await postLettersJson('/api/mail/sending/decide', { id, answer, digest, signed }, makeError, parseFriendsRefusal);
+export async function decideLetter(id: string, answer: 'send' | 'decline', digest: string): Promise<void> {
+  await postLettersJson('/api/mail/sending/decide', { id, answer, digest }, makeError, parseFriendsRefusal);
 }

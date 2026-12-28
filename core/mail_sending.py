@@ -77,8 +77,6 @@ class Draft:
     body: str
     parent: object | None
     refs: tuple[str, ...]
-    #: Who writes, in one line under the first letter of a thread. Beside the text, for his user can leave it out.
-    signature: str | None = None
     #: Why his user is asked before it goes. None: it goes by itself.
     asks: str | None = None
 
@@ -147,7 +145,7 @@ def _clean(text: str, limit: int, without: str = "") -> str:
     return " ".join(_CONTROL.sub(" ", kept).split()).replace("=?", "= ?")[:limit].strip()
 
 
-def draft(conn, binding: Binding, label: str, session_id: str, address: str, body: str, subject: str | None, answers: int | None, language: str = "en") -> Draft:
+def draft(conn, binding: Binding, label: str, session_id: str, address: str, body: str, subject: str | None, answers: int | None) -> Draft:
     scope = asdict(binding)
     if not mail_names.sending_released(conn, address):
         raise MailError("outside_address")
@@ -176,9 +174,7 @@ def draft(conn, binding: Binding, label: str, session_id: str, address: str, bod
         raise MailError("no_text")
     called = mail_names._bots(conn).get(bot) or ""
     display = "" if "=?" in called else _clean(called, 100, "<>\"\\,;:@")
-    signature = None if parent is not None else signed_by(display or name, label, language)
-    # With the line under it, which he may leave in: it is part of what goes out.
-    if len(body.encode(errors="replace")) + (len(f"\n\n{signature}".encode()) if signature else 0) > mail.MAX_BODY_BYTES:
+    if len(body.encode(errors="replace")) > mail.MAX_BODY_BYTES:
         raise MailError("too_large")
     subject = _clean(subject or "", mail.MAX_SUBJECT_CHARS)
     if not subject and parent is not None:
@@ -198,14 +194,7 @@ def draft(conn, binding: Binding, label: str, session_id: str, address: str, bod
         # Also what the mail itself named: the other side may have begun it long before us.
         named = [*json.loads(parent.outside or "{}").get("refs", ()), *above]
         refs = [ref for ref in dict.fromkeys(named) if REFERENCE.match(ref) and ref != parent.peer_message_id][-19:] + [parent.peer_message_id]
-    return Draft(bot, name, label, display, f"{local}@{domain.lower()}", subject, body.encode(errors="replace").decode(), parent, tuple(refs), signature, why)
-
-
-def signed_by(name: str, label: str, language: str) -> str:
-    """In the language of this Avibe. The other side is told once in each thread that a partner writes, and whose."""
-    from vibe.i18n import normalize_language, t
-
-    return _clean(t("mail.signature", normalize_language(language), name=name, avibe=label), 200)
+    return Draft(bot, name, label, display, f"{local}@{domain.lower()}", subject, body.encode(errors="replace").decode(), parent, tuple(refs), why)
 
 
 def _plain(path, limit: int) -> bytes:
@@ -244,7 +233,7 @@ def read_files(paths) -> list[File]:
 
 def digest(letter_id: str, one: Draft, files: list[File]) -> str:
     """Of everything that goes out, each part with its length before it: a yes is for exactly this."""
-    parts = [letter_id, one.name, one.label, one.display, one.to, one.subject, one.body, one.signature or "", str(len(one.refs)), *one.refs, str(len(files))]
+    parts = [letter_id, one.name, one.label, one.display, one.to, one.subject, one.body, str(len(one.refs)), *one.refs, str(len(files))]
     for file in files:
         parts += [file.name, file.type, hashlib.sha256(file.data).hexdigest()]
     whole = hashlib.sha256(b"avibe-mail:outgoing-letter:v1\0")
@@ -257,7 +246,7 @@ def digest(letter_id: str, one: Draft, files: list[File]) -> str:
 def write(store: mail.MailStore, config, session_id: str, address: str, body: str, *, subject=None, files=(), answers=None) -> str:
     """Off the controller's loop. The files are copied before any lock; if no mail comes of it, they go again."""
     binding, label = bound(config)
-    args = binding, label, session_id, address, body, subject, answers, getattr(config, "language", None) or "en"
+    args = binding, label, session_id, address, body, subject, answers
     with store._connection(history=True) as conn:
         draft(conn, *args)  # Whatever is refused anyway is refused before a file is read.
     found, now = read_files(files), mail._now()
@@ -285,7 +274,7 @@ def _keep(conn, binding: Binding, epoch: str, uid: str, letter_id: str, one: Dra
     conn.execute(outbox.insert().values(letter_id=letter_id, row_id=uid, state="waiting", queued_at=stamp, waiting_since=stamp, stranger=True))
     conn.execute(sending.insert().values(
         row_id=uid, letter_id=letter_id, **asdict(binding), pairing_epoch=epoch, name=one.name, label=one.label, display=one.display, refs_json=json.dumps(one.refs),
-        files_json=json.dumps(files, ensure_ascii=False), digest=whole, signature=one.signature, signed=bool(one.signature), state="ready", tries=0, due_at=stamp,
+        files_json=json.dumps(files, ensure_ascii=False), digest=whole, state="ready", tries=0, due_at=stamp,
         until=(now + TRIED_FOR).isoformat()))
     if one.asks:
         ask(conn, uid, one.asks, now)
@@ -299,7 +288,7 @@ def ask(conn, uid: str, why: str, now: datetime) -> None:
     conn.execute(outbox.update().where(outbox.c.row_id == uid, outbox.c.state == "waiting").values(reason=ASKS[why]))
 
 
-def decide(conn, scope: dict, epoch: str, uid: str, whole: str, send: bool, signed: bool) -> str:
+def decide(conn, scope: dict, epoch: str, uid: str, whole: str, send: bool) -> str:
     """His answer to the very mail he saw, and to no other. Where it stands now. It is spent with this: whatever comes next asks anew."""
     now = mail._now()
     row = conn.execute(select(sending, letters.c.to_addr, letters.c.from_bot).join(letters, letters.c.id == sending.c.row_id).where(
@@ -316,8 +305,7 @@ def decide(conn, scope: dict, epoch: str, uid: str, whole: str, send: bool, sign
         end(conn, uid, refused)
         return "not_sent"
     stamp = now.isoformat()
-    conn.execute(sending.update().filter_by(row_id=uid).values(state="ready", reason=None, approved_at=stamp, signed=bool(row.signature) and signed, tries=0, due_at=stamp,
-                                                               until=(now + TRIED_FOR).isoformat()))
+    conn.execute(sending.update().filter_by(row_id=uid).values(state="ready", reason=None, approved_at=stamp, tries=0, due_at=stamp, until=(now + TRIED_FOR).isoformat()))
     conn.execute(outbox.update().where(outbox.c.row_id == uid, outbox.c.state == "waiting").values(reason=None))
     conn.execution_options(mail_friends_changed=True)
     return "sending"
@@ -473,13 +461,12 @@ def leaving(store: mail.MailStore, binding: Binding, epoch: str, label: str, uid
             files.append(File(file["name"], file["type"], _plain(mail_files.place(uid, file), FILES_BYTES + 1)))
     except OSError:
         files = None
-    one = Draft(row.from_bot, row.name, row.label, row.display, row.to_addr, row.subject, row.body, None, tuple(json.loads(row.refs_json)), row.signature)
+    one = Draft(row.from_bot, row.name, row.label, row.display, row.to_addr, row.subject, row.body, None, tuple(json.loads(row.refs_json)))
     if files is None or digest(row.letter_id, one, files) != row.digest:
         with store._connection(write=True, history=True) as conn:
             end(conn, uid, "failed")  # Something here is not what was written any more.
         return None
-    return dict(letter_id=row.letter_id, name=one.name, label=one.label, display=one.display, to=one.to, subject=one.subject,
-                text=f"{one.body.rstrip()}\n\n{one.signature}" if one.signature and row.signed else one.body,
+    return dict(letter_id=row.letter_id, name=one.name, label=one.label, display=one.display, to=one.to, subject=one.subject, text=one.body,
                 files=[dict(name=f.name, type=f.type, data=base64.b64encode(f.data).decode()) for f in files],
                 in_reply_to=one.refs[-1] if one.refs else None, references=list(one.refs)), tries, bool(row.attempted_at)
 

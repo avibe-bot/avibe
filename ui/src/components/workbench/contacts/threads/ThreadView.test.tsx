@@ -183,16 +183,13 @@ describe('a mail thread, open', () => {
     expect(document.querySelectorAll('[data-send="add"]')).toHaveLength(1);
   });
 
-  it('hands his answer over with the signature as he left it, and the words above follow', () => {
+  it('hands his answer over for the letter he saw', () => {
     const onDecide = vi.fn();
-    const waiting = letter(true, zhou, { state: 'asks', text: '照片收到了。', signature: 'Vibey, an AI partner' });
+    const waiting = letter(true, zhou, { state: 'asks', text: '照片收到了。' });
     render(view(strange([letter(false, zhou), waiting]), { onDecide }));
-    const body = () => [...document.querySelectorAll('[data-letter-body]')].pop()?.textContent ?? '';
-    expect(body()).toContain('Vibey, an AI partner');
-    fireEvent.click(document.querySelector<HTMLElement>('[data-send-signature] button')!);
-    expect(body()).toBe('照片收到了。');
+    expect([...document.querySelectorAll('[data-letter-body]')].pop()?.textContent).toBe('照片收到了。');
     fireEvent.click(document.querySelector<HTMLElement>('[data-send="send"]')!);
-    expect(onDecide).toHaveBeenCalledWith(waiting.id, 'send', false);
+    expect(onDecide).toHaveBeenCalledWith(waiting.id, 'send');
   });
 
   it('offers talking to the partner about a letter of ours too, but not about one that still waits for his answer', () => {

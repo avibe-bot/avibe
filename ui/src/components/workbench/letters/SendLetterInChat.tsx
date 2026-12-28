@@ -63,7 +63,7 @@ export default function SendLetterInChat({ letterId, line, readOnly = false }: {
         deciding={deciding?.answer ?? (readOnly ? 'send' : null)}
         changed={changedLetterId === letterId}
         onAddPerson={readOnly ? undefined : (address) => void add(address)}
-        onDecide={readOnly ? nothing : (_, answer, signed) => void decide(letter, answer, signed)}
+        onDecide={readOnly ? nothing : (_, answer) => void decide(letter, answer)}
         onOpenThread={() => navigate(mailPath({ tab: 'all', card: null, bot: null, like: null, open: letterId }))}
       />
       {refused || (failedLetterId === letterId && letter.state === 'asks') ? <p role="alert" className="px-1 text-xs leading-relaxed text-destructive-ink">{refused ?? t(refreshError ? 'contacts.mailFriends.refusal.timedOut' : 'contacts.mail.send.failed')}</p> : null}

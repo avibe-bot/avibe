@@ -123,15 +123,12 @@ export interface MailLetter {
   /** Only for `mine`, to another Avibe: how far it got, in the words a single letter has for it today. */
   delivery?: ExchangedLetterState | null;
   /** Why a letter of ours asks him first: the address is not in Contacts; it answers an automatic mail; somebody
-   *  marked this partner's mail as spam, and for thirty days every one asks. */
+   *  reported a mail from this Avibe as spam, and for thirty days every one asks. */
   asksWhy?: 'stranger' | 'automatic' | 'complained' | null;
   /** With `stranger`, only when it is true: nobody here ever exchanged mail with this address. */
   first?: boolean;
   /** Its address or name looks like somebody's who stands in Contacts, and is another: that one. */
   lookalike?: { name: string; address: string } | null;
-  /** The line our first letter of a thread ends with, and whether he leaves it in. Part of the text. */
-  signature?: string | null;
-  signed?: boolean;
   /** Only while it asks: handed back with his answer, so that his yes is for exactly the words he saw. */
   digest?: string | null;
   /** A letter that came and wants its answers elsewhere. Ours goes to the sender all the same. */
@@ -139,9 +136,6 @@ export interface MailLetter {
   /** Why this one letter lies where it lies. */
   reason?: QuietSenderReason | null;
 }
-
-/** The words of a letter as they go out: with the signature while he leaves it in. */
-export const wholeText = (letter: MailLetter) => (letter.signature && letter.signed !== false ? `${letter.text}\n\n${letter.signature}` : letter.text);
 
 export type MailBox = 'all' | 'strangers' | 'junk';
 

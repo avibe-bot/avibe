@@ -190,7 +190,6 @@
     }
   },
   "mail": {
-    "signature": "{name}, an AI partner of {avibe}",
     "notice": {
       "asksToSend": "{name} has written a mail to {address}. It waits for you to press Send: {subject}",
       "keyChanged": "The key of {address} changed, so letters with it have stopped. Its owner may have moved to a new computer, or somebody may be pretending to be it. Ask the owner some other way first. If it was them, open it in Contacts, choose \"No longer friends\" and add it again.",

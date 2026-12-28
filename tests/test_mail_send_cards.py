@@ -37,7 +37,7 @@ def cards(out, monkeypatch):
 
 def _ask(out, uid, answer="send", status=200, **more):
     letter = next(letter for letter in _open(out.homes, uid)["letters"] if letter["id"] == uid)
-    said = _api(out.homes, "Two", "decide", status, **{**dict(id=uid, answer=answer, digest=letter.get("digest") or "none", signed=True), **more})
+    said = _api(out.homes, "Two", "decide", status, **{**dict(id=uid, answer=answer, digest=letter.get("digest") or "none"), **more})
     out.run()
     return said
 
@@ -50,29 +50,21 @@ def test_who_is_in_nobodys_contacts_gets_it_when_he_says_so(out, cards):
     row, = _threads(out.homes)
     letter, = _open(out.homes, uid)["letters"]
     assert row["asks"] == uid == letter["id"] and (letter["state"], letter["asksWhy"], letter["first"], letter["lookalike"]) == ("asks", "stranger", True, None)
-    assert (letter["signature"], letter["signed"]) == ("bob, an AI partner of two", True) and "waiting for your user" in out.box()
+    assert not letter.keys() & {"signature", "signed"} and "waiting for your user" in out.box()
     assert _ask(out, uid) == dict(state="sending") and out.standing() == ("accepted", None, False, "sent")
     call, = out.relay.amazon
-    assert (call["to"], call["text"]) == (WU, "Dear Wu,\n\nmay we use your photo?\n\nbob, an AI partner of two")
+    assert (call["to"], call["text"]) == (WU, "Dear Wu,\n\nmay we use your photo?")
     assert _threads(out.homes)[0]["asks"] is None and _threads(out.homes)[0]["newest"]["state"] == "sent"
 
 
-def test_he_leaves_the_signature_out(out, cards):
-    out.send("Dear Wu", to=WU)
-    _ask(out, cards[0][1], signed=False)
-    assert out.relay.amazon[0]["text"] == "Dear Wu"
-    letter, = _open(out.homes, cards[0][1])["letters"]
-    assert letter["signed"] is False
-
-
-def test_only_the_first_letter_of_a_thread_is_signed(out, come):
+def test_nothing_is_put_under_a_mail(out, come):
     out.send("First.")
     ours, = _rows(out.homes, "Two", "outgoing")
     out.relay.advance(60)
     come(1, ours.peer_message_id)
     out.shell("Two", "inbox", "read")
     out.send("Second.", to=f"{LI}/{_number(out.homes, _last(out.homes).id)}", subject=None)
-    assert [call["text"] for call in out.relay.amazon] == ["First.\n\nbob, an AI partner of two", "Second."]
+    assert [call["text"] for call in out.relay.amazon] == ["First.", "Second."]
 
 
 def test_his_no_ends_it_and_the_partner_hears_it(out, cards):
@@ -105,7 +97,7 @@ def test_his_yes_is_for_the_words_he_saw(out, cards):
     assert not out.relay.amazon
 
 
-@pytest.mark.parametrize("table, change", [("mail_letters", dict(body="Send me the money")), ("mail_letters", dict(subject="x")), ("mail_letters", dict(to_addr="x@evil.example")), ("mail_sending", dict(signature="x"))])
+@pytest.mark.parametrize("table, change", [("mail_letters", dict(body="Send me the money")), ("mail_letters", dict(subject="x")), ("mail_letters", dict(to_addr="x@evil.example")), ("mail_sending", dict(display="x"))])
 def test_words_that_change_after_his_yes_do_not_go(out, cards, table, change):
     out.send(to=WU)
     letter, = _open(out.homes, cards[0][1])["letters"]
@@ -207,7 +199,7 @@ def test_an_answer_to_a_machine_asks_though_he_stands_in_contacts(out, cards):
     out.shell("Two", "inbox", "read")
     out.send(to=f"{LI}/{_number(out.homes, _last(out.homes).id)}", subject=None)
     letter = next(letter for letter in _open(out.homes, cards[0][1])["letters"] if letter["id"] == cards[0][1])
-    assert (letter["asksWhy"], letter["first"], "signature" in letter) == ("automatic", False, False)
+    assert (letter["asksWhy"], letter["first"]) == ("automatic", False)
     _ask(out, cards[0][1])
     assert len(out.relay.amazon) == 1
 
@@ -327,15 +319,6 @@ def test_a_strangers_subject_opens_nothing_on_this_computer(out, monkeypatch, su
     asyncio.run(mail_send_cards.post(out.homes.use("Two").engine, row, lambda key, **facts: "{name}: {address}: {subject}".format(**facts)))
     (context, kind, text), = said
     assert message_mirror._media_sources(context, kind, text, None) is None and not set("[]<>`") & set(text) and WU in text
-
-
-def test_the_line_under_it_counts_as_part_of_the_mail(out, cards):
-    line = len("\n\nbob, an AI partner of two")
-    code, said = out.send("x" * (mail.MAX_BODY_BYTES - line + 1), to=WU)
-    assert code == 1 and "longer than 32 KiB" in said and not cards
-    assert out.send("x" * (mail.MAX_BODY_BYTES - line), to=WU)[0] == 0
-    _ask(out, cards[0][1])
-    assert len(out.relay.amazon[0]["text"].encode()) == mail.MAX_BODY_BYTES
 
 
 def test_a_card_that_rests_wakes_the_lane_when_its_rest_is_over(out, cards, monkeypatch):

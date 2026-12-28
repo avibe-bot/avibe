@@ -11026,7 +11026,6 @@
         "addHint": "Once it is in Contacts, letters to this address no longer ask you first. This one still waits for you.",
         "failed": "That did not go through. Press it again.",
         "cannotEdit": "To change the words, tell {{partner}}.",
-        "signature": "Signature",
         "why": {
           "stranger": "This address is not in Contacts.",
           "strangerFirst": "This address is not in Contacts, and no mail was ever exchanged with it.",
