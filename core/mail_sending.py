@@ -12,7 +12,6 @@ import json
 import logging
 import mimetypes
 import os
-import re
 import shutil
 import stat
 from dataclasses import asdict, dataclass
@@ -24,12 +23,13 @@ from uuid import uuid4
 from sqlalchemy import false, func, select
 from sqlalchemy.dialects.sqlite import insert
 
-from core import mail, mail_box, mail_files, mail_friends, mail_names
+from core import mail, mail_box, mail_files, mail_friends, mail_names, mail_threads
 from core.folder_health import read_folder_sync
 from core.mail import Address, Envelope, MailError
 from core.mail_content import _CONTROL
-from core.mail_outside import _DIRECTION, _TYPE, File, contact, person
+from core.mail_outside import _DIRECTION, _TYPE, REFERENCE, File, contact, person
 from core.mail_pins import Binding
+from core.mail_threads import ANSWER
 from core.ulid import ulid
 from storage.agent_messages import reserve_number
 from storage.agent_session_rows import reserve_write_lock
@@ -45,8 +45,6 @@ IN_HAND = timedelta(seconds=180)
 KINDS = frozenset(("ade adp app asp bas bat cer chm cmd com cpl crt csh der exe fxp gadget hlp hta inf ins isp its js jse ksh lib lnk mad maf mag mam maq mar mas mat "
                    "mau mav maw mda mdb mde mdt mdw mdz msc msh msh1 msh2 mshxml msh1xml msh2xml msi msp mst ops pcd pif plg prf prg reg scf scr sct shb shs sys ps1 ps1xml ps2 ps2xml "
                    "psc1 psc2 tmp url vb vbe vbs vps vsmacros vss vst vsw vxd ws wsc wsf wsh xnk").split())
-_REFERENCE = re.compile(r"(?=.{1,255}\Z)<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,128}@[A-Za-z0-9.-]{1,128}>\Z", re.A)
-_ANSWER = re.compile(r"\s*(re|aw|sv|antw|回复|回覆|答复|答覆)\s*[:：]", re.I)
 #: How far a mail has come, as avibe.bot counts it. It only goes forward, whichever word comes first. What was not taken for now can still be
 #: refused for good.
 _RANK = {"ready": 0, "sending": 1, "uncertain": 2, "sent": 3, "not_taken": 4, "complained": 6}
@@ -134,7 +132,7 @@ def draft(conn, binding: Binding, label: str, session_id: str, address: str, bod
         raise MailError("too_large")
     subject = _clean(subject or "", mail.MAX_SUBJECT_CHARS)
     if not subject and parent is not None:
-        subject = _clean(parent.subject if _ANSWER.match(parent.subject) else f"Re: {parent.subject}", mail.MAX_SUBJECT_CHARS)
+        subject = _clean(parent.subject if ANSWER.match(parent.subject) else f"Re: {parent.subject}", mail.MAX_SUBJECT_CHARS)
     if not subject:
         raise MailError("no_subject")
     mail._check_rates(conn, bot, "", mail._now(), peer_match=false())
@@ -143,10 +141,12 @@ def draft(conn, binding: Binding, label: str, session_id: str, address: str, bod
     # As it stands in his Contacts, never as it was typed this time.
     local, _, domain = json.loads(contact(conn, scope, address).payload_json)["address"].rpartition("@")
     refs = []
-    if parent is not None and parent.peer_message_id and _REFERENCE.match(parent.peer_message_id):
+    if parent is not None and parent.peer_message_id and REFERENCE.match(parent.peer_message_id):
         above = conn.scalars(select(letters.c.peer_message_id).where(
             letters.c.thread_id == parent.thread_id, letters.c.date < parent.date, letters.c.peer_message_id.is_not(None)).order_by(letters.c.date)).all()
-        refs = [ref for ref in dict.fromkeys(above) if _REFERENCE.match(ref)][-19:] + [parent.peer_message_id]
+        # Also what the mail itself named: the other side may have begun it long before us.
+        named = [*json.loads(parent.outside or "{}").get("refs", ()), *above]
+        refs = [ref for ref in dict.fromkeys(named) if REFERENCE.match(ref) and ref != parent.peer_message_id][-19:] + [parent.peer_message_id]
     display = _clean(mail_names._bots(conn).get(bot) or "", 100, "<>\"\\,;:@")
     return Draft(bot, name, label, "" if "=?" in display else display, f"{local}@{domain.lower()}", subject, body.encode(errors="replace").decode(), parent, tuple(refs))
 
@@ -229,6 +229,7 @@ def _keep(conn, binding: Binding, epoch: str, uid: str, letter_id: str, one: Dra
     conn.execute(sending.insert().values(
         row_id=uid, letter_id=letter_id, **asdict(binding), pairing_epoch=epoch, name=one.name, label=one.label, display=one.display, refs_json=json.dumps(one.refs),
         files_json=json.dumps(files, ensure_ascii=False), digest=whole, state="ready", tries=0, due_at=stamp, until=(now + TRIED_FOR).isoformat()))
+    mail_threads.keep_ours(conn, asdict(binding), thread=envelope.thread_id)
     conn.execution_options(mail_friends_changed=True)
 
 

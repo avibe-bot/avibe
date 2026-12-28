@@ -161,7 +161,7 @@ export const MobileBotCenter: React.FC<BotCenter> = ({
           )}
         >
           {phase === 'recording' && <span className="voice-ring-ping pointer-events-none absolute -inset-2 rounded-full border-2 border-mint/50" aria-hidden="true" />}
-          <BotFace avatar={avatar} name={name} size={54} unread={voice ? 0 : unread} running={phase === 'idle' && running} />
+          <BotFace avatar={avatar} name={name} size={54} unread={voice ? 0 : unread} running={phase === 'idle' && running} dotWell="bg-chrome" />
           {phase === 'recording' && (
             <span className="absolute -bottom-1.5 -right-1.5 grid size-[22px] place-items-center rounded-full bg-mint text-primary-foreground">
               <Mic className="size-3" />
@@ -205,7 +205,7 @@ export const MobileBotCenter: React.FC<BotCenter> = ({
 // bottom padding (`--mobile-nav-pad-bottom`) is the home indicator's inset where a phone has one
 // (ui/design: home/home/e-native-phone).
 // `data-mobile-tab-bar`: a sheet that ends at that edge draws the bar above itself (index.css).
-const BAR = 'fixed inset-x-0 bottom-0 h-(--mobile-nav-height) border-t border-border bg-surface/96 px-2 pt-2 pb-(--mobile-nav-pad-bottom) max-[359px]:px-1 backdrop-blur md:hidden';
+const BAR = 'fixed inset-x-0 bottom-0 h-(--mobile-nav-height) border-t border-border bg-chrome/96 px-2 pt-2 pb-(--mobile-nav-pad-bottom) max-[359px]:px-1 backdrop-blur md:hidden';
 
 // Workbench mobile tabs flank a raised center: the main Bot for the Owner, a
 // new-session action for everyone else.

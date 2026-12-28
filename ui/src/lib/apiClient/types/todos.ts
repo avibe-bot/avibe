@@ -100,6 +100,8 @@ export type KeepsResult = {
 export type PutKeepRequest = {
   words?: { text: string; nth: number };
   kept: boolean;
+  /** Original `at` timestamp from GET /api/keeps, sent only on Undo to restore position and time. */
+  at?: string;
 };
 
 export type PutKeepResult = {

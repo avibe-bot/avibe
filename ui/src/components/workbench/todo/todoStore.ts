@@ -79,6 +79,8 @@ export interface SetKeepInput {
   messageId: string;
   kept: boolean;
   words?: Passage | null;
+  /** Original `at` timestamp from GET /api/keeps, passed only on Undo so the row returns at its old time and place. */
+  at?: string;
   /** Optimistic item details when saving or restoring a removed item. */
   optimistic?: {
     id?: string;
@@ -184,8 +186,23 @@ type TodoOverlay =
   | { kind: 'hurry'; tap: number; todo: TodoItem; hurry: TodoHurry }
   | { kind: 'answerEnding'; tap: number; sessionId: string; messageId: string; answer: 'end' | 'stay' };
 
+/** Insert a restored Saved item by its `at` timestamp descending (matching `ORDER BY kept_at DESC`). */
+function insertKeepByAt(list: readonly KeepItem[], keep: KeepItem): KeepItem[] {
+  const targetMs = Date.parse(keep.at);
+  const targetRaw = keep.at;
+  const idx = list.findIndex((each) => {
+    const eachMs = Date.parse(each.at);
+    if (Number.isFinite(targetMs) && Number.isFinite(eachMs) && eachMs !== targetMs) {
+      return eachMs < targetMs;
+    }
+    return each.at < targetRaw;
+  });
+  if (idx === -1) return [...list, keep];
+  return [...list.slice(0, idx), keep, ...list.slice(idx)];
+}
+
 type KeepOverlay =
-  | { kind: 'add'; tap: number; messageId: string; wordsKey: string; keep: KeepItem }
+  | { kind: 'add'; tap: number; messageId: string; wordsKey: string; keep: KeepItem; preserveOrder: boolean }
   | { kind: 'remove'; tap: number; messageId: string; wordsKey: string };
 
 type QueueEntry<O> = {
@@ -778,6 +795,7 @@ export class TodoStore {
     const keepId = input.optimistic?.id ?? existing?.id ?? `optimistic-keep:${input.messageId}:${passageKey}`;
     const words: TodoWords | null = input.words ? { text: input.words.text, nth: input.words.nth } : null;
 
+    const restoreAt = input.kept && typeof input.at === 'string' && input.at ? input.at : undefined;
     const optimisticKeep: KeepItem = {
       id: keepId,
       message_id: input.messageId,
@@ -792,7 +810,7 @@ export class TodoStore {
           : {}),
       line: input.optimistic?.line ?? existing?.line ?? '',
       words,
-      at: input.optimistic?.at ?? existing?.at ?? this.now(),
+      at: restoreAt ?? input.optimistic?.at ?? existing?.at ?? this.now(),
     };
 
     const entry: QueueEntry<KeepOverlay> = this.keepQueues.get(queueKey) ?? {
@@ -812,6 +830,7 @@ export class TodoStore {
           messageId: input.messageId,
           wordsKey: passageKey,
           keep: optimisticKeep,
+          preserveOrder: Boolean(restoreAt),
         }
       : {
           kind: 'remove',
@@ -830,6 +849,7 @@ export class TodoStore {
         const res = await this.api.putMessageKeep(input.sessionId, input.messageId, {
           ...(input.words ? { words: { text: input.words.text, nth: input.words.nth } } : {}),
           kept: input.kept,
+          ...(restoreAt ? { at: restoreAt } : {}),
         });
         if (this.disposed || gen !== this.authGen || this.keepQueues.get(queueKey) !== entry) return;
         this.keepsMutationEpoch += 1;
@@ -840,7 +860,7 @@ export class TodoStore {
           const without = this.serverKeeps.filter(
             (each) => !(each.message_id === input.messageId && wordsKey(each.words) === passageKey),
           );
-          this.serverKeeps = [optimisticKeep, ...without];
+          this.serverKeeps = restoreAt ? insertKeepByAt(without, optimisticKeep) : [optimisticKeep, ...without];
         } else {
           this.serverKeeps = this.serverKeeps.filter(
             (each) => !(each.message_id === input.messageId && wordsKey(each.words) === passageKey),
@@ -1017,7 +1037,7 @@ export class TodoStore {
           keeps = keeps.filter((each) => !matches(each));
         } else {
           const without = keeps.filter((each) => !matches(each));
-          keeps = [op.keep, ...without];
+          keeps = op.preserveOrder ? insertKeepByAt(without, op.keep) : [op.keep, ...without];
         }
       }
     }

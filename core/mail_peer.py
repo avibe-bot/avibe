@@ -20,7 +20,7 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.engine import Connection
 
-from core import mail, mail_friends, mail_holds, mail_key_notices, mail_names, mail_own, mail_quiet
+from core import mail, mail_friends, mail_holds, mail_key_notices, mail_names, mail_own, mail_quiet, mail_threads
 from core.mail import Address, Envelope, MailError, MailStore, Outgoing
 from core.mail_content import _CONTROL, Content, build_content, parse_content
 from core.mail_pins import Binding, Peer, _pin, blocked, remember_local, validate_peer
@@ -344,6 +344,7 @@ class PeerMailStore:
             conn.execute(limits.delete().filter_by(**asdict(self.binding), kind="note").where(
                 limits.c.expires_at <= now.isoformat()))
             # Hourly local cleanup also runs on failed/paused exchange rounds.
+            mail_threads.let_go(conn, asdict(self.binding), now)
             mail_quiet.expire(conn, now)
             mail_quiet.trim(conn)
             return mail_holds.expire(conn, self.binding, now)
@@ -594,6 +595,7 @@ class PeerMailStore:
             conn.execute(insert(known).values(**asdict(self.binding), bot=envelope.from_bot, who=peer.instance_id,
                          key_id=peer.key_id, since=envelope.date).on_conflict_do_update(set_=dict(
                              key_id=peer.key_id, since=envelope.date), where=known.c.key_id != peer.key_id))
+            mail_threads.keep_ours(conn, asdict(self.binding), thread=envelope.thread_id)
             return queued
 
     # An answer is for whoever wrote, not for whoever has that Avibe and another key by now.

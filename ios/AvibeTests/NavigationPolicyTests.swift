@@ -582,10 +582,12 @@ final class NavigationPolicyTests: XCTestCase {
         )
 
         XCTAssertEqual(configuration.applicationNameForUserAgent, "AvibeiOS/1.2.3")
-        XCTAssertEqual(configuration.userContentController.userScripts.count, 1)
+        XCTAssertEqual(configuration.userContentController.userScripts.count, 2)
+        for userScript in configuration.userContentController.userScripts {
+            XCTAssertEqual(userScript.injectionTime, .atDocumentStart)
+            XCTAssertTrue(userScript.isForMainFrameOnly)
+        }
         let script = configuration.userContentController.userScripts[0]
-        XCTAssertEqual(script.injectionTime, .atDocumentStart)
-        XCTAssertTrue(script.isForMainFrameOnly)
         XCTAssertTrue(script.source.contains(#""instanceOrigin""#))
         XCTAssertTrue(script.source.contains(instance.host))
         XCTAssertTrue(script.source.contains(#""contract":1"#))

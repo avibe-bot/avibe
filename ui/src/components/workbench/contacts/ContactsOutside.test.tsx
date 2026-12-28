@@ -42,13 +42,14 @@ const person = (more: object = {}) => ({
 const state = { strangers: [] as object[], junk: [] as object[], friends: [] as object[], letters: {} as Record<string, object>, posts: [] as [string, object][], ordinary: true };
 const answer = (body: object, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 const box = (senders: object[]) => answer({ available: true, count: senders.length, senders });
-const rows = (senders: object[], at: string) => senders.map((raw) => {
-  const s = raw as ReturnType<typeof sender> & { outside?: { known: boolean }; to: { bot: string | null; name: string }[] };
-  return {
-    id: s.newest, at: AT, mine: false, box: at, partner: s.to[0], title: `title of ${s.address}`, first: '', files: 0, read: false, state: null, reason: s.reason,
-    who: { kind: s.outside ? 'address' : 'stranger', id: null, address: s.address, name: s.outside?.known ? null : s.name, known: s.outside?.known ? s.name : null },
-  };
+/** What the server makes of such letters: each is a thread of its own. */
+const thread = (s: ReturnType<typeof sender> & { outside?: { proof: string; known: boolean }; to: { bot: string | null; name: string }[] }, at: string) => ({
+  id: s.newest, subject: `title of ${s.address}`, partner: { ...s.to[0], address: s.to[0].bot ? `${s.to[0].bot}@studio` : s.to[0].name }, box: at, reason: s.reason,
+  deleteOn: '2027-01-25T00:00:00Z', unread: false, count: 1, files: false, asks: null,
+  people: [{ kind: s.outside ? 'address' : 'stranger', id: null, address: s.address, name: s.outside?.known ? null : s.name, known: s.outside?.known ? s.name : null, proven: !s.outside || s.outside.proof === 'domain' }],
+  newest: { id: s.newest, at: AT, mine: false, text: 'first words' },
 });
+const rows = (senders: object[], at: string) => senders.map((raw) => thread(raw as Parameters<typeof thread>[0], at));
 
 function serve(path: string, init?: RequestInit): Response {
   const [route, query = ''] = path.split('?');
@@ -59,6 +60,7 @@ function serve(path: string, init?: RequestInit): Response {
     if (route.endsWith('/add')) {
       state.friends = [person({ address: body.address, name: body.name ?? null, named: Boolean(body.name), with: [], outside: { proof: null } })];
       state.strangers = [];
+      for (const [id, was] of Object.entries(state.letters)) state.letters[id] = { ...was, box: 'all', reason: null, deleteOn: null };
       return answer(state.friends[0]);
     }
     return answer({});
@@ -67,9 +69,9 @@ function serve(path: string, init?: RequestInit): Response {
     return answer({ cannot_check: false, friends: state.friends, requests: [], proposals: [], sent: [], blocked: [], ...(state.ordinary ? { ordinary: true } : {}) });
   }
   if (route === '/api/mail/friends/count') return answer({ waiting: 0 });
-  if (route === '/api/mail/letters') {
+  if (route === '/api/mail/threads') {
     const at = new URLSearchParams(query).get('box');
-    return answer({ next: null, letters: at === 'junk' ? rows(state.junk, 'junk') : rows(state.strangers, 'strangers') });
+    return answer({ more: null, tabs: { strangers: true }, threads: at === 'junk' ? rows(state.junk, 'junk') : rows(state.strangers, 'strangers') });
   }
   if (route === '/api/mail/strangers') return box(state.strangers);
   if (route === '/api/mail/quiet') return box(state.junk);
@@ -77,11 +79,13 @@ function serve(path: string, init?: RequestInit): Response {
   const id = new URLSearchParams(query).get('id')!;
   return state.letters[id] ? answer(state.letters[id]) : answer({ error: 'changed' }, 409);
 }
-const letter = (address: string, reason: string, outside: object, more: object = {}) => {
+const letter = (address: string, reason: string, outside: { proof: string; known: boolean }, more: { to?: object; name?: string; blockable?: boolean; [key: string]: unknown } = {}) => {
   const id = `st_${address}`;
+  const { to: partner = to[0], blockable = true, name, ...rest } = more;
+  const facts = thread({ ...sender(address, reason, outside, { name }), to: [partner] } as unknown as Parameters<typeof thread>[0], reason.startsWith('outside') ? 'strangers' : 'junk');
   state.letters[id] = {
-    id, address, name: null, to: to[0], at: AT, reason, friend: false, verified: true, first: false, subject: '周五的验收',
-    text: `text of ${address}`, more: 0, older: null, gone_at: null, gone_on: '2027-01-25', outside, cut: false, files: [], missing: [], more_missing: 0, ...more,
+    ...facts, subject: '周五的验收', earlier: null, last: id, blockable, addable: address !== 'unknown@unknown.invalid',
+    letters: [{ id, at: AT, mine: false, who: facts.people[0], text: `text of ${address}`, cut: false, files: [], later: [], missing: [], more_missing: 0, ...rest }],
   };
   return id;
 };
@@ -134,7 +138,7 @@ describe('ordinary mail in 通讯录', () => {
     ];
     open('/contacts?view=strangers');
     const row = async (address: string) =>
-      (await screen.findByText(`title of ${address}`)).closest<HTMLElement>('[data-letter]')!;
+      (await screen.findByText(`title of ${address}`)).closest<HTMLElement>('[data-thread]')!;
     expect((await row('no-reply@atlas.example')).textContent).toMatch(/Atlas.*no-reply@atlas\.example/);
     // Whoever only uses the address of somebody he knows never stands there under that name.
     const posing = await row('li@acme.example');
@@ -150,22 +154,24 @@ describe('ordinary mail in 通讯录', () => {
       cut: true, files: [{ name: '验收清单.pdf', size: 188416 }], missing: [{ name: '大图.png', size: 5242880 }], more_missing: 2,
     });
     open('/contacts?stranger=st_wang@harbor.example');
-    expect(await screen.findByText('不在通讯录里，没有叫醒发布负责人。确实是 harbor.example 发出的；是谁写的，没有人担保。')).toBeTruthy();
+    expect(await screen.findByText('不在通讯录里，没有叫醒发布负责人 · 2027 年 1 月 25 日自动删除')).toBeTruthy();
+    expect(document.querySelector('[data-unproven]')).toBeNull();
     expect(screen.getByText('验收清单.pdf').closest('a, button')).toBeNull();
     expect(screen.getByText('184 KB')).toBeTruthy();
-    expect(screen.getByText('没有带过来：大图.png（5.0 MB），还有 2 个。附件太多或太大，放不下了。')).toBeTruthy();
+    expect(document.querySelector('[data-letter-left]')!.textContent).toMatch(/大图\.png.*没带过来.*2/);
     expect(screen.getByText('这封信太长，后面的没有带过来。')).toBeTruthy();
-    expect(screen.getByText('加进通讯录：以后它来信就叫醒发布负责人。对方不用同意，也不会知道。')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '加进通讯录' }));
-    await waitFor(() => expect(screen.getByTestId('where').textContent).toBe('/contacts?view=mail&tab=strangers'));
+    // He goes on reading; the button says what became of it, in its place.
+    expect(await screen.findByText('已在通讯录')).toBeTruthy();
+    expect(state.posts).toContainEqual(['friends/add', { address: 'wang@harbor.example' }]);
   });
 
   it('offers nothing to press where somebody may be posing as a person he knows', async () => {
-    letter('li@acme.example', 'outside_posing', { proof: 'failed', known: true }, { name: '李工' });
+    letter('li@acme.example', 'outside_posing', { proof: 'failed', known: true }, { name: '李工', blockable: false });
     open('/contacts?stranger=st_li@acme.example');
-    const facts = await screen.findByText(/^用的是李工的地址，但证明不了是 acme.example 发出的，可能是别人冒充。/);
-    expect(facts.closest('[data-letter-facts]')!.className).toContain('text-gold-ink');
-    expect(screen.getByText('要确认是不是他，用别的办法问一声。')).toBeTruthy();
+    const facts = await waitFor(() => document.querySelector('[data-thread-status="posing"]') ?? Promise.reject(new Error('not there')));
+    expect(facts.textContent).toContain('李工');
+    expect(facts.className + facts.innerHTML).toContain('text-gold-ink');
     expect(screen.queryByRole('button', { name: '拉黑' })).toBeNull();
     expect(screen.queryByRole('button', { name: '加进通讯录' })).toBeNull();
   });
@@ -176,7 +182,7 @@ describe('ordinary mail in 通讯录', () => {
     ['outside_posing', { proof: 'failed', known: true }, 0],
   ])('draws the picture of a stranger, and none of somebody who may be posing: %s %o', async (reason, facts, drawn) => {
     const files = [{ name: '付款码.png', size: 900, id: 'letter_01KDHV00000000000000000000_0', width: 300, height: 300 }];
-    letter('li@acme.example', reason, facts, { files });
+    letter('li@acme.example', reason, facts, { files, name: '李工' });
     open('/contacts?stranger=st_li@acme.example');
     await screen.findByText('周五的验收');
     expect(document.querySelectorAll('[data-letter-files] img')).toHaveLength(drawn);
@@ -191,10 +197,11 @@ describe('ordinary mail in 通讯录', () => {
     let reads = 0;
     let arrived!: () => void;
     apiFetchMock.mockImplementation(async (path, init) => {
-      if (!path.startsWith('/api/mail/strangers/stranger')) return serve(path, init);
+      if (!path.startsWith('/api/mail/threads/thread')) return serve(path, init);
       reads += 1;
       await new Promise<void>((resolve) => { arrived = resolve; });
-      return answer({ ...state.letters[id], later: [], files: [{ name: '大图.jpg', size: 4_000_000 }] });
+      const now = state.letters[id] as { letters: object[] };
+      return answer({ ...now, letters: [{ ...now.letters[0], later: [], files: [{ name: '大图.jpg', size: 4_000_000 }] }] });
     });
     await vi.advanceTimersByTimeAsync(20_000);
     expect(reads).toBe(1);
@@ -204,10 +211,10 @@ describe('ordinary mail in 通讯录', () => {
   });
 
   it('offers nothing about a mail that names no sender, and says what became of a virus', async () => {
-    letter('unknown@unknown.invalid', 'outside', { proof: 'none', known: false }, { text: '', cut: true, missing: [{ name: '大图.png', size: null }] });
+    letter('unknown@unknown.invalid', 'outside', { proof: 'none', known: false }, { text: '', cut: true, missing: [{ name: '大图.png', size: null }], blockable: false });
     const view = open('/contacts?stranger=st_unknown@unknown.invalid');
-    expect(await screen.findByText('信里没有能用的寄信地址，没有叫醒发布负责人。')).toBeTruthy();
-    expect(screen.getByText(/自动删除/)).toBeTruthy();
+    expect(await screen.findByText(/^信里没有能用的寄信地址，没有叫醒发布负责人。/)).toBeTruthy();
+    expect(screen.getByText(/自动删除$/)).toBeTruthy();
     expect(screen.queryByText(/打不开/)).toBeNull();
     for (const name of ['拉黑', '加进通讯录']) expect(screen.queryByRole('button', { name })).toBeNull();
     view.unmount();
@@ -219,6 +226,13 @@ describe('ordinary mail in 通讯录', () => {
     letter('v@bad.example', 'virus', { proof: 'none', known: false }, { to: { bot: null, name: 'hr@studio' } });
     open('/contacts?letter=st_v@bad.example');
     expect(await screen.findByText('信里查出了病毒，附件已经去掉。也没有 hr 这个地址，可能写错了。')).toBeTruthy();
+    cleanup();
+    // In Contacts, but its domain proves nothing and it has woken him enough for today: never told as somebody unknown.
+    letter('li@acme.example', 'outside_waits', { proof: 'no_rule', known: false }, { blockable: false });
+    open('/contacts?stranger=st_li@acme.example');
+    expect(await screen.findByText(/^在通讯录里，但这个域名不提供证明。/)).toBeTruthy();
+    expect(screen.queryByText(/不在通讯录里/)).toBeNull();
+    expect(screen.queryByRole('button', { name: '加进通讯录' })).toBeNull();
   });
 
   it('gives back everything of one sender that was judged junk, or the one letter he has open', async () => {
@@ -232,23 +246,23 @@ describe('ordinary mail in 通讯录', () => {
     expect(screen.getByText(/信里有病毒，附件已经去掉/)).toBeTruthy();
     expect(screen.getByText(/没有 hr 这个地址，可能写错了/)).toBeTruthy();
     letter('deals@bulk.example', 'advertising', { proof: 'domain', known: false });
-    fireEvent.click(document.querySelector('[data-letter="st_deals@bulk.example"]')!);
+    fireEvent.click(document.querySelector('[data-thread="st_deals@bulk.example"]')!);
     fireEvent.click(await screen.findByRole('button', { name: '这个地址的都不是垃圾' }));
     await waitFor(() => expect(state.posts).toEqual([['quiet/hand_over', { id: 'st_deals@bulk.example', all: true }]]));
     view.unmount();
     letter('help@avibe-login.example', 'scam', { proof: 'domain', known: false }, { text: 'avibe.bot/login (≠ https://avibe-login.example/a7?x=1&y=2)\nevil.example (实际打开的是 https://avibe.bot/login)' });
     open('/contacts?letter=st_help@avibe-login.example');
-    expect(await screen.findByText('看着像骗子，没有告诉发布负责人。是模型判断的，可能会错。')).toBeTruthy();
+    expect(await screen.findByText(/^看着像骗子/)).toBeTruthy();
     // Our word about a link is an element of its own. The same sentence in the letter is only its text.
     expect([...document.querySelectorAll('[data-link-remark]')].map((el) => el.textContent)).toEqual(['(实际打开的是 https://avibe-login.example/a7?x=1&y=2)']);
     fireEvent.click(screen.getByRole('button', { name: '不是垃圾，交给发布负责人' }));
-    await waitFor(() => expect(state.posts[1]).toEqual(['quiet/hand_over', { id: 'st_help@avibe-login.example' }]));
+    await waitFor(() => expect(state.posts[1]).toEqual(['quiet/hand_over', { id: 'st_help@avibe-login.example', thread: true }]));
     cleanup();
     // To a partner who was removed: this one cannot be handed over, his others may be for somebody who is here.
     letter('news@bulk.example', 'advertising', { proof: 'domain', known: false }, { to: { bot: 'gone', name: '前任' } });
     open('/contacts?letter=st_news@bulk.example');
-    expect((await screen.findByRole('button', { name: /^不是垃圾，交给/ }) as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(screen.getByRole('button', { name: '这个地址的都不是垃圾' }));
+    fireEvent.click(await screen.findByRole('button', { name: '这个地址的都不是垃圾' }));
+    expect(screen.queryByRole('button', { name: /^不是垃圾，交给/ })).toBeNull();
     await waitFor(() => expect(state.posts[2]).toEqual(['quiet/hand_over', { id: 'st_news@bulk.example', all: true }]));
   });
 
