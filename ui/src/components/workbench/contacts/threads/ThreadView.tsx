@@ -611,7 +611,9 @@ export function ThreadView({
     else status.push(oursIn ? t('contacts.mail.thread.notFriend') : t('contacts.mail.thread.notFriendNotWoken', { partner }));
   }
   // Our partner wrote to another Avibe that is no friend: its letters lie among all the others, and say what they are.
-  if (thread.box === 'all' && about.kind === 'stranger') sentences.push(t('contacts.mailFriends.exchanged.fromStranger', { avibe: aboutDomain }));
+  // Only once one has come: before that there is nothing whose sender could be spoken of.
+  const came = Boolean(thread.about) || thread.letters.some((letter) => !letter.mine);
+  if (thread.box === 'all' && came && about.kind === 'stranger') sentences.push(t('contacts.mailFriends.exchanged.fromStranger', { avibe: aboutDomain }));
   // Junk: why it lies here, that no partner was told, and who judged it. What he blocked himself needs no sentence.
   if (junk) {
     if (thread.reason === 'spam') sentences.push(t('contacts.mailFriends.quiet.letter.factsSpam', { partner }));

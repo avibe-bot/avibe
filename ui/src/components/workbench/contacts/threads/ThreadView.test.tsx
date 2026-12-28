@@ -127,6 +127,10 @@ describe('a mail thread, open', () => {
     render(view(strange([letter(true, avibe), letter(false, avibe)], { box: 'all', reason: null, deleteOn: null })));
     expect(facts()).toContain('不是好友');
     expect(facts()).toContain('tree-lab');
+    cleanup();
+    // Only ours so far: nothing came, so nothing is said of where it came from.
+    render(view(strange([letter(true, avibe)], { box: 'all', reason: null, deleteOn: null })));
+    expect(document.querySelector('[data-thread-facts]')).toBeNull();
   });
 
   it('folds the middle of a long thread into one line that opens it', () => {
