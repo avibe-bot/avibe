@@ -37,9 +37,9 @@ import { useNotificationMode } from './useNotificationMode';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { Presence } from '../ui/presence';
 import { useInboxScrollRestoration } from './useInboxScrollRestoration';
-import { TodoTab } from './todo/TodoTab';
+import { TodoTab, TodoWaitingList } from './todo/TodoTab';
 import { useTodos } from './todo/TodosContext';
-import { listedTodoCount } from './todo/todoStore';
+import { listedTodoCount, waitingTodos } from './todo/todoStore';
 import { useChatPrefetch } from './useChatPrefetch';
 import { Skeleton } from '../ui/skeleton';
 import { useSkeletonHandover } from '../ui/skeleton-handover';
@@ -306,11 +306,12 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     setFilterState(readInboxFilter());
   }, [location.key]);
 
-  const { todos, todosStatus, todosLoadedOnce } = useTodos();
+  const { todos, todosStatus, todosLoadedOnce, todosRefreshFailed } = useTodos();
   const showTodoTab = Boolean(capabilities.can_manage_instance) && todosStatus !== 'forbidden';
   const activeFilter: FilterMode = filter === 'todo' && !showTodoTab ? 'unread' : filter;
   // Tab count is shown only once the server has answered (never 0 while unknown).
   const todoCount = todosLoadedOnce ? listedTodoCount(todos) : null;
+  const waitingRows = useMemo(() => waitingTodos(todos), [todos]);
 
   const unreadOf = (s: InboxSession) => unreadBySession[s.session_id] ?? 0;
 
@@ -439,6 +440,26 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   const rowsHandover = useSkeletonHandover(showSkeleton);
   const showEmpty = !showSkeleton && !showFailed && visible.length === 0 && !hasMore;
 
+  // When Unread is caught up and waiting to-dos exist, show them right here. Latch per
+  // (location.key, activeFilter) so newly arriving unread cards enter ABOVE without making
+  // the waiting-todos block jump away under the reader's finger; leaving the tab or page resets it.
+  const canShowWaitingUnderUnread = showTodoTab
+    && todosLoadedOnce
+    && todosStatus !== 'failed'
+    && !todosRefreshFailed
+    && waitingRows.length > 0;
+  const unreadVisitKey = `${location.key}:${activeFilter}`;
+  const [pinnedWaitingVisitKey, setPinnedWaitingVisitKey] = useState<string | null>(null);
+  const unreadCaughtUp = activeFilter === 'unread' && showEmpty;
+  if (activeFilter !== 'unread' && pinnedWaitingVisitKey !== null) {
+    setPinnedWaitingVisitKey(null);
+  } else if (unreadCaughtUp && canShowWaitingUnderUnread && pinnedWaitingVisitKey !== unreadVisitKey) {
+    setPinnedWaitingVisitKey(unreadVisitKey);
+  }
+  const showWaitingUnderUnread = activeFilter === 'unread'
+    && canShowWaitingUnderUnread
+    && (unreadCaughtUp || pinnedWaitingVisitKey === unreadVisitKey);
+
   return (
     <div
       ref={listRef}
@@ -522,9 +543,18 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
             </Button>
           </div>
         ) : showEmpty ? (
-          <p data-inbox-empty="" className="px-4 py-16 text-center text-scope-lead text-muted">
-            {filter === 'unread' ? t('workbench.inbox.allClearTitle') : t('workbench.inbox.emptyTitle')}
-          </p>
+          showWaitingUnderUnread ? (
+            <div data-inbox-unread-waiting="" className="flex flex-col">
+              <p data-inbox-empty="" className="px-4 pt-6 pb-3 text-center text-scope-lead text-muted">
+                {t('todo.unreadWaiting')}
+              </p>
+              <TodoWaitingList finePointer={finePointer} />
+            </div>
+          ) : (
+            <p data-inbox-empty="" className="px-4 py-16 text-center text-scope-lead text-muted">
+              {activeFilter === 'unread' ? t('workbench.inbox.allClearTitle') : t('workbench.inbox.emptyTitle')}
+            </p>
+          )
         ) : (
           <div className="flex flex-col gap-3">
             {visible.length === 0 ? (
@@ -576,6 +606,13 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
                 {t('workbench.inbox.loadMore')}
               </button>
             )}
+
+            {showWaitingUnderUnread ? (
+              <section data-inbox-unread-waiting="" className="flex flex-col gap-1.5 pt-2">
+                <h2 className="px-2.5 text-[12px] font-semibold text-muted">{t('todo.tab')}</h2>
+                <TodoWaitingList finePointer={finePointer} />
+              </section>
+            ) : null}
           </div>
         )}
       </div>
