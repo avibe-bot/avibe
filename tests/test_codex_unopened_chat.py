@@ -1,0 +1,137 @@
+"""A Codex chat whose thread cannot be opened says so once and stays free for the next message (#6809)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from core.backend_failure_retry import notice_retryable
+from modules.agents.codex.transport import CodexResponseTooLargeError, CodexRPCError
+from tests.test_codex_provider_change import OWN, codex_chat  # noqa: F401
+from tests.test_partner_topic_talk import local_owner, send
+from tests.test_rooms import page
+from tests.test_vibey_agent import SESSION, engine, session  # noqa: F401
+from vibe import internal_client
+
+# As the real Codex 0.169.0 and 0.180.0 say them.
+GONE = CodexRPCError({"code": -32600, "message": "no rollout found for thread id thread-0"})
+CONFIGURATION = CodexRPCError({"code": -32603, "message": (
+    "failed to read configuration layers: /home/someone/.codex/config.toml:2:8: unclosed table, expected `]`")})
+DAMAGED = CodexRPCError({"code": -32603, "message": "failed to read thread: failed to read session metadata"})
+ARCHIVED = CodexRPCError({"code": -32600, "message": "session thread-0 is archived. Run `codex unarchive thread-0` first."})
+UNKNOWN = CodexRPCError({"code": -32603, "message": "thread store is busy"})
+OLDER_CONFIGURATION = CodexRPCError({"code": -32600, "message": "failed to load configuration: expected `=`, found newline"})
+KEY = "sk-proj-madeup0123456789abcdefghijklmnop"
+
+
+@pytest.fixture
+def unopened(codex_chat, monkeypatch, tmp_path):  # noqa: F811
+    """The chat, a person to write in it, and what stands where the thread cannot be opened for ``cause``."""
+    chat, agent, _store = codex_chat(began_on=OWN, now_on=OWN)
+    monkeypatch.setattr(internal_client, "dispatch_async", AsyncMock(return_value={"status_code": 202, "body": {"ok": True}}))
+    owner = local_owner()
+
+    def break_(cause):
+        chat.unopened = {"gone": GONE, "damaged": DAMAGED, "archived": ARCHIVED, "unknown": UNKNOWN,
+                         "too-large": CodexResponseTooLargeError()}.get(cause, cause)
+        if cause == "gone":
+            chat.path = str(tmp_path / "sessions" / "rollout.jsonl")
+        elif cause == "damaged":
+            chat.refuses["thread/read"] = DAMAGED
+        elif cause == "archived":
+            chat.path = str(tmp_path / "archived_sessions" / "rollout.jsonl")
+        elif isinstance(cause, CodexRPCError):
+            chat.refuses["config/read"] = cause
+
+    def repair():
+        chat.unopened, chat.path = None, str(tmp_path)
+        chat.refuses.clear()
+
+    def say(words):
+        send(owner, SESSION, words, key=words)
+
+        async def settle():
+            await chat.settled()
+
+        asyncio.run(settle())
+        return [row["content_text"] for row in chat.notices()]
+
+    chat.owner, chat.agent, chat.break_, chat.repair, chat.write = owner, agent, break_, repair, say
+    yield chat
+    asyncio.run(chat.gateway.close())
+
+
+@pytest.mark.parametrize("cause, sentence", [
+    ("gone", "This chat's history can't be loaded, so Codex can't continue it. Start a new chat"),
+    ("damaged", "This chat's history can't be loaded, so Codex can't continue it. Start a new chat"),
+    ("too-large", "Codex returned a response larger than 128 MiB"),
+    (CONFIGURATION, "Codex error: failed to read configuration layers: /home/someone/.codex/config.toml:2:8: unclosed table"),
+    (OLDER_CONFIGURATION, "Codex error: failed to load configuration: expected `=`, found newline"),
+    ("unknown", "Codex error: thread store is busy"),
+], ids=["gone", "damaged", "too-large", "configuration", "older-configuration", "unknown"])
+def test_it_is_said_once_and_truthfully_and_the_next_message_is_free(unopened, cause, sentence):
+    """MESSAGE-DELIVERY-348."""
+    chat = unopened
+    chat.break_(cause)
+    for count, words in enumerate(("first", "second"), start=1):
+        told = chat.write(words)
+        assert (len(chat.starts), chat.held(), len(told), chat.bound()) == (count, [], count, "thread-0")
+        assert sentence in told[-1] and "expired" not in told[-1]
+        rows = page(chat.owner, SESSION, "queue")["queued"]
+        assert [(row["text"], row["unsent"]) for row in rows] == [("first", True), ("second", True)][:count]
+        assert not any(notice_retryable({**row, "metadata": json.loads(row["metadata_json"])}) for row in chat.notices())
+    chat.repair()
+    chat.write("third")
+    assert (chat.answers(), chat.turns_on, chat.bound()) == (["answer"], ["thread-0"], "thread-0")
+
+
+def test_an_archived_conversation_is_taken_out_and_goes_on(unopened):
+    chat = unopened
+    chat.break_("archived")
+    assert chat.write("first") == []
+    assert (chat.answers(), chat.turns_on, chat.unarchived, chat.held()) == (["answer"], ["thread-0"], 1, [])
+
+
+def test_an_archive_that_does_not_give_it_back_is_said_once(unopened):
+    chat = unopened
+    chat.break_("archived")
+    chat.refuses["thread/unarchive"] = CodexRPCError({"code": -32603, "message": "disk is read-only"})
+    (told,) = chat.write("first")
+    assert "disk is read-only" in told and not chat.held() and len(chat.starts) == 1
+
+
+@pytest.mark.parametrize("quoted, names", [
+    # The first three as the real Codex 0.169.0 and 0.180.0 say them, the last as its parser draws a line elsewhere.
+    (f"invalid configuration: invalid type: string \"Authorization: Bearer {KEY}\", expected a map\nin `model_providers.x.http_headers`\n",
+     "expected a map in `model_providers.x.http_headers`"),
+    ("invalid configuration: invalid type: string \"correct-horse-battery\", expected a map\nin `model_providers.x.http_headers`\n",
+     "expected a map in `model_providers.x.http_headers`"),
+    ("invalid configuration: unknown variant `correct-horse-battery`, expected one of `untrusted`, `never`\nin `approval_policy`\n",
+     "expected one of `untrusted`, `never` in `approval_policy`"),
+    (f"config.toml:3:1: TOML parse error at line 3, column 1\n  |\n3 | experimental_bearer_token {KEY}\n  | ^\nexpected `=`",
+     "config.toml:3:1: TOML parse error at line 3, column 1 expected `=`"),
+])
+def test_a_key_that_the_error_quotes_reaches_nobody(unopened, quoted, names, caplog):
+    chat = unopened
+    chat.break_(CodexRPCError({"code": -32603, "message": quoted}))
+    (told,) = chat.write("first")
+    assert names in told
+    with chat.engine.connect() as conn:
+        kept = "".join(repr(row) for table in ("messages", "session_turns", "message_deliveries")
+                       for row in conn.exec_driver_sql(f"SELECT * FROM {table}"))
+    for secret in (KEY, "correct-horse-battery"):
+        assert secret not in told and secret not in kept and secret not in caplog.text
+
+
+def test_a_word_in_the_configuration_is_no_reason_to_sign_in_again(unopened):
+    chat = unopened
+    recover = AsyncMock(return_value=True)
+    chat.controller.agent_auth_service = SimpleNamespace(maybe_emit_auth_recovery_message=recover)
+    chat.break_(CodexRPCError({"code": -32603, "message": (
+        "failed to read configuration layers: config.toml:2:1: oauth authentication required 401 unauthorized")}))
+    assert len(chat.write("first")) == 1 and not chat.held()
+    recover.assert_not_awaited()

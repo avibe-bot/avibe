@@ -2323,7 +2323,7 @@ class CodexAgentHandleMessageTests(unittest.IsolatedAsyncioTestCase):
         # The admission binding is released, so the generation can retire.
         self.assertEqual(agent._units["/tmp/work"].current.bindings, 0)
 
-    async def test_permanent_resume_failure_holds_only_proven_unwritten_input(self):
+    async def test_permanent_resume_failure_gives_back_only_proven_unwritten_input(self):
         for error in (
             CodexResponseTooLargeError(), _MODULE.CodexResumeUnavailableError("thread-old"),
             TimeoutError("no start acknowledgement"),
@@ -2368,7 +2368,7 @@ class CodexAgentHandleMessageTests(unittest.IsolatedAsyncioTestCase):
                     transport.stop.assert_not_awaited()
                     self.assertEqual(
                         prewrite_failure_evidence(context),
-                        {"reason": "codex_resume_unavailable", "requires_explicit_retry": True}
+                        {"reason": "codex_thread_unopened", "retire_input": True, "unsent": True}
                         if phase == DISPATCH_PHASE_PREWRITE and not isinstance(error, TimeoutError) else {},
                     )
                     self.assertTrue(agent.controller.emit_agent_message.await_args.kwargs["is_error"])

@@ -95,6 +95,7 @@ class CodexRPCError(RuntimeError):
     def __init__(self, error: Any) -> None:
         super().__init__(f"Codex RPC error: {error}")
         self.code = error.get("code") if isinstance(error, dict) else None
+        self.message = str(error.get("message") or "") if isinstance(error, dict) else str(error)
 
     @property
     def request_rejected(self) -> bool:

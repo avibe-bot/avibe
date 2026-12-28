@@ -8,6 +8,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import time
@@ -15,7 +16,7 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Optional, Sequence
 
 from config import paths
@@ -107,6 +108,10 @@ if TYPE_CHECKING:
 _CODEX_MANAGED_PROVIDER_IDS = frozenset((MANAGED_PROVIDER_ID, *LEGACY_MANAGED_PROVIDER_IDS))
 _CODEX_MODEL_HUB_PROVIDER_ID = "avibe_model_hub"
 _CODEX_DEFAULT_PROVIDER_ID = "openai"
+_ARCHIVED_DIRECTORY = "archived_sessions"  # Where Codex keeps an archived thread (codex-rs/rollout/src/lib.rs).
+# What a parser quotes: the source line it draws (``2 | key = ...``), a string, and the value it did not expect.
+_QUOTED_LINE_RE = re.compile(r"\s*\d*\s*\|")
+_QUOTED_TEXT_RE = re.compile(r'"(?:[^"\\]|\\.)*(?:"|$)|`[^`]*`(?=, expected)')
 _CODEX_REBINDABLE_SAME_ID_PROVIDERS = _CODEX_MANAGED_PROVIDER_IDS | frozenset(
     (_CODEX_MODEL_HUB_PROVIDER_ID,)
 )
@@ -252,19 +257,29 @@ class CodexForkBoundaryUnavailableError(RuntimeError):
 
 
 class CodexResumeUnavailableError(RuntimeError):
-    """The Codex thread associated with this session can no longer be resumed.
+    """Codex does not open the thread of this session, and says why in ``detail``.
 
-    Raised instead of silently starting a fresh thread, so the user is told their
-    conversation context is gone rather than landing in an empty thread without
-    knowing (product decision: no silent fallbacks)."""
+    Raised instead of silently starting a fresh thread, so the user is told rather
+    than landing in an empty thread without knowing (product decision: no silent
+    fallbacks). ``history_unreadable``: its stored history is gone or damaged, so no retry opens it."""
 
-    def __init__(self, thread_id: str, detail: str = "") -> None:
+    def __init__(self, thread_id: str, detail: str = "", *, history_unreadable: bool = False) -> None:
         self.thread_id = thread_id
-        msg = (
-            f"Could not resume the previous Codex conversation ({thread_id}); it may have expired. "
-            "Not starting a new conversation to avoid silently losing context — start a new session to continue."
-        )
-        super().__init__(f"{msg} ({detail})" if detail else msg)
+        self.history_unreadable = history_unreadable
+        super().__init__(detail or f"thread {thread_id} was not opened")
+
+
+class CodexConfigurationError(RuntimeError):
+    """Codex cannot read its own configuration, so it opens no thread until that is repaired."""
+
+
+def _codex_words(error: Exception) -> str:
+    """What Codex says is wrong, without what it quotes: a line of its configuration may hold a key."""
+    from core.handlers.model_hub.events import bounded_diagnostic_detail
+
+    lines = getattr(error, "message", str(error)).splitlines()
+    text = " ".join(line for line in lines if not _QUOTED_LINE_RE.match(line))
+    return bounded_diagnostic_detail(_QUOTED_TEXT_RE.sub('"…"', text)) or type(error).__name__
 
 
 class CodexProviderChangeRefusedError(RuntimeError):
@@ -892,20 +907,18 @@ class CodexAgent(BaseAgent):
                     except Exception as retry_err:
                         e = retry_err  # fall through to normal error handling
 
-            # FAIL LOUD on a server-side "thread not found": the conversation is
-            # gone, so surface the error instead of silently clearing the
-            # mapping and forking a fresh thread (which hid the context loss).
-            # The mapping is kept so the failure is consistent until the user
-            # explicitly starts a new session (product decision: no silent
-            # fallbacks).
-            if isinstance(e, (CodexResumeUnavailableError, CodexResponseTooLargeError)):
-                mark_prewrite_recovery_required(request.context, "codex_resume_unavailable")
-            if isinstance(e, CodexProviderChangeRefusedError):
-                # Codex answers the same until the provider is changed back. Held, the input would block every later
-                # one, so it goes back to the person as not sent.
-                mark_prewrite_input_retired(request.context, "codex_provider_change_refused", unsent=True)
+            if await self._configuration_unreadable(transport, request, e):
+                e = CodexConfigurationError(_codex_words(e))
+            # FAIL LOUD: surface the error instead of silently clearing the mapping and starting a fresh thread, which
+            # hid the context loss (product decision: no silent fallbacks). The mapping is kept.
+            if isinstance(e, (
+                CodexResumeUnavailableError, CodexResponseTooLargeError, CodexProviderChangeRefusedError, CodexConfigurationError,
+            )):
+                # Codex answers the same until someone changes the cause. Held, the input would block every later one,
+                # so it goes back to the person as not sent.
+                mark_prewrite_input_retired(request.context, "codex_thread_unopened", unsent=True)
             self._turn_registry.clear_pending_turn_start(request.base_session_id, request)
-            logger.error("Error in Codex handle_message: %s", e, exc_info=True)
+            logger.error("Error in Codex handle_message: %s", e, exc_info=e)
             if not isinstance(e, FolderTimeout):
                 await self._record_model_hub_native_failure(request.context, str(e))
             # A successful replacement consumes no shared pressure evidence.
@@ -918,8 +931,6 @@ class CodexAgent(BaseAgent):
             output = terminal_output_for(request)
             if getattr(transport, "_process", None) is not None and self._process_exited(transport):
                 output = process_ended(output)
-            if isinstance(e, CodexProviderChangeRefusedError):
-                output = replace(output, metadata={**output.metadata, "input_unsent": True})
             await emit_backend_failure(
                 self.controller,
                 request.context,
@@ -1865,6 +1876,9 @@ class CodexAgent(BaseAgent):
                 or "en"
             )
             message = i18n_t("error.codexForkBoundaryUnavailable", language)
+        elif isinstance(error, CodexResumeUnavailableError) and error.history_unreadable:
+            language = str(getattr(getattr(self.controller, "config", None), "language", "en") or "en")
+            message = i18n_t("vibeyAgent.error.historyUnreadable", language, backend=display_name_for_backend(self.name))
         else:
             message = f"Codex error: {error}"
 
@@ -3961,9 +3975,8 @@ class CodexAgent(BaseAgent):
                     # other process resumes it; releasing a thread that never
                     # loaded is a cheap ``notLoaded``.
                     self._bind_session_thread(holder, request.base_session_id, persisted)
-                resp = await transport.send_request(
-                    "thread/fork" if moved_to else "thread/resume",
-                    resume_params,
+                resp = await self._open_stored_thread(
+                    transport, "thread/fork" if moved_to else "thread/resume", resume_params,
                 )
                 # thread/resume returns Thread directly OR may nest under "thread"
                 thread_id = resp.get("id", "")
@@ -3972,7 +3985,9 @@ class CodexAgent(BaseAgent):
                     if isinstance(thread_obj, dict):
                         thread_id = thread_obj.get("id", "")
             except Exception as e:
-                if isinstance(e, (CodexPromptRefreshUnavailableError, CodexResponseTooLargeError, FolderTimeout)):
+                if isinstance(e, (
+                    CodexPromptRefreshUnavailableError, CodexResponseTooLargeError, CodexResumeUnavailableError, FolderTimeout,
+                )):
                     raise
                 if self._is_recoverable_transport_error(e):
                     # Transient: reconnect the SAME thread (handled by the outer
@@ -3993,8 +4008,9 @@ class CodexAgent(BaseAgent):
                 # FAIL LOUD: an associated thread that won't resume (expired/gone) is
                 # context loss — surface it rather than silently starting a fresh
                 # thread (product decision: no silent fallbacks).
-                logger.warning("Failed to resume Codex thread %s: %s", persisted, e)
-                raise CodexResumeUnavailableError(persisted) from e
+                detail = _codex_words(e)
+                logger.warning("Failed to resume Codex thread %s: %s", persisted, detail)
+                raise CodexResumeUnavailableError(persisted, detail) from None
             if not thread_id:
                 raise CodexResumeUnavailableError(persisted, detail="thread/resume returned no thread id")
             if moved_to:
@@ -4029,6 +4045,39 @@ class CodexAgent(BaseAgent):
         return await self._start_thread(
             transport, request, developer_instructions=developer_instructions
         )
+
+    async def _open_stored_thread(self, transport: CodexTransport, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Open a stored thread. If Codex refuses, ask it once where the history lies, and act on that alone."""
+        try:
+            return await transport.send_request(method, params)
+        except CodexRPCError as refusal:
+            if self._is_recoverable_transport_error(refusal):
+                raise
+            thread_id, path = params["threadId"], None
+            try:
+                stored = await transport.send_request("thread/read", {"threadId": thread_id, "includeTurns": False})
+                path = (stored.get("thread") or {}).get("path")
+                readable = not path or await asyncio.to_thread(os.path.exists, path)
+            except CodexRPCError:
+                readable = False
+            if path and _ARCHIVED_DIRECTORY in PurePath(path).parts:
+                # Whoever writes into this chat wants it to go on. It can be archived in Codex again.
+                await transport.send_request("thread/unarchive", {"threadId": thread_id})
+                return await transport.send_request(method, params)
+            if not readable:
+                raise CodexResumeUnavailableError(thread_id, _codex_words(refusal), history_unreadable=True) from None
+            raise
+
+    @staticmethod
+    async def _configuration_unreadable(transport: CodexTransport, request: AgentRequest, error: Exception) -> bool:
+        """Whether Codex refused because it cannot read its configuration: then reading that alone fails too."""
+        if not isinstance(error, (CodexRPCError, CodexResumeUnavailableError)) or getattr(error, "history_unreadable", False):
+            return False
+        try:
+            await transport.send_request("config/read", {"includeLayers": False, "cwd": request.working_path})
+        except Exception as exc:
+            return isinstance(exc, CodexRPCError)
+        return False
 
     def _bind_moved_thread(
         self, request: AgentRequest, source_thread_id: str, thread_id: str, marker: Optional[dict[str, str]],
@@ -4152,7 +4201,7 @@ class CodexAgent(BaseAgent):
         try:
             resp = await transport.send_request("config/read", params)
         except Exception as exc:
-            logger.warning("Failed to read effective Codex model provider before resume: %s", exc)
+            logger.warning("Failed to read effective Codex model provider before resume: %s", _codex_words(exc))
             return None
 
         config_obj = resp.get("config") if isinstance(resp, dict) else None
