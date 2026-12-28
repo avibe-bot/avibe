@@ -11,10 +11,12 @@
 //   --scale <n>                              device pixels per CSS px, 1 to 4 (default 2; 3 for App Store sizes)
 //
 // Exits 1 when a frame logs a console error or fails to render, so it doubles as `design:check`.
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { availableParallelism } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { createServer as createHttpServer } from 'node:http';
+import { dirname, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { createServer } from 'vite';
@@ -190,6 +192,258 @@ async function shoot(frame, t) {
   }
 }
 
+// SCRATCH (the 待办 lab), never merged: a finger on the page to hold. Mouse input is delivered as touch, so a
+// swipe and a long press are the phone's own.
+/** The built page from its folder, as the Show Page serves it. */
+async function serveBuilt(dir) {
+  const root = resolve(dir);
+  const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.woff2': 'font/woff2', '.wasm': 'application/wasm' };
+  const built = createHttpServer(async (request, response) => {
+    const file = resolve(root, `.${decodeURIComponent(new URL(request.url ?? '/', 'http://built').pathname)}`);
+    if (!file.startsWith(root)) {
+      response.writeHead(403).end();
+      return;
+    }
+    try {
+      const body = await readFile(file);
+      response.writeHead(200, { 'content-type': types[extname(file)] ?? 'application/octet-stream' }).end(body);
+    } catch {
+      response.writeHead(404).end();
+    }
+  });
+  await new Promise((done) => built.listen(0, '127.0.0.1', done));
+  return { base: `http://127.0.0.1:${built.address().port}/`, close: () => built.close() };
+}
+
+async function mailWalk(base) {
+  const dir = join(out, '_walk');
+  await mkdir(dir, { recursive: true });
+  const seen = {};
+  const notes = [];
+  const errors = [];
+  const walkTheme = theme === 'dark' ? 'dark' : 'light';
+  const watch = (page) => {
+    page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
+    page.on('pageerror', (error) => errors.push(String(error)));
+  };
+  // The phone: the page is told that its pointer is a finger, and taps are real touch events.
+  let page = await context.newPage();
+  watch(page);
+  await page.addInitScript(() => {
+    const real = window.matchMedia.bind(window);
+    window.matchMedia = (query) => {
+      const found = real(query);
+      const fine = /pointer:\s*fine|hover:\s*hover/.test(query);
+      const coarse = /pointer:\s*coarse|hover:\s*none/.test(query);
+      if (!fine && !coarse) return found;
+      return { matches: coarse && !fine, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false };
+    };
+  });
+  const open = async (extra = '', size = { width: 390, height: 844 }, frame = 'mail/lab/try') => {
+    await page.setViewportSize(size);
+    await page.goto(`${base}design.html?frame=${encodeURIComponent(frame)}&theme=${walkTheme}&lang=zh${extra}`);
+    await page.waitForSelector('body[data-design-ready]', { timeout: 20_000 });
+    await page.waitForTimeout(600);
+  };
+  const snap = (name) => page.screenshot({ path: join(dir, `${name}.${walkTheme}.png`) });
+  const click = (selector) => page.click(selector, { timeout: 6_000 });
+  const list = () => page.evaluate(() => [...document.querySelectorAll('[data-thread]')].map((row) => ({
+    id: row.getAttribute('data-thread'),
+    unread: row.hasAttribute('data-thread-unread'),
+    posing: row.hasAttribute('data-thread-posing'),
+    count: row.querySelector('[data-thread-count]')?.textContent ?? '',
+    strange: Boolean(row.querySelector('[data-thread-strange]')),
+    state: row.querySelector('[data-thread-state]')?.textContent ?? '',
+    text: (row.textContent ?? '').slice(0, 60),
+    height: Math.round(row.getBoundingClientRect().height),
+  })));
+  const thread = () => page.evaluate(() => ({
+    subject: document.querySelector('[data-thread-subject]')?.textContent ?? null,
+    status: [...document.querySelectorAll('[data-thread-status]')].map((each) => each.textContent),
+    acts: [...document.querySelectorAll('[data-thread-acts] button')].map((each) => each.textContent || each.getAttribute('aria-label')),
+    actsRows: new Set([...document.querySelectorAll('[data-thread-acts] > *')].map((each) => Math.round(each.getBoundingClientRect().top / 8))).size,
+    open: document.querySelectorAll('[data-letter-open]').length,
+    folded: document.querySelectorAll('[data-letter-folded]').length,
+    earlier: document.querySelector('[data-thread-earlier]')?.textContent ?? null,
+    unproven: document.querySelectorAll('[data-unproven]').length,
+    left: [...document.querySelectorAll('[data-letter-left]')].map((each) => each.textContent),
+    waits: document.querySelectorAll('[data-letter-waits]').length,
+    decision: [...document.querySelectorAll('[data-send-decision] button')].map((each) => each.textContent),
+    state: [...document.querySelectorAll('[data-send-state], [data-letter-state]')].map((each) => each.textContent),
+  }));
+  const save = () => writeFile(join(dir, `mail.${walkTheme}.json`), JSON.stringify({ seen, notes, errors: [...new Set(errors)].slice(0, 30) }, null, 2));
+  const step = async (name, run) => {
+    let timer;
+    try {
+      await Promise.race([
+        run(),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('took longer than 60 s')), 60_000); }),
+      ]);
+    } catch (error) {
+      notes.push(`${name}: ${String(error).split('\n')[0]}`);
+      await Promise.race([snap(`failed-${name.replace(/[^a-z0-9]+/gi, '-')}`).catch(() => {}), new Promise((done) => setTimeout(done, 5_000))]);
+    } finally {
+      clearTimeout(timer);
+      await save().catch(() => {});
+    }
+  };
+  await step('list', async () => {
+    await open();
+    seen.clock = await page.evaluate(() => ({ now: new Date().toISOString(), runs: Math.abs(Date.now() - (performance.timeOrigin + performance.now())) < 5_000 }));
+    seen.tabs = await page.evaluate(() => [...document.querySelectorAll('[data-mail-tab]')].map((tab) => `${tab.textContent}${tab.getAttribute('aria-selected') === 'true' ? ' ✓' : ''}`));
+    seen.list = await list();
+    await snap('1-list');
+  });
+  await step('a thread of three', async () => {
+    await click('[data-thread="t_chen"]');
+    await page.waitForTimeout(500);
+    seen.three = await thread();
+    await snap('2-thread-three');
+    await click('[data-letter-folded] >> nth=0');
+    await page.waitForTimeout(400);
+    seen.threeFirstOpen = await thread();
+    await snap('2-thread-first-open');
+    // The ⓘ at the row's end: what the buttons do, for a finger.
+    seen.info = await page.evaluate(() => Boolean(document.querySelector('[data-thread-acts] button[aria-label]')));
+    await click('[data-thread-back]');
+    await page.waitForTimeout(500);
+    seen.afterRead = (await list()).find((row) => row.id === 't_chen');
+  });
+  await step('a stranger, and the letter that waits', async () => {
+    await click('[data-thread="t_zhou"]');
+    await page.waitForTimeout(500);
+    seen.waiting = await thread();
+    await snap('3-waiting');
+    await page.locator('[data-thread-acts] button[aria-label]').last().click({ timeout: 6_000 });
+    await page.waitForTimeout(400);
+    seen.infoWords = await page.evaluate(() => [...document.querySelectorAll('[role="dialog"] li, [data-radix-popper-content-wrapper] li')].map((each) => each.textContent));
+    await snap('3-info-open');
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(300);
+    await page.locator('[data-send-decision]').scrollIntoViewIfNeeded({ timeout: 5_000 });
+    await snap('3-waiting-decision');
+    await click('[data-send="add"]');
+    await page.waitForTimeout(400);
+    seen.afterAdd = await thread();
+    seen.added = await page.evaluate(() => document.querySelector('[data-send-added]')?.textContent ?? null);
+    await click('[data-send="send"]');
+    await page.waitForTimeout(350);
+    seen.sending = await thread();
+    await snap('3-sending');
+    await page.waitForTimeout(1400);
+    seen.sent = await thread();
+    await snap('3-sent');
+  });
+  await step('the one in Li\'s name', async () => {
+    await open();
+    await click('[data-thread="t_posing"]');
+    await page.waitForTimeout(500);
+    seen.posing = await thread();
+    await snap('4-posing');
+  });
+  await step('twelve, and a name', async () => {
+    await open();
+    await click('[data-thread="t_lin"]');
+    await page.waitForTimeout(500);
+    seen.twelve = await thread();
+    await snap('5-twelve');
+    await click('[data-thread-earlier]');
+    await page.waitForTimeout(400);
+    seen.twelveUnfolded = await thread();
+    await snap('5-twelve-unfolded');
+    await page.locator('[data-letter-open] [data-letter-name]').last().click({ timeout: 6_000 });
+    await page.waitForTimeout(600);
+    seen.narrowed = { rows: (await list()).map((row) => row.id), chip: await page.evaluate(() => document.querySelector('[data-mail-narrowed]')?.parentElement?.textContent ?? null) };
+    await snap('5-narrowed');
+    await click('[data-mail-narrowed]');
+    await page.waitForTimeout(400);
+  });
+  await step('tabs, search, empty', async () => {
+    await click('[data-mail-tab="strangers"]');
+    await page.waitForTimeout(400);
+    seen.strangers = await list();
+    await snap('6-strangers');
+    await click('[data-mail-tab="junk"]');
+    await page.waitForTimeout(400);
+    seen.junk = await list();
+    await snap('6-junk');
+    await click('[data-thread="t_prize"]');
+    await page.waitForTimeout(500);
+    seen.junkThread = await thread();
+    await snap('6-junk-thread');
+    await open();
+    await page.fill('input[type="search"], input[placeholder]', '账单');
+    await page.waitForTimeout(500);
+    seen.search = (await list()).map((row) => row.id);
+    await snap('6-search');
+    await page.fill('input[type="search"], input[placeholder]', '发票');
+    await page.waitForTimeout(500);
+    seen.searchNone = await page.evaluate(() => document.querySelector('[data-mail-empty]')?.textContent ?? null);
+    await snap('6-search-none');
+    await open('&empty=1');
+    seen.empty = await page.evaluate(() => document.querySelector('[data-mail-empty]')?.textContent ?? null);
+    await snap('6-empty');
+  });
+  await step('the card in the chat', async () => {
+    await open();
+    await click('[data-thread="t_editor"]');
+    await page.waitForTimeout(500);
+    seen.outreach = await thread();
+    await snap('7-outreach');
+    await page.goto(`${base}design.html?frame=${encodeURIComponent('mail/lab/phone-card')}&theme=${walkTheme}&lang=zh`);
+    await page.waitForSelector('body[data-design-ready]', { timeout: 20_000 });
+    await page.waitForTimeout(900);
+    seen.cards = await page.evaluate(() => [...document.querySelectorAll('[data-send-card]')].map((card) => ({
+      words: (card.textContent ?? '').slice(0, 50),
+      whole: card.querySelector('[data-letter-whole]')?.textContent ?? null,
+      buttons: [...card.querySelectorAll('[data-send-decision] button')].map((each) => each.textContent),
+      warning: card.querySelector('[data-send-warning]')?.textContent ?? null,
+      width: Math.round(card.getBoundingClientRect().width),
+    })));
+    await snap('7-cards');
+    await click('[data-letter-whole] >> nth=0');
+    await page.waitForTimeout(300);
+    await click('[data-send="decline"] >> nth=0');
+    await page.waitForTimeout(400);
+    seen.cardsAfter = await page.evaluate(() => [...document.querySelectorAll('[data-send-card]')].map((card) => card.querySelector('[data-send-state]')?.textContent ?? [...card.querySelectorAll('[data-send-decision] button')].map((each) => each.textContent).join(' ')));
+    await snap('7-cards-after');
+  });
+  await page.close().catch(() => {});
+  // The desk: a page of its own, with the pointer the machine has.
+  page = await context.newPage();
+  watch(page);
+  await step('desktop', async () => {
+    await open('', { width: 1440, height: 900 }, 'mail/lab/try-desk');
+    const column = () => page.evaluate(() => {
+      const first = document.querySelector('[data-thread]');
+      const box = first?.getBoundingClientRect();
+      return box ? { left: Math.round(box.left), width: Math.round(box.width) } : null;
+    });
+    seen.deskBefore = { column: await column(), nothing: await page.evaluate(() => document.querySelector('[data-mail-nothing-open]')?.textContent ?? null) };
+    await snap('9-desk');
+    await click('[data-thread="t_zhou"]');
+    await page.waitForTimeout(500);
+    seen.deskAfter = { column: await column(), thread: await thread(), pane: await page.evaluate(() => { const box = document.querySelector('[data-mail-thread-pane]')?.getBoundingClientRect(); return box ? { left: Math.round(box.left), width: Math.round(box.width) } : null; }) };
+    await snap('9-desk-thread');
+    const act = await page.locator('[data-thread-act="add"]').boundingBox({ timeout: 5_000 });
+    await page.mouse.move(act.x + act.width / 2, act.y + act.height / 2);
+    await page.waitForTimeout(700);
+    seen.explained = await page.evaluate(() => document.querySelector('[data-explained]')?.textContent ?? null);
+    await snap('9-desk-explained');
+    await page.mouse.move(10, 10);
+    await page.waitForTimeout(300);
+    seen.explainedGone = await page.evaluate(() => document.querySelector('[data-explained]') === null);
+    await click('[data-thread="t_posing"]');
+    await page.waitForTimeout(500);
+    await snap('9-desk-posing');
+    await click('[data-thread="t_lin"]');
+    await page.waitForTimeout(500);
+    await snap('9-desk-twelve');
+  });
+  await save();
+  await page.close().catch(() => {});
+}
+
 let failed = false;
 const shots = [];
 let all = [];
@@ -220,6 +474,19 @@ try {
   };
   await Promise.all(Array.from({ length: Math.min(jobs, tasks.length) }, worker));
   if (completedCount !== selectedCount) throw new Error(`completed ${completedCount} of ${selectedCount} selected shots`);
+  // SCRATCH (the 待办 lab): the page to hold as a small static app beside the pictures, then the prototype
+  // walked by a finger, with pictures and what was measured. The walk has its time and never holds the run.
+  if (lang === 'zh' && prefixes.length > 0 && prefixes.every((each) => each.startsWith('mail/lab'))) {
+    const built = spawnSync(process.execPath, [join(uiRoot, 'scripts', 'design-build-lab.scratch.mjs'), join(out, '_mail'), 'mail/lab'], { cwd: uiRoot, stdio: 'inherit', timeout: 300_000 });
+    if (built.status !== 0) failed = true;
+    // Over the built page, not the canvas's: he gets the built one.
+    const page = await serveBuilt(join(out, '_mail'));
+    await Promise.race([
+      mailWalk(page.base).catch((error) => console.error(`mail walk: ${String(error)}`)),
+      new Promise((done) => setTimeout(done, 480_000)),
+    ]);
+    page.close();
+  }
 } catch (error) {
   failed = true;
   console.error(String(error));

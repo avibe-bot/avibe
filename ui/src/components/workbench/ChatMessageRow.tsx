@@ -55,6 +55,7 @@ import type { Passage } from '../../lib/letters';
 import { markedPassages, type MarkedPassage } from '../../lib/passages';
 import { QuickReplies } from './QuickReplies';
 import { BubbleRevisionFooter, ChangedMark, HeadStamp, RewrittenMark } from './RewrittenParts';
+import { sendCardSlot } from './contacts/threads/sendCardSlot';
 import {
   createVisitRevisionTracker,
   formatWithdrawnStamp,
@@ -1118,7 +1119,10 @@ const MessageRowInner = memo(function MessageRowInner({
         )}
         {headStamp ? <HeadStamp title={changedAt}>{headStamp}</HeadStamp> : null}
       </div>
-      {!isWithdrawn && (bodyNode || attachmentsNode) ? (
+      {/* SCRATCH (the mail-threads lab): a letter of the partner's that waits for 发送 is a card, where approvals stand. */}
+      {typeof (message.content as { mail_send?: string } | null)?.mail_send === 'string' && sendCardSlot.render ? (
+        sendCardSlot.render((message.content as { mail_send: string }).mail_send)
+      ) : !isWithdrawn && (bodyNode || attachmentsNode) ? (
         <div
           data-message-bubble=""
           className={clsx(isAgent ? AGENT_BUBBLE : SYSTEM_BUBBLE, 'relative')}
