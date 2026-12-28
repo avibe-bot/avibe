@@ -1,4 +1,4 @@
-"""The empty Surface v1 wire contract, shared by the runtime's two listeners."""
+"""The Surface v1 wire contract, shared by the runtime's two listeners."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 PROTOCOL = "avibe-surface-v1"
+CREDENTIAL_POLICY = "owner_process_v1"
 CONTEXT_POLICY = "full_partner_context_v1"
 PUBLIC_PREFIX = "/api/surfaces"
 IPC_PREFIX = "/internal/surfaces"
@@ -37,6 +38,20 @@ class SurfaceError(Exception):
         super().__init__(code)
         self.code = code
         self.status = status
+
+
+def request_error_policy(error: SurfaceError) -> str:
+    """Classify fixed server errors; receipts carry the client's retry decision."""
+    if error.code == "output_context_changed":
+        return "refresh"
+    if error.status == 401:
+        return "close"
+    return "retry" if error.status >= 500 or error.status == 429 else "permanent"
+
+
+def request_retry_delay(attempt: int) -> float:
+    """Shared capped exponential delay, starting with attempt zero."""
+    return min(5.0, 0.25 * 2 ** min(max(0, attempt), 5))
 
 
 def manifest() -> dict[str, Any]:

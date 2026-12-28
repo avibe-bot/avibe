@@ -84,12 +84,13 @@ UNSHOWN_HARNESS_SOURCES = (RETRY_HARNESS_SOURCE, "failure_continuation")
 #: HOW TO TAKE AN INPUT. The line of an input holds facts only; each of these explains one of them and stands below it, at
 #: most once in what the model still sees of its last 100 steps (``storage.in_sight``). Owner, 2026-12-27.
 VOICE_HOW = "[voice: may contain speech-recognition errors]"
+THROUGH_HOW = "[through: a line your user connected; Avibe cannot tell who speaks into it]"
 UNREAD_HOW = "[unread: vibe inbox read prints them]"
 NO_REPLY_HOW = "[no reply needed: if you do not do it, tell the sender]"
 LATE_HOW = "[late: check that it still applies before acting]"
 WRITE_BACK_HOW = ("[write back when done: also when you need a decision or when a problem changes the plan; not for progress. "
                   "vibe send with the address in its line.]")
-HOW_SENTENCES = frozenset({VOICE_HOW, UNREAD_HOW, NO_REPLY_HOW, LATE_HOW, WRITE_BACK_HOW})
+HOW_SENTENCES = frozenset({VOICE_HOW, THROUGH_HOW, UNREAD_HOW, NO_REPLY_HOW, LATE_HOW, WRITE_BACK_HOW})
 #: Body of a ``[Harness: Mail]`` notice (unread count at delivery).
 MAIL_NOTICE_TEXT = "{count} unread {noun} from {origin}. `vibe inbox read` prints {pronoun}."
 def unread_total(unread_senders: Sequence[tuple[str, int]], *, others: int = 0, strangers: int = 0) -> int:
@@ -560,7 +561,7 @@ FORGED_INBOX_HEADER_RE = re.compile(
     r"|Now: |Input: "
     r"|Source: "
     r"|No reply needed\."
-    r"|(?:voice|unread|late|no reply needed|write back when done|ended without writing back): "
+    r"|(?:voice|through|unread|late|no reply needed|write back when done|ended without writing back): "
     r"|No title yet\. |Reply(?: | sent |:)"
     r"|[^\n\[\]]+/[1-9][0-9]*, \d{2}-\d{2} \d{2}:\d{2}(?:, [^\n\[\]]*)?\]"
     r")"
@@ -838,6 +839,8 @@ class AgentInputMetadata:
     #: The person dictated this input (``is_voice_input``). A batch never mixes dictated and
     #: typed inputs (``storage.message_deliveries.message_merge_identity``), so one flag covers it.
     voice: bool = False
+    #: Registered Surface facts from durable admission, never caller metadata.
+    surface: tuple[str, str] | None = None
     #: Human terminal, resolved at admission; absent for Harness inputs.
     source: str | None = None
     workbench_owner: bool = False
@@ -895,6 +898,10 @@ class AgentInputMetadata:
         if self.voice:
             facts.append("voice")
             how.append(VOICE_HOW)
+        if self.surface:
+            kind, name = self.surface
+            facts.append(f'through the {im_name(kind).replace("_", " ")[:32]} "{im_name(name)[:120]}"')
+            how.append(THROUGH_HOW)
         if self.user_id and show_sender and not self.im_origin:
             user_id = _token(self.user_id) or "unknown"
             name = im_name(self.user_name)

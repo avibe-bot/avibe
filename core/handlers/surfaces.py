@@ -11,7 +11,7 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 
-from core import surface_v1 as wire
+from core import surface_peer_policy, surface_v1 as wire
 from core.surface_http import NO_STORE, error_response, native_headers, refuse
 from storage import device_surface_registry as registry
 
@@ -50,7 +50,7 @@ class Connection:
 
     def ready(self, display_name: str) -> dict:
         return {"type": "surface.ready", "surface_id": self.link.surface_id, "connection_id": self.id,
-                "target": {**wire.target(self.link.bot), "display_name": display_name}, "manifest": self.link.manifest,
+                "target": {**wire.target(self.link.bot), "display_name": display_name}, "manifest": wire.manifest(),
                 "context_policy": wire.CONTEXT_POLICY, "limits": {
                     "max_frame_bytes": wire.MAX_FRAME_BYTES,
                     "heartbeat_timeout_seconds": wire.HEARTBEAT_TIMEOUT,
@@ -60,7 +60,8 @@ class Connection:
 
 
 class SurfaceService:
-    def __init__(self) -> None:
+    def __init__(self, dispatch=None) -> None:
+        self._dispatch = dispatch
         self._gate = asyncio.Lock()
         self._gate_operations = 0
         self._connections: dict[str, Connection] = {}
@@ -151,6 +152,7 @@ class SurfaceService:
         deadline = loop.time() + wire.OPEN_TIMEOUT
         last_heartbeat = None
         last_touch = None
+        text = None
         ended = asyncio.create_task(connection.ended.wait())
         incoming = asyncio.create_task(websocket.receive())
         try:
@@ -169,6 +171,12 @@ class SurfaceService:
                     _open_frame(frame, connection.link.bot)
                     display_name = await asyncio.to_thread(registry.record_open, connection.link)
                     answer = connection.ready(display_name)
+                    if self._dispatch is not None:
+                        from core.handlers.surface_text import TextConversation
+                        text = TextConversation(connection, self._dispatch, display_name)
+                        answer["manifest"] = {**answer["manifest"], "capabilities": list(dict.fromkeys([
+                            *answer["manifest"]["capabilities"], "input.text", "request.status", "committed_sentences",
+                        ]))}
                     last_touch = loop.time()
                 elif frame == {"type": "close"}:
                     return
@@ -183,7 +191,26 @@ class SurfaceService:
                         last_touch = received
                     answer = frame
                 else:
-                    raise wire.SurfaceError("invalid_frame")
+                    rid = frame.get("request_id")
+                    if text is None or (frame.get("type") not in ("input.text", "request.status")
+                                        and not (isinstance(rid, str) and wire.REQUEST_ID.fullmatch(rid))):
+                        raise wire.SurfaceError("invalid_frame")
+                    try:
+                        answer = await text.frame(frame)
+                    except wire.SurfaceError as error:
+                        policy = wire.request_error_policy(error)
+                        if policy == "close":
+                            raise
+                        answer = {"type": "request.error", "code": error.code, "retryable": policy == "retry"}
+                        rid = frame.get("request_id")
+                        if isinstance(rid, str) and wire.REQUEST_ID.fullmatch(rid):
+                            answer["request_id"] = rid
+                    except Exception:
+                        # A frame is the request boundary: fixed service failure,
+                        # with correlation retained, not a silent socket timeout.
+                        answer = {"type": "request.error", "code": "request_unavailable", "retryable": True}
+                        if isinstance(rid, str) and wire.REQUEST_ID.fullmatch(rid):
+                            answer["request_id"] = rid
                 await asyncio.wait_for(_send_current(websocket, connection, answer), SEND_TIMEOUT)
                 deadline = loop.time() + wire.HEARTBEAT_TIMEOUT
                 incoming = asyncio.create_task(websocket.receive())
@@ -221,8 +248,8 @@ def _open_frame(frame: dict, bot: str) -> None:
         raise wire.SurfaceError("target_mismatch")
 
 
-def register_ipc_routes(app) -> None:
-    service = SurfaceService()
+def register_ipc_routes(app, *, dispatch=None) -> None:
+    service = SurfaceService(dispatch)
     routes = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
 
     async def require_ready() -> None:
@@ -231,27 +258,12 @@ def register_ipc_routes(app) -> None:
         if await asyncio.to_thread(database_migration_in_progress):
             raise wire.SurfaceError("surface_registry_unavailable", 503)
 
-    @routes.post(wire.VERSION + "/redeem", include_in_schema=False)
-    async def redeem(request: Request):
-        try:
-            if not wire.canonical(request.scope, wire.IPC_PREFIX + wire.VERSION + "/redeem") or not native_headers(request):
-                raise wire.SurfaceError("surface_unauthorized", 403)
-            await require_ready()
-            data = await request_object(request)
-            wire.fields(data, {"code", "credential_digest"})
-            code, digest = data["code"], _digest(data)
-            if not isinstance(code, str) or not wire.TOKEN.fullmatch(code):
-                raise wire.SurfaceError("invalid_invitation", 401)
-            code_digest = await asyncio.to_thread(registry.precheck_redeem, code, digest)
-            return JSONResponse(await service.redeem(code_digest, digest), headers=NO_STORE)
-        except wire.SurfaceError as error:
-            return error_response(error)
-
     async def management(request: Request, surface_id: str | None = None):
         path = request.url.path
         try:
             if not wire.canonical(request.scope, path) or not native_headers(request):
                 raise wire.SurfaceError("surface_unauthorized", 403)
+            await surface_peer_policy.require_owner(request)
             await require_ready()
             if surface_id is not None and not wire.SURFACE_ID.fullmatch(surface_id):
                 raise wire.SurfaceError("surface_not_found", 404)
@@ -262,6 +274,10 @@ def register_ipc_routes(app) -> None:
                 result = await service.rotate(surface_id, data)
             else:
                 result = await service.revoke(surface_id, data)
+            if path.endswith(("/invitations", "/rotation")):
+                digest = _digest(data)
+                code_digest = await asyncio.to_thread(registry.precheck_redeem, result["code"], digest)
+                result = await service.redeem(code_digest, digest)
             return JSONResponse(result, headers=NO_STORE)
         except wire.SurfaceError as error:
             return error_response(error)
@@ -274,6 +290,7 @@ def register_ipc_routes(app) -> None:
         try:
             if not wire.canonical(websocket.scope, wire.IPC_CONVERSATIONS) or not native_headers(websocket):
                 raise wire.SurfaceError("surface_unauthorized", 403)
+            await surface_peer_policy.require_controller_peer(websocket)
             credential = wire.bearer(websocket.headers.getlist(wire.IPC_SURFACE_AUTH))
             await require_ready()
             link = await asyncio.to_thread(registry.authenticate, credential)

@@ -110,7 +110,14 @@ def _unix_http_protocol():
             def earlier_caller():
                 return control_ipc.earlier_unix_caller(sock)
 
-            self.app_state = {**self.app_state, "avibe_earlier_caller": earlier_caller}
+            def local_caller():
+                from vibe.local_caller import caller_for_pid
+
+                peer = control_ipc.unix_peer_identity(sock)
+                return caller_for_pid(peer.pid)
+
+            self.app_state = {**self.app_state, "avibe_earlier_caller": earlier_caller,
+                              "avibe_local_caller": local_caller}
 
     return UnixHTTPProtocol
 
@@ -214,6 +221,12 @@ def _control_auth(instance_id: str, bearer_token: str):
                     MutableHeaders(scope=message)[control_ipc.CONTROL_IPC_INSTANCE_HEADER] = instance_id
                 await send(message)
 
+            if websocket and surface_route:
+                from core.surface_peer_policy import CONTROL_AUTH_SCOPE_KEY
+
+                # Only current control credentials confer relay authority. This
+                # server-owned scope value is never read from client headers.
+                scope = {**scope, CONTROL_AUTH_SCOPE_KEY: True}
             return await app(scope, receive, stamped)
 
         return authenticate
@@ -1820,10 +1833,13 @@ def create_app(
             raise
 
     async def _dispatch_persisted(request: Request) -> Any:
+        return await _dispatch_persisted_payload(await _safe_json(request))
+
+    async def _dispatch_persisted_payload(payload: dict) -> Any:
+        """Shared wake-up owner for Web and authenticated Surface reservations."""
         from storage import message_deliveries
         from storage import workbench_sessions_service
 
-        payload = await _safe_json(request)
         session_id = str(payload.get("session_id") or "").strip()
         delivery_id = str(payload.get("user_message_id") or "").strip()
         if not delivery_id:
@@ -2681,7 +2697,16 @@ def create_app(
     if instance_id is not None and bearer_token is not None:
         from core.handlers.surfaces import register_ipc_routes
 
-        register_ipc_routes(app)
+        from core.delivery_wakes import DeliveryWakes
+
+        app.state.delivery_wakes = DeliveryWakes(_dispatch_persisted_payload)
+
+        async def wake_surface_delivery(payload):
+            admitted = app.state.delivery_wakes.submit(
+                payload["session_id"], payload["user_message_id"])
+            return JSONResponse(status_code=202 if admitted else 503, content={"ok": admitted})
+
+        register_ipc_routes(app, dispatch=wake_surface_delivery)
         app.add_middleware(_control_auth(instance_id, bearer_token))
     return app
 
@@ -2752,6 +2777,7 @@ async def serve(
             log_config=None,
             access_log=False,
             loop="asyncio",
+            proxy_headers=False,
             http=_unix_http_protocol() if isinstance(host, control_ipc.PosixUnixSocketHost) else "auto",
             lifespan="off",
             ws_max_size=surface_v1.MAX_FRAME_BYTES,
@@ -2781,6 +2807,9 @@ async def serve(
                 watchdog.rollback_warm_freeze()
             host.cleanup(bound)
     finally:
+        wakes = getattr(app.state, "delivery_wakes", None)
+        if wakes is not None:
+            await wakes.close()
         listening = getattr(controller, "_internal_server_listening", None)
         if listening is not None:
             listening.set()  # Also release readiness on bind/startup failure.

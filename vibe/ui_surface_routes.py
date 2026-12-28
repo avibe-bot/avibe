@@ -9,7 +9,7 @@ import json
 from fastapi import WebSocket, WebSocketDisconnect
 from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
 
-from core import surface_v1 as wire
+from core import surface_peer_policy, surface_v1 as wire
 from core.surface_http import native_headers, refuse
 from vibe.direct_ingress import DIRECT_INGRESS_SCOPE_KEY
 
@@ -83,6 +83,7 @@ def register_surface_routes(app) -> None:
 
         accepted = False
         try:
+            await surface_peer_policy.require_loopback_peer(websocket)
             credential = wire.bearer(websocket.headers.getlist("authorization"))
             async with internal_client.surface_socket(credential) as control:
                 await websocket.accept()
