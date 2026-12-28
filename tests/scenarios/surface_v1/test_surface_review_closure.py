@@ -489,3 +489,71 @@ async def test_reopening_same_client_forgets_live_progress(monkeypatch, tmp_path
         assert event['duplicate'] and 'r1' not in client.live
         assert not client.seen
     say.assert_awaited_once_with('First.')
+
+
+@pytest.mark.parametrize('mode', ['duplicate', 'error_duplicate', 'live', 'live_retry'])
+def test_cli_shows_silent_recovery_pages_without_duplicating_live_speech(monkeypatch, tmp_path, capsys, mode):
+    """SURFACE-PULL-015: --text retries expose every recovery page, without TTS."""
+    import sys
+    import examples.surface_text as example
+    credential = tmp_path / 'credential.json'
+    credential.write_text(json.dumps({'bearer': 'fixture-bearer'}))
+    recovering = mode in ('duplicate', 'error_duplicate')
+    sent = []
+    class Socket:
+        def __init__(self):
+            self.incoming = asyncio.Queue()
+            self.page = 0
+            self.errored = False
+        async def send(self, encoded):
+            frame = json.loads(encoded)
+            sent.append(frame)
+            if frame['type'] == 'surface.open':
+                event = {'type': 'surface.ready', 'target': {'display_name': 'Local phone'},
+                         'manifest': {'capabilities': ['request.status']}}
+            elif mode == 'error_duplicate' and not self.errored:
+                self.errored = True
+                event = {'type': 'request.error', 'request_id': 'r1',
+                         'code': 'surface_registry_unavailable', 'retryable': True}
+            else:
+                self.page += 1
+                text = ['First.', 'Second.', 'Third.'][self.page - 1]
+                row = {**output([text]), 'output_id': f'output-{self.page}'}
+                event = receipt(frame, [row], completed=self.page == 3)
+                event['outputs_complete'] = self.page == 3
+                if self.page < 3:
+                    event['outputs_cursor'] = f'cursor-{self.page}'
+                if frame['type'] == 'input.text':
+                    event['duplicate'] = recovering or self.page > 1
+                    event['dispatch_pending'] = mode == 'live_retry' and self.page == 1
+            await self.incoming.put(json.dumps(event))
+        async def recv(self):
+            return await self.incoming.get()
+        def __aiter__(self):
+            return self
+        async def __anext__(self):
+            return await self.recv()
+    @asynccontextmanager
+    async def connect(*_, **__):
+        yield Socket()
+    monkeypatch.setattr(example, 'connect', connect)
+    monkeypatch.setattr(sys, 'argv', ['surface_text.py', '--credential', str(credential),
+                                     '--request-id', 'r1', '--text', 'Original transcript'])
+    example.main()
+    lines = capsys.readouterr().out.splitlines()
+    pages = [json.loads(line) for line in lines if line.startswith('{')]
+    summary = pages.pop()
+    assert summary['completed'] and summary['outputs_complete']
+    assert lines[0] == 'Local phone'
+    if recovering:
+        assert lines.count('Silent recovery: displaying durable text without speech.') == 1
+        assert [page['type'] for page in pages] == ['input.accepted', 'request.status', 'request.status']
+        assert [page['outputs'][0]['text'] for page in pages] == ['First.', 'Second.', 'Third.']
+        assert [page['completed'] for page in pages] == [False, False, True]
+        assert not any(line in ('First.', 'Second.', 'Third.') for line in lines)
+    else:
+        assert pages == []  # No receipt printing alongside live TTS, even after a duplicate retry.
+        assert lines[1:-1] == ['First.', 'Second.', 'Third.']
+    inputs = [frame for frame in sent if frame['type'] == 'input.text']
+    assert len(inputs) == (2 if mode in ('error_duplicate', 'live_retry') else 1)
+    assert all(frame == inputs[0] for frame in inputs)

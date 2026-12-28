@@ -157,7 +157,14 @@ TTS are independent. Speech eligibility starts only when a live submission has
 received a new, non-duplicate `input.accepted`; a conflict grants none. An exact
 retry retains speech eligibility only for work already accepted live on this
 connection. The first accepted receipt being `duplicate:true` is silent recovery,
-even when the caller supplied text. Within an `output_id`, exact
+even when the caller supplied text. This includes a new reservation whose first
+successful receipt was lost or failed transiently: a later duplicate cannot tell
+the adapter whether this connection or an earlier one originally submitted it.
+The CLI announces silent recovery and prints that accepted receipt and every
+subsequent status page, including their text and lifecycle, even with `--text`.
+If this invocation already received a non-duplicate acceptance, later duplicate
+retries retain normal live speech without also printing the receipt pages.
+Within an `output_id`, exact
 sentence text plus its occurrence number identifies speech already initiated or
 explicitly skipped. Unchanged sentences are not spoken again after an edit,
 including repeated identical sentences and moved prefixes/suffixes. Changed
@@ -181,8 +188,8 @@ Playback progress is held only in connection memory and is discarded on close.
 There is no spoken-ID file, `--seen` option, executor, or background file writer.
 Reopen the same request with status to recover text silently; submitting the same
 payload on a new connection also stays silent when the receipt is duplicate.
-A new request accepted on that connection can speak. Output IDs, revisions and
-Unicode scalar offsets describe the text, but cannot establish what an earlier
+A request whose first successful acceptance is non-duplicate can speak. Output
+IDs, revisions and Unicode scalar offsets describe the text, but cannot establish what an earlier
 connection actually played. This example does not automatically resume unheard
 audio. Revised queued sentences are discarded; already-started speech is not interrupted. A callback failure raises from
 `wait()` promptly and refuses new submissions until the caller resolves it.

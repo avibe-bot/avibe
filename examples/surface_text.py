@@ -395,10 +395,19 @@ def main():
     async def say(text):
         print(text, flush=True)
 
+    accepted = False
+    recovering = args.text is None
+
     async def observe(event):
+        nonlocal accepted, recovering
         if event["type"] == "surface.ready":
             print(event["target"]["display_name"], flush=True)
-        elif args.text is None and event["type"] == "request.status":
+        if event["type"] == "input.accepted" and not accepted:
+            accepted = True
+            recovering = bool(event.get("duplicate"))
+            if recovering:
+                print("Silent recovery: displaying durable text without speech.", flush=True)
+        if recovering and event["type"] in ("input.accepted", "request.status"):
             print(json.dumps(event, ensure_ascii=False), flush=True)
 
     result = asyncio.run(client.run(args.request_id, args.text, say, bot=args.bot, observe=observe))
