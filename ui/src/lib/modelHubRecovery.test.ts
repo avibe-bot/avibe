@@ -89,6 +89,21 @@ describe('quiet Model Hub recovery label', () => {
     expect(result.current.label).toBe('Trying again…');
   });
 
+  it.each([
+    [0, 'Waiting to retry…', '等待重试…'],
+    [89, 'Waiting to retry in about 89s', '等待重试，预计 89 秒'],
+    [90, 'Waiting to retry in about 2 minutes', '等待重试，预计 2 分钟'],
+    [91, 'Waiting to retry in about 2 minutes', '等待重试，预计 2 分钟'],
+    [840, 'Waiting to retry in about 14 minutes', '等待重试，预计 14 分钟'],
+  ])('says minutes from 90 seconds on and never too early: %i', async (seconds, inEnglish, inChinese) => {
+    vi.setSystemTime(start + 6000);
+    const { result, rerender } = mount([progress({ next_eligible_at: new Date(start + 6000 + seconds * 1000).toISOString() })]);
+    expect(result.current.label).toBe(inEnglish);
+    await act(async () => { await i18n.changeLanguage('zh'); });
+    rerender({ snapshot: [progress({ next_eligible_at: new Date(start + 6000 + seconds * 1000).toISOString() })], working: true });
+    expect(result.current.label).toBe(inChinese);
+  });
+
   it('clears immediately on server clear or idle and debounces a new request from its own start', () => {
     vi.setSystemTime(start + 6000);
     const { result, rerender } = mount();

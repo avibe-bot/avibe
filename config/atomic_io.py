@@ -54,11 +54,17 @@ import io
 import os
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import BinaryIO, overload
 
 __all__ = ["open_snapshot", "read_snapshot", "replace_snapshot", "write_atomic"]
+
+_WINDOWS_MOVEFILE_REPLACE_EXISTING = 0x1
+_WINDOWS_MOVEFILE_WRITE_THROUGH = 0x8
+_WINDOWS_REPLACE_TRANSIENT_ERRORS = (5, 32)
+_WINDOWS_REPLACE_RETRY_PAUSES = (0.02, 0.05, 0.1, 0.2, 0.3, 0.33)
 
 
 def open_snapshot(path: Path) -> BinaryIO:
@@ -113,6 +119,50 @@ def replace_snapshot(source: str | Path, destination: Path) -> None:
         windows_files.replace(os.fspath(source), os.fspath(destination))
     else:
         os.replace(source, destination)
+
+
+def _move_file_ex_windows(source: str | Path, destination: Path, flags: int) -> None:
+    """Call ``MoveFileExW`` and preserve its Win32 error on failure."""
+    import ctypes
+    from ctypes import wintypes
+
+    move_file_ex = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+    move_file_ex.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+    move_file_ex.restype = wintypes.BOOL
+    if move_file_ex(os.fspath(source), os.fspath(destination), flags):
+        return
+    error = ctypes.get_last_error()
+    raise OSError(None, ctypes.FormatError(error), os.fspath(destination), error)
+
+
+def _replace_snapshot_windows_durable(source: str | Path, destination: Path) -> None:
+    """Replace one same-directory snapshot only after Windows flushes the move."""
+    # The temporary file is in the destination directory, so this is always a
+    # same-volume rename. WRITE_THROUGH makes success the durability boundary
+    # for the replacement instead of merely confirming an in-memory namespace
+    # update.
+    flags = _WINDOWS_MOVEFILE_REPLACE_EXISTING | _WINDOWS_MOVEFILE_WRITE_THROUGH
+    asyncio_module = sys.modules.get("asyncio")
+    on_event_loop = False
+    if asyncio_module is not None:
+        try:
+            asyncio_module.get_running_loop()
+            on_event_loop = True
+        except RuntimeError:
+            pass
+    pauses = () if on_event_loop else _WINDOWS_REPLACE_RETRY_PAUSES
+    for attempt in range(len(pauses) + 1):
+        try:
+            _move_file_ex_windows(source, destination, flags)
+            return
+        except OSError as error:
+            if (
+                attempt >= len(pauses)
+                or getattr(error, "winerror", None)
+                not in _WINDOWS_REPLACE_TRANSIENT_ERRORS
+            ):
+                raise
+        time.sleep(pauses[attempt])
 
 
 def _fsync_directory(path: Path) -> None:
@@ -208,11 +258,14 @@ def write_atomic(
             os.fsync(handle.fileno())
         if before_replace is not None:
             before_replace()
-        replace_snapshot(temporary_name, target)
-        unpublished = None
-        if require_directory_sync:
-            _require_directory_sync(target.parent)
+        if require_directory_sync and os.name == "nt":
+            _replace_snapshot_windows_durable(temporary_name, target)
         else:
+            replace_snapshot(temporary_name, target)
+        unpublished = None
+        if require_directory_sync and os.name != "nt":
+            _require_directory_sync(target.parent)
+        elif not require_directory_sync:
             _fsync_directory(target.parent)
     finally:
         if descriptor >= 0:

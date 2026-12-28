@@ -1250,8 +1250,11 @@ MSG_END
 - `--json` prints exactly one JSON line with `address`, `number`, and `run_id`.
   `run_id` is `null` when the command creates no Run: a message kept with
   `--when later`, a letter to another Avibe, a message spoken directly into a
-  room, or an edit, withdrawal, or reaction. Failures use the CLI's standard
-  JSON error envelope.
+  room, or an edit, withdrawal, or reaction. A letter to another Avibe also has
+  `outcome`, since a number alone does not say that it has left: `accepted`
+  (avibe.bot has it), `taken` (its Avibe has it), `waiting` (kept here, it goes
+  out by itself) or `not_certain` (it may have been sent; `vibe outbox` shows
+  what is known). Failures use the CLI's standard JSON error envelope.
 - On success, stdout prints `Sent as product/50415.` (or `Kept for product
   as 50415, until it reads its inbox.` for `--when later`, with `, answering
   50414` when answering). If the receiver has set a `--when` card (shown once
@@ -1272,6 +1275,14 @@ MSG_END
   or in one of its [topics](#vibe-topic). There, `ADDRESS/NUMBER` quotes that
   message. The own command of a Watch or a Task speaks to nobody: what it sends to
   the Session it belongs to, by handle or id, wakes that Session.
+- A Bot also speaks with it in a room of a chat app bound to it: a Slack, Discord, Telegram, Lark or WeChat group,
+  thread or direct chat. The address stands in the first line of an input from there,
+  `[Topic discord::channel::840512723741966396/50433, IM discord channel="tea" sender="Alex"<7> role=member, not your user, ...]`,
+  with the number of that message. A number belongs to its room: with the address of another one nothing is sent. Telegram
+  quotes the message, Slack and Lark answer in its thread. Files and pictures (`[name](file:///path)`, `![name](file:///path)`)
+  go along behind the text, a picture as a picture where the app has a way of its own for them; each app has its own limit
+  of size. Whatever an app does not take is named with its reason, and where an app gives no clear answer, nothing is sent
+  a second time. The binding is checked again before every part. What stands there cannot be changed or withdrawn from here.
 - A topic that was ended takes nothing at first: the command says who ended it and
   when, and sends nothing. An answer the user asked for still belongs in it: send it
   again with `--reopen`, and the topic comes back to the user with it, unread.

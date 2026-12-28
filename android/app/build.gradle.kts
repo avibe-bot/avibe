@@ -3,6 +3,8 @@ plugins {
     id("org.jetbrains.kotlin.android") version "2.3.10"
 }
 
+val qualifyIroh = providers.gradleProperty("qualifyIroh").orNull == "true"
+
 android {
     namespace = "bot.avibe.android"
     compileSdk = 36
@@ -26,6 +28,14 @@ android {
             applicationIdSuffix = ".fixture"
             buildConfigField("boolean", "LOCAL_FIXTURE", "true")
         }
+        if (qualifyIroh) {
+            create("irohProbe") {
+                initWith(getByName("debug"))
+                applicationIdSuffix = ".irohprobe"
+                // JNA also ships legacy ABIs that Iroh cannot run on.
+                ndk.abiFilters.addAll(listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64"))
+            }
+        }
     }
 
     buildFeatures.buildConfig = true
@@ -40,6 +50,14 @@ kotlin.compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.J
 dependencies {
     implementation("androidx.webkit:webkit:1.12.1")
     testImplementation("junit:junit:4.13.2")
+    if (qualifyIroh) {
+        add("irohProbeImplementation", "computer.iroh:iroh-android:1.2.0")
+    }
+}
+
+androidComponents.onVariants(androidComponents.selector().withBuildType("irohProbe")) { variant ->
+    // The transitive JVM jar also carries desktop builds of libiroh_ffi.
+    variant.packaging.resources.excludes.addAll("darwin-*/**", "linux-*/**", "win32-*/**")
 }
 
 val mobileUiDir = rootProject.file("../ui")
