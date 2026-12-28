@@ -1,13 +1,21 @@
 // What a message shows of 待办 and 收藏: quiet signs under its bubble and the actions in its bar.
 import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Bookmark, CircleDashed } from 'lucide-react';
+import { Bookmark, CircleDashed, CircleDashedCheck } from 'lucide-react';
 import clsx from 'clsx';
 
 import type { WorkbenchMessage } from '../../../context/ApiContext';
 import { Button } from '../../ui/button';
 import { useTodos, useTodosContext } from './TodosContext';
 import { optimisticLineFromText } from './todoStore';
+
+/** Shared paired icon for bubble bar and selection toolbar: dashed circle for 待办,
+ *  dashed circle with an inner checkmark for 划掉 (matching size, stroke, and color). */
+export function TodoActionIcon({ crossed }: { crossed: boolean }) {
+  return crossed
+    ? <CircleDashedCheck data-todo-icon="cross" className="size-3.5 text-mint-ink" aria-hidden="true" />
+    : <CircleDashed data-todo-icon="add" className="size-3.5 text-muted" aria-hidden="true" />;
+}
 
 /** Room metadata a message belongs to, passed directly from ChatTranscript. */
 export interface TodoChatPlace {
@@ -137,7 +145,7 @@ export function TodoBarItems({
               onDone();
             }}
           >
-            <CircleDashed className={clsx('size-3.5', waits ? 'text-mint-ink' : 'text-muted')} />
+            <TodoActionIcon crossed={Boolean(waits)} />
             {waits ? t('todo.cross') : t('todo.add')}
           </Button>
         </>

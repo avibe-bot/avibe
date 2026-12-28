@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AT_HAND, atHand } from '../../lib/atHand';
 import { Markdown } from '../ui/markdown';
 import { SelectionQuoteToolbar } from './SelectionQuoteToolbar';
+import { TodosContext } from './todo/TodosContext';
+import { TodoStore } from './todo/todoStore';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
@@ -760,5 +762,79 @@ describe('chat selection action gesture lifetime', () => {
     mountToolbar();
     fireEvent.keyDown(screen.getByRole('button', { name: 'chat.selection.quote' }), { key });
     expect(quote).toHaveBeenCalledExactlyOnceWith({ text: TEXT }, null);
+  });
+
+  it('switches the selection toolbar to-do button to Cross off with the dashed-check icon when the selected passage is already a to-do', () => {
+    coarsePointer = false;
+    const containerRef = createRef<HTMLDivElement>();
+    const store = new TodoStore();
+    const existingTodo = {
+      id: 'm_1:1',
+      message_id: 'm_1',
+      n: 1,
+      session_id: 'top_1',
+      partner: 'main',
+      topic: 'Release',
+      kind: 'message' as const,
+      line: 'Selected 中文消息 🌱',
+      words: { text: TEXT, nth: 0, of: 1, stands: true },
+      hurry: null,
+      by: { kind: 'me' as const },
+      at: '2026-12-28T12:00:00.000Z',
+      answered_at: null,
+    };
+    const addTodo = vi.fn();
+    const strikeTodo = vi.fn();
+    const todoPlace = { sessionId: 'top_1', partner: 'main', topic: 'Release', title: 'Release', readOnly: false };
+
+    const renderWithStore = () => (
+      <TodosContext.Provider
+        value={{
+          store,
+          canManageTodos: true,
+          addTodo,
+          strikeTodo,
+          putBackTodo: () => {},
+          setTodoHurry: () => {},
+          answerEnding: () => Promise.resolve(null),
+          setKeep: () => {},
+          unkeepWithUndo: () => {},
+          refreshTodos: () => {},
+          refreshKeeps: () => {},
+        }}
+      >
+        <div ref={containerRef}>
+          <div data-message-id="m_1">
+            <div data-message-bubble="">{TEXT}</div>
+          </div>
+        </div>
+        <SelectionQuoteToolbar containerRef={containerRef} todoPlace={todoPlace} />
+      </TodosContext.Provider>
+    );
+
+    store.seed({ todos: [], todosStatus: 'loaded', todosLoadedOnce: true });
+    const { rerender } = render(renderWithStore());
+    const bubble = containerRef.current!.querySelector('[data-message-bubble]')!;
+    const selectBubbleText = () => {
+      const range = document.createRange();
+      range.selectNodeContents(bubble);
+      const sel = window.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+      settle();
+    };
+
+    selectBubbleText();
+    expect(document.querySelector('[data-selection-todo]')?.textContent).toContain('todo.add');
+    expect(document.querySelector('[data-selection-todo] [data-todo-icon="add"]')).toBeTruthy();
+
+    act(() => store.seed({ todos: [existingTodo], todosStatus: 'loaded', todosLoadedOnce: true }));
+    rerender(renderWithStore());
+    expect(document.querySelector('[data-selection-todo]')?.textContent).toContain('todo.cross');
+    expect(document.querySelector('[data-selection-todo] [data-todo-icon="cross"]')).toBeTruthy();
+
+    fireEvent.click(document.querySelector('[data-selection-todo]')!);
+    expect(strikeTodo).toHaveBeenCalledExactlyOnceWith(existingTodo);
+    expect(addTodo).not.toHaveBeenCalled();
   });
 });

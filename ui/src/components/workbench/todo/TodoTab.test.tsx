@@ -628,10 +628,25 @@ describe('InboxPage third tab and bar permissions', () => {
     expect(document.querySelector('[data-bar-keep]')?.textContent).toContain('Save');
     viewerBar.unmount();
 
-    // 3. Active partner chat for manager: HAS BOTH 待办 and 收藏.
+    // 3. Active partner chat for manager: HAS BOTH 待办 (add icon) and 收藏; once waiting, switches to 划掉 (dashed-check icon).
     const managerBar = renderBar({ sessionId: 'top_1', partner: 'planner', topic: 'Login', title: 'Login', readOnly: false }, true);
     expect(document.querySelector('[data-bar-todo]')?.textContent).toContain('To-do');
+    expect(document.querySelector('[data-bar-todo] [data-todo-icon="add"]')).toBeTruthy();
     expect(document.querySelector('[data-bar-keep]')?.textContent).toContain('Save');
+    act(() => store.seed({
+      todos: [sampleTodo({ id: 'm_bar:0', message_id: 'm_bar', words: null })],
+      todosStatus: 'loaded',
+      todosLoadedOnce: true,
+    }));
+    expect(document.querySelector('[data-bar-todo]')?.textContent).toContain('Cross off');
+    expect(document.querySelector('[data-bar-todo] [data-todo-icon="cross"]')).toBeTruthy();
+    expect(store.todoOfWords('m_bar', { text: 'hello', nth: 0 })).toBeUndefined();
+    act(() => store.seed({
+      todos: [sampleTodo({ id: 'm_bar:1', message_id: 'm_bar', n: 1, words: { text: 'hello', nth: 0, of: 1, stands: true } })],
+      todosStatus: 'loaded',
+      todosLoadedOnce: true,
+    }));
+    expect(store.todoOfWords('m_bar', { text: 'hello', nth: 0 })?.id).toBe('m_bar:1');
     managerBar.unmount();
   });
 

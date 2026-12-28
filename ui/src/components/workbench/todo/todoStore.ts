@@ -382,6 +382,16 @@ export class TodoStore {
     return matches.find((each) => !each.answered_at) ?? matches[0];
   }
 
+  /** Open to-do matching `messageId` and a specific passage, waiting ones first. */
+  todoOfWords(messageId: string, passage: Passage | null | undefined): TodoItem | undefined {
+    if (!passage) return undefined;
+    const target = wordsKey(passage);
+    const matches = this.snapshot.todos.filter(
+      (each) => each.message_id === messageId && each.kind === 'message' && each.words !== null && wordsKey(each.words) === target,
+    );
+    return matches.find((each) => !each.answered_at) ?? matches[0];
+  }
+
   /** Whole-message saved item for `messageId` (words === null). */
   keepOfMessage(messageId: string): KeepItem | undefined {
     return this.snapshot.keeps.find((each) => each.message_id === messageId && !each.words);

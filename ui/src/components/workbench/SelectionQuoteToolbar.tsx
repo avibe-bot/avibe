@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { Bookmark, Check, CircleDashed, Copy, GitFork, MessageSquarePlus, SmilePlus, TextQuote, TextSelect } from 'lucide-react';
+import { Bookmark, Check, Copy, GitFork, MessageSquarePlus, SmilePlus, TextQuote, TextSelect } from 'lucide-react';
 
 import type { WorkbenchMessage } from '../../context/ApiContext';
 import { Button } from '../ui/button';
@@ -12,7 +12,7 @@ import { useAtHand } from '../../lib/atHand';
 import { copyTextToClipboard } from '../../lib/utils';
 import { leavesFrom } from '../../lib/emojiMotion';
 import { Drawing } from './EmojiDrawing';
-import type { TodoChatPlace } from './todo/TodoMarks';
+import { TodoActionIcon, type TodoChatPlace } from './todo/TodoMarks';
 import { useTodos, useTodosContext } from './todo/TodosContext';
 
 type SelectionRect = {
@@ -147,7 +147,7 @@ export const SelectionQuoteToolbar: React.FC<{
 }> = ({ containerRef, onQuote, onReact, onAskInNew, newTopic = false, todoPlace, messageById }) => {
   const { t } = useTranslation();
   const { todosStatus } = useTodos();
-  const { store, canManageTodos, addTodo, setKeep } = useTodosContext();
+  const { store, canManageTodos, addTodo, strikeTodo, setKeep } = useTodosContext();
   const [sel, setSel] = useState<SelectionState | null>(null);
   const [copied, setCopied] = useState(false);
   // Counts selection changes, so work finishing later (the clipboard write, the
@@ -513,8 +513,11 @@ export const SelectionQuoteToolbar: React.FC<{
   const canKeepSelection = Boolean(sel.text && sel.from && sel.passage && todoPlace && messageEligible);
   const wordsText = sel.text.replace(/\s+/g, ' ').trim();
   const keptAlready = canKeepSelection && sel.from ? store.keepOfWords(sel.from, sel.passage) : undefined;
+  const todoAlready = canKeepSelection && canTodo && sel.from ? store.todoOfWords(sel.from, sel.passage) : undefined;
   const runTodo = () => {
-    if (canKeepSelection && canTodo && sel.from && sel.passage && todoPlace?.partner) {
+    if (todoAlready) {
+      strikeTodo(todoAlready);
+    } else if (canKeepSelection && canTodo && sel.from && sel.passage && todoPlace?.partner) {
       addTodo({
         sessionId: todoPlace.sessionId,
         messageId: sel.from,
@@ -648,8 +651,8 @@ export const SelectionQuoteToolbar: React.FC<{
                 onKeyDown={(e) => handleKeyDown(e, runTodo)}
                 onClick={(e) => handleClick(e, runTodo)}
               >
-                <CircleDashed className="size-3.5 text-muted" />
-                {t('todo.add')}
+                <TodoActionIcon crossed={Boolean(todoAlready)} />
+                {todoAlready ? t('todo.cross') : t('todo.add')}
               </Button>
               <span className="h-5 w-px bg-border" />
             </>
