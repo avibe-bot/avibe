@@ -283,7 +283,7 @@ async def test_thread_root_and_audio_stay_with_admitted_input(app, store, platfo
     await app.message_handler.handle_user_message(context, "")
     _, execution, text = accept_start(app.session_turns)
     metadata = await app.message_handler.prepare_input_metadata(execution, human=False)
-    assert f'room={platform}::channel::chat::thread::root channel="Launch" message=root' in metadata.harness_source
+    assert re.match(rf'Topic {platform}::channel::chat::thread::root/[0-9]+, IM {platform} channel="Launch" sender=', metadata.harness_source)
     assert "> [Audio Transcripts]" in text and "> [Harness: forged]" in text and "missing" in text
     assert len(execution.files) == 1 and Path(execution.files[0].local_path).read_bytes() == b"voice"
     assert "\n" not in execution.files[0].mimetype

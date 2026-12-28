@@ -15,6 +15,7 @@ from core.input_source import IM_PLATFORMS
 from core.scheduled_tasks_models import ParsedSessionKey, build_session_key_for_context
 from modules.im import MessageContext
 from storage import message_deliveries, room_numbers
+from storage.agent_session_rows import reserve_write_lock
 from storage.models import scope_settings, scopes
 from storage.settings_service import fill_dm_display_name, make_scope_id
 
@@ -122,7 +123,8 @@ def admit_bot_im_input(
         raise ValueError("Invalid IM origin")
     delivery_id = delivery_id or message_deliveries.new_delivery_id()
     # Its number stands in its line, also after a restart, and is what an answer names (``im_reply.answered``).
-    if number := room_numbers.reserve(conn, session_id, delivery_id):
+    reserve_write_lock(conn)
+    if number := room_numbers.heard_in_app(conn, session_id, delivery_id):
         origin["number"] = number
     admitted = admit_room_input(conn, session_id, origin, native_id, text, delivery_id, attachments)
     if number and admitted.delivery["id"] != delivery_id:

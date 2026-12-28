@@ -556,7 +556,7 @@ async def test_after_his_stop_nothing_more_goes_there(send, engine):
 
     async def stops(*_, **__):
         with engine.begin() as conn:
-            conn.exec_driver_sql("UPDATE session_turns SET control_state='interrupting', control_mode='stop' WHERE id=?", (invoke.turn,))
+            conn.exec_driver_sql("UPDATE session_turns SET control_state='interrupting', control_mode='stop_only' WHERE id=?", (invoke.turn,))
         return "out"
 
     client.send_message.side_effect = stops

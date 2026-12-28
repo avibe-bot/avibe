@@ -64,6 +64,10 @@ def _allocate(conn, sid, row):
         sender = sid
     else:
         return
+    return _insert(conn, sid, row, sender)
+
+
+def _insert(conn, sid, row, sender):
     # A non-mail state also excludes these references from a previous binary's
     # reverse-address validation. No Agent Run, letter body or waiting work.
     result = conn.exec_driver_sql('''INSERT INTO agent_messages
@@ -74,17 +78,28 @@ def _allocate(conn, sid, row):
     return result.lastrowid if result.rowcount else number_for(conn, sid, row['id'])
 
 
-def reserve(conn: Connection, room: str, message_id: str) -> int | None:
+def reserve(conn: Connection, room: str, message_id: str) -> None:
     """The number of words that are about to be given to a program which keeps its own memory: it reads them only once, so
-    their number has to stand above them then. The Message takes it over when the words are taken in. Words from a room of
-    a chat app get it when they come in: no Message of a topic ever does."""
+    their number has to stand above them then. The Message takes it over when the words are taken in."""
     from config.json_time import utc_now_iso_z
 
     try:
         with optional_step(conn):
-            return _allocate(conn, room, {'id': message_id, 'author': 'user', 'type': 'user', 'created_at': utc_now_iso_z()})
+            _allocate(conn, room, {'id': message_id, 'author': 'user', 'type': 'user', 'created_at': utc_now_iso_z()})
     except StepFailed:
         logging.getLogger(__name__).warning('Room number unavailable ahead of Message=%s', message_id)
+
+
+def heard_in_app(conn: Connection, partner: str, delivery_id: str) -> int | None:
+    """The number of what somebody says to a partner in a room of a chat app. It has no Message a page shows, so it gets its
+    number when it comes in. Without one its line names the room alone, and is answered there."""
+    from config.json_time import utc_now_iso_z
+
+    try:
+        with optional_step(conn):
+            return _insert(conn, partner, {'id': delivery_id, 'author': 'user', 'created_at': utc_now_iso_z()}, None)
+    except StepFailed:
+        logging.getLogger(__name__).warning('Room number unavailable for Delivery=%s', delivery_id)
         return None
 
 

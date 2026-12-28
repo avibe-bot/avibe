@@ -203,7 +203,7 @@ def _to_a_room(engine, sid, handle, token, call, name, suffix, args) -> dict | N
                    lambda speech, conn, prepared: speech.speak_in_app(conn, call, room, number, args['message'], args['operation_key'], prepared=prepared),
                    lambda speech, conn: speech.prior(conn, call, name, number, args['message'], args['operation_key']))
     code = (said or {}).get('code', '')
-    if said is None or code == 'room_background':
+    if said is None or code in ('room_background', 'room_no_live_turn'):
         return late
     return wrong if code == 'room_wrong_answer' else {'address': name, **said}
 
@@ -229,7 +229,7 @@ def _spoken(engine, handle, token, call, text, say, found, context=None) -> dict
             new = [row for row in conn.info[speech.SPOKEN] if row.get(speech.TO_CARRY)]
             said = {'ok': True, 'kind': 'room', 'address': word.ref.rpartition('/')[0], 'number': word.number}
             if not new and (became := speech.became_of(conn, word.message_id)):
-                return {**said, **became} if became['ok'] else {'address': said['address'], **became}
+                return {**said, **became} if became['ok'] else became
         return {**said, OUTWARD: (new[0], context)} if new else said
     except speech.RoomRefused as exc:
         return {'ok': False, 'code': str(exc), **exc.fields}
@@ -244,9 +244,11 @@ async def carry(controller, answer: dict) -> dict:
 
     (row, context), engine = answer.pop(OUTWARD), get_cached_sqlite_engine()
     room = row[speech.TO_CARRY]
-    became = (await speech.send_out(controller, engine, row, context) if room is True else
-              await speech.send_to_room(controller, engine, row, *room))
-    return {**answer, **became} if became['ok'] else {'address': answer['address'], **became}
+    if room is True:
+        became = await speech.send_out(controller, engine, row, context)
+    else:
+        became = {'address': answer['address'], **await speech.send_to_room(controller, engine, row, *room)}
+    return {**answer, **became} if became['ok'] else became
 
 
 def open_topic(engine, sid, handle, args, *, project_id, quick_replies, language) -> dict:
