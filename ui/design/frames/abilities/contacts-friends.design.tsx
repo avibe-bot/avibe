@@ -71,6 +71,13 @@ const fixtures: WorkbenchFixtures = workbenchFixtures(api, {
   inboxSessions: [],
 });
 
+/** 添加 with an Avibe's address: what `/api/mail/friends/find` answers, a place that is there or one that has an old friend's name now. */
+const lookedUp = (former: boolean): WorkbenchFixtures => ({
+  ...fixtures,
+  letters: true,
+  api: { ...fixtures.api, '/api/mail/friends/find': { result: 'found', avibe: 'harbor', same_owner: false, former } },
+});
+
 const ROUTE = '/agents';
 const phoneFrame = (name: string, title: string, node: ReactNode, height = 844): FrameSpec => ({
   name,
@@ -105,8 +112,8 @@ const designFrames = frames([
   phoneFrame('outside-person-no-proof', '通讯录 · 外面的人，域名不提供证明', <OutsidePersonScene proof="no_rule" />),
   // The dialog looks an address up half a second after the last key.
   { ...phoneFrame('outside-add', '通讯录 · 加一个普通邮箱', <AddOutsideScene />), fixtures: { ...fixtures, letters: true }, wait: 1500 },
-  { ...phoneFrame('add-found', '通讯录 · 添加，那台 Avibe 查到了', <AddAvibeScene />), wait: 1500 },
-  { ...phoneFrame('add-former', '通讯录 · 添加，这个名字现在是另一台 Avibe 的', <AddAvibeScene former />), wait: 1500 },
+  { ...phoneFrame('add-found', '通讯录 · 添加，那台 Avibe 查到了', <AddAvibeScene />), fixtures: lookedUp(false), wait: 1500 },
+  { ...phoneFrame('add-former', '通讯录 · 添加，这个名字现在是另一台 Avibe 的', <AddAvibeScene />), fixtures: lookedUp(true), wait: 1500 },
   phoneFrame('edit-friend', '通讯录 · 改名字和备注', <EditFriendScene />),
   phoneFrame('letter-from-friend', '通讯录 · 好友写来的一封信', <ExchangedLetterScene />),
   phoneFrame('letter-to-friend', '通讯录 · 伙伴写给好友的一封信', <ExchangedLetterScene at="xl_2" />),

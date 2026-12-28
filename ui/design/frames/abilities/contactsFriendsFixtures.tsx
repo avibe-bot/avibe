@@ -3,7 +3,6 @@
 import { useTranslation } from 'react-i18next';
 import { AddFriendDialog } from '@/components/workbench/contacts/AddFriendDialog';
 import { EditFriendDialog } from '@/components/workbench/contacts/EditFriendDialog';
-import { parseFriendFindResult } from '@/components/workbench/letters/friendsApi';
 import { useFriends } from '@/components/workbench/letters/useFriends';
 import { Plus } from 'lucide-react';
 
@@ -554,16 +553,16 @@ export function AddOutsideScene() {
   );
 }
 
-/** 添加 with an Avibe's address typed in: the place is there, or it is another place that has an old friend's name now. */
-export function AddAvibeScene({ former = false }: { former?: boolean }) {
-  const found = parseFriendFindResult({ result: 'found', avibe: 'harbor', same_owner: false, former })!;
+/** 添加 with an Avibe's address typed in. What the look-up says comes from `fixtures.api`, as for an ordinary one. */
+export function AddAvibeScene() {
+  const { findFriend, addFriend } = useFriends();
   return (
     <AddFriendDialog
       open
       initialAddress="qa@harbor"
       onOpenChange={() => {}}
-      onFindFriend={async () => ({ ok: true as const, data: found })}
-      onAddFriend={noopAsync}
+      onFindFriend={findFriend}
+      onAddFriend={addFriend}
     />
   );
 }
