@@ -15,6 +15,7 @@ from modules.agents.opencode.session import OpenCodeSessionManager
 from modules.sessions_facade import SessionsFacade
 from storage import message_deliveries as deliveries
 from storage.models import agent_sessions
+from tests.fake_pid_helpers import fake_pid
 from tests.test_opencode_v2_recovery_f3_f6 import (
     _build_restore_harness,
     _claim_start,
@@ -429,7 +430,7 @@ async def test_shutdown_proof_is_generation_specific_and_crash_waits_for_stop(ch
     child = SimpleNamespace(returncode=None, wait=AsyncMock(return_value=0))
     old = processes.OpenCodeGeneration(
         generation_id="observed",
-        pid=87654,
+        pid=fake_pid(87654),
         port=56789,
         spec_digest="old",
         process_created_at=1,
