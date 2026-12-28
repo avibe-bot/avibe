@@ -231,6 +231,8 @@ def _load(source: str) -> tuple[Path, dict[str, Any]]:
 
 
 def _parse(source: str, text: str) -> Any:
+    if not text.strip():
+        return {}
     if source == CODEX:
         try:
             import tomllib  # type: ignore[attr-defined]

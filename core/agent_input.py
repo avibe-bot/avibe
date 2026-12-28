@@ -709,9 +709,12 @@ def resolve_room_input(
 
     A batch has one room and becomes one Message, so its first Delivery speaks for all.
     """
+    from core.input_source import IM_PLATFORMS
     from storage import room_numbers, rooms, topic_list
 
     topic = rooms.topic_of(delivery)
+    if first.get("platform") in IM_PLATFORMS and first.get("source") == "user":
+        return RoomInputEntry(rooms.address_of(session_id))  # His message there has no number of ours.
     if first.get("platform") != "avibe" or not (topic or first.get("source") == "user"):
         return None
     title = hint = None
@@ -806,6 +809,7 @@ class AgentInputMetadata:
     harness_hints: tuple[str, ...] = ()
     #: Each Delivery of it: label, hint, how late (``harness_members``).
     harness_members: tuple[tuple[str, str, str], ...] = ()
+    harness_late_warning: bool = False
     #: The header lines the model still sees of its last 100 steps, oldest first (``storage.in_sight``). A sentence or a
     #: title that stands there is not said again. Empty where nobody knows: then everything is said.
     in_sight: tuple[str, ...] = ()
@@ -859,7 +863,10 @@ class AgentInputMetadata:
         """The piece of the line that is each letter's own, where there are several. One taken back takes its piece along."""
         if len(self.harness_members) < 2:
             return ()
-        return tuple(", ".join(filter(None, (label, late, _owed(label, hint)[0]))) for label, hint, late in self.harness_members)
+        return tuple(
+            ", ".join(filter(None, (label, late.removesuffix("."), _owed(label, hint)[0])))
+            for label, hint, late in self.harness_members
+        )
 
     def _facts(self, config: Any, *, show_sender: bool) -> tuple[list[str], list[str]]:
         """What is so for an input a person typed, behind its time, and the sentences that explain it."""
@@ -903,7 +910,10 @@ class AgentInputMetadata:
             waiting.append(f"quotes {self.quotes}")  # Always the last fact: its numbers have commas between them.
         body = text
         if self.room:
-            facts, how = self._facts(config, show_sender=not self.workbench_owner and getattr(config, "include_user_info", True))
+            show_sender = not self.workbench_owner and getattr(config, "include_user_info", True)
+            facts, how = self._facts(config, show_sender=show_sender)
+            if self.im_origin:
+                facts.insert(0, _im_label(self.im_origin, show_sender=show_sender))
             lines.append(format_topic_header(self.room.address, self.room.number, title=title, facts=(self.place, time, *facts, *waiting)))
             if self.room.hint:
                 how.insert(0, f"[{self.room.hint}]")
@@ -912,7 +922,7 @@ class AgentInputMetadata:
             members = self.harness_members or ((self.harness_source, reports[0] if reports else "", ""),)
             label, hint, late = members[0]
             how.extend(sentence for whose, asks, _ in members if (sentence := _owed(whose, asks)[1]))
-            if any(one.endswith(" late") for _, _, one in members):
+            if self.harness_late_warning:
                 how.append(LATE_HOW)
             own.extend(f"[{line}]" for line in self.harness_hints if line not in reports)
             if self.harness_source == RETRY_HARNESS_SOURCE:
@@ -922,7 +932,8 @@ class AgentInputMetadata:
             else:
                 if label.endswith(_NO_ANSWER):
                     body = ""
-                facts = [label, self.place, late, time, _owed(label, hint)[0], *waiting]
+                following = [time, _owed(label, hint)[0], *waiting]
+                facts = [label, self.place, late.removesuffix(".") if any(following) else late, *following]
             # A plan of its own that has come has no other source.
             mark = "[" if label.startswith(NEXT_PLAN) else HARNESS_MARKER + " "
             lines.append(f"{mark}{', '.join(filter(None, facts))}]")

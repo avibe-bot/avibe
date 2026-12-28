@@ -3339,6 +3339,7 @@
             "oauthExpired": "Sign in again",
             "balanceExhausted": "Out of balance",
             "credentialRevoked": "Invalid or no access",
+            "credentialUnreadable": "Can't read credential",
             "accountBanned": "Account restricted",
             "planExcludesProduct": "Plan doesn't include Codex",
             "spendLimitReached": "Usage limit reached"
@@ -4508,6 +4509,7 @@
         "oauth_expired": "Needs a new sign-in",
         "balance_exhausted": "Out of balance — top it up",
         "credential_revoked": "Credential invalid or lacks permission — check or replace it",
+        "credential_unreadable": "Can't read credential",
         "account_banned": "Account is restricted",
         "plan_excludes_product": "Plan doesn't include Codex — upgrade it or use another provider",
         "spend_limit_reached": "Usage limit reached — raise it or use another provider"
@@ -7867,6 +7869,7 @@
         "request_refused": "Request refused",
         "model_unavailable": "Model not offered by this provider",
         "credential_revoked": "Credential invalid or lacks permission",
+        "credential_unreadable": "Can't read credential",
         "balance_exhausted": "Balance exhausted",
         "account_banned": "Account suspended",
         "plan_excludes_product": "Plan doesn't include this product",
@@ -10805,7 +10808,7 @@
         "copiedAddressAria": "Copied {{address}}",
         "loadFailed": "Could not load mailbox status.",
         "retry": "Retry",
-        "outsideNote": "Anybody can write to it. A stranger’s letter does not wake it.",
+        "outsideNote": "Anybody can write to it. A stranger’s letter does not wake it. An ordinary mail can bring about 25 MB, files included.",
         "takenNote": "The name {{avibe}} was somebody else’s before. Ordinary mail stays with that person and does not arrive here."
       },
       "addName": {
@@ -10870,7 +10873,8 @@
   },
   "contacts": {
     "title": "Contacts",
-    "friends": "Friends",
+    "partnersHere": "Bots on this Avibe",
+    "myFriends": "My friends",
     "none": "None",
     "list": {
       "loadFailed": "Cannot read the list right now; trying again soon."
@@ -10916,7 +10920,8 @@
       "files_one": "{{count}} file",
       "files_other": "{{count}} files",
       "more": "Load more",
-      "notJunkAll": "None from this address is junk"
+      "notJunkAll": "None from this address is junk",
+      "searchEmpty": "No matching letters."
     },
     "mailFriends": {
       "addButton": "Add",
@@ -11195,13 +11200,20 @@
         }
       },
       "paper": {
-        "missing": "Left behind: {{files}}. A letter with its files can bring about 1 MB.",
+        "missing": "Left behind: {{files}}. There were too many files, or they were too large.",
         "missingMore": "{{files}}, and {{count}} more",
         "missingJoin": "{{first}}, {{second}}",
         "file": "{{name}} ({{size}})",
         "cut": "This letter is too long; the rest was left behind.",
         "unreadable": "This letter cannot be opened. Only its sender and subject are known.",
-        "reallyOpens": "(really opens {{url}})"
+        "reallyOpens": "(really opens {{url}})",
+        "fetch": "Fetch",
+        "fetching": "Fetching…",
+        "fetchGone": "No longer available",
+        "fetchFailed": "That did not work. Try again.",
+        "fetchUntilToday": "Can be fetched for less than a day.",
+        "fetchUntil_one": "Can be fetched for {{count}} more day.",
+        "fetchUntil_other": "Can be fetched for {{count}} more days."
       }
     }
   }

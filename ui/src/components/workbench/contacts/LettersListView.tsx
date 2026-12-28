@@ -4,7 +4,7 @@
 // the list's place and Back lands where the reader left it (the list stays mounted behind it).
 // The row is the two-line row of the Inbox and the topic list (`ConversationRowBody`).
 // ui/design: abilities/mail/*
-import type { ReactNode } from 'react';
+import type { KeyboardEvent, ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import { ArrowRight, ChevronLeft, Filter, Paperclip, X } from 'lucide-react';
@@ -88,7 +88,10 @@ export interface LettersListViewProps {
   backTo?: string | null;
   backLabel?: string | null;
   onBack?: () => void;
-  /** What he looks for, over title, words, name and address. The field stands only when `onSearch` is given. */
+  /** What he looks for, over title, words, name and address. The field stands only when `onSearch` is given.
+   *  Whoever gives it keeps `loading` true from a keystroke until the answer for these words is in (the rows
+   *  read for the words before may stay meanwhile): the empty line is drawn only when nothing loads, and goes
+   *  by `search` alone, so it cannot know which words `rows` were read for. */
   search?: string;
   onSearch?: (value: string) => void;
 }
@@ -258,6 +261,16 @@ export function LettersListView({
   const backClass =
     '-ml-1.5 inline-flex items-center gap-1 self-start rounded-lg px-1.5 py-1 text-sm font-medium text-muted transition-colors hover:bg-surface-wash hover:text-foreground';
   const failure = error ?? refreshError;
+  const tabs = TABS.filter((item) => item !== 'strangers' || !counts || counts.strangers !== null);
+  const onTabKey = (event: KeyboardEvent) => {
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
+    const next = event.key === 'Home' ? tabs[0] : event.key === 'End' ? tabs.at(-1) : step && tabs[(tabs.indexOf(tab) + step + tabs.length) % tabs.length];
+    if (!next) return;
+    event.preventDefault();
+    onTab(next);
+    // Another tab is another list, and its buttons are new ones.
+    requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-letters-tab="${next}"]`)?.focus());
+  };
 
   return (
     <div data-letters-page="" className="mx-auto flex w-full max-w-6xl flex-col gap-5 py-2 md:max-w-5xl md:gap-6">
@@ -294,7 +307,7 @@ export function LettersListView({
               aria-label={t('contacts.mail.title')}
               className="flex max-w-full gap-1 self-start overflow-x-auto rounded-lg border border-edge bg-surface p-1 shadow-elevation-0"
             >
-              {TABS.filter((item) => item !== 'strangers' || !counts || counts.strangers !== null).map((item) => {
+              {tabs.map((item) => {
                 const active = tab === item;
                 return (
                   <button
@@ -303,7 +316,9 @@ export function LettersListView({
                     role="tab"
                     data-letters-tab={item}
                     aria-selected={active}
+                    tabIndex={active ? 0 : -1}
                     onClick={() => onTab(item)}
+                    onKeyDown={onTabKey}
                     className={clsx(
                       'shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                       active ? 'bg-mint-soft text-mint-ink' : 'text-muted hover:text-foreground',
@@ -322,6 +337,7 @@ export function LettersListView({
                 {onClearNarrowed ? (
                   <button
                     type="button"
+                    data-letters-narrowed=""
                     onClick={onClearNarrowed}
                     aria-label={t('waits.ownerFilter.clear')}
                     title={t('waits.ownerFilter.clear')}
@@ -379,7 +395,7 @@ export function LettersListView({
             </div>
           ) : error ? null : (
             <div className="rounded-xl border border-dashed border-border-strong px-4 py-5 text-sm leading-relaxed text-muted">
-              {t('contacts.mailFriends.strangers.empty')}
+              {t(search.trim() ? 'contacts.mail.searchEmpty' : 'contacts.mailFriends.strangers.empty')}
             </div>
           )}
         </div>

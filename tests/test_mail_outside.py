@@ -144,7 +144,7 @@ def test_files_lie_where_the_letter_says_and_go_with_it(homes, shell, post, tmp_
     if os.name != "nt":
         assert {path.stat().st_mode & 0o777 for path in folder.iterdir()} == {0o600} and folder.stat().st_mode & 0o777 == 0o700
     assert f'  "list.pdf"  300 B  {folder / "list.pdf"}\n' in said
-    assert 'files that did not come along, because all of a mail may have about 1 MB: "big.pdf" (1.2 MB)\n' in said
+    assert 'files that did not come along, because they were too many or too large: "big.pdf" (1.2 MB)\n' in said
     engine = homes.services["Two"].engine
     os.utime(folder, (time.time() - 7200,) * 2)
     mail_files.sweep(engine)

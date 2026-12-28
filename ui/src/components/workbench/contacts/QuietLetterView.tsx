@@ -4,7 +4,7 @@
 // Guards against late answers after leaving the letter (`AbortController` + monotonic `reqSeqRef`),
 // preserves loaded content on a failed retry, and re-reads the letter after `changed` or no answer
 // on 「交给」 to report truthfully whether it is still waiting or already gone.
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Ban, ChevronLeft, Forward, MailCheck, UserPlus } from 'lucide-react';
 
@@ -90,6 +90,13 @@ export function QuietLetterView({
       : { id: letterId, letter: null, status: 'loading' },
   );
   const [reloadNonce, setReloadNonce] = useState(0);
+  // One reading at a time: whoever looks again and again must not cut off the one under way.
+  const reading = useRef(false);
+  const readAgain = useCallback(() => {
+    if (reading.current) return;
+    reading.current = true;
+    setReloadNonce((n) => n + 1);
+  }, []);
   const [blocking, setBlocking] = useState(false);
   const blockingRef = useRef(false);
   const [handingOverId, setHandingOverId] = useState<string | null>(null);
@@ -123,6 +130,7 @@ export function QuietLetterView({
 
     const seq = ++reqSeqRef.current;
     const controller = new AbortController();
+    reading.current = true;
     queueMicrotask(() => {
       if (!mountedRef.current || seq !== reqSeqRef.current) return;
       // Preserve an already-loaded letter for this same id during a retry ("a failed retry forgets nothing").
@@ -155,6 +163,9 @@ export function QuietLetterView({
               ? prev
               : { id: letterId, letter: null, status: 'failed' },
           );
+        })
+        .finally(() => {
+          if (seq === reqSeqRef.current) reading.current = false;
         });
     });
 
@@ -525,6 +536,9 @@ export function QuietLetterView({
         subject={letter.subject}
         text={letter.text}
         attachments={outside}
+        veiled={box === 'quiet'}
+        letterId={letter.id}
+        onChanged={readAgain}
         more={onOpenSame === null ? 0 : letter.more}
         onOpenMore={onOpenSame ?? onOpenQuietBox}
         actions={actions}

@@ -343,6 +343,27 @@ describe('「邮件」 in 通讯录', () => {
     await waitFor(() => expect(where()).toContain('b1'));
   });
 
+  it('moves between the tabs by the arrow keys, and never loses the focus when a letter is closed', async () => {
+    state.pages['box=junk'] = { letters: [row('j', { box: 'junk', reason: 'scam', who: { kind: 'address', id: null, name: null, address: 'li@acme' } })], next: null };
+    state.pages['box=junk&like=j'] = { ...state.pages['box=junk'], of: 'li@acme' };
+    open('/contacts?view=mail');
+    const all = await screen.findByRole('tab', { name: '全部' });
+    all.focus();
+    fireEvent.keyDown(all, { key: 'ArrowLeft' });
+    await waitFor(() => expect(where()).toBe('/contacts?view=mail&tab=junk'));
+    await waitFor(() => expect(document.activeElement?.getAttribute('data-letters-tab')).toBe('junk'));
+    expect(screen.getByRole('tab', { name: '全部' }).tabIndex).toBe(-1);
+    cleanup();
+    // Narrowed there are no tabs, and the row he came by is gone with its letter.
+    open('/contacts?view=mail&tab=junk&like=j');
+    fireEvent.click(await letterRow('j'));
+    await screen.findByText('whole text of j');
+    state.pages['box=junk&like=j'] = { letters: [row('older', { box: 'junk', reason: 'scam', who: { kind: 'address', id: null, name: null, address: 'li@acme' } })], next: null, of: 'li@acme' };
+    document.querySelector('[data-letter="j"]')?.removeAttribute('data-letter');
+    fireEvent.click(screen.getByRole('button', { name: '邮件' }));
+    await waitFor(() => expect(document.activeElement?.getAttribute('aria-label')).toBe('清除筛选'));
+  });
+
   it('leaves out a letter whose reason or place it does not know, and never says one of ours arrived when it cannot tell', async () => {
     state.pages['box=all'] = {
       letters: [row('odd', { box: 'strangers', reason: 'something new' }), row('odd2', { box: 'elsewhere' }), row('mine', { mine: true, state: 'teleported', partner: { bot: 'release', name: 'release' } })], next: null,

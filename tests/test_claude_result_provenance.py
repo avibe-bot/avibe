@@ -5,12 +5,13 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core.agent_output import DeliveryReceipt
 from core.handlers.session_handler import ClaudeInputNotSentError
+from core.message_dispatcher import ConsolidatedMessageDispatcher
 from core.native_dispatch_phase import (
     DISPATCH_PHASE_PREWRITE,
     backend_dispatch_attempted,
@@ -18,9 +19,11 @@ from core.native_dispatch_phase import (
     set_dispatch_phase,
 )
 from modules.claude_sdk_compat import TextBlock, ToolResultBlock, ToolUseBlock, UserMessage
+from modules.agents.base import AgentRequest
 from modules.agents.claude_agent import ClaudeAgent
+from modules.im import MessageContext
 
-from tests.test_claude_agent_initiated_turn import _build_agent, _dispatcher_owned_emit
+from tests.test_claude_agent_initiated_turn import _ActivityDeliveryClient, _build_agent, _dispatcher_owned_emit, _install_activity_dispatcher
 
 
 class TaskStartedMessage:
@@ -215,6 +218,52 @@ class ClaudeResultProvenanceTests(unittest.IsolatedAsyncioTestCase):
             ("task-before-human",),
         )
         self.assertFalse(agent._has_pending_requests("session-provenance:/tmp/work"))
+
+    async def test_a_look_that_its_own_turn_started_is_followed_back_to_who_asked(self):
+        """"Tell me when it is green": it looks in the background, looks again from its own Turn, and then only writes."""
+        key = "session:/tmp/work"
+        agent, service = _build_agent()
+        del agent._adopt_pending_turn_token  # The real one: which Turn runs is what this is about.
+        agent._get_formatter = lambda _context: _ToolcallFormatter()
+        _install_activity_dispatcher(agent, _ActivityDeliveryClient())
+        context = MessageContext("U", "C", "discord", "T", "1", {
+            "agent_session_id": "session", "turn_token": "turn-his", "agent_runtime_turn_key": key, "speaks_by_send": True,
+            "agent_session_target": {"id": "session", "agent_backend": "claude"}})
+        own, ends = [], []
+
+        def register(started):
+            own.append(f"turn-own-{len(own) + 1}")
+            started.platform_specific["turn_token"] = own[-1]
+            return True
+
+        agent.controller.session_turns.register_agent_initiated_turn = register
+        agent.controller.session_turns.on_terminal_result = Mock()
+        retire = agent._retire_synthetic_pending_owner
+
+        async def ended(*args, last_words=None, **kwargs):
+            ends.append(last_words)
+            return await retire(*args, last_words=last_words, **kwargs)
+
+        agent._retire_synthetic_pending_owner = ended
+
+        async def frames():
+            agent._pending_requests.setdefault(key, []).append(AgentRequest(context, "ask", "ask", "/tmp/work", "session", key, "discord::C"))
+            for frame in (
+                AssistantMessage(_agent("tool-1", "look")), TaskStartedMessage("look-1", tool_use_id="tool-1"),
+                ResultMessage("I look.", origin={"kind": "human"}),
+                TaskNotificationMessage("look-1", "done"),
+                AssistantMessage(_agent("tool-2", "look again")), TaskStartedMessage("look-2", tool_use_id="tool-2"),
+                ResultMessage("Not yet.", origin={"kind": "task-notification"}),
+                TaskNotificationMessage("look-2", "done"),
+                ResultMessage("All green.", origin={"kind": "task-notification"}),
+            ):
+                yield frame
+
+        with (patch("core.message_dispatcher.persist_agent_message", return_value=None), patch("core.message_dispatcher.persist_silent_terminal"),
+              patch("core.message_dispatcher.agent_message_exists", return_value=False),
+              patch.object(ConsolidatedMessageDispatcher, "_who_waits_for_the_end", return_value=(False, False))):
+            await agent._receive_messages(SimpleNamespace(receive_messages=frames), "session", "/tmp/work", context)
+        self.assertEqual([end.get("origin_turn") for end in ends if end], ["turn-his", "turn-own-1"])
 
     async def test_task_result_before_human_result_is_detached_then_human_settles(self):
         messages = [

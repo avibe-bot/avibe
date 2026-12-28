@@ -3,10 +3,10 @@
 // address once under the name; what is known about the sender is one line under it, gold when it is a warning;
 // what can be done about the letter stands under that, before the words; then the words, framed as theirs.
 // Security: subject (optional, no subject is normal) and body are plain text inside a framed
-// `<article>` labeled with the writer's address. Never Markdown, never clickable links, never images.
+// `<article>` labeled with the writer's address. Never Markdown, never clickable links, and no picture but its own files.
 import { useRef, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowRight, Check, Copy, Info, Paperclip, TriangleAlert } from 'lucide-react';
+import { ArrowRight, Check, Copy, Info, TriangleAlert } from 'lucide-react';
 
 import type { LetterAttachments } from '@/components/workbench/letters/lettersWire';
 import { useCopyAddressFeedback } from '@/components/workbench/letters/usePartnerMailbox';
@@ -14,6 +14,7 @@ import { formatBytes } from '@/lib/formatBytes';
 import { cn } from '@/lib/utils';
 
 import { monogramInitial, sanitizeDisplayText } from './friendsModel';
+import { LetterFiles } from './LetterFiles';
 
 export interface LetterPaperProps {
   /** The writer's address. */
@@ -31,8 +32,13 @@ export interface LetterPaperProps {
   warning?: boolean;
   subject: string;
   text: string;
-  /** Ordinary mail: its files by name, never a link, and what stayed behind. */
+  /** Ordinary mail: its files, and what stayed behind. */
   attachments?: LetterAttachments;
+  /** From the junk box: its pictures are seen when he asks for them. A warning does the same. */
+  veiled?: boolean;
+  /** The letter itself, and the way to read it again: a larger file of it can be fetched, and then stands among the others. */
+  letterId?: string;
+  onChanged?: () => void;
   /** How many older ones there are, and the way to the next of them. */
   more: number;
   moreLabel?: string;
@@ -41,7 +47,7 @@ export interface LetterPaperProps {
   actions?: ReactNode;
 }
 
-export function LetterPaper({ address, name = null, face, onOpenAddress, time, to, facts, warning = false, subject, text, attachments, more, moreLabel, onOpenMore, actions }: LetterPaperProps) {
+export function LetterPaper({ address, name = null, face, onOpenAddress, time, to, facts, warning = false, subject, text, attachments, veiled, letterId, onChanged, more, moreLabel, onOpenMore, actions }: LetterPaperProps) {
   const { t } = useTranslation();
   const copyFeedback = useCopyAddressFeedback();
   const addressRef = useRef<HTMLElement | null>(null);
@@ -66,7 +72,8 @@ export function LetterPaper({ address, name = null, face, onOpenAddress, time, t
     : plain;
   const files = attachments?.files ?? [];
   const left = attachments?.missing ?? [];
-  const unreadable = attachments?.cut === true && !text.trim() && files.length === 0 && left.length === 0;
+  const later = attachments?.later ?? [];
+  const unreadable = attachments?.cut === true && !text.trim() && files.length === 0 && later.length === 0 && left.length === 0;
   const named = left
     .map((f) => {
       const name = sanitizeDisplayText(f.name);
@@ -167,19 +174,7 @@ export function LetterPaper({ address, name = null, face, onOpenAddress, time, t
         <div data-quiet-letter-body="" className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
           <bdi>{shown}</bdi>
         </div>
-        {files.length > 0 ? (
-          <ul className="mt-1 flex flex-col gap-1.5 border-t border-border pt-3">
-            {files.map((file, index) => (
-              <li key={`${index}:${file.name}`} className="flex min-w-0 items-center gap-2 text-sm text-foreground">
-                <Paperclip aria-hidden="true" className="size-4 shrink-0 text-muted" />
-                <span className="min-w-0 truncate">
-                  <bdi>{sanitizeDisplayText(file.name)}</bdi>
-                </span>
-                <span className="shrink-0 text-xs text-muted">{formatBytes(file.size)}</span>
-              </li>
-            ))}
-          </ul>
-        ) : null}
+        <LetterFiles files={files} veiled={veiled || warning} later={later} until={attachments?.laterUntil} letterId={letterId} onChanged={onChanged} />
       </article>
 
       {attachments?.cut || leftNames ? (

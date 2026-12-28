@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import timedelta
 import json
+import re
 
 from sqlalchemy import func, select, tuple_, union_all
 
@@ -172,7 +173,7 @@ def letter(conn, book: Friends, uid: str, bot: str, at: str | None) -> dict:
     before = tuple_(c.date, c.id) < (row.date, row.id)
     older = newest(before)
     more = sum(conn.scalar(query.where(before)) for query in sides(func.count())) if older else 0
-    full = conn.execute(select(c.from_addr, c.to_addr, c.route, c.outside, c.subject, c.body, o.state, o.reason, o.attempted_at,
+    full = conn.execute(select(c.id, c.from_addr, c.to_addr, c.route, c.outside, c.subject, c.body, o.state, o.reason, o.attempted_at,
                                o.accepted_at).outerjoin(mail_outbox, o.row_id == c.id).where(c.id == row.id)).one()
     mine = full.route == "outgoing"
     return dict(id=row.id, mine=mine, partner=_bot(_partners(conn), bot),
@@ -181,7 +182,7 @@ def letter(conn, book: Friends, uid: str, bot: str, at: str | None) -> dict:
                 address=full.from_addr.removesuffix(mail._SUFFIX), at=row.date, subject=full.subject, text=full.body,
                 **(sent_state(full) if mine else dict(state=None, reason=None, uncertain=False)),
                 older=older.id if older else None, more=more,
-                **(dict(proof=json.loads(full.outside)["proof"], **mail_quiet._facts(full)) if full.outside else {}))
+                **(dict(proof=json.loads(full.outside)["proof"], **mail_quiet._facts(conn, full)) if full.outside else {}))
 
 
 def _entry(row, names, dates, history):
@@ -274,7 +275,7 @@ class Target:
 def validate(action, data):
     keys = {"add": {"address", "name", "note", "confirmed"}, "answer": {"id", "answer", "confirmed"},
             "edit": {"id", "name", "remark"}, "find": {"address"}, "again": {"id", "confirmed"},
-            "read": {"id", "bot", "at"}, "hand_over": {"id", "all"}, "letters": {"box", "card", "bot", "before", "like"}}.get(action, {"id"})
+            "read": {"id", "bot", "at"}, "hand_over": {"id", "all"}, "fetch": {"id", "n"}, "letters": {"box", "card", "bot", "before", "like"}}.get(action, {"id"})
     if (not isinstance(data, dict) or data.keys() - keys or type(data.get("confirmed", False)) is not bool
             or type(data.get("all", False)) is not bool
             or any(not isinstance(data[k], str) or _CONTROL.search(data[k]) for k in data.keys() - {"confirmed", "all"})
@@ -285,6 +286,7 @@ def validate(action, data):
             or (action in ("add", "find") and "address" not in data)
             or (action == "edit" and not data.keys() & {"name", "remark"})
             or (action == "read" and not data.get("bot"))
+            or (action == "fetch" and not re.fullmatch("[0-9]", data.get("n", "")))
             or (action == "answer" and data.get("answer") not in ("agree", "dismiss", "decline", "block"))):
         raise MailError("invalid_request")
     _line(data.get("name", ""), 64)

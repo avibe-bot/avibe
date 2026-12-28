@@ -32,6 +32,7 @@ import httpx
 
 from core import control_ipc, unix_control
 from core.mobile_health_contract import MobileError
+from vibe.health_refusal_log import log_device_cause
 
 logger = logging.getLogger(__name__)
 
@@ -1717,8 +1718,18 @@ def prepare_schedule_proof_sync(socket_path: Optional[Path] = None) -> bool:
                           headers=endpoint.headers, timeout=httpx.Timeout(20.0, connect=1.0)) as client:
             response = client.post('/internal/device-owner-proof/refresh')
             _validate_response(response, endpoint)
-            return response.status_code == 200 and response.json() == {'ready': True}
-    except (httpx.TransportError, OSError, ValueError, InternalServerUnavailable):
+            if response.status_code != 200:
+                log_device_cause('schedule_proof', 'ipc_http_error')
+                return False
+            data = response.json()
+            if data not in ({'ready': True}, {'ready': False}):
+                log_device_cause('schedule_proof', 'ipc_invalid_response')
+            return data == {'ready': True}
+    except (httpx.TransportError, OSError, ValueError, InternalServerUnavailable) as exc:
+        log_device_cause('schedule_proof', 'ipc_invalid_response', error=exc, kinds={
+            httpx.TimeoutException: 'ipc_timeout', httpx.TransportError: 'ipc_transport_error',
+            OSError: 'ipc_os_error', InternalServerUnavailable: 'ipc_unavailable',
+        })
         return False
 
 

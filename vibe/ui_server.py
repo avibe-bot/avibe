@@ -4506,10 +4506,12 @@ class _ShowOpeningLog:
         via = 'direct' if scope.get(DIRECT_INGRESS_SCOPE_KEY) is not None else 'tunnel' if remote else 'local'
         mode = mode if mode in ('navigate', 'cors', 'no-cors', 'same-origin') else 'other' if mode else 'none'
         dest = dest if dest in ('document', 'iframe', 'empty') else 'other' if dest else 'none'
+        raw_purpose = ','.join(headers.getlist('sec-purpose')).strip().lower()
+        purpose = 'prefetch' if raw_purpose.startswith('prefetch') else 'other' if raw_purpose else 'none'
         sensitive = page in name or re.search(r'[@%?#:]|(?:\d{1,3}\.){3}\d{1,3}|(?:^|/)p/', name)
         safe = '<redacted>' if sensitive else repr(name[:120])[1:-1][:120]
-        logger.info('Show opening page=%s name=%s status=%s accept=%s mode=%s dest=%s client=%s via=%s ms=%d skipped=%d',
-                    key, safe or '<entry>', status, accept, mode, dest, client, via, elapsed * 1000, skipped)
+        logger.info('Show opening page=%s name=%s status=%s accept=%s mode=%s dest=%s client=%s via=%s ms=%d skipped=%d purpose=%s',
+                    key, safe or '<entry>', status, accept, mode, dest, client, via, elapsed * 1000, skipped, purpose)
 
 
 app.add_middleware(_ShowOpeningLog)
@@ -6830,6 +6832,7 @@ def _mail_owner(context) -> None:
 
 
 @app.get("/api/mail/letters", include_in_schema=False)
+@app.post("/api/mail/letters/fetch", include_in_schema=False)
 @app.get("/api/mail/quiet", include_in_schema=False)
 @app.get("/api/mail/quiet/letter", include_in_schema=False)
 @app.post("/api/mail/quiet/hand_over", include_in_schema=False)
@@ -12765,6 +12768,11 @@ async def topic_list_read(starlette_request: FastAPIRequest):
             if sid is not None:
                 return topic_list.read_row(conn, context, sid)
             if starlette_request.url.path.endswith("/page"):
+                if "partner" in args:
+                    if "place" in args:
+                        raise topic_list.ListError(400, "invalid_place")
+                    return topic_list.partner_page(conn, context, args["partner"],
+                                                   limit=args.get("limit", "3"), cursor=args.get("cursor"))
                 return topic_list.snapshot(conn, context, place=args.get("place", ""),
                                            limit=args.get("limit", "30"), cursor=args.get("cursor"))
             if starlette_request.url.path.endswith("/search"):
@@ -13000,6 +13008,9 @@ def sessions_create():
                 from storage.models import agents, scope_settings, scopes
 
                 reuse_agent_id, reuse_agent_name, reuse_agent_backend = agent_id, agent_name, (agent_backend or None)
+                reuse_agent_variant = payload.get("agent_variant")
+                reuse_model = None
+                reuse_reasoning_effort = None
                 expected_workdir = normalize_workdir(workdir) if root else None
                 skip_reuse = False
                 if not root:
@@ -13019,6 +13030,9 @@ def sessions_create():
                             select(
                                 scope_settings.c.agent_name,
                                 agents.c.backend.label("agent_backend"),
+                                scope_settings.c.agent_variant,
+                                scope_settings.c.model,
+                                scope_settings.c.reasoning_effort,
                             )
                             .select_from(
                                 scope_settings.outerjoin(
@@ -13043,7 +13057,13 @@ def sessions_create():
                                 reuse_agent_backend = proj_default.agent_backend
                             except (PermissionError, ConfiguredAssistantRefusal):
                                 skip_reuse = True
+                            if not skip_reuse:
+                                if reuse_agent_variant is None:
+                                    reuse_agent_variant = proj_default.agent_variant
+                                reuse_model = proj_default.model
+                                reuse_reasoning_effort = proj_default.reasoning_effort
                 if not skip_reuse:
+                    expected_variant = reuse_agent_variant or reuse_agent_backend or "default"
                     reused_id = empty_topic.find_reusable(
                         conn,
                         auth_context,
@@ -13052,6 +13072,9 @@ def sessions_create():
                         agent_id=reuse_agent_id,
                         agent_name=reuse_agent_name,
                         agent_backend=reuse_agent_backend,
+                        expected_agent_variant=expected_variant,
+                        expected_model=reuse_model,
+                        expected_reasoning_effort=reuse_reasoning_effort,
                         expected_workdir=expected_workdir,
                         exclude_ids=exclude_ids,
                     )
@@ -15136,7 +15159,43 @@ async def media_get(token: str):
     carries the session cookie. Defaults to ``inline`` (so images render in
     ``<img>`` and PDFs preview); ``?download=1`` forces an attachment download.
     """
-    return await _registered_media_response(token)
+    from core.mail_files import named
+
+    return await (_letter_file_response if named(token) else _registered_media_response)(token)
+
+
+async def _letter_file_response(token: str):
+    """A file that came with a letter: to whoever may open the letter on his pages, decided by the letter alone.
+
+    It has this address because the chat's viewer, its file card and the apps save from here."""
+    from vibe.authorization import InstanceAuthorizationError
+    from vibe.mail_friends import request_friends
+
+    context = _request_authorization_context()
+    try:
+        await asyncio.to_thread(_mail_owner, context)
+        found, _ = await asyncio.to_thread(request_friends, _projects_engine, context, "file", {"id": token})
+    except InstanceAuthorizationError:
+        found = {}
+    response = await media_step(found["path"], _serve_letter_file, found["path"]) if "path" in found else None
+    if response is None:
+        response = jsonify({"error": "not_found"}), 404
+    return response
+
+
+def _serve_letter_file(path: str):
+    """A picture is one by its own bytes. Everything else a mail brings can be saved, and never opens on this origin."""
+    from core.mail_files import picture
+
+    try:
+        with open(path, "rb") as data:
+            seen = picture(data)
+    except OSError:
+        return None
+    response = _serve_media_row(dict(local_path=path), mime_type=seen[0] if seen else "application/octet-stream")
+    if not isinstance(response, tuple):
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 def _media_row_show_page_access_allowed(context: Any, row: dict[str, Any]) -> bool:
@@ -15287,7 +15346,7 @@ async def _registered_media_response(token: str, **expected):
     return jsonify({"error": "not_found"}), 404
 
 
-def _serve_media_row(row):
+def _serve_media_row(row, *, mime_type: str | None = None):
     from urllib.parse import quote
 
     stored = row["local_path"]
@@ -15307,7 +15366,7 @@ def _serve_media_row(row):
         return jsonify({"error": "not_found"}), 404
     from core.media_types import is_inline_safe_type, resolve_media_row_type
 
-    mime_type = resolve_media_row_type(row.get("content_type"), str(candidate))
+    mime_type = mime_type or resolve_media_row_type(row.get("content_type"), str(candidate))
     try:
         require_non_database_file(candidate)
     except OSError:

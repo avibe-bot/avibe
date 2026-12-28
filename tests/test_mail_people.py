@@ -169,7 +169,8 @@ def test_strangers_from_avibes_and_from_outside_lie_in_one_box(homes, post):  # 
     box = _two(homes, "strangers")
     assert {s["reason"] for s in box["senders"]} == {"avibe", "outside"} and box["count"] == 2
     letter = _two(homes, "stranger", id=next(s["newest"] for s in box["senders"] if s["reason"] == "outside"))
-    assert letter["files"] == [dict(name="list.pdf", size=300), dict(name=".._.._.ssh_config", size=20), dict(name="list.pdf", size=30)]
+    assert letter["files"] == [dict(name=name, size=size, id=f"letter_{letter['id']}_{n}") for n, (name, size) in enumerate(
+        (("list.pdf", 300), (".._.._.ssh_config", 20), ("list.pdf", 30)))]
     assert letter["missing"] == [dict(name="big.pdf", size=1200000)] and "path" not in str(letter)
 
 

@@ -13,7 +13,7 @@ from core.message_output import DEFAULT_RESULT_MAX_CHARS
 from core.reply_enhancer import process_reply
 from core.send_address import AddressError, parse_address
 from core.vibe_agents import VibeAgentAccessError
-from storage import message_deliveries, message_reactions, message_revisions as revisions
+from storage import message_deliveries, message_reactions, message_revisions as revisions, turn_speech
 from storage.agent_session_rows import is_partner_topic, reserve_write_lock
 from storage.background_turn_runs import run_update_event_transaction
 from storage.context_boundary import latest
@@ -74,7 +74,7 @@ def _locked(conn, bot_sid, mid, base, ref, display, key):
     except (LookupError, InstanceAuthorizationError, VibeAgentAccessError):
         return _refused('not_owner', ref=ref)
     if not own:
-        return _refused('not_partner', ref=ref)
+        return _refused('in_chat_app' if turn_speech.chat_app(conn, bot_sid) else 'not_partner', ref=ref)
     numbered = base is None
     if numbered:
         try:

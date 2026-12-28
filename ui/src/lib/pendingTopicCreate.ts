@@ -262,6 +262,11 @@ export function pendingTopicVersion(): number {
   return version;
 }
 
+/** Monotonic sign-out / principal-switch epoch; deferred pending sends fence every await against it. */
+export function pendingTopicReaderEpoch(): number {
+  return readerEpoch;
+}
+
 export function isPendingTopicId(sessionId: string | undefined | null): sessionId is string {
   return typeof sessionId === 'string' && sessionId.startsWith(PENDING_TOPIC_PREFIX);
 }

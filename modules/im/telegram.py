@@ -30,6 +30,7 @@ from .base import (
 )
 from .connected_account import account_fact
 from .formatters import TelegramFormatter
+from .one_try import may_try_again
 from .message_facts import (
     is_original_human_telegram_attachment,
     is_original_human_telegram_text,
@@ -1345,6 +1346,8 @@ class TelegramBot(BaseIMClient):
         try:
             message_id = await self._send_rich_markdown_payload(context, text, keyboard=keyboard, reply_to=reply_to)
         except Exception as err:
+            if not may_try_again(err):
+                raise
             if self._is_rich_message_method_unavailable(err):
                 self._rich_markdown_supported = False
             elif self._is_rich_message_remote_media_error(err):
@@ -1357,7 +1360,9 @@ class TelegramBot(BaseIMClient):
                             keyboard=keyboard,
                             reply_to=reply_to,
                         )
-                    except Exception:
+                    except Exception as again:
+                        if not may_try_again(again):
+                            raise
                         logger.warning("Telegram sendRichMessage retry without remote image media failed", exc_info=True)
                     else:
                         self._rich_markdown_supported = True

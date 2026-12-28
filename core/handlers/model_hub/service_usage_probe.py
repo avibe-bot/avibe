@@ -467,8 +467,20 @@ class _ModelHubUsageAndProbeMixin:
                 await asyncio.shield(check)
             if stopping.is_set():
                 return
+            await self._restore_readable_credentials_logged()
             await self._notify_expired_subscriptions_logged()
             await self._refresh_due_sources_logged()
+
+    async def _restore_readable_credentials_logged(self) -> None:
+        if not self.recovery.unreadable():
+            return
+        try:
+            if await self.adapter.restore_readable_credentials():
+                async with self._mutation_lock:
+                    await self._sync_sources(await asyncio.to_thread(self.store.load))
+            self.recovery.notify()  # A request that waits for another Source may use this one now.
+        except Exception as exc:
+            logger.warning("Model Hub left-out credential check failed: %s", type(exc).__name__)
 
     async def _notify_expired_subscriptions_logged(self) -> None:
         try:

@@ -482,7 +482,8 @@ def test_every_turn_outcome_matrix_variant_projects_or_stays_silent(
         producer_kwargs = {"unavailable_model": "actual-target"}
         if variant == "attributed":
             producer_kwargs["last_upstream_failure"] = TurnUpstreamFailure("Actual Source", 404, "", model_id="actual-target")
-    elif variant in {"waiting", "interrupted"}:
+    elif variant in {"waiting", "interrupted", "unreadable"}:
+        cause = "credential_unreadable" if variant == "unreadable" else "credential_revoked"
         if decision == "turn.no_candidate.unconfigured":
             config = _config([])
         else:
@@ -496,21 +497,19 @@ def test_every_turn_outcome_matrix_variant_projects_or_stays_silent(
                     else None
                 ),
             )
-            if variant == "interrupted":
-                source.state.detail_key = (
-                    "models.source.needs_action.credential_revoked"
-                )
+            if variant != "waiting":
+                source.state.detail_key = f"models.source.needs_action.{cause}"
             config = _config([source])
         resolution = _terminal_resolution_facts(
             config,
-            supply_status=variant,
+            supply_status="waiting" if variant == "waiting" else "interrupted",
             structural_reason=(
                 "route_unconfigured"
                 if decision == "turn.no_candidate.unconfigured"
                 else None
             ),
             blocker_reason=(
-                "credential_revoked" if variant == "interrupted" else None
+                None if variant == "waiting" else cause
             ),
         )
         producer_kwargs = {"config": config, "resolution": resolution}
@@ -1633,7 +1632,8 @@ def test_admitted_retry_supersedes_earlier_supply_failure(tmp_path, previous_dec
         config=config,
         resolution=_terminal_resolution_facts(
             config,
-            supply_status="degraded" if variant == "waiting_without_retry" else variant,
+            supply_status={"waiting_without_retry": "degraded", "unreadable": "interrupted"}.get(variant, variant),
+            blocker_reason="credential_unreadable" if variant == "unreadable" else None,
             structural_reason="route_unconfigured" if previous_decision == "turn.no_candidate.unconfigured" else None,
             next_hop=(source.id, "shared-model") if variant == "waiting_without_retry" else None,
         ),

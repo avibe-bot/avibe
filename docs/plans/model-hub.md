@@ -274,6 +274,14 @@ The Source workflow is complete at both entry points:
   The saved Source surface may render freshness only as “Model list updated at …” /
   「型号列表更新于…」 from `last_discovered_at`. It carries no latency or “last checked”
   field or copy.
+- **A credential that cannot be opened.** A stored credential whose record or envelope is
+  missing or malformed, or whose envelope avault itself refuses, leaves only its own
+  Source out of the engine config; every other failure to read (a locked Keychain, a
+  timeout, a missing or damaged master key) still ends the whole render. What was left
+  out is known from the last applied config and never stored: routes, Source lists and
+  the reply without a next Source read it as `credential_unreadable` laid over the saved
+  state. The 5-minute background pass tries only those credentials again and reloads the
+  config when one opens.
 - **Background inventory refresh.** While the runtime is enabled, the controller-owned
   service lists every Source in the background, API-key and OAuth alike, a native one
   by asking its own CLI; credentials waiting on the user (`oauth_expired`,

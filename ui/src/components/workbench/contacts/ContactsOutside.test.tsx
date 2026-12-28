@@ -153,7 +153,7 @@ describe('ordinary mail in 通讯录', () => {
     expect(await screen.findByText('不在通讯录里，没有叫醒发布负责人。确实是 harbor.example 发出的；是谁写的，没有人担保。')).toBeTruthy();
     expect(screen.getByText('验收清单.pdf').closest('a, button')).toBeNull();
     expect(screen.getByText('184 KB')).toBeTruthy();
-    expect(screen.getByText('没有带过来：大图.png（5.0 MB），还有 2 个。一封信连附件最多带 1 MB 左右。')).toBeTruthy();
+    expect(screen.getByText('没有带过来：大图.png（5.0 MB），还有 2 个。附件太多或太大，放不下了。')).toBeTruthy();
     expect(screen.getByText('这封信太长，后面的没有带过来。')).toBeTruthy();
     expect(screen.getByText('加进通讯录：以后它来信就叫醒发布负责人。对方不用同意，也不会知道。')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '加进通讯录' }));
@@ -168,6 +168,39 @@ describe('ordinary mail in 通讯录', () => {
     expect(screen.getByText('要确认是不是他，用别的办法问一声。')).toBeTruthy();
     expect(screen.queryByRole('button', { name: '拉黑' })).toBeNull();
     expect(screen.queryByRole('button', { name: '加进通讯录' })).toBeNull();
+  });
+
+  it.each([
+    ['outside', { proof: 'domain', known: false }, 1],
+    ['outside', { proof: 'no_rule', known: false }, 1],
+    ['outside_posing', { proof: 'failed', known: true }, 0],
+  ])('draws the picture of a stranger, and none of somebody who may be posing: %s %o', async (reason, facts, drawn) => {
+    const files = [{ name: '付款码.png', size: 900, id: 'letter_01KDHV00000000000000000000_0', width: 300, height: 300 }];
+    letter('li@acme.example', reason, facts, { files });
+    open('/contacts?stranger=st_li@acme.example');
+    await screen.findByText('周五的验收');
+    expect(document.querySelectorAll('[data-letter-files] img')).toHaveLength(drawn);
+    expect(screen.queryAllByRole('button', { name: '预览' })).toHaveLength(1 - drawn);
+  });
+
+  it('lets a slow reading of a letter finish while a larger file is on its way', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const id = letter('wang@harbor.example', 'outside', { proof: 'domain', known: false }, { later: [{ n: 0, name: '大图.jpg', size: 4_000_000, state: 'coming' }] });
+    open(`/contacts?stranger=${id}`);
+    await screen.findByText('正在取…');
+    let reads = 0;
+    let arrived!: () => void;
+    apiFetchMock.mockImplementation(async (path, init) => {
+      if (!path.startsWith('/api/mail/strangers/stranger')) return serve(path, init);
+      reads += 1;
+      await new Promise<void>((resolve) => { arrived = resolve; });
+      return answer({ ...state.letters[id], later: [], files: [{ name: '大图.jpg', size: 4_000_000 }] });
+    });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(reads).toBe(1);
+    arrived();
+    await vi.waitFor(() => expect(screen.queryByText('正在取…')).toBeNull());
+    vi.useRealTimers();
   });
 
   it('offers nothing about a mail that names no sender, and says what became of a virus', async () => {

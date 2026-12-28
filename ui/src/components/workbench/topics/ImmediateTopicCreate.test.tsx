@@ -1059,4 +1059,110 @@ describe('Real ChatPage + Real Composer adoption, staged files, send failure res
     updatePendingTopicDraft(entry.id, 'late write after adoption');
     expect(window.sessionStorage.getItem(recoveryKey)).toBeNull();
   });
+
+  it('halts deferred send, uploads, and draft recovery if the reader signs out or switches mid-flight', async () => {
+    setLocalSnapshotPrincipal('local');
+    let resolveCreate!: (res: Response) => void;
+    let resolveUpload!: (res: Response) => void;
+    const sentMessages: string[] = [];
+    const savedDrafts: string[] = [];
+    const createdRow = makeSession('ses_fence_signout', {
+      visibility: 'foreground',
+      partner: undefined,
+      metadata: { opened_empty_by: 'local', opened_empty_token: 'tok_fence_1' },
+    });
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith('/api/sessions') && method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveCreate = resolve;
+        });
+      }
+      if (url.includes('/api/sessions/ses_fence_signout/attachments') && method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveUpload = resolve;
+        });
+      }
+      if (url.includes('/api/sessions/ses_fence_signout/messages') && method === 'POST') {
+        sentMessages.push(url);
+        return new Response(JSON.stringify({ ok: true, id: 'msg_should_not_send' }), {
+          status: 202,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/sessions/ses_fence_signout/draft') && method === 'PUT') {
+        savedDrafts.push(url);
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/turn-state')) {
+        return new Response(JSON.stringify({ in_flight: false, foreground: 'idle', background_activities: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({}), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const { router, getCompose } = mountRealChat();
+    const box = await screen.findByRole('textbox');
+    await waitFor(() => expect(getCompose()).not.toBeNull());
+
+    act(() => {
+      expect(getCompose()!.appendLine('reader A confidential words')).toBe(true);
+    });
+    await waitFor(() => expect(box.textContent ?? '').toContain('reader A confidential words'));
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(fileInput, {
+      target: { files: [new File(['secret bytes'], 'private.txt', { type: 'text/plain' })] },
+    });
+    await screen.findByText('private.txt');
+
+    // Click Send, then navigate to /inbox so continuation runs off-page.
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await act(async () => {
+      await router.navigate('/inbox');
+    });
+    await act(async () => {
+      resolveCreate(
+        new Response(JSON.stringify(createdRow), { status: 201, headers: { 'Content-Type': 'application/json' } }),
+      );
+    });
+    await waitFor(() => expect(resolveUpload).toBeTypeOf('function'));
+
+    // Sign out and switch to another reader while attachment upload is still in flight.
+    await act(async () => {
+      await forgetLocalSnapshots();
+      setLocalSnapshotPrincipal('remote:reader_b');
+    });
+    await act(async () => {
+      resolveUpload(
+        new Response(
+          JSON.stringify({
+            token: 'att_fence_1',
+            url: '/api/media/att_fence_1',
+            kind: 'file',
+            mime: 'text/plain',
+            size: 12,
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 40));
+    });
+
+    expect(sentMessages).toEqual([]);
+    expect(savedDrafts).toEqual([]);
+    expect(window.sessionStorage.getItem('avibe:new-topic-draft:v1:remote:reader_b')).toBeNull();
+  });
 });

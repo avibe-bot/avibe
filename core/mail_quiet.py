@@ -9,7 +9,7 @@ import json
 
 from sqlalchemy import func, select, tuple_
 
-from core import mail, mail_key_notices
+from core import mail, mail_fetch, mail_files, mail_key_notices
 from storage.agent_messages import reserve_number
 from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_numbers, mail_peer_refs as refs
 
@@ -89,13 +89,14 @@ def _sender(row):
     return dict(address=row.from_addr.removesuffix(mail._SUFFIX), name=name, **outside)
 
 
-def _facts(row):
+def _facts(conn, row):
     """More of an ordinary mail for the one letter he has open. Never a path on this disk."""
     if not row.outside:
         return {}
     facts = json.loads(row.outside)
-    return dict(cut=facts["cut"], files=[dict(name=f["name"], size=f["size"]) for f in facts["files"]],
-                missing=facts["missing"], more_missing=facts["more"])
+    return dict(cut=facts["cut"], files=[mail_files.shown(row.id, n, file) for n, file in enumerate(facts["files"])],
+                missing=facts["missing"], more_missing=facts["more"], later=mail_fetch.states(conn, row.id, facts),
+                **(dict(later_until=facts["later"]["until"]) if facts.get("later") else {}))
 
 
 def _receiver(row, names):
@@ -126,7 +127,7 @@ def read(conn, book, names, uid=None, *, strangers=False):
         earlier = select(c.id).select_from(refs).where(refs.c.peer_instance_id == row.peer_instance_id,
             *(refs.c[k] == v for k, v in book.scope.items())).join(
             letters, c.id == refs.c.row_id).where(c.route == "incoming", tuple_(c.date, c.id) < (row.date, row.id))
-        facts = _facts(row)
+        facts = _facts(conn, row)
         if facts:
             from core.mail_outside import NOBODY
             from core.mail_people import holds
@@ -176,6 +177,10 @@ def _release(conn, rows, now, *, hand_over=False, befriended=False):
             if uid not in numbered:
                 conn.execute(mail_numbers.insert().values(row_id=uid, number=reserve_number(conn)))
         conn.execute(letters.update().where(letters.c.id.in_(ids)).values(**changes))
+        c = letters.c
+        for uid, facts in conn.execute(select(c.id, c.outside).where(
+                c.id.in_(ids), c.quiet.is_(None), c.stranger.is_(None), func.json_extract(c.outside, "$.later").is_not(None))).all():
+            mail_fetch.by_itself(conn, uid, json.loads(facts), now)
         # A stranger's letter goes back among the strangers', for what is left of its days.
         forget(conn, set(ids).difference(conn.scalars(select(letters.c.id).where(letters.c.id.in_(ids), letters.c.stranger.is_not(None)))))
         # Do not re-arm for a different, already announced unread letter.

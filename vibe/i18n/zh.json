@@ -395,6 +395,8 @@
     "task": {
       "resultNotRecorded": "无法记录本次运行的结果：任务在运行期间被回收、改绑或删除，其存储状态未发生变化。",
       "scheduleMissed": "原定于 {run_at} 执行的一次性任务未运行：调度器恢复时已超过五分钟宽限期。任务已结束；如需手动运行，请先确认任务内容仍适用。",
+      "missedCommandOne": "原定 {first_due}，当时没有运行。命令不会补跑。",
+      "missedCommandSeveral": "{first_due} 到 {latest_due} 之间，有 {count} 次到点没有运行。命令不会补跑。",
       "schedulerCallbackFailed": "计划触发在入队前失败：{detail}",
       "scheduleReplaced": "本次计划触发属于任务的旧调度版本，因此未执行。"
     },
@@ -1632,6 +1634,7 @@
         "request_refused": "请求被拒绝",
         "model_unavailable": "该供应商不提供此模型",
         "credential_revoked": "凭据无效或无权限",
+        "credential_unreadable": "凭据读不出来",
         "balance_exhausted": "余额不足",
         "account_banned": "账户不可用",
         "plan_excludes_product": "套餐不含此产品",
@@ -1666,6 +1669,7 @@
       "waiting": "本次请求未完成：{source} 暂时无法提供模型 {model}，且没有可用的备用供应商。自动恢复已结束，你可以稍后重试或切换模型。",
       "waiting_without_retry": "本次请求未完成，自动恢复已结束。你可以重试模型 {model} 或切换模型。",
       "interrupted": "模型 {model} 当前不可用：{blockers}。请前往「模型」页处理。",
+      "credential_unreadable": "{source}：{detail}",
       "route_unconfigured": "模型 {model} 尚未配置路由。请前往「模型」页配置。",
       "last_upstream_failure": "供应商最后一次报错（{source}，HTTP {status}）：{detail}",
       "last_upstream_failure_without_status": "供应商最后一次报错（{source}）：{detail}",

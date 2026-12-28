@@ -9,7 +9,7 @@ import json
 
 from sqlalchemy import func, or_, select, tuple_
 
-from core import mail, mail_friend_settings as settings, mail_people, mail_quiet
+from core import mail, mail_fetch, mail_files, mail_friend_settings as settings, mail_names, mail_people, mail_quiet
 from core.mail import MailError
 from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_outbox as outbox
 
@@ -37,7 +37,7 @@ def _live(f):
 
 
 def _sources(scope, box, whose, bot, strangers):
-    """Each with its direction. The conditions are those of the pages that open such a letter."""
+    """The conditions of the pages that open such a letter; first those under a card, each with True, then those of a box."""
     c = letters.c
     kind, who = whose or (None, None)
     if box == "all":
@@ -45,28 +45,54 @@ def _sources(scope, box, whose, bot, strangers):
             for route, side in (("incoming", c.to_bot), ("outgoing", c.from_bot)):
                 query = settings._between(scope, route, c.date, c.id).join(friends, friends.c.instance_id == c.peer_instance_id).where(
                     *_of(friends, scope), friends.c.blocked_at.is_(None), _live(friends.c), side == bot if bot else side != "")
-                yield route, query.where(friends.c.instance_id == who) if who else query
+                yield True, query.where(friends.c.instance_id == who) if who else query
         if kind in (None, mail_people.KIND):
             query = mail_people.everybody(scope, c.date, c.id)
             query = query.where(work.c.slot == who) if who else query
-            yield "incoming", query.where(c.to_bot == bot) if bot else query
+            yield True, query.where(c.to_bot == bot) if bot else query
     if box != "all" or not whose and strangers:
         query = mail_quiet._current(scope, c.date, c.id, box=mail_quiet._JUNK if box == "junk" else mail_quiet._STRANGERS)
         if whose:
             query = query.where(c.peer_instance_id == (mail_people.person(who) if kind == mail_people.KIND else who))
-        yield "incoming", query.where(c.to_bot == bot) if bot else query
+        yield False, query.where(c.to_bot == bot) if bot else query
 
 
-def _newest_first(sources, bot):
-    """Over everything: walk the index by date and ask the sources about one letter at a time, so that a page ends where it is full.
+def _with(at, bot):
+    """Only with this partner. The index holds both sides, so what others wrote to each other costs next to nothing."""
+    return [(at.to_bot == bot) | (at.from_bot == bot)] if bot else []
 
-    A join would read every letter ever kept, whole, only to sort them."""
-    each, c = letters.alias("each"), letters.c
-    sides = [(route, each.c.to_bot if route == "incoming" else each.c.from_bot) for route in ("incoming", "outgoing")] if bot else [(None, None)]
-    for route, side in sides:
-        asked = [query.where(c.id == each.c.id).exists() for at, query in sources if route in (None, at)]
-        query = select(each.c.date, each.c.id).where(or_(*asked))
-        yield each.c, query.where(side == bot) if bot else query
+
+def _correspondents(conn, scope, bot, before):
+    """Everybody with a card who had a letter by then, whose last one is newest first. One question for all of them."""
+    people, shut = (set(map(mail_people.person, conn.scalars(select(work.c.slot).filter_by(**scope, kind=kind)))) for kind in (mail_people.KIND, "blocked"))
+    ids = {*people - shut, *conn.scalars(select(friends.c.instance_id).where(
+        *_of(friends, scope), friends.c.blocked_at.is_(None), _live(friends.c)))}
+    who, c = func.json_each(json.dumps(sorted(ids))).table_valued("value").c.value, letters.c
+    last = select(c.date).where(c.peer_instance_id == who, *([c.date <= before[0]] if before else []), *_with(c, bot)).order_by(
+        c.date.desc(), c.id.desc()).limit(1).scalar_subquery()
+    rows = conn.execute(select(who, last.label("last"))).all()
+    return sorted((row for row in rows if row.last), key=lambda row: row.last, reverse=True)
+
+
+def _found(conn, scope, sources, who, bot, before):
+    """The newest of a page, and one more. Nothing is read of what other correspondents, an earlier pairing or a removed
+    friend have left behind: this is asked every few seconds while the page is open, and letters are kept for good."""
+    each, c, found = letters.alias("each"), letters.c, []
+
+    def take(query, at):
+        if before:
+            query = query.where(tuple_(at.date, at.id) < before)
+        rows = conn.execute(query.order_by(at.date.desc(), at.id.desc()).limit(PAGE + 1)).all()
+        found[:] = sorted({*found, *((row.date, row.id) for row in rows)}, reverse=True)[:PAGE + 1]
+
+    for query in (query for carded, query in sources if not carded):
+        take(query, c)
+    if carded := [query.where(c.id == each.c.id).exists() for under, query in sources if under]:
+        for peer, last in [(who, None)] if who else _correspondents(conn, scope, bot, before):
+            if last and len(found) > PAGE and found[-1][0] > last:
+                break  # The page is full, and nobody after this one has anything as new.
+            take(select(each.c.date, each.c.id).where(each.c.peer_instance_id == peer, *_with(each.c, bot), or_(*carded)), each.c)
+    return found
 
 
 def _like(conn, scope, box, uid, strangers):
@@ -85,15 +111,8 @@ def page(conn, book, names, *, box="all", card=None, bot=None, before=None, like
     scope = book.scope
     writer = _like(conn, scope, box, like, strangers) if like else None
     whose = _whose(conn, scope, card) if card else ("writer", writer.peer_instance_id) if writer else None
-    sources = list(_sources(scope, box, whose, bot, strangers))
-    # One card or one box is little, and is found by its own index.
-    queries = _newest_first(sources, bot) if box == "all" and not whose else ((c, query) for _, query in sources)
-    found = []
-    for at, query in queries:
-        if before:
-            query = query.where(tuple_(at.date, at.id) < tuple(before.split("|", 1)))
-        found += conn.execute(query.order_by(at.date.desc(), at.id.desc()).limit(PAGE + 1)).all()
-    found = sorted({(row.date, row.id) for row in found}, reverse=True)
+    who = whose and (mail_people.person(whose[1]) if whose[0] == mail_people.KIND else whose[1])
+    found = _found(conn, scope, list(_sources(scope, box, whose, bot, strangers)), who, bot, tuple(before.split("|", 1)) if before else None)
     shown = [uid for _, uid in found[:PAGE]]
     # Whole letters are read for one page only. The names stand beside them as in the two boxes.
     query = select(c.id, c.date, c.route, c.from_addr, c.to_addr, c.from_bot, c.to_bot, c.subject, func.substr(c.body, 1, 600).label("body"),
@@ -109,6 +128,32 @@ def page(conn, book, names, *, box="all", card=None, bot=None, before=None, like
     rows = [_row(row, names) for row in conn.execute(query.where(c.id.in_(shown)).order_by(c.date.desc(), c.id.desc())).all()]
     return dict(letters=rows, next="|".join(found[PAGE - 1]) if len(found) > PAGE else None,
                 **(dict(of=writer.from_addr.removesuffix(mail._SUFFIX)) if writer else {}))
+
+
+def _whole(conn, book, uid, strangers) -> dict:
+    """What came with a letter that stands in this list, and with no other."""
+    c = letters.c
+    if any(conn.execute(query.where(c.id == uid)).first() for box in ("all", "junk") for _, query in _sources(book.scope, box, None, None, strangers)):
+        return json.loads(conn.scalar(select(c.outside).where(c.id == uid)) or "{}")
+    raise MailError("changed")
+
+
+def file(conn, book, token, *, strangers=True) -> dict:
+    uid, n = mail_files.named(token) or (None, 0)
+    files = _whole(conn, book, uid, strangers).get("files", ())
+    if n < len(files):
+        return dict(path=str(mail_files.place(uid, files[n])))
+    raise MailError("changed")
+
+
+def fetch(conn, book, uid, n, *, strangers=True) -> dict:
+    """He wants a large file that still waits at avibe.bot."""
+    facts = _whole(conn, book, uid, strangers)
+    if mail_names.open_generation(conn) is None:
+        raise MailError("no_own_mailbox")
+    if {"n": n, "state": "waits"}.items() <= next((item for item in mail_fetch.states(conn, uid, facts) if item["n"] == n), {}).items():
+        mail_fetch.want(conn, uid, [n], mail._now())
+    return dict(later=mail_fetch.states(conn, uid, facts))
 
 
 def _row(row, names) -> dict:
@@ -131,5 +176,5 @@ def _row(row, names) -> dict:
             # His own name for somebody is never lent to a mail that only uses the address. The warning says it, as `known`.
             who["known"], who["name"] = who["name"], None
     return dict(id=row.id, at=row.date, mine=mine, box=place, who=who, partner=partner, title=row.subject,
-                first=" ".join(row.body.split())[:_FIRST], files=len(facts["files"]) if facts else 0, read=bool(row.read_at),
+                first=" ".join(row.body.split())[:_FIRST], files=len(facts["files"]) + len(facts.get("later", {}).get("files", ())) if facts else 0, read=bool(row.read_at),
                 **(settings.sent_state(row) if mine else dict(state=None, reason=row.quiet or row.stranger, uncertain=False)))

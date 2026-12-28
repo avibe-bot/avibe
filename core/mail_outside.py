@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from sqlalchemy import func, select
 
-from core import mail, mail_files, mail_friends, mail_names, mail_quiet
+from core import mail, mail_fetch, mail_files, mail_friends, mail_names, mail_quiet
 from core.mail import Envelope
 from core.mail_content import _UTC, _unique
 from core.ulid import ulid
@@ -35,8 +35,12 @@ NOBODY = "unknown@unknown.invalid"  # A mail that names no usable sender. No suc
 UNPROVEN_WAKES = 3  # A day, for one partner, by all known people whose domain offers no proof.
 
 _HEAD, _TEXT, _FILES, _ALL = 16_380, 65_536, 10, 1_048_576
+LARGE, PIECE = 25_165_824, 983_040  # Of all files of one mail that do not fit into the letter; of such a file in one piece.
 _FIELDS = frozenset(("v type name label from from_name proof spam virus auto subject date message_id text cut "
                      "files missing more").split())
+_LATER = frozenset({"later", "place", "left_at"})  # Large files that wait at avibe.bot (C4b). A letter without them has none of these.
+_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+_DIGEST = re.compile(r"[A-Za-z0-9_-]{43}")
 _LOCAL = re.compile(r"(?=.{1,64}\Z)[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*\Z", re.I | re.A)
 _DOMAIN = re.compile(r"(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\Z", re.A)
 _TYPE = re.compile(r"[a-z0-9][a-z0-9!#$&^_.+-]{0,48}/[a-z0-9][a-z0-9!#$&^_.+-]{0,48}\Z", re.A)
@@ -97,6 +101,9 @@ class OutsideLetter:
     files: tuple[File, ...]
     missing: tuple[tuple[str, int | None], ...]
     more: int
+    later: tuple[dict, ...] = ()
+    place: str | None = None
+    left_at: str | None = None
 
 
 def parse_outside(data: bytes) -> OutsideLetter:
@@ -107,7 +114,8 @@ def parse_outside(data: bytes) -> OutsideLetter:
     if size > _HEAD or 4 + size > len(data):
         raise ValueError
     head = json.loads(data[4:4 + size].decode("utf-8"), object_pairs_hook=_unique)
-    if not isinstance(head, dict) or head.keys() != _FIELDS or type(head["v"]) is not int or head["v"] != 1 or head["type"] != "outside":
+    if (not isinstance(head, dict) or head.keys() not in (_FIELDS, _FIELDS | _LATER) or type(head["v"]) is not int or head["v"] != 1
+            or head["type"] != "outside"):
         raise ValueError
     sender = head["from"]
     if (not isinstance(head["name"], str) or not _NAME.match(head["name"]) or not isinstance(head["label"], str)
@@ -143,11 +151,45 @@ def parse_outside(data: bytes) -> OutsideLetter:
     for item in head["missing"]:
         if not isinstance(item, dict) or item.keys() != {"name", "size"}:
             raise ValueError
-        missing.append((_line(item["name"], 100), None if item["size"] is None else _count(item["size"], 2**53)))
+        missing.append((_line(item["name"], 100) or "file", None if item["size"] is None else _count(item["size"], 2**53)))
+    later = _later(head["later"], head["place"], head["left_at"], files) if "later" in head else ()
     return OutsideLetter(
         head["name"].lower(), head["label"], sender, None if head["from_name"] is None else _line(head["from_name"], 64) or None,
         proof, head["spam"], head["virus"], _line(head["subject"], 200), head["date"], message_id, text, head["cut"],
-        tuple(files), tuple(missing), _count(head["more"], 10_000))
+        tuple(files), tuple(missing), _count(head["more"], 10_000), later, head.get("place"), head.get("left_at"))
+
+
+def _later(items: object, place: object, left_at: object, files: list[File]) -> tuple[dict, ...]:
+    """The large files, each by its pieces. Every number is checked against the others before one of them is asked for."""
+    if (type(items) is not list or not items or len(items) + len(files) > _FILES or not isinstance(place, str) or not re.fullmatch(r"[0-9a-f]{16}", place)
+            or not isinstance(left_at, str) or not _UTC.fullmatch(left_at)):
+        raise ValueError
+    datetime.fromisoformat(left_at[:19])
+    later: list[dict] = []
+    for item in items:
+        if (not isinstance(item, dict) or item.keys() != {"name", "type", "size", "sha256", "pieces"} or not isinstance(item["type"], str)
+                or not _TYPE.match(item["type"]) or not isinstance(item["sha256"], str) or not _DIGEST.fullmatch(item["sha256"])
+                or type(item["pieces"]) is not list or not all(isinstance(i, str) and _ID.fullmatch(i) for i in item["pieces"])):
+            raise ValueError
+        if len(item["pieces"]) != -(-_count(item["size"], LARGE) // PIECE) or not item["size"]:
+            raise ValueError
+        later.append(dict(name=_line(item["name"], 100) or "file", type=item["type"], size=item["size"], sha256=item["sha256"], pieces=item["pieces"]))
+    pieces = [i for item in later for i in item["pieces"]]
+    if len(pieces) != len(set(pieces)) or sum(item["size"] for item in later) > LARGE:
+        raise ValueError
+    return tuple(later)
+
+
+def parse_piece(data: bytes, letter: str, file: str, piece: int, length: int) -> bytes:
+    """The bytes of just the piece that was asked for, or ValueError."""
+    size = int.from_bytes(data[:4], "big")
+    if not 4 < len(data) <= _ALL or size > 1024 or len(data) != 4 + size + length:
+        raise ValueError
+    head = json.loads(data[4:4 + size].decode("utf-8"), object_pairs_hook=_unique)
+    if (not isinstance(head, dict) or head != dict(v=1, type="piece", letter=letter, file=file, piece=piece)
+            or any(type(head[k]) is not int for k in ("v", "piece"))):
+        raise ValueError
+    return data[4 + size:]
 
 
 def contact(conn, scope: dict, sender: str | None):
@@ -189,6 +231,7 @@ class Arrived:
     uid: str
     at: datetime
     letter: OutsideLetter | None
+    letter_id: str
     files: list[dict] = field(default_factory=list)
     whole: str | None = None
 
@@ -215,11 +258,13 @@ class OutsideStore:
         uid = ulid(now)
         try:
             letter = parse_outside(content)
+            if any(opened.letter_id in item["pieces"] for item in letter.later):
+                raise ValueError
         except (ValueError, TypeError, RecursionError):
             logger.warning("An outside letter broke the format and was dropped")
-            return Arrived(uid, now, None)
+            return Arrived(uid, now, None, opened.letter_id)
         files, whole = mail_files.save(uid, letter.files, letter.text) if letter.virus != "fail" else ([], None)
-        return Arrived(uid, now, letter, files, whole)
+        return Arrived(uid, now, letter, opened.letter_id, files, whole)
 
     def receive(self, opened, arrived: Arrived):
         from core.mail_strangers import Taken
@@ -252,6 +297,8 @@ class OutsideStore:
                      disk=sum(item["size"] for item in arrived.files) + (len(letter.text.encode()) if arrived.whole else 0))
         if letter.virus == "fail":
             facts.update(missing=[], more=0)  # Not for want of room: they were taken out, and that is said.
+        elif letter.later:
+            facts["later"] = mail_fetch.noted(letter, arrived.letter_id, now)
         message_id = f"{uid}@{letter.label}{mail._SUFFIX}"
         envelope = Envelope(
             id=uid, message_id=message_id, in_reply_to=None, thread_id=message_id, route="incoming", verified="gateway",
@@ -272,5 +319,6 @@ class OutsideStore:
             mail_junk.later(conn, uid, now)
         if wakes:
             mail._arm_notice(conn, bot, envelope.date, empty_before=empty)
+            mail_fetch.by_itself(conn, uid, facts, now)
         conn.execution_options(mail_friends_changed=True)
         return wakes

@@ -288,6 +288,7 @@ from .resolver import (
     source_model_retired,
     source_supports_passthrough,
     source_runnable,
+    unreadable_source_view,
     validate_cache_ttl_override,
 )
 from .revocations import CredentialRevocationJournal, PendingCredentialRevocation, RevocationOperation
@@ -1101,6 +1102,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._google_ids_checked: ModelHubConfig | None = None
         self.now = now
         self.recovery = recovery or RecoveryPolicy(now=lambda: self.now())
+        self.recovery.unreadable = getattr(adapter, "unreadable_credentials", frozenset)
         self.native_source_ready: Callable[[BackendName, ModelHubSourceConfig], bool] = (
             lambda _backend, _source: True
         )
@@ -1688,7 +1690,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             identity = self._source_attempt_identities.get(source.id, source_identity(source))
         return None if identity == source_identity(source) else "source_changed"
 
-    def recovery_annotations(self, config: ModelHubConfig) -> dict[tuple[str, str], SourceRecoveryAnnotation]:
+    def recovery_annotations(self, config: ModelHubConfig) -> dict[tuple[str, str | None], SourceRecoveryAnnotation]:
         """Read live health once; preview/guard drafts cannot mutate its owner."""
 
         current = self.store.load()
@@ -2957,6 +2959,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         source: ModelHubSourceConfig,
         config: ModelHubConfig | None = None,
     ) -> dict:
+        if source.credential_ref in self.recovery.unreadable():
+            source = unreadable_source_view(source)
         payload = annotate_source(source, source.to_payload())
         # Keep the Source schema and existing action affordances. Never project one
         # model's failure as the health of a Source with usable siblings.
@@ -9319,9 +9323,15 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         raise _InvocationPlanChanged
                     # Lock order matches config sync. The adapter hands exclusion
                     # back only after owning the transport that sync must drain.
-                    return await self._engine_call(self.adapter.invoke(
-                        source.id, model_id, attempt_request, stream, backend, on_admitted=admitted,
-                    ))
+                    try:
+                        return await self._engine_call(self.adapter.invoke(
+                            source.id, model_id, attempt_request, stream, backend, on_admitted=admitted,
+                        ))
+                    except ModelHubError:
+                        if admission_confirmed or source.credential_ref not in self.recovery.unreadable():
+                            raise
+                        # The engine this call started runs without the Source: plan again, now knowing it.
+                        raise _InvocationPlanChanged from None
             except BaseException:
                 self.recovery.release(source.id, model_id, generation)
                 raise

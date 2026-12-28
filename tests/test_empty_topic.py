@@ -614,3 +614,38 @@ def test_round2_roster_show_ensure_sse_fallback_project_default_archive_and_patc
     assert s_b.status_code == 201
     assert s_b.get_json()["id"] != s_a.get_json()["id"]
     assert s_b.get_json()["workdir"] == os.path.abspath(folder_b)
+
+    # Stale inherited model/reasoning_effort: changing Project defaults must not reuse an untouched chat
+    # carrying the old snapshotted model or reasoning_effort (including clearing them back to None).
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(
+            scope_settings.update()
+            .where(scope_settings.c.scope_id == f"avibe::project::{pid}")
+            .values(model="model-alpha", reasoning_effort="low")
+        )
+    m_a = owner("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True})
+    assert m_a.status_code == 201
+    assert m_a.get_json()["model"] == "model-alpha"
+    assert m_a.get_json()["reasoning_effort"] == "low"
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(
+            scope_settings.update()
+            .where(scope_settings.c.scope_id == f"avibe::project::{pid}")
+            .values(model="model-beta", reasoning_effort="high")
+        )
+    m_b = owner("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True})
+    assert m_b.status_code == 201
+    assert m_b.get_json()["id"] != m_a.get_json()["id"]
+    assert m_b.get_json()["model"] == "model-beta"
+    assert m_b.get_json()["reasoning_effort"] == "high"
+    with get_cached_sqlite_engine().begin() as conn:
+        conn.execute(
+            scope_settings.update()
+            .where(scope_settings.c.scope_id == f"avibe::project::{pid}")
+            .values(model=None, reasoning_effort=None)
+        )
+    m_cleared = owner("POST", "/api/sessions", payload={"project_id": pid, "reuse_empty": True})
+    assert m_cleared.status_code == 201
+    assert m_cleared.get_json()["id"] != m_b.get_json()["id"]
+    assert m_cleared.get_json()["model"] is None
+    assert m_cleared.get_json()["reasoning_effort"] is None

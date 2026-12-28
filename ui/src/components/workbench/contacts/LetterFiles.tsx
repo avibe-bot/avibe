@@ -1,0 +1,169 @@
+// What came with a letter, on the chat's own picture and file row. A picture is drawn; every other file can only be
+// saved, and never opens here: anybody can write to this address. It all stands on the letter's paper, under a
+// hairline: the rows have no box of their own (no card inside a card), and pictures stand side by side where they fit.
+import { useEffect, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { CloudDownload } from 'lucide-react';
+
+import { Button } from '@/components/ui/button';
+import { ChatImage } from '@/components/ui/chat-image';
+import { FileCard } from '@/components/ui/file-card';
+import { ImageViewerProvider } from '@/components/ui/image-viewer';
+import { useImageViewer } from '@/components/ui/image-viewer-context';
+import { defaultFriendsClient } from '@/components/workbench/letters/friendsApi';
+import type { LargeFile, LetterFile } from '@/components/workbench/letters/lettersWire';
+import { formatBytes } from '@/lib/formatBytes';
+
+import { sanitizeDisplayText } from './friendsModel';
+
+/** Points and bytes of all the pictures drawn at once. What is beyond is looked at one by one: one letter must not take
+ *  the page down, nor load for minutes over a phone's connection before anybody asked. */
+const AT_ONCE = { points: 100_000_000, bytes: 20 * 1024 * 1024 };
+
+const urlOf = (file: LetterFile) => (file.id ? `/api/media/${file.id}` : null);
+
+const whichOf = (file: { name: string; size: number }) => `${file.size}:${file.name}`;
+
+function drawnAtOnce(files: LetterFile[]) {
+  let { points, bytes } = AT_ONCE;
+  return files.filter((file) => {
+    if (!file.picture) return false;
+    points -= file.picture.width * file.picture.height;
+    bytes -= file.size;
+    return points >= 0 && bytes >= 0;
+  });
+}
+
+export interface LetterFilesProps {
+  files: LetterFile[];
+  /** Junk, or somebody posing: a picture is what such a letter works with, so it is seen when he asks for it. */
+  veiled?: boolean;
+  /** Files too large for the letter, that are not here. */
+  later?: LargeFile[];
+  until?: string | null;
+  letterId?: string;
+  onChanged?: () => void;
+}
+
+export function LetterFiles({ files, veiled = false, later = [], until = null, letterId, onChanged }: LetterFilesProps) {
+  // What he fetched while the page is open stays the row it was: nothing jumps up among the pictures under his finger.
+  const [waited, setWaited] = useState<readonly string[]>([]);
+  const fresh = later.map(whichOf).filter((which) => !waited.includes(which));
+  if (fresh.length > 0) setWaited([...waited, ...fresh]);
+  const drawn = veiled ? [] : drawnAtOnce(files.filter((file) => !waited.includes(whichOf(file))));
+  const rows = files.filter((file) => !drawn.includes(file));
+  if (files.length === 0 && later.length === 0) return null;
+  return (
+    <ImageViewerProvider images={drawn.map((file) => urlOf(file)!)}>
+      <div data-letter-files="" className="mt-1 flex flex-col gap-1.5 border-t border-border pt-3">
+        {drawn.length > 0 ? (
+          <div data-letter-pictures="" className="flex flex-wrap items-end gap-x-2">
+            {drawn.map((file) => (
+              <ChatImage key={file.id} src={urlOf(file)!} alt={sanitizeDisplayText(file.name)} {...file.picture!} />
+            ))}
+          </div>
+        ) : null}
+        {rows.map((file, index) => (
+          <Row key={file.id ?? `${index}:${file.name}`} file={file} />
+        ))}
+        {later.length > 0 ? <Later later={later} until={until} letterId={letterId} onChanged={onChanged} /> : null}
+      </div>
+    </ImageViewerProvider>
+  );
+}
+
+/** As the file card says it: kind and size. */
+function metaLine({ name, size }: LargeFile) {
+  const kind = /\.([a-z0-9]{1,8})$/i.exec(name)?.[1].toUpperCase();
+  return [kind, formatBytes(size)].filter(Boolean).join(' · ');
+}
+
+const DAY = 86_400_000;
+const LOOK_AGAIN = 3000;
+
+/** What waits at avibe.bot. A tap brings it; while something is on its way the letter is read again and again. */
+function Later({ later, until, letterId, onChanged }: Required<Pick<LetterFilesProps, 'later' | 'until'>> & Pick<LetterFilesProps, 'letterId' | 'onChanged'>) {
+  const { t } = useTranslation();
+  // What he asked for since the letter was last read. The next reading says it itself.
+  const [asked, setAsked] = useState<{ read: LargeFile[]; ns: readonly number[] }>({ read: later, ns: [] });
+  const since = asked.read === later ? asked.ns : [];
+  const [failed, setFailed] = useState(false);
+  const [openedAt] = useState(() => Date.now());
+  const rows = later.map((file) => (file.state === 'waits' && since.includes(file.n) ? { ...file, state: 'coming' as const } : file));
+  const coming = rows.some((file) => file.state === 'coming');
+
+  useEffect(() => {
+    if (!coming || !onChanged) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') onChanged();
+    }, LOOK_AGAIN);
+    return () => window.clearInterval(timer);
+  }, [coming, onChanged]);
+
+  const bring = async (n: number) => {
+    setFailed(false);
+    setAsked({ read: later, ns: [...since, n] });
+    try {
+      await defaultFriendsClient.fetchFile({ id: letterId!, n: String(n) });
+      onChanged?.();
+    } catch {
+      setAsked((before) => ({ ...before, ns: before.ns.filter((other) => other !== n) }));
+      setFailed(true);
+    }
+  };
+
+  // Whole days that are left for certain. 0: less than one.
+  const days = until ? Math.floor((Date.parse(until) - openedAt) / DAY) : null;
+  return (
+    <>
+      {rows.map((file) => (
+        <div key={file.n} data-large-file={file.state} className="my-1 flex min-w-0 items-center gap-3">
+          <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-field text-muted">
+            <CloudDownload aria-hidden="true" className="size-5" />
+          </span>
+          <span className="flex min-w-0 flex-1 flex-col">
+            <bdi className="truncate text-[13px] font-semibold text-foreground">{sanitizeDisplayText(file.name)}</bdi>
+            <span data-not-words="" className="font-mono text-[10px] text-muted">{metaLine(file)}</span>
+          </span>
+          {file.state === 'waits' ? (
+            <Button type="button" variant="secondary" size="xs" className="shrink-0" disabled={!letterId} onClick={() => void bring(file.n)}>
+              {t('contacts.mailFriends.paper.fetch')}
+            </Button>
+          ) : (
+            <span role="status" className="shrink-0 text-xs text-muted">
+              {t(file.state === 'gone' ? 'contacts.mailFriends.paper.fetchGone' : 'contacts.mailFriends.paper.fetching')}
+            </span>
+          )}
+        </div>
+      ))}
+      {failed ? (
+        <p role="alert" className="text-xs leading-relaxed text-destructive-ink">{t('contacts.mailFriends.paper.fetchFailed')}</p>
+      ) : null}
+      {days !== null && days >= 0 && rows.some((file) => file.state === 'waits') ? (
+        <p className="text-xs leading-relaxed text-muted">
+          {days > 0 ? t('contacts.mailFriends.paper.fetchUntil', { count: days }) : t('contacts.mailFriends.paper.fetchUntilToday')}
+        </p>
+      ) : null}
+    </>
+  );
+}
+
+function Row({ file }: { file: LetterFile }) {
+  const viewer = useImageViewer();
+  const url = urlOf(file);
+  const name = <bdi>{sanitizeDisplayText(file.name)}</bdi>;
+  if (!url) {
+    // Its letter is here, the file no longer.
+    return (
+      <span className="flex min-w-0 items-baseline gap-2 text-sm text-muted">
+        <span className="min-w-0 truncate">{name}</span>
+        <span className="shrink-0 text-xs">{formatBytes(file.size)}</span>
+      </span>
+    );
+  }
+  return (
+    <FileCard plain href={url} known={{ size: file.size, onLook: file.picture ? () => viewer?.open(url, { isolated: true }) : undefined }}>
+      {name}
+    </FileCard>
+  );
+}

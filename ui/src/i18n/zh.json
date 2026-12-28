@@ -3339,6 +3339,7 @@
             "oauthExpired": "需要重新登录",
             "balanceExhausted": "余额用完",
             "credentialRevoked": "无效或无权限",
+            "credentialUnreadable": "凭据读不出来",
             "accountBanned": "账号被限制",
             "planExcludesProduct": "套餐不含 Codex",
             "spendLimitReached": "已达用量上限"
@@ -4508,6 +4509,7 @@
         "oauth_expired": "需要重新登录",
         "balance_exhausted": "余额不足，需要充值",
         "credential_revoked": "凭据无效或无权限，请检查或更换",
+        "credential_unreadable": "凭据读不出来",
         "account_banned": "账号被限制使用",
         "plan_excludes_product": "套餐不含 Codex，需要升级套餐或改用其他供应商",
         "spend_limit_reached": "已达用量上限，需要提高上限或改用其他供应商"
@@ -7867,6 +7869,7 @@
         "request_refused": "请求被拒绝",
         "model_unavailable": "该供应商不提供此模型",
         "credential_revoked": "凭据无效或无权限",
+        "credential_unreadable": "凭据读不出来",
         "balance_exhausted": "余额不足",
         "account_banned": "账号被封禁",
         "plan_excludes_product": "套餐不含此产品",
@@ -10805,7 +10808,7 @@
         "copiedAddressAria": "已复制 {{address}}",
         "loadFailed": "没读到邮箱状态。",
         "retry": "重试",
-        "outsideNote": "谁都能写信给它。陌生人的信不叫醒它。",
+        "outsideNote": "谁都能写信给它。陌生人的信不叫醒它。一封普通邮件连附件最多 25 MB 左右。",
         "takenNote": "{{avibe}} 这个名字以前是别人的，普通邮件还归那个人，这里收不到。"
       },
       "addName": {
@@ -10870,7 +10873,8 @@
   },
   "contacts": {
     "title": "通讯录",
-    "friends": "好友",
+    "partnersHere": "本机伙伴",
+    "myFriends": "我的好友",
     "none": "没有",
     "list": {
       "loadFailed": "暂时读不到名单，稍后会再试。"
@@ -10916,7 +10920,8 @@
       "files_one": "{{count}} 个附件",
       "files_other": "{{count}} 个附件",
       "more": "加载更多",
-      "notJunkAll": "这个地址的都不是垃圾"
+      "notJunkAll": "这个地址的都不是垃圾",
+      "searchEmpty": "没有匹配的信。"
     },
     "mailFriends": {
       "addButton": "添加",
@@ -11195,13 +11200,20 @@
         }
       },
       "paper": {
-        "missing": "没有带过来：{{files}}。一封信连附件最多带 1 MB 左右。",
+        "missing": "没有带过来：{{files}}。附件太多或太大，放不下了。",
         "missingMore": "{{files}}，还有 {{count}} 个",
         "missingJoin": "{{first}}、{{second}}",
         "file": "{{name}}（{{size}}）",
         "cut": "这封信太长，后面的没有带过来。",
         "unreadable": "这封信打不开，只知道是谁寄的、主题是什么。",
-        "reallyOpens": "(实际打开的是 {{url}})"
+        "reallyOpens": "(实际打开的是 {{url}})",
+        "fetch": "取回来",
+        "fetching": "正在取…",
+        "fetchGone": "已经取不到了",
+        "fetchFailed": "没取成，再试一次。",
+        "fetchUntilToday": "不到一天就取不到了。",
+        "fetchUntil_one": "{{count}} 天后就取不到了。",
+        "fetchUntil_other": "{{count}} 天后就取不到了。"
       }
     }
   }

@@ -109,6 +109,7 @@ import {
   markPendingTopicAdopted,
   openedEmptyTokenOf,
   peekAdoptedSession,
+  pendingTopicReaderEpoch,
   pendingTopicVersion,
   readPendingTopic,
   retryPendingTopicCreate,
@@ -4066,7 +4067,12 @@ export const ChatPage: React.FC = () => {
       if (topicListEnabled) {
         try {
           const rows = await searchTopicList({ q, limit: 12, exclude: sessionId });
-          return rows.map((row) => ({ session_id: row.id, title: row.title }));
+          return rows.map((row) => ({
+            session_id: row.id,
+            title: row.title,
+            partner: row.partner,
+            agent_backend: row.agent_backend,
+          }));
         } catch (error) {
           if ((error as { code?: unknown } | null)?.code !== TOPIC_LIST_DISABLED) throw error;
         }
@@ -4080,7 +4086,12 @@ export const ChatPage: React.FC = () => {
       return res.sessions
         .filter((s) => s.id !== sessionId)
         .slice(0, broad ? 20 : 8)
-        .map((s) => ({ session_id: s.id, title: s.title }));
+        .map((s) => ({
+          session_id: s.id,
+          title: s.title,
+          ...(s.partner !== undefined ? { partner: s.partner } : {}),
+          ...(s.agent_backend !== undefined ? { agent_backend: s.agent_backend } : {}),
+        }));
     },
     [api, searchTopicList, sessionId, topicListEnabled],
   );
@@ -5467,15 +5478,18 @@ export const ChatPage: React.FC = () => {
     async (
       targetSessionId: string,
       attachments: Parameters<typeof sendMessage>[1],
+      isStale?: () => boolean,
     ): Promise<ComposerAttachment[] | null> => {
       if (!attachments?.length) return [];
       const uploadedAttachments: ComposerAttachment[] = [];
       for (const item of attachments) {
+        if (isStale?.()) return null;
         if (item.status === 'ready' && item.token) {
           uploadedAttachments.push(item);
         } else if (item.file) {
           try {
             const res = await uploadWorkbenchAttachment(targetSessionId, item.file, item.localId);
+            if (isStale?.()) return null;
             uploadedAttachments.push({
               ...item,
               status: 'ready',
@@ -5509,8 +5523,14 @@ export const ChatPage: React.FC = () => {
         if (readPendingTopic(pendingId)?.legacyUncertain) {
           return false;
         }
-        const stillHere = () => mountedRef.current && sessionIdRef.current === pendingId;
+        // Fence every await across creation, upload, route PATCH, background POST, and draft
+        // recovery against sign-out or principal switch so another reader's credentials/storage
+        // are never touched by a previous reader's deferred send.
+        const startReaderEpoch = pendingTopicReaderEpoch();
+        const sameReader = () => pendingTopicReaderEpoch() === startReaderEpoch;
+        const stillHere = () => sameReader() && mountedRef.current && sessionIdRef.current === pendingId;
         const persistDeferredDraft = (targetId: string, bodyText: string, readyItems?: ComposerAttachment[]) => {
+          if (!sameReader()) return;
           if (bodyText.trim().length > 0) {
             api.cacheSessionDraft(targetId, bodyText);
             void api.setSessionDraft(targetId, bodyText).catch(() => undefined);
@@ -5533,11 +5553,17 @@ export const ChatPage: React.FC = () => {
         };
         setPendingTopicSending(pendingId, true, text);
         const created = await retryPendingTopicCreate(pendingId, api, t('newSession.createFailed'));
+        if (!sameReader()) return false;
         if (!created) {
           setPendingTopicSending(pendingId, false);
           return false;
         }
-        const uploadedAttachments = await uploadStagedAttachments(created.id, attachments);
+        const uploadedAttachments = await uploadStagedAttachments(
+          created.id,
+          attachments,
+          () => !sameReader(),
+        );
+        if (!sameReader()) return false;
         if (uploadedAttachments === null) {
           if (stillHere()) showToast(t('chat.compose.attachmentFailed'), 'error');
           // Persist submitted words under the real session before adoption so Composer's
@@ -5564,8 +5590,10 @@ export const ChatPage: React.FC = () => {
         if (Object.keys(pendingPatch).length > 0) {
           try {
             const patched = await api.updateSession(created.id, pendingPatch);
+            if (!sameReader()) return false;
             if (patched) adoptedRow = patched;
           } catch (err) {
+            if (!sameReader()) return false;
             if (stillHere()) setError(errorMessage(err) ?? String(err));
             // Adopt the created session without re-queuing the rejected route PATCH so the
             // ordinary adoption effect never retries it, while keeping both the rejected
@@ -5587,6 +5615,7 @@ export const ChatPage: React.FC = () => {
             return false;
           }
         }
+        if (!sameReader()) return false;
         const liveNextDraft =
           (stillHere() ? composerRef.current?.readText() : undefined)
           ?? readPendingTopic(pendingId)?.draftText
@@ -5599,6 +5628,7 @@ export const ChatPage: React.FC = () => {
         markPendingTopicAdopted(pendingId, adoptedRow);
         setPendingTopicSending(pendingId, false);
         if (!stillHere()) {
+          if (!sameReader()) return false;
           // User already left for Inbox, another route, or another chat after pressing Send:
           // never pull them back; finish the begun submission with the standard client_message_id
           // + unacknowledged-send record (lib/unacknowledgedSends) so lost responses never duplicate.
@@ -5662,6 +5692,7 @@ export const ChatPage: React.FC = () => {
               }),
             });
             const body = await response.json().catch(() => null);
+            if (!sameReader()) return false;
             if (response.ok) {
               if (keepUntilAnswered) settleSend(created.id, clientId);
               if (body?.draft_advanced === true && body?.draft && typeof body.draft === 'object') {
@@ -5681,6 +5712,7 @@ export const ChatPage: React.FC = () => {
             // or overwriting newer draft edits.
             return false;
           }
+          if (!sameReader()) return false;
           const currentCached = (api.getCachedSessionDraft(created.id) ?? '').trim();
           const recovered = currentCached.length > 0
             ? (text.trim().length > 0 && currentCached !== text.trim() ? `${text}\n\n${currentCached}` : currentCached)

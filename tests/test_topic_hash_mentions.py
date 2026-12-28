@@ -97,6 +97,17 @@ def test_topic_list_search_offers_active_topics_and_chats_in_list_order(partner,
     # Untitled topic keeps empty/blank title (never fabricated id).
     untitled_row = next(row for row in rows if row["id"] == untitled)
     assert not (untitled_row["title"] or "").strip()
+    # Every row carries the face data TopicFace needs: partner handle on partner topics
+    # (never internal "topic" backend), agent_backend on ordinary chats.
+    by_id = {row["id"]: row for row in rows}
+    assert by_id[pinned_other]["partner"] == "research"
+    assert by_id[pinned_other]["agent_backend"] is None
+    assert by_id[dup_main]["partner"] == "main"
+    assert by_id[dup_main]["agent_backend"] is None
+    assert by_id[untitled]["partner"] == "main"
+    assert by_id[untitled]["agent_backend"] is None
+    assert by_id[ordinary]["partner"] is None
+    assert by_id[ordinary]["agent_backend"] == "codex"
 
     # Duplicate titles both appear as distinct entries in list order; ended topic never appears.
     dup_res = owner("GET", f"/api/topic-list/search?q=deploy&exclude={current}&limit=12")
@@ -194,9 +205,15 @@ def test_one_visibility_rule_for_offering_and_resolution(partner, management_htt
     assert {r["id"] for r in member("GET", "/api/topic-list/search?limit=50").get_json()["rows"]} == expected_manager_ids
     assert closed_topic not in {r["id"] for r in owner("GET", "/api/topic-list/search?limit=50").get_json()["rows"]}
 
-    # Viewer sees ONLY active topics and sessions in the shared active project.
+    # Viewer sees ONLY active topics and sessions in the shared active project,
+    # with partner handles on shared partner topics and backend only on ordinary chats.
     viewer_rows = viewer("GET", "/api/topic-list/search?limit=50").get_json()["rows"]
     assert {r["id"] for r in viewer_rows} == {shared_topic, untitled_shared, old_session, chat_room}
+    viewer_by_id = {r["id"]: r for r in viewer_rows}
+    assert viewer_by_id[shared_topic]["partner"] == "research"
+    assert viewer_by_id[shared_topic]["agent_backend"] is None
+    assert viewer_by_id[old_session]["partner"] is None
+    assert viewer_by_id[old_session]["agent_backend"] == "codex"
     assert viewer("GET", "/api/topic-list/search?q=Root").get_json()["rows"] == []
     assert viewer("GET", "/api/topic-list/search?q=Restricted").get_json()["rows"] == []
 

@@ -1,7 +1,9 @@
 // Pure scene fixtures for the Friends slice of 通讯录 (Contacts), public cast only.
 // Kept separate from `contacts-friends.design.tsx` so react-refresh stays clean.
+import { DESIGN_NOW } from '../../shell/clock';
 import { useTranslation } from 'react-i18next';
 import { AddFriendDialog } from '@/components/workbench/contacts/AddFriendDialog';
+import { EditFriendDialog } from '@/components/workbench/contacts/EditFriendDialog';
 import { useFriends } from '@/components/workbench/letters/useFriends';
 import { Plus } from 'lucide-react';
 
@@ -216,7 +218,7 @@ const outsideTo = (d: Draft, who: 'main' | 'release' | 'pm') => ({
 export type OutsideLetterKind = 'stranger' | 'unproven' | 'junk' | 'long';
 
 function buildOutsideLetter(kind: OutsideLetterKind, d: Draft): QuietLetter {
-  const none = { cut: false, files: [], missing: [], moreMissing: 0 };
+  const none = { cut: false, files: [], later: [], laterUntil: null, missing: [], moreMissing: 0 };
   const base = {
     name: null, friend: false, verified: true, first: false, more: 0, older: null, gone_at: '2027-01-23T14:00:00Z', gone_on: '2027-01-23',
     to: outsideTo(d, 'release'), outside: { proven: true, known: false, ...none },
@@ -232,6 +234,12 @@ function buildOutsideLetter(kind: OutsideLetterKind, d: Draft): QuietLetter {
   if (kind === 'junk') {
     return {
       ...base, id: 'ol_login', address: 'help@avibe-login.example', at: '2026-12-24T10:00:00Z', reason: 'scam',
+      // A picture in the junk box is not drawn: it stands as a row, and he opens it when he asks for it.
+      outside: {
+        proven: true, known: false, cut: false, missing: [], moreMissing: 0,
+        later: [], laterUntil: null,
+        files: [{ name: d('登录页.png', 'sign-in-page.png'), size: 86_412, id: 'letter_00000000000000000000000002_0', picture: { width: 960, height: 540 } }],
+      },
       subject: d('你的账号将在今天停用', 'Your account will be closed today'),
       text: d('请立即登录确认：\navibe.bot/login (≠ https://avibe-login.example/a7)', 'Sign in now to confirm:\navibe.bot/login (≠ https://avibe-login.example/a7)'),
     };
@@ -241,7 +249,8 @@ function buildOutsideLetter(kind: OutsideLetterKind, d: Draft): QuietLetter {
     ...base, id: 'ol_wang', address: 'wang@harbor.example', to: outsideTo(d, 'pm'), at: '2026-12-24T14:00:00Z', reason: 'outside',
     more: 1, older: 'ol_older', subject: d('想对一下周五的验收', 'About Friday\u2019s sign-off'),
     outside: {
-      proven: true, known: false, cut: long, files: [{ name: d('验收清单.pdf', 'sign-off.pdf'), size: 188416 }],
+      proven: true, known: false, cut: long, files: [{ name: d('验收清单.pdf', 'sign-off.pdf'), size: 188416, id: 'letter_00000000000000000000000001_0', picture: null }],
+      later: [{ n: 0, name: d('现场照片.jpg', 'site.jpg'), size: 6_291_456, state: 'waits' as const }], laterUntil: new Date(DESIGN_NOW + 5 * 86_400_000).toISOString(),
       missing: long ? [{ name: d('现场照片.zip', 'site-photos.zip'), size: 9437184 }] : [], moreMissing: 0,
     },
     text: d('你好，我是 Harbor 的王工。周五的验收我来对接，清单在这里：\n验收清单 (https://harbor.example/list/12)\n\n看完回我一声就行。',
@@ -550,6 +559,26 @@ export function AddOutsideScene() {
       onAddPerson={addPerson}
     />
   );
+}
+
+/** 添加 with an Avibe's address typed in. What the look-up says comes from `fixtures.api`, as for an ordinary one. */
+export function AddAvibeScene() {
+  const { findFriend, addFriend } = useFriends();
+  return (
+    <AddFriendDialog
+      open
+      initialAddress="qa@harbor"
+      onOpenChange={() => {}}
+      onFindFriend={findFriend}
+      onAddFriend={addFriend}
+    />
+  );
+}
+
+export function EditFriendScene() {
+  const { i18n } = useTranslation();
+  const friend = buildFriends(i18n.language.startsWith('en'))[0];
+  return <EditFriendDialog open onOpenChange={() => {}} friend={friend} onSave={noopAsync} />;
 }
 
 export function ExchangedLetterScene({ at }: { at?: string }) {

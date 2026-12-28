@@ -41,10 +41,17 @@ Exit 0: one is there, unread and at most an hour old. Its text: vibe inbox read 
 Exit 75: nothing yet. In a Watch this goes on by itself:
 example: vibe watch add --message 'The code has come.' -- vibe inbox wait '*@atlas.example'\n"""
 
+_HELP["inbox.fetch"] = """usage: vibe inbox fetch ADDRESS/NUMBER
+Bring the larger files of an ordinary mail here. They wait at avibe.bot, for 6 days at most.
+  ADDRESS/NUMBER  the letter, or its NUMBER alone
+Exit 0: nothing more is on its way. It prints the path of each file that is here, and says which cannot be had any more.
+Exit 75: some are still on their way; the same command goes on waiting.
+example: vibe inbox fetch li@acme.example/50414\n"""
+
 _HELP_MAILBOX = {
     "inbox.list": _HELP["inbox.list"].replace(
         "(Bot, Session id, or pattern with *)", "(Bot, Session id, qa@harbor, or pattern with *)",
-    ).replace("\nexample:", "\n  wait       wait for a letter\nexample:"),
+    ).replace("\nexample:", "\n  wait       wait for a letter\n  fetch      bring the larger files of a letter here\nexample:"),
     "inbox.read": _HELP["inbox.read"].replace(
         "(product, sesr3l8q5w2n7, or *)", "(product, sesr3l8q5w2n7, qa@harbor, or *)",
     ),
@@ -84,6 +91,7 @@ _PARSE_ERROR = {
     "inbox.list": "{message}. See `vibe inbox --help`.",
     "inbox.read": "{message}. See `vibe inbox read --help`.",
     "inbox.wait": "{message}. See `vibe inbox wait --help`.",
+    "inbox.fetch": "{message}. See `vibe inbox fetch --help`.",
     "outbox.list": "{message}. See `vibe outbox --help`.",
 }
 
@@ -129,7 +137,7 @@ def add_box_parsers(subparsers: Any) -> None:
         p.set_defaults(box_op=list_op)
         verbs = {}
         if name == "inbox":
-            for verb in ("read", "wait"):
+            for verb in ("read", "wait", "fetch"):
                 op = f"inbox.{verb}"
                 sub = verbs[verb] = VibeArgumentParser(
                     prog=f"vibe inbox {verb}",
@@ -138,7 +146,7 @@ def add_box_parsers(subparsers: Any) -> None:
                     plain_error=_PARSE_ERROR[op],
                     allow_abbrev=False,
                 )
-                sub.add_argument("address", nargs="?")
+                sub.add_argument("address", nargs=None if verb == "fetch" else "?")
                 if verb == "wait":
                     sub.add_argument("--after", type=_letter_number, metavar="NUMBER")
                 sub.set_defaults(box_op=op)
@@ -221,23 +229,43 @@ def _outside_source(address: str, facts: dict[str, Any], junk: Any) -> list[str]
     return lines
 
 
-def _outside_tail(facts: dict[str, Any], text: str) -> list[str]:
+def _files(files: list[dict[str, Any]]) -> list[str]:
     from vibe.mail_cli import _quote_subject
 
-    files, missing = facts.get("files") or [], facts.get("missing") or []
+    return ["files, as the sender named them; nobody has checked what is in them:",
+            *(f"  {_quote_subject(f['name'])}  {_size(f['size'])}  {_safe(str(f['path']))}" for f in files)] if files else []
+
+
+_LATER = {"waits": "waits at avibe.bot", "coming": "on its way", "gone": "no longer there"}
+
+
+def _later(later: list[dict[str, Any]], until: Any, number: int) -> list[str]:
+    """Files too large for the letter. Whether they come by themselves is not promised: the command is there either way."""
+    from vibe.mail_cli import _quote_subject
+
+    if not later:
+        return []
+    lines = ["larger files that are not here:", *(f"  {_quote_subject(f['name'])}  {_size(f['size'])}  {_LATER[f['state']]}" for f in later)]
+    if any(f["state"] != "gone" for f in later):
+        lines.append(f"`vibe inbox fetch {number}` brings them here, until {_local_time(until)}.")
+    return lines
+
+
+def _outside_tail(facts: dict[str, Any], text: str, number: int) -> list[str]:
+    from vibe.mail_cli import _quote_subject
+
+    files, missing, later = (facts.get(key) or [] for key in ("files", "missing", "later"))
     lines = []
     if whole := facts.get("whole"):
         lines.append(f"[This is its beginning. The whole text: {_safe(str(whole))}]")
     if facts.get("cut") is True:
-        lines.append("[The mail goes on; avibe.bot takes in only the beginning of a long one.]" if text.strip() or files or missing else
+        lines.append("[The mail goes on; avibe.bot takes in only the beginning of a long one.]" if text.strip() or files or missing or later else
                      "[The mail could not be read. Only its sender and its subject are known.]")
-    if files:
-        lines.append("files, as the sender named them; nobody has checked what is in them:")
-        lines.extend(f"  {_quote_subject(f['name'])}  {_size(f['size'])}  {_safe(str(f['path']))}" for f in files)
+    lines += [*_files(files), *_later(later, facts.get("until"), number)]
     if missing:
         more = facts.get("more")
         rest = f", and {more} more" if type(more) is int and more > 0 else ""
-        lines.append("files that did not come along, because all of a mail may have about 1 MB: "
+        lines.append("files that did not come along, because they were too many or too large: "
                      + ", ".join(f"{_quote_subject(f['name'])} ({_size(f['size'])})" for f in missing) + rest)
     return lines
 
@@ -333,7 +361,7 @@ def _render_read_block(item: dict[str, Any]) -> str:
             if item["text"].strip():
                 # avibe.bot marks a link whose words name another place than it leads to.
                 lines.append(_quote_letter(re.sub(r"\(≠ (https?://[^\s()]+)\)", r"(really opens \1)", item["text"])))
-            return "\n".join([*lines, *_outside_tail(outside, item["text"])]) + "\n"
+            return "\n".join([*lines, *_outside_tail(outside, item["text"], _pos(item["number"]))]) + "\n"
         lines = [head, source]
         if item.get("blocked") is True:
             lines.append(QUIET.format(avibe=addr.rpartition("@")[2]))
@@ -465,9 +493,40 @@ def _cmd_wait(args: argparse.Namespace) -> int:
         time.sleep(_WAIT_STEP)
 
 
+def _cmd_fetch(args: argparse.Namespace) -> int:
+    """Asking brings them on their way. The rest of the time it only looks how far they are."""
+    from core.control_requests import ADMISSION_SECONDS, EXECUTION_SECONDS, new_request
+    from vibe import internal_client
+
+    until, away, seen = time.monotonic() + _WAIT_SECONDS, None, None
+    while True:
+        try:
+            response = internal_client.control_request_sync(
+                new_request("inbox.fetch", {"address": args.address}).to_payload(), timeout=ADMISSION_SECONDS + EXECUTION_SECONDS)
+            if response["exit_code"]:
+                return _refusal("inbox.fetch", response["payload"], args)
+            seen, away = response["payload"], None
+            if not any(f["state"] == "coming" for f in seen["later"]):
+                lines = [*_files(seen["files"]), *_later(seen["later"], seen["until"], _pos(seen["number"]))]
+                sys.stdout.write("\n".join(lines or ["This letter has no files."]) + "\n")
+                return 0
+        except internal_client.InternalServerUnavailable:
+            away = "The Avibe service is not running."
+        except (internal_client.InternalServerTimeout, KeyError, TypeError, ValueError):
+            away = "No answer from the Avibe service."
+        if time.monotonic() + _WAIT_STEP > until:
+            if seen and not away:
+                sys.stdout.write("\n".join(_later(seen["later"], seen["until"], _pos(seen["number"]))) + "\n")
+            sys.stderr.write(f"{away or 'Not all of them yet.'}\n")
+            return 75
+        time.sleep(_WAIT_STEP)
+
+
 def cmd_box(args: argparse.Namespace) -> int:
     if args.box_op == "inbox.wait":
         return _cmd_wait(args)
+    if args.box_op == "inbox.fetch":
+        return _cmd_fetch(args)
     from core.control_requests import ADMISSION_SECONDS, EXECUTION_SECONDS, new_request
     from vibe import internal_client
 

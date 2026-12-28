@@ -759,9 +759,30 @@ describe('a topic with a partner', () => {
 
   it('offers people, partners and chats to mention', async () => {
     mocks.topicSearch.mockResolvedValue([
-      { id: 'top2222222222', title: 'Other partner topic', pinned: true, sorted_at: '2026-12-27T02:00:00Z' },
-      { id: 'top3333333333', title: '', pinned: false, sorted_at: '2026-12-27T01:00:00Z' },
-      { id: 'sesabc1234567', title: 'Ordinary chat', pinned: false, sorted_at: '2026-12-27T00:00:00Z' },
+      {
+        id: 'top2222222222',
+        title: 'Other partner topic',
+        pinned: true,
+        sorted_at: '2026-12-27T02:00:00Z',
+        partner: 'cso',
+        agent_backend: null,
+      },
+      {
+        id: 'top3333333333',
+        title: '',
+        pinned: false,
+        sorted_at: '2026-12-27T01:00:00Z',
+        partner: 'main',
+        agent_backend: null,
+      },
+      {
+        id: 'sesabc1234567',
+        title: 'Ordinary chat',
+        pinned: false,
+        sorted_at: '2026-12-27T00:00:00Z',
+        partner: null,
+        agent_backend: 'claude',
+      },
     ]);
     const mounted = mount(topic, [message('m1', TOPIC, { text: 'I looked.' })]);
     await screen.findByText('I looked.');
@@ -777,9 +798,9 @@ describe('a topic with a partner', () => {
     expect(mocks.topicSearch).toHaveBeenCalledWith({ q: '', limit: 12, exclude: TOPIC });
     expect(mocks.api.listSessions).not.toHaveBeenCalled();
     expect(listed).toEqual([
-      { session_id: 'top2222222222', title: 'Other partner topic' },
-      { session_id: 'top3333333333', title: '' },
-      { session_id: 'sesabc1234567', title: 'Ordinary chat' },
+      { session_id: 'top2222222222', title: 'Other partner topic', partner: 'cso', agent_backend: null },
+      { session_id: 'top3333333333', title: '', partner: 'main', agent_backend: null },
+      { session_id: 'sesabc1234567', title: 'Ordinary chat', partner: null, agent_backend: 'claude' },
     ]);
 
     // Single-character title query still searches the whole topic list server-side.

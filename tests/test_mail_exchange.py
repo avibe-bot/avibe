@@ -697,7 +697,7 @@ def test_existing_slot_and_empty_directory_are_not_permission_to_rotate(homes):
 def test_send_failure_certainty_is_exhaustive():
     certain = {Failure.INVALID, Failure.UNAUTHORIZED, Failure.FORBIDDEN, Failure.ABSENT, Failure.NO_MAILBOX,
                Failure.METHOD, Failure.REBIND, Failure.STATE, Failure.FRIENDS, Failure.REPLACE, Failure.KEY, Failure.FULL,
-               Failure.NOTES, Failure.MEDIA, Failure.LIMIT}
+               Failure.NOTES, Failure.MEDIA, Failure.LIMIT, Failure.GONE}  # The last one answers only who fetches a piece.
     uncertain = {Failure.UNAVAILABLE, Failure.NETWORK, Failure.PROTOCOL}
     assert certain | uncertain == set(Failure)
     assert all(not code.uncertain_after_write for code in certain)

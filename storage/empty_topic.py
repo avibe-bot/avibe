@@ -34,6 +34,7 @@ OPENED_EMPTY_BY_KEY = "opened_empty_by"
 OPENED_EMPTY_TOKEN_KEY = "opened_empty_token"
 _CANDIDATES_KEY_PREFIX = "empty_topic.candidates:"
 _MAX_CANDIDATES = 50
+_UNSET: Any = object()
 _NON_TERMINAL_DELIVERY_STATES = tuple(
     state for state, policy in DELIVERY_STATE_MATRIX.items() if policy.ordering != "terminal"
 )
@@ -290,6 +291,9 @@ def find_reusable(
     agent_id: str | None = None,
     agent_name: str | None = None,
     agent_backend: str | None = None,
+    expected_agent_variant: Any = _UNSET,
+    expected_model: Any = _UNSET,
+    expected_reasoning_effort: Any = _UNSET,
     expected_workdir: str | None = None,
     exclude_ids: Collection[str] = (),
     now_iso: str | None = None,
@@ -344,6 +348,9 @@ def find_reusable(
                 c.agent_id,
                 c.agent_name,
                 c.agent_backend,
+                c.agent_variant,
+                c.model,
+                c.reasoning_effort,
                 c.workdir,
                 c.metadata_json,
             ).where(c.id == sid)
@@ -363,6 +370,18 @@ def find_reusable(
             row.agent_id != agent_id
             or row.agent_name != agent_name
             or (row.agent_backend or None) != expected_backend
+            or (
+                expected_agent_variant is not _UNSET
+                and (row.agent_variant or None) != (expected_agent_variant or None)
+            )
+            or (
+                expected_model is not _UNSET
+                and (row.model or None) != (expected_model or None)
+            )
+            or (
+                expected_reasoning_effort is not _UNSET
+                and (row.reasoning_effort or None) != (expected_reasoning_effort or None)
+            )
             or (expected_wd is not None and normalize_workdir(row.workdir) != expected_wd)
         ):
             dirty = True

@@ -258,7 +258,7 @@ _TERMINAL_RESULT_LATCH_KEY = "_avibe_terminal_result_latch"
 # silently omitted (Codex P1 #3338692433).
 _FLUSH_REBUILT_KEYS = frozenset(
     {"platform", "is_dm", "workbench_session_id", "agent_session_id", "agent_session_target", "turn_token",
-     "delivery_source", "harness_members"}
+     "delivery_source", "harness_members", "harness_late_warning"}
 )
 _EXECUTION_ROUTING_KEYS = _FLUSH_REBUILT_KEYS | frozenset(
     {
@@ -1070,6 +1070,8 @@ class SessionTurnManager:
         # reports above: ``(session_id, turn_id)``. The Turn stays open, so another
         # restart reruns it whatever this queue held.
         self._reruns_awaiting_transport: dict[str, list[tuple[str, str]]] = {}
+        self._recovering_finals: set[str] = set()
+        self._final_failures: dict[str, int] = {}
         # One retry per Session whose cut Vibey Turn startup had to leave open, and what wakes
         # it before its next pass: that Turn settling (a Stop has no runtime to reach then).
         self._restart_recovery_retries: dict[str, asyncio.Task[None]] = {}
@@ -4221,18 +4223,20 @@ class SessionTurnManager:
                 harness_hints.append(harness_hint({**spec, "settles": author in waited_for}, receiver=receiver_session_id))
                 waited_for.discard(author)  # One word settles it. The next one of the same author can open something.
             late, whose = {}, {}
+            warn_for: set[str] = set()
             if run_ids and harness_sources:
                 from storage.harness_delivery import late_facts, whose_note
 
                 # A batch read again after a restart has one Delivery here; its Message kept the Run of each letter.
                 run_ids = list(dict.fromkeys([*run_ids, *(str(spec.get("task_execution_id") or "") for spec in harness_sources)]))
                 if any(spec.get("task_trigger_kind") == "scheduled" for spec in harness_sources):
-                    late, whose = late_facts(conn, run_ids), whose_note(conn, run_ids, receiver_session_id)
+                    late = late_facts(conn, run_ids, warn_for=warn_for)
+                    whose = whose_note(conn, run_ids, receiver_session_id)
                 else:
                     # Quota re-entry owns Runs too, but is not a fresh dispatch.
                     trigger = harness_sources[0].get("task_trigger_kind")
                     if trigger in ("watch", "agent_run"):
-                        late = late_facts(conn, run_ids, trigger=trigger)
+                        late = late_facts(conn, run_ids, trigger=trigger, warn_for=warn_for)
             old = {str(spec.get("task_execution_id")): old_send_fact(command) for spec in harness_sources if (command := spec.get("old_command"))}
             harness_members = [(harness_source(spec, speaks_by_send=speaks_by_send), hint,
                                 ", ".join(facts[run_id] for facts in (old, whose, late) if (run_id := str(spec.get("task_execution_id"))) in facts))
@@ -4315,6 +4319,7 @@ class SessionTurnManager:
                 "harness_hints": harness_hints,
                 # All of one letter together, so that a merged batch says of each what is so for it.
                 "harness_members": harness_members,
+                "harness_late_warning": any(str(spec.get("task_execution_id")) in warn_for for spec in harness_sources),
                 "message_content": {
                     "text": "\n".join(
                         str(payload.get("text") or "")
@@ -9418,8 +9423,9 @@ class SessionTurnManager:
                                 and delivery_store.person_input(conn, initial)
                             )
                             unsent = person_stop and stopped_person and session_status == "active"
+                            unseen = delivery_store.for_the_agent_alone(initial)  # Nobody could try it again or take it away.
                             retire_unwritten = unsent or (str(initial["id"]) in forced_retire_ids and not stopped_person) or (
-                                settled_by == SETTLED_BY_STOPPED and delivery_store.is_quota_row(initial)
+                                settled_by == SETTLED_BY_STOPPED and (unseen or delivery_store.is_quota_row(initial))
                             )
                             if retire_unwritten and settled_by == "remote_authorization_denied":
                                 reason = receipt["denials"].get(str(initial["id"]), settled_by)
@@ -9451,7 +9457,7 @@ class SessionTurnManager:
                                     )
                                 )
                             # An automatic report has no person to press Retry.
-                            report_exhausted = bool(
+                            report_exhausted = unseen and receipt.get("requires_explicit_retry") is True or bool(
                                 run_ids and receipt.get("requires_explicit_retry")
                                 and any(_is_watch_report_row(row) for row in run_rows)
                             )
@@ -12844,6 +12850,7 @@ class SessionTurnManager:
                 if self._restart_recovery_retries.get(session_id) is asyncio.current_task():
                     self._restart_recovery_retries.pop(session_id, None)
                     self._restart_recovery_wakes.pop(session_id, None)
+                    self._final_failures.pop(turn_id, None)
 
         self._restart_recovery_wakes[session_id] = (loop, wake)
         self._restart_recovery_retries[session_id] = loop.create_task(
@@ -13228,6 +13235,91 @@ class SessionTurnManager:
 
         return await asyncio.to_thread(_query)
 
+    def _codex_final(self, turn_id: str) -> tuple[str, str, str] | None:
+        """Off-loop read. The native Turn id alone does not identify its conversation."""
+        from modules.agents.codex.search_history import completed_answer
+
+        with self._sqlite_engine().connect() as conn:
+            turn = delivery_store.get_turn(conn, turn_id)
+            if not turn or turn["backend"] != "codex" or turn["state"] != "active" or not turn["native_turn_id"]:
+                return None
+            thread = self._codex_thread(conn, turn["session_id"])
+        answer = completed_answer(thread, turn["native_turn_id"]) if thread else None
+        return (thread, turn["native_turn_id"], answer) if answer else None
+
+    @staticmethod
+    def _codex_thread(conn: Connection, session_id: str) -> str:
+        return str(decode_session_value(conn.scalar(select(agent_sessions.c.native_session_id).where(
+            agent_sessions.c.id == session_id, agent_sessions.c.agent_backend == "codex",
+            agent_sessions.c.status == "active",
+        ))) or "")
+
+    async def _recover_codex_final(self, session_id: str, turn_id: str, attempt_id: str) -> bool:
+        """Use the live terminal dispatcher, including its delivery and Run receipts."""
+        from core.agent_output import TurnEnd, emit_output
+        from core.restart_resume import stop_requested
+        from storage.models import MESSAGE_TURN_ID_SQL
+
+        if turn_id in self._recovering_finals:
+            return True
+        self._recovering_finals.add(turn_id)
+        try:
+            found = await asyncio.to_thread(self._codex_final, turn_id)
+            if not found:
+                return False
+            thread, native, answer = found
+            await self._recover_steer_attempts(session_id, target_turn_id=turn_id)
+            with self._sqlite_engine().connect() as conn:
+                turn = delivery_store.get_turn(conn, turn_id)
+                if not turn or turn["state"] != "active" or turn["start_attempt_id"] != attempt_id:
+                    return True
+                if (turn["native_turn_id"] != native or turn["start_receipt_outcome"] != "accepted"
+                        or self._codex_thread(conn, session_id) != thread
+                        or stop_requested(conn, turn) or turn_id in self._early_stops):
+                    return False
+                if delivery_store.turn_has_unresolved_steer(conn, turn_id):
+                    self._retry_restart_recovery(session_id, turn_id)
+                    return True
+                initial = delivery_store.initial_deliveries_for_turn(conn, turn_id)
+                # A Codex reply before the last item is also a result, but carries
+                # its item id; it cannot stand in for the Turn's final delivery.
+                receipt = conn.scalar(text(
+                    "SELECT id FROM messages INDEXED BY ix_messages_turn_id "
+                    f"WHERE ({MESSAGE_TURN_ID_SQL}) = :tid AND session_id = :sid "
+                    "AND type = 'result' AND author = 'agent' AND json_extract(metadata_json, '$.detached') IS NOT 1 "
+                    "AND json_extract(metadata_json, '$.output_id') IS NULL "
+                    "AND json_extract(metadata_json, '$.codex_reply') IS NOT 1 LIMIT 1"
+                ), {"tid": turn_id, "sid": session_id})
+            context = self._delivery_context(session_id)
+            if not self._transport_can_deliver(context.platform):
+                held = self._reruns_awaiting_transport.setdefault(context.platform, [])
+                if (session_id, turn_id) not in held:
+                    held.append((session_id, turn_id))
+                return True
+            self._prepare_turn_dispatch(context, turn, initial)
+            self._append_accepted_agent_run_ids(context.platform_specific, self.accepted_agent_run_ids_for_turn(turn_id))
+            output = MessageOutput(completes_turn=True, completes_run=True, persisted_row_id=receipt)
+            # The dispatcher owns the result, including a previous process's
+            # display receipt. Its terminal write may still be pending on SQLite.
+            await emit_output(self.controller, context, TurnEnd(text=answer, output=output))
+            await self._join_terminal_cleanup(turn_id)
+            with self._sqlite_engine().connect() as conn:
+                current = delivery_store.get_turn(conn, turn_id)
+            if not current or current["state"] != "active":
+                return True
+        except Exception:
+            logger.exception("Could not recover native final for Turn=%s", turn_id)
+        finally:
+            self._recovering_finals.discard(turn_id)
+        # Count failed attempts only, not waits for a steer or transport. A
+        # permanently broken delivery must not keep the Session's queue blocked.
+        failures = self._final_failures.get(turn_id, 0) + 1
+        if failures >= 3:
+            return False
+        self._final_failures[turn_id] = failures
+        self._retry_restart_recovery(session_id, turn_id)
+        return True
+
     async def _recover_restart_cut_vibey_turn(self, turn_id: str, attempt_id: str) -> str:
         """Settle a Vibey Turn a restart cut: ``rerun``, ``held``, ``wait``, or ``unavailable``.
 
@@ -13495,6 +13587,10 @@ class SessionTurnManager:
         for target_session, turn_id, attempt_id, backend, is_outage_trial in lost_active_turns:
             if self._start_is_live(target_session, turn_id, attempt_id):
                 continue  # a late restart pass can overlap a new live owner
+            if (backend == "codex" and not is_outage_trial
+                    and await self._recover_codex_final(target_session, turn_id, attempt_id)):
+                recovered.append(target_session)
+                continue
             if backend == "vibey" and not is_outage_trial:
                 # Vibey continues its own work: a steer the dead run accepted joins the
                 # Turn first; only a Turn that no longer qualifies takes the notice below.
@@ -15048,6 +15144,8 @@ class SessionTurnManager:
             )
             if not user_stopped and owner["backend"] == "vibey":
                 continue
+            if not user_stopped and owner["backend"] == "codex" and await asyncio.to_thread(self._codex_final, turn_id):
+                continue  # Preserve the accepted Turn and its Runs for startup delivery.
             settled_by = SETTLED_BY_STOPPED if user_stopped else SETTLED_BY_RESTARTED
             try:
                 terminal = await self._terminalize_durable_turn_async(

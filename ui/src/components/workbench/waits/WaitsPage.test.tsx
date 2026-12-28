@@ -1014,4 +1014,93 @@ describe('WaitsPage', () => {
     await waitFor(() => expect(document.querySelector('[data-wait-open]')).toBeNull());
     expect(api.getHarnessTask).not.toHaveBeenCalled();
   });
+
+  it('passes #app-shell-scroll as IntersectionObserver root only while the shell scrolls, else null (window)', async () => {
+    const observedOptions: IntersectionObserverInit[] = [];
+    const OrigIO = window.IntersectionObserver;
+    class FakeIO {
+      constructor(_cb: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        observedOptions.push(options ?? {});
+      }
+      observe() {}
+      disconnect() {}
+    }
+    window.IntersectionObserver = FakeIO as unknown as typeof IntersectionObserver;
+
+    const shell = document.createElement('main');
+    shell.id = 'app-shell-scroll';
+    document.body.appendChild(shell);
+
+    try {
+      const pagedResult = makeWaitsResult([makeWaitRow({ id: 'p1', name: '第一页' })], {
+        has_more: true,
+        total: 60,
+      });
+
+      // Desktop: shell is overflow-y: visible -> root must be null (the window), 200px margin kept.
+      shell.style.overflowY = 'visible';
+      apiRef.current = createFakeApi(pagedResult);
+      renderWaitsPage();
+      await screen.findByText('第一页');
+      expect(observedOptions.at(-1)).toEqual({ root: null, rootMargin: '200px 0px' });
+
+      cleanup();
+      observedOptions.length = 0;
+
+      // Phone: shell is overflow-y: auto -> root must be #app-shell-scroll, 200px margin kept.
+      shell.style.overflowY = 'auto';
+      apiRef.current = createFakeApi(pagedResult);
+      renderWaitsPage();
+      await screen.findByText('第一页');
+      expect(observedOptions.at(-1)).toEqual({ root: shell, rootMargin: '200px 0px' });
+    } finally {
+      shell.remove();
+      window.IntersectionObserver = OrigIO;
+    }
+  });
+
+  it('ignores runs.updated for runs without a definition_id, while refreshing for definition runs and bare refetch signals', async () => {
+    const api = createFakeApi();
+    apiRef.current = api;
+
+    renderWaitsPage();
+    expect(await screen.findByText('每日同步检查')).toBeTruthy();
+    expect(api.listHarnessWaits).toHaveBeenCalledTimes(1);
+
+    vi.useFakeTimers();
+
+    // Ordinary Agent turn run (has run_id, no definition_id): must NOT refresh WaitsPage.
+    await act(async () => {
+      eventHandlersRef.current?.onRunsUpdated?.({
+        run_id: 'run_chat_1',
+        status: 'running',
+        run_type: 'turn',
+        session_id: 'ses_chat_1',
+      });
+      vi.advanceTimersByTime(6000);
+      await Promise.resolve();
+    });
+    expect(api.listHarnessWaits).toHaveBeenCalledTimes(1);
+
+    // Scheduled / watch run (has definition_id): refreshes.
+    await act(async () => {
+      eventHandlersRef.current?.onRunsUpdated?.({
+        run_id: 'run_task_1',
+        status: 'running',
+        run_type: 'scheduled',
+        definition_id: 'task_1',
+      });
+      vi.advanceTimersByTime(5100);
+      await Promise.resolve();
+    });
+    expect(api.listHarnessWaits).toHaveBeenCalledTimes(2);
+
+    // Bare refetch signal (no run_id, e.g. Member stripped frame or session archive): still refreshes.
+    await act(async () => {
+      eventHandlersRef.current?.onRunsUpdated?.({} as Parameters<NonNullable<WorkbenchEventHandlers['onRunsUpdated']>>[0]);
+      vi.advanceTimersByTime(5100);
+      await Promise.resolve();
+    });
+    expect(api.listHarnessWaits).toHaveBeenCalledTimes(3);
+  });
 });

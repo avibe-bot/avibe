@@ -498,6 +498,7 @@ const EXPECTED_API_CONTEXT_METHODS: readonly string[] = [
   'reactToMessage',
   'readModelHubAgentCatalogForModelPicker',
   'readOpencodeOptionsForModelPicker',
+  'readPartnerTopicsPage',
   'readTopicList',
   'readTopicPage',
   'readTopicRow',
