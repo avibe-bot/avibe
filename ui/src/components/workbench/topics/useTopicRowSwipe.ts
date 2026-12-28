@@ -1,4 +1,4 @@
-import { useState, type RefObject } from 'react';
+import { useState, type MouseEvent, type RefObject } from 'react';
 
 import { useHoldTopicList } from '@/lib/topicList/heldOrder';
 import type { TopicRowData } from '@/lib/topicList/types';
@@ -27,7 +27,7 @@ export function useTopicRowSwipe({
   leaveAction: SessionLeaveAction;
   onLeave?: (topic: TopicRowData) => void;
   onMark?: (topic: TopicRowData, mark: TopicMark) => void;
-  /** What a person presses to open the topic: it takes the focus from a button that is covered again. */
+  /** What a person presses to open the topic: it takes the focus a covered button would hold. */
   rowRef: RefObject<HTMLElement | null>;
 }) {
   const mark = onMark ? topicMark(topic, unread) : null;
@@ -37,20 +37,29 @@ export function useTopicRowSwipe({
     start: leaveAction ? { mode: 'open', width } : null,
     end: mark ? { mode: 'open', width } : null,
   });
-  if (swipe.dragging && tapped) setTapped(null);
+  // `open` too: a flick can begin and end within one render.
+  if ((swipe.dragging || swipe.open) && tapped) setTapped(null);
   useHoldTopicList(swipe.open || swipe.dragging);
 
-  const trigger = (action: TopicSwipeButton) => {
+  const focusRow = () => rowRef.current?.focus({ preventScroll: true });
+
+  const trigger = (action: TopicSwipeButton, event: MouseEvent<HTMLButtonElement>) => {
     if (!swipe.isOpenNow()) return;
     swipe.close();
-    rowRef.current?.focus({ preventScroll: true });
     if (action === 'end' || action === 'archive') {
       onLeave?.(topic);
       return;
     }
     setTapped(action);
     onMark?.(topic, action);
+    const button = event.currentTarget;
+    // A finger leaves no focus behind. A keyboard or VoiceOver (detail 0) goes on from the row, once the new
+    // number stands in it.
+    if (event.detail > 0) button.blur();
+    else requestAnimationFrame(() => {
+      if (document.activeElement === button) focusRow();
+    });
   };
 
-  return { swipe, start: leaveAction, end: mark && (tapped ?? mark), trigger };
+  return { swipe, start: leaveAction, end: mark && (tapped ?? mark), trigger, focusRow };
 }

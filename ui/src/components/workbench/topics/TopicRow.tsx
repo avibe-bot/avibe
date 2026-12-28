@@ -142,7 +142,7 @@ export const TopicRow = memo(function TopicRow({
   const clickSwallowCleanupRef = useRef<(() => void) | null>(null);
 
   const leaveAction = !renaming && onLeave ? topicRowLeaveAction(topic) : null;
-  const { swipe, start, end, trigger: handleSwipeAction } = useTopicRowSwipe({
+  const { swipe, start, end, trigger: handleSwipeAction, focusRow } = useTopicRowSwipe({
     topic,
     unread,
     width: TOPIC_ROW_SWIPE_WIDTH,
@@ -295,6 +295,7 @@ export const TopicRow = memo(function TopicRow({
           end={end}
           openSide={swipeSide}
           onTrigger={handleSwipeAction}
+          onCoveredFocus={focusRow}
         />
       )}
       <div ref={sliderRef} data-swipe-slider="" className="relative flex items-center">
@@ -313,7 +314,7 @@ export const TopicRow = memo(function TopicRow({
           onKeyDown={handleKeyDown}
           className={clsx(
             CONVERSATION_ROW_SURFACE_CLASS,
-            'select-none [-webkit-touch-callout:none]',
+            'select-none [-webkit-touch-callout:none] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
           )}
         >
           <ConversationRowBody

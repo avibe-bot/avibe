@@ -152,7 +152,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
   const clickSwallowCleanupRef = useRef<(() => void) | null>(null);
 
   const leaveAction = !renaming && onLeave ? topicRowLeaveAction(topic, { canManageMetadata }) : null;
-  const { swipe, start, end, trigger: handleSwipeAction } = useTopicRowSwipe({
+  const { swipe, start, end, trigger: handleSwipeAction, focusRow } = useTopicRowSwipe({
     topic,
     unread,
     width: SIDEBAR_TOPIC_ROW_SWIPE_WIDTH,
@@ -294,6 +294,7 @@ export const SidebarTopicRow = memo(function SidebarTopicRow({
           end={end}
           openSide={swipeSide}
           onTrigger={handleSwipeAction}
+          onCoveredFocus={focusRow}
         />
       )}
       <div

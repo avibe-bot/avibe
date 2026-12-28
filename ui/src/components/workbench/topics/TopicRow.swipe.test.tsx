@@ -288,6 +288,45 @@ describe('TopicRow swipe: marking to the left, end / archive to the right', () =
     expect(rowSlider('t_back').style.transform).toBe(`translateX(${-sign * TOPIC_ROW_SWIPE_WIDTH}px)`);
   });
 
+  it.each([
+    ['marking', pullLeft, pullRight, -1],
+    ['ending', pullRight, pullLeft, 1],
+  ] as const)('a row caught while it springs shut (%s) stops at rest as well', (_, pull, back, sign) => {
+    // jsdom has no animations and settles at once; here the spring stays under way.
+    const animate = vi.fn(() => ({ finished: new Promise(() => {}), cancel: vi.fn() }));
+    vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+    Object.defineProperty(HTMLElement.prototype, 'animate', { configurable: true, value: animate });
+    try {
+      render(
+        <MemoryRouter>
+          <TopicRow topic={makeTopic('t_caught')} unread={0} onLeave={vi.fn()} onMark={vi.fn()} />
+        </MemoryRouter>,
+      );
+      mockRowWidths('t_caught');
+      const link = rowLink('t_caught');
+      pull(link, 60);
+      act(() => closeActiveSwipe());
+      expect(rowOuter('t_caught').querySelector('[data-topic-swipe-action][tabindex="0"]')).toBeNull();
+      expect(animate).toHaveBeenCalled();
+      // Half way back when the finger takes it.
+      rowSlider('t_caught').style.transform = `translateX(${sign * 40}px)`;
+
+      const x = sign > 0 ? 300 : 60;
+      dispatchPointer(link, 'pointerdown', x, 100, 0);
+      dispatchPointer(link, 'pointermove', x - sign * 12, 100, 16);
+      dispatchPointer(link, 'pointermove', x - sign * 200, 100, 32);
+      expect(rowSlider('t_caught').style.transform).toBe('translateX(0px)');
+      dispatchPointer(link, 'pointerup', x - sign * 200, 100, 48);
+      expect(rowSlider('t_caught').style.transform).toBe('');
+      expect(rowOuter('t_caught').querySelector('[data-topic-swipe-action][tabindex="0"]')).toBeNull();
+      back(link, 60);
+      expect(rowSlider('t_caught').style.transform).toBe(`translateX(${-sign * TOPIC_ROW_SWIPE_WIDTH}px)`);
+    } finally {
+      Reflect.deleteProperty(HTMLElement.prototype, 'animate');
+      vi.unstubAllGlobals();
+    }
+  });
+
   it.each(['phone', 'sidebar'] as const)('marks unread and takes it back with one more pull, and nothing else happens (%s)', (surface) => {
     const onLeave = vi.fn();
     const onOpen = vi.fn();
@@ -327,10 +366,57 @@ describe('TopicRow swipe: marking to the left, end / archive to the right', () =
     expect(onOpen).not.toHaveBeenCalled();
   });
 
+  it('turns the word also for a flick that begins and ends within one render', () => {
+    const onMark = vi.fn();
+    const row = (unread: number) => (
+      <MemoryRouter><TopicRow topic={makeTopic('t_flick')} unread={unread} onMark={onMark} /></MemoryRouter>
+    );
+    const { rerender } = render(row(0));
+    mockRowWidths('t_flick');
+    pullLeft(rowLink('t_flick'), 60);
+    fireEvent.click(swipeButton('t_flick', 'unread')!);
+    rerender(row(1));
+
+    act(() => pullLeft(rowLink('t_flick'), 30, { flick: true }));
+    expect(rowSlider('t_flick').style.transform).toBe(`translateX(-${TOPIC_ROW_SWIPE_WIDTH}px)`);
+    expect(swipeButton('t_flick', 'unread')).toBeNull();
+    fireEvent.click(swipeButton('t_flick', 'read')!);
+    expect(onMark.mock.calls.map(([, mark]) => mark)).toEqual(['unread', 'read']);
+  });
+
+  it.each(['phone', 'sidebar'] as const)('after a mark, a finger leaves no focus in the row and a keyboard goes on from it, the new number in place (%s)', async (surface) => {
+    function Marked() {
+      const [unread, setUnread] = useState(0);
+      const row = { topic: makeTopic('t_focus'), unread, onMark: (_: TopicRowData, mark: TopicMark) => setUnread(mark === 'unread' ? 1 : 0) };
+      return surface === 'phone' ? <TopicRow {...row} /> : <SidebarTopicRow {...row} inGroup={false} canManageMetadata onNavigate={vi.fn()} />;
+    }
+    render(<MemoryRouter><Marked /></MemoryRouter>);
+    mockRowWidths('t_focus');
+    const row = rowLink('t_focus');
+    const press = surface === 'phone' ? row : row.querySelector('button')!;
+    const focused = vi.fn(() => rowOuter('t_focus').querySelector('[data-unread-count]')?.textContent ?? '');
+    press.addEventListener('focus', focused);
+
+    pullLeft(row, 60);
+    swipeButton('t_focus', 'unread')!.focus();
+    fireEvent.click(swipeButton('t_focus', 'unread')!, { detail: 1 });
+    await act(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+    expect(rowOuter('t_focus').contains(document.activeElement)).toBe(false);
+
+    pullLeft(row, 60);
+    fireEvent.click(swipeButton('t_focus', 'read')!, { detail: 1 });
+    pullLeft(row, 60);
+    swipeButton('t_focus', 'unread')!.focus();
+    fireEvent.click(swipeButton('t_focus', 'unread')!, { detail: 0 });
+    await waitFor(() => expect(document.activeElement).toBe(press));
+    expect(focused.mock.results.map(({ value }) => value)).toEqual(['1']);
+  });
+
   it.each([
     ['a partner’s topic', makeTopic('t_right'), ['end', 'unread']],
     ['an ordinary chat', makeChat('t_right'), ['archive', 'unread']],
     ['who may write but not end', makeTopic('t_right', { capabilities: { can_chat: true, can_move: false, can_edit: false } }), ['unread']],
+    ['no word in it yet', makeTopic('t_right', { sentence: null }), ['end']],
     ['who may only read', makeTopic('t_right', { capabilities: { can_chat: false, can_move: true, can_edit: true } }), []],
     ['an archived chat', makeTopic('t_right', { status: 'archived' }), []],
   ] as const)('moves only toward what the reader may do: %s', (_, topic, expected) => {
@@ -629,7 +715,7 @@ describe('TopicRow swipe: marking to the left, end / archive to the right', () =
     pullRight(rowLink('t_cancel'), 60);
     const archive = swipeButton('t_cancel', 'archive')!;
     archive.focus();
-    fireEvent.click(archive);
+    fireEvent.click(archive, { detail: 1 });
     fireEvent.click(await screen.findByRole('button', { name: 'common.cancel' }));
 
     const press = surface === 'phone' ? rowLink('t_cancel') : rowLink('t_cancel').querySelector('button')!;

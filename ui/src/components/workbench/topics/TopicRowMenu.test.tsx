@@ -224,6 +224,15 @@ describe('TopicRowMenu', () => {
     expect(onClose).toHaveBeenCalled();
   });
 
+  it.each([
+    ['who may write but not edit', { capabilities: { can_chat: true, can_move: false, can_edit: false } }, ['mark']],
+    ['the same, and no word stands in it yet', { sentence: null, capabilities: { can_chat: true, can_move: false, can_edit: false } }, []],
+    ['no word stands in it yet', { sentence: null }, ['move', 'rename', 'pin', 'archive', 'fork', 'visibility']],
+  ] as const)('offers the mark where it can be written: %s', (_, overrides, expected) => {
+    renderMenu({ topic: makeTopic(overrides) });
+    expect([...document.querySelectorAll<HTMLElement>('[data-topic-action]')].map((entry) => entry.dataset.topicAction)).toEqual(expected);
+  });
+
   it('renders its entries in order: Mark, Move to…, Rename, Pin, Archive, then Fork and Hide, and no chat-only action', () => {
     renderMenu({ mode: 'sheet' });
 

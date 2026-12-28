@@ -1,4 +1,4 @@
-import type { Ref } from 'react';
+import type { MouseEvent, Ref } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Archive, CheckCheck, CircleCheck, Mail, type LucideIcon } from 'lucide-react';
 import clsx from 'clsx';
@@ -30,7 +30,9 @@ export interface TopicSwipeActionProps {
   /** On the right, uncovered by a pull to the left: marking the topic. */
   end: TopicMark | null;
   openSide: SwipeSide | null;
-  onTrigger: (action: TopicSwipeButton) => void;
+  onTrigger: (action: TopicSwipeButton, event: MouseEvent<HTMLButtonElement>) => void;
+  /** The focus came to a covered button (a dialog gives it back there): the row takes it. */
+  onCoveredFocus: () => void;
 }
 
 /**
@@ -49,6 +51,7 @@ export function TopicSwipeAction({
   end,
   openSide,
   onTrigger,
+  onCoveredFocus,
 }: TopicSwipeActionProps) {
   const { t } = useTranslation();
   const isPhone = variant === 'phone';
@@ -80,7 +83,8 @@ export function TopicSwipeAction({
           aria-label={full}
           aria-hidden={!open || undefined}
           tabIndex={open ? 0 : -1}
-          onClick={() => onTrigger(action)}
+          onClick={(event) => onTrigger(action, event)}
+          onFocus={open ? undefined : onCoveredFocus}
           className={clsx(
             'flex h-full shrink-0 items-center justify-center whitespace-nowrap transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring',
             isPhone ? 'w-[72px] flex-col gap-1 rounded-lg' : 'w-[84px] gap-1 rounded-md px-1',

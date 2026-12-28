@@ -673,7 +673,7 @@ export function SidebarTopics({
                       inGroup={false}
                       active={activeSessionId === topic.id}
                       unread={unread.of(topic.id)}
-                      canManageMetadata={canManageProjects || topic.capabilities.can_edit || topic.capabilities.can_move}
+                      canManageMetadata={canManageProjects || topic.capabilities.can_edit || topic.capabilities.can_move || topic.capabilities.can_chat}
                       menuOpen={effectiveActiveMenuSessionId === topic.id}
                       onNavigate={stableNavigate}
                       onMenu={effectiveOnTopicMenu}
