@@ -273,20 +273,18 @@ def cmd_topic(args: Any) -> int:
     arguments: dict[str, Any]
     if verb == "list":
         arguments = {"bot": args.bot, "archived": args.archived, "all": args.all}
-    elif verb == "new":
-        if not args.title.strip():
+    elif verb == "archive":  # Never sent: a service from before ``end`` would do it.
+        return _refuse(verb, _REFUSED["ask_the_user"].format(address=args.address))
+    elif verb in ("new", "end"):
+        if verb == "new" and not args.title.strip():
             return _refuse(verb, "it needs a title: --title 'short title'")
         words, reason = _read_words(args.text_file)
+        if verb == "end" and (reason or not words.strip()):
+            reason = _REFUSED["no_sentence"]
         if reason:
             return _refuse(verb, reason)
-        arguments = {"title": args.title, "project": args.project, "message": words,
-                     "operation_key": uuid.uuid4().hex, "speech_call": os.environ.get("AVIBE_SPEECH_CALL") or None}
-    elif verb == "end":
-        words, reason = _read_words(args.text_file)
-        if reason or not words.strip():
-            return _refuse(verb, _REFUSED["no_sentence"])
-        arguments = {"address": args.address, "message": words, "operation_key": uuid.uuid4().hex,
-                     "speech_call": os.environ.get("AVIBE_SPEECH_CALL") or None}
+        arguments = {**({"title": args.title, "project": args.project} if verb == "new" else {"address": args.address}),
+                     "message": words, "operation_key": uuid.uuid4().hex, "speech_call": os.environ.get("AVIBE_SPEECH_CALL") or None}
     else:
         arguments = {"address": args.address}
         if verb == "title":

@@ -150,6 +150,8 @@ def _locked(conn: Connection, sid: str, args) -> dict:
         return {"ok": True, "changed": done, "line": todo["line"], "room": chat}
     if todo["state"] == "struck":
         return _refused("no_todo")
+    if todo["kind"] == "ending":
+        return _refused("holds_a_card")
     return {"ok": True, "changed": message_todos.better_line(conn, mid, n, args.line), "line": args.line, "room": chat}
 
 

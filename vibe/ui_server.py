@@ -15837,6 +15837,18 @@ def _person_input_metadata(conn, person: str, given: dict, web_push_user_key: st
     return metadata, resolved_input
 
 
+def _publish_updated(engine, session_id: str, message_ids) -> None:
+    from storage import messages_service
+    from vibe.sse_broker import broker
+
+    with engine.connect() as conn:
+        rows = [messages_service.get_message(conn, each, session_id=session_id, include_local_error_detail=True) for each in message_ids]
+    for row in rows:
+        # A board answer can target a private reply-tool mirror, never a chat update.
+        if row is not None and row.get('type') in messages_service.TRANSCRIPT_TYPES:
+            broker.publish('message.updated', row)
+
+
 @app.route('/api/todos', methods=['GET'])
 @app.route('/api/keeps', methods=['GET'])
 def message_marks():
@@ -15861,7 +15873,7 @@ def sessions_message_mark(session_id: str, message_id: str):
     todo = request.path.endswith('/todo')
     if todo and not manages(context):
         return jsonify({'error': 'forbidden'}), 403
-    web_push_user_key, author_id = _web_push_user_key(), _workbench_author_id()
+    web_push_user_key, author_id, settled = _web_push_user_key(), _workbench_author_id(), []
 
     def tell(n, before):
         from core import todos
@@ -15871,10 +15883,11 @@ def sessions_message_mark(session_id: str, message_id: str):
         metadata, _ = _person_input_metadata(conn, where.person, {}, web_push_user_key)
         scope_id = conn.exec_driver_sql('SELECT scope_id FROM agent_sessions WHERE id=?', (where.person,)).scalar()
         speaker = {'scope_id': scope_id, 'author_id': author_id, 'metadata': metadata, 'steer': _steer_session_messages_enabled()}
-        if before and before['kind'] == 'ending' and request.json.get('waits') is False:
-            from core.topic_ending import swiped
+        if before and before['kind'] == 'ending':
+            from core.topic_ending import on_the_list
 
-            return swiped(conn, context, session_id, message_id, lambda *_: speaker)
+            if (done := on_the_list(conn, context, session_id, message_id, request.json.get('waits'), lambda *_: speaker)) is not None:
+                return settled.extend(done)
         todos.changed(conn, where, session_id, message_id, n, todos.state(before, n), message_reactions.person(context), speaker)
 
     try:
@@ -15884,17 +15897,12 @@ def sessions_message_mark(session_id: str, message_id: str):
         return jsonify({'error': 'not_found'}), 404
     except ValueError as exc:
         code = str(exc)
-        return jsonify({'error': {'code': code}}), 409 if code in ('message_changed', 'topic_ended') else 400
+        return jsonify({'error': {'code': code}}), 409 if code in ('message_changed', 'topic_ended', 'already_handled') else 400
     if changed:
         if todo:
             message_todos.publish(engine, session_id)
             _reaction_teller.wake()
-            if (result.get('todo') or {}).get('kind') == 'ending':  # Its card in the topic shows what became of it.
-                from storage import messages_service
-
-                with engine.connect() as conn:
-                    if row := messages_service.get_message(conn, message_id, session_id=session_id, authorization_context=context):
-                        broker.publish('message.updated', row)
+            _publish_updated(engine, session_id, settled)
         else:
             broker.publish('keeps.changed', {'person': message_reactions.person(context)})
     return jsonify(result)
@@ -16169,17 +16177,8 @@ async def sessions_messages_create(session_id: str):
     from storage.background import run_update_event_transaction
 
     def _publish_answered_message() -> None:
-        if reserved_answer is None:
-            return
-        with engine.connect() as conn:
-            answered = messages_service.get_message(
-                conn, reserved_answer.request_id, session_id=session_id, include_local_error_detail=True,
-            )
-        # A board answer can target a private reply-tool mirror, never a chat update.
-        if answered is not None and answered.get('type') in messages_service.TRANSCRIPT_TYPES:
-            from vibe.sse_broker import broker
-
-            broker.publish("message.updated", answered)
+        if reserved_answer is not None:
+            _publish_updated(engine, session_id, [reserved_answer.request_id])
 
     def _delivery_response_payload(row: dict, conn) -> dict:
         from storage import message_deliveries
@@ -16272,7 +16271,7 @@ async def sessions_messages_create(session_id: str):
 
                 if (pressed := press(conn, authorization, session_id, answer.request_id, answer.choice, speaker)) is not None:
                     done = pressed["outcome"] == "accepted"  # No input for the partner, and no Turn.
-                    return {"_response": {"status": 200 if done else 409, "publish_answer": done, "ended": pressed.get("session"),
+                    return {"_response": {"status": 200 if done else 409, "settled": pressed.get("settled"), "ended": pressed.get("session"),
                                           "body": {"answer": {**answer.receipt(pressed["outcome"]), "choice": pressed.get("choice")}}}}
             if answer is not None:
                 refused = message_answers.prepare(
@@ -16510,11 +16509,15 @@ async def sessions_messages_create(session_id: str):
                 await asyncio.to_thread(_publish_answered_message)
             except Exception:
                 logger.warning("Could not publish replayed answer", exc_info=True)
-        if "ended" in result and result["status"] == 200:
+        if result.get("settled"):
             from storage import message_todos
             from vibe.sse_broker import broker
 
             message_todos.publish(engine, session_id)
+            try:
+                await asyncio.to_thread(_publish_updated, engine, session_id, result["settled"])
+            except Exception:
+                logger.warning("Could not publish a decided question", exc_info=True)
             if result["ended"]:
                 broker.publish("session.activity", {"session_id": session_id, "scope_id": result["ended"]["scope_id"], "event": "archived"})
         return jsonify(result["body"]), result["status"]

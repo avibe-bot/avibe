@@ -366,7 +366,7 @@ async def test_a_turn_for_who_only_reads_gets_nothing(talk, vibe, speaking, monk
         snapshot = {**_snapshot(role), 'vibe_instance_access_source': source}
         for key, value in CallerContext(session_id='ses_main', is_remote=True, resource_user_context=snapshot).to_env().items():
             monkeypatch.setenv(key, value)
-        for argv in (['topic'], ['topic', 'read', speaking], ['topic', 'new', '--title', role], ['topic', 'archive', speaking]):
+        for argv in (['topic'], ['topic', 'read', speaking], ['topic', 'new', '--title', role], ['topic', 'end', speaking]):
             said = await vibe(*argv, words='x')
             assert said.endswith('and this Turn runs for somebody who is neither.') == (role == 'viewer'), (role, argv, said)
 

@@ -1,19 +1,25 @@
 """``vibe topic end``: its partner asks whether a topic can end, and the user decides with a button that begins no Turn."""
 import re
+from types import SimpleNamespace
 
 import pytest
 
+from core.control_requests import new_request
+from core.handlers.cli_requests import handle_control_request
 from core.message_answers import revision
-from storage import message_todos
+from storage import message_todos, todo_telling
+from storage.workbench_sessions_service import set_partner_topic_archived
+from tests.test_inbox_perf import _capture_plans
 from tests.test_partner_topic_talk import create, end, talk  # noqa: F401
 from tests.test_partner_topics import management_http, partner  # noqa: F401
 from tests.test_quotes_both_ways import _say
 from tests.test_reactions import clock, teller  # noqa: F401
 from tests.test_rooms import PERSON
-from tests.test_todos_partner import lines, said, todo, turn  # noqa: F401
+from tests.test_todos_partner import change, lines, said, todo, turn  # noqa: F401
 from tests.test_topic_commands import vibe  # noqa: F401
 from tests.test_vibey_agent import published  # noqa: F401
 from tests.two_rooms import begin
+from vibe import internal_client
 
 WHY = "Both drafts are merged."
 
@@ -97,15 +103,46 @@ async def test_what_keeps_it_from_asking(talk, topic, turn):  # noqa: F811
             f"Not ended: only the user ends a topic. `vibe topic end {topic}` asks them, with one sentence on standard input.")
         assert topic in listed(owner) and said(owner, topic)[-1]["id"] == row["id"]
         assert (await vibe("topic", "end", topic, words=WHY)).startswith("Asked ")
-        first = said(owner, topic)[-1]
-        assert (await vibe("topic", "end", topic, words="The third one too.")).startswith("Asked ")
+
+@pytest.mark.parametrize("where", ["the older card", "the newer card", "the list"])
+async def test_one_decision_settles_every_card_of_the_question(talk, topic, turn, clock, teller, published, where):  # noqa: F811
+    from vibe.sse_broker import broker
+
+    engine, owner, wakes = talk
+    _, first = await ask(talk, topic, turn)
+    change(owner, topic, first, n=0, hurry="urgent")  # Nobody needs to hear of a card that has given way.
+    async with turn(PERSON) as vibe:  # noqa: F811
+        await vibe("topic", "end", topic, words="The third one too.")
     second = said(owner, topic)[-1]
     with engine.connect() as conn:
+        assert not todo_telling.held(conn, first["id"], "todo:0")
         assert [each["message_id"] for each in message_todos.open_in(conn, [topic])] == [second["id"]]
-    # An older card does the same, and then neither waits any more.
-    assert press(owner, topic, first, 1).status_code == 200
+    shown = []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(broker, "publish", lambda name, payload: shown.append(payload["id"]) if name == "message.updated" else None)
+        if where == "the list":
+            change(owner, topic, second, n=0, waits=False)
+        else:
+            assert press(owner, topic, first if where == "the older card" else second, 1).status_code == 200
+    assert {first["id"], second["id"]} <= set(shown)
+    cards = {row["id"]: row["content"] for row in said(owner, topic)}
+    facts = [cards[row["id"]]["end_topic"] for row in (first, second)]
+    assert [each["ended"] for each in facts] == [False, False] and facts[0]["at"] == facts[1]["at"]
+    for row in (first, second):
+        for place in (0, 1):
+            late = press(owner, topic, row, place)
+            assert (late.status_code, late.get_json()["answer"]["choice"]) == (409, row["content"]["quick_replies"][1])
+        # A page that is behind cannot put it back, or make it urgent.
+        for stale in ({"waits": True}, {"hurry": "later"}):
+            answer = owner("PUT", f"/api/sessions/{topic}/messages/{row['id']}/todo", payload={"n": 0, **stale})
+            assert answer.status_code == 409 or answer.get_json()["changed"] is False
     with engine.connect() as conn:
         assert not message_todos.open_in(conn, [topic])
+    clock(600)
+    since = len(wakes)
+    assert await teller() is None and len(wakes) == since and topic in listed(owner)
+    _say(owner, topic, "Well then", "then")
+    assert await lines(engine, wakes[-1]) == [f"The user wants to go on with the topic {topic}."]
 
 
 async def test_after_he_wanted_to_go_on_it_is_asked_only_once_he_has_written_again(talk, topic, turn):  # noqa: F811
@@ -117,3 +154,103 @@ async def test_after_he_wanted_to_go_on_it_is_asked_only_once_he_has_written_aga
             "Not asked: the user wants to go on with it, and has written nothing new there since.")
     out, _ = await ask(talk, topic, turn, "Now it is done.")  # ``turn`` begins with a word of his there.
     assert out.startswith("Asked ")
+
+
+async def test_a_button_elsewhere_is_nothing_he_has_written(talk, topic, turn):  # noqa: F811
+    engine, owner, wakes = talk
+    async with turn(topic) as vibe:  # noqa: F811
+        await vibe("send", topic, words="Red or blue?\n\n---\n[Red] | [Blue]")
+        colour = said(owner, topic)[-1]
+        await vibe("topic", "end", topic, words=WHY)
+    assert press(owner, topic, said(owner, topic)[-1], 1).status_code == 200
+    assert press(owner, topic, colour, 0).status_code in (200, 202)
+    assert end(engine, await begin(engine, wakes[-1], "turn_red"))
+    async with turn(PERSON) as vibe:  # noqa: F811
+        assert (await vibe("topic", "end", topic, words=WHY)).startswith("Not asked: the user wants to go on with it")
+
+
+@pytest.mark.parametrize("words_wait", [False, True])
+async def test_what_he_changed_of_it_before_does_not_hold_the_end_back(talk, topic, turn, clock, teller, words_wait):  # noqa: F811
+    """That it was urgent stands above his next words in the topic: there may never be any, or they wait already."""
+    engine, owner, wakes = talk
+    _, row = await ask(talk, topic, turn)
+    change(owner, topic, row, n=0, hurry="urgent")
+    if words_wait:
+        _say(owner, topic, "Soon", "soon")
+        soon = wakes[-1]
+        assert len(await lines(engine, soon)) == 1
+    assert press(owner, topic, row, 0).status_code == 200
+    assert not words_wait or await lines(engine, soon) == []
+    _say(owner, PERSON, "Well then", "then")
+    assert await lines(engine, wakes[-1]) == [f"The user ended the topic {topic}."]
+
+
+async def test_a_topic_he_has_ended_and_that_came_back_can_be_asked_about(talk, topic, turn):  # noqa: F811
+    _, owner, _ = talk
+    _, row = await ask(talk, topic, turn)
+    assert press(owner, topic, row, 0).status_code == 200
+    async with turn(PERSON) as vibe:  # noqa: F811
+        assert (await vibe("topic", "restore", topic)).startswith("Restored ") and topic in listed(owner)
+        assert (await vibe("topic", "end", topic, words=WHY)).startswith("Asked ")
+
+
+async def test_its_words_are_nobodys_to_change(talk, topic, turn):  # noqa: F811
+    """A button is known by its place: with other words on it, "Monday" would end the topic."""
+    engine, owner, _ = talk
+    stays = "Not changed: a message with a card or a request for a secret stays as it is."
+    async with turn(PERSON) as vibe:  # noqa: F811
+        await vibe("topic", "end", topic, words=WHY)
+        row = said(owner, topic)[-1]
+        ref = f"{topic}/{row['number']}"
+        assert (await vibe("send", "--edit", ref, words="Which day?\n\n---\n[Monday] | [Tuesday]")).startswith(stays)
+        assert await vibe("send", "--edit", ref, "--todo", "choose a day") == stays
+        assert said(owner, topic)[-1]["text"] == row["text"] and todo(engine, row)["line"] == row["text"].splitlines()[0]
+        # Its partner may take it back as long as nothing is decided. A button of it on a page that is behind is then only words.
+        assert (await vibe("send", "--withdraw", ref)).startswith("Withdrawn")
+        assert press(owner, topic, row, 0).status_code == 202 and topic in listed(owner)
+        await vibe("topic", "end", topic, words=WHY)
+        row = said(owner, topic)[-1]
+        assert press(owner, topic, row, 1).status_code == 200
+        assert (await vibe("send", "--withdraw", f"{topic}/{row['number']}")).startswith("Not withdrawn: a message with a card")
+        assert (await vibe("topic", "end", topic, words=WHY)).startswith("Not asked: the user wants to go on with it")
+
+
+async def test_only_the_user_ends_one_whatever_service_runs(talk, topic, turn, monkeypatch):  # noqa: F811
+    """A service from before this command would do it, so the new command never asks for it. This service refuses an older command."""
+    _, owner, _ = talk
+    async with turn(PERSON) as vibe:  # noqa: F811
+        with monkeypatch.context() as patch:
+            patch.setattr(internal_client, "control_request_sync", lambda *_, **__: pytest.fail("sent"))
+            assert await vibe("topic", "archive", topic) == (
+                f"Not ended: only the user ends a topic. `vibe topic end {topic}` asks them, with one sentence on standard input.")
+        controller = SimpleNamespace(config=SimpleNamespace(reply_enhancements=True))
+        answer = await handle_control_request(controller, new_request("topic.archive", {"address": topic}).to_payload())
+    assert answer["payload"]["code"] == "ask_the_user" and topic in listed(owner)
+
+
+async def test_asked_again_after_a_lost_answer_it_finds_its_question(talk, topic, turn, monkeypatch):  # noqa: F811
+    """The answer is lost and he is quicker than the second request: it was asked, and he has ended the topic."""
+    _, owner, _ = talk
+    async with turn(PERSON) as vibe:  # noqa: F811
+        real, asked = internal_client.control_request_sync, []
+
+        def lost(payload, **options):
+            asked.append(answer := real(payload, **options))
+            if len(asked) == 1:
+                assert press(owner, topic, said(owner, topic)[-1], 0).status_code == 200
+                raise internal_client.InternalServerTimeout()
+            return answer
+
+        monkeypatch.setattr(internal_client, "control_request_sync", lost)
+        out = await vibe("topic", "end", topic, words=WHY)
+        assert len(asked) == 2 and out.startswith(f"Asked the user whether {topic}") and topic not in listed(owner)
+
+
+async def test_its_questions_are_found_by_their_index(talk, topic, turn):  # noqa: F811
+    from core import topic_ending
+
+    engine, *_ = talk
+    await ask(talk, topic, turn)
+    found = _capture_plans(engine, lambda conn: topic_ending.asked(conn, topic, 1))
+    plan = str(found)
+    assert "ix_todos_endings" in plan and "SCAN" not in plan and "TEMP B-TREE" not in plan, plan

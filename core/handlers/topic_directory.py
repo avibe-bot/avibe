@@ -298,7 +298,10 @@ def _end(engine, caller, args, invocation) -> dict:
     language = _configured_language()  # Read the configuration before any write lock.
     with engine.connect() as conn:
         session = _own(conn, caller, args)
-        _active(conn, session)
+        # Asked again because the answer was lost, it finds its question, also where he has ended the topic since.
+        if not conn.exec_driver_sql('SELECT 1 FROM agent_messages WHERE operation_key=? AND sender_session_id=?',
+                                    (args.operation_key, caller.sid)).first():
+            _active(conn, session)
     outcome = ask_to_end(engine, caller.sid, caller.handle, args, room=session['id'], sentence=sentence, language=language)
     if not outcome.pop('ok'):
         raise TopicRefused(outcome.pop('code'), **{'address': session['id'], **outcome})
