@@ -424,6 +424,34 @@ def test_whom_he_has_blocked_stays_blocked_whatever_avibe_bot_says(homes, his): 
     assert sorted(entry["avibe"] for entry in _api(his, "Two")["own"]) == ["one", "three"]
 
 
+@pytest.mark.parametrize("act", ["block", "remove"])
+def test_whom_he_blocks_or_takes_out_while_the_question_stands_is_not_asked_about(homes, his, act):  # noqa: F811
+    his.open = set()
+    _friends_of_old(his, homes)
+    his.rounds(2)
+    ask, = _api(his, "Two")["own_asks"]
+    _api(his, "Two", act, id="entry")
+    assert "own_asks" not in _api(his, "Two") and _api(his, "Two", "count") == {"waiting": 0} and _notices(his, "Two") == []
+    assert _api(his, "Two", "own", 409, id=ask["id"], answer="mine") == {"error": "changed"}  # From a page left open.
+    his.rounds(3)
+    page = _api(his, "Two")
+    if act == "block":
+        assert [each["was"] for each in page["blocked"]] == ["friend"] and not page.keys() & {"own", "own_asks"}
+    else:
+        assert not page["friends"] and [(each["avibe"], each["friend"]) for each in page["own_asks"]] == [("one", False)]  # As any new one.
+
+
+def test_a_question_that_outlived_a_block_moves_nobody_in(homes, his):  # noqa: F811
+    his.open = set()
+    _friends_of_old(his, homes)
+    his.rounds(2)
+    ask, = _api(his, "Two")["own_asks"]
+    with his.use("Two").engine.begin() as conn:
+        conn.execute(F.update().values(blocked_at=his.relay.now.isoformat()))
+    for answer in ("mine", "not_mine"):
+        assert _api(his, "Two", "own", 409, id=ask["id"], answer=answer) == {"error": "changed"}
+
+
 def test_after_another_avibes_word_it_does_not_move_in_again_before_he_answers(homes, his):  # noqa: F811
     _friends_of_old(his, homes)
     _others(his, "Three")
