@@ -99,6 +99,17 @@ def sender_address(conn: Connection, session_id: str) -> str:
     return session_id
 
 
+#: ``vibe agent run --bot X`` and ``--session-id X``, with ``--queue`` or without: a script can call them once a year, on the day
+#: something is on fire. Through 3.2.15 and 3.2.16 their words arrive by ``vibe send``, and who reads them is told. Then this
+#: goes out, and they are refused like the other old forms (Product, 2026-12-28).
+OLD_SEND_GONE_FROM = "3.2.17"
+
+
+def old_send_fact(command: str) -> str:
+    """What stands in the line above words that came by an old command. Mostly its reader owns the script, and can mend it."""
+    return f"sent with an old command, gone from {OLD_SEND_GONE_FROM}: {command}"
+
+
 def send_arguments(arguments: dict) -> tuple[str, dict]:
     """Strict IPC shape before filling the shared Agent Run defaults.
 

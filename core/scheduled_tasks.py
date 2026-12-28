@@ -9043,7 +9043,7 @@ class ScheduledTaskService:
                 "source_kind": source_kind,
                 "source_actor": source_actor,
                 **{key: metadata[key] for key in ("message_number", "message_sender", "answers", "answers_words",
-                                                 "failed_message_number", "failed_message_target", "failed_message_words")
+                                                 "failed_message_number", "failed_message_target", "failed_message_words", "old_command")
                    if metadata and key in metadata},
                 "source_session_id": (metadata or {}).get("source_session_id"),
                 "source_session_title": (metadata or {}).get("source_session_title"),
