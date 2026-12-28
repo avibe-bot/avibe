@@ -478,7 +478,7 @@ export const ChatPage: React.FC = () => {
   const [pendingAgentsLoading, setPendingAgentsLoading] = useState(false);
   const [pendingAgentsRetryTick, setPendingAgentsRetryTick] = useState(0);
   const mountedRef = useRef(true);
-  useEffect(() => {
+  useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -6006,9 +6006,9 @@ export const ChatPage: React.FC = () => {
             void api.discardEmptySession(targetId, { keepalive: true, token });
           })
           .catch(() => {
-            if (stillCanceled()) return;
-            emptyTopicDiscardGeneration.delete(targetId);
-            void api.discardEmptySession(targetId, { keepalive: true, token });
+            // Fail safe: if kept voice takes cannot be read, leave the empty chat intact
+            // rather than risking discarding a session that still holds a recording.
+            if (!stillCanceled()) emptyTopicDiscardGeneration.delete(targetId);
           });
       };
       const timer = window.setTimeout(() => {
