@@ -320,9 +320,13 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
   // The tab changes when a person taps it, and never otherwise (owner, 2026-12-27): with nothing
   // unread, Unread stays open and says so.
   const [filter, setFilterState] = useState<FilterMode>(readInboxFilter);
+  const [pinnedWaitingVisitKey, setPinnedWaitingVisitKey] = useState<string | null>(null);
+  const focusUnreadAfterSwitchRef = useRef(false);
   const setFilter = useCallback((next: FilterMode) => {
     setFilterState(next);
     writeInboxFilter(next);
+    // Tapping Unread while already on Unread with held new messages releases the pin to show them.
+    if (next === 'unread') setPinnedWaitingVisitKey(null);
   }, []);
 
   // Coming to /inbox while it is already open reads the tab again: the sidebar's list asks for
@@ -480,7 +484,6 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     && !todosRefreshFailed
     && waitingRows.length > 0;
   const unreadVisitKey = `${location.key}:${activeFilter}`;
-  const [pinnedWaitingVisitKey, setPinnedWaitingVisitKey] = useState<string | null>(null);
   const unreadCaughtUp = activeFilter === 'unread'
     && showEmpty
     && unreadSessions === 0
@@ -498,10 +501,22 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     && showTodoTab
     && waitingRows.length > 0
     && (isPinnedWaiting || (unreadCaughtUp && canStartWaitingUnderUnread));
-  const heldUnreadCount = showWaitingUnderUnread ? Math.max(unreadSessions, visible.length) : 0;
-  const onShowArrivedUnread = useCallback(() => {
+  // Count actual unread messages (totalUnread), falling back to conversations/visible if marked unread.
+  const heldUnreadCount = showWaitingUnderUnread ? Math.max(totalUnread, unreadSessions, visible.length) : 0;
+  const onShowArrivedUnread = useCallback((event: ReactMouseEvent<HTMLButtonElement>) => {
+    focusUnreadAfterSwitchRef.current = event.detail === 0;
     setPinnedWaitingVisitKey(null);
   }, []);
+
+  useLayoutEffect(() => {
+    if (!focusUnreadAfterSwitchRef.current || showWaitingUnderUnread) return;
+    focusUnreadAfterSwitchRef.current = false;
+    const root = listRef.current;
+    if (!root) return;
+    const firstRowLink = root.querySelector<HTMLElement>('[data-inbox-session-id]:not([data-flip-ghost] *) a[href]');
+    const target = firstRowLink ?? root.querySelector<HTMLElement>('[data-inbox-filter="unread"]');
+    target?.focus();
+  }, [showWaitingUnderUnread, visible]);
 
   return (
     <div
@@ -576,7 +591,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
                   type="button"
                   data-inbox-unread-arrived=""
                   onClick={onShowArrivedUnread}
-                  className="inline cursor-pointer rounded-sm border-0 bg-transparent p-0 align-baseline text-scope-lead leading-5 font-medium text-mint-ink tabular-nums underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="relative inline cursor-pointer rounded-sm border-0 bg-transparent p-0 align-baseline text-scope-lead leading-5 font-medium text-mint-ink tabular-nums underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring after:absolute after:-inset-x-4 after:-top-3 after:-bottom-2.5 after:content-['']"
                 >
                   {t('todo.unreadNewArrived', { count: heldUnreadCount })}
                 </button>
