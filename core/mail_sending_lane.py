@@ -33,6 +33,7 @@ class OutgoingMail(Beside):
         super().__init__(exchange)
         self.asked_at = 0.0
         self.rest_until = 0.0
+        self.cards_rest_until = 0.0  # Of its own: a card that cannot be shown keeps no other mail waiting.
 
     def _here(self) -> tuple[Binding, str] | None:
         scope = self.exchange.service._scope if self._ready() else None
@@ -45,7 +46,7 @@ class OutgoingMail(Beside):
             if not mail_names.sending_released(conn):
                 return [], False
             now, scope = mail._now(), asdict(here[0])
-            if not (store.due(conn, scope, now) or store.carding(conn, scope, now) or self._outcomes_due(conn, scope, now) or store.unsettled(conn, scope, now)):
+            if not (store.due(conn, scope, now) or time.monotonic() >= self.cards_rest_until and store.carding(conn, scope, now) or self._outcomes_due(conn, scope, now) or store.unsettled(conn, scope, now)):
                 return [], False
         return [RuntimeWorkItem("mail_sending", "mail_sending")], False
 
@@ -61,6 +62,8 @@ class OutgoingMail(Beside):
 
     async def _cards(self) -> None:
         """Into the partner's chat, once for each mail that waits for its user; or its end, when nobody has decided in time."""
+        if time.monotonic() < self.cards_rest_until:
+            return
         run, letters = self.exchange.supervisor.run_sync, mail.MailStore(self.exchange.service.engine)
         try:
             for row in await run(self._owed):
@@ -68,9 +71,11 @@ class OutgoingMail(Beside):
                     await run(store.undecided, letters, row.row_id)
                 elif self.exchange._translate and await mail_send_cards.post(letters.engine, row, self.exchange._translate):
                     await run(store.carded, letters, row.row_id)
-        except Exception as exc:  # Still owed. A later round tries again.
+                else:
+                    self.cards_rest_until = time.monotonic() + _REST  # Still owed. A later round tries again.
+        except Exception as exc:
             logger.warning("A mail waits for its user, and its card could not be shown: %s", type(exc).__name__)
-            self.rest_until = time.monotonic() + _REST
+            self.cards_rest_until = time.monotonic() + _REST
 
     def _owed(self) -> list:
         if not (here := self._here()):

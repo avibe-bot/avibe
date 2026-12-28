@@ -43,16 +43,16 @@ def _ask(out, uid, answer="send", status=200, **more):
 
 def test_who_is_in_nobodys_contacts_gets_it_when_he_says_so(out, cards):
     code, said = out.send("Dear Wu,\n\nmay we use your photo?", to="Wu@Other.Example")
-    assert code == 0 and said.lower().startswith("kept as wu@other.example/1.") and "press Send" in said and not out.relay.amazon
+    assert code == 0 and said.startswith(f"Kept as {WU}/1.") and "press Send" in said and not out.relay.amazon
     (bot, uid, to, subject), = cards
-    assert (bot, to, subject) == ("bob", "Wu@other.example", "The meeting") and out.run() == 0  # One card, however often it is looked at.
+    assert (bot, to, subject) == ("bob", WU, "The meeting") and out.run() == 0  # One card, however often it is looked at.
     row, = _threads(out.homes)
     letter, = _open(out.homes, uid)["letters"]
     assert row["asks"] == uid == letter["id"] and (letter["state"], letter["asksWhy"], letter["first"], letter["lookalike"]) == ("asks", "stranger", True, None)
     assert (letter["signature"], letter["signed"]) == ("bob, an AI partner of two", True) and "waiting for your user" in out.box()
     assert _ask(out, uid) == dict(state="sending") and out.standing() == ("accepted", None, False, "sent")
     call, = out.relay.amazon
-    assert (call["to"], call["text"]) == ("Wu@other.example", "Dear Wu,\n\nmay we use your photo?\n\nbob, an AI partner of two")
+    assert (call["to"], call["text"]) == (WU, "Dear Wu,\n\nmay we use your photo?\n\nbob, an AI partner of two")
     assert _threads(out.homes)[0]["asks"] is None and _threads(out.homes)[0]["newest"]["state"] == "sent"
 
 
@@ -205,7 +205,7 @@ def test_an_answer_to_a_machine_asks_though_he_stands_in_contacts(out, cards):
     out.post(auto=True, **{"from": LI})
     out.shell("Two", "inbox", "read")
     out.send(to=f"{LI}/{_number(out.homes, _last(out.homes).id)}", subject=None)
-    letter = _open(out.homes, cards[0][1])["letters"][-1]
+    letter = next(letter for letter in _open(out.homes, cards[0][1])["letters"] if letter["id"] == cards[0][1])
     assert (letter["asksWhy"], letter["first"], "signature" in letter) == ("automatic", False, False)
     _ask(out, cards[0][1])
     assert len(out.relay.amazon) == 1
@@ -240,12 +240,13 @@ def test_a_card_that_could_not_be_written_is_tried_again(out, cards, monkeypatch
 
     monkeypatch.setattr(mail_send_cards, "post", post)
     out.send(to=WU, go=False)
-    out.lane.scan(limit=8, occupied=frozenset(), cursor=None)
-    out.run(3) if False else None
     service = out.homes.use("Two")
     out.lane.exchange.service, out.lane.exchange.engine, out.lane.engine = service, service.engine, service.engine
-    asyncio.run(out.lane._cards())
     asyncio.run(out.lane._cards()), asyncio.run(out.lane._cards())
+    assert len(cards) == 1  # Not again at once.
+    for _ in range(2):
+        out.lane.cards_rest_until = 0.0
+        asyncio.run(out.lane._cards())
     assert len(cards) == 2
 
 
@@ -276,3 +277,24 @@ def test_many_that_wait_are_counted_once_each(out, cards):
     out.send(to=WU), out.send(to="x@y.example")
     with out.homes.use("Two").engine.connect() as conn:
         assert conn.scalar(select(func.count()).select_from(models.mail_sending).filter_by(state="asks")) == 2 == len(_threads(out.homes))
+
+
+@pytest.mark.parametrize("fails", [False, OSError("the disk")])
+def test_a_card_that_cannot_be_shown_keeps_no_other_mail_waiting(out, cards, monkeypatch, fails):
+    tried = []
+
+    async def post(engine, row, translate):
+        tried.append(row.row_id)
+        if fails:
+            raise fails
+        return False
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mail_send_cards, "post", post)
+        out.send(to=WU)
+        assert len(tried) == 1 and out.standing()[0] == "waiting"  # And not again at once, for ever.
+        out.send()
+        assert len(out.relay.amazon) == 1 and len(tried) == 1
+    out.lane.cards_rest_until = 0.0
+    out.run()
+    assert [uid for _, uid, *_ in cards] == tried

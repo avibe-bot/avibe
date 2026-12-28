@@ -35,7 +35,7 @@ def out(homes, post, shell, monkeypatch, tmp_path):  # noqa: F811
     _contact(homes, "Li@Acme.example")
     with homes.services["Two"].engine.begin() as conn:
         conn.execute(models.state_meta.insert().values(key="letters.sending", value_json="true", updated_at="now"))
-    work = SimpleNamespace(engine=None, service=None, stopped=False, beside=[], supervisor=SimpleNamespace(run_sync=asyncio.to_thread, notify_lane_after=lambda lane, delay: None))
+    work = SimpleNamespace(engine=None, service=None, stopped=False, beside=[], _translate=None, supervisor=SimpleNamespace(run_sync=asyncio.to_thread, notify_lane_after=lambda lane, delay: None))
     lane = OutgoingMail(work)
 
     def run(steps=10):
@@ -83,7 +83,7 @@ def test_a_mail_goes_out_once_with_everything_that_was_written(out, tmp_path):
     assert (code, said) == (0, "Kept as li@acme.example/1. Not sent yet. Avibe keeps trying by itself for up to 24 hours.\n")
     call, = out.relay.amazon
     assert {k: call[k] for k in ("name", "label", "to", "subject", "text", "in_reply_to", "references")} == dict(
-        name="bob", label="two", to="Li@acme.example", subject="周五的会", text="你好，\n周五下午三点可以吗？", in_reply_to=None, references=[])
+        name="bob", label="two", to="Li@acme.example", subject="周五的会", text="你好，\n周五下午三点可以吗？\n\nbob, an AI partner of two", in_reply_to=None, references=[])
     assert [(f["name"], f["type"], base64.b64decode(f["data"])) for f in call["files"]] == [("报价 1.pdf", "application/pdf", b"%PDF made up"), ("notes", "application/octet-stream", b"\0" * 5)]
     assert out.standing() == ("accepted", None, False, "sent") and out.run() == 0 and len(out.relay.amazon) == 1
     row, = _rows(out.homes, "Two", "outgoing")

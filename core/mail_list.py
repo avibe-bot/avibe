@@ -71,15 +71,6 @@ def _sources(scope, box, whose, bot, strangers, name=None):
                 *(shut[k] == v for k, v in scope.items()), shut.kind == "blocked", shut.slot == c.peer_instance_id).exists())
             query = query.where(func.lower(c.to_addr) == who) if who else query
             yield False, query.where(c.from_bot == bot) if bot else query
-        if not whose:  # Who was let write to and answered: known to that partner, and in nobody's Contacts.
-            shut, entry = work.alias("shut_out").c, work.alias("listed").c
-            here = [refs.c[k] == v for k, v in scope.items()]
-            query = select(c.date, c.id).join(refs, refs.c.row_id == c.id).where(
-                *here, c.route == "incoming", c.outside.is_not(None), c.stranger.is_(None), c.quiet.is_(None),
-                select(known.c.who).where(*_of(known, scope), known.c.bot == c.to_bot, known.c.who == func.lower(c.from_addr)).exists(),
-                ~select(entry.id).where(*(entry[k] == v for k, v in scope.items()), entry.kind == mail_people.KIND, entry.slot == func.lower(c.from_addr)).exists(),
-                ~select(shut.id).where(*(shut[k] == v for k, v in scope.items()), shut.kind == "blocked", shut.slot == c.peer_instance_id).exists())
-            yield False, query.where(c.to_bot == bot) if bot else query
         if not whose and strangers:
             for route, side in (("incoming", c.to_bot), ("outgoing", c.from_bot)):
                 yield True, settings._abroad(scope, route, c.date, c.id).where(side == bot if bot else side != "")

@@ -243,7 +243,7 @@ def thread(conn, book, names, uid, *, before=None, strangers=True) -> dict:
         result.append(dict(
             id=row.id, at=head["at"], mine=head["mine"], who=_party(head), text=row.body, files=files, later=facts.get("later", []),
             later_until=facts.get("later_until"), missing=facts.get("missing", []), more_missing=facts.get("more_missing", 0), cut=facts.get("cut", False), **_sent(head),
-            **(dict(signature=row.signature, signed=bool(row.signed)) if row.signature else {}), **(_question(conn, scope, row) if row.id == summary[0]["asks"] else {}),
+            **(dict(signature=row.signature, signed=bool(row.signed)) if row.signature else {}), **(_question(conn, scope, row) if head["state"] == "asks" else {}),
             **({} if head["mine"] else dict(reason=head["reason"], replyTo=json.loads(row.outside).get("reply_to") if row.outside else None))))
     last = next((row for row in reversed(rows) if row.route == "incoming"), None)
     ordinary = bool(last) and "@" in (last.peer_instance_id or "")
