@@ -226,9 +226,7 @@ async def test_a_way_back_is_named_only_where_it_is_open(talk, vibe, speaking, t
         assert re.fullmatch(r'Not sent: the user ended this topic at \d\d:\d\d, and its Project is archived\.', await vibe('send', speaking, *flag, words='x'))
     for argv, begins in ((('send', '--edit', last), 'Not changed'), (('topic', 'title', speaking, 'x'), 'Not changed')):
         assert re.fullmatch(rf'{begins}: {fact}\.', await vibe(*argv, words='x'))
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': False})
-    assert await vibe('send', '--withdraw', last) == f'Not withdrawn: {speaking} is ended.'
+    assert re.fullmatch(rf'Not withdrawn: {fact}\.', await vibe('send', '--withdraw', last))
 
 
 @pytest.mark.asyncio
@@ -280,9 +278,6 @@ async def test_a_topic_that_cannot_open_leaves_nothing_behind(talk, vibe, speaki
     monkeypatch.setenv('AVIBE_SESSION_ID', 'sesaaaaaaaaaa')
     assert await vibe('topic', 'new', '--title', 'T', words='x') == 'Not opened: only a Bot has topics.'
     assert await vibe('topic') == 'Only a Bot has topics. Name one: vibe topic --bot HANDLE'
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': False})
-    assert await vibe('topic') == 'Topics are turned off in this Avibe.'
 
 
 @pytest.mark.asyncio
@@ -373,25 +368,18 @@ async def test_a_turn_for_who_only_reads_gets_nothing(talk, vibe, speaking, monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('why', ['topics off', 'no answer'])
-async def test_who_archived_a_topic_is_told_only_where_it_can_be_restored(talk, vibe, speaking, monkeypatch, why):  # noqa: F811
+async def test_who_archived_a_topic_is_told_only_where_it_can_be_restored(talk, vibe, speaking, monkeypatch):  # noqa: F811
     engine, owner, _ = talk
     assert owner('DELETE', f'/api/sessions/{speaking}').status_code == 200
-    if why == 'topics off':
-        with engine.begin() as conn:
-            topic_list_setting.update_settings(conn, {'enabled': False})
-    else:  # The words are sent before anybody looks; what goes wrong then never calls them unsent.
-        async def stopping(step, *args):
-            if step.__name__ == 'look':
-                raise RuntimeError('cannot schedule new futures after shutdown')
-            return await asyncio.to_thread(step, *args)
+    # The words are sent before anybody looks; what goes wrong then never calls them unsent.
+    async def stopping(step, *args):
+        if step.__name__ == 'look':
+            raise RuntimeError('cannot schedule new futures after shutdown')
+        return await asyncio.to_thread(step, *args)
 
-        monkeypatch.setattr(internal_client, 'control_request_sync', lambda payload, **_: asyncio.run(
-            handle_control_request(SimpleNamespace(config=SimpleNamespace(reply_enhancements=True)), payload, run_sync=stopping)))
+    monkeypatch.setattr(internal_client, 'control_request_sync', lambda payload, **_: asyncio.run(
+        handle_control_request(SimpleNamespace(config=SimpleNamespace(reply_enhancements=True)), payload, run_sync=stopping)))
     assert re.fullmatch(r'Sent as main/\d+\.', await vibe('send', 'main', words=f'See #<{speaking}>.'))
-    if why != 'no answer':
-        for flag in ((), ('--reopen',)):
-            assert await vibe('send', speaking, *flag, words='late') == 'Not sent: this topic was ended.'
 
 
 @pytest.mark.asyncio

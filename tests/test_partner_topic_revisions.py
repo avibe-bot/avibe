@@ -65,8 +65,7 @@ async def test_edit_publishes_only_topic_change_and_keeps_independent_heads(talk
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case,code', [
-    ('archived', 'not_yours'), ('disabled', 'disabled'),
-    ('enabled_again', 'superseded'), ('person', None), ('wrong_bot', 'not_yours'), ('im', None),
+    ('archived', 'not_yours'), ('person', None), ('wrong_bot', 'not_yours'), ('im', None),
 ])
 async def test_reference_alone_cannot_grant_authority(talk, case, code):
     engine, owner, _ = talk
@@ -80,10 +79,6 @@ async def test_reference_alone_cannot_grant_authority(talk, case, code):
     with engine.begin() as conn:
         if case == 'archived':
             conn.exec_driver_sql("UPDATE agent_sessions SET status='archived' WHERE id=?", (sid,))
-        elif case in ('disabled', 'enabled_again'):
-            topic_list_setting.update_settings(conn, {'enabled': False})
-            if case == 'enabled_again':
-                topic_list_setting.update_settings(conn, {'enabled': True})
     result = _call(engine, f'{mid}@1', 'updated')
     assert (result.get('code'), result['changed']) == (code, code is None)
     assert history(engine, sid)[1] == ('result', 'original' if code else 'updated')

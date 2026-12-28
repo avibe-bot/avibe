@@ -811,7 +811,7 @@ def search_messages(
     # session archive; legacy scopes without settings remain enabled.
     from storage import project_access_service, topic_list_setting
     context = authorization_context if authorization_context and topic_list_setting.enabled(conn) else None
-    visibility = project_access_service.history_visibility(context)
+    visibility = project_access_service.chat_visibility_sql(context)
     if context and not project_access_service.manages(context) and scope_ids is None:
         visibility &= agent_sessions.c.visibility != 'topic'
     access = [

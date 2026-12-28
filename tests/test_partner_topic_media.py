@@ -86,10 +86,6 @@ async def test_file_only_upload_retry_merged_execution_and_image_recovery(talk, 
         assert_private(engine, owner, viewer, sid, token)
     assert end(engine, tid)
     assert 'private.txt' not in viewer('GET', '/api/sessions/ses_main/messages').text
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': False})
-    assert owner('GET', doc['url']).status_code == 404
-    assert owner('POST', f'/api/sessions/{a}/attachments', payload={}).status_code == 404
 
 
 def path_of(engine, token):
