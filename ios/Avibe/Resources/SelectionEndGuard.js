@@ -2,6 +2,11 @@
   "use strict";
 
   const BUBBLE_SELECTOR = "[data-message-bubble], [data-own-bubble]";
+  const BLOCK_TAGS = new Set([
+    "ADDRESS", "BLOCKQUOTE", "DD", "DIV", "DT",
+    "H1", "H2", "H3", "H4", "H5", "H6",
+    "LI", "P", "PRE", "TD", "TH", "TR",
+  ]);
   const SPACE_RE = /\s/;
   const PUNCT_RE = /\p{P}/u;
   const CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
@@ -44,53 +49,24 @@
   }
 
   /**
-   * Pure check: never cut a UTF-16 surrogate pair or a multi-codepoint grapheme
-   * cluster (emoji with skin tone, ZWJ sequence, regional flag, combining mark).
+   * Splits a string into grapheme tokens `{ text, start, end }` (UTF-16 offsets)
+   * so emojis, surrogate pairs, skin-tone modifiers, and ZWJ clusters are never cut.
    */
-  function isSafeGraphemeBoundary(text, offset) {
-    if (typeof text !== "string" || !Number.isInteger(offset)) return false;
-    if (offset < 0 || offset > text.length) return false;
-    if (offset === 0 || offset === text.length) return true;
-    const prevCode = text.charCodeAt(offset - 1);
-    const nextCode = text.charCodeAt(offset);
-    if (prevCode >= 0xd800 && prevCode <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff) {
-      return false;
-    }
-    if (graphemeSegmenter) {
-      const winStart = Math.max(0, offset - 24);
-      const winEnd = Math.min(text.length, offset + 24);
-      const localTarget = offset - winStart;
-      for (const seg of graphemeSegmenter.segment(text.slice(winStart, winEnd))) {
-        if (seg.index === localTarget) return true;
-        if (seg.index > localTarget) return false;
-      }
-      return false;
-    }
-    return true;
-  }
-
-  function splitGraphemes(text) {
+  function graphemeTokens(text) {
     if (!text) return [];
+    const tokens = [];
     if (graphemeSegmenter) {
-      const out = [];
-      for (const seg of graphemeSegmenter.segment(text)) out.push(seg.segment);
-      return out;
+      for (const seg of graphemeSegmenter.segment(text)) {
+        tokens.push({ text: seg.segment, start: seg.index, end: seg.index + seg.segment.length });
+      }
+      return tokens;
     }
-    return Array.from(text);
-  }
-
-  function readBoundaryGraphemesInString(text, offset) {
-    if (typeof text !== "string" || offset < 0 || offset > text.length) {
-      return { leftChar: "", rightChar: "" };
+    let idx = 0;
+    for (const ch of text) {
+      tokens.push({ text: ch, start: idx, end: idx + ch.length });
+      idx += ch.length;
     }
-    const leftSlice = text.slice(Math.max(0, offset - 24), offset);
-    const rightSlice = text.slice(offset, Math.min(text.length, offset + 24));
-    const leftParts = splitGraphemes(leftSlice);
-    const rightParts = splitGraphemes(rightSlice);
-    return {
-      leftChar: leftParts.length ? leftParts[leftParts.length - 1] : "",
-      rightChar: rightParts.length ? rightParts[0] : "",
-    };
+    return tokens;
   }
 
   /**
@@ -114,68 +90,73 @@
     return "other";
   }
 
+  function sameVisualLine(a, b) {
+    if (!a || !b) return false;
+    const tol = Math.max(a.height, b.height, 8) * 0.5;
+    return Math.abs(a.top - b.top) <= tol;
+  }
+
   /**
-   * Pure visual-line merger: collapses a range's client rects into distinct
-   * visual lines ordered top-to-bottom.
+   * Pure geometric check using fresh rectangles of:
+   * - `markRect`: the punctuation mark beside candidate C
+   * - `wordRect`: the single grapheme between C and the rest of the word
+   * - `edgeRect`: the outermost grapheme at the system's edge (E or S)
+   *
+   * Rules:
+   * 1. `wordRect` and `edgeRect` must lie on the same visual line (never pull back
+   *    up a line when the system's edge is already on a later line beyond the word).
+   * 2. Same visual line (`markRect` and `wordRect`): take C iff `fingerX` is on C's
+   *    side of `wordRect`'s horizontal midpoint.
+   * 3. Wrapped across a line break (`markRect` ends line 1, `wordRect` starts line 2):
+   *    - Reject if the system's edge has already moved past `fingerX` deep into line 2.
+   *    - Otherwise decide by which is nearer in `x` (`markEdgeX` vs `wordMidX`).
+   *    - Tie-break by `y` (`|fingerY - markMidY| <= |fingerY - wordMidY|`) ONLY when
+   *      `|distToMarkX - distToWordX| <= 2` (x cannot decide).
    */
-  function mergeLineRects(rects) {
-    const valid = (rects || []).filter((r) => r && (r.width > 0 || r.height > 0));
-    const sorted = valid.slice().sort((a, b) => a.top - b.top || a.left - b.left);
-    const lines = [];
-    for (const r of sorted) {
-      const midY = (r.top + r.bottom) * 0.5;
-      const last = lines[lines.length - 1];
-      if (last && midY >= last.top - 2 && midY <= last.bottom + 2) {
-        last.top = Math.min(last.top, r.top);
-        last.bottom = Math.max(last.bottom, r.bottom);
-        last.left = Math.min(last.left, r.left);
-        last.right = Math.max(last.right, r.right);
-        last.midY = (last.top + last.bottom) * 0.5;
-      } else {
-        lines.push({
-          top: r.top,
-          bottom: r.bottom,
-          left: r.left,
-          right: r.right,
-          midY,
-        });
+  function shouldTakeCandidateByRects({ side, markRect, wordRect, edgeRect, fingerX, fingerY }) {
+    if (!markRect || !wordRect || !edgeRect) return false;
+    if (typeof fingerX !== "number" || !Number.isFinite(fingerX)) return false;
+    if (!sameVisualLine(wordRect, edgeRect)) return false;
+
+    const wordMidX = (wordRect.left + wordRect.right) * 0.5;
+    if (sameVisualLine(markRect, wordRect)) {
+      return side === "end" ? fingerX <= wordMidX : fingerX >= wordMidX;
+    }
+
+    // Wrapped line break between mark and word.
+    if (side === "end") {
+      if (edgeRect.right >= fingerX && fingerX > wordRect.right + wordRect.width) {
+        return false;
       }
+    } else if (edgeRect.left <= fingerX && fingerX < wordRect.left - wordRect.width) {
+      return false;
     }
-    return lines;
-  }
 
-  /**
-   * Pure line selector: returns the visual line Y where the system's moving end
-   * stands, plus the adjacent line before a line break if the range spans lines.
-   */
-  function candidateLineYsForSide(lines, side) {
-    if (!lines || lines.length === 0) return [];
-    if (side === "start") {
-      return lines.length >= 2 ? [lines[0].midY, lines[1].midY] : [lines[0].midY];
+    const markEdgeX = side === "end" ? markRect.right : markRect.left;
+    const distToMarkX = Math.abs(fingerX - markEdgeX);
+    const distToWordX = Math.abs(fingerX - wordMidX);
+    if (Math.abs(distToMarkX - distToWordX) > 2) {
+      return distToMarkX <= distToWordX;
     }
-    const last = lines.length - 1;
-    return lines.length >= 2 ? [lines[last].midY, lines[last - 1].midY] : [lines[last].midY];
-  }
-
-  /**
-   * Pure hard-bound check on comparable endpoints:
-   * - `candidate` must lie strictly within the last word the system just added
-   *   or left out: between `min(prevSys, currSys)` and `max(prevSys, currSys)`.
-   * - `candidate` must stay on the active side of the gesture's initial word
-   *   (`>= anchorBound` for forward end, `<= anchorBound` for backward start).
-   */
-  function isWithinLastWordBound(cmpPrev, cmpCurr, cmpAnchor, side) {
-    const between = (cmpPrev >= 0 && cmpCurr <= 0) || (cmpPrev <= 0 && cmpCurr >= 0);
-    if (!between) return false;
-    if (side === "end") return cmpAnchor >= 0;
-    if (side === "start") return cmpAnchor <= 0;
-    return false;
+    if (typeof fingerY !== "number" || !Number.isFinite(fingerY)) return false;
+    const markMidY = (markRect.top + markRect.bottom) * 0.5;
+    const wordMidY = (wordRect.top + wordRect.bottom) * 0.5;
+    return Math.abs(fingerY - markMidY) <= Math.abs(fingerY - wordMidY);
   }
 
   function bubbleOf(node) {
     if (!node) return null;
     const el = node.nodeType === 1 ? node : node.parentElement;
     return el && typeof el.closest === "function" ? el.closest(BUBBLE_SELECTOR) : null;
+  }
+
+  function blockOf(node, bubble) {
+    let el = node && node.nodeType === 1 ? node : node && node.parentElement;
+    while (el && el !== bubble) {
+      if (BLOCK_TAGS.has(el.tagName)) return el;
+      el = el.parentElement;
+    }
+    return bubble;
   }
 
   function isEditableNode(node) {
@@ -193,60 +174,125 @@
     return aNode === bNode && aOff === bOff;
   }
 
-  function comparePositions(nodeA, offA, nodeB, offB) {
-    if (nodeA === nodeB) return offA - offB;
-    const rA = document.createRange();
-    rA.setStart(nodeA, offA);
-    rA.collapse(true);
-    const rB = document.createRange();
-    rB.setStart(nodeB, offB);
-    rB.collapse(true);
-    return rA.compareBoundaryPoints(Range.START_TO_START, rB);
-  }
-
-  function adjacentTextInBubble(bubble, textNode, direction) {
-    if (!bubble || !textNode || typeof document.createTreeWalker !== "function") return "";
-    const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT);
-    walker.currentNode = textNode;
-    const next = direction < 0 ? walker.previousNode() : walker.nextNode();
-    return next && typeof next.data === "string" ? next.data : "";
-  }
-
-  function readBoundaryGraphemesInDOM(bubble, node, offset) {
-    if (!node || node.nodeType !== 3) return { leftChar: "", rightChar: "" };
-    const data = node.data || "";
-    const local = readBoundaryGraphemesInString(data, offset);
-    let leftChar = local.leftChar;
-    let rightChar = local.rightChar;
-    if (!leftChar && offset === 0) {
-      const prevData = adjacentTextInBubble(bubble, node, -1);
-      if (prevData) leftChar = readBoundaryGraphemesInString(prevData, prevData.length).leftChar;
-    }
-    if (!rightChar && offset === data.length) {
-      const nextData = adjacentTextInBubble(bubble, node, 1);
-      if (nextData) rightChar = readBoundaryGraphemesInString(nextData, 0).rightChar;
-    }
-    return { leftChar, rightChar };
-  }
-
   function isPointNearSelectionHandle(sel, x, y, pad = 44) {
     if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return false;
-    const range = sel.getRangeAt(0);
-    const lines = mergeLineRects(Array.from(range.getClientRects()));
-    if (lines.length === 0) return false;
-    const first = lines[0];
-    const last = lines[lines.length - 1];
-    const nearStart =
+    const rects = Array.from(sel.getRangeAt(0).getClientRects()).filter((r) => r.width > 0 || r.height > 0);
+    if (rects.length === 0) return false;
+    const first = rects[0];
+    const last = rects[rects.length - 1];
+    const firstMidY = (first.top + first.bottom) * 0.5;
+    const lastMidY = (last.top + last.bottom) * 0.5;
+    return (
       Math.hypot(x - first.left, y - (first.top - 6)) <= pad ||
-      Math.hypot(x - first.left, y - first.midY) <= pad;
-    const nearEnd =
+      Math.hypot(x - first.left, y - firstMidY) <= pad ||
       Math.hypot(x - last.right, y - (last.bottom + 6)) <= pad ||
-      Math.hypot(x - last.right, y - last.midY) <= pad;
-    return nearStart || nearEnd;
+      Math.hypot(x - last.right, y - lastMidY) <= pad
+    );
+  }
+
+  function freshCharRect(node, start, end) {
+    const r = document.createRange();
+    r.setStart(node, start);
+    r.setEnd(node, end);
+    const rect = r.getBoundingClientRect();
+    return rect && (rect.width > 0 || rect.height > 0) ? rect : null;
+  }
+
+  function nextTextNodeInBlock(bubble, block, node, direction) {
+    if (!bubble || !node || typeof document.createTreeWalker !== "function") return null;
+    const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT);
+    walker.currentNode = node;
+    while (true) {
+      const candidate = direction < 0 ? walker.previousNode() : walker.nextNode();
+      if (!candidate) return null;
+      if (blockOf(candidate, bubble) !== block) return null;
+      if (candidate.data && candidate.data.length > 0) return candidate;
+    }
+  }
+
+  /**
+   * Walks backward (side === "end") or forward (side === "start") from the
+   * system's edge over non-punctuation, non-whitespace graphemes inside the
+   * same block and bubble (never crossing `stopNode:stopOffset`).
+   *
+   * Returns `{ candidateNode, candidateOffset, markToken, wordToken, edgeToken }`
+   * or `null` if no protected punctuation boundary sits immediately behind/ahead
+   * of that word.
+   */
+  function findCandidateFromSystemEdge(bubble, edgeNode, edgeOffset, stopNode, stopOffset, side) {
+    if (!edgeNode || edgeNode.nodeType !== 3) return null;
+    const block = blockOf(edgeNode, bubble);
+    const dir = side === "end" ? -1 : 1;
+
+    let node = edgeNode;
+    let tokens = graphemeTokens(node.data || "");
+    let idx;
+    if (dir < 0) {
+      idx = -1;
+      for (let i = tokens.length - 1; i >= 0; i--) {
+        if (tokens[i].end <= edgeOffset) {
+          idx = i;
+          break;
+        }
+      }
+    } else {
+      idx = tokens.length;
+      for (let i = 0; i < tokens.length; i++) {
+        if (tokens[i].start >= edgeOffset) {
+          idx = i;
+          break;
+        }
+      }
+    }
+
+    let edgeToken = null;
+    let wordToken = null;
+    let wordCount = 0;
+
+    while (true) {
+      while (idx < 0 || idx >= tokens.length) {
+        node = nextTextNodeInBlock(bubble, block, node, dir);
+        if (!node) return null;
+        tokens = graphemeTokens(node.data || "");
+        idx = dir < 0 ? tokens.length - 1 : 0;
+      }
+
+      const tok = tokens[idx];
+      // Never step across the gesture's initial word boundary.
+      if (node === stopNode) {
+        if (dir < 0 && tok.start < stopOffset) return null;
+        if (dir > 0 && tok.end > stopOffset) return null;
+      }
+
+      const ch = tok.text;
+      if (isSpace(ch)) return null;
+
+      if (isPunct(ch)) {
+        if (wordCount === 0 || !wordToken || !edgeToken) return null;
+        const leftChar = side === "end" ? ch : wordToken.text;
+        const rightChar = side === "end" ? wordToken.text : ch;
+        if (!isProtectedPunctuationBoundary(leftChar, rightChar, side)) return null;
+        return {
+          candidateNode: node,
+          candidateOffset: side === "end" ? tok.end : tok.start,
+          markToken: { node, start: tok.start, end: tok.end, text: ch },
+          wordToken,
+          edgeToken,
+        };
+      }
+
+      const wrapped = { node, start: tok.start, end: tok.end, text: ch };
+      if (!edgeToken) edgeToken = wrapped;
+      wordToken = wrapped;
+      wordCount += 1;
+      idx += dir;
+    }
   }
 
   function createCoarseSelectionGuard(options = {}) {
-    const nowFn = options.nowFn || (() => (typeof performance !== "undefined" ? performance.timeOrigin + performance.now() : Date.now()));
+    const nowFn =
+      options.nowFn ||
+      (() => (typeof performance !== "undefined" ? performance.timeOrigin + performance.now() : Date.now()));
     const setTimer = options.setTimer || ((fn, ms) => setTimeout(fn, ms));
     const clearTimer = options.clearTimer || ((id) => clearTimeout(id));
     const postLiftFallbackMs = typeof options.postLiftFallbackMs === "number" ? options.postLiftFallbackMs : 35;
@@ -258,17 +304,25 @@
     let gestureClass = "other";
 
     let initialAnchor = null; // { startNode, startOffset, endNode, endOffset, bubble }
-    let sysState = null; // { side, prevEdge, currEdge, startNode, startOffset, endNode, endOffset, lines }
+    let activeSide = null; // "end" | "start" | null
     let lastFingerX = null;
-    let activeTarget = null; // { side, startNode, startOffset, endNode, endOffset, bubble }
+    let lastFingerY = null;
     let ownWriteTarget = null; // { startNode, startOffset, endNode, endOffset, untilMs }
-    let postLiftPending = null; // { target, consumed, timerId }
+    let postLiftPending = null; // { x, y, anchor, side, consumed, timerId }
 
     function clearPostLift() {
       if (postLiftPending && postLiftPending.timerId !== null) {
         clearTimer(postLiftPending.timerId);
       }
       postLiftPending = null;
+    }
+
+    function clearDragState() {
+      touchDown = false;
+      initialAnchor = null;
+      activeSide = null;
+      lastFingerX = null;
+      lastFingerY = null;
     }
 
     function readBubbleRange(sel) {
@@ -283,15 +337,61 @@
       }
       const startBubble = bubbleOf(r.startContainer);
       if (!startBubble) return null;
-      const endBubble = bubbleOf(r.endContainer);
-      if (startBubble !== endBubble) return null;
+      if (bubbleOf(r.endContainer) !== startBubble) return null;
       return {
         startNode: r.startContainer,
         startOffset: r.startOffset,
         endNode: r.endContainer,
         endOffset: r.endOffset,
         bubble: startBubble,
-        lines: mergeLineRects(Array.from(r.getClientRects())),
+      };
+    }
+
+    function determineSide(cur, anchor, fallbackSide) {
+      const startSame = sameEndpoint(cur.startNode, cur.startOffset, anchor.startNode, anchor.startOffset);
+      const endSame = sameEndpoint(cur.endNode, cur.endOffset, anchor.endNode, anchor.endOffset);
+      if (startSame && !endSame) return "end";
+      if (endSame && !startSame) return "start";
+      if (startSame && endSame) return fallbackSide;
+      return null;
+    }
+
+    /**
+     * Single shared decision function used in all three moments:
+     * 1) on a system selectionchange during drag,
+     * 2) on a touch move during drag,
+     * 3) once after lift on the system's committed range using the lift's (x, y).
+     */
+    function computeOverride(cur, anchor, side, fingerX, fingerY) {
+      if (!cur || !anchor || !side || cur.bubble !== anchor.bubble) return null;
+      const edgeNode = side === "end" ? cur.endNode : cur.startNode;
+      const edgeOffset = side === "end" ? cur.endOffset : cur.startOffset;
+      const stopNode = side === "end" ? anchor.endNode : anchor.startNode;
+      const stopOffset = side === "end" ? anchor.endOffset : anchor.startOffset;
+
+      const cand = findCandidateFromSystemEdge(cur.bubble, edgeNode, edgeOffset, stopNode, stopOffset, side);
+      if (!cand) return null;
+
+      const markRect = freshCharRect(cand.markToken.node, cand.markToken.start, cand.markToken.end);
+      const wordRect = freshCharRect(cand.wordToken.node, cand.wordToken.start, cand.wordToken.end);
+      const edgeRect = freshCharRect(cand.edgeToken.node, cand.edgeToken.start, cand.edgeToken.end);
+      if (!shouldTakeCandidateByRects({ side, markRect, wordRect, edgeRect, fingerX, fingerY })) {
+        return null;
+      }
+
+      if (side === "end") {
+        return {
+          startNode: anchor.startNode,
+          startOffset: anchor.startOffset,
+          endNode: cand.candidateNode,
+          endOffset: cand.candidateOffset,
+        };
+      }
+      return {
+        startNode: cand.candidateNode,
+        startOffset: cand.candidateOffset,
+        endNode: anchor.endNode,
+        endOffset: anchor.endOffset,
       };
     }
 
@@ -306,138 +406,17 @@
       };
     }
 
-    function resolveCandidateTarget(fingerX) {
-      if (!initialAnchor || !sysState || typeof fingerX !== "number") return null;
-      if (typeof document === "undefined" || typeof document.caretRangeFromPoint !== "function") return null;
-      const { side, prevEdge, currEdge, lines } = sysState;
-      if (!side || !prevEdge || !currEdge) return null;
-      if (sameEndpoint(prevEdge.node, prevEdge.offset, currEdge.node, currEdge.offset)) return null;
-
-      const anchorBound =
-        side === "end"
-          ? { node: initialAnchor.endNode, offset: initialAnchor.endOffset }
-          : { node: initialAnchor.startNode, offset: initialAnchor.startOffset };
-
-      const lineYs = candidateLineYsForSide(lines, side);
-      for (const lineY of lineYs) {
-        const caretRange = document.caretRangeFromPoint(fingerX, lineY);
-        if (!caretRange || !caretRange.startContainer || caretRange.startContainer.nodeType !== 3) continue;
-        const cNode = caretRange.startContainer;
-        const cOff = caretRange.startOffset;
-        if (isEditableNode(cNode) || bubbleOf(cNode) !== initialAnchor.bubble) continue;
-        if (!isSafeGraphemeBoundary(cNode.data || "", cOff)) continue;
-
-        // Must differ from system's current edge and lie strictly within the last word added/omitted.
-        if (sameEndpoint(cNode, cOff, currEdge.node, currEdge.offset)) continue;
-        const cmpPrev = comparePositions(cNode, cOff, prevEdge.node, prevEdge.offset);
-        const cmpCurr = comparePositions(cNode, cOff, currEdge.node, currEdge.offset);
-        const cmpAnchor = comparePositions(cNode, cOff, anchorBound.node, anchorBound.offset);
-        if (!isWithinLastWordBound(cmpPrev, cmpCurr, cmpAnchor, side)) continue;
-
-        const { leftChar, rightChar } = readBoundaryGraphemesInDOM(initialAnchor.bubble, cNode, cOff);
-        if (!isProtectedPunctuationBoundary(leftChar, rightChar, side)) continue;
-
-        if (side === "end") {
-          return {
-            side,
-            startNode: initialAnchor.startNode,
-            startOffset: initialAnchor.startOffset,
-            endNode: cNode,
-            endOffset: cOff,
-            bubble: initialAnchor.bubble,
-          };
-        }
-        return {
-          side,
-          startNode: cNode,
-          startOffset: cOff,
-          endNode: initialAnchor.endNode,
-          endOffset: initialAnchor.endOffset,
-          bubble: initialAnchor.bubble,
-        };
-      }
-      return null;
-    }
-
-    function updateSystemState(cur) {
-      if (!initialAnchor) return;
-      if (cur.bubble !== initialAnchor.bubble) {
-        sysState = null;
-        activeTarget = null;
-        return;
-      }
-      const startUnchanged = sameEndpoint(
-        cur.startNode, cur.startOffset, initialAnchor.startNode, initialAnchor.startOffset
-      );
-      const endUnchanged = sameEndpoint(
-        cur.endNode, cur.endOffset, initialAnchor.endNode, initialAnchor.endOffset
-      );
-
-      let side = null;
-      let newEdge = null;
-      if (startUnchanged && !endUnchanged) {
-        side = "end";
-        newEdge = { node: cur.endNode, offset: cur.endOffset };
-      } else if (endUnchanged && !startUnchanged) {
-        side = "start";
-        newEdge = { node: cur.startNode, offset: cur.startOffset };
-      } else if (startUnchanged && endUnchanged) {
-        // Back to the initial word itself.
-        if (sysState && sysState.side) {
-          side = sysState.side;
-          newEdge =
-            side === "end"
-              ? { node: cur.endNode, offset: cur.endOffset }
-              : { node: cur.startNode, offset: cur.startOffset };
-        } else {
-          sysState = null;
-          activeTarget = null;
-          return;
-        }
-      } else {
-        sysState = null;
-        activeTarget = null;
-        return;
-      }
-
-      if (!sysState || sysState.side !== side) {
-        const initEdge =
-          side === "end"
-            ? { node: initialAnchor.endNode, offset: initialAnchor.endOffset }
-            : { node: initialAnchor.startNode, offset: initialAnchor.startOffset };
-        sysState = {
-          side,
-          prevEdge: initEdge,
-          currEdge: newEdge,
-          lines: cur.lines,
-        };
-        return;
-      }
-
-      // Only shift prevEdge when the system's own moving edge actually changes;
-      // repeated identical system overrides during live adjustment keep the same last-word bound.
-      if (!sameEndpoint(sysState.currEdge.node, sysState.currEdge.offset, newEdge.node, newEdge.offset)) {
-        sysState.prevEdge = sysState.currEdge;
-        sysState.currEdge = newEdge;
-        sysState.lines = cur.lines;
-      } else if (cur.lines.length > sysState.lines.length) {
-        sysState.lines = cur.lines;
-      }
-    }
-
-    function applyLiveIfNeeded(sel) {
-      if (!touchDown || gestureClass !== "coarse_long_press" || !initialAnchor || !sysState) return;
-      const target = resolveCandidateTarget(lastFingerX);
-      activeTarget = target;
-      if (!target) return;
-      const cur = readBubbleRange(sel);
+    function evaluateAndApply(sel, cur, anchor, side, fingerX, fingerY) {
+      const target = computeOverride(cur, anchor, side, fingerX, fingerY);
+      if (!target) return false;
       if (
-        !cur ||
-        !sameEndpoint(cur.startNode, cur.startOffset, target.startNode, target.startOffset) ||
-        !sameEndpoint(cur.endNode, cur.endOffset, target.endNode, target.endOffset)
+        sameEndpoint(cur.startNode, cur.startOffset, target.startNode, target.startOffset) &&
+        sameEndpoint(cur.endNode, cur.endOffset, target.endNode, target.endOffset)
       ) {
-        applyRange(sel, target);
+        return false;
       }
+      applyRange(sel, target);
+      return true;
     }
 
     function onNativeTouch(sel, phase, x, y) {
@@ -455,32 +434,34 @@
             selectionAppearedDuringTouch,
           });
           initialAnchor = null;
-          sysState = null;
+          activeSide = null;
           lastFingerX = x;
-          activeTarget = null;
+          lastFingerY = y;
           return;
         }
 
         if (phase === "touchesMoved" && touchDown) {
           lastFingerX = x;
-          if (gestureClass === "coarse_long_press" && initialAnchor && sysState) {
-            applyLiveIfNeeded(sel);
-          }
+          lastFingerY = y;
+          if (gestureClass !== "coarse_long_press" || !initialAnchor) return;
+          const cur = readBubbleRange(sel);
+          if (!cur || cur.bubble !== initialAnchor.bubble) return;
+          const side = determineSide(cur, initialAnchor, activeSide);
+          if (!side) return;
+          activeSide = side;
+          evaluateAndApply(sel, cur, initialAnchor, side, x, y);
           return;
         }
 
-        if (phase === "touchesEnded" || phase === "reset_ended") {
+        if (phase === "touchesEnded") {
           const finalClass = gestureClass;
-          const targetToHold = activeTarget;
-          touchDown = false;
-          initialAnchor = null;
-          sysState = null;
-          activeTarget = null;
-          lastFingerX = null;
+          const anchor = initialAnchor;
+          const side = activeSide;
+          clearDragState();
 
-          if (finalClass === "coarse_long_press" && targetToHold) {
+          if (finalClass === "coarse_long_press" && anchor && side) {
             clearPostLift();
-            const pending = { target: targetToHold, consumed: false, timerId: null };
+            const pending = { x, y, anchor, side, consumed: false, timerId: null };
             pending.timerId = setTimer(() => {
               try {
                 if (pending.consumed) return;
@@ -488,13 +469,10 @@
                 postLiftPending = null;
                 const liveSel = typeof window !== "undefined" ? window.getSelection() : sel;
                 const cur = readBubbleRange(liveSel);
-                if (!cur || cur.bubble !== pending.target.bubble) return;
-                if (
-                  !sameEndpoint(cur.startNode, cur.startOffset, pending.target.startNode, pending.target.startOffset) ||
-                  !sameEndpoint(cur.endNode, cur.endOffset, pending.target.endNode, pending.target.endOffset)
-                ) {
-                  applyRange(liveSel, pending.target);
-                }
+                if (!cur || cur.bubble !== pending.anchor.bubble) return;
+                const liveSide = determineSide(cur, pending.anchor, pending.side);
+                if (!liveSide) return;
+                evaluateAndApply(liveSel, cur, pending.anchor, liveSide, pending.x, pending.y);
               } catch (_err) {}
             }, postLiftFallbackMs);
             postLiftPending = pending;
@@ -504,18 +482,11 @@
 
         if (phase === "touchesCancelled") {
           clearPostLift();
-          touchDown = false;
-          initialAnchor = null;
-          sysState = null;
-          activeTarget = null;
-          lastFingerX = null;
+          clearDragState();
         }
       } catch (_err) {
         clearPostLift();
-        touchDown = false;
-        initialAnchor = null;
-        sysState = null;
-        activeTarget = null;
+        clearDragState();
       }
     }
 
@@ -526,9 +497,6 @@
         if (!cur) {
           if (!touchDown) {
             clearPostLift();
-            initialAnchor = null;
-            sysState = null;
-            activeTarget = null;
           }
           return;
         }
@@ -539,21 +507,22 @@
           sameEndpoint(cur.startNode, cur.startOffset, ownWriteTarget.startNode, ownWriteTarget.startOffset) &&
           sameEndpoint(cur.endNode, cur.endOffset, ownWriteTarget.endNode, ownWriteTarget.endOffset)
         ) {
-          ownWriteTarget = null;
           return;
         }
 
-        // One-shot restore right after WebKit's +1..7 ms post-lift gesture commit.
+        // Post-lift: only consume once we actually change the system's committed range.
+        // A late event that already shows the desired range does NOT consume pending.
         if (!touchDown && postLiftPending && !postLiftPending.consumed) {
           const pending = postLiftPending;
-          pending.consumed = true;
-          clearPostLift();
-          if (
-            cur.bubble === pending.target.bubble &&
-            (!sameEndpoint(cur.startNode, cur.startOffset, pending.target.startNode, pending.target.startOffset) ||
-              !sameEndpoint(cur.endNode, cur.endOffset, pending.target.endNode, pending.target.endOffset))
-          ) {
-            applyRange(sel, pending.target);
+          if (cur.bubble !== pending.anchor.bubble) {
+            clearPostLift();
+            return;
+          }
+          const side = determineSide(cur, pending.anchor, pending.side);
+          if (!side) return;
+          if (evaluateAndApply(sel, cur, pending.anchor, side, pending.x, pending.y)) {
+            pending.consumed = true;
+            clearPostLift();
           }
           return;
         }
@@ -569,15 +538,17 @@
           });
           if (gestureClass === "coarse_long_press") {
             initialAnchor = cur;
-            sysState = null;
-            activeTarget = null;
+            activeSide = null;
           }
           return;
         }
 
         if (gestureClass === "coarse_long_press" && initialAnchor) {
-          updateSystemState(cur);
-          applyLiveIfNeeded(sel);
+          if (cur.bubble !== initialAnchor.bubble) return;
+          const side = determineSide(cur, initialAnchor, activeSide);
+          if (!side) return;
+          activeSide = side;
+          evaluateAndApply(sel, cur, initialAnchor, side, lastFingerX, lastFingerY);
         }
       } catch (_err) {}
     }
@@ -588,12 +559,10 @@
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
       isProtectedPunctuationBoundary,
-      isSafeGraphemeBoundary,
-      readBoundaryGraphemesInString,
+      graphemeTokens,
       classifyTouchGesture,
-      mergeLineRects,
-      candidateLineYsForSide,
-      isWithinLastWordBound,
+      shouldTakeCandidateByRects,
+      findCandidateFromSystemEdge,
       createCoarseSelectionGuard,
     };
   }

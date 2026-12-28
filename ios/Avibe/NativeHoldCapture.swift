@@ -2844,8 +2844,10 @@ final class NativeHoldTouchObserver: UIGestureRecognizer, UIGestureRecognizerDel
         if following, let webView = view as? WKWebView {
             let touchState = Self.state(of: tracked, in: webView)
             if let lifted = touchState.liftedAt {
-                let phase: TouchPhase = tracked?.phase == .cancelled ? .cancelled : .ended
-                onTouch?(webView, phase, touchState.point ?? .zero)
+                if let point = touchState.point {
+                    let phase: TouchPhase = tracked?.phase == .cancelled ? .cancelled : .ended
+                    onTouch?(webView, phase, point)
+                }
                 NativeHoldCapture.shared.touchEnded(in: webView, timestamp: lifted)
             }
         }

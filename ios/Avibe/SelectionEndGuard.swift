@@ -42,12 +42,21 @@ enum SelectionEndGuard {
     @MainActor
     final class TouchForwarder {
         private let moveIntervalSeconds: TimeInterval
+        private let holdDurationSeconds: TimeInterval
+        private let holdSlopPoints: CGFloat
         private let now: () -> TimeInterval
         private let evaluate: @MainActor (WKWebView, String) -> Void
+
+        private var downPoint: CGPoint?
+        private var downTime: TimeInterval = -.infinity
+        private var moveEligible = false
+        private var movedTooFarBeforeHold = false
         private var lastMoveForwardTime: TimeInterval = -.infinity
 
         init(
             moveIntervalSeconds: TimeInterval = 0.020,
+            holdDurationSeconds: TimeInterval = 0.40,
+            holdSlopPoints: CGFloat = 10.0,
             now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
             evaluate: @escaping @MainActor (WKWebView, String) -> Void = { webView, script in
                 webView.evaluateJavaScript(
@@ -59,6 +68,8 @@ enum SelectionEndGuard {
             }
         ) {
             self.moveIntervalSeconds = moveIntervalSeconds
+            self.holdDurationSeconds = holdDurationSeconds
+            self.holdSlopPoints = holdSlopPoints
             self.now = now
             self.evaluate = evaluate
         }
@@ -68,23 +79,47 @@ enum SelectionEndGuard {
             let jsPhase: String
             switch phase {
             case .began:
+                downPoint = point
+                downTime = now()
+                moveEligible = false
+                movedTooFarBeforeHold = false
                 lastMoveForwardTime = -.infinity
                 jsPhase = "touchesBegan"
             case .moved:
+                if !moveEligible {
+                    guard !movedTooFarBeforeHold, let downPoint else { return }
+                    let current = now()
+                    let distance = hypot(point.x - downPoint.x, point.y - downPoint.y)
+                    if current - downTime < holdDurationSeconds {
+                        if distance > holdSlopPoints {
+                            movedTooFarBeforeHold = true
+                        }
+                        return
+                    }
+                    moveEligible = true
+                }
                 let current = now()
                 guard current - lastMoveForwardTime >= moveIntervalSeconds else { return }
                 lastMoveForwardTime = current
                 jsPhase = "touchesMoved"
             case .ended:
-                lastMoveForwardTime = -.infinity
+                resetTouch()
                 jsPhase = "touchesEnded"
             case .cancelled:
-                lastMoveForwardTime = -.infinity
+                resetTouch()
                 jsPhase = "touchesCancelled"
             }
             let x = (Double(point.x) * 100.0).rounded() / 100.0
             let y = (Double(point.y) * 100.0).rounded() / 100.0
             evaluate(webView, "window.__avibeSelectionTouch && window.__avibeSelectionTouch(\"\(jsPhase)\", \(x), \(y));")
+        }
+
+        private func resetTouch() {
+            downPoint = nil
+            downTime = -.infinity
+            moveEligible = false
+            movedTooFarBeforeHold = false
+            lastMoveForwardTime = -.infinity
         }
     }
 }

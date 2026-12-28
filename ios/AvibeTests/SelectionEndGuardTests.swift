@@ -27,31 +27,51 @@ final class SelectionEndGuardTests: XCTestCase {
         XCTAssertTrue(matchingScripts[0].isForMainFrameOnly)
     }
 
-    func testTouchForwarderThrottlesMovesAndPreservesLifecyclePhases() {
+    func testTouchForwarderSkipsMovesDuringScrollAndForwardsAfterHold() {
         var now: TimeInterval = 10.0
         var calls: [String] = []
         let forwarder = SelectionEndGuard.TouchForwarder(
             moveIntervalSeconds: 0.020,
+            holdDurationSeconds: 0.40,
+            holdSlopPoints: 10.0,
             now: { now },
             evaluate: { _, js in calls.append(js) }
         )
         let webView = WKWebView(frame: .zero)
 
-        forwarder.handle(.began, at: CGPoint(x: 12.345, y: 56.789), in: webView)
-        forwarder.handle(.moved, at: CGPoint(x: 20, y: 56), in: webView)
+        // 1) Ordinary scroll: moves > 10 pt before 0.4 s -> zero moves forwarded for the whole scroll.
+        forwarder.handle(.began, at: CGPoint(x: 100, y: 300), in: webView)
+        now += 0.05
+        forwarder.handle(.moved, at: CGPoint(x: 100, y: 280), in: webView)
+        now += 0.50
+        forwarder.handle(.moved, at: CGPoint(x: 100, y: 120), in: webView)
+        forwarder.handle(.ended, at: CGPoint(x: 100, y: 120), in: webView)
+
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertTrue(calls[0].contains("\"touchesBegan\", 100.0, 300.0"))
+        XCTAssertTrue(calls[1].contains("\"touchesEnded\", 100.0, 120.0"))
+
+        // 2) Long-press-then-drag: stays within 10 pt for 0.4 s, then forwards throttled moves + lift.
+        calls.removeAll()
+        now = 20.0
+        forwarder.handle(.began, at: CGPoint(x: 30, y: 200), in: webView)
+        now += 0.20
+        forwarder.handle(.moved, at: CGPoint(x: 33, y: 202), in: webView) // still inside 0.4 s hold
+        now += 0.25
+        forwarder.handle(.moved, at: CGPoint(x: 40, y: 202), in: webView) // 0.45 s -> eligible, forwarded
         now += 0.010
-        forwarder.handle(.moved, at: CGPoint(x: 25, y: 56), in: webView) // throttled
+        forwarder.handle(.moved, at: CGPoint(x: 45, y: 202), in: webView) // throttled (< 20 ms)
         now += 0.015
-        forwarder.handle(.moved, at: CGPoint(x: 30, y: 56), in: webView) // allowed
-        forwarder.handle(.ended, at: CGPoint(x: 30, y: 56), in: webView)
-        forwarder.handle(.cancelled, at: CGPoint(x: 30, y: 56), in: webView)
+        forwarder.handle(.moved, at: CGPoint(x: 50, y: 202), in: webView) // allowed
+        forwarder.handle(.ended, at: CGPoint(x: 98, y: 202), in: webView)
+        forwarder.handle(.cancelled, at: CGPoint(x: 98, y: 202), in: webView)
 
         XCTAssertEqual(calls.count, 5)
-        XCTAssertTrue(calls[0].contains("\"touchesBegan\", 12.35, 56.79"))
-        XCTAssertTrue(calls[1].contains("\"touchesMoved\", 20.0, 56.0"))
-        XCTAssertTrue(calls[2].contains("\"touchesMoved\", 30.0, 56.0"))
-        XCTAssertTrue(calls[3].contains("\"touchesEnded\", 30.0, 56.0"))
-        XCTAssertTrue(calls[4].contains("\"touchesCancelled\", 30.0, 56.0"))
+        XCTAssertTrue(calls[0].contains("\"touchesBegan\", 30.0, 200.0"))
+        XCTAssertTrue(calls[1].contains("\"touchesMoved\", 40.0, 202.0"))
+        XCTAssertTrue(calls[2].contains("\"touchesMoved\", 50.0, 202.0"))
+        XCTAssertTrue(calls[3].contains("\"touchesEnded\", 98.0, 202.0"))
+        XCTAssertTrue(calls[4].contains("\"touchesCancelled\", 98.0, 202.0"))
     }
 
     func testPassiveObserverKeepsPressToTalkPassiveFlagsWithTouchCallback() {
