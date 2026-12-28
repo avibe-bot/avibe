@@ -545,3 +545,19 @@ async def test_activity_and_legacy_copies_follow_deleted_pair(ready, engine, ses
     assert doc['activity_events'] and context_view(entries).messages == (await _view(transcript, session)).messages
     assert (await back(ready, session, edited['saved_point_id']))['ok']
     assert groups() == original
+
+
+def test_context_edit_and_public_text_keep_image_attachment_suffix_immutable():
+    from core.agent_core.messages import ImageBlock
+    from modules.agents.vibey.context_edit import Block
+    from modules.agents.vibey.context_save import _public_text
+
+    suffix = "\n\n[User Attachments]\n- Image: /fixture/pic.png (image/png, 42 bytes)"
+    old_msg = UserMessage((text("look at this" + suffix), ImageBlock("image/png", "tok1")))
+    block = Block("m1", "user", (old_msg,))
+    parts = block.detail()["parts"]
+    assert parts[0]["editable"] is True and parts[0]["edit_text"] == "look at this"
+    edited = block.edited({0: "updated"})
+    assert edited.messages[0].content[0].text == "updated" + suffix
+    assert _public_text(edited.messages[0], old_msg, {"input": {"typed": "look at this"}}) == "updated"
+    assert _public_text(edited.messages[0], old_msg, {"input": {"typed": None}}) == "updated"

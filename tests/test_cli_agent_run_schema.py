@@ -28,6 +28,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import vibe.cli as cli
 
+from tests.send_existing import send_existing  # noqa: E402
+
 pytestmark = pytest.mark.usefixtures("in_process_cli_control")
 
 
@@ -71,7 +73,7 @@ def test_agent_run_default_async_envelope_schema(tmp_path: Path, capsys) -> None
     agent_store = core.vibe_agents.VibeAgentStore(db_path)
     agent_store.create(name="worker", backend="codex")
     request_store = core.scheduled_tasks.TaskExecutionStore(tmp_path / "task_requests")
-    args = _parse_agent_run(["--agent", "worker", "--no-callback", "--message", "hi"])
+    args = _parse_agent_run(["--agent", "worker", "--message", "hi"])
 
     with (
         patch("vibe.cli._agent_store", return_value=agent_store),
@@ -113,7 +115,7 @@ def test_agent_run_close_after_is_persisted_for_new_session(
     agent_store.create(name="worker", backend="codex")
     request_store = core.scheduled_tasks.TaskExecutionStore(tmp_path / "task_requests")
     args = _parse_agent_run(
-        ["--agent", "worker", "--close-after", "--no-callback", "--message", "hi"]
+        ["--agent", "worker", "--close-after", "--message", "hi"]
     )
 
     with (
@@ -129,19 +131,6 @@ def test_agent_run_close_after_is_persisted_for_new_session(
     stored = request_store.get_run(payload["run"]["id"])
     assert stored is not None
     assert stored["metadata"]["close_after"] is True
-
-
-def test_agent_run_close_after_rejects_existing_session() -> None:
-    args = _parse_agent_run(
-        ["--agent", "worker", "--session-id", "ses_existing", "--close-after", "--message", "hi"]
-    )
-
-    with pytest.raises(cli.TaskCliError) as exc_info:
-        cli._validate_run_session_policy(args, help_command="vibe agent run --help")
-
-    # The flag is validated after the target is resolved in cmd_agent_run; the
-    # parser still exposes it as a normal boolean for callers that inspect args.
-    assert args.close_after is True
 
 
 def test_agent_run_releases_reserved_session_when_guarded_enqueue_loses(
@@ -165,7 +154,7 @@ def test_agent_run_releases_reserved_session_when_guarded_enqueue_loses(
         request_store = core.scheduled_tasks.TaskExecutionStore()
         original_enqueue = request_store.enqueue_agent_run
         args = _parse_agent_run(
-            ["--agent", "worker", "--no-callback", "--message", "hi"]
+            ["--agent", "worker", "--message", "hi"]
         )
 
         def _archive_before_guarded_enqueue(**kwargs):
@@ -210,103 +199,6 @@ def test_agent_run_releases_reserved_session_when_guarded_enqueue_loses(
     assert run_count == 0
 
 
-def test_agent_run_explicit_async_flag_remains_compatible(tmp_path: Path, capsys) -> None:
-    db_path = tmp_path / "state" / "vibe.sqlite"
-    agent_store = core.vibe_agents.VibeAgentStore(db_path)
-    agent_store.create(name="worker", backend="codex")
-    request_store = core.scheduled_tasks.TaskExecutionStore(tmp_path / "task_requests")
-    args = _parse_agent_run(["--agent", "worker", "--no-callback", "--message", "hi"])
-
-    with (
-        patch("vibe.cli._agent_store", return_value=agent_store),
-        patch("vibe.cli._task_request_store", return_value=request_store),
-        patch("vibe.cli.paths.get_sqlite_state_path", return_value=db_path),
-        patch("vibe.cli._primary_platform", return_value="slack"),
-    ):
-        result = cli.cmd_agent_run(args)
-
-    assert result == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["run"]["status"] == "queued"
-
-
-def test_agent_run_async_accepts_but_ignores_callback_session_id(tmp_path: Path, capsys) -> None:
-    from core.services import sessions as sessions_service
-    from storage.db import create_sqlite_engine
-    from storage.importer import ensure_sqlite_state
-    from storage.models import scope_settings
-    from storage.settings_service import upsert_scope
-
-    state_home = tmp_path / "home"
-    with patch.dict("os.environ", {"AVIBE_HOME": str(state_home)}):
-        ensure_sqlite_state()
-        db_path = state_home / "state" / "vibe.sqlite"
-        engine = create_sqlite_engine(db_path)
-        with engine.begin() as conn:
-            scope_id = upsert_scope(
-                conn,
-                platform="avibe",
-                scope_type="project",
-                native_id="proj_callback",
-                now="2026-06-10T00:00:00Z",
-            )
-            conn.execute(
-                scope_settings.insert().values(
-                    scope_id=scope_id,
-                    enabled=1,
-                    role=None,
-                    workdir=str(tmp_path),
-                    agent_name=None,
-                    agent_backend=None,
-                    agent_variant=None,
-                    model=None,
-                    reasoning_effort=None,
-                    require_mention=None,
-                    settings_version=1,
-                    settings_json="{}",
-                    created_at="2026-06-10T00:00:00Z",
-                    updated_at="2026-06-10T00:00:00Z",
-                )
-            )
-            callback_session = sessions_service.create_session(
-                conn,
-                scope_id=scope_id,
-                agent_backend="codex",
-                agent_name="worker",
-            )
-        agent_store = core.vibe_agents.VibeAgentStore(db_path)
-        agent_store.create(name="worker", backend="codex")
-        request_store = core.scheduled_tasks.TaskExecutionStore(tmp_path / "task_requests")
-        args = _parse_agent_run(
-            [
-                "--agent",
-                "worker",
-                "--callback-session-id",
-                callback_session["id"],
-                "--message",
-                "hi",
-            ]
-        )
-
-        with (
-            patch("vibe.cli._agent_store", return_value=agent_store),
-            patch("vibe.cli._task_request_store", return_value=request_store),
-            patch("vibe.cli.paths.get_sqlite_state_path", return_value=db_path),
-            patch("vibe.cli._primary_platform", return_value="slack"),
-        ):
-            result = cli.cmd_agent_run(args)
-
-    assert result == 0
-    captured = capsys.readouterr()
-    payload = json.loads(captured.out)
-    assert len(captured.err.splitlines()) == 1 and "deprecated" in captured.err
-    assert "callback_session_id" not in payload["run"]
-    stored = request_store.get_run(payload["run"]["id"])
-    assert stored is not None
-    assert stored["callback_session_id"] is None
-    assert stored["callback_status"] is None
-
-
 def test_agent_run_outside_an_agent_shell_needs_no_callback_policy(tmp_path: Path, capsys) -> None:
     """bots.md D4 (2026-11-03): no run gets a callback unless it asks, so a terminal needs no callback flag."""
     from storage.importer import ensure_sqlite_state
@@ -334,7 +226,7 @@ def test_agent_run_outside_an_agent_shell_needs_no_callback_policy(tmp_path: Pat
     assert (stored["callback_session_id"], stored["callback_status"]) == (None, None)
 
 
-def test_agent_run_callback_returns_to_the_caller_from_env(tmp_path: Path, capsys) -> None:
+def test_a_failure_returns_to_the_caller_from_env(tmp_path: Path, capsys) -> None:
     from core.services import sessions as sessions_service
     from storage.db import create_sqlite_engine
     from storage.importer import ensure_sqlite_state
@@ -381,7 +273,7 @@ def test_agent_run_callback_returns_to_the_caller_from_env(tmp_path: Path, capsy
         agent_store = core.vibe_agents.VibeAgentStore(db_path)
         agent_store.create(name="worker", backend="codex")
         request_store = core.scheduled_tasks.TaskExecutionStore(tmp_path / "task_requests")
-        args = _parse_agent_run(["--agent", "worker", "--callback", "--message", "hi"])
+        args = _parse_agent_run(["--agent", "worker", "--message", "hi"])
 
         with (
             patch.dict(
@@ -404,7 +296,6 @@ def test_agent_run_callback_returns_to_the_caller_from_env(tmp_path: Path, capsy
     assert result == 0
     payload = json.loads(capsys.readouterr().out)
     assert "callback_session_id" not in payload["run"]
-    # The old flag promises no final callback; only the internal failure route remains.
     assert "callback_notice" not in payload
     stored = request_store.get_run(payload["run"]["id"])
     assert stored is not None
@@ -467,22 +358,14 @@ def test_agent_run_existing_session_defaults_to_p1_steer(
         agent_store = core.vibe_agents.VibeAgentStore(db_path)
         agent_store.create(name="worker", backend="codex", model="gpt-5.1", reasoning_effort="high")
         request_store = core.scheduled_tasks.TaskExecutionStore(tmp_path / "task_requests")
-        args = _parse_agent_run(
-            [
-                "--session-id",
-                session_id,
-                "--no-callback",
-                "--message",
-                "apply this correction",
-            ]
-        )
+        message = "apply this correction"
 
         with (
             patch("vibe.cli._agent_store", return_value=agent_store),
             patch("vibe.cli._task_request_store", return_value=request_store),
             patch("vibe.cli.paths.get_sqlite_state_path", return_value=db_path),
         ):
-            result = cli.cmd_agent_run(args)
+            result = send_existing(session_id, message)
 
     assert result == 0
     payload = json.loads(capsys.readouterr().out)
@@ -543,23 +426,14 @@ def test_agent_run_queue_persists_explicit_p3_intent(
         agent_store = core.vibe_agents.VibeAgentStore(db_path)
         agent_store.create(name="worker", backend="codex")
         request_store = core.scheduled_tasks.TaskExecutionStore(tmp_path / "task_requests")
-        args = _parse_agent_run(
-            [
-                "--session-id",
-                session_id,
-                "--queue",
-                "--no-callback",
-                "--message",
-                "finish current work first",
-            ]
-        )
+        message = "finish current work first"
 
         with (
             patch("vibe.cli._agent_store", return_value=agent_store),
             patch("vibe.cli._task_request_store", return_value=request_store),
             patch("vibe.cli.paths.get_sqlite_state_path", return_value=db_path),
         ):
-            result = cli.cmd_agent_run(args)
+            result = send_existing(session_id, message, queue=True)
 
     assert result == 0
     payload = json.loads(capsys.readouterr().out)
@@ -618,24 +492,14 @@ def test_agent_run_steers_an_im_backed_session_by_default(
         agent_store = core.vibe_agents.VibeAgentStore(db_path)
         agent_store.create(name="worker", backend="codex")
         request_store = core.scheduled_tasks.TaskExecutionStore(tmp_path / "task_requests")
-        args = _parse_agent_run(
-            [
-                "--agent",
-                "worker",
-                "--session-id",
-                session["id"],
-                "--no-callback",
-                "--message",
-                "steer this",
-            ]
-        )
+        message = "steer this"
 
         with (
             patch("vibe.cli._agent_store", return_value=agent_store),
             patch("vibe.cli._task_request_store", return_value=request_store),
             patch("vibe.cli.paths.get_sqlite_state_path", return_value=db_path),
         ):
-            result = cli.cmd_agent_run(args)
+            result = send_existing(session["id"], message)
 
     assert result == 0
     payload = json.loads(capsys.readouterr().out)
@@ -643,503 +507,6 @@ def test_agent_run_steers_an_im_backed_session_by_default(
     stored = request_store.get_run(payload["run"]["id"])
     assert stored is not None
     assert stored["metadata"]["delivery_intent"] == "steer"
-
-
-def test_agent_run_async_self_target_callback_is_not_duplicated(
-    tmp_path: Path, capsys
-) -> None:
-    from core.services import sessions as sessions_service
-    from storage.db import create_sqlite_engine
-    from storage.importer import ensure_sqlite_state
-    from storage.models import scope_settings
-    from storage.settings_service import upsert_scope
-
-    state_home = tmp_path / "home"
-    with patch.dict("os.environ", {"AVIBE_HOME": str(state_home)}):
-        ensure_sqlite_state()
-        db_path = state_home / "state" / "vibe.sqlite"
-        engine = create_sqlite_engine(db_path)
-        with engine.begin() as conn:
-            scope_id = upsert_scope(
-                conn,
-                platform="avibe",
-                scope_type="project",
-                native_id="proj_caller",
-                now="2026-06-10T00:00:00Z",
-            )
-            conn.execute(
-                scope_settings.insert().values(
-                    scope_id=scope_id,
-                    enabled=1,
-                    role=None,
-                    workdir=str(tmp_path),
-                    agent_name=None,
-                    agent_backend=None,
-                    agent_variant=None,
-                    model=None,
-                    reasoning_effort=None,
-                    require_mention=None,
-                    settings_version=1,
-                    settings_json="{}",
-                    created_at="2026-06-10T00:00:00Z",
-                    updated_at="2026-06-10T00:00:00Z",
-                )
-            )
-            caller_session = sessions_service.create_session(
-                conn,
-                scope_id=scope_id,
-                agent_backend="codex",
-                agent_name="caller",
-            )
-        agent_store = core.vibe_agents.VibeAgentStore(db_path)
-        agent_store.create(name="caller", backend="codex")
-        request_store = core.scheduled_tasks.TaskExecutionStore(tmp_path / "task_requests")
-        args = _parse_agent_run(["--session-id", caller_session["id"], "--callback", "--message", "hi"])
-
-        with (
-            patch.dict(
-                "os.environ",
-                {
-                    "AVIBE_SESSION_ID": caller_session["id"],
-                    "AVIBE_RUN_ID": "run-parent",
-                    "AVIBE_CALLER_SOURCE": "agent_run",
-                    "AVIBE_CALLER_BACKEND": "codex",
-                },
-            ),
-            patch("vibe.cli._agent_store", return_value=agent_store),
-            patch("vibe.cli._task_request_store", return_value=request_store),
-            patch("vibe.cli.paths.get_sqlite_state_path", return_value=db_path),
-        ):
-            result = cli.cmd_agent_run(args)
-
-    assert result == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert "callback_session_id" not in payload["run"]
-    assert "callback_notice" not in payload
-    stored = request_store.get_run(payload["run"]["id"])
-    assert stored is not None
-    assert stored["callback_session_id"] is None
-    assert stored["callback_status"] is None
-
-
-def test_agent_run_sync_self_target_detach_callback_is_not_duplicated(
-    tmp_path: Path, capsys
-) -> None:
-    from core.services import sessions as sessions_service
-    from storage.db import create_sqlite_engine
-    from storage.importer import ensure_sqlite_state
-    from storage.models import scope_settings
-    from storage.settings_service import upsert_scope
-
-    state_home = tmp_path / "home"
-    with patch.dict("os.environ", {"AVIBE_HOME": str(state_home)}):
-        ensure_sqlite_state()
-        db_path = state_home / "state" / "vibe.sqlite"
-        engine = create_sqlite_engine(db_path)
-        with engine.begin() as conn:
-            scope_id = upsert_scope(
-                conn,
-                platform="avibe",
-                scope_type="project",
-                native_id="proj_caller",
-                now="2026-06-10T00:00:00Z",
-            )
-            conn.execute(
-                scope_settings.insert().values(
-                    scope_id=scope_id,
-                    enabled=1,
-                    role=None,
-                    workdir=str(tmp_path),
-                    agent_name=None,
-                    agent_backend=None,
-                    agent_variant=None,
-                    model=None,
-                    reasoning_effort=None,
-                    require_mention=None,
-                    settings_version=1,
-                    settings_json="{}",
-                    created_at="2026-06-10T00:00:00Z",
-                    updated_at="2026-06-10T00:00:00Z",
-                )
-            )
-            caller_session = sessions_service.create_session(
-                conn,
-                scope_id=scope_id,
-                agent_backend="codex",
-                agent_name="caller",
-            )
-        agent_store = core.vibe_agents.VibeAgentStore(db_path)
-        agent_store.create(name="caller", backend="codex")
-        request_store = core.scheduled_tasks.TaskExecutionStore(tmp_path / "task_requests")
-        args = _parse_agent_run(["--session-id", caller_session["id"], "--callback", "--sync", "--message", "hi"])
-
-        with (
-            patch.dict(
-                "os.environ",
-                {
-                    "AVIBE_SESSION_ID": caller_session["id"],
-                    "AVIBE_RUN_ID": "run-parent",
-                    "AVIBE_CALLER_SOURCE": "agent_run",
-                    "AVIBE_CALLER_BACKEND": "codex",
-                },
-            ),
-            patch("vibe.cli._agent_store", return_value=agent_store),
-            patch("vibe.cli._task_request_store", return_value=request_store),
-            patch("vibe.cli.paths.get_sqlite_state_path", return_value=db_path),
-            patch(
-                "vibe.cli._wait_for_run_result",
-                side_effect=lambda _store, run_id, **_kwargs: {
-                    "id": run_id,
-                    "status": "running",
-                    "wait_state": "detached",
-                    "handoff_reason": "wait_limit_reached",
-                },
-            ),
-        ):
-            result = cli.cmd_agent_run(args)
-
-    assert result == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert "callback_session_id" not in payload["run"]
-    assert "callback_notice" not in payload
-    assert payload["run"].get("callback_status") is None
-    stored = request_store.get_run(payload["run"]["id"])
-    assert stored is not None
-    assert stored["callback_session_id"] is None
-    assert stored["callback_status"] is None
-
-
-def test_agent_run_callback_session_records_sync_route(tmp_path: Path, capsys) -> None:
-    from core.services import sessions as sessions_service
-    from storage.db import create_sqlite_engine
-    from storage.importer import ensure_sqlite_state
-    from storage.models import scope_settings
-    from storage.settings_service import upsert_scope
-
-    state_home = tmp_path / "home"
-    with patch.dict("os.environ", {"AVIBE_HOME": str(state_home)}):
-        ensure_sqlite_state()
-        db_path = state_home / "state" / "vibe.sqlite"
-        engine = create_sqlite_engine(db_path)
-        with engine.begin() as conn:
-            scope_id = upsert_scope(
-                conn,
-                platform="avibe",
-                scope_type="project",
-                native_id="proj_callback_sync",
-                now="2026-06-10T00:00:00Z",
-            )
-            conn.execute(
-                scope_settings.insert().values(
-                    scope_id=scope_id,
-                    enabled=1,
-                    role=None,
-                    workdir=str(tmp_path),
-                    agent_name=None,
-                    agent_backend=None,
-                    agent_variant=None,
-                    model=None,
-                    reasoning_effort=None,
-                    require_mention=None,
-                    settings_version=1,
-                    settings_json="{}",
-                    created_at="2026-06-10T00:00:00Z",
-                    updated_at="2026-06-10T00:00:00Z",
-                )
-            )
-            callback_session = sessions_service.create_session(
-                conn,
-                scope_id=scope_id,
-                agent_backend="codex",
-                agent_name="worker",
-            )
-        agent_store = core.vibe_agents.VibeAgentStore(db_path)
-        agent_store.create(name="worker", backend="codex")
-        request_store = core.scheduled_tasks.TaskExecutionStore(tmp_path / "task_requests")
-        args = _parse_agent_run(["--agent", "worker", "--sync", "--callback-session-id", callback_session["id"], "--message", "hi"])
-
-        with (
-            patch("vibe.cli._agent_store", return_value=agent_store),
-            patch("vibe.cli._task_request_store", return_value=request_store),
-            patch("vibe.cli.paths.get_sqlite_state_path", return_value=db_path),
-            patch("vibe.cli._primary_platform", return_value="slack"),
-            patch(
-                "vibe.cli._wait_for_run_result",
-                side_effect=lambda _store, run_id, **_kwargs: {"id": run_id, "status": "succeeded"},
-            ),
-        ):
-            result = cli.cmd_agent_run(args)
-
-    assert result == 0
-    captured = capsys.readouterr()
-    payload = json.loads(captured.out)
-    stored = request_store.get_run(payload["run"]["id"])
-    assert stored is not None
-    assert stored["callback_session_id"] is None
-    assert stored["callback_status"] is None
-
-
-def test_agent_run_sync_waits_for_run_result(tmp_path: Path, capsys) -> None:
-    db_path = tmp_path / "state" / "vibe.sqlite"
-    agent_store = core.vibe_agents.VibeAgentStore(db_path)
-    agent_store.create(name="worker", backend="codex")
-    request_store = core.scheduled_tasks.TaskExecutionStore(tmp_path / "task_requests")
-    args = _parse_agent_run(["--agent", "worker", "--sync", "--no-callback", "--message", "hi"])
-
-    wait_calls: list[tuple[str, float | None]] = []
-
-    def _wait_for_result(_store, run_id: str, *, wait_timeout: float | None, on_terminal_read=None) -> dict:
-        wait_calls.append((run_id, wait_timeout))
-        return {"id": "done", "status": "succeeded"}
-
-    with (
-        patch("vibe.cli._agent_store", return_value=agent_store),
-        patch("vibe.cli._task_request_store", return_value=request_store),
-        patch("vibe.cli.paths.get_sqlite_state_path", return_value=db_path),
-        patch("vibe.cli._primary_platform", return_value="slack"),
-        patch("vibe.cli._wait_for_run_result", side_effect=_wait_for_result),
-    ):
-        result = cli.cmd_agent_run(args)
-
-    assert result == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["run"] == {"id": "done", "status": "succeeded"}
-    assert len(wait_calls) == 1 and wait_calls[0][1] is None
-    assert request_store.get_run(wait_calls[0][0]) is not None
-
-
-def test_agent_run_sync_wait_timeout_is_passed_to_waiter(tmp_path: Path, capsys) -> None:
-    db_path = tmp_path / "state" / "vibe.sqlite"
-    agent_store = core.vibe_agents.VibeAgentStore(db_path)
-    agent_store.create(name="worker", backend="codex")
-    request_store = core.scheduled_tasks.TaskExecutionStore(tmp_path / "task_requests")
-    args = _parse_agent_run(
-        ["--agent", "worker", "--sync", "--wait-timeout", "2.5", "--no-callback", "--message", "hi"]
-    )
-    wait_timeouts: list[float | None] = []
-
-    def _wait_for_result(_store, _run_id: str, *, wait_timeout: float | None, on_terminal_read=None) -> dict:
-        wait_timeouts.append(wait_timeout)
-        return {"id": "done", "status": "succeeded"}
-
-    with (
-        patch("vibe.cli._agent_store", return_value=agent_store),
-        patch("vibe.cli._task_request_store", return_value=request_store),
-        patch("vibe.cli.paths.get_sqlite_state_path", return_value=db_path),
-        patch("vibe.cli._primary_platform", return_value="slack"),
-        patch("vibe.cli._wait_for_run_result", side_effect=_wait_for_result),
-    ):
-        result = cli.cmd_agent_run(args)
-
-    assert result == 0
-    assert wait_timeouts == [2.5]
-
-
-def test_agent_run_callback_session_records_sync_route_in_sqlite_store(tmp_path: Path, capsys) -> None:
-    from core.services import sessions as sessions_service
-    from sqlalchemy import select
-    from storage.db import create_sqlite_engine
-    from storage.importer import ensure_sqlite_state
-    from storage.models import agent_runs, scope_settings
-    from storage.settings_service import upsert_scope
-
-    state_home = tmp_path / "home"
-    with patch.dict("os.environ", {"AVIBE_HOME": str(state_home)}):
-        ensure_sqlite_state()
-        db_path = state_home / "state" / "vibe.sqlite"
-        agent_store = core.vibe_agents.VibeAgentStore(db_path)
-        agent_store.create(name="worker", backend="codex")
-        with create_sqlite_engine(db_path).begin() as conn:
-            scope_id = upsert_scope(
-                conn,
-                platform="slack",
-                scope_type="channel",
-                native_id="C123",
-                now="2026-06-10T00:00:00Z",
-            )
-            conn.execute(
-                scope_settings.insert().values(
-                    scope_id=scope_id,
-                    enabled=1,
-                    role=None,
-                    workdir=str(tmp_path),
-                    agent_name=None,
-                    agent_backend=None,
-                    agent_variant=None,
-                    model=None,
-                    reasoning_effort=None,
-                    require_mention=None,
-                    settings_version=1,
-                    settings_json="{}",
-                    created_at="2026-06-10T00:00:00Z",
-                    updated_at="2026-06-10T00:00:00Z",
-                )
-            )
-            callback_session = sessions_service.create_session(
-                conn,
-                scope_id=scope_id,
-                agent_backend="codex",
-                agent_name="worker",
-            )
-
-        args = _parse_agent_run(
-            ["--agent", "worker", "--sync", "--callback-session-id", callback_session["id"], "--message", "hi"]
-        )
-
-        with (
-            patch("vibe.cli._agent_store", return_value=agent_store),
-            patch("vibe.cli.paths.get_sqlite_state_path", return_value=db_path),
-            patch("vibe.cli.paths.get_state_dir", return_value=state_home / "state"),
-            patch("vibe.cli._primary_platform", return_value="slack"),
-            patch(
-                "vibe.cli._wait_for_run_result",
-                side_effect=lambda _store, run_id, **_kwargs: {"id": run_id, "status": "succeeded"},
-            ),
-        ):
-            result = cli.cmd_agent_run(args)
-
-        assert result == 0
-        payload = json.loads(capsys.readouterr().out)
-        with create_sqlite_engine(db_path).connect() as conn:
-            assert payload["run"]["number"] == conn.exec_driver_sql(
-                "SELECT number FROM agent_messages WHERE run_id=? AND sender_session_id IS NULL",
-                (payload["run"]["id"],),
-            ).scalar_one()
-            row = conn.execute(
-                select(agent_runs.c.callback_session_id, agent_runs.c.callback_status)
-                .where(agent_runs.c.id == payload["run"]["id"])
-                .limit(1)
-            ).mappings().one()
-        assert row["callback_session_id"] is None
-        assert row["callback_status"] is None
-        assert core.scheduled_tasks.TaskExecutionStore().list_pending_callbacks() == []
-
-
-def test_agent_run_sync_detach_marks_callback_pending(tmp_path: Path, capsys) -> None:
-    from core.services import sessions as sessions_service
-    from sqlalchemy import select
-    from storage.db import create_sqlite_engine
-    from storage.importer import ensure_sqlite_state
-    from storage.models import agent_runs, scope_settings
-    from storage.settings_service import upsert_scope
-
-    state_home = tmp_path / "home"
-    with patch.dict("os.environ", {"AVIBE_HOME": str(state_home)}):
-        ensure_sqlite_state()
-        db_path = state_home / "state" / "vibe.sqlite"
-        agent_store = core.vibe_agents.VibeAgentStore(db_path)
-        agent_store.create(name="worker", backend="codex")
-        with create_sqlite_engine(db_path).begin() as conn:
-            scope_id = upsert_scope(
-                conn,
-                platform="slack",
-                scope_type="channel",
-                native_id="C123",
-                now="2026-06-10T00:00:00Z",
-            )
-            conn.execute(
-                scope_settings.insert().values(
-                    scope_id=scope_id,
-                    enabled=1,
-                    role=None,
-                    workdir=str(tmp_path),
-                    agent_name=None,
-                    agent_backend=None,
-                    agent_variant=None,
-                    model=None,
-                    reasoning_effort=None,
-                    require_mention=None,
-                    settings_version=1,
-                    settings_json="{}",
-                    created_at="2026-06-10T00:00:00Z",
-                    updated_at="2026-06-10T00:00:00Z",
-                )
-            )
-            callback_session = sessions_service.create_session(
-                conn,
-                scope_id=scope_id,
-                agent_backend="codex",
-                agent_name="worker",
-            )
-
-        args = _parse_agent_run(
-            ["--agent", "worker", "--sync", "--callback-session-id", callback_session["id"], "--message", "hi"]
-        )
-
-        # A detached synchronous Agent shell call still arms its failure notice.
-        with (
-            patch.dict("os.environ", {"AVIBE_SESSION_ID": callback_session["id"]}),
-            patch("vibe.cli._supported_task_platforms", return_value={"slack", "avibe"}),
-            patch("vibe.cli._agent_store", return_value=agent_store),
-            patch("vibe.cli.paths.get_sqlite_state_path", return_value=db_path),
-            patch("vibe.cli.paths.get_state_dir", return_value=state_home / "state"),
-            patch("vibe.cli._primary_platform", return_value="slack"),
-            patch(
-                "vibe.cli._wait_for_run_result",
-                side_effect=lambda _store, run_id, **_kwargs: {
-                    "id": run_id,
-                    "status": "running",
-                    "wait_state": "detached",
-                    "handoff_reason": "wait_limit_reached",
-                },
-            ),
-        ):
-            result = cli.cmd_agent_run(args)
-
-        assert result == 0
-        payload = json.loads(capsys.readouterr().out)
-        assert payload["run"]["callback_status"] == "pending"
-        with create_sqlite_engine(db_path).connect() as conn:
-            row = conn.execute(
-                select(agent_runs.c.callback_status, agent_runs.c.callback_completed_at)
-                .where(agent_runs.c.id == payload["run"]["id"])
-                .limit(1)
-            ).mappings().one()
-        assert row["callback_status"] == "pending"
-        assert row["callback_completed_at"] is None
-
-
-def test_agent_run_deprecated_callback_flags_do_not_conflict(tmp_path: Path, capsys) -> None:
-    from storage.db import create_sqlite_engine
-    from storage.importer import ensure_sqlite_state
-    from storage.models import agent_sessions
-    from sqlalchemy import select, func
-
-    state_home = tmp_path / "home"
-    with patch.dict("os.environ", {"AVIBE_HOME": str(state_home)}):
-        ensure_sqlite_state()
-        db_path = state_home / "state" / "vibe.sqlite"
-        agent_store = core.vibe_agents.VibeAgentStore(db_path)
-        agent_store.create(name="worker", backend="codex")
-        args = _parse_agent_run(
-            [
-                "--agent",
-                "worker",
-                "--callback-session-id",
-                "ses-caller",
-                "--no-callback",
-                "--message",
-                "hi",
-            ]
-        )
-
-        with (
-            patch("vibe.cli._agent_store", return_value=agent_store),
-            patch("vibe.cli.paths.get_sqlite_state_path", return_value=db_path),
-            patch("vibe.cli._primary_platform", return_value="slack"),
-        ):
-            result = cli.cmd_agent_run(args)
-
-        engine = create_sqlite_engine(db_path)
-        with engine.connect() as conn:
-            session_count = conn.execute(select(func.count()).select_from(agent_sessions)).scalar_one()
-
-    assert result == 0
-    captured = capsys.readouterr()
-    payload = json.loads(captured.out)
-    assert "callback_session_id" not in payload["run"]
-    assert len(captured.err.splitlines()) == 1 and "deprecated" in captured.err
-    assert session_count == 1
 
 
 def _read_session_workdir(db_path: Path, session_id: str):
@@ -1250,16 +617,6 @@ def test_agent_run_title_belongs_to_new_session(tmp_path, monkeypatch, capsys, p
         engine.dispose()
 
 
-@pytest.mark.parametrize(("target", "title"), [("--session-id", "Rename"), ("--bot", "")])
-def test_agent_run_title_rejected_before_target_lookup(target, title, capsys):
-    args = _parse_agent_run([target, "missing", "--title", title, "--message", "check this"])
-    assert cli.cmd_agent_run(args) == 1
-    error = json.loads(capsys.readouterr().err)
-    assert error["code"] == "title_requires_new_session"
-    assert "--title" in error["error"] and target in error["error"]
-    assert len(error["error"].splitlines()) == 1
-
-
 def test_agent_run_fork_session_reserves_new_session_and_persists_metadata(tmp_path: Path, capsys) -> None:
     from sqlalchemy import select
 
@@ -1285,7 +642,6 @@ def test_agent_run_fork_session_reserves_new_session_and_persists_metadata(tmp_p
                 "gpt-5.2",
                 "--reasoning-effort",
                 "low",
-                "--no-callback",
                 "--message",
                 "continue from here",
             ]
@@ -1375,7 +731,6 @@ def test_agent_run_fork_self_uses_caller_session_and_inherits_scope(tmp_path: Pa
                 "--fork-self",
                 "--agent",
                 "reviewer",
-                "--no-callback",
                 "--message",
                 "continue from here",
             ]
@@ -1422,7 +777,7 @@ def test_agent_run_create_same_scope_snapshots_scope_workdir(tmp_path: Path, cap
         agent_store = core.vibe_agents.VibeAgentStore(db_path)
         agent_store.create(name="worker", backend="codex")
         request_store = core.scheduled_tasks.TaskExecutionStore(tmp_path / "task_requests")
-        args = _parse_agent_run(["--agent", "worker", "--same-scope", "--no-callback", "--message", "hi"])
+        args = _parse_agent_run(["--agent", "worker", "--same-scope", "--message", "hi"])
         monkeypatch.chdir(invoke_dir)
 
         with (
@@ -1469,7 +824,7 @@ def test_agent_run_same_scope_rejects_standalone_caller(tmp_path: Path, capsys) 
         agent_store.create(name="worker", backend="codex")
         request_store = core.scheduled_tasks.TaskExecutionStore(tmp_path / "task_requests")
         args = _parse_agent_run(
-            ["--agent", "worker", "--same-scope", "--no-callback", "--message", "hi"]
+            ["--agent", "worker", "--same-scope", "--message", "hi"]
         )
 
         with (
@@ -1494,7 +849,6 @@ def test_agent_run_same_scope_rejects_standalone_fork_source(monkeypatch) -> Non
             "--fork-session",
             "ses-standalone",
             "--same-scope",
-            "--no-callback",
             "--message",
             "hi",
         ]
@@ -1518,7 +872,6 @@ def test_agent_run_fork_defaults_to_source_scope_not_caller_scope(monkeypatch) -
             "worker",
             "--fork-session",
             "ses-source",
-            "--no-callback",
             "--message",
             "hi",
         ]
@@ -1565,7 +918,6 @@ def test_agent_run_create_scope_id_snapshots_scope_workdir(tmp_path: Path, capsy
                 "worker",
                 "--scope-id",
                 "avibe::project::proj_fork_cli",
-                "--no-callback",
                 "--message",
                 "hi",
             ]
@@ -1611,7 +963,6 @@ def test_agent_run_create_scope_id_requires_existing_scope(tmp_path: Path, capsy
                 "worker",
                 "--scope-id",
                 "avibe::project::missing",
-                "--no-callback",
                 "--message",
                 "hi",
             ]
@@ -1674,7 +1025,6 @@ def test_agent_run_create_scope_id_rejects_archived_project(tmp_path: Path, caps
                 "worker",
                 "--scope-id",
                 scope_id,
-                "--no-callback",
                 "--message",
                 "hi",
             ]
@@ -1709,7 +1059,6 @@ def test_agent_run_fork_rejects_cross_backend_agent(tmp_path: Path, capsys) -> N
                 source_session_id,
                 "--agent",
                 "claude-worker",
-                "--no-callback",
                 "--message",
                 "hi",
             ]
@@ -1752,7 +1101,6 @@ def test_only_fork_self_is_the_agents_own_fork(tmp_path: Path, capsys, flags, se
                 *[source_session_id if flag == "SOURCE" else flag for flag in flags],
                 "--agent",
                 "worker",
-                "--no-callback",
                 "--message",
                 "try the other fix",
             ]
@@ -1823,7 +1171,7 @@ def test_agent_run_callerless_session_workdir_uses_show_workspace(tmp_path: Path
         agent_store = core.vibe_agents.VibeAgentStore(db_path)
         agent_store.create(name="worker", backend="codex")
         request_store = core.scheduled_tasks.TaskExecutionStore(tmp_path / "task_requests")
-        args = _parse_agent_run(["--agent", "worker", "--no-callback", "--message", "hi"])
+        args = _parse_agent_run(["--agent", "worker", "--message", "hi"])
         monkeypatch.chdir(invoke_dir)
 
         with (
@@ -1856,7 +1204,7 @@ def test_agent_run_explicit_cwd_wins(tmp_path: Path, capsys, monkeypatch) -> Non
         agent_store.create(name="worker", backend="codex")
         request_store = core.scheduled_tasks.TaskExecutionStore(tmp_path / "task_requests")
         args = _parse_agent_run(
-            ["--agent", "worker", "--cwd", str(picked_dir), "--no-callback", "--message", "hi"]
+            ["--agent", "worker", "--cwd", str(picked_dir), "--message", "hi"]
         )
         monkeypatch.chdir(invoke_dir)
 
@@ -1884,19 +1232,6 @@ def test_agent_run_cwd_must_exist(tmp_path: Path, capsys) -> None:
     captured = capsys.readouterr()
     payload = json.loads(captured.out or captured.err)
     assert payload["code"] == "cwd_not_found"
-
-
-def test_agent_run_cwd_rejected_with_existing_session(capsys) -> None:
-    """An existing session keeps its own workdir — --cwd cannot re-route it."""
-
-    args = _parse_agent_run(["--session-id", "ses123", "--cwd", "/tmp", "--message", "hi"])
-
-    result = cli.cmd_agent_run(args)
-
-    assert result == 1
-    captured = capsys.readouterr()
-    payload = json.loads(captured.out or captured.err)
-    assert payload["code"] == "cwd_with_existing_session"
 
 
 def test_resolve_run_cwd_defaults_by_session_target(monkeypatch, tmp_path: Path) -> None:
@@ -1942,3 +1277,114 @@ def test_brief_run_payload_parses_supported_iso_instants(activity_at: str) -> No
     )
 
     assert payload["activity_age_seconds"] == 0.0
+
+
+@pytest.mark.parametrize(("argv", "caller", "line"), [
+    (["--bot", "product/50414", "--sync", "--message-file", "/tmp/a b.md"], "sesq7m2x9kf5d",
+     "Not sent: this is now `vibe send product/50414 --text-file '/tmp/a b.md'`."),
+    (["--session-id", "sesk8m4q2p7x", "--queue", "--wait-timeout", "5", "--message", "Update docs"], None,
+     "Not sent: this is now `vibe send sesk8m4q2p7x --when next`, with the text on standard input."),
+    (["--bot", "main", "--sync", "--message", "The backup is done"], "ses_main",
+     "Not sent: this is now `vibe send ses_main`, with the text on standard input."),
+    (["--agent", "worker", "--sync", "--title", "Read\nit", "--message", "x"], "sesq7m2x9kf5d",
+     "Not started: --sync is gone. This is now `vibe agent run --agent worker --title 'Read it' --message '…'`. "
+     "The new Session answers you with a letter."),
+    (["--agent", "worker", "--sync", "--wait-timeout", "0", "--message", "x"], None,
+     "Not started: --sync and --wait-timeout are gone. This is now `vibe agent run --agent worker --message '…'`. "
+     "Nothing waits for it: `vibe runs show RUN` shows how it went, with the id it prints."),
+    (["--callback-session-id", "sesabc", "--sync", "--fork-self", "--visible", "--speed", "fast", "--close-after", "--message", "x"], None,
+     "Not started: --sync is gone. This is now `vibe agent run --fork-self --speed fast --close-after --visible --message '…'`. "
+     "Nothing waits for it: `vibe runs show RUN` shows how it went, with the id it prints."),
+])
+def test_a_form_that_is_gone_answers_with_the_command_to_use_now(monkeypatch, capsys, argv, caller, line):
+    """Owner, 2026-12-28. Sessions have the old forms in their memory and people in scripts: one line, and nothing half done."""
+    import asyncio
+    import shlex
+
+    from core.control_requests import new_request
+    from core.handlers.cli_requests import handle_control_request
+    from vibe import internal_client
+
+    if caller:
+        monkeypatch.setenv("AVIBE_SESSION_ID", caller)
+    args = _parse_agent_run(argv)
+    with monkeypatch.context() as patched:
+        patched.setattr(internal_client, "control_request_sync", lambda *_a, **_k: pytest.fail("the service was asked"))
+        patched.setattr("sys.stdin", None)  # Its words are not even read.
+        assert cli.cmd_agent_run(args) == 2
+    said = capsys.readouterr()
+    assert (said.out, said.err) == ("", line + "\n")
+    # What it names is a command of today.
+    now = shlex.split(line.split("`")[1])[1:]
+    assert cli.build_parser().parse_args(now).command == ("send" if "Not sent" in line else "agent")
+    assert not {"--bot", "--session-id", "--sync", "--queue", "--callback", "--no-callback"} & set(now)
+    assert "--no-reply" not in now or now[0] == "send"
+    # A command from before an update can still be asking this service.
+    arguments = {key: value for key, value in vars(args).items() if value is not None}
+    arguments.pop("message_file", None)
+    answer = asyncio.run(handle_control_request(object(), new_request("agent.run", {**arguments, "message": "x"}).to_payload()))
+    assert (answer["execution"], answer["payload"]["code"]) == ("not_executed", "old_form")
+    assert answer["payload"]["error"].split("`")[0] == line.split("`")[0]
+
+
+@pytest.mark.parametrize(("argv", "note"), [
+    (["--agent", "worker", "--no-callback", "--message", "x"], "--no-callback does nothing any more: whoever you bring in answers with a letter."),
+    (["--agent", "worker", "--callback", "--callback-session-id", "sesabc", "--message", "x"],
+     "--callback and --callback-session-id do nothing any more: whoever you bring in answers with a letter."),
+    (["--agent", "worker", "--queue", "--no-reply", "--message", "x"], "--queue and --no-reply do nothing any more: whoever you bring in answers with a letter."),
+    (["--bot", "reviewer", "--message", "x"], "Old command, gone from 3.2.17. This is now `vibe send reviewer`, with the text on standard input."),
+    (["--agent", "worker", "--message", "x"], ""),
+])
+def test_an_old_form_that_still_does_its_work_says_what_to_use(monkeypatch, capsys, argv, note):
+    """It goes to the service as it is: one from before an update comes along the same way."""
+    from core.control_requests import result
+    from vibe import internal_client
+
+    asked = []
+    monkeypatch.setattr(internal_client, "control_request_sync", lambda payload, **_: asked.append(payload) or result({"ok": True, "run": {"id": "r1", "number": 7}}))
+    assert cli.cmd_agent_run(_parse_agent_run(argv)) == 0
+    said = capsys.readouterr()
+    assert json.loads(said.out)["run"] == {"id": "r1", "number": 7} and said.err == (note and note + "\n")
+    assert [each["operation"] for each in asked] == ["agent.run"]
+
+
+@pytest.mark.parametrize(("argv", "quiet"), [(["--agent", "worker"], False), (["--agent", "worker", "--no-reply"], False), (["--bot", "reviewer", "--no-reply"], True)])
+def test_whoever_is_brought_in_is_asked_for_a_letter_also_with_no_reply(monkeypatch, argv, quiet):
+    """The note says that this option does nothing for a new Session. It did: the new one was told not to write back."""
+    import asyncio
+
+    from core.control_requests import new_request, result
+    from core.handlers import cli_requests
+
+    taken = []
+
+    async def run(_controller, _request, args, _run_sync):
+        taken.append(args)
+        return result({"ok": True})
+
+    monkeypatch.setattr(cli_requests, "_agent_run", run)
+    arguments = {key: value for key, value in vars(_parse_agent_run([*argv, "--message", "x"])).items() if value is not None}
+    asyncio.run(cli_requests.handle_control_request(object(), new_request("agent.run", arguments).to_payload()))
+    assert [bool(args.no_reply) for args in taken] == [quiet]
+
+
+@pytest.mark.parametrize("call", [None, "in-its-turn"])
+@pytest.mark.parametrize(("to", "wakes"), [("sesown1234567", True), ("sesother12345", False)])
+def test_an_old_command_to_itself_wakes_the_session_and_says_nothing_to_the_user(monkeypatch, to, wakes, call):
+    """Once every Session speaks by ``vibe send``, its own id is also its chat. This command has always waked it."""
+    import asyncio
+
+    from core import speech_route
+    from core.control_requests import new_request
+    from core.handlers.cli_requests import handle_control_request
+
+    monkeypatch.setenv("AVIBE_SESSION_ID", "sesown1234567")
+    asked, taken = [], []
+    monkeypatch.setattr(speech_route, "send_room", lambda _controller, request: asked.append(request.arguments["address"]))
+    monkeypatch.setattr(cli, "_enqueue_agent_run", lambda args, **_: taken.append((args.send_address, args.message, args.old_command)) or {"ok": True})
+    arguments = {key: value for key, value in vars(_parse_agent_run(["--session-id", to, "--message", "Go on"])).items() if value is not None}
+    controller = SimpleNamespace(vibe_agent_store=None, scheduled_task_service=SimpleNamespace(request_store=None))
+    answer = asyncio.run(handle_control_request(controller, new_request("agent.run", {**arguments, **({"speech_call": call} if call else {})}).to_payload()))
+    assert answer["payload"].get("ok"), answer["payload"].get("error")
+    assert asked == ([] if wakes else [to])  # Asked where words are spoken only for somebody else.
+    assert taken == [(to, "Go on", f"vibe send {to}")]

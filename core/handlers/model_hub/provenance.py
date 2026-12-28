@@ -132,7 +132,14 @@ class HopOrigin:
         # ensure_ascii makes character count equal to wire byte count.
         if len(value) > SERVED_HOP_HEADER_MAX_BYTES:
             raise ServedHopHeaderTooLarge("Served-hop header exceeds its transport bound")
-        return {SERVED_HOP_HEADER: value, "x-avibe-source-kind": self.source_kind}
+        headers = {SERVED_HOP_HEADER: value, "x-avibe-source-kind": self.source_kind}
+        if self.api == "openai_responses" and self.source_kind == "official_api_key":
+            from vibe.model_hub_runtime.api_key_vendors import responses_reasoning_shape
+
+            shape = responses_reasoning_shape(self.provider, None)
+            if shape:
+                headers["x-avibe-responses-reasoning"] = shape
+        return headers
 
 
 # The user ended the turn: a Stop, or turning its backend off. Its outcome is
@@ -364,6 +371,7 @@ TURN_OUTCOME_RENDERING_AUTHORITY: dict[str, TurnOutcomeRenderingRule] = {
         copy_keys=(
             ("waiting", "modelHub.launch.waiting"),
             ("waiting_without_retry", "modelHub.launch.waiting_without_retry"),
+            ("unreadable", "modelHub.launch.credential_unreadable"),
             ("interrupted", "modelHub.launch.interrupted"),
         ),
         upstream_failure_key="modelHub.launch.last_upstream_failure",
@@ -476,6 +484,58 @@ def _turn_outcome_rule(
     return matches[0]
 
 
+_PROVIDER_DETAIL_NONCONTENT_RE = re.compile(r"[\s\"'`()\[\]{},:]+")
+
+
+def _has_readable_detail_text(detail: str) -> bool:
+    tokens = [tok for tok in _PROVIDER_DETAIL_NONCONTENT_RE.split(detail) if tok]
+    return any(
+        tok.lower() != "null" and any(ch.isalnum() for ch in tok)
+        for tok in tokens
+    )
+
+
+def has_readable_provider_detail(detail: str | None) -> bool:
+    """Whether provider error text holds something a person can read.
+
+    Empty JSON containers (``{}``, ``[]``), JSON objects/lists whose values
+    carry no readable text or number (e.g. ``{"error":{}}``, ``{"error":null}``,
+    ``{"error":{"message":""}}``), bare ``null``, quotes, brackets,
+    punctuation, or whitespace alone carry no explanation; a short word,
+    sentence, or code does. Unparseable/truncated JSON falls back to the plain
+    text check.
+    """
+    if not isinstance(detail, str):
+        return False
+    stripped = detail.strip()
+    if not stripped:
+        return False
+    if stripped[0] in "{[":
+        try:
+            parsed = json.loads(stripped)
+        except (ValueError, RecursionError):
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            stack: list[object] = [parsed]
+            while stack:
+                current = stack.pop()
+                if isinstance(current, dict):
+                    stack.extend(current.values())
+                elif isinstance(current, list):
+                    stack.extend(current)
+                elif current is None or isinstance(current, bool):
+                    continue
+                elif isinstance(current, int):
+                    return True
+                elif isinstance(current, float):
+                    if math.isfinite(current):
+                        return True
+                elif isinstance(current, str) and _has_readable_detail_text(current):
+                    return True
+            return False
+    return _has_readable_detail_text(stripped)
+
+
 def _turn_outcome_variant(
     projection: TurnOutcomeProjectionInput,
     rule: TurnOutcomeRenderingRule,
@@ -492,7 +552,7 @@ def _turn_outcome_variant(
         return "next_current"
     if projection.stream_started and "stream_started" in copy_keys:
         return "stream_started"
-    if projection.upstream_detail and "upstream_detail" in copy_keys:
+    if has_readable_provider_detail(projection.upstream_detail) and "upstream_detail" in copy_keys:
         return "upstream_detail"
     if (
         projection.supply_facts is not None
@@ -501,6 +561,9 @@ def _turn_outcome_variant(
         and "waiting_without_retry" in copy_keys
     ):
         return "waiting_without_retry"
+    blockers = projection.supply_facts.blockers if projection.supply_facts is not None else ()
+    if "unreadable" in copy_keys and {blocker.reason for blocker in blockers} == {"credential_unreadable"}:
+        return "unreadable"
     if (
         projection.supply_facts is not None
         and projection.supply_facts.supply_state in copy_keys
@@ -591,7 +654,7 @@ def produce_turn_outcome(
         source_transition_persisted=source_transition_persisted,
         upstream_detail=(
             upstream_detail
-            if "upstream_detail" in variants and upstream_detail
+            if "upstream_detail" in variants and has_readable_provider_detail(upstream_detail)
             else None
         ),
         refused_sources=refused_sources,
@@ -909,6 +972,9 @@ def render_turn_outcome_copy(
                 f"{blocker.source}{blocker_separator}{label}" if blocker.source else label
             )
         params["blockers"] = i18n_t("modelHub.blockerJoiner", language).join(rendered)
+        if copy.key == "modelHub.launch.credential_unreadable":
+            params["source"] = i18n_t("modelHub.blockerJoiner", language).join(dict.fromkeys(blocker.source for blocker in blockers))
+            params["detail"] = i18n_t("modelHub.errors.credential_storage_unreadable", language)
     if params.get("backend"):
         params["backend"] = display_name_for_backend(params["backend"])
     text = i18n_t(copy.key, language, **params)
@@ -922,7 +988,7 @@ def render_turn_outcome_copy(
             else rule.upstream_failure_without_status_key
         )
     )
-    if failure is not None and failure.detail and suffix_key is not None:
+    if failure is not None and has_readable_provider_detail(failure.detail) and suffix_key is not None:
         text = " ".join((
             text,
             i18n_t(

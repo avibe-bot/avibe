@@ -28,7 +28,7 @@ export default defineConfig({
     },
     {
       name: 'webkit-native-keyboard',
-      testMatch: ['**/native-keyboard.spec.ts', '**/composer-keyboard-visibility.spec.ts', '**/composer-send-tap.spec.ts'],
+      testMatch: ['**/native-keyboard.spec.ts', '**/composer-keyboard-visibility.spec.ts', '**/composer-send-tap.spec.ts', '**/topic-row-swipe.spec.ts', '**/waits-pagination.spec.ts'],
       use: { ...devices['iPhone 13'], browserName: 'webkit' },
     },
   ],

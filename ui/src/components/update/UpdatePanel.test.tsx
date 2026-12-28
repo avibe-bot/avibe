@@ -523,3 +523,122 @@ it('shows the exact slow-install line under the spinner after 5 minutes in en an
     cleanup();
   }
 });
+
+it('UpdatePanel shows the one-line post-rollback notice in EN and ZH across offline/error/disabled/available states and hides it once dismissed', async () => {
+  try {
+    const rolled = modelFromDesktopState({
+      phase: 'current',
+      latest: null,
+      channel: 'test',
+      prereleases: true,
+      skippedVersion: '3.2.15-rc.18',
+      interactive: false,
+      rolledBackFrom: '3.2.15-rc.18',
+    }, { current: '3.2.15-rc.17' });
+    expect(rolled.status).toEqual({ kind: 'rolled-back', version: '3.2.15rc18' });
+
+    render(<I18nextProvider i18n={i18n}><UpdatePanel model={rolled} actions={{}} /></I18nextProvider>);
+    expect(screen.getByText(i18n.t('update.status.rolledBack', { version: '3.2.15rc18' }))).toBeTruthy();
+    expect(screen.queryByRole('button', { name: i18n.t('update.action.update') })).toBeNull();
+    cleanup();
+
+    await i18n.changeLanguage('zh');
+    render(<I18nextProvider i18n={i18n}><UpdatePanel model={rolled} actions={{}} /></I18nextProvider>);
+    expect(screen.getByText(i18n.t('update.status.rolledBack', { version: '3.2.15rc18' }))).toBeTruthy();
+    cleanup();
+    await i18n.changeLanguage('en');
+
+    // Background startup check (non-interactive checking) shows only the one rollback line with no height jump.
+    const bgChecking = modelFromDesktopState({
+      phase: 'checking',
+      latest: null,
+      channel: 'test',
+      prereleases: true,
+      skippedVersion: '3.2.15-rc.18',
+      interactive: false,
+      rolledBackFrom: '3.2.15-rc.18',
+    }, { current: '3.2.15-rc.17' });
+    expect(bgChecking.status).toEqual({ kind: 'rolled-back', version: '3.2.15rc18' });
+    expect(bgChecking.rolledBackFrom).toBeNull();
+
+    // Explicit interactive check keeps the rollback warning while showing the checking spinner.
+    const manualChecking = modelFromDesktopState({
+      phase: 'checking',
+      latest: null,
+      channel: 'test',
+      prereleases: true,
+      skippedVersion: '3.2.15-rc.18',
+      interactive: true,
+      rolledBackFrom: '3.2.15-rc.18',
+    }, { current: '3.2.15-rc.17' });
+    expect(manualChecking.status).toEqual({ kind: 'checking' });
+    expect(manualChecking.rolledBackFrom).toBe('3.2.15rc18');
+
+    // Offline / startup discovery error and disabled updater still show the rollback notice instead of hiding it.
+    for (const phase of ['error', 'disabled', 'idle'] as const) {
+      const preserved = modelFromDesktopState({
+        phase,
+        latest: null,
+        channel: 'test',
+        prereleases: true,
+        skippedVersion: '3.2.15-rc.18',
+        interactive: false,
+        rolledBackFrom: '3.2.15-rc.18',
+      }, { current: '3.2.15-rc.17' });
+      expect(preserved.status).toEqual({ kind: 'rolled-back', version: '3.2.15rc18' });
+    }
+
+    // After the user explicitly clicks Check while the rollback notice is open,
+    // real check outcomes (`current`, `error`) render below the rollback warning.
+    const checkedCurrent = modelFromDesktopState({
+      phase: 'current',
+      latest: null,
+      channel: 'test',
+      prereleases: true,
+      skippedVersion: '3.2.15-rc.18',
+      interactive: false,
+      rolledBackFrom: '3.2.15-rc.18',
+    }, { current: '3.2.15-rc.17', rollbackCheckRequested: true });
+    expect(checkedCurrent.status).toEqual({ kind: 'current' });
+    expect(checkedCurrent.rolledBackFrom).toBe('3.2.15rc18');
+    render(<I18nextProvider i18n={i18n}><UpdatePanel model={checkedCurrent} actions={{}} /></I18nextProvider>);
+    expect(screen.getByText(i18n.t('update.status.rolledBack', { version: '3.2.15rc18' }))).toBeTruthy();
+    expect(screen.getByText(i18n.t('update.status.current'))).toBeTruthy();
+    cleanup();
+
+    const checkedError = modelFromDesktopState({
+      phase: 'error',
+      latest: null,
+      channel: 'test',
+      prereleases: true,
+      skippedVersion: '3.2.15-rc.18',
+      interactive: false,
+      rolledBackFrom: '3.2.15-rc.18',
+    }, { current: '3.2.15-rc.17', rollbackCheckRequested: true });
+    expect(checkedError.status).toEqual({ kind: 'check-failed' });
+    expect(checkedError.rolledBackFrom).toBe('3.2.15rc18');
+    render(<I18nextProvider i18n={i18n}><UpdatePanel model={checkedError} actions={{}} /></I18nextProvider>);
+    expect(screen.getByText(i18n.t('update.status.rolledBack', { version: '3.2.15rc18' }))).toBeTruthy();
+    expect(screen.getByText(i18n.t('update.status.checkFailed'))).toBeTruthy();
+    cleanup();
+
+    // A newer release than the failed one is still offered while keeping the rollback warning visible.
+    const newer = modelFromDesktopState({
+      phase: 'available',
+      latest: '3.2.15-rc.19',
+      channel: 'test',
+      prereleases: true,
+      skippedVersion: '3.2.15-rc.18',
+      interactive: false,
+      rolledBackFrom: '3.2.15-rc.18',
+    }, { current: '3.2.15-rc.17' });
+    expect(newer.status).toEqual({ kind: 'available', version: '3.2.15rc19' });
+    expect(newer.rolledBackFrom).toBe('3.2.15rc18');
+    render(<I18nextProvider i18n={i18n}><UpdatePanel model={newer} actions={{ update: { run: () => {} } }} /></I18nextProvider>);
+    expect(screen.getByText(i18n.t('update.status.rolledBack', { version: '3.2.15rc18' }))).toBeTruthy();
+    expect(screen.getByRole('button', { name: i18n.t('update.action.update') })).toBeTruthy();
+  } finally {
+    await i18n.changeLanguage('en');
+    cleanup();
+  }
+});

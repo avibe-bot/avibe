@@ -26,7 +26,7 @@ The canonical install path should remain the current one-line curl / PowerShell 
   - `avibe init` and `avibe start` map to the default `vibe` startup flow.
   - `avibe status`, `doctor`, `remote`, `upgrade`, `task`, `hook`, and other commands pass through to `vibe`.
   - CI now tests the wrapper and validates the packed npm contents.
-  - A manual GitHub Actions workflow can publish `@avibe/cli` to npm with provenance after npm trusted publishing is configured.
+  - Each stable release publishes `@avibe/cli` at its own version, with provenance (`docs/release.md`).
 
 ## Next High-Leverage Work
 

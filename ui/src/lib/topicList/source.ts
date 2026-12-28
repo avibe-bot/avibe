@@ -29,7 +29,7 @@ import {
   type TopicChange,
   type TopicState,
 } from './state';
-import type { MoveResult, TopicPlace, TopicRowData } from './types';
+import type { MoveResult, TopicPlace, TopicRowData, TopicSearchParams, TopicSearchRow } from './types';
 import type { TopicListAnswer, TopicPageAnswer } from './wire';
 
 // The one list as the server has it: its reads, what the stream says between them,
@@ -530,18 +530,21 @@ export function createTopicListSource() {
       if (pinned && listed && !heldRow(list.state, id)) isMissing(id, keyOf(place));
       return;
     }
-    if (data.event === 'created') {
-      // ``restored`` is this page's own word for a chat brought back into view.
-      if (heldRow(before, id) || !(listed || data.restored)) return;
+    if (data.event === 'created' || data.event === 'restored') {
+      // ``restored`` is either the server's archive-restore event or this page's
+      // own marker for a chat brought back into view.
+      const restored = data.event === 'restored' || Boolean(data.restored);
+      if (heldRow(before, id) || !(listed || restored)) return;
       list.left.delete(id);
-      if (!data.restored && !shows(keyOf(place))) return outdate(keyOf(place));
+      if (!restored && !shows(keyOf(place))) return outdate(keyOf(place));
+      if (restored && listed && !shows(keyOf(place))) outdate(keyOf(place));
       change(expectTopic(id, listed ? place : undefined));
       dueRow(id);
       return;
     }
-    // Input, a Show Page event, or output with nobody replying: only the time moved.
+    // Input or a Show Page event, which may be the last words of the chat, or work that nobody sees: no ``sentence``.
     if (!listed || data.sorted_at === undefined) return;
-    change(answerTopic(id, { sortedAt: data.sorted_at }));
+    change(answerTopic(id, { sentence: data.sentence, sortedAt: data.sorted_at }));
     spoke(id, keyOf(place), data.sorted_at);
   };
 
@@ -752,6 +755,19 @@ export function createTopicListSource() {
     if (had.state !== list.state || had.moves.size > 0) host.publish(list.state, list.shownMoves);
   };
 
+  const search = async ({ q = '', limit = 12, exclude }: TopicSearchParams = {}): Promise<TopicSearchRow[]> => {
+    const mine = list;
+    try {
+      const answer = await host.api().searchTopicList({ q, limit, exclude });
+      return mine === list ? answer.rows : [];
+    } catch (error) {
+      if (mine === list && isDisabled(error)) {
+        host.refused();
+      }
+      throw error;
+    }
+  };
+
   return {
     /** The provider this source reads for, as it is now; before anything else. */
     connect(next: TopicListHost) {
@@ -763,6 +779,7 @@ export function createTopicListSource() {
     tell,
     readList,
     readPlace,
+    search,
     onActivity,
     onInboxRow,
     onUnread,

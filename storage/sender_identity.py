@@ -22,6 +22,7 @@ that follows: both go through ``storage.messages_service``.
 from __future__ import annotations
 
 import logging
+import json
 from typing import Any, Iterable
 
 from sqlalchemy import select
@@ -46,6 +47,11 @@ def organization_instance_id() -> str | None:
     an OIDC subject is unique within an Instance, not across them, and a stale
     row from an earlier pairing is explicitly tolerated on disk.
     """
+    return paired_instance_id(organization_only=True)
+
+
+def paired_instance_id(*, organization_only=False) -> str | None:
+    """Row summaries can name other people on a personal pairing, too."""
     try:
         from core.services import settings as settings_service
 
@@ -53,7 +59,7 @@ def organization_instance_id() -> str | None:
     except Exception:
         logger.debug("Sender identity: instance identity unavailable", exc_info=True)
         return None
-    if cloud.instance_kind != "organization":
+    if organization_only and cloud.instance_kind != "organization":
         return None
     return (cloud.instance_id or "").strip() or None
 
@@ -77,6 +83,7 @@ def resolve_sender_labels(
     subjects: Iterable[str],
     *,
     instance_id: str,
+    owner_subjects: set[str] | None = None,
 ) -> dict[str, str]:
     """Map OIDC subjects to display labels in one query.
 
@@ -94,10 +101,15 @@ def resolve_sender_labels(
     wanted = {subject for subject in subjects if subject}
     if not wanted:
         return {}
+    auth = remote_access_authorizations.c
+    provenance = () if owner_subjects is None else (
+        auth.scope_kind, auth.claims_json,
+    )
     try:
         rows = list(
             conn.execute(
                 select(
+                    *provenance,
                     remote_access_authorizations.c.id,
                     remote_access_authorizations.c.subject,
                     remote_access_authorizations.c.email,
@@ -114,6 +126,16 @@ def resolve_sender_labels(
 
     freshest: dict[str, Any] = {}
     for row in rows:
+        # Older messages had a subject but no authority snapshot. For list
+        # display only, an instance grant can identify the local Owner even
+        # after the login expired or was revoked. This never grants access.
+        if owner_subjects is not None and row['scope_kind'] == 'instance':
+            try:
+                claims = json.loads(row['claims_json'])
+            except (TypeError, ValueError):
+                claims = None
+            if isinstance(claims, dict) and (claims.get('vibe_instance_access_source') or claims.get('instance_access_source')) == 'owner':
+                owner_subjects.add(row['subject'])
         # Only a row that yields a label competes: a scope grant written
         # without an email says nothing about who the person is, so it must
         # not shadow an older row of the same subject that does.
@@ -126,6 +148,54 @@ def resolve_sender_labels(
         if current is None or key > current[0]:
             freshest[subject] = (key, label)
     return {subject: label for subject, (_key, label) in freshest.items()}
+
+
+def row_speakers(conn, writers, reader) -> dict:
+    """Project trusted message provenance, never names supplied in content."""
+    from storage.resource_access_service import RESOURCE_USER_CONTEXT_METADATA_KEY
+    from vibe.authorization import AuthorizationContext, context_from_session_payload, instance_owner_context, same_person
+
+    if not reader or not writers:
+        return {}
+    if not isinstance(reader, AuthorizationContext):
+        reader = context_from_session_payload(reader)
+    speakers, others, legacy = {}, {}, set()
+    paired = None
+    if any(key != 'local' for key, _ in writers.values()):
+        paired = paired_instance_id()
+    for sid, (key, metadata) in writers.items():
+        if key == 'local':
+            writer = instance_owner_context()
+        else:
+            snapshot = metadata.get(RESOURCE_USER_CONTEXT_METADATA_KEY)
+            writer = context_from_session_payload(snapshot if isinstance(snapshot, dict) else {})
+            if writer.instance_id and writer.instance_id != paired:
+                continue
+            if isinstance(key, str) and key.startswith('remote:'):
+                subject = key.removeprefix('remote:').strip()
+                if not subject or writer.subject and subject != writer.subject:
+                    continue
+                if not writer.subject:
+                    legacy.add(sid)
+                    writer = AuthorizationContext(is_remote=True, subject=subject)
+            elif not writer.subject:
+                continue
+        if same_person(reader, writer):
+            speakers[sid] = {'kind': 'you'}
+        elif writer.subject and paired:
+            others[sid] = writer.subject
+    if others:
+        owners = set()
+        labels = resolve_sender_labels(conn, others.values(), instance_id=paired,
+                                       owner_subjects=owners if legacy and reader.owns_instance else None)
+        for sid, subject in others.items():
+            if sid in legacy and subject in owners:
+                speakers[sid] = {'kind': 'you'}
+                continue
+            name = labels.get(subject)
+            if name and '@' not in name:
+                speakers[sid] = {'kind': 'person', 'name': name}
+    return speakers
 
 
 def attach_sender_labels(

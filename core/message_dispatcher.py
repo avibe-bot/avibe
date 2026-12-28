@@ -7,6 +7,7 @@ embedded in ``Controller.emit_agent_message``.
 from __future__ import annotations
 
 import asyncio
+import copy
 import functools
 import hashlib
 import logging
@@ -15,7 +16,7 @@ import tempfile
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence
@@ -28,10 +29,12 @@ from modules.agents.catalog import AGENT_BACKENDS
 from config.platform_registry import get_platform_descriptor
 from config.v2_config import DEFAULT_AGENT_PROGRESS_STYLE
 from modules.im import MessageContext
+from modules.im.one_try import ONE_TRY, Once
 from modules.im.formatters.base_formatter import to_status_label
 from core.delivery_evidence import STAGE_PERSIST, STAGE_SEND, STAGE_STREAM, DeliveryEvidence
 from core.delivery_target import routed_delivery_context
 from core.citations import CitationBundle, materialize_citations
+from core.closing_slip import LAST_WORDS
 from core.mention_resolution import render_im_mentions
 from core import failure_notices
 from core.backend_failure import dispatcher_owns_failure, harness_failure_origin_run_id
@@ -89,7 +92,7 @@ from storage.background import (
 )
 from storage.session_delegations import turn_took_person_input
 from vibe.i18n import t as i18n_t
-from vibe.message_types import TRANSCRIPT_COPY_KEY
+from vibe.message_types import TRANSCRIPT_COPY_KEY, UNFINISHED_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +128,7 @@ async def turn_owes_direct_reply(context: MessageContext, engine: Engine, turn_i
                 if (
                     payload["author"] == "user"
                     and payload["message_kind"] in {"original", "quick_reply", "edited", "unknown"}
+                    and (payload.get("metadata") or {}).get("reaction") is not True  # An emoji of his owes no answer.
                     and payload["text"].strip()
                 ):
                     if is_bot_session(conn, delivery["session_id"]):
@@ -142,6 +146,8 @@ async def turn_owes_direct_reply(context: MessageContext, engine: Engine, turn_i
 # The types the presentation policy decides by name; any other is shown as narration.
 _PRESENTED_TYPES = frozenset({"result", "output", "notify", "system", "assistant", "toolcall"})
 
+#: What a Turn does on the way to its end, shown under 「steps」 and never sent anywhere.
+_STEP_TYPES = frozenset({"assistant", "toolcall"})
 # Harness prompt echo (``emit_harness_prompt``). The echo is context for the reply
 # that follows, not the payload, so a long generated prompt is cut rather than split
 # across messages the way a result is.
@@ -428,6 +434,13 @@ _TURN_REPLY_READ_BACKOFFS: tuple[Optional[float], ...] = (0.1, 0.3, None)
 # that persist across turns and otherwise grow without bound over long uptimes.
 _MAX_THREAD_CURRENT_MESSAGE_IDS = 2048
 _MAX_SESSION_TOKEN_TOTALS = 2048
+
+
+def _unseen(context: MessageContext) -> MessageContext:
+    """The same for what is only written down, and goes out to nobody."""
+    alone = copy.copy(context)
+    alone.platform_specific = {**(context.platform_specific or {}), 'suppress_delivery': True}
+    return alone
 
 
 class ConsolidatedMessageDispatcher:
@@ -1480,6 +1493,19 @@ class ConsolidatedMessageDispatcher:
             except Exception as err:
                 logger.debug("Failed to delete status bubble %s; collapsing instead: %s", bubble_id, err)
         await self._collapse_status_bubble(context, im_client, reason=reason)
+
+    def _who_waits_for_the_end(self, context: MessageContext, runs: list[str] | None = None) -> tuple[bool, bool]:
+        """Whether a Run of this Turn was told to post its result, and whether a script reads it. Asked of the Runs it has taken
+        in: a context can be older than its Turn and still name those of another, and one Turn can hold several."""
+        from storage import turn_speech
+        from storage.db import get_cached_sqlite_engine
+
+        if runs is None:
+            runs = self._durable_accepted_agent_run_ids(context)
+        if not runs:
+            return False, False
+        with get_cached_sqlite_engine().connect() as conn:
+            return turn_speech.posted(conn, runs), bool(turn_speech.reads_the_final_message(conn, runs))
 
     def _record_suppressed_run_message(
         self,
@@ -3075,12 +3101,22 @@ class ConsolidatedMessageDispatcher:
             self._harness_prompt_echo_keys.discard(self._harness_prompt_echo_order.pop(0))
 
     def _topic_private(self, context, output):
+        """Whether this Turn has heard only topics, so that nothing it says belongs in the main chat."""
         from storage import message_deliveries as deliveries
         from storage.db import get_cached_sqlite_engine
 
         spec = context.platform_specific or {}
         if not str(spec.get('delivery_id') or '').startswith(deliveries.TOPIC_INPUT):
             return False
+        if spec.get('speaks_by_send') is True and output.metadata.get('event') == 'backend_failure':
+            # Before acceptance only the Turn owner can distinguish an exhausted
+            # start from a retry, Stop or rejection of just this input.
+            tid = spec.get('turn_token')
+            if not tid:
+                return True
+            with get_cached_sqlite_engine().connect() as conn:
+                turn = deliveries.get_turn(conn, tid)
+            return not turn or turn['start_receipt_outcome'] != 'accepted'
         # The committed response is already classified in its writer. Otherwise
         # use one indexed Turn probe, invalidated by any accepted steer.
         from core.tool_activity import SOURCE_KEY
@@ -3139,6 +3175,8 @@ class ConsolidatedMessageDispatcher:
         - ``"normal"`` (default): delivered / persisted / streamed as usual.
         - ``"process"``: an intermediate ``assistant`` row that stays in the
           process log only and is never promoted to a Web ``interim`` bubble.
+        - ``"unfinished"``: an answer that broke off as its Turn ended; its Web
+          ``interim`` bubble is kept however short it is.
         - ``"silent"``: settles the dot + releases the SSE waiter for a terminal
           ``result``, then returns WITHOUT delivering, persisting, or streaming.
           Used when lifecycle settlement must not add another visible bubble,
@@ -3178,6 +3216,8 @@ class ConsolidatedMessageDispatcher:
         """
         settings_manager = self.controller.get_settings_manager_for_context(context)
         im_client = self._get_im_client(context)
+        if one_try := ONE_TRY.get():
+            im_client = Once(im_client, one_try)
 
         canonical_type = settings_manager._canonicalize_message_type(message_type or "")
         settings_key = self._get_settings_key(context)
@@ -3198,9 +3238,44 @@ class ConsolidatedMessageDispatcher:
             and current_runtime_turn
         )
 
-        topic_private = self._topic_private(context, output_semantics)
-        if topic_private and not mutates_turn_lifecycle:
-            return None
+        marked = (context.platform_specific or {}).get('speaks_by_send') is True
+        speech_end = marked and mutates_turn_lifecycle
+        another_program = posted = a_script_reads_it = last_words = False
+        if marked and not is_error and canonical_type in {'result', 'output'}:
+            from core.caller_context import caller_context_from_platform_payload
+
+            caller = caller_context_from_platform_payload(context.platform_specific, message=context)
+            another_program = bool(caller) and caller.backend not in (None, 'vibey')
+        if speech_end and another_program:
+            join = getattr(getattr(self.controller, 'session_turns', None), '_join_pending_native_start', None)
+            if callable(join):  # Its Runs are on record with its start, and a quick program can be done before that is written.
+                await join(str((context.platform_specific or {}).get('turn_token') or ''))
+            of_its_own = output_semantics.metadata.get(LAST_WORDS)  # Words about something in the background, given before this end.
+            posted, a_script_reads_it = await asyncio.to_thread(self._who_waits_for_the_end, context, of_its_own)
+            last_words = not a_script_reads_it and (len(strip_silent_blocks(text or "").strip()) or of_its_own is not None)
+        if posted:  # What a Run was told to post somewhere is its final message, whatever its Session does.
+            marked = speech_end = last_words = False
+        # No reply of the program is a word of its Session then: not its last one, none it gave before more came in, and
+        # none about something it had in the background (``detached``).
+        unheard = speech_end or (marked and canonical_type in {'result', 'output'} and not is_error
+                                 and (current_runtime_turn or output_semantics.detached))
+        kept = for_a_script = None
+        topic_private = not unheard and self._topic_private(context, output_semantics)
+        if marked and canonical_type == 'assistant':
+            level = 'process'  # Beside the work of who speaks by sending stands no answer, however long the text is.
+        if marked and context.platform != 'avibe' and (canonical_type == 'assistant' or canonical_type == 'toolcall' and 'vibe send' in text):
+            context = _unseen(context)  # In a chat app the one would look like an answer, and the other says one twice.
+        if unheard:
+            if text and text.strip() and another_program:
+                # Vibey's own memory has it. Of another backend it is kept as a step, and goes out to nobody.
+                key = output_semantics.idempotency_key
+                kept = await self.emit_agent_message(_unseen(context), 'assistant', text, parse_mode, citations=citations, output=MessageOutput(
+                    completes_turn=False, completes_run=False, idempotency_key=key) if key else None) or key or 'kept'
+                if speech_end and a_script_reads_it:
+                    for_a_script = materialize_citations(text, citations)
+            text, citations, result_footer = '', None, None
+        if topic_private and not mutates_turn_lifecycle and canonical_type not in _STEP_TYPES:
+            return None  # A step goes on: it stands in the main chat, for the partner's owner.
 
         # A native backend can finish with a visible error result (e.g. Vibey's
         # refused final row) rather than a separate backend_failure notice. It
@@ -3280,16 +3355,20 @@ class ConsolidatedMessageDispatcher:
                 # A quota cut can follow output. Keep Hub facts private to the
                 # terminal writer, independent of unprocessed-input recovery.
                 try:
-                    if registry is not None:
-                        cut = registry.quota_cut_facts(turn_id, backend=backend)
-                        if cut is not None and cut.cause == "quota_exhausted":
-                            from core.backend_failure import _controller_language
+                    from modules.agents.native_quota import quota_cut, sign_in_for_cut
 
-                            quota_evidence["quota_cut"] = {
-                                **asdict(cut), "reset_at": cut.reset_at and cut.reset_at.isoformat(),
-                                "notice_language": _controller_language(self.controller),
-                                **({"held_bot_ending": True} if output_semantics.metadata.get("held_bot_ending") is True else {}),
-                            }
+                    cut = quota_cut(context, registry, turn_id, backend)
+                    if cut:
+                        from core.backend_failure import _controller_language
+
+                        if cut.get("native_channel"):
+                            cut["native_sign_in"] = await asyncio.to_thread(
+                                sign_in_for_cut, self.controller.session_turns._sqlite_engine(), turn_id, context,
+                            )
+                        quota_evidence["quota_cut"] = {
+                            **cut, "notice_language": _controller_language(self.controller),
+                            **({"held_bot_ending": True} if output_semantics.metadata.get("held_bot_ending") is True else {}),
+                        }
                 except Exception:
                     logger.warning("Quota evidence unavailable for Turn=%s", turn_id)
                 if facts is not None and isinstance(facts.backend, str) and isinstance(facts.model, str):
@@ -3305,7 +3384,7 @@ class ConsolidatedMessageDispatcher:
                 has_visible_result=level != "silent" and bool(text and text.strip()),
                 mutates_turn_lifecycle=mutates_turn_lifecycle,
             )
-            if not quota_evidence:
+            if 'quota_cut' not in quota_evidence:
                 output_semantics = self._output_with_turn_fallback_owner(context, output_semantics)
             else:
                 # The terminal writer alone decides whether these inputs transfer.
@@ -3317,8 +3396,9 @@ class ConsolidatedMessageDispatcher:
         # (docs/plans/reply-and-turn-end.md, rule 5).
         ends_without_reply = mutates_turn_lifecycle and not (text and text.strip())
         turn_reply: Optional[str] = None
-        if ends_without_reply and terminal_reason == "done" and output_semantics.settles_run:
+        if not speech_end and ends_without_reply and terminal_reason == "done" and output_semantics.settles_run:
             turn_reply = await self._turn_last_reply(context)
+        turn_reply = turn_reply or for_a_script
         # Persist the exact terminal body in the Turn snapshot before delivery.
         # A steer accepted after this Turn settles can then complete its Agent Run
         # without guessing from transcript order or requiring a live sink.
@@ -3334,14 +3414,6 @@ class ConsolidatedMessageDispatcher:
                 raw_text.strip() and not strip_silent_blocks(raw_text).strip()
             ):
                 quota_evidence['intentional_silence'] = True
-            if enhanced and enhanced.files and context.platform == 'avibe':
-                from storage.agent_session_rows import is_bot_session_id
-
-                # A topic may also have joined a direct Bot Turn by steer.
-                if topic_private or is_bot_session_id((context.platform_specific or {}).get('agent_session_id')):
-                    quota_evidence['topic_media_text'] = materialize_citations(enhanced.visible_text, citations)
-            if enhanced and enhanced.buttons:
-                quota_evidence['topic_buttons'] = [button.text for button in enhanced.buttons]
             manager = getattr(self.controller, "session_turns", None)
             if manager is not None:
                 manager.on_terminal_result(
@@ -3358,6 +3430,7 @@ class ConsolidatedMessageDispatcher:
                         ),
                         "terminal_error": terminal_error,
                         "settles_run": output_semantics.settles_run,
+                        **({LAST_WORDS: last_words} if last_words else {}),
                         **quota_evidence,
                         "output_provenance": output_semantics.provenance(context),
                     },
@@ -3475,7 +3548,7 @@ class ConsolidatedMessageDispatcher:
                     await self._clear_consolidated_state(context)
                 else:
                     settle_invisible_output()
-                return None
+                return kept  # As good as delivered: a program that hears otherwise would say it again.
 
         decision = validate_decision(presentation, self.presentation_policy.decide(presentation))
         # Not outward: local history only, for any context, as a background Session's.
@@ -3772,7 +3845,7 @@ class ConsolidatedMessageDispatcher:
                         terminal_error=terminal_error,
                         output_semantics=output_semantics,
                     )
-                elif canonical_type == "result" or suppressed_trigger_kind not in HARNESS_TRIGGER_KINDS:
+                elif not marked and (canonical_type == "result" or suppressed_trigger_kind not in HARNESS_TRIGGER_KINDS):
                     self._record_suppressed_run_message(
                         context,
                         written_recorded_text,
@@ -3830,9 +3903,10 @@ class ConsolidatedMessageDispatcher:
                 spec = context.platform_specific or {}
                 registry = getattr(getattr(self.controller, "model_hub_turn_gateway", None), "correlation", None)
                 try:
-                    if registry and spec.get("turn_token"):
-                        cut = registry.quota_cut_facts(spec["turn_token"], backend=spec.get("agent_backend"))
-                        stage = cut is not None and cut.cause == "quota_exhausted"
+                    if spec.get("turn_token"):
+                        from modules.agents.native_quota import quota_cut
+
+                        stage = bool(quota_cut(context, registry, spec["turn_token"], spec.get("agent_backend")))
                 except Exception:
                     logger.warning("Quota notice evidence unavailable for Turn=%s", spec.get("turn_token"))
             if stage and not persists_without_delivery:
@@ -4053,11 +4127,14 @@ class ConsolidatedMessageDispatcher:
                                     scheduled_anchor_message_id = attachment_message_id
                         except Exception as err:
                             logger.warning(f"Failed to upload result attachment: {err}")
-                            await im_client.send_message(
-                                target_context,
-                                self._t("error.resultAttachmentUploadFailed"),
-                                parse_mode=parse_mode,
-                            )
+                            if one_try:  # Who said it hears it, not the room.
+                                one_try.lost_files.append("result.md (the full text)")
+                            else:
+                                await im_client.send_message(
+                                    target_context,
+                                    self._t("error.resultAttachmentUploadFailed"),
+                                    parse_mode=parse_mode,
+                                )
 
                 # --- Fallback: card content rejected (e.g. table over limit) ---
                 if primary_message_id is None and display_text:
@@ -4374,7 +4451,7 @@ class ConsolidatedMessageDispatcher:
                 try:
                     if delivered_as_attachment:
                         notice = self._t("info.resultDeliveredAsAttachment")
-                    elif primary_message_id is None and display_text:
+                    elif primary_message_id is None and display_text and not one_try:  # Who said it hears it, not the room.
                         notice = self._t("error.resultDeliveryFailed")
                     else:
                         notice = None
@@ -4454,6 +4531,7 @@ class ConsolidatedMessageDispatcher:
                 narration.text,
                 quick_replies=[b.text for b in _written_buttons(narration.buttons, citations)] or None,
                 citations=citations,
+                metadata={UNFINISHED_KEY: existing_row_id or True} if level == "unfinished" else None,
                 presentation=decision,
             )
         # Persist the intermediate log row BEFORE the mute filter so muted
@@ -4749,6 +4827,8 @@ class ConsolidatedMessageDispatcher:
                 # content (e.g. as a .md upload) rather than recording a partial
                 # as a successful delivery.
                 logger.warning("Split result chunk %d of %d failed to send; abandoning partial split", index, len(chunks))
+                if index and (one_try := ONE_TRY.get()):
+                    one_try.silent = True  # The whole of it would say its beginning a second time.
                 return None
 
             if first_message_id is None:
@@ -4829,8 +4909,20 @@ class ConsolidatedMessageDispatcher:
         """Upload local files referenced by ``file://`` links."""
         import os
         from pathlib import Path
+        from core.folder_health import FolderTimeout, read_folder
         from core.live_database_files import DatabaseReadDenied, require_non_database_file
 
+        def check(path):
+            if not os.path.isfile(path):
+                raise FileNotFoundError(path)
+            resolved = Path(path).resolve(strict=True)
+            require_non_database_file(resolved)
+            return resolved
+
+        lost = []  # By name, where somebody asks what became of them; each is taken off once it is there.
+        if one_try := ONE_TRY.get():
+            lost = one_try.lost_files
+            lost.extend((fl.label or "").strip() or os.path.basename(fl.path) for fl in files)
         if not hasattr(im_client, "upload_file_from_path"):
             logger.debug("IM client does not support upload_file_from_path; skipping file uploads")
             return
@@ -4838,20 +4930,19 @@ class ConsolidatedMessageDispatcher:
         notify_wechat_failure = self._is_wechat_context(context)
 
         for fl in files:
-            if not os.path.isfile(fl.path):
-                logger.warning("File not found, skipping upload: %s", fl.path)
-                continue
-
+            upload_title = name = (fl.label or "").strip() or os.path.basename(fl.path)
             try:
-                resolved = Path(fl.path).resolve(strict=True)
-                await asyncio.to_thread(require_non_database_file, resolved)
+                resolved = await read_folder(Path(fl.path).parent, lambda path=fl.path: check(path))
+            except FolderTimeout:
+                if notify_wechat_failure:
+                    await self._send_file_upload_failure_notice(im_client, context, file_path=None, file_name=upload_title)
+                continue
             except (OSError, ValueError):
                 logger.warning("Cannot resolve file path, skipping: %s", fl.path)
                 continue
 
             # Use link label as title, but preserve file extension so users can
             # download/open files correctly on all platforms.
-            upload_title = (fl.label or "").strip() or os.path.basename(fl.path)
             src_ext = resolved.suffix
             if src_ext and not Path(upload_title).suffix:
                 upload_title = f"{upload_title}{src_ext}"
@@ -4873,8 +4964,8 @@ class ConsolidatedMessageDispatcher:
                         )
                         if notify_wechat_failure and not upload_result:
                             raise RuntimeError("image upload returned no message id")
-                    except DatabaseReadDenied:
-                        continue  # Never retry a protected attachment as another type.
+                    except (DatabaseReadDenied, FolderTimeout):
+                        raise  # Never retry a protected or unavailable attachment as another type.
                     except NotImplementedError:
                         raise
                     except Exception as image_err:
@@ -4894,6 +4985,8 @@ class ConsolidatedMessageDispatcher:
                         file_path=str(resolved),
                         title=upload_title,
                     )
+                if upload_result and name in lost:
+                    lost.remove(name)
                 if notify_wechat_failure and not upload_result:
                     await self._send_file_upload_failure_notice(
                         im_client,
@@ -4903,6 +4996,9 @@ class ConsolidatedMessageDispatcher:
                     )
             except DatabaseReadDenied:
                 continue  # Registration/notification is not an alternative to admission.
+            except FolderTimeout:
+                if notify_wechat_failure:
+                    await self._send_file_upload_failure_notice(im_client, context, file_path=None, file_name=upload_title)
             except NotImplementedError:
                 logger.debug("IM client does not implement file uploads; skipping")
                 return
@@ -4922,6 +5018,7 @@ class ConsolidatedMessageDispatcher:
         *,
         file_path: str,
         file_name: str,
+        prepared=None,
     ) -> Optional[str]:
         """Register a local file under the existing media proxy and return a public URL."""
         from core.live_database_files import DatabaseReadDenied
@@ -4938,6 +5035,10 @@ class ConsolidatedMessageDispatcher:
             base = base_public_url(getattr(self.controller, "config", None))
             if not base:
                 return None
+            if prepared is None:
+                from core.folder_health import read_folder_sync
+                from storage.media_service import prepare_reply_file
+                prepared = read_folder_sync(Path(file_path).parent, lambda: prepare_reply_file(file_path, 'file'))
 
             with sqlite_engine_scope() as engine:
                 with engine.begin() as conn:
@@ -4960,8 +5061,9 @@ class ConsolidatedMessageDispatcher:
                         scope_id=scope_id,
                         session_id=session_id,
                         kind="file",
-                        local_path=file_path,
+                        local_path=prepared[0],
                         file_name=file_name,
+                        prepared=prepared,
                     )
         except DatabaseReadDenied:
             raise
@@ -4976,18 +5078,25 @@ class ConsolidatedMessageDispatcher:
         im_client,
         context: MessageContext,
         *,
-        file_path: str,
+        file_path: str | None,
         file_name: str,
     ) -> None:
-        """Tell WeChat users when native file upload failed instead of leaving only a filename."""
+        """No path after a timeout: report the failed upload without another access."""
+        from core.folder_health import read_folder
         from core.live_database_files import DatabaseReadDenied
+        from storage.media_service import prepare_reply_file
 
-        try:
-            public_url = await asyncio.to_thread(
-                self._register_public_file_download_url, context, file_path=file_path, file_name=file_name,
-            )
-        except DatabaseReadDenied:
-            return
+        public_url = None
+        if file_path is not None:
+            try:
+                prepared = await read_folder(Path(file_path).parent, lambda: prepare_reply_file(file_path, 'file'))
+                public_url = await asyncio.to_thread(
+                    self._register_public_file_download_url, context, file_path=file_path, file_name=file_name, prepared=prepared,
+                )
+            except DatabaseReadDenied:
+                return
+            except (OSError, ValueError):
+                pass
         key = "error.fileAttachmentUploadFailedWithLink" if public_url else "error.fileAttachmentUploadFailedNoLink"
         message = self._t(key, filename=file_name, url=public_url or "")
         try:

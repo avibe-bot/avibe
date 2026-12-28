@@ -14,7 +14,7 @@ Three properties matter:
    second uvicorn worker, no thread bridge.
 2. **Local-only.** POSIX binds a Unix socket. Windows binds an authenticated
    ephemeral listener on the literal IPv4 loopback address.
-3. **Restrictive discovery.** Unix sockets and Windows endpoint descriptors
+3. **Restrictive discovery.** Unix sockets and endpoint descriptors
    use the narrowest practical current-user permissions.
 
 The endpoint set is intentionally tiny; follow-ups can grow it without
@@ -38,11 +38,13 @@ from types import SimpleNamespace
 from typing import Any, Callable, Optional, TYPE_CHECKING
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi.responses import PlainTextResponse, Response, StreamingResponse
+from starlette.datastructures import Headers, MutableHeaders
 
 from config import paths
 from core import control_ipc
 from config.atomic_io import write_atomic
+from core.json_response import JSONResponse
 from core.delivery_target import normalize_message_kind
 from core.services.dispatch import SOURCE_SCHEDULED
 from modules.im.base import MessageContext
@@ -92,6 +94,27 @@ class _RequestBodyTooLarge(RuntimeError):
     """An internal request exceeded its route-specific hard limit."""
 
 
+def _unix_http_protocol():
+    from uvicorn.protocols.http.auto import AutoHTTPProtocol
+
+    class UnixHTTPProtocol(AutoHTTPProtocol):
+        def connection_made(self, transport):
+            super().connection_made(transport)
+            # Uvicorn copies state into each request. Share one lazy lookup
+            # across this connection, never across different connections.
+            from functools import cache
+
+            sock = transport.get_extra_info("socket")
+
+            @cache
+            def earlier_caller():
+                return control_ipc.earlier_unix_caller(sock)
+
+            self.app_state = {**self.app_state, "avibe_earlier_caller": earlier_caller}
+
+    return UnixHTTPProtocol
+
+
 def _create_controller_loop_server(config: Any) -> Any:
     """Create a uvicorn server without taking over process signal handlers."""
 
@@ -129,6 +152,69 @@ def default_socket_path() -> Path:
     return control_ipc.default_unix_socket_path()
 
 
+class _Refusals:
+    """The first refused call is logged at once, all that follow it in one line an hour.
+
+    Without a line nobody can tell whether an older program on this computer was shut out.
+    """
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.timer: asyncio.TimerHandle | None = None
+        self.last = ""
+
+    def note(self, scope, why: str) -> None:
+        self.count += 1
+        # Never the value it sent. The path is the caller's text.
+        self.last = f"{scope['method']} {scope['path'][:80]!r} with {why}"
+        if self.timer is None:
+            self._log()
+
+    def _log(self) -> None:
+        self.timer = None
+        if self.count:
+            logger.warning("Internal API: refused %d call(s), the last one %s", self.count, self.last)
+            self.count = 0
+            self.timer = asyncio.get_running_loop().call_later(3600, self._log)
+
+
+def _control_auth(instance_id: str, bearer_token: str):
+    """Wrap all HTTP routes, including refusals, without buffering streams."""
+    refused = _Refusals()
+
+    def middleware(app):
+        async def authenticate(scope, receive, send):
+            if scope["type"] != "http":
+                return await app(scope, receive, send)
+            values = Headers(scope=scope).getlist("authorization")
+            earlier = scope.get("state", {}).get("avibe_earlier_caller")
+            if not values and earlier is not None and earlier():
+                return await app(scope, receive, send)
+            scheme, separator, credential = (values[0] if len(values) == 1 else "").partition(" ")
+            if not (
+                separator
+                and scheme.lower() == "bearer"
+                and credential.isascii()
+                and hmac.compare_digest(credential, bearer_token)
+            ):
+                refused.note(scope, "a wrong token" if values else "no token")
+                refusal = JSONResponse(
+                    status_code=401, content={"detail": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"}
+                )
+                return await refusal(scope, receive, send)
+
+            async def stamped(message):
+                if message["type"] == "http.response.start":
+                    MutableHeaders(scope=message)[control_ipc.CONTROL_IPC_INSTANCE_HEADER] = instance_id
+                await send(message)
+
+            return await app(scope, receive, stamped)
+
+        return authenticate
+
+    return middleware
+
+
 def create_app(
     controller: "Controller",
     *,
@@ -149,40 +235,23 @@ def create_app(
     mark_controller_process()
     app = FastAPI(
         title="avibe internal dispatch",
+        default_response_class=JSONResponse,
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
     )
     if (instance_id is None) != (bearer_token is None):
-        raise ValueError("Windows control IPC requires both instance ID and bearer token")
+        raise ValueError("control IPC requires both instance ID and bearer token")
     if instance_id is not None and bearer_token is not None:
 
         @app.exception_handler(Exception)
-        async def _windows_control_ipc_server_error(_request: Request, _exc: Exception):
+        async def _control_ipc_server_error(_request: Request, _exc: Exception):
             return PlainTextResponse(
                 "Internal Server Error",
                 status_code=500,
                 headers={control_ipc.CONTROL_IPC_INSTANCE_HEADER: instance_id},
             )
 
-        @app.middleware("http")
-        async def _authenticate_windows_control_ipc(request: Request, call_next):
-            scheme, separator, credential = request.headers.get("authorization", "").partition(" ")
-            authorized = (
-                separator == " "
-                and scheme.lower() == "bearer"
-                and bool(credential)
-                and hmac.compare_digest(credential, bearer_token)
-            )
-            if not authorized:
-                return JSONResponse(
-                    status_code=401,
-                    content={"detail": "unauthorized"},
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-            response = await call_next(request)
-            response.headers[control_ipc.CONTROL_IPC_INSTANCE_HEADER] = instance_id
-            return response
     from core.skill_observability import SkillObservationRecorder
 
     skill_recorder = SkillObservationRecorder()
@@ -376,9 +445,6 @@ def create_app(
 
             return StreamingResponse(device_stream(), media_type="application/x-ndjson")
         live_waiter = payload.get("operation") == "vault.fetch.await" or (
-            payload.get("operation") == "agent.run" and isinstance(arguments, dict)
-            and arguments.get("sync_run") is True
-        ) or (
             payload.get("operation") == "device.voice" and isinstance(arguments, dict)
             and arguments.get("action") in {"transcribe", "speech", "chat", "open"}
         )
@@ -387,8 +453,8 @@ def create_app(
             content = await asyncio.to_thread(_json_bytes, response)
             return Response(content=content, media_type="application/json")
 
-        # Approval, sync-result and device voice waiters belong to this connection.
-        # Disconnect releases Vault ownership, sync-wait suppression and upstream audio/model calls,
+        # Approval and device voice waiters belong to this connection.
+        # Disconnect releases Vault ownership and upstream audio/model calls,
         # not later acknowledge a result which no caller can receive. Ordinary
         # admitted mutations still finish independently of their connection.
         if (payload.get("operation") == "device.voice" and arguments.get("action") == "open"
@@ -1072,7 +1138,7 @@ def create_app(
     async def _desktop_capabilities() -> dict[str, Any]:
         from core.computer_use import (
             COMPUTER_USE_DESKTOP_PROFILE, COMPUTER_USE_SCHEMA_VERSION,
-            COMPUTER_USE_TOOL_PROFILE, windows_computer_use_supported,
+            COMPUTER_USE_TOOL_PROFILE, COMPUTER_USE_WINDOWS_DESKTOP_PROFILE, windows_computer_use_supported,
         )
 
         result = {
@@ -1088,6 +1154,8 @@ def create_app(
             # Schema v1 predates Windows admission. An old Runtime must never
             # authorize a Windows daemon just because it understands the JSON.
             result["computer_use_windows_schema"] = int(windows_computer_use_supported())
+            if result["computer_use_windows_schema"] == 1:
+                result["computer_use_desktop_profile"] = COMPUTER_USE_WINDOWS_DESKTOP_PROFILE
         return result
 
     @app.post("/internal/computer-use")
@@ -2377,7 +2445,8 @@ def create_app(
                 # never fires and the crash-recovery ``running → idle`` reset
                 # (broadcast to no subscriber) would otherwise stay invisible
                 # until a manual reload (Codex P2).
-                yield _sse_event("connected", {})
+                snapshot = getattr(getattr(controller, 'folder_monitor', None), 'snapshot', None)
+                yield _sse_event("connected", {"silent_folders": snapshot} if isinstance(snapshot, list) else {})
                 while True:
                     # Same rule as the UI server's browser feed: a subscriber
                     # that lost an event is not a subscriber any more. Ending it
@@ -2535,13 +2604,8 @@ def create_app(
         Stop button works with just the URL it already has."""
         if archive_turn_id is not None:
             # Recheck the exact target inside Stop, after joining outstanding
-            # writes. Archive already retired the quota queue. Unlike a Bot
-            # reset, this Stop must never grant replay of the stopped Turn.
-            try:
-                result = await manager.cancel(session_id, reset_turn_id=archive_turn_id)
-            finally:
-                if manager._reset_stopped_turns.get(session_id) == archive_turn_id:
-                    manager._reset_stopped_turns.pop(session_id, None)
+            # writes. Archive already retired the quota queue.
+            result = await manager.cancel(session_id, reset_turn_id=archive_turn_id)
         else:
             result = await manager.cancel(session_id, agent_run_id=run_id, person_stop=person_stop)
         status_code = cancel_status_code(result)
@@ -2573,6 +2637,9 @@ def create_app(
         in_flight=in_flight,
     )
 
+    # Last registered is outermost, including the browser channel's AccountOutput.
+    if instance_id is not None and bearer_token is not None:
+        app.add_middleware(_control_auth(instance_id, bearer_token))
     return app
 
 
@@ -2614,9 +2681,7 @@ async def serve(
 ) -> None:
     """Run the internal server forever on the current event loop.
 
-    Returns when the underlying uvicorn server exits. POSIX pre-binds the
-    existing restrictive UDS endpoint. Windows pre-binds an authenticated
-    ephemeral loopback listener and atomically publishes its descriptor before
+    Both hosts pre-bind their listener and publish a private descriptor before
     uvicorn starts accepting requests.
     """
 
@@ -2644,14 +2709,17 @@ async def serve(
             log_config=None,
             access_log=False,
             loop="asyncio",
+            http=_unix_http_protocol() if isinstance(host, control_ipc.PosixUnixSocketHost) else "auto",
             lifespan="off",
         )
         server = _create_controller_loop_server(config)
         server.listening = getattr(controller, "_internal_server_listening", None)
-        bound = host.bind()
+        unix = isinstance(host, control_ipc.PosixUnixSocketHost)
+        bound = await host.start() if unix else host.bind()
         watchdog = getattr(controller, "_loop_watchdog", None)
         try:
-            host.publish(bound)
+            if not unix:
+                host.publish(bound)
             _write_internal_server_status("ready")
             # Freeze the warmed controller heap once, by default. Armed only once this
             # listener is published, so the unfreeze command is reachable for as long

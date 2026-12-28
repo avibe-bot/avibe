@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -477,6 +478,31 @@ async def test_strict_stop_reason_settlement_preserves_partial_text_and_fails(tm
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("said", ["Half.", "\n".join(f"Point {n}." for n in range(1, 8))], ids=["short", "long"])
+@pytest.mark.parametrize("raises", [False, True], ids=["cancelled", "fails_while_stopping"])
+async def test_a_stopped_answer_leaves_no_half(tmp_path: Path, monkeypatch, said, raises) -> None:
+    async with make_agent_harness(tmp_path) as h:
+        if raises:
+            wait = h.agent._wait_prompt_chain
+
+            async def fail_after(turn):
+                await wait(turn)
+                raise RuntimeError("late failure")
+
+            monkeypatch.setattr(h.agent, "_wait_prompt_chain", fail_after)
+            # The Stop must not settle the Turn first: the late failure does.
+            monkeypatch.setattr(h.agent, "_settle_turn_stopped", AsyncMock())
+        request = make_request(message=f"say_then_wait:{said}", workdir=h.workdir)
+        running = h.start_turn(request)
+        await h.wait_for_signal(h.controller.token_noted, running)
+        assert "".join(h.agent._sessions[request.composite_session_id].active_turn.reply_chunks) == said
+        assert await h.agent.handle_stop(request) is True
+        await asyncio.wait_for(running, 15)
+        assert not h.controller.events("assistant")
+        assert bool(h.controller.events("result")[0][2].get("is_error")) is raises
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("blocked_drain", [False, True])
 async def test_handle_stop_and_mid_turn_crash_emit_single_terminal_and_recover(tmp_path: Path, monkeypatch, blocked_drain) -> None:
     monkeypatch.setattr(agy_agent_module, "_STOP_CANCEL_GRACE_SECONDS", 0.2)
@@ -502,6 +528,8 @@ async def test_handle_stop_and_mid_turn_crash_emit_single_terminal_and_recover(t
         crash_req = make_request(message="crash_mid_prompt", workdir=h.workdir)
         await h.agent.handle_message(crash_req)
         assert h.controller.events("assistant")[0][1] == "starting before crash"
+        assert h.controller.events("assistant")[0][2]["level"] == "unfinished"
+        assert h.controller.events("result")[0][2]["output"].metadata["process_ended"] is True
         assert h.controller.emitted[0][0] == "assistant"
         assert "simulated peer crash" in h.controller.events("notify")[0][1] or "exited with code 2" in h.controller.events("notify")[0][1]
         assert h.controller.events("result")[0][2].get("is_error") is True and crash_req.composite_session_id not in h.agent._sessions
@@ -941,6 +969,80 @@ def test_format_tool_activity_renders_real_diff_hunk_preview() -> None:
     truncated = _render("a\n", f"a\n{long_line}\n")
     plus_lines = [line for line in truncated.splitlines() if line.startswith("+ ")]
     assert len(plus_lines) == 1 and plus_lines[0].endswith("...") and len(plus_lines[0][2:]) <= 200
+
+
+def test_format_tool_activity_displays_paths_lexically_without_filesystem_access(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    from modules.agents.acp.activity import _readable_tool_path
+    from modules.agents.acp.events import AcpToolCallUpdate
+
+    def _forbid(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("tool path formatting must not touch the filesystem")
+
+    update = AcpToolCallUpdate(
+        session_id="sess-1",
+        kind="tool_call_update",
+        tool_call_id="tc-paths",
+        title="File /workspace/proj/src/../src/app.py",
+        tool_kind="read",
+        status="completed",
+        raw_input=None,
+        raw_output=None,
+        content=(),
+        diffs=(),
+        locations=(
+            {"path": "/workspace/proj/lib/util.py", "line": 12},
+            {"path": "../outside/readme.md", "line": 3},
+            {"path": "/workspace/proj2/sibling.py", "line": 7},
+        ),
+        raw={},
+    )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "resolve", _forbid)
+        mp.setattr(os.path, "realpath", _forbid)
+        mp.setattr(os, "stat", _forbid)
+        mp.setattr(os, "lstat", _forbid)
+        mp.setattr(os, "getcwd", _forbid)
+
+        samples = [
+            _readable_tool_path("src/../src/app.py", "/workspace/proj/"),
+            _readable_tool_path("/workspace/proj/dir/file.py", "/workspace/proj"),
+            _readable_tool_path("/workspace/proj", "/workspace/proj"),
+            _readable_tool_path("../other/notes.md", "/workspace/proj"),
+            _readable_tool_path("/workspace/proj2/secret.py", "/workspace/proj"),
+            _readable_tool_path("/etc/a/../hosts", "/workspace/proj"),
+            _readable_tool_path("sub/file.py", None),
+        ]
+        rendered, title = acp_runtime_module._format_tool_activity(
+            update,
+            {
+                "cwd": "/workspace/proj/",
+                "title": update.title,
+                "status": "completed",
+                "locations": update.locations,
+            },
+        )
+
+    assert samples == [
+        "src/app.py",
+        "dir/file.py",
+        ".",
+        "/workspace/other/notes.md",
+        "/workspace/proj2/secret.py",
+        "/etc/hosts",
+        "sub/file.py",
+    ]
+    assert title == "File src/app.py"
+    assert rendered.splitlines() == [
+        "File src/app.py (completed)",
+        "lib/util.py:12",
+        "/workspace/outside/readme.md:3",
+        "/workspace/proj2/sibling.py:7",
+    ]
 
 
 @pytest.mark.asyncio

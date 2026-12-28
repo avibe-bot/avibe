@@ -748,4 +748,133 @@ final class DirectPathUseTests: XCTestCase {
         XCTAssertEqual(use.takePendingReturns(for: scope), [])
         XCTAssertEqual(use.takePendingReturns(for: otherScope).count, 1)
     }
+
+    func testTurnCardRecordsEncodeExactInstanceContractAndClampBounds() throws {
+        let clock = DirectPathUseTestClock()
+        let use = DirectPathUse(seconds: { clock.now }, app: "92.2")
+        let record = TurnCardRecord(
+            outcome: .noTurn,
+            lookup: .noActiveTurn,
+            lookupMs: 900_000,
+            runningMs: -25
+        )
+        use.recordTurnCard(record, scope: scope)
+        clock.now += 999_999
+
+        let rows = use.takePendingTurnCards(for: scope)
+        XCTAssertEqual(rows.count, 1)
+        let decoded = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(rows[0].utf8)) as? [String: Any]
+        )
+        let expectedKeys: Set<String> = [
+            "client", "app", "age_s", "outcome", "lookup", "lookup_ms", "running_ms",
+        ]
+        XCTAssertEqual(Set(decoded.keys), expectedKeys)
+        XCTAssertEqual(decoded["client"] as? String, "ios")
+        XCTAssertEqual(decoded["app"] as? String, "92.2")
+        XCTAssertEqual(decoded["age_s"] as? Int, 86_400)
+        XCTAssertEqual(decoded["outcome"] as? String, "no_turn")
+        XCTAssertEqual(decoded["lookup"] as? String, "no_active_turn")
+        XCTAssertEqual(decoded["lookup_ms"] as? Int, 600_000)
+        XCTAssertEqual(decoded["running_ms"] as? Int, -1)
+
+        // Invalid app strings omit `app` so the strict instance parser logs `app=unknown`.
+        for badApp in ["", "92.2-beta", "v92.2", String(repeating: "1", count: 33)] {
+            let badUse = DirectPathUse(seconds: { clock.now }, app: badApp)
+            badUse.recordTurnCard(TurnCardRecord(outcome: .settingOff, lookup: .none), scope: scope)
+            let row = try XCTUnwrap(
+                JSONSerialization.jsonObject(
+                    with: Data(XCTUnwrap(badUse.takePendingTurnCards(for: scope).first).utf8)
+                ) as? [String: Any]
+            )
+            XCTAssertNil(row["app"], "non-conforming app string must be omitted: \(badApp)")
+            XCTAssertEqual(row["age_s"] as? Int, 0)
+            XCTAssertEqual(row["lookup_ms"] as? Int, -1)
+            XCTAssertEqual(row["running_ms"] as? Int, -1)
+        }
+
+        // Closed alphabets match `vibe/direct_rendezvous.py` `_TURN_CARD_WORDS`.
+        XCTAssertEqual(
+            TurnCardRecord.Outcome.allCases.map(\.rawValue),
+            [
+                "would_start", "setting_off", "system_off", "not_active", "not_running",
+                "other_instance", "not_confirmed", "no_turn", "already_shown", "no_push_registration",
+            ]
+        )
+        XCTAssertEqual(
+            TurnCardRecord.Lookup.allCases.map(\.rawValue),
+            ["none", "pending", "ok", "no_active_turn", "refused", "no_answer", "bad_answer"]
+        )
+    }
+
+    func testTurnCardRecordsAreScopedBoundedToEightAndClearedByTakeOrAccountChange() throws {
+        let clock = DirectPathUseTestClock()
+        let use = DirectPathUse(seconds: { clock.now }, app: "92.2")
+        let otherHost = DirectPathUse.Scope(store: scope.store, host: "instance-two.example")
+        let otherStore = DirectPathUse.Scope(store: UUID(), host: scope.host)
+
+        // Cap at 8: oldest dropped, newest 8 kept oldest-first.
+        for idx in 1...10 {
+            clock.now = idx * 10
+            use.recordTurnCard(
+                TurnCardRecord(outcome: .noTurn, lookup: .noActiveTurn, lookupMs: idx, runningMs: idx * 100),
+                scope: scope
+            )
+        }
+        clock.now = 110
+        XCTAssertEqual(use.takePendingTurnCards(for: otherHost), [])
+        XCTAssertEqual(use.takePendingTurnCards(for: otherStore), [])
+
+        let firstTake = use.takePendingTurnCards(for: scope)
+        XCTAssertEqual(firstTake.count, DirectPathUse.turnCardLimit)
+        let lookupTimes = try firstTake.map { row -> Int in
+            let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(row.utf8)) as? [String: Any])
+            return try XCTUnwrap(obj["lookup_ms"] as? Int)
+        }
+        XCTAssertEqual(lookupTimes, Array(3...10))
+        let ages = try firstTake.map { row -> Int in
+            let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(row.utf8)) as? [String: Any])
+            return try XCTUnwrap(obj["age_s"] as? Int)
+        }
+        XCTAssertEqual(ages, (3...10).map { 110 - $0 * 10 })
+        // Claiming drains `scope` atomically so a second take returns nothing.
+        XCTAssertEqual(use.takePendingTurnCards(for: scope), [])
+
+        // Taking `scope` leaves another scope's records untouched.
+        use.recordTurnCard(TurnCardRecord(outcome: .settingOff, lookup: .none), scope: otherHost)
+        use.recordTurnCard(TurnCardRecord(outcome: .wouldStart, lookup: .ok, lookupMs: 25, runningMs: 100), scope: scope)
+        XCTAssertEqual(use.takePendingTurnCards(for: scope).count, 1)
+        XCTAssertEqual(use.takePendingTurnCards(for: otherHost).count, 1)
+
+        // Account change drops everything.
+        use.recordTurnCard(TurnCardRecord(outcome: .systemOff, lookup: .none), scope: otherStore)
+        use.recordTurnCard(TurnCardRecord(outcome: .notActive, lookup: .none), scope: otherHost)
+        use.removeAll()
+        XCTAssertEqual(use.takePendingTurnCards(for: otherHost), [])
+        XCTAssertEqual(use.takePendingTurnCards(for: otherStore), [])
+    }
+
+    func testFailedRendezvousFetchDiscardsAttemptedTurnCardRecordsWithoutRetry() async throws {
+        let clock = DirectPathUseTestClock()
+        let use = DirectPathUse(seconds: { clock.now }, app: "92.2")
+        let targetScope = scope
+        let otherScope = DirectPathUse.Scope(store: targetScope.store, host: "instance-two.example")
+
+        use.recordTurnCard(TurnCardRecord(outcome: .noTurn, lookup: .pending, lookupMs: 50, runningMs: 50), scope: targetScope)
+        use.recordTurnCard(TurnCardRecord(outcome: .wouldStart, lookup: .ok, lookupMs: 20, runningMs: 200), scope: targetScope)
+        use.recordTurnCard(TurnCardRecord(outcome: .settingOff, lookup: .none), scope: otherScope)
+
+        // Atomically claimed before delivery; a failed delivery never puts them back.
+        let claimed = use.takePendingTurnCards(for: targetScope)
+        XCTAssertEqual(claimed.count, 2)
+        XCTAssertEqual(use.takePendingTurnCards(for: targetScope), [])
+
+        // A later leave queues only the new row, while other scopes stay intact.
+        use.recordTurnCard(TurnCardRecord(outcome: .alreadyShown, lookup: .ok, lookupMs: 30, runningMs: 300), scope: targetScope)
+        let nextTake = use.takePendingTurnCards(for: targetScope)
+        XCTAssertEqual(nextTake.count, 1)
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(nextTake[0].utf8)) as? [String: Any])
+        XCTAssertEqual(obj["outcome"] as? String, "already_shown")
+        XCTAssertEqual(use.takePendingTurnCards(for: otherScope).count, 1)
+    }
 }

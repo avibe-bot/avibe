@@ -17,7 +17,9 @@ import re
 import secrets
 import time
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any, AsyncIterator, Dict, Optional
+from weakref import WeakSet
 
 import aiohttp
 
@@ -29,17 +31,20 @@ from core.caller_context import (
     AVIBE_CALLER_REMOTE_ENV,
     AVIBE_CALLER_USER_ID_ENV,
     AVIBE_SESSION_ID_ENV,
+    AVIBE_SPEECH_CALL_ENV,
     caller_env_for_platform_payload,
     validated_caller_env_snapshot,
 )
 from core.agent_output import AgentError, TurnEnd, TurnOutcome, emit_output
 from core.message_output import terminal_output_for
+from core.folder_health import FolderTimeout, read_folder
 from core.managed_skills import (
     BUILTIN_SKILLS_ROOT_ENV,
     managed_skill_environment,
     managed_skill_project_base,
 )
 from core.processing_indicator import STOPPED_REACTION_EMOJI
+from core.speech_route import TURN as SPEAKS_IN_ITS_TURN
 from core.native_dispatch_phase import (
     mark_backend_dispatch_attempted,
     prewrite_user_stop_requested,
@@ -50,7 +55,7 @@ from core.resource_governance import (
     governor_from_controller,
     pids_failure_labels,
 )
-from core.run_settlement import SETTLED_BY_BACKEND_REFRESH
+from core.run_settlement import SETTLED_BY_BACKEND_REFRESH, SETTLED_BY_STOPPED
 from core.runtime_activation import RuntimeActivationIdentity
 from core.runtime_ownership import (
     RuntimeResourceTarget,
@@ -67,7 +72,9 @@ from core.services.agent_steering import (
 )
 from core.system_prompt_injection import (
     build_system_prompt_injection,
+    native_prompt_folder,
     get_enabled_agents_for_prompt,
+    topics_have_names,
 )
 from modules.agents.base import AgentRequest, BaseAgent, message_with_files
 from modules.agents.runtime_generations import RuntimeBinding, RuntimeUnitStopping
@@ -168,6 +175,22 @@ def _caller_context_path_for_server(server: object) -> str | None:
     except (TypeError, OSError):
         return None
     return value or None
+
+
+async def _bind_caller_context(session_id, payload, *, base_env, working_dir, **kwargs):
+    """Only prepare PATH on the folder worker. A late read must never publish a binding."""
+    from core.agent_path import prepend_managed_tools_to_path
+
+    def tool_path():
+        env = {}
+        prepend_managed_tools_to_path(env, base_env=base_env, working_dir=working_dir)
+        return env
+
+    tools = await read_folder(working_dir or ".", tool_path)
+    return await asyncio.to_thread(
+        bind_caller_context_session, session_id, payload, base_env=base_env, working_dir=working_dir,
+        tool_env=tools, **kwargs,
+    )
 
 
 def _binding_path_kwargs(path: str | None) -> dict[str, str]:
@@ -1207,8 +1230,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     continue
             try:
                 bound = bool(
-                    await asyncio.to_thread(
-                        bind_caller_context_session,
+                    await _bind_caller_context(
                         session_id,
                         payload,
                         base_env=os.environ,
@@ -1224,6 +1246,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 )
                 if not bound:
                     return
+            except FolderTimeout:
+                # The poll already exists. Keep renewing without a traceback on every retry.
+                bound = False
             except Exception:
                 logger.warning(
                     "Failed to republish OpenCode caller context for session %s",
@@ -1677,6 +1702,12 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             # request already wait for it, so no successor shares its record.
             await asyncio.wait(cancelled, timeout=2.0)
 
+    @cached_property
+    def _stopped_request_tasks(self) -> WeakSet[asyncio.Task]:
+        # The reaction consumes the session intent. The stream release needs
+        # the exact task, even after Stop returns, without retaining old polls.
+        return WeakSet()
+
     async def handle_message(self, request: AgentRequest) -> None:
         lock = self._session_manager.get_session_lock(request.base_session_id)
         task: Optional[asyncio.Task] = None
@@ -1736,7 +1767,11 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 # without streaming completion support.
                 _mark = getattr(self.controller, "mark_turn_complete", None)
                 if callable(_mark):
-                    _mark(request.context)
+                    # The first release wins, even if Stop's silent result is still pending.
+                    if task.cancelled() and task in self._stopped_request_tasks:
+                        _mark(request.context, settled_by=SETTLED_BY_STOPPED)
+                    else:
+                        _mark(request.context)
 
     async def _process_message(self, request: AgentRequest) -> None:
         turn = _TurnGeneration()
@@ -1819,7 +1854,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 request.context,
                 self.name,
                 str(e),
-                display_text=self._server_start_error_display_text(
+                cause=e,
+                display_text=None if isinstance(e, FolderTimeout) else self._server_start_error_display_text(
                     e,
                     resource_failure=resource_failure,
                 ),
@@ -1870,6 +1906,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 request.context,
                 self.name,
                 str(e),
+                cause=e,
                 display_text=f"{message}{self._resource_failure_suffix(resource_failure)}",
                 request=request,
             )
@@ -2063,17 +2100,15 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             )
 
             project_base = managed_skill_project_base(request.context)
-            managed_skills_env = managed_skill_environment(
-                request.working_path,
-                project_base=project_base,
-            )
+            managed_skills_env = await read_folder(request.working_path, lambda: managed_skill_environment(
+                request.working_path, project_base=project_base,
+            ))
             binding_extra_env = {**caller_context_env, **managed_skills_env}
             binding_token = secrets.token_hex(16)
             binding_payload = request.context.platform_specific or {}
             binding_bound = False
             try:
-                binding_bound = await asyncio.to_thread(
-                    bind_caller_context_session,
+                binding_bound = await _bind_caller_context(
                     session_id,
                     binding_payload,
                     base_env=os.environ,
@@ -2088,6 +2123,9 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     message=request.context,
                     fallback_platform=platform,
                 )
+            except FolderTimeout:
+                # Do not dispatch a fresh Turn without its caller or Skill boundary.
+                raise
             except Exception:
                 logger.warning(
                     "Starting OpenCode turn without caller context for session %s",
@@ -2120,8 +2158,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 context=request.context,
                 fallback_platform=platform,
                 enabled_agents=get_enabled_agents_for_prompt(self.controller),
-                skills_cwd=request.working_path if binding_bound else None,
-                skills_project_base=project_base,
+                names_topics=topics_have_names(),
+                **await native_prompt_folder(request.working_path if binding_bound else None, project_base),
                 skill_catalog_sink=skill_catalog_sink,
                 model=model_str,
             )
@@ -2410,7 +2448,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
 
             resource_failure = resource_failure or self._resource_failure_for_server(server)
             logger.error(f"OpenCode request failed: {error_text}", exc_info=True)
-            await self.record_model_hub_native_failure(request.context, error_text)
+            if not isinstance(e, FolderTimeout):
+                await self.record_model_hub_native_failure(request.context, error_text)
             if native_start_phase != "before_write" and not isinstance(e, OpenCodeHistoryContinuityError):
                 try:
                     abort_server = poll_server or server
@@ -2951,6 +2990,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
             claimed = False
 
         if claimed:
+            self._stopped_request_tasks.add(task)
             # Refresh req_info in case legacy pre-1.18.15 message-order repair
             # rebound the turn to a repaired session ID before abort settled.
             live_req_info = self._session_manager.get_request_session(request.base_session_id)
@@ -3501,6 +3541,8 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     processing_snapshot.get(_CALLER_CONTEXT_ENV_SNAPSHOT_KEY)
                 )
                 restored_context = restored_context_from_poll_info(poll_info)
+                if (restored_context.platform_specific or {}).get("speaks_by_send"):
+                    restored_caller_env[AVIBE_SPEECH_CALL_ENV] = SPEAKS_IN_ITS_TURN
                 if (
                     poll_platform == "avibe"
                     and str(restored_context.user_id or "").startswith("remote:")
@@ -3541,19 +3583,16 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     restored_catalog_root = restored_catalog.get("root")
                 elif catalog_present:
                     restored_catalog_root = ""
-                restored_managed_skills_env = managed_skill_environment(
-                    poll_info.working_path,
-                    project_base=restored_project_base,
-                    builtin_catalog_root=restored_catalog_root,
-                )
+                restored_managed_skills_env = await read_folder(poll_info.working_path, lambda: managed_skill_environment(
+                    poll_info.working_path, project_base=restored_project_base, builtin_catalog_root=restored_catalog_root,
+                ))
                 restored_bound = False
                 restored_bind_attempted = False
                 if server is not None:
                     restored_bind_attempted = True
                     for attempt in range(3):
                         try:
-                            restored_bound = await asyncio.to_thread(
-                                bind_caller_context_session,
+                            restored_bound = await _bind_caller_context(
                                 poll_info.opencode_session_id,
                                 None,
                                 base_env=os.environ,
@@ -3606,6 +3645,10 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         caller_context_binding_generation_id=restored_generation_id,
                     )
                 )
+            except FolderTimeout:
+                self._polls_awaiting_restore.add(session_id)
+                await self._release_binding(binding)
+                continue
             except BaseException:
                 # Until the poll task owns the binding, nothing else releases it.
                 await self._release_binding(binding)
@@ -3732,8 +3775,7 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                     active_binding_generation_id = resolved_generation_id
                     try:
                         active_binding_initially_bound = bool(
-                            await asyncio.to_thread(
-                                bind_caller_context_session,
+                            await _bind_caller_context(
                                 poll_info.opencode_session_id,
                                 None,
                                 base_env=os.environ,

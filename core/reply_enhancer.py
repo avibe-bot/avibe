@@ -798,6 +798,29 @@ def strip_silent_blocks(text: str) -> str:
     return _strip_silent_blocks_with_mask(text)[0]
 
 
+#: A whole envelope is taken in one piece: what its values quote opens nothing.
+_CONTROL_RE = re.compile(
+    r'(?P<whole><envelope(?:[ \t]+[A-Za-z_][A-Za-z0-9_-]*="[^"\r\n]*")*[ \t]*/>)|<(?:silent|envelope)(?![\w-])',
+    re.IGNORECASE,
+)
+#: The name of a control cut at the very end, down to two letters of it, or its closing tag.
+_CUT_CONTROL_NAME_RE = re.compile(
+    r"</?(?:si(?:l(?:en?)?)?|en(?:v(?:e(?:l(?:op?)?)?)?)?|(?<=/)(?:silent|envelope)\s*)\Z", re.IGNORECASE
+)
+
+
+def strip_cut_controls(text: str) -> str:
+    """What a reader may see of an answer that broke off, which can end anywhere inside a private control.
+
+    From a ``<silent`` or ``<envelope`` that is no complete, well-formed tag, everything goes: better a few
+    harmless words lost than a private one shown.
+    """
+    visible, markdown_mask = _strip_silent_blocks_with_mask(text)
+    cut = next((control for control in _CONTROL_RE.finditer(markdown_mask) if not control["whole"]), None)
+    cut = cut or _CUT_CONTROL_NAME_RE.search(markdown_mask)
+    return visible[:cut.start()].rstrip() if cut else visible
+
+
 def _strip_silent_blocks_with_mask(text: str) -> Tuple[str, str]:
     """Remove controls and retain the original Markdown eligibility mask."""
     ranges, markdown_mask = _reply_markdown_source(text)

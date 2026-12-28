@@ -53,7 +53,7 @@ from .identifiers import (
     normalized_model_id,
 )
 from .relay_families import relay_families
-from .member_declarations import record_listing
+from .member_declarations import record_context, record_listing
 from .migration import (
     MigrationConflictError,
     MigrationCredentialsInvalidError,
@@ -442,7 +442,7 @@ class _ModelHubUsageAndProbeMixin:
         )
 
     def start_background_discovery(self) -> None:
-        """Keep Hub Source inventories current until `stop()` retires the schedule."""
+        """Keep Source inventories current until `stop()` retires the schedule."""
 
         task = self._background_discovery_task
         if task is not None and not task.done():
@@ -463,7 +463,35 @@ class _ModelHubUsageAndProbeMixin:
                 return
             except asyncio.TimeoutError:
                 pass
+            if check := self._request_subscription_check():
+                await asyncio.shield(check)
+            if stopping.is_set():
+                return
+            await self._restore_readable_credentials_logged()
+            await self._notify_expired_subscriptions_logged()
             await self._refresh_due_sources_logged()
+
+    async def _restore_readable_credentials_logged(self) -> None:
+        if not self.recovery.unreadable():
+            return
+        try:
+            if await self.adapter.restore_readable_credentials():
+                async with self._mutation_lock:
+                    await self._sync_sources(await asyncio.to_thread(self.store.load))
+            self.recovery.notify()  # A request that waits for another Source may use this one now.
+        except Exception as exc:
+            logger.warning("Model Hub left-out credential check failed: %s", type(exc).__name__)
+
+    async def _notify_expired_subscriptions_logged(self) -> None:
+        try:
+            config = await asyncio.to_thread(self.store.load)
+            if not config.enabled:
+                return
+            from .auth_expired_notices import deliver_expired_subscription_notices
+
+            await deliver_expired_subscription_notices(config.sources, now=self.now())
+        except Exception as exc:
+            logger.warning("Model Hub expired sign-in notice failed: %s", type(exc).__name__)
 
     async def _refresh_due_sources_logged(self, *, max_age: timedelta | None = None) -> None:
         try:
@@ -515,7 +543,7 @@ class _ModelHubUsageAndProbeMixin:
         )
 
     async def _refresh_due_sources(self, *, max_age: timedelta | None = None) -> None:
-        """Refresh, one at a time, each Hub Source whose background listing is due.
+        """Refresh, one at a time, each Source whose background listing is due.
 
         ``max_age`` tightens the period for a viewer's pass; backoff still holds.
         """
@@ -549,10 +577,9 @@ class _ModelHubUsageAndProbeMixin:
 
     @staticmethod
     def _background_discovery_eligible(source: ModelHubSourceConfig) -> bool:
-        # A native CLI keeps its own catalog.
+        # A native Source holds no credential: its CLI answers for its own sign-in.
         return (
-            source.supply_channel == "hub"
-            and bool(source.credential_ref)
+            (source.supply_channel == "native_cli" or bool(source.credential_ref))
             and source.state.detail_key not in _service()._UNDISCOVERABLE_SOURCE_DETAILS
         )
 
@@ -630,6 +657,12 @@ class _ModelHubUsageAndProbeMixin:
         )
         if observed is None or not self._background_discovery_eligible(observed):
             return
+        if observed.supply_channel == "native_cli":
+            try:
+                await self._refresh_native_source(observed)
+            except Exception as exc:
+                self._record_background_discovery_failure(observed, exc)
+            return
         basis = (source_identity(observed), observed.last_discovered_at)
         marked: frozenset[str] | None = None
         try:
@@ -660,6 +693,7 @@ class _ModelHubUsageAndProbeMixin:
                 source = self._source(updated, source_id)
                 await run_owned_in_thread(record_listing, source, discovered)
                 overrides = self._merge_discovered_models(source, discovered)
+                await run_owned_in_thread(record_context, source, discovered)
                 disowned = (marked or frozenset()) - {
                     canonical_model_id(model.id) for model in discovered
                 }
@@ -803,7 +837,12 @@ class _ModelHubUsageAndProbeMixin:
         reader = getattr(self.adapter, "subscription_quota", None)
         if not callable(reader):
             raise SubscriptionQuotaError("unavailable")
-        return await reader(source_id, vendor, credential_ref)
+        try:
+            return await reader(source_id, vendor, credential_ref)
+        except SubscriptionQuotaError as error:
+            if error.reason == "auth_expired":
+                self._request_subscription_check()
+            raise
 
     def _quota_sources_and_identities(self) -> tuple[list[QuotaSourceRef], list[SourceIdentity]]:
         config = self.store.load()
@@ -1239,10 +1278,35 @@ class _ModelHubUsageAndProbeMixin:
         resolved = await self._managed_recovery_route(backend, model_id)
         return resolved is not None and (resolved.backend, resolved.requested_model) == route
 
-    async def route_eligible_for_held_trial(self, backend: str, model_id: str) -> bool:
-        """Admission only: claiming the half-open hop is still the inference owner's job."""
-        route = await self._managed_recovery_route(backend, model_id)
-        return route is not None and any(hop.runnable for hop in route.inspected_hops)
+    async def route_eligible_for_held_trial(
+        self, backend: str, model_id: str, *, quota_cut: dict | None = None,
+    ) -> bool | Callable[[dict | None], bool]:
+        """True for an open route; on a terminal route only due quota cuts share its FIFO."""
+        try:
+            route = await self._managed_recovery_route(backend, model_id)
+            if not route or not route.inspected_hops:
+                return False
+            if any(hop.runnable for hop in route.inspected_hops):
+                return True
+            if not quota_cut or not all(
+                hop.source and hop.model_id and hop.source.state_for(hop.model_id).status == "needs_action"
+                for hop in route.inspected_hops
+            ):
+                return False
+            ids = {hop.source_id for hop in route.inspected_hops}
+            now = self.now()
+
+            def due(cut):
+                return bool(cut and cut.get("source_id") in ids and (
+                    not cut.get("reset_at") or parse_model_hub_timestamp(cut["reset_at"]) <= now
+                ))
+
+            if not due(quota_cut):
+                return False
+            await asyncio.to_thread(self._ensure_config_writable)
+            return due if (await self.adapter.status()).health is EngineHealth.OK else False
+        except Exception:
+            return False
 
     def agent_chain(self, backend: str, model_id: object) -> dict:
         if backend not in MODEL_HUB_BACKENDS or not isinstance(model_id, str) or not model_id:
@@ -1638,14 +1702,22 @@ class _ModelHubUsageAndProbeMixin:
             else "needs_action"
         )
         saved = source.state_for(target_model_id) if target_model_id is not None else source.state
-        if saved.status == status and saved.detail_key == detail_key:
+        unchanged = saved.status == status and saved.detail_key == detail_key
+        if unchanged and (renewal is None or "blocked_at" in source.subscription_times):
             return False
         state = ModelHubSourceStateConfig(status=status, detail_key=detail_key)
+        if renewal is not None:
+            times = {"blocked_at": self.now().isoformat()}
+            if renewal.access_token_expires_at is not None:
+                times["expires_at"] = renewal.access_token_expires_at.isoformat()
+            source = replace(source, subscription_times=times, manual_test_identity=None)
         updated = self._replace_source(
             config, source.with_model_state(target_model_id, state) if target_model_id is not None
             else replace(source, state=state),
         )
         persisted = await self._save_runtime_config(config, updated)
+        if unchanged:
+            return False  # Backfill an older mark without a second transition or event.
         if persisted and target_model_id is not None:
             self.recovery.succeeded(source, target_model_id)
         if persisted and (target_model_id is None or not any(

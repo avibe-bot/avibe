@@ -336,10 +336,9 @@ class FullRuntimeTrial:
                    "--reasoning-effort", self.profile.reasoning_effort)
         instruction_path = self.state / "instruction.txt"
         instruction_path.write_text(instruction, encoding="utf-8")
-        # Explicit asynchronous creation preserves stable ids before waiting.
-        # Expiry of a CLI waiter does not cancel an Agent turn.
+        # The command returns at once with the ids to wait by.
         accepted = self._call("cli", "agent", "run", "--agent", "vibey", "--cwd", str(self.workdir),
-                              "--message-file", str(instruction_path), "--no-callback")
+                              "--message-file", str(instruction_path))
         run_id, session_id = accepted["run"]["id"], accepted["run"]["session_id"]
         self._result.update(run_id=run_id, session_id=session_id)
         deadline = time.monotonic() + self.profile.wall_seconds

@@ -377,7 +377,6 @@
   line-height: 18px;
   color: var(--muted);
 }
-.onboarding-language { position: relative; }
 .onboarding-language-button {
   display: grid;
   place-items: center;
@@ -392,10 +391,6 @@
 .onboarding-language-button:hover { background: var(--surface-2); color: var(--foreground); }
 .onboarding-language-button:focus-visible { outline: 2px solid var(--mint); outline-offset: 2px; }
 .onboarding-language-menu {
-  position: absolute;
-  top: 52px;
-  right: 0;
-  z-index: 50;
   min-width: 160px;
   padding: 6px;
   display: flex;

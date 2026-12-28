@@ -8,6 +8,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.testclient import TestClient
 
+from tests.test_ui_session_stream import isolated_state  # noqa: F401
 from vibe.event_websocket import stream_event_response
 from vibe.ui_compat import TEST_REMOTE_ADDR_HEADER
 
@@ -206,12 +207,11 @@ def test_real_event_endpoints_require_exact_origin(monkeypatch, tmp_path, path):
         assert error.value.code == 1008
 
 
-def test_workbench_socket_runs_http_hooks_and_unsubscribes(monkeypatch, tmp_path):
+def test_workbench_socket_runs_http_hooks_and_unsubscribes(monkeypatch, isolated_state):  # noqa: F811
     from vibe import ui_server
     from vibe.sse_broker import broker
     from vibe.ui_compat import request
 
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     observed = []
 
     def observe():
@@ -228,6 +228,9 @@ def test_workbench_socket_runs_http_hooks_and_unsubscribes(monkeypatch, tmp_path
         assert socket.receive_text() == ": stream connected\n\n"
         assert "event: connected" in socket.receive_text()
         assert broker.subscriber_count() == before + 1
+        assert "bridge.status" in socket.receive_text()
+        broker.publish("inbox.session.updated", {"session_id": "ses_words", "rows": ["first", {"note": "\udc82\ud83d\ude00"}, "last"]})
+        assert '"rows":["first",{"note":"�😀"},"last"]' in socket.receive_text()
     assert observed == [("GET", "/api/events", "cursor", None)]
     assert broker.subscriber_count() == before
 
@@ -337,9 +340,10 @@ def test_show_socket_replays_after_cursor_and_preserves_session_boundary(monkeyp
         assert "id: show_evt_1" in socket.receive_text()
         assert "id: show_evt_2" in socket.receive_text()
         broker.publish("show.dispatch", {"session_id": "another_session", "event": "turn.chunk", "data": {"text": "hidden"}})
-        broker.publish("show.dispatch", {"session_id": "ses_socket", "event": "turn.chunk", "data": {"text": "visible"}})
+        broker.publish("show.dispatch", {"session_id": "ses_socket", "event": "turn.chunk",
+                                         "data": {"text": ["first", "visible\ud800\ud83d\ude00", "last"]}})
         frame = socket.receive_text()
-        assert "visible" in frame
+        assert '["first", "visible�😀", "last"]' in frame
         assert "hidden" not in frame
     assert broker.subscriber_count() == before
 

@@ -95,7 +95,7 @@ const installWebLocks = () => {
 const renderComposer = (
   onSend = vi.fn(() => true),
   sendDisabled = false,
-  readHeldRevision?: () => HeldRevision | null,
+  held?: () => HeldRevision | null,
 ) => render(
   <I18nextProvider i18n={i18n}>
     <ToastProvider>
@@ -103,7 +103,7 @@ const renderComposer = (
         sessionId="pending-session"
         onSend={onSend}
         sendDisabled={sendDisabled}
-        readHeldRevision={readHeldRevision}
+        readHeldRevisions={held && (() => { const one = held(); return one && { held_revision: one }; })}
       />
     </ToastProvider>
   </I18nextProvider>,
@@ -341,7 +341,7 @@ describe('Composer pending voice items', () => {
     }
   });
 
-  it('swallows a throwing readHeldRevision on kept-take Send so the words still send without held_revision', async () => {
+  it('swallows a throwing readHeldRevisions on kept-take Send so the words still send without held_revision', async () => {
     await saveVoiceTake(kept({ id: 'kept-take-throw' }));
     const onSend = vi.fn(() => true);
     renderComposer(onSend, false, () => {

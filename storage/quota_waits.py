@@ -12,6 +12,7 @@ from storage import message_deliveries as deliveries, quota_continuations as quo
 from storage.agent_session_rows import is_bot_session
 from storage.models import message_deliveries, session_turns
 from storage.quota_notices import future_reset
+from vibe.authorization import manages
 
 
 def candidates(conn: Connection, limit: int) -> list[str]:
@@ -55,10 +56,8 @@ def pending_heads(conn: Connection, session_ids: Iterable[str], *, now: datetime
             if row["dedupe_key"] != f"quota:{sid}":
                 continue
             owner = dict(row)
-            if context is not None and not context.is_instance_owner and is_bot_session(conn, sid):
-                identity = deliveries.web_bot_conversation_identity(owner)
-                if not identity or not context.subject or identity.get("sub") != context.subject:
-                    continue
+            if context is not None and not manages(context) and is_bot_session(conn, sid):
+                continue
             ending = quota.current_ending(conn, owner, for_notice=True)
             if not ending:
                 continue

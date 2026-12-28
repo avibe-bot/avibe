@@ -99,6 +99,22 @@ class BaseHandler:
     async def _say_stop_failed(self, context: MessageContext, backend: object = None) -> None:
         await self._say_stop(context, self._t("error.stopFailed" if stop_failed_suggests_new(backend) else "error.stopFailedShort"))
 
+    async def _say_stop_came_late(
+        self, context: MessageContext, *, successor_running: bool, idle_context: MessageContext | None = None,
+        idle_key: str = "command.stop.noActiveSession",
+    ) -> None:
+        """The pressed Turn had ended by itself before the Stop's signal, so this Stop stopped nothing."""
+        if (context.platform_specific or {}).get("suppress_stop_no_active_notice"):
+            return
+        try:
+            if successor_running:
+                # The next Turn works and is unbroken: no advice to start a new conversation, on any backend.
+                await self._say_stop(context, self._t("error.stopFailedShort"))
+            else:
+                await self._say_stop(idle_context or context, f"ℹ️ {self._t(idle_key)}")
+        except Exception:
+            logger.warning("Failed to send room notice for a Stop after its Turn ended", exc_info=True)
+
     def _room_stop_closed(self) -> bool:
         state = _ROOM_STOP_STATE.get()
         return bool(state and state.closed)

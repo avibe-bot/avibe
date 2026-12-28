@@ -65,16 +65,17 @@ def _shape(monkeypatch, case):
 # Snapshot (including tool schemas and diagnostic components) and pending file
 # bytes measured on unmodified 03d3cce47d and verified on #5401's parent
 # 0c0c037758, with fixed inputs, route and clock; repinned in #5507, #5962, #5981,
-# #6192, #6196, #6279, #6416, and for live disk-precedence wording in PRECEDENCE and bot-memory.md.
+# #6192, #6196, #6279, #6416, #6696, for the `delegate-work` rename, and for live disk-precedence wording in PRECEDENCE
+# and bot-memory.md.
 @pytest.mark.parametrize("case,snapshot,pending", [
-    ("web", "29e64457e70ae09553956db8c02b03c3f70ac3fe4cab612f290c34d717878efb",
-     "34a1c68aae3bfdd4a8bfd1da9a72167162c693278906b7909ffb84618a2f0261"),
-    ("main", "0c8e0d69fab1dbf3aa3e4769fc6743fc0c32b3ff02844766f071f3d664e535c1",
-     "a86024fe8da68618ab9e10cbd9d150a8c929fcc54e0a14d1adda37edd6d51dd4"),
-    ("gpt", "52f6da5607b37dbdb979fb495673d9407af0f1445f49ccae07db786bc7c7a563",
-     "ca960715b05180d8ce1a9daadaa9b469c4090b41c6a735267fd73d8f9fd5ace2"),
-    ("truncated", "dc371851bc9a2dd95cd486e9720fc3e26de7aafbb2e369fa9eb190223fb9be35",
-     "78d8ac5851263312d2549de5ea2e376cac1b45f997461be6ae8115da7304a0bf"),
+    ("web", "027c995f52706ef451cb53401eb395e6d508587e70b227c46f4bad702c2e1a37",
+     "84b5e5c128657f71f396bfb7e7792aa8866aeab9b5032131fa70e3809aca8391"),
+    ("main", "2381162e5c5f8a0aa19929846270050629385555f94a10703adbdbe57a3806be",
+     "2e3f8661bf8ec2c2ad3b805d53525634c740ab170635d993549a6ed322f25ff7"),
+    ("gpt", "f803fb683b4d1aba0c40f8198b46d9fd9d2f42a670887baf289da26b2f21df96",
+     "bd4594e294699466379319699802f8c9bbdba9b80c03e78be4a23053382e931d"),
+    ("truncated", "513a60682181321f868a9e6341ff0227a930564be9b9b6267040af66e7891070",
+     "3c326a9bc926d80e342ea16f85854e5267007b5b0f65243df0601ebb3ebaf8d1"),
 ])
 def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatch, tmp_path):
     tools, files, sections = _shape(monkeypatch, case)
@@ -119,7 +120,7 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
         assert snapshots.save("s", decision.state, snapshot=False)
         assert snapshots.load("s").snapshot == state.snapshot
         assert sha256((snapshots.directory("s") / "pending.json").read_bytes()).hexdigest() == (
-            "06d94ff9e9a17d3b26be21478899f08ea6fba9e237d4d2803ea0798bb4f4ffb2"
+            "c49dbdcaa60df7a65b438c59d3a10dcf0626480a5c78f8fb6bab8c4c5fa1cdcf"
         )
     elif case == "truncated":
         assert set(person) == {"file:/g/AGENTS.md", "file:/w/AGENTS.md"}
@@ -138,12 +139,13 @@ def test_whole_master_prefix_and_saved_spans(case, snapshot, pending, monkeypatc
 
 
 # Full detached provider bodies captured independently at gh-v3.2.13rc8 (005ed6fd27); repinned in #5507,
-# #5962, #5981, #6192, #6196, #6279, #6416, and for live disk-precedence wording in PRECEDENCE and bot-memory.md.
+# #5962, #5981, #6192, #6196, #6279, #6416, #6696, for the `delegate-work` rename, for live disk-precedence
+# wording in PRECEDENCE and bot-memory.md, and for partner-topic media/quick-reply support in ReplyTool.spec.description.
 @pytest.mark.parametrize("case,digest", [
-    ("web", "3cbbadeb6c111f151c7e6728005168a09d9abf69cf39155126c4d62a00bf4243"),
+    ("web", "185b2c7e8e3840baea730b786c9c68fdd7e905c61a48b995986c0a35855c4e95"),
     # The main Bot with a bound DM keeps its room-addressed reply tool and rule.
-    ("main", "44033a2f8aebb86cc6e7ee9a22bf274cc076e2adde4b68ca0c43e9c99407691b"),
-    ("truncated", "6e788462a7558b0626330c45f8c33d4d94ec887aa204cfa9e0546a71e07912ca"),
+    ("main", "49c5a38a6df4020c8bbc29a8fbf5aad8585b6c3fa067ddfeed92dd22614406b2"),
+    ("truncated", "8273fa5c3d7bbd79a797f436e511930cdfcc2eb4ba8f6c889ce46923b5f9e390"),
 ])
 async def test_ordinary_detached_wire_matches_rc8(case, digest, engine, session, tmp_path, monkeypatch):
     tools, files, sections = _shape(monkeypatch, case)
@@ -165,7 +167,7 @@ async def test_ordinary_detached_wire_matches_rc8(case, digest, engine, session,
             h.controller.hub_limits["context_window"] = 64_000
         launch = await h.controller._resolve("vibey", "test-model")
         h.controller.model_hub_runtime.describe_vibey_request = AsyncMock(return_value=launch)
-        monkeypatch.setattr(h.agent, "_avibe_sections", AsyncMock(return_value=(sections, None)))
+        monkeypatch.setattr(h.agent, "_avibe_sections", lambda *a, **k: (sections, None))
         monkeypatch.setattr(h.agent, "_turn_environment", lambda *a: {"PATH": ""})
         monkeypatch.setattr("modules.agents.vibey.agent.load_instruction_files", lambda *a, **k: files)
         monkeypatch.setattr("modules.agents.vibey.agent.current_environment", lambda *a, **k: {"os": "fixture OS", "shell": "/bin/sh"})

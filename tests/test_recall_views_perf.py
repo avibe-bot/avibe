@@ -211,6 +211,18 @@ def test_sessions_view_covering_index_plan_and_semantic_parity(tmp_path: Path) -
         assert [row[2] for row in conn.execute(f"PRAGMA index_info({INDEX_NAME})")] == INDEX_COLUMNS
 
 
+def test_left_join_for_one_turn_does_not_materialize_sessions(tmp_path: Path) -> None:
+    db_path = tmp_path / "join.sqlite"
+    migrations.run_migrations(db_path, revision=INDEX_REVISION)
+    _seed_recall_fixture(db_path)
+    steps = _plan(
+        "SELECT t.turn_id, r.agent_name, r.backend FROM turns t "
+        "LEFT JOIN sessions r ON r.session_id=t.session_id WHERE t.turn_id='one'", db_path,
+    )
+    assert any(step.startswith("SEARCH s USING") and "(id=?)" in step for step in steps), steps
+    assert not any(step.startswith(("MATERIALIZE", "SCAN s", "SCAN agent_sessions")) for step in steps), steps
+
+
 def test_digests_point_lookup_stays_indexed_seek_on_agent_sessions(tmp_path: Path) -> None:
     db_path = tmp_path / "digests.sqlite"
     migrations.run_migrations(db_path, revision=INDEX_REVISION)

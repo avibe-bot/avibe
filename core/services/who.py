@@ -19,6 +19,7 @@ from core.bots import bot_display_name, list_bots_in
 from vibe.message_identity import INPUT_TURN_AUTHOR_TYPES
 from storage import quota_waits
 from storage.agent_session_rows import hidden_bot_session_ids, is_bot_session_id, is_partner_topic
+from storage.rooms import TOPIC_INPUT
 from storage.messages_service import normalize_transcript_text
 
 ROW_LIMIT = 12
@@ -142,11 +143,22 @@ class WhoNotFound(ValueError):
     """No visible Bot or Session for this lookup."""
 
 
-def set_line(conn: Connection, session_id: str, line: str | None, now: datetime) -> None:
+def set_when(conn: Connection, session_id: str, line: str) -> None:
+    from storage.message_when import set_when as store_when
+
+    _check_line_owner(conn, session_id)
+    store_when(conn, session_id, line)
+
+
+def _check_line_owner(conn: Connection, session_id: str) -> None:
     if is_partner_topic(session_id):
         raise WhoNotFound(session_id)
     if is_bot_session_id(session_id) and session_id in hidden_bot_session_ids(conn, can_read=True):
         raise WhoNotFound(f"No Session {session_id}.")
+
+
+def set_line(conn: Connection, session_id: str, line: str | None, now: datetime) -> None:
+    _check_line_owner(conn, session_id)
     if line is not None:
         if not line.strip():
             raise ValueError("Write the line, or pass --clear to remove it.")
@@ -180,17 +192,15 @@ _LIVE_STATUSES_SQL = ",".join(f"'{s}'" for s in _LIVE_STATUSES)
 _TURN_RUN = """run_type in ('agent_run','scheduled','task_run','watch','hook_send','webhook','task_escalation')
 AND NOT (run_type in ('scheduled','task_run') AND CASE WHEN json_valid(metadata_json)
  THEN coalesce(json_type(metadata_json,'$.command')='object',0) ELSE 0 END)"""
-# Read the same wait edge from either end. A synchronous reverse request is
-# a wait even after acceptance closed the original pair; an ordinary reply
-# or informational send is not a new delegation.
+# Read the same wait edge from either end: a request that is still on its way. Once it is
+# accepted the pair says so; an ordinary reply or informational send is not a new delegation.
 _DISPATCH_WAIT = """r.source_kind='agent' AND r.run_type='agent_run' AND r.session_id!=r.source_actor
- AND (r.callback_session_id=r.source_actor AND r.callback_status IS NULL OR (
- NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.id=r.delivery_id AND d.state='accepted')
+ AND NOT EXISTS (SELECT 1 FROM message_deliveries d WHERE d.id=r.delivery_id AND d.state='accepted')
  AND NOT EXISTS (SELECT 1 FROM session_delegations p WHERE p.sender_session_id=r.session_id
- AND p.recipient_session_id=r.source_actor) AND NOT EXISTS (SELECT 1 FROM session_delegations p
+ AND p.recipient_session_id=r.source_actor AND p.state IN ('open','notified')) AND NOT EXISTS (SELECT 1 FROM session_delegations p
  WHERE p.sender_session_id=r.source_actor AND p.recipient_session_id=r.session_id AND p.run_id=r.id)
  AND CASE WHEN json_valid(r.metadata_json) THEN coalesce(json_extract(r.metadata_json,'$.no_reply'),0)=0
- ELSE 1 END))"""
+ AND json_extract(r.metadata_json,'$.answers') IS NULL ELSE 1 END"""
 _PROVENANCE = """CASE WHEN json_valid(metadata_json) THEN coalesce(json_extract(metadata_json,
  '$.scheduled_provenance.platform_specific.task_execution_id'),json_extract(metadata_json,
  '$.merged_harness_sources[0].task_execution_id')) END run_id"""
@@ -387,7 +397,7 @@ class Roster:
         order = "ASC" if first else "DESC"
         arm = (
             "SELECT * FROM (SELECT session_id,author,type,id,coalesce(delivered_at,created_at) at "
-            "FROM messages WHERE session_id=? AND type=? AND author=? "
+            f"FROM messages WHERE session_id=? AND type=? AND author=? AND id NOT LIKE '{TOPIC_INPUT}%' "
         )
         sub_null = arm + f"AND delivered_at IS NULL ORDER BY created_at {order}, id {order} LIMIT 1)"
         sub_not_null = arm + f"AND delivered_at IS NOT NULL ORDER BY delivered_at {order}, id {order} LIMIT 1)"
@@ -1118,6 +1128,7 @@ class Roster:
                 recent_hours=hours,
                 recent=[self.detail(i, _batch=detail_batch) for i in shown_recent if self.session(i)],
             )
+            return self._with_when(out, sid)
         return out
 
     def _activity_sets(self, cutoff: str):
@@ -1175,6 +1186,12 @@ class Roster:
             self._task_owners = None
             self._bodies.clear()
 
+    def _with_when(self, detail, sid):
+        line = self.conn.exec_driver_sql('SELECT line FROM session_message_when WHERE session_id=?', (sid,)).scalar()
+        if line:
+            detail['when'] = line
+        return detail
+
     def _snapshot(self, *, session_id, handle, address, query, all_rows):
         if query is not None and query.strip():
             return self.search(query.strip(), all_rows=all_rows)
@@ -1196,7 +1213,7 @@ class Roster:
             if not self.hidden(address) and self.session(address):
                 if all_rows:
                     raise ValueError("--all cannot be used with a Session id.")
-                return {"session": self.detail(address)}
+                return {"session": self._with_when(self.detail(address), address)}
             bot = next((b for b in self.bots.values() if b.handle == address), None)
             if bot is not None:
                 return {"bot": self.bot(bot, detail=True, all_rows=all_rows)}
@@ -1210,15 +1227,22 @@ class Roster:
                 except (LookupError, PermissionError):
                     raise WhoNotFound(session_id) from None
                 return {"session": dict(self.detail(session_id), partner=topic["partner"])}
-            return {"session": self.detail(session_id)}
+            return {"session": self._with_when(self.detail(session_id), session_id)}
         if handle is not None:
             bot = next((b for b in self.bots.values() if b.handle == handle), None)
             if not bot:
                 raise WhoNotFound(f"No Bot @<bot:{handle}>. vibe bot list shows the Bots.")
-            return {"bot": self.bot(bot, detail=True, all_rows=all_rows)}
+            card = self.bot(bot, detail=True, all_rows=all_rows)
+            from core.mail_box import describe
+            describe(self.conn, card, bot.handle, own=bot.session_id == self.caller)
+            return {"bot": card}
         if self.caller and self.session(self.caller):
             out = self.tree(all_rows=all_rows)
             tree_ids = out.pop("_ids")
+            if self.caller in self.bots:
+                from core.mail_box import describe
+                handle = self.bots[self.caller].handle
+                describe(self.conn, out["you"], handle, own=True, group=out if all_rows else None)
             if all_rows:
                 out.update(self.everyone(all_rows=True, exclude=tree_ids))
             return out

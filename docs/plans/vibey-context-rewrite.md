@@ -9,7 +9,7 @@ the live candidate. A warm Session can still show earlier file or catalog
 content until the prefix refreshes. Listing adds no prompt copy or tool grants.
 
 `await VibeyAgent.list_system_blocks(session_id, language=...)` is for trusted
-controller callers under Owner authority. It reuses detached request preparation,
+controller callers under Member-floor (Owner or Member) authority. It reuses detached request preparation,
 not dispatch, export or a provider call. In order, concatenate each block's `text` with
 **no delimiter** to get the exact selected `system`. `chars` counts code points;
 `estimated_tokens` rounds UTF-8 bytes / 4 up per span, not a provider count.
@@ -78,7 +78,7 @@ edits. The decoder verifies the stored bytes first, then ignores an unexpected
 
 Web refusals keep `code` and may add a fixed English `message` for Agents; `feature_off` and `needs_restore_points` also name the `switch` (`context-rewrite` and `restore-points`, respectively).
 
-The Owner's boolean opt-in is `GET` or `PUT`
+The manager (Owner or Member) boolean opt-in is `GET` or `PUT`
 `/api/settings/experimental/context-rewrite` with `{enabled: bool}`. An absent
 `state_meta` key `experimental.context_rewrite.enabled` is off. No migration,
 no setting read on the Turn path. Restore points are independent of these

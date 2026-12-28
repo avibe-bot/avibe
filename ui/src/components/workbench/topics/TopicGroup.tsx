@@ -22,6 +22,7 @@ import type { WorkbenchProject } from '@/context/ApiContext';
 import { useInstanceAuthorization } from '@/context/InstanceAuthorizationContext';
 import { useWorkbenchProjectsActions } from '@/context/WorkbenchProjectsContext';
 import { useCommitOwnTopicAction, useHoldTopicList } from '@/lib/topicList/heldOrder';
+import { DRAG_HANDLE_HOLD } from '@/lib/dragCursor';
 import type { TopicRowData } from '@/lib/topicList/types';
 import { useTopicUnread } from '@/lib/topicList/useTopicUnread';
 
@@ -31,7 +32,8 @@ import type { ProjectDragHandle } from '../SortableProjectList';
 import { SkeletonHandoverRows } from '../listSkeletons';
 import { TopicCount } from './TopicCount';
 import { TopicMoreRow } from './TopicMoreRow';
-import { TopicRow, TopicRowsSkeleton } from './TopicRow';
+import { TopicRow } from './TopicRow';
+import { TopicRowsSkeleton } from './TopicRowsSkeleton';
 import type { TopicMenuHandler } from './topicMenuTypes';
 
 const MenuItem: React.FC<{ icon: LucideIcon; onClick: () => void; danger?: boolean; children: ReactNode }> = ({
@@ -70,6 +72,7 @@ export interface TopicGroupProps {
   onLeaveToChat: () => void;
   onLoadMore: (projectId: string) => void;
   onTopicMenu?: TopicMenuHandler;
+  onTopicLeave?: (topic: TopicRowData) => void;
   renamingSessionId?: string | null;
   onRenameDone?: () => void;
   onNewTopicInProject?: (projectId: string) => void;
@@ -97,6 +100,7 @@ export const TopicGroup = memo(function TopicGroup({
   onLeaveToChat,
   onLoadMore,
   onTopicMenu,
+  onTopicLeave,
   renamingSessionId,
   onRenameDone,
   onNewTopicInProject,
@@ -215,9 +219,9 @@ export const TopicGroup = memo(function TopicGroup({
             className="project-drag-header flex min-w-0 flex-1 items-center gap-2.5 px-4 py-3.5 text-left"
           >
             {open ? (
-              <FolderOpen className="project-drag-icon size-4 shrink-0 text-cyan-ink" />
+              <FolderOpen data-drag-handle={dragHandle?.['aria-describedby'] ? DRAG_HANDLE_HOLD : undefined} className="project-drag-icon size-4 shrink-0 text-cyan-ink" />
             ) : (
-              <Folder className="project-drag-icon size-4 shrink-0 text-muted" />
+              <Folder data-drag-handle={dragHandle?.['aria-describedby'] ? DRAG_HANDLE_HOLD : undefined} className="project-drag-icon size-4 shrink-0 text-muted" />
             )}
             <span className="pointer-events-none min-w-0 flex-1 truncate text-sm font-semibold">{project.display_name}</span>
             <TopicCount count={headerUnread} className="pointer-events-none" />
@@ -339,6 +343,7 @@ export const TopicGroup = memo(function TopicGroup({
                 topic={topic}
                 unread={unread.of(topic.id)}
                 onMenu={onTopicMenu}
+                onLeave={onTopicLeave}
                 onOpen={onLeaveToChat}
                 renaming={renamingSessionId === topic.id}
                 onRenameDone={onRenameDone}

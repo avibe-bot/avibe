@@ -70,6 +70,8 @@ vi.mock('@/context/useUnsavedChangesActionGuard', () => ({
 }));
 
 const stableApi = {
+  getSession: vi.fn(async (id: string): Promise<unknown> => ({ id, agent_name: id.slice(4), agent_backend: 'vibey', model: `model of ${id}`, speed: null })),
+  updateSession: vi.fn(async () => ({})),
   listVibeAgents: vi.fn(async () => ({
     agents: mocks.agents,
     default_agent_name: mocks.defaultAgentName,
@@ -128,7 +130,12 @@ vi.mock('../AgentRoutePicker', () => ({
   AgentRoutePicker: (props: Record<string, unknown>) => {
     const value = props.value as { model?: string | null };
     return (
-      <button type="button" data-testid="mock-route-picker" data-agent-locked={String(Boolean(props.agentLocked))}>
+      <button
+        type="button"
+        data-testid="mock-route-picker"
+        data-agent-locked={String(Boolean(props.agentLocked))}
+        onClick={() => (props.onChange as (patch: object) => void)({ model: 'another' })}
+      >
         {value?.model ?? 'model'}
       </button>
     );
@@ -784,12 +791,23 @@ describe('NewTopicPage', () => {
     it('stands there with the partner of the address, asks for nothing, and sends nothing but the partner', async () => {
       renderNewTopic(['/projects', '/topics/new?with=product']);
       expect(screen.getByRole('heading', { name: 'Product' })).toBeTruthy();
-      expect(document.querySelectorAll('[data-new-topic-page] button')).toHaveLength(2); // Back and Send
-      expect(screen.queryByTestId('mock-route-picker')).toBeNull();
+      // Back, the partner's own model, and Send.
+      expect(document.querySelector('[data-route-picker-skeleton]')).toBeTruthy();
+      expect((await screen.findByTestId('mock-route-picker')).textContent).toBe('model of ses_product');
+      expect(document.querySelectorAll('[data-new-topic-page] button')).toHaveLength(3);
 
       write('A thought');
       await waitFor(() => expect(screen.getByTestId('chat-route')).toBeTruthy());
       expect(mocks.createSessionForProject.mock.calls).toEqual([[null, { partner: 'product' }]]);
+    });
+
+    it.each(['', '&project=proj_1'])('picks the model for the partner, as in its chat (%s)', async (place) => {
+      renderNewTopic(['/projects', `/topics/new?with=product${place}`]);
+      fireEvent.click(await screen.findByTestId('mock-route-picker'));
+      expect(screen.getByTestId('mock-route-picker').textContent).toBe('another');
+      await waitFor(() => expect(stableApi.updateSession).toHaveBeenCalledWith('ses_product', { model: 'another' }));
+      expect(screen.getByTestId('mock-route-picker').getAttribute('data-agent-locked')).toBe('true');
+      expect(mocks.createSessionForProject).not.toHaveBeenCalled();
     });
 
     it('sends a file to the partner, into the topic it begins, also without words', async () => {

@@ -3,6 +3,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 import json
+from dataclasses import replace
 import os
 import sqlite3
 from threading import Event
@@ -282,8 +283,6 @@ def test_schedule_cli_member_floor_requires_own_link(local_flow):
 def test_account_items_do_not_upgrade_callback_authority(local_flow, deny_callback):
     from core import scheduled_tasks
     from storage import resource_access_service as access
-    from storage.models import agents
-
     origin, _, _, _ = local_flow
     bot_origin = service.Invocation('ses_main', origin.authority)
     member = service.Invocation('ses_own', AuthorizationContext(instance_role='member', instance_id='instance',
@@ -295,8 +294,9 @@ def test_account_items_do_not_upgrade_callback_authority(local_flow, deny_callba
             db.execute(agent_sessions.insert().values({**source, 'id': sid, 'session_anchor': sid,
                 'native_session_id': sid, 'scope_id': None}))
         service._session(db, member.session_id, member.authority, edit=True)
+        service._session(db, bot_origin.session_id, member.authority, edit=True)
         with pytest.raises(MobileError, match='session_not_found'):
-            service._session(db, bot_origin.session_id, member.authority, edit=True)
+            service._session(db, bot_origin.session_id, replace(member.authority, instance_role='viewer'), edit=True)
     foreign = create(bot_origin)
     assert devices.list_items(member, 'alarm') == {'items': []}
     with pytest.raises(MobileError, match='request_not_found'):
@@ -311,11 +311,7 @@ def test_account_items_do_not_upgrade_callback_authority(local_flow, deny_callba
         snapshot = json.loads(db.execute('SELECT invocation_metadata FROM channel_requests WHERE id=?', (own_request['id'],)).fetchone()[0])
     if deny_callback:
         with engine.begin() as db:
-            db.execute(agents.insert().values(
-                id='bot-own', name='own', normalized_name='own', backend='vibey', enabled=1,
-                source='user', metadata_json='{"bot": {"handle": "own"}}',
-                created_at=source['created_at'], updated_at=source['updated_at'],
-            ))
+            db.execute(agent_sessions.delete().where(agent_sessions.c.id == member.session_id))
     recovery.recover(scheduled_tasks.TaskExecutionStore())
     with engine.connect() as db:
         callbacks = {r.source_actor: r for r in db.execute(agent_runs.select())}

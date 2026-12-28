@@ -1,5 +1,6 @@
 /* @vitest-environment jsdom */
 
+import { useState } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
@@ -12,7 +13,7 @@ import { rememberFastModels } from '../../lib/modelLabelMemory';
 import { RouteSurfaceActiveContext } from '../../lib/routeSurfaceActivity';
 import { OWNER_INSTANCE_CAPABILITIES, type InstanceCapabilities, type InstanceRole } from '../../lib/sessionInfo';
 import { capabilitiesFor } from '../../lib/testing/instanceRoleCapabilities';
-import { AgentsPage } from './AgentsPage';
+import { AgentsPage, PartnerAgentDetail } from './AgentsPage';
 
 type FakeApi = {
   listVibeAgents: ReturnType<typeof vi.fn>;
@@ -215,7 +216,9 @@ const renderAgents = (
     role = 'owner',
     capabilities = OWNER_INSTANCE_CAPABILITIES,
     initialEntry = '/agents?agent=cso',
+    page = <PartnerAgentDetail agentName="cso" onClose={vi.fn()} />,
   }: {
+    page?: React.ReactNode;
     bots: BotsState;
     role?: InstanceRole;
     capabilities?: InstanceCapabilities;
@@ -228,7 +231,7 @@ const renderAgents = (
       <BotsContext.Provider value={bots}>
         <InstanceAuthorizationContext.Provider value={{ remote: false, instanceKind: null, instanceRole: role, capabilities }}>
           <MemoryRouter initialEntries={[initialEntry]}>
-            <AgentsPage />
+            {page}
           </MemoryRouter>
         </InstanceAuthorizationContext.Provider>
       </BotsContext.Provider>
@@ -270,7 +273,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-describe('ONE MODEL PER PARTNER on AgentsPage', () => {
+describe('ONE MODEL PER PARTNER on PartnerAgentDetail', () => {
   it('shows the Speed row with chat.picker.speed only for partners, disabled until catalog answers, never for ordinary Agents', async () => {
     deferCatalog = true;
     const plain: VibeAgentBrief = {
@@ -280,7 +283,7 @@ describe('ONE MODEL PER PARTNER on AgentsPage', () => {
     const cso = botRow('cso');
     const agentsRef = { current: [plain, cso] };
     const api = makeApi(agentsRef);
-    renderAgents(api, { bots: makeBotsState([makeBot('cso')]), initialEntry: '/agents?agent=cso' });
+    const partnerView = renderAgents(api, { bots: makeBotsState([makeBot('cso')]), initialEntry: '/agents?agent=cso' });
 
     await waitFor(() => expect(within(panel()).getByText('chat.picker.speed')).toBeTruthy());
     // Wait for AgentDetailPanel's passive useEffect to actually start the catalog read
@@ -301,11 +304,17 @@ describe('ONE MODEL PER PARTNER on AgentsPage', () => {
     });
     await waitFor(() => expect(speedBtn.disabled).toBe(false));
     expect(speedBtn.getAttribute('aria-pressed')).toBe('false');
+    partnerView.unmount();
 
-    // Switch to the ordinary Agent: no Speed row.
-    const plainBtn = screen.getByText('vibey').closest('button')!;
-    fireEvent.click(plainBtn);
-    await waitFor(() => expect(within(panel()).queryByText('chat.picker.speed')).toBeNull());
+    // Ordinary Agent on Agent templates: no Speed row.
+    renderAgents(api, {
+      bots: makeBotsState([makeBot('cso')]),
+      initialEntry: '/agents?tab=definitions&agent=vibey',
+      page: <AgentsPage />,
+    });
+    await waitFor(() => expect(panel()).toBeTruthy());
+    await waitFor(() => expect(within(panel()).getByDisplayValue('Ordinary Agent')).toBeTruthy());
+    expect(within(panel()).queryByText('chat.picker.speed')).toBeNull();
     expect(within(panel()).queryByRole('button', { name: 'chat.picker.fast' })).toBeNull();
   });
 
@@ -439,7 +448,7 @@ describe('ONE MODEL PER PARTNER on AgentsPage', () => {
     });
   });
 
-  it('still sends a queued partner edit after leaving AgentsPage while the first PATCH is in flight', async () => {
+  it('still sends a queued partner edit after leaving PartnerAgentDetail while the first PATCH is in flight', async () => {
     const cso = botRow('cso', { model: 'claude-opus-5-5', reasoning_effort: 'medium', speed: null });
     const agentsRef = { current: [cso] };
     let resolveFirst!: (value: { ok: true; agent: VibeAgentFull; default_agent_name: string }) => void;
@@ -464,9 +473,9 @@ describe('ONE MODEL PER PARTNER on AgentsPage', () => {
     fireEvent.click(within(panel()).getByRole('button', { name: 'chat.picker.effortOptions.high' }));
     expect(updateVibeAgent).toHaveBeenCalledTimes(1);
 
-    // Navigate away (unmount AgentsPage) while the first PATCH is still in flight,
-    // then return (mount a fresh AgentsPage) before it settles: the queued edit still
-    // goes out and reconciles the newly mounted page.
+    // Navigate away (unmount PartnerAgentDetail) while the first PATCH is still in flight,
+    // then return (mount a fresh PartnerAgentDetail) before it settles: the queued edit still
+    // goes out and reconciles the newly mounted panel.
     view.unmount();
     const returned = renderAgents(api, { bots: makeBotsState([makeBot('cso')]), initialEntry: '/agents?agent=cso' });
     await waitFor(() => expect(within(panel()).getByRole('combobox').textContent).toContain('claude-opus-5-5'));
@@ -552,21 +561,22 @@ describe('ONE MODEL PER PARTNER on AgentsPage', () => {
 
     await waitFor(() => expect(within(panel()).getByText('chat.picker.fastUnconfirmedNote')).toBeTruthy());
     const fastBtn = within(panel()).getByRole('button', { name: 'chat.picker.fast' }) as HTMLButtonElement;
-    expect(fastBtn.disabled).toBe(false);
+    // The note can stand on what is remembered of the model; the button waits for the read of its efforts.
+    await waitFor(() => expect(fastBtn.disabled).toBe(false));
     expect(fastBtn.getAttribute('aria-pressed')).toBe('true');
 
     fireEvent.click(fastBtn);
     await waitFor(() => expect(api.updateVibeAgent).toHaveBeenCalledWith('cso', { speed: null }));
   });
 
-  it('non-owner member with can_manage_agents sees locked partner model/effort/speed and sends no PATCH', async () => {
+  it('who may not manage Agents sees a partner model/effort/speed locked and sends no PATCH', async () => {
     const cso = botRow('cso', { model: 'claude-opus-5-5', reasoning_effort: 'high', speed: 'fast' as SessionSpeed });
     const agentsRef = { current: [cso] };
     const api = makeApi(agentsRef);
     renderAgents(api, {
       bots: makeBotsState([makeBot('cso')], false),
-      role: 'member',
-      capabilities: capabilitiesFor('member'),
+      role: 'viewer',
+      capabilities: capabilitiesFor('viewer'),
       initialEntry: '/agents?agent=cso',
     });
 
@@ -582,5 +592,117 @@ describe('ONE MODEL PER PARTNER on AgentsPage', () => {
     fireEvent.click(lowBtn);
     fireEvent.click(fastBtn);
     expect(api.updateVibeAgent).not.toHaveBeenCalled();
+  });
+});
+
+describe("a partner's settings beside 智能", () => {
+  const open = async (overrides: Partial<FakeApi> = {}, onClose = vi.fn()) => {
+    const agentsRef = { current: [botRow('cso', { model: 'claude-opus-5-5', reasoning_effort: 'medium' })] };
+    const api = makeApi(agentsRef, overrides);
+    renderAgents(api, { bots: makeBotsState([makeBot('cso')]), page: <PartnerAgentDetail agentName="cso" onClose={onClose} /> });
+    await waitFor(() => expect(within(panel()).getByRole('combobox').textContent).toContain('claude-opus-5-5'));
+    await waitForCatalogReady();
+    return { api, agentsRef, onClose };
+  };
+
+  it('follows a model chosen in the chat', async () => {
+    const { agentsRef } = await open();
+    agentsRef.current = [{ ...agentsRef.current[0], model: 'gpt-6-astra' }];
+    act(() => handlers?.onBotsChanged?.({ handle: 'cso' }));
+    await waitFor(() => expect(within(panel()).getByRole('combobox').textContent).toContain('gpt-6-astra'));
+  });
+
+  it('keeps what it shows when reading it again fails, and says so until a read succeeds', async () => {
+    const { api } = await open();
+    api.getVibeAgent.mockRejectedValueOnce(new Error('offline'));
+    act(() => handlers?.onBotsChanged?.({ handle: 'cso' }));
+    expect((await within(panel()).findByRole('alert')).textContent).toContain('offline');
+    expect(within(panel()).getByRole('combobox').textContent).toContain('claude-opus-5-5');
+    act(() => handlers?.onConnected?.());
+    await waitFor(() => expect(within(panel()).queryByRole('alert')).toBeNull());
+  });
+
+  it('writes a chosen model, and an answer that set out before it does not bring the old one back', async () => {
+    const { api, agentsRef } = await open();
+    let late: (value: unknown) => void = () => {};
+    const before = full(agentsRef.current[0]);
+    api.getVibeAgent.mockReturnValueOnce(new Promise((resolve) => { late = resolve; }));
+    act(() => handlers?.onBotsChanged?.({ handle: 'cso' }));
+    await chooseModelInPanel('gpt-6-astra');
+    await waitFor(() => expect(api.updateVibeAgent).toHaveBeenCalledWith('cso', expect.objectContaining({ model: 'gpt-6-astra' })));
+    await act(async () => late(before));
+    await waitFor(() => expect(within(panel()).getByRole('combobox').textContent).toContain('gpt-6-astra'));
+  });
+
+  it('says why a model was refused, and shows the one that holds', async () => {
+    const { api } = await open({ updateVibeAgent: vi.fn().mockRejectedValue(new Error('not offered')) });
+    await chooseModelInPanel('gpt-6-astra');
+    await waitFor(() => expect(api.updateVibeAgent).toHaveBeenCalled());
+    expect((await within(panel()).findByRole('alert')).textContent).toContain('not offered');
+    await waitFor(() => expect(within(panel()).getByRole('combobox').textContent).toContain('claude-opus-5-5'));
+  });
+
+  it('leaves what was refused for one partner out of the next one', async () => {
+    let refuse: (reason: unknown) => void = () => {};
+    const agentsRef = { current: [botRow('cso'), botRow('pm', { model: 'claude-sonnet-5-6' })] };
+    const api = makeApi(agentsRef, { updateVibeAgent: vi.fn(() => new Promise((_, reject) => { refuse = reject; })) });
+    const bots = makeBotsState([makeBot('cso'), makeBot('pm')]);
+    function Two() {
+      const [name, setName] = useState('cso');
+      return <><button type="button" onClick={() => setName('pm')}>next partner</button><PartnerAgentDetail key={name} agentName={name} onClose={vi.fn()} /></>;
+    }
+    renderAgents(api, { bots, page: <Two /> });
+    await waitFor(() => expect(within(panel()).getByRole('combobox').textContent).toContain('claude-opus-5-5'));
+    await waitForCatalogReady();
+    await chooseModelInPanel('gpt-6-astra');
+    await waitFor(() => expect(api.updateVibeAgent).toHaveBeenCalled());
+    fireEvent.click(screen.getByText('next partner'));
+    await waitFor(() => expect(within(panel()).getByRole('combobox').textContent).toContain('claude-sonnet-5-6'));
+    await act(async () => refuse(new Error('not offered')));
+    expect(within(panel()).queryByRole('alert')).toBeNull();
+  });
+
+  it('keeps a model chosen while its instructions were being saved', async () => {
+    let saved: (value: unknown) => void = () => {};
+    const { api, agentsRef } = await open();
+    const before = full(agentsRef.current[0]);
+    const write = api.updateVibeAgent.getMockImplementation()!;
+    api.updateVibeAgent.mockImplementation((name: string, patch: Record<string, unknown>) => (
+      'system_prompt' in patch ? new Promise((resolve) => { saved = resolve; }) : write(name, patch)
+    ));
+    fireEvent.click(within(panel()).getByText('agents.detail.systemPrompt'));
+    const prompt = panel().querySelector('textarea')!;
+    fireEvent.change(prompt, { target: { value: 'Be brief.' } });
+    fireEvent.blur(prompt);
+    await waitFor(() => expect(api.updateVibeAgent).toHaveBeenCalledWith('cso', expect.objectContaining({ system_prompt: 'Be brief.' })));
+    await chooseModelInPanel('gpt-6-astra');
+    await waitFor(() => expect(within(panel()).getByRole('combobox').textContent).toContain('gpt-6-astra'));
+    // The answer to the instructions was written before the model changed.
+    await act(async () => saved({ ...before, agent: { ...before.agent, system_prompt: 'Be brief.' } }));
+    expect(within(panel()).getByRole('combobox').textContent).toContain('gpt-6-astra');
+  });
+
+  it('does not read in the middle of a choice', async () => {
+    let done: () => void = () => {};
+    const { api, agentsRef } = await open();
+    api.updateVibeAgent.mockImplementation(() => new Promise((resolve) => {
+      done = () => { agentsRef.current = [{ ...agentsRef.current[0], model: 'gpt-6-astra' }]; resolve(full(agentsRef.current[0])); };
+    }));
+    await chooseModelInPanel('gpt-6-astra');
+    await waitFor(() => expect(api.updateVibeAgent).toHaveBeenCalled());
+    api.getVibeAgent.mockClear();
+    act(() => handlers?.onBotsChanged?.({ handle: 'cso' }));
+    expect(api.getVibeAgent).not.toHaveBeenCalled();
+    await act(async () => done());
+    await waitFor(() => expect(api.getVibeAgent).toHaveBeenCalled());
+  });
+
+  it('is never opened by itself among the Agents it is not listed with', async () => {
+    const agentsRef = { current: [botRow('cso'), botRow('vibey', { bot: null, description: 'Ordinary Agent' })] };
+    const api = makeApi(agentsRef);
+    api.listVibeAgents.mockImplementation(async () => ({ ok: true, agents: agentsRef.current, default_agent_name: null }));
+    renderAgents(api, { bots: makeBotsState([makeBot('cso')]), initialEntry: '/agents?tab=definitions', page: <AgentsPage /> });
+    await waitFor(() => expect(api.getVibeAgent).toHaveBeenCalled());
+    expect(api.getVibeAgent.mock.calls.map(([name]) => name)).not.toContain('cso');
   });
 });

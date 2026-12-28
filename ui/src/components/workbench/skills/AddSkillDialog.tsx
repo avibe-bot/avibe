@@ -3,7 +3,7 @@ import { Download, Loader2, PackageCheck, PackagePlus, Search, Terminal } from '
 import { GithubIcon } from '@/components/visual/GithubIcon';
 import clsx from 'clsx';
 import { useTranslation } from 'react-i18next';
-import { useApi } from '../../../context/ApiContext';
+import { ApiError, useApi } from '../../../context/ApiContext';
 import type { SkillDiscovered, SkillScope } from '../../../context/ApiContext';
 import { useToast } from '../../../context/ToastContext';
 import { Button } from '../../ui/button';
@@ -21,12 +21,13 @@ export interface AddSkillDialogProps {
   projectName?: string;
   onClose: () => void;
   onInstalled: () => void;
+  onPartialInstall?: () => void;
 }
 
 export type SkillSourceTab = 'github' | 'zip';
 
 /** "Add a skill" modal — import from a GitHub URL/slug or an uploaded .zip. */
-export function AddSkillDialog({ defaultScope, projectId, projectName, onClose, onInstalled }: AddSkillDialogProps) {
+export function AddSkillDialog({ defaultScope, projectId, projectName, onClose, onInstalled, onPartialInstall }: AddSkillDialogProps) {
   const { t } = useTranslation();
   const api = useApi();
   const { showToast } = useToast();
@@ -113,6 +114,7 @@ export function AddSkillDialog({ defaultScope, projectId, projectName, onClose, 
     setError(null);
     const targetProject = scope === 'project' ? projectId : undefined;
     const allSelected = discovered != null && selected.size === discovered.length;
+    let installed = 0;
     try {
       // askill installs mutate the same .agents/.skill-lock.json + symlink
       // targets, so a multi-skill subset must install sequentially — parallel
@@ -123,23 +125,28 @@ export function AddSkillDialog({ defaultScope, projectId, projectName, onClose, 
         const r = await api.addSkill({ source: baseSource, scope, projectId: targetProject, all: true });
         if (!r.ok) failed = r;
       } else {
-        for (const name of selected) {
+        for (const name of [...selected]) {
           // --skill keeps local-dir paths unambiguous (paths can contain '@').
           const r = await api.addSkill({ source: baseSource, skill: name, scope, projectId: targetProject });
           if (!r.ok) {
             failed = r;
             break;
           }
+          installed += 1;
+          setSelected((prev) => { const next = new Set(prev); next.delete(name); return next; });
         }
       }
       if (failed) {
+        if (installed > 0) onPartialInstall?.();
         setError(failed.error?.message ?? t('skills.addSkill'));
         return;
       }
       showToast(t('skills.addSuccess', { count: selected.size }), 'success');
       onInstalled();
     } catch (err) {
-      setError(errorMessage(err) ?? String(err));
+      if (installed > 0) onPartialInstall?.();
+      const partialUnchanged = installed > 0 && err instanceof ApiError && err.code === 'folder_silent_unchanged';
+      setError(partialUnchanged ? t('apps.fileBrowser.errors.folder_silent') : (errorMessage(err) ?? String(err)));
     } finally {
       setBusy(null);
     }

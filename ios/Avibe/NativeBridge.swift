@@ -73,6 +73,7 @@ struct NativeShellMetadata: Equatable {
         "notifications": 1,
         "push": 1,
         "systemSchedule": 1,
+        "turnObservation": 1,
         "viewport": 1,
         "voice": 1,
         // 2: adds `voice.captureKeepAwake` to keep the screen awake while a

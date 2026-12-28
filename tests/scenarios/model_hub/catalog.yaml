@@ -6,6 +6,7 @@ capability:
     - tests/test_model_hub_api.py
     - tests/test_model_hub_balance.py
     - tests/test_model_hub_vibey_consumer.py
+    - tests/test_model_hub_needs_person_launch.py
     - tests/test_model_hub_hosted_pinning.py
     - tests/test_model_hub_hosted_tools_resolution.py
     - tests/test_model_hub_hosted_tools_config.py
@@ -716,6 +717,16 @@ scenarios:
     test: tests/test_model_hub_vibey_consumer.py::test_sequential_vibey_retry_replaces_route_and_retains_served_provenance
     related_tests:
       - tests/test_model_hub_vibey_consumer.py::test_vibey_route_replacement_refuses_overlap_without_poisoning_current_request
+  - id: MH-VIBEY-013
+    name: A chat whose only providers need the person hears it once per message and stays free for the next one
+    status: covered
+    kind: recovery
+    layer: contract
+    test: tests/test_model_hub_needs_person_launch.py::test_a_chat_whose_only_provider_needs_the_person_hears_it_once_and_stays_free
+    related_tests:
+      - tests/test_model_hub_needs_person_launch.py::test_a_topic_gives_the_message_back_after_one_try
+      - tests/test_model_hub_needs_person_launch.py::test_work_nobody_watches_fails_once_for_its_sender
+      - tests/test_model_hub_needs_person_launch.py::test_every_client_starts_and_gets_the_sentence_with_a_status_it_does_not_replay
   - id: MH-VIBEY-011
     name: A Vibey Turn that follows its Session to another model is routed and recorded under the model it asked for last
     status: covered
@@ -1751,7 +1762,7 @@ scenarios:
       - tests/test_model_hub_background_discovery.py::test_background_refresh_never_removes_a_model_or_route_hop
       - tests/test_model_hub_background_discovery.py::test_unchanged_listing_writes_nothing_and_still_counts_as_a_listing
       - tests/test_model_hub_background_discovery.py::test_listing_for_a_source_changed_during_discovery_is_dropped
-      - tests/test_model_hub_background_discovery.py::test_schedule_covers_hub_sources_and_skips_native_and_waiting_credentials
+      - tests/test_model_hub_background_discovery.py::test_schedule_covers_hub_and_native_sources_and_skips_waiting_credentials
       - tests/test_model_hub_background_discovery.py::test_stale_sources_catch_up_together_then_refresh_at_different_times
       - tests/test_model_hub_background_discovery.py::test_listing_on_a_blocked_source_does_not_remove_nonexistent_supply
       - tests/test_model_hub_background_discovery.py::test_stop_retires_the_background_schedule_without_waiting_for_a_listing
@@ -2357,12 +2368,14 @@ scenarios:
     test:
       - tests/test_model_hub_balance.py::test_keys_on_one_wallet_are_one_balance_even_while_it_falls
   - id: MH-BALANCE-004
-    name: A failed read keeps the last figures with their age
+    name: A failed read keeps the last figures with their age, and one slow key does not hide what the others read
     status: covered
     kind: recovery
     layer: unit
     test:
       - tests/test_model_hub_balance.py::test_a_failed_read_keeps_the_last_figure_and_its_age
+      - tests/test_model_hub_balance.py::test_a_key_that_answers_too_slowly_does_not_hide_the_wallet_the_others_read
+      - tests/test_model_hub_balance.py::test_a_slow_answer_is_waited_for_and_then_blamed_on_the_key_alone
   - id: MH-BALANCE-005
     name: Hourly readings of the last seven days survive a restart and tell how long the balance lasts, top-ups left out
     status: covered

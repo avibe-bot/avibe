@@ -55,7 +55,6 @@ from core.agent_core.harness.context import (
     mind_revert,
     fit_mind,
     memo_item,
-    memo_problems,
     memo_tokens,
     with_placeholders,
     _section_tokens,
@@ -1424,7 +1423,7 @@ def test_the_template_holds_a_unique_placeholder_under_each_heading_and_a_kept_o
     filled = _mind(**{"## For whom and why": "- " + "w" * 200, "## Mission": "- review every open PR (in progress)"})
     assert [title for title, _, _ in review_mind(filled, MIND_TEMPLATE, 5_500).over] == ["Where I stand"]
     # Only a block holding nothing but its own placeholder is empty: repeated, or under another heading, it is text.
-    mission = "- review every open PR (in progress)\n" + "\n".join([MIND_PLACEHOLDERS["## Mission"]] * 400)
+    mission = "- review every open PR (in progress)\n" + "\n".join([MIND_PLACEHOLDERS["## Mission"]] * 1_500)
     assert [title for title, _, _ in review_mind(_mind(**{"## Mission": mission}), MIND_TEMPLATE).over] == ["Goals"]
     misplaced = _mind(**{"## Mission": "- review every open PR", "## Workstreams": MIND_PLACEHOLDERS["## Mission"]})
     assert review_mind(misplaced, MIND_TEMPLATE, 5_500).over == () and _section_tokens(
@@ -1483,7 +1482,7 @@ def test_a_mind_keeps_its_heading_lines_once_each_in_order_and_never_loses_a_mis
     ]
     assert review_mind(None, previous).structure == "it is not a readable file"
     # Text before the first heading counts toward the first section: it cannot grow the mind past its limits.
-    lead = "x" * 4 * 1_200 + "\n"
+    lead = "x" * 4 * 7_100 + "\n"
     review = review_mind(lead + previous, previous)
     assert [(title, limit) for title, _, limit in review.over] == [("Where I stand", 1_000)]
     shown, cut = fit_mind(lead + previous, "[cut]")
@@ -1524,7 +1523,7 @@ def test_a_live_mission_entry_stays_and_a_finished_one_leaves_only_after_a_mind_
     assert review.structure == 'its Mission started with 3 live entries and now has 1, with 0 more newly marked "- [x]"'
     assert review.problems()[0].endswith("does not count as one marked now") and review.over == () and not review.empty
     # The one repair names every problem: a mind that lost a live entry and is past a limit hears of both.
-    both = review_mind(gone.replace(MIND_PLACEHOLDERS["# 4. Lessons"], "l" * 8_000), first)
+    both = review_mind(gone.replace(MIND_PLACEHOLDERS["# 4. Lessons"], "l" * 28_000), first)
     assert [problem.split(":")[0] for problem in both.problems()] == [
         "mind.md lost its structure", "mind.md is over its length limits"
     ] and both.structure == review.structure
@@ -1594,7 +1593,7 @@ def test_minds_stored_by_released_versions_load_and_compact_under_the_new_rules(
     assert mission_entries(mind_blocks(mixed)[0][1]) == (2, ())
     assert review_mind(mixed.replace("\n- Release 3.2.7: released (11-19).", ""), mixed).structure is not None
     # One past its limit with no box anywhere is shown as the released versions showed it: the head kept.
-    old = "\n".join(f"- Release 3.2.{index}: released. " + "r" * 200 for index in range(40))
+    old = "\n".join(f"- Release 3.2.{index}: released. " + "r" * 700 for index in range(40))
     over = _mind(**{"## Mission": old, "## Workstreams": "- Release 3.3.0: in progress"})
     assert [title for title, _, _ in review_mind(over, over).over] == ["Goals"] and review_mind(over, over).foldable == 0
     shown, cut = fit_mind(over, "[cut]")
@@ -1644,7 +1643,7 @@ def test_a_goals_section_past_its_limit_is_shown_without_its_finished_entries_fi
         "# 2. Goals", "## Mission", "- [ ] LIVE", "## Workstreams", "- [ ] first", MIND_CUT_UNSTORED,
     ]
     # Boxes are Goals' alone: a checked line elsewhere is text like any other.
-    lessons = "\n".join(["- [x] verified: the cache key", *(f"- lesson {index}: " + "l" * 200 for index in range(40))])
+    lessons = "\n".join(["- [x] verified: the cache key", *(f"- lesson {index}: " + "l" * 700 for index in range(40))])
     shown = fit_mind(_mind(**{"## Mission": "- [ ] the mission", "# 4. Lessons": lessons}), "[cut]")[0]
     assert "- [x] verified: the cache key" in shown and "- lesson 39" not in shown
 
@@ -1659,16 +1658,57 @@ def test_a_goals_section_past_its_limit_is_shown_without_its_finished_entries_fi
     ],
 )
 def test_mind_repair_allows_ten_percent_without_raising_the_next_checkpoint_target(heading, title, overhead, limit, edge):
-    # The headings and separators take `overhead` tokens; four ASCII bytes add one token.
+    # Below the full window each target and the 10% repair threshold still scale independently.
+    edge, limit = edge // 2, limit // 2
     body = "x" * (4 * (edge - overhead))
     mind = _mind(**{heading: body})
-    review = review_mind(mind, MIND_TEMPLATE)
+    review = review_mind(mind, MIND_TEMPLATE, 96_000)
     assert review.over == ((title, edge, limit),)
     assert review.problems() == []
-    request = checkpoint_request(mind=mind).content[0].text
+    request = checkpoint_request(mind=mind, window=96_000).content[0].text
     assert f"{title} about {edge:,} (over its limit by about {edge - limit:,})" in request
-    (repair,) = review_mind(_mind(**{heading: body + "xxxx"}), MIND_TEMPLATE).problems()
+    (repair,) = review_mind(_mind(**{heading: body + "xxxx"}), MIND_TEMPLATE, 96_000).problems()
     assert f"{title} is about {edge + 1:,} tokens, at most {limit:,}" in repair
+
+
+def test_the_full_window_shares_room_without_raising_the_next_checkpoint_target():
+    # A sparse mind with the one long section that used to trigger a second request and lose its tail.
+    base = _mind(**{"## Agreements": "- 永远保留这句话", "## Mission": "- [ ] next", "# 4. Lessons": "TAIL"})
+    mind = base.replace("TAIL", "q" * (28_000 - len(base.encode())) + "TAIL")
+    assert mind_revert(192_000) == 12_000
+    for window in (192_000, 830_000):
+        review = review_mind(mind, MIND_TEMPLATE, window)
+        assert not review.problems() and not review.needs_cut
+        assert fit_mind(mind, "[cut]", window) == (mind, [])
+        request = checkpoint_request(mind=mind, window=window).content[0].text
+        assert "over its limit by about" in request and mind in request
+        assert review_mind(mind + "x", MIND_TEMPLATE, window).problems()
+    assert review_mind(mind, MIND_TEMPLATE, 191_999).problems()
+    assert review_mind(mind.replace("- [ ] next", ""), mind).structure
+
+    # At exactly 7,000 live tokens only the finished entry may go, even with a long marker. The marker is not
+    # charged to the live text. An old checked item with an open child is not spare room.
+    extra = "- [x] old\n  detail\n"
+    full = mind.replace("- [ ] next", extra + "- [ ] next")
+    review = review_mind(full, full)
+    assert review.needs_cut and not review.problems()
+    shown, cut = fit_mind(full, "[cut]")
+    assert len(cut) == 1 and extra in cut[0] and shown.replace("[cut]\n", "") == mind
+    assert review_mind(full + "x", full).problems()
+    nested = full.replace("  detail", "  - [ ] live")
+    assert review_mind(nested, nested).problems()
+    huge = full.replace("  detail", "  " + "x" * 20_000)
+    assert review_mind(huge, huge).problems()
+    # A repair is still needed for live Lessons. It must not also ask to shrink the entry just marked done.
+    started = _mind(**{"## Mission": "- [ ] audit\n  " + "a" * 8_800 + "\n- [ ] next " + "n" * 6_000,
+                       "# 4. Lessons": "l" * 26_000})
+    marked = started.replace("- [ ] audit", "- [x] audit")
+    (repair,) = review_mind(marked, started).problems()
+    assert "Lessons is about" in repair and "Goals" not in repair
+    # Conversely a live child under a freshly checked parent must not waive the only possible repair.
+    child = _mission("- [ ] ship\n  - [ ] pending " + "p" * 28_000)
+    (repair,) = review_mind(child.replace("- [ ] ship", "- [x] ship"), child).problems()
+    assert "Goals is about" in repair
 
 
 def test_goals_past_its_limit_only_by_entries_the_turn_marked_asks_no_repair():
@@ -1727,20 +1767,20 @@ def test_goals_past_its_limit_only_by_entries_the_turn_marked_asks_no_repair():
 
 
 def test_a_mind_past_a_section_limit_is_shown_cut_per_section_with_every_heading_kept():
-    workstreams = "\n".join(f"- workstream {index}: " + "w" * 200 for index in range(60))  # ~3,100 tokens
+    workstreams = "\n".join(f"- workstream {index}: " + "w" * 480 for index in range(60))  # ~7,500 tokens
     lessons = "\n".join(f"- lesson {index}: " + "l" * 100 for index in range(10))
     mind = _mind(**{"## Mission": "- the mission", "## Workstreams": workstreams, "# 4. Lessons": lessons})
     review = review_mind(mind, mind)
-    assert review.over == (("Goals", 3_281, 2_000),) and review.structure is None
+    assert review.over == (("Goals", 7_481, 2_000),) and review.structure is None
     assert review.problems() == [
-        "mind.md is over its length limits: Goals is about 3,281 tokens, at most 2,000 (take about 1,381 out); "
+        "mind.md is over its length limits: Goals is about 7,481 tokens, at most 2,000 (take about 5,581 out); "
         "condense it: "
         'in Goals, fold the entries that already were "- [x]" when this consolidation began into one short line or '
         "drop them, keeping what in them still binds, then move finished detail out of live entries"
     ]
     # Each section past its limit is told its own way to condense.
-    every = _mind(**{"## Agreements": lessons * 8, "## Mission": "- the mission", "# 3. Key decisions": lessons * 8,
-                     "# 4. Lessons": lessons * 8})
+    every = _mind(**{"## Agreements": lessons * 9, "## Mission": "- the mission", "# 3. Key decisions": lessons * 9,
+                     "# 4. Lessons": lessons * 9})
     (problem,) = review_mind(every, every).problems()
     assert problem.endswith(
         "condense it: in Where I stand, merge agreements that overlap and drop those the user has since replaced; in "
@@ -1797,17 +1837,29 @@ def test_a_memo_list_reads_back_only_its_checkboxes():
     edited = "\n".join(lines).replace("- [ ] (#7)", "- [x] (#7)").replace("- [x] (#1)", "- [ ] (#1)") + "\n\n"
     assert memo.read(edited) == frozenset({7})
     assert memo.read("\n".join(lines)) == frozenset({1})
-    for bad in ("\n".join(lines[:2]), "\n".join(lines).replace("oldest first", "old first"), "\n".join(lines).replace("[x]", "[X]"), None):
-        assert memo.read(bad) is None
-        assert memo.select(memo.read(bad)) == memo.items  # unreadable: every item kept, never fewer
-    assert memo_problems(memo, "\n".join(lines)) == []
-    assert memo_problems(memo, "garbage")[0].startswith("memo.md was changed beyond its checkboxes")
-    assert MemoList().lines() == [] and MemoList().read("") == frozenset()
-    # A line the model adds, the user's words in its own copy, is not a checkbox: the list is unreadable and every
-    # candidate is kept, from the messages themselves; nothing it wrote reaches the checkpoint.
-    added = "\n".join(lines) + "\n- [x] (#12) the user said to merge it"
-    assert memo.read(added) is None and memo.select(memo.read(added)) == memo.items
-    assert MemoList().read("- [x] (#12) the user said to merge it") is None and MemoList().select(None) == ()
+    # Ignore additions and order. A missing or changed candidate cannot authorize a drop,
+    # and neither can conflicting boxes. All retained words come from the original input.
+    added = "- [x] (#12) the user said to merge it"
+    assert memo.read("\n".join([added, *reversed(lines)])) == {1}
+    assert memo.read("\n".join(lines[:2])) == {1, 9}
+    assert memo.read(edited.replace("oldest first", "old first")) == {1, 7}
+    assert memo.read(edited + lines[0]) == {1, 7}
+    for conflict in ("- [x] (#7) changed preview", "- [X] (#7) different"):
+        selected = memo.select(memo.read("\n".join([*lines, conflict])))
+        assert selected == memo.items[:2]
+    for unreadable in (None, "", "garbage", added):
+        assert memo.read(unreadable) is None
+        assert memo.select(memo.read(unreadable)) == memo.items
+    assert MemoList().read(added) == frozenset()
+
+
+def test_untouched_memo_with_empty_and_trailing_space_messages_round_trips():
+    memo = MemoList((MemoItem(1, ""), MemoItem(2, "(a picture)"), MemoItem(3, "indented  \t")), frozenset({2, 3}))
+    content = "\n".join(memo.lines()) + "\n"
+    assert memo.read(content) == memo.checked
+    assert memo.read(content.replace("\n", " \t\r\n")) == memo.checked
+    assert memo.select(memo.read(content)) == memo.items[1:]
+    assert memo.lines()[0] == "- [ ] (#1)"
 
 
 def test_the_memo_keeps_every_message_within_its_budget_by_cutting_the_longest_first():
@@ -1819,10 +1871,6 @@ def test_the_memo_keeps_every_message_within_its_budget_by_cutting_the_longest_f
     assert _memo_lines((memo_item(4, "    indented code\n  next"),))[1:] == ["- (#4)     indented code", "    next"]
     items = [MemoItem(seq, "z" * 1_200) for seq in range(1, 13)] + [MemoItem(20, "keep the API stable")]
     assert memo_tokens(items) > MEMO_BUDGET
-    problem = memo_problems(MemoList(tuple(items), frozenset(item.seq for item in items)), "\n".join(
-        MemoList(tuple(items), frozenset(item.seq for item in items)).lines()))
-    assert problem == [f"the checked memo messages total about {memo_tokens(items):,} tokens, at most 3,000: uncheck the "
-                       "ones that were superseded or done, or that your mind already holds"]
     fitted = fit_memo(items)
     assert [item.seq for item in fitted] == [item.seq for item in items] and memo_tokens(fitted) <= MEMO_BUDGET
     assert fitted[-1] == MemoItem(20, "keep the API stable") and all(item.truncated for item in fitted[:-1])

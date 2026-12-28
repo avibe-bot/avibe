@@ -12,9 +12,9 @@ import remarkRehype from 'remark-rehype';
 
 import type { WorkbenchMessage } from '@/context/ApiContext';
 
-import { isConversationResetNotice } from './chatMessageTypes';
+import { isContextReturnedNotice, isConversationResetNotice, isTopicOpenedNotice } from './chatMessageTypes';
 import { chatRowKind, isAgentAuthored } from './chatRowKind';
-import { isRetryInput } from './chatTrigger';
+import { isUnshownInput } from './chatTrigger';
 import {
   bindCitations,
   findCitation,
@@ -489,9 +489,9 @@ function visibleTranscriptBlocks(
   showHarnessMessages: boolean,
 ): string[] {
   const row = chatRowKind(message);
-  if (row.kind === 'harness' && (!showHarnessMessages || isRetryInput(message))) return [];
-  if (row.kind === 'goesOn') return []; // Draws a sentence of the page's, not the stored text.
-  if (row.kind === 'notify' && isConversationResetNotice(message)) return [];
+  if (row.kind === 'harness' && (!showHarnessMessages || isUnshownInput(message))) return [];
+  if (row.kind === 'notify' && (isConversationResetNotice(message) || isContextReturnedNotice(message))) return [];
+  if (row.kind === 'notify' && isTopicOpenedNotice(message)) return [];
   if (row.kind === 'notify' && message.author === 'harness' && readHealthRequest(message.metadata?.mobile_request)) {
     return [];
   }
@@ -524,11 +524,12 @@ function visibleTranscriptBlocks(
     text = pass.text;
     binding = remapCitations(binding, pass.edits);
   }
-  if (agentMentions || (references && references.length > 0)) {
+  const useAgentMentions = agentMentions || (!(references && references.length > 0) && text.includes('#<top'));
+  if (useAgentMentions || (references && references.length > 0)) {
     const pass = linkifyMentions(
       text,
       references,
-      agentMentions ? { agentReply: true } : undefined,
+      useAgentMentions ? { agentReply: true } : undefined,
     );
     text = pass.text;
     binding = remapCitations(binding, pass.edits);

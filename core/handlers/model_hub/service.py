@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import operator
+import re
 import threading
 import time
 import uuid
@@ -59,8 +60,10 @@ from config.v2_config import (
     validate_model_hub_source_client_nonce,
 )
 from core.agent_auth_service import BackendLoginInProgressError
+from core.agent_core.ai.openai_chat import tool_reasoning_history
 from core.agent_core.ai.registry import sent_effort
 from core.agent_core.messages import HostedCost
+from core.model_hub_engine_manifest import EngineManifestError, release_revision
 from core.os_errors import format_os_errno, local_error_detail
 from core.services.settings import default_config
 from storage.db import get_cached_sqlite_engine
@@ -80,7 +83,9 @@ from vibe.i18n import t as i18n_t
 from vibe.model_hub_runtime.client import RESPONSE_TOO_LARGE
 from vibe.model_hub_runtime.api_key_vendors import (
     api_key_vendor_catalog,
+    api_key_vendor_entry,
     catalog_api_key_vendor_label,
+    is_official_api_key_endpoint,
     official_api_key_hosts,
     pinned_api_key_protocol,
     search_service,
@@ -107,6 +112,7 @@ from .adapter import (
     ObservationOutcome,
     MODEL_PROTOCOLS,
     SignInRequired,
+    SubscriptionRecovery,
     SourceObservation,
     SearchCredentialCheck,
     SourceBinding,
@@ -264,8 +270,8 @@ from .request import ModelHubRequest, without_opaque_history
 from .reasoning_tiers import catalog_wire_efforts, ordered_efforts, rederive_persisted_tiers, resolve_reasoning_tiers
 from .source_probe import provider_response
 from .stream_wire import ProtocolSSEState, ProtocolUsageReport
-from .member_declarations import annotate_source, display_candidates, member_metadata, record_listing, route_metadata
-from .relay_families import offered_models, relay_families
+from .member_declarations import annotate_source, display_candidates, member_metadata, record_context, record_listing, route_metadata
+from .relay_families import listed_by_subscriptions, offered_models, relay_families
 from .registered_models import RegisteredModels, registered_picker_config
 from .resolver import (
     BackendName,
@@ -282,6 +288,7 @@ from .resolver import (
     source_model_retired,
     source_supports_passthrough,
     source_runnable,
+    unreadable_source_view,
     validate_cache_ttl_override,
 )
 from .revocations import CredentialRevocationJournal, PendingCredentialRevocation, RevocationOperation
@@ -537,6 +544,23 @@ PRE_ATTEMPT_SETTLEMENT_GENERATION = 0
 
 logger = logging.getLogger(__name__)
 
+
+def _hidden_engine_down_fields(error: BaseException) -> tuple[str, str]:
+    """Class and safe code for a local failure reported to people as engine_down."""
+    name = type(error).__name__
+    os_detail = local_error_detail(error)
+    if os_detail:
+        return name, os_detail
+    for attribute in ("code", "reason"):
+        value = getattr(error, attribute, None)
+        if isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", value):
+            return name, value
+    if name == "EngineStateError":
+        message = str(error)
+        if ":" not in message and re.fullmatch(r"[A-Za-z0-9 _-]{1,80}", message):
+            return name, message.strip().lower().replace(" ", "_")[:64]
+    return name, "unclassified"
+
 _NATIVE_VENDOR_BACKENDS = {"anthropic": "claude", "openai": "codex"}
 _FIXED_BACKEND_PROTOCOLS: dict[
     str,
@@ -611,7 +635,7 @@ def _sent_effort(backend: str, source: ModelHubSourceConfig, model_id: str, effo
     """
 
     if backend == "vibey":
-        return sent_effort(source.protocol, model_id, effort)
+        return sent_effort(source.protocol, model_id, effort, google_subscription=source.kind == "subscription")
     return effort
 
 
@@ -628,6 +652,7 @@ def _google_admission_skip_reason(
     source_protocol: str,
     model_id: str,
     stream: bool,
+    engine: str | None = None,
 ) -> str | None:
     """Pinned-engine facts; callers explicitly own where refusal applies."""
     if frontend_protocol != "google":
@@ -636,9 +661,14 @@ def _google_admission_skip_reason(
     # preserve a model colon through that parser.
     if ":" in model_id:
         return "google_model_path_unsupported"
-    # CPA c404af96 omits finishReason on its Responses -> Gemini
-    # response.completed conversion. Usage/EOF cannot supply that terminal.
-    if stream and source_protocol == "openai_responses":
+    # Only the running binary matters. Defer this check until locked admission after cold start;
+    # a staged update is not evidence that the active translator emits a terminal finishReason.
+    if stream and source_protocol == "openai_responses" and engine is not None:
+        try:
+            if release_revision(engine) >= (8, 0, 63, 1):  # First Avibe release with CPA bdde391d53.
+                return None
+        except EngineManifestError:
+            pass
         return "google_stream_responses_unsupported"
     return None
 
@@ -737,11 +767,11 @@ def _validated_source_name(value: object) -> str:
 
 
 def _builtin_model_ids(backend: str) -> tuple[str, ...]:
-    """Real built-in model ids for a fixed-menu backend, from the bundled catalog.
+    """Built-in model ids for a fixed-menu backend, from the bundled catalog.
 
-    Single source of truth for both the native-subscription supply list
-    (_native_model_ids) and the agents endpoint's read-only builtin_models
-    projection (agent-supply.schema.json v1.2), so the two never diverge.
+    What this release knew, for the agents endpoint's read-only builtin_models
+    projection (agent-supply.schema.json v1.2) and as the undated guess a
+    native Source starts from. Never evidence that a model does not exist.
     """
     return model_hub_fixed_menu_ids(backend)
 
@@ -1072,9 +1102,14 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._google_ids_checked: ModelHubConfig | None = None
         self.now = now
         self.recovery = recovery or RecoveryPolicy(now=lambda: self.now())
+        self.recovery.unreadable = getattr(adapter, "unreadable_credentials", frozenset)
         self.native_source_ready: Callable[[BackendName, ModelHubSourceConfig], bool] = (
             lambda _backend, _source: True
         )
+        # Asks the CLI behind a native Source for its models; the controller, which may start that CLI, installs it.
+        self.ask_source_cli: (
+            Callable[[BackendName, str], Awaitable[Mapping[str, tuple[str, ...] | None]]] | None
+        ) = None
         self._mutation_lock = asyncio.Lock()
         # Which (Source, model) attempts offer a vendor's fast tier; read off the
         # loop when a fast request arrives, rebuilt only when models.dev changes.
@@ -1133,6 +1168,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         self._background_discovery_retries: dict[str, _DiscoveryRetry] = {}
         self._background_discovery_caught_up = False
         self._background_discovery_inflight: set[str] = set()
+        self._subscription_check: asyncio.Task[None] | None = None
         self._viewed_discovery_task: asyncio.Task[None] | None = None
         # Per Source, the discovered rows it refused as models it does not serve,
         # filed under the identity (key, base URL, protocol) that refused them.
@@ -1300,6 +1336,40 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     detail="modelHub.errors.native_login_in_progress",
                 )
 
+    @staticmethod
+    def _credential_storage_failure(error: Exception) -> ModelHubError:
+        """Name a key that could not be sealed without blaming the engine."""
+        reason = getattr(error, "reason", None)
+        if reason == "avault_authorization_required":
+            return ModelHubError(
+                "avault_authorization_required", status=503,
+                detail="modelHub.errors.avault_authorization_required",
+            )
+        if reason == "outside_gui_session":
+            return ModelHubError(
+                "outside_gui_session", status=503,
+                detail="modelHub.errors.outside_gui_session",
+            )
+        if reason == "stale_login_session":
+            return ModelHubError(
+                "stale_login_session", status=503,
+                detail="modelHub.errors.stale_login_session",
+            )
+        if reason == "keychain_storage_unavailable":
+            return ModelHubError(
+                "credential_storage_unavailable", status=503,
+                detail="modelHub.errors.credential_storage_keychain",
+            )
+        if reason == "credential_unreadable":
+            return ModelHubError(
+                "credential_storage_unavailable", status=503,
+                detail="modelHub.errors.credential_storage_unreadable",
+            )
+        return ModelHubError(
+            "credential_storage_unavailable", status=503,
+            detail="modelHub.errors.credential_storage_unavailable",
+        )
+
     async def _engine_call(self, awaitable):
         try:
             return await awaitable
@@ -1325,7 +1395,16 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         except ModelHubError:
             raise
         except Exception as exc:
+            from vibe.model_hub_runtime.state import EngineCredentialStorageError
+
+            if isinstance(exc, EngineCredentialStorageError):
+                raise self._credential_storage_failure(exc) from None
             # Engine failures may carry upstream context. Never expose or log it.
+            failure_class, failure_code = _hidden_engine_down_fields(exc)
+            logger.warning(
+                "Model Hub local failure reported as engine_down: class=%s code=%s",
+                failure_class, failure_code,
+            )
             raise ModelHubError("engine_down", status=503, local_error_detail=local_error_detail(exc)) from None
 
     async def _oauth_call(self, awaitable, *, flow_id: Optional[str] = None):
@@ -1359,6 +1438,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         except ModelHubError:
             raise
         except Exception as error:
+            from vibe.model_hub_runtime.state import EngineCredentialStorageError
+
+            if isinstance(error, EngineCredentialStorageError):
+                raise self._credential_storage_failure(error) from None
             from core.backend_restart import NativeMigrationBlockedError
 
             # A native writer refusal is an answered state, not an engine
@@ -1371,6 +1454,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     else "migration_native_busy"
                 )
                 raise ModelHubError(code, status=409) from None
+            failure_class, failure_code = _hidden_engine_down_fields(error)
+            logger.warning(
+                "Model Hub OAuth operation failed locally and is reported as engine_down: class=%s code=%s",
+                failure_class, failure_code,
+            )
             raise ModelHubError("engine_down", status=503) from None
 
     def _bindings(self, config: ModelHubConfig) -> list[SourceBinding]:
@@ -1428,7 +1516,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             self.migration_reconcile_auth(snapshot)
 
     async def _save_config(
-        self, config: ModelHubConfig, *, fence_test: str | None = None,
+        self, config: ModelHubConfig, *, fence_test: str | None = None, expected: ModelHubConfig | None = None,
     ) -> ModelHubConfig:
         """Persist the Model Hub section; the one door every config write goes through.
 
@@ -1445,7 +1533,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 self._latest_manual_test.pop(fence_test, None)
             return self._publish_saved(canonical)
 
-        worker = asyncio.create_task(asyncio.to_thread(self._persist_config, config.to_payload()))
+        worker = asyncio.create_task(asyncio.to_thread(self._persist_config, config.to_payload(), expected))
         try:
             canonical = await asyncio.shield(worker)
         except asyncio.CancelledError as cancelled:
@@ -1489,7 +1577,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             raise ModelHubError("migration_item_conflict", status=409)
         return pending
 
-    def _persist_config(self, payload: dict) -> ModelHubConfig:
+    def _persist_config(self, payload: dict, expected: ModelHubConfig | None = None) -> ModelHubConfig:
         """``_save_config``'s blocking half, run off the loop: canonicalize and write."""
         canonical = ModelHubConfig.from_payload(payload)
         pending = self._permitted_takeover(canonical)
@@ -1505,6 +1593,13 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     (pending.get("terminal") or {}).get("config"),
                 ) if value is not None),
             )
+        elif expected is not None and isinstance(self.store, V2ModelHubConfigStore):
+            from config.v2_config import config_file_lock
+
+            with config_file_lock():
+                if self.store.load() != expected:
+                    raise ModelHubError("config_recovery", status=409)
+                self.store.save(canonical)
         else:
             self.store.save(canonical)
         return canonical
@@ -1518,7 +1613,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
         if self._bindings(previous) != self._bindings(updated):
             raise AssertionError("projection-neutral mutation changed engine bindings")
-        return await self._save_config(updated)
+        # A settings writer can commit even while the controller holds its own lock.
+        renewal = any(a.subscription_times != b.subscription_times for a, b in zip(previous.sources, updated.sources))
+        return await self._save_config(updated, expected=previous if renewal else None)
 
     def _save_projection_neutral_blocking(self, previous: ModelHubConfig, updated: ModelHubConfig) -> ModelHubConfig:
         """``_save_projection_neutral`` for a synchronous hook; it blocks the loop for the write.
@@ -1593,7 +1690,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             identity = self._source_attempt_identities.get(source.id, source_identity(source))
         return None if identity == source_identity(source) else "source_changed"
 
-    def recovery_annotations(self, config: ModelHubConfig) -> dict[tuple[str, str], SourceRecoveryAnnotation]:
+    def recovery_annotations(self, config: ModelHubConfig) -> dict[tuple[str, str | None], SourceRecoveryAnnotation]:
         """Read live health once; preview/guard drafts cannot mutate its owner."""
 
         current = self.store.load()
@@ -1946,7 +2043,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # is cancelled outright. An engine listing's worker is owned and
         # bounded, so these return only once nothing still uses the engine
         # that `adapter.stop()` retires.
-        retiring = [task for task in (discovery, viewed, balance, *self._search_reenable_checks.values())
+        retiring = [task for task in (discovery, viewed, balance, self._subscription_check, *self._search_reenable_checks.values())
                     if task is not None and not task.done()]
         for task in retiring:
             task.cancel()
@@ -2076,6 +2173,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
     ) -> Collection[DiscoveredModel]:
         if source.protocol == "search":
             return []
+        if source.supply_channel == "native_cli":
+            return await self._discover_native(source)
         if not source.credential_ref:
             return [
                 DiscoveredModel(id=model.id)
@@ -2085,6 +2184,37 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         return await self._engine_call(self.adapter.discover_models(
             source.vendor, source.protocol, source.base_url, source.credential_ref, start_engine=start_engine,
         ))
+
+    async def _discover_native(self, source: ModelHubSourceConfig) -> list[DiscoveredModel]:
+        """Ask the CLI that runs this Source's turns, under the gate that admits those turns."""
+
+        backend = cast(BackendName, _NATIVE_VENDOR_BACKENDS.get(source.vendor))
+        listed: Mapping[str, tuple[str, ...] | None] = {}
+        try:
+            if self.ask_source_cli and await asyncio.to_thread(self.native_source_ready, backend, source):
+                listed = await self.ask_source_cli(backend, source.id)
+        except Exception as exc:
+            # A CLI error may carry account context.
+            logger.info("Native Source %s did not list its models (%s)", source.id, type(exc).__name__)
+        if not listed:
+            raise ModelHubError("discovery_failed", status=502)
+        return [DiscoveredModel(id=mid, reasoning_efforts=efforts) for mid, efforts in listed.items()]
+
+    def _guess_native_models(
+        self, source: ModelHubSourceConfig,
+    ) -> list[tuple[str, Literal["upstream", "catalog"]]]:
+        """What a native Source offers from its sign-in until its CLI answers for it.
+
+        Every row it had stays and this release's own list joins them, all undated: guesses, not a listing.
+        """
+
+        overrides = self._merge_discovered_models(
+            source, [DiscoveredModel(id=model_id) for model_id in _native_model_ids(source.vendor)],
+        )
+        source.last_discovered_at = None
+        for model in source.models:
+            model.discovered_at = None
+        return overrides
 
     async def _check_api_key_models(
         self, source: ModelHubSourceConfig, *, secret: str | None = None,
@@ -2197,6 +2327,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         credential_ref: str,
         protocol_order: tuple[str, ...],
     ) -> SourceObservation:
+        from vibe.model_hub_runtime.state import EngineCredentialStorageError
+
         try:
             observation = await self.adapter.observe_source(
                 vendor,
@@ -2204,6 +2336,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 credential_ref,
                 protocol_order,
             )
+        except EngineCredentialStorageError as exc:
+            raise self._credential_storage_failure(exc) from None
         except asyncio.TimeoutError:
             observation = make_source_observation(
                 outcome=ObservationOutcome.TIMEOUT,
@@ -2552,6 +2686,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             DiscoveredModel(
                 id=model_id,
                 supported_parameters=model.supported_parameters,
+                reasoning_efforts=model.reasoning_efforts,
             )
             for model, model_id in zip(discovered, canonical)
             if model_id is not None
@@ -2580,6 +2715,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 supported_parameters=(
                     metadata.supported_parameters if metadata is not None else None
                 ),
+                declared_efforts=metadata.reasoning_efforts if metadata is not None else None,
                 existing_efforts=model.reasoning_efforts,
                 existing_source=model.reasoning_efforts_source,
                 catalog_efforts_by_model=catalog_efforts_by_model,
@@ -2677,6 +2813,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         await self._commit_synced(previous, updated)
         if discovered is not None:
             await run_owned_in_thread(record_listing, source, discovered)
+            await run_owned_in_thread(record_context, source, discovered)
         self._record_reasoning_tier_overrides(source, overrides)
         return removed_hops, interrupted
 
@@ -2822,6 +2959,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         source: ModelHubSourceConfig,
         config: ModelHubConfig | None = None,
     ) -> dict:
+        if source.credential_ref in self.recovery.unreadable():
+            source = unreadable_source_view(source)
         payload = annotate_source(source, source.to_payload())
         # Keep the Source schema and existing action affordances. Never project one
         # model's failure as the health of a Source with usable siblings.
@@ -2845,6 +2984,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
     def _source_account_payload(self, payload: dict) -> dict:
         payload.pop("manual_test_identity", None)
+        payload.pop("subscription_times", None)
         payload.pop("model_states", None)
         # Resolve from the current binding on every presentation, including
         # pre-existing subscriptions and grants changed by re-authentication.
@@ -3009,12 +3149,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                             detail_key="models.source.needs_action.oauth_expired",
                         )
                     )
-                    discovered = [
-                        DiscoveredModel(id=model_id)
-                        for model_id in _native_model_ids(vendor)
-                    ]
-                if channel == "native_cli" and not discovered:
-                    raise ModelHubError("discovery_failed")
+                    discovered = None
                 source_payload: dict[str, Any] = {
                     "id": source_id,
                     "created_at": created_at,
@@ -3051,12 +3186,14 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                             raise
                         # Inventory is optional and never verifies the login.
                         discovered = None
-                if discovered is not None:
+                if channel == "native_cli":
+                    self._guess_native_models(source)
+                elif discovered is not None:
                     self._apply_discovered_models(
                         source,
                         manual_models,
                         discovered,
-                        allow_empty=channel == "hub",
+                        allow_empty=True,
                     )
                 else:
                     catalog_efforts_by_model = (
@@ -3082,6 +3219,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     display_name_defaulted=display_name_defaulted,
                 )
                 persisted = True
+                if channel == "native_cli":
+                    self._request_discovery_pass(max_age=None)
                 if discovered is not None:
                     await run_owned_in_thread(record_listing, source, discovered)
                 try:
@@ -3303,32 +3442,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         detail_key="models.source.needs_action.oauth_expired",
                     )
                 )
-                manual = [
-                    model for model in source.models if model.provenance == "manual"
-                ]
-                discovered = [
-                    DiscoveredModel(id=model_id)
-                    for model_id in _native_model_ids(binding.vendor)
-                ]
-                if not discovered:
-                    source.models = [
-                        model
-                        for model in source.models
-                        if model.provenance == "manual" or model.retired
-                    ]
-                    source.state = ModelHubSourceStateConfig(
-                        status="error",
-                        detail_key="models.source.error.unclassified",
-                    )
-                    await self._commit_synced(previous, config)
-                    interrupted_pairs = self._would_interrupt(config)
-                    raise ModelHubError(
-                        "discovery_failed",
-                        status=502,
-                        data={"interrupted_pairs": interrupted_pairs},
-                    )
-                overrides = self._apply_discovered_models(source, manual, discovered)
+                overrides = self._guess_native_models(source)
                 await self._commit_synced(previous, config)
+                self._request_discovery_pass(max_age=None)
                 self._record_reasoning_tier_overrides(source, overrides)
                 interrupted_pairs = self._would_interrupt(config)
                 self._complete_reauth_flow(
@@ -3668,8 +3784,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
     ) -> bool:
         if source.kind != "subscription" or source.supply_channel != "hub" or not source.credential_ref:
             return False
-        if source.manual_test_identity == identity_digest(source):
-            return False  # A passive warning has no settlement authority for this tested grant.
+        if not confirm and source.manual_test_identity == identity_digest(source):
+            return False  # A manual recovery supersedes an older grant mark.
         if not confirm and not check_grant and (
             source.state.status != "needs_action" or source.state.detail_key != "models.source.needs_action.oauth_expired"
         ):
@@ -3688,52 +3804,107 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         return await reader() if reader is not None else None
 
     async def read_sources(self, *, include_model_health: bool = False) -> list[dict]:
-        await self._reconcile_subscription_sign_in()
+        if check := self._request_subscription_check():
+            await asyncio.shield(check)
         self.request_inventory_refresh()
         return await asyncio.to_thread(
             self.list_sources, registered=await self.picker_registrations(), include_model_health=include_model_health,
         )
 
+    def _request_subscription_check(self) -> asyncio.Task[None] | None:
+        if self._runtime_resume_stopped or not callable(getattr(self.adapter, "subscription_sign_in_required", None)):
+            return None
+        if self._subscription_check is None or self._subscription_check.done():
+            self._subscription_check = asyncio.create_task(
+                self._reconcile_subscription_sign_in(), name="model-hub-subscription-inventory",
+            )
+        return self._subscription_check
+
     async def _reconcile_subscription_sign_in(self) -> None:
-        reader = getattr(self.adapter, "subscription_sign_in_required", None)
-        if not callable(reader):
-            return
-        sources = [
-            s for s in self.store.load().sources
-            if s.kind == "subscription" and s.supply_channel == "hub" and s.credential_ref
-            and s.manual_test_identity != identity_digest(s)
-        ]
-        if not sources:
-            return
-        # Capture the generation *before* requesting a fresh inventory. OAuth may complete
-        # while that read is in flight, even reusing the same file and credential ref.
-        identities = {s.id: source_identity(s) for s in sources}
         try:
-            reports = await reader({s.id: (s.vendor, s.credential_ref) for s in sources})
-        except Exception:
-            # v0-only, stopped or temporarily unreachable: no evidence either way.
-            return
-        if not reports:
-            return
-        async with self._mutation_lock:
-            for source_id, report in reports.items():
-                config = self.store.load()
-                current = next((s for s in config.sources if s.id == source_id), None)
-                try:
-                    if (
-                        current is not None and identities.get(source_id) == source_identity(current)
-                        and await self._confirmed_subscription_expiry(current, confirm=True)
+            sources = {
+                s.id: s for s in (await asyncio.to_thread(self.store.load)).sources
+                if s.kind == "subscription" and s.supply_channel == "hub" and s.credential_ref
+            }
+            if not sources:
+                return
+            # Never hold admission or the mutation lock over the local management GET.
+            identities = {sid: source_identity(s) for sid, s in sources.items()}
+            reports = await self.adapter.subscription_sign_in_required({
+                sid: (s.vendor, s.credential_ref) for sid, s in sources.items()
+            })
+            for sid, report in reports.items():
+                source = sources.get(sid)
+                if source is None or not self._subscription_change(source, report):
+                    continue
+                async with self._mutation_lock:
+                    config = await asyncio.to_thread(self.store.load)
+                    current = next((s for s in config.sources if s.id == sid), None)
+                    if (current is None or identities[sid] != source_identity(current)
+                            or source.subscription_times != current.subscription_times
+                            or not self._subscription_change(current, report)):
+                        continue
+                    if isinstance(report, SignInRequired) and not (
+                        current.state.detail_key == "models.source.needs_action.oauth_expired" and "blocked_at" in current.subscription_times
                     ):
+                        if not await self._confirmed_subscription_expiry(current, confirm=True):
+                            continue
                         persisted = await self._write_source_blocker_locked(
                             config, current, backend="system", model_id=None, reason="credential_expired",
                             detail_key="models.source.needs_action.oauth_expired", renewal=report,
                         )
                         if persisted:
                             self._fence_source_attempts(current, self._mint_settlement_generation())
-                except (OSError, ModelHubError) as exc:
-                    if isinstance(exc, ModelHubError) and exc.code != "config_recovery":
-                        raise
-                    logger.warning("Could not persist Model Hub subscription warning")
+                    else:
+                        await self._recover_subscription(config, current, report)
+        except Exception:
+            # This task also runs without a waiter. Never log a body, binding or exception text.
+            logger.warning("Model Hub subscription inventory check failed")
+
+    def _subscription_change(
+        self, source: ModelHubSourceConfig, report: SignInRequired | SubscriptionRecovery,
+    ) -> bool:
+        times = source.subscription_times
+        blocked = source.state.detail_key == "models.source.needs_action.oauth_expired"
+        if isinstance(report, SignInRequired):
+            # v8 timestamps completed answers, not starts. Apply the same ordering
+            # whether we observed the refusal before the answer or alongside it.
+            served = bool(
+                not report.access_ended and report.inference_at and report.occurred_at
+                and report.inference_at > report.occurred_at
+            )
+            if blocked and "blocked_at" in times:
+                return bool(served and report.inference_at and report.inference_at > datetime.fromisoformat(times["blocked_at"]))
+            if report.access_ended:
+                return True
+            if served:
+                return False
+            if source.manual_test_identity == identity_digest(source):
+                proof = times.get("tested_at")
+                if not proof:
+                    return False  # An older release recorded the Test but not its time.
+            else:
+                proof = times.get("served_at")
+            return not (report.occurred_at and proof and datetime.fromisoformat(proof) > report.occurred_at)
+        if not blocked or "blocked_at" not in times:
+            return False
+        since = datetime.fromisoformat(times["blocked_at"])
+        return bool(
+            (report.renewed_at and report.renewed_at > since)
+            or (report.inference_at and report.inference_at > since)
+            or (report.access_token_expires_at and "expires_at" in times
+                and report.access_token_expires_at > datetime.fromisoformat(times["expires_at"]))
+        )
+
+    async def _recover_subscription(
+        self, config: ModelHubConfig, source: ModelHubSourceConfig, report: SignInRequired | SubscriptionRecovery,
+    ) -> None:
+        times = {"served_at": report.inference_at.isoformat()} if report.inference_at else {}
+        ready = replace(source, state=ModelHubSourceStateConfig(status="standby"), subscription_times=times)
+        if await self._save_runtime_config(config, self._replace_source(config, ready)):
+            self._fence_source_attempts(source, self._mint_settlement_generation())
+            await run_owned_in_thread(self._record_event, agent="system", kind="recover", model_id=None,
+                                      reason="recovery", to_source=source.id, to_label=source.display_name, now=self.now())
 
     def list_sources(
         self, *, registered: RegisteredModels | None = None, include_model_health: bool = False,
@@ -4094,7 +4265,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     Literal["anthropic", "openai_responses", "openai_chat", "google"],
                     observation.protocol,
                 )
+            listing: Sequence[DiscoveredModel] | None = None
             if observation is not None and observation.discovery is ObservationDiscovery.SUCCEEDED:
+                listing = observation.models
                 self._apply_discovered_models(
                     source,
                     manual_models,
@@ -4134,7 +4307,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     except ModelHubError:
                         pass
                     else:
-                        source = candidate
+                        source, listing = candidate, discovered
 
             # AC-29 requires the canonical Source validator to run before any
             # permanent credential is provisioned. The placeholder is never saved.
@@ -4199,6 +4372,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 async with self._mutation_lock:
                     await self._commit_new_source_locked(source)
                     persisted = True
+                    if listing is not None:
+                        await run_owned_in_thread(record_context, source, listing)
                 return self._source_creation_result(source.to_payload())
             except asyncio.CancelledError:
                 persisted = self._persisted_credential(
@@ -5117,6 +5292,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 raise
             if source.credential_ref:
                 self.revocations.remove(source.id, source.credential_ref)
+            await run_owned_in_thread(record_context, source, ())
             return {"removed_hops": removed_hops, "interrupted": would_interrupt}
 
     async def refresh_source(
@@ -5127,11 +5303,15 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         confirmed_remove_hops: object = None,
         confirmed_interruptions: object = None,
     ) -> dict:
+        if (asked := self._source(self.store.load(), source_id)).supply_channel == "native_cli":
+            await self._refresh_native_source(asked)
+            source = self._source_payload(self._source(self.store.load(), source_id))
+            return {"source": source, "removed_hops": [], "interrupted": []}
         async with self._mutation_lock:
             previous = self.store.load()
             config = self._clone_config(previous)
             source = self._source(config, source_id)
-            if source.supply_channel == "native_cli" or source.protocol == "search":
+            if source.protocol == "search":
                 raise ModelHubError("discovery_failed")
             try:
                 model_ids = await self._discover(source)
@@ -5168,6 +5348,52 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 "removed_hops": removed_hops,
                 "interrupted": would_interrupt,
             }
+
+    async def _refresh_native_source(self, asked: ModelHubSourceConfig) -> None:
+        """Add what a native Source's CLI lists to the Source and to that CLI's own menu.
+
+        Nothing leaves: the list is what the CLI recommends, not all the account may run. The menu takes a name only
+        here, with the answer in hand; a stored row is no evidence, since earlier releases dated their own guesses.
+        The answer says nothing about the sign-in's health, so the Source's state stays.
+        """
+
+        discovered = await self._discover(asked)  # Starting a CLI takes seconds, so not under the lock.
+        listed = [model.id for model in discovered]
+        backend = cast(BackendName, _NATIVE_VENDOR_BACKENDS[asked.vendor])
+        described = await asyncio.to_thread(
+            self._models_dev_descriptions, listed, dict.fromkeys(listed, {asked.vendor}), fetch_catalog=False)
+        withdrawn = await asyncio.to_thread(self._withdrawn_builtin_model_ids, backend)
+        async with self._mutation_lock:
+            previous = self.store.load()
+            config = self._clone_config(previous)
+            source = self._source(config, asked.id)
+            if source_identity(source) != source_identity(asked):
+                raise ModelHubError("discovery_failed", status=502)  # Another sign-in's answer.
+            overrides = self._merge_discovered_models(source, discovered)
+            agent = config.agents[backend]
+            known = withdrawn.union(
+                agent.removed_model_ids, (row.id for row in agent.models), (row.id for row in source.models if row.retired))
+
+            def derived(of: ModelHubConfig, model_id: str) -> ModelHubBackendModelConfig | None:
+                candidate = self._provider_candidate(of, backend, model_id, described.get(model_id))
+                return candidate[0] if candidate is not None else None
+
+            changed = False
+            for row in agent.models:
+                # A row that still holds the efforts its Source gave it follows the Source; one a person set stays.
+                if row.origin != "provider" or row.id not in listed:
+                    continue
+                before, after = derived(previous, row.id), derived(config, row.id)
+                if before and after and row.reasoning_efforts == before.reasoning_efforts != after.reasoning_efforts:
+                    row.reasoning_efforts, changed = after.reasoning_efforts, True
+            for model_id in listed:
+                if source.id in agent.sources.order and model_id not in known and (row := derived(config, model_id)):
+                    agent.models.append(row)
+                    changed = True
+            await self._commit_synced(previous, config)
+            self._record_reasoning_tier_overrides(source, overrides)
+            if changed:
+                await self._refresh_backend_catalog(backend)
 
     def _merge_discovered_models(
         self,
@@ -5792,7 +6018,9 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 reasoning_efforts = list(family.members)
         return suppliers, display_name, reasoning_efforts
 
-    def _models_dev_descriptions(self, model_ids: list[str], *, fetch_catalog: bool = True) -> dict[str, dict]:
+    def _models_dev_descriptions(
+        self, model_ids: list[str], listed_by: Mapping[str, Collection[str]], *, fetch_catalog: bool = True,
+    ) -> dict[str, dict]:
         """Conservative models.dev descriptions for provider candidates; empty when unknown.
 
         The description is optional: an unreadable catalog leaves every
@@ -5805,7 +6033,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
         try:
             catalog = self.models_dev_catalog() if fetch_catalog else cached_models_dev_catalog(projected=True)
-            return models_dev_metadata_matches(model_ids, catalog)
+            return models_dev_metadata_matches(model_ids, catalog, listed_by=listed_by)
         except Exception as exc:  # noqa: BLE001 - optional metadata never fails a read
             logger.info("Model Hub candidates have no models.dev metadata: %s", type(exc).__name__)
             return {}
@@ -5865,7 +6093,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     else {}
                 ),
             },
-            claude_builtin_ids=_builtin_model_ids("claude"),
         )
         if admitted is None:
             return None
@@ -5904,7 +6131,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     "reasoning_efforts": reasoning_efforts,
                     **protocol_payload(model_id),
                 },
-                claude_builtin_ids=_builtin_model_ids("claude"),
             )
             if admitted is None:
                 continue
@@ -5955,7 +6181,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # whatever order a provider's listing happens to use (often alphabetical,
         # which puts the oldest models on top).
         provider_ids = self._flagship_first(provider_ids)
-        described = self._models_dev_descriptions(provider_ids)
+        described = self._models_dev_descriptions(provider_ids, listed_by_subscriptions(config.sources))
         for model_id in provider_ids:
             candidate = self._provider_candidate(
                 config,
@@ -5996,7 +6222,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     "display_name": source_label,
                     "reasoning_efforts": source_efforts,
                 },
-                claude_builtin_ids=_builtin_model_ids("claude"),
             )
             in_list.append(
                 {
@@ -6172,7 +6397,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 carried.append(served)
         if not carried:
             return
-        described = self._models_dev_descriptions(carried, fetch_catalog=fetch_catalog)
+        described = self._models_dev_descriptions(
+            carried, listed_by_subscriptions(config.sources), fetch_catalog=fetch_catalog)
         for model_id in carried:
             candidate = self._provider_candidate(
                 config,
@@ -6238,7 +6464,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             )
             if served is not None and served not in model_ids:
                 model_ids.append(served)
-        described = self._models_dev_descriptions(model_ids, fetch_catalog=fetch_catalog)
+        described = self._models_dev_descriptions(
+            model_ids, listed_by_subscriptions(config.sources), fetch_catalog=fetch_catalog)
         rows = []
         for model_id in model_ids:
             match = described.get(model_id)
@@ -6279,7 +6506,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         # The flagship among them when the built-in menus know one, so a new install
         # starts on what the wizard recommends rather than on a listing's first row.
         listed = self._flagship_first(listed)
-        described = self._models_dev_descriptions(listed, fetch_catalog=fetch_catalog)
+        described = self._models_dev_descriptions(
+            listed, listed_by_subscriptions(config.sources), fetch_catalog=fetch_catalog)
         for model_id in listed:
             match = described.get(model_id)
             if match is None or not _described_as_fit_for_agent_turns(match):
@@ -6406,12 +6634,14 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         the backends whose catalog changed.
         """
 
-        wanted = {model.id for _backend, model in self._rows_lacking_models_dev_limits(self.store.load())}
+        config = self.store.load()
+        wanted = {model.id for _backend, model in self._rows_lacking_models_dev_limits(config)}
         if not wanted:
             return []
         # The copy is parsed off the loop and outside the lock; the rows are
         # read again under it.
-        described = await asyncio.to_thread(self._models_dev_descriptions, sorted(wanted))
+        listed_by = listed_by_subscriptions(config.sources)
+        described = await asyncio.to_thread(self._models_dev_descriptions, sorted(wanted), listed_by)
         if not described:
             return []
         async with self._mutation_lock:
@@ -6420,9 +6650,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             previous = self.store.load()
             config = self._clone_config(previous)
             changed: list[BackendName] = []
+            now_listed_by = listed_by_subscriptions(config.sources)
             for backend, model in self._rows_lacking_models_dev_limits(config):
                 match = described.get(model.id)
-                if match is None:
+                # Who lists it may have said who made it: if that changed meanwhile, the next pass asks again.
+                if match is None or listed_by.get(model.id) != now_listed_by.get(model.id):
                     continue
                 filled = False
                 for field in ("context_window", "max_output_tokens"):
@@ -6441,7 +6673,11 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             return changed
 
     def _unadded_subscription_models(self, config: ModelHubConfig) -> Iterable[tuple[BackendName, str]]:
-        sources = {source.id: source for source in config.sources if source.kind == "subscription"}
+        # A native Source's stored rows include guesses; its CLI's answer fills the menu (_refresh_native_source).
+        sources = {
+            source.id: source for source in config.sources
+            if source.kind == "subscription" and source.supply_channel == "hub"
+        }
         for backend in _NATIVE_VENDOR_BACKENDS.values():
             agent = config.agents[backend]
             if agent.mode != "hub":
@@ -6459,10 +6695,12 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
 
     async def backfill_subscription_models(self) -> list[BackendName]:
         """Append newly listed first-party models as ordinary provider rows; never remove one."""
-        wanted = {mid for _, mid in self._unadded_subscription_models(self.store.load())}
+        config = self.store.load()
+        wanted = {mid for _, mid in self._unadded_subscription_models(config)}
         if not wanted:
             return []
-        descriptions = await asyncio.to_thread(self._models_dev_descriptions, sorted(wanted))
+        listed_by = listed_by_subscriptions(config.sources)
+        descriptions = await asyncio.to_thread(self._models_dev_descriptions, sorted(wanted), listed_by)
         matches = {mid: row for mid, row in descriptions.items() if _first_party_agent_model(row)}
         if not matches:
             return []
@@ -6472,9 +6710,14 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             previous = self.store.load()
             config = self._clone_config(previous)
             changed: list[BackendName] = []
+            now_listed_by = listed_by_subscriptions(config.sources)
             for backend, mid in self._unadded_subscription_models(config):
                 match = matches.get(mid)
-                if match is None or _NATIVE_VENDOR_BACKENDS.get(match["provider_id"]) != backend:
+                if (
+                    match is None
+                    or listed_by.get(mid) != now_listed_by.get(mid)
+                    or _NATIVE_VENDOR_BACKENDS.get(match["provider_id"]) != backend
+                ):
                     continue
                 candidate = self._provider_candidate(config, backend, mid, match)
                 if candidate is not None:
@@ -6701,11 +6944,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         backend: BackendName,
         model_id: str,
     ) -> str | None:
-        return backend_model_admission_error(
-            backend,
-            model_id,
-            claude_builtin_ids=_builtin_model_ids("claude"),
-        )
+        return backend_model_admission_error(backend, model_id)
 
     @staticmethod
     def _parse_expected_suppliers(
@@ -6816,9 +7055,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         config: ModelHubConfig,
         snapshots: Mapping[str, Mapping[str, Any]],
     ) -> list[BackendName]:
-        # All rows in this reconciliation use the same bundled admission
-        # menu. Reload it on the next pass, not once per model.
-        claude_builtin_ids = _builtin_model_ids("claude")
         changed: list[BackendName] = []
         for backend in ("claude", "codex"):
             agent = config.agents[backend]
@@ -6837,7 +7073,6 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         "display_name": display_name,
                         "reasoning_efforts": reasoning_efforts,
                     },
-                    claude_builtin_ids=claude_builtin_ids,
                 )
                 if admitted is not None:
                     snapshot.append(admitted)
@@ -7590,6 +7825,19 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         ):
             raise ModelHubError("reauth_confirmation_required", status=409)
 
+        from core.backend_restart import NativeCredentialLease, NativeMigrationBlockedError
+
+        source = self._source(self.store.load(), source_id)
+        if source.supply_channel != "native_cli":
+            return await self._reauth_subscription(source_id)
+        # The sign-in takes the credential itself, but under the lock, where nothing should wait for a listing's CLI.
+        try:
+            async with NativeCredentialLease((_NATIVE_VENDOR_BACKENDS[source.vendor],)).reserved():
+                return await self._reauth_subscription(source_id)
+        except NativeMigrationBlockedError:
+            raise ModelHubError("migration_native_busy", status=409) from None
+
+    async def _reauth_subscription(self, source_id: str) -> dict:
         from core.backend_restart import NativeMigrationBlockedError
         from vibe.native_oauth_store import NativeOAuthError
 
@@ -7670,11 +7918,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         != affected_backend
                     ):
                         continue
-                    candidate.models = [
-                        model
-                        for model in candidate.models
-                        if model.provenance == "manual" or model.retired
-                    ]
+                    # The state alone stops its models; their names are the user's choices and outlast the sign-in.
                     candidate.account_label = None
                     candidate.state = ModelHubSourceStateConfig(
                         status="needs_action",
@@ -8147,6 +8391,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 blocked = source.state.status in {"needs_action", "error", "cooldown"}
                 updated_source = replace(
                     source, manual_test_identity=identity_digest(source), verification_pending=None, model_states={},
+                    subscription_times={"tested_at": self.now().isoformat()} if source.kind == "subscription" else {},
                     state=ModelHubSourceStateConfig(status="standby") if blocked else source.state,
                 )
                 if updated_source != source:
@@ -8629,6 +8874,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         source.verification_pending = marker
         source.credential_generation = marker
         source.manual_test_identity = None
+        source.subscription_times = {}
         source.model_states = {}
 
     async def _verify_successful_source(
@@ -8921,6 +9167,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         )
         if resolution.channel == "direct":
             raise ModelHubError("mapping_target_unavailable", status=409)
+        # Apply the same stable ordering at selection and at locked admission, never to the saved chain.
+        if last := getattr(getattr(request, "vibey_stream", None), "last_source", None):
+            ordered = sorted(resolution.candidate_hops, key=lambda hop: hop.source_id == last)
+            resolution = replace(resolution, candidate_hops=tuple(ordered))
         return resolution
 
     async def _invoke_admitted(
@@ -8989,6 +9239,7 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 if backend == "vibey":
                     reason = _google_admission_skip_reason(
                         getattr(request, "protocol", None), source.protocol, model_id, stream,
+                        engine=self.hosted_evidence().engine,
                     )
                     if reason is not None:
                         raise _InvocationUnsupported(reason)
@@ -9021,6 +9272,16 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         # primary's identity, it cannot go to the primary under
                         # another, so Vibey renders it again portably.
                         raise _pin_unavailable()
+                    # Only the admitted attempt knows which vendor will read this Chat history.
+                    if (
+                        source.kind == "api_key" and source.protocol == "openai_chat"
+                        and getattr(request, "protocol", None) == "openai_chat"
+                        and (entry := api_key_vendor_entry(source.vendor)) and entry.chat_tool_reasoning_required
+                        and (source.base_url is None or is_official_api_key_endpoint(source.vendor, source.base_url))
+                    ):
+                        history = tool_reasoning_history(attempt_request, other_account=other_account)
+                        if history is not None:
+                            attempt_request = _with_body_fields(attempt_request, {"messages": history})
                     # Hosted content is admitted on this final snapshot, so evidence
                     # or a Source that changed while the engine was prepared counts.
                     if hosted and not self._admits_hosted(hosted, source, model_id):
@@ -9062,9 +9323,15 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                         raise _InvocationPlanChanged
                     # Lock order matches config sync. The adapter hands exclusion
                     # back only after owning the transport that sync must drain.
-                    return await self._engine_call(self.adapter.invoke(
-                        source.id, model_id, attempt_request, stream, backend, on_admitted=admitted,
-                    ))
+                    try:
+                        return await self._engine_call(self.adapter.invoke(
+                            source.id, model_id, attempt_request, stream, backend, on_admitted=admitted,
+                        ))
+                    except ModelHubError:
+                        if admission_confirmed or source.credential_ref not in self.recovery.unreadable():
+                            raise
+                        # The engine this call started runs without the Source: plan again, now knowing it.
+                        raise _InvocationPlanChanged from None
             except BaseException:
                 self.recovery.release(source.id, model_id, generation)
                 raise
@@ -9320,6 +9587,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         ``at`` is when the call ended, when its caller settles it later than that.
         """
 
+        if outcome is not None and outcome.engine_auth_unavailable:
+            self._request_subscription_check()
         usage = _call_usage(outcome, observed)
         # The tier the response named prices its tokens; Avibe never assumes one.
         tier = outcome.served_tier if outcome is not None else None
@@ -9675,8 +9944,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                 decision = ResolutionDecision("surface", error_code="upstream_request_invalid", downstream_status=400)
             if getattr(request, "plain_thread_recovery", False):
                 outcome = replace(outcome, upstream_detail=None)
-                if decision.action in {"refresh", "fallback"}:
-                    # The caller has already spent its one recovery send.
+                walks = getattr(getattr(request, "vibey_stream", None), "last_source", None) and outcome.kind is not RawOutcomeKind.TIMEOUT
+                if decision.action in {"refresh", "fallback"} and not walks:
+                    # The caller has already spent its one recovery send. An unpinned one goes on past a Source that
+                    # refuses at once, which costs no wait; the silent one stands last.
                     decision = replace(decision, action="surface", error_code="stream_interrupted")
             learned = await self._learn_capability_evidence(source, target_model, request, outcome)
             if cancelled is not None:
@@ -9852,7 +10123,10 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
                     ),
                     data={"thread_error_fields": dict(outcome.thread_error_fields)} if thread_attempt and outcome.thread_error_fields else None,
                     local_error_detail=format_os_errno(outcome.os_errno),
-                    status=decision.downstream_status or (
+                    # Preserve a definite size refusal for Vibey's byte ladder. Other callers still see
+                    # the generic request error, and Source settlement does not change.
+                    status=413 if (backend == "vibey" and outcome.http_status == 413
+                                   and decision.error_code == "upstream_request_invalid") else decision.downstream_status or (
                         outcome.http_status
                         if outcome.http_status is not None and 400 <= outcome.http_status <= 599
                         else 502
@@ -9872,7 +10146,19 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
             if decision.action == "fallback" and pinned_hop is not None:
                 if thread_attempt:
                     self.recovery.release(source.id, target_model, settlement_generation)
-                    raise _pin_unavailable()
+                    error = _pin_unavailable()
+                    if not hosted.in_flight and outcome.kind in (RawOutcomeKind.NETWORK_ERROR, RawOutcomeKind.TIMEOUT):
+                        # A hint, not an admission. After a long wait the launch chain may be stale.
+                        try:
+                            async with self._mutation_lock:
+                                current = self._invocation_resolution(self.store.load(), backend, model_id, supply_channel, request=request)
+                            error.data["alternative"] = any(
+                                h.source_id != source.id and not self._effort_refused(h.source, h.model_id, request)
+                                for h in current.candidate_hops
+                            )
+                        except Exception:
+                            pass  # No hint: preserve the original pinned handback.
+                    raise error
                 # A failure normal routing would fail over from. The Source's
                 # health is settled as usual; the request goes back to Vibey,
                 # which re-renders it in portable form and sends it unpinned.
@@ -10048,8 +10334,8 @@ class ModelHubService(_ModelHubHostedToolsMixin, _ModelHubUsageAndProbeMixin):
         that replay shares this pending request rather than opening a new window.
         """
 
-        if self.recovery.window_seconds == 0:
-            # Explicit opt-out for single-walk probes and characterization tests.
+        if self.recovery.window_seconds == 0 or getattr(kwargs.get("request"), "plain_thread_recovery", False):
+            # Single walk for probes and the caller's one final recovery send.
             return await self.resolve(**kwargs)
         pending = RecoveryRequest(self.recovery, observer=recovery_observer)
         supply_channel = kwargs.get("supply_channel")

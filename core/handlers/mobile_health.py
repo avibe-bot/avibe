@@ -8,6 +8,7 @@ import time
 
 from core.mobile_health_contract import MobileError, PHONE_ERRORS, TERMINAL
 from storage.mobile_store import MobileStore, mobile_store_path, publish_mobile_schedule_changed
+from vibe.health_refusal_log import log_device_cause
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +30,8 @@ def live_owner(config=None):
     try:
         config = config or V2Config.load()
         cloud = config.remote_access.vibe_cloud
-        if reset_in_progress() or cloud.runtime_credentials() is None:
+        if (reset := reset_in_progress()) or cloud.runtime_credentials() is None:
+            log_device_cause('live_owner', 'cloud_reset' if reset else 'credentials_missing')
             raise owner_unavailable("cloud_unavailable")
         result = permissions.get_current_permissions(config)
     except permissions.PermissionsUnavailableError:
@@ -38,11 +40,19 @@ def live_owner(config=None):
         if permissions.is_backend_unavailable_status(exc.status):
             raise LiveOwnerUnavailable() from None
         raise owner_unavailable('cloud_unavailable') from None
-    except (permissions.PermissionsError, FileNotFoundError, OSError, ValueError):
+    except (permissions.PermissionsError, FileNotFoundError, OSError, ValueError) as exc:
+        log_device_cause('live_owner', 'permissions_error', error=exc, kinds={
+            FileNotFoundError: 'config_missing', OSError: 'local_io_error', ValueError: 'invalid_value',
+            permissions.PermissionsNotPairedError: 'permissions_not_paired',
+            permissions.PermissionsPairingChangedError: 'permissions_pairing_changed',
+            permissions.PermissionsInvalidResponseError: 'permissions_invalid_response',
+        })
         raise owner_unavailable("cloud_unavailable") from None
     if result.source == 'cache':  # permissions returns cached data only for an unavailable backend
+        log_device_cause('live_owner', 'permissions_cache')
         raise LiveOwnerUnavailable()
     if result.source != "live":
+        log_device_cause('live_owner', 'unexpected_source')
         raise owner_unavailable("cloud_unavailable")
     return _owner_identity(cloud, result.projection)
 
@@ -71,6 +81,7 @@ def _owner_identity(cloud, projection):
     instance = projection["instance"]
     record = projection["access"].get("owner")
     if not cloud.instance_id or instance["id"] != cloud.instance_id:
+        log_device_cause('live_owner', 'instance_mismatch')
         raise owner_unavailable("cloud_unavailable")
     if not isinstance(record, dict):
         raise owner_unavailable("owner_record_missing")

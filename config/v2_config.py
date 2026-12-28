@@ -227,6 +227,11 @@ def normalize_model_hub_vendor_id(value: object) -> str:
     return vendor
 
 
+# These engine-held Hub subscriptions shipped as Chat. Only the runtime wire changes;
+# ordinary saves and new grants must still open as Chat on a downgraded build.
+HUB_SUBSCRIPTION_CHAT_UPGRADES = {"gemini": "google", "xai": "openai_responses"}
+
+
 def validate_model_hub_protocol_vendor(vendor: str, protocol: str) -> None:
     """Validate protocol/vendor combinations that are intrinsic to persisted shapes."""
     if protocol == "google" and vendor not in {"custom", "gemini"}:
@@ -2530,8 +2535,24 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
     # when OAuth reauthentication keeps the credential's handle. Absent until the first such change.
     credential_generation: Optional[str] = None
     manual_test_identity: Optional[str] = None
+    subscription_times: dict[str, str] = field(default_factory=dict)
     # Only request verdicts live here. The Source state is reserved for setup and custody.
     model_states: dict[str, ModelHubSourceStateConfig] = field(default_factory=dict)
+
+    @staticmethod
+    def _subscription_times(raw: object) -> dict[str, str]:
+        result = {}
+        if isinstance(raw, dict):
+            for key in ("tested_at", "blocked_at", "expires_at", "served_at"):
+                value = raw.get(key)
+                if isinstance(value, str):
+                    try:
+                        instant = datetime.fromisoformat(value)
+                    except ValueError:
+                        continue
+                    if instant.tzinfo is not None:
+                        result[key] = instant.isoformat()
+        return result
 
     def state_for(self, model_id: str) -> ModelHubSourceStateConfig:
         if self.state.status not in {"active", "standby"}:
@@ -2593,6 +2614,7 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             "verification_pending",
             "credential_generation",
             "manual_test_identity",
+            "subscription_times",
             "model_states",
         }
         if set(payload) - allowed_fields:
@@ -2619,6 +2641,8 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             "search",
         }:
             raise ValueError("Config 'model_hub.sources.protocol' is invalid")
+        if kind == "subscription" and supply_channel == "hub" and protocol == "openai_chat":
+            protocol = HUB_SUBSCRIPTION_CHAT_UPGRADES.get(vendor, protocol)
         validate_model_hub_protocol_vendor(vendor, protocol)
         if not isinstance(supply_channel, str) or supply_channel not in {"native_cli", "hub"}:
             raise ValueError("Config 'model_hub.sources.supply_channel' is invalid")
@@ -2724,6 +2748,7 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             verification_pending=verification_pending,
             credential_generation=credential_generation,
             manual_test_identity=manual_test_identity,
+            subscription_times=cls._subscription_times(payload.get("subscription_times")),
             model_states=cls._model_states(payload.get("model_states")),
         )
 
@@ -2753,6 +2778,8 @@ class ModelHubSourceConfig(ModelHubSnapshotNode):
             payload["model_states"] = {target: state.to_payload() for target, state in self.model_states.items()}
         if self.manual_test_identity is not None:
             payload["manual_test_identity"] = self.manual_test_identity
+        if self.subscription_times:
+            payload["subscription_times"] = dict(self.subscription_times)
         if self.credential_generation:
             payload["credential_generation"] = self.credential_generation
         if self.usage is not None:
@@ -4087,12 +4114,18 @@ class ModelHubConfig(ModelHubSnapshotNode):
         proofs = {}
         health = {}
         for item, source in zip(self.sources, hub["sources"]):
+            if (item.kind == "subscription" and item.supply_channel == "hub"
+                    and item.protocol == HUB_SUBSCRIPTION_CHAT_UPGRADES.get(item.vendor)):
+                source["protocol"] = "openai_chat"
             states = source.pop("model_states", {})
-            if private and (states or item.state.status in {"needs_action", "error"}) and item.protocol != "search":
+            times = source.pop("subscription_times", {})
+            if private and (states or times or item.state.status in {"needs_action", "error"}) and item.protocol != "search":
                 from core.handlers.model_hub.capability_evidence import identity_digest
 
                 # Empty states distinguish a new structural blocker from legacy inference failures.
                 health[item.id] = {"identity": identity_digest(item), "states": states}
+                if times:
+                    health[item.id]["subscription_times"] = times
             proof = source.pop("manual_test_identity", None)
             if proof is not None:
                 proofs[source["id"]] = proof
@@ -5093,6 +5126,7 @@ class V2Config:
         for source in model_hub.sources:
             entry = health.get(source.id) if isinstance(health, dict) else None
             source.model_states = {}
+            source.subscription_times = {}
             current_health = False
             if isinstance(entry, dict) and source.protocol != "search":
                 from core.handlers.model_hub.capability_evidence import identity_digest
@@ -5100,6 +5134,7 @@ class V2Config:
                 current_health = entry.get("identity") == identity_digest(source)
                 if current_health:
                     source.model_states = source._model_states(entry.get("states"))
+                    source.subscription_times = source._subscription_times(entry.get("subscription_times"))
             if source.protocol != "search" and (
                 source.state.status == "cooldown"
                 or (not current_health and source.models and source.state.status in {"needs_action", "error"})

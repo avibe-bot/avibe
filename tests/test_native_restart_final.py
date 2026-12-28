@@ -1,0 +1,213 @@
+"""MESSAGE-DELIVERY-030 / 320: a native final supersedes the missing-runtime notice."""
+
+import asyncio
+import json
+import sqlite3
+
+import pytest
+from sqlalchemy import update
+
+from storage import message_deliveries, messages_service
+from storage.models import agent_sessions
+from tests.test_backend_failure_retry import _accepted_turn, _request_stop
+from tests.test_ui_session_stream import isolated_state  # noqa: F401
+
+
+def rollout(monkeypatch, tmp_path, engine, session_id, turn_id, case="final"):
+    home = tmp_path / "codex"
+    home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    file = home / "rollout.jsonl"
+    with engine.begin() as conn:
+        native = message_deliveries.get_turn(conn, turn_id)["native_turn_id"]
+        conn.execute(update(agent_sessions).where(agent_sessions.c.id == session_id).values(native_session_id="thread"))
+    db = sqlite3.connect(home / "state_5.sqlite")
+    db.execute("create table threads(id text primary key, rollout_path text)")
+    db.execute("insert into threads values (?,?)", ("thread", str(file)))
+    db.commit()
+    db.close()
+    events = [
+        ("session_meta", {"id": "other" if case == "wrong_thread" else "thread"}),
+        ("event_msg", {"type": "task_complete", "turn_id": "earlier", "last_agent_message": "old answer"}),
+        ("event_msg", {"type": "task_started", "turn_id": native}),
+        (
+            "response_item",
+            {
+                "type": "message",
+                "role": "assistant",
+                "phase": "final_answer",
+                "content": [{"type": "output_text", "text": "the answer"}],
+            },
+        ),
+    ]
+    if case != "partial":
+        events.append(
+            (
+                "event_msg",
+                {
+                    "type": "turn_aborted" if case == "abort" else "task_complete",
+                    "turn_id": "other" if case == "wrong_turn" else native,
+                    "last_agent_message": "the answer",
+                    "error": {} if case == "error" else None,
+                },
+            )
+        )
+    events.append(("event_msg", {"type": "task_complete", "turn_id": "later", "last_agent_message": "later answer"}))
+    if case == "torn":
+        events.pop()
+    file.write_text("".join(json.dumps(dict(type=k, payload=v)) + "\n" for k, v in events))
+    if case == "torn":
+        file.write_bytes(file.read_bytes()[:-5])
+
+
+@pytest.mark.parametrize("failures", [1, 99])
+def test_failed_final_delivery_releases_session(isolated_state, tmp_path, monkeypatch, failures):
+    from core import agent_output
+    from core.controller import Controller
+    from core.session_turns import DeliveryRequest
+
+    cut = _accepted_turn(tmp_path, backend="codex")
+    rollout(monkeypatch, tmp_path, cut.engine, cut.session_id, cut.turn_id)
+    manager = cut.manager
+    manager.controller._session_id_from_context = Controller._session_id_from_context
+    manager._active_identity = lambda *_: None
+    manager.RESTART_RECOVERY_RETRY_DELAYS = (0, 0)
+    real = agent_output.emit_output
+    attempts = 0
+
+    async def broken(controller, context, event):
+        nonlocal attempts
+        if isinstance(event, agent_output.TurnEnd):
+            attempts += 1
+            if attempts <= failures:
+                raise RuntimeError("send failed")
+        return await real(controller, context, event)
+
+    monkeypatch.setattr(agent_output, "emit_output", broken)
+
+    async def recover():
+        await manager.recover_durable_delivery_state(service_restart=True)
+        await asyncio.wait_for(manager._restart_recovery_retries[cut.session_id], timeout=3)
+        with cut.engine.connect() as conn:
+            turn = message_deliveries.get_turn(conn, cut.turn_id)
+            rows = messages_service.list_session_messages(conn, session_id=cut.session_id)["messages"]
+        assert attempts == (2 if failures == 1 else 3)
+        assert turn["terminal_outcome"] == ("completed" if failures == 1 else "failed")
+        assert [r["type"] for r in rows if r["type"] in ("result", "notify")] == [
+            "result" if failures == 1 else "notify"
+        ]
+        await manager.deliver(
+            DeliveryRequest(session_id=cut.session_id, priority="p3", content="next"),
+            context=cut.context(cut.session_id),
+        )
+        assert cut.starts == [(cut.session_id, "next")]
+
+    asyncio.run(recover())
+
+
+@pytest.mark.parametrize("cut", ["shutdown", "crash"])
+def test_completed_codex_run_survives_restart(isolated_state, tmp_path, monkeypatch, cut):
+    from core.controller import Controller
+    from core.scheduled_tasks import TaskExecutionStore
+    from core.session_turns import Turn
+    from storage.background import attach_agent_run_delivery_in_connection
+    from tests.test_harness_failure_visibility import _drain_service
+
+    original = _accepted_turn(tmp_path, backend="codex")
+    manager, sid, tid = original.manager, original.session_id, original.turn_id
+    manager.controller._session_id_from_context = Controller._session_id_from_context
+    store = TaskExecutionStore()
+    manager.controller.scheduled_task_service = _drain_service(
+        tmp_path, manager.controller, store.sqlite_backend, store
+    )
+    run = store.enqueue_agent_run(message="work", session_id=sid, agent_name="worker", agent_backend="codex")
+    assert store.claim(run.id)
+    with original.engine.begin() as conn:
+        first = message_deliveries.delivery_for_turn(conn, tid)
+        assert attach_agent_run_delivery_in_connection(conn, run.id, session_id=sid, delivery_id=first["id"])
+    rollout(monkeypatch, tmp_path, original.engine, sid, tid)
+
+    async def restart():
+        if cut == "shutdown":
+            task = asyncio.create_task(asyncio.Event().wait())
+            manager.in_flight[sid] = Turn(task=task, context=original.context(sid), logical_turn_id=tid)
+            assert await manager.release_for_service_shutdown() == 0
+            assert store.get_run(run.id)["status"] == "running"
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            manager.in_flight.clear()
+            manager._shutting_down = False
+        manager._active_identity = lambda *_: None
+        await manager.recover_durable_delivery_state(service_restart=True)
+
+    asyncio.run(restart())
+    row = store.get_run(run.id)
+    assert row["status"] == "succeeded"
+    assert row["result_text"] == "the answer"
+    assert not original.starts
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "final",
+        "reply",
+        "delivered",
+        "unready",
+        "stop",
+        "wrong_thread",
+        "wrong_turn",
+        "partial",
+        "error",
+        "abort",
+        "torn",
+    ],
+)
+def test_recover_exact_completed_codex_turn(isolated_state, tmp_path, monkeypatch, case):
+    cut = _accepted_turn(tmp_path, backend="codex")
+    rollout(monkeypatch, tmp_path, cut.engine, cut.session_id, cut.turn_id, case)
+    manager = cut.manager
+    from core.controller import Controller
+
+    manager.controller._session_id_from_context = Controller._session_id_from_context
+    manager._active_identity = lambda *_: None
+    manager._transport_can_deliver = lambda _: case != "unready"
+
+    async def start():
+        if case == "stop":
+            _request_stop(cut.engine, cut.session_id, cut.turn_id)
+        if case in {"reply", "delivered"}:
+            from core.agent_output import Reply, TurnEnd, emit_output
+            from core.message_output import MessageOutput
+
+            context = cut.context(cut.session_id)
+            context.platform_specific["turn_token"] = cut.turn_id
+            await emit_output(
+                manager.controller, context, Reply("progress", output=MessageOutput(idempotency_key="msg_2"))
+            )
+        if case == "delivered":
+            # Crash between the existing dispatcher's display write and Turn settlement.
+            with monkeypatch.context() as patch:
+                patch.setattr(manager, "on_terminal_delivery_complete", lambda *_: None)
+                await emit_output(manager.controller, context, TurnEnd(text="the answer"))
+        await asyncio.gather(*(manager.recover_durable_delivery_state(service_restart=True) for _ in range(2)))
+        if case == "unready":
+            with cut.engine.connect() as conn:
+                assert message_deliveries.get_turn(conn, cut.turn_id)["state"] == "active"
+            manager._transport_can_deliver = lambda _: True
+            await manager.notify_transport_ready("avibe")
+        await manager.recover_durable_delivery_state(service_restart=True)
+
+    asyncio.run(start())
+    with cut.engine.connect() as conn:
+        turn = message_deliveries.get_turn(conn, cut.turn_id)
+        rows = messages_service.list_session_messages(conn, session_id=cut.session_id)["messages"]
+    assert not cut.starts
+    results = [r["text"] for r in rows if r["type"] == "result"]
+    if case in {"final", "unready", "reply", "delivered"}:
+        assert turn["terminal_outcome"] == "completed"
+        assert results == (["progress", "the answer"] if case in {"reply", "delivered"} else ["the answer"])
+        assert not any(r["type"] == "notify" for r in rows)
+    else:
+        assert turn["terminal_outcome"] != "completed"
+        assert not results

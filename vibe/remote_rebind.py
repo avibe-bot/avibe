@@ -241,7 +241,7 @@ TEXT = {
         "Nothing was bound here."
     ),
     "name_taken": (
-        "That domain became unavailable before the binding finished. Nothing was bound.\n"
+        "This name is already registered. Nothing was bound.\n"
         "Run this and choose another:\n" + COMMAND
     ),
     # The address is the account that confirmed the refusal at avibe.bot, never the Owner's.

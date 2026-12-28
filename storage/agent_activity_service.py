@@ -59,8 +59,10 @@ from core.tool_activity import (
     project_response_summary,
 )
 from storage import agent_events_service, context_visibility, messages_service, tool_activity_service
+from storage.agent_session_rows import is_bot_session_id
 from storage.db import try_read_index
 from storage.models import agent_events, messages, session_turns
+from storage.rooms import TOPIC_INPUT, shown_id
 from vibe.message_types import (
     PROMOTED_FROM_KEY,
     PROMOTED_FROM_TYPES,
@@ -235,7 +237,8 @@ def _emit_micros(row_id: Optional[str], ts: datetime) -> int:
     sub-second emission order ACROSS tables — which whole-second ``created_at``
     cannot. Falls back to the parsed timestamp when an id doesn't match the format.
     """
-    if row_id and len(row_id) >= 19 and row_id[3] == "_":
+    row_id = shown_id(row_id or "")
+    if len(row_id) >= 19 and row_id[3] == "_":
         try:
             return int(row_id[4:19], 16)
         except ValueError:
@@ -499,7 +502,7 @@ def _classify_message_item(
         or None,
         "is_transcript": bool(
             spec_for(mtype if isinstance(mtype, str) else "")["transcript"]
-        ),
+        ) and not str(row_id).startswith(TOPIC_INPUT),  # Said in a topic: the main chat has no line to hang steps on.
         "row_kind": "assistant",
         "text": text_value if include_text else None,
         # An intermediate assistant message is rendered through Activity,
@@ -790,7 +793,7 @@ def _extra_summary_responses(conn, session_id: str, response_ids: tuple[str, ...
 
 
 @context_visibility.masked
-def _timeline_summary(conn, session_id: str, *, _mask=None) -> list[dict[str, Any]]:
+def _timeline_summary(conn, session_id: str, topics: bool = False, *, _mask=None) -> list[dict[str, Any]]:
     """Fast, stateless summary timeline for ``list_turn_groups`` (no text/result hydration).
 
     Produces the exact same group chronology, identities, step counts, anchors,
@@ -840,7 +843,7 @@ def _timeline_summary(conn, session_id: str, *, _mask=None) -> list[dict[str, An
         )
 
     msg_rows = messages_service.activity_rows(
-        conn, session_id, _RELEVANT_MESSAGE_TYPES, effective_limit, _mask, summary_columns,
+        conn, session_id, _RELEVANT_MESSAGE_TYPES, effective_limit, _mask, summary_columns, topics,
     )
     msg_rows.reverse()
 
@@ -972,6 +975,8 @@ def _timeline_summary(conn, session_id: str, *, _mask=None) -> list[dict[str, An
             )
 
     projected_ids = {step["id"] for step in projected_steps}
+    own = tool_activity_service.own_words(conn, session_id, projected_steps)
+    projected_steps = [step for step in projected_steps if step["id"] not in own]
 
     for ev, ev_meta, ets, anchor in in_window_events:
         if pending_candidates.get(ev["id"]) in deferred_native:
@@ -1052,19 +1057,20 @@ def _timeline(
     *,
     include_text: bool,
     authorization_context: Any = None,
+    topics: bool = False,
 ) -> list[dict[str, Any]]:
     """Merge the recent tail of relevant messages + tool-call events into one
     chronologically-ordered list of classified items, projecting marked canonical
     tool calls and retaining legacy/non-Vibey trace readers."""
     if not include_text and authorization_context is None:
-        return _timeline_summary(conn, session_id)
-    return _timeline_detail(conn, session_id, include_text=include_text, authorization_context=authorization_context)
+        return _timeline_summary(conn, session_id, topics)
+    return _timeline_detail(conn, session_id, include_text=include_text, authorization_context=authorization_context, topics=topics)
 
 
 @context_visibility.masked
-def _timeline_detail(conn, session_id: str, *, include_text: bool, authorization_context, _mask=None) -> list[dict[str, Any]]:
+def _timeline_detail(conn, session_id: str, *, include_text, authorization_context, topics, _mask=None) -> list[dict[str, Any]]:
     msgs = messages_service.activity_tail(
-        conn, session_id, _RELEVANT_MESSAGE_TYPES, MESSAGE_SCAN_LIMIT, authorization_context, _mask,
+        conn, session_id, _RELEVANT_MESSAGE_TYPES, MESSAGE_SCAN_LIMIT, authorization_context, _mask, topics,
     )
     message_ids = tuple(
         str(message["id"])
@@ -1446,11 +1452,37 @@ def _build_groups(items: list[dict[str, Any]], *, include_rows: bool) -> list[di
     return groups
 
 
-def list_turn_groups(conn, *, session_id: str) -> dict[str, Any]:
+def list_turn_groups(conn, *, session_id: str, authorization_context: Any = None) -> dict[str, Any]:
     """Summary of every activity group in the recent window: one entry per turn
     that produced ≥1 activity row, without the (potentially large) row text."""
-    groups = _build_groups(_timeline(conn, session_id, include_text=False), include_rows=False)
+    from storage.project_access_service import manages
+
+    topics = manages(authorization_context)
+    items = _timeline(conn, session_id, include_text=False, topics=topics)
+    groups = _build_groups(items, include_rows=False)
+    loose = [group for group in groups if group["anchor_message_id"] is None]
+    if topics and loose and is_bot_session_id(session_id):
+        # What topics began can fill the window alone. It follows the last words said here, however long ago.
+        shown = next((item["id"] for item in items if item.get("is_transcript")), None)
+        last = [] if shown else messages_service.list_session_messages(
+            conn, session_id=session_id, limit=1, tail=True, types=messages_service.TRANSCRIPT_TYPES,
+            authorization_context=authorization_context)["messages"]
+        for group in loose:
+            group.update(anchor_message_id=shown or (last[0]["id"] if last else None), anchor_position="before" if shown else "after")
     return {"groups": groups}
+
+
+def private_steps(conn, session_id, context, turn_ids):
+    """A marked partner's tool text belongs to the room owner, live and on expand."""
+    from storage.project_access_service import manages
+
+    if not is_bot_session_id(session_id) or manages(context):
+        return False
+    ids = {tid for tid in turn_ids if isinstance(tid, str) and tid}
+    t = session_turns.c
+    return bool(ids) and conn.scalar(select(t.id).where(
+        t.id.in_(ids), t.session_id == session_id, func.json_type(t.terminal_evidence_json, '$.speaks_by_send') == 'true',
+    ).limit(1)) is not None
 
 
 def get_turn_group(
@@ -1463,16 +1495,17 @@ def get_turn_group(
     """One group's full rows (interim assistant text + tool-call text), for the
     lazy expand. ``group_id`` is the group's first-activity-row id (from the
     summary). Returns ``None`` when no group matches."""
-    groups = _build_groups(
-        _timeline(
-            conn,
-            session_id,
-            include_text=True,
-            authorization_context=authorization_context,
-        ),
-        include_rows=True,
-    )
-    for group in groups:
-        if group["id"] == group_id:
+    from storage.project_access_service import manages
+
+    items = _timeline(conn, session_id, include_text=True, authorization_context=authorization_context,
+                      topics=manages(authorization_context))
+    for group in _build_groups(items, include_rows=True):
+        if group['id'] == group_id:
+            # A retained window may start mid-Turn. Check the actual step origins,
+            # not a currently active Turn or whichever message anchors the group.
+            ids = {row['id'] for row in group['rows']}
+            origins = (item.get('turn_id') for item in items if item['id'] in ids)
+            if private_steps(conn, session_id, authorization_context, origins):
+                group['rows'] = []
             return group
     return None

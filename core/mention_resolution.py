@@ -33,7 +33,12 @@ from config.v2_config import V2Config
 from core.avibe_cloud import workbench_url
 from core.bots import bot_display_name, bot_handle_for_session_id, list_visible_bots_in
 from core.vibe_agents import normalize_agent_name
-from storage.agent_session_rows import is_bot_session, is_partner_topic, session_openable_in_chat
+from storage.agent_session_rows import (
+    SESSION_ID_ALPHABET,
+    is_bot_session,
+    is_partner_topic,
+    session_openable_in_chat,
+)
 from storage.db import sqlite_engine_scope
 from storage.models import agent_sessions, agents, scopes
 from vibe.authorization import AuthorizationContext, require_instance_role
@@ -72,9 +77,11 @@ _SKIP_SEGMENT_RE = re.compile(
 # Ordinary destinations (URLs, `#heading` anchors, URL fragments) never match.
 _MARKER_LINK_DEST_RE = re.compile(r"^\((?P<trigger>[#@])<(?P<inner>[^>\n]+)>\)$")
 _SINGLE_BRACKETED_MENTION_RE = re.compile(r"^(?P<trigger>[#@])<(?P<inner>[^><\n]+)>$")
-_SINGLE_BARE_SESSION_RE = re.compile(
-    r"^#(?P<bare_session>ses(?:_[a-z][a-z0-9-]{1,23}|[A-Za-z0-9][A-Za-z0-9_-]{0,62}))$"
+_BARE_TARGET_RE_PART = (
+    rf"(?:ses(?:_[a-z][a-z0-9-]{{1,23}}|[A-Za-z0-9][A-Za-z0-9_-]{{0,62}})"
+    rf"|top[{SESSION_ID_ALPHABET}]{{10}})"
 )
+_SINGLE_BARE_SESSION_RE = re.compile(rf"^#(?P<bare_session>{_BARE_TARGET_RE_PART})$")
 
 _LIST_ITEM_LINE_RE = re.compile(r"^ {0,3}(?:[-*+]|\d+[.)])[ \t]")
 _LIST_MARKER_RE = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]")
@@ -82,14 +89,14 @@ _LIST_MARKER_RE = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]")
 # Bracketed Session (`#<session-id>`) and Bot (`@<bot:handle>`) markers.
 _BRACKETED_MENTION_RE = re.compile(r"(?P<trigger>[#@])<(?P<inner>[^>\n]+)>")
 
-# Bare `#ses...` written by models that omit brackets, matched only in Agent
-# replies and converted only when the candidate resolves to an openable Session.
-# Allows CJK/punctuation immediately before `#` (e.g. `（#sesw34zgzgcvp）`),
-# rejects URL fragments/paths (`/#ses...`, `x#ses...`), doubled hashes, and
-# backslash escapes.
+# Bare `#ses...` / `#top...` written by models that omit brackets, matched only
+# in Agent replies and converted only when the candidate resolves to an openable
+# Session or readable topic. Allows CJK/punctuation immediately before `#`
+# (e.g. `（#sesw34zgzgcvp）`, `（#topk7m2x9qf4c）`), rejects URL fragments/paths
+# (`/#ses...`, `x#ses...`), doubled hashes, and backslash escapes.
 _BARE_SESSION_PART = (
     r"(?<![A-Za-z0-9_/:.?=&@#\\])"
-    r"#(?P<bare_session>ses(?:_[a-z][a-z0-9-]{1,23}|[A-Za-z0-9][A-Za-z0-9_-]{0,62}))"
+    rf"#(?P<bare_session>{_BARE_TARGET_RE_PART})"
     r"(?![A-Za-z0-9_-])"
 )
 
@@ -380,7 +387,7 @@ def _might_contain_mentions(text: str, *, include_bare_sessions: bool) -> bool:
         return False
     if "#<" in text or "@<bot:" in text or "@<agent:" in text:
         return True
-    return include_bare_sessions and "#ses" in text
+    return include_bare_sessions and ("#ses" in text or "#top" in text)
 
 
 def extract_mention_candidates(
@@ -456,7 +463,7 @@ def resolve_mentions_in_conn(
     config: V2Config | None = None,
 ) -> ResolvedMentions:
     """Batch-resolve openable Sessions, active Bots, and enabled Agents."""
-    unique_sessions = list(dict.fromkeys(str(sid).strip() for sid in session_ids if str(sid or "").strip() and not is_partner_topic(sid)))
+    unique_sessions = list(dict.fromkeys(str(sid).strip() for sid in session_ids if str(sid or "").strip()))
     unique_bots = list(dict.fromkeys(str(h).strip() for h in bot_handles if str(h or "").strip()))
     unique_agents = list(dict.fromkeys(str(a).strip() for a in agent_names if str(a or "").strip()))
     if not unique_sessions and not unique_bots and not unique_agents:
@@ -527,8 +534,12 @@ def resolve_mentions_in_conn(
                 ):
                     continue
                 bot_handle = bot_handle_for_session_id(sid)
-                if bot_handle is not None and is_bot_session(conn, sid):
-                    if ctx is not None and not ctx.is_instance_owner or bot_handle not in bots_by_handle:
+                if is_partner_topic(sid):
+                    # Without a known reader never resolve a topic's title.
+                    if ctx is None or not project_access_service.can_read_partner_history(conn, ctx, sid):
+                        continue
+                elif bot_handle is not None and is_bot_session(conn, sid):
+                    if not can_manage or bot_handle not in bots_by_handle:
                         continue
                 elif not can_manage and ctx is not None:
                     project_id = project_access_service.project_id_from_scope_id(row["scope_id"])
@@ -700,6 +711,28 @@ def _session_public_url(session_id: str, config: V2Config | None) -> str | None:
     return workbench_url(f"/chat/{quote(session_id, safe='')}", config=config)
 
 
+def _anonymous_im_topics(text: str, language: str | None, config: V2Config | None) -> str:
+    """No reader in an IM channel. Remove addresses before any lookup, including on failure.
+
+    Use the normal renderer for whole links and code mentions, then cover literal
+    markers even in protected spans that Markdown normally leaves alone.
+    """
+    from vibe.i18n import t
+
+    def address(match: re.Match[str]) -> str:
+        if not match[0].startswith('#'):
+            return ''
+        return match.group('bare_session') or (match.group('inner') or '').strip()
+
+    topics = {sid for match in _AGENT_MENTION_RE.finditer(text) if is_partner_topic(sid := address(match))}
+    if not topics:
+        return text
+    label = t('mention.topic', language or _configured_language(config))
+    anonymous = ResolvedMentions(sessions={sid: ResolvedSession(sid, None, label) for sid in topics})
+    rendered = render_mentions_as_text(text, anonymous)
+    return _AGENT_MENTION_RE.sub(lambda m: label if address(m) in topics else m[0], rendered)
+
+
 def render_im_mentions(
     text: str,
     *,
@@ -717,6 +750,7 @@ def render_im_mentions(
     """
     if not text or not _might_contain_mentions(text, include_bare_sessions=True):
         return text
+    text = _anonymous_im_topics(text, language, config)
     session_ids, bot_handles, agent_names = extract_mention_candidates(
         text, include_bare_sessions=True
     )
@@ -813,54 +847,22 @@ def render_plain_mentions_in_conn(
 
 
 def enrich_inbox_previews_in_conn(
-    conn: Connection,
+    conn: Connection | None,
     inbox_rows: Sequence[dict[str, Any]],
     *,
     authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
     language: str | None = None,
 ) -> None:
-    """Batch-replace resolved mentions in ``preview_text`` on Inbox rows in place."""
-    if not inbox_rows:
-        return
-    all_sessions: list[str] = []
-    all_bots: list[str] = []
-    all_agents: list[str] = []
-    candidate_rows: list[dict[str, Any]] = []
-    for row in inbox_rows:
-        preview = row.get("preview_text")
-        if not isinstance(preview, str) or not preview:
-            continue
-        if not _might_contain_mentions(preview, include_bare_sessions=True):
-            continue
-        sids, handles, agents_list = extract_mention_candidates(
-            preview, include_bare_sessions=True, unwrap_mention_code_spans=True
-        )
-        if not sids and not handles and not agents_list:
-            continue
-        candidate_rows.append(row)
-        all_sessions.extend(sids)
-        all_bots.extend(handles)
-        all_agents.extend(agents_list)
-    if not candidate_rows:
-        return
-    resolved = resolve_mentions_in_conn(
-        conn,
-        session_ids=all_sessions,
-        bot_handles=all_bots,
-        agent_names=all_agents,
-        authorization_context=authorization_context,
-        language=language,
-    )
-    if resolved.is_empty():
-        return
-    for row in candidate_rows:
-        row["preview_text"] = render_mentions_as_text(
-            row["preview_text"],
-            resolved,
-            include_bare_sessions=True,
-            link_session_url=None,
-            unwrap_mention_code_spans=True,
-        )
+    """Render the preview and its short form from the same raw words and reader lookups."""
+    from storage import topic_summary
+
+    previews = [row["preview_text"] if isinstance(row.get("preview_text"), str) else "" for row in inbox_rows]
+    lines = [topic_summary.first_lines(text[:row.get("_summary_end")]) for row, text in zip(inbox_rows, previews)]
+    known = topic_summary.resolve_names(conn, lines, authorization_context, previews=previews, language=language)
+    for row, text, candidates in zip(inbox_rows, previews, lines):
+        row["summary"] = topic_summary.for_reader(candidates, known)
+        if text and not known.is_empty():
+            row["preview_text"] = render_mentions_as_text(text, known)
 
 
 def enrich_message_rows_in_conn(
@@ -997,6 +999,9 @@ def enrich_message_rows_in_conn(
                 if kind == "session" and ref.get("session_id"):
                     sid = str(ref["session_id"]).strip()
                     session = resolved.sessions.get(sid)
+                    changed = True
+                    if session is None and is_partner_topic(sid):
+                        continue  # Not even its id: the topic is private to its owner.
                     if session is not None:
                         updated = {**ref, "title": session.title, "openable": True}
                     else:
@@ -1024,3 +1029,70 @@ def enrich_message_rows_in_conn(
             if changed:
                 content["references"] = updated_refs
                 row["content"] = content
+
+
+def resolve_input_mentions(
+    conn: Connection,
+    text: str,
+    *,
+    authorization_context: AuthorizationContext | Mapping[str, Any] | None,
+    receiver_session_id: str | None = None,
+) -> tuple[Any, ...]:
+    """Resolve bracketed ``#<id>`` mentions in a person's input for the facts line.
+
+    Enforces the sender's own authority via ``resolve_mentions_in_conn`` and fails
+    closed when the sender is unknown or the topic-list switch is off.
+    """
+    from core.agent_input import MentionedEntry
+    from storage import topic_list_setting
+    from storage.workbench_sessions_service import _load_metadata, partner_handles
+
+    if not text or "#<" not in text or authorization_context is None:
+        return ()
+    if not topic_list_setting.enabled(conn):
+        return ()
+    sids, _, _ = extract_mention_candidates(
+        text, include_bare_sessions=False, unwrap_mention_code_spans=True
+    )
+    if not sids:
+        return ()
+    resolved = resolve_mentions_in_conn(
+        conn,
+        session_ids=sids,
+        authorization_context=authorization_context,
+    )
+    ordered = [sid for sid in sids if sid in resolved.sessions]
+    if not ordered:
+        return ()
+
+    topic_ids = [sid for sid in ordered if is_partner_topic(sid)]
+    topic_partners: dict[str, str] = {}
+    if topic_ids:
+        meta_by_sid: dict[str, dict[str, Any]] = {}
+        for offset in range(0, len(topic_ids), _SQL_IN_CHUNK_SIZE):
+            chunk = topic_ids[offset : offset + _SQL_IN_CHUNK_SIZE]
+            for row in conn.execute(
+                select(agent_sessions.c.id, agent_sessions.c.metadata_json).where(
+                    agent_sessions.c.id.in_(chunk)
+                )
+            ):
+                meta_by_sid[str(row.id)] = _load_metadata(row.metadata_json)
+        agent_ids = {
+            aid
+            for meta in meta_by_sid.values()
+            if isinstance((aid := meta.get("partner_agent_id")), str) and aid
+        }
+        handles_by_agent = partner_handles(conn, agent_ids) if agent_ids else {}
+        for sid, meta in meta_by_sid.items():
+            handle = handles_by_agent.get(meta.get("partner_agent_id")) or meta.get("partner")
+            if isinstance(handle, str) and handle.strip():
+                topic_partners[sid] = handle.strip()
+
+    receiver_handle = bot_handle_for_session_id(receiver_session_id or "")
+    entries: list[MentionedEntry] = []
+    for sid in ordered:
+        session = resolved.sessions[sid]
+        owner_handle = topic_partners.get(sid)
+        other_partner = owner_handle if (owner_handle and owner_handle != receiver_handle) else None
+        entries.append(MentionedEntry(address=sid, title=session.title, partner=other_partner))
+    return tuple(entries)

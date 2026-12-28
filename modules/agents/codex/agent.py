@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Optional, Sequ
 
 from config import paths
 from config.workdirs import ensure_workdir
+from core.folder_health import FolderTimeout, read_folder
 from config.v2_config import (
     DEFAULT_CODEX_STUCK_ACTIVE_IDLE_EVICTION_FLOOR_SECONDS,
     DEFAULT_CODEX_STUCK_ACTIVE_IDLE_EVICTION_MULTIPLIER,
@@ -28,7 +29,7 @@ from core.backend_failure import emit_backend_failure
 from core.agent_input import AgentInputMetadata
 from core.caller_context import caller_env_for_platform_payload
 from core.agent_output import TurnEnd, TurnOutcome, emit_output
-from core.message_output import terminal_output_for
+from core.message_output import process_ended, terminal_output_for
 from core.managed_skills import (
     managed_skill_environment,
     managed_skill_project_base,
@@ -53,7 +54,9 @@ from core.services.session_fork import fork_source_state, pending_native_fork
 from core.system_prompt_injection import (
     build_forked_session_correction_prompt,
     build_system_prompt_injection,
+    native_prompt_folder,
     get_enabled_agents_for_prompt,
+    topics_have_names,
 )
 from core.resource_governance import (
     observe_agent_resource_pressure,
@@ -79,9 +82,12 @@ from modules.agents.runtime_generations import (
     RuntimeGenerationSet,
     RuntimeUnitStopping,
 )
+from modules.agents import native_quota
 from vibe.codex_config import (
     LEGACY_MANAGED_PROVIDER_IDS,
     MANAGED_PROVIDER_ID,
+    _load_auth,
+    _load_toml,
     codex_credential_identity,
 )
 from vibe.codex_launch_environment import codex_interpreter_path_fallback
@@ -159,6 +165,7 @@ class _LaunchInputs:
     env: Mapping[str, str] = field(repr=False)
     # Renewal epoch, binary and credential identity, and the cwd's inode.
     identity: Mapping[str, Any] = field(repr=False)
+    subscription: bool | None = None
 
 
 @dataclass(eq=False)
@@ -500,7 +507,7 @@ class CodexAgent(BaseAgent):
             if getattr(self, "_registered_runtime", True):
                 # Never start or promote a process just to probe: that would
                 # change which generation serves this directory's turns.
-                generation = self._direct_probe_generation(cwd)
+                generation = await read_folder(cwd, lambda: self._direct_probe_generation(cwd))
                 if generation is None:
                     raise CodexConnectionProbeRuntimeMismatchError(
                         "No live direct Codex generation is available for the probe"
@@ -691,17 +698,20 @@ class CodexAgent(BaseAgent):
             self._bind_runtime_agent_session_id(request)
             router = getattr(self.controller, "model_hub_runtime", None)
             hub_snapshot = getattr(router, "snapshot", None)
-            # The turn's whole configuration is one load, taken here before
-            # anything awaits: its Hub launch, catalog, spec, and process all
-            # derive from it, so a concurrent save or renewal cannot split them.
-            inputs = self._launch_inputs(
-                request.working_path,
-                hub_config=hub_snapshot() if callable(hub_snapshot) else None,
-            )
+            # Capture the Hub and backend at the same generation. A save
+            # while the directory is being prepared invalidates this capture.
+            while True:
+                epoch = getattr(self, "_runtime_epoch", 0)
+                hub_config = hub_snapshot() if callable(hub_snapshot) else None
+                inputs = await read_folder(request.working_path, lambda: self._launch_inputs(
+                    request.working_path, hub_config=hub_config,
+                ))
+                if epoch == getattr(self, "_runtime_epoch", 0):
+                    break
             if router is not None:
                 from modules.agents.model_hub import bind_launch, resolve_model_hub_launch
 
-                _, requested_model, requested_effort, _ = self._resolve_codex_agent_settings(request)
+                _, requested_model, requested_effort, _ = await self._folder_call(request, self._resolve_codex_agent_settings, request)
                 launch = await resolve_model_hub_launch(
                     self.controller,
                     "codex",
@@ -712,6 +722,10 @@ class CodexAgent(BaseAgent):
                     config=inputs.hub_config,
                 )
                 bind_launch(request.context, launch)
+            if not native_quota.admit(request.context, codex_inputs=inputs):
+                self._event_handler._release_stream_turn(request.context)
+                await self._remove_ack_reaction(request)
+                return
             binding = await self._acquire_generation(request.working_path, launch, inputs=inputs)
             bindings.append(binding)
             await self._move_session_to(binding.generation, request)
@@ -724,7 +738,9 @@ class CodexAgent(BaseAgent):
                 or "en"
             )
             refusal = launch_refusal_copy(self.controller, e)
-            if isinstance(e, CodexThreadReleaseUnavailableError):
+            if isinstance(e, FolderTimeout):
+                display_text = None
+            elif isinstance(e, CodexThreadReleaseUnavailableError):
                 # Not a source failure: no Hub cooldown. Hold the unwritten
                 # input for an explicit retry.
                 mark_prewrite_recovery_required(request.context, e.reason)
@@ -877,14 +893,18 @@ class CodexAgent(BaseAgent):
                 mark_prewrite_recovery_required(request.context, "codex_resume_unavailable")
             self._turn_registry.clear_pending_turn_start(request.base_session_id, request)
             logger.error("Error in Codex handle_message: %s", e, exc_info=True)
-            await self._record_model_hub_native_failure(request.context, str(e))
+            if not isinstance(e, FolderTimeout):
+                await self._record_model_hub_native_failure(request.context, str(e))
             # A successful replacement consumes no shared pressure evidence.
             # Diagnose only the transport whose failure is actually reported.
             resource_failure = self._resource_failure_for_transport(transport)
-            error_text = self._error_display_text(
+            error_text = None if isinstance(e, FolderTimeout) else self._error_display_text(
                 e,
                 resource_failure=resource_failure,
             )
+            output = terminal_output_for(request)
+            if getattr(transport, "_process", None) is not None and self._process_exited(transport):
+                output = process_ended(output)
             await emit_backend_failure(
                 self.controller,
                 request.context,
@@ -892,6 +912,8 @@ class CodexAgent(BaseAgent):
                 str(e),
                 display_text=error_text,
                 request=request,
+                cause=e,
+                output=output,
             )
             await self._remove_ack_reaction(request)
             # The turn never started (all retries failed) — release the
@@ -2200,7 +2222,15 @@ class CodexAgent(BaseAgent):
             env.get("HOME") or os.path.expanduser("~"),
             ".codex",
         )
+        home = Path(codex_home).expanduser()
+        auth, config = _load_auth(home / "auth.json"), _load_toml(home / "config.toml")
+        credential = codex_credential_identity(home, auth=auth, config=config)
+        try:
+            subscribed = native_quota.codex_subscription(auth, config, env, codex_config.extra_args)
+        except Exception:
+            subscribed = None
         return _LaunchInputs(
+            subscription=subscribed,
             hub_config=hub_config,
             binary=binary,
             extra_args=tuple(codex_config.extra_args),
@@ -2208,7 +2238,7 @@ class CodexAgent(BaseAgent):
             identity={
                 "epoch": self._runtime_epoch,
                 "binary": self._binary_identity(binary, env),
-                "credential": codex_credential_identity(Path(codex_home).expanduser()),
+                "credential": credential,
                 # A directory deleted and re-created under the same path leaves
                 # a running app-server in a dead inode (#561).
                 "cwd": [cwd, self._cwd_inode(cwd)],
@@ -2264,7 +2294,7 @@ class CodexAgent(BaseAgent):
         passes none, and one is taken here before anything awaits.
         """
         if inputs is None:
-            inputs = self._launch_inputs(cwd)
+            inputs = await read_folder(cwd, lambda: self._launch_inputs(cwd))
         env = dict(inputs.env)
         args: list[str] = []
         catalog: CodexHubCatalog | None = None
@@ -2315,7 +2345,7 @@ class CodexAgent(BaseAgent):
         turn passes none, and one is taken here before anything awaits.
         """
         if inputs is None:
-            inputs = self._launch_inputs(cwd)
+            inputs = await read_folder(cwd, lambda: self._launch_inputs(cwd))
         unit = self._unit(cwd)
         await self._retire_unusable_generations(unit)
         spec = await self._launch_spec(cwd, launch, inputs=inputs)
@@ -3116,7 +3146,7 @@ class CodexAgent(BaseAgent):
         return max(idle_timeout * multiplier, floor)
 
     def _is_recoverable_transport_error(self, error: Exception) -> bool:
-        if isinstance(error, CodexResponseTooLargeError):
+        if isinstance(error, (CodexResponseTooLargeError, FolderTimeout)):
             return False
         if isinstance(error, (ConnectionError, TimeoutError)):
             return True
@@ -3171,6 +3201,10 @@ class CodexAgent(BaseAgent):
     # Thread management
     # ------------------------------------------------------------------
 
+    @staticmethod
+    async def _folder_call(request, fn, *args, **kwargs):
+        return await read_folder(getattr(request, "working_path", None) or ".", lambda: fn(*args, **kwargs))
+
     def _caller_env_for_request(self, request: AgentRequest) -> dict[str, str]:
         # The typed context carries the CREATION ORIGIN (platform, channel, thread,
         # user, message id) that a Harness definition created by ``vibe task add`` in
@@ -3195,8 +3229,7 @@ class CodexAgent(BaseAgent):
         )
         return env
 
-    def _caller_env_script_path(self, request: AgentRequest) -> Path:
-        caller_env = self._caller_env_for_request(request)
+    def _caller_env_script_path(self, request: AgentRequest, caller_env: dict[str, str]) -> Path:
         session_key = (
             str(getattr(request, "base_session_id", "") or "").strip()
             or caller_env.get("AVIBE_SESSION_ID")
@@ -3208,11 +3241,12 @@ class CodexAgent(BaseAgent):
         )
         return paths.get_runtime_dir() / CODEX_CALLER_ENV_DIR / f"{safe_session_id}.sh"
 
-    def _write_caller_env_script(self, request: AgentRequest) -> Path | None:
-        env = self._caller_env_for_request(request)
+    def _write_caller_env_script(self, request: AgentRequest, env: dict[str, str] | None = None) -> Path | None:
+        if env is None:
+            env = self._caller_env_for_request(request)
         if not env:
             return None
-        script_path = self._caller_env_script_path(request)
+        script_path = self._caller_env_script_path(request, env)
         script_path.parent.mkdir(parents=True, exist_ok=True)
         lines = ["# Generated by Avibe. Sourced by Codex shell commands.\n"]
         for key, value in sorted(env.items()):
@@ -3246,7 +3280,7 @@ class CodexAgent(BaseAgent):
         set_env = dict(shell_policy.get("set") or {})
         had_path = "PATH" in set_env
         if env:
-            env_script_path = self._caller_env_script_path(request)
+            env_script_path = self._caller_env_script_path(request, env)
             set_env.update({**env, "BASH_ENV": str(env_script_path)})
         path_changed = prepend_managed_tools_to_path(
             set_env,
@@ -3318,7 +3352,7 @@ class CodexAgent(BaseAgent):
             params["developerInstructions"] = await self._native_thread_prompt(
                 transport, request, developer_instructions
             )
-        git_path_state, git_path_managed = self._inject_caller_env_config(
+        git_path_state, git_path_managed = await self._folder_call(request, self._inject_caller_env_config,
             params, request, self._process_environment(transport)
         )
 
@@ -3374,7 +3408,7 @@ class CodexAgent(BaseAgent):
         self._remember_thread_caller_env_config(
             request.base_session_id,
             thread_id,
-            self._caller_env_for_request(request),
+            await self._folder_call(request, self._caller_env_for_request, request),
         )
         self._remember_thread_git_path_config(
             request.base_session_id,
@@ -3429,7 +3463,7 @@ class CodexAgent(BaseAgent):
         elif source_prompt_strategy == "unavailable":
             source_prompt_sha256 = None
             source_prompt_instructions = None
-        _, effective_model, _, _ = self._resolve_codex_agent_settings(request)
+        _, effective_model, _, _ = await self._folder_call(request, self._resolve_codex_agent_settings, request)
         source_thread_id = str(fork.get("source_native_session_id") or "").strip()
         params: Dict[str, Any] = {
             "threadId": source_thread_id,
@@ -3455,7 +3489,7 @@ class CodexAgent(BaseAgent):
             params["developerInstructions"] = None
         if effective_model:
             params["model"] = effective_model
-        git_path_state, git_path_managed = self._inject_caller_env_config(
+        git_path_state, git_path_managed = await self._folder_call(request, self._inject_caller_env_config,
             params, request, self._process_environment(transport)
         )
 
@@ -3562,7 +3596,7 @@ class CodexAgent(BaseAgent):
         self._remember_thread_caller_env_config(
             request.base_session_id,
             thread_id,
-            self._caller_env_for_request(request),
+            await self._folder_call(request, self._caller_env_for_request, request),
         )
         self._remember_thread_git_path_config(
             request.base_session_id,
@@ -3879,7 +3913,7 @@ class CodexAgent(BaseAgent):
                         # configuration. Clear it before the first Turn selects
                         # one of the new prompt-delivery strategies.
                         resume_params["developerInstructions"] = None
-                git_path_state, git_path_managed = self._inject_caller_env_config(
+                git_path_state, git_path_managed = await self._folder_call(request, self._inject_caller_env_config,
                     resume_params,
                     request,
                     self._process_environment(transport),
@@ -3910,7 +3944,7 @@ class CodexAgent(BaseAgent):
                     if isinstance(thread_obj, dict):
                         thread_id = thread_obj.get("id", "")
             except Exception as e:
-                if isinstance(e, (CodexPromptRefreshUnavailableError, CodexResponseTooLargeError)):
+                if isinstance(e, (CodexPromptRefreshUnavailableError, CodexResponseTooLargeError, FolderTimeout)):
                     raise
                 if self._is_recoverable_transport_error(e):
                     # Transient: reconnect the SAME thread (handled by the outer
@@ -3941,7 +3975,7 @@ class CodexAgent(BaseAgent):
             self._remember_thread_caller_env_config(
                 request.base_session_id,
                 thread_id,
-                self._caller_env_for_request(request),
+                await self._folder_call(request, self._caller_env_for_request, request),
             )
             self._remember_thread_git_path_config(
                 request.base_session_id,
@@ -4079,7 +4113,7 @@ class CodexAgent(BaseAgent):
         request: AgentRequest,
     ) -> Optional[str]:
         """Render the developer instructions applied at the next Turn boundary."""
-        _, model, _, agent_instructions = self._resolve_codex_agent_settings(request)
+        _, model, _, agent_instructions = await self._folder_call(request, self._resolve_codex_agent_settings, request)
         platform = (
             request.context.platform
             or (request.context.platform_specific or {}).get("platform")
@@ -4096,8 +4130,8 @@ class CodexAgent(BaseAgent):
             context=request.context,
             fallback_platform=platform,
             enabled_agents=get_enabled_agents_for_prompt(self.controller),
-            skills_cwd=getattr(request, "working_path", None),
-            skills_project_base=managed_skill_project_base(request.context),
+            names_topics=topics_have_names(),
+            **await native_prompt_folder(getattr(request, "working_path", None), managed_skill_project_base(request.context)),
             skill_catalog_sink=skill_catalog_sink,
             model=model or "",
         )
@@ -4145,8 +4179,8 @@ class CodexAgent(BaseAgent):
         self.ensure_agent_session_id(request)
         # Refresh caller environment and git path after prompt rendering,
         # without rendering the prompt a second time.
-        caller_env = self._caller_env_for_request(request)
-        git_path_state = self._git_path_state_for_request(request, self._process_environment(transport))
+        caller_env = await self._folder_call(request, self._caller_env_for_request, request)
+        git_path_state = await self._folder_call(request, self._git_path_state_for_request, request, self._process_environment(transport))
 
         if not hasattr(self, "_thread_caller_env_configs"):
             self._thread_caller_env_configs = {}
@@ -4168,7 +4202,7 @@ class CodexAgent(BaseAgent):
             "threadId": thread_id,
         }
         if caller_env_changed or git_path_changed:
-            git_path_state, git_path_managed = self._inject_caller_env_config(
+            git_path_state, git_path_managed = await self._folder_call(request, self._inject_caller_env_config,
                 resume_params,
                 request,
                 self._process_environment(transport),
@@ -4774,7 +4808,7 @@ class CodexAgent(BaseAgent):
     ) -> str:
         """Build input, configure overrides, and send turn/start to Codex."""
         agent_session_id = self._prompt_state_agent_session_id(request)
-        _, effective_model, effective_effort, _ = self._resolve_codex_agent_settings(request)
+        _, effective_model, effective_effort, _ = await self._folder_call(request, self._resolve_codex_agent_settings, request)
         model_explicit = bool(getattr(request, "vibe_agent_model_explicit", False))
         effort_explicit = bool(
             getattr(request, "vibe_agent_reasoning_effort_explicit", False)
@@ -4911,7 +4945,7 @@ class CodexAgent(BaseAgent):
                 ),
             )
 
-        self._write_caller_env_script(request)
+        self._write_caller_env_script(request, await self._folder_call(request, self._caller_env_for_request, request))
         self._turn_registry.begin_turn_start(request, thread_id)
         event_handler = getattr(self, "_event_handler", None)
         snapshot_generated_images = getattr(
@@ -4922,6 +4956,10 @@ class CodexAgent(BaseAgent):
         if callable(snapshot_generated_images):
             snapshot_generated_images(thread_id, request.base_session_id)
         turn_params["input"] = self._build_input(request)
+        windows = getattr(transport, "quota_windows", None)
+        if windows is not None:
+            request.context._codex_window_start = (windows.epoch, time.monotonic())
+            request.context._codex_window_reset = None
         mark_backend_dispatch_attempted(request.context)
         try:
             resp = await transport.send_request("turn/start", turn_params)
@@ -5135,6 +5173,13 @@ class CodexAgent(BaseAgent):
             if runtime is not None:
                 self._touch_runtime(runtime)
             self._touch_session_activity(request.base_session_id)
+        if runtime is not None and method in ("error", "turn/completed"):
+            from modules.agents.codex.quota_windows import refused_turn
+
+            if (tid := refused_turn(method, params)) and self._turn_registry.is_active_turn(tid):
+                windows = getattr(runtime.transport, "quota_windows", None)
+                if windows is not None:
+                    windows.attach(request.context)
         await self._event_handler.handle_notification(method, params, request)
         if runtime is not None and method == "turn/completed":
             # A turn that ends on a retiring generation may be its last work.

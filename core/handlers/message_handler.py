@@ -12,14 +12,16 @@ from core.audio_asr import (
     append_audio_transcripts_to_message,
     format_audio_transcript_echo,
 )
-from core.agent_input import AgentInputMetadata, OwnerReply, harness_hints, harness_label, is_voice_input, is_workbench_owner
+from core.agent_input import AgentInputMetadata, OwnerReply, harness_hints, harness_label, harness_members, is_voice_input, is_workbench_owner
 from core.input_source import IM_PLATFORMS, source_label
+from core.closing_slip import NET
 from core.backend_failure import (
     CONTINUE_ON_VIBEY_NEXT_STEP,
     emit_backend_failure,
     harness_run_identity,
     output_with_next_step,
 )
+from core.folder_health import read_folder
 from core.delivery_target import routed_delivery_context
 from core.message_output import HARNESS_PROMPT_ECHO_SPEC_KEY
 from core.session_handoff import BACKEND_HANDOFF_TURN_KEY
@@ -527,7 +529,7 @@ class MessageHandler(BaseHandler):
                     try:
                         if not session_target.get("reasoning_effort"):
                             effective_reasoning_effort = await self._inherited_effort_for_model(
-                                agent_name, effective_model, effective_reasoning_effort,
+                                agent_name, effective_model, effective_reasoning_effort, own_model=inherited_model,
                             )
                             inherited_reasoning_effort = effective_reasoning_effort
                         materialize(
@@ -617,10 +619,9 @@ class MessageHandler(BaseHandler):
                         try:
                             from pathlib import Path
 
-                            subagent_def = load_claude_subagent(
-                                normalized,
-                                project_root=Path(working_path),
-                            )
+                            subagent_def = await read_folder(working_path, lambda: load_claude_subagent(
+                                normalized, project_root=Path(working_path),
+                            ))
                             if subagent_def:
                                 subagent_name = subagent_def.name
                                 subagent_model = subagent_def.model
@@ -631,10 +632,9 @@ class MessageHandler(BaseHandler):
                         try:
                             from pathlib import Path
 
-                            subagent_def = load_codex_subagent(
-                                normalized,
-                                project_root=Path(working_path),
-                            )
+                            subagent_def = await read_folder(working_path, lambda: load_codex_subagent(
+                                normalized, project_root=Path(working_path),
+                            ))
                             if subagent_def:
                                 subagent_name = subagent_def.name
                                 subagent_model = subagent_def.model
@@ -645,11 +645,9 @@ class MessageHandler(BaseHandler):
                         try:
                             from pathlib import Path
 
-                            subagent_def = await asyncio.to_thread(
-                                load_antigravity_subagent,
-                                normalized,
-                                project_root=Path(working_path),
-                            )
+                            subagent_def = await read_folder(working_path, lambda: load_antigravity_subagent(
+                                normalized, project_root=Path(working_path),
+                            ))
                             if subagent_def:
                                 subagent_name = subagent_def.name
                                 subagent_model = subagent_def.model
@@ -677,11 +675,9 @@ class MessageHandler(BaseHandler):
                         try:
                             from pathlib import Path
 
-                            subagent_def = await asyncio.to_thread(
-                                load_antigravity_subagent,
-                                normalize_subagent_name(routing_agent),
-                                project_root=Path(working_path),
-                            )
+                            subagent_def = await read_folder(working_path, lambda: load_antigravity_subagent(
+                                normalize_subagent_name(routing_agent), project_root=Path(working_path),
+                            ))
                             if subagent_def:
                                 subagent_model = subagent_def.model
                                 subagent_reasoning_effort = subagent_def.reasoning_effort
@@ -1249,6 +1245,9 @@ class MessageHandler(BaseHandler):
         from core.im_input import im_address, im_origin
         from .im_delivery import register_im_files
 
+        # The display copy also sets the length used when replaying a merged steer.
+        display_text = message_deliveries.human_text(display_text)
+        dispatch_text = message_deliveries.human_text(dispatch_text)
         author_name, channel = await self._input_names(context)
         scope_id = None
         request = None
@@ -1659,6 +1658,7 @@ class MessageHandler(BaseHandler):
         if spec.get('backend_base_session_id') or spec.get('routing_subagent'):
             return
         from core.agent_session_context import resolve_context_agent_session_target
+        from core.mail import strangers_at_start
         from storage.agent_mailbox import unread_senders
 
         try:
@@ -1667,9 +1667,10 @@ class MessageHandler(BaseHandler):
             if sid:
                 engine = self.controller.session_turns._sqlite_engine()
                 counts, others = await asyncio.to_thread(unread_senders, engine, sid, turn, attempt)
-                if counts:
-                    request.input_metadata = replace(request.input_metadata or AgentInputMetadata(),
-                                                     unread_senders=counts, unread_others=others)
+                strangers = await asyncio.to_thread(strangers_at_start, engine, sid, turn, attempt)
+                if counts or strangers:
+                    request.input_metadata = replace(request.input_metadata or AgentInputMetadata(), unread_senders=counts,
+                                                     unread_others=others, unread_strangers=strangers)
         except Exception:
             logger.warning('Could not attach unread counts for Turn=%s', turn)
 
@@ -1752,26 +1753,31 @@ class MessageHandler(BaseHandler):
         """Resolve stable sender facts without rendering execution context."""
         if not human:
             # Every input no person typed names its sender, from its dispatch provenance.
-            from storage.message_deliveries import TOPIC_INPUT
-
             spec = context.platform_specific or {}
-            topic = str(spec.get('delivery_id') or '').startswith(TOPIC_INPUT)
-            return AgentInputMetadata(harness_source=harness_label(spec), harness_hints=harness_hints(spec),
-                                      voice=topic and is_voice_input(spec.get('message_metadata')),
-                                      replies=OwnerReply.batch(getattr(context, 'topic_reply_facts', None)),
-                                      room_ref=getattr(context, 'room_ref', None))
+            return AgentInputMetadata(harness_source=harness_label(spec), harness_hints=harness_hints(spec), harness_members=harness_members(spec),
+                                      harness_late_warning=spec.get('harness_late_warning') is True,
+                                      speaks_by_send=spec.get('speaks_by_send') is True,
+                                      plans=tuple(spec.get('plan_lines') or ()), place=spec.get('topic_place'),
+                                      system_authored=spec.get('system_authored_input') is True)
         spec = context.platform_specific or {}
         metadata = spec.get("message_metadata")
         admission = spec.get("delivery_admission_context") or {}
         origin = admission.get("im_origin") if context.platform in IM_PLATFORMS else None
         return AgentInputMetadata(
             im_origin=origin,
-            user_id=context.user_id,
+            # The line for words that are lost is from nobody. A comment on a page names its kind here (``show_annotation``).
+            user_id=None if spec.get("delivery_source") == "harness" and spec.get("author_name") == NET else context.user_id,
             user_name=await self._input_user_name(context),
             workbench_owner=is_workbench_owner(context.platform, context.user_id, metadata),
             voice=is_voice_input(metadata),
             replies=OwnerReply.batch(spec.get('owner_reply_facts')) if context.platform == 'avibe' else (),
             source=source_label(metadata, context.platform),
+            room=spec.get("room_input"),
+            plans=tuple(spec.get("plan_lines") or ()),
+            ticked=tuple(spec.get("ticked_lines") or ()),
+            quoted=spec.get("quoted_words"), quotes=spec.get("quotes"), place=spec.get("topic_place"),
+            mentions=tuple(spec.get("input_mentions") or ()),
+            speaks_by_send=spec.get("speaks_by_send") is True,
         )
 
     async def _input_user_name(self, context: MessageContext) -> str:
@@ -2059,6 +2065,10 @@ class MessageHandler(BaseHandler):
                                 await self._say_stop_failed(context, result.get("backend"))
                             except Exception:
                                 logger.warning("Failed to send inline joined-interrupt stop notice", exc_info=True)
+                    elif "successor_running" in result:
+                        # Never the status alone: a Stop that worked can answer "stale_released" too. The message
+                        # is used up either way: a Stop that met a Turn must not become the Agent's next input.
+                        await self._say_stop_came_late(context, successor_running=result["successor_running"] is True)
                     elif (
                         result.get("status") == "canceled"
                         and not result.get("interrupt_accepted")
@@ -2210,9 +2220,12 @@ class MessageHandler(BaseHandler):
         return str(backend) if is_agent_backend(str(backend)) else None
 
     async def _inherited_effort_for_model(
-        self, backend: str, model: str | None, effort: str | None,
+        self, backend: str, model: str | None, effort: str | None, *, own_model: str | None = None,
     ) -> str | None:
-        """Resolve an inherited effort before pinning the route the header and Turn share."""
+        """Resolve an inherited effort before pinning the route the header and Turn share.
+
+        ``own_model`` is the model the effort was chosen with: on it, a level nobody states is still that choice.
+        """
         if not model or not effort:
             return effort
         from config.v2_config import MODEL_HUB_BACKENDS
@@ -2243,7 +2256,7 @@ class MessageHandler(BaseHandler):
             return None if menu.get("authoritative") else effort
         offered = list(entry.get("reasoning_efforts") or [])
         if not offered:
-            return None
+            return effort if entry.get("efforts_unstated") and model == own_model else None
         if effort in offered or effort in (entry.get("effort_aliases") or {}):
             return effort
         from core.session_route_succession import _nearest_effort

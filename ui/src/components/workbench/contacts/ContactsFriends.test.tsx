@@ -84,6 +84,11 @@ function LocationSpy() {
   );
 }
 
+/** A friend's rare acts stand behind ⋯ at the right end of the card's head. */
+function openCardMenu() {
+  fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
+}
+
 function renderContacts(options: {
   initialEntry?: string;
   letters?: boolean;
@@ -311,7 +316,17 @@ describe('ContactsPage Friends slice', () => {
 
     // Full page flow: known -> 打开它, and add with name + note.
     cleanup();
-    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    apiFetchMock.mockImplementation(async (path, init) => {
+      const res = await server.handleRequest(path, init);
+      if (res) return res;
+      if (path === "/api/mail/mailboxes") {
+        return new Response(JSON.stringify({ available: true, avibe: "studio", bots: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unhandled path: ${path}`);
+    });
     renderContacts({ letters: true });
     await act(async () => {
       await Promise.resolve();
@@ -455,7 +470,17 @@ describe('ContactsPage Friends slice', () => {
     });
     // Count succeeds with 3, but big read `/api/mail/friends` fails with `later`!
     server.setRefusal('list', { error: 'later' });
-    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    apiFetchMock.mockImplementation(async (path, init) => {
+      const res = await server.handleRequest(path, init);
+      if (res) return res;
+      if (path === "/api/mail/mailboxes") {
+        return new Response(JSON.stringify({ available: true, avibe: "studio", bots: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unhandled path: ${path}`);
+    });
 
     renderContacts({ letters: true });
     await act(async () => {
@@ -548,7 +573,17 @@ describe('ContactsPage Friends slice', () => {
         ],
       },
     });
-    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    apiFetchMock.mockImplementation(async (path, init) => {
+      const res = await server.handleRequest(path, init);
+      if (res) return res;
+      if (path === "/api/mail/mailboxes") {
+        return new Response(JSON.stringify({ available: true, avibe: "studio", bots: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unhandled path: ${path}`);
+    });
 
     renderContacts({ letters: true });
     await act(async () => {
@@ -559,13 +594,15 @@ describe('ContactsPage Friends slice', () => {
     // #14: First-day invite hint stays visible when only own second Avibes are friends!
     expect(screen.getByText(/把一位伙伴的地址告诉朋友或同事/)).toBeTruthy();
 
-    // Ordinary own second Avibe: NO 「不再是好友」 button.
+    // Ordinary own second Avibe: NO 「不再是好友」, so nothing stands behind a ⋯ and there is none.
     fireEvent.click(screen.getByRole('button', { name: /歪比/ }));
     expect(screen.getByText('你另一台 Avibe 上的伙伴 · 我的另一台')).toBeTruthy();
-    expect(screen.queryByRole('button', { name: '不再是好友' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '更多操作' })).toBeNull();
 
-    // Stopped own second Avibe: HAS 「不再是好友」 button, removing works, and `find` then returns `found`!
+    // Stopped own second Avibe: HAS 「不再是好友」, with the notice that asks for it (so not behind a ⋯);
+    // removing works, and `find` then returns `found`!
     fireEvent.click(screen.getByRole('button', { name: /旧测试机/ }));
+    expect(screen.queryByRole('button', { name: '更多操作' })).toBeNull();
     const removeBtn = screen.getByRole('button', { name: '不再是好友' });
     expect(removeBtn).toBeTruthy();
     await act(async () => {
@@ -630,7 +667,17 @@ describe('ContactsPage Friends slice', () => {
         ],
       },
     });
-    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    apiFetchMock.mockImplementation(async (path, init) => {
+      const res = await server.handleRequest(path, init);
+      if (res) return res;
+      if (path === "/api/mail/mailboxes") {
+        return new Response(JSON.stringify({ available: true, avibe: "studio", bots: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unhandled path: ${path}`);
+    });
 
     renderContacts({ letters: true });
     await waitFor(() => expect(screen.getByText('Harbor QA')).toBeTruthy());
@@ -700,7 +747,17 @@ describe('ContactsPage Friends slice', () => {
         ],
       },
     });
-    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    apiFetchMock.mockImplementation(async (path, init) => {
+      const res = await server.handleRequest(path, init);
+      if (res) return res;
+      if (path === "/api/mail/mailboxes") {
+        return new Response(JSON.stringify({ available: true, avibe: "studio", bots: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unhandled path: ${path}`);
+    });
 
     renderContacts({ letters: true });
     await act(async () => {
@@ -869,7 +926,29 @@ describe('ContactsPage Friends slice', () => {
         ],
       },
     });
-    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    apiFetchMock.mockImplementation(async (path, init) => {
+      if (path === '/api/mail/letters?box=all&card=fr_a&bot=product') {
+        return Response.json({ next: null, letters: [{
+          id: 'l1', at: '2026-12-24T14:00:00Z', mine: false, box: 'letters', who: { kind: 'friend', id: 'fr_a', name: 'Friend A', address: 'qa@harbor' },
+          partner: { bot: 'product', name: '产品伙伴' }, title: '', first: 'A letter', files: 0, read: true, state: null, reason: null,
+        }] });
+      }
+      const res = await server.handleRequest(path, init);
+      if (res) return res;
+      if (path === '/api/mail/friends/read?id=fr_a&bot=product&at=l1') {
+        return Response.json({
+          id: 'l1', mine: false, partner: { bot: 'product', name: null }, friend: { address: 'qa@harbor', name: 'Friend A' },
+          address: 'qa@harbor', at: '2026-12-24T14:00:00Z', subject: '', text: 'A letter', state: null, older: null, more: 0,
+        });
+      }
+      if (path === "/api/mail/mailboxes") {
+        return new Response(JSON.stringify({ available: true, avibe: "studio", bots: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unhandled path: ${path}`);
+    });
 
     renderContacts({ letters: true, isDesktop: true });
     await waitFor(() => expect(screen.getByText('Meadow')).toBeTruthy());
@@ -915,7 +994,7 @@ describe('ContactsPage Friends slice', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
     // 4. #12 Phone history navigation:
-    // list (key L) -> partner card (depth 1) -> dealing friend (depth 2) -> `< 通讯录` jumps back 2 steps to key L!
+    // list (key L) -> partner card (depth 1) -> their letters (2) -> the friend's card (3) -> `< 通讯录` jumps back 3 steps to key L!
     cleanup();
     renderContacts({ initialEntry: '/contacts', letters: true, isDesktop: false });
     await waitFor(() => expect(screen.getByText('产品伙伴')).toBeTruthy());
@@ -923,6 +1002,11 @@ describe('ContactsPage Friends slice', () => {
     fireEvent.click(screen.getByRole('link', { name: /产品伙伴/ }));
     await waitFor(() => expect(screen.getByText('在和谁来往')).toBeTruthy());
     fireEvent.click(document.querySelector('[data-contact-handle="partner-dealing:fr_a"]')!.closest('button')!);
+    await waitFor(() => expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?view=mail&friend=fr_a&with=product'));
+    fireEvent.click(await waitFor(() => screen.getByText('A letter').closest('button')!));
+    // The list's way back names the card it came from, the letter's head the friend.
+    fireEvent.click(await screen.findByRole('button', { name: 'Friend A' }));
+    expect(screen.queryByRole('button', { name: '产品伙伴' })).toBeNull();
     expect(screen.getByRole('heading', { name: 'Friend A' })).toBeTruthy();
     expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts?friend=fr_a');
 
@@ -934,12 +1018,13 @@ describe('ContactsPage Friends slice', () => {
     // Phone removal leaves NO duplicate list in history (pops back to originalListKey!).
     fireEvent.click(screen.getByRole('button', { name: /Friend A/ }));
     expect(screen.getByRole('heading', { name: 'Friend A' })).toBeTruthy();
+    openCardMenu();
     fireEvent.click(screen.getByRole('button', { name: '不再是好友' }));
     await waitFor(() => expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/contacts'));
     expect(screen.getByTestId('location-spy').getAttribute('data-key')).toBe(originalListKey);
   });
 
-  it('keeps another open card + edit dialog intact on removal (A1), never pulls user back from a chat after unmount (A2), and shows 没有新的事 when unpaired (E)', async () => {
+  it('keeps another open card + edit dialog intact on removal (A1), never pulls user back from a chat after unmount (A2), and has no line under the title when unpaired (E)', async () => {
     const server = createFakeFriendsServer({
       initial: {
         friends: [
@@ -980,7 +1065,17 @@ describe('ContactsPage Friends slice', () => {
         ],
       },
     });
-    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    apiFetchMock.mockImplementation(async (path, init) => {
+      const res = await server.handleRequest(path, init);
+      if (res) return res;
+      if (path === "/api/mail/mailboxes") {
+        return new Response(JSON.stringify({ available: true, avibe: "studio", bots: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unhandled path: ${path}`);
+    });
 
     renderContacts({ letters: true, isDesktop: true });
     await waitFor(() => expect(screen.getByText('Friend A')).toBeTruthy());
@@ -989,6 +1084,7 @@ describe('ContactsPage Friends slice', () => {
     // releasing A's removal must NOT close B's card or unmount B's edit dialog!
     const heldRemove1 = server.pauseNext('remove');
     fireEvent.click(screen.getByRole('button', { name: /Friend A/ }));
+    openCardMenu();
     fireEvent.click(screen.getByRole('button', { name: '不再是好友' }));
     await heldRemove1.entered;
 
@@ -1012,6 +1108,7 @@ describe('ContactsPage Friends slice', () => {
     // A2: Start removing Friend B (paused), navigate to `/chat/ses_main` (unmounting ContactsPage),
     // then release removal: user MUST stay on `/chat/ses_main` (never pulled back to `/contacts`)!
     const heldRemove2 = server.pauseNext('remove');
+    openCardMenu();
     fireEvent.click(screen.getByRole('button', { name: '不再是好友' }));
     await heldRemove2.entered;
 
@@ -1027,14 +1124,22 @@ describe('ContactsPage Friends slice', () => {
     expect(screen.getByTestId('location-spy').getAttribute('data-path')).toBe('/chat/ses_main');
     expect(screen.getByTestId('chat-route')).toBeTruthy();
 
-    // E: Unpaired owner (`available: false, reason: 'not_paired'`) still sees 「没有新的事。」.
+    // E: Unpaired owner (`available: false, reason: 'not_paired'`) sees no line under the title.
     cleanup();
     const unpairedServer = createFakeFriendsServer({
       initial: { available: false, reason: 'not_paired' },
     });
-    apiFetchMock.mockImplementation(async (path, init) => (await unpairedServer.handleRequest(path, init))!);
+    apiFetchMock.mockImplementation(async (path, init) => {
+      const res = await unpairedServer.handleRequest(path, init);
+      if (res) return res;
+      return new Response(JSON.stringify({ available: false, reason: "not_paired", avibe: null, bots: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
     renderContacts({ letters: true });
-    expect(await screen.findByText('没有新的事。')).toBeTruthy();
+    expect(await screen.findByRole('link', { name: /定时和等待/ })).toBeTruthy();
+    expect(document.querySelector('[data-contacts-title] h1')?.parentElement?.children).toHaveLength(1);
   });
 
   it('carries settingsOverlayContinuationState when navigating to Settings from PartnerMailbox on both desktop and phone', async () => {
@@ -1119,7 +1224,17 @@ describe('ContactsPage Friends slice', () => {
         ],
       },
     });
-    apiFetchMock.mockImplementation(async (path, init) => (await server.handleRequest(path, init))!);
+    apiFetchMock.mockImplementation(async (path, init) => {
+      const res = await server.handleRequest(path, init);
+      if (res) return res;
+      if (path === "/api/mail/mailboxes") {
+        return new Response(JSON.stringify({ available: true, avibe: "studio", bots: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unhandled path: ${path}`);
+    });
 
     renderContacts({ letters: true });
     await act(async () => {
@@ -1166,7 +1281,8 @@ describe('ContactsPage Friends slice', () => {
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(screen.getByRole('button', { name: '不再是好友' })).toBeTruthy();
+    // A friend's card now: its ⋯ (不再是好友 stands behind it) and 改名字和备注.
+    expect(screen.getByRole('button', { name: '更多操作' })).toBeTruthy();
     expect(screen.getByRole('button', { name: '改名字和备注' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: '撤回申请' })).toBeNull();
 

@@ -1,7 +1,7 @@
 // State & lifecycle hook for Find within the current conversation (avibe-bot/avibe#4238).
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import { useApi, type WorkbenchMessage } from '@/context/ApiContext';
+import { ApiError, useApi, type WorkbenchMessage } from '@/context/ApiContext';
 import { isTranscriptMessage } from '@/lib/chatMessageTypes';
 import { fenceWindowAgainstHeld } from '@/lib/messageRevision';
 import {
@@ -19,8 +19,9 @@ import { isComposingKey } from '@/lib/imeComposition';
 import { useRouteSurfaceWindowEvent } from '@/lib/routeSurfaceActivity';
 
 import { inForegroundSurface, isFindInChatKeydown } from './chatShortcuts';
+import type { Counted } from './useConversationBot';
 
-interface WindowSliceSnapshot {
+export interface WindowSliceSnapshot extends Counted {
   messages: WorkbenchMessage[];
   nextBeforeId: string | null;
   historicalWindow: boolean;
@@ -52,6 +53,8 @@ interface SessionMessagesPageFetcher {
     params?: { aroundId?: string; limit?: number; tail?: boolean; cache?: boolean },
   ) => Promise<{
     messages: WorkbenchMessage[];
+    details_hidden?: boolean;
+    last_detail_at?: string | null;
     next_after_id: string | null;
     next_before_id?: string | null;
   }>;
@@ -69,7 +72,8 @@ export async function loadRestoredLatestWindow(
 ): Promise<WindowSliceSnapshot | null> {
   const res = await fetcher.listSessionMessages(sessionId, { limit: 50, tail: true, cache: false });
   const tailMessages = res.messages.filter(isTranscriptMessage);
-  if (tailMessages.length === 0) return null;
+  // Nothing but what this chat leaves out is a window too: an empty one.
+  if (tailMessages.length === 0 && !res.details_hidden) return null;
 
   let nextMessages = tailMessages;
   let nextBeforeId = res.next_before_id ?? null;
@@ -111,6 +115,8 @@ export async function loadRestoredLatestWindow(
     messages: nextMessages,
     nextBeforeId,
     historicalWindow: nextHistorical,
+    details_hidden: res.details_hidden,
+    last_detail_at: res.last_detail_at,
   };
 }
 
@@ -196,7 +202,10 @@ interface ServerFindState {
   sessionId: string;
   query: string;
   includeHarness: boolean;
+  attempt: number;
   matches: FindMessageMatch[] | null;
+  failed: boolean;
+  refused: boolean;
 }
 
 export interface UseChatFindOptions {
@@ -226,10 +235,12 @@ export interface ChatFindController {
   activeMatch: ActiveFindMatch | null;
   matchedMessageIds: ReadonlySet<string>;
   searching: boolean;
+  searchError: boolean;
   loadingOlder: boolean;
   openFind: () => void;
   closeFind: () => void;
   setQuery: (next: string) => void;
+  retryFind: () => void;
   step: (delta: 1 | -1) => void;
   clearSavedReadingPosition: () => void;
 }
@@ -315,6 +326,7 @@ export function useChatFind({
   } | null>(null);
   const [focusNonce, setFocusNonce] = useState(0);
   const [scrollNonce, setScrollNonce] = useState(0);
+  const [retryNonce, setRetryNonce] = useState(0);
   const [serverState, setServerState] = useState<ServerFindState | null>(null);
   const [settledAroundKey, setSettledAroundKey] = useState<string | null>(null);
 
@@ -460,8 +472,18 @@ export function useChatFind({
     serverState !== null &&
     serverState.sessionId === sessionId &&
     serverState.query === query &&
-    serverState.includeHarness === showHarnessMessages;
-  const matchingServerMatches = serverSettledForQuery ? serverState.matches : null;
+    serverState.includeHarness === showHarnessMessages &&
+    serverState.attempt === retryNonce;
+  const serverMatchesForQuery =
+    serverState !== null &&
+    serverState.sessionId === sessionId &&
+    serverState.query === query &&
+    serverState.includeHarness === showHarnessMessages
+      ? serverState.matches
+      : null;
+  const searchFailed = Boolean(open && query.trim() && serverSettledForQuery && serverState.failed);
+  const searchRefused = Boolean(open && query.trim() && serverSettledForQuery && serverState.refused);
+  const matchingServerMatches = searchRefused ? null : serverMatchesForQuery;
 
   const persistedSource = storedMessages ?? messages;
   const loadedStoredMessageIds = useMemo(
@@ -506,8 +528,8 @@ export function useChatFind({
   }
 
   const mergedMatches = useMemo(
-    () => mergeFindMatches(matchingServerMatches, localMatches, loadedMessageIds),
-    [matchingServerMatches, localMatches, loadedMessageIds],
+    () => (searchRefused ? EMPTY_FIND_MATCHES : mergeFindMatches(matchingServerMatches, localMatches, loadedMessageIds)),
+    [searchRefused, matchingServerMatches, localMatches, loadedMessageIds],
   );
   const totalMatches = useMemo(() => totalFindMatches(mergedMatches), [mergedMatches]);
   const matchedMessageIds = useMemo<ReadonlySet<string>>(
@@ -645,6 +667,11 @@ export function useChatFind({
     [sessionId, showHarnessMessages],
   );
 
+  const retryFind = useCallback(() => {
+    if (!open || !query.trim()) return;
+    setRetryNonce((n) => n + 1);
+  }, [open, query]);
+
   const step = useCallback(
     (delta: 1 | -1) => {
       if (!sessionId || totalMatches <= 0) return;
@@ -700,6 +727,7 @@ export function useChatFind({
     const requestSessionId = sessionId;
     const requestQuery = query;
     const requestIncludeHarness = showHarnessMessages;
+    const requestAttempt = retryNonce;
 
     const timer = window.setTimeout(() => {
       void api
@@ -709,12 +737,18 @@ export function useChatFind({
         })
         .then((res) => {
           if (controller.signal.aborted) return;
-          const serverMatches = Array.isArray(res?.matches) ? res.matches : [];
+          if (!res || !Array.isArray(res.matches)) {
+            throw new Error('Invalid find response');
+          }
+          const serverMatches = res.matches;
           setServerState({
             sessionId: requestSessionId,
             query: requestQuery,
             includeHarness: requestIncludeHarness,
+            attempt: requestAttempt,
             matches: serverMatches,
+            failed: false,
+            refused: false,
           });
           // If no local hit existed when the user typed, anchor onto the newest server hit.
           const currentMessages = messagesRef.current;
@@ -741,14 +775,26 @@ export function useChatFind({
             };
           });
         })
-        .catch(() => {
+        .catch((err) => {
           if (controller.signal.aborted) return;
-          // Offline / failed read: fall back gracefully to loaded-window matches without alarming the user.
-          setServerState({
-            sessionId: requestSessionId,
-            query: requestQuery,
-            includeHarness: requestIncludeHarness,
-            matches: null,
+          const refused = err instanceof ApiError && (err.status === 401 || err.status === 403);
+          setServerState((prev) => {
+            const keepPrior =
+              !refused &&
+              prev !== null &&
+              prev.sessionId === requestSessionId &&
+              prev.query === requestQuery &&
+              prev.includeHarness === requestIncludeHarness &&
+              !prev.refused;
+            return {
+              sessionId: requestSessionId,
+              query: requestQuery,
+              includeHarness: requestIncludeHarness,
+              attempt: requestAttempt,
+              matches: keepPrior ? prev.matches : null,
+              failed: true,
+              refused,
+            };
           });
         });
     }, FIND_SERVER_DEBOUNCE_MS);
@@ -757,7 +803,7 @@ export function useChatFind({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [api, open, query, sessionId, showHarnessMessages]);
+  }, [api, open, query, retryNonce, sessionId, showHarnessMessages]);
 
   // Bring an unloaded match into view via the existing ?around_id= endpoint.
   // Depend strictly on primitive target values (never the memoized activeMatch object) so live
@@ -783,6 +829,8 @@ export function useChatFind({
             messages: windowMessages,
             nextBeforeId: res.next_before_id ?? null,
             historicalWindow: Boolean(res.next_after_id),
+            details_hidden: res.details_hidden,
+            last_detail_at: res.last_detail_at,
           });
           setScrollNonce((n) => n + 1);
         }
@@ -808,10 +856,12 @@ export function useChatFind({
     activeMatch,
     matchedMessageIds,
     searching,
+    searchError: searchFailed,
     loadingOlder,
     openFind,
     closeFind,
     setQuery,
+    retryFind,
     step,
     clearSavedReadingPosition,
   };

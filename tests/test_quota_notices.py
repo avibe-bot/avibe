@@ -210,7 +210,7 @@ def test_exact_cancel_over_web_and_controller_repeat_stale_and_unavailable(manag
         assert store.active_turn(conn, SID)["id"] == trial
 
 
-@pytest.mark.parametrize("reason", ["claimed_stop", "superseded", "denied"])
+@pytest.mark.parametrize("reason", ["claimed_stop", "stop_after_success", "denied"])
 def test_retirement_without_materialization_clears_the_live_ending(managers, updates, reason):
     gate, recovery, engine, other, _ = managers
     turn, _ = asyncio.run(_activate(gate))
@@ -226,20 +226,27 @@ def test_retirement_without_materialization_clears_the_live_ending(managers, upd
     if reason == "claimed_stop":
         assert _claim(recovery, seen)
         assert asyncio.run(recovery.cancel(SID))["ok"]
+    elif reason == "stop_after_success":
+        later, _ = asyncio.run(_activate(gate, text="other work"))
+        gate._terminalize_durable_turn(later, "completed", settled_by="result", evidence_kind="terminal_result")
+        content = _read(other, original)["content"]
+        assert content["quota_continuation"]["id"] == seen.delivery_id and "retry_done" not in content
+        assert asyncio.run(recovery.cancel(SID, person_stop=True))["ok"]
+        assert not _claim(gate, seen)
     else:
-        if reason == "superseded":
-            later, _ = asyncio.run(_activate(gate, text="other work"))
-            gate._terminalize_durable_turn(later, "completed", settled_by="result", evidence_kind="terminal_result")
-            assert "quota_continuation" not in _read(other, original)["content"]
-            with engine.connect() as conn:
-                assert quota.pending(conn, SID)  # The next scan has not retired the stale marker yet.
         assert not _claim(gate, seen)
     assert len(updates) == 2 and updates[-1] == _read(other, original)
     assert updates[-1]["text"] == "Fixture quota used up." and "quota_continuation" not in updates[-1]["content"]
 
 
-def test_pending_text_is_searchable_and_is_the_inbox_preview_until_stop(managers, updates):
+def test_pending_text_is_searchable_and_is_the_inbox_preview_until_stop(managers, updates, monkeypatch):
+    from storage import topic_list, topic_list_setting
+    from tests.test_topic_list import _event
+    from vibe.authorization import instance_owner_context
+
     gate, _, engine, other, _ = managers
+    monkeypatch.setattr('vibe.ui_server._projects_engine', lambda: other)
+    topic_list_setting.apply(other, {'enabled': True})
     turn, _ = asyncio.run(_activate(gate))
     original = _notice(engine, turn)
     _cut(gate, turn, reset_at="2033-07-07T03:05:00")
@@ -256,7 +263,12 @@ def test_pending_text_is_searchable_and_is_the_inbox_preview_until_stop(managers
         with other.connect() as conn:
             for query, count in (("continues by itself", int(pending)), (original["text"], 0), (expected, 1)):
                 assert messages_service.find_in_session(conn, session_id=SID, query=query)["total"] == count
-            assert messages_service.get_inbox_session(conn, SID)["preview_text"] == expected
+            card = messages_service.get_inbox_session(conn, SID)
+            assert card['preview_text'] == expected
+            line = topic_list.read_row(conn, instance_owner_context(), SID)['row']['sentence']
+            assert line['text'] and expected.startswith(line['text'].removesuffix('…'))
+            assert card['summary'] == {'text': line['text']}
+            assert _event('inbox.session.updated', card)['sentence'] == line
         assert ("quota_continuation" in _read(other, original)["content"]) is pending
 
 

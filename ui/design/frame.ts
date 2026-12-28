@@ -8,8 +8,8 @@ export type DesignLang = 'zh' | 'en';
 export type FrameStatus = 'proposed' | 'approved' | 'shipped';
 /** Where a frame's router starts. */
 export type FrameRoute = string | { pathname: string; search?: string; state?: unknown };
-/** One `click` step: a selector to click, a field to type into, or an element to hover first. */
-export type FrameStep = string | { fill: string; text: string } | { hover: string };
+/** One `click` step: a selector to click, right-click, a field to type into, or an element to hover first. */
+export type FrameStep = string | { fill: string; text: string } | { hover: string } | { rightClick: string };
 /** A phone's safe-area insets in CSS px: the status bar or Dynamic Island above, the home indicator below. */
 export type FrameSafeArea = { top: number; bottom: number };
 
@@ -45,6 +45,8 @@ export interface FrameSpec {
   /** A CSS selector the screenshot holds a pointer down on before capturing, for a pressed state
    *  (`:active`): after any `click` and `hover`, until the shot is taken. */
   press?: string;
+  /** Drag a handle and hold it away from its origin through capture, for a mid-drag state. */
+  drag?: { from: string; dx?: number; dy: number };
   /** Hold a command modifier through capture; `wait` allows its reveal timer to settle. */
   keyHold?: 'Meta' | 'Control';
   /** The screenshot asks for reduced motion (`prefers-reduced-motion: reduce`), for a moment's reduced

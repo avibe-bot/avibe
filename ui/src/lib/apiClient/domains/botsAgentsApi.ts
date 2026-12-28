@@ -17,6 +17,7 @@ import { ApiError, type ApiTransport } from '../transport';
 import { createInitialBotsAgentsApi } from './initialCoreApi';
 import type {
   BotCard,
+  BotCardAddress,
   BotCardWait,
   BotCardWaitOwner,
   BotCardWaitRuntime,
@@ -134,6 +135,14 @@ export function createBotsAgentsApi(transport: ApiTransport) {
     };
   };
 
+  const parseBotCardAddress = (value: unknown): BotCardAddress | null => {
+    if (!value || typeof value !== 'object') return null;
+    const raw = value as Record<string, unknown>;
+    if (typeof raw.address !== 'string' || !raw.address.trim()) return null;
+    if (typeof raw.writes_from !== 'boolean') return null;
+    return { address: raw.address.trim(), writes_from: raw.writes_from };
+  };
+
   const parseBotCard = (value: unknown): BotCard => {
     if (!value || typeof value !== 'object') {
       throw new ApiError('The server returned no Bot card', 0, null);
@@ -171,6 +180,10 @@ export function createBotsAgentsApi(transport: ApiTransport) {
     const directory = 'directory' in raw
       ? (typeof raw.directory === 'string' ? raw.directory : raw.directory === null ? null : undefined)
       : undefined;
+    const parsedAddresses = Array.isArray(raw.addresses)
+      ? raw.addresses.map(parseBotCardAddress).filter((item): item is BotCardAddress => item !== null)
+      : undefined;
+    const addresses = parsedAddresses && parsedAddresses.length > 0 ? parsedAddresses : undefined;
     return {
       handle: raw.handle,
       session_id: sessionId,
@@ -184,6 +197,7 @@ export function createBotsAgentsApi(transport: ApiTransport) {
       ...(waitCount !== undefined ? { wait_count: waitCount } : {}),
       ...(runningCount !== undefined ? { running_count: runningCount } : {}),
       ...(directory !== undefined ? { directory } : {}),
+      ...(addresses !== undefined ? { addresses } : {}),
     };
   };
 
@@ -432,18 +446,23 @@ export function createBotsAgentsApi(transport: ApiTransport) {
       scope?: SkillScope | 'all';
       projectId?: string;
       backends?: string[];
+      quiet?: boolean;
     }): Promise<SkillsListResult> => {
       const search = new URLSearchParams();
       if (params?.scope) search.set('scope', params.scope);
       if (params?.projectId) search.set('project_id', params.projectId);
       if (params?.backends?.length) search.set('backends', params.backends.join(','));
       const qs = search.toString();
-      return getCachedJson<SkillsListResult>(qs ? `/api/skills?${qs}` : '/api/skills', 5_000);
+      return getCachedJson<SkillsListResult>(
+        qs ? `/api/skills?${qs}` : '/api/skills',
+        5_000,
+        params?.quiet ? { quiet: true } : undefined,
+      );
     },
     listMcpServers: (
       project?: string | null,
     ): Promise<McpResult & { servers?: McpServerSummary[]; oauthMode?: 'direct' | 'paste' }> =>
-      getJson(mcpPath('', project), { handleError: false }),
+      getJson(mcpPath('', project), { quiet: true }),
     addMcp: (
       text: string,
       project?: string | null,
@@ -526,7 +545,7 @@ export function createBotsAgentsApi(transport: ApiTransport) {
       );
     },
     findSkills: (query: string): Promise<SkillsFindResult> =>
-      getJson<SkillsFindResult>(`/api/skills/find?q=${encodeURIComponent(query)}`),
+      getJson<SkillsFindResult>(`/api/skills/find?q=${encodeURIComponent(query)}`, { quiet: true }),
     uploadSkillZip: async (
       file: File,
       params?: { projectId?: string },

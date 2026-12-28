@@ -168,7 +168,7 @@ let activityReplySequence = 0;
 const activityInbox = personal && agents[2] ? [{
   session_id: 'ses_fixture_2', scope_id: 'fixture', project_id: null, project_name: 'avibe-docs',
   title: agents[2]?.title ?? 'Replied activity', last_activity_at: '2026-11-07T00:00:00Z',
-  last_message_author: 'agent', replied: true, preview_text: '',
+  last_message_author: 'agent', preview_text: '',
   preview_at: params.has('noPreviewAt') ? null : '2026-11-07T00:00:00Z', unread_count: 1, unread: true,
 }] : [];
 let mainAvailable = params.get('offline') !== 'true';

@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import ctypes
 import os
+import sys
+import time
 from typing import Any, Optional
 
 _FILE_WRITE_DATA = 0x0002
@@ -46,7 +48,10 @@ _FILE_BASIC_INFO = 0
 _FILE_ATTRIBUTE_TAG_INFO = 9
 # IsReparseTagNameSurrogate: the reparse point names another file (a symbolic link, a junction).
 _REPARSE_TAG_NAME_SURROGATE = 0x20000000
+_ERROR_ACCESS_DENIED = 5
 _ERROR_SHARING_VIOLATION = 32
+_REPLACE_TRANSIENT_ERRORS = (_ERROR_ACCESS_DENIED, _ERROR_SHARING_VIOLATION)
+_REPLACE_RETRY_PAUSES = (0.02, 0.05, 0.1, 0.2, 0.3, 0.33)
 _SDDL_REVISION_1 = 1
 # Protected, so nothing is inherited: the owner and SYSTEM alone, as a POSIX 0600 file is the owner's.
 _PRIVATE_SDDL = "D:P(A;;FA;;;OW)(A;;FA;;;SY)"
@@ -325,22 +330,42 @@ def replace(source: str, destination: str) -> None:
         encoded_name,
         len(encoded_name),
     )
-    handle = kernel32.CreateFileW(
-        source,
-        _DELETE,
-        _FILE_SHARE_READ_WRITE_DELETE,
-        None,
-        _OPEN_EXISTING,
-        _FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT,
-        None,
-    )
-    if _invalid(handle):
-        raise _error(source)
-    try:
-        if kernel32.SetFileInformationByHandle(handle, _FILE_RENAME_INFO_EX, buffer, size):
-            return
-        if ctypes.get_last_error() not in (_ERROR_INVALID_PARAMETER, _ERROR_NOT_SUPPORTED):
-            raise _error(destination)
-    finally:
-        kernel32.CloseHandle(handle)
-    os.replace(source, destination)
+    # Never sleep on a running asyncio event loop: callers there keep one try and fail immediately.
+    asyncio_mod = sys.modules.get("asyncio")
+    on_loop = False
+    if asyncio_mod is not None:
+        try:
+            asyncio_mod.get_running_loop()
+            on_loop = True
+        except RuntimeError:
+            pass
+    pauses = () if on_loop else _REPLACE_RETRY_PAUSES
+    for attempt in range(len(pauses) + 1):
+        handle = kernel32.CreateFileW(
+            source, _DELETE, _FILE_SHARE_READ_WRITE_DELETE, None, _OPEN_EXISTING,
+            _FILE_FLAG_BACKUP_SEMANTICS | _FILE_FLAG_OPEN_REPARSE_POINT, None,
+        )
+        if _invalid(handle):
+            if attempt < len(pauses) and ctypes.get_last_error() in _REPLACE_TRANSIENT_ERRORS:
+                time.sleep(pauses[attempt])
+                continue
+            raise _error(source)
+        fallback = False
+        try:
+            if kernel32.SetFileInformationByHandle(handle, _FILE_RENAME_INFO_EX, buffer, size):
+                return
+            code = ctypes.get_last_error()
+            if code in (_ERROR_INVALID_PARAMETER, _ERROR_NOT_SUPPORTED):
+                fallback = True
+            elif not (attempt < len(pauses) and code in _REPLACE_TRANSIENT_ERRORS):
+                raise _error(destination)
+        finally:
+            kernel32.CloseHandle(handle)
+        if fallback:
+            try:
+                os.replace(source, destination)
+                return
+            except OSError as exc:
+                if attempt >= len(pauses) or getattr(exc, "winerror", None) not in _REPLACE_TRANSIENT_ERRORS:
+                    raise
+        time.sleep(pauses[attempt])

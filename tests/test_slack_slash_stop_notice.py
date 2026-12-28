@@ -96,16 +96,19 @@ def _slack_slash_ctx(*, is_dm: bool = False, session_id: str | None = None, supp
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lang", ["en", "zh"])
 @pytest.mark.parametrize("is_dm", [False, True], ids=["channel", "dm"])
-@pytest.mark.parametrize("path", ["direct", "not_in_flight"])
+@pytest.mark.parametrize("path", ["direct", "not_in_flight", "ended_during_stop"])
 async def test_slack_native_slash_stop_nothing_to_stop_sends_one_message(monkeypatch, lang, is_dm, path):
     import core.services.agent_run_target as target_mod
 
     monkeypatch.setattr(target_mod, "find_existing_session_for_context", Mock(return_value=None))
-    if path == "not_in_flight":
+    if path != "direct":
         handler, send = _make_handler(
             lang=lang,
             owned_turn=True,
-            cancel_result={"ok": False, "code": "not_in_flight"},
+            cancel_result=(
+                {"ok": False, "code": "not_in_flight"} if path == "not_in_flight"
+                else {"ok": True, "status": "stale_released", "successor_running": False}
+            ),
         )
         ctx = _slack_slash_ctx(is_dm=is_dm, session_id="ses_1")
     else:

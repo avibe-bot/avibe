@@ -184,8 +184,9 @@ mod tests {
         let receiver = links.clone();
         let handler = RawDeepLinkHandler::new(move |raw| receiver.lock().unwrap().receive([raw]));
         let reply = NSAppleEventDescriptor::nullDescriptor();
-        for (raw, expected_path) in [
+        for (raw, expected_target) in [
             ("avibe://session/target", Some("/chat/target")),
+            ("avibe://vaults/request/req_1", Some("/vaults?request_id=req_1")),
             ("avibe://session/ignored/../target", None),
             ("avibe://session/ignored/%2E%2E/target", None),
         ] {
@@ -198,8 +199,10 @@ mod tests {
                 .unwrap()
                 .workbench_navigation(&origin, &origin.navigation_url());
             assert_eq!(
-                navigation.as_ref().map(|navigation| navigation.url().path()),
-                expected_path
+                navigation
+                    .as_ref()
+                    .and_then(|navigation| navigation.url().as_str().strip_prefix(origin.as_str())),
+                expected_target
             );
             if let Some(navigation) = navigation {
                 assert!(links.lock().unwrap().commit_navigation(&navigation, true, 1, 1));

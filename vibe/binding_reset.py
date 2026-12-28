@@ -302,7 +302,7 @@ def _advance(record, *, open_source=None):
     from core import device_channel_release, mail, mail_names
     from storage import device_registry
     from storage.models import (instance_address_clearings, instance_address_clearing_receipts,
-                                mail_addresses, mail_changes, mail_decisions, mail_friend_work, mail_friends, mail_held, mail_open_limits,
+                                mail_addresses, mail_changes, mail_decisions, mail_friend_work, mail_friends, mail_held, mail_known, mail_open_limits,
                                 mail_outbox,
                                 mail_peer_refs, mail_pins, mail_retired_keys,
                                 remote_access_authorizations, remote_device_sessions, state_meta)
@@ -334,7 +334,7 @@ def _advance(record, *, open_source=None):
             # After the first write: an optional step needs the transaction it must not lose.
             from storage import device_proofs
             device_proofs.end(conn, int(time.time()))
-            conn.execute(state_meta.delete().filter_by(key="mail.exchange"))
+            conn.execute(state_meta.delete().where(state_meta.c.key.in_(("mail.exchange", mail_names.OUTSIDE_WORD))))
             # A new pairing must not inherit correspondents, wire references
             # or delivery work. Replay decisions follow the key in artifacts.
             # Keep a detached receipt with the local history, never an address,
@@ -345,7 +345,7 @@ def _advance(record, *, open_source=None):
             conn.execute(mail_outbox.update().where(mail_outbox.c.backend_origin.is_not(None)).values(
                 backend_origin=None, local_instance_id=None, peer_json=None, target_id=None,
                 wire_parent=None, wire_thread=None, request=None, receipt=None))
-            for table in (mail_addresses, mail_changes, mail_friend_work, mail_friends, mail_held, mail_open_limits,
+            for table in (mail_addresses, mail_changes, mail_friend_work, mail_friends, mail_held, mail_known, mail_open_limits,
                           mail_peer_refs, mail_pins, mail_retired_keys):
                 deletion = table.delete()
                 if table is mail_friend_work:

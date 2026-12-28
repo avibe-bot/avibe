@@ -15,6 +15,7 @@ from vibe.model_hub_runtime.api_key_vendors import (
     is_opencode_go_endpoint,
     official_api_key_base_url,
     openai_compatible_endpoint,
+    responses_reasoning_shape,
     validate_api_key_auth_scheme,
 )
 from vibe.backend_model_catalog import image_key_route, native_google_image
@@ -44,6 +45,7 @@ def write_engine_config(
     engine_version: str | None = None,
     native_responses: bool = False,
     antigravity_content_profile: bool = True,
+    left_out: set[str] | None = None,
 ) -> None:
     _secure_write_text(
         path,
@@ -59,6 +61,7 @@ def write_engine_config(
             engine_version=engine_version,
             native_responses=native_responses,
             antigravity_content_profile=antigravity_content_profile,
+            left_out=left_out,
         ),
     )
 
@@ -76,6 +79,7 @@ def render_engine_config(
     engine_version: str | None = None,
     native_responses: bool = False,
     antigravity_content_profile: bool = True,
+    left_out: set[str] | None = None,
 ) -> str:
     """Render the engine YAML that ``path`` holds, for a start or a hot reload.
 
@@ -161,7 +165,7 @@ def render_engine_config(
             }
         }
     sources = tuple(source for source in sources if source.protocol != "search")
-    keys = state_store.read_api_keys([source.credential_ref for source in sources])
+    keys = state_store.read_api_keys([source.credential_ref for source in sources], left_out=left_out)
     for source in sources:
         if source.credential_ref in keys:  # OAuth grants are watched auth files, not YAML values.
             _append_source(payload, source, state_store, generation, api_key=keys[source.credential_ref],
@@ -292,7 +296,7 @@ def _append_source(
         if native and credential["kind"] == "api_key":
             # The same registration; no second principal/alias. Ordinary HTTP still selects CPA's HTTP executor.
             entry["websockets"] = True
-        if models and source.vendor == "xai":
+        if models and (source.vendor == "xai" or responses_reasoning_shape(source.vendor, base_url)):
             # CPA (MIT) v8.0.23, internal/runtime/executor/openai_responses_signature.go: a replayed
             # reasoning item keeps an encrypted_content without OpenAI's Fernet envelope, and its id,
             # only for an is-compat model. xAI's ciphertext has no envelope, so without the flag the

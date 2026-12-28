@@ -31,15 +31,19 @@ import { useTopicList } from '@/lib/topicList/useTopicList';
 import { useTopicUnread } from '@/lib/topicList/useTopicUnread';
 import { useLatestRef } from '@/lib/useLatestRef';
 
+import { ArchivedChatsRow } from '../ArchivedChatsRow';
 import { BotStrip } from '../bots/BotStrip';
 import { PageSectionTitle } from '../PageSectionTitle';
 import { SortableProjectList } from '../SortableProjectList';
 import { MobileProjectCardsSkeleton } from '../listSkeletons';
+import { closeActiveSwipe } from '../useCardSwipe';
 import { NewTopicPicker, type NewTopicPickerHandle } from './NewTopicPicker';
 import { TopicGroup } from './TopicGroup';
 import { TopicMoreRow } from './TopicMoreRow';
 import { TopicPlusMenu } from './TopicPlusMenu';
-import { TopicRow, TopicRowsSkeleton } from './TopicRow';
+import { TopicRow } from './TopicRow';
+import { TopicRowLeaveHost } from './TopicRowLeaveHost';
+import { TopicRowsSkeleton } from './TopicRowsSkeleton';
 import { TopicRowMenu } from './TopicRowMenu';
 import { hasTopicRowMenuActions } from './topicMenuPolicy';
 import type { TopicMenuHandler, TopicMenuMode } from './topicMenuTypes';
@@ -84,10 +88,19 @@ export function TopicsHome({
     anchorEl: HTMLElement | null;
     mode: TopicMenuMode;
   } | null>(null);
+  const [leaveTopic, setLeaveTopic] = useState<TopicRowData | null>(null);
   const [localRenamingId, setLocalRenamingId] = useState<string | null>(null);
+
+  const handleLeaveTopic = useCallback((topic: TopicRowData) => {
+    setLeaveTopic(topic);
+  }, []);
+  const handleLeaveDone = useCallback((topicId: string) => {
+    setLeaveTopic((current) => (current?.id === topicId ? null : current));
+  }, []);
 
   const effectiveOnTopicMenu = useCallback<TopicMenuHandler>(
     (topic, anchorEl, mode) => {
+      closeActiveSwipe();
       if (onTopicMenu) {
         onTopicMenu(topic, anchorEl, mode);
         return;
@@ -323,6 +336,7 @@ export function TopicsHome({
                       topic={topic}
                       unread={unread.of(topic.id)}
                       onMenu={effectiveOnTopicMenu}
+                      onLeave={handleLeaveTopic}
                       onOpen={captureListForReturn}
                       renaming={effectiveRenamingId === topic.id}
                       onRenameDone={effectiveOnRenameDone}
@@ -362,6 +376,7 @@ export function TopicsHome({
                       onLeaveToChat={captureListForReturn}
                       onLoadMore={loadMore}
                       onTopicMenu={effectiveOnTopicMenu}
+                      onTopicLeave={handleLeaveTopic}
                       renamingSessionId={effectiveRenamingId}
                       onRenameDone={effectiveOnRenameDone}
                       onNewTopicInProject={effectiveOnNewTopicInProject}
@@ -384,6 +399,8 @@ export function TopicsHome({
           </button>
         )}
 
+        <ArchivedChatsRow variant="phone" onOpen={captureListForReturn} />
+
         <NewTopicPicker ref={pickerRef} presentation="sheet" onLeave={captureListForReturn} />
 
         <TopicRowMenu
@@ -396,6 +413,8 @@ export function TopicsHome({
           onRenameStart={(topic) => setLocalRenamingId(topic.id)}
           onOpenSession={handleOpenSession}
         />
+
+        <TopicRowLeaveHost topic={leaveTopic} onDone={handleLeaveDone} />
       </div>
     </TopicListHoldProvider>
   );

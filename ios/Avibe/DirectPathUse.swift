@@ -237,6 +237,81 @@ struct DirectReturnRecord: Equatable, Sendable {
     }
 }
 
+/// One dry-run Lock Screen card start check on scene departure while the card
+/// is switched off, metadata only: monotonic seconds since the leave, closed
+/// alphabets, and clamped milliseconds. No IDs, names, titles, addresses,
+/// wall times, or free text.
+struct TurnCardRecord: Equatable, Sendable {
+    static let maxAgeSeconds = 86_400
+    static let maxMilliseconds = 600_000
+
+    enum Outcome: String, CaseIterable, Equatable, Sendable {
+        case wouldStart = "would_start"
+        case settingOff = "setting_off"
+        case systemOff = "system_off"
+        case notActive = "not_active"
+        case notRunning = "not_running"
+        case otherInstance = "other_instance"
+        case notConfirmed = "not_confirmed"
+        case noTurn = "no_turn"
+        case alreadyShown = "already_shown"
+        case noPushRegistration = "no_push_registration"
+    }
+
+    enum Lookup: String, CaseIterable, Equatable, Sendable {
+        case none = "none"
+        case pending = "pending"
+        case ok = "ok"
+        case noActiveTurn = "no_active_turn"
+        case refused = "refused"
+        case noAnswer = "no_answer"
+        case badAnswer = "bad_answer"
+    }
+
+    let outcome: Outcome
+    let lookup: Lookup
+    let lookupMs: Int
+    let runningMs: Int
+
+    static func clampAgeSeconds(_ value: Int) -> Int {
+        min(max(value, 0), maxAgeSeconds)
+    }
+
+    static func clampMs(_ value: Int) -> Int {
+        value < 0 ? -1 : min(value, maxMilliseconds)
+    }
+
+    init(
+        outcome: Outcome,
+        lookup: Lookup,
+        lookupMs: Int = -1,
+        runningMs: Int = -1
+    ) {
+        self.outcome = outcome
+        self.lookup = lookup
+        self.lookupMs = Self.clampMs(lookupMs)
+        self.runningMs = Self.clampMs(runningMs)
+    }
+
+    var isValid: Bool {
+        (-1...Self.maxMilliseconds).contains(lookupMs)
+            && (-1...Self.maxMilliseconds).contains(runningMs)
+    }
+
+    /// Fixed-order JSON matching `vibe/direct_rendezvous.py` `_turn_card_fields`.
+    func json(ageSeconds: Int, app: String?) -> String {
+        let appField = app.flatMap(DirectReturnRecord.acceptedAppVersion).map { ",\"app\":\"\($0)\"" } ?? ""
+        return "{\"client\":\"ios\""
+            + ",\"age_s\":\(Self.clampAgeSeconds(ageSeconds))"
+            + ",\"outcome\":\"\(outcome.rawValue)\""
+            + ",\"lookup\":\"\(lookup.rawValue)\""
+            + ",\"lookup_ms\":\(Self.clampMs(lookupMs))"
+            + ",\"running_ms\":\(Self.clampMs(runningMs))"
+            + appField
+            + "}"
+    }
+}
+
 /// The App's account of which leg carried its pages' connections, per
 /// minute and per direct path present in it, for the instance's log
 /// (`path_use` on the rendezvous request, docs/plans/remote-direct-rendezvous.md
@@ -417,10 +492,18 @@ final class DirectPathUse: @unchecked Sendable {
 
     /// The most completed foreground return records kept and reported.
     static let returnLimit = 8
+    /// The most dry-run Lock Screen card start records kept and reported.
+    static let turnCardLimit = 8
 
     private struct PendingReturn {
         let scope: Scope
         let record: DirectReturnRecord
+    }
+
+    private struct PendingTurnCard {
+        let scope: Scope
+        let recordedAt: Int
+        let record: TurnCardRecord
     }
 
     /// The most entries one request carries; the instance ignores a longer
@@ -520,6 +603,8 @@ final class DirectPathUse: @unchecked Sendable {
     private var nextHandoverID = 0
     /// Completed foreground-return visits, oldest first, capped at `returnLimit`.
     private var returns: [PendingReturn] = []
+    /// Dry-run Lock Screen card departure checks, oldest first, capped at `turnCardLimit`.
+    private var turnCards: [PendingTurnCard] = []
 
     /// `seconds`: whole seconds on a clock that never goes back and keeps
     /// counting while the device sleeps.
@@ -824,6 +909,41 @@ final class DirectPathUse: @unchecked Sendable {
         }
     }
 
+    /// Records one dry-run Lock Screen card departure check for `scope`,
+    /// bounded to the newest `turnCardLimit` records (oldest dropped).
+    func recordTurnCard(_ record: TurnCardRecord, scope: Scope) {
+        guard record.isValid else {
+            return
+        }
+        lock.withLock {
+            turnCards.append(PendingTurnCard(scope: scope, recordedAt: seconds(), record: record))
+            if turnCards.count > Self.turnCardLimit {
+                turnCards.removeFirst(turnCards.count - Self.turnCardLimit)
+            }
+        }
+    }
+
+    /// Atomically claims and removes `scope`'s pending dry-run Lock Screen card
+    /// records (oldest first, capped at `turnCardLimit`) before a rendezvous
+    /// request suspends. Best effort, attempted at most once, matching `returns`.
+    func takePendingTurnCards(for scope: Scope) -> [String] {
+        lock.withLock {
+            let matching = turnCards.indices.filter { turnCards[$0].scope == scope }
+            guard !matching.isEmpty else {
+                return []
+            }
+            let now = seconds()
+            let taken = matching.suffix(Self.turnCardLimit).map { index in
+                let entry = turnCards[index]
+                return entry.record.json(ageSeconds: now - entry.recordedAt, app: returnApp)
+            }
+            for index in matching.reversed() {
+                turnCards.remove(at: index)
+            }
+            return taken
+        }
+    }
+
     /// The account changes: nothing counted so far is ever sent.
     func removeAll() {
         lock.withLock {
@@ -831,6 +951,7 @@ final class DirectPathUse: @unchecked Sendable {
             handovers.removeAll()
             guards.removeAll()
             returns.removeAll()
+            turnCards.removeAll()
         }
     }
 

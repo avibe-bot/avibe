@@ -212,7 +212,7 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
   routeNotice,
 }) => {
   const { capabilities } = useInstanceAuthorization();
-  const isOwner = capabilities.is_instance_owner === true;
+  const canBindBot = capabilities.can_manage_instance === true;
   const canManageAccessMembers = capabilities.can_manage_access_members;
   const { bots, listed: botsListed, botForHandle, displayName: botDisplayName } = useBots();
   const { t } = useTranslation();
@@ -225,14 +225,14 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
   const agentRadioRef = useRef<HTMLButtonElement | null>(null);
 
   const hasStoredBot = storedBotHandle !== null;
-  const activeChoosingBot = isOwner && !hasStoredBot && choosingBot;
+  const activeChoosingBot = canBindBot && !hasStoredBot && choosingBot;
   // Selecting "伙伴" opens the Bot picker without hiding the Agent fields until
   // a Bot is actually chosen and stored.
   const showBotPicker = hasStoredBot || activeChoosingBot;
-  // Non-owners cannot bind, rebind, or unbind a Bot: a Bot-bound room is locked
+  // Who cannot manage the instance cannot bind, rebind, or unbind a Bot: a Bot-bound room is locked
   // whole, while an Agent room stays editable with only the Bot side locked.
-  const readOnly = !isOwner && hasStoredBot;
-  const botLocked = !isOwner && !hasStoredBot;
+  const readOnly = !canBindBot && hasStoredBot;
+  const botLocked = !canBindBot && !hasStoredBot;
   const effectiveBotMenuOpen = !readOnly && botMenuOpen;
   useBotOrderHold(effectiveBotMenuOpen);
 
@@ -679,6 +679,11 @@ export const RoutingConfigPanel: React.FC<RoutingConfigPanelProps> = ({
                 hint={
                   showBindTurnedOnNote ? (
                     <span className="text-mint-ink">{t('channelList.requireBindEnabledByBot')}</span>
+                  ) : !canManageAccessMembers && !readOnly ? (
+                    <span className="inline-flex items-center gap-1">
+                      <Lock size={12} className="shrink-0" />
+                      {t('channelList.botLockedOwnerOnly')}
+                    </span>
                   ) : (
                     t('channelList.requireBindSubline')
                   )

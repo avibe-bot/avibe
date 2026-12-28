@@ -141,10 +141,8 @@ async def vibe_agent_delete(name):
     except (ValueError, PermissionError) as exc:
         return ui_server._vibe_agent_error_response(exc)
     bot_session_id = result.pop("bot_session_id", None)
-    context = getattr(g, "authorization_context", None)
-    if result.get("ok") and bot_session_id and getattr(context, "is_instance_owner", False):
-        # No Bot can reconnect to a deleted Agent's Session: it is archived the way its owner would archive it
-        # (a Bot's Session is the owner's, bots.md D1); another member's deletion leaves it as it was.
+    if result.get("ok") and bot_session_id:
+        # No Bot can reconnect to a deleted Agent's Session: it is archived as from its own page.
         archived = await ui_server.sessions_archive(bot_session_id)
         status = archived[1] if isinstance(archived, tuple) and len(archived) > 1 else 200
         # The Agent is deleted either way. A lost controller reply answers 503 even when the archive committed, so
@@ -190,7 +188,7 @@ def _bot_error_response(exc: Exception):
             exc.code, str(exc) if message == key else message, exc.status, details=exc.details
         )
     if isinstance(exc, PermissionError):
-        return jsonify({"ok": False, "error": "instance_access_forbidden", "required_role": "owner"}), 403
+        return jsonify({"ok": False, "error": "instance_access_forbidden", "required_role": "member"}), 403
     raise exc
 
 
@@ -206,7 +204,7 @@ def bots_list():
     unavailable = None
     context = g.authorization_context
     try:
-        if context.is_instance_owner:
+        if context.can_manage_instance:
             store = VibeAgentStore(track_changes=False)
             try:
                 with BotService(store) as service:
@@ -224,7 +222,7 @@ def bots_list():
             from storage.quota_waits import visible_heads
 
             holds = visible_heads(conn, (bot.session_id for bot in bots), context=context)
-            if not context.is_instance_owner:
+            if not context.can_manage_instance:
                 statuses = dict(conn.execute(
                     select(agent_sessions.c.id, agent_sessions.c.agent_status)
                     .where(agent_sessions.c.id.in_([bot.session_id for bot in bots]))
@@ -238,7 +236,7 @@ def bots_list():
             for bot, row in zip(bots, rows, strict=True):
                 if wait := holds.get(bot.session_id):
                     row.update(agent_status="waiting_for_quota", waiting_for_quota=wait)
-            if not context.is_instance_owner:
+            if not context.can_manage_instance:
                 return jsonify({"ok": True, "bots": rows})
     except Exception as exc:
         return _bot_error_response(exc)
@@ -253,7 +251,7 @@ def bots_create():
 
     payload = request.json or {}
     try:
-        context = _ui_server()._bot_owner_context()
+        context = _ui_server()._bot_manager_context()
         with BotService() as service:
             bot = service.create_bot(
                 display_name=payload.get("display_name"),
@@ -274,7 +272,7 @@ def bots_set():
 
     payload = request.json or {}
     try:
-        context = _ui_server()._bot_owner_context()
+        context = _ui_server()._bot_manager_context()
         with BotService() as service:
             bot = service.set_bot(
                 str(payload.get("agent_name") or ""),
@@ -299,7 +297,7 @@ async def bots_handle_suggestion():
     display_name = " ".join(str(payload.get("display_name") or "").split())
     role = str(payload.get("role") or "")
     try:
-        ui_server._bot_owner_context()
+        ui_server._bot_manager_context()
         if not display_name:
             raise BotError("bot_display_name_required", "A Bot needs a display name")
     except Exception as exc:
@@ -331,7 +329,7 @@ def bots_update(handle):
     fields = {key: payload[key] for key in editable if key in payload}
     unknown = sorted(set(payload) - set(editable))
     try:
-        context = _ui_server()._bot_owner_context()
+        context = _ui_server()._bot_manager_context()
         if unknown or not fields:
             from core.bots import BotError
 
@@ -348,7 +346,7 @@ def bots_removal_preview(handle):
 
     try:
         with BotService() as service:
-            counts = service.removal_preview(handle, authorization_context=_ui_server()._bot_owner_context())
+            counts = service.removal_preview(handle, authorization_context=_ui_server()._bot_manager_context())
         return jsonify({"ok": True, "counts": counts})
     except Exception as exc:
         return _bot_error_response(exc)
@@ -358,7 +356,7 @@ def bots_remove(handle):
     from core.bots import BotService
 
     try:
-        context = _ui_server()._bot_owner_context()
+        context = _ui_server()._bot_manager_context()
         with BotService() as service:
             bot = service.remove_bot(handle, authorization_context=context)
     except Exception as exc:
@@ -374,7 +372,7 @@ async def bots_avatar_upload(handle: str, starlette_request: FastAPIRequest):
         from core.bots import AVATAR_MAX_UPLOAD_BYTES, BotError, BotService
 
         try:
-            context = _ui_server()._bot_owner_context()
+            context = _ui_server()._bot_manager_context()
             length = starlette_request.headers.get("content-length")
             if length is not None and length.isdigit() and int(length) > AVATAR_MAX_UPLOAD_BYTES:
                 raise BotError("bot_avatar_too_large", "The avatar upload is larger than 10 MB", status=413)

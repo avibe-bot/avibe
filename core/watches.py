@@ -34,6 +34,7 @@ from core.watch_protocol import (
     WATCH_ID_ENV,
 )
 from core import device_channel_release, watch_worker
+from core.folder_health import read_folder
 from core.caller_context import background_command_env
 from core.command_runner import SupervisedCommandStartupError, run_supervised_command
 from core.process_isolation import (
@@ -1749,6 +1750,8 @@ class ManagedWatchService:
             raise
 
     async def _start_after_recovery(self) -> None:
+        if self._requires_service_lease and not await self._admit():
+            return
         try:
             recovery = await self._run_runtime_sync(self._inspect_stale_workers)
             self._apply_stale_worker_recovery(recovery)
@@ -2396,6 +2399,12 @@ class ManagedWatchService:
         self._runtime_state_dirty = True
         self._write_runtime_state()
 
+    async def _admit(self) -> bool:
+        if not self._requires_service_lease or getattr(self.controller, 'shutdown_requested', False):
+            return self._owns_service_instance()
+        held = await runtime.check_service_lease(lambda: self._running)
+        return self._running and self._owns_service_instance(lease_held=held)
+
     def _owns_service_instance(self, *, lease_held: Optional[bool] = None) -> bool:
         # Shutdown keeps the service lease while other runtime owners drain, before
         # stop() cancels our tasks. A service-wide SIGTERM can already have ended a
@@ -2407,7 +2416,7 @@ class ManagedWatchService:
             return False
         if not self._requires_service_lease:
             return True
-        if lease_held if lease_held is not None else runtime.current_process_owns_service_instance():
+        if lease_held if lease_held is not None else runtime.current_process_owns_service_instance(cached=True):
             return True
         # Says what was established, not what was inferred from it: the check
         # re-opens the lock file and looks for a record naming this pid, so a
@@ -2696,12 +2705,7 @@ class ManagedWatchService:
             # stat and, below, the job host's path resolution each took 2 s on the
             # owner's controller when the disk was slow. A cancel (restart) during
             # either only abandons a read; the next start re-attaches to the job.
-            lease_held = (
-                await asyncio.to_thread(runtime.current_process_owns_service_instance)
-                if self._requires_service_lease and not getattr(self.controller, "shutdown_requested", False)
-                else None
-            )
-            if not self._owns_service_instance(lease_held=lease_held):
+            if not await self._admit():
                 return
             current = self.store.get_watch(watch.id)
             if current is None or not current.enabled or current.job_target is None:
@@ -2856,7 +2860,7 @@ class ManagedWatchService:
         rather than at each of those doorways.
         """
 
-        if not self._owns_service_instance():
+        if not await self._admit():
             return
         try:
             rows = await self._run_runtime_sync(self.store.list_job_watch_targets)
@@ -2941,7 +2945,7 @@ class ManagedWatchService:
         self._write_runtime_state()
 
         while self._running:
-            if not self._owns_service_instance():
+            if not await self._admit():
                 return
             if self._watch_store_retry_in(watch_id) > 0:
                 return
@@ -2975,6 +2979,9 @@ class ManagedWatchService:
                 lifetime_started=lifetime_started,
             )
             if follow_up_slot.state == FOLLOW_UP_SLOT_STOPPED:
+                return
+            # Waiting for a previous Run can take arbitrarily long.
+            if self._requires_service_lease and not await self._admit():
                 return
             watch = self.store.get_watch(watch_id)
             if watch is None or not watch.enabled:
@@ -3013,6 +3020,10 @@ class ManagedWatchService:
             # Watches already in steady stateless ``poll-wait`` state use a read-only
             # activation check instead of writing ``mark_cycle_start`` on every tick;
             # any cycle that actually persists a result stamps ``last_started_at`` there.
+            monitor = getattr(self.controller, 'folder_monitor', None)
+            if monitor and not watch.job_target and await monitor.blocked(watch.cwd):
+                await asyncio.sleep(1)
+                continue
             cycle_started_at = _utc_now_iso()
             persisted_started_at = watch.last_started_at
             skip_start_write = _is_quiet_poll_wait_steady(watch)
@@ -3039,7 +3050,8 @@ class ManagedWatchService:
                 return
             cwd_error = None
             try:
-                cwd_error = _missing_watch_cwd_error(watch)
+                if watch.cwd:
+                    cwd_error = await read_folder(watch.cwd, lambda: _missing_watch_cwd_error(watch))
                 if cwd_error:
                     raise FileNotFoundError(cwd_error)
                 if skip_start_write:
@@ -3055,6 +3067,8 @@ class ManagedWatchService:
             except Exception as exc:
                 if not self._owns_service_instance():
                     return
+                if monitor and watch.cwd and await monitor.interrupted(watch.cwd):
+                    continue
                 if watch.mode == "forever":
                     if not await self._record_waiter_error(
                         watch, cycle_activation, 1, str(exc) or type(exc).__name__,
@@ -3062,7 +3076,8 @@ class ManagedWatchService:
                     ):
                         return
                     continue
-                cwd_error = _missing_watch_cwd_error(watch)
+                if watch.cwd:
+                    cwd_error = await read_folder(watch.cwd, lambda: _missing_watch_cwd_error(watch))
                 if cwd_error:
                     await self._stop_watch_for_missing_cwd_async(watch, error_text=cwd_error)
                     return
@@ -3076,6 +3091,12 @@ class ManagedWatchService:
             if not self._owns_service_instance():
                 return
 
+            if monitor and watch.cwd and result.exit_code and (
+                result.timed_out or result.exit_code in (4, 126) or 'EINTR' in result.stderr
+                or 'Interrupted system call' in result.stderr
+            ):
+                if await monitor.interrupted(watch.cwd) and not result.timed_out:
+                    continue
             if _is_done_cycle(watch, result):
                 # The final hook, delivery acknowledgement and retirement must
                 # share the existing guarded transaction. Never re-arm between them.
@@ -3267,6 +3288,8 @@ class ManagedWatchService:
 
         spawn_cwd = _watch_spawn_cwd(watch)
         loop = asyncio.get_running_loop()
+        monitor = getattr(self.controller, 'folder_monitor', None)
+        check = loop.call_later(3, monitor.probe, watch.cwd) if monitor and watch.cwd else None
         defer_pid_persist = watch.id in self._defer_pid_persist_watches
         pid_persisted = False
         pid_persist_handle: Optional[asyncio.TimerHandle] = None
@@ -3330,6 +3353,8 @@ class ManagedWatchService:
                 detail or self._t("harness.watch.supervisorExitedDuringStartup")
             ) from None
         finally:
+            if check:
+                check.cancel()
             if pid_persist_handle is not None:
                 pid_persist_handle.cancel()
                 pid_persist_handle = None
@@ -3348,6 +3373,9 @@ class ManagedWatchService:
                 timed_out=True,
             )
 
+        if watch_worker.decode_watch_worker_spawn_errno(result.stderr) and monitor and watch.cwd:
+            if await monitor.interrupted(watch.cwd):
+                raise InterruptedError(watch.cwd)
         # The worker's own status 1 is not an exit by the waiter, even when
         # that waiter uses 1 as an ordinary waiting code.
         if watch.mode == "forever" and result.exit_code == 1 and watch_worker.decode_watch_worker_error(result.stderr):
@@ -3494,6 +3522,10 @@ class ManagedWatchService:
                 request.metadata["watch_failure_detail"] = error
             if event_detected and acknowledge_event:
                 request.metadata[DELIVERY_ACK_METADATA_KEY] = _delivered_reports(watch) + 1
+        # A follow-up Run has a different audience. Strip private job references.
+        if request is not None:
+            from storage.job_watch_privacy import without_command
+            request.metadata = without_command(request.metadata)
         atomic = request is not None and _shared_run_ledger_backend(
             self.store, self.request_store
         ) is not None
@@ -3686,7 +3718,11 @@ def _job_target_from_meta(job: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("a job Watch needs the job's command")
     if not str(job.get("session_id") or "").strip():
         raise ValueError("a job Watch needs the job's session_id")
-    return {"kind": WATCH_TARGET_KIND_JOB, "job_id": job_id, "state_dir": state_dir, "command": command}
+    target = {"kind": WATCH_TARGET_KIND_JOB, "job_id": job_id, "state_dir": state_dir, "command": command}
+    if job.get('speaks_by_send') is True:
+        target.update(command='', speaks_by_send=True, response_id=job.get('response_id'),
+                      response_seq=job.get('response_seq'), tool_call_id=job.get('tool_call_id'))
+    return target
 
 
 def _job_host(target: Mapping[str, Any]):
@@ -3789,9 +3825,14 @@ def _job_outcome(watch: ManagedWatch, target: Mapping[str, Any]) -> _JobOutcome:
     )
     elapsed = _job_elapsed_seconds(meta, str(target["state_dir"]))
     header = f"Watch {watch.id} finished" + (f" after {_format_elapsed(elapsed)}." if elapsed is not None else ".")
-    parts = [header, f"Command: {target['command']}", "", text]
-    if truncation is None:
-        parts += ["", output.where()]
+    location = output.where()
+    if target.get('speaks_by_send'):
+        hint = _job_output_hint(watch)
+        text = text.replace(f' {location}]', f' {hint}]' if hint else ']').replace(f'[{location}]', f'[{hint}]' if hint else '')
+        location = hint
+    parts = [header, *_report_command(target), "", text]
+    if truncation is None and location:
+        parts += ["", location]
     parts += ["", line]
     return _JobOutcome(
         report="\n".join(parts),
@@ -3802,10 +3843,31 @@ def _job_outcome(watch: ManagedWatch, target: Mapping[str, Any]) -> _JobOutcome:
     )
 
 
+def _job_output_hint(watch):
+    from storage import resource_access_service as access
+    from storage.project_access_service import manages
+
+    # The Watch's authority, never that of the worker that happens to finish it.
+    metadata = watch.metadata or {}
+    if access.metadata_has_remote_resource_context(metadata):
+        try:
+            if not manages(access.resource_user_context_from_metadata(metadata)):
+                return ''
+        except access.ResourceAccessError:
+            return ''
+    elif metadata.get(JOB_WATCH_AUTHORIZATION_METADATA_KEY) != JOB_WATCH_LOCAL_AUTHORIZATION:
+        return ''
+    return f'Output log: run `vibe watch show {watch.id}` for state_dir (output.log, tail.log).'
+
+
+def _report_command(target):
+    return [] if target.get('speaks_by_send') else [f"Command: {target['command']}"]
+
+
 def _missing_job_outcome(watch: ManagedWatch, target: Mapping[str, Any]) -> _JobOutcome:
     line = f"The job record of this command is gone ({target['job_id']}), so how it ended is unknown"
     return _JobOutcome(
-        report=f"Watch {watch.id} finished.\nCommand: {target['command']}\n\n{line}",
+        report='\n'.join([f'Watch {watch.id} finished.', *_report_command(target), '', line]),
         exit_code=None,
         error_key="harness.watch.jobRecordGone",
         error_args={"job_id": target["job_id"]},
@@ -3817,7 +3879,7 @@ def _missing_job_outcome(watch: ManagedWatch, target: Mapping[str, Any]) -> _Job
 def _unreadable_job_outcome(watch: ManagedWatch, target: Mapping[str, Any]) -> _JobOutcome:
     line = f"The job state of this command could not be read ({target['job_id']}), so how it ended is unknown"
     return _JobOutcome(
-        report=f"Watch {watch.id} finished.\nCommand: {target['command']}\n\n{line}",
+        report='\n'.join([f'Watch {watch.id} finished.', *_report_command(target), '', line]),
         exit_code=None,
         error_key="harness.watch.jobStateUnreadable",
         error_args={"job_id": target["job_id"]},

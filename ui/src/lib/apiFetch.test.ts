@@ -18,6 +18,7 @@ import {
   recoverRemoteAuthFromSessionProbe,
   withApiDeadline,
 } from './apiFetch';
+import { inFlightGetSince } from './inFlightGets';
 
 describe('apiFetch and the page report', () => {
   let stopReport: () => void = () => {};
@@ -828,6 +829,20 @@ describe('apiFetch single-flight in-flight GET de-duplication', () => {
       { sessions: ['s1'], unread: 2 },
       { sessions: ['s1'], unread: 2 },
     ]);
+  });
+
+  it('tells since when the request is under way that a GET would join', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(10_000);
+    let answer!: (response: Response) => void;
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>((resolve) => { answer = resolve; })));
+    expect(inFlightGetSince('/api/inbox?limit=30')).toBeNull();
+    const request = apiFetch('/api/inbox?limit=30');
+    now.mockReturnValue(12_000);
+    expect([inFlightGetSince('/api/inbox?limit=30'), inFlightGetSince('/api/inbox')]).toEqual([10_000, null]);
+    answer(Response.json({}));
+    await request;
+    expect(inFlightGetSince('/api/inbox?limit=30')).toBeNull();
+    now.mockRestore();
   });
 
   it('propagates a fetch failure to every joined GET caller', async () => {

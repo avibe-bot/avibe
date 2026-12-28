@@ -1528,7 +1528,9 @@ def test_model_hub_config_round_trip_and_serializer_completeness(monkeypatch, tm
     api_payload = api.config_to_payload(loaded)
     expected_root = {field.name for field in fields(ModelHubConfig)}
     # The pass proof belongs to the private document-root index, not the released Source row.
-    source_fields = {field.name for field in fields(ModelHubSourceConfig)} - {"manual_test_identity", "model_states"}
+    source_fields = {field.name for field in fields(ModelHubSourceConfig)} - {
+        "manual_test_identity", "model_states", "subscription_times",
+    }
     source_state_fields = {field.name for field in fields(ModelHubSourceStateConfig)}
     source_usage_fields = {field.name for field in fields(ModelHubSourceUsageConfig)}
     source_model_fields = {field.name for field in fields(ModelHubModelConfig)}
@@ -2507,6 +2509,68 @@ def test_a_gemini_key_on_the_openai_compatible_endpoint_moves_to_gemini_on_load(
     }
     assert persisted["src_gemrelay01"] == relay
     _assert_valid("source.schema.json", persisted["src_gemini0001"])
+
+
+@pytest.mark.parametrize(("vendor", "model", "wire"), [
+    ("gemini", "gemini-4-neon-high", "google"),
+    ("xai", "grok-4.7", "openai_responses"),
+])
+def test_subscription_changes_only_the_wire_and_keeps_its_oauth_binding(tmp_path, monkeypatch, vendor, model, wire):
+    from core.handlers.model_hub.adapter import SourceBinding
+    from vibe.model_hub_runtime.adapter import hub_subscription_serving_protocol
+    from vibe.model_hub_runtime.state import EngineStateError, EngineStateStore
+
+    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
+    engine = EngineStateStore(tmp_path / "engine-state")
+    ref = engine.bind_oauth_credential("src_fixture001", vendor, "fixture.json")
+    grant = engine.credential_metadata(ref)
+    source = ModelHubSourceConfig(
+        id="src_fixture001", kind="subscription", vendor=vendor, display_name="My plan", protocol="openai_chat",
+        supply_channel="hub", billing="monthly", state=ModelHubSourceStateConfig(status="standby"),
+        models=[ModelHubModelConfig(id=model, provenance="discovered")], credential_ref=ref,
+    )
+    old = SourceBinding(source.id, source.vendor, source.protocol, None, ref, ("vibey",), (source.models[0].id,))
+    before, = engine.sync_sources([old])
+    payload = api.config_to_payload(default_config(), include_secrets=True, include_internal=True)
+    payload["model_hub"]["sources"] = [source.to_payload()]
+    path = tmp_path / "config.json"
+    original = json.dumps(payload)
+    path.write_text(original, encoding="utf-8")
+    moved, = V2Config.load(config_path=path).model_hub.sources
+    assert path.read_text(encoding="utf-8") == original
+    assert moved.to_payload() == {**source.to_payload(), "protocol": wire}
+    assert hub_subscription_serving_protocol(vendor) == moved.protocol
+    config = V2Config.load(config_path=path, persist_migrations=True)
+    assert path.read_text(encoding="utf-8") == original
+    config.show_duration = not config.show_duration
+    config.save(config_path=path)
+    saved = json.loads(path.read_bytes())
+    assert saved["model_hub"]["sources"] == [source.to_payload()]
+    assert saved["show_duration"] == config.show_duration
+    assert config.model_hub.sources[0].protocol == wire
+    assert api.config_to_payload(config)["model_hub"]["sources"] == [source.to_payload()]
+    assert V2Config.load(config_path=path).model_hub.sources[0].to_payload() == moved.to_payload()
+    # A new sign-in writes the same document through the Hub store, not the runtime wire.
+    default_config().save()
+    store = V2ModelHubConfigStore()
+    store.save(config.model_hub)
+    hub_path = tmp_path / "config" / "config.json"
+    assert json.loads(hub_path.read_bytes())["model_hub"]["sources"] == [source.to_payload()]
+    assert store.load().sources[0].protocol == wire
+    config.model_hub.sources[0].account_label = "refreshed"
+    store.save(config.model_hub)
+    updated = api.save_config({"show_duration": True, "model_hub": {"sources": []}})
+    assert updated.model_hub.sources[0].protocol == wire
+    assert json.loads(hub_path.read_bytes())["model_hub"]["sources"] == [
+        {**source.to_payload(), "account_label": "refreshed"},
+    ]
+    after, = engine.sync_sources([replace(old, protocol=moved.protocol)])
+    assert (after.protocol, after.prefix, after.credential_ref) == (wire, before.prefix, ref)
+    rolled_back, = engine.sync_sources([old])
+    assert rolled_back == before
+    assert engine.credential_metadata(ref) == grant
+    with pytest.raises(EngineStateError, match="does not match"):
+        engine.sync_sources([replace(old, protocol=wire, source_id="src_fixture002")])
 
 
 def test_config_reload_does_not_overwrite_config_changed_before_replace(

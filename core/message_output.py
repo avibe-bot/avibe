@@ -13,7 +13,7 @@ from typing import Any, Mapping
 
 from core.run_settlement import SETTLED_BY_BACKEND_REFRESH, SETTLED_BY_STOPPED
 
-# Default inline final-reply budget, also used by Harness read receipts.
+# Default inline final-reply budget.
 DEFAULT_RESULT_MAX_CHARS = 30_000
 
 # Every trigger kind whose dispatch created an ``agent_runs`` row. Scheduled
@@ -211,6 +211,12 @@ def terminal_turn_output() -> MessageOutput:
     """Explicitly grant one output authority to settle its Turn and Run."""
 
     return MessageOutput(completes_turn=True, completes_run=True)
+
+
+def process_ended(output: MessageOutput) -> MessageOutput:
+    """``output`` of a Turn whose backend process is known to have ended under it (``storage.person_stop``)."""
+
+    return replace(output, metadata={**output.metadata, "process_ended": True})
 
 
 def terminal_output_for(request: Any) -> MessageOutput:

@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Optional
 
 from config.platform_registry import PlatformCapabilities, get_platform_descriptor
+from core.native_dispatch_phase import claim_prewrite_stop_receipt
 from modules.im import MessageContext
 from vibe.i18n import t as i18n_t
 
@@ -1006,6 +1007,12 @@ class ProcessingIndicatorService:
         else:
             request = request_or_handle
             handle = self.handle_from_request(request)
+
+        # The adapter and terminal fallback can both clean up. Only the control
+        # owner may stamp this message, once, even if the adapter requested a stamp.
+        receipt = claim_prewrite_stop_receipt(getattr(request, "context", handle.context))
+        if receipt is not None:
+            terminal_emoji = STOPPED_REACTION_EMOJI if receipt else None
 
         # Stop typing before any cleanup call that can hang on the network.
         typing_task = handle.typing_indicator_task

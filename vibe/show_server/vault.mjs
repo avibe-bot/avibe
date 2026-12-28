@@ -58,11 +58,12 @@ async function endpoint() {
     if (!info.isSocket() || info.uid !== process.getuid() || ![0o600, 0o700].includes(info.mode & 0o777)) {
       throw new Error('unavailable');
     }
-    return target;
+    if (!target.headers && !target.instance_id && !target.instance_header) return target;
+  } else if (!(target?.transport === 'tcp' && target.host === '127.0.0.1'
+      && Number.isInteger(target.port) && target.port > 0 && target.port <= 65535)) {
+    throw new Error('unavailable');
   }
-  if (target?.transport === 'tcp' && target.host === '127.0.0.1'
-      && Number.isInteger(target.port) && target.port > 0 && target.port <= 65535
-      && typeof target.headers?.Authorization === 'string'
+  if (typeof target.headers?.Authorization === 'string'
       && /^Bearer [A-Za-z0-9_-]+$/.test(target.headers.Authorization)
       && typeof target.instance_id === 'string' && /^[A-Za-z0-9_-]+$/.test(target.instance_id)
       && target.instance_header === 'X-Avibe-Control-Instance') {
@@ -134,7 +135,7 @@ function submit(target, operation, args, callerEnv, cwd, timeout, signal) {
         res.on('end', () => {
           if ([401, 404].includes(res.statusCode)) return finish(failure('service_unavailable'));
           try {
-            if (target.transport === 'tcp' && res.headers[target.instance_header.toLowerCase()] !== target.instance_id) {
+            if (target.instance_header && res.headers[target.instance_header.toLowerCase()] !== target.instance_id) {
               throw new Error('ambiguous');
             }
             finish(validate(JSON.parse(Buffer.concat(chunks).toString('utf8')), operation));

@@ -9,9 +9,9 @@ from time import monotonic
 from weakref import WeakKeyDictionary
 
 from config.v2_config import V2Config
-from core import mail, mail_friend_settings as settings, mail_names, mail_quiet
+from core import mail, mail_friend_settings as settings, mail_list, mail_names, mail_quiet
 from core.mail import MailError, MailStore
-from core.mail_friends import Friends
+from core.mail_friends import Friends, another
 from core.mail_peer import PeerMailStore
 from core.mail_pins import Binding
 from core.mail_relay import Failure, Relay, RelayError
@@ -19,7 +19,7 @@ from storage.agent_session_rows import reserve_write_lock
 from storage.db import _is_sqlite_busy, retry_sqlite_write
 from storage.device_registry import pairing_retired
 from vibe.account_session_revoke import pairing_epoch
-from vibe.authorization import AuthorizationContext, require_room_owner
+from vibe.authorization import AuthorizationContext, current_invocation_authority, instance_owner_context, require_room_owner
 from vibe.mailboxes import availability, owner_access
 from vibe.remote_access import device_binding
 from vibe.system_secrets import (
@@ -94,9 +94,15 @@ def _book(conn, store, config):
 
 
 def propose(store: MailStore, session_id: str, args) -> dict:
-    store.require_writer(session_id)
-    if (vars(args).keys() != {"mail_command", "address", "note"} or not isinstance(args.address, str)
-            or not isinstance(args.note, str)):
+    authority = current_invocation_authority() or instance_owner_context()
+    require_room_owner(authority)
+    retract = args.mail_command == "retract"
+    if retract:
+        store.caller(session_id, history=True)
+    else:
+        store.require_writer(session_id)
+    required = {"mail_command", "address"} if retract else {"mail_command", "address", "note"}
+    if vars(args).keys() != required or not all(isinstance(v, str) for v in vars(args).values()):
         raise MailError("invalid_arguments")
     with mail.transaction(store.engine, outer=config_file_lock()) as conn:
         reserve_write_lock(conn)
@@ -106,19 +112,36 @@ def propose(store: MailStore, session_id: str, args) -> dict:
             config = V2Config.load(recover=False, persist_migrations=False)
         except (OSError, ValueError):
             raise MailError("not_paired") from None
-        if reason := availability(AuthorizationContext(), config):
+        if reason := availability(authority, config):
             raise MailError(reason)
-        return settings.propose(conn, _book(conn, store, config), session_id, args.address, args.note)
+        book = _book(conn, store, config)
+        if retract:
+            return settings.retract(conn, book, session_id, args.address)
+        return settings.propose(conn, book, session_id, args.address, args.note)
+
+
+def quotable(get_engine, context: AuthorizationContext, uid: str, bot: str | None) -> dict | None:
+    """The letter that may hang above the box of this partner's chat, or None: for whoever may open the list of letters,
+    in which it must stand, and only one that this partner got or wrote."""
+    if not bot or len(uid) > 64:
+        return None
+    require_room_owner(context)
+    engine = get_engine()
+    try:
+        with owner_access(engine, context, history=True) as (conn, config):
+            return mail_list.quotable(conn, _book(conn, MailStore(engine, config), config), uid, bot, strangers=mail_names.strangers_released(conn))
+    except (mail_names.Refused, MailError):
+        return None
 
 
 def request_friends(get_engine, context: AuthorizationContext, action: str, data: dict) -> tuple[dict, int]:
     require_room_owner(context)
-    reading = action in ("list", "count", "quiet", "letter")
+    reading = action in ("list", "count", "quiet", "letter", "read", "strangers", "stranger", "letters", "file")
 
     @contextmanager
     def admitted(*, write=False, expected=None):
         engine = get_engine()
-        history = action in ("list", "quiet", "letter")
+        history = reading and action != "count"
         with owner_access(engine, context, write=write, history=history) as (conn, config):
             book = _book(conn, MailStore(engine, config), config)
             cloud, status = resolve_remote_access(config)
@@ -132,15 +155,39 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
                 raise MailError("changed")
             yield conn, book, scope, epoch
 
+    def fetch():
+        with admitted(write=True) as (conn, book, _, _):
+            return mail_list.fetch(conn, book, data["id"], int(data["n"]), strangers=mail_names.strangers_released(conn))
+
     def run():
+        if action == "fetch":
+            settings.validate(action, data)
+            return retry_sqlite_write(fetch)
         with admitted() as (conn, book, scope, epoch):
-            if action in ("quiet", "letter"):
-                if action == "letter":
+            if action in ("quiet", "letter", "strangers", "stranger"):
+                if action in ("letter", "stranger"):
                     settings.validate(action, data)
-                return mail_quiet.read(conn, book, settings._partners(conn), data.get("id"))
+                strangers = action.startswith("stranger")
+                if strangers and not mail_names.strangers_released(conn):
+                    raise MailError("not_offered")
+                return mail_quiet.read(conn, book, settings._partners(conn), data.get("id"), strangers=strangers)
+            if action == "letters":
+                settings.validate(action, data)
+                strangers = mail_names.strangers_released(conn)
+                if data.get("box") == "strangers" and not strangers:
+                    raise MailError("not_offered")
+                return mail_list.page(conn, book, settings._partners(conn), strangers=strangers, **data)
+            if action == "file":
+                settings.validate(action, data)
+                return mail_list.file(conn, book, data["id"], strangers=mail_names.strangers_released(conn))
+            if action == "read":
+                settings.validate(action, data)
+                return settings.letter(conn, book, data["id"], data["bot"], data.get("at"))
             if reading:
                 return settings.read(conn, book, count=action == "count")
             settings.validate(action, data)
+            if action == "find" and (ordinary := settings.find_outside(conn, book, data)):
+                return ordinary
             target = settings.target(conn, book, action, data)
             if action == "find":
                 if known := settings.find(conn, book, target.label):
@@ -161,8 +208,10 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
                 raise MailError("self")
             if action == "find":
                 with admitted(expected=scope) as (conn, book, _, _):
-                    return settings.find(conn, book, target.label, peer.instance_id) or dict(
-                        result="found", avibe=peer.label, same_owner=same_owner)
+                    if known := settings.find(conn, book, target.label, peer.instance_id):
+                        return known
+                    former = dict(former=True) if another(conn, book.scope, peer.label, peer.instance_id) else {}
+                    return dict(result="found", avibe=peer.label, same_owner=same_owner, **former)
 
         def apply():
             with admitted(write=True, expected=scope) as (conn, book, _, _):
@@ -180,7 +229,8 @@ def request_friends(get_engine, context: AuthorizationContext, action: str, data
     except mail_names.Refused as exc:
         return refused(exc.body["error"], exc.status)
     except RelayError as exc:
-        if exc.code in (Failure.NO_MAILBOX, Failure.ABSENT):
+        # Only this answer is about the address. Any other 404 says that avibe.bot has no letters for us right now.
+        if exc.code == Failure.NO_MAILBOX:
             return refused("unknown_avibe")
         if exc.code == Failure.LIMIT:
             return refused("limit", retry_after=exc.retry_after or 60)

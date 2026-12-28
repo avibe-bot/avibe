@@ -5,33 +5,33 @@ button binding stay in the private split row, including after snapshot disposal.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import logging
 
 from sqlalchemy.engine import Connection, Engine
 
 from storage import message_revisions
-from storage.agent_session_rows import is_bot_session_id, is_partner_topic, reserve_write_lock
+from storage.rooms import room_of, shown_id
+from storage.agent_session_rows import reserve_write_lock
 from storage.context_boundary import latest, stamp_message
 
 FACTS = '_revision_replies'
+#: Of the messages above the one he answers: which of them his page showed in an older version.
+OLDER = '_revision_older'
+_MOST = 20
 
 
 class ReservationFailed(RuntimeError):
     """No owner Delivery may commit without its required freeze."""
 
 
-def admission(session_id: str, authority, held: object) -> Admission | None:
-    if not (is_bot_session_id(session_id) or is_partner_topic(session_id)):
-        return None
-    from vibe.authorization import InstanceAuthorizationError, require_room_owner
+def admission(session_id: str, authority, held: object, others: object = None) -> Admission | None:
+    from vibe.authorization import manages
 
-    try:
-        require_room_owner(authority)
-    except InstanceAuthorizationError:
+    if not manages(authority):
         return None
-    return Admission(session_id, held)
+    return Admission(session_id, held, others)
 
 
 def _one(result):
@@ -39,11 +39,17 @@ def _one(result):
         raise ReservationFailed('Lost revision write')
 
 
+def _hint(value):
+    """A message and the version a page held of it. Never trusted, only looked up."""
+    mid, number = (value.get('message_id'), value.get('revision')) if isinstance(value, dict) else (None, None)
+    known = isinstance(mid, str) and 0 < len(mid) <= 256 and type(number) is int and 0 < number < 2 ** 63
+    return (mid, number) if known else (None, None)
+
+
 def _snapshot(conn, sid, mid, number):
     value = conn.exec_driver_sql('''
         SELECT r.display_json FROM message_revisions r JOIN messages m ON m.id=r.message_id
         WHERE r.message_id=? AND r.revision=? AND r.author_session_id=? AND m.session_id=r.author_session_id
-          AND r.author_agent_id=json_extract(m.metadata_json,'$.author_agent_id')
     ''', (mid, number, sid)).scalar()
     return json.loads(value) if value else None
 
@@ -54,15 +60,38 @@ def _origin(display):
     return int(ref.rsplit('@', 1)[1]) if ref else display['revision']
 
 
-def _visible(conn, sid, mid, author, cut, *, pending=False):
-    row = message_revisions.display_target(conn, sid, mid)
-    return message_revisions.visible_revision(row, author, cut, pending=pending)
+def wordings(conn: Connection, sid: str, mid: str, revision: int, limit: int):
+    """Seek past the whole suffix of holds and retries, which are not partner edits."""
+    with message_revisions.optional(conn):
+        current = _snapshot(conn, sid, mid, revision)
+        if not current:
+            return [], 0
+        origin = _origin(current)
+        if not 1 < origin <= revision:
+            return [], 0
+        # A freeze precludes further edits. Seek from its resolved origin and use the small
+        # command receipts to exclude withdrawals without decoding old message bodies.
+        authored = ''' FROM message_revisions WHERE message_id=? AND author_session_id=? AND revision<=?
+            AND (revision=1 OR (op_key IS NOT NULL AND json_extract(receipt_json,'$.withdrawn')=0))'''
+        rows = conn.exec_driver_sql('SELECT revision, at, display_json' + authored + ' ORDER BY revision DESC LIMIT ?',
+                                    (mid, sid, origin, limit)).all()
+        if rows and rows[0].revision == origin:
+            earlier = 0
+            if len(rows) == limit and rows[-1].revision > 1:
+                earlier = conn.exec_driver_sql('SELECT count(*)' + authored, (mid, sid, rows[-1].revision - 1)).scalar_one()
+            return rows, len(rows) + earlier
+    return [], 0
+
+
+def _visible(conn, sid, mid, cut, *, pending=False):
+    return message_revisions.visible_revision(message_revisions.display_target(conn, sid, mid), cut, pending=pending)
 
 
 @dataclass
 class Admission:
     sid: str
     hint: object
+    others: object = None
     generation: str | None = None
     head: dict | None = None
     target: str | None = None
@@ -70,6 +99,7 @@ class Admission:
     current: dict | None = None
     unverified: bool = False
     loaded: bool = False
+    older: list = field(default_factory=list)
 
     def load(self, conn: Connection, answer_id: str | None = None) -> None:
         try:
@@ -81,28 +111,24 @@ class Admission:
         if self.loaded or not self.generation:
             return
         self.loaded = True
-        author = message_revisions.revision_author(conn, self.sid)
-        if not author:
+        if not message_revisions.author_session(conn, self.sid):
             return
         cut = latest(conn, [(self.sid, None)])
         head = conn.exec_driver_sql('''
             SELECT * FROM message_revision_heads WHERE session_id=? AND generation=?
-              AND author_agent_id=? AND root_event_id IS ? AND state IN ('live','withdrawn','pending')
-        ''', (self.sid, self.generation, author, cut.event_id if cut else None)).mappings().first()
+              AND root_event_id IS ? AND state IN ('live','withdrawn','pending')
+        ''', (self.sid, self.generation, cut.event_id if cut else None)).mappings().first()
         if head:
             target = message_revisions.display_target(conn, self.sid, head['message_id'])
-            high = message_revisions.visible_revision(target, author, cut, pending=head['state'] == 'pending')
-            if high is not None and (not is_partner_topic(self.sid)
-                                     or message_revisions.unanswered(conn, self.sid, target, cut)):
+            high = message_revisions.visible_revision(target, cut, pending=head['state'] == 'pending')
+            if high is not None:
                 if high != (head['revision'] or 0):
                     raise ReservationFailed('Inconsistent revision head')
                 self.head = dict(head)
-        hint = self.hint if isinstance(self.hint, dict) else {}
-        mid, number = hint.get('message_id'), hint.get('revision')
-        if (isinstance(mid, str) and 0 < len(mid) <= 256 and (not answer_id or mid == answer_id)
-                and type(number) is int and 0 < number < 2 ** 63):
+        mid, number = _hint(self.hint)
+        if mid and (not answer_id or mid == answer_id):
             high = (self.head['revision'] if self.head and self.head['message_id'] == mid
-                    else _visible(conn, self.sid, mid, author, cut))
+                    else _visible(conn, self.sid, mid, cut))
             if high and number <= high:
                 display = _snapshot(conn, self.sid, mid, number)
                 current = display if number == high else _snapshot(conn, self.sid, mid, high)
@@ -110,6 +136,12 @@ class Admission:
                     self.held, self.current, self.target = display, current, mid
         if self.current is None and self.head and self.head['revision']:
             self.current = _snapshot(conn, self.sid, self.head['message_id'], self.head['revision'])
+        for mid, number in dict(map(_hint, self.others[:_MOST] if isinstance(self.others, list) else ())).items():
+            high = mid and mid != self.target and _visible(conn, self.sid, mid, cut)
+            if high and number < high:
+                seen, newest = (_snapshot(conn, self.sid, mid, each) for each in (number, high))
+                if seen and newest and _origin(seen) < _origin(newest):
+                    self.older.append([mid, _origin(seen), _origin(newest)])
 
     def answer_display(self, mid):
         if self.target == mid:
@@ -118,7 +150,7 @@ class Admission:
             return self.current
         return None
 
-    def freeze(self, conn: Connection, row: dict, answer, *, topic_user=None) -> str | None:
+    def freeze(self, conn: Connection, row: dict, answer) -> None:
         if not self.head and not self.target:
             return
         did = row['id']
@@ -154,12 +186,6 @@ class Admission:
                 newer_revision,frozen_revision,choice,answer_kind,state) VALUES (?,?,?,?,?,?,?,?,?,?)
         ''', (did, self.sid, mid, self.target, r, k if r and k > r else None, frozen,
               answer.choice if kind == 'choice' else None, kind, 'pending' if split else 'witness')))
-        if split and topic_user:
-            # In a topic the visible user row exists at admission, not when
-            # the Bot later accepts (and possibly merges) the Harness input.
-            return _successor(conn, dict(session_id=self.sid, message_id=mid, delivery_id=did, newer_revision=k),
-                              topic_user['created_at'], topic_user['id'])
-        return None
 
 
 def _restore(conn, sid, mid, source, did, *, held=False):
@@ -173,22 +199,22 @@ def _restore(conn, sid, mid, source, did, *, held=False):
     return message_revisions.change_display(conn, sid, mid, display, freeze=did)
 
 
-def _split(conn, sid, did, *, bot_sid=None):
-    """Never use a split as evidence for a different Delivery, Bot, or branch."""
+def _split(conn, sid, did):
+    """Never use a split as evidence for a different Delivery, room, Bot, or branch."""
     row = conn.exec_driver_sql('''
         SELECT s.*,d.submitted_at,d.message_id AS user_id,d.state AS delivery_state
-        FROM message_revision_splits s JOIN message_deliveries d ON d.id=s.delivery_id AND d.session_id=?
+        FROM message_revision_splits s JOIN message_deliveries d ON d.id=s.delivery_id
+          AND coalesce(d.room_id,d.session_id)=s.session_id
         WHERE s.delivery_id=? AND s.session_id=?
-    ''', (bot_sid or sid, did, sid)).mappings().first()
+    ''', (did, sid)).mappings().first()
     if not row:
         return None
-    author = message_revisions.revision_author(conn, sid)
-    if not author or (bot_sid and message_revisions.revision_author(conn, bot_sid) != author):
+    if not message_revisions.author_session(conn, sid):
         return None
     cut = latest(conn, [(sid, None)])
     target = row['answered_message_id'] or row['message_id']
     for mid in {row['message_id'], target}:
-        number = _visible(conn, sid, mid, author, cut, pending=not row['frozen_revision'] and mid != row['answered_message_id'])
+        number = _visible(conn, sid, mid, cut, pending=not row['frozen_revision'] and mid != row['answered_message_id'])
         if number is None:
             return None
         if mid == target:
@@ -205,33 +231,28 @@ def member_keys(rows):
     return [row['id'] if delivery_admission_context(row).get(FACTS) is True else None for row in rows]
 
 
-def execution_facts(conn, sid, members, *, user_id=None, topics=False):
+def execution_facts(conn, sid, members, *, user_id=None):
     """Join only the admitted members, not a Session's changing latest reply."""
-    from core.revision_reply_lines import first_line_quote
+    from storage.room_numbers import number_for
+    from storage.shown_words import shown_words
 
     result = []
-    bot_sid = sid if topics else None
-    for i, member in enumerate(members, 1):
+    for i, did in enumerate(members, 1):
         try:
-            if topics:
-                from core.partner_topics import origin
-                sid = origin(member)
-                if not sid:
-                    continue
-            did = member['id'] if topics else member
             if not isinstance(did, str):
                 continue
-            row = _split(conn, sid, did, bot_sid=bot_sid)
+            result += _older(conn, sid, did, user_id, i=i, n=len(members))
+            row = _split(conn, sid, did)
             if not row or row['user_id'] != user_id or not (row['answered_revision'] or row['frozen_revision']):
                 continue
             mid = row['answered_message_id'] or row['message_id']
             r, k = row['answered_revision'], row['newer_revision']
-            fact = dict(id=mid, sent=row['submitted_at'], i=i, n=len(members), revised=(row['frozen_revision'] or 0) > 1)
+            fact = dict(id=str(number_for(conn, sid, mid) or mid), sent=row['submitted_at'], i=i, n=len(members), revised=(row['frozen_revision'] or 0) > 1)
             if r:
                 held = _snapshot(conn, sid, mid, r)
                 if not held:
                     continue
-                fact.update(r=r, first_line=first_line_quote(held.get('text')))
+                fact.update(r=r, first_line=shown_words(held.get('text') or '').strip())
             if k:
                 newer = _snapshot(conn, sid, mid, k)
                 if not newer:
@@ -247,11 +268,24 @@ def execution_facts(conn, sid, members, *, user_id=None, topics=False):
     return result
 
 
+def _older(conn, sid, did, user_id, **place):
+    """What he had not seen of the messages above, told by their numbers."""
+    from storage.message_deliveries import delivery_admission_context
+    from storage.room_numbers import number_for
+    from storage.shown_words import shown_words
+
+    row = conn.exec_driver_sql('''SELECT delivery_history_json, submitted_at FROM message_deliveries
+        WHERE id=? AND coalesce(room_id,session_id)=? AND message_id IS ?''', (did, sid, user_id)).mappings().first()
+    return [dict(place, id=str(number_for(conn, sid, mid) or mid), sent=row['submitted_at'], revised=True, r=r, k=k,
+                 first_line=shown_words((_snapshot(conn, sid, mid, r) or {}).get('text') or '').strip())
+            for mid, r, k in delivery_admission_context(row).get(OLDER) or ()] if row else []
+
+
 def answer_projection(conn, row, mid):
     """A late ACK may mark only the version that owned the choice."""
     if FACTS not in (row.get('delivery_history_json') or ''):
         return True
-    sid = row['session_id']
+    sid = room_of(row)
     split = _split(conn, sid, row['id'])
     if not split or split['answer_kind'] == 'choice_unverified':
         return False
@@ -354,19 +388,20 @@ def transition(conn, row, state, event):
         # A failed re-pin must leave the same retirement retryable.
         if row['state'] == 'retired':
             try:
-                split = _split(conn, row['session_id'], row['id'])
+                split = _split(conn, room_of(row), row['id'])
                 if split and split['state'] == 'suspended':
                     _resume(conn, split)
             except Exception as exc:
                 raise ReservationFailed('Cannot re-pin suspended split') from exc
         return
     with message_revisions.optional(conn):
-        split = _split(conn, row['session_id'], row['id'])
+        split = _split(conn, room_of(row), row['id'])
         if split and split['state'] == 'pending':
             _retire(conn, row, split, event)
 
 
 def materialize(conn, sid, members, user_id, at):
+    """``sid`` and ``user_id`` name the room and the row shown there, not what the partner remembers."""
     # Only the actual insert returns an effect, never replay of its Delivery.
     if not isinstance(members, list):
         return ()
@@ -376,7 +411,7 @@ def materialize(conn, sid, members, user_id, at):
             continue
         with message_revisions.optional(conn):
             split = _split(conn, sid, did)
-            if split and split['state'] == 'pending' and split['user_id'] in (None, user_id):
+            if split and split['state'] == 'pending' and (not split['user_id'] or shown_id(split['user_id']) == user_id):
                 if mid := _successor(conn, split, at, user_id, ordinal):
                     created.append(mid)
     return tuple(created)
@@ -405,7 +440,7 @@ def maintain(engine: Engine, cursor: str = '') -> str:
                 continue
             reserve_write_lock(conn)
             row = deliveries.get_delivery(conn, did)
-            if not row or row['session_id'] != sid or row['state'] not in ('accepted', 'retired'):
+            if not row or room_of(row) != sid or row['state'] not in ('accepted', 'retired'):
                 continue
             with message_revisions.optional(conn):
                 split = _split(conn, sid, did)
@@ -415,12 +450,13 @@ def maintain(engine: Engine, cursor: str = '') -> str:
                     if row['state'] == 'retired':
                         _retire(conn, row, split, deliveries.last_history_event(row))
                         continue
+                    user_id = shown_id(row['message_id'])
                     user = conn.exec_driver_sql('''SELECT delivered_at,metadata_json FROM messages
-                        WHERE id=? AND session_id=? AND author='user' ''', (row['message_id'], sid)).first()
+                        WHERE id=? AND session_id=? AND author='user' ''', (user_id, sid)).first()
                     if user:
                         members = json.loads(user.metadata_json).get(FACTS, [])
                         if did in members:
-                            mid = _successor(conn, split, user.delivered_at, row['message_id'], members.index(did))
+                            mid = _successor(conn, split, user.delivered_at, user_id, members.index(did))
                             if mid:
                                 revision_events.defer(conn, sid, mid, new=True)
                             continue

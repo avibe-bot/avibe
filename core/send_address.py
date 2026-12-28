@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 @dataclass(frozen=True)
 class SendAddress:
     name: str
-    answers: int | None = None
+    answers: int | str | None = None
 
     def target(self, conn: Connection) -> dict[str, str]:
         """Choose the existing Agent Run flag; its normal admission checks still apply."""
@@ -67,41 +67,25 @@ def unknown_address(conn: Connection, *, authorization_context=None) -> dict:
     from vibe.authorization import default_authorization_context
 
     ctx = default_authorization_context() if authorization_context is None else authorization_context
-    bots = sorted(b.handle for b in list_visible_bots_in(conn)) if ctx.is_instance_owner else []
+    bots = sorted(b.handle for b in list_visible_bots_in(conn)) if ctx.can_manage_instance else []
     return {"ok": False, "code": "unknown_address", "bots": bots}
 
 
 def resolve_run_address(args) -> SendAddress | None:
-    """Called in the admission worker. Legacy explicit targets keep their kind."""
+    """Whom ``vibe send`` names, asked in the admission worker. ``agent run`` names nobody: it brings in somebody new."""
     from storage.db import get_cached_sqlite_engine
+    from vibe.authorization import default_authorization_context
 
-    if hasattr(args, "send_address"):
-        from core.bots import bot_session_id
-        from storage.agent_session_rows import visible_bot_session_agent_id
-        from storage.project_access_service import can_chat_session
-        from vibe.authorization import default_authorization_context, require_instance_role
-
-        address = parse_address(args.send_address)
-        ctx = default_authorization_context()
-        with get_cached_sqlite_engine(read_only=True).connect() as conn:
-            target = address.target(conn)
-            if not ctx.is_instance_owner:
-                sid = target.get("session_id") or bot_session_id(address.name)
-                if visible_bot_session_agent_id(conn, sid):
-                    require_instance_role(ctx, "owner")
-                if "bot" in target or not can_chat_session(conn, ctx, sid):
-                    raise AddressError("unknown_address", address.name)
-        vars(args).update(target)
-        return address
-    for key in ("bot", "session_id"):
-        value = (getattr(args, key, None) or "").strip()
-        if re.fullmatch(r"[^/]+/[0-9]+", value):
-            name, suffix = value.split("/")
-            if not re.fullmatch(r"[1-9][0-9]{0,18}", suffix) or int(suffix) >= 2**63:
-                raise AddressError("wrong_answer", name, suffix)
-            setattr(args, key, name)
-            return SendAddress(name, int(suffix))
-    return None
+    if not hasattr(args, "send_address"):
+        return None
+    address = parse_address(args.send_address)
+    ctx = default_authorization_context()
+    with get_cached_sqlite_engine(read_only=True).connect() as conn:
+        target = address.target(conn)
+    if not ctx.can_manage_instance:
+        raise AddressError("unknown_address", address.name)
+    vars(args).update(target)
+    return address
 
 
 def sender_address(conn: Connection, session_id: str) -> str:
@@ -115,6 +99,17 @@ def sender_address(conn: Connection, session_id: str) -> str:
     return session_id
 
 
+#: ``vibe agent run --bot X`` and ``--session-id X``, with ``--queue`` or without: a script can call them once a year, on the day
+#: something is on fire. Through 3.2.15 and 3.2.16 their words arrive by ``vibe send``, and who reads them is told. Then this
+#: goes out, and they are refused like the other old forms (Product, 2026-12-28).
+OLD_SEND_GONE_FROM = "3.2.17"
+
+
+def old_send_fact(command: str) -> str:
+    """What stands in the line above words that came by an old command. Mostly its reader owns the script, and can mend it."""
+    return f"sent with an old command, gone from {OLD_SEND_GONE_FROM}: {command}"
+
+
 def send_arguments(arguments: dict) -> tuple[str, dict]:
     """Strict IPC shape before filling the shared Agent Run defaults.
 
@@ -125,8 +120,28 @@ def send_arguments(arguments: dict) -> tuple[str, dict]:
         if arguments['later'] is not True or 'queue' in arguments:
             raise ValueError('Invalid Agent Run arguments')
         arguments = {k: v for k, v in arguments.items() if k != 'later'} | {'queue': False}
+    if arguments.get('reopen') is True and 'speech_call' in arguments:
+        arguments = {k: v for k, v in arguments.items() if k != 'reopen'}
+    if 'speech_call' in arguments or 'operation_key' in arguments:
+        key, call = arguments.get('operation_key'), arguments.get('speech_call')
+        if (not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32}", key)
+                or not isinstance(call, str) or not 0 < len(call) <= 8192):
+            raise ValueError("Invalid Agent Run arguments")
+        arguments = {k: v for k, v in arguments.items() if k not in ('operation_key', 'speech_call')}
     if (arguments.keys() != {"address", "message", "queue", "no_reply"}
             or not isinstance(arguments["address"], str) or not isinstance(arguments["message"], str)
             or type(arguments["queue"]) is not bool or type(arguments["no_reply"]) is not bool):
         raise ValueError("Invalid Agent Run arguments")
     return arguments["address"], {key: arguments[key] for key in ("message", "queue", "no_reply")}
+
+
+def room_address(value: str, handle: str) -> SendAddress | None:
+    """Only a partner's own handle or the reserved topic namespace can mean speech."""
+    from storage.agent_session_rows import is_partner_topic
+
+    name, slash, suffix = value.strip().partition('/')
+    if name != handle and not is_partner_topic(name):
+        return None
+    if slash and re.fullmatch(r'(?:r?msg_)[a-zA-Z0-9_-]+', suffix):
+        return SendAddress(name, suffix)
+    return parse_address(value)

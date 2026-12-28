@@ -48,6 +48,10 @@
       ],
       "description": "v1 writes `pipe` only."
     },
+    "speaks_by_send": {
+      "type": "boolean",
+      "description": "The creating Turn used explicit speech; the command is private to the instance owner."
+    },
     "command": {
       "type": "string"
     },

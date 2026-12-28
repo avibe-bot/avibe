@@ -1439,7 +1439,7 @@ builds with Xcode 27.2; adopting them is separate work).
 | `applicationNameForUserAgent` | `AvibeiOS/<CFBundleShortVersionString>`, appended by WebKit to its standard user agent. | Configuration XCTest and Debug/Release simulator builds. |
 | `allowsInlineMediaPlayback`, `mediaTypesRequiringUserActionForPlayback` | WebKit defaults. Phase 0a adds no media playback policy. | API ledger; playback is a device check. |
 | `javaScriptCanOpenWindowsAutomatically` | WebKit default. WebKit decides whether a script may request a new context; accepted requests use the child-WebView rule. | New-window policy tests and simulator build. |
-| `allowsBackForwardNavigationGestures` | Disabled for child windows. The primary runtime enables it dynamically only when the immediate back item belongs to the selected instance origin. | Hermetic SPA/auth-history XCTest on iOS 26.4.1 and 27.2; gesture feel remains a device check. |
+| `allowsBackForwardNavigationGestures` | Disabled for child windows. The primary runtime enables it dynamically only when the immediate back item belongs to the selected instance origin, and disables every right-edge `UIScreenEdgePanGestureRecognizer` on the primary `WKWebView` so only the left-edge Back gesture stays active and right-edge Forward never steals left-swipe interactions on the page. | Hermetic SPA, auth-history, right-edge recognizer, new-document, and web-content-restart XCTest on iOS 27.2; gesture feel remains a device check. |
 | `allowsLinkPreview`, `dataDetectorTypes` | WebKit defaults. | API ledger; interactions are manual checks. |
 | `isElementFullscreenEnabled` | WebKit default. Fullscreen product work remains deferred. | API ledger; the deferral is recorded below. |
 | `isInspectable` | Enabled for managed runtime WebViews only in Debug so device investigations can use Safari Web Inspector. Release keeps the WebKit default. | Factory XCTest plus Debug and Release simulator builds. |
@@ -1477,7 +1477,7 @@ builds with Xcode 27.2; adopting them is separate work).
 | Haptics | Hold-to-talk start/release/cancel and accepted typed/attachment sends use bridge haptics. Browser contexts retain `navigator.vibrate` as the hold fallback. |
 | Voice permission probe | Hold-to-talk reads `voice.permission()` first in the native shell, then retains the browser Permissions API fallback elsewhere. |
 | Account presentation | `accountPresentation: 1` opens the bundled account surface over the runtime, and Account Back returns to the same document. Capability 2 lets the trusted primary AppShell declare its own account action. Current Web UI renders the Account-style initial avatar in `MobileBrandHeader` and uses no native chrome; an older Web UI receives a 56-point WebView-external fallback bar after load, with the account initial and Account/Change Instance actions. |
-| Runtime back gesture | The primary WebView traverses only selected-instance history. SPA `pushState` entries participate, including same-URL entries synchronized by the internal trusted-main-frame history signal. Authentication history disables the gesture, and forced cross-origin back-forward navigation is cancelled. |
+| Runtime back gesture | The primary WebView enables only the left-edge Back gesture when the immediate back item belongs to the selected instance origin (WebKit's right-edge Forward gesture recognizer is disabled). SPA `pushState` entries participate, including same-URL entries synchronized by the internal trusted-main-frame history signal. Authentication history disables the gesture, and forced cross-origin back-forward navigation is cancelled. |
 | Workbench outer-scroll lock | An AppShell in either primary or child requests the `viewport: 1` lock for its own WebView while mounted and releases it on unmount or `pagehide`. Authentication pages, Show Pages, shared pages, previews, errors, and other ordinary documents keep WebKit scrolling by default. |
 
 ## Primary and child behavior inventory
@@ -2204,7 +2204,14 @@ again (11-28)** for the public build until the owner approves the card on his
 phone (off 11-26, on 11-27). Off, the shell does not announce
 `lockScreenProgress`, so no page shows the setting; the setting reads off (the
 user's stored choice is kept for a later switched-on build), nothing starts a card, and a card an earlier build left ends at launch and
-when the App comes to the front. Switching on again also means adding
+when the App comes to the front. While off, the shell still announces
+`turnObservation: 1` for `liveActivity.observe` alone so leaving a conversation
+runs a dry-run start check and queues up to eight metadata-only `turn_card`
+records for the next direct rendezvous. Only a phone whose stored
+`avibe.liveActivities.enabled` setting is already on sends the read-only
+running-Turn lookup (on observation changes and foreground return); the dry run
+never calls `Activity.request`, registers, ends cards, or writes the setting or
+persisted ledger. Switching on again also means adding
 `lockScreenProgress: 1` to `NativeShellMetadata.capabilities`. The DEBUG Turn
 card fixture (`TurnActivityFixtureLaunch`) starts its card directly, so the
 layout UI test runs either way.

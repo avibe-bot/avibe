@@ -426,7 +426,7 @@ async def test_the_earlier_record_example_runs_through_the_real_read_only_guard(
     hint = VibeyContextHost(engine, environment=lambda _: {}).earlier_record(SESSION, 3)
     (line,) = [line for line in hint.splitlines() if line.startswith("vibe data query ")]
     argv = shlex.split(line)
-    assert argv[:4] == ["vibe", "data", "query", "--sql"] and argv[5:] == ["--format", "text"]
+    assert argv[:4] == ["vibe", "data", "query", "--sql"] and argv[5:] == ["--limit", "50", "--format", "text"]
     sql = argv[4]
     assert "WITH" not in sql.upper().split()[0] and "json" not in sql.lower()
     result = run_read_only_query(sql, db_path=Path(engine.url.database), page_request=PageRequest())
@@ -605,6 +605,7 @@ async def test_a_threshold_checkpoint_and_an_overflow_roll_through_the_real_loop
         (2, "conversation"),
         (3, "conversation"),  # speculative full create is also too large
         (3, "conversation"),  # ordinary replay refused as overflow
+        (3, "checkpoint"),  # its speculative full create is also too large
         (3, "checkpoint"),  # the normal checkpoint request, refused as overflow
         (3, "checkpoint"),  # the rolling one
         (3, "conversation"),
@@ -619,16 +620,26 @@ async def test_only_what_a_person_typed_is_offered_to_the_memo(engine, session):
 
     now = "2026-10-18T00:00:00Z"
     rows = {
-        "msg_person": ("user", "keep the public API stable"),
+        "msg_person": ("user", "keep the public API stable  "),
+        "msg_image": ("user", ""),
+        "msg_im": ("user", ""),
+        "msg_file": ("user", ""),
+        "msg_blank": ("user", ""),
         "msg_watch": ("harness", "User requested merge of the PR"),
         "msg_agent": ("agent_initiated", "the user wants it merged"),
+    }
+    attachments = {
+        "msg_image": [{"kind": "image", "name": "not memo text"}],
+        "msg_im": [{"mimetype": "image/png"}],
+        "msg_file": [{"kind": "file", "name": "not memo text"}],
     }
     with engine.begin() as conn:
         for message_id, (message_type, body) in rows.items():
             conn.execute(
                 messages.insert().values(
                     id=message_id, scope_id=_SCOPES["avibe"], session_id=SESSION, platform="avibe", author="user",
-                    content_text=body, content_json="{}", metadata_json="{}", created_at=now, updated_at=now,
+                    content_text=body, content_json=json.dumps({"attachments": attachments.get(message_id, [])}),
+                    metadata_json="{}", created_at=now, updated_at=now,
                     type=message_type,
                 )
             )
@@ -641,7 +652,10 @@ async def test_only_what_a_person_typed_is_offered_to_the_memo(engine, session):
 
     event.listen(engine, "before_cursor_execute", capture)
     try:
-        assert host.user_messages([*rows, "msg_missing"]) == {"msg_person": "keep the public API stable"}
+        assert host.user_messages([*rows, "msg_missing"]) == {
+            "msg_person": "keep the public API stable  ", "msg_blank": "", "msg_file": "(a file)",
+            "msg_image": "(a picture)", "msg_im": "(a picture)",
+        }
     finally:
         event.remove(engine, "before_cursor_execute", capture)
     assert host.user_messages([]) == {}

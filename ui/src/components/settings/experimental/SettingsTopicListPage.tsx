@@ -60,7 +60,7 @@ export const SettingsTopicListPage: React.FC = () => {
   const { capabilities, provisional } = useInstanceAuthorization();
   if (provisional) return null; // Wait for settled capabilities; never decide on replayed ones.
   // A direct URL obeys the same capability rule as the Experimental section.
-  if (!capabilities.is_instance_owner) return <Navigate to={SETTINGS_LANDING_PATH} replace />;
+  if (!capabilities.can_manage_instance) return <Navigate to={SETTINGS_LANDING_PATH} replace />;
   return <TopicListOwnerPage />;
 };
 

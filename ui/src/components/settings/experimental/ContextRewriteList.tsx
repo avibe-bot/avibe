@@ -217,6 +217,8 @@ export interface ContextRewriteListProps {
   loadingMore: boolean;
   onLoadMore: () => void;
   searching: boolean;
+  searchFailed?: boolean;
+  onRetrySearch?: () => void;
 }
 
 export const ContextRewriteList: React.FC<ContextRewriteListProps> = ({
@@ -241,6 +243,8 @@ export const ContextRewriteList: React.FC<ContextRewriteListProps> = ({
   loadingMore,
   onLoadMore,
   searching,
+  searchFailed = false,
+  onRetrySearch,
 }) => {
   const { t, i18n } = useTranslation();
   const maxTokens = Math.max(
@@ -248,7 +252,7 @@ export const ContextRewriteList: React.FC<ContextRewriteListProps> = ({
     ...conversationRows.map((row) => row.estimatedTokens),
     ...systemGroups.flatMap((group) => group.blocks.map((block) => block.estimated_tokens)),
   );
-  const showSystem = filter !== 'changed' && systemGroups.length > 0;
+  const showSystem = !searchFailed && filter !== 'changed' && systemGroups.length > 0;
 
   return (
     <section
@@ -482,34 +486,55 @@ export const ContextRewriteList: React.FC<ContextRewriteListProps> = ({
           </>
         )}
 
-        <SectionHead
-          label={t('settings.experimental.contextRewrite.sectionConversation')}
-          aside={t('settings.experimental.contextRewrite.sectionConversationAside')}
-        />
-
-        {conversationRows.length === 0 ? (
-          <p className="px-4 py-6 text-center text-[12.5px] text-muted">
-            {filter === 'changed'
-              ? t('settings.experimental.contextRewrite.emptyChanged')
-              : query.trim()
-                ? t('settings.experimental.contextRewrite.emptySearch')
-                : t('settings.experimental.contextRewrite.emptyConversation')}
-          </p>
+        {searchFailed ? (
+          <div
+            role="alert"
+            className="mx-4 my-4 flex flex-col items-start gap-2 rounded-lg border border-destructive/35 bg-destructive/[0.06] px-3.5 py-3 text-[12.5px] text-destructive-ink"
+          >
+            <span>{t('waits.loadErrorInitial')}</span>
+            {onRetrySearch && (
+              <Button type="button" variant="outline" size="xs" onClick={onRetrySearch}>
+                {t('common.retry')}
+              </Button>
+            )}
+          </div>
         ) : (
-          conversationRows.map((row) => (
-            <React.Fragment key={row.id}>
-              <ConversationRowButton
-                row={row}
-                maxTokens={maxTokens}
-                selected={row.id === activeId}
-                checked={row.kind === 'block' && checkedIds.includes(row.id)}
-                onClick={(event) => onSelectBlock(row.id, event)}
-              />
-              {ghostDraft && ghostAfterId === row.id && (
-                <GhostInsertRow role={ghostDraft.role} preview={ghostDraft.text} />
-              )}
-            </React.Fragment>
-          ))
+          <>
+            <SectionHead
+              label={t('settings.experimental.contextRewrite.sectionConversation')}
+              aside={t('settings.experimental.contextRewrite.sectionConversationAside')}
+            />
+
+            {searching && query.trim() ? (
+              <div className="flex items-center justify-center gap-2 px-4 py-6 text-[12.5px] text-muted">
+                <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+                <span>{t('common.loading')}</span>
+              </div>
+            ) : conversationRows.length === 0 ? (
+              <p className="px-4 py-6 text-center text-[12.5px] text-muted">
+                {filter === 'changed'
+                  ? t('settings.experimental.contextRewrite.emptyChanged')
+                  : query.trim()
+                    ? t('settings.experimental.contextRewrite.emptySearch')
+                    : t('settings.experimental.contextRewrite.emptyConversation')}
+              </p>
+            ) : (
+              conversationRows.map((row) => (
+                <React.Fragment key={row.id}>
+                  <ConversationRowButton
+                    row={row}
+                    maxTokens={maxTokens}
+                    selected={row.id === activeId}
+                    checked={row.kind === 'block' && checkedIds.includes(row.id)}
+                    onClick={(event) => onSelectBlock(row.id, event)}
+                  />
+                  {ghostDraft && ghostAfterId === row.id && (
+                    <GhostInsertRow role={ghostDraft.role} preview={ghostDraft.text} />
+                  )}
+                </React.Fragment>
+              ))
+            )}
+          </>
         )}
 
         {hasMore && (

@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+from core.folder_health import read_folder
 from config.workdirs import ensure_workdir
 import signal
 from asyncio.subprocess import Process
@@ -137,6 +138,10 @@ class CodexTransport:
         self._process: Optional[Process] = None
         self._request_id: int = 0
         self._pending: dict[int | str, asyncio.Future[dict[str, Any]]] = {}
+        self._commands: dict[tuple[str, str], dict[str | None, str]] = {}  # (thread, turn) -> processId -> itemId
+        self._interrupts: dict[tuple[str, str], asyncio.Future[bool]] = {}
+        self._terminal_tasks: set[asyncio.Task[None]] = set()
+        self._terminate_unsupported = False
         self._write_lock = asyncio.Lock()
         self._initialized = False
         self.supports_turn_collaboration_mode = False
@@ -152,6 +157,9 @@ class CodexTransport:
         # Ordered notification queue
         self._notify_queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue()
         self._notify_task: Optional[asyncio.Task[None]] = None
+        from modules.agents.codex.quota_windows import Windows
+
+        self.quota_windows = Windows()
         self._notify_inflight = 0
         self._stop_requested = False
         self._closed_event = asyncio.Event()
@@ -178,7 +186,10 @@ class CodexTransport:
 
         self._stop_requested = False
         self._closed_event.clear()
+        self._commands.clear()
+        self._terminate_unsupported = False
         self._stderr_tail.clear()
+        self.quota_windows.observe("account/updated", {})
         cmd = (
             [self._binary, "--dangerously-bypass-approvals-and-sandbox"]
             + ["app-server"]
@@ -192,8 +203,7 @@ class CodexTransport:
             cmd += ["-c", f"model_catalog_json={format_toml_basic_string(str(self._model_hub_catalog.path))}"]
         logger.info("Launching Codex app-server: %s (cwd=%s)", " ".join(cmd), self._cwd)
 
-        if not os.path.exists(self._cwd):
-            ensure_workdir(self._cwd)
+        await read_folder(self._cwd, lambda: ensure_workdir(self._cwd))
 
         subprocess_kwargs: dict[str, Any] = {
             "stdin": asyncio.subprocess.PIPE,
@@ -437,7 +447,9 @@ class CodexTransport:
     # Sending
     # ------------------------------------------------------------------
 
-    async def send_request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    async def send_request(
+        self, method: str, params: dict[str, Any], *, current: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
         """Send a JSON-RPC request and return the result (blocking)."""
         if not self.is_alive:
             raise ConnectionError("Codex app-server transport is not available")
@@ -498,7 +510,11 @@ class CodexTransport:
         self._pending[req_id] = fut
 
         try:
-            await self._write_message(msg)
+            if current is None:
+                await self._write_message(msg)
+            elif not await self._write_message(msg, current=current):
+                self._pending.pop(req_id, None)
+                return {}
         except BaseException as exc:
             # Clean up the pending future so it doesn't leak
             self._pending.pop(req_id, None)
@@ -521,6 +537,101 @@ class CodexTransport:
             self._initialized = False
             raise TimeoutError(f"Codex RPC {method} (id={req_id}) timed out after 120s")
 
+    def _watch_interrupt(self, params: dict[str, Any], response: asyncio.Future) -> None:
+        # Link cleanup to the written request, not its (cancellable) caller.
+        key = (params.get("threadId"), params.get("turnId"))
+        if not all(key) or key in self._interrupts:
+            return
+        self._interrupts[key] = ended = asyncio.get_running_loop().create_future()
+
+        def settled(reply):
+            if not reply.cancelled() and isinstance(reply.exception(), CodexRPCError):
+                self._interrupts.pop(key)
+                if ended.done():
+                    self._commands.pop(key, None)
+                return
+            task = asyncio.create_task(self._stop_commands(key, ended))
+            self._terminal_tasks.add(task)
+            task.add_done_callback(self._terminal_tasks.discard)
+
+        response.add_done_callback(settled)
+
+    def _observe_commands(self, method: str, params: dict[str, Any]) -> None:
+        thread = params.get("threadId")
+        if not isinstance(thread, str) or not thread:
+            return
+        if method == "thread/closed":
+            self._commands = {k: v for k, v in self._commands.items() if k[0] != thread}
+            return
+        if method == "turn/completed":
+            turn = params.get("turn")
+            if not isinstance(turn, dict) or not isinstance(turn.get("id"), str):
+                return
+            key = (thread, turn["id"])
+            ended = self._interrupts.get(key)
+            if ended is None:
+                self._commands.pop(key, None)
+            elif not ended.done():
+                ended.set_result(turn.get("status") == "interrupted")
+            return
+        item, turn_id = params.get("item"), params.get("turnId")
+        item_id = item.get("id") if isinstance(item, dict) else None
+        if not isinstance(item_id, str) or item.get("type") != "commandExecution" or not isinstance(turn_id, str):
+            return
+        key = (thread, turn_id)
+        if method == "item/completed":
+            commands = self._commands.get(key, {})
+            for pid, owner in list(commands.items()):
+                if owner == item_id:
+                    del commands[pid]
+        elif item.get("source") == "unifiedExecStartup":
+            # An interaction (write_stdin) can target an older turn's server.
+            # Codex may also reuse a number before the old completion arrives.
+            pid = item.get("processId")
+            if isinstance(pid, str) and pid:
+                for previous in self._interrupts:
+                    if previous[0] == thread:
+                        self._commands.get(previous, {}).pop(pid, None)
+            self._commands.setdefault(key, {})[pid if isinstance(pid, str) else None] = item_id
+
+    async def _stop_commands(self, key: tuple[str, str], ended: asyncio.Future[bool]) -> None:
+        try:
+            if await asyncio.wait_for(ended, timeout=2):
+                commands = self._commands.get(key, {})
+                await asyncio.gather(*(self._terminate(key, pid, item) for pid, item in commands.items()))
+        except asyncio.TimeoutError:
+            if self._commands.get(key):
+                logger.warning("No Codex turn end after interrupt; commands may still be running")
+        finally:
+            self._interrupts.pop(key)
+            self._commands.pop(key, None)
+
+    async def _terminate(self, key: tuple[str, str], pid: str | None, item: str) -> None:
+        if self._terminate_unsupported:
+            return
+        reason = "missing processId"
+        if pid:
+            try:
+                rpc = self.send_request(
+                    "thread/backgroundTerminals/terminate", {"threadId": key[0], "processId": pid},
+                    current=lambda: self._commands.get(key, {}).get(pid) == item,
+                )
+                result = await asyncio.wait_for(rpc, timeout=2)
+                if isinstance(result, dict) and result.get("terminated") is True:
+                    return
+                reason = "termination not confirmed"
+            except Exception as exc:
+                reason = type(exc).__name__
+                if isinstance(exc, CodexRPCError) and (
+                    exc.code == -32601 or (exc.code == -32600 and "unknown variant" in str(exc))
+                ):
+                    if self._terminate_unsupported:
+                        return
+                    self._terminate_unsupported = True
+                    reason = "terminal termination unsupported"
+        if self._commands.get(key, {}).get(pid) == item:
+            logger.warning("Codex command may still be running (%s, turn %s, item %s)", reason, key[1], item)
+
     async def send_notification(self, method: str, params: dict[str, Any] | None = None) -> None:
         """Send a JSON-RPC notification (fire-and-forget)."""
         if not self.is_alive:
@@ -531,14 +642,19 @@ class CodexTransport:
             msg["params"] = params
         await self._write_message(msg)
 
-    async def _write_message(self, msg: dict[str, Any]) -> None:
+    async def _write_message(self, msg: dict[str, Any], *, current: Callable[[], bool] | None = None) -> bool:
         proc = self._process
         if not proc or not proc.stdin or proc.stdin.is_closing():
             raise ConnectionError("Codex app-server stdin is not available")
         line = json.dumps(msg, separators=(",", ":")) + "\n"
         async with self._write_lock:
+            if current is not None and not current():
+                return False
             proc.stdin.write(line.encode())
+            if msg.get("method") == "turn/interrupt" and msg.get("id") in self._pending:
+                self._watch_interrupt(msg["params"], self._pending[msg["id"]])
             await proc.stdin.drain()
+            return True
 
     # ------------------------------------------------------------------
     # Reading
@@ -613,8 +729,16 @@ class CodexTransport:
 
         # Notification (no id, has method)
         if method:
+            # Observe in pipe order, before the output worker can lose the stopped turn.
+            if method in ("item/started", "item/completed", "turn/completed", "thread/closed") and isinstance(params, dict):
+                self._observe_commands(method, params)
             if self._notification_cb:
-                # Queue to preserve ordering instead of fire-and-forget
+                # Timestamp on receipt, but apply only in pipe order: an update
+                # queued behind a refusal cannot supply that refusal's reset.
+                if method == "account/rateLimits/updated" and isinstance(params, dict):
+                    from time import monotonic
+
+                    params = {**params, "_received_at": monotonic()}
                 self._notify_queue.put_nowait((method, params))
             return
 
@@ -628,6 +752,8 @@ class CodexTransport:
                 self._notify_inflight += 1
                 try:
                     assert self._notification_cb is not None
+                    if method in ("account/updated", "account/rateLimits/updated"):
+                        self.quota_windows.observe(method, params)
                     await self._notification_cb(method, params)
                 except Exception:
                     logger.exception("Error in notification handler for %s", method)

@@ -974,10 +974,10 @@ index 0000000..48c7919
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_control.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_control.rs
 new file mode 100644
-index 0000000..4b78ce3
+index 0000000..ff50159
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_control.rs
-@@ -0,0 +1,1895 @@
+@@ -0,0 +1,1970 @@
 +//! Guarded Windows full-desktop observation and input tools for Avibe.
 +//!
 +//! Registration is gated on embedded mode, a managed policy ceiling listing
@@ -1007,10 +1007,10 @@ index 0000000..4b78ce3
 +const INPUT_TOOL: &str = "avibe_desktop_input";
 +const POLICY_ENV: &str = "AVIBE_WINDOWS_DESKTOP_CONTROL_POLICY";
 +const CONFIG_LIMIT: u64 = 64 * 1024;
-+const DEFAULT_DRAG_STEPS: usize = 12;
-+const MAX_DRAG_STEPS: usize = 60;
-+const DEFAULT_DRAG_DURATION_MS: u64 = 200;
-+const MAX_DRAG_DURATION_MS: u64 = 5_000;
++const DEFAULT_DRAG_STEPS: usize = 20;
++const MAX_DRAG_STEPS: usize = 200;
++const DEFAULT_DRAG_DURATION_MS: u64 = 500;
++const MAX_DRAG_DURATION_MS: u64 = 10_000;
 +/// Seconds between Windows FILETIME epoch (1601-01-01) and Unix epoch (1970-01-01).
 +const WINDOWS_TO_UNIX_EPOCH_SECS: i64 = 11_644_473_600;
 +
@@ -1596,8 +1596,13 @@ index 0000000..4b78ce3
 +            let prev_ms = (duration_ms * (step as u64 - 1)) / steps as u64;
 +            let next_ms = (duration_ms * step as u64) / steps as u64;
 +            let delta = next_ms.saturating_sub(prev_ms);
-+            if delta > 0 {
-+                sleep_step(Duration::from_millis(delta));
++            // Even a one-step drag must notice revocation during its last wait.
++            let mut remaining = delta;
++            while remaining > 0 {
++                let slice = remaining.min(25);
++                sleep_step(Duration::from_millis(slice));
++                remaining -= slice;
++                recheck_policy().map_err(DispatchError::Interrupted)?;
 +            }
 +        }
 +    }
@@ -1799,23 +1804,25 @@ index 0000000..4b78ce3
 +    seen: &Scene,
 +    live: &'a Scene,
 +    points: &[(f64, f64)],
-+) -> Result<Vec<&'a Window>, Refusal> {
++) -> Result<Vec<Option<&'a Window>>, Refusal> {
 +    if seen.displays != live.displays {
 +        return Err(Refusal::TargetChanged);
 +    }
 +    if points.is_empty() {
-+        return Ok(vec![admission::same_target(
-+            seen.focused(),
-+            live.focused(),
-+        )?]);
++        return Ok(vec![Some(admission::same_target(seen.focused(), live.focused())?)]);
 +    }
 +    points
 +        .iter()
-+        .map(|point| {
-+            admission::same_target(
-+                admission::window_at(&seen.windows, *point),
-+                admission::window_at(&live.windows, *point),
-+            )
++        .enumerate()
++        .map(|(index, point)| {
++            let before = admission::window_at(&seen.windows, *point);
++            let now = admission::window_at(&live.windows, *point);
++            // Action::points supplies a second point only for drag.to. A
++            // window appearing or disappearing here is still a target change.
++            if index == 1 && before.is_none() && now.is_none() {
++                return Ok(None);
++            }
++            admission::same_target(before, now).map(Some)
 +        })
 +        .collect()
 +}
@@ -1871,6 +1878,22 @@ index 0000000..4b78ce3
 +    Ok(())
 +}
 +
++fn verify_target_owners(targets: &[Option<&Window>], points: &[(f64, f64)]) -> Result<(), Refusal> {
++    for (index, target) in targets.iter().enumerate() {
++        if let Some(window) = target {
++            crate::security::ensure_window_target_allowed(window.window_id)
++                .map_err(|err| admission::map_security_error(&err))?;
++        }
++        // Rectangles alone can misattribute invisible or shaped overlays.
++        if let Some(point) = points.get(index) {
++            if desktop_frame::hit_window(*point) != target.map(|window| window.window_id) {
++                return Err(Refusal::TargetChanged);
++            }
++        }
++    }
++    Ok(())
++}
++
 +fn verify_live_targets(
 +    frame: &Frame,
 +    points: &[(f64, f64)],
@@ -1880,19 +1903,11 @@ index 0000000..4b78ce3
 +    let scene = &frame.scene;
 +    let live = Scene::read().map_err(|_| Refusal::DesktopSceneUnavailable)?;
 +    let targets = checked_targets(scene, &live, points)?;
-+    for target in &targets {
-+        if let Err(err) = crate::security::ensure_window_target_allowed(target.window_id) {
-+            return Err(admission::map_security_error(&err));
-+        }
-+    }
++    verify_target_owners(&targets, points)?;
 +    // Recheck immediately adjacent to dispatch to narrow the race window.
 +    let latest = Scene::read().map_err(|_| Refusal::DesktopSceneUnavailable)?;
 +    let latest_targets = checked_targets(scene, &latest, points)?;
-+    for target in &latest_targets {
-+        if let Err(err) = crate::security::ensure_window_target_allowed(target.window_id) {
-+            return Err(admission::map_security_error(&err));
-+        }
-+    }
++    verify_target_owners(&latest_targets, points)?;
 +    verify_policy_and_runtime(frame, policy_path)?;
 +    Ok(latest)
 +}
@@ -1969,6 +1984,22 @@ index 0000000..4b78ce3
 +        .unwrap_or(0)
 +}
 +
++fn audit_targets(targets: &[Option<&Window>], points: &[(f64, f64)]) -> Vec<Value> {
++    // Titles can contain typed text, URLs and document names.
++    targets
++        .iter()
++        .enumerate()
++        .map(|(index, target)| {
++            json!({
++                "app": target.map(|window| &window.app_name),
++                "pid": target.map(|window| window.pid),
++                "window_id": target.map(|window| window.window_id),
++                "position": points.get(index),
++            })
++        })
++        .collect()
++}
++
 +fn dispatch(
 +    session: &str,
 +    frame: &Frame,
@@ -1994,26 +2025,13 @@ index 0000000..4b78ce3
 +
 +    let latest = verify_live_targets(frame, &points, policy_path)?;
 +    let targets = checked_targets(scene, &latest, &points)?;
-+    let identity = targets
-+        .iter()
-+        .enumerate()
-+        .map(|(index, target)| {
-+            json!({
-+                "app": target.app_name,
-+                "title": target.title,
-+                "pid": target.pid,
-+                "window_id": target.window_id,
-+                "position": points.get(index),
-+            })
-+        })
-+        .collect::<Vec<_>>();
 +    append_audit(
 +        policy_path,
 +        json!({
 +            "unix_ms": unix_ms_now(),
 +            "session": session,
 +            "action": action.name(),
-+            "targets": identity,
++            "targets": audit_targets(&targets, &points),
 +        }),
 +    )?;
 +
@@ -2088,7 +2106,11 @@ index 0000000..4b78ce3
 +                steps,
 +                duration_ms,
 +                |x, y| send_single_mouse_input(x, y, MOUSEEVENTF_MOVE, true),
-+                |x, y| send_single_mouse_input(x, y, down_flag, false),
++                |x, y| {
++                    // Moving to the start can itself raise a window or open a popup.
++                    verify_live_targets(frame, &points, policy_path)?;
++                    send_single_mouse_input(x, y, down_flag, false)
++                },
 +                |x, y| send_single_mouse_input(x, y, up_flag, false),
 +                || verify_policy_and_runtime(frame, policy_path),
 +                std::thread::sleep,
@@ -2185,7 +2207,7 @@ index 0000000..4b78ce3
 +        if self.input {
 +            INPUT.get_or_init(|| ToolDef {
 +                name: INPUT_TOOL.into(),
-+                description: "Dispatch verified clicks, pointer movement, drags, and keyboard input against a recent Windows desktop frame.".into(),
++                description: "Dispatch verified clicks, pointer movement, drags, and keyboard input against a recent Windows desktop frame. Only drag.to may land on bare desktop; drag.from requires a verified window.".into(),
 +                input_schema: json!({
 +                    "type": "object",
 +                    "additionalProperties": false,
@@ -2193,7 +2215,14 @@ index 0000000..4b78ce3
 +                    "properties": {
 +                        "session": { "type": "string" },
 +                        "frame_id": { "type": "string" },
-+                        "action": { "type": "object" }
++                        "action": {
++                            "type": "object",
++                            "properties": {
++                                "steps": { "type": "integer", "minimum": 1, "maximum": MAX_DRAG_STEPS, "default": DEFAULT_DRAG_STEPS },
++                                "duration_ms": { "type": "integer", "minimum": 0, "maximum": MAX_DRAG_DURATION_MS, "default": DEFAULT_DRAG_DURATION_MS },
++                                "to": { "type": "object", "description": "Drag destination: a display pixel on a window or bare desktop." }
++                            }
++                        }
 +                    }
 +                }),
 +                read_only: false,
@@ -2465,6 +2494,22 @@ index 0000000..4b78ce3
 +        let cfg = dir.path().join("instance-config.json");
 +        write_owner_private_file(&cfg, b"{\"v\":1}");
 +        let stamp = windows_config_stamp(&cfg).unwrap();
++        // Compare against the Runtime on this very file, under the same
++        // ordinary user. No synthetic stat values or timestamp rounding.
++        if std::env::var_os("AVIBE_TEST_EXPECTED_SID").is_some() {
++            let python = std::env::var_os("AVIBE_TEST_STAMP_PYTHON").unwrap();
++            let output = std::process::Command::new(python)
++                .args(["-I", "-c", concat!(
++                    "import json,sys,pathlib;sys.path.insert(0,sys.argv[1]);",
++                    "from core.computer_windows import windows_config_stamp;",
++                    "print(json.dumps(windows_config_stamp(pathlib.Path(sys.argv[2]))))"
++                )])
++                .arg(std::env::var_os("AVIBE_TEST_STAMP_REPO").unwrap())
++                .arg(&cfg)
++                .output().unwrap();
++            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
++            assert_eq!(serde_json::from_slice::<ConfigStamp>(&output.stdout).unwrap(), stamp);
++        }
 +
 +        let policy_path = dir.path().join("desktop-policy.json");
 +        let original = json!({
@@ -2630,7 +2675,7 @@ index 0000000..4b78ce3
 +
 +        // 4. Requested duration_ms is honored exactly across all step counts,
 +        // including single-step drags (`steps = 1`).
-+        for (steps, duration_ms) in [(1usize, 5_000u64), (2, 500), (3, 100)] {
++        for (steps, duration_ms) in [(1usize, 10_000u64), (200, 500), (3, 100)] {
 +            let mut slept_ms = 0u64;
 +            let res = execute_drag_steps(
 +                (0, 0),
@@ -2646,6 +2691,20 @@ index 0000000..4b78ce3
 +            assert_eq!(res, Ok(()));
 +            assert_eq!(slept_ms, duration_ms, "steps={steps}");
 +        }
++
++        // Revocation during the final sleep must not report success or
++        // leave a one-step, ten-second press held until the timeout.
++        let elapsed = std::cell::Cell::new(0u64);
++        let mut released_at = None;
++        let result = execute_drag_steps(
++            (0, 0), (1, 1), 1, 10_000,
++            |_, _| Ok(()), |_, _| Ok(()),
++            |_, _| { released_at = Some(elapsed.get()); Ok(()) },
++            || if elapsed.get() == 0 { Ok(()) } else { Err(Refusal::DesktopDisabled) },
++            |delay| elapsed.set(elapsed.get() + delay.as_millis() as u64),
++        );
++        assert_eq!(result, Err(DispatchError::Interrupted(Refusal::DesktopDisabled)));
++        assert_eq!(released_at, Some(25));
 +
 +        // 5. Panic while button is down STILL triggers RAII Drop release.
 +        let released = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2680,13 +2739,13 @@ index 0000000..4b78ce3
 +                "kind": "drag",
 +                "from": {"display_id": 1, "x": 10, "y": 10},
 +                "to": {"display_id": 2, "x": 20, "y": 20},
-+                "steps": 61,
++                "steps": 201,
 +            }),
 +            json!({
 +                "kind": "drag",
 +                "from": {"display_id": 1, "x": 10, "y": 10},
 +                "to": {"display_id": 2, "x": 20, "y": 20},
-+                "duration_ms": 5001,
++                "duration_ms": 10001,
 +            }),
 +        ] {
 +            let result = tool
@@ -2714,7 +2773,14 @@ index 0000000..4b78ce3
 +        let dir = tempfile::tempdir().unwrap();
 +        let policy = dir.path().join("desktop-policy.json");
 +        let audit = dir.path().join("desktop-input-audit.jsonl");
-+        let record = json!({"unix_ms": 1, "session": "fixture", "action": "drag"});
++        let mut window = fixture_window(10, 0x100, -100.0);
++        window.title = "https://private.example/typed-text".into();
++        let targets = audit_targets(&[Some(&window), None], &[(-50.0, 50.0), (50.0, 50.0)]);
++        assert_eq!(targets, vec![
++            json!({"app": "fixture.exe", "pid": 10, "window_id": 256, "position": [-50.0, 50.0]}),
++            json!({"app": null, "pid": null, "window_id": null, "position": [50.0, 50.0]}),
++        ]);
++        let record = json!({"unix_ms": 1, "session": "fixture", "action": "drag", "targets": targets});
 +        append_audit(&policy, record.clone()).unwrap();
 +        let contents = std::fs::read_to_string(&audit).unwrap();
 +        assert_eq!(serde_json::from_str::<Value>(contents.trim()).unwrap(), record);
@@ -2727,7 +2793,7 @@ index 0000000..4b78ce3
 +    }
 +
 +    #[test]
-+    fn frame_is_single_use_session_owned_and_detects_focus_and_expiry() {
++    fn frame_checks_focus_expiry_and_bare_desktop_drag_destination() {
 +        let control = DesktopControl::default();
 +        let scene = fixture_scene();
 +
@@ -2760,8 +2826,17 @@ index 0000000..4b78ce3
 +        // Cross-display drag targets both verify cleanly when unchanged.
 +        let both = checked_targets(&scene, &scene, &[(-50.0, 50.0), (50.0, 50.0)]).unwrap();
 +        assert_eq!(both.len(), 2);
-+        assert_eq!(both[0].window_id, 0x100);
-+        assert_eq!(both[1].window_id, 0x200);
++        assert_eq!(both[0].unwrap().window_id, 0x100);
++        assert_eq!(both[1].unwrap().window_id, 0x200);
++
++        let mut bare = scene.clone();
++        bare.windows.pop();
++        let endpoints = [(-50.0, 50.0), (50.0, 50.0)];
++        assert_eq!(checked_targets(&bare, &bare, &endpoints).unwrap(), vec![Some(&bare.windows[0]), None]);
++        assert_eq!(checked_targets(&bare, &bare, &endpoints[1..]), Err(Refusal::TargetUnverified));
++        assert_eq!(checked_targets(&bare, &bare, &[endpoints[1], endpoints[0]]), Err(Refusal::TargetUnverified));
++        assert_eq!(checked_targets(&bare, &scene, &endpoints), Err(Refusal::TargetChanged));
++        assert_eq!(checked_targets(&scene, &bare, &endpoints), Err(Refusal::TargetChanged));
 +
 +        // Session ownership & retirement.
 +        control.frames.lock().unwrap().insert(
@@ -2875,10 +2950,10 @@ index 0000000..4b78ce3
 +}
 diff --git a/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_frame.rs b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_frame.rs
 new file mode 100644
-index 0000000..61d3ced
+index 0000000..bafe0cb
 --- /dev/null
 +++ b/libs/cua-driver/rust/crates/platform-windows/src/tools/desktop_frame.rs
-@@ -0,0 +1,708 @@
+@@ -0,0 +1,758 @@
 +//! Multi-monitor Windows display capture, Z-order window enumeration, and
 +//! capture-side blanking of Avibe surfaces.
 +
@@ -2908,7 +2983,7 @@ index 0000000..61d3ced
 +        {
 +            bail!("Active display geometry is unavailable");
 +        }
-+        let windows = enumerate_desktop_windows();
++        let windows = enumerate_desktop_windows()?;
 +        let focus = foreground_focus();
 +        Ok(Self {
 +            displays,
@@ -3368,15 +3443,53 @@ index 0000000..61d3ced
 +    }
 +}
 +
-+fn enumerate_desktop_windows() -> Vec<Window> {
++// A class name alone does not authenticate a desktop background. In particular
++// a list view in an ordinary (or elevated) process is never a bare desktop.
++fn desktop_background(hwnd: windows::Win32::Foundation::HWND) -> bool {
++    use windows::Win32::UI::WindowsAndMessaging::{
++        GetClassNameW, GetDesktopWindow, GetShellWindow, GetWindowThreadProcessId,
++    };
++    unsafe {
++        if hwnd == GetDesktopWindow() {
++            return true;
++        }
++        let mut class = [0u16; 64];
++        let len = GetClassNameW(hwnd, &mut class);
++        if !matches!(String::from_utf16_lossy(&class[..len as usize]).as_str(),
++            "Progman" | "WorkerW" | "SHELLDLL_DefView" | "SysListView32") {
++            return false;
++        }
++        let mut shell_pid = 0;
++        let mut pid = 0;
++        GetWindowThreadProcessId(GetShellWindow(), Some(&mut shell_pid));
++        GetWindowThreadProcessId(hwnd, Some(&mut pid));
++        shell_pid != 0 && shell_pid == pid
++    }
++}
++
++pub(super) fn hit_window((x, y): (f64, f64)) -> Option<u64> {
++    use windows::Win32::Foundation::POINT;
++    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetDesktopWindow, WindowFromPoint, GA_ROOT};
++    unsafe {
++        let hit = WindowFromPoint(POINT { x: x.floor() as i32, y: y.floor() as i32 });
++        if hit.0.is_null() || hit == GetDesktopWindow() {
++            return None;
++        }
++        let root = GetAncestor(hit, GA_ROOT);
++        (!desktop_background(root)).then_some(root.0 as usize as u64)
++    }
++}
++
++fn enumerate_desktop_windows() -> Result<Vec<Window>> {
 +    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE};
 +    use windows::Win32::Graphics::Dwm::{
 +        DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 +    };
 +    use windows::Win32::UI::WindowsAndMessaging::{
-+        EnumWindows, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, WS_EX_LAYERED,
-+        WS_EX_TOPMOST, WS_EX_TRANSPARENT,
++        EnumWindows, GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect,
++        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
++        GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TOPMOST,
++        WS_EX_TRANSPARENT,
 +    };
 +
 +    struct EnumState {
@@ -3387,6 +3500,9 @@ index 0000000..61d3ced
 +    unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
 +        let state = &*(lparam.0 as *const Mutex<EnumState>);
 +        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
++            return TRUE;
++        }
++        if desktop_background(hwnd) {
 +            return TRUE;
 +        }
 +        let mut cloaked = 0u32;
@@ -3402,8 +3518,17 @@ index 0000000..61d3ced
 +            return TRUE;
 +        }
 +        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-+        if (ex_style & WS_EX_LAYERED.0 != 0) && (ex_style & WS_EX_TRANSPARENT.0 != 0) {
-+            return TRUE;
++        if ex_style & WS_EX_LAYERED.0 != 0 {
++            // Click-through cursor overlays and fully transparent shell layers
++            // must not hide changes in the real window underneath.
++            let mut alpha = 255u8;
++            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
++            if ex_style & WS_EX_TRANSPARENT.0 != 0
++                || (GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
++                    && flags.0 & LWA_ALPHA.0 != 0 && alpha == 0)
++            {
++                return TRUE;
++            }
 +        }
 +        let mut pid = 0u32;
 +        let thread = GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -3478,9 +3603,9 @@ index 0000000..61d3ced
 +    });
 +    let state_ptr = &state as *const Mutex<EnumState> as isize;
 +    unsafe {
-+        let _ = EnumWindows(Some(enum_windows_cb), LPARAM(state_ptr));
++        EnumWindows(Some(enum_windows_cb), LPARAM(state_ptr))?;
 +    }
-+    state.into_inner().unwrap().windows
++    Ok(state.into_inner().unwrap().windows)
 +}
 +
 +#[cfg(test)]

@@ -1909,6 +1909,39 @@ def test_agent_service_schedules_terminal_tidy_on_cancellation() -> None:
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize("backend", ["claude", "codex", "opencode", "vibey"])
+@pytest.mark.parametrize("person", [True, False])
+async def test_prewrite_stop_has_one_personal_receipt_across_cleanup_paths(backend, person):
+    """MESSAGE-DELIVERY-022: adapter cleanup and terminal fallback share a single receipt."""
+    from modules.agents.claude_agent import ClaudeAgent
+    from modules.agents.codex.agent import CodexAgent
+    from modules.agents.opencode.agent import OpenCodeAgent
+    from modules.agents.vibey.agent import VibeyAgent
+
+    im = _ReactionIM()
+    controller = _RealIndicatorController(im)
+    cls = {"claude": ClaudeAgent, "codex": CodexAgent, "opencode": OpenCodeAgent, "vibey": VibeyAgent}[backend]
+    agent = object.__new__(cls)
+    agent.controller = controller
+    request = _reaction_request("first", "m1")
+    request.context.platform_specific["turn_token"] = "turn1"
+    request.processing_indicator.terminal_reaction_message_id = "m1"
+    indicator = controller.processing_indicator
+    indicator.track_turn(request.context, request)
+    await indicator.promote_reaction_to_running(request)
+    mark_prewrite_user_stop(request.context, person=person)
+    if backend == "opencode":
+        agent._user_stopped_sessions = set()
+        request.base_session_id = "session-1"
+        await agent._finish_prestart_cancellation(request)
+    else:
+        await indicator.finish_terminal_turn(request.context)
+    await agent._remove_ack_reaction(request)
+    assert im.events == [("add", "m1", "👀"), ("remove", "m1", "👀")] + (
+        [("add", "m1", "⏹️")] if person else []
+    )
+
+
 def test_message_delivery_023_prewrite_stop_releases_gate_without_terminal_tidy() -> None:
     """MESSAGE-DELIVERY-023: a prewrite Stop cannot retain runtime ownership."""
 

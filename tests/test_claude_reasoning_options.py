@@ -25,101 +25,23 @@ normalize_claude_reasoning_effort = _utils.normalize_claude_reasoning_effort
 resolve_model_reasoning_options = _utils.resolve_model_reasoning_options
 
 
-def test_claude_reasoning_options_default_to_low_medium_high() -> None:
-    options = build_claude_reasoning_options(None)
-
-    assert [item["value"] for item in options] == ["__default__", "low", "medium", "high"]
+def _values(*args):
+    return [item["value"] for item in build_claude_reasoning_options(*args)]
 
 
-def test_claude_reasoning_options_add_xhigh_for_opus_47() -> None:
-    options = build_claude_reasoning_options("claude-opus-4-7")
-
-    assert [item["value"] for item in options] == ["__default__", "low", "medium", "high", "xhigh", "max"]
-
-
-def test_claude_reasoning_options_add_xhigh_and_max_for_opus_48() -> None:
-    options = build_claude_reasoning_options("claude-opus-4-8")
-
-    assert [item["value"] for item in options] == ["__default__", "low", "medium", "high", "xhigh", "max"]
+def test_claude_options_are_the_stated_ones_or_those_every_model_has() -> None:
+    assert _values() == ["__default__", "low", "medium", "high"]
+    assert _values(["low", "ultra"]) == ["__default__", "low", "ultra"]
+    assert _values([]) == ["__default__"]
 
 
-def test_claude_reasoning_options_add_xhigh_and_max_for_opus_5() -> None:
-    options = build_claude_reasoning_options("claude-opus-5")
-
-    assert [item["value"] for item in options] == ["__default__", "low", "medium", "high", "xhigh", "max"]
-
-
-def test_claude_reasoning_options_add_xhigh_and_max_for_opus_5_5() -> None:
-    options = build_claude_reasoning_options("claude-opus-5-5")
-
-    assert [item["value"] for item in options] == ["__default__", "low", "medium", "high", "xhigh", "max"]
-
-
-@pytest.mark.parametrize("model", ["claude-fable-5", "claude-fable-5-1", "claude-fable-5-2", "fable"])
-def test_fable_reasoning_and_context_label(model: str) -> None:
-    options = build_claude_reasoning_options(model)
-
-    assert [item["value"] for item in options] == ["__default__", "low", "medium", "high", "xhigh", "max"]
-    assert normalize_claude_reasoning_effort(model, "xhigh") == "xhigh"
-    assert normalize_claude_reasoning_effort(model, "max") == "max"
-    assert normalize_claude_reasoning_effort(model, "none") is None
+@pytest.mark.parametrize("model", ["claude-fable-5", "claude-opus-5-5", "claude-sonnet-5", "opus", "sonnet[1m]"])
+def test_one_million_context_label(model: str) -> None:
     assert format_claude_model_label(model) == f"{model} [1M]"
 
 
-@pytest.mark.parametrize("model", ["claude-sonnet-5", "claude-sonnet-5-5"])
-def test_claude_reasoning_options_add_xhigh_and_max_for_sonnet_5_family(model: str) -> None:
-    options = build_claude_reasoning_options(model)
-
-    assert [item["value"] for item in options] == ["__default__", "low", "medium", "high", "xhigh", "max"]
-
-
-def test_claude_reasoning_options_add_xhigh_and_max_for_sonnet_aliases() -> None:
-    expected = ["__default__", "low", "medium", "high", "xhigh", "max"]
-
-    assert [item["value"] for item in build_claude_reasoning_options("sonnet")] == expected
-    assert [item["value"] for item in build_claude_reasoning_options("sonnet[1m]")] == expected
-
-
-def test_claude_reasoning_options_add_max_for_opus_46() -> None:
-    options = build_claude_reasoning_options("claude-opus-4-6")
-
-    assert [item["value"] for item in options] == ["__default__", "low", "medium", "high", "max"]
-
-
-def test_claude_reasoning_options_add_max_for_sonnet_46() -> None:
-    options = build_claude_reasoning_options("claude-sonnet-4-6")
-
-    assert [item["value"] for item in options] == ["__default__", "low", "medium", "high", "max"]
-
-
-def test_claude_reasoning_options_add_xhigh_for_opus_aliases() -> None:
-    assert [item["value"] for item in build_claude_reasoning_options("opus")] == [
-        "__default__",
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max",
-    ]
-    assert [item["value"] for item in build_claude_reasoning_options("opus[1m]")] == [
-        "__default__",
-        "low",
-        "medium",
-        "high",
-        "xhigh",
-        "max",
-    ]
-
-
-def test_catalog_efforts_support_future_models_without_code_changes() -> None:
-    options = build_claude_reasoning_options("claude-future-6", ["low", "ultra"])
-
-    assert [item["value"] for item in options] == ["__default__", "low", "ultra"]
-    assert normalize_claude_reasoning_effort("claude-future-6", "ultra", ["low", "ultra"]) == "ultra"
-
-
 def test_model_reasoning_resolver_does_not_leak_another_model_map() -> None:
-    fallback = build_claude_reasoning_options(None)
+    fallback = build_claude_reasoning_options()
     reasoning_options = {
         "future-model": [
             {"value": "__default__", "label": "(Default)"},
@@ -134,64 +56,18 @@ def test_model_reasoning_resolver_does_not_leak_another_model_map() -> None:
     assert resolve_model_reasoning_options(reasoning_options, "other-model", fallback) == fallback
 
 
-def test_normalize_claude_reasoning_effort_uses_the_model_declaration_for_off() -> None:
-    for model in ("claude-sonnet-4-5", "claude-opus-4-6", "claude-future-6"):
-        assert normalize_claude_reasoning_effort(model, "none") is None
-        assert normalize_claude_reasoning_effort(model, "none", ["low", "ultra"]) is None
-        assert normalize_claude_reasoning_effort(model, "none", []) is None
-        assert normalize_claude_reasoning_effort(model, "none", ["low", "none"]) == "none"
-        assert normalize_claude_reasoning_effort(model, None, ["low", "none"]) is None
-        assert [item["value"] for item in build_claude_reasoning_options(model, ["low", "none"])] == [
-            "__default__", "low", "none",
-        ]
-
-
-def test_claude_reasoning_options_keep_off_out_of_undeclared_defaults() -> None:
-    for model in (None, "claude-opus-5", "claude-sonnet-4-5"):
-        assert "none" not in [item["value"] for item in build_claude_reasoning_options(model)]
-
-
-def test_normalize_claude_reasoning_effort_drops_invalid_efforts() -> None:
-    assert normalize_claude_reasoning_effort("claude-sonnet-4-5", "max") is None
-    assert normalize_claude_reasoning_effort("claude-opus-4-6", "xhigh") is None
-    assert normalize_claude_reasoning_effort("claude-opus-4-7", "xhigh") == "xhigh"
-    assert normalize_claude_reasoning_effort("claude-opus-4-7", "max") == "max"
-    assert normalize_claude_reasoning_effort("claude-opus-4-8", "xhigh") == "xhigh"
-    assert normalize_claude_reasoning_effort("claude-opus-4-8", "max") == "max"
-    assert normalize_claude_reasoning_effort("claude-opus-5", "xhigh") == "xhigh"
-    assert normalize_claude_reasoning_effort("claude-opus-5", "max") == "max"
-    assert normalize_claude_reasoning_effort("claude-opus-4-6", "max") == "max"
-    assert normalize_claude_reasoning_effort("claude-sonnet-5", "xhigh") == "xhigh"
-    assert normalize_claude_reasoning_effort("claude-sonnet-5", "max") == "max"
-    assert normalize_claude_reasoning_effort("claude-sonnet-5-5", "xhigh") == "xhigh"
-    assert normalize_claude_reasoning_effort("claude-sonnet-5-5", "max") == "max"
-    assert normalize_claude_reasoning_effort("sonnet", "xhigh") == "xhigh"
-    assert normalize_claude_reasoning_effort("sonnet", "max") == "max"
-    assert normalize_claude_reasoning_effort("sonnet[1m]", "xhigh") == "xhigh"
-    assert normalize_claude_reasoning_effort("sonnet[1m]", "max") == "max"
-    assert normalize_claude_reasoning_effort("claude-sonnet-4-6", "max") == "max"
-    assert normalize_claude_reasoning_effort("claude-fable-5", "xhigh") == "xhigh"
-    assert normalize_claude_reasoning_effort("claude-fable-5", "max") == "max"
-    assert normalize_claude_reasoning_effort("claude-fable-5-1", "xhigh") == "xhigh"
-    assert normalize_claude_reasoning_effort("claude-fable-5-1", "max") == "max"
-    assert normalize_claude_reasoning_effort("claude-opus-5-5", "xhigh") == "xhigh"
-    assert normalize_claude_reasoning_effort("claude-opus-5-5", "max") == "max"
-    assert normalize_claude_reasoning_effort("opus", "xhigh") == "xhigh"
-    assert normalize_claude_reasoning_effort("opus", "max") == "max"
-
-
-def test_claude_1m_context_labels() -> None:
-    assert format_claude_model_label("claude-opus-5-5") == "claude-opus-5-5 [1M]"
-    assert format_claude_model_label("claude-opus-5") == "claude-opus-5 [1M]"
-    assert format_claude_model_label("claude-opus-4-8") == "claude-opus-4-8 [1M]"
-    assert format_claude_model_label("claude-opus-4-7") == "claude-opus-4-7 [1M]"
-    assert format_claude_model_label("claude-opus-4-6") == "claude-opus-4-6 [1M]"
-    assert format_claude_model_label("claude-sonnet-5-5") == "claude-sonnet-5-5 [1M]"
-    assert format_claude_model_label("claude-sonnet-5") == "claude-sonnet-5 [1M]"
-    assert format_claude_model_label("claude-sonnet-4-6") == "claude-sonnet-4-6 [1M]"
-    assert format_claude_model_label("claude-fable-5") == "claude-fable-5 [1M]"
-    assert format_claude_model_label("claude-fable-5-1") == "claude-fable-5-1 [1M]"
-    assert format_claude_model_label("opus[1m]") == "opus[1m] [1M]"
-    assert format_claude_model_label("sonnet") == "sonnet [1M]"
-    assert format_claude_model_label("sonnet[1m]") == "sonnet[1m] [1M]"
-    assert format_claude_model_label("claude-opus-4-5") == "claude-opus-4-5"
+@pytest.mark.parametrize(("effort", "stated", "sent"), [
+    ("max", None, "max"),  # Nobody knows the model: the choice is sent as made, never dropped in silence.
+    ("persistent", None, "persistent"),
+    ("max", ["low", "high"], None),
+    ("high", ["low", "high"], "high"),
+    ("high", [], None),
+    # Off is the model's to declare.
+    ("none", None, None),
+    ("none", ["low", "ultra"], None),
+    ("none", ["low", "none"], "none"),
+    (None, None, None),
+    (None, ["low", "none"], None),
+])
+def test_an_effort_is_dropped_only_when_the_model_is_known_not_to_take_it(effort, stated, sent) -> None:
+    assert normalize_claude_reasoning_effort(effort, stated) == sent

@@ -12,7 +12,8 @@ import {
   useState,
 } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, Clock, Copy, Loader2, Mic, Paperclip, Plus, RotateCcw, Send, Square, Trash2, X } from 'lucide-react';
+import { useTopicListEnabled } from '@/lib/topicList/useTopicListEnabled';
+import { Check, Clock, Copy, Loader2, Mic, Paperclip, Plus, RotateCcw, Send, Trash2, X } from 'lucide-react';
 import clsx from 'clsx';
 
 import { useToast } from '../../context/ToastContext';
@@ -66,7 +67,6 @@ import {
 } from '../../lib/voiceRuntimeLoader';
 import { resolveVoiceContext, type VoiceContext, type VoiceContextSource } from '../../lib/voiceContext';
 import { VOICE_MESSAGE_METADATA, type VoiceMessageMetadata } from '../../lib/voiceMessage';
-import type { HeldRevision } from '../../lib/messageRevision';
 import { readDraftInputSurface, writeDraftInputSurface, type DraftInputSurface } from '../../lib/draftInputSurface';
 import {
   ComposerHoldCard,
@@ -84,6 +84,7 @@ import {
 import { Button } from '../ui/button';
 import { useImageViewer } from '../ui/image-viewer-context';
 import { inForegroundSurface } from './chatShortcuts';
+import { COMPOSER_COLUMN } from './composerColumn';
 import { useRouteSurfaceWindowEvent } from '../../lib/routeSurfaceActivity';
 import { useLatestRef } from '../../lib/useLatestRef';
 import { useKeepComposerAboveKeyboard } from '../../lib/nativeKeyboard';
@@ -124,10 +125,6 @@ export type ComposerAttachment = {
 // Parallel-upload pool size. Multipart keeps each request binary, but bounded
 // concurrency still prevents a large drop from saturating the connection.
 const UPLOAD_CONCURRENCY = 4;
-
-// Send and Stop occupy the same pointer target. A fast second click from the
-// send gesture can otherwise land on the newly-rendered destructive control.
-const STOP_ARM_DELAY_MS = 400;
 
 // Unique-enough id for an optimistic attachment chip before the server token
 // lands. Date.now() collides within a batch, so the random suffix separates
@@ -490,11 +487,9 @@ export interface ComposerProps {
     /** Set on spoken messages (``{ input: 'voice' }`` plus optional ``held_revision`` when supplied). */
     metadata?: Record<string, unknown>,
   ) => boolean | void | Promise<boolean | void>;
-  /** A turn is running — the send button becomes a Stop button. Ignored while
+  /** A turn is running: the box says so, and a message may wait for it. Ignored while
    *  ``disabled`` (see the ``busyControls`` note in the body). */
   busy?: boolean;
-  /** Pressed while busy. */
-  onStop?: () => void;
   /** Seed the box once from a saved draft (chat sessions). */
   initialDraft?: string | null;
   /** Persist draft changes (chat sessions). */
@@ -534,6 +529,8 @@ export interface ComposerProps {
   sessionId?: string;
   /** Home drafts stage local files and transcribe voice without a server session. */
   stageMedia?: boolean;
+  /** What stands above the box and goes with the message: the quote he chose. */
+  above?: React.ReactNode;
   /** Focus the textarea on mount (desktop only — skipped on touch devices so it
    *  never pops the on-screen keyboard). The chat composer remounts per session,
    *  so this also covers opening / switching sessions. */
@@ -547,10 +544,10 @@ export interface ComposerProps {
    *  message), read when a dictation starts (a tap, ⌥Z, or a hold) and sent to recognition.
    *  Surfaces without a conversation leave it unset. */
   readVoiceContext?: () => VoiceContextSource;
-  /** The newest Bot message revision this surface holds right now: read at the press for
+  /** The Bot message revisions this surface holds right now, as metadata of a send: read at the press for
    *  hold-to-talk and at the Send tap for a kept voice take. Surfaces showing no messages
    *  (such as the main-Bot home) leave it unset. */
-  readHeldRevision?: () => HeldRevision | null;
+  readHeldRevisions?: () => Record<string, unknown> | null;
 }
 
 /** A message given back to the composer: what it held when it was sent. */
@@ -572,6 +569,11 @@ export interface ComposerHandle {
    *  with a separating space when the composer is non-empty. No-op when the
    *  mention editor isn't active (the plain-textarea home composer). */
   appendText: (text: string) => void;
+  /** Put text at the cursor, as if he had typed it, with a space where two words
+   *  would run together; words he has selected stay. The text that stood before it,
+   *  or null, changing nothing, while voice capture owns the draft or without the
+   *  mention editor (the plain-textarea home composer). */
+  insertText: (text: string) => { before: string; after: string } | null;
   /** Append text on its own line after whatever is already there (typed text
    *  and staged attachments stay), then focus with the caret at the end. It
    *  never sends. False while voice capture owns the draft. */
@@ -601,6 +603,8 @@ export interface ComposerHandle {
   handleVoiceShortcut: (event: KeyboardEvent, allowStart: boolean) => boolean;
   /** Return keyboard focus to the composer input (plain textarea or rich editor). */
   focusInput: () => void;
+  /** What stands in the box now. */
+  readText: () => string;
 }
 
 /** A press on one of the box's controls is that control's, never a hold. */
@@ -630,7 +634,6 @@ const keepInputFocusOnMouseDown = (event: React.MouseEvent<HTMLButtonElement>) =
 export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function Composer({
   onSend,
   busy = false,
-  onStop,
   initialDraft = null,
   onDraftChange,
   placeholder,
@@ -645,13 +648,15 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   actions,
   sessionId,
   stageMedia = false,
+  above,
   autoFocus = false,
   onSearchAgents,
   onSearchSessions,
   readVoiceContext,
-  readHeldRevision,
+  readHeldRevisions,
 }, ref) {
   const { t } = useTranslation();
+  const topicListEnabled = useTopicListEnabled();
   const { voiceInput: voiceInputShortcut } = useActionShortcuts();
   const voiceShortcutLabel = useActionShortcutLabel(voiceInputShortcut);
   const voiceShortcutHint = t('chat.compose.voiceShortcutHint', { shortcut: voiceShortcutLabel });
@@ -1757,18 +1762,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   // ``turn_state.foreground``, not the row's ``agent_status``, so an archived chat
   // opened inside that window loads read-only AND busy.
   const busyControls = busy && !disabled;
-  // Send and Stop trade places with a morph (docs/plans/web-ui-motion.md M2): the
-  // control that arrives grows in where the other was. Once they have traded,
-  // not as the composer first draws. Each control has its own key, so the one
-  // that arrives is a new element: React would otherwise turn Stop's element
-  // into Send, which keeps its finished animation and only shifts colours.
-  const [controlsTraded, setControlsTraded] = useState(false);
-  const [lastBusyControls, setLastBusyControls] = useState(busyControls);
-  if (lastBusyControls !== busyControls) {
-    setLastBusyControls(busyControls);
-    setControlsTraded(true);
-  }
-  const tradedControl = controlsTraded ? 'motion-morph-in' : undefined;
   const voiceProcessing = transcribing || recordingStarting || restoringRecording;
   const voiceControlMode = voiceProcessing
     ? 'loading'
@@ -1799,8 +1792,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       Boolean(voiceRetainedSession),
     )
   );
-  const [stopArmed, setStopArmed] = useState(false);
-
   // Hold the empty composer to talk (ui/design: composer/hold-desktop/*, composer/hold-mobile/*):
   // a press that stays put records, and releasing sends what was heard to this conversation,
   // with any staged files. Only while the box is empty and no tap dictation owns it; on a touch
@@ -1875,14 +1866,13 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
   );
   const readHoldSendMetadata = (): Record<string, unknown> | undefined => {
     try {
-      const held = readHeldRevision?.();
-      return held ? { held_revision: held } : undefined;
+      return readHeldRevisions?.() ?? undefined;
     } catch {
       return undefined;
     }
   };
   const hold = useHoldToTalk({
-    sendMetadata: readHeldRevision ? readHoldSendMetadata : undefined,
+    sendMetadata: readHeldRevisions ? readHoldSendMetadata : undefined,
     send: async (text: string, metadata: VoiceMessageMetadata) => {
       // One send at a time, typed or spoken: the staged files go with exactly one message.
       if (pendingRef.current) return false;
@@ -2226,14 +2216,27 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     },
     insertSessionReference: (refSessionId: string, title?: string | null) => {
       if (voiceDraftLocked()) return;
-      // Same node a typed `#` pick yields: trigger `#`, label = title||id, data
-      // carries the stable sessionId → serializes to `#<id>` + a session ref.
-      mentionRef.current?.insertMention('#', title?.trim() || refSessionId, { sessionId: refSessionId });
+      // Same node a typed `#` pick yields: trigger `#`, label = title or untitled
+      // fallback (id when topic list is off), data carries the stable sessionId
+      // → serializes to `#<id>` + a session ref.
+      const trimmed = title?.trim() ?? '';
+      if (!trimmed && topicListEnabled) {
+        mentionRef.current?.insertMention('#', t('workbench.untitledSession'), {
+          sessionId: refSessionId,
+          untitled: true,
+        });
+      } else {
+        mentionRef.current?.insertMention('#', trimmed || refSessionId, { sessionId: refSessionId });
+      }
     },
     appendText: (text: string) => {
       if (voiceDraftLocked()) return;
       if (useMentions) mentionRef.current?.append(text);
       else appendPlain(text, ' ');
+    },
+    insertText: (text: string) => {
+      const at = voiceDraftLocked() ? undefined : mentionRef.current?.captureSelection();
+      return at && mentionRef.current!.replaceSelection({ ...at, start: at.end }, text) ? { before: at.text.slice(0, at.end), after: at.text.slice(at.end) } : null;
     },
     appendLine: (text: string, surface?: 'ask_vibey') => {
       if (voiceDraftLocked()) return false;
@@ -2323,6 +2326,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
       if (disabledRef.current) return;
       focusInput();
     },
+    readText: () => valueRef.current,
   }));
 
   useLayoutEffect(() => {
@@ -2338,16 +2342,6 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     }
     revealComposerAboveKeyboard();
   }, [value, useMentions, revealComposerAboveKeyboard]);
-
-  useEffect(() => {
-    if (!busyControls) {
-      setStopArmed(false);
-      return;
-    }
-    setStopArmed(false);
-    const timer = window.setTimeout(() => setStopArmed(true), STOP_ARM_DELAY_MS);
-    return () => window.clearTimeout(timer);
-  }, [busyControls, sessionId]);
 
   const update = (next: string) => {
     if (!next.trim() && !attachments.length) setInputSurface(undefined);
@@ -2755,74 +2749,33 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     </Button>
   );
 
-  const sendControls = (
-    <>
-        {busyControls ? (
-          <>
-            {/* Sending while a turn runs is allowed — the backend enqueues it
-                (202) instead of refusing (Enter does this too). Surface a visible
-                affordance for it, but only when there's something to send (or when
-                Stop is unavailable, so the action slot keeps a Send control): a cyan
-                "queue" button left of Stop. Paper-plane + a small clock badge
-                reads as "send, but later / into the queue". */}
-            {!voiceCaptureActive && (canSubmitNow || !onStop) && (
-              <Button
-                key="queue-send"
-                type="button"
-                variant={onStop ? 'accent' : 'default'}
-                size="icon"
-                onMouseDown={keepInputFocusOnMouseDown}
-                onClick={submit}
-                disabled={!canSubmitNow}
-                aria-label={t(busySendsNow ? 'chat.compose.send' : 'chat.compose.queueSend')}
-                title={t(busySendsNow ? 'chat.compose.send' : 'chat.compose.queueSend')}
-                // It comes with text to send, beside Stop, the way Stop came.
-                className={clsx('size-9 shrink-0', onStop ? 'motion-morph-in' : tradedControl)}
-              >
-                <span className="relative inline-flex">
-                  <Send className="size-4" />
-                  {!busySendsNow && (
-                    <Clock
-                      className="absolute -bottom-1 -right-1 size-2.5 rounded-full bg-surface-2"
-                      strokeWidth={2.5}
-                    />
-                  )}
-                </span>
-              </Button>
-            )}
-            {onStop && (
-              <Button
-                key="stop"
-                type="button"
-                variant="destructive-soft"
-                size="icon"
-                onMouseDown={keepInputFocusOnMouseDown}
-                onClick={onStop}
-                disabled={!stopArmed}
-                aria-label={t('chat.compose.stop')}
-                className={clsx('size-9 shrink-0', tradedControl)}
-              >
-                <Square className="size-4" />
-              </Button>
-            )}
-          </>
-        ) : !voiceCaptureActive && hold.phase !== 'locked' && hold.phase !== 'interrupted' ? (
-          <Button
-            key="send"
-            type="button"
-            variant="default"
-            size="icon"
-            onMouseDown={keepInputFocusOnMouseDown}
-            onClick={submit}
-            disabled={!canSubmitNow}
-            aria-label={t('chat.compose.send')}
-            className={clsx('size-9 shrink-0', tradedControl)}
-          >
-            <Send className="size-4" />
-          </Button>
-        ) : null}
-    </>
-  );
+  // One send button, working or not. What is sent while a Turn runs may have to wait for it (the
+  // server enqueues it): then the button says so, with a small clock on the plane.
+  const sendsLater = busyControls && !busySendsNow;
+  const sendLabel = t(sendsLater ? 'chat.compose.queueSend' : 'chat.compose.send');
+  const sendControls = !voiceCaptureActive && hold.phase !== 'locked' && hold.phase !== 'interrupted' ? (
+    <Button
+      type="button"
+      variant="default"
+      size="icon"
+      onMouseDown={keepInputFocusOnMouseDown}
+      onClick={submit}
+      disabled={!canSubmitNow}
+      aria-label={sendLabel}
+      title={busyControls ? sendLabel : undefined}
+      className="size-9 shrink-0"
+    >
+      <span className="relative inline-flex">
+        <Send className="size-4" />
+        {sendsLater && (
+          <Clock
+            className="absolute -bottom-1 -right-1 size-2.5 rounded-full bg-primary"
+            strokeWidth={2.5}
+          />
+        )}
+      </span>
+    </Button>
+  ) : null;
 
   // While the microphone is open, locked, interrupted, or settling, the box stays above the shield
   // and halo so the live recorder bar and its Send button remain bright and interactive.
@@ -2847,7 +2800,7 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
         target: voiceKeepTarget,
         onInsert: insertKeptVoiceText,
         onSend: sendKeptVoiceText,
-        ...(readHeldRevision ? { readSendMetadata: readHoldSendMetadata } : {}),
+        ...(readHeldRevisions ? { readSendMetadata: readHoldSendMetadata } : {}),
       }}
     />
   );
@@ -2898,9 +2851,10 @@ export const Composer = memo(forwardRef<ComposerHandle, ComposerProps>(function 
     <div
       ref={composerRootRef}
       data-composer-root
-      className={cn('relative mx-auto flex w-full max-w-[1080px] flex-col gap-2', holdBusy && 'z-50', className)}
+      className={cn('relative', COMPOSER_COLUMN, holdBusy && 'z-50', className)}
     >
       {holdLayer}
+      {above}
       {mediaEnabled && attachments.length > 0 && (
         <div className="flex flex-wrap gap-2">
           {attachments.map((att) => (

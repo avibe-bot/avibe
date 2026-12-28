@@ -5,12 +5,17 @@ its marked response, while this service reads the canonical row/result instead.
 """
 from __future__ import annotations
 
+from collections import Counter
 import json
+import re
 from typing import Any, Iterable, Mapping
+from urllib.parse import unquote
 
 from sqlalchemy import bindparam, literal, select, text, union_all
 
+from core.bots import bot_handle_for_session_id
 from core.tool_activity import PROJECTION_KEY, capability, linked_step, object_value, project_response
+from storage.agent_session_rows import is_bot_session_id
 from storage.agent_transcript import RESPONSE_TYPES
 from storage.db import try_read_index
 from storage.models import agent_events, media_objects, messages, session_turns
@@ -130,8 +135,7 @@ def _retained_messages(conn, session_id: str, ids: tuple[str, ...]):
 
 def response_steps(conn, *, session_id: str, response_ids: Iterable[str]) -> list[dict]:
     """Project exactly the caller's retained message window (one response live)."""
-    from storage.message_deliveries import TOPIC_INPUT
-    ids = tuple(mid for mid in response_ids if not mid.startswith(TOPIC_INPUT))
+    ids = tuple(response_ids)
     if not ids:
         return []
     rows = [dict(row) for row in _retained_messages(conn, session_id, ids).mappings()]
@@ -176,13 +180,73 @@ def response_steps(conn, *, session_id: str, response_ids: Iterable[str]) -> lis
         media_by_token.update({row["token"]: row for row in conn.execute(select(media_objects).where(
             media_objects.c.token.in_(tokens[start:start + _READ_BATCH_SIZE]),
         )).mappings()})
-    return [_media_urls(event, media_by_token) for event in result]
+    own = own_words(conn, session_id, result)
+    return [{**_media_urls(event, media_by_token), **({OWN_WORDS: True} if own and event["id"] in own else {})} for event in result]
+
+
+#: On a step that only said something in a room of this Session. It can be read there, so no reader of Activity counts or
+#: shows it.
+OWN_WORDS = "own_words"
+#: How an answer of ``vibe send`` begins when it was done (``vibe/cli_send.py``). A changed word has no record that names its
+#: call. Only the beginning counts: a refusal begins with "Not" and gives the words back, which can hold anything.
+_DONE = re.compile(r"(?:Sent as|Changed) \S+/[0-9]+\b|\S+ is on \S+/[0-9]+\b|\S+/[0-9]+ says that already")
+
+
+def own_words(conn, session_id: str, steps: Iterable[Mapping[str, Any]]) -> set[str]:
+    """The steps that did nothing but say something in a room of this Session, and did.
+
+    What the user can read in one of its rooms is no step: new words, a changed message, an emoji. A person does not note in
+    one room that it spoke in another (Product, 2026-12-27). A sending that failed stays, and so does a letter to anybody
+    else: he sees that nowhere. While the command still runs it is not shown, or every answer would begin with a flicker.
+
+    New words are on record with their Turn and response; that record decides, and only where it does not add up the answers
+    of the commands are read. The pluses keep SQLite on the few words of these Turns, not on all that was ever said here.
+    """
+    here, topics = bot_handle_for_session_id(session_id) or session_id, is_bot_session_id(session_id)
+    by_response: dict[tuple[str, int], list[Mapping[str, Any]]] = {}
+    unclear = set()  # Responses in which another command ran too: a word on record can be its, as the first of a new topic.
+    for step in steps:
+        if not (said := step.get("says")) or not step.get("turn_id"):
+            continue
+        if said.how == "more":
+            unclear.add(step["response_id"])
+        elif said.to == here or topics and said.in_topic:
+            by_response.setdefault((step["response_id"], step["context_seq"]), []).append(step)
+    if not by_response:
+        return set()
+    turns = {step["turn_id"] for group in by_response.values() for step in group}
+    words = Counter(conn.execute(text("""
+        SELECT w.call_seq FROM json_each(:turns) t CROSS JOIN agent_messages w ON w.sender_turn_id = t.value
+        WHERE +w.sender_session_id = :sid AND +w.room_message_id IS NOT NULL"""),
+        {"turns": json.dumps(sorted(turns)), "sid": session_id}).scalars())
+    own, open_ = set(), {}
+    for (response_id, seq), group in by_response.items():
+        if words[seq] >= len(group) and response_id not in unclear:
+            own.update(step["id"] for step in group)
+        else:
+            open_[response_id] = group
+    if open_:
+        rows = [dict(row) for row in _retained_messages(conn, session_id, tuple(open_)).mappings()]
+        live = set(conn.execute(select(session_turns.c.id).where(session_turns.c.id.in_(turns), session_turns.c.state != "terminal")).scalars())
+        for response_id, results in _response_results(conn, rows).items():
+            told = {}
+            for result in results:
+                message = object_value(object_value(result.get("content_json")).get("message"))
+                told[message.get("tool_call_id")] = "".join(
+                    str(block.get("text") or "") for block in message.get("content") or () if isinstance(block, dict))
+            for step in open_[response_id]:
+                answer = told.get(unquote(step["id"].rpartition(":")[2]))
+                if answer is None and step["turn_id"] in live or answer is not None and _DONE.match(answer):
+                    own.add(step["id"])
+    return own
 
 
 def merge_steps(events: list[dict], projected: list[dict]) -> list[dict]:
-    """Deduplicate only a verified call instance; never match tool names/arguments."""
+    """Deduplicate only a verified call instance; never match tool names/arguments. A step that was only words goes with its
+    trace."""
     ids = {event["id"] for event in projected}
-    return [event for event in events if linked_step(event.get("metadata")) not in ids] + projected
+    return [event for event in events if linked_step(event.get("metadata")) not in ids] + [
+        event for event in projected if not event.get(OWN_WORDS)]
 
 
 def record_display_facts(conn, *, session_id: str, response_id: str, call_id: str | None = None, **facts: Any) -> bool:

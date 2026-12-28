@@ -85,13 +85,14 @@ async def test_local_workbench_projects_messages_inbox_and_private_events_on_wor
     events = [
         ("message.new", {"text": "new"}),
         ("message.updated", {"text": "edited"}),
-        ("inbox.session.updated", {"preview_text": "preview"}),
+        ("inbox.session.updated", {"session_id": "ses123", "preview_text": "preview"}),
         ("inbox.unread.changed", {"badge_total": -1}),
         ("session.activity", {"session_id": "ses_removed"}),
         ("session.activity", {"session_id": "ses123", "event": "moved"}),  # suppressed with Topics off
         ("session.turn_state", {"session_id": "top23456789ab"}),  # partner topics must offload & suppress non-activity
         ("notifications.preferences.updated", {"user_key": "remote:other"}),
         ("voice.consent.updated", {"user_key": "remote:other"}),
+        ("folders.changed", {}),
     ]
     if context is None:
         events.append(("runs.updated", {"session_id": "private"}))
@@ -99,10 +100,12 @@ async def test_local_workbench_projects_messages_inbox_and_private_events_on_wor
         (kind, json.dumps({"type": kind, "data": data})) for kind, data in events
     ])
     assert offloaded == [kind for kind, _ in events]
-    assert len(frames) == (5 if context is None else 4)
+    assert len(frames) == 5
     assert json.loads(frames[3].split("data: ", 1)[1])["data"]["badge_total"] >= 0
     if context is None:
         assert frames[-1] == 'event: runs.updated\ndata: {"type":"runs.updated","data":{}}\n\n'
+    else:
+        assert frames[-1] == 'event: folders.changed\ndata: {"type": "folders.changed", "data": {}}\n\n'
 
 
 @pytest.mark.asyncio
@@ -116,7 +119,7 @@ async def test_workbench_other_contexts_always_offload_and_keep_disclosure(monke
     ]
     frames, offloaded = await _workbench_frames(monkeypatch, context, events)
     assert offloaded == [kind for kind, _ in events]
-    bots = events[1][1] if role == "owner" else '{"type":"bots.changed","data":{}}'
+    bots = events[1][1] if role in {"owner", "member"} else '{"type":"bots.changed","data":{}}'
     assert frames == [
         f"event: bots.changed\ndata: {bots}\n\n",
         f"event: workbench.events.bridge.status\ndata: {events[2][1]}\n\n",
@@ -302,7 +305,7 @@ def test_shared_bot_bootstrap_uses_worker_classification(installed_state, monkey
         "foreground": "running", "connection": "connected", "pending_activity_output_count": 2,
         "background_activities": [{"item_kind": "backend_activity"}],
     }}))
-    response = call(signed_client(installed_state, "member"), "GET", "/api/sessions/ses_visible/bootstrap")
+    response = call(signed_client(installed_state, "viewer"), "GET", "/api/sessions/ses_visible/bootstrap")
     assert response.status_code == 200
     assert response.get_json()["turn_state"] == {
         "foreground": "running", "connection": "connected", "in_flight": True, "native_turn_started": False,
@@ -416,7 +419,7 @@ def test_bootstrap_reuses_only_unchanged_agent_repair(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_session_denial_allows_loop_tick_during_sqlite_read(monkeypatch):
+async def test_a_topic_without_its_partner_is_read_off_the_loop(monkeypatch):
     loop = asyncio.get_running_loop()
     tick = threading.Event()
     observed = []
@@ -424,13 +427,10 @@ async def test_session_denial_allows_loop_tick_during_sqlite_read(monkeypatch):
     def blocked(*_):
         loop.call_soon_threadsafe(tick.set)
         observed.append(tick.wait(timeout=2))
-        return True
 
-    monkeypatch.setattr(agent_session_rows, "is_bot_session", blocked)
+    monkeypatch.setattr("storage.rooms.person_of", blocked)
     monkeypatch.setattr(internal_client, "send_now", AsyncMock())
     with ui_server.app.test_request_context("/api/sessions/example", method="POST"):
-        ui_server.g.authorization_context = SimpleNamespace(is_instance_owner=False)
-        response, status = await ui_server.sessions_queue_send_now("ses_main", "missing")
+        response, status = await ui_server.sessions_queue_send_now("topk7m2x9qf4c", "missing")
     assert observed == [True]
-    assert status == 404 and response.body == ui_server.jsonify({"ok": False, "code": "not_found"}).body
-    internal_client.send_now.assert_not_awaited()
+    assert status == 409 and response.body == ui_server.jsonify({"ok": False, "code": "bot_unavailable"}).body

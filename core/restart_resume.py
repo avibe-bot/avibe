@@ -102,8 +102,11 @@ def restart_resume_plan(conn: Connection, turn: dict[str, Any]) -> Plan:
     not be materialized yet); it stays open and recovery retries, so the steer joins
     the Turn before it reruns.
     ``"rerun"``: the Turn reruns in place from its committed transcript. One whose
-    final response was committed ends there, as its live run would have.
+    final response was committed ends there, as its live run would have. So does one that a Stop met after
+    its work was done (``core.closing_slip``).
     """
+    from core.closing_slip import came_back
+
     if (
         turn.get("backend") != "vibey"
         or turn.get("state") != "active"
@@ -120,7 +123,7 @@ def restart_resume_plan(conn: Connection, turn: dict[str, Any]) -> Plan:
         or session["status"] != "active"
         or session["visibility"] == "system"
         or session["agent_backend"] != "vibey"
-        or stop_requested(conn, turn)
+        or (stop_requested(conn, turn) and came_back(conn, str(turn["session_id"]), str(turn["id"])) is None)
         or _initial_run_ended(conn, str(turn["id"]))
         or restart_streak(conn, turn)[0] >= RESTART_RESUME_LIMIT
     ):

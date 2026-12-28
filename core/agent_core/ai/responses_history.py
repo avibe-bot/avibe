@@ -8,16 +8,16 @@ parse a receipt, classify a provider error, or change the default HTTP adapter.
 from __future__ import annotations
 
 import hashlib
-import json
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Any
 
+from core.agent_core.ai.wire_json import encoded
+
 
 def _digest(value: Any) -> bytes:
     # Preserve declaration/object order: a different serialization need not be an identical prompt.
-    body = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(body.encode()).digest()
+    return hashlib.sha256(encoded(value)).digest()
 
 
 def _settings(body: dict) -> bytes:

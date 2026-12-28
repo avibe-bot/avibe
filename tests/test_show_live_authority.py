@@ -18,7 +18,7 @@ from tests.ui_server_test_helpers import permissions_backend_unreachable
 from vibe import remote_access as remote, ui_server
 from vibe.authorization import context_from_session_payload
 from vibe.binding_admission import reset_intent_path
-from vibe.show_live_authority import ShowFence
+from vibe.show_live_authority import InstanceStreamFence, ShowFence
 from vibe.sse_broker import broker
 
 
@@ -520,6 +520,125 @@ async def test_due_background_refresh_retries_on_backoff_then_recovers_without_r
         clock[0] += 1
         await fence.check()
     assert calls.call_count == settled
+
+
+def _revision_session(config, monkeypatch, role, refreshed_role):
+    from tests.test_remote_authorization_revision import _authorization_context_response, _organization_claims
+
+    monkeypatch.setattr(remote, "_AUTHORIZATION_REFRESH_FAILURES", {})
+    monkeypatch.setattr(remote, "_AUTHORIZATION_REFRESH_RESULTS", {})
+    claims = _organization_claims(config, role=role)
+    if role == "owner":
+        claims["vibe_instance_access_source"] = "owner"
+    cookie = remote.make_session_cookie(config, "reader@example.com", "reader", session_claims=claims)
+    loop = asyncio.get_running_loop()
+    asked = asyncio.Event()
+
+    def backend(config, method, path, payload, **kwargs):
+        assert (method, path) == ("POST", "authorization-context")
+        loop.call_soon_threadsafe(asked.set)
+        if refreshed_role is None:
+            raise remote.BackendRequestError(403, {"error": "access_denied"})
+        response = _authorization_context_response(config, payload, revision=remote.current_authorization_revision(config))
+        return {
+            **response,
+            "vibe_instance_role": refreshed_role,
+            "vibe_instance_access_source": claims["vibe_instance_access_source"],
+        }
+
+    issuer = Mock(side_effect=backend)
+    resolves = Mock(wraps=remote.resolve_current_authorization)
+    monkeypatch.setattr(remote, "_device_json_request", issuer)
+    monkeypatch.setattr(remote, "resolve_current_authorization", resolves)
+    return cookie, issuer, resolves, asked
+
+
+async def _workbench_stream(fence):
+    from vibe.ui_compat import g
+
+    with ui_server.app.test_request_context("/api/events", base_url="https://alex.avibe.bot"):
+        g.workbench_stream_fence = fence
+        g.remote_session_identity = fence.identity
+        g.remote_session_payload = fence.resolution.payload
+        g.authorization_context = context_from_session_payload(g.remote_session_payload)
+        response = await ui_server.workbench_events()
+    frames = response.body_iterator
+    assert "connected" in await anext(frames)
+    assert "event: connected" in await anext(frames)
+    assert "bridge.status" in await anext(frames)
+    return response
+
+
+async def test_workbench_rechecks_project_access_for_queued_event(session, monkeypatch, tmp_path):
+    from storage import project_access_service, projects_service
+    from storage.db import get_cached_sqlite_engine
+
+    config, _ = session
+    cookie, issuer, _, _ = _revision_session(config, monkeypatch, "viewer", "viewer")
+    engine = get_cached_sqlite_engine()
+    with engine.begin() as conn:
+        project = projects_service.create_project(conn, str(tmp_path), display_name="Project")
+    response = await _workbench_stream(InstanceStreamFence.admit(cookie, "alex.avibe.bot"))
+    frames = response.body_iterator
+    try:
+        broker.publish("session.status", {"scope_id": project["scope_id"]})
+        assert "event: session.status" in await asyncio.wait_for(anext(frames), 2)
+        broker.publish("session.status", {"scope_id": project["scope_id"]})
+        with engine.begin() as conn:
+            result = project_access_service.apply_project_access_intent(
+                conn, {"project_id": project["id"], "revision": 1, "mode": "restricted", "bindings": []},
+            )
+            assert result.outcome == "applied"
+        remote._replace_authorization_revision(config, 42)
+        # The queued project event is now hidden, but the instance stream remains open.
+        assert "event: authorization.changed" in await asyncio.wait_for(anext(frames), 2)
+        assert issuer.call_count == 1
+    finally:
+        await frames.aclose()
+
+
+@pytest.mark.parametrize("stream", ["show", "workbench"])
+@pytest.mark.parametrize(("role", "refreshed_role", "state", "code"), [
+    ("member", "member", None, None),
+    ("owner", "owner", None, None),
+    ("member", "viewer", "changed", 1012),
+    ("member", None, "revoked", 4403),
+])
+async def test_event_stream_access_list_change(session, monkeypatch, stream, role, refreshed_role, state, code):
+    config, _ = session
+    cookie, issuer, resolves, _ = _revision_session(config, monkeypatch, role, refreshed_role)
+    if stream == "workbench":
+        fence = InstanceStreamFence.admit(cookie, "alex.avibe.bot")
+        response = await _workbench_stream(fence)
+    else:
+        fence = ShowFence.remote("live_test", cookie, "alex.avibe.bot")
+        response = await ui_server._show_events_stream(
+            "live_test", fence=fence, remote=True,
+            authorization_context=context_from_session_payload(fence.resolution.payload),
+        )
+    frames = response.body_iterator
+    try:
+        if stream == "show":
+            assert "connected" in await anext(frames)
+        for count, revision in enumerate((42, 43), start=1):
+            remote._replace_authorization_revision(config, revision)
+            if stream == "show":
+                _dispatch(f"after-{revision}")
+            frame = await asyncio.wait_for(anext(frames), 2)
+            assert issuer.call_count == count
+            if state:
+                error = "remote_access_revoked" if state == "revoked" else "remote_access_authorization_changed"
+                assert json.loads(frame.split("data: ", 1)[1]) == {"state": state, "error": error}
+                assert response.websocket_close_code == code
+                with pytest.raises(StopAsyncIteration):
+                    await anext(frames)
+                return
+            assert (f"after-{revision}" if stream == "show" else "event: authorization.changed") in frame
+            assert fence.resolution.payload["vibe_instance_authorization_revision"] == revision
+            await fence.check()  # No further resolve until the next revision.
+            assert resolves.call_count == count + 1  # admission and one resolve per new revision
+    finally:
+        await frames.aclose()
 
 
 async def test_same_role_refresh_stays_live_but_binding_generation_requires_reconnect(session, tmp_path):

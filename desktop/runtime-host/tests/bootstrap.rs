@@ -4446,8 +4446,8 @@ async fn stop_new_runtime_for_rollback_covers_broken_cli_ready_slow_runtime_and_
 #[tokio::test(start_paused = true)]
 async fn finding_a_timeout_with_uncollected_helper_requires_two_real_launches_before_rollback() {
     use avibe_runtime_host::update_rollback::{
-        run_rollback_if_eligible, RollbackDecision, RollbackOps, UpdateRollbackRecord, UpdateRollbackStore,
-        UPDATE_ROLLBACK_FILE,
+        run_rollback_if_eligible, RollbackDecision, RollbackOps, SwapOutcome, UpdateRollbackRecord,
+        UpdateRollbackStore, UPDATE_ROLLBACK_FILE,
     };
     use avibe_runtime_host::{DatabaseRevisionCheck, RollbackStopOutcome};
     use std::path::Path;
@@ -4460,7 +4460,7 @@ async fn finding_a_timeout_with_uncollected_helper_requires_two_real_launches_be
         fn has_uncollected_launch(&self) -> bool {
             self.0.has_uncollected_launch()
         }
-        fn check_old_bundle_and_db(&self, _: &Path, _: &str) -> Option<DatabaseRevisionCheck> {
+        fn check_old_bundle_and_db(&self, _: &Path, _: &str, _: Option<&str>) -> Option<DatabaseRevisionCheck> {
             Some(DatabaseRevisionCheck::Compatible)
         }
         fn stop_new_runtime(&self, _: Option<&str>, _: &Path) -> RollbackStopOutcome {
@@ -4469,8 +4469,8 @@ async fn finding_a_timeout_with_uncollected_helper_requires_two_real_launches_be
         fn persist_skipped_version(&self, _: &str) -> std::io::Result<()> {
             Ok(())
         }
-        fn swap_and_launch_old(&self, _: &Path, _: &str) -> Result<(), String> {
-            Ok(())
+        fn swap_and_launch_old(&self, _: &Path, _: &str, _: Option<&str>) -> Result<SwapOutcome, String> {
+            Ok(SwapOutcome::Swapped)
         }
     }
 

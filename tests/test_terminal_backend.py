@@ -1577,8 +1577,55 @@ def test_terminal_websocket_unsupported_accepts_before_policy_close(monkeypatch)
     assert websocket.calls == [("accept", None), ("close", 1008)]
 
 
-def test_remote_terminal_idle_rechecks_without_full_resolve(monkeypatch, tmp_path):
+def _remote_terminal_socket(monkeypatch, cookie, terminal):
     from types import SimpleNamespace
+
+    monkeypatch.setenv("VIBE_UI_ENABLE_TERMINAL", "1")
+    monkeypatch.setattr(ui_server, "TERMINAL_SUPPORTED", True)
+    monkeypatch.setattr(ui_server, "get_terminal_service", terminal)
+    websocket = _RecordingWebSocket()
+    websocket.client = None
+    websocket.url = SimpleNamespace(scheme="wss")
+    websocket.headers = {"host": "alex.avibe.bot", "origin": "https://alex.avibe.bot"}
+    websocket.cookies = {remote_access.SESSION_COOKIE_NAME: cookie}
+    websocket.query_params = {}
+    return websocket
+
+
+@pytest.mark.parametrize(("role", "refreshed_role", "code"), [
+    ("member", "member", None), ("owner", "owner", None), ("member", "viewer", 1012), ("member", None, 4403),
+])
+async def test_remote_terminal_access_list_change(monkeypatch, tmp_path, role, refreshed_role, code):
+    from tests.test_remote_authorization_revision import _paired_config
+    from tests.test_show_live_authority import _revision_session
+
+    config = _paired_config(tmp_path)
+    assert remote_access.binding_is_ready(config)
+    cookie, issuer, resolves, asked = _revision_session(config, monkeypatch, role, refreshed_role)
+    continued = []
+
+    class Terminal:
+        def start_reaper(self):
+            pass
+
+        async def handle_websocket(self, websocket, session_id, *, check_access, **kwargs):
+            await asyncio.sleep(0)  # Let the idle monitor subscribe before the revision notification.
+            for revision in (42, 43):
+                asked.clear()
+                remote_access._replace_authorization_revision(config, revision)
+                await asked.wait()  # The monitor, not terminal I/O, must start the refresh.
+                await check_access()
+                continued.append(revision)
+
+    websocket = _remote_terminal_socket(monkeypatch, cookie, Terminal)
+    await asyncio.wait_for(ui_server.terminal_websocket(websocket, "test"), 3)
+    assert websocket.calls == ([("accept", None), ("close", code)] if code else [("accept", None)])
+    assert continued == ([] if code else [42, 43])
+    assert issuer.call_count == (1 if code else 2)
+    assert resolves.call_count == 1 + issuer.call_count
+
+
+def test_remote_terminal_idle_rechecks_without_full_resolve(monkeypatch, tmp_path):
     from unittest.mock import Mock
     from tests.test_remote_authorization_revision import _paired_config, _organization_cookie
     from vibe import remote_access
@@ -1604,15 +1651,7 @@ def test_remote_terminal_idle_rechecks_without_full_resolve(monkeypatch, tmp_pat
             finally:
                 stopped.append(True)
 
-    monkeypatch.setenv("VIBE_UI_ENABLE_TERMINAL", "1")
-    monkeypatch.setattr(ui_server, "TERMINAL_SUPPORTED", True)
-    monkeypatch.setattr(ui_server, "get_terminal_service", Terminal)
-    websocket = _RecordingWebSocket()
-    websocket.client = None
-    websocket.url = SimpleNamespace(scheme="wss")
-    websocket.headers = {"host": "alex.avibe.bot", "origin": "https://alex.avibe.bot"}
-    websocket.cookies = {remote_access.SESSION_COOKIE_NAME: cookie}
-    websocket.query_params = {}
+    websocket = _remote_terminal_socket(monkeypatch, cookie, Terminal)
     asyncio.run(asyncio.wait_for(ui_server.terminal_websocket(websocket, "test"), 2))
     assert websocket.calls == [("accept", None), ("close", 4401)]
     assert stopped == [True]
@@ -1959,7 +1998,13 @@ async def _new_session_applies_initial_cwd_plain_shell(monkeypatch, tmp_path):
     captured = await _capture_terminal_open(
         monkeypatch, tmp_path, tmux=False, has_session=False, initial_cwd=str(workdir)
     )
-    assert _resolved(captured["cwd"]) == workdir.resolve()
+    # The loop must not enter the directory, even during pre-exec child setup.
+    assert captured['cwd'] is None
+    assert captured['cmd'][-3:] == [str(workdir.resolve()), '/bin/sh', '-l']
+    import subprocess
+    # The extra exec must not leave Python's ignored SIGPIPE in the shell.
+    proc = await asyncio.to_thread(subprocess.run, [*captured['cmd'][:-1], '-c', 'kill -PIPE $$; exit 0'], timeout=5)
+    assert proc.returncode == -signal.SIGPIPE
 
 
 def test_invalid_initial_cwd_falls_back_to_home_plain_shell(monkeypatch, tmp_path):
@@ -2005,8 +2050,11 @@ async def _tmux_new_session_starts_in_initial_cwd(monkeypatch, tmp_path):
     captured = await _capture_terminal_open(
         monkeypatch, tmp_path, tmux=True, has_session=False, initial_cwd=str(workdir)
     )
-    assert "-c" not in captured["cmd"]
-    assert _resolved(captured["cwd"]) == workdir.resolve()
+    assert captured['cwd'] is None
+    cmd = captured['cmd']
+    tmux = cmd.index('/usr/bin/tmux')
+    assert '-c' not in cmd[tmux:]
+    assert cmd[tmux - 1] == str(workdir.resolve())
 
 
 def test_tmux_reattach_ignores_initial_cwd(monkeypatch, tmp_path):
@@ -2018,6 +2066,7 @@ async def _tmux_reattach_ignores_initial_cwd(monkeypatch, tmp_path):
     # falls back to home, so the session keeps its own cwd — reattach semantics are unchanged.
     workdir = tmp_path / "proj"
     workdir.mkdir()
+    monkeypatch.setattr(terminal_service, '_resolve_initial_cwd', lambda _: pytest.fail('reattach touched cwd'))
     captured = await _capture_terminal_open(
         monkeypatch, tmp_path, tmux=True, has_session=True, initial_cwd=str(workdir)
     )

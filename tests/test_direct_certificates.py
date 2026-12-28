@@ -54,6 +54,7 @@ class Backend:
         self.clock = clock
         self.calls = []
         self.orders = {}
+        self.first_order_id = "certord_1"
         self.current = None
         self.error = None
         self.lose_start = False
@@ -111,7 +112,7 @@ class Backend:
             assert list(csr.extensions.get_extension_for_class(x509.SubjectAlternativeName).value) == [x509.DNSName(HOST)]
             fp = fingerprint(csr.public_key())
             if fp not in self.orders:
-                self.orders[fp] = {"csr": csr, "pem": payload["csr_pem"], "id": f"certord_{len(self.orders) + 1}"}
+                self.orders[fp] = {"csr": csr, "pem": payload["csr_pem"], "id": self.first_order_id if not self.orders else f"certord_{len(self.orders) + 1}"}
             assert payload["csr_pem"] == self.orders[fp]["pem"], "restart/lost reply changed the CSR"
             if self.lose_start:
                 self.lose_start = False
@@ -776,6 +777,7 @@ async def test_failed_order_body_cleans_up_then_retries_same_key_under_live_perm
     monkeypatch.setattr(lifecycle, 'time', SimpleNamespace(time=lambda: env.clock.now))
     monkeypatch.setattr(lifecycle, 'suspend_elapsed', lambda: env.clock.monotonic)
     monkeypatch.setattr(remote_access, '_report_runtime_status_async', lambda *a, **kw: None)
+    order = env.backend.first_order_id = 'certord_' + 'a' * 32
     polls = []
     poll = env.client.poll
     def counted(**kwargs):
@@ -800,7 +802,10 @@ async def test_failed_order_body_cleans_up_then_retries_same_key_under_live_perm
         assert owner._poll_at >= env.clock.now + 120
         env.backend.advance_response['status'] = 'failed'
         await advance('failed')
-        assert owner._certificate_result.last_error_code == 'order_failed'
+        assert owner.report_fields(owner.runtime_status_request(env.config)) == {
+            'direct_state': 'certificate_failed', 'direct_reason': 'other',
+            'direct_error_code': 'order_failed', 'direct_order_id': order,
+        }
         assert owner._poll_at >= env.clock.now + 6 * 3600
         count = len(polls)
         await asyncio.sleep(2 * lifecycle.TICK_SECONDS)
@@ -811,9 +816,26 @@ async def test_failed_order_body_cleans_up_then_retries_same_key_under_live_perm
         await advance('issued')
         await _wait(lambda: rv.endpoint is not None)
         routes = [suffix for _, suffix, _ in env.backend.calls]
-        assert routes == ['certificates/orders', *['certificates/orders/certord_1/advance'] * 3,
-                          'certificates/orders', 'certificates/orders/certord_1/advance']
+        assert routes == ['certificates/orders', *[f'certificates/orders/{order}/advance'] * 3,
+                          'certificates/orders', f'certificates/orders/{order}/advance']
         assert list(env.backend.orders) == [fp]
+
+
+def test_replacement_wait_keeps_only_the_failed_orders_reference(setup):
+    env = setup
+    order = env.backend.first_order_id = 'certord_' + 'a' * 32
+    queued = env.client.poll(allowed=True)
+    fp, = env.backend.orders
+    env.backend.advance_response = dict(status='failed', public_key_fingerprint=fp)
+    failed = due(env, queued)
+    waiting = env.client.poll(allowed=True, retry=True)
+    assert waiting.status == 'new' and waiting.order_id == order
+    restarted = DirectCertificateClient().poll(allowed=True)
+    assert restarted.last_error_code == 'order_failed' and restarted.order_id == order
+    env.backend.error = TimeoutError('fixture')
+    replacement = due(env, failed)
+    assert env.backend.calls[-1][1] == 'certificates/orders'
+    assert replacement.last_error_code == 'backend_unavailable' and replacement.order_id is None
 
 
 def test_settled_server_failures_retry_after_backoff_not_the_weekly_budget(setup):

@@ -475,7 +475,8 @@ def test_managed_watch_exec_uses_stable_supervisor(tmp_path: Path, monkeypatch) 
     assert captured["kwargs"]["stdin"] == asyncio.subprocess.PIPE
     assert captured["kwargs"]["stdout"] == asyncio.subprocess.PIPE
     assert captured["kwargs"]["stderr"] == asyncio.subprocess.PIPE
-    assert captured["kwargs"]["cwd"] == str(paths.get_vibe_remote_dir())
+    assert Path(captured["kwargs"]["cwd"]).is_relative_to(paths.get_runtime_dir())
+    assert captured["kwargs"]["env"]["AVIBE_SUPERVISOR_CWD"] == str(paths.get_vibe_remote_dir())
     process = captured["process"]
     assert isinstance(process, _FakeProcess)
     assert process.stdin.closed is True
@@ -533,7 +534,8 @@ def test_managed_watch_shell_uses_stable_supervisor(tmp_path: Path, monkeypatch)
     assert captured["kwargs"]["stdin"] == asyncio.subprocess.PIPE
     assert captured["kwargs"]["stdout"] == asyncio.subprocess.PIPE
     assert captured["kwargs"]["stderr"] == asyncio.subprocess.PIPE
-    assert captured["kwargs"]["cwd"] == str(paths.get_vibe_remote_dir())
+    assert Path(captured["kwargs"]["cwd"]).is_relative_to(paths.get_runtime_dir())
+    assert captured["kwargs"]["env"]["AVIBE_SUPERVISOR_CWD"] == str(paths.get_vibe_remote_dir())
     process = captured["process"]
     assert isinstance(process, _FakeProcess)
     assert process.stdin.closed is True
@@ -952,13 +954,15 @@ def test_managed_watch_service_does_not_enqueue_after_service_lease_loss(tmp_pat
     )
     service._running = True
     service._requires_service_lease = True
-    owner_checks = iter([True, False])
+    owned = True
     monkeypatch.setattr(
         "core.watches.runtime.current_process_owns_service_instance",
-        lambda: next(owner_checks),
+        lambda *, cached=False: owned,
     )
 
     async def fake_run_cycle(*args, **kwargs):
+        nonlocal owned
+        owned = False
         return _CycleResult(exit_code=0, stdout="waiter output", stderr="", timed_out=False)
 
     monkeypatch.setattr(service, "_run_cycle", fake_run_cycle)
@@ -1267,7 +1271,7 @@ def test_managed_watch_service_lease_loss_terminates_running_waiter(tmp_path: Pa
     )
     service._requires_service_lease = True
     owner_state = {"owns": True}
-    monkeypatch.setattr("core.watches.runtime.current_process_owns_service_instance", lambda: owner_state["owns"])
+    monkeypatch.setattr("core.watches.runtime.current_process_owns_service_instance", lambda *, cached=False: owner_state["owns"])
 
     async def _run() -> tuple[int, int | None]:
         await _start_watch_service(service)
@@ -6174,13 +6178,13 @@ def test_a_pause_while_the_check_ran_refuses_its_retrying_notice_on_sqlite(tmp_p
     assert store.get_watch(watch.id).enabled is False
 
 
-def _sqlite_retrying_watch(tmp_path: Path, anchor: str, *, delay: int = 0):
+def _sqlite_retrying_watch(tmp_path: Path, anchor: str, *, delay: int = 0, cwd=None):
     store = ManagedWatchStore()
     request_store = TaskExecutionStore()
     session_id = _bare_watch_session_row(workdir=tmp_path, anchor=anchor)
     watch = store.add_watch(
         name=anchor, session_key="", session_id=session_id, session_policy="existing",
-        command=[sys.executable, "wait.py"], shell_command=None, prefix=None, cwd=None, mode="forever",
+        command=[sys.executable, "wait.py"], shell_command=None, prefix=None, cwd=cwd, mode="forever",
         timeout_seconds=5, lifetime_timeout_seconds=0, retry_exit_codes=[75], retry_delay_seconds=delay,
         post_to=None, deliver_key=None,
     )
@@ -6294,7 +6298,8 @@ async def test_forever_watch_healthy_cycles_rearm_the_failure_notice(tmp_path, m
 @pytest.mark.parametrize('problem', ['cwd', 'spawn', 'diagnostic'])
 @pytest.mark.asyncio
 async def test_forever_watch_third_failure_reports_only_the_latest_safe_reason(tmp_path, monkeypatch, problem):
-    store, requests, service, watch = _sqlite_retrying_watch(tmp_path, problem, delay=45)
+    cwd = str(tmp_path / 'missing sensitive path') if problem == 'cwd' else None
+    store, requests, service, watch = _sqlite_retrying_watch(tmp_path, problem, delay=45, cwd=cwd)
     clock = _ControlledWatchClock(datetime.now(timezone.utc))
     monkeypatch.setattr(watches_module, 'datetime', clock)
     service._running = True
@@ -6319,8 +6324,6 @@ async def test_forever_watch_third_failure_reports_only_the_latest_safe_reason(t
 
     monkeypatch.setattr(watches_module, 'asyncio', SimpleNamespace(**{**vars(asyncio), 'sleep': sleep}))
     monkeypatch.setattr(service, '_run_cycle', check)
-    if problem == 'cwd':
-        monkeypatch.setattr(watches_module, '_missing_watch_cwd_error', lambda _: 'missing sensitive path')
     await service._run_watch(watch.id)
     [notice] = requests.list_pending()
     assert delays == [45, 60, 120] and store.get_watch(watch.id).enabled

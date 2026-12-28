@@ -339,6 +339,8 @@ def prepare(
                     "../cua-driver/tools-windows-v0.31.0.json": "computer-use/tools-windows-v0.31.0.json",
                     "../cua-driver/legacy/policy.yaml": "computer-use/legacy/policy.yaml",
                     "../cua-driver/legacy/tools-windows-v0.31.0.json": "computer-use/legacy/tools-windows-v0.31.0.json",
+                    "../cua-driver/desktop-control/policy-windows.yaml": "computer-use/desktop-control/policy.yaml",
+                    "../cua-driver/desktop-control/tools-windows-v0.31.0.json": "computer-use/desktop-control/tools-windows-v0.31.0.json",
                     "../cua-driver/LICENSE.md": "computer-use/LICENSE.md",
                     "../cua-driver/sources.json": "computer-use/sources.json",
                     f"binaries/cua-driver-{target}.exe.provenance.json": "computer-use/driver-provenance.json",

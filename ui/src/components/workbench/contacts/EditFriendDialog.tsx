@@ -121,7 +121,7 @@ export function EditFriendDialog({
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="sm:max-w-md" closeLabel={t('common.close')}>
         <DialogHeader>
           <DialogTitle>{t('contacts.mailFriends.edit.title')}</DialogTitle>
         </DialogHeader>

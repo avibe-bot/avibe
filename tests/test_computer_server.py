@@ -538,11 +538,15 @@ async def test_advertised_surface_requires_session_and_drops_output_schema(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("windows", [False, True])
 async def test_desktop_tools_require_the_switch_and_stay_off_standalone_mcp(
     tmp_path: Path,
     monkeypatch,
+    windows: bool,
 ) -> None:
-    snapshot = Path("desktop/cua-driver/desktop-control/tools-v0.31.0.json")
+    monkeypatch.setattr(computer_server, "_windows_host", lambda: windows)
+    filename = "tools-windows-v0.31.0.json" if windows else "tools-v0.31.0.json"
+    snapshot = Path("desktop/cua-driver/desktop-control") / filename
     state_path, state = _state(tmp_path, snapshot_source=snapshot)
     upstream = FakeUpstream()
     enabled = False
@@ -557,6 +561,11 @@ async def test_desktop_tools_require_the_switch_and_stay_off_standalone_mcp(
     hidden = {tool["name"] for tool in await server.tools()}
     assert "get_avibe_desktop_state" not in hidden
     assert "avibe_desktop_input" not in hidden
+    if windows:
+        ordinary = json.loads((snapshot.parent.parent / filename).read_bytes())["tools"]
+        assert hidden == {tool["name"] for tool in ordinary}
+        from core.computer_use import COMPUTER_USE_WINDOWS_APPROVED_TOOL_SNAPSHOT_SHA256
+        assert state.tool_snapshot.sha256 in COMPUTER_USE_WINDOWS_APPROVED_TOOL_SNAPSHOT_SHA256
 
     refused = await server.call_tool(
         "get_avibe_desktop_state",

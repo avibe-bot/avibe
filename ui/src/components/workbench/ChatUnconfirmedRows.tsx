@@ -27,7 +27,7 @@ const SteerRow: React.FC<{
   const [attachmentsOpen, setAttachmentsOpen] = useState(false);
   const textRef = useRef<HTMLParagraphElement>(null);
   const ended = isUnconfirmedRow(item);
-  const reason = item.error?.message?.trim();
+  const reason = item.unsent_reason === 'sender_access_lost' ? t('chat.queue.unconfirmed.reasons.sender_access_lost') : item.error?.message?.trim();
   const status = !item.unsent
     ? t('chat.queue.unconfirmed.status')
     : reason ? t('chat.queue.unconfirmed.unsentReason', { reason }) : t('chat.queue.unconfirmed.unsent');

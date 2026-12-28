@@ -215,7 +215,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: python3 "$IROH_GATE_DIR/release.py" preflight --directory dist --tag "$RELEASE_TAG"
       - name: Publish only this run's verified artifacts (never latest)
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
         with:
           tag_name: ${{ inputs.release_tag }}
           target_commitish: ${{ github.sha }}

@@ -726,7 +726,8 @@ final class TurnActivityTests: XCTestCase {
 
 
     /// The shipped coordinator is switched off (11-28): a setting an earlier
-    /// build stored on reads off (and is kept as stored), and nothing starts.
+    /// build stored on reads off (and is kept as stored), nothing starts, and
+    /// only the dry-run turn prefetch runs while the stored setting is on.
     func testTheShippedCoordinatorRefusesEveryStart() async {
         XCTAssertFalse(TurnActivityCoordinator.shipsLockScreenProgress)
         defaults.set(true, forKey: "avibe.liveActivities.enabled")
@@ -737,7 +738,7 @@ final class TurnActivityTests: XCTestCase {
         await observe(owner)
         XCTAssertNil(owner.willDeactivate(registrationID: "registration-1"))
         XCTAssertTrue(cards.isEmpty)
-        XCTAssertTrue(calls.isEmpty)
+        XCTAssertTrue(calls.allSatisfy { $0.0 == "GET" && $0.1.contains("/turn?") })
     }
 
     /// Switched on (`available: true`), the feature the switch restores: a
@@ -758,7 +759,7 @@ final class TurnActivityTests: XCTestCase {
 
     /// Switched off (`available: false`): a setting an earlier build stored on
     /// reads off; turning it on, an observation and a departure start nothing
-    /// and send nothing.
+    /// and never register or delete anything (only dry-run turn prefetch runs).
     func testSwitchedOffTheCoordinatorRefusesEveryStart() async {
         defaults.set(true, forKey: "avibe.liveActivities.enabled")
         let owner = shippedCoordinator(available: false)
@@ -770,7 +771,7 @@ final class TurnActivityTests: XCTestCase {
         await owner.foreground(target: target)
         await owner.reconcile(target: target)
         XCTAssertTrue(cards.isEmpty)
-        XCTAssertTrue(calls.isEmpty)
+        XCTAssertTrue(calls.allSatisfy { $0.0 == "GET" && $0.1.contains("/turn?") })
     }
 
     /// A user who switched the setting on, then ran a switched-off build, then
@@ -815,19 +816,386 @@ final class TurnActivityTests: XCTestCase {
 
     /// The coordinator as the App builds it: no `available` argument, so it
     /// follows `shipsLockScreenProgress`, unless a test passes one.
-    private func shippedCoordinator(available: Bool? = nil) -> TurnActivityCoordinator {
-        let owner = TurnActivityCoordinator(defaults: defaults, enabled: { true }, activities: { self.cards }, create: { attributes, state in
+    private func shippedCoordinator(
+        available: Bool? = nil,
+        enabled: @escaping @MainActor () -> Bool = { true },
+        now: @escaping @MainActor () -> Date = { Date() },
+        response: TurnActivityCoordinator.Request? = nil,
+        mayRequest: @escaping @MainActor (TurnActivityCoordinator.Target) -> Bool = { _ in true },
+        active: @escaping @MainActor () -> Bool = { true },
+        pathUse: DirectPathUse = DirectPathUse(seconds: { 0 }, app: "92.2")
+    ) -> TurnActivityCoordinator {
+        let owner = TurnActivityCoordinator(defaults: defaults, now: now, enabled: enabled, activities: { self.cards }, create: { attributes, state in
             let card = FakeTurnActivity(attributes: attributes, content: state)
             self.cards.append(card)
             return card
-        }, request: { _, method, path, body in
+        }, request: { target, method, path, body in
             self.calls.append((method, path, body))
+            if let response { return try await response(target, method, path, body) }
             if path.contains("/turn?") { return .init(status: 200, json: ["turn": self.initial], redirected: false) }
             return .init(status: 200, json: ["activity": self.initial.merging(["status": "tracking"]) { _, new in new }], redirected: false)
-        }, mayRequest: { _ in true }, available: available ?? TurnActivityCoordinator.shipsLockScreenProgress,
-           isActive: { true }, beginBackgroundTask: { _ in {} })
+        }, mayRequest: mayRequest, available: available ?? TurnActivityCoordinator.shipsLockScreenProgress,
+           isActive: active, beginBackgroundTask: { _ in {} }, pathUse: pathUse)
         owner.selectTarget(target)
         return owner
+    }
+
+    private final class SendableClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var date: Date
+        init(_ date: Date = Date(timeIntervalSince1970: 1795001000)) { self.date = date }
+        var now: Date { lock.withLock { date } }
+        var seconds: Int { lock.withLock { Int(date.timeIntervalSince1970) } }
+        func advance(_ interval: TimeInterval) { lock.withLock { date = date.addingTimeInterval(interval) } }
+    }
+
+    func testTurnObservationCapabilityIsAdvertisedWithoutLockScreenProgress() {
+        XCTAssertEqual(NativeShellMetadata.capabilities["turnObservation"], 1)
+        XCTAssertNil(NativeShellMetadata.capabilities["lockScreenProgress"])
+        XCTAssertNil(NativeShellMetadata.capabilities["liveActivities"])
+    }
+
+    func testDryRunSettingFalseOrUnsetMakesNoRequestAndRecordsOnlyWithConversationOnScreen() async throws {
+        let clock = SendableClock()
+        let use = DirectPathUse(seconds: { clock.seconds }, app: "92.2")
+        let scope = DirectPathUse.Scope(store: target.storeID, host: "one.example")
+
+        for settingValue in [nil, false] as [Bool?] {
+            defaults.removePersistentDomain(forName: suite)
+            if let settingValue { defaults.set(settingValue, forKey: "avibe.liveActivities.enabled") }
+            calls.removeAll()
+            let owner = shippedCoordinator(available: false, now: { clock.now }, pathUse: use)
+            // No conversation on screen: departure emits nothing and sends nothing.
+            XCTAssertNil(owner.willDeactivate(registrationID: "registration-1"))
+            XCTAssertEqual(use.takePendingTurnCards(for: scope), [])
+
+            // Running conversation on screen with setting off/unset: no prefetch request.
+            await observe(owner, running: true)
+            clock.advance(1.25)
+            XCTAssertNil(owner.willDeactivate(registrationID: "registration-1"))
+            await owner.foreground(target: target)
+            XCTAssertTrue(cards.isEmpty)
+            XCTAssertTrue(calls.isEmpty)
+            XCTAssertNil(defaults.data(forKey: "avibe.liveActivities.turns.v1"))
+            XCTAssertEqual(defaults.object(forKey: "avibe.liveActivities.enabled") as? Bool, settingValue)
+
+            let rows = use.takePendingTurnCards(for: scope)
+            XCTAssertEqual(rows.count, 1)
+            let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(rows[0].utf8)) as? [String: Any])
+            XCTAssertEqual(obj["outcome"] as? String, "setting_off")
+            XCTAssertEqual(obj["lookup"] as? String, "none")
+            XCTAssertEqual(obj["lookup_ms"] as? Int, -1)
+            XCTAssertEqual(obj["running_ms"] as? Int, 1250)
+
+            // Leaving the chat clears observation; next departure emits nothing.
+            await owner.observe(nil)
+            XCTAssertNil(owner.willDeactivate(registrationID: "registration-1"))
+            XCTAssertEqual(use.takePendingTurnCards(for: scope), [])
+        }
+    }
+
+    func testDryRunRecordsEveryOutcomeWithoutCreatingRegisteringSavingOrEnding() async throws {
+        let clock = SendableClock()
+        let use = DirectPathUse(seconds: { clock.seconds }, app: "92.2")
+        let scope = DirectPathUse.Scope(store: target.storeID, host: "one.example")
+        let otherTarget = TurnActivityCoordinator.Target(
+            accountID: target.accountID,
+            instanceOrigin: "https://two.example",
+            storeID: target.storeID
+        )
+        let otherScope = DirectPathUse.Scope(store: target.storeID, host: "two.example")
+
+        var systemEnabled = true
+        var isActive = true
+        var confirmed = true
+        var turnStatus = 200
+        var turnJSON: [String: Any]? = ["turn": initial]
+        var createCount = 0
+
+        defaults.set(true, forKey: "avibe.liveActivities.enabled")
+        let existingCard = FakeTurnActivity(
+            attributes: TurnActivityAttributes(
+                agentName: "Existing", sessionTitle: nil,
+                accountID: target.accountID, instanceOrigin: target.instanceOrigin,
+                sessionID: "old-session", turnID: "old-turn"
+            ),
+            content: .init(phase: .working, startedAt: 1795000000, endedAt: nil, confirmedAt: 1795000000)
+        )
+        cards = [existingCard]
+
+        let owner = TurnActivityCoordinator(
+            defaults: defaults,
+            now: { clock.now },
+            enabled: { systemEnabled },
+            activities: { self.cards },
+            create: { attributes, state in
+                createCount += 1
+                let card = FakeTurnActivity(attributes: attributes, content: state)
+                self.cards.append(card)
+                return card
+            },
+            request: { _, method, path, body in
+                self.calls.append((method, path, body))
+                clock.advance(0.05)
+                return .init(status: turnStatus, json: turnJSON, redirected: false)
+            },
+            mayRequest: { _ in confirmed },
+            available: false,
+            isActive: { isActive },
+            beginBackgroundTask: { _ in { XCTFail("dry run must not take a background lease") } },
+            pathUse: use
+        )
+        owner.selectTarget(target)
+
+        func takeSingle(from targetScope: DirectPathUse.Scope = scope) throws -> (String, [String: Any]) {
+            let rows = use.takePendingTurnCards(for: targetScope)
+            XCTAssertEqual(rows.count, 1)
+            let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(rows[0].utf8)) as? [String: Any])
+            return (rows[0], obj)
+        }
+
+        // 1. setting_off
+        defaults.set(false, forKey: "avibe.liveActivities.enabled")
+        await observe(owner, sessionID: "secret-session-id", running: true)
+        XCTAssertNil(owner.willDeactivate(registrationID: "secret-reg-id"))
+        XCTAssertEqual(try takeSingle().1["outcome"] as? String, "setting_off")
+        defaults.set(true, forKey: "avibe.liveActivities.enabled")
+        await owner.observe(nil)
+
+        // 2. system_off
+        systemEnabled = false
+        await observe(owner, sessionID: "secret-session-id", running: true)
+        XCTAssertNil(owner.willDeactivate(registrationID: "secret-reg-id"))
+        XCTAssertEqual(try takeSingle().1["outcome"] as? String, "system_off")
+        systemEnabled = true
+
+        // 3. not_active
+        isActive = false
+        XCTAssertNil(owner.willDeactivate(registrationID: "secret-reg-id"))
+        XCTAssertEqual(try takeSingle().1["outcome"] as? String, "not_active")
+        isActive = true
+
+        // 4. not_running
+        await observe(owner, sessionID: "secret-session-id", running: false)
+        XCTAssertNil(owner.willDeactivate(registrationID: "secret-reg-id"))
+        let notRunning = try takeSingle().1
+        XCTAssertEqual(notRunning["outcome"] as? String, "not_running")
+        XCTAssertEqual(notRunning["lookup"] as? String, "none")
+        XCTAssertEqual(notRunning["lookup_ms"] as? Int, -1)
+        XCTAssertEqual(notRunning["running_ms"] as? Int, -1)
+
+        // 5. other_instance
+        await observe(owner, sessionID: "secret-session-id", running: true)
+        XCTAssertNil(owner.willDeactivate(registrationID: "secret-reg-id", target: otherTarget))
+        XCTAssertEqual(try takeSingle(from: otherScope).1["outcome"] as? String, "other_instance")
+
+        // 6. not_confirmed (both via mayRequest == false and via bootstrap confirmed == false)
+        confirmed = false
+        XCTAssertNil(owner.willDeactivate(registrationID: "secret-reg-id"))
+        XCTAssertEqual(try takeSingle().1["outcome"] as? String, "not_confirmed")
+        confirmed = true
+        XCTAssertNil(owner.willDeactivate(registrationID: "secret-reg-id", confirmed: false))
+        XCTAssertEqual(try takeSingle().1["outcome"] as? String, "not_confirmed")
+
+        // 7. no_turn
+        turnStatus = 409
+        turnJSON = ["error": "no_active_turn"]
+        await observe(owner, sessionID: "secret-session-id-2", running: true)
+        XCTAssertNil(owner.willDeactivate(registrationID: "secret-reg-id"))
+        let noTurn = try takeSingle().1
+        XCTAssertEqual(noTurn["outcome"] as? String, "no_turn")
+        XCTAssertEqual(noTurn["lookup"] as? String, "no_active_turn")
+
+        // 8. no_push_registration (does NOT consume turn in dryRunShownTurns)
+        turnStatus = 200
+        turnJSON = ["turn": initial]
+        await observe(owner, sessionID: "secret-session-id-3", running: true)
+        XCTAssertNil(owner.willDeactivate(registrationID: nil))
+        let noPush = try takeSingle().1
+        XCTAssertEqual(noPush["outcome"] as? String, "no_push_registration")
+        XCTAssertEqual(noPush["lookup"] as? String, "ok")
+
+        // 9. would_start (consumes turn in in-memory dryRunShownTurns only)
+        XCTAssertNil(owner.willDeactivate(registrationID: "secret-reg-id"))
+        clock.advance(12)
+        let (rawWouldStart, wouldStart) = try takeSingle()
+        XCTAssertEqual(wouldStart["outcome"] as? String, "would_start")
+        XCTAssertEqual(wouldStart["lookup"] as? String, "ok")
+        XCTAssertEqual(wouldStart["lookup_ms"] as? Int, 50)
+        XCTAssertEqual(wouldStart["age_s"] as? Int, 12)
+        // No private text (ids, names, titles, hosts, registration) ever enters the record.
+        for privateText in ["secret-session-id", "首席安全官", "依赖审计", "one.example", "turn-1", "secret-reg-id"] {
+            XCTAssertFalse(rawWouldStart.contains(privateText), "leaked \(privateText) in \(rawWouldStart)")
+        }
+
+        // 10. already_shown (second departure on same Turn)
+        XCTAssertNil(owner.willDeactivate(registrationID: "secret-reg-id"))
+        XCTAssertEqual(try takeSingle().1["outcome"] as? String, "already_shown")
+
+        // Dry run never created, registered, saved to ledger/defaults, or ended existing cards.
+        XCTAssertEqual(createCount, 0)
+        XCTAssertEqual(cards.count, 1)
+        XCTAssertEqual(existingCard.state, .active)
+        XCTAssertTrue(calls.allSatisfy { $0.0 == "GET" && $0.1.contains("/turn?") })
+        XCTAssertNil(defaults.data(forKey: "avibe.liveActivities.turns.v1"))
+        XCTAssertTrue(defaults.bool(forKey: "avibe.liveActivities.enabled"))
+
+        // A relaunched switched-on coordinator still sees turn-1 as NOT shown in the persisted ledger.
+        let onLater = shippedCoordinator(available: true, now: { clock.now }, pathUse: use)
+        await observe(onLater, sessionID: "secret-session-id-3", running: true)
+        await onLater.willDeactivate(registrationID: "secret-reg-id")?.value
+        XCTAssertEqual(cards.count, 2)
+        await onLater.endAll(reason: "logout")
+    }
+
+    func testDryRunLookupStatesAndTimingsDistinguishPendingNoActiveTurnRefusedNoAnswerAndBadAnswer() async throws {
+        let clock = SendableClock()
+        let use = DirectPathUse(seconds: { clock.seconds }, app: "92.2")
+        let scope = DirectPathUse.Scope(store: target.storeID, host: "one.example")
+        defaults.set(true, forKey: "avibe.liveActivities.enabled")
+
+        // 1. Pending lookup: leave occurs while GET /turn is still suspended.
+        var resumePending: CheckedContinuation<Void, Never>?
+        let pendingOwner = shippedCoordinator(
+            available: false,
+            now: { clock.now },
+            response: { _, _, _, _ in
+                await withCheckedContinuation { resumePending = $0 }
+                clock.advance(0.3)
+                return .init(status: 200, json: ["turn": self.initial], redirected: false)
+            },
+            pathUse: use
+        )
+        let observeTask = Task { await self.observe(pendingOwner, sessionID: "ses-pending", running: true) }
+        while resumePending == nil { await Task.yield() }
+        clock.advance(0.24)
+        XCTAssertNil(pendingOwner.willDeactivate(registrationID: "r"))
+        resumePending?.resume()
+        await observeTask.value
+
+        let pendingRow = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(XCTUnwrap(use.takePendingTurnCards(for: scope).first).utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(pendingRow["outcome"] as? String, "no_turn")
+        XCTAssertEqual(pendingRow["lookup"] as? String, "pending")
+        XCTAssertEqual(pendingRow["lookup_ms"] as? Int, 240)
+        XCTAssertEqual(pendingRow["running_ms"] as? Int, 240)
+
+        // 2. Finished lookup words: no_active_turn, refused (401 + redirect), no_answer (503 + throw), bad_answer (200 invalid + 500).
+        let cases: [(String, @MainActor () throws -> VoiceCaptureInstanceClient.Response, String)] = [
+            ("ses-409", { .init(status: 409, json: ["error": "no_active_turn"], redirected: false) }, "no_active_turn"),
+            ("ses-401", { .init(status: 401, json: ["error": "remote_access_login_required"], redirected: false) }, "refused"),
+            ("ses-redir", { .init(status: 0, json: nil, redirected: true) }, "refused"),
+            ("ses-503", { .init(status: 503, json: ["error": "service_unavailable"], redirected: false) }, "no_answer"),
+            ("ses-err", { throw URLError(.notConnectedToInternet) }, "no_answer"),
+            ("ses-bad200", { .init(status: 200, json: ["turn": ["turn_id": ""]], redirected: false) }, "bad_answer"),
+            ("ses-500", { .init(status: 500, json: nil, redirected: false) }, "bad_answer"),
+        ]
+        for (sid, makeResponse, expectedLookup) in cases {
+            let owner = shippedCoordinator(
+                available: false,
+                now: { clock.now },
+                response: { _, _, _, _ in
+                    clock.advance(0.085)
+                    return try makeResponse()
+                },
+                pathUse: use
+            )
+            await observe(owner, sessionID: sid, running: true)
+            clock.advance(1.5)
+            XCTAssertNil(owner.willDeactivate(registrationID: "r"))
+            let row = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: Data(XCTUnwrap(use.takePendingTurnCards(for: scope).first).utf8)) as? [String: Any]
+            )
+            XCTAssertEqual(row["outcome"] as? String, "no_turn", sid)
+            XCTAssertEqual(row["lookup"] as? String, expectedLookup, sid)
+            XCTAssertEqual(row["lookup_ms"] as? Int, 85, sid)
+            XCTAssertEqual(row["running_ms"] as? Int, 1585, sid)
+        }
+
+        // 3. Local mayRequest refusal during observe leaves lookup as `none` (not asked), not `refused`.
+        var mayAsk = false
+        let localUnconfirmedOwner = shippedCoordinator(
+            available: false,
+            now: { clock.now },
+            mayRequest: { _ in mayAsk },
+            pathUse: use
+        )
+        await observe(localUnconfirmedOwner, sessionID: "ses-unasked", running: true)
+        mayAsk = true
+        XCTAssertNil(localUnconfirmedOwner.willDeactivate(registrationID: "r"))
+        let unaskedRow = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(XCTUnwrap(use.takePendingTurnCards(for: scope).first).utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(unaskedRow["outcome"] as? String, "no_turn")
+        XCTAssertEqual(unaskedRow["lookup"] as? String, "none")
+        XCTAssertEqual(unaskedRow["lookup_ms"] as? Int, -1)
+
+        // 4. Dry-run foreground asks again when stored setting is on.
+        var foregroundStatus = 409
+        var foregroundJSON: [String: Any]? = ["error": "no_active_turn"]
+        let fgOwner = shippedCoordinator(
+            available: false,
+            now: { clock.now },
+            response: { _, _, _, _ in
+                clock.advance(0.04)
+                return .init(status: foregroundStatus, json: foregroundJSON, redirected: false)
+            },
+            pathUse: use
+        )
+        await observe(fgOwner, sessionID: "ses-fg", running: true)
+        XCTAssertNil(fgOwner.willDeactivate(registrationID: "r"))
+        let fgFirst = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(XCTUnwrap(use.takePendingTurnCards(for: scope).first).utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(fgFirst["outcome"] as? String, "no_turn")
+        XCTAssertEqual(fgFirst["lookup"] as? String, "no_active_turn")
+
+        foregroundStatus = 200
+        foregroundJSON = ["turn": initial]
+        await fgOwner.foreground(target: target)
+        XCTAssertNil(fgOwner.willDeactivate(registrationID: "r"))
+        let fgSecond = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(XCTUnwrap(use.takePendingTurnCards(for: scope).first).utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(fgSecond["outcome"] as? String, "would_start")
+        XCTAssertEqual(fgSecond["lookup"] as? String, "ok")
+        XCTAssertEqual(fgSecond["lookup_ms"] as? Int, 40)
+
+        // 5. running_ms persists across title updates on the same running conversation and caps at 600000.
+        let capOwner = shippedCoordinator(available: false, now: { clock.now }, pathUse: use)
+        await capOwner.observe(.init(sessionID: "ses-cap", agentName: "Vibey", sessionTitle: "A", running: true, target: target))
+        clock.advance(700)
+        await capOwner.observe(.init(sessionID: "ses-cap", agentName: "Vibey", sessionTitle: "B", running: true, target: target))
+        XCTAssertNil(capOwner.willDeactivate(registrationID: "r"))
+        let capRow = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(XCTUnwrap(use.takePendingTurnCards(for: scope).first).utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(capRow["outcome"] as? String, "would_start")
+        XCTAssertEqual(capRow["lookup"] as? String, "ok")
+        XCTAssertEqual(capRow["running_ms"] as? Int, 600_000)
+    }
+
+    func testRealPathRefusesDifferentTargetAndUnconfirmedBootstrap() async {
+        defaults.set(true, forKey: "avibe.liveActivities.enabled")
+        let owner = shippedCoordinator(available: true)
+        let otherTarget = TurnActivityCoordinator.Target(
+            accountID: target.accountID,
+            instanceOrigin: "https://two.example",
+            storeID: target.storeID
+        )
+        await observe(owner)
+        calls.removeAll()
+
+        XCTAssertNil(owner.willDeactivate(registrationID: "registration-1", target: otherTarget))
+        XCTAssertNil(owner.willDeactivate(registrationID: "registration-1", target: target, confirmed: false))
+        XCTAssertTrue(cards.isEmpty)
+        XCTAssertTrue(calls.isEmpty)
+
+        await owner.willDeactivate(registrationID: "registration-1", target: target, confirmed: true)?.value
+        XCTAssertEqual(cards.count, 1)
+        XCTAssertTrue(calls.contains { $0.0 == "PUT" })
+        await owner.endAll(reason: "logout")
     }
 
     func testDeviceSettingDefaultsOffAndPersistsWithoutStartingAnything() async {

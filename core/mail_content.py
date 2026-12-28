@@ -46,7 +46,7 @@ class Content:
         check_name(self.to_name)
         if not isinstance(self.from_avibe, str) or not _LABEL.fullmatch(self.from_avibe):
             raise ValueError
-        if self.head is not None or not _uuid(self.request) or self.type not in ("letter", "request", "receipt"):
+        if self.head is not None or not _uuid(self.request) or self.type not in ("letter", "request", "receipt", "stranger"):
             raise ValueError
         if not isinstance(self.subject, str) or len(self.subject) > MAX_SUBJECT_CHARS or _CONTROL.search(self.subject):
             raise ValueError
@@ -62,14 +62,17 @@ class Content:
                 raise ValueError
         if not isinstance(self.body, str) or len(self.body.encode("utf-8")) > MAX_BODY_BYTES:
             raise ValueError
-        if self.type != "letter" and (self.hops or self.in_reply_to is not None or self.thread_id is not None):
+        if self.type not in ("letter", "stranger") and (self.hops or self.in_reply_to is not None or self.thread_id is not None):
             raise ValueError
         if self.type == "receipt":
             if not _uuid(self.letter) or self.body or self.subject:
                 raise ValueError
         elif self.letter is not None:
             raise ValueError
-        if self.type == "request":
+        if self.type == "stranger":  # Nothing comes back for it, so there is nothing to prove.
+            if self.receipt is not None or not self.body.strip():
+                raise ValueError
+        elif self.type == "request":
             if self.receipt is not None or len(self.subject) > 64 or len(self.body) > 100 or _CONTROL.search(self.body):
                 raise ValueError
         else:
@@ -115,6 +118,6 @@ def parse_content(data: bytes, *, letter_id: str) -> Content:
     version = header.pop("v")
     if type(version) is not int or version != 2 or header.pop("content_type") != _CONTENT_TYPE or header.pop("headers") != {}:
         raise ValueError
-    if header["type"] == "request" and header["request"] != letter_id:
+    if header["type"] in ("request", "stranger") and header["request"] != letter_id:
         raise ValueError
     return Content(from_name=header.pop("from"), to_name=header.pop("to"), **header, body=data[4 + size:].decode("utf-8"))

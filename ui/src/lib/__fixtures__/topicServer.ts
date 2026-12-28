@@ -2,8 +2,14 @@ import { vi } from 'vitest';
 
 import { ApiError, type WorkbenchEventHandlers, type WorkbenchProject, type WorkbenchSession } from '@/context/ApiContext';
 
-import type { TopicPlace, TopicSentence } from '../topicList/types';
-import type { TopicListAnswer, TopicPageAnswer, TopicWireRow } from '../topicList/wire';
+import type { TopicPlace, TopicSearchParams, TopicSentence } from '../topicList/types';
+import type {
+  PartnerTopicsPageAnswer,
+  TopicListAnswer,
+  TopicPageAnswer,
+  TopicSearchAnswer,
+  TopicWireRow,
+} from '../topicList/wire';
 
 // A server for the one list of topics, as the wire describes it: it holds chats,
 // answers the reads and the move from what it holds at the moment it is asked, and
@@ -24,7 +30,7 @@ export type Chat = {
 };
 
 type Page = { rows: TopicWireRow[]; next: string | null; unread_rest: number };
-type Request = { what: 'list' | 'page' | 'row' | 'move'; detail: string; release: () => void; fail?: Error };
+type Request = { what: 'list' | 'page' | 'search' | 'row' | 'move'; detail: string; release: () => void; fail?: Error };
 
 /** ``seconds`` after a fixed noon, as the server writes times: whole seconds. */
 export const at = (seconds: number) => new Date(Date.UTC(2026, 0, 5, 12, 0, seconds)).toISOString().replace('.000Z', '+00:00');
@@ -135,6 +141,32 @@ export function topicServer({ projects }: { projects: string[] }) {
       ask('page', `${place ?? 'root'}:${limit}${cursor ? ' on' : ''}`, (): TopicPageAnswer => ({
         ...pageOf(place, limit, cursor), total: inPlace(place).length, unread: unreadOf(inPlace(place)),
       }))),
+    readPartnerTopicsPage: vi.fn(
+      ({ partner, cursor, limit = 3 }: { partner: string; cursor?: string | null; limit?: number }) =>
+        ask('page', `partner:${partner}:${limit}${cursor ? ' on' : ''}`, (): PartnerTopicsPageAnswer => ({
+          rows: [],
+          next: null,
+        })),
+    ),
+    searchTopicList: vi.fn(({ q = '', limit = 12, exclude }: TopicSearchParams = {}) =>
+      ask('search', `${q}:${limit}${exclude ? ` -${exclude}` : ''}`, (): TopicSearchAnswer => {
+        const needle = q.trim().toLowerCase();
+        const allowed = new Set<TopicPlace>([null, ...server.projects]);
+        const rows = [...chats.values()]
+          .filter((chat) => allowed.has(chat.place) && chat.id !== exclude)
+          .filter((chat) => !needle || chat.title.toLowerCase().includes(needle))
+          .sort((a, b) => (sortKey(a) < sortKey(b) ? 1 : -1))
+          .slice(0, limit)
+          .map((chat) => ({
+            id: chat.id,
+            title: chat.title || null,
+            pinned: chat.pinned,
+            sorted_at: chat.at,
+            partner: null,
+            agent_backend: 'vibey',
+          }));
+        return { rows };
+      })),
     readTopicRow: vi.fn((id: string) => ask('row', id, () => (chats.has(id) ? rowOf(chats.get(id)!) : null))),
     moveSession: vi.fn((id: string, place: TopicPlace, { confirmShared = false }: { confirmShared?: boolean } = {}) =>
       ask('move', `${id} ${place ?? 'root'}${confirmShared ? ' confirmed' : ''}`, () => {
@@ -178,7 +210,7 @@ export function topicServer({ projects }: { projects: string[] }) {
       const chat = structuredClone(chats.get(id)!);
       return () => tell((to) => to.onInboxSessionUpdated?.({
         session_id: id, scope_id: chat.place && `avibe::project::${chat.place}`, project_id: chat.place, project_name: null,
-        title: chat.title, last_activity_at: chat.at, last_message_author: 'agent', replied: false,
+        title: chat.title, last_activity_at: chat.at, last_message_author: 'agent',
         preview_text: chat.sentence?.text ?? '', preview_at: chat.sentence?.at ?? null,
         unread_count: chat.unread, unread: chat.unread > 0, sentence: chat.sentence, sorted_at: chat.at,
       }));

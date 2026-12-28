@@ -272,7 +272,7 @@ def test_logical_file_bytes_and_checkpoint_counts(tmp_path):
 
     path = tmp_path / "sensitive-name"
     path.write_bytes(b"first\nsecond\n")
-    _load(str(path), str(path), 1, 1, lambda: False)
+    list(_load(str(path), str(path), 1, 1, lambda: False))
     store = SnapshotStore(tmp_path)
     directory = store.directory("sensitive-session")
     directory.mkdir(parents=True)
