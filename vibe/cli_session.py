@@ -880,7 +880,7 @@ def _session_update(args, invocation: _ServiceInvocation):
             if "scope_id" in updates:
                 now.append(f"move {session_id} {'--project NAME' if updates['scope_id'] else '--no-project'}")
             if "visibility" in updates:
-                now.append(f"{'restore' if updates['visibility'] == 'foreground' else 'archive'} {session_id}")
+                now.append(f"{'restore' if updates['visibility'] == 'foreground' else 'end'} {session_id}")
             raise cli.TaskCliError(
                 f"{session_id} is a topic, not a Session", code="use_vibe_topic", help_command="vibe topic --help",
                 hint="This is now: " + "; ".join(f"vibe topic {command}" for command in now) if now

@@ -12,7 +12,7 @@ from core.agent_session_context import session_model_settings
 from core.agent_core.harness.context import messages_tokens
 from core.agent_core.harness.projection import context_view
 from core.agent_core.tools.paths import run_to_end
-from storage import restore_points as store, rooms, topic_list_setting
+from storage import messages_service, restore_points as store, rooms, topic_list_setting
 from storage.agent_session_rows import session_route_settings, session_speed
 from storage.context_return import topics_said_in
 from storage.context_versions import PointError, capture, decode, display_ids
@@ -89,7 +89,11 @@ def _read(conn, sid, point_id, busy):
     document, entries = decode(version_id, body)
     tokens = messages_tokens(context_view(entries).messages)
     # What was said in a topic stays there. The page says beside the count that the partner forgets it.
-    disappearing = {mid for mid in display_ids(conn, sid) if not mid.startswith(rooms.TOPIC_INPUT)}.difference(document["display"])
+    # Quiet bot-profile / topic lifecycle markers are factual timeline lines, not rolled-back dialogue.
+    disappearing = {
+        mid for mid in display_ids(conn, sid)
+        if not mid.startswith(rooms.TOPIC_INPUT) and not mid.startswith(messages_service.BOT_PROFILE_ID_PREFIX)
+    }.difference(document["display"])
     topics = topic_list_setting.enabled(conn) and rooms.topics_of(conn, sid)
     try:
         estimate = _estimate(conn, sid, tokens)

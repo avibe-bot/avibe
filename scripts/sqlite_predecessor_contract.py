@@ -107,6 +107,7 @@ OPENER_REQUIRES_REFUSAL = frozenset({
     '20261226_0149',  # Ordinary open checks browser_handover_grants.topic_id in model metadata.
     '20261226_0150',  # Head admission requires mail_known, and every mail read names the stranger column.
     '20261226_0151',  # A mail read names the outside column.
+    '20261228_0157',  # Message marks are required model tables; only the service may upgrade a held home.
     '20261228_0153',  # Session projections include marked_unread_at.
     '20261228_0155',  # Head admission and Vault factor reads require the new nullable custody columns.
     '20261227_0152',  # Head admission requires the two message_search_words tables in model metadata.
