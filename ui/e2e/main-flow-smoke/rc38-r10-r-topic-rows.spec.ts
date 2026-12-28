@@ -302,10 +302,18 @@ test('Row 10 Point R1+R3 (#6862): ArchivedChatsRow glide (0->1, 1->2), resting g
     // --- R3: Expand Smoke Workspace (14 ordinary chats), scroll near lower edge, Archive -> Cancel => scroll stays put!
     //         Then open New Project dialog -> Cancel => scroll stays put! ---
     await phone.locator('main').getByText(seed.project_name).first().click();
-    const lowerChat = phone.locator(`a[data-topic="${seed.lower_chat_id}"]`).first();
+    await expect(phone.locator('main a[data-topic]').first()).toBeVisible({ timeout: 12_000 });
+    // Expand "More" if project chats are paginated so the list is tall enough to scroll
+    const moreBtn = phone.locator('main').getByRole('button', { name: /更多|加载更多|Show more|More/i }).first();
+    if (await waitVisible(moreBtn, 1_500)) {
+      await moreBtn.click();
+      await phone.waitForTimeout(400);
+    }
+    const lowerChat = phone.locator('main a[data-topic]').last();
     await expect(lowerChat).toBeVisible({ timeout: 12_000 });
+    const lowerChatId = (await lowerChat.getAttribute('data-topic'))!;
     await lowerChat.scrollIntoViewIfNeeded();
-    await phone.waitForTimeout(300);
+    await phone.waitForTimeout(350);
 
     const readScroll = () =>
       phone.evaluate(() => {
@@ -315,8 +323,8 @@ test('Row 10 Point R1+R3 (#6862): ArchivedChatsRow glide (0->1, 1->2), resting g
         return { windowY: Math.round(window.scrollY), elTop: scroller ? Math.round(scroller.scrollTop) : 0 };
       });
     const scrollBeforeArchive = await readScroll();
-    await pullTopicRowTouch(phone, `a[data-topic="${seed.lower_chat_id}"]`, 100);
-    const archBtn = phone.locator(`[data-flip-id="${seed.lower_chat_id}"] [data-topic-swipe-action]`).filter({ hasText: /归档|Archive/i }).first();
+    await pullTopicRowTouch(phone, `a[data-topic="${lowerChatId}"]`, 100);
+    const archBtn = phone.locator(`[data-flip-id="${lowerChatId}"] [data-topic-swipe-action]`).filter({ hasText: /归档|Archive/i }).first();
     await expect(archBtn).toBeVisible({ timeout: 8_000 });
     await archBtn.click();
     const cancelArch = phone.getByRole('button', { name: /取消|Cancel/i }).first();

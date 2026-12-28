@@ -381,7 +381,8 @@ with engine.begin() as conn:
         conn, agent_id=main_agent_id, title="Previously Ended Topic", project_id=None, opened_from=None, title_source="user",
     )
     svc.append(conn, scope_id=None, session_id=already_ended, platform="avibe", author="user", message_type="user", text="Old topic")
-    sessions.set_partner_topic_archived(conn, already_ended, True)
+    from vibe.authorization import instance_owner_context
+    sessions.set_partner_topic_archived(conn, already_ended, True, authorization_context=instance_owner_context())
     time.sleep(0.05)
 
     solo_top = sessions.create_partner_topic(

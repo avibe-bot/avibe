@@ -387,8 +387,8 @@ test('Row 5 Point L (#6843): Dark & Light on 10 pages, measured RGB ladder, fram
           shots.push(await saveShot(dPage, outDir, 'dark-desk-01b-inbox-todos.png'));
         }
         if (item.key === '02-chat-rich') {
-          // Verify chat header frame base RGB = (14, 14, 24)
-          const chatHdrBg = await dPage.locator('header').first().evaluate((el) => getComputedStyle(el).backgroundColor);
+          // Verify chat header frame ([data-chat-header]) base RGB = (14, 14, 24)
+          const chatHdrBg = await dPage.locator('[data-chat-header]').first().evaluate((el) => getComputedStyle(el).backgroundColor);
           observations['dark-chat-header-bg'] = chatHdrBg;
           const hdrRgb = parseRgb(chatHdrBg);
           if (!hdrRgb || rgbStr(hdrRgb) !== 'rgb(14, 14, 24)') {

@@ -416,7 +416,10 @@ test('Row 5 Point T (#6847): button & partial-quote todo answers + 收藏 Undo o
       const r2 = page.locator(`[data-message-id="${top2.msg_id}"]`).first();
       await r2.locator('[data-message-bubble]').first().click();
       await expect(page.locator('[data-bar-keep]').first()).toBeVisible({ timeout: 8_000 });
-      await page.locator('[data-bar-keep]').first().click();
+      await Promise.all([
+        page.waitForResponse((res) => res.request().method() === 'PUT' && res.url().includes('/keep') && res.status() < 400, { timeout: 10_000 }),
+        page.locator('[data-bar-keep]').first().click(),
+      ]);
       await expect(r2.locator('[data-kept-mark]').first()).toBeVisible({ timeout: 8_000 });
 
       await gotoWithRetry(page, `${origin}/search`, 25_000, issues);

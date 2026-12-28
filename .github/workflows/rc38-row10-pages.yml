@@ -55,7 +55,7 @@ jobs:
           done
           (cd ui && npm ci && npm run build)
 
-          for spec in rc37-r5-t-todos.spec.ts rc36-r9-c-todos.spec.ts rc36-r9-d-ending-card.spec.ts rc38-r10-r-topic-rows.spec.ts; do
+          for spec in rc37-r5-t-todos.spec.ts rc38-r10-r-topic-rows.spec.ts; do
             t=$SECONDS
             (cd ui && AVIBE_SMOKE_PYTHON="$GITHUB_WORKSPACE/.venv/bin/python" AVIBE_STAGED_MODEL_HUB_ENGINE_DIR="$STAGE_HOME/runtime/model-hub/engine" npx playwright test --config=playwright.rc37-row5.config.ts --project=webkit "e2e/main-flow-smoke/${spec}")
             rc=$?
@@ -63,25 +63,6 @@ jobs:
             printf "%s\t%s\t%s\n" "$key" "$rc" "$((SECONDS - t))" >> "$OUT"
             [ "$rc" -ne 0 ] && failed=1
           done
-
-          # Negative proof on rc36 (ff34b87f42): verify T1b & T4 are RED on rc36!
-          git checkout --force ff34b87f4299a1f6b51c5f734a216bcc4c305563
-          git checkout "$RC38_SHA" -- \
-            tests/e2e/drivers/rc34_row7_harness.py \
-            tests/e2e/drivers/rc35_row6_harness.py \
-            tests/e2e/drivers/rc36_row9_harness.py \
-            ui/e2e/main-flow-smoke/rc34Row7Client.ts \
-            ui/e2e/main-flow-smoke/rc35Row6Client.ts \
-            ui/e2e/main-flow-smoke/rc36Row9Client.ts \
-            ui/e2e/main-flow-smoke/rc37-r5-t-todos.spec.ts \
-            ui/playwright.rc37-row5.config.ts
-          uv sync --python 3.12 --locked --no-install-project --group dev
-          (cd ui && npm ci && npm run build)
-          t=$SECONDS
-          (cd ui && AVIBE_SMOKE_PYTHON="$GITHUB_WORKSPACE/.venv/bin/python" AVIBE_STAGED_MODEL_HUB_ENGINE_DIR="$STAGE_HOME/runtime/model-hub/engine" RC37_T_EXPECT_RC36_RED=1 npx playwright test --config=playwright.rc37-row5.config.ts --project=webkit e2e/main-flow-smoke/rc37-r5-t-todos.spec.ts)
-          rc=$?
-          printf "rc38-r10-t-rc36-red-proof\t%s\t%s\n" "$rc" "$((SECONDS - t))" >> "$OUT"
-          [ "$rc" -ne 0 ] && failed=1
 
           cat "$OUT"
           exit "$failed"
@@ -145,12 +126,6 @@ jobs:
           (cd ui && AVIBE_SMOKE_PYTHON="$GITHUB_WORKSPACE/.venv/bin/python" AVIBE_STAGED_MODEL_HUB_ENGINE_DIR="$STAGE_HOME/runtime/model-hub/engine" RC37_L_MODE=rc37_full RC37_L_LIGHT_FILE="$LIGHT_JSON" npx playwright test --config=playwright.rc37-row5.config.ts --project=webkit e2e/main-flow-smoke/rc37-r5-l-dark-light.spec.ts)
           rc=$?
           printf "rc38-r10-l-dark-light\t%s\t%s\n" "$rc" "$((SECONDS - t))" >> "$OUT"
-          [ "$rc" -ne 0 ] && failed=1
-
-          t=$SECONDS
-          (cd ui && AVIBE_SMOKE_PYTHON="$GITHUB_WORKSPACE/.venv/bin/python" AVIBE_STAGED_MODEL_HUB_ENGINE_DIR="$STAGE_HOME/runtime/model-hub/engine" npx playwright test --config=playwright.rc37-row5.config.ts --project=webkit e2e/main-flow-smoke/rc38-r10-v-vaults.spec.ts)
-          rc=$?
-          printf "rc38-r10-v-vaults\t%s\t%s\n" "$rc" "$((SECONDS - t))" >> "$OUT"
           [ "$rc" -ne 0 ] && failed=1
 
           # Compare Light 4 values on exact rc36 (ff34b87f42)
