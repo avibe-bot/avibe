@@ -216,6 +216,55 @@ describe('rendered Markdown Find matching parity', () => {
       { message_id: 'm_fn_backref', count: 1 },
     ]);
   });
+
+  it('excludes stripped leading ❌ from brokeOff notify Find counts while keeping inner and non-brokeOff ❌', () => {
+    const failedMeta = { event: 'backend_failure', backend: 'vibey', failure_id: 'turn:t1', turn_id: 't1' };
+    const brokeOffSingle = makeMsg('m_bo_1', '❌ 这个对话的历史记录打不开了。', {
+      type: 'notify', author: 'agent', source: 'agent', metadata: failedMeta,
+    });
+    const brokeOffVs16 = makeMsg('m_bo_vs16', '❌\uFE0F  连接断了。', {
+      type: 'notify', author: 'agent', source: 'agent', metadata: failedMeta,
+    });
+    const brokeOffInner = makeMsg('m_bo_inner', '❌ 第一句 ❌ 第二句', {
+      type: 'notify', author: 'agent', source: 'agent', metadata: failedMeta,
+    });
+    const brokeOffEmpty = makeMsg('m_bo_empty', '❌   ', {
+      type: 'notify', author: 'agent', source: 'agent', metadata: failedMeta,
+    });
+    const plainNotify = makeMsg('m_plain', '❌ 提醒事项', {
+      type: 'notify', author: 'agent', source: 'agent', metadata: {},
+    });
+    const workspaceNotice = makeMsg('m_ws', '❌ 其他会话失败', {
+      type: 'notify', author: 'agent', source: 'agent', metadata: failedMeta,
+      content: { failure_source: { session_id: 'ses_other' } },
+    });
+    const quotaNotice = makeMsg('m_quota', '❌ 额度用完了', {
+      type: 'notify', author: 'agent', source: 'agent', metadata: failedMeta,
+      content: { quota_notice: { source: 'claude', waiting: true, reset_at: null } },
+    });
+    const replayedNotice = makeMsg('m_replayed', '❌ 重启前断了', {
+      type: 'notify', author: 'agent', source: 'agent', metadata: { ...failedMeta, replayed: true },
+    });
+
+    const all = [
+      brokeOffSingle, brokeOffVs16, brokeOffInner, brokeOffEmpty,
+      plainNotify, workspaceNotice, quotaNotice, replayedNotice,
+    ];
+    expect(buildLocalFindMatches(all, '❌', true)).toEqual([
+      { message_id: 'm_bo_inner', count: 1 },
+      { message_id: 'm_plain', count: 1 },
+      { message_id: 'm_ws', count: 1 },
+      { message_id: 'm_quota', count: 1 },
+      { message_id: 'm_replayed', count: 1 },
+    ]);
+    expect(buildLocalFindMatches([brokeOffSingle], '历史记录', true)).toEqual([
+      { message_id: 'm_bo_1', count: 1 },
+    ]);
+    expect(buildLocalFindMatches([brokeOffVs16], '连接断了', true)).toEqual([
+      { message_id: 'm_bo_vs16', count: 1 },
+    ]);
+    expect(buildLocalFindMatches([brokeOffEmpty], '❌', true)).toEqual([]);
+  });
 });
 
 describe('mergeFindMatches & navigation indexing', () => {
