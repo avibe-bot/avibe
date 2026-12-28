@@ -260,13 +260,50 @@ def test_a_page_reads_its_own_letters_only(homes):  # noqa: F811
         assert len(_api(homes, "Two", "letters")["letters"]) == 4
         for narrowed in (dict(), dict(bot="bob"), dict(card="entry"), dict(card="entry", bot="bob"), dict(box="junk")):
             _api(homes, "Two", "letters", **narrowed)
-            wide = "card" not in narrowed and "box" not in narrowed
-            assert not wide or not [step for sql, plan in plans if "each" in sql for step in plan if "TEMP B-TREE" in step], plans
     finally:
         event.remove(engine, "before_cursor_execute", capture)
     assert sum("mail_letters.body" in sql for sql, _ in plans) == 6
-    whole = [(sql, step) for sql, plan in plans for step in plan if step == "SCAN mail_letters"]
-    assert not whole, whole
+    # One correspondent at a time, by date: what an earlier pairing or a removed friend left behind is not even looked at.
+    walked = [plan for sql, plan in plans if " AS each" in sql.replace('"', "")]
+    assert len(walked) == 5 and all(plan[0].startswith("SEARCH each USING COVERING INDEX ix_mail_letters_peer (peer_instance_id=?") for plan in walked), walked
+    lasts = [step for sql, plan in plans if "max(" in sql for step in plan if "mail_letters" in step]
+    assert len(lasts) == 3 and all("ix_mail_letters_peer (peer_instance_id=?" in step for step in lasts), lasts
+    wrong = [(sql, step) for sql, plan in plans for step in plan
+             if step.startswith(("SCAN mail_letters", "SCAN each")) or plan in walked and "TEMP B-TREE" in step]
+    assert not wrong, wrong
+
+
+def test_many_correspondents_make_one_order_and_a_page_asks_few_of_them(homes, monkeypatch):  # noqa: F811
+    _start(homes)
+    _letter(homes)
+    engine, draw, asked = homes.use("Two").engine, random.Random(3), []
+    with engine.begin() as conn:
+        a_friend, a_letter, a_ref = (dict(conn.execute(select(t)).mappings().first()) for t in (models.mail_friends, models.mail_letters, refs))
+        conn.execute(refs.delete())
+        conn.execute(models.mail_letters.delete())
+        friends, rows, seals = [], [], []
+        for f in range(60):
+            peer = f"peer-{f}"
+            friends.append(a_friend | dict(instance_id=peer, entry_id=f"e-{f}", label=peer, request=str(f), state="ended" if f % 10 == 9 else "friend"))
+            for n in range(draw.randint(0, 6)):
+                uid = f"{draw.randrange(10 ** 9):09}-{f}-{n}"
+                # Many of them at the very same moment.
+                date = f"2026-12-{draw.randint(1, 9):02}T00:00:00.000000+00:00"
+                rows.append(a_letter | dict(id=uid, message_id=uid, thread_id=uid, peer_message_id=uid, peer_instance_id=peer, date=date))
+                seals.append(a_ref | dict(row_id=uid, wire_id=uid, peer_instance_id=peer))
+        for table, values in ((models.mail_friends, friends), (models.mail_letters, rows), (refs, seals)):
+            conn.execute(table.insert(), values)
+    want = [r["id"] for r in sorted(rows, key=lambda r: (r["date"], r["id"]), reverse=True) if int(r["peer_instance_id"][5:]) % 10 != 9]
+    for size in (1, 4, 30, 400):
+        monkeypatch.setattr(mail_list, "PAGE", size)
+        assert [row["id"] for row in _all(homes)] == want
+    # Each at a moment of its own: only those who fill the page are asked, and the one that shows where it ends.
+    with engine.begin() as conn:
+        for n, uid in enumerate(want):
+            conn.execute(models.mail_letters.update().where(c.id == uid).values(date=f"2026-11-01T00:00:00.{n:06}+00:00"))
+    monkeypatch.setattr(mail_list, "PAGE", 4)
+    event.listen(engine, "before_cursor_execute", lambda conn, cursor, sql, *rest: asked.append(sql) if " AS each" in sql.replace('"', "") else None)
+    assert len(_api(homes, "Two", "letters")["letters"]) == 4 and 2 <= len(asked) <= 5
 
 
 def test_only_the_direct_owner_in_his_own_browser(management_http, monkeypatch):  # noqa: F811
