@@ -13,6 +13,8 @@ const daysAgo = (days: number) => new Date(DESIGN_NOW - days * 86_400_000).toISO
 const FIRST_CREATED = '2025-12-27T08:00:00Z';
 
 export const first: VaultKey = { id: 'first', createdAt: FIRST_CREATED, last: { kind: 'used', at: now } };
+/** The first one, for someone who set the vault up this same day. */
+export const firstToday: VaultKey = { ...first, createdAt: now };
 export const second: VaultKey = { id: 'second', place: '1Password', createdAt: '2026-01-04T08:00:00Z', last: { kind: 'verified', at: '2026-03-12T08:00:00Z' } };
 export const secondJustNow: VaultKey = { ...second, createdAt: now, last: { kind: 'verified', at: now } };
 export const secondUnplaced: VaultKey = { ...secondJustNow, place: null };

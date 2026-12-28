@@ -56,9 +56,12 @@ export function vaultKeyShort(key: VaultKey, language: string): string {
 export const inApplePasswords = (key: VaultKey): boolean => key.place === APPLE_PASSWORDS || key.place === undefined;
 export const APPLE_PASSWORDS = '苹果「密码」';
 
+export const isToday = (iso: string, now = Date.now()): boolean =>
+  new Date(iso).toDateString() === new Date(now).toDateString();
+
 /** 今天, or the day: what a line about a passkey starts with. */
 const onDay = (iso: string, language: string, now: number): string =>
-  new Date(iso).toDateString() === new Date(now).toDateString() ? '今天' : vaultDay(iso, language, now);
+  isToday(iso, now) ? '今天' : vaultDay(iso, language, now);
 
 /** The one quiet fact under a passkey's name: 今天用过, 3 月 12 日验证过; for one that changed, since when. */
 export function keyFact({ last, fault }: VaultKey, language: string, now = Date.now()): string {

@@ -15,6 +15,7 @@ import { Button } from '@/components/ui/button';
 import {
   APPLE_PASSWORDS,
   inApplePasswords,
+  isToday,
   vaultKeyItself,
   vaultKeyName,
   vaultKeyPlace,
@@ -34,6 +35,7 @@ function KeyWindow({
   subject = HOST,
   children,
   error,
+  aside,
   cancel = '取消',
   action,
   link,
@@ -46,6 +48,8 @@ function KeyWindow({
   children?: ReactNode;
   /** Why the last press did not count. The step stays as it was, so it can be pressed again. */
   error?: string;
+  /** What that press may have left behind, under the reason. */
+  aside?: string;
   cancel?: string | null;
   action?: Action;
   /** The other way, as text under the buttons. */
@@ -75,6 +79,7 @@ function KeyWindow({
             {error}
           </p>
         ) : null}
+        {aside ? <p className="mt-2.5 text-passkey-body leading-relaxed text-muted">{aside}</p> : null}
         {action && !busy ? (
           <div className="mt-6 flex gap-2.5">
             {cancel ? <Button type="button" variant="outline" className="h-11 px-4">{cancel}</Button> : null}
@@ -139,8 +144,16 @@ export function AddConfirmWindow({ first, protectedCount, placesOpen }: { first:
   );
 }
 
-/** Step 2: create it somewhere else. A refusal is read from the store the new passkey names, before anything
- *  is saved to the vault. */
+/** A refused passkey may already lie in the store that made it: the browser creates it before Avibe can read
+ *  where it went, and asking a store to refuse beside a passkey in use (`excludeCredentials`) is not kept by
+ *  every one. So the vault took nothing, and what may be left there is named by its day. When the passkey in
+ *  use at that place was created the same day, the day does not tell them apart, and nothing is to be deleted. */
+const leftBehind = (place: string, inUse: VaultKey) =>
+  isToday(inUse.createdAt)
+    ? `${place.trimStart()}里若多出一把，先别删：原来那把也是今天建的，容易删错。`
+    : `${place.trimStart()}里若多出一把今天建的，可以删掉；原来那把不受影响，请留着。`;
+
+/** Step 2: create it somewhere else. */
 export function AddCreateWindow({
   first,
   phone,
@@ -155,14 +168,20 @@ export function AddCreateWindow({
 }) {
   const apart = useApart(first);
   const refusal = {
-    'same-place': `这把也存在${apart ?? APPLE_PASSWORDS}里，和第一把是同一个位置，没有保存。请选别的位置再试一次。`,
-    unsupported: '存在这个位置的通行密钥打不开保护档，没有保存。请选别的位置再试一次，原来的不受影响。',
+    'same-place': {
+      error: `这把也存在${apart ?? APPLE_PASSWORDS}里，和第一把是同一个位置，没有加到保险库里。请选别的位置再试一次。`,
+      aside: leftBehind(apart ?? APPLE_PASSWORDS, first),
+    },
+    unsupported: {
+      error: '存在这个位置的通行密钥打不开保护档，没有加到保险库里。请选别的位置再试一次。',
+      aside: '那个位置若多出一把今天建的，可以删掉；原来的通行密钥不受影响。',
+    },
   };
   return (
     <KeyWindow
       step={2}
       title="在另一个位置创建第二把"
-      error={refused ? refusal[refused] : undefined}
+      {...(refused ? refusal[refused] : {})}
       action={{ label: '创建第二把通行密钥' }}
     >
       <p>
@@ -221,7 +240,8 @@ export function ReplaceCreateWindow({ other, refused, phone }: { other: VaultKey
     <KeyWindow
       step={2}
       title="创建新的通行密钥"
-      error={refused ? `这把也存在${apart}里，和另一把是同一个位置，没有保存。请选别的位置再试一次。` : undefined}
+      error={refused && apart ? `这把也存在${apart}里，和另一把是同一个位置，没有加到保险库里。请选别的位置再试一次。` : undefined}
+      aside={refused && apart && other ? leftBehind(apart, other) : undefined}
       action={{ label: '创建新的通行密钥' }}
       link={other ? '手边没有新的，先让旧的作废' : undefined}
     >

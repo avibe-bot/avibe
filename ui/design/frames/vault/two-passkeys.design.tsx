@@ -17,7 +17,7 @@ import type { VaultPasskeyStatus } from '@/context/ApiContext';
 import type { useProtectedVault } from '@/lib/useProtectedVault';
 
 import { frames, type FrameSpec } from '../../frame';
-import { VaultKeyLostView, VaultKeyNotice, VaultKeysSection } from '../../kit/vault-two-passkeys';
+import { VaultKeyLostView, VaultKeyNotice, VaultKeysSection, VaultKeysStatus } from '../../kit/vault-two-passkeys';
 import { PatchedScreen } from '../../shell/PatchedScreen';
 import type { WorkbenchFixtures } from '../../shell/fixtures';
 import { consolePage, phoneShell } from '../workbench/fixtures';
@@ -165,8 +165,8 @@ const designFrames = frames([
     />,
   ))),
   ...both('settings-two', '保护档设置 · 两把，平常的一天', quiet, page(null, settings(<VaultKeysSection keys={[first, second]} protectedCount={N} />))),
-  ...both('settings-member', '保护档设置 · 不是所有者：只能看', quiet, page(null, settings(
-    <VaultKeysSection keys={[first, second]} protectedCount={N} owner={false} />,
+  ...both('settings-member', '保护档设置 · 不是所有者：只看到有几把', quiet, page(null, settings(
+    <VaultKeysStatus keyCount={2} protectedCount={N} />,
   ))),
   ...both('lost-two', '通行密钥丢了 · 两把（从解锁面板打开）', quiet, page(null, dialog(<VaultKeyLostView protectedCount={N} toSettings />))),
   ...both('lost-two-in-settings', '通行密钥丢了 · 两把（从设置里打开）', quiet, page(null, dialog(<VaultKeyLostView protectedCount={N} toSettings={false} />))),

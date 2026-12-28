@@ -74,7 +74,7 @@ export function VaultKeyNotice({ state }: { state: VaultKeyNoticeState }) {
 
 const FAULT = { dead: '已失效', drifted: '可能已失效' } as const;
 
-function KeyRow({ vaultKey, badge, canChange }: { vaultKey: VaultKey; badge?: string; canChange: boolean }) {
+function KeyRow({ vaultKey, badge }: { vaultKey: VaultKey; badge?: string }) {
   const { i18n } = useTranslation();
   const { fault } = vaultKey;
   return (
@@ -93,11 +93,9 @@ function KeyRow({ vaultKey, badge, canChange }: { vaultKey: VaultKey; badge?: st
           </span>
           <span className="text-xs text-muted">{keyFact(vaultKey, i18n.language)}</span>
         </div>
-        {canChange ? (
-          <Button type="button" variant={fault ? 'default' : 'outline'} size="sm" className="shrink-0 max-md:h-10">
-            更换
-          </Button>
-        ) : null}
+        <Button type="button" variant={fault ? 'default' : 'outline'} size="sm" className="shrink-0 max-md:h-10">
+          更换
+        </Button>
       </div>
       {vaultKey.place === null ? (
         <p className="text-xs leading-relaxed text-muted">
@@ -114,22 +112,44 @@ export interface VaultKeysNote {
   aside?: string;
 }
 
+function KeysHead({ status }: { status: string }) {
+  return (
+    <div className="flex items-center gap-3">
+      <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-field text-mint-ink">
+        <KeyRound className="size-4" />
+      </span>
+      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span className="text-passkey-body font-semibold text-foreground">通行密钥</span>
+        <span className="text-xs text-muted">{status}</span>
+      </div>
+    </div>
+  );
+}
+
+/** The same place for someone who manages the instance but does not own it: how many, and who may change
+ *  them. The server sends such a reader no list, so no place and no date stands here. */
+export function VaultKeysStatus({ keyCount, protectedCount }: { keyCount: number; protectedCount: number }) {
+  return (
+    <VaultPasskeySection className="-mt-2">
+      <KeysHead status={`已设置 ${keyCount} 把 · 保护着 ${protectedCount} 个条目`} />
+      <p className="mt-2 pl-12 text-xs leading-relaxed text-muted">只有所有者能添加或更换。</p>
+    </VaultPasskeySection>
+  );
+}
+
 /**
- * The 通行密钥 part of 保护档设置, in the place and shape it has today: the heading and what it protects,
- * then a row per passkey instead of the one button.
+ * The 通行密钥 part of 保护档设置 for the vault's owner, in the place and shape it has today: the heading and
+ * what it protects, then a row per passkey instead of the one button.
  */
 export function VaultKeysSection({
   keys,
   protectedCount,
-  owner = true,
   badge,
   note,
   addLabel = '添加第二把',
 }: {
   keys: VaultKey[];
   protectedCount: number;
-  /** Someone who manages the instance but does not own it reads this and changes nothing. */
-  owner?: boolean;
   /** 「已添加」/「已更换」 beside the passkey it happened to. */
   badge?: { keyId: string; text: string };
   note?: VaultKeysNote;
@@ -139,44 +159,33 @@ export function VaultKeysSection({
   return (
     // The shipped view above ends with 8 px of its own.
     <VaultPasskeySection className="-mt-2">
-      <div className="flex items-center gap-3">
-        <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-field text-mint-ink">
-          <KeyRound className="size-4" />
-        </span>
-        <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-          <span className="text-passkey-body font-semibold text-foreground">通行密钥</span>
-          <span className="text-xs text-muted">保护着 {protectedCount} 个条目</span>
-        </div>
-      </div>
+      <KeysHead status={`保护着 ${protectedCount} 个条目`} />
       <div className="pl-12">
         <ul className="mt-3 flex flex-col divide-y divide-border border-t border-border">
           {keys.map((key) => (
-            <KeyRow key={key.id} vaultKey={key} canChange={owner} badge={badge?.keyId === key.id ? badge.text : undefined} />
+            <KeyRow key={key.id} vaultKey={key} badge={badge?.keyId === key.id ? badge.text : undefined} />
           ))}
         </ul>
-        {note?.done || note?.aside || !owner ? (
+        {note?.done || note?.aside ? (
           <div className="flex flex-col gap-1 pb-2 text-xs leading-relaxed">
             {note?.done ? <span className="text-mint-ink">{note.done}</span> : null}
             {note?.aside ? <span className="text-muted">{note.aside}</span> : null}
-            {owner ? null : <span className="text-muted">只有所有者能添加或更换。</span>}
           </div>
         ) : null}
-        {owner ? (
-          <div className="flex flex-col items-start gap-1">
-            {keys.length < 2 ? (
-              <Button type="button" variant="outline" size="sm" className="mb-1.5 max-md:h-10">
-                <Plus />
-                {addLabel}
-              </Button>
-            ) : null}
-            <button
-              type="button"
-              className="inline-flex w-fit cursor-pointer items-center text-left text-xs font-medium text-cyan-ink hover:underline max-md:min-h-10 max-md:py-1.5"
-            >
-              通行密钥丢了？
-            </button>
-          </div>
-        ) : null}
+        <div className="flex flex-col items-start gap-1">
+          {keys.length < 2 ? (
+            <Button type="button" variant="outline" size="sm" className="mb-1.5 max-md:h-10">
+              <Plus />
+              {addLabel}
+            </Button>
+          ) : null}
+          <button
+            type="button"
+            className="inline-flex w-fit cursor-pointer items-center text-left text-xs font-medium text-cyan-ink hover:underline max-md:min-h-10 max-md:py-1.5"
+          >
+            通行密钥丢了？
+          </button>
+        </div>
       </div>
     </VaultPasskeySection>
   );

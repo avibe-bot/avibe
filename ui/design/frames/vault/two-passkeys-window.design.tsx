@@ -20,7 +20,7 @@ import {
   ReplaceTryWindow,
   RevokeWindow,
 } from '../../kit/vault-key-window';
-import { COMMAND, first, PROTECTED_COUNT as N, second, SECRET_NAME, SESSION_TITLE } from './two-passkeys-fixtures';
+import { COMMAND, first, firstToday, PROTECTED_COUNT as N, second, SECRET_NAME, SESSION_TITLE } from './two-passkeys-fixtures';
 
 /** One step in the desktop's popup and on a phone. */
 const both = (name: string, title: string, render: (phone: boolean) => ReactNode): FrameSpec[] => [
@@ -35,6 +35,9 @@ const designFrames = frames([
   ...both('add-1-first-in-1password', '添加第二把 · 第一把在 1Password：第 1 步', () => <AddConfirmWindow first={second} protectedCount={N} />),
   ...both('add-2', '添加第二把 · 第 2 步：在另一个位置创建', (phone) => <AddCreateWindow first={first} phone={phone} />),
   ...both('add-2-same-place', '添加第二把 · 又存进了苹果「密码」：不收', (phone) => <AddCreateWindow first={first} phone={phone} refused="same-place" />),
+  ...both('add-2-same-place-same-day', '添加第二把 · 又存进同一个位置，而第一把也是今天建的：不叫他删', (phone) => (
+    <AddCreateWindow first={firstToday} phone={phone} refused="same-place" />
+  )),
   ...both('add-2-unsupported', '添加第二把 · 这个位置不支持：不收', (phone) => <AddCreateWindow first={first} phone={phone} refused="unsupported" />),
   ...both('add-2-first-in-1password', '添加第二把 · 第一把在 1Password：第 2 步', (phone) => <AddCreateWindow first={second} phone={phone} />),
   ...both('add-3-preparing', '第 2 步和第 3 步之间：窗口自己刷新', () => <PreparingWindow />),
