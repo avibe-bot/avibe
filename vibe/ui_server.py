@@ -14438,12 +14438,15 @@ async def _restore_session(session_id: str, *, wrapped: bool):
 
     payload = request.get_json(silent=True) if hasattr(request, "get_json") else request.json
     undo = bool(isinstance(payload, dict) and payload.get("undo") is True)
+    raw_undo_token = payload.get("undo_token") if isinstance(payload, dict) else None
+    undo_token = raw_undo_token.strip() if isinstance(raw_undo_token, str) and raw_undo_token.strip() else None
     engine = await asyncio.to_thread(_projects_engine)
     try:
         session = await _session_db(
             lambda: run_update_event_transaction(engine), sessions.restore_session, session_id,
             authorization_context=getattr(g, "authorization_context", None),
             undo=undo,
+            undo_token=undo_token,
         )
     except sessions.RestoreError as err:
         return jsonify({"code": err.code}), err.status

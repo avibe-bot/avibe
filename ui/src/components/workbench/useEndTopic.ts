@@ -71,11 +71,16 @@ export function useEndTopic() {
       inFlightRef.current.add(sessionId);
       if (mountedRef.current) setEndingId(sessionId);
       try {
-        await archiveSession(projectId, sessionId);
+        const archived = await archiveSession(projectId, sessionId);
+        const archivedMeta = archived?.metadata?.archived;
+        const undoToken =
+          archivedMeta && typeof archivedMeta === 'object' && typeof (archivedMeta as { token?: unknown }).token === 'string'
+            ? (archivedMeta as { token: string }).token
+            : undefined;
         showToast(t('topics.ended'), 'success', {
           label: t('common.undo'),
           onClick: () =>
-            void api.restoreSession(sessionId, { undo: true }).catch((err: { code?: string }) =>
+            void api.restoreSession(sessionId, undoToken ? { undo: true, undoToken } : { undo: true }).catch((err: { code?: string }) =>
               showToast(
                 t(
                   err?.code === 'project_archived'

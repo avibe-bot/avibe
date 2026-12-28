@@ -119,19 +119,6 @@ export function isTopicLifecycleNotice(message: {
   );
 }
 
-/** In a partner's main chat: it opened a topic. The row names it in ``content.references``. */
-export function isTopicOpenedNotice(message: {
-  type: string;
-  author?: string | null;
-  metadata?: Record<string, unknown> | null;
-}): boolean {
-  return (
-    isNotifyMessageType(message.type)
-    && message.author === 'system'
-    && message.metadata?.event === 'topic_opened'
-  );
-}
-
 export function isBackendFailureNotice(
   message: TerminalAgentMessageCandidate & { source?: string | null },
 ): boolean {

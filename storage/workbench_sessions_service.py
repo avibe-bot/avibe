@@ -877,6 +877,57 @@ def _configured_ui_language() -> str:
         return "en"
 
 
+def _topic_has_words(conn: Connection, partner_sid: str, sid: str) -> bool:
+    """Index-bounded check for whether a partner topic already has any message or live delivery."""
+    from sqlalchemy import text
+    from storage.models import (
+        DELIVERY_SESSION_ORDER_PREDICATE,
+        message_deliveries,
+        messages as messages_table,
+        session_turns,
+    )
+
+    if conn.scalar(select(1).select_from(messages_table).where(messages_table.c.session_id == sid).limit(1)) is not None:
+        return True
+    # Accepted deliveries already materialized into ``messages`` above. Bound the pre-materialization
+    # check to live non-terminal deliveries via ``ix_message_deliveries_session_order`` (partial index)
+    # plus at most one ``state = 'waiting'`` successor turn (``uq_session_turns_waiting_successor``),
+    # so historical accepted/retired deliveries on the partner are never scanned.
+    if (
+        conn.scalar(
+            select(1)
+            .select_from(message_deliveries)
+            .where(
+                message_deliveries.c.session_id == partner_sid,
+                text(DELIVERY_SESSION_ORDER_PREDICATE),
+                message_deliveries.c.room_id == sid,
+            )
+            .order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)
+            .limit(1)
+        )
+        is not None
+    ):
+        return True
+    return (
+        conn.scalar(
+            select(1)
+            .select_from(
+                session_turns.join(
+                    message_deliveries,
+                    message_deliveries.c.id == session_turns.c.initial_delivery_id,
+                )
+            )
+            .where(
+                session_turns.c.session_id == partner_sid,
+                text("session_turns.state = 'waiting'"),
+                message_deliveries.c.room_id == sid,
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
 def emit_person_topic_opened_line(
     conn: Connection,
     sid: str,
@@ -890,14 +941,7 @@ def emit_person_topic_opened_line(
     already emitted, or if this is a pre-existing topic that already has messages/deliveries.
     """
     from core import speech
-    from sqlalchemy import text
     from storage import empty_topic, messages_service, rooms
-    from storage.models import (
-        DELIVERY_SESSION_ORDER_PREDICATE,
-        message_deliveries,
-        messages as messages_table,
-        session_turns,
-    )
     from vibe.i18n import t as i18n_t
 
     if not is_partner_topic(sid):
@@ -916,48 +960,7 @@ def emit_person_topic_opened_line(
     meta["opened_line_emitted"] = True
     conn.execute(update(agent_sessions).where(c.id == sid).values(metadata_json=_dumps_metadata(meta)))
 
-    has_msg = conn.scalar(select(1).select_from(messages_table).where(messages_table.c.session_id == sid).limit(1)) is not None
-    if has_msg:
-        return None
-    # Accepted deliveries already materialized into ``messages`` above. Bound the pre-materialization
-    # check to live non-terminal deliveries via ``ix_message_deliveries_session_order`` (partial index)
-    # plus at most one ``state = 'waiting'`` successor turn (``uq_session_turns_waiting_successor``),
-    # so historical accepted/retired deliveries on the partner are never scanned.
-    has_live_delivery = (
-        conn.scalar(
-            select(1)
-            .select_from(message_deliveries)
-            .where(
-                message_deliveries.c.session_id == partner_sid,
-                text(DELIVERY_SESSION_ORDER_PREDICATE),
-                message_deliveries.c.room_id == sid,
-            )
-            .order_by(message_deliveries.c.submitted_at, message_deliveries.c.id)
-            .limit(1)
-        )
-        is not None
-    )
-    if has_live_delivery:
-        return None
-    has_waiting_delivery = (
-        conn.scalar(
-            select(1)
-            .select_from(
-                session_turns.join(
-                    message_deliveries,
-                    message_deliveries.c.id == session_turns.c.initial_delivery_id,
-                )
-            )
-            .where(
-                session_turns.c.session_id == partner_sid,
-                text("session_turns.state = 'waiting'"),
-                message_deliveries.c.room_id == sid,
-            )
-            .limit(1)
-        )
-        is not None
-    )
-    if has_waiting_delivery:
+    if _topic_has_words(conn, partner_sid, sid):
         return None
 
     lang = language or _configured_ui_language()
@@ -992,12 +995,16 @@ def set_partner_topic_archived(
     authorization_context,
     by_partner: bool = False,
     undo: bool = False,
+    undo_token: str | None = None,
 ) -> dict:
     """Its place in the list, and no more: its Show Page stays, and what its partner has not read yet is still answered.
 
     ``by_partner``: its partner puts it away, not the user. A partner that names it later is told which.
-    ``undo``: when True alongside ``archived=False``, removes the quiet ``topic_ended`` line written by this end.
+    ``undo``: when True alongside ``archived=False``, removes the quiet ``topic_ended`` line written by this end
+    only when ``undo_token`` matches the current archive operation's token (prevents a stale toast from undoing
+    a newer archive or deleting its ended line).
     """
+    import secrets
     from core import speech
     from storage import empty_topic, messages_service, rooms
     from storage.models import messages as messages_table
@@ -1021,10 +1028,17 @@ def set_partner_topic_archived(
     values: dict[str, Any] = dict(status="archived" if archived else "active", updated_at=now)
     existing_meta = _load_metadata(existing.metadata_json)
     if archived:  # Put away twice, it keeps the first time.
-        fact_payload: dict[str, Any] = {"by": "partner" if by_partner else "user", "at": now}
+        fact_payload: dict[str, Any] = {
+            "by": "partner" if by_partner else "user",
+            "at": now,
+            "token": secrets.token_hex(8),
+        }
         if existing.status == "active" and empty_topic.opened_empty_by(existing_meta) is None:
             partner_sid = rooms.person_of(conn, sid)
-            if partner_sid:
+            if partner_sid and (
+                existing_meta.get("opened_line_emitted") is True
+                or _topic_has_words(conn, partner_sid, sid)
+            ):
                 lang = _configured_ui_language()
                 line = messages_service.append(
                     conn,
@@ -1050,6 +1064,10 @@ def set_partner_topic_archived(
     else:
         if undo:
             archived_info = existing_meta.get("archived") if isinstance(existing_meta.get("archived"), dict) else None
+            current_token = archived_info.get("token") if archived_info else None
+            if current_token and undo_token != current_token:
+                # A newer end happened after the Undo toast was created; leave it intact.
+                return dict(current, restored=False)
             line_id = archived_info.get("line_id") if archived_info else None
             partner_sid = rooms.person_of(conn, sid, gone=True) if isinstance(line_id, str) and line_id else None
             if partner_sid and isinstance(line_id, str):
@@ -2897,13 +2915,19 @@ def restore_session(
     *,
     authorization_context: AuthorizationContext | Mapping[str, Any] | None = None,
     undo: bool = False,
+    undo_token: str | None = None,
 ) -> dict[str, Any]:
     """Reopen a chat, never its old work. Serialize with archive and other restores."""
     if is_partner_topic(session_id):
         if not project_access_service.manages(authorization_context):
             raise LookupError("not_found")
         return set_partner_topic_archived(
-            conn, session_id, False, authorization_context=authorization_context, undo=undo,
+            conn,
+            session_id,
+            False,
+            authorization_context=authorization_context,
+            undo=undo,
+            undo_token=undo_token,
         )
     context = require_instance_role(authorization_context, "member")
     reserve_write_lock(conn)

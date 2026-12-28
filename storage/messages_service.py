@@ -1687,13 +1687,18 @@ def _history_streams(conn, session_id, allowed):
     return None
 
 
-def _history_keys(conn, session_id, streams, limit, older, anchor, anchor_id, topics=False):
+def _history_keys(conn, session_id, streams, limit, older, anchor, anchor_id, topics=False, *, exclude_bot_profile=False):
     # Split coalesce into disjoint ordered runs. SQLite can merge to LIMIT
     # instead of sorting the Session. Only equal non-null delivery timestamps
     # need a local id sort (created_at precedes id in the covering index).
     order, op = ("DESC", "<") if older else ("ASC", ">")
     from storage.message_deliveries import TOPIC_INPUT
     params = {"sid": session_id, "limit": limit, "topic": "" if topics else TOPIC_INPUT + "%"}
+    extra_id_filter = ""
+    if exclude_bot_profile:
+        params["bot_profile"] = BOT_PROFILE_ID_PREFIX + "%"
+        params["stop_prefix"] = "stop:%"
+        extra_id_filter = " AND id NOT LIKE :bot_profile AND id NOT LIKE :stop_prefix"
     parts = []
     for i, (author, kind) in enumerate(streams):
         params[f"a{i}"] = author
@@ -1701,7 +1706,7 @@ def _history_keys(conn, session_id, streams, limit, older, anchor, anchor_id, to
         for stamp, null_test in (("created_at", "IS NULL"), ("delivered_at", "IS NOT NULL")):
             part = f"""SELECT {stamp} AS stamp, id FROM messages INDEXED BY {_HISTORY_INDEX}
                        WHERE author = :a{i} AND session_id = :sid AND type = :t{i}
-                         AND delivered_at {null_test} AND id NOT LIKE :topic"""
+                         AND delivered_at {null_test} AND id NOT LIKE :topic{extra_id_filter}"""
             if anchor is not None:
                 part += f" AND ({stamp}, id) {op} (:anchor, :mid)"
             parts.append(part)
@@ -1711,13 +1716,16 @@ def _history_keys(conn, session_id, streams, limit, older, anchor, anchor_id, to
     return conn.exec_driver_sql(sql, params).all()
 
 
-def _history_page_keys(conn, session_id, streams, limit, older, anchor, anchor_id, topics=False):
+def _history_page_keys(conn, session_id, streams, limit, older, anchor, anchor_id, topics=False, *, exclude_bot_profile=False):
     # Normally one batch. Imported prefixes may need more; only each batch's
     # best limit keys can enter the final page.
     best = []
     for start in range(0, len(streams), _HISTORY_STREAM_BATCH):
         batch = streams[start:start + _HISTORY_STREAM_BATCH]
-        keys = _history_keys(conn, session_id, batch, limit, older, anchor, anchor_id, topics)
+        keys = _history_keys(
+            conn, session_id, batch, limit, older, anchor, anchor_id, topics,
+            exclude_bot_profile=exclude_bot_profile,
+        )
         best = sorted(best + keys, reverse=older)[:limit] if best else keys
     return best
 
@@ -1807,7 +1815,10 @@ def activity_rows(conn, session_id, types, limit, mask, projection=select, topic
     while len(rows) < limit:
         # Advance by the last candidate, even if the entire batch was private.
         size = min(limit, max(32, limit - len(rows)))
-        keys = _history_page_keys(conn, session_id, streams, size, True, anchor, anchor_id, topics)
+        keys = _history_page_keys(
+            conn, session_id, streams, size, True, anchor, anchor_id, topics,
+            exclude_bot_profile=True,
+        )
         rows.extend(_hydrate_history(conn, [key.id for key in keys], project))
         if len(keys) < size:
             break

@@ -51,7 +51,19 @@ def _lifecycle_lines(conn, *, context):
     return [r for r in rows if (r.get("metadata") or {}).get("event") in ("topic_opened", "topic_ended")]
 
 
-def test_person_plus_topic_emits_opened_line_on_first_words_only_and_not_when_empty(talk, management_http, published):  # noqa: F811
+@pytest.fixture
+def broker_events(monkeypatch):
+    """Capture UI-process browser SSE publishes (real is_controller_process() == False)."""
+    from core import inbox_events
+    from vibe.sse_broker import broker
+
+    events: list[tuple[str, dict]] = []
+    monkeypatch.setattr(inbox_events, "is_controller_process", lambda: False)
+    monkeypatch.setattr(broker, "publish", lambda event_type, data: events.append((event_type, data)))
+    return events
+
+
+def test_person_plus_topic_emits_opened_line_on_first_words_only_and_not_when_empty(talk, management_http, broker_events):  # noqa: F811
     engine, owner, _ = talk
 
     # 1. Open empty with + -> NO line in ses_main, and discarding empty leaves NOTHING.
@@ -64,6 +76,15 @@ def test_person_plus_topic_emits_opened_line_on_first_words_only_and_not_when_em
     with engine.connect() as conn:
         assert _lifecycle_lines(conn, context=instance_owner_context()) == []
 
+    # 1b. Open empty with +, rename WITHOUT ever sending words, then end -> NO orphan topic_ended line.
+    r_renamed_empty = owner("POST", "/api/sessions", payload={"partner": "main", "reuse_empty": True})
+    assert r_renamed_empty.status_code == 201
+    renamed_empty_sid = r_renamed_empty.get_json()["id"]
+    assert owner("PATCH", f"/api/sessions/{renamed_empty_sid}", payload={"title": "Never spoken"}).status_code == 200
+    assert owner("DELETE", f"/api/sessions/{renamed_empty_sid}").status_code == 200
+    with engine.connect() as conn:
+        assert _lifecycle_lines(conn, context=instance_owner_context()) == []
+
     # 2. Open empty with +, rename title WITHOUT sending words -> STILL no line yet.
     r_topic = owner("POST", "/api/sessions", payload={"partner": "main", "reuse_empty": True})
     assert r_topic.status_code == 201
@@ -73,7 +94,7 @@ def test_person_plus_topic_emits_opened_line_on_first_words_only_and_not_when_em
         assert _lifecycle_lines(conn, context=instance_owner_context()) == []
 
     # 3. First user words -> emits ONE quiet topic_opened line in ses_main (0 unread, no inbox preview change).
-    published.clear()
+    broker_events.clear()
     send(owner, sid, "First real words", key="k1")
     with engine.connect() as conn:
         lines = _lifecycle_lines(conn, context=instance_owner_context())
@@ -91,9 +112,9 @@ def test_person_plus_topic_emits_opened_line_on_first_words_only_and_not_when_em
         assert inbox is None or (inbox.get("preview_text") or "") != line["text"]
         assert messages_service.find_in_session(conn, session_id="ses_main", query="Opened")["matches"] == []
 
-    # Live SSE published message.new without agent_activity or inbox preview.
-    assert any(name == "message.new" and data["id"] == line["id"] for name, data in published)
-    assert not any(name == "session.activity" and data.get("event") == "agent_activity" for name, data in published)
+    # Live browser SSE broker received message.new without agent_activity or inbox preview.
+    assert any(name == "message.new" and data["id"] == line["id"] for name, data in broker_events)
+    assert not any(name == "session.activity" and data.get("event") == "agent_activity" for name, data in broker_events)
 
     # 4. Second message in the same topic emits NO second topic_opened line.
     send(owner, sid, "Second words", key="k2")
@@ -113,14 +134,17 @@ def test_person_plus_topic_emits_opened_line_on_first_words_only_and_not_when_em
         assert len(_lifecycle_lines(conn, context=instance_owner_context())) == 1
 
 
-def test_end_undo_removes_line_while_later_reopen_keeps_it(talk, published):  # noqa: F811
+def test_end_undo_removes_line_while_later_reopen_keeps_it(talk, broker_events):  # noqa: F811
     engine, owner, _ = talk
     sid = create(owner, "main")
     send(owner, sid, "Topic words", key="w1")
 
-    # End via HTTP DELETE (same door as swipe and menu).
-    published.clear()
-    assert owner("DELETE", f"/api/sessions/{sid}").status_code == 200
+    # End via HTTP DELETE (same door as swipe and menu) -> browser broker receives message.new.
+    broker_events.clear()
+    end1_res = owner("DELETE", f"/api/sessions/{sid}")
+    assert end1_res.status_code == 200
+    end1_token = end1_res.get_json()["metadata"]["archived"]["token"]
+    assert isinstance(end1_token, str) and end1_token
     with engine.connect() as conn:
         lines = _lifecycle_lines(conn, context=instance_owner_context())
         assert [row["metadata"]["event"] for row in lines] == ["topic_opened", "topic_ended"]
@@ -130,37 +154,51 @@ def test_end_undo_removes_line_while_later_reopen_keeps_it(talk, published):  # 
         assert ended_line["content"]["references"][0]["session_id"] == sid
         assert messages_service.session_unread_summary(conn, "ses_main")["unread_count"] == 0
         assert messages_service.find_in_session(conn, session_id="ses_main", query="Ended")["matches"] == []
-    assert any(name == "message.new" and data["id"] == ended_line["id"] for name, data in published)
+    assert any(name == "message.new" and data["id"] == ended_line["id"] for name, data in broker_events)
 
     # Ending again while already archived writes NO second ended line.
     assert owner("DELETE", f"/api/sessions/{sid}").status_code == 200
     with engine.connect() as conn:
         assert len(_lifecycle_lines(conn, context=instance_owner_context())) == 2
 
-    # Immediate Undo (POST /restore {"undo": true}) deletes the ended line & broadcasts removed: true.
-    published.clear()
-    res_undo = owner("POST", f"/api/sessions/{sid}/restore", payload={"undo": True})
+    # Immediate Undo (POST /restore {"undo": true, "undo_token": end1_token}) deletes the ended line
+    # and publishes message.updated with type="notify" & removed=True straight to browser SSE broker
+    # so both Managers and Viewers receive the live removal.
+    broker_events.clear()
+    res_undo = owner("POST", f"/api/sessions/{sid}/restore", payload={"undo": True, "undo_token": end1_token})
     assert res_undo.status_code == 200
     with engine.connect() as conn:
         lines = _lifecycle_lines(conn, context=instance_owner_context())
         assert [row["metadata"]["event"] for row in lines] == ["topic_opened"]
-    assert any(
-        name == "message.updated"
+    removal = next(
+        data for name, data in broker_events
+        if name == "message.updated"
         and data.get("id") == ended_line["id"]
         and data.get("session_id") == "ses_main"
-        and data.get("removed") is True
-        for name, data in published
     )
+    assert removal["type"] == "notify" and removal["removed"] is True
+    viewer_ctx = AuthorizationContext(
+        is_remote=True, subject="viewer", email="viewer@example.com",
+        instance_role="viewer", instance_access_source="invitation",
+    )
+    assert ui_server._workbench_event_visible_to_context(
+        viewer_ctx, "message.updated", json.dumps({"type": "message.updated", "data": removal}),
+    ) is True
+    # Regression guard: omitting type='notify' would drop the removal event for Viewers.
+    without_type = {k: v for k, v in removal.items() if k != "type"}
+    assert ui_server._workbench_event_visible_to_context(
+        viewer_ctx, "message.updated", json.dumps({"type": "message.updated", "data": without_type}),
+    ) is False
 
     # End again via direct set_partner_topic_archived inside run_update_event_transaction (#6831 button press door).
-    published.clear()
+    broker_events.clear()
     with run_update_event_transaction(engine) as conn:
         set_partner_topic_archived(conn, sid, True, authorization_context=instance_owner_context())
     with engine.connect() as conn:
         lines = _lifecycle_lines(conn, context=instance_owner_context())
         assert [row["metadata"]["event"] for row in lines] == ["topic_opened", "topic_ended"]
         first_real_end_id = lines[1]["id"]
-    assert any(name == "message.new" and data["id"] == first_real_end_id for name, data in published)
+    assert any(name == "message.new" and data["id"] == first_real_end_id for name, data in broker_events)
 
     # Brought back later by speaking in the ended topic -> ended line STAYS, no third kind of line.
     send(owner, sid, "Bringing it back by speaking", key="w2")
@@ -169,14 +207,28 @@ def test_end_undo_removes_line_while_later_reopen_keeps_it(talk, published):  # 
         assert [row["metadata"]["event"] for row in lines] == ["topic_opened", "topic_ended"]
         assert lines[1]["id"] == first_real_end_id
 
-    # End a second time, then Undo -> removes ONLY the second ended line; first historical one stays.
-    assert owner("DELETE", f"/api/sessions/{sid}").status_code == 200
+    # End a second time -> stale Undo toast (wrong/old token) must NOT restore or delete the newer ended line;
+    # Undo with the matching token removes ONLY the second ended line while the first historical one stays.
+    end2_res = owner("DELETE", f"/api/sessions/{sid}")
+    assert end2_res.status_code == 200
+    end2_token = end2_res.get_json()["metadata"]["archived"]["token"]
+    assert end2_token != end1_token
     with engine.connect() as conn:
         lines = _lifecycle_lines(conn, context=instance_owner_context())
         assert [row["metadata"]["event"] for row in lines] == ["topic_opened", "topic_ended", "topic_ended"]
         second_end_id = lines[2]["id"]
         assert second_end_id != first_real_end_id
-    assert owner("POST", f"/api/sessions/{sid}/restore", payload={"undo": True}).status_code == 200
+
+    broker_events.clear()
+    stale_res = owner("POST", f"/api/sessions/{sid}/restore", payload={"undo": True, "undo_token": end1_token})
+    assert stale_res.status_code == 200
+    assert stale_res.get_json()["session"]["status"] == "archived"
+    assert not any(name == "session.activity" and data.get("event") == "restored" for name, data in broker_events)
+    with engine.connect() as conn:
+        lines = _lifecycle_lines(conn, context=instance_owner_context())
+        assert [row["id"] for row in lines][1:] == [first_real_end_id, second_end_id]
+
+    assert owner("POST", f"/api/sessions/{sid}/restore", payload={"undo": True, "undo_token": end2_token}).status_code == 200
     with engine.connect() as conn:
         lines = _lifecycle_lines(conn, context=instance_owner_context())
         assert [row["metadata"]["event"] for row in lines] == ["topic_opened", "topic_ended"]
@@ -192,7 +244,7 @@ def test_end_undo_removes_line_while_later_reopen_keeps_it(talk, published):  # 
 
 
 def test_actor_name_is_resolved_per_reader_over_http_and_sse_and_private_topic_is_stripped(
-    talk, management_http, published, monkeypatch, tmp_path,  # noqa: F811
+    talk, management_http, broker_events, monkeypatch, tmp_path,  # noqa: F811
 ):
     engine, owner, _ = talk
     _seed_paired_people(engine, monkeypatch)
@@ -218,13 +270,13 @@ def test_actor_name_is_resolved_per_reader_over_http_and_sse_and_private_topic_i
     r_root = alex_http("POST", "/api/sessions", payload={"partner": "main", "reuse_empty": True})
     assert r_root.status_code == 201
     root_sid = r_root.get_json()["id"]
-    published.clear()
+    broker_events.clear()
     send(alex_http, root_sid, "Alex secret root words", key="a1")
-    live_opened = next(data for name, data in published if name == "message.new" and (data.get("metadata") or {}).get("event") == "topic_opened")
+    live_opened = next(data for name, data in broker_events if name == "message.new" and (data.get("metadata") or {}).get("event") == "topic_opened")
 
-    published.clear()
+    broker_events.clear()
     assert owner("DELETE", f"/api/sessions/{root_sid}").status_code == 200
-    live_ended = next(data for name, data in published if name == "message.new" and (data.get("metadata") or {}).get("event") == "topic_ended")
+    live_ended = next(data for name, data in broker_events if name == "message.new" and (data.get("metadata") or {}).get("event") == "topic_ended")
 
     # HTTP reads: "you" is decided per reader, never stored; other managers see display names; Viewer gets no topic ref!
     with engine.connect() as conn:
@@ -480,3 +532,64 @@ async def test_restore_point_keeps_quiet_topic_lifecycle_lines_and_reports_zero_
             assert mask is not None
             assert mask.message("ses_main", opened[0]["id"], None, context=False) is True
             assert mask.message("ses_main", opened[0]["id"], None, context=True) is False
+
+
+def test_activity_fallback_anchor_skips_long_bot_profile_notice_tail_in_bounded_queries(talk):  # noqa: F811
+    """1,000 quiet bot-profile lifecycle notices after the last dialogue row must stay O(1) SQL queries."""
+    from sqlalchemy import event
+    from storage import messages_service as ms
+
+    engine, _, _ = talk
+    with engine.begin() as conn:
+        spoken = ms.append(
+            conn, scope_id=None, session_id="ses_main", platform="avibe",
+            author="user", source="web", message_type="user", text="Last real dialogue line",
+        )
+        # Seed 1,000 quiet bot-profile lifecycle notices strictly newer than ``spoken``.
+        rows = [
+            (
+                f"{ms.BOT_PROFILE_ID_PREFIX}msg_tail_{i:04d}",
+                None,
+                "ses_main",
+                "avibe",
+                "system",
+                None,
+                "notify",
+                "Opened a new topic",
+                json.dumps({"references": []}),
+                json.dumps({"event": ms.TOPIC_OPENED_EVENT, "actor_kind": "person"}),
+                f"2026-12-28T23:{i // 60:02d}:{i % 60:02d}Z",
+                f"2026-12-28T23:{i // 60:02d}:{i % 60:02d}Z",
+                f"2026-12-28T23:{i // 60:02d}:{i % 60:02d}Z",
+            )
+            for i in range(1_000)
+        ]
+        conn.exec_driver_sql(
+            "INSERT INTO messages (id, scope_id, session_id, platform, author, source, type, content_text, "
+            "content_json, metadata_json, created_at, updated_at, read_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+
+    queries: list[str] = []
+
+    def _count(conn, cursor, statement, parameters, context, executemany):
+        queries.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _count)
+    try:
+        with engine.connect() as conn:
+            found = ms.activity_rows(
+                conn,
+                "ses_main",
+                ms.TRANSCRIPT_TYPES,
+                1,
+                None,
+                projection=lambda table: ms.select(table.c.id),
+                topics=False,
+            )
+    finally:
+        event.remove(engine, "before_cursor_execute", _count)
+
+    assert [row["id"] for row in found] == [spoken["id"]]
+    # Before pushing bot-profile exclusion into _history_keys, 1,000 notices took >2,000 SQL queries.
+    assert len(queries) <= 5, f"expected O(1) SQL queries, ran {len(queries)}"

@@ -36,8 +36,13 @@ def vibe(monkeypatch, capsys):
     """``await vibe('topic new --title x', words)`` as the partner's foreground command; returns (exit code, what it printed)."""
     monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
     controller = SimpleNamespace(config=SimpleNamespace(reply_enhancements=True))
-    monkeypatch.setattr(internal_client, 'control_request_sync',
-                        lambda payload, **_: asyncio.run(handle_control_request(controller, payload)))
+
+    def _controller_request(payload, **_):
+        with monkeypatch.context() as mp:
+            mp.setattr('core.inbox_events.is_controller_process', lambda: True)
+            return asyncio.run(handle_control_request(controller, payload))
+
+    monkeypatch.setattr(internal_client, 'control_request_sync', _controller_request)
 
     async def run(*argv, words=None):
         argv = argv[0].split() if len(argv) == 1 else argv
