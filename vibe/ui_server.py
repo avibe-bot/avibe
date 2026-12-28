@@ -6814,6 +6814,26 @@ def _mail_owner(context) -> None:
     authorize(context, _is_direct_loopback_connection() or _is_trusted_docker_loopback_request(), request.headers)
 
 
+#: Who may write to whom without being asked, and which letter a partner gets in the user's name: only he himself decides that,
+#: at this computer too.
+_HIS_OWN_HAND = frozenset("/api/mail/" + act for act in (
+    "friends/add", "friends/answer", "friends/again", "friends/own", "friends/unblock", "mailboxes/open", "mailboxes/add", "mailboxes/change", "quiet/hand_over"))
+
+
+def _by_his_own_hand(context, path: str, client, server) -> str:
+    """By which road he comes, for the log. Off the loop. A call from elsewhere has his sign-in. Through Docker we cannot look: it hides who came."""
+    from vibe.authorization import InstanceAuthorizationError
+    from vibe.local_caller import local_caller
+
+    if context.is_remote or not _is_direct_loopback_connection():
+        return "signed in" if context.is_remote else "Docker"
+    caller = local_caller(client, server)
+    if caller.agent:
+        logger.warning("Mail: %s refused, only the user does this: %s, %s, Session %s", path, caller.name, caller.agent, caller.session or "unknown")
+        raise InstanceAuthorizationError("owner")
+    return f"at this computer, {caller.name}"
+
+
 def _letter_to_quote(session_id: str, quote) -> dict | None:
     """Found before the write begins: it waits for the lock of the settings."""
     if not message_quotes.letter_named(quote):
@@ -6862,9 +6882,10 @@ def _letter_to_quote(session_id: str, quote) -> dict | None:
 async def mailboxes_endpoint(starlette_request: FastAPIRequest):
     async def handler():
         from vibe.authorization import InstanceAuthorizationError
+        from vibe.local_caller import CallerGone
         from vibe.mailboxes import request_mailbox
 
-        context = _request_authorization_context()
+        context, road = _request_authorization_context(), None
         try:
             await asyncio.to_thread(_mail_owner, context)
             path = starlette_request.url.path
@@ -6888,14 +6909,21 @@ async def mailboxes_endpoint(starlette_request: FastAPIRequest):
                 data = await request.load_json()
                 if isinstance(data, dict) and any("session" in k.lower() for k in data):
                     raise InstanceAuthorizationError("owner")
+                if path in _HIS_OWN_HAND:
+                    road = await asyncio.to_thread(_by_his_own_hand, context, path, starlette_request.scope.get("client"), starlette_request.scope.get("server"))
             if path.startswith(("/api/mail/friends", "/api/mail/quiet", "/api/mail/strangers", "/api/mail/letters")):
                 from vibe.mail_friends import request_friends
                 result, status = await asyncio.to_thread(request_friends, _projects_engine, context, action, data)
             else:
                 result, status = await asyncio.to_thread(request_mailbox, _projects_engine, context, action, data,
                                                          ring=app.mail_ring)
+            if road and status == 200:
+                # No address: the entry has it, and its number leads there.
+                logger.info("Mail: %s, %s, entry %s", path, road, result.get("id") or data.get("id") or data.get("bot"))
         except InstanceAuthorizationError as exc:
             result, status = {"error": exc.code}, 403
+        except CallerGone:
+            result, status = {"error": "later"}, 503
         except StarletteHTTPException as exc:
             result, status = {"error": "invalid_request"}, exc.status_code
         response = jsonify(result)
