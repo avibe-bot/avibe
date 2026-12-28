@@ -952,7 +952,7 @@ class MailExchange:
         self.misses: dict[str, list[float]] = {}
         self.own_rests: dict[str, tuple[float, str]] = {}
         self.cleanup_at = self.quiet_until = self.strangers_at = self.outside_at = self.own_at = self.owner_at = 0.0
-        self.list_at = self.list_forgot = 0.0
+        self.list_at = 0.0
         self.list_key: bytes | None = None
         self.strangers: Hand | None = None
         self.polled_at: float | None = None

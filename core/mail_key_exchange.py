@@ -8,13 +8,14 @@ import logging
 import sqlite3
 
 from core import mail, mail_friends as grants, mail_key_file, mail_key_list
-from core.mail_key_file import KeyFile, NotThis, TwoLists
+from core.mail_key_file import KeyFile, NotThis, Signed, TwoLists
+from core.mail_key_list import Head
 from core.mail_relay import Failure, RelayError
 from vibe import mail_identity as identity
-from vibe.mail_custody import encode_field
+from vibe.mail_custody import decode_field, encode_field
 
 logger = logging.getLogger(__name__)
-KIND = "key_list"  # In ``mail_friend_work``: the newest head we ever had, and two lists that the job has signed.
+KIND = "key_list"  # In ``mail_friend_work``: the newest head we ever had, and the proof of two lists.
 _EVERY, _SOON = 3600, 300
 
 
@@ -23,6 +24,7 @@ class KeyListExchange:
         self.turn = turn
 
     def run(self) -> None:
+        """Whatever goes wrong here, letters are fine without it: it changes neither their state nor their turn."""
         from core.mail_exchange import _future, _now
 
         service = self.turn.exchange
@@ -30,16 +32,15 @@ class KeyListExchange:
             return
         service.list_at = _now() + _EVERY
         try:
-            more = self._page()
+            if self._page():
+                service.list_at, service.resume = 0, True
         except RelayError as exc:
-            if exc.code == Failure.NETWORK:
-                service.list_at = 0
-                raise  # For everybody. The delay of this piece of work says when it is tried again.
-            if exc.code in (Failure.LIMIT, Failure.UNAVAILABLE):
+            if exc.code in (Failure.NETWORK, Failure.LIMIT, Failure.UNAVAILABLE):
                 service.list_at = _now() + max(_SOON, exc.retry_after)
-            return  # Or an avibe.bot without the list, or with a shorter one than ours. Letters are fine without it.
-        if more:
-            service.list_at, service.resume = 0, True
+            # Else an avibe.bot without the list, or with a shorter one than ours.
+        except (sqlite3.Error, OSError) as exc:
+            service.list_at = _now() + _SOON
+            logger.warning("Mail key list: %s", type(exc).__name__)
 
     def _file(self) -> KeyFile | None:
         turn, service = self.turn, self.turn.exchange
@@ -51,56 +52,61 @@ class KeyListExchange:
         self.slot = hashlib.sha256(turn.scope.backend_origin.encode() + b"\0" + mark).hexdigest()[:16]
         file = KeyFile(identity.mail_key_path().with_name(f"mail-key-list-{self.slot}.db"), mark)
         try:
-            file.tip()
-        except sqlite3.DatabaseError as exc:
-            if isinstance(exc, sqlite3.OperationalError):
+            file.newest()
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc):
                 raise  # Busy, or a full disk.
-            for end in ("", "-wal", "-shm"):
-                file.path.with_name(file.path.name + end).unlink(missing_ok=True)  # It can all be fetched again.
+            self._away(file)
+        except sqlite3.DatabaseError:
+            self._away(file)
         return file
 
-    def _page(self) -> bool:
-        """Whether there is more to ask for at once."""
-        from core.mail_exchange import _future, _now
+    @staticmethod
+    def _away(file: KeyFile) -> None:
+        for end in ("", "-wal", "-shm"):
+            file.path.with_name(file.path.name + end).unlink(missing_ok=True)  # It can all be fetched again.
 
-        turn, service = self.turn, self.turn.exchange
+    def _page(self) -> bool:
+        """Whether there is more to ask for at once: only as long as our copy grows, and no further than the job has signed."""
+        turn = self.turn
         if (file := self._file()) is None:
             return False
-        tip = file.tip()
+        tip, known = file.tip(), self._known()
         page = turn.relay.key_list(tip)
         turn.check()
         try:
-            new = file.take(tip, page.lines, page.heads)
+            # The newest head we ever had speaks along. The file can be lost, or put back from a copy, and another list come in its place.
+            true = file.take(tip, page.lines, [*page.heads, *([known] if known else [])])
         except NotThis:
-            service.list_key = None  # Nothing in it can be used. The next hour begins with everything asked anew.
+            turn.exchange.list_key = None  # The next hour begins with everything asked anew.
             return False
         except TwoLists as two:
-            if two.settled:
-                self._two_lists(two.theirs)
-            elif not _future(service.list_forgot):
-                # What nobody had signed was a lie, or that of an older avibe.bot. Once an hour, so that nobody can keep us at it.
-                service.list_forgot = _now() + _EVERY
-                return file.forget_unsigned() < tip
+            turn.commit(self._two_lists, two)
             return False
-        self._remember(file)
-        return page.more and new > tip
+        newest = file.newest()
+        if newest and (not known or newest.head.n >= known.head.n and newest.head.time > known.head.time):
+            turn.commit(self._put, self.slot, _wire(newest))
+        return true and page.more and file.tip() > tip
 
-    def _remember(self, file: KeyFile) -> None:
-        """The newest head lies in the database too. The file can be lost, or put back from a copy, and an older list must not pass for the newest."""
-        scope = asdict(self.turn.binding)
+    def _known(self) -> Signed | None:
         with self.turn.engine.connect() as conn:
-            row = grants._entry(conn, scope, KIND, self.slot)
-        known, newest = json.loads(row.payload_json) if row else None, file.newest()
-        if known and (ours := file.value(known["n"])) is not None and encode_field(ours) != known["value"]:
-            return self._two_lists(None)
-        if newest and (not known or newest.time > known["time"]):
-            self.turn.commit(self._put, self.slot, dict(n=newest.n, value=encode_field(newest.value), time=newest.time))
+            row = grants._entry(conn, asdict(self.turn.binding), KIND, self.slot)
+        if not row:
+            return None
+        said = json.loads(row.payload_json)
+        return Signed(Head(said["n"], decode_field(said["value"], 32), said["time"]), said["key"], decode_field(said["sig"], 64))
 
-    def _two_lists(self, theirs) -> None:
-        said = dict(n=theirs.head.n, value=encode_field(theirs.head.value), time=theirs.head.time, key=theirs.key, sig=encode_field(theirs.sig)) if theirs else {}
-        self.turn.commit(self._put, self.slot + ":two", said)
-        logger.error("Mail key list: two lists were signed for the same line")
+    def _two_lists(self, two: TwoLists) -> None:
+        with self.turn.store.store._connection(write=True) as conn:
+            scope, slot = asdict(self.turn.binding), self.slot + ":two"
+            if not grants._entry(conn, scope, KIND, slot):  # The first proof stays.
+                grants._put(conn, scope, KIND, slot, dict(ours=_wire(two.ours), theirs=_wire(two.theirs)), mail._now())
+                logger.error("Mail key list: two lists were signed")
 
     def _put(self, slot: str, payload: dict) -> None:
         with self.turn.store.store._connection(write=True) as conn:
             grants._put(conn, asdict(self.turn.binding), KIND, slot, payload, mail._now())
+
+
+def _wire(each: Signed) -> dict:
+    return dict(n=each.head.n, value=encode_field(each.head.value), time=each.head.time, key=each.key, sig=encode_field(each.sig))

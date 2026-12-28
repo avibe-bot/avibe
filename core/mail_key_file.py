@@ -38,23 +38,30 @@ class NotThis(ValueError):
 
 
 class TwoLists(Exception):
-    """The job has signed something else than what we were shown. ``settled``: also where it had signed ours before."""
+    """The job has signed two lists that are not one the beginning of the other. Both words together are the proof."""
 
-    def __init__(self, theirs: Signed, *, settled: bool):
+    def __init__(self, ours: Signed, theirs: Signed):
         super().__init__("two lists")
-        self.theirs, self.settled = theirs, settled
+        self.ours, self.theirs = ours, theirs
 
 
 class KeyFile:
+    """Lines are taken only as far as a signed head says that the list goes. So avibe.bot cannot fill the disk with others, and what was
+    a lie of its shows at the latest where that head is reached. Without such a head there is not even a file."""
+
     def __init__(self, path: Path, fingerprint: bytes, witnesses: Sequence[bytes] | None = None):
         self.path, self.fingerprint = path, fingerprint
         self.witnesses = WITNESSES if witnesses is None else tuple(witnesses)
 
     @contextmanager
-    def _open(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+    def _open(self, *, write: bool = False) -> Iterator[sqlite3.Connection | None]:
+        if not write and not self.path.exists():
+            yield None
+            return
         db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
         try:
-            db.executescript("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;" + _TABLES)
+            if write:
+                db.executescript("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;" + _TABLES)
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             try:
                 yield db
@@ -70,75 +77,76 @@ class KeyFile:
 
     def tip(self) -> int:
         with self._open() as db:
-            return _tip(db)[0]
+            return _tip(db)[0] if db else 0
 
-    def take(self, start: int, lines: Sequence[bytes], heads: Sequence[Signed]) -> int:
-        """One page, beginning after line ``start``. Returns how far the list goes now."""
+    def take(self, start: int, lines: Sequence[bytes], heads: Sequence[Signed]) -> bool:
+        """One page, beginning after line ``start``. False: lines that we had taken were a lie of avibe.bot, and are gone."""
         good = [each for each in heads if self._signed(each)]
+        if not good:
+            return True
         with self._open(write=True) as db:
             n, value = _tip(db)
             if start != n or any(not raw or len(raw) > _LONGEST for raw in lines):
                 raise NotThis
             rows = []
-            for raw in lines:
+            for raw in lines[:max(0, max(each.head.n for each in good) - n)]:
                 n, value, line = n + 1, link(value, raw), parse(raw)
                 rows.append((n, line and line.number, raw, value))
             db.executemany("INSERT INTO lines VALUES (?,?,?,?)", rows)
-            for each in sorted(good, key=lambda each: each.head.time):
-                head = each.head
-                if head.n > n:
-                    continue  # It speaks of lines that a later page brings, and comes again with that one.
-                ours = db.execute("SELECT value FROM lines WHERE n=?", (head.n,)).fetchone()[0] if head.n else START
-                if ours != head.value:
-                    had = db.execute("SELECT max(n) FROM heads").fetchone()[0]
-                    raise TwoLists(each, settled=had is not None and head.n <= had)
-                before, after = (db.execute(f"SELECT n FROM heads WHERE time{sign}? ORDER BY time {order} LIMIT 1", (head.time,)).fetchone()
-                                 for sign, order in (("<=", "DESC"), (">=", "ASC")))
-                if before and before[0] > head.n or after and after[0] < head.n:
-                    continue  # The job never signs a shorter list later. It proves nothing here, and nothing is said against ours.
-                db.execute("INSERT OR IGNORE INTO heads VALUES (?,?,?,?,?)", (head.time, head.n, head.value, each.key, each.sig))
+            had = [Signed(Head(at, value, time), key, sig) for time, at, value, key, sig in db.execute("SELECT * FROM heads ORDER BY time")]
+            said, ours = {}, [*had]
+            for each in [*had, *good]:  # Two words about the same line, wherever our own lines go.
+                if said.setdefault(each.head.n, each).head.value != each.head.value:
+                    raise TwoLists(said[each.head.n], each)
+            wrong = []
+            for each in good:
+                if each.head.n <= n:  # Of what a later page brings it speaks again with that one.
+                    (ours if _value(db, each.head.n) == each.head.value else wrong).append(each)
+            reach = max((each.head.n for each in ours), default=0)
+            for each in wrong:
+                if each.head.n <= reach:
+                    raise TwoLists(next(other for other in ours if other.head.n >= each.head.n), each)
+            if wrong:
+                db.execute("DELETE FROM lines WHERE n>?", (reach,))
+            for time, at, value, key, sig in sorted((each.head.time, each.head.n, each.head.value, each.key, each.sig) for each in ours[len(had):]):
+                # The job never signs a shorter list later. Such a head proves nothing, and nothing is said against ours.
+                if not db.execute("SELECT 1 FROM heads WHERE time<=? AND n>? OR time>=? AND n<? LIMIT 1", (time, at, time, at)).fetchone():
+                    db.execute("INSERT OR IGNORE INTO heads VALUES (?,?,?,?,?)", (time, at, value, key, sig))
             # Of the hours in which nothing was added only the first and the last say something.
             db.execute("DELETE FROM heads WHERE time NOT IN (SELECT min(time) FROM heads GROUP BY n UNION SELECT max(time) FROM heads GROUP BY n)")
-            return n
+            return not wrong
 
-    def forget_unsigned(self) -> int:
-        """Lines that nobody has signed may have been a lie of avibe.bot. Back to where the job's word reaches."""
-        with self._open(write=True) as db:
-            had = db.execute("SELECT max(n) FROM heads").fetchone()[0] or 0
-            db.execute("DELETE FROM lines WHERE n>?", (had,))
-            return had
+    def newest(self) -> Signed | None:
+        with self._open() as db:
+            row = db and db.execute("SELECT n, value, time, key, sig FROM heads ORDER BY time DESC LIMIT 1").fetchone()
+            return Signed(Head(*row[:3]), *row[3:]) if row else None
 
     def heads(self) -> Heads:
         with self._open() as db:
-            return Heads(Head(n, value, time) for time, n, value in db.execute("SELECT time, n, value FROM heads"))
-
-    def newest(self) -> Head | None:
-        with self._open() as db:
-            row = db.execute("SELECT n, value, time FROM heads ORDER BY time DESC LIMIT 1").fetchone()
-            return Head(*row) if row else None
-
-    def value(self, n: int) -> bytes | None:
-        """What our own arithmetic says of the list up to this line, if we have it."""
-        with self._open() as db:
-            return (db.execute("SELECT value FROM lines WHERE n=?", (n,)).fetchone() or (None,))[0] if n else START
+            return Heads(Head(n, value, time) for time, n, value in (db.execute("SELECT time, n, value FROM heads") if db else ()))
 
     def of(self, number: str) -> list[tuple[int, Line]]:
         with self._open() as db:
-            return [(n, parse(raw)) for n, raw in db.execute("SELECT n, raw FROM lines WHERE number=? ORDER BY n", (number,))]
+            return [(n, parse(raw)) for n, raw in (db.execute("SELECT n, raw FROM lines WHERE number=? ORDER BY n", (number,)) if db else ())]
 
     def all(self) -> Iterator[tuple[int, Line]]:
         """Every line with a meaning, in order."""
         with self._open() as db:
-            for n, raw in db.execute("SELECT n, raw FROM lines WHERE number IS NOT NULL ORDER BY n"):
+            for n, raw in db.execute("SELECT n, raw FROM lines WHERE number IS NOT NULL ORDER BY n") if db else ():
                 yield n, parse(raw)
 
     def named(self, list_key: bytes, name: str) -> list[tuple[int, Line]]:
         """All lines of every number that was ever given this name. Only who tries them all can say which: a line tells nobody its name."""
         with self._open() as db:
-            numbers = {number for number, said in db.execute("SELECT number, substr(raw, -32) FROM lines WHERE number IS NOT NULL")
+            numbers = {number for number, said in (db.execute("SELECT number, substr(raw, -32) FROM lines WHERE number IS NOT NULL") if db else ())
                        if hmac.compare_digest(said, mark(list_key, number, name))}
             return sorted((n, parse(raw)) for number in numbers for n, raw in db.execute("SELECT n, raw FROM lines WHERE number=?", (number,)))
 
 
 def _tip(db: sqlite3.Connection) -> tuple[int, bytes]:
     return db.execute("SELECT n, value FROM lines ORDER BY n DESC LIMIT 1").fetchone() or (0, START)
+
+
+def _value(db: sqlite3.Connection, n: int) -> bytes:
+    """What our own arithmetic says of the list up to this line."""
+    return db.execute("SELECT value FROM lines WHERE n=?", (n,)).fetchone()[0] if n else START

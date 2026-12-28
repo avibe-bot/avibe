@@ -85,50 +85,63 @@ def test_an_answer_that_is_none_costs_no_letter_and_little_asking(listed, answer
     assert len(listed.received()) == 1
 
 
-def test_lines_that_nobody_signed_go_once_an_hour_and_the_true_ones_come(listed):
-    true = listed.relay.listed
-    false = _lines("inst_0", "inst_X", "inst_Y", "inst_Z")
-    listed.relay.listed = [false, [_head(1, _values(false)[1], 500)], 10]
+def test_lies_are_gone_with_the_next_hour_and_the_true_list_comes(listed):
+    lines, heads, page = listed.relay.listed
+    listed.relay.listed = [_lines("inst_0", *(f"inst_X{n}" for n in range(6))), heads, page]
     _hour(listed)
-    assert _file(listed).tip() == 4
-    listed.relay.listed = true
-    asked = listed.relay.calls["list"]
+    assert _file(listed).newest() is None and "two" not in _said(listed)
+    listed.relay.listed = [lines, heads, page]
     _hour(listed)
     file = _file(listed)
     assert file.tip() == 7 and [line.number for _, line in file.all()] == [f"inst_{n}" for n in range(7)] and "two" not in _said(listed)
-    assert listed.relay.calls["list"] - asked <= 5
 
 
-def test_an_avibe_bot_that_lies_again_and_again_gets_no_more_than_a_few_questions_an_hour(listed):
-    values, count = listed.values, [0]
-
-    def lie(start):
+def _flood(listed, heads):
+    """Two thousand lines to every question, for ever, whatever we have."""
+    def answer(start):
         listed.relay.calls["list"] += 1
-        count[0] += 1
         text = mail_key_exchange.encode_field
-        if start > 1:  # First lines that nobody signed, then the word of the job about others.
-            return 200, dict(lines=[], more=True, heads=[dict(n=2, head=text(values[2]), time=2000, key=1, sig=text(_head(2, values[2], 2000).sig))])
-        return 200, dict(lines=[text(raw) for raw in _lines("inst_0", "inst_X", "inst_Y")[start:]], more=True, heads=[])
+        return 200, dict(lines=[text(raw) for raw in _lines(*(f"inst_{start}-{n}" for n in range(50)))], more=True, heads=[
+            dict(n=each.head.n, head=text(each.head.value), time=each.head.time, key=1, sig=text(each.sig)) for each in heads])
 
-    listed.relay.key_list = lie
+    listed.relay.key_list = answer
+
+
+@pytest.mark.parametrize("promise", [False, True])
+def test_no_avibe_bot_fills_the_disk_or_keeps_us_busy(listed, promise):
+    """It has a true head of the job, or none: more than that head says is never written, and nobody asks on and on."""
+    _flood(listed, listed.relay.listed[1] if promise else [])
+    before = listed.relay.calls["list"]
     listed.relay.advance(3601)
     for _ in range(40):  # Within the hour. Quicker than that the letters' own questions would be held back.
         assert listed.tick("One") == State.READY
         listed.relay.advance(80)
-    assert count[0] <= 6
+    assert listed.relay.calls["list"] - before <= 2
+    file = _file(listed)
+    assert (file.tip() <= 7) if promise else file is None
 
 
-def test_two_lists_signed_by_the_job_are_remembered(listed):
+def test_a_list_key_that_the_job_has_not_signed_leaves_nothing_behind(listed):
+    for n in range(4):
+        listed.relay.list_key = bytes([n]) * 32
+        _hour(listed, restart=True)
+        assert _file(listed) is None and _said(listed) == {}
+
+
+def test_two_lists_signed_by_the_job_are_kept_as_proof_and_the_first_proof_stays(listed):
     _hour(listed)
     other = _lines(*(f"other_{n}" for n in range(7)))
     listed.relay.listed[1].append(_head(6, _values(other)[6], 3000))
     _hour(listed)
     said = _said(listed)["two"]
-    assert said["n"] == 6 and said["time"] == 3000 and said["sig"] and _file(listed).heads().newest == 2000
+    assert (said["ours"]["n"], said["theirs"]["n"], said["theirs"]["time"]) == (7, 6, 3000) and said["ours"]["sig"] and said["theirs"]["sig"]
+    listed.relay.listed[1][-1] = _head(5, _values(other)[5], 4000)
+    _hour(listed)
+    assert _said(listed)["two"] == said and _file(listed).heads().newest == 2000
 
 
-@pytest.mark.parametrize("lost", ["gone", "broken", "older"])
-def test_a_lost_file_comes_again_and_an_older_list_is_not_taken_for_the_newest(listed, lost):
+@pytest.mark.parametrize("lost", ["gone", "broken", "older", "another", "signed"])
+def test_a_lost_file_comes_again_and_no_older_or_other_list_in_its_place(listed, lost):
     _hour(listed)
     file = _file(listed)
     lines, heads, page = listed.relay.listed
@@ -137,12 +150,34 @@ def test_a_lost_file_comes_again_and_an_older_list_is_not_taken_for_the_newest(l
     else:
         for path in file.path.parent.glob("mail-key-list-*"):
             path.unlink()
+    other = [*lines[:5], *_lines("inst_X", "inst_Y")]
     if lost == "older":
         listed.relay.listed = [lines[:5], heads[:1], page]
+    elif lost in ("another", "signed"):
+        listed.relay.listed = [other, [heads[0], _head(7, _values(other)[7], 1500)] if lost == "signed" else heads[:1], page]
     _hour(listed, restart=True)
-    assert _file(listed).tip() == (5 if lost == "older" else 7)
-    assert _said(listed)[""] == dict(n=7, value=mail_key_exchange.encode_field(listed.values[7]), time=2000)  # Never back.
-    if lost == "older":  # And when the list that comes in its place is another one, that is two lists.
-        listed.relay.listed = [[*lines[:5], *_lines("inst_X", "inst_Y")], heads[:1], page]
-        _hour(listed)
-        assert "two" in _said(listed)
+    said = _said(listed)
+    assert said[""]["n"] == 7 and said[""]["time"] == 2000 and said[""]["value"] == mail_key_exchange.encode_field(listed.values[7])  # Never back.
+    if lost in ("gone", "broken"):
+        assert _file(listed).tip() == 7 and "two" not in said
+    else:  # We know that the list went on to another end. The job's word on that is proof only where there are two of them.
+        assert (_file(listed) is None or _file(listed).tip() <= 5) and ("two" in said) is (lost == "signed")
+
+
+def test_a_full_disk_and_a_dead_line_change_nothing_for_letters(listed, monkeypatch):
+    import sqlite3
+
+    sent = listed.send()
+    monkeypatch.setattr(mail_key_file.KeyFile, "take", lambda *args: (_ for _ in ()).throw(sqlite3.OperationalError("database or disk is full")))
+    _hour(listed)
+    assert listed.relay.calls["list"] == 1 and listed.outcome("One", sent.letter_id) == "accepted"
+
+
+def test_the_newest_head_never_goes_back(listed):
+    _hour(listed)
+    lines, heads, page = listed.relay.listed
+    for path in _file(listed).path.parent.glob("mail-key-list-*"):
+        path.unlink()
+    listed.relay.listed = [lines[:5], [_head(5, listed.values[5], 9000)], page]  # Signed later, for a shorter list. The job never does that.
+    _hour(listed, restart=True)
+    assert _said(listed)[""]["n"] == 7
