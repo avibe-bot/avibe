@@ -63,7 +63,7 @@ async def test_old_opt_in_is_ignored_but_not_deleted(engine, session, published,
         request.working_path = str(bot.directory)
         await h.agent.handle_message(request)
         [sent] = h.provider.requests
-        assert sent.system.count(prompt.ROOMS_FINAL_RULE) == 1 and "reply" not in {tool.name for tool in sent.tools}
+        assert sent.system.count(prompt.APP_ROOMS) == 1 and "reply" not in {tool.name for tool in sent.tools}
         with engine.connect() as conn:
             assert conn.scalar(select(state_meta.c.value_json).where(state_meta.c.key == key)) == value
     finally:

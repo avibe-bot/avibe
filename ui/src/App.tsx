@@ -45,7 +45,6 @@ import {
   ContextRewriteSessionPickerPage,
   ContextRewritePage,
   SettingsVoiceboxPage,
-  SettingsTopicListPage,
   SettingsDiagnosticsPage,
   SettingsGeneralPage,
   SettingsLayout,
@@ -1266,7 +1265,7 @@ const settingsRoute = () => (
     />
     <Route
       path="experimental/topics"
-      element={<InstanceManageGate><SettingsTopicListPage /></InstanceManageGate>}
+      element={<Navigate to="/settings/experimental" replace />}
     />
   </Route>
 );
