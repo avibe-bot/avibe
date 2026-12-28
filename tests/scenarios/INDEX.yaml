@@ -80,6 +80,7 @@ capabilities:
       - tests/test_model_hub_vibey_consumer.py
       - tests/test_model_hub_needs_person_launch.py
       - tests/test_codex_provider_change.py
+      - tests/test_codex_chat_stays_on_hub.py
       - tests/test_model_hub_compacted_past.py
       - tests/e2e/test_model_hub_foreign_history.py
       - tests/test_model_hub_sign_in_cooling.py
@@ -292,3 +293,13 @@ capabilities:
       - tests/test_sqlite_settings_store.py
       - tests/test_message_context_helpers.py
       - tests/test_chat_discovery.py
+  - id: surface_v1
+    name: Local Surface enrollment and empty v1 transport
+    status: active
+    catalog: tests/scenarios/surface_v1/catalog.yaml
+    observations: tests/scenarios/surface_v1/observations.yaml
+    scenario_tests:
+      - tests/scenarios/surface_v1/test_surface_v1_scenarios.py
+    unit_or_contract_tests:
+      - tests/test_sqlite_state_migration.py
+      - tests/test_service_logging.py

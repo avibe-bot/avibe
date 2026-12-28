@@ -479,7 +479,7 @@ export const ChatHeaderBar = memo(function ChatHeaderBar({ session, agents, defa
     // flagged (regression feedback #1/#3).
     <div data-chat-header="" data-tauri-drag-region={desktopDragRegion()} className={clsx(
       'h-[calc(2.75rem+env(safe-area-inset-top))] shrink-0 border-b border-border bg-background/92 px-4 pt-[env(safe-area-inset-top)] backdrop-blur',
-      'md:h-auto md:bg-surface/70 md:px-8 md:py-2.5 md:pt-2.5',
+      'md:h-auto md:bg-chrome/70 md:px-8 md:py-2.5 md:pt-2.5',
       windowChrome && 'md:h-full',
     )}>
       <div data-tauri-drag-region={desktopDragRegion()} className={clsx(

@@ -10,14 +10,12 @@ import {
   nullableStr,
   parseItems,
   parseLargeFiles,
-  parseLetterAttachments,
   parseLettersRefusal,
   parseUnavailableReason,
   postLettersJson,
   strOrEmpty,
   wholeNonNegInt,
   type CommonLettersRefusalCode,
-  type LetterAttachments,
   type LettersUnavailableReason,
   type SimpleRefusal,
 } from './lettersWire';
@@ -55,27 +53,6 @@ export interface FriendDealing {
 }
 
 /** One letter between a friend and a partner, as the owner reads it (`GET /api/mail/friends/read`). */
-export interface ExchangedLetter {
-  id: string;
-  /** Written by the partner here; otherwise by the friend. */
-  mine: boolean;
-  partner: { bot: string; name: string | null };
-  friend: { address: string; name: string | null };
-  /** The writer's address. */
-  address: string;
-  at: string;
-  subject: string;
-  text: string;
-  /** What is known about an own letter, or `null` for one from the friend. */
-  state: ExchangedLetterState | null;
-  older: string | null;
-  more: number;
-  /** Ordinary mail: what is proven, and its files. */
-  outside?: { proof: OutsideProof } & LetterAttachments;
-  /** With an Avibe that is no friend: there is no card, and whether a letter of ours came is never told. */
-  stranger?: true;
-}
-
 export type ExchangedLetterState =
   | 'left' | 'waiting' | 'uncertain' | 'accepted' | 'taken' | 'noMailbox' | 'full' | 'refused' | 'unreadable'
   | 'keyReplaced' | 'keyChanged' | 'expired' | 'notSent' | 'unknown';
@@ -635,31 +612,6 @@ export function exchangedLetterState(state: unknown, reason: unknown, uncertain:
   return (state === 'failed' && typeof reason === 'string' && Object.hasOwn(LETTER_FAILURES, reason) && LETTER_FAILURES[reason]) || 'unknown';
 }
 
-export function parseExchangedLetter(raw: unknown): ExchangedLetter | null {
-  if (!isRecord(raw) || typeof raw.mine !== 'boolean' || !isRecord(raw.partner) || !isRecord(raw.friend)) return null;
-  const id = nonEmptyStr(raw.id);
-  const address = nonEmptyStr(raw.address);
-  const bot = nonEmptyStr(raw.partner.bot);
-  const friend = nonEmptyStr(raw.friend.address);
-  const more = wholeNonNegInt(raw.more);
-  if (!id || !address || !bot || !friend || more === null) return null;
-  return {
-    id,
-    mine: raw.mine,
-    partner: { bot, name: nullableStr(raw.partner.name) },
-    friend: { address: friend, name: nullableStr(raw.friend.name) },
-    address,
-    at: strOrEmpty(raw.at),
-    subject: strOrEmpty(raw.subject),
-    text: strOrEmpty(raw.text),
-    state: raw.mine ? exchangedLetterState(raw.state, raw.reason, raw.uncertain === true) : null,
-    older: nullableStr(raw.older),
-    more,
-    ...(raw.stranger === true ? { stranger: true as const } : {}),
-    ...(raw.proof === undefined ? {} : { outside: { proof: parseOutsideProof(raw.proof), ...parseLetterAttachments(raw) } }),
-  };
-}
-
 async function getParsed<T>(path: string, parse: (raw: unknown) => T | null, signal?: AbortSignal): Promise<T> {
   const { status, body } = await fetchLettersJson(path, signal ? { signal } : undefined, makeError, parseFriendsRefusal);
   const parsed = parse(body);
@@ -683,8 +635,6 @@ export function createFriendsClient() {
   return {
     getCount: (signal?: AbortSignal) => getParsed('/api/mail/friends/count', parseFriendsCountSnapshot, signal),
     /** The newest letter between them, or the one `at` names. */
-    readLetter: ({ id, bot, at }: { id: string; bot: string; at?: string | null }, signal?: AbortSignal) =>
-      getParsed(`/api/mail/friends/read?${new URLSearchParams({ id, bot, ...(at ? { at } : {}) })}`, parseExchangedLetter, signal),
     /** A larger file of a letter, brought here from avibe.bot. */
     fetchFile: ({ id, n }: { id: string; n: string }) =>
       postParsed('/api/mail/letters/fetch', { id, n }, (raw) => (isRecord(raw) && Array.isArray(raw.later) ? parseLargeFiles(raw.later) : null)),

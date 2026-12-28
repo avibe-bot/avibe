@@ -26,10 +26,12 @@ import { VoiceInputSetting } from '../voice/VoiceConsent';
 
 // The 88px miniature is a drawing OF a theme, not a preview rendered IN one:
 // the Light card has to look light while the app is dark. Source Q8zxF1 builds
-// these from literal hex rather than tokens, so these are those exact values.
+// these from literal hex rather than tokens. Dark's `chrome` and `card` are the
+// sidebar's and a card's ground as the palette in index.css holds them; Light keeps
+// the source's white for both.
 const PALETTE = {
-  light: { shell: '#f4f6fb', chrome: '#ffffff', bar: '#5c6079' },
-  dark: { shell: '#080812', chrome: '#11111c', bar: '#9ba3b8' },
+  light: { shell: '#f4f6fb', chrome: '#ffffff', card: '#ffffff', bar: '#5c6079' },
+  dark: { shell: '#080812', chrome: '#0e0e18', card: '#10171e', bar: '#9ba3b8' },
 } as const;
 
 const MiniatureBody: React.FC<{ tone: keyof typeof PALETTE }> = ({ tone }) => {
@@ -50,7 +52,7 @@ const MiniatureBody: React.FC<{ tone: keyof typeof PALETTE }> = ({ tone }) => {
         <div className="h-[6px] w-[55%] rounded-sm" style={{ background: c.bar, opacity: 0.65 }} />
         <div className="h-[4px] w-[85%] rounded-sm" style={{ background: c.bar, opacity: 0.35 }} />
         <div className="h-[4px] w-[70%] rounded-sm" style={{ background: c.bar, opacity: 0.35 }} />
-        <div className="mt-auto h-[16px] w-full rounded" style={{ background: c.chrome }} />
+        <div className="mt-auto h-[16px] w-full rounded" style={{ background: c.card }} />
       </div>
     </div>
   );

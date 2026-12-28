@@ -343,7 +343,9 @@ def test_a_search_finds_what_the_rows_say_and_nothing_else(homes, post, seed):  
                 conn.execute(refs.update().where(refs.c.row_id == uid, refs.c.peer_instance_id == "One").values(peer_instance_id="One#k"))
                 conn.execute(models.mail_outbox.update().where(models.mail_outbox.c.row_id == uid).values(stranger=True))
     rows = [row for box in ("all", "junk") for row in _all(homes, box=box)]
-    letters = {row["id"]: _opened(homes, row["id"], row["box"], row["who"]["id"] or row["id"], row["partner"]["bot"]) for row in rows}
+    # What was let in of somebody without a card opens in its thread alone.
+    letters = {row["id"]: next(letter for letter in _api(homes, "Two", "thread", id=row["id"])["letters"] if letter["id"] == row["id"]) if row["box"] == "letters" and row["who"]["kind"] == "address"
+               else _opened(homes, row["id"], row["box"], row["who"]["id"] or row["id"], row["partner"]["bot"]) for row in rows}
     assert all(letters.values()) and len(rows) > 8
     texts = " ".join(" ".join((row["title"], letters[row["id"]]["text"][:60], row["who"]["address"], row["who"]["name"] or "", row["partner"]["name"] or "")) for row in rows).split()
     words = {*texts, *(word.upper() for word in texts), *(word.lower() for word in texts), "email", "avibe", "Alice", "Desk", "Lee", "Claimed", "\u00fcber", "\u00c9LODIE",
@@ -400,7 +402,7 @@ def test_without_strangers_mail_the_rest_is_there(homes):  # noqa: F811
     assert _all(homes, box="strangers") == []
 
 
-def test_a_page_reads_its_own_letters_only(homes):  # noqa: F811
+def test_a_page_reads_its_own_letters_only(homes, monkeypatch):  # noqa: F811
     _start(homes)
     for _ in range(4):
         _letter(homes)
@@ -413,6 +415,12 @@ def test_a_page_reads_its_own_letters_only(homes):  # noqa: F811
 
     event.listen(engine, "before_cursor_execute", capture)
     try:
+        # As long as nearly all there is may be read, a few steps from the newest one on are the short way: one question.
+        assert len(_api(homes, "Two", "letters")["letters"]) == 4
+        (sql, plan), = [(sql, plan) for sql, plan in plans if " AS each" in sql.replace('"', "")]
+        assert plan[0] == "SCAN each USING COVERING INDEX ix_mail_letters_date" and " LIMIT " in sql and not [step for step in plan[1:] if step.startswith("SCAN") or "TEMP" in step], plan
+        plans.clear()
+        monkeypatch.setattr(mail_list, "STEPS", 0)
         assert len(_api(homes, "Two", "letters")["letters"]) == 4
         for narrowed in (dict(), dict(bot="bob"), dict(card="entry"), dict(card="entry", bot="bob"), dict(box="junk")):
             _api(homes, "Two", "letters", **narrowed)
@@ -422,7 +430,9 @@ def test_a_page_reads_its_own_letters_only(homes):  # noqa: F811
     # One correspondent at a time, by date: what an earlier pairing or a removed friend left behind is not even looked at.
     walked = [plan for sql, plan in plans if " AS each" in sql.replace('"', "")]
     assert len(walked) == 5 and all(plan[0].startswith("SEARCH each USING COVERING INDEX ix_mail_letters_peer (peer_instance_id=?") for plan in walked), walked
-    lasts = [step for sql, plan in plans if "json_each" in sql for step in plan if "mail_letters" in step]
+    rows = [plan for sql, plan in plans if "mail_letters.body" in sql]
+    assert all(any(step.startswith("SEARCH mail_letters USING INDEX sqlite_autoindex_mail_letters_1 (id=?)") for step in plan) for plan in rows), rows
+    lasts = [step for sql, plan in plans if "json_each" in sql and "mail_letters.body" not in sql for step in plan if "mail_letters" in step]
     assert len(lasts) == 3 and all(step.startswith("SEARCH mail_letters USING COVERING INDEX ix_mail_letters_peer (peer_instance_id=?") for step in lasts), lasts
     wrong = [(sql, step) for sql, plan in plans for step in plan
              if step.startswith(("SCAN mail_letters", "SCAN each")) or plan in walked and "TEMP B-TREE" in step]
@@ -453,6 +463,8 @@ def test_many_correspondents_make_one_order_and_a_page_asks_few_of_them(homes, m
     for size in (1, 4, 30, 400):
         monkeypatch.setattr(mail_list, "PAGE", size)
         assert [row["id"] for row in _all(homes)] == want
+    monkeypatch.setattr(mail_list, "STEPS", 0)
+    assert [row["id"] for row in _all(homes)] == want
     # Each at a moment of its own: only those who fill the page are asked, and the one that shows where it ends.
     with engine.begin() as conn:
         for n, uid in enumerate(want):

@@ -348,6 +348,8 @@ class CodexAgent(BaseAgent):
         # by the winner. See ``consume_user_stop_intent``.
         self._user_stopped_turn_ids: set[str] = set()
         self._fork_correction_pending_base_sessions: set[str] = set()
+        # Threads the own sign-in refused to read. In memory only: after a restart one refusal teaches it again.
+        self._hub_only_threads: set[str] = set()
         self._connection_probes: Dict[str, _CodexConnectionProbeState] = {}
         self._connection_probe_turns: Dict[str, str] = {}
 
@@ -717,6 +719,7 @@ class CodexAgent(BaseAgent):
                 from modules.agents.model_hub import bind_launch, resolve_model_hub_launch
 
                 _, requested_model, requested_effort, _ = await self._folder_call(request, self._resolve_codex_agent_settings, request)
+                hub_only = self._hub_only_threads and await self._persisted_thread_id(request) in self._hub_only_threads
                 launch = await resolve_model_hub_launch(
                     self.controller,
                     "codex",
@@ -725,6 +728,7 @@ class CodexAgent(BaseAgent):
                     process_scope=self._hub_process_scope(request.working_path),
                     context=request.context,
                     config=inputs.hub_config,
+                    prefer_hub=bool(hub_only),
                 )
                 bind_launch(request.context, launch)
             if not native_quota.admit(request.context, codex_inputs=inputs):
@@ -3873,14 +3877,7 @@ class CodexAgent(BaseAgent):
             logger.warning("Failed to resolve Codex routing overrides: %s", exc)
             return None, None, None
 
-    async def _start_or_resume_thread(
-        self,
-        transport: CodexTransport,
-        request: AgentRequest,
-        *,
-        developer_instructions: Optional[str] = None,
-    ) -> str:
-        """Try to resume a persisted thread, fall back to creating a new one."""
+    async def _persisted_thread_id(self, request: AgentRequest) -> Optional[str]:
         # Resume the native thread bound to the RESERVED workbench row (by PK): the
         # bind WRITE is by-PK, so the resume READ must read it back from the row, not
         # the (session_key, anchor) projection which drifts for avibe and would fork
@@ -3898,6 +3895,17 @@ class CodexAgent(BaseAgent):
         _ctx_spec = getattr(getattr(request, "context", None), "platform_specific", None) or {}
         if not getattr(request, "subagent_name", None) and not _ctx_spec.get("routing_subagent"):
             persisted = self._reserved_native_session_id(getattr(request, "context", None), self.name) or persisted
+        return persisted
+
+    async def _start_or_resume_thread(
+        self,
+        transport: CodexTransport,
+        request: AgentRequest,
+        *,
+        developer_instructions: Optional[str] = None,
+    ) -> str:
+        """Try to resume a persisted thread, fall back to creating a new one."""
+        persisted = await self._persisted_thread_id(request)
         if persisted:
             marker = moved_to = None
             try:
@@ -4031,6 +4039,8 @@ class CodexAgent(BaseAgent):
             agent_session_id, expected_native_session_id=source_thread_id, replacement_native_session_id=thread_id,
         ):
             raise CodexResumeUnavailableError(source_thread_id, detail="its Session moved to another thread")
+        if source_thread_id in self._hub_only_threads:
+            self._hub_only_threads.add(thread_id)  # The copy has the same history.
         # A retry of this same request reads its thread from here, not from the store.
         payload = dict(request.context.platform_specific or {})
         for key in ("agent_session_target", "agent_run_target"):

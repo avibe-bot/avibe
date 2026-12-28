@@ -10,7 +10,7 @@ import { sessionDraftQuotes } from '../../lib/sessionDraftQuotes';
 import { Button } from '../ui/button';
 import { sanitizeStrangerName } from './contacts/friendsModel';
 import { letterHead } from './contacts/lettersListModel';
-import { mailPath, opened } from './contacts/mailRoute';
+import { mailPath } from './contacts/mailRoute';
 import { parseListedLetter, type ListedLetter } from './letters/lettersListApi';
 
 /** The letter a quote is of, as the list 「邮件」 has it. Null where this reader may not read letters. */
@@ -67,10 +67,9 @@ export function MessageQuote({ quote, onOpen }: { quote: Quoted; onOpen?: () => 
   const navigate = useNavigate();
   const words = useWords(quote);
   const letter = letterOf(quote);
-  const place = letter && opened(letter);
   // A message is a jump in this chat, a letter opens where letters are read.
   const go = quote.state !== 'ok' ? undefined : quote.kind !== 'letter' ? onOpen
-    : place ? () => navigate(mailPath({ tab: 'all', card: null, bot: null, open: place })) : undefined;
+    : letter ? () => navigate(mailPath({ tab: 'all', card: null, bot: null, open: letter.id })) : undefined;
   return (
     <button
       type="button"
