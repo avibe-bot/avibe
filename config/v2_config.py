@@ -586,7 +586,7 @@ def _migrate_legacy_model_hub_payload(payload: dict) -> tuple[dict, bool, tuple[
                 )
             except (TypeError, ValueError):
                 return payload, False, ()
-    legacy_backends = ["claude", "codex"]
+    legacy_backends = ("claude", "codex")
     opencode = agents.get("opencode")
     # v3.0.8 and v3.0.9 wrote an empty mappings list instead of routes.
     # A nonempty legacy menu used provider-qualified selections, which cannot
@@ -598,7 +598,7 @@ def _migrate_legacy_model_hub_payload(payload: dict) -> tuple[dict, bool, tuple[
         and isinstance(menu := opencode.get("menu"), dict)
         and menu.get("checked") == []
     ):
-        legacy_backends.append("opencode")
+        legacy_backends += ("opencode",)
     for backend in legacy_backends:
         agent = agents.get(backend)
         if agent is None:
