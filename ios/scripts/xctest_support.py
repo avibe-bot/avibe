@@ -4,13 +4,19 @@ from __future__ import annotations
 
 from collections import defaultdict
 from contextlib import contextmanager
+import errno
 import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
+import signal
+import stat
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 
 from ios.scripts.show_home_fixture import show_home_env
@@ -221,16 +227,377 @@ def verify(report, target, required, *, stalled=frozenset(), isolated=False, ass
     return {method: results[0] for method, results in cases.items() if len(results) == 1}
 
 
+_LIVE_PROGRESS_MAX_LINE_BYTES = 4096
+_LIVE_CONSOLE_MAX_BYTES = 500  # Strictly below POSIX PIPE_BUF (512) for nonblocking pipe writes.
+_CANCEL_DRAIN_TIMEOUT_S = 1.5
+_CANCEL_KILL_WAIT_S = 1.0
+_CONTROL_CHARS_RE = re.compile(r'[\x00-\x1f\x7f-\x9f]')
+
+_XCTEST_TESTING_STARTED_RE = re.compile(r'^\s*Testing started\s*$', re.ASCII)
+_XCTEST_SUITE_RE = re.compile(
+    r"^\s*Test Suite '(?P<suite>[A-Za-z0-9_. -]{1,200})' "
+    r'(?P<event>started|passed|failed) '
+    r'at (?P<stamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)\.\s*$',
+    re.ASCII,
+)
+_XCTEST_CASE_RE = re.compile(
+    r"^\s*Test [Cc]ase '-\[(?P<cls>[A-Za-z0-9_]{1,128}(?:\.[A-Za-z0-9_]{1,128})?) "
+    r"(?P<method>[A-Za-z0-9_]{1,512})\]' "
+    r'(?P<event>started|passed|failed|skipped|expected failure)'
+    r'(?: \((?P<duration>\d+(?:\.\d+)?) seconds\))?\.?\s*$',
+    re.ASCII,
+)
+_XCTEST_SWIFT_CASE_RE = re.compile(
+    r"^\s*Test [Cc]ase '(?P<ident>[A-Za-z0-9_]{1,128}(?:\.[A-Za-z0-9_]{1,128}){1,2}\(\))' "
+    r'(?P<event>started|passed|failed|skipped|expected failure)'
+    r"(?: on '[A-Za-z0-9_. -]{1,128}')?"
+    r'(?: \((?P<duration>\d+(?:\.\d+)?) seconds\))?\.?\s*$',
+    re.ASCII,
+)
+_XCTEST_RESTART_RE = re.compile(
+    r'^\s*Restarting after unexpected exit, crash, or test timeout'
+    r'(?: in (?P<subject>[A-Za-z0-9_./() -]{1,256}))?\.?(?:;.*)?\s*$',
+    re.ASCII,
+)
+_XCTEST_BANNER_RE = re.compile(
+    r'^\s*\*\* (?P<banner>TEST(?: EXECUTE)? (?:SUCCEEDED|FAILED)) \*\*\s*$',
+    re.ASCII,
+)
+
+
+def format_live_xctest_progress(line: str) -> str | None:
+    """Return a safe, closed-alphabet live progress line for an XCTest milestone, else None."""
+    if _XCTEST_TESTING_STARTED_RE.fullmatch(line):
+        return '[xctest] Testing started'
+    if match := _XCTEST_SUITE_RE.fullmatch(line):
+        return f"[xctest] Test Suite '{match['suite']}' {match['event']} at {match['stamp']}."
+    if match := _XCTEST_CASE_RE.fullmatch(line):
+        duration = f" ({match['duration']} seconds)" if match['duration'] else ''
+        return f"[xctest] Test Case '-[{match['cls']} {match['method']}]' {match['event']}{duration}."
+    if match := _XCTEST_SWIFT_CASE_RE.fullmatch(line):
+        duration = f" ({match['duration']} seconds)" if match['duration'] else ''
+        return f"[xctest] Test Case '{match['ident']}' {match['event']}{duration}."
+    if match := _XCTEST_RESTART_RE.fullmatch(line):
+        subject = f" in {match['subject']}" if match['subject'] else ''
+        return f'[xctest] Restarting after unexpected exit, crash, or test timeout{subject}'
+    if match := _XCTEST_BANNER_RE.fullmatch(line):
+        return f"[xctest] ** {match['banner']} **"
+    return None
+
+
+class _LiveConsoleWriter:
+    """Best-effort, bounded, non-blocking live progress writer to stdout.
+
+    Never raises, never mutates O_NONBLOCK on inherited descriptors, and never
+    blocks or delays log persistence when stdout is slow, full, or closed.
+    """
+
+    def __init__(self) -> None:
+        self._broken = False
+
+    def write_line(self, line: str) -> None:
+        if self._broken:
+            return
+        cleaned = _CONTROL_CHARS_RE.sub(' ', line)
+        while '::' in cleaned:
+            cleaned = cleaned.replace('::', ': :')
+        while '##[' in cleaned:
+            cleaned = cleaned.replace('##[', '# #[')
+        ascii_line = cleaned.encode('ascii', errors='replace').decode('ascii')
+        if len(ascii_line) > _LIVE_CONSOLE_MAX_BYTES:
+            ascii_line = ascii_line[: _LIVE_CONSOLE_MAX_BYTES - 3] + '...'
+        payload = (ascii_line + '\n').encode('ascii')
+
+        stream = sys.stdout
+        if stream is None:
+            self._broken = True
+            return
+        try:
+            fd = stream.fileno()
+        except (AttributeError, OSError, ValueError):
+            try:
+                stream.write(ascii_line + '\n')
+                stream.flush()
+            except (AttributeError, OSError, ValueError):
+                self._broken = True
+            return
+
+        if os.name == 'posix':
+            try:
+                st = os.fstat(fd)
+            except OSError:
+                self._broken = True
+                return
+            mode = st.st_mode
+            if stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode):
+                if hasattr(select, 'poll'):
+                    poller = select.poll()
+                    poller.register(fd, select.POLLOUT)
+                    try:
+                        events = poller.poll(0)
+                    except OSError:
+                        self._broken = True
+                        return
+                    if not events:
+                        return  # Pipe/socket is full: drop live line without blocking.
+                    mask = events[0][1]
+                    if mask & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+                        self._broken = True
+                        return
+                    if not (mask & select.POLLOUT):
+                        return
+                elif fd < 1024:
+                    try:
+                        _, writable, _ = select.select([], [fd], [], 0)
+                    except (OSError, ValueError):
+                        self._broken = True
+                        return
+                    if not writable:
+                        return
+                else:
+                    return
+                try:
+                    os.write(fd, payload)
+                except OSError:
+                    self._broken = True
+                return
+            if stat.S_ISCHR(mode):
+                if fd >= 1024:
+                    return
+                try:
+                    _, writable, _ = select.select([], [fd], [], 0)
+                except (OSError, ValueError):
+                    self._broken = True
+                    return
+                if not writable:
+                    return
+
+        view = memoryview(payload)
+        try:
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    self._broken = True
+                    return
+                view = view[written:]
+        except OSError:
+            self._broken = True
+
+
+def emit_live_progress(line: str) -> None:
+    """Emit one safe, bounded, non-blocking live progress line to stdout."""
+    _LiveConsoleWriter().write_line(line)
+
+
+class _LineProgressScanner:
+    """Incremental, bounded-memory scanner for safe XCTest progress lines."""
+
+    def __init__(self, writer: _LiveConsoleWriter) -> None:
+        self._writer = writer
+        self._buf = bytearray()
+        self._overflow = False
+
+    def feed(self, chunk: bytes) -> None:
+        start = 0
+        chunk_len = len(chunk)
+        while start < chunk_len:
+            nl = chunk.find(b'\n', start)
+            if nl == -1:
+                if not self._overflow:
+                    remaining = _LIVE_PROGRESS_MAX_LINE_BYTES - len(self._buf)
+                    piece = chunk[start:]
+                    if len(piece) > remaining:
+                        self._buf.clear()
+                        self._overflow = True
+                    else:
+                        self._buf.extend(piece)
+                return
+            if self._overflow:
+                self._overflow = False
+            else:
+                piece = chunk[start:nl]
+                if len(self._buf) + len(piece) <= _LIVE_PROGRESS_MAX_LINE_BYTES:
+                    self._buf.extend(piece)
+                    self._emit_buffer()
+                self._buf.clear()
+            start = nl + 1
+
+    def finish(self) -> None:
+        if self._buf and not self._overflow:
+            self._emit_buffer()
+        self._buf.clear()
+        self._overflow = False
+
+    def _emit_buffer(self) -> None:
+        line = self._buf.decode('utf-8', errors='replace').rstrip('\r')
+        progress = format_live_xctest_progress(line)
+        if progress is not None:
+            self._writer.write_line(progress)
+
+
+class _CancelledBySignal(BaseException):
+    def __init__(self, signum: int) -> None:
+        self.signum = signum
+        super().__init__(f'Interrupted by signal {signum}')
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError(errno.EIO, 'short write to log file')
+        view = view[written:]
+
+
+def _drain_child_output_bounded(output, log_fd: int, scanner: _LineProgressScanner, deadline: float) -> None:
+    """Drain remaining child stdout bytes up to deadline without blocking past it."""
+    if output is None or output.closed:
+        return
+    try:
+        fd = output.fileno()
+    except (AttributeError, OSError, ValueError):
+        return
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if os.name == 'posix' and hasattr(select, 'poll'):
+            poller = select.poll()
+            poller.register(fd, select.POLLIN)
+            try:
+                events = poller.poll(max(1, int(min(remaining, 0.1) * 1000)))
+            except (InterruptedError, OSError):
+                break
+            if not events:
+                continue
+        else:
+            try:
+                readable, _, _ = select.select([fd], [], [], min(remaining, 0.1))
+            except (InterruptedError, OSError, ValueError):
+                break
+            if not readable:
+                continue
+        try:
+            chunk = os.read(fd, 16384)
+        except (InterruptedError, OSError):
+            break
+        if not chunk:
+            break
+        try:
+            _write_all(log_fd, chunk)
+        except OSError:
+            break
+        scanner.feed(chunk)
+
+
 def run_logged(command, env, log):
-    """Persist the entire stream, independently of the runner console."""
-    with log.open('wb') as saved, subprocess.Popen(
-        command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-    ) as child:
-        with child.stdout as output:
-            shutil.copyfileobj(output, saved)
+    """Persist the entire stream promptly and emit safe live XCTest progress.
+
+    Reads unbuffered pipe chunks and writes each chunk directly to ``log``
+    (``buffering=0``) so partial logs survive cancellation (including abrupt
+    ``SIGKILL``, for bytes already flushed by the child and read before
+    termination). On graceful cancellation (``SIGINT``/``SIGTERM``), terminates
+    the child, drains output within a short bound, fsyncs ``log``, and
+    preserves signal exit semantics. Hard kills (``SIGKILL`` or abrupt runner
+    death) bypass Python cleanup, cannot recover bytes still buffered inside
+    the child or unread in the pipe, cannot run ``fsync``, and may leave
+    ``.xcresult`` incomplete.
+    """
+    console = _LiveConsoleWriter()
+    scanner = _LineProgressScanner(console)
+    prev_sigterm = None
+    installed_sigterm = False
+    cancelled_sig: int | None = None
+
+    def _on_sigterm(signum, _frame):
+        raise _CancelledBySignal(signum)
+
+    saved = log.open('wb', buffering=0)
+    log_fd = saved.fileno()
+    child = None
+    try:
+        if (
+            hasattr(signal, 'SIGTERM')
+            and threading.current_thread() is threading.main_thread()
+        ):
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+            if prev_sigterm != signal.SIG_IGN:
+                signal.signal(signal.SIGTERM, _on_sigterm)
+                installed_sigterm = True
+
+        child = subprocess.Popen(
+            command,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        )
+        output = child.stdout
+        assert output is not None
+        while True:
+            chunk = output.read(16384)
+            if not chunk:
+                break
+            _write_all(log_fd, chunk)
+            scanner.feed(chunk)
+        scanner.finish()
+        output.close()
         code = child.wait()
-        saved.flush()
-        os.fsync(saved.fileno())
+        os.fsync(log_fd)
+    except BaseException as exc:
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            installed_sigterm = False
+        is_cancel = isinstance(exc, (_CancelledBySignal, KeyboardInterrupt))
+        if isinstance(exc, _CancelledBySignal):
+            cancelled_sig = exc.signum
+        if child is not None:
+            output = child.stdout
+            if child.poll() is None:
+                try:
+                    child.terminate()
+                except OSError:
+                    pass
+            if is_cancel and output is not None and not output.closed:
+                _drain_child_output_bounded(
+                    output, log_fd, scanner, time.monotonic() + _CANCEL_DRAIN_TIMEOUT_S,
+                )
+            if child.poll() is None:
+                try:
+                    child.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    try:
+                        child.kill()
+                    except OSError:
+                        pass
+                    try:
+                        child.wait(timeout=_CANCEL_KILL_WAIT_S)
+                    except subprocess.TimeoutExpired:
+                        pass
+            if output is not None and not output.closed:
+                output.close()
+        if is_cancel:
+            scanner.finish()
+            console.write_line('[xctest] interrupted before exit; partial log preserved')
+            try:
+                os.fsync(log_fd)
+            except OSError:
+                pass
+        saved.close()
+        if cancelled_sig is not None:
+            if callable(prev_sigterm):
+                prev_sigterm(cancelled_sig, None)
+            elif prev_sigterm == signal.SIG_DFL:
+                os.kill(os.getpid(), cancelled_sig)
+            raise SystemExit(128 + cancelled_sig) from None
+        raise
+    else:
+        saved.close()
+    finally:
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+
     # Only replay after the producer and evidence file are finished. The native
     # runner is POSIX. A slow or closed Actions console must not delay the
     # verdict indefinitely, nor be mistaken for a failed write to the log.

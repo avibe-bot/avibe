@@ -19,7 +19,7 @@ from core.resource_governance import AgentResourceFailure
 from core.runtime_activation import RuntimeActivationRegistry
 from core.runtime_ownership import RuntimeTargetOwnershipSnapshot, SessionRuntimeDisposition
 from modules.agents.base import BaseAgent as RealBaseAgent
-from modules.agents.codex.transport import CodexResponseTooLargeError, CodexRPCError
+from modules.agents.codex.transport import CodexResponseTooLargeError, CodexRPCError, codex_words
 from modules.agents.codex.session import CodexSessionManager as RealCodexSessionManager
 from modules.agents.codex.turn_state import CodexTurnRegistry
 from tests.codex_generation_support import (
@@ -139,6 +139,7 @@ _transport_module = types.ModuleType("modules.agents.codex.transport")
 setattr(_transport_module, "CodexTransport", object)
 setattr(_transport_module, "CodexRPCError", CodexRPCError)
 setattr(_transport_module, "CodexResponseTooLargeError", CodexResponseTooLargeError)
+setattr(_transport_module, "codex_words", codex_words)
 
 _turn_state_module = types.ModuleType("modules.agents.codex.turn_state")
 setattr(_turn_state_module, "CodexTurnRegistry", object)
@@ -2323,7 +2324,7 @@ class CodexAgentHandleMessageTests(unittest.IsolatedAsyncioTestCase):
         # The admission binding is released, so the generation can retire.
         self.assertEqual(agent._units["/tmp/work"].current.bindings, 0)
 
-    async def test_permanent_resume_failure_holds_only_proven_unwritten_input(self):
+    async def test_permanent_resume_failure_gives_back_only_proven_unwritten_input(self):
         for error in (
             CodexResponseTooLargeError(), _MODULE.CodexResumeUnavailableError("thread-old"),
             TimeoutError("no start acknowledgement"),
@@ -2368,7 +2369,7 @@ class CodexAgentHandleMessageTests(unittest.IsolatedAsyncioTestCase):
                     transport.stop.assert_not_awaited()
                     self.assertEqual(
                         prewrite_failure_evidence(context),
-                        {"reason": "codex_resume_unavailable", "requires_explicit_retry": True}
+                        {"reason": "codex_thread_unopened", "retire_input": True, "unsent": True}
                         if phase == DISPATCH_PHASE_PREWRITE and not isinstance(error, TimeoutError) else {},
                     )
                     self.assertTrue(agent.controller.emit_agent_message.await_args.kwargs["is_error"])

@@ -22,7 +22,7 @@ export const MobileAppHeader: React.FC<{
   const { t } = useTranslation();
 
   return (
-    <header className="flex h-[calc(3rem+env(safe-area-inset-top))] shrink-0 items-center gap-2 border-b border-border bg-surface/95 px-3 pt-[env(safe-area-inset-top)] backdrop-blur">
+    <header className="flex h-[calc(3rem+env(safe-area-inset-top))] shrink-0 items-center gap-2 border-b border-border bg-chrome/95 px-3 pt-[env(safe-area-inset-top)] backdrop-blur">
       <Button
         type="button"
         variant="ghost"

@@ -79,14 +79,22 @@ def codex_chat(engine, session, tmp_path):  # noqa: F811
         )
         chat.now_on, chat.threads, chat.forks, chat.bound = now_on, {"thread-0": began_on}, [], bound
         chat.refusals, chat.turns_on, chat.lost = list(refusals), [], []
+        chat.unopened, chat.path, chat.refuses, chat.unarchived = None, str(tmp_path), {}, 0
 
         async def app_server(method, params):
+            if method in chat.refuses:
+                raise chat.refuses[method]
             if method == "config/read":
                 return {"config": {"model_provider": None if chat.now_on == OWN else chat.now_on}}
             thread = params["threadId"]
             if method == "thread/read":
-                return {"thread": {"id": thread, "modelProvider": chat.threads[thread]}}
+                return {"thread": {"id": thread, "modelProvider": chat.threads[thread], "path": chat.path}}
+            if method == "thread/unarchive":
+                chat.unopened, chat.unarchived = None, chat.unarchived + 1
+                return {"thread": {"id": thread}}
             if method == "thread/resume":
+                if chat.unopened is not None:
+                    raise chat.unopened
                 assert params.get("modelProvider", chat.threads[thread]) == chat.threads[thread], "Codex refuses this"
                 return {"thread": {"id": thread}}
             assert method == "thread/fork" and params["model"] == "gpt-6.2-sol"
