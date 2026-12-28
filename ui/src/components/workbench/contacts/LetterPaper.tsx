@@ -36,6 +36,9 @@ export interface LetterPaperProps {
   attachments?: LetterAttachments;
   /** From the junk box: its pictures are seen when he asks for them. A warning does the same. */
   veiled?: boolean;
+  /** The letter itself, and the way to read it again: a larger file of it can be fetched, and then stands among the others. */
+  letterId?: string;
+  onChanged?: () => void;
   /** How many older ones there are, and the way to the next of them. */
   more: number;
   moreLabel?: string;
@@ -44,7 +47,7 @@ export interface LetterPaperProps {
   actions?: ReactNode;
 }
 
-export function LetterPaper({ address, name = null, face, onOpenAddress, time, to, facts, warning = false, subject, text, attachments, veiled, more, moreLabel, onOpenMore, actions }: LetterPaperProps) {
+export function LetterPaper({ address, name = null, face, onOpenAddress, time, to, facts, warning = false, subject, text, attachments, veiled, letterId, onChanged, more, moreLabel, onOpenMore, actions }: LetterPaperProps) {
   const { t } = useTranslation();
   const copyFeedback = useCopyAddressFeedback();
   const addressRef = useRef<HTMLElement | null>(null);
@@ -69,7 +72,8 @@ export function LetterPaper({ address, name = null, face, onOpenAddress, time, t
     : plain;
   const files = attachments?.files ?? [];
   const left = attachments?.missing ?? [];
-  const unreadable = attachments?.cut === true && !text.trim() && files.length === 0 && left.length === 0;
+  const later = attachments?.later ?? [];
+  const unreadable = attachments?.cut === true && !text.trim() && files.length === 0 && later.length === 0 && left.length === 0;
   const named = left
     .map((f) => {
       const name = sanitizeDisplayText(f.name);
@@ -170,7 +174,7 @@ export function LetterPaper({ address, name = null, face, onOpenAddress, time, t
         <div data-quiet-letter-body="" className="whitespace-pre-wrap break-words text-sm leading-relaxed text-foreground">
           <bdi>{shown}</bdi>
         </div>
-        <LetterFiles files={files} veiled={veiled || warning} />
+        <LetterFiles files={files} veiled={veiled || warning} later={later} until={attachments?.laterUntil} letterId={letterId} onChanged={onChanged} />
       </article>
 
       {attachments?.cut || leftNames ? (

@@ -10805,7 +10805,7 @@
         "copiedAddressAria": "Copied {{address}}",
         "loadFailed": "Could not load mailbox status.",
         "retry": "Retry",
-        "outsideNote": "Anybody can write to it. A stranger’s letter does not wake it. An ordinary mail can bring about 1 MB, files included.",
+        "outsideNote": "Anybody can write to it. A stranger’s letter does not wake it. An ordinary mail can bring about 25 MB, files included.",
         "takenNote": "The name {{avibe}} was somebody else’s before. Ordinary mail stays with that person and does not arrive here."
       },
       "addName": {
@@ -11197,13 +11197,20 @@
         }
       },
       "paper": {
-        "missing": "Left behind: {{files}}. A letter with its files can bring about 1 MB.",
+        "missing": "Left behind: {{files}}. There were too many files, or they were too large.",
         "missingMore": "{{files}}, and {{count}} more",
         "missingJoin": "{{first}}, {{second}}",
         "file": "{{name}} ({{size}})",
         "cut": "This letter is too long; the rest was left behind.",
         "unreadable": "This letter cannot be opened. Only its sender and subject are known.",
-        "reallyOpens": "(really opens {{url}})"
+        "reallyOpens": "(really opens {{url}})",
+        "fetch": "Fetch",
+        "fetching": "Fetching…",
+        "fetchGone": "No longer available",
+        "fetchFailed": "That did not work. Try again.",
+        "fetchUntilToday": "Can be fetched for less than a day.",
+        "fetchUntil_one": "Can be fetched for {{count}} more day.",
+        "fetchUntil_other": "Can be fetched for {{count}} more days."
       }
     }
   }

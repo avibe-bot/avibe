@@ -6821,6 +6821,7 @@ def _mail_owner(context) -> None:
 
 
 @app.get("/api/mail/letters", include_in_schema=False)
+@app.post("/api/mail/letters/fetch", include_in_schema=False)
 @app.get("/api/mail/quiet", include_in_schema=False)
 @app.get("/api/mail/quiet/letter", include_in_schema=False)
 @app.post("/api/mail/quiet/hand_over", include_in_schema=False)

@@ -36,7 +36,8 @@ async function show(props: Partial<ExchangedLetterViewProps> = {}) {
 }
 
 describe('ExchangedLetterView', () => {
-  beforeEach(() => apiFetchMock.mockReset().mockImplementation(answer(raw)));
+  // In braces: what a hook returns is called when the test is over.
+  beforeEach(() => { apiFetchMock.mockReset().mockImplementation(answer(raw)); });
   afterEach(cleanup);
 
   it('says who wrote to whom, what is known about an own letter, and opens the older one', async () => {
@@ -87,5 +88,27 @@ describe('ExchangedLetterView', () => {
     expect([state('later version', null), state(undefined, null)]).toEqual(['unknown', 'unknown']);
     expect(parseExchangedLetter({ ...raw, mine: undefined })).toBeNull();
     expect(parseExchangedLetter({ available: false, reason: 'later' })).toBeNull();
+  });
+
+  it('lets a slow reading finish, however often it wants to look for a file on its way', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const outside = { ...theirs, proof: 'domain', cut: false, missing: [], more_missing: 0 };
+    let arrived!: (response: Response) => void;
+    const seen: (AbortSignal | null | undefined)[] = [];
+    apiFetchMock.mockReset().mockImplementation(async (_, init) => {
+      seen.push(init?.signal);
+      if (seen.length === 1) return new Response(JSON.stringify({ ...outside, files: [], later: [{ n: 0, name: '大图.jpg', size: 4_000_000, state: 'coming' }] }));
+      return new Promise<Response>((resolve) => { arrived = resolve; });
+    });
+    await show();
+    await screen.findByText('正在取…');
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(seen).toHaveLength(2);
+    expect(seen[1]?.aborted).toBe(false);
+    arrived(new Response(JSON.stringify({ ...outside, files: [{ name: '大图.jpg', size: 4_000_000, id: 'letter_01KDHV00000000000000000000_0' }] })));
+    await vi.waitFor(() => expect(screen.queryByText('正在取…')).toBeNull());
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(seen).toHaveLength(2);
+    vi.useRealTimers();
   });
 });

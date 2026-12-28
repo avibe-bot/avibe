@@ -10805,7 +10805,7 @@
         "copiedAddressAria": "已复制 {{address}}",
         "loadFailed": "没读到邮箱状态。",
         "retry": "重试",
-        "outsideNote": "谁都能写信给它。陌生人的信不叫醒它。一封普通邮件连附件最多 1 MB 左右。",
+        "outsideNote": "谁都能写信给它。陌生人的信不叫醒它。一封普通邮件连附件最多 25 MB 左右。",
         "takenNote": "{{avibe}} 这个名字以前是别人的，普通邮件还归那个人，这里收不到。"
       },
       "addName": {
@@ -11197,13 +11197,20 @@
         }
       },
       "paper": {
-        "missing": "没有带过来：{{files}}。一封信连附件最多带 1 MB 左右。",
+        "missing": "没有带过来：{{files}}。附件太多或太大，放不下了。",
         "missingMore": "{{files}}，还有 {{count}} 个",
         "missingJoin": "{{first}}、{{second}}",
         "file": "{{name}}（{{size}}）",
         "cut": "这封信太长，后面的没有带过来。",
         "unreadable": "这封信打不开，只知道是谁寄的、主题是什么。",
-        "reallyOpens": "(实际打开的是 {{url}})"
+        "reallyOpens": "(实际打开的是 {{url}})",
+        "fetch": "取回来",
+        "fetching": "正在取…",
+        "fetchGone": "已经取不到了",
+        "fetchFailed": "没取成，再试一次。",
+        "fetchUntilToday": "不到一天就取不到了。",
+        "fetchUntil_one": "{{count}} 天后就取不到了。",
+        "fetchUntil_other": "{{count}} 天后就取不到了。"
       }
     }
   }

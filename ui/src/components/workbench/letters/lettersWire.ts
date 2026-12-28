@@ -186,10 +186,30 @@ export interface LetterFile {
   picture: { width: number; height: number } | null;
 }
 
+/** A file too large for the letter. It waits at avibe.bot until somebody wants it. */
+export interface LargeFile {
+  n: number;
+  name: string;
+  size: number;
+  state: 'waits' | 'coming' | 'gone';
+}
+
+export function parseLargeFiles(raw: unknown): LargeFile[] {
+  return parseItems(raw, (item): LargeFile | null => {
+    const n = isRecord(item) ? wholeNonNegInt(item.n) : null, name = isRecord(item) ? nonEmptyStr(item.name) : null;
+    if (!isRecord(item) || n === null || !name) return null;
+    // A word we do not know promises nothing and offers nothing.
+    return { n, name, size: wholeNonNegInt(item.size) ?? 0, state: item.state === 'waits' || item.state === 'coming' ? item.state : 'gone' };
+  });
+}
+
 export interface LetterAttachments {
   /** There was more than came along. With no text and no file: the mail could not be read. */
   cut: boolean;
   files: LetterFile[];
+  /** Larger files that are not here, and until when they can be had. */
+  later: LargeFile[];
+  laterUntil: string | null;
   missing: { name: string; size: number | null }[];
   /** How many files beyond `missing` stayed behind. */
   moreMissing: number;
@@ -209,6 +229,8 @@ export function parseLetterAttachments(raw: Record<string, unknown>): LetterAtta
       const width = wholeNonNegInt(item.width), height = wholeNonNegInt(item.height);
       return { name: known.name, size: known.size ?? 0, id, picture: id && width && height ? { width, height } : null };
     }),
+    later: parseLargeFiles(raw.later),
+    laterUntil: nonEmptyStr(raw.later_until),
     missing: parseItems(raw.missing, file),
     moreMissing: wholeNonNegInt(raw.more_missing) ?? 0,
   };

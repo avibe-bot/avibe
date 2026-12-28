@@ -75,6 +75,20 @@ def save(uid: str, files, text: str) -> tuple[list[dict], str | None]:
     return [dict(name=f.name or "file", type=f.type, size=len(f.data), path=write(f.name, f.data)) for f in files], whole
 
 
+def join(uid: str, wanted: str, whole: Path) -> Path:
+    """A file that came later gets its name among the others of the letter, and never the place of one of them."""
+    used = {there.name.casefold() for there in whole.parent.iterdir()}
+    while True:
+        place = whole.with_name(_name(wanted, used))
+        try:
+            os.close(os.open(place, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            break
+        except FileExistsError:
+            pass  # This disk takes two spellings for one name. The next one has a number.
+    os.replace(whole, place)
+    return place
+
+
 def named(token: str) -> tuple[str, int] | None:
     """The letter and the place among its files, if this is the name of such a file on a page. It opens nothing by itself."""
     found = _FILE.fullmatch(token)

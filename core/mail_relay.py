@@ -46,6 +46,7 @@ class Failure(str, Enum):
     UNAVAILABLE = "unavailable"
     NETWORK = "unreachable"
     PROTOCOL = "malformed"
+    GONE = "gone"
 
     @property
     def uncertain_after_write(self) -> bool:
@@ -226,6 +227,8 @@ def _error(status, obj, action, retry):
     if status == 404:
         if action.removeprefix("strangers/") in ("send", "lookup") and obj == {"error": "no_mailbox"} and not obj.repeated:
             return RelayError(Failure.NO_MAILBOX)
+        if action == "strangers/piece" and obj == {"error": "gone"} and not obj.repeated:
+            return RelayError(Failure.GONE)
         return RelayError(Failure.ABSENT)
     known = {400: [Failure.INVALID], 401: [Failure.UNAUTHORIZED], 403: [Failure.FORBIDDEN],
              405: [Failure.METHOD], 415: [Failure.MEDIA], 429: [Failure.LIMIT], 503: [Failure.UNAVAILABLE]}
@@ -472,7 +475,7 @@ class Relay:
                     status = response.status
                     try:
                         # NOTES carries up to two full, independently capped batches.
-                        limit = {"pull": PULL_BYTES, "friends": PULL_BYTES, "notes": 32_768}.get(
+                        limit = {"pull": PULL_BYTES, "friends": PULL_BYTES, "piece": PULL_BYTES, "notes": 32_768}.get(
                             action.removeprefix("strangers/"), 16_384)
                         obj = _read(response, limit, deadline)
                     except (RelayError, OSError, http.client.HTTPException):
@@ -588,6 +591,18 @@ class Relay:
         rows = tuple(_stranger(value, key_id, state == "open") for value in _batch(obj, "letters"))
         _require(len(rows) == len({row.id for row in rows}))
         return rows, delay, state
+
+    def piece(self, key_id: str, place: str, letter_id: str) -> dict:
+        """One sealed piece of a large file. `Failure.GONE`: it lies there no longer."""
+        _, obj = self._call("strangers/piece", dict(key_id=key_id, place=place, letter_id=letter_id))
+        _exact(obj, "letter_id", "key_id", "sealed")
+        letter = custody.filter_untrusted_letter({k: obj[k] for k in ("letter_id", "sealed")})
+        _require(obj["key_id"] == key_id and letter is not None and letter["letter_id"] == letter_id)
+        return letter
+
+    def drop_pieces(self, key_id: str, place: str, letter_ids: list[str]) -> None:
+        _require(1 <= len(letter_ids) <= BATCH)
+        self._call("strangers/pieces/done", dict(key_id=key_id, place=place, letter_ids=letter_ids))
 
     def ack_strangers(self, key_id: str, rows: list[Stranger]) -> None:
         """A row handed out again in the meantime comes back, and its decision is on record."""

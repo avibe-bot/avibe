@@ -166,6 +166,7 @@ class RelayDouble:
         self.notes = {}
         self.receipts = {}
         self.strangers = {}
+        self.pieces = {}  # Of large files, by their place: (whose, place, letter_id).
         self.taking = set()
         self.older = False  # A build that knows nothing of strangers.
         self.outside = None  # Or what it says of ordinary mail: open, closed, taken.
@@ -211,6 +212,7 @@ class RelayDouble:
         scopes = ((account, name), (account,))
         changes = {}
         limits["friends"] = limits["key"]
+        limits["strangers/piece"] = ((60, 1), (300, 5))
         for scope, (cap, rate) in zip(scopes, limits.get(bucket, ((12, .1), (300, 5)))):
             key = (bucket, scope)
             when, remaining = self.buckets.get(key, (self.now, cap))
@@ -264,6 +266,15 @@ class RelayDouble:
             return self.apply_lookup(body)
         if name not in self.keys or body["key_id"] != self.keys[name].key_id or (action != "ack" and not self.live(name)):
             return 409, {"error": "state_changed"}
+        if action == "piece":
+            assert body.keys() == {"key_id", "place", "letter_id"}
+            sealed = self.pieces.get((name, body["place"], body["letter_id"]))
+            return (200, dict(letter_id=body["letter_id"], key_id=body["key_id"], sealed=sealed)) if sealed else (404, {"error": "gone"})
+        if action == "pieces/done":
+            assert body.keys() == {"key_id", "place", "letter_ids"} and 0 < len(body["letter_ids"]) <= 64
+            for letter_id in body["letter_ids"]:
+                self.pieces.pop((name, body["place"], letter_id), None)
+            return 200, {"done": True}
         if action == "send":
             assert body.keys() == {"key_id", "recipient_id", "recipient_key_id", "letter_id", "sealed"}
             to = body["recipient_id"]
