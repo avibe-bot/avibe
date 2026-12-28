@@ -2208,6 +2208,7 @@
       "internal": "{backend} 因内部错误而停止。可以重试；如果再次出现，服务日志里记录了原因。",
       "modelHubRoute": "Model Hub 没能为 {backend} 的这一步选定模型路由。可以重试；如果再次出现，服务日志里记录了原因。",
       "historyUnreadable": "这个对话的历史记录加载不出来，{backend} 没法接着聊。请新开一个对话（在聊天应用里发送 /new）。",
+      "historyUnreadablePartner": "这个对话的历史记录加载不出来。重置一下，它就能接着陪你聊：手上正聊的它会放下，长期记忆、话题和聊天记录都还在。",
       "generic": "{backend} 运行失败。"
     },
     "refusalNotice": {
