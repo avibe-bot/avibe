@@ -742,26 +742,38 @@ describe('DevicesPage · devices', () => {
     expect(screen.getAllByText('Cloudflare 隧道').length).toBeGreaterThan(0);
   });
 
-  it('says before it goes off that his other Avibes stay in 通讯录, at the computer itself too', async () => {
-    const avibe = (name: string) => ({ id: name, avibe: name, since: '', last: null, state: 'friend' as const, key_changed: null, friend: false, names: [] });
-    const friends = vi.spyOn(defaultFriendsClient, 'getFriends').mockResolvedValue({
-      available: true, cannot_check: false, friends: [], requests: [], proposals: [], sent: [], blocked: [], own: [avibe('studio'), avibe('attic')],
-    });
-    const stop = vi.spyOn(devicesApi, 'stop').mockResolvedValue(undefined as never);
-    vi.spyOn(devicesApi, 'status').mockResolvedValue(paired as never);
-    mount('/settings/remote-access', 'owner', false, true);
-    await waitFor(() => expect(friends).toHaveBeenCalled());
-    fireEvent.click(await screen.findByRole('switch', { name: '远程访问' }));
-    const dialog = await screen.findByRole('dialog');
-    expect(dialog.textContent).toContain('通讯录里你的其他 Avibe（studio和attic）会留着');
-    expect(dialog.textContent).toContain('域名会为你保留。');
-    expect(dialog.textContent).not.toContain('打不开');
-    expect(stop).not.toHaveBeenCalled();
-    fireEvent.click(within(dialog).getByRole('button', { name: '关闭远程访问' }));
-    await waitFor(() => expect(stop).toHaveBeenCalledOnce());
+  const withOwn = (...names: string[]) => vi.spyOn(defaultFriendsClient, 'getFriends').mockResolvedValue({
+    available: true, cannot_check: false, friends: [], requests: [], proposals: [], sent: [], blocked: [],
+    own: names.map((name) => ({ id: name, avibe: name, since: '', last: null, state: 'friend' as const, key_changed: null, friend: false, names: [] })),
   });
 
-  it('reads no friends where letters are not on, and asks nothing at the computer itself', async () => {
+  it('says before it goes off from afar that his other Avibes stay in 通讯录', async () => {
+    withOwn('studio', 'attic');
+    vi.spyOn(devicesApi, 'devices').mockResolvedValue(snapshot([{ ...macbook, self: undefined }, { ...chrome, self: true }]));
+    vi.spyOn(devicesApi, 'status').mockResolvedValue(paired as never);
+    mount('/settings/remote-access', 'owner', true, true);
+    fireEvent.click(await screen.findByRole('switch', { name: '远程访问' }));
+    await waitFor(() => expect(screen.getByRole('dialog').textContent).toContain('通讯录里你的其他 Avibe（studio 和 attic）不受影响'));
+    expect(document.querySelector('[data-own-avibes-stay]')).toBeNull(); // Under the switch only while it is off.
+  });
+
+  it('goes off at the first tap at the computer itself, and says it under the switch as long as it is off', async () => {
+    withOwn('studio', 'attic', 'mini', 'nas');
+    const status = vi.spyOn(devicesApi, 'status').mockResolvedValue(paired as never);
+    const stop = vi.spyOn(devicesApi, 'stop').mockImplementation(async () => {
+      status.mockResolvedValue({ ...paired, enabled: false, running: false } as never);
+      return undefined as never;
+    });
+    mount('/settings/remote-access', 'owner', false, true);
+    fireEvent.click(await screen.findByRole('switch', { name: '远程访问' }));
+    await waitFor(() => expect(stop).toHaveBeenCalledOnce());
+    expect(screen.queryByRole('dialog')).toBeNull();
+    await waitFor(() => expect(document.querySelector('[data-own-avibes-stay]')?.textContent).toBe(
+      '通讯录里你的其他 Avibe（studio、attic 等 4 台）不受影响，照样能给这里的伙伴写信。有不是你的，就在它的名片上点「不是我的」。',
+    ));
+  });
+
+  it('reads no friends where letters are not on', async () => {
     const friends = vi.spyOn(defaultFriendsClient, 'getFriends');
     const stop = vi.spyOn(devicesApi, 'stop').mockResolvedValue(undefined as never);
     vi.spyOn(devicesApi, 'status').mockResolvedValue(paired as never);

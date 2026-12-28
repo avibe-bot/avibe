@@ -10097,6 +10097,11 @@
       "androidSignInPlain": "Sign in with your Avibe account; it appears in this list.",
       "computerSignInPlain": "Sign in with your Avibe account and choose this Avibe under Instances."
     },
+    "ownAvibes": {
+      "two": "{{first}} and {{second}}",
+      "more": "{{first}}, {{second}} and {{rest}} more",
+      "stay": "Your other Avibes in Contacts ({{avibes}}) are not affected and can still write to Bots here. If one is not yours, choose “Not mine” on its card."
+    },
     "confirm": {
       "turnOffTitle": "Turn off remote access?",
       "turnOffFrom": "You are using it remotely from {{device}}.",
@@ -10110,7 +10115,6 @@
       "turnOffBodyFrom": "{{from}} {{locked}} {{kept}}",
       "turnOffBodyPlain": "{{locked}} {{kept}}",
       "turnOffAction": "Turn off remote access",
-      "turnOffOwnStay": "Your other Avibes in Contacts ({{avibes}}) stay and can still write to Bots here. If one is not yours, choose “Not mine” on its card.",
       "healthOffTitle": "Turn off Health?",
       "healthOffBody": "Sync stops; Health data already synced stays. To sync again, connect Health on the iPhone.",
       "healthOffAction": "Turn off Health",

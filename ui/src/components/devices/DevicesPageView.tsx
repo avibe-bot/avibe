@@ -147,8 +147,9 @@ export type DevicesPageViewProps = DevicesPageActions & {
   deviceStorage?: DeviceStorageState;
   /** Clear control authorized by the instance (`device_clear_action` of `GET /api/devices`). */
   deviceClearAction?: DeviceClearAction | null;
-  /** His other Avibes in 「我的实例」, named in one text: they came in while remote access was on, and stay when it goes off. */
-  ownAvibes?: string;
+  /** His other Avibes in 「我的实例」. They came in while remote access was on and stay when it goes off, so whoever turns
+   *  it off after a scare reads it: in the dialog, and under the switch for as long as it is off. */
+  ownAvibes?: readonly string[];
   /** The device whose detail is open. */
   detail?: string;
   /** A way out was pressed and something would be lost: the confirmation. */
@@ -191,9 +192,22 @@ const healthSyncedKeys = {
   other: 'devices.capability.healthSyncedDated',
 } as const satisfies Record<NonNullable<ReturnType<typeof timeParts>>['day'], TranslationKey>;
 
+const ownAvibesStay = (t: TFunction, avibes: readonly string[] = []): string | null => {
+  const [first, second] = avibes;
+  if (!first) return null;
+  const named = !second
+    ? first
+    : avibes.length === 2
+      ? t('devices.ownAvibes.two', { first, second })
+      : t('devices.ownAvibes.more', { first, second, count: avibes.length, rest: avibes.length - 2 });
+  return t('devices.ownAvibes.stay', { avibes: named });
+};
+
 /** Layer 1: how this Avibe is reached. Set once, so it is compact once it is on. */
-function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, selfKind = 'desktop', operate = false, optimize, terminal = true, actions }: {
+function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thisDeviceMeasure, selfKind = 'desktop', operate = false, optimize, terminal = true, ownStay, actions }: {
   reach: Reach;
+  /** Under the switch while it is off. */
+  ownStay?: string | null;
   thisDeviceRoute?: ThisDeviceRoute | null;
   thisDeviceRoutePending?: boolean;
   thisDeviceMeasure?: ThisDeviceMeasure;
@@ -340,6 +354,9 @@ function ReachCard({ reach, thisDeviceRoute, thisDeviceRoutePending = false, thi
           />
         </div>
       </div>
+      {reach.state === 'paused' && ownStay ? (
+        <p data-own-avibes-stay="" className="border-t border-border px-5 py-3 text-[12px] leading-relaxed text-muted">{ownStay}</p>
+      ) : null}
       {showRouteBand && thisDeviceRoute && (
         <ThisDeviceRouteBand route={thisDeviceRoute} measure={thisDeviceMeasure} selfKind={selfKind} onMeasure={actions.onMeasureRoute} />
       )}
@@ -792,10 +809,9 @@ export function DevicesPageView({
       : t('devices.confirm.turnOffLockedAloneHost');
   // The domain is the owner's: only they are told it is kept for them.
   const kept = t(owner ? 'devices.confirm.turnOffKept' : 'devices.confirm.turnOffKeptMember');
+  const ownStay = ownAvibesStay(t, ownAvibes);
   // Who is turning it off is said only when this device is known, and by its name.
-  const turnOffBody = self?.kind === 'host'
-    ? kept // At the computer itself nothing is locked out.
-    : selfName
+  const turnOffBody = selfName
     ? t('devices.confirm.turnOffBodyFrom', { from: t('devices.confirm.turnOffFrom', { device: selfName }), locked: lockedText, kept })
     : t('devices.confirm.turnOffBodyPlain', { locked: lockedText, kept });
   const unlinkedOpen = typeof confirm === 'object' ? unlinkedHealth.find((each) => each.id === confirm.unlinkedHealth) : undefined;
@@ -873,7 +889,7 @@ export function DevicesPageView({
           device shut itself out with 「只允许这台电脑」 nothing here can be asked of the instance any
           more, whatever was last read: the card and its 「开启远程访问」 are not offered. */}
       {/* While an unbinding runs, the notice above is all there is to say about remote access. */}
-      {ownerReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} terminal={rebindOffered} actions={actions} />}
+      {ownerReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} terminal={rebindOffered} ownStay={ownStay} actions={actions} />}
       {operateReachShown && <ReachCard reach={reach} thisDeviceRoute={thisDeviceRoute} thisDeviceRoutePending={thisDeviceRoutePending} thisDeviceMeasure={thisDeviceMeasure} selfKind={selfKind} operate optimize={optimize} actions={actions} />}
       {showStandaloneBand && thisDeviceRoute && (
         <SettingsPanel>
@@ -1045,7 +1061,7 @@ export function DevicesPageView({
       )}
       {activeConfirm === 'turn-off' && (
         <Confirm title={t('devices.confirm.turnOffTitle')} body={turnOffBody} action={t('devices.confirm.turnOffAction')} {...confirmProps}>
-          {ownAvibes ? <p className="text-sm leading-relaxed text-muted">{t('devices.confirm.turnOffOwnStay', { avibes: ownAvibes })}</p> : null}
+          {ownStay ? <p className="text-sm leading-relaxed text-muted">{ownStay}</p> : null}
         </Confirm>
       )}
       {activeConfirm === 'this-computer-only' && (

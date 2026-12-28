@@ -137,7 +137,7 @@ export function DevicesPage() {
   const language = i18n.resolvedLanguage || i18n.language;
   // Nothing is read while letters are not on here.
   const { own } = useFriends();
-  const ownAvibes = useMemo(() => new Intl.ListFormat(language, { type: 'conjunction' }).format(own.map((each) => each.avibe)), [language, own]);
+  const ownAvibes = useMemo(() => own.map((each) => each.avibe), [own]);
 
   /** Reads the page again. Says whether remote access's state could be read, and what it was. */
   const load = useCallback(async (): Promise<{ readable: boolean; status: RemoteAccessStatus | null }> => {
@@ -717,9 +717,9 @@ export function DevicesPage() {
   }, [claimRequestRef, flowRef]);
   const handleCancelClaim = useCallback((id?: string) => { setClaimIssue(undefined); void flowRef.current.cancel(id); }, [flowRef]);
   const handleRemoteAccessChange = useCallback((on: boolean) => {
-    if (!on && (turnOffNeedsConfirm(devicesRef.current) || ownAvibes)) setConfirm('turn-off');
+    if (!on && turnOffNeedsConfirm(devicesRef.current)) setConfirm('turn-off');
     else void switchRemoteAccess(on);
-  }, [devicesRef, ownAvibes, switchRemoteAccess]);
+  }, [devicesRef, switchRemoteAccess]);
   const activityReadRef = useLatestRef(activityRead);
   const handleRetry = useCallback(() => {
     if (readsRef.current && statusReadRef.current !== 'known') setStatusRead('loading');
