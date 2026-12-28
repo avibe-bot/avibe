@@ -14958,7 +14958,43 @@ async def media_get(token: str):
     carries the session cookie. Defaults to ``inline`` (so images render in
     ``<img>`` and PDFs preview); ``?download=1`` forces an attachment download.
     """
-    return await _registered_media_response(token)
+    from core.mail_files import named
+
+    return await (_letter_file_response if named(token) else _registered_media_response)(token)
+
+
+async def _letter_file_response(token: str):
+    """A file that came with a letter: to whoever may open the letter on his pages, decided by the letter alone.
+
+    It has this address because the chat's viewer, its file card and the apps save from here."""
+    from vibe.authorization import InstanceAuthorizationError
+    from vibe.mail_friends import request_friends
+
+    context = _request_authorization_context()
+    try:
+        await asyncio.to_thread(_mail_owner, context)
+        found, _ = await asyncio.to_thread(request_friends, _projects_engine, context, "file", {"id": token})
+    except InstanceAuthorizationError:
+        found = {}
+    response = await media_step(found["path"], _serve_letter_file, found["path"]) if "path" in found else None
+    if response is None:
+        response = jsonify({"error": "not_found"}), 404
+    return response
+
+
+def _serve_letter_file(path: str):
+    """A picture is one by its own bytes. Everything else a mail brings can be saved, and never opens on this origin."""
+    from core.mail_files import picture
+
+    try:
+        with open(path, "rb") as data:
+            seen = picture(data)
+    except OSError:
+        return None
+    response = _serve_media_row(dict(local_path=path), mime_type=seen[0] if seen else "application/octet-stream")
+    if not isinstance(response, tuple):
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 def _media_row_show_page_access_allowed(context: Any, row: dict[str, Any]) -> bool:
@@ -15109,7 +15145,7 @@ async def _registered_media_response(token: str, **expected):
     return jsonify({"error": "not_found"}), 404
 
 
-def _serve_media_row(row):
+def _serve_media_row(row, *, mime_type: str | None = None):
     from urllib.parse import quote
 
     stored = row["local_path"]
@@ -15129,7 +15165,7 @@ def _serve_media_row(row):
         return jsonify({"error": "not_found"}), 404
     from core.media_types import is_inline_safe_type, resolve_media_row_type
 
-    mime_type = resolve_media_row_type(row.get("content_type"), str(candidate))
+    mime_type = mime_type or resolve_media_row_type(row.get("content_type"), str(candidate))
     try:
         require_non_database_file(candidate)
     except OSError:

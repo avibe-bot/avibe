@@ -170,6 +170,19 @@ describe('ordinary mail in 通讯录', () => {
     expect(screen.queryByRole('button', { name: '加进通讯录' })).toBeNull();
   });
 
+  it.each([
+    ['outside', { proof: 'domain', known: false }, 1],
+    ['outside', { proof: 'no_rule', known: false }, 1],
+    ['outside_posing', { proof: 'failed', known: true }, 0],
+  ])('draws the picture of a stranger, and none of somebody who may be posing: %s %o', async (reason, facts, drawn) => {
+    const files = [{ name: '付款码.png', size: 900, id: 'letter_01KDHV00000000000000000000_0', width: 300, height: 300 }];
+    letter('li@acme.example', reason, facts, { files });
+    open('/contacts?stranger=st_li@acme.example');
+    await screen.findByText('周五的验收');
+    expect(document.querySelectorAll('[data-letter-files] img')).toHaveLength(drawn);
+    expect(screen.queryAllByRole('button', { name: '预览' })).toHaveLength(1 - drawn);
+  });
+
   it('offers nothing about a mail that names no sender, and says what became of a virus', async () => {
     letter('unknown@unknown.invalid', 'outside', { proof: 'none', known: false }, { text: '', cut: true, missing: [{ name: '大图.png', size: null }] });
     const view = open('/contacts?stranger=st_unknown@unknown.invalid');
