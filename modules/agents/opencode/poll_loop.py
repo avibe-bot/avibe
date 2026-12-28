@@ -20,7 +20,7 @@ from core.reply_enhancer import process_reply
 from storage import turn_speech
 from storage.db import get_cached_sqlite_engine
 from modules.agents.base import AgentRequest
-from modules.agents.model_hub import bind_persisted_launch, launch_for_context
+from modules.agents.model_hub import ModelSupplyRefusal, bind_persisted_launch, launch_for_context
 from modules.im import MessageContext
 from vibe.i18n import t as i18n_t
 
@@ -48,33 +48,44 @@ def _opencode_error_text(error: object) -> str:
     return f"{error_name} - {error_message[:500]}".strip(" -")
 
 
-def _is_model_hub_recovery_exhausted(context: MessageContext, error: object) -> bool:
-    """Recognize the Hub's closed terminal, never a retry-looking error string."""
+def _model_hub_terminal(context: MessageContext, error: object) -> dict[str, Any]:
+    """The Hub's own closed 424 envelope, or an empty one: never a guess from an error's words."""
 
     launch = launch_for_context(context)
     if launch is None or launch.channel != "hub" or launch.backend != "opencode":
-        return False
+        return {}
     if not isinstance(error, dict) or error.get("name") != "APIError":
-        return False
+        return {}
     data = error.get("data")
     if not isinstance(data, dict) or type(data.get("statusCode")) is not int or data["statusCode"] != 424:
-        return False
+        return {}
     body = data.get("responseBody")
     # This is recognition of a small closed envelope, not a response-body limit.
     if not isinstance(body, str) or len(body) > 4096:
-        return False
+        return {}
     try:
         payload = json.loads(body)
     except (ValueError, RecursionError):
-        return False
-    if not isinstance(payload, dict) or payload.get("type") != "error":
-        return False
-    detail = payload.get("error")
-    return (
-        isinstance(detail, dict)
-        and detail.get("type") == RECOVERY_EXHAUSTED_CODE
-        and detail.get("code") == RECOVERY_EXHAUSTED_CODE
-    )
+        return {}
+    detail = payload.get("error") if isinstance(payload, dict) else None
+    return payload if isinstance(detail, dict) and detail.get("type") == detail.get("code") else {}
+
+
+def _is_model_hub_recovery_exhausted(context: MessageContext, error: object) -> bool:
+    """Recognize the Hub's closed terminal, never a retry-looking error string."""
+
+    payload = _model_hub_terminal(context, error)
+    return payload.get("type") == "error" and payload["error"].get("code") == RECOVERY_EXHAUSTED_CODE
+
+
+def _model_hub_supply_refusal(context: MessageContext, error: object) -> ModelSupplyRefusal | None:
+    """The gateway's sentence when every provider of the model needs the person; it answers 424 with this code only then."""
+
+    detail = _model_hub_terminal(context, error).get("error") or {}
+    message = detail.get("message")
+    if detail.get("code") != "mapping_target_unavailable" or not isinstance(message, str) or not message:
+        return None
+    return ModelSupplyRefusal(message, fixed_in_models=True)
 
 
 def _message_info(message: Dict[str, Any]) -> Dict[str, Any]:
@@ -767,7 +778,8 @@ class OpenCodePollLoop:
         last_info: Dict[str, Any],
         msg_error: object,
     ) -> None:
-        diagnostic = _opencode_error_text(msg_error)
+        refusal = _model_hub_supply_refusal(context, msg_error)
+        diagnostic = str(refusal) if refusal is not None else _opencode_error_text(msg_error)
         hub_recovery_ended = _is_model_hub_recovery_exhausted(context, msg_error)
         logger.warning(
             "OpenCode message error detected for %s: %s",
@@ -778,6 +790,7 @@ class OpenCodePollLoop:
         message = (
             self._t("modelHub.recovery.ended")
             if hub_recovery_ended
+            else diagnostic if refusal is not None
             else self._t("error.opencodeBackendError", error=diagnostic)
         )
         await emit_backend_failure(
@@ -788,6 +801,7 @@ class OpenCodePollLoop:
             display_text=message,
             request=request,
             failure_id=str(last_info.get("id") or ""),
+            cause=refusal,
         )
 
     async def _extract_terminal_reply_text(
