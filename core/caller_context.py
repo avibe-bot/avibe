@@ -133,6 +133,12 @@ class CallerContext:
             return self
         return replace(self, run_id=None, source=None, turn_id=None, user_id=None, message_id=None)
 
+    @property
+    def is_a_definitions_command(self) -> bool:
+        """The own command of a Watch or a Task (``background_command_env``), never the shell of a Turn that one of them woke:
+        that one names its platform, and its backend where the Session has one."""
+        return self.source in ("watch", "scheduled_task") and not self.platform and not self.backend
+
     def to_env(self) -> dict[str, str]:
         env = {AVIBE_SESSION_ID_ENV: self.session_id}
         if self.run_id:
@@ -582,4 +588,10 @@ def caller_env_for_platform_payload(
         return {}
     if session_stable_only:
         context = context.session_stable()
-    return context.to_env()
+    env = context.to_env()
+    if (payload or {}).get("speaks_by_send") is True and context.backend != "vibey":
+        # Vibey gives each command its own. Elsewhere a command speaks in the Turn its Session has running.
+        from core.speech_route import TURN
+
+        env[AVIBE_SPEECH_CALL_ENV] = TURN
+    return env

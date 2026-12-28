@@ -242,6 +242,9 @@ agent_sessions = Table(
     Column("created_at", String, nullable=False),
     Column("updated_at", String, nullable=False),
     Column("last_active_at", String, nullable=True),
+    Column("marked_unread_at", String),
+    Index("ix_agent_sessions_marked", "marked_unread_at", "id", "scope_id", "status", "visibility",
+          sqlite_where=text("marked_unread_at IS NOT NULL")),
     # A thread is ONE session per (scope, anchor). The invariant shipped in the
     # Alembic revision only (20260601_0011), while ``SQLiteSessionsService.__init__``
     # calls ``metadata.create_all`` — so any DB born from models-only, including
@@ -283,6 +286,9 @@ agent_sessions = Table(
     ),
     Index("ix_agent_sessions_native_session", "native_session_id"),
 )
+
+# Opt in explicitly: legacy readers of select(agent_sessions) also run on pre-0153 databases.
+agent_sessions.c.marked_unread_at._omit_from_statements = True
 
 session_who_lines = Table(
     "session_who_lines", metadata,

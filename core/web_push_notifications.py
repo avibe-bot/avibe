@@ -1043,9 +1043,9 @@ def _workspace_principal(route: dict[str, Any]) -> tuple[Any, str]:
 
     config, _ = _load_notification_config()
     state = binding_state(config)
-    if state is BindingState.UNBOUND and (route.get('folder_alert') or route.get('failure')):
+    if state is BindingState.UNBOUND and (route.get('folder_alert') or route.get('failure') or route.get('auth_expired')):
         return config, "local"
-    if not (route.get('folder_alert') or route.get('last_resort')):
+    if not (route.get('folder_alert') or route.get('last_resort') or route.get('auth_expired')):
         raise _WorkspaceSkip("workspace_not_last_resort")
     if state is not BindingState.BOUND:
         raise _WorkspaceSkip("workspace_binding_unavailable")
@@ -1161,7 +1161,8 @@ def _web_push_owner_metadata_for_message(
         metadata = _parse_metadata(agent_row[3])
         failure = agent_row[2] == "notify" and metadata.get("event") == "backend_failure"
         marked = metadata.get("replayed") is True and isinstance(metadata.get("workspace_creator_session_id"), str)
-        return session_id, {"failure": failure, "last_resort": failure and marked}
+        auth_expired = agent_row[2] == "notify" and metadata.get("event") == "model_auth_expired"
+        return session_id, {"failure": failure, "last_resort": failure and marked, "auth_expired": auth_expired}
 
     user_rows = conn.execute(
         select(messages.c.metadata_json)
@@ -1333,7 +1334,7 @@ def _badge_count_for_user_key(
     from vibe.authorization import instance_owner_context
     per_session = messages_service.unread_counts_by_session(
         conn, topics=can_read_partner_topic(conn, instance_owner_context() if user_key == 'local' else contexts[user_key]),
-        platform="avibe",
+        platform="avibe", include_marks=True,
         scope_ids=scope_ids,
         include_visible_bots=user_key == "local" or contexts[user_key].can_read_instance,
         hidden_session_ids=hidden_session_ids,

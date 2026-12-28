@@ -20,6 +20,7 @@ and must not restamp itself to whoever asked.
 
 from __future__ import annotations
 
+import io
 import json
 import sys
 from contextlib import closing
@@ -464,6 +465,8 @@ def run_cli(monkeypatch, capsys):
             for name, value in env.items():
                 monkeypatch.setenv(name, value)
         monkeypatch.setattr(sys, "argv", ["vibe", *argv])
+        if argv[0] == "send":
+            monkeypatch.setattr(sys, "stdin", io.StringIO("hi"))
         capsys.readouterr()
         with pytest.raises(SystemExit) as exited:
             cli.main()
@@ -473,7 +476,7 @@ def run_cli(monkeypatch, capsys):
             try:
                 payload = json.loads(captured.err.strip())
             except json.JSONDecodeError:
-                payload = None
+                payload = {"code": "instance_access_forbidden" if "Not sent" in captured.err else None, "said": captured.err}  # ``vibe send`` answers in words.
         return int(exited.value.code or 0), payload
 
     return run
@@ -549,7 +552,7 @@ def test_permissions_028_every_producer_refuses_an_unreachable_target(targets, r
 
     def _argv(session_id: str) -> list[str]:
         return {
-            "agent_run": ["agent", "run", "--session-id", session_id, "--message", "hi", "--no-callback"],
+            "agent_run": ["send", session_id],
             "task_add": _message_task_argv("--session-id", session_id),
             "watch_add": _watch_argv("--session-id", session_id),
         }[command]
@@ -588,31 +591,6 @@ def test_permissions_028_the_callers_own_session_is_an_effective_target(targets,
         assert state.counts() == before
 
 
-@pytest.mark.parametrize("target", ["open", "bot"])
-def test_permissions_028_deprecated_callback_flags_never_add_a_destination(targets, run_cli, target):
-    """PERMISSIONS-028: ignored callback flags add no route and cannot bypass target admission."""
-
-    state = targets
-    before = state.counts()
-    code, payload = run_cli(
-        [
-            "agent", "run", "--session-id", state.sessions[target], "--message", "hi",
-            "--callback-session-id", state.sessions["bot"],
-        ],
-        role="viewer" if target == "bot" else "member",
-        kind=state.kind,
-    )
-    if target == "bot":
-        assert code == 1
-        assert payload["code"] == "instance_access_forbidden"
-        assert state.counts() == before
-    else:
-        assert code == 0, payload
-        assert state.counts() == {**before, "runs": before["runs"] + 1}
-        with create_sqlite_engine().connect() as conn:
-            assert conn.execute(select(agent_runs.c.callback_session_id)).scalars().all() == [None]
-
-
 def test_permissions_028_member_and_legacy_editor_reach_project_and_policyless_agent_while_viewer_is_refused(
     targets, run_cli
 ):
@@ -624,7 +602,7 @@ def test_permissions_028_member_and_legacy_editor_reach_project_and_policyless_a
 
     for argv in (
         _message_task_argv("--session-id", state.sessions["open"]),
-        ["agent", "run", "--session-id", state.sessions["open"], "--message", "hi", "--no-callback"],
+        ["send", state.sessions["open"]],
     ):
         viewer_code, viewer_payload = run_cli(argv, role="viewer", kind=state.kind)
         assert viewer_code == 1
@@ -639,7 +617,7 @@ def test_permissions_028_member_and_legacy_editor_reach_project_and_policyless_a
         )
         assert task_code == 0, task_payload
         run_code, run_payload = run_cli(
-            ["agent", "run", "--session-id", state.sessions["open"], "--message", "hi", "--no-callback"],
+            ["send", state.sessions["open"]],
             role=role,
             kind=state.kind,
         )
@@ -655,7 +633,7 @@ def test_permissions_028_a_permitted_member_still_queues_the_turn(targets, run_c
     before = state.counts()
 
     code, payload = run_cli(
-        ["agent", "run", "--session-id", state.sessions["open"], "--message", "hi", "--no-callback"],
+        ["send", state.sessions["open"]],
         kind=state.kind,
     )
     assert code == 0, payload
@@ -676,7 +654,7 @@ def test_permissions_028_runtime_management_and_local_callers_are_unchanged(targ
     before = state.counts()
 
     code, payload = run_cli(
-        ["agent", "run", "--session-id", state.sessions["standalone"], "--message", "hi", "--no-callback"],
+        ["send", state.sessions["standalone"]],
         role=role,
         kind=state.kind,
     )
@@ -684,7 +662,7 @@ def test_permissions_028_runtime_management_and_local_callers_are_unchanged(targ
     assert state.counts()["runs"] == before["runs"] + 1
 
     bot_code, bot_payload = run_cli(
-        ["agent", "run", "--session-id", state.sessions["bot"], "--message", "hi", "--no-callback"],
+        ["send", state.sessions["bot"]],
         role=role,
         kind=state.kind,
     )

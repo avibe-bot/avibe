@@ -90,13 +90,13 @@ class _Queue:
                                               metadata={**meta, "watch_hook_outcome": "event"})
         elif kind in {"callback", "hook", "cli"}:
             run = self.runs.enqueue_agent_run(message=prompt, session_id=self.sid, session_policy="existing",
-                                              agent_backend="vibey", source_kind=kind, callback_active=False,
+                                              agent_backend="vibey", source_kind=kind,
                                               source_actor=f"child-{len(self.turns)}:terminal:succeeded" if kind == "callback" else None)
         else:
             run = self.runs.enqueue_agent_run(message=prompt, session_id=self.sid, session_policy="existing",
                                               agent_backend="vibey", source_kind="agent", source_actor=CALLER,
                                               delivery_intent="queue" if kind == "queued" else "steer",
-                                              callback_session_id=CALLER, callback_active=True, metadata={"callback_mode": "failure"})
+                                              callback_session_id=CALLER, metadata={"callback_mode": "failure"})
         claimed = self.runs.claim(run.id)
         assert claimed
         await self.service._execute_claimed_request(claimed)

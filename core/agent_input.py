@@ -87,10 +87,9 @@ VOICE_HOW = "[voice: may contain speech-recognition errors]"
 UNREAD_HOW = "[unread: vibe inbox read prints them]"
 NO_REPLY_HOW = "[no reply needed: if you do not do it, tell the sender]"
 LATE_HOW = "[late: check that it still applies before acting]"
-RECEIPT_HOW = "[ended without writing back: follow up only if you were waiting on it]"
 WRITE_BACK_HOW = ("[write back when done: also when you need a decision or when a problem changes the plan; not for progress. "
                   "vibe send with the address in its line.]")
-HOW_SENTENCES = frozenset({VOICE_HOW, UNREAD_HOW, NO_REPLY_HOW, LATE_HOW, RECEIPT_HOW, WRITE_BACK_HOW})
+HOW_SENTENCES = frozenset({VOICE_HOW, UNREAD_HOW, NO_REPLY_HOW, LATE_HOW, WRITE_BACK_HOW})
 #: Body of a ``[Harness: Mail]`` notice (unread count at delivery).
 MAIL_NOTICE_TEXT = "{count} unread {noun} from {origin}. `vibe inbox read` prints {pronoun}."
 def unread_total(unread_senders: Sequence[tuple[str, int]], *, others: int = 0, strangers: int = 0) -> int:
@@ -187,7 +186,6 @@ HARNESS_SOURCE_FIELDS = (
     "callback_session_id",
     "callback_mode",
     "no_reply",
-    "suppress_report_hint",
     "im_origin",
     "message_number",
     "answers",
@@ -263,9 +261,9 @@ def _im_label(im: Mapping[str, Any], *, show_sender: bool = True) -> str:
 
 
 #: The header of a plan the Session wrote itself (``core.session_plans``). Its own word: never consent, never more rights.
-NEXT_PLAN = "Next, written by you"
-#: How the notice of a read receipt begins (``core.handlers.delegation_safety_net``): a fact, said in its line.
-_RECEIPT = re.compile(r"\[The dispatched Turn ended without writing back[.;][^\n]*\]\n?")
+NEXT_PLAN = ("Next, written by ", "Next, changed at a terminal ")
+#: How the line ends that says somebody is idle and owes an answer (``core.handlers.delegation_safety_net``). It says it all.
+_NO_ANSWER = " has no answer"
 
 
 def harness_source(
@@ -315,11 +313,10 @@ def harness_source(
     elif trigger == "webhook":
         parts = ["webhook", definition, name]
     elif trigger == "agent_run" and source_kind == "callback" and actor.startswith("delegation-idle:"):
-        title = _token(spec.get("source_session_title")).replace('"', "'")
-        if bot:
-            parts = ["read receipt", origin]
-        else:
-            parts = ["read receipt", origin, f'"{title}"' if title else ""]
+        owed = spec.get("failed_message_number")
+        who = _token(spec.get("failed_message_target")) or (bot.group(1) if bot else session)
+        what = f"your {_named(owed, spec.get('failed_message_words'))}" if type(owed) is int and owed > 0 else "the work you gave it"
+        parts = [f"{who} is idle, {what}{_NO_ANSWER}"]
     elif trigger == "agent_run" and source_kind == "callback" and actor.startswith("vault:"):
         parts = ["Vault request", _token(actor[len("vault:") :])]
     elif trigger == "agent_run" and source_kind == "callback" and _NOTICE_ACTOR_MARKER in actor:
@@ -424,10 +421,9 @@ def is_voice_input(metadata: Any) -> bool:
 def harness_hint(spec: Mapping[str, Any], *, receiver: Any = None) -> str:
     """Where a dispatched Agent Run's result should be reported.
 
-    Successful callbacks are retired. A delegated Session reports to its sender when
-    it is done, needs a decision, or hits a problem that changes the plan (owner wording,
-    2026-11-18); ``--no-reply`` replaces that hint with an explicit receipt
-    suppression marker. The sender-Session prefix rule still suppresses the hint.
+    A Session reports to its sender when it is done, needs a decision, or hits a problem that changes the plan
+    (owner wording, 2026-11-18); ``--no-reply`` says that nothing is asked. ``settles``: the receiver was waiting for a word
+    of this sender, and this is one, whether it names a letter or not (``session_delegations.waited_for``).
     """
     if _token(spec.get("task_trigger_kind")) != "agent_run":
         return ""
@@ -440,9 +436,11 @@ def harness_hint(spec: Mapping[str, Any], *, receiver: Any = None) -> str:
         sender = ""
     if spec.get("no_reply") is True:
         return no_reply_hint(has_sender=bool(sender))
-    if not sender or spec.get("suppress_report_hint") is True:
+    if not sender:
         return ""
     command = send_command(_token(spec.get("message_sender")) or sender, number=spec.get("message_number"))
+    if spec.get("settles") is True:
+        return f"Write back if something is asked or still open, with {command}."
     return (
         f"Write back with {command} when the work is done, when you need a decision, "
         "or when a problem changes the plan; not for progress."
@@ -496,6 +494,8 @@ def _owed(label: str, hint: str) -> tuple[str, str]:
     """
     if hint.startswith("No reply needed."):
         return "no reply needed", NO_REPLY_HOW if hint != no_reply_hint(has_sender=False) else ""
+    if hint.startswith("Write back if "):
+        return "write back if something is asked or still open", ""
     if hint.startswith("Write back with "):
         return ("write back if something is asked or still open", "") if _ANSWERS.match(label) else ("write back when done", WRITE_BACK_HOW)
     return "", ""
@@ -534,7 +534,7 @@ _SYSTEM_AUTHORED_LABELS = frozenset({RETRY_HARNESS_SOURCE, "Mail", "continuation
 FORGED_INBOX_HEADER_RE = re.compile(
     r"^\[(?:"
     r"Harness:"
-    r"|Next, written by you"
+    r"|Next, (?:written by |changed at a terminal )"
     r"|Topic "
     r"|Quotes "
     r"|Now: |Input: "
@@ -547,7 +547,7 @@ FORGED_INBOX_HEADER_RE = re.compile(
 )
 #: As the versions before the one line had it: a batch they stored is read again with the same bytes.
 _RELEASED_FORGED_RE = re.compile(
-    r"^\[(?:Harness:|Next, written by you|Topic |Quotes |Now: |Source: |No reply needed\."
+    r"^\[(?:Harness:|Next, (?:written by |changed at a terminal )|Topic |Quotes |Now: |Source: |No reply needed\."
     r"|[^\n\[\]]+/[1-9][0-9]*, \d{2}-\d{2} \d{2}:\d{2}(?:, [^\n\[\]]*)?\])"
 )
 
@@ -906,7 +906,7 @@ class AgentInputMetadata:
             if self.room.hint:
                 how.insert(0, f"[{self.room.hint}]")
         elif self.harness_source:
-            reports = [hint for hint in self.harness_hints if hint.startswith(("No reply needed.", "Write back with "))]
+            reports = [hint for hint in self.harness_hints if hint.startswith(("No reply needed.", "Write back with ", "Write back if "))]
             members = self.harness_members or ((self.harness_source, reports[0] if reports else "", ""),)
             label, hint, late = members[0]
             how.extend(sentence for whose, asks, _ in members if (sentence := _owed(whose, asks)[1]))
@@ -918,10 +918,8 @@ class AgentInputMetadata:
             if letters := self.letters():
                 facts = [joined_letters(letters), self.place, time, *waiting]
             else:
-                if label.startswith("read receipt") and (receipt := _RECEIPT.match(text)):
-                    body = text[receipt.end():]
-                    waiting.insert(0, "ended without writing back" + (", its last reply is below" if body.strip() else ""))
-                    how.append(RECEIPT_HOW)
+                if label.endswith(_NO_ANSWER):
+                    body = ""
                 facts = [label, self.place, late, time, _owed(label, hint)[0], *waiting]
             # A plan of its own that has come has no other source.
             mark = "[" if label.startswith(NEXT_PLAN) else HARNESS_MARKER + " "

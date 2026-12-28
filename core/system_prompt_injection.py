@@ -321,6 +321,19 @@ def get_enabled_projects_for_prompt() -> list[dict[str, str]]:
         return []
 
 
+def topics_have_names() -> bool:
+    """Whether a Session can name a topic so that it is a link: the interface shows one wherever this Avibe has topics."""
+    try:
+        from storage import topic_list_setting
+        from storage.db import get_cached_sqlite_engine
+
+        with get_cached_sqlite_engine(read_only=True).connect() as conn:
+            return topic_list_setting.enabled(conn)
+    except Exception as exc:
+        logger.warning("Failed to read whether topics are on for prompt injection: %s", exc)
+        return False
+
+
 def _project_row_text(project: Any) -> str:
     if isinstance(project, dict):
         name = project.get("name") or project.get("display_name") or ""
@@ -369,7 +382,7 @@ _TOPIC_MENTIONS = "`@<agent:vibey>`, `#<sesabc1234567>` and `#<topk7m2x9qf4c>` n
 
 
 def _with_topic_mentions(block: RenderedPromptBlock) -> RenderedPromptBlock:
-    """A Bot with topics can name one so that it is a link. Nobody else reads another byte."""
+    """Where there are topics, anybody can name one so that it is a link."""
     return RenderedPromptBlock(block.module_id, block.text.replace(_MENTIONS, _TOPIC_MENTIONS))
 
 
@@ -410,6 +423,7 @@ def build_system_prompt_blocks(
     model: str = "",
     speaks_by_send: bool = False,
     topics: bool = False,
+    names_topics: bool = False,
     slip: bool = False,
 ) -> list[RenderedPromptBlock]:
     """The production composition, also exported by the debug command.
@@ -417,15 +431,17 @@ def build_system_prompt_blocks(
     ``bot`` is the Bot a Vibey Turn runs as (``bot_for_turn``); only then are the Bot sections rendered.
     ``model`` is the model the Turn runs on; an OpenAI GPT model also gets the GPT reporting section.
     ``topics``: this Avibe has topics. Who speaks by send where they are off reads nothing of them.
+    ``names_topics``: what a topic is called is among the mentions (``topics_have_names``), for every Session alike.
     ``slip``: its final message is a slip for the system, which also says what ``vibe who set`` said.
     """
 
     if isinstance(bot, dict):
         bot = BotPromptInfo(**bot)
+    if backend != "vibey" and context is not None and (context.platform_specific or {}).get("speaks_by_send") is True:
+        speaks_by_send, topics = True, names_topics  # The other backends give the Turn's own context, and nothing else.
     # A fork of a Bot is still that Agent in that directory, but its chat is its own, and it has no topics.
     here = ((context.platform_specific or {}) if context is not None else {}).get("agent_session_id")
     speaks_as = bot.handle if bot is not None and here in (None, bot.session_id) else None
-    rooms = topics and speaks_as is not None
     skills = None
     if skill_candidates is not None:
         from core.managed_skills import select_skills
@@ -484,7 +500,7 @@ def build_system_prompt_blocks(
             )
             if slip:
                 block = _without_own_status(block)
-            blocks.append(_with_topic_mentions(block) if rooms else block)
+            blocks.append(_with_topic_mentions(block) if names_topics else block)
         if bot is not None and projects is not None:
             blocks.append(render_prompt_block("projects-prompt", project_catalog=_format_project_catalog(projects)))
     if include_context_guidance:

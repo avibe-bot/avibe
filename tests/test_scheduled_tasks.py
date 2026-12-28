@@ -7422,14 +7422,7 @@ def test_a_settled_runs_callback_drain_never_runs_store_work_on_the_loop(tmp_pat
         agent_name="codex",
         callback_session_id=caller_session_id,
     )
-    request_store.complete(request, ok=True, session_id="target-session")
-    store = SQLiteBackgroundTaskStore()
-    try:
-        store.record_run_message(
-            request.id, text="delegated result", message_id=f"suppressed:{request.id}", terminal_status="succeeded",
-        )
-    finally:
-        store.close()
+    request_store.complete(request, ok=False, error="it broke off", session_id="target-session")
 
     async def _handle_scheduled_message(context, message, parsed_session_key=None):
         return None
@@ -7463,57 +7456,6 @@ def test_a_settled_runs_callback_drain_never_runs_store_work_on_the_loop(tmp_pat
     assert request_store.get_run(request.id)["callback_status"] == "sent"
 
 
-def test_agent_run_callback_enqueues_only_result_to_caller_session(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
-    caller_session_id = _make_avibe_session(monkeypatch, tmp_path)
-    request_store = TaskExecutionStore()
-    request = request_store.enqueue_agent_run(
-        session_id="target-session",
-        message="delegated work",
-        agent_name="codex",
-        callback_session_id=caller_session_id,
-    )
-    request_store.complete(request, ok=True, session_id="target-session")
-    store = SQLiteBackgroundTaskStore()
-    try:
-        store.record_run_message(
-            request.id,
-            text="complete delegated result",
-            message_id=f"suppressed:{request.id}",
-            terminal_status="succeeded",
-        )
-    finally:
-        store.close()
-
-    async def _handle_scheduled_message(context, message, parsed_session_key=None):
-        return None
-
-    controller = _avibe_controller_double(
-        gate=SimpleNamespace(submit_scheduled=lambda *_args, **_kwargs: None, in_flight={}),
-        handle_scheduled_message=_handle_scheduled_message,
-    )
-    service = ScheduledTaskService(
-        controller=controller,
-        store=ScheduledTaskStore(tmp_path / "scheduled_tasks.json"),
-        request_store=request_store,
-    )
-
-    asyncio.run(service._drain_callbacks())
-
-    original = request_store.get_run(request.id)
-    assert original is not None
-    assert original["callback_status"] == "sent"
-    callback_run_id = original["callback_run_id"]
-    assert callback_run_id
-    callback_run = request_store.get_run(callback_run_id)
-    assert callback_run is not None
-    assert callback_run["session_id"] == caller_session_id
-    assert callback_run["source_kind"] == "callback"
-    assert callback_run["parent_run_id"] == request.id
-    assert callback_run["message"] == "complete delegated result"
-    assert callback_run["metadata"]["source_session_id"] == "target-session"
-
-
 @pytest.mark.parametrize("mode", [None, "failure"], ids=["callback", "no-callback"])
 @pytest.mark.parametrize(
     ("outcome", "expected_body"),
@@ -7527,10 +7469,8 @@ def test_agent_run_callback_enqueues_only_result_to_caller_session(tmp_path: Pat
 def test_a_run_that_did_not_complete_always_tells_its_sender(
     tmp_path: Path, monkeypatch, mode, outcome, expected_body
 ) -> None:
-    """docs/plans/bots.md D4 (2026-11-03): a failure reaches the sender with or without a callback, with the reason.
-
-    A completed run tells a callback its result and tells a sender without one nothing.
-    """
+    """docs/plans/bots.md D4 (2026-11-03): a failure reaches the sender, with the reason. A completed run tells nothing:
+    its result is a letter its author writes (2026-12-28), also where a row of an older version still promises it."""
     from core.scheduled_tasks import AGENT_RUN_CALLBACK_MODE_METADATA_KEY
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
@@ -7571,8 +7511,7 @@ def test_a_run_that_did_not_complete_always_tells_its_sender(
         if run.get("source_kind") == "callback" and run.get("parent_run_id") == request.id
     ]
     if outcome == "succeeded":
-        assert [run["message"] for run in told] == ([] if mode else ["the result"])
-        assert original["callback_status"] == ("skipped" if mode else "sent")
+        assert told == [] and original["callback_status"] == "skipped"
         return
     assert [run["message"] for run in told] == [expected_body]
     assert told[0]["session_id"] == caller_session_id
@@ -7710,7 +7649,7 @@ def test_one_terminal_turn_callbacks_once_per_callback_session(
     service.settle_agent_runs_from_terminal_turn(
         [request.id for request in requests],
         turn_id="turn-shared-by-three-runs",
-        outcome="completed",
+        outcome="canceled",
         settled_by="terminal_result",
         evidence_kind="terminal_result",
         evidence={
@@ -7732,7 +7671,7 @@ def test_one_terminal_turn_callbacks_once_per_callback_session(
     assert len(callbacks) == 2
     assert {run["session_id"] for run in callbacks} == set(caller_session_ids)
     assert {run["message"] for run in callbacks} == {
-        "shared immutable terminal result"
+        "The run was canceled after producing the result below.\n\nshared immutable terminal result"
     }
     assert {
         run["metadata"]["delivery_intent"] for run in callbacks
@@ -7782,7 +7721,7 @@ def test_distinct_terminal_turns_callback_same_session_independently(
         service.settle_agent_runs_from_terminal_turn(
             [request.id],
             turn_id=turn_id,
-            outcome="completed",
+            outcome="canceled",
             settled_by="terminal_result",
             evidence_kind="terminal_result",
             evidence={
@@ -7801,8 +7740,8 @@ def test_distinct_terminal_turns_callback_same_session_independently(
     assert len(callbacks) == 2
     assert {run["session_id"] for run in callbacks} == {caller_session_id}
     assert {run["message"] for run in callbacks} == {
-        "terminal result 0",
-        "terminal result 1",
+        "The run was canceled after producing the result below.\n\nterminal result 0",
+        "The run was canceled after producing the result below.\n\nterminal result 1",
     }
     assert {
         run["metadata"]["callback_terminal_turn_id"] for run in callbacks
@@ -8140,7 +8079,7 @@ def test_directed_run_and_callback_remain_distinct_while_target_busy(
         store.record_run_message(
             request.id,
             text="automatic terminal result",
-            terminal_status="succeeded",
+            terminal_status="canceled",
         )
     finally:
         store.close()
@@ -8167,8 +8106,8 @@ def test_directed_run_and_callback_remain_distinct_while_target_busy(
     assert callback["session_id"] == caller_session_id
     assert callback["status"] == "queued"
     assert callback["started_at"] is None
-    assert callback["message"] == "automatic terminal result"
-    assert callback["source_actor"] == request.id
+    assert callback["message"] == "The run was canceled after producing the result below.\n\nautomatic terminal result"
+    assert callback["source_actor"] == f"{request.id}:notice:canceled"
     assert callback["callback_session_id"] is None
     assert explicit.callback_session_id == target_session_id
     stored_explicit = request_store.get_run(explicit.id)
@@ -8315,7 +8254,7 @@ def test_silent_terminal_skips_callback_and_keeps_directed_run(
 
 
 @pytest.mark.parametrize("backend", AGENT_BACKENDS)
-def test_callback_consumes_only_full_terminal_once_across_backends(
+def test_a_result_is_stored_whole_and_carried_to_nobody_across_backends(
     tmp_path: Path,
     monkeypatch,
     backend: str,
@@ -8369,31 +8308,9 @@ def test_callback_consumes_only_full_terminal_once_across_backends(
     assert original is not None
     assert original["status"] == "succeeded"
     assert original["result_text"] == "exact terminal body\nlocale.en=Ready\nlocale.zh=就绪"
-    assert original["callback_status"] == "sent"
-    callback_runs = [
-        run
-        for run in request_store.list_runs()
-        if run.get("source_kind") == "callback"
-        and run.get("parent_run_id") == request.id
-    ]
-    assert len(callback_runs) == 1
-    callback = callback_runs[0]
-    assert callback["id"] == original["callback_run_id"]
-    assert callback["session_id"] == caller_session_id
-    assert callback["source_actor"] == request.id
-    assert callback["message"] == "exact terminal body\nlocale.en=Ready\nlocale.zh=就绪"
-    assert callback["status"] == "queued"
-    assert callback["started_at"] is None
-
-    claimed_callback = request_store.claim(callback["id"])
-    assert claimed_callback is not None
-    callback_context = _harness_turn_context(
-        session_id=caller_session_id,
-        run_id=callback["id"],
-        backend=backend,
-    )
-    mirror_harness_inbound(callback_context, claimed_callback.message)
-    mirror_harness_inbound(callback_context, claimed_callback.message)
+    # Its author writes a result; it is stored whole and carried to nobody (2026-12-28).
+    assert original["callback_status"] == "skipped"
+    assert not [run for run in request_store.list_runs() if run.get("source_kind") == "callback"]
 
     engine = create_sqlite_engine()
     with engine.connect() as conn:
@@ -8442,16 +8359,7 @@ def test_callback_consumes_only_full_terminal_once_across_backends(
         preamble_output.native_message_id(context),
         terminal_output.native_message_id(context),
     ]
-    assert caller_messages == [
-        {
-            "author": "harness",
-            "type": "harness",
-            "source": "harness",
-            "native_message_id": f"agent_run:{callback['id']}",
-            "content_text": "exact terminal body\nlocale.en=Ready\nlocale.zh=就绪",
-        }
-    ]
-    assert all(row["author"] != "user" and row["type"] != "user" for row in caller_messages)
+    assert caller_messages == []
     assert target_events == [
         {
             "event_type": "tool_call",
@@ -8462,11 +8370,11 @@ def test_callback_consumes_only_full_terminal_once_across_backends(
     ]
 
 
-def test_agent_run_keeps_output_ledger_but_callbacks_only_terminal_result(
+def test_agent_run_keeps_output_ledger_and_one_terminal_result(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    """MESSAGE-DELIVERY-005: One Run retains multiple outputs but callbacks only its terminal result once."""
+    """MESSAGE-DELIVERY-005: One Run retains multiple outputs and one terminal result, which nobody is sent."""
 
     monkeypatch.setenv("AVIBE_HOME", str(tmp_path))
     caller_session_id = _make_avibe_session(monkeypatch, tmp_path)
@@ -8541,7 +8449,7 @@ def test_agent_run_keeps_output_ledger_but_callbacks_only_terminal_result(
     assert duplicate["terminal_transition"] is False
     assert original["status"] == "succeeded"
     assert original["completed_at"] == completed_at
-    assert original["callback_status"] == "sent"
+    assert original["callback_status"] == "skipped"
     assert "deferred_terminal_status" not in original["result_payload"]
     assert "deferred_terminal_result_text" not in original["result_payload"]
     assert original["result_text"] == "terminal delegated result"
@@ -8555,11 +8463,10 @@ def test_agent_run_keeps_output_ledger_but_callbacks_only_terminal_result(
         for run in request_store.list_runs()
         if run.get("source_kind") == "callback" and run.get("parent_run_id") == request.id
     ]
-    assert [run["message"] for run in callback_runs] == ["terminal delegated result"]
-    assert callback_runs[0]["source_actor"] == request.id
+    assert callback_runs == []
 
 
-def test_base_agent_terminal_markdown_example_persists_complete_run_and_callback(
+def test_base_agent_terminal_markdown_example_persists_complete_run(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -8663,7 +8570,7 @@ def test_base_agent_terminal_markdown_example_persists_complete_run_and_callback
         "Intermediate assistant text must not leave its Session; "
         "the literal directive is `<silent>`.\n\n"
         "2. This substantial trailing section must survive parser cleanup.\n"
-        "3. The persisted message, output ledger, and callback must be identical.\n"
+        "3. The persisted message and the output ledger must be identical.\n"
         "4. This line proves the live 339-character truncation cannot recur."
     )
     context = MessageContext(
@@ -8715,15 +8622,10 @@ def test_base_agent_terminal_markdown_example_persists_complete_run_and_callback
 
     completed_run = request_store.get_run(request.id)
     assert completed_run is not None
-    assert completed_run["callback_status"] == "sent"
-    callback_run = request_store.get_run(completed_run["callback_run_id"])
-    assert callback_run is not None
-    assert callback_run["source_kind"] == "callback"
-    assert callback_run["parent_run_id"] == request.id
-    assert callback_run["message"] == specimen
+    assert (completed_run["callback_status"], completed_run["callback_run_id"]) == ("skipped", None)
 
 
-def test_settled_deferred_run_delivers_saved_terminal_result(
+def test_settled_deferred_run_keeps_its_saved_terminal_result(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -8770,7 +8672,7 @@ def test_settled_deferred_run_delivers_saved_terminal_result(
         for run in request_store.list_runs()
         if run.get("source_kind") == "callback" and run.get("parent_run_id") == request.id
     ]
-    assert [run["message"] for run in callback_runs] == ["terminal delegated result"]
+    assert callback_runs == []
 
 
 @pytest.mark.parametrize(
@@ -8921,28 +8823,6 @@ def test_claude_terminal_output_records_assistant_text_not_tool_description(
         assistant_text
     ]
     assert "Push branch, confirm repo" not in terminal["result_text"]
-
-    service = ScheduledTaskService(
-        controller=_avibe_controller_double(
-            gate=SimpleNamespace(
-                submit_scheduled=lambda *_args, **_kwargs: None,
-                in_flight={},
-            ),
-            handle_scheduled_message=lambda *_args, **_kwargs: None,
-        ),
-        store=ScheduledTaskStore(tmp_path / "scheduled_tasks.json"),
-        request_store=request_store,
-    )
-    asyncio.run(service._drain_callbacks())
-    asyncio.run(service._drain_callbacks())
-
-    callback_runs = [
-        run
-        for run in request_store.list_runs()
-        if run.get("source_kind") == "callback"
-        and run.get("parent_run_id") == request.id
-    ]
-    assert [run["message"] for run in callback_runs] == [assistant_text]
 
 
 @pytest.mark.parametrize("outage", [False, True])
@@ -10213,7 +10093,7 @@ def test_restart_marks_live_activity_disconnected_and_cancels_owned_run(
     assert activity_store.list_activities() == []
 
 
-@pytest.mark.parametrize('waiter', ['own', 'sync', 'other'])
+@pytest.mark.parametrize('waiter', ['own', 'other'])
 def test_withdrawn_push_notifies_only_independent_waiters(tmp_path, monkeypatch, waiter):
     # The command already told its author. The usual cancellation callback would
     # start a redundant Turn. Neither it nor a different waiter answers for the target.
@@ -10221,7 +10101,6 @@ def test_withdrawn_push_notifies_only_independent_waiters(tmp_path, monkeypatch,
     from storage.agent_session_rows import reserve_write_lock
     from storage.background_turn_runs import run_update_event_transaction
     from config.json_time import utc_now
-    from vibe.cli_agent import _wait_for_run_result
 
     caller = _make_avibe_session(monkeypatch, tmp_path)
     target = _make_avibe_session(monkeypatch, tmp_path, scope_native_id='proj_box_target')
@@ -10230,7 +10109,7 @@ def test_withdrawn_push_notifies_only_independent_waiters(tmp_path, monkeypatch,
     requests = TaskExecutionStore()
     request = requests.enqueue_agent_run(
         session_id=target, message='private', agent_name='worker', callback_session_id=callback,
-        callback_active=waiter != 'sync', source_kind='agent', source_actor=caller, metadata={'callback_mode': 'failure'},
+        source_kind='agent', source_actor=caller, metadata={'callback_mode': 'failure'},
     )
     service = ScheduledTaskService(
         controller=_avibe_controller_double(
@@ -10243,8 +10122,6 @@ def test_withdrawn_push_notifies_only_independent_waiters(tmp_path, monkeypatch,
     with run_update_event_transaction(requests.sqlite_backend.engine) as conn:
         reserve_write_lock(conn)
         assert withdraw(conn, caller, number=number, now=utc_now())['ok']
-    if waiter == 'sync':
-        assert asyncio.run(_wait_for_run_result(requests, request.id, wait_timeout=1))['status'] == 'canceled'
     asyncio.run(service._drain_callbacks())
     asyncio.run(service._drain_callbacks())
     callbacks = [r for r in requests.list_runs() if r['source_kind'] == 'callback']

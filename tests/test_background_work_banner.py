@@ -800,10 +800,8 @@ def test_self_run_is_not_counted_as_dispatched_work(tmp_path: Path):
     assert items == []
 
 
-def test_sync_run_without_pending_callback_is_excluded(tmp_path: Path):
-    # A synchronous ``--sync`` delegated run carries callback_session_id but a
-    # null callback_status (caller waits inline; no callback owed), so it is NOT
-    # background work this session is waiting on.
+def test_a_run_that_owes_nothing_is_excluded(tmp_path: Path):
+    # A row of an older version can name whom to tell and owe him nothing.
     engine, _ = _make_engine(tmp_path)
     _insert_run(
         engine,

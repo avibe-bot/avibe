@@ -154,7 +154,7 @@ def test_the_who_sentence_in_the_prompt_names_flags_the_real_parser_takes():
     roster = (ROOT / "core/prompts/harness-agents.md").read_text(encoding="utf-8")
     (cli_line,) = [ln for ln in roster.splitlines() if ln.startswith("Collaborating via CLI:")]
     skill = (ROOT / "skills/use-avibe-harness/SKILL.md").read_text(encoding="utf-8")
-    (who_row,) = [ln for ln in skill.splitlines() if "`vibe who`" in ln]
+    (who_row,) = [ln for ln in skill.splitlines() if ln.startswith("|") and "`vibe who`" in ln]
     parser = cli.build_parser()
     parser.parse_args(["who", "--all"])
     parser.parse_args(["who", "set", "x"])

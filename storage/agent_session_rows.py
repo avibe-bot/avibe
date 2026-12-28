@@ -912,6 +912,7 @@ def insert_superseded_native_snapshot(
         metadata_value[SESSION_NAME] = {"session": snapshot_id, "id": route, "name": name}
     metadata_value["superseded_native_binding"] = dict(binding)
     snapshot = dict(row)
+    snapshot.pop("marked_unread_at", None)
     snapshot.update(
         {
             "id": snapshot_id,

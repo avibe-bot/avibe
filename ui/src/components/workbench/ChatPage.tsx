@@ -450,12 +450,14 @@ export const ChatPage: React.FC = () => {
   const readOnlyReason = sessionReadOnlyReason(session);
   const readOnly = isSessionReadOnly(session);
   const endedTopic = isEndedTopic(session);
+  const endedTopicRef = useLatestRef(endedTopic);
   const closed = readOnly && !endedTopic;
   const writable = canChat && !closed;
   // A partner is one person with many rooms: its main chat, and its topics. What is said and given is the same
   // in each, by the same code. A topic has a title of its own, and can be moved and archived. What belongs to the
   // person stands in the main chat alone: that it works, the steps, what became of them, what runs in the background.
   const partnerTopic = session?.visibility === 'topic';
+  const archivedPartnerTopicRef = useLatestRef(partnerTopic && readOnlyReason === 'archived');
   const topicPartner = partnerTopic ? session.partner ?? null : null;
   const botConversation = mainChat || partnerTopic;
   const answers = useConversationBot(botsState, { sessionId, mainChat, topic: partnerTopic, partner: topicPartner });
@@ -1402,7 +1404,11 @@ export const ChatPage: React.FC = () => {
   sessionIdRef.current = sessionId;
   // A room of a partner shows its own words, but the work, the queue and the model are the partner's:
   // their events carry the id of its Session.
-  const personIdRef = useLatestRef(session?.id === sessionId ? session?.person_id ?? sessionId : sessionId);
+  const personIdRef = useLatestRef(
+    session?.id === sessionId
+      ? session?.person_id ?? (session?.partner ? `${BOT_SESSION_ID_PREFIX}${session.partner}` : sessionId)
+      : sessionId,
+  );
   // Until the row of a topic is here the page cannot tell whose it is. Whom else it was told of since it asked is kept:
   // if that is its partner, the answer may be older than what was told (see ``refresh``).
   const toldOfOthersRef = useRef(new Set<string>());
@@ -1464,12 +1470,16 @@ export const ChatPage: React.FC = () => {
   // row and its Bot, and from the Inbox row its newest message.
   const knownFromLists = useCallback((id: string): ChatListSeed | null => {
     const inboxRow = inboxRef.current.inboxSessions?.find((row) => row.session_id === id) ?? null;
-    const bot = isBotSessionId(id) ? botForSession(id) : undefined;
+    const bot = inboxRow?.partner
+      ? botForHandle(inboxRow.partner)
+      : isBotSessionId(id)
+        ? botForSession(id)
+        : undefined;
     const session = listedSession(getProjectsTree(), id, inboxRow?.project_id ?? null)
-      ?? (inboxRow || bot ? sessionFromList(id, inboxRow, bot?.agent_name || null) : null);
+      ?? (inboxRow || bot ? sessionFromList(id, inboxRow, bot?.agent_name || null, bot?.session_id ?? null) : null);
     if (!session) return null;
     return { session, latest: inboxRow ? latestFromInboxRow(inboxRow) : null };
-  }, [inboxRef, getProjectsTree, botForSession]);
+  }, [inboxRef, getProjectsTree, botForHandle, botForSession]);
   const unpaintChatSnapshot = useCallback((rows: ReadonlySet<WorkbenchMessage>) => {
     setMessages((prev) => prev.filter((row) => !rows.has(row)));
     setOlderCursor(null);
@@ -2615,7 +2625,12 @@ export const ChatPage: React.FC = () => {
       // answers with: opening this chat again is not a reason to show the route the
       // user has already clicked past. ``installServerSession`` re-applies it.
       const bootstrapRow = bootstrap.session;
-      const overtaken = Boolean(bootstrapRow?.person_id && toldOfOthersRef.current.has(bootstrapRow.person_id));
+      const overtaken = Boolean(
+        bootstrapRow?.person_id && (
+          toldOfOthersRef.current.has(bootstrapRow.person_id)
+          || (isBotSessionId(bootstrapRow.person_id) && toldOfOthersRef.current.has('*'))
+        ),
+      );
       if (overtaken) turnEpochRef.current += 1;
       const rowFromSnapshot = rowFromSnapshotRef.current;
       rowFromSnapshotRef.current = false;
@@ -2743,6 +2758,8 @@ export const ChatPage: React.FC = () => {
         setWorking(false);
       }
       if (overtaken) {
+        sessionRowRefreshGateRef.current.invalidate();
+        void refreshSessionRow();
         void syncTurnState({ quiet: true });
         void refreshQueue();
       }
@@ -2937,6 +2954,9 @@ export const ChatPage: React.FC = () => {
       }
       void refreshQueue();
       void syncTurnState({ quiet: true });
+    },
+    onError: (message) => {
+      if (endedTopicRef.current) showToast(message, 'error');
     },
   });
 
@@ -3217,12 +3237,28 @@ export const ChatPage: React.FC = () => {
       // prove it survived, so the recovery arrives here (Codex P2). A stream
       // that did prove it fires nothing — it already delivered them.
       onConnected: catchUpAfterGap,
-      onBotsChanged: ({ handle }) => {
+      onBotsChanged: ({ handle, order_only }) => {
+        if (order_only) return;
         const currentSessionId = sessionIdRef.current;
-        if (!currentSessionId || !isBotSessionId(currentSessionId)) return;
+        if (!currentSessionId) return;
         if (offlineSessionIdRef.current === currentSessionId) return;
-        if (handle && currentSessionId !== `${BOT_SESSION_ID_PREFIX}${handle}`) return;
+        const personId = personIdRef.current;
+        if (!personId || !isBotSessionId(personId)) {
+          toldOfOthersRef.current.add(handle ? `${BOT_SESSION_ID_PREFIX}${handle}` : '*');
+          return;
+        }
+        if (handle && personId !== `${BOT_SESSION_ID_PREFIX}${handle}`) return;
+        sessionRowRefreshGateRef.current.invalidate();
+        void workbenchEventsCallbacksRef.current.refreshSessionRow();
         void workbenchEventsCallbacksRef.current.reconcile();
+      },
+      onProjectsChanged: () => {
+        const currentSessionId = sessionIdRef.current;
+        if (!currentSessionId) return;
+        if (offlineSessionIdRef.current === currentSessionId) return;
+        if (!archivedPartnerTopicRef.current) return;
+        sessionRowRefreshGateRef.current.invalidate();
+        void workbenchEventsCallbacksRef.current.refreshSessionRow();
       },
       onAuthorizationChanged: (data) => {
         const currentSessionId = sessionIdRef.current;
@@ -4439,6 +4475,8 @@ export const ChatPage: React.FC = () => {
   // the Inbox has put the count back, so its own clear is never seen after it.
   const refusedReadRef = useRef<{ sessionId: string; count: number } | null>(null);
   const currentSessionInboxUnread = sessionId ? inbox.unreadBySession[sessionId] ?? 0 : 0;
+  const currentSessionMarkedUnread = Boolean(sessionId && inbox.markedUnread?.has(sessionId));
+  const inboxUnreadLoaded = inbox.unreadLoaded ?? true;
   const seenRevisionsTimerRef = useRef<number | null>(null);
   const pendingSeenFlushRef = useRef<{
     sessionId: string;
@@ -4535,23 +4573,125 @@ export const ChatPage: React.FC = () => {
   }, [api, canChat, conversationInFront, messages, sessionId]);
   // Counts the signs of life that something unread was waiting for.
   const [signSeq, setSignSeq] = useState(0);
+  const newestAgentMessageKey = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const row = messages[i];
+      if (row.author === 'agent') return `${row.id}:${revisionOf(row) ?? 0}`;
+    }
+    return '';
+  }, [messages]);
+  const wasInFrontForRef = useRef<string | null>(null);
+  const prevMarkedForRef = useRef<{ sessionId: string; marked: boolean } | null>(null);
+  const markHoldRef = useRef<{ sessionId: string; count: number; lastMessageKey: string } | null>(null);
+  const prevMarkLocationKeyRef = useRef<string>(location.key);
+  const readEpochRef = useRef(0);
+  const inFlightReadRef = useRef<{
+    sessionId: string;
+    count: number;
+    epoch: number;
+    lastMessageKey: string;
+    again: boolean;
+  } | null>(null);
+  // Clear manual-mark hold and refused-read memory when the reader actually leaves this chat
+  // (different session, chat route no longer active) or explicitly reopens it via navigation
+  // (location.key change), NOT on window blur, page hide, Show Page, or App window focus.
+  useEffect(() => {
+    const reopened = prevMarkLocationKeyRef.current !== location.key;
+    prevMarkLocationKeyRef.current = location.key;
+    if (!routeSurfaceActive || !sessionId || reopened) {
+      wasInFrontForRef.current = null;
+      prevMarkedForRef.current = null;
+      markHoldRef.current = null;
+      refusedReadRef.current = null;
+      inFlightReadRef.current = null;
+      readEpochRef.current += 1;
+      return;
+    }
+    if (wasInFrontForRef.current && wasInFrontForRef.current !== sessionId) {
+      wasInFrontForRef.current = null;
+      refusedReadRef.current = null;
+      inFlightReadRef.current = null;
+      readEpochRef.current += 1;
+    }
+    if (prevMarkedForRef.current && prevMarkedForRef.current.sessionId !== sessionId) {
+      prevMarkedForRef.current = null;
+    }
+    if (markHoldRef.current && markHoldRef.current.sessionId !== sessionId) {
+      markHoldRef.current = null;
+    }
+  }, [location.key, routeSurfaceActive, sessionId]);
   useEffect(() => {
     // Org members without chat capability are viewers; viewing must not
     // consume the owner's unread state.
     if (!canChat) return;
     if (!conversationInFront) {
       refusedReadRef.current = null;
+      inFlightReadRef.current = null;
+      readEpochRef.current += 1;
       return;
     }
+    const alreadyInFront = Boolean(sessionId && wasInFrontForRef.current === sessionId);
+    const wasMarked = Boolean(
+      sessionId &&
+      prevMarkedForRef.current?.sessionId === sessionId &&
+      prevMarkedForRef.current.marked,
+    );
+    if (inboxUnreadLoaded) {
+      wasInFrontForRef.current = sessionId ?? null;
+      prevMarkedForRef.current = sessionId ? { sessionId, marked: currentSessionMarkedUnread } : null;
+    }
+    if (!sessionId) {
+      markHoldRef.current = null;
+      refusedReadRef.current = null;
+      inFlightReadRef.current = null;
+      readEpochRef.current += 1;
+      return;
+    }
+    // Trap 2: a chat already standing open in front (after initial unread hydration)
+    // when marked unread stays marked until the reader leaves and returns, opens it anew,
+    // or a new message arrives.
+    if (currentSessionMarkedUnread) {
+      const held = markHoldRef.current;
+      if (held && held.sessionId === sessionId) {
+        const newReplyArrived =
+          currentSessionInboxUnread > held.count || newestAgentMessageKey !== held.lastMessageKey;
+        if (!newReplyArrived) return;
+        markHoldRef.current = null;
+      } else if (inboxUnreadLoaded && alreadyInFront && !wasMarked) {
+        markHoldRef.current = {
+          sessionId,
+          count: currentSessionInboxUnread,
+          lastMessageKey: newestAgentMessageKey,
+        };
+        return;
+      }
+    } else if (markHoldRef.current?.sessionId === sessionId) {
+      markHoldRef.current = null;
+    }
     const count = Math.max(currentSessionInboxUnread, bootstrapUnreadPendingClear);
-    if (!sessionId || count <= 0) {
+    if (count <= 0) {
       refusedReadRef.current = null;
       return;
     }
     const refused = refusedReadRef.current;
     if (refused?.sessionId === sessionId && refused.count === count) return;
+    const inFlight = inFlightReadRef.current;
+    if (inFlight?.sessionId === sessionId && inFlight.count === count && inFlight.epoch === readEpochRef.current) {
+      if (newestAgentMessageKey !== inFlight.lastMessageKey) {
+        inFlight.again = true;
+      }
+      return;
+    }
     // Read by a sign of life, not by an open window (lib/signsOfLife).
     if (!isWindowInUse()) return onSignOfLife(() => setSignSeq((n) => n + 1));
+    const readEpoch = readEpochRef.current;
+    inFlightReadRef.current = {
+      sessionId,
+      count,
+      epoch: readEpoch,
+      lastMessageKey: newestAgentMessageKey,
+      again: false,
+    };
     const seenRows = messagesRef.current;
     const seenBatch = reviseLatestEnabled
       ? visitRevisions.takeUnsentSeenRevisions(seenRows)
@@ -4564,20 +4704,36 @@ export const ChatPage: React.FC = () => {
         ? markInboxRead(sessionId, undefined, seenBatch.entries)
         : markInboxRead(sessionId);
     void markPromise.then((applied) => {
+      const sameEpoch = readEpochRef.current === readEpoch;
+      const shouldRecheck = Boolean(
+        inFlightReadRef.current?.epoch === readEpoch && inFlightReadRef.current.again,
+      );
+      if (inFlightReadRef.current?.epoch === readEpoch) {
+        inFlightReadRef.current = null;
+      }
       seenBatch?.finish(applied);
       if (applied && seenBatch && seenBatch.entries.length > 0) {
         const nextRows = sessionId === sessionIdRef.current ? messagesRef.current : seenRows;
         flushSeenRevisions(sessionId, visitRevisions, nextRows);
       }
-      if (!applied) refusedReadRef.current = { sessionId, count };
-      else {
+      if (!applied) {
+        if (sameEpoch) {
+          refusedReadRef.current = { sessionId, count };
+        }
+      } else {
         if (refusedReadRef.current?.sessionId === sessionId) refusedReadRef.current = null;
         setBootstrapUnreadPendingClear(0);
+        // Only rerun when a genuinely newer agent reply arrived while this read was in flight.
+        if (sameEpoch && shouldRecheck) setSignSeq((n) => n + 1);
       }
     });
   }, [
     sessionId,
+    location.key,
     currentSessionInboxUnread,
+    currentSessionMarkedUnread,
+    inboxUnreadLoaded,
+    newestAgentMessageKey,
     bootstrapUnreadPendingClear,
     markInboxRead,
     conversationInFront,
@@ -5447,6 +5603,8 @@ export const ChatPage: React.FC = () => {
           onOpenContextRewrite={canUseContextRewrite ? openContextRewrite : undefined}
           onStop={canStop ? stopMessage : undefined}
           onResetConversation={canResetConversation ? openResetDialog : undefined}
+          onRestoreTopic={endedTopic && archivedRestore.canRestore ? () => void archivedRestore.restore() : undefined}
+          restoringTopic={archivedRestore.restoring}
           titleFieldRef={titleFieldRef}
         />
 
@@ -5608,10 +5766,10 @@ export const ChatPage: React.FC = () => {
         {readOnlyReason === 'archived' && !endedTopic ? (
           <ArchivedChatBar
             topic={partnerTopic}
-            canRestore={archivedRestore.canRestore && !partnerTopic}
+            canRestore={archivedRestore.canRestore}
             restoring={archivedRestore.restoring}
             archiveUnfinished={archivedRestore.archiveUnfinished}
-            projectArchived={archivedRestore.projectArchived || partnerTopic}
+            projectArchived={archivedRestore.projectArchived}
             projectName={archivedRestore.projectName}
             refused={archivedRestore.refused}
             notFound={archivedRestore.notFound}

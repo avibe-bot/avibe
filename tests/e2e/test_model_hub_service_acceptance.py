@@ -610,11 +610,16 @@ def _route(service: _Service, backend: str, model_id: str, source_id: str, upstr
 
 
 def _turn(service: _Service, agent: str) -> dict[str, Any]:
-    result = service.vibe(
-        "agent", "run", "--agent", agent, "--sync", "--wait-timeout", str(_TURN_SECONDS),
-        "--message", "Reply with the upstream's answer.", timeout=_TURN_SECONDS + 60,
-    )
-    return json.loads(result.stdout)["run"]
+    started = service.vibe("agent", "run", "--agent", agent, "--message", "Reply with the upstream's answer.")
+    run_id = json.loads(started.stdout)["run"]["id"]
+    deadline = time.monotonic() + _TURN_SECONDS
+    while True:
+        run = json.loads(service.vibe("runs", "show", run_id).stdout)["run"]
+        # A Run can end a moment before the inputs of its Turn are settled; its reply is held back until then.
+        if run["status"] in {"succeeded", "failed", "canceled"} and not run.get("result_withheld"):
+            return run
+        assert time.monotonic() < deadline, run
+        time.sleep(1)
 
 
 # Process arguments can contain arbitrary credentials (including in URLs, script

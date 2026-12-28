@@ -58,6 +58,7 @@ from core.system_prompt_injection import (
     build_system_prompt_injection,
     native_prompt_folder,
     get_enabled_agents_for_prompt,
+    topics_have_names,
 )
 
 from .base import BaseHandler
@@ -1942,7 +1943,7 @@ class SessionHandler(BaseHandler):
         claude_config: Any = None,
         agent_allowed_tools: list[str] | None = None,
         model: Optional[str],
-    ) -> str | Dict[str, str]:
+    ) -> str | Dict[str, Any]:
         if claude_config is None:
             claude_config = self.config.claude
         base_prompt = agent_system_prompt or claude_config.system_prompt
@@ -1963,6 +1964,7 @@ class SessionHandler(BaseHandler):
             context=context,
             fallback_platform=platform,
             enabled_agents=get_enabled_agents_for_prompt(self.controller),
+            names_topics=topics_have_names(),
             **await native_prompt_folder(working_path, managed_skill_project_base(context)),
             skill_catalog_sink=skill_catalog_sink,
             model=model or "",
@@ -1972,6 +1974,9 @@ class SessionHandler(BaseHandler):
             "type": "preset",
             "preset": "claude_code",
             "append": system_prompt_injection,
+            # Else Claude Code sends the prompt it recorded at the first request of a chat for ever, also after a resume, and
+            # changed instructions, Bots or Skills never reach a chat that exists (its default since 2.1.265).
+            "snapshot": False,
         }
 
     async def _prepare_backend_for_resume(

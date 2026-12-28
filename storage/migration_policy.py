@@ -599,6 +599,10 @@ def _operation_safe(operation: ops.MigrateOperation) -> bool:
             return False
         if "sqlite_where" in operation.kw:
             predicate = operation.kw["sqlite_where"]
+            if operation.table_name == 'agent_sessions':
+                return (operation.index_name == 'ix_agent_sessions_marked' and isinstance(predicate, sa.sql.elements.TextClause)
+                        and columns == ['marked_unread_at', 'id', 'scope_id', 'status', 'visibility']
+                        and predicate.text == 'marked_unread_at IS NOT NULL')
             if operation.table_name == 'agent_messages':
                 return isinstance(predicate, sa.sql.elements.TextClause) and {
                     'ix_agent_messages_turn': (['sender_turn_id', 'number'], 'sender_turn_id IS NOT NULL'),

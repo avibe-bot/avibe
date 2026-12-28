@@ -98,9 +98,8 @@ or impose a model-provider-only rule on tasks that legitimately need the network
   is invented.
 - Configure the isolated Agent's model/effort with the existing update command.
   There are no unsupported model override flags on non-forked `agent run`.
-- Creation is asynchronous to capture the Run/Session IDs **before** waiting.
-  This avoids mistaking CLI `--wait-timeout` for cancellation. A terminal Run
-  does not automatically finish a trial: wait for the fresh home's real Harness
+- `agent run` returns the Run/Session IDs at once; nothing waits inline. A
+  terminal Run does not automatically finish a trial: wait for the fresh home's real Harness
   to quiesce (including Watches, scheduled work and delegated runs). Check twice,
   and refuse incomplete/truncated snapshots. A delayed Watch note is covered by
   the integration test; it must not be killed at the initial final reply.
