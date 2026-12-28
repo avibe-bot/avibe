@@ -587,6 +587,8 @@ class LocalJobHost:
         job_dir = self.job_dir(job_id)
         created = datetime.now(timezone.utc)
         deadline = _ceil_ms(created + timedelta(seconds=timeout_s)) if timeout_s is not None else None
+        may_speak = env.get("AVIBE_SPEECH_CALL")
+        to_user = may_speak is not None and not may_speak.startswith("rooms:")  # ``core.speech_route.ROOMS_ONLY``
         meta: dict[str, Any] = {
             "version": 1,
             "job_id": job_id,
@@ -595,8 +597,8 @@ class LocalJobHost:
             "response_seq": call.response_seq,
             "tool_call_id": call.tool_call_id,
             "backend": "pipe",
-            "command": "" if "AVIBE_SPEECH_CALL" in env else command,
-            **({"speaks_by_send": True} if "AVIBE_SPEECH_CALL" in env else {}),
+            "command": "" if to_user else command,
+            **({"speaks_by_send": True} if to_user else {}),
             "cwd": cwd,
             "timeout_s": timeout_s,
             "created_at": _iso(created),

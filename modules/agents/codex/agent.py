@@ -14,7 +14,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Optional, Sequence
 
@@ -37,6 +37,7 @@ from core.managed_skills import (
 from core.native_dispatch_phase import (
     backend_dispatch_attempted,
     mark_backend_dispatch_attempted,
+    mark_prewrite_input_retired,
     mark_prewrite_recovery_required,
 )
 from core.processing_indicator import STOPPED_REACTION_EMOJI
@@ -266,6 +267,10 @@ class CodexResumeUnavailableError(RuntimeError):
         super().__init__(f"{msg} ({detail})" if detail else msg)
 
 
+class CodexProviderChangeRefusedError(RuntimeError):
+    """Codex keeps a thread on the provider it began on, and refused to copy it to another one."""
+
+
 class CodexAgent(BaseAgent):
     """Codex CLI integration via persistent ``codex app-server`` subprocesses.
 
@@ -343,6 +348,8 @@ class CodexAgent(BaseAgent):
         # by the winner. See ``consume_user_stop_intent``.
         self._user_stopped_turn_ids: set[str] = set()
         self._fork_correction_pending_base_sessions: set[str] = set()
+        # Threads the own sign-in refused to read. In memory only: after a restart one refusal teaches it again.
+        self._hub_only_threads: set[str] = set()
         self._connection_probes: Dict[str, _CodexConnectionProbeState] = {}
         self._connection_probe_turns: Dict[str, str] = {}
 
@@ -712,6 +719,7 @@ class CodexAgent(BaseAgent):
                 from modules.agents.model_hub import bind_launch, resolve_model_hub_launch
 
                 _, requested_model, requested_effort, _ = await self._folder_call(request, self._resolve_codex_agent_settings, request)
+                hub_only = self._hub_only_threads and await self._persisted_thread_id(request) in self._hub_only_threads
                 launch = await resolve_model_hub_launch(
                     self.controller,
                     "codex",
@@ -720,6 +728,7 @@ class CodexAgent(BaseAgent):
                     process_scope=self._hub_process_scope(request.working_path),
                     context=request.context,
                     config=inputs.hub_config,
+                    prefer_hub=bool(hub_only),
                 )
                 bind_launch(request.context, launch)
             if not native_quota.admit(request.context, codex_inputs=inputs):
@@ -891,6 +900,10 @@ class CodexAgent(BaseAgent):
             # fallbacks).
             if isinstance(e, (CodexResumeUnavailableError, CodexResponseTooLargeError)):
                 mark_prewrite_recovery_required(request.context, "codex_resume_unavailable")
+            if isinstance(e, CodexProviderChangeRefusedError):
+                # Codex answers the same until the provider is changed back. Held, the input would block every later
+                # one, so it goes back to the person as not sent.
+                mark_prewrite_input_retired(request.context, "codex_provider_change_refused", unsent=True)
             self._turn_registry.clear_pending_turn_start(request.base_session_id, request)
             logger.error("Error in Codex handle_message: %s", e, exc_info=True)
             if not isinstance(e, FolderTimeout):
@@ -905,6 +918,8 @@ class CodexAgent(BaseAgent):
             output = terminal_output_for(request)
             if getattr(transport, "_process", None) is not None and self._process_exited(transport):
                 output = process_ended(output)
+            if isinstance(e, CodexProviderChangeRefusedError):
+                output = replace(output, metadata={**output.metadata, "input_unsent": True})
             await emit_backend_failure(
                 self.controller,
                 request.context,
@@ -3146,7 +3161,7 @@ class CodexAgent(BaseAgent):
         return max(idle_timeout * multiplier, floor)
 
     def _is_recoverable_transport_error(self, error: Exception) -> bool:
-        if isinstance(error, (CodexResponseTooLargeError, FolderTimeout)):
+        if isinstance(error, (CodexResponseTooLargeError, CodexProviderChangeRefusedError, FolderTimeout)):
             return False
         if isinstance(error, (ConnectionError, TimeoutError)):
             return True
@@ -3862,14 +3877,7 @@ class CodexAgent(BaseAgent):
             logger.warning("Failed to resolve Codex routing overrides: %s", exc)
             return None, None, None
 
-    async def _start_or_resume_thread(
-        self,
-        transport: CodexTransport,
-        request: AgentRequest,
-        *,
-        developer_instructions: Optional[str] = None,
-    ) -> str:
-        """Try to resume a persisted thread, fall back to creating a new one."""
+    async def _persisted_thread_id(self, request: AgentRequest) -> Optional[str]:
         # Resume the native thread bound to the RESERVED workbench row (by PK): the
         # bind WRITE is by-PK, so the resume READ must read it back from the row, not
         # the (session_key, anchor) projection which drifts for avibe and would fork
@@ -3887,7 +3895,19 @@ class CodexAgent(BaseAgent):
         _ctx_spec = getattr(getattr(request, "context", None), "platform_specific", None) or {}
         if not getattr(request, "subagent_name", None) and not _ctx_spec.get("routing_subagent"):
             persisted = self._reserved_native_session_id(getattr(request, "context", None), self.name) or persisted
+        return persisted
+
+    async def _start_or_resume_thread(
+        self,
+        transport: CodexTransport,
+        request: AgentRequest,
+        *,
+        developer_instructions: Optional[str] = None,
+    ) -> str:
+        """Try to resume a persisted thread, fall back to creating a new one."""
+        persisted = await self._persisted_thread_id(request)
         if persisted:
+            marker = moved_to = None
             try:
                 self.bind_agent_session_id(request, persisted)
                 resume_params: Dict[str, Any] = {
@@ -3926,6 +3946,14 @@ class CodexAgent(BaseAgent):
                 )
                 if model_provider:
                     resume_params["modelProvider"] = model_provider
+                if model_provider and getattr(request, "_codex_thread_provider", model_provider) != model_provider:
+                    # Codex keeps a thread on the provider it began on, but copies it to another one.
+                    moved_to = model_provider
+                    _, model, _, _ = await self._folder_call(request, self._resolve_codex_agent_settings, request)
+                    resume_params |= {
+                        "cwd": request.working_path, "approvalPolicy": "never", "sandbox": "danger-full-access",
+                        **({"model": model} if model else {}),
+                    }
                 holder = self._generation_running(transport)
                 if holder is not None:
                     # A resume whose answer is lost may still load the thread
@@ -3934,7 +3962,7 @@ class CodexAgent(BaseAgent):
                     # loaded is a cheap ``notLoaded``.
                     self._bind_session_thread(holder, request.base_session_id, persisted)
                 resp = await transport.send_request(
-                    "thread/resume",
+                    "thread/fork" if moved_to else "thread/resume",
                     resume_params,
                 )
                 # thread/resume returns Thread directly OR may nest under "thread"
@@ -3959,6 +3987,9 @@ class CodexAgent(BaseAgent):
                     # reset-OAuth button — don't mask it as a generic resume failure.
                     logger.warning("Codex auth error while resuming thread %s: %s", persisted, e)
                     raise
+                if moved_to and isinstance(e, CodexRPCError):
+                    # The thread stays as it is, on the provider it began on, and so does the Session's binding to it.
+                    raise CodexProviderChangeRefusedError(str(e)) from e
                 # FAIL LOUD: an associated thread that won't resume (expired/gone) is
                 # context loss — surface it rather than silently starting a fresh
                 # thread (product decision: no silent fallbacks).
@@ -3966,6 +3997,8 @@ class CodexAgent(BaseAgent):
                 raise CodexResumeUnavailableError(persisted) from e
             if not thread_id:
                 raise CodexResumeUnavailableError(persisted, detail="thread/resume returned no thread id")
+            if moved_to:
+                await asyncio.to_thread(self._bind_moved_thread, request, persisted, thread_id, marker)
             self._session_mgr.set_thread_id(request.base_session_id, thread_id)
             self._remember_thread_model_settings_from_response(
                 request.base_session_id,
@@ -3996,6 +4029,31 @@ class CodexAgent(BaseAgent):
         return await self._start_thread(
             transport, request, developer_instructions=developer_instructions
         )
+
+    def _bind_moved_thread(
+        self, request: AgentRequest, source_thread_id: str, thread_id: str, marker: Optional[dict[str, str]],
+    ) -> None:
+        """Go on in the copy. Only now, and only from the thread it was made of, so a cut before this keeps the chat."""
+        agent_session_id = self._prompt_state_agent_session_id(request)
+        if not self.sessions.replace_agent_session_native(
+            agent_session_id, expected_native_session_id=source_thread_id, replacement_native_session_id=thread_id,
+        ):
+            raise CodexResumeUnavailableError(source_thread_id, detail="its Session moved to another thread")
+        if source_thread_id in self._hub_only_threads:
+            self._hub_only_threads.add(thread_id)  # The copy has the same history.
+        # A retry of this same request reads its thread from here, not from the store.
+        payload = dict(request.context.platform_specific or {})
+        for key in ("agent_session_target", "agent_run_target"):
+            target = payload.get(key)
+            if isinstance(target, dict) and target.get("native_session_id") == source_thread_id:
+                payload[key] = {**target, "native_session_id": thread_id}
+        request.context.platform_specific = payload
+        if marker:
+            # The copy has the prompt its source was given.
+            self._persist_prompt_strategy(
+                request, thread_id, None, strategy=marker["strategy"], prompt_sha256=marker.get("sha256"),
+                agent_session_id=agent_session_id,
+            )
 
     async def _native_thread_prompt(
         self,
@@ -4065,7 +4123,7 @@ class CodexAgent(BaseAgent):
         if not isinstance(stored_provider, str) or not stored_provider.strip():
             return None
 
-        stored_provider = stored_provider.strip()
+        stored_provider = request._codex_thread_provider = stored_provider.strip()
         if stored_provider == current_provider:
             if rebind_same_provider and current_provider in _CODEX_REBINDABLE_SAME_ID_PROVIDERS:
                 return current_provider

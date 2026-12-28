@@ -4157,6 +4157,8 @@ def generate_vault_totp_code(
 def get_vault_settings(*, user_context: Any = None, owner_session_ok: bool | None = None) -> dict:
     from storage import vault_service
 
+    if not vault_service.resolve_resource_access_context(user_context).can_manage_instance:
+        raise VaultApiError("Vault settings access is not permitted.", code="resource_access_forbidden", status=403)
     engine = _vault_engine()
     with engine.begin() as conn:
         settings = vault_service.get_vault_settings(conn)
@@ -4169,7 +4171,7 @@ def save_vault_settings(payload: dict, *, user_context: Any = None) -> dict:
 
     if not isinstance(payload, dict):
         raise VaultApiError("payload must be an object", code="invalid_payload")
-    allowed = {"unlock_window_seconds", "strict_approvals", "last_grant_ttl"}
+    allowed = {"unlock_window_seconds", "strict_approvals", "last_grant_ttl", "single_key_notice_dismissed"}
     extra = set(payload) - allowed
     if extra:
         raise VaultApiError(f"unsupported vault settings fields: {', '.join(sorted(extra))}", code="invalid_request", status=409)
@@ -5094,6 +5096,19 @@ def complete_vault_setup(payload: dict, *, origin: str | None = None, user_conte
     return result
 
 
+def record_vault_passkey_status(action: str, payload: Any, *, user_context: Any = None) -> dict:
+    from storage import vault_service
+
+    try:
+        vault_service.require_instance_owner_access(user_context=user_context)
+        with _vault_engine().begin() as conn:
+            return vault_service.record_passkey_status(conn, action, payload, user_context=user_context)
+    except vault_service.VaultSecretAccessError as exc:
+        raise _vault_secret_access_forbidden(exc) from exc
+    except vault_service.VaultPasskeyChangeError as exc:
+        raise VaultApiError(str(exc), code=exc.reason, status=exc.status) from exc
+
+
 def change_vault_passkey(
     action: str, payload: Any, *, origin: str, vault_host: str, user_context: Any = None,
 ) -> dict:
@@ -5115,7 +5130,7 @@ def change_vault_passkey(
             vault_service.purge_expired_passkey_change(conn)
         key = "vault.standard_reveal.authz_invalid" if exc.status == 403 else "vault.policy.factor_unavailable"
         raise VaultApiError(str(exc), code=exc.reason, status=exc.status, message_key=key) from exc
-    if action == "commit":
+    if action in ("commit", "revoke"):
         _publish_vaults_updated(scope="setup")
     return result
 
@@ -10006,8 +10021,8 @@ def opencode_permission_status(*, allow_v2_policies: bool | None = None) -> dict
 
     Returns ``{"ok": bool, "permission_allowed": bool, "config_path": str}``.
     """
-    config_paths = get_opencode_config_paths(Path.home())
-    probe = load_first_opencode_user_config(home=Path.home(), logger_instance=logger)
+    config_paths = get_opencode_config_paths()
+    probe = load_first_opencode_user_config(logger_instance=logger)
     # A malformed existing config can't be auto-fixed — ``setup_opencode_permission``
     # refuses to overwrite invalid files — so report unknown (``ok: False``) here.
     # The wizard gate keys off a successful status read, so this makes it FAIL
@@ -10037,8 +10052,8 @@ def opencode_permission_status(*, allow_v2_policies: bool | None = None) -> dict
 def setup_opencode_permission() -> dict:
     from vibe import opencode_config as _oc_cfg
 
-    config_paths = get_opencode_config_paths(Path.home())
-    probe = load_first_opencode_user_config(home=Path.home(), logger_instance=logger)
+    config_paths = get_opencode_config_paths()
+    probe = load_first_opencode_user_config(logger_instance=logger)
 
     if probe.config is not None and probe.path is not None:
         is_v2_cli = _opencode_cli_major_version_sync() == 2
@@ -10082,6 +10097,9 @@ def setup_opencode_permission() -> dict:
                 "config_path": str(probe.path),
             }
         except Exception as e:
+            jsonc_message = _opencode_jsonc_write_message(e)
+            if jsonc_message is not None:
+                return {"ok": False, "message": jsonc_message, "config_path": str(probe.path)}
             logger.error(f"Failed to update OpenCode config at {probe.path}: {e}")
             return {"ok": False, "message": str(e), "config_path": str(probe.path)}
 
@@ -18446,7 +18464,7 @@ async def save_opencode_custom_provider_async(payload: dict) -> dict:
 
     _OPENCODE_OPTIONS_CACHE.clear()
     try:
-        restart = restart_backend("opencode")
+        restart = await asyncio.to_thread(restart_backend, "opencode")
     except Exception as exc:
         restart = {"ok": False, "message": str(exc)}
     _OPENCODE_OPTIONS_CACHE.clear()
@@ -18484,6 +18502,7 @@ async def delete_opencode_custom_provider_async(provider_id: str) -> dict:
         }
     try:
         from vibe.opencode_config import (
+            ensure_opencode_config_path_writable,
             is_opencode_custom_provider,
             read_opencode_provider_auth_entries,
             remove_opencode_custom_provider,
@@ -18496,6 +18515,11 @@ async def delete_opencode_custom_provider_async(provider_id: str) -> dict:
         )
         if not custom:
             return {"ok": False, "message": "Only custom providers can be removed"}
+        probe = await asyncio.to_thread(
+            load_first_opencode_user_config,
+            logger_instance=logger,
+        )
+        ensure_opencode_config_path_writable(probe.path)
         auth_entries = await asyncio.to_thread(
             read_opencode_provider_auth_entries,
             logger_instance=logger,
@@ -18515,6 +18539,9 @@ async def delete_opencode_custom_provider_async(provider_id: str) -> dict:
     except Exception as exc:
         from modules.agents.opencode.credentials import OpenCodeV2CredentialReadError
 
+        jsonc_message = _opencode_jsonc_write_message(exc)
+        if jsonc_message is not None:
+            return {"ok": False, "provider_id": pid, "message": jsonc_message}
         logger.warning("OpenCode custom provider delete failed for %s: %s", pid, exc, exc_info=True)
         if isinstance(exc, OpenCodeV2CredentialReadError):
             return {
@@ -18535,7 +18562,7 @@ async def delete_opencode_custom_provider_async(provider_id: str) -> dict:
 
     _OPENCODE_OPTIONS_CACHE.clear()
     try:
-        restart = restart_backend("opencode")
+        restart = await asyncio.to_thread(restart_backend, "opencode")
     except Exception as exc:
         restart = {"ok": False, "message": str(exc)}
     _OPENCODE_OPTIONS_CACHE.clear()
@@ -18629,12 +18656,15 @@ async def save_opencode_provider_model_async(provider_id: str, payload: dict) ->
             logger_instance=logger,
         )
     except Exception as exc:
+        jsonc_message = _opencode_jsonc_write_message(exc)
+        if jsonc_message is not None:
+            return {"ok": False, "message": jsonc_message}
         logger.warning("OpenCode provider model save failed for %s/%s: %s", pid, model_id, exc, exc_info=True)
         return {"ok": False, "message": str(exc)}
 
     _OPENCODE_OPTIONS_CACHE.clear()
     try:
-        restart = restart_backend("opencode")
+        restart = await asyncio.to_thread(restart_backend, "opencode")
     except Exception as exc:
         restart = {"ok": False, "message": str(exc)}
     _OPENCODE_OPTIONS_CACHE.clear()
@@ -18671,12 +18701,15 @@ async def delete_opencode_provider_model_async(provider_id: str, model_id: str) 
             logger_instance=logger,
         )
     except Exception as exc:
+        jsonc_message = _opencode_jsonc_write_message(exc)
+        if jsonc_message is not None:
+            return {"ok": False, "message": jsonc_message}
         logger.warning("OpenCode provider model delete failed for %s/%s: %s", pid, mid, exc, exc_info=True)
         return {"ok": False, "message": str(exc)}
 
     _OPENCODE_OPTIONS_CACHE.clear()
     try:
-        restart = restart_backend("opencode")
+        restart = await asyncio.to_thread(restart_backend, "opencode")
     except Exception as exc:
         restart = {"ok": False, "message": str(exc)}
     _OPENCODE_OPTIONS_CACHE.clear()
@@ -18694,6 +18727,14 @@ async def delete_opencode_provider_model_async(provider_id: str, model_id: str) 
 _BASE_URL_UNCHANGED: object = object()
 
 
+def _opencode_jsonc_write_message(exc: BaseException) -> str | None:
+    from vibe.opencode_config import OpenCodeJsoncWriteUnsupportedError
+
+    if isinstance(exc, OpenCodeJsoncWriteUnsupportedError):
+        return backend_t("command.setup.opencodeJsoncManualUpdate", _configured_backend_language())
+    return None
+
+
 def _has_active_v2_opencode_credential(
     provider_id: str,
     *,
@@ -18705,6 +18746,9 @@ def _has_active_v2_opencode_credential(
 
 
 async def _revoke_opencode_native_login(provider_id: str, *, has_v1_entry: bool) -> dict:
+    from modules.agents.opencode.client import PROTOCOL_V2
+    from modules.agents.opencode.credentials import OpenCodeV2CredentialReadError
+
     has_v2_creds = await asyncio.to_thread(
         _has_active_v2_opencode_credential,
         provider_id,
@@ -18712,22 +18756,54 @@ async def _revoke_opencode_native_login(provider_id: str, *, has_v1_entry: bool)
     )
     if not (has_v1_entry or has_v2_creds):
         return {"ok": True, "attempted": False}
-    result = await _delete_opencode_provider_auth_async(provider_id)
-    if (
-        result.get("ok")
-        and has_v2_creds
-        and await asyncio.to_thread(
-            _has_active_v2_opencode_credential,
-            provider_id,
-            strict=True,
-        )
-    ):
+    if has_v2_creds:
+        result = await _delete_opencode_provider_auth_async(provider_id)
+        if (
+            result.get("ok")
+            and await asyncio.to_thread(
+                _has_active_v2_opencode_credential,
+                provider_id,
+                strict=True,
+            )
+        ):
+            return {
+                "ok": False,
+                "attempted": True,
+                "message": backend_t("command.setup.opencodeDisconnectUnconfirmed", _configured_backend_language()),
+            }
+        return {**result, "attempted": True}
+
+    try:
+        lease = await _opencode_lease("provider auth removal")
+    except Exception as exc:
+        logger.warning("No OpenCode generation to remove %s auth: %s", provider_id, exc)
+        return {
+            "ok": False,
+            "attempted": True,
+            "message": backend_t("command.setup.opencodeUnavailable", _configured_backend_language()),
+        }
+    if lease is None:
+        if await _opencode_cli_major_version_async() == 2:
+            return {"ok": True, "attempted": False}
+        return {
+            "ok": False,
+            "attempted": True,
+            "message": backend_t("command.setup.opencodeDisabled", _configured_backend_language()),
+        }
+    try:
+        if getattr(lease.server, "protocol", None) == PROTOCOL_V2:
+            return {"ok": True, "attempted": False}
+        removed = await lease.server.remove_provider_auth(provider_id)
+    except OpenCodeV2CredentialReadError as exc:
+        logger.warning("OpenCode auth removal read failed for %s: %s", provider_id, exc)
         return {
             "ok": False,
             "attempted": True,
             "message": backend_t("command.setup.opencodeDisconnectUnconfirmed", _configured_backend_language()),
         }
-    return {**result, "attempted": True}
+    finally:
+        await lease.release()
+    return {"ok": True, "removed": removed is not False, "attempted": True}
 
 
 async def _opencode_cli_major_version_async() -> int | None:
@@ -18904,6 +18980,9 @@ async def _save_opencode_provider_auth_async(
                     logger_instance=logger,
                 )
         except Exception as exc:
+            jsonc_message = _opencode_jsonc_write_message(exc)
+            if jsonc_message is not None:
+                return {"ok": False, "message": jsonc_message}
             logger.warning("OpenCode provider settings persist failed for %s: %s", provider_id, exc)
             return {"ok": False, "message": f"Provider settings persistence failed: {exc}"}
 
@@ -18998,7 +19077,7 @@ async def save_opencode_provider_auth_async(provider_id: str, payload: dict) -> 
     # separate ``restart`` key so the UI can show "saved, but daemon
     # refresh failed" when applicable.
     try:
-        result["restart"] = restart_backend("opencode")
+        result["restart"] = await asyncio.to_thread(restart_backend, "opencode")
     except Exception as exc:
         logger.warning("OpenCode auto-restart after save failed for %s: %s", provider_id, exc)
         result["restart"] = {"ok": False, "message": str(exc)}
@@ -19091,7 +19170,7 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
     pid = provider_id.strip()
     try:
         from vibe.opencode_config import (
-            read_opencode_provider_auth_entries,
+            ensure_opencode_config_path_writable,
             remove_opencode_provider_api_key,
         )
 
@@ -19101,8 +19180,13 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
             logger_instance=logger,
         )
         has_config_key = pid in state.config_api_key_ids
+        if has_config_key:
+            ensure_opencode_config_path_writable(state.probe.path)
         removed_auth = False
-        result = await _revoke_opencode_native_login(pid, has_v1_entry=pid in state.auth_entries)
+        result = await _revoke_opencode_native_login(
+            pid,
+            has_v1_entry=pid in state.auth_entries,
+        )
         attempted = result.pop("attempted", False)
         if result.get("ok"):
             removed_auth = attempted and bool(result.get("removed", True))
@@ -19121,6 +19205,9 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
     except Exception as exc:
         from modules.agents.opencode.credentials import OpenCodeV2CredentialReadError
 
+        jsonc_message = _opencode_jsonc_write_message(exc)
+        if jsonc_message is not None:
+            return {"ok": False, "message": jsonc_message}
         logger.warning("OpenCode delete-auth failed for %s: %s", provider_id, exc, exc_info=True)
         if isinstance(exc, OpenCodeV2CredentialReadError):
             return {
@@ -19145,7 +19232,7 @@ async def delete_opencode_provider_auth_async(provider_id: str) -> dict:
             )
 
     try:
-        result["restart"] = restart_backend("opencode")
+        result["restart"] = await asyncio.to_thread(restart_backend, "opencode")
     except Exception as exc:
         logger.warning("OpenCode auto-restart after delete failed for %s: %s", provider_id, exc)
         result["restart"] = {"ok": False, "message": str(exc)}

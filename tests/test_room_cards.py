@@ -51,9 +51,8 @@ def test_a_request_is_shown_in_the_topic_its_partner_named(talk, ask, management
     assert ask('LATE_KEY', '--topic', here) != 0
     assert 'LATE_KEY' not in cards(owner) and 'room_not_found' in capsys.readouterr().err
     assert ask('OTHER_KEY', '--topic', other) == 0
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': False})
-    assert set(cards(owner, PERSON)) == {'HERE_KEY', 'MAIN_KEY', 'OTHER_KEY'}
+    assert set(cards(owner, other)) == {'OTHER_KEY'}
+    assert set(cards(owner, PERSON)) == {'HERE_KEY', 'MAIN_KEY'}
 
 
 def test_a_topic_of_somebody_else_is_refused_before_anybody_is_asked(talk, ask, capsys):  # noqa: F811
@@ -212,7 +211,7 @@ async def test_a_waiting_fetch_says_where_the_card_stands(talk, monkeypatch, cap
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('why', ['nobody spoke', 'a member', 'topics off', 'an ordinary chat', 'his own form'])
+@pytest.mark.parametrize('why', ['nobody spoke', 'a member', 'an ordinary chat', 'his own form'])
 async def test_a_card_without_a_place_in_a_topic_stands_in_the_chat_as_before(talk, ask, capsys, monkeypatch, why):  # noqa: F811
     from storage import message_deliveries as store
     from storage.vault_crypto import Sealed
@@ -235,9 +234,6 @@ async def test_a_card_without_a_place_in_a_topic_stands_in_the_chat_as_before(ta
     if why == 'a member':
         who = AuthorizationContext(instance_role='member', subject='remote-user', instance_id='inst', is_remote=True,
                                    instance_access_source='email')
-    elif why == 'topics off':
-        with engine.begin() as conn:
-            topic_list_setting.update_settings(conn, {'enabled': False})
     elif why == 'an ordinary chat':
         monkeypatch.setenv('AVIBE_SESSION_ID', 'ses01J8XK5M8T')
     if why == 'his own form':  # From the page, not by a command: it stands where he opened it.
@@ -560,7 +556,7 @@ def test_who_only_reads_the_instance_finds_a_topics_page_by_no_way(talk, managem
             owner = management_http(role, access_source=source)
             assert owner('GET', f'/api/show-pages/{here}').status_code == 200 and here in owner('GET', '/api/dock').text
 
-        # Topics off: nobody finds the topic to take the page back, so it is offline until they are on again.
+        # A public Show Page stays live for its link; a private link answers identically to a nonexistent link.
         store.update_visibility(here, 'public')
 
         def live():
@@ -568,13 +564,6 @@ def test_who_only_reads_the_instance_finds_a_topics_page_by_no_way(talk, managem
                 return ShowFence(here, share_id=share)._resource_allowed(conn)
 
         assert live() and store.get_by_share_id(share).visibility == 'public'
-        with engine.begin() as conn:
-            topic_list_setting.update_settings(conn, {'enabled': False})
-        assert not live() and store.get_by_share_id(share).visibility == 'offline' and here not in owner('GET', '/api/dock').text
-        with engine.begin() as conn:
-            topic_list_setting.update_settings(conn, {'enabled': True})
-        assert live() and store.get_by_share_id(share).visibility == 'public'
-        # The link of a private page answers as if it were none, topics on or off.
         store.update_visibility(here, 'private')
 
         def answers():
@@ -582,9 +571,6 @@ def test_who_only_reads_the_instance_finds_a_topics_page_by_no_way(talk, managem
             return [[(answer.status_code, answer.text.replace(one, 'LINK')) for answer in (
                 stranger('GET', f'/p/{one}'), stranger('GET', f'/p/{one}/'))] for one in (share, 'no-such-link')]
 
-        assert answers()[0] == answers()[1]
-        with engine.begin() as conn:
-            topic_list_setting.update_settings(conn, {'enabled': False})
         assert answers()[0] == answers()[1]
     finally:
         store.close()

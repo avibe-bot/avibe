@@ -268,7 +268,7 @@ async def test_marked_private_failure_and_retry_belong_to_the_main_chat(talk, pa
     context.platform_specific['speaks_by_send'] = True
     await h.controller.emit_agent_message(context, 'notify', 'unaccepted start diagnostic',
         output=backend_failure_notification_output(context, 'vibey', failure_id='preaccept'))
-    assert not h.rows('notify')
+    assert not [r for r in h.rows('notify') if json.loads(r['metadata_json'] or '{}').get('event') != 'topic_opened']
     context.platform_specific.pop('speaks_by_send')
     body = delivery['dispatch_text']
     request = AgentRequest(context=context, message=body, user_message=body, working_path=str(bot.directory),
@@ -281,32 +281,22 @@ async def test_marked_private_failure_and_retry_belong_to_the_main_chat(talk, pa
     url = f'/api/sessions/{bot.session_id}/messages'
     reader = management_http('viewer')
     rows = reader('GET', url).get_json()['messages']
-    [notice] = [row for row in rows if row['type'] == 'notify']
+    [notice] = [row for row in rows if row['type'] == 'notify' and (row.get('metadata') or {}).get('event') != 'topic_opened']
     assert notice['metadata']['retry_owner_only'] is True
     assert 'PrivateQuestion' not in repr(rows) and 'private diagnostic' not in repr(rows)
     press = {'retry_for': notice['id']}
     assert reader('POST', url, payload=press).status_code == 403
     assert len(wakes) == 1
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': False})
-    assert owner('POST', url, payload=press).status_code == 409
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': True})
     assert management_http('member')('POST', url, payload=press).status_code in (200, 202)
     assert reader('POST', url, payload=press).status_code == 403
     retry = wakes[-1]
     with engine.begin() as conn:
         assert store.failure_retry_binding(retry)['retry_owner_only'] is True
         assert admission_denial(conn, retry) is None
-        topic_list_setting.update_settings(conn, {'enabled': False})
-        assert admission_denial(conn, retry) == 'retry_not_available'
-        topic_list_setting.update_settings(conn, {'enabled': True})
     again = start(engine, [retry], tid='private_retry')
     with engine.begin() as conn:
         claimed = store.get_delivery(conn, retry['id'])
         assert not store.failure_retry_binding(claimed, unclaimed_only=True)
-        topic_list_setting.update_settings(conn, {'enabled': False})
-        assert admission_denial(conn, claimed) == 'retry_not_available'
         assert accept(conn, again)
         assert turn_speech.private_retry(conn, again)
 
@@ -345,7 +335,6 @@ def test_private_retry_wakes_but_never_retires_a_carried_letter(talk):
             metadata={'backend': 'vibey', 'event': 'backend_failure', 'turn_id': tid, 'failure_id': 'turn:' + tid})
     assert owner('POST', f'/api/sessions/{main}/messages', payload={'retry_for': notice['id']}).status_code in (200, 202)
     with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': False})
         carried = store.get_delivery(conn, 'letter~carry')
         binding = store.failure_retry_binding(carried)
         assert binding['carry_wake'] and binding['retry_owner_only']
@@ -516,7 +505,9 @@ async def test_a_member_never_reads_what_the_partner_goes_on_with_after_a_quota(
     gate._terminalize_durable_turn(trial, "completed", settled_by="result", evidence_kind="terminal_result",
                                    evidence={"result_text": "PrivateAnswer to your question"})
     got = management_http("member")("GET", "/api/sessions/ses_main/messages")
-    assert got.status_code == 200 and 'PrivateAnswer' not in got.text and 'PrivateQuestion' not in got.text
+    viewer_got = management_http("viewer")("GET", "/api/sessions/ses_main/messages")
+    assert got.status_code == 200 and 'PrivateAnswer' not in got.text
+    assert viewer_got.status_code == 200 and 'PrivateAnswer' not in viewer_got.text and 'PrivateQuestion' not in viewer_got.text
     assert history(engine, sid) == [('user', 'PrivateQuestion')]
     with engine.connect() as conn:
         assert quota.pending(conn, main) is None
@@ -542,10 +533,13 @@ async def test_main_steer_keeps_inflight_topic_response_private(
     tid = await steer_main_into_topic(engine, partner, tmp_path, wakes, assistant(private, calls=calls),
                                       "Public answer for the member")
     member = management_http("member")
+    viewer = management_http("viewer")
     seen = member("GET", f"/api/sessions/{bot.session_id}/messages")
+    viewer_seen = viewer("GET", f"/api/sessions/{bot.session_id}/messages")
     acts = member("GET", f"/api/sessions/{bot.session_id}/activity?turn_id={tid}")
-    assert seen.status_code == acts.status_code == 200
-    assert "Zebrafink" not in seen.text and "Zebrafink" not in acts.text
+    assert seen.status_code == viewer_seen.status_code == acts.status_code == 200
+    assert "private answer" not in seen.text and "confidential argument" not in seen.text and "Zebrafink" not in acts.text
+    assert "Zebrafink" not in viewer_seen.text
     # Final messages are shown nowhere. In the main chat, the owner sees every step of the Turn.
     assert "Public answer" not in seen.text and history(engine, sid) == [("user", "Zebrafink question")]
     groups = owner("GET", f"/api/sessions/{bot.session_id}/activity").get_json()["groups"]

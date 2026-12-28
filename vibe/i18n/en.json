@@ -25,7 +25,7 @@
     },
     "coding-rules": {
       "title": "Runtime guidelines",
-      "hint": "Concise guidelines for tool usage, running independent calls concurrently, session identity, and that only the final reply (plus anything sent with the reply tool, when enabled) is reliably shown to you."
+      "hint": "Concise guidelines for tool usage, running independent calls concurrently, session identity, and which of its words reach you or a room of a chat app."
     },
     "instruction-contract": {
       "title": "How instruction files apply",
@@ -198,6 +198,7 @@
       "ownAskFriend": "Your friend {address} is also in your account. Is this Avibe yours? Answer in Contacts, under friend requests. Until then it stays your friend.",
       "ownKey": "Your other Avibe {address} has a new key, and letters with it have stopped. If you reinstalled it, choose “It is mine” in Contacts; if not, choose “Not mine”.",
       "newPair": "This Avibe ({address}) has a new owner, so its mailboxes have a new key. Ask your friends to add you again, then letters go on. Letters that had not gone out yet were not sent.",
+      "startedAnew": "This Avibe ({address}) was moved to a new computer or cleared, so its mailboxes have a new key. Ask your friends to add you again, then letters go on. Letters not yet received cannot be read any more: friends see that theirs did not arrive, other senders are not told.",
       "dayFull": "{name} has written {count} letters to {address} today and can write again at {time}. See in Mail what they are talking about."
     }
   },
@@ -1194,6 +1195,7 @@
       "opencodeUnavailable": "OpenCode is currently unavailable. Check that OpenCode is running and try again.",
       "opencodeDisconnectUnconfirmed": "OpenCode login removal not confirmed. Check the provider and try again.",
       "opencodePoliciesManualUpdate": "Existing OpenCode policies are invalid or explicitly restrict tool.use. Update 'policies' in opencode.json to allow tool calls.",
+      "opencodeJsoncManualUpdate": "Your OpenCode configuration uses opencode.jsonc. Edit opencode.jsonc directly so your comments stay intact.",
       "failed": "{backend} setup failed: {detail}",
       "unknownFailure": "Unknown login failure."
     },
@@ -1657,6 +1659,7 @@
     },
     "recovery": {
       "waiting": "Waiting to retry the model request in about {seconds}s",
+      "waiting_minutes": "Waiting to retry the model request in about {minutes} minutes",
       "attempting": "Retrying the model request…",
       "pending": "Waiting for the next model attempt…",
       "quota": "{source} quota used up.",
@@ -1955,6 +1958,7 @@
       "logLevel": "Log level: {level}",
       "logFile": "Log file: {path}",
       "logFilePending": "Log file will be created on first run",
+      "desktopTerminalPath": "To use vibe in this terminal, run the command below. Add it to your shell startup file to keep it for future terminals.",
       "cliMissing": "No vibe executable found on PATH",
       "cliPathPrecedence": "PATH resolves vibe to {active} before {preferred}",
       "cliPath": "PATH resolves vibe to {path}",
@@ -2051,6 +2055,7 @@
       "agentCliMissing": "Install {agent} or update CLI path",
       "workingDirectoryMissing": "Update default_cwd in settings",
       "cronNumericWeekday": "Confirm each intended day, then rewrite the weekday with names, for example vibe task update <id> --cron '0 9 * * mon-fri'",
+      "desktopTerminalPath": "export PATH=\"$PATH:$HOME/.local/bin\"",
       "cliMissing": "Install Avibe with uv tool or add the intended vibe executable to PATH.",
       "cliPathPrecedence": "Put ~/.local/bin before system Python bin directories when using the uv tool installation.",
       "splitLaunchers": "Run `{repairCommand}` to point every launcher at Avibe {version}.",
@@ -2449,7 +2454,13 @@
     "topic": "{name} went back to the restore point from {time} and no longer remembers what was said here after it."
   },
   "partnerTopic": {
+    "end": {
+      "title": "End this topic?",
+      "yes": "End it",
+      "no": "Not yet"
+    },
     "opened": "Opened a new topic",
+    "ended": "Ended a topic",
     "notSent": "A message in a topic was not sent.",
     "startFailed": "Couldn't start. A message in a topic was not sent."
   },

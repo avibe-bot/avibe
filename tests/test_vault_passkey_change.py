@@ -288,9 +288,9 @@ def test_owner_only_at_policy_http_api_and_storage_boundaries_and_strict_objects
     member = vault_member_request(monkeypatch, tmp_path)
     flow = PasskeyChange()
     context = AuthorizationContext(instance_role="member")
-    assert api.get_vault_settings(user_context=context)["passkey"]["change_blocked_reason"] == "not_owner"
+    assert "keys" not in api.get_vault_settings(user_context=context)["passkey"]
     kwargs = dict(origin=ORIGIN, vault_host="localhost", user_context=context)
-    for action in ("begin", "authorize", "stage", "commit", "cancel"):
+    for action in ("begin", "authorize", "stage", "commit", "cancel", "revoke"):
         assert http_authorization_policy("POST", PATH + action).minimum_role == "owner"
         response = member("POST", PATH + action, json={})
         assert response.status_code == 403 and response.headers.get("Cache-Control") == "no-store"

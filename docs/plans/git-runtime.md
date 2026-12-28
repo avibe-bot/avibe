@@ -18,18 +18,25 @@ must not be executed before `xcode-select -p` confirms the tools are installed.
   `~/.avibe/runtime/git/versions/<version>/<platform>/<fingerprint>/bin/git`.
 - Resolve an installed binary against the immutable binary hash in the active
   manifest without network access or execution. Status classifies system Git
-  paths without executing PATH-selected binaries and reports both the platform
-  resolution (vendored first) and Agent resolution (system first).
+  paths without executing PATH-selected binaries. Status and Agent PATH
+  selection call `/usr/bin/xcode-select -p` only when PATH selects Apple's
+  Git shim. Agents keep that Git if developer tools are selected.
+  Platform-owned features select vendored Git first.
 - Support `VIBE_GIT_MANIFEST_PATH`, `VIBE_GIT_MANIFEST_URL`, and
   `VIBE_GIT_OFFLINE` for development, out-of-band updates, and offline use.
 - Agent child environments preserve an effective system Git and prepend the
-  verified runtime only when none is available. PATH composition respects an
-  explicit key, including an empty value, and uses the service environment only
-  where each backend passes it as an explicit fallback. Relative, empty, and
-  workspace-owned prefixes are not trusted ahead of system Git. Claude injects
+  verified runtime when PATH lacks usable Git. An Apple shim without developer
+  tools must be shadowed even when another Git appears later on PATH. PATH
+  composition respects an explicit key, including an empty value, and uses the
+  service environment only where each backend passes it as an explicit
+  fallback. Relative, empty, and workspace-owned prefixes are not trusted
+  ahead of system Git. Claude injects
   at SDK client creation, Codex at its per-thread shell policy, and OpenCode at
   its per-session `shell.env` binding. Cached clients, thread policies, and
   binding rows refresh or clear when the effective Git PATH changes.
+- After `vibe doctor repair git-runtime`, the running controller verifies
+  the installed runtime and enables checkpointing for subsequent turns.
+  Doctor and `vibe status` continue to read the controller's own state.
 
 ## Build Boundary
 

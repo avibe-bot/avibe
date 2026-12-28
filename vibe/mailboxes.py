@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 
 from config.v2_config import V2Config
-from core import mail, mail_names
+from core import mail, mail_handover, mail_names
 from core.inbox_events import publish_mailboxes_updated
 from core.mail import instance_label
 from core.mail_exchange_work import registration_known
@@ -106,7 +106,10 @@ def request_mailbox(get_engine, context: AuthorizationContext, action: str, data
                     strangers["outside"] = word or "open"
                 return dict(available=True, avibe=label, bots=bots, **strangers,
                             registering=any(bot["open"] for bot in bots) and not registration_known(conn, config, label))
-            return mail_names.edit(conn, action, data, label=instance_label(config))
+            result = mail_names.edit(conn, action, data, label=instance_label(config))
+            if action == "open":
+                mail_handover.opened(conn, config)
+            return result
 
     def unavailable(reason):
         return {"available": False, "reason": reason, "avibe": None, "bots": []}, 200

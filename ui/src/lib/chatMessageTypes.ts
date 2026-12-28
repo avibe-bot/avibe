@@ -105,16 +105,17 @@ export function isBotProfileChangedNotice(message: {
   );
 }
 
-/** In a partner's main chat: it opened a topic. The row names it in ``content.references``. */
-export function isTopicOpenedNotice(message: {
+/** In a partner's main chat: a topic was opened or ended. The row names it in ``content.references``. */
+export function isTopicLifecycleNotice(message: {
   type: string;
   author?: string | null;
   metadata?: Record<string, unknown> | null;
 }): boolean {
+  const event = message.metadata?.event;
   return (
     isNotifyMessageType(message.type)
     && message.author === 'system'
-    && message.metadata?.event === 'topic_opened'
+    && (event === 'topic_opened' || event === 'topic_ended')
   );
 }
 
@@ -142,7 +143,8 @@ export function isModelAuthExpiredNotice(
 // This is action eligibility, not transcript visibility. The server additionally
 // rechecks the durable failed-Turn boundary and current Session authority. A
 // Turn whose running commands continue as Watches (``watch_ids``) is not retried:
-// that would run them twice.
+// that would run them twice. A message that never reached the program
+// (``input_unsent``) stands in the chat as not sent and is sent again from there.
 export function isRetryableFailureNotice(
   message: TerminalAgentMessageCandidate & { source?: string | null },
 ): boolean {
@@ -151,6 +153,7 @@ export function isRetryableFailureNotice(
     && typeof metadata?.turn_id === 'string'
     && !!metadata.turn_id
     && !metadata.detached
+    && !metadata.input_unsent
     && !(Array.isArray(metadata.watch_ids) && metadata.watch_ids.length > 0);
 }
 

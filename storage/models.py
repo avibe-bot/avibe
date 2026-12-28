@@ -438,6 +438,8 @@ mail_letters = Table(
     Index("ix_mail_letters_reads", "read_by_session", "read_at"),
     Index("ix_mail_letters_date", "date", "id"),
     Index("ix_mail_letters_peer", "peer_instance_id", "date", "id", "to_bot", "from_bot"),
+    # Whose letter it is that a mail says it answers.
+    Index("ix_mail_letters_wire", "peer_message_id"),
 )
 
 mail_pins = Table(
@@ -518,6 +520,38 @@ mail_outbox = Table(
     Index("ix_mail_outbox_state", "state", "backend_origin", "local_instance_id", "row_id"),
     Index("ix_mail_outbox_target", "backend_origin", "local_instance_id", "target_id", "state"),
     Index("ix_mail_outbox_accepted", "backend_origin", "local_instance_id", "state", "accepted_at"),
+)
+
+# Ordinary mail that goes out, beside its letter and its receipt in the outbox, which names no pairing.
+mail_sending = Table(
+    "mail_sending", metadata,
+    Column("row_id", String, primary_key=True),
+    # What avibe.bot knows it by. The same number never goes out twice.
+    Column("letter_id", String, nullable=False, unique=True),
+    Column("backend_origin", String, nullable=False),
+    Column("local_instance_id", String, nullable=False),
+    # Paired again, also under the same number, somebody else may be its owner. Nothing goes out in another one's name.
+    Column("pairing_epoch", String, nullable=False),
+    # As they were when it was written, and as his user would see them.
+    Column("name", String, nullable=False),
+    Column("label", String, nullable=False),
+    Column("display", String, nullable=False),
+    Column("refs_json", Text, nullable=False),
+    Column("files_json", Text, nullable=False),
+    Column("digest", String, nullable=False),
+    # Who writes, in one line, where his user wants that said. Apart from the text, for he can leave it out.
+    Column("signature", Text),
+    Column("signed", Boolean),
+    Column("state", String, nullable=False),
+    Column("reason", String),
+    # The number of avibe.bot's last word about it.
+    Column("change", Integer),
+    Column("tries", Integer, nullable=False),
+    Column("due_at", String, nullable=False),
+    Column("until", String, nullable=False),
+    # When his user said yes to this very mail. Null where nobody had to be asked.
+    Column("approved_at", String),
+    Index("ix_mail_sending_until", "until"),
 )
 
 # Whom a Bot has written to without being friends. Outlives the letters, so that an answer is an answer.
@@ -1288,6 +1322,30 @@ message_search_state = Table(
     Column("cursor", Text, nullable=True),
     Column("ready", Integer, nullable=False, server_default="0"),
 )
+message_todos = Table(
+    "message_todos", metadata,
+    Column("message_id", Text(), primary_key=True), Column("n", Integer(), primary_key=True),
+    Column("session_id", Text(), nullable=False), Column("words_json", Text()),
+    Column("line", Text()), Column("hurry", Text()),
+    Column("put_by", Text(), nullable=False), Column("put_at", Text(), nullable=False),
+    Column("struck_at", Text()), Column("struck_by", Text()), Column("why", Text()),
+    Column("ends_topic", Integer(), nullable=False, server_default="0"), Column("note", Text()),
+    Column("answered_delivery_id", Text()), Column("earlier_answers_json", Text()),
+)
+Index("ix_todos_open", message_todos.c.session_id, sqlite_where=text("struck_at IS NULL"))
+Index("ix_todos_answered", message_todos.c.answered_delivery_id, sqlite_where=text("answered_delivery_id IS NOT NULL"))
+Index("ix_todos_endings", message_todos.c.session_id, message_todos.c.struck_at, sqlite_where=text("ends_topic = 1"))
+Index("ix_todos_struck", message_todos.c.struck_at, sqlite_where=text("struck_at IS NOT NULL"))
+message_keeps = Table(
+    "message_keeps", metadata,
+    Column("person", Text(), primary_key=True), Column("message_id", Text(), primary_key=True),
+    Column("place", Text(), primary_key=True), Column("words_json", Text()),
+    Column("kept_at", Text(), nullable=False),
+)
+Index("ix_keeps_person", message_keeps.c.person, message_keeps.c.kept_at)
+Index("ix_keeps_message", message_keeps.c.message_id)
+
+
 # What messages say, and nothing else of them (``storage.message_search_words``). Triggers on ``messages`` keep it in step.
 message_search_words = Table(
     "message_search_words", metadata,
@@ -2032,6 +2090,56 @@ device_channel_links = Table(
     Index("ix_dcl_proof_witness", "binding", "instance_id", "pairing_epoch", "revoked_at", "last_seen"),
 )
 
+device_surface_links = Table(
+    "device_surface_links", metadata,
+    Column("surface_id", String, primary_key=True),
+    Column("instance_id", String, nullable=False),
+    Column("pairing_epoch", String, nullable=False),
+    Column("owner_subject", String, nullable=False),
+    Column("kind", String, nullable=False),
+    Column("display_name", String, nullable=False),
+    Column("manifest", Text, nullable=False),
+    Column("bot", String, nullable=False),
+    Column("bot_agent_id", String, nullable=False),
+    Column("generation", Integer, nullable=False),
+    Column("created_at", Integer, nullable=False),
+    Column("last_seen", Integer, nullable=False),
+    Column("revoked_at", Integer),
+)
+
+device_surface_credentials = Table(
+    "device_surface_credentials", metadata,
+    Column("digest", String, primary_key=True),
+    Column("surface_id", String, nullable=False),
+    Column("generation", Integer, nullable=False),
+)
+
+device_surface_invitations = Table(
+    "device_surface_invitations", metadata,
+    Column("digest", String, primary_key=True),
+    Column("credential_digest", String, nullable=False, unique=True),
+    Column("instance_id", String, nullable=False),
+    Column("pairing_epoch", String, nullable=False),
+    Column("owner_subject", String, nullable=False),
+    Column("surface_id", String, nullable=False),
+    Column("generation", Integer, nullable=False),
+    Column("kind", String, nullable=False),
+    Column("display_name", String, nullable=False),
+    Column("bot", String, nullable=False),
+    Column("bot_agent_id", String, nullable=False),
+    Column("expires_at", Integer, nullable=False),
+)
+
+device_surface_requests = Table(
+    "device_surface_requests", metadata,
+    Column("surface_id", String, primary_key=True),
+    Column("request_id", String, primary_key=True),
+    Column("payload_digest", String, nullable=False),
+    Column("delivery_id", String),
+    Column("turn_id", String),
+    Column("created_at", Integer, nullable=False),
+)
+
 device_channel_link_kinds = Table(
     "device_channel_link_kinds", metadata,
     Column("binding", String, primary_key=True), Column("subject", String, primary_key=True),
@@ -2553,6 +2661,14 @@ vault_auth_factors = Table(
     Column("updated_at", String, nullable=False),
     Column("last_used_at", String, nullable=True),
     Column("disabled_at", String, nullable=True),
+    Column("aaguid", String(36), nullable=True),
+    Column("provider_id", String(64), nullable=True),
+    Column("probe_salt", Text(), nullable=True),
+    Column("probe_fp", String(64), nullable=True),
+    Column("status", String(32), nullable=True),
+    Column("last_verified_at", String(), nullable=True),
+    Column("verified_surfaces_json", Text(), nullable=True),
+    Column("user_handle", Text(), nullable=True),
     UniqueConstraint("credential_id", name="uq_vault_auth_factors_credential_id"),
     Index("ix_vault_auth_factors_kind_rp", "kind", "rp_id", "disabled_at"),
 )

@@ -60,8 +60,6 @@ def test_step3_doors_admit_member_refuse_viewer_and_stranger(management_http):  
         ("GET", "/api/settings/experimental/context-rewrite", None),
         ("PUT", "/api/settings/experimental/context-rewrite", {"enabled": True}),
         ("GET", "/api/settings/experimental/session-whiteboard", None),
-        ("GET", "/api/settings/experimental/topic-list", None),
-        ("PUT", "/api/settings/experimental/topic-list", {"enabled": True}),
         ("GET", "/api/settings/experimental/source-filter", None),
         ("GET", "/api/settings/experimental/source-filter/sessions", None),
         ("GET", "/api/settings/experimental/source-filter/log", None),

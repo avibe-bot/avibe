@@ -1036,7 +1036,7 @@
   --model-hub-add-key-strip-detail-line: 16px;
   --model-hub-add-key-strip-detail-size: 10.5px;
   color: var(--model-hub-muted-b3);
-  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-family: var(--font-mono);
   font-size: var(--model-hub-add-key-strip-detail-size);
   line-height: var(--model-hub-add-key-strip-detail-line);
 }
@@ -1834,7 +1834,7 @@
 .model-hub-guard-subtitle {
   --model-hub-guard-subtitle-size: 10.5px;
   color: var(--muted);
-  font-family: 'JetBrains Mono', monospace;
+  font-family: var(--font-mono);
   font-size: var(--model-hub-guard-subtitle-size);
 }
 .model-hub-guard-close {
@@ -1902,7 +1902,7 @@
   background: var(--model-hub-wash-08);
 }
 .model-hub-guard-hop strong { display: block; color: color-mix(in srgb, var(--foreground) 70.2%, transparent); font-size: var(--model-hub-guard-hop-name-size); font-weight: 600; }
-.model-hub-guard-hop span span { margin-top: var(--model-hub-guard-hop-detail-gap); display: block; color: var(--model-hub-muted-b3); font-family: 'JetBrains Mono', monospace; font-size: var(--model-hub-guard-hop-detail-size); }
+.model-hub-guard-hop span span { margin-top: var(--model-hub-guard-hop-detail-gap); display: block; color: var(--model-hub-muted-b3); font-family: var(--font-mono); font-size: var(--model-hub-guard-hop-detail-size); }
 .model-hub-guard-hint {
   --model-hub-guard-hint-gap: 7px;
   --model-hub-guard-hint-size: 11.5px;
@@ -2078,7 +2078,7 @@
   border-radius: var(--model-hub-order-ordinal-radius);
   background: var(--model-hub-order-ordinal-fill);
   color: var(--muted);
-  font-family: 'JetBrains Mono', monospace;
+  font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 400;
 }
@@ -2118,7 +2118,7 @@
 }
 .model-hub-order-meta {
   color: var(--model-hub-muted-b3);
-  font-family: 'JetBrains Mono', monospace;
+  font-family: var(--font-mono);
   font-size: var(--model-hub-order-meta-size);
   line-height: normal;
 }

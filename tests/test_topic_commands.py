@@ -36,8 +36,13 @@ def vibe(monkeypatch, capsys):
     """``await vibe('topic new --title x', words)`` as the partner's foreground command; returns (exit code, what it printed)."""
     monkeypatch.setenv('AVIBE_SESSION_ID', 'ses_main')
     controller = SimpleNamespace(config=SimpleNamespace(reply_enhancements=True))
-    monkeypatch.setattr(internal_client, 'control_request_sync',
-                        lambda payload, **_: asyncio.run(handle_control_request(controller, payload)))
+
+    def _controller_request(payload, **_):
+        with monkeypatch.context() as mp:
+            mp.setattr('core.inbox_events.is_controller_process', lambda: True)
+            return asyncio.run(handle_control_request(controller, payload))
+
+    monkeypatch.setattr(internal_client, 'control_request_sync', _controller_request)
 
     async def run(*argv, words=None):
         argv = argv[0].split() if len(argv) == 1 else argv
@@ -165,8 +170,11 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
 
     last = (await vibe('send', speaking, words='not seen')).split()[2].rstrip('.')
     assert await vibe('topic', 'archive', speaking) == (
-        f'Ended {speaking} "Voice cards". 1 of your messages there was not seen yet. '
-        f'Its messages stay; `vibe topic restore {speaking}` brings it back.')
+        f'Not ended: only the user ends a topic. `vibe topic end {speaking}` asks them, with one sentence on standard input.')
+    assert speaking in await vibe('topic')
+    with engine.begin() as conn:  # As an earlier version let its partner do.
+        workbench_sessions_service.set_partner_topic_archived(
+            conn, speaking, True, authorization_context=instance_owner_context(), by_partner=True)
     assert speaking not in await vibe('topic') and '1 ended: vibe topic --archived' in await vibe('topic')
     # Whoever names it or writes to it is told once who put it away and when; what follows is its own decision.
     when = r'on \d\d-\d\d \d\d:\d\d'
@@ -205,7 +213,7 @@ async def test_title_move_archive_and_restore(talk, vibe, speaking, tmp_path, mo
     assert speaking in await vibe('topic')
     assert re.fullmatch(r'Sent as main/\d+\.', await vibe('send', 'main', words=f'Again in #<{speaking}>.'))
     kinds = [data['event'] for kind, data in published if kind == 'session.activity' and data['session_id'] == speaking]
-    assert {'updated', 'moved', 'archived', 'restored'} <= set(kinds)
+    assert {'updated', 'moved', 'restored'} <= set(kinds)
 
 
 @pytest.mark.asyncio
@@ -226,9 +234,7 @@ async def test_a_way_back_is_named_only_where_it_is_open(talk, vibe, speaking, t
         assert re.fullmatch(r'Not sent: the user ended this topic at \d\d:\d\d, and its Project is archived\.', await vibe('send', speaking, *flag, words='x'))
     for argv, begins in ((('send', '--edit', last), 'Not changed'), (('topic', 'title', speaking, 'x'), 'Not changed')):
         assert re.fullmatch(rf'{begins}: {fact}\.', await vibe(*argv, words='x'))
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': False})
-    assert await vibe('send', '--withdraw', last) == f'Not withdrawn: {speaking} is ended.'
+    assert re.fullmatch(rf'Not withdrawn: {fact}\.', await vibe('send', '--withdraw', last))
 
 
 @pytest.mark.asyncio
@@ -238,16 +244,20 @@ async def test_only_its_own_topics_change_and_those_of_other_partners_are_read(t
     send(owner, other, 'For research', key='other')
     assert await vibe('send', other, words='hi') == (
         f'Not sent: {other} is a topic of research, and only research speaks there. To reach research: vibe send research')
-    for verb, not_done in (('title', 'Not changed'), ('move', 'Not moved'), ('archive', 'Not ended')):
+    for verb, not_done in (('title', 'Not changed'), ('move', 'Not moved'), ('end', 'Not asked')):
         rest = {'title': ['x'], 'move': ['--no-project']}.get(verb, [])
-        assert await vibe('topic', verb, other, *rest) == (
+        assert await vibe('topic', verb, other, *rest, words='Done.') == (
             f'{not_done}: {other} is a topic of research, and only research changes it.')
-        assert await vibe('topic', verb, 'main', *rest) == (
+        assert await vibe('topic', verb, 'main', *rest, words='Done.') == (
             f'{not_done}: main is your main topic. It carries your name and stays where it is.')
     assert other in await vibe('topic --bot research') and other not in await vibe('topic')
     assert (await vibe('topic', 'read', other)).startswith(f'{other} no title yet')
     assert (await vibe('topic', 'read', 'research')).startswith('research (its main topic)')
     assert await vibe('topic', 'read', 'topaaaaaaaaaa') == 'There is no topic topaaaaaaaaaa. `vibe topic` lists yours.'
+    for room in ('discord::channel::840512', 'telegram::channel::-100123::thread::7'):
+        of_an_app = f'his is a room of a chat app, not a topic: {room}. `vibe topic` does not reach it.'
+        assert await vibe('topic', 'read', room) == await vibe('topic', 'read', f'{room}/332') == 'T' + of_an_app
+        assert await vibe('topic', 'title', room, 'x') == 'Not changed: t' + of_an_app
     assert await vibe('topic', '--bot', 'nobody') == 'There is no Bot nobody here.'
     # Archived, it can be brought back by its own partner alone, so nobody else is told how.
     assert owner('DELETE', f'/api/sessions/{other}').status_code == 200
@@ -276,9 +286,6 @@ async def test_a_topic_that_cannot_open_leaves_nothing_behind(talk, vibe, speaki
     monkeypatch.setenv('AVIBE_SESSION_ID', 'sesaaaaaaaaaa')
     assert await vibe('topic', 'new', '--title', 'T', words='x') == 'Not opened: only a Bot has topics.'
     assert await vibe('topic') == 'Only a Bot has topics. Name one: vibe topic --bot HANDLE'
-    with engine.begin() as conn:
-        topic_list_setting.update_settings(conn, {'enabled': False})
-    assert await vibe('topic') == 'Topics are turned off in this Avibe.'
 
 
 @pytest.mark.asyncio
@@ -363,31 +370,24 @@ async def test_a_turn_for_who_only_reads_gets_nothing(talk, vibe, speaking, monk
         snapshot = {**_snapshot(role), 'vibe_instance_access_source': source}
         for key, value in CallerContext(session_id='ses_main', is_remote=True, resource_user_context=snapshot).to_env().items():
             monkeypatch.setenv(key, value)
-        for argv in (['topic'], ['topic', 'read', speaking], ['topic', 'new', '--title', role], ['topic', 'archive', speaking]):
+        for argv in (['topic'], ['topic', 'read', speaking], ['topic', 'new', '--title', role], ['topic', 'end', speaking]):
             said = await vibe(*argv, words='x')
             assert said.endswith('and this Turn runs for somebody who is neither.') == (role == 'viewer'), (role, argv, said)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('why', ['topics off', 'no answer'])
-async def test_who_archived_a_topic_is_told_only_where_it_can_be_restored(talk, vibe, speaking, monkeypatch, why):  # noqa: F811
+async def test_who_archived_a_topic_is_told_only_where_it_can_be_restored(talk, vibe, speaking, monkeypatch):  # noqa: F811
     engine, owner, _ = talk
     assert owner('DELETE', f'/api/sessions/{speaking}').status_code == 200
-    if why == 'topics off':
-        with engine.begin() as conn:
-            topic_list_setting.update_settings(conn, {'enabled': False})
-    else:  # The words are sent before anybody looks; what goes wrong then never calls them unsent.
-        async def stopping(step, *args):
-            if step.__name__ == 'look':
-                raise RuntimeError('cannot schedule new futures after shutdown')
-            return await asyncio.to_thread(step, *args)
+    # The words are sent before anybody looks; what goes wrong then never calls them unsent.
+    async def stopping(step, *args):
+        if step.__name__ == 'look':
+            raise RuntimeError('cannot schedule new futures after shutdown')
+        return await asyncio.to_thread(step, *args)
 
-        monkeypatch.setattr(internal_client, 'control_request_sync', lambda payload, **_: asyncio.run(
-            handle_control_request(SimpleNamespace(config=SimpleNamespace(reply_enhancements=True)), payload, run_sync=stopping)))
+    monkeypatch.setattr(internal_client, 'control_request_sync', lambda payload, **_: asyncio.run(
+        handle_control_request(SimpleNamespace(config=SimpleNamespace(reply_enhancements=True)), payload, run_sync=stopping)))
     assert re.fullmatch(r'Sent as main/\d+\.', await vibe('send', 'main', words=f'See #<{speaking}>.'))
-    if why != 'no answer':
-        for flag in ((), ('--reopen',)):
-            assert await vibe('send', speaking, *flag, words='late') == 'Not sent: this topic was ended.'
 
 
 @pytest.mark.asyncio
@@ -447,7 +447,7 @@ async def test_old_ways_name_the_new_command(talk, vibe, speaking):  # noqa: F81
     for argv, answer in (
         (['--title', 'Voice cards', '--if-untitled'], f"This is now: vibe topic title {speaking} 'Voice cards' --if-untitled"),
         (['--visible'], f'This is now: vibe topic restore {speaking}'),
-        (['--hidden'], f'This is now: vibe topic archive {speaking}'),
+        (['--hidden'], f'This is now: vibe topic end {speaking}'),
         (['--scope-id', 'none'], f'This is now: vibe topic move {speaking} --no-project'),
         (['--model', 'claude-opus-5-6'], 'those of the Bot who answers there count in all its topics.'),
     ):

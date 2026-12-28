@@ -263,6 +263,7 @@ HEAD_TABLES = (
         "session_prompt_overrides",
         "remote_device_proofs",
         "device_channel_link_kinds",
+        "device_surface_links", "device_surface_credentials", "device_surface_invitations", "device_surface_requests",
         "browser_handover_requests",
         "vault_standard_upgrade_staged",
         "browser_account_links",
@@ -270,7 +271,7 @@ HEAD_TABLES = (
         "browser_handover_successors",
         "agent_messages", "agent_message_bodies", "session_message_when",
         "mail_numbers", "mail_names", "mail_friends", "mail_friend_work", "mail_letters", "mail_pins", "mail_addresses", "mail_retired_keys", "mail_peer_refs",
-        "mail_outbox", "mail_held", "mail_open_limits", "mail_decisions", "mail_changes", "mail_known",
+        "mail_outbox", "mail_held", "mail_open_limits", "mail_decisions", "mail_changes", "mail_known", "mail_sending",
         "topics",
         "topic_messages",
         "session_status",
@@ -278,6 +279,7 @@ HEAD_TABLES = (
         "session_envelopes",
         "message_revision_heads", "message_revisions", "message_revision_splits",
         "message_search_words", "message_search_words_state",
+        "message_todos", "message_keeps",
         "task_clock",
     }
 )

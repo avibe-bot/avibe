@@ -469,10 +469,13 @@ export const OpencodeProviderConfig: React.FC<{
     try {
       const result = await api.deleteOpencodeCustomProvider(provider.id);
       if (!result.ok) {
+        const message =
+          result.message || (t('settings.backends.opencodeCustomProviderRemoveFailed') as string);
         updateEdit(provider.id, {
           deletingProvider: false,
-          error: result.message || (t('settings.backends.opencodeCustomProviderRemoveFailed') as string),
+          error: message,
         });
+        showToast(message, 'error');
         return;
       }
       updateEdit(provider.id, { deletingProvider: false, error: null });
@@ -481,10 +484,13 @@ export const OpencodeProviderConfig: React.FC<{
       if (expandedId === provider.id) setExpandedId(null);
       await loadProviders();
     } catch (e) {
+      const message =
+        errorMessage(e) || (t('settings.backends.opencodeCustomProviderRemoveFailed') as string);
       updateEdit(provider.id, {
         deletingProvider: false,
-        error: errorMessage(e) || (t('settings.backends.opencodeCustomProviderRemoveFailed') as string),
+        error: message,
       });
+      showToast(message, 'error');
     }
   };
 
@@ -507,10 +513,13 @@ export const OpencodeProviderConfig: React.FC<{
           updateEdit(provider.id, { removing: false, error: null, hubOwnedAuth: true });
           return;
         }
+        const message =
+          result.message || (t('settings.backends.opencodeProviderRemoveFailed') as string);
         updateEdit(provider.id, {
           removing: false,
-          error: result.message || (t('settings.backends.opencodeProviderRemoveFailed') as string),
+          error: message,
         });
+        showToast(message, 'error');
         return;
       }
       updateEdit(provider.id, { removing: false, error: null });
@@ -518,10 +527,13 @@ export const OpencodeProviderConfig: React.FC<{
       notifyOpenCodeModelOptionsChanged();
       await loadProviders();
     } catch (e) {
+      const message =
+        errorMessage(e) || (t('settings.backends.opencodeProviderRemoveFailed') as string);
       updateEdit(provider.id, {
         removing: false,
-        error: errorMessage(e) || (t('settings.backends.opencodeProviderRemoveFailed') as string),
+        error: message,
       });
+      showToast(message, 'error');
     }
   };
 
@@ -1268,10 +1280,10 @@ export const OpencodeProviderConfig: React.FC<{
                                   variant="outline"
                                   size="xs"
                                   onClick={() => void onRemoveProviderAuth(provider)}
-                                  disabled={edit.deletingProvider || edit.saving}
+                                  disabled={edit.removing || edit.deletingProvider || edit.saving}
                                   className="text-destructive-ink"
                                 >
-                                  {edit.deletingProvider ? (
+                                  {edit.removing ? (
                                     <RefreshCw className="size-3.5 animate-spin" />
                                   ) : (
                                     <Trash2 className="size-3.5" />
@@ -1295,10 +1307,10 @@ export const OpencodeProviderConfig: React.FC<{
                                   variant="outline"
                                   size="xs"
                                   onClick={() => void onDeleteCustomProvider(provider)}
-                                  disabled={edit.removing || edit.saving}
+                                  disabled={edit.deletingProvider || edit.removing || edit.saving}
                                   className="text-destructive-ink"
                                 >
-                                  {edit.removing ? (
+                                  {edit.deletingProvider ? (
                                     <RefreshCw className="size-3.5 animate-spin" />
                                   ) : (
                                     <Trash2 className="size-3.5" />

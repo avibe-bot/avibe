@@ -42,9 +42,9 @@ async def test_the_most_used_come_first_and_the_usual_ones_fill_up(talk, here, s
     assert _react(owner, here, said["id"], "✅").get_json()["at_hand"] == ["🔥", "🎉", "👏", "✅", "👍"]
 
 
-async def test_only_the_last_fifty_count_and_only_what_can_still_be_drawn(talk):  # noqa: F811
+async def test_only_the_last_fifty_count_and_only_what_this_version_knows(talk):  # noqa: F811
     engine, owner, _ = talk
-    _put(engine, *[("owner", "🔥")] * 60, *[("owner", "🧭")] * 5, *[("owner", "😂")] * 26, *[("owner", "👏")] * 5)
+    _put(engine, *[("owner", "🔥")] * 60, *[("owner", "🫪")] * 5, *[("owner", "😂")] * 26, *[("owner", "👏")] * 5)
     with engine.connect() as conn:
         assert reactions.at_hand(conn, "owner") == ["😂", "🔥", "👏", "👍", "❤️"]
 
@@ -95,10 +95,3 @@ def test_it_reads_no_more_than_the_newest_rows(talk):  # noqa: F811
         assert "LIMIT" in statement and {200, 2000} <= set(parameters)
         plan = json.dumps([row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters)])
         assert "SCAN runtime_records" not in plan and "TEMP B-TREE" not in plan, plan  # Neither reads nor sorts all there are.
-
-
-def test_the_page_and_the_instance_begin_with_the_same_five():
-    from pathlib import Path
-
-    page = (Path(__file__).parents[1] / "ui/src/lib/reactionEmojis.ts").read_text(encoding="utf-8")
-    assert "AT_HAND = [" + ", ".join(f"'{each}'" for each in AT_HAND) + "]" in page

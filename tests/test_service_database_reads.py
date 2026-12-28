@@ -42,7 +42,7 @@ async def test_upload_refused_before_sdk_or_network(protected, tmp_path, monkeyp
     context = MessageContext('user', 'channel')
     feishu_bot = SimpleNamespace(_get_tenant_token=unexpected)
     slack_bot = SimpleNamespace(_ensure_clients=lambda: None, web_client=SimpleNamespace(files_upload_v2=unexpected))
-    discord_bot = SimpleNamespace(_run_on_client_loop=lambda coro: coro, _resolve_target=unexpected)
+    discord_bot = SimpleNamespace(_run_on_client_loop=lambda coro: coro, _outward_target=unexpected)
     monkeypatch.setattr(discord.discord, 'File', unexpected)
     monkeypatch.setattr(telegram_api, 'call_api', unexpected)
     monkeypatch.setattr(wechat_cdn, 'get_upload_url', unexpected)
@@ -85,7 +85,7 @@ async def test_sdk_uploads_do_not_reopen_the_persons_file(tmp_path, monkeypatch)
         return SimpleNamespace(id='sent')
 
     bot = SimpleNamespace(_run_on_client_loop=lambda coro: coro,
-                          _resolve_target=AsyncMock(return_value=SimpleNamespace(send=send)))
+                          _outward_target=AsyncMock(return_value=SimpleNamespace(send=send)))
     assert await discord.DiscordBot.upload_file_from_path(bot, ctx, str(path)) == 'sent'
     assert streams[0].closed and not os.path.exists(streams[0].name)
     with await audio_asr.attachment_stream(path) as stream:
@@ -114,7 +114,7 @@ async def test_upload_rejects_oversize_before_buffering(tmp_path, monkeypatch, a
         bot = SimpleNamespace(_ensure_clients=lambda: None, web_client=SimpleNamespace(files_upload_v2=unexpected))
         send = slack.SlackBot.upload_file_from_path
     else:
-        bot = SimpleNamespace(_run_on_client_loop=lambda coro: coro, _resolve_target=unexpected)
+        bot = SimpleNamespace(_run_on_client_loop=lambda coro: coro, _outward_target=unexpected)
         send = discord.DiscordBot.upload_file_from_path
     with pytest.raises(OSError):
         await send(bot, MessageContext('user', 'channel'), str(path))
@@ -136,7 +136,7 @@ async def test_neighbouring_file_reaches_upload_handoffs(tmp_path, monkeypatch):
     slack_bot = SimpleNamespace(_ensure_clients=lambda: None, web_client=SimpleNamespace(files_upload_v2=stop))
     with pytest.raises(AtNetwork):
         await slack.SlackBot.upload_file_from_path(slack_bot, context, str(path))
-    discord_bot = SimpleNamespace(_run_on_client_loop=lambda coro: coro, _resolve_target=stop)
+    discord_bot = SimpleNamespace(_run_on_client_loop=lambda coro: coro, _outward_target=stop)
     with pytest.raises(AtNetwork):
         await discord.DiscordBot.upload_file_from_path(discord_bot, context, str(path))
     monkeypatch.setattr(telegram_api, 'call_api', stop)

@@ -455,19 +455,17 @@ async def test_a_word_stands_under_the_agent_that_said_it(chat, monkeypatch):
     assert await says('b', 'Two') == 'agt_first'
 
 
-@pytest.mark.parametrize('held', ['key', 'topics', 'chat app', 'backend'])
+@pytest.mark.parametrize('held', ['key', 'chat app', 'backend'])
 def test_what_holds_it_back_leaves_everything_as_it_was(chat, held):
     engine, owner, wakes, sid = chat
     with engine.begin() as conn:
         if held == 'key':
             turn_speech.set_every_session(conn, False)
-        elif held == 'topics':
-            topic_list_setting.update_settings(conn, {'enabled': False})
         elif held == 'chat app':
             conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
             conn.exec_driver_sql("UPDATE agent_sessions SET scope_id='slack::channel::C1' WHERE id=?", (sid,))
         assert turn_speech.snapshot(conn, sid, 'codex' if held == 'backend' else 'vibey') == '{}'
-    if held in ('key', 'topics'):
+    if held == 'key':
         send(owner, sid, 'As before')
         tid = start(engine, wakes)
         with engine.connect() as conn:
@@ -475,18 +473,14 @@ def test_what_holds_it_back_leaves_everything_as_it_was(chat, held):
             assert conn.exec_driver_sql("SELECT count(*) FROM agent_messages WHERE receiver_session_id=?", (sid,)).scalar() == 0
 
 
-@pytest.mark.parametrize('off', ['every', 'topics'])
 @pytest.mark.asyncio
-async def test_a_turn_that_has_begun_is_answered_whatever_the_switch_says_by_now(chat, off):
+async def test_a_turn_that_has_begun_is_answered_whatever_the_switch_says_by_now(chat):
     """Its final message is shown to nobody any more, so what it sends must not be refused."""
     engine, owner, wakes, sid = chat
     send(owner, sid, 'What is left?', key='one')
     tid = await begin(engine, wakes[-1])
     with engine.begin() as conn:
-        if off == 'every':
-            turn_speech.set_every_session(conn, False)
-        else:
-            topic_list_setting.update_settings(conn, {'enabled': False})
+        turn_speech.set_every_session(conn, False)
         assert not turn_speech.every_session(conn) and turn_speech.marked(conn, tid)
     _, word = await step(engine, tid, 'a', address=sid, words='Two things.', person=sid)
     assert word.number and word.ref == f'{sid}/{word.number}'
@@ -495,9 +489,9 @@ async def test_a_turn_that_has_begun_is_answered_whatever_the_switch_says_by_now
     after = await begin(engine, wakes[-1], 'turn_after')
     assert [(row['author'], row['text']) for row in owner('GET', f'/api/sessions/{sid}/messages').get_json()['messages']] == [
         ('user', 'What is left?'), ('agent', 'Two things.'), ('user', 'And now?')]
-    with engine.connect() as conn:  # The next one is a Turn as before, and with the key what is said there loses its number.
+    with engine.connect() as conn:  # The next one is a Turn as before, and without the key what is said there loses its number.
         assert not turn_speech.marked(conn, after)
-        assert room_numbers.number_for(conn, sid, next(row['id'] for row in rows(engine, sid) if row['text'] == 'And now?')) is (None if off == 'every' else 3)
+        assert room_numbers.number_for(conn, sid, next(row['id'] for row in rows(engine, sid) if row['text'] == 'And now?')) is None
 
 
 @pytest.mark.asyncio
@@ -783,8 +777,9 @@ async def test_a_run_says_that_its_answer_is_a_letter(chat, tmp_path):
     assert end(engine, tid)
     store_ = SQLiteBackgroundTaskStore(Path(engine.url.database))
     try:
-        shown = cli._cli_run_result_payload(store_, run)
+        shown = cli._cli_run_result_payload(store_, run, include_withheld_reason=True)
         assert shown['answered_with'] == [f'{sid}/501'] and 'vibe send' in shown['note'] and 'result_text' not in shown
+        assert shown['result_withheld_reason'] is None
         assert 'note' not in cli._cli_run_result_payload(store_, {**run, 'status': 'failed', 'error': 'x'})
         assert 'answered_with' not in cli._cli_run_result_payload(store_, {**run, 'source_kind': 'watch'})
     finally:

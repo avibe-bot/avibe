@@ -1980,7 +1980,7 @@ def test_workspace_thread_reads_when_an_unwritten_input_is_gone(isolated_state, 
     assert [row["id"] for row in page["messages"]] == [workspace_notice["id"]]
 
 
-@pytest.mark.parametrize("gate", ["detached", "watch_ids", "harness_source"])
+@pytest.mark.parametrize("gate", ["detached", "input_unsent", "watch_ids", "harness_source"])
 def test_workspace_notice_that_the_press_would_refuse_offers_no_retry(isolated_state, tmp_path, gate):
     """The read applies the same notice checks as the press, so it draws no Retry the press refuses."""
     session_id, notice, _turn, _inputs = _retry_notice(tmp_path)
@@ -1989,7 +1989,7 @@ def test_workspace_notice_that_the_press_would_refuse_offers_no_retry(isolated_s
         if gate == "harness_source":
             conn.execute(update(messages).where(messages.c.id == workspace_notice["id"]).values(source="harness"))
         else:
-            meta = {**workspace_notice["metadata"], gate: True if gate == "detached" else ["wat_1"]}
+            meta = {**workspace_notice["metadata"], gate: ["wat_1"] if gate == "watch_ids" else True}
             conn.execute(update(messages).where(messages.c.id == workspace_notice["id"]).values(metadata_json=json.dumps(meta)))
         shown = messages_service.get_message(conn, workspace_notice["id"])
     assert shown["content"]["failure_source"] == {"session_id": session_id, "retry": False}

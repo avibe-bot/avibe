@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { expect, type BrowserContext, type Page } from '../support/browserTest';
+import { expect, test as base, type BrowserContext, type Page } from '../support/browserTest';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..', '..', '..');
@@ -23,6 +23,7 @@ export type InstanceMetadata = {
 };
 
 export type HarnessInfo = {
+  tls_spki_sha256: string;
   control_url: string;
   idp_origin: string;
   instances: Record<string, InstanceMetadata>;
@@ -64,6 +65,25 @@ export class ManagedHarness {
   private tempDir: string | null = null;
   private stderrChunks: string[] = [];
   info!: HarnessInfo;
+
+  // The worker's browser is first requested after beforeAll starts this harness.
+  // Give each harness its own browser: the next spec has a different ephemeral key.
+  // Chromium's per-page ignoreHTTPSErrors resumes a *failed* TLS job and can
+  // exhaust its restart limit under contention. Match this key at verification.
+  readonly test = base.extend({
+    browser: async ({ playwright, browserName, launchOptions }, provide) => {
+      const args = [...(launchOptions.args ?? [])];
+      if (browserName === 'chromium') {
+        args.push(`--ignore-certificate-errors-spki-list=${this.info.tls_spki_sha256}`);
+      }
+      const browser = await playwright[browserName].launch({ args });
+      try {
+        await provide(browser);
+      } finally {
+        await browser.close();
+      }
+    },
+  });
 
   async start(options: { hostA: string; hostB?: string }): Promise<HarnessInfo> {
     this.tempDir = await mkdtemp(path.join(tmpdir(), 'avibe-smoke-ready-'));

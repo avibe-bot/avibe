@@ -40,6 +40,8 @@ pub mod receipt;
 pub mod selection;
 pub mod show_entry;
 pub mod status;
+#[cfg(target_os = "macos")]
+mod terminal;
 pub mod trampoline;
 pub mod window_frame;
 

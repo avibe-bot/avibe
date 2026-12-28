@@ -17,6 +17,7 @@ from modules.agents.opencode.agent import resolve_opencode_model_dict
 from modules.agents.opencode.utils import (
     build_opencode_model_option_items,
     build_reasoning_effort_options,
+    resolve_opencode_allowed_providers,
     resolve_opencode_model_id,
     resolve_opencode_provider_preferences,
 )
@@ -202,3 +203,32 @@ def test_model_id_does_not_guess_ambiguous_case_match() -> None:
     }
 
     assert resolve_opencode_model_id(catalog, "glm", "Glm-5.2") == "Glm-5.2"
+
+
+def test_v2_providers_config_map_does_not_hide_oauth_connected_providers_in_allowed_list() -> None:
+    """Contract: V2 dict config['providers'] prefers those providers first without excluding OAuth/SQLite-connected providers."""
+    catalog = {
+        "providers": [
+            {"id": "my-custom", "models": {"custom-1": {"name": "Custom 1"}}},
+            {"id": "anthropic", "models": {"claude-sonnet": {"name": "Claude Sonnet"}}},
+        ]
+    }
+    default_config = {
+        "providers": {
+            "my-custom": {"settings": {"baseURL": "https://relay.example/v1"}},
+        }
+    }
+
+    assert resolve_opencode_allowed_providers(default_config, catalog) == []
+    preferred = resolve_opencode_provider_preferences(default_config, None)
+    assert preferred == ["my-custom"]
+    items = build_opencode_model_option_items(
+        catalog,
+        max_total=25,
+        preferred_providers=preferred,
+        allowed_providers=resolve_opencode_allowed_providers(default_config, catalog),
+    )
+    assert [item["value"] for item in items] == ["my-custom/custom-1", "anthropic/claude-sonnet"]
+
+    restricted = {**default_config, "enabled_providers": ["anthropic"]}
+    assert resolve_opencode_allowed_providers(restricted, catalog) == ["anthropic"]

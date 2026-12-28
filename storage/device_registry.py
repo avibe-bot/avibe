@@ -64,6 +64,9 @@ def retire_binding(binding, *, epoch=None, now):
         device_proofs.end(conn, now, binding=binding)
         if binding_retired(conn, binding):
             return
+        from storage.device_surface_registry import retire_local_epoch
+
+        retire_local_epoch(conn)
         conn.execute(insert(state_meta).values(key=_RETIRED_REGISTRY + binding,
                                                value_json='true', updated_at=str(now)))
         if device_channel_release.SHIPS_V1:
