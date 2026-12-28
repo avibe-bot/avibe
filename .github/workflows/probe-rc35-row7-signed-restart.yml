@@ -20,7 +20,7 @@ env:
 
 jobs:
   row7-signed-restart-macos:
-    name: Row 7 signed macOS App restart-prewarm gate (rc34 vs rc36)
+    name: Row 11 signed macOS App restart-prewarm gate (rc36 vs rc38)
     if: github.repository == 'avibe-bot/avibe'
     runs-on: macos-26
     timeout-minutes: 40
@@ -34,12 +34,12 @@ jobs:
           version: "0.13.7"
           python-version: "3.12"
 
-      - name: Run signed-App Row 7 restart gate (rc34 baseline vs rc36 candidate)
+      - name: Run signed-App Row 11 restart gate (rc36 baseline vs rc38 candidate)
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
-          ROW7_BASELINE_TAG: gh-v3.2.15rc34
-          ROW7_CANDIDATE_TAG: gh-v3.2.15rc36
+          ROW7_BASELINE_TAG: gh-v3.2.15rc36
+          ROW7_CANDIDATE_TAG: gh-v3.2.15rc38
           ROW7_RUNS: "10"
           ROW7_DRAIN_SECONDS: "62"
           ROW7_EVIDENCE_DIR: ${{ runner.temp }}/row7-evidence
