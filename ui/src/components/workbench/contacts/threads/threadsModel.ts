@@ -1,0 +1,209 @@
+// What the list of threads (`ThreadsPageView`) and an open thread (`ThreadView`) both read: a thread is one matter
+// between somebody outside and one partner here, with the letters of both, oldest first.
+import type { TFunction } from 'i18next';
+
+import type { LargeFile, LetterFile } from '@/components/workbench/letters/lettersWire';
+import type { QuietSenderReason } from '@/components/workbench/letters/quietMailApi';
+import type { BotAvatar as BotAvatarSpec } from '@/lib/bots';
+
+import { sanitizeDisplayText, sanitizeStrangerName } from '../friendsModel';
+
+/** Who stands on the other side of a letter. A name a stranger gave itself is its own claim. */
+export interface MailParty {
+  /** A friend's Avibe, an ordinary address in Contacts, a strange Avibe, a strange ordinary address. */
+  kind: 'friend' | 'person' | 'stranger' | 'address';
+  /** Its card, for a friend and a person. */
+  id?: string | null;
+  name: string | null;
+  address: string;
+  /** A friend's partner has a face of its own. */
+  avatar?: BotAvatarSpec | null;
+  /** It is proven that this address sent the letter. */
+  proven: boolean;
+  /** It uses the address of somebody he knows, without proof: that one's name. */
+  known?: string | null;
+}
+
+/** How far a letter of ours to an ordinary address got. */
+export type SendState =
+  /** It waits for him. */
+  | 'asks'
+  | 'sending'
+  /** Cut off while sending: it may have gone out, and can still turn into sent. */
+  | 'uncertain'
+  /** The mail service has it. Never "arrived". */
+  | 'sent'
+  /** He said no. */
+  | 'declined'
+  /** Seven days, and nobody decided. */
+  | 'undecided'
+  // Refused before it went.
+  | 'day_full'
+  | 'stopped'
+  | 'known_dead'
+  | 'virus'
+  | 'label_changed'
+  // It came back.
+  | 'no_such_address'
+  | 'not_taken'
+  | 'rejected'
+  /** It arrived, and the receiver marked it as spam. */
+  | 'complained';
+
+export const SEND_STATE_KEYS = {
+  asks: 'contacts.mail.state.asks',
+  sending: 'contacts.mail.state.sending',
+  uncertain: 'contacts.mail.state.uncertain',
+  sent: 'contacts.mail.state.sent',
+  declined: 'contacts.mail.state.declined',
+  undecided: 'contacts.mail.state.undecided',
+  day_full: 'contacts.mail.state.dayFull',
+  stopped: 'contacts.mail.state.stopped',
+  known_dead: 'contacts.mail.state.knownDead',
+  virus: 'contacts.mail.state.virus',
+  label_changed: 'contacts.mail.state.labelChanged',
+  no_such_address: 'contacts.mail.state.noSuchAddress',
+  not_taken: 'contacts.mail.state.notTaken',
+  rejected: 'contacts.mail.state.rejected',
+  complained: 'contacts.mail.state.complained',
+} as const satisfies Record<SendState, string>;
+
+/** Refused before it went. */
+export const NOT_GONE: ReadonlySet<SendState> = new Set<SendState>(['day_full', 'stopped', 'known_dead', 'virus', 'label_changed']);
+/** It went, and came back or was marked as spam. */
+export const CAME_BACK: ReadonlySet<SendState> = new Set<SendState>(['no_such_address', 'not_taken', 'rejected', 'complained']);
+
+/** A file that stayed behind: too many or too large. */
+export interface LeftFile {
+  name: string;
+  size: number | null;
+}
+
+export interface MailLetter {
+  id: string;
+  at: string;
+  /** A partner here wrote it. */
+  mine: boolean;
+  /** The other side of THIS letter: its writer, or whom ours is written to. */
+  who: MailParty;
+  text: string;
+  files: LetterFile[];
+  /** Files too large for the letter: they wait until somebody wants them, as on a single letter today. */
+  later?: LargeFile[];
+  laterUntil?: string | null;
+  /** Files that stayed behind, and how many more than these. */
+  left?: LeftFile[];
+  moreLeft?: number;
+  /** Only for `mine`, to an ordinary address. */
+  state?: SendState | null;
+  stateAt?: string | null;
+  /** Why a letter of ours asks him first: the address is not in Contacts; it answers an automatic mail; somebody
+   *  marked this partner's mail as spam, and for thirty days every one asks. */
+  asksWhy?: 'stranger' | 'automatic' | 'complained' | null;
+  /** With `stranger`, only when it is true: nobody here ever exchanged mail with this address. */
+  first?: boolean;
+  /** Its address or name looks like somebody's who stands in Contacts, and is another: that one. */
+  lookalike?: { name: string; address: string } | null;
+  /** The line our first letter of a thread ends with, and whether he leaves it in. Part of the text. */
+  signature?: string | null;
+  signed?: boolean;
+  /** Only while it asks: handed back with his answer, so that his yes is for exactly the words he saw. */
+  digest?: string | null;
+  /** A letter that came and wants its answers elsewhere. Ours goes to the sender all the same. */
+  replyTo?: string | null;
+}
+
+/** The words of a letter as they go out: with the signature while he leaves it in. */
+export const wholeText = (letter: MailLetter) => (letter.signature && letter.signed !== false ? `${letter.text}\n\n${letter.signature}` : letter.text);
+
+export type MailBox = 'all' | 'strangers' | 'junk';
+
+interface ThreadFacts {
+  id: string;
+  /** Empty when the letters have none, as most letters between Avibes. */
+  subject: string;
+  partner: { bot: string; name: string; avatar?: BotAvatarSpec | null; address: string };
+  /** Something came in after he last opened it. */
+  unread: boolean;
+  /** One thread lies in one box. */
+  box: MailBox;
+  /** Why it lies in Strangers or Junk. */
+  reason?: QuietSenderReason | null;
+  /** The day it is deleted if he does nothing. */
+  deleteOn?: string | null;
+}
+
+/** A thread as a row of the list knows it: not its letters, one of which may be a megabyte. */
+export interface MailThreadRow extends ThreadFacts {
+  /** The people outside, in the order they first appear. */
+  people: MailParty[];
+  /** How many letters. */
+  count: number;
+  /** One of them has a file, or one that stayed behind. */
+  files: boolean;
+  /** Its newest letter: the first words only. */
+  newest: { id: string; at: string; mine: boolean; text: string; state?: SendState | null };
+  /** The letter of ours that waits for him. */
+  asks: string | null;
+}
+
+/** A thread, open. */
+export interface MailThread extends ThreadFacts {
+  /** Oldest first. */
+  letters: MailLetter[];
+  /** Older letters than these exist and were not read yet. */
+  earlier?: string | null;
+}
+
+const oneLine = (raw: string) => sanitizeDisplayText(raw).replace(/\s+/g, ' ').trim();
+
+export const partyName = (who: MailParty) => (who.name && sanitizeStrangerName(who.name).trim()) || who.address;
+
+/** The people outside of an open thread, in the order they first appear. */
+export function threadPeople(thread: MailThread): MailParty[] {
+  const seen = new Map<string, MailParty>();
+  for (const letter of thread.letters) if (!seen.has(letter.who.address)) seen.set(letter.who.address, letter.who);
+  return [...seen.values()];
+}
+
+export const firstWords = (letter: { text: string }) => oneLine(letter.text);
+
+/** What stands where a title stands in a row, and what follows it. A thread without a subject shows the first
+ *  sentence of its newest letter there. */
+export function threadHead(row: { subject: string; newest: { text: string } }): { head: string; rest: string } {
+  const subject = oneLine(row.subject);
+  const words = firstWords(row.newest);
+  if (subject) return { head: subject, rest: words };
+  const end = words.search(/[。！？!?]|\.(?=\s|$)/);
+  if (end < 0 || end >= words.length - 1) return { head: words, rest: '' };
+  return { head: words.slice(0, end + 1), rest: words.slice(end + 1).trim() };
+}
+
+const two = (n: number) => String(n).padStart(2, '0');
+const sameDay = (a: Date, b: Date) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+const MONTH = new Intl.DateTimeFormat('en', { month: 'short' });
+const dayWords = (then: Date) => ({ year: then.getFullYear(), month: then.getMonth() + 1, monthName: MONTH.format(then), day: then.getDate() });
+
+/** A row's time, as a mailbox writes it: the hour today, yesterday, the day this year, else the whole date. */
+export function rowTime(at: string, now: number, t: TFunction): string {
+  const then = new Date(at);
+  const today = new Date(now);
+  if (sameDay(then, today)) return `${two(then.getHours())}:${two(then.getMinutes())}`;
+  if (sameDay(then, new Date(now - 86_400_000))) return t('contacts.mail.date.yesterday');
+  if (then.getFullYear() === today.getFullYear()) return t('contacts.mail.date.day', dayWords(then));
+  return `${then.getFullYear()}/${then.getMonth() + 1}/${then.getDate()}`;
+}
+
+/** A letter's own time: the day and the hour. */
+export function letterTime(at: string, now: number, t: TFunction): string {
+  const then = new Date(at);
+  const hour = `${two(then.getHours())}:${two(then.getMinutes())}`;
+  if (sameDay(then, new Date(now))) return hour;
+  return `${rowTime(at, now, t)} ${hour}`;
+}
+
+/** A day in a sentence: with its year when that is not this one. */
+export function dayOf(at: string, now: number, t: TFunction): string {
+  const then = new Date(at);
+  return t(then.getFullYear() === new Date(now).getFullYear() ? 'contacts.mail.date.day' : 'contacts.mail.date.dayOfYear', dayWords(then));
+}

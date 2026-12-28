@@ -10965,7 +10965,51 @@
       "more": "加载更多",
       "notJunkAll": "这个地址的都不是垃圾",
       "talk": "和{{partner}}聊这封",
-      "searchEmpty": "没有匹配的信。"
+      "searchEmpty": "没有匹配的信。",
+      "hasFiles": "有附件",
+      "says": "{{name}}：",
+      "nothingOpen": "点一件，在这里看。",
+      "date": {
+        "yesterday": "昨天",
+        "day": "{{month}} 月 {{day}} 日",
+        "dayOfYear": "{{year}} 年 {{month}} 月 {{day}} 日"
+      },
+      "state": {
+        "asks": "等你发送",
+        "sending": "正在发送…",
+        "uncertain": "发到一半断了，不知道有没有发出去",
+        "sent": "已发出",
+        "declined": "你没让发",
+        "undecided": "七天没有人决定，没有发",
+        "dayFull": "没发：今天的 50 封用完了",
+        "stopped": "没发：这台 Avibe 的发信停了",
+        "knownDead": "没发：这个地址上次就不存在",
+        "virus": "没发：亚马逊在附件里查出了病毒",
+        "labelChanged": "没发：这台 Avibe 改过名字，要重写一封",
+        "noSuchAddress": "退回来了：没有这个地址",
+        "notTaken": "退回来了：对方的服务器两天都没有收下",
+        "rejected": "退回来了：对方的服务器当成不想要的信拒收了",
+        "complained": "对方把这封标成了垃圾邮件"
+      },
+      "thread": {
+        "notWoken": "不在通讯录里，没有叫醒{{partner}}",
+        "notInContacts": "不在通讯录里",
+        "deletedOn": "{{day}}自动删除",
+        "added": "已在通讯录",
+        "whatTheButtonsDo": "这几个按钮会做什么",
+        "unproven": "没验证",
+        "unprovenWhole": "证明不了是 {{domain}} 发出的，可能是别人冒充。",
+        "allOf": "看{{name}}的全部来信",
+        "toPartner": "写给{{partner}}",
+        "replyTo": "回信想寄到 {{address}}",
+        "talkHint": "把这封信放到和{{partner}}的聊天框上面，像引用一条消息。不会发出任何东西。",
+        "earlier_one": "还有 {{count}} 封更早的",
+        "earlier_other": "还有 {{count}} 封更早的",
+        "left": "没带过来",
+        "leftWhy": "附件太多或太大，放不下了。",
+        "moreLeft_one": "还有 {{count}} 个没带过来",
+        "moreLeft_other": "还有 {{count}} 个没带过来"
+      }
     },
     "mailFriends": {
       "addButton": "添加",
