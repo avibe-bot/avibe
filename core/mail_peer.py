@@ -177,11 +177,11 @@ class PeerMailStore:
         with self.store._connection() as conn:
             return self._open_budget(conn, mail._now())
 
-    def reserve_open(self, relay_row_id: str, sender: str | None = None) -> Wait | None:
+    def reserve_open(self, relay_row_id: str, sender: str | None = None, letter_id: str | None = None) -> Wait | None:
         """Before every helper call, even for malformed rows. No refund on failure.
 
-        ``sender`` is avibe.bot's word. It decides nothing but whether an opening is spent: many letters of somebody
-        who has to wait would use up the minutes of everybody else."""
+        ``sender`` and ``letter_id`` are avibe.bot's word. They decide nothing but whether an opening is spent: many letters of
+        somebody who has to wait would use up the minutes of everybody else. One that is decided on already only lacks its answer."""
         scope = asdict(self.binding)
         with self.store._connection(write=True) as conn:
             now = mail._now()
@@ -193,7 +193,10 @@ class PeerMailStore:
             blocked = conn.scalar(select(expiry).filter_by(**scope, kind="wait", entry_id=relay_row_id))
             if blocked:
                 return Wait(datetime.fromisoformat(blocked))
-            if wait := sender and _arrival_limit(conn, self.binding, sender, now) or self._open_budget(conn, now):
+            answered = select(decisions.c.action).filter_by(**scope, kind=1, sender_id=sender, letter_id=letter_id).limit(1)
+            if sender and not conn.scalar(answered) and (wait := _arrival_limit(conn, self.binding, sender, now)):
+                return wait
+            if wait := self._open_budget(conn, now):
                 return wait
             conn.execute(limits.insert().values(**scope, kind="open", entry_id=str(uuid4()),
                                                 expires_at=(now + timedelta(minutes=1)).isoformat()))

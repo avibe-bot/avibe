@@ -511,7 +511,7 @@ class _Round:
             self.exchange.in_hand = None
 
     def _receive(self, row: Row):
-        if wait := self.commit(self.store.reserve_open, row.id, row.sender and row.sender.instance_id):
+        if wait := self.commit(self.store.reserve_open, row.id, row.sender and row.sender.instance_id, row.letter and row.letter["letter_id"]):
             return wait
         self.check()
         opened = identity.open_letter(self.snapshot, addressed_key_id=row.key_id, letter=row.letter, config=self.config)

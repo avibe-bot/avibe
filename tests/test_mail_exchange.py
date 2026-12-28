@@ -2036,3 +2036,20 @@ def test_ten_loud_friends_do_not_hold_up_the_letter_of_a_quiet_one(homes, monkey
         assert homes.tick("Two") == State.READY
     assert [letter.body for letter in homes.received()] == ["private message"] and homes.pipes.calls["open"] == opened + 1
     assert len(homes.relay.rows) == 300  # They wait. Nothing is refused, nothing is lost.
+
+
+def test_a_letter_that_only_lacks_its_answer_waits_for_no_limit(homes, monkeypatch):
+    """Stored, and then the answer to avibe.bot was lost. The day of its writer may be full by now: it is no new letter."""
+    from core import mail_peer
+
+    homes.start()
+    sent = homes.send()
+    homes.relay.override["ack"] = (503, {"error": "unavailable"})
+    homes.tick("Two")
+    assert len(homes.received()) == 1 and homes.relay.rows
+    del homes.relay.override["ack"]
+    monkeypatch.setattr(mail_peer, "PEER_HOURLY", 1)
+    homes.relay.advance(130)
+    assert homes.tick("Two", restart=True) == State.READY
+    assert not homes.relay.rows and homes.tick("One") == State.READY and homes.outcome("One", sent.letter_id) == "taken"
+    assert len(homes.received()) == 1
