@@ -924,4 +924,50 @@ describe('TopicRow swipe to end / archive', () => {
     expect(onMenu).toHaveBeenCalledTimes(1);
     expect(rowSlider('t_tremble').style.transform).toBe('');
   });
+
+  it('reattaches the passive: false touchmove listener to the new outer element after exiting inline rename', () => {
+    const actions = { renameSession: vi.fn() } as unknown as WorkbenchProjectsActions;
+    const makeTree = (renaming: boolean) => (
+      <WorkbenchProjectsActionsContext.Provider value={actions}>
+        <MemoryRouter>
+          <TopicRow
+            topic={makeTopic('t_rename')}
+            unread={0}
+            renaming={renaming}
+            onRenameDone={vi.fn()}
+            onLeave={vi.fn()}
+          />
+        </MemoryRouter>
+      </WorkbenchProjectsActionsContext.Provider>
+    );
+
+    const view = render(makeTree(false));
+    const firstOuter = rowOuter('t_rename');
+
+    // Enter inline rename (unmounts outer swipe div while TopicRow stays mounted), then exit.
+    view.rerender(makeTree(true));
+    view.rerender(makeTree(false));
+    const restoredOuter = rowOuter('t_rename');
+    expect(restoredOuter).not.toBe(firstOuter);
+
+    mockRowWidths('t_rename');
+    const link = rowLink('t_rename');
+    const touchStart = new Event('touchstart', { bubbles: true, cancelable: true });
+    Object.defineProperty(touchStart, 'touches', {
+      value: Object.assign([{ identifier: 1, clientX: 300, clientY: 100, target: link }], {
+        item: (i: number) => (i === 0 ? { identifier: 1, clientX: 300, clientY: 100, target: link } : null),
+      }),
+    });
+    act(() => { link.dispatchEvent(touchStart); });
+
+    const touchMove = new Event('touchmove', { bubbles: true, cancelable: true });
+    Object.defineProperty(touchMove, 'touches', {
+      value: Object.assign([{ identifier: 1, clientX: 295, clientY: 105, target: link }], {
+        item: (i: number) => (i === 0 ? { identifier: 1, clientX: 295, clientY: 105, target: link } : null),
+      }),
+    });
+    act(() => { link.dispatchEvent(touchMove); });
+
+    expect(touchMove.defaultPrevented).toBe(true);
+  });
 });

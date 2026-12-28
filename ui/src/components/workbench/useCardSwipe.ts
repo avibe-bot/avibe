@@ -76,6 +76,7 @@ export interface CardSwipeHandle {
   isOpenNow: () => boolean;
   /** Spread on the row's outer element. */
   row: {
+    ref: (node: HTMLElement | null) => void;
     onPointerDown: (event: PointerEvent<HTMLElement>) => void;
     onPointerMove: (event: PointerEvent<HTMLElement>) => void;
     onPointerUp: (event: PointerEvent<HTMLElement>) => void;
@@ -391,6 +392,8 @@ export function useCardSwipe(
   const openSideRef = useRef<SwipeSide | null>(null);
   const gesture = useRef<Gesture | null>(null);
   const touchLock = useRef<TouchLock | null>(null);
+  const attachedTouchElRef = useRef<HTMLElement | null>(null);
+  const detachTouchRef = useRef<(() => void) | null>(null);
   /** The spring under way, so a finger can take the card back from where it is. */
   const settle = useRef<Animation[]>([]);
   /** The last touch moved the card (or tapped it to close), so the click it may end with is not a press. */
@@ -562,21 +565,26 @@ export function useCardSwipe(
   const startMode = startBehavior?.mode ?? null;
   const endMode = endBehavior?.mode ?? null;
   const hasAction = Boolean(startMode || endMode || openSide !== null);
+  const hasActionRef = useLatestRef(hasAction);
   useEffect(() => {
     if (openSide === 'start' && startMode !== 'open') close({ immediate: true });
     if (openSide === 'end' && endMode !== 'open') close({ immediate: true });
   }, [close, endMode, openSide, startMode]);
 
   // Attach passive: false touchmove only while this row has an action (or stands open), so rows
-  // without swipe actions pay zero touch-handling cost during vertical scrolling.
-  useEffect(() => {
-    if (!hasAction) {
-      touchLock.current = null;
-      return;
-    }
-    const el = outerRef.current ?? slider.current?.parentElement ?? null;
-    if (!el) return;
-    outerRef.current = el;
+  // without swipe actions pay zero touch-handling cost during vertical scrolling. Tracked via
+  // `row.ref` as well as `hasAction` so replacing the row subtree (e.g. TopicRow inline rename)
+  // detaches from the old node and reattaches to the new outer element without stale refs.
+  const syncTouchListeners = useCallback(() => {
+    const liveOuter = outerRef.current?.isConnected ? outerRef.current : null;
+    const liveSliderParent = slider.current?.parentElement?.isConnected ? slider.current.parentElement : null;
+    const want = hasActionRef.current ? (liveOuter ?? liveSliderParent) : null;
+    if (want === attachedTouchElRef.current) return;
+    detachTouchRef.current?.();
+    detachTouchRef.current = null;
+    attachedTouchElRef.current = null;
+    touchLock.current = null;
+    if (!want) return;
 
     const onTouchStart = (event: globalThis.TouchEvent) => {
       if (event.touches.length !== 1) {
@@ -662,20 +670,35 @@ export function useCardSwipe(
       }
     };
 
-    el.addEventListener('touchstart', onTouchStart, { passive: true });
-    el.addEventListener('touchmove', onTouchMove, { passive: false });
-    el.addEventListener('touchend', onTouchEnd, { passive: true });
-    el.addEventListener('touchcancel', onTouchEnd, { passive: true });
-    return () => {
-      el.removeEventListener('touchstart', onTouchStart);
-      el.removeEventListener('touchmove', onTouchMove);
-      el.removeEventListener('touchend', onTouchEnd);
-      el.removeEventListener('touchcancel', onTouchEnd);
-      touchLock.current = null;
+    want.addEventListener('touchstart', onTouchStart, { passive: true });
+    want.addEventListener('touchmove', onTouchMove, { passive: false });
+    want.addEventListener('touchend', onTouchEnd, { passive: true });
+    want.addEventListener('touchcancel', onTouchEnd, { passive: true });
+    attachedTouchElRef.current = want;
+    detachTouchRef.current = () => {
+      want.removeEventListener('touchstart', onTouchStart);
+      want.removeEventListener('touchmove', onTouchMove);
+      want.removeEventListener('touchend', onTouchEnd);
+      want.removeEventListener('touchcancel', onTouchEnd);
     };
-  }, [cancelImplRef, dropToScrollRef, endRef, hasAction, startRef]);
+  }, [cancelImplRef, dropToScrollRef, endRef, hasActionRef, startRef]);
+
+  const setRowElement = useCallback(
+    (node: HTMLElement | null) => {
+      outerRef.current = node;
+      syncTouchListeners();
+    },
+    [syncTouchListeners],
+  );
+
+  useEffect(() => {
+    syncTouchListeners();
+  }, [hasAction, syncTouchListeners]);
 
   useEffect(() => () => {
+    detachTouchRef.current?.();
+    detachTouchRef.current = null;
+    attachedTouchElRef.current = null;
     for (const animation of settle.current) animation.cancel();
     settle.current = [];
     gesture.current = null;
@@ -861,6 +884,7 @@ export function useCardSwipe(
     isOpenNow,
     /** Spread on the row. */
     row: {
+      ref: setRowElement,
       onPointerDown,
       onPointerMove,
       onPointerUp: onPointerEnd,
