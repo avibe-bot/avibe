@@ -2174,10 +2174,16 @@ class ScheduledTaskService:
         self._ensure_service_teardown_task()
         return request_recovery_stop
 
-    def _owns_service_instance(self) -> bool:
+    async def _admit(self) -> bool:
+        if not self._requires_service_lease:
+            return self._owns_service_instance()
+        held = await runtime.check_service_lease(lambda: self._running is not False)
+        return self._running is not False and self._owns_service_instance(held)
+
+    def _owns_service_instance(self, held: bool | None = None) -> bool:
         if not self._requires_service_lease:
             return True
-        if runtime.current_process_owns_service_instance():
+        if held if held is not None else runtime.current_process_owns_service_instance(cached=True):
             return True
         logger.error(
             "Scheduled task service lost the service lock; requesting controller shutdown"
@@ -2879,9 +2885,9 @@ class ScheduledTaskService:
         expected_updated_at: Optional[str] = None,
         expected_job_id: Optional[str] = None,
     ) -> None:
-        if self._running is False or not self._owns_service_instance():
-            return
         due = self._cron_due.pop(task_id, None) if expected_job_id == task_id else None
+        if self._running is False or not await self._admit():
+            return
         if expected_job_id is not None and self._job_ids.get(task_id) != expected_job_id:
             if expected_run_at is not None:
                 await self._reconcile_rejected_one_shot_fire(task_id)
@@ -3276,7 +3282,7 @@ class ScheduledTaskService:
         status update) runs on the runtime-work executor like the lane's, never on the
         loop: a settled run calls this from its execution task (#2630).
         """
-        if not self._owns_service_instance():
+        if not await self._admit():
             return
         pending = await self._run_runtime_sync(self.request_store.list_pending_callbacks)
         for run in pending:
@@ -5138,7 +5144,7 @@ class ScheduledTaskService:
         being marked ``sent``/``skipped``/``failed``. Delivery is at-least-once; enqueue or mirror
         and the ``sent`` mark are separate writes, with stable identities closing duplicate windows.
         """
-        if not self._owns_service_instance():
+        if not await self._admit():
             return
         from storage import vault_service
 

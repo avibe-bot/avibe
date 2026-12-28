@@ -162,7 +162,7 @@ class TaskRecovery:
                 return None
             if await service._run_runtime_sync(self._slot, sid, request.session_key, request.task_id) in occupied:
                 return None
-            if service._running is False or not service._owns_service_instance():
+            if service._running is False or not await service._admit():
                 return None
             claimed = await service._run_runtime_sync(service._commit_claim, request, identity)
             if claimed:
@@ -236,7 +236,9 @@ class TaskRecovery:
                     if slot in occupied or (task.session_id in busy and now - since < timedelta(minutes=10)):
                         self.due[key] = now + _RECHECK
                         continue
-                if self.definitions.get(key) is not task or not service._owns_service_instance():
+                if service._running is False or not await service._admit():
+                    return
+                if self.definitions.get(key) is not task:
                     continue
                 queued = await service._admit_recovered(task, fire, paced)
                 self.pending.pop(key, None)

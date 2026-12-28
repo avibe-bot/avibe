@@ -1,3 +1,4 @@
+import asyncio
 import calendar
 import errno
 import getpass
@@ -34,6 +35,7 @@ from config import paths
 from config.atomic_io import open_snapshot, read_snapshot, replace_snapshot, write_atomic
 from config.v2_config import V2Config
 from core import device_channel_release
+from core.daemon_pool import DaemonPool
 from core.process_isolation import fingerprint_process_marker, isolated_subprocess_kwargs, processes_carrying_marker
 from vibe.log_sink import RUNTIME_LOG_MAX_BYTES, RUNTIME_LOG_RETAIN_BYTES
 from vibe.login_path import runtime_environment
@@ -198,6 +200,7 @@ MAIN_PATH = get_service_main_path()
 _SERVICE_LOCK = threading.Lock()
 _SERVICE_INSTANCE_LOCK_HANDLE = None
 _SERVICE_INSTANCE_LOCK_OWNER_PID: int | None = None
+_lease_probes = DaemonPool[bool](4, thread_name_prefix='lease-probe')
 _DIRECT_BACKUP_AT_START = None  # (lifetime-lock handle, physical path, in-memory edge, first readiness)
 _PENDING_SQLITE_BACKUP_READINESS: tuple[Path, str, tuple[str, ...], datetime] | None = None
 _SERVICE_START_PROCESSES: dict[int, subprocess.Popen] = {}
@@ -602,6 +605,9 @@ def _open_service_instance_lock():
         raise ServiceAlreadyRunningError(lock_path=lock_path, holder_pid=holder_pid)
     _write_service_instance_lock_record(lock_file, SERVICE_PHASE_STARTING)
     _write_runtime_pid(paths.get_runtime_pid_path(), os.getpid())
+    lock_file.lease_lost = threading.Event()
+    threading.Thread(target=_monitor_service_lock, args=(lock_file,), name='service-lock', daemon=True).start()
+    paths.pin_service_home(lock_path.parent.parent)
     return lock_file
 
 
@@ -988,6 +994,7 @@ def release_service_instance_lock(*, verify_owner: bool = False) -> None:
     remove_records = not verify_owner or current_process_owns_service_instance()
     _SERVICE_INSTANCE_LOCK_HANDLE = None
     _SERVICE_INSTANCE_LOCK_OWNER_PID = None
+    lock_file.lease_lost.set()
     try:
         if not remove_records:
             # The pathname may already belong to a successor. Close only our
@@ -1005,6 +1012,7 @@ def release_service_instance_lock(*, verify_owner: bool = False) -> None:
             logger.debug("Failed to truncate service instance lock", exc_info=True)
         _unlock_file(lock_file)
     finally:
+        paths.pin_service_home(None)
         lock_file.close()
 
 
@@ -1035,29 +1043,45 @@ def service_lock_holder_pid() -> int | None:
     return holder_pid
 
 
-def current_process_owns_service_instance() -> bool:
-    """Return whether this process is still the active service owner.
+def _monitor_service_lock(file) -> None:
+    # No expiry on a slow disk. A late answer belongs only to this descriptor.
+    while not file.lease_lost.wait(1):
+        if not _same_service_lock(file):
+            file.lease_lost.set()
 
-    Controller-owned background services capture whether they require this gate
-    at construction time. A real service process constructs them only after
-    acquiring the lock, so losing this handle later means the process must stop
-    scheduling work.
 
-    It is answered from the handle this process holds, and so asked freely on
-    the event loop: no lock is taken and nothing waits. The lease is gone once
-    the handle is released, in a child that inherited it, or when the file it
-    locks is no longer the one at the lock path -- removed or replaced, so that
-    another service could lock the new one.
-    """
-    lock_file = _SERVICE_INSTANCE_LOCK_HANDLE
-    if lock_file is None or _SERVICE_INSTANCE_LOCK_OWNER_PID != os.getpid():
-        return False
+def _same_service_lock(file) -> bool:
     try:
-        held = os.fstat(lock_file.fileno())
-        current = os.stat(get_service_lock_path())
+        return os.path.samestat(os.fstat(file.fileno()), os.stat(file.name))
     except (OSError, ValueError):
         return False
-    return (held.st_dev, held.st_ino) == (current.st_dev, current.st_ino)
+
+
+def current_process_owns_service_instance(*, cached: bool = False) -> bool:
+    """Fresh by default. Only use cached for non-authorizing loop gates."""
+    handle = _SERVICE_INSTANCE_LOCK_HANDLE
+    if handle is None or _SERVICE_INSTANCE_LOCK_OWNER_PID != os.getpid():
+        return False
+    file = handle.file if type(handle) is _BorrowedServiceHandle else handle
+    if cached:
+        return not file.closed and not file.lease_lost.is_set()
+    return _same_service_lock(file) and handle is _SERVICE_INSTANCE_LOCK_HANDLE
+
+
+async def check_service_lease(live: Callable[[], bool]) -> bool:
+    """Abandon only the admission read on stop, never an admitted operation."""
+    handle = _SERVICE_INSTANCE_LOCK_HANDLE
+    if handle is not None and _SERVICE_INSTANCE_LOCK_OWNER_PID != os.getpid():
+        return False  # An inherited pool has no live workers.
+    probe = asyncio.wrap_future(_lease_probes.submit(current_process_owns_service_instance))
+    try:
+        while live() and handle is _SERVICE_INSTANCE_LOCK_HANDLE:
+            if probe.done():
+                return probe.result()
+            await asyncio.wait((probe,), timeout=0.1)
+        return False
+    finally:
+        probe.cancel()
 
 
 def service_instance_lock_attached_to_process() -> bool:

@@ -290,6 +290,37 @@ async def test_recovered_date_does_not_block_replacement_cron(service, monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('cut', ['lease', 'replaced', 'report'])
+async def test_recovery_admission_rechecks_owner_after_wait(service, monkeypatch, cut):
+    task = _add(service, session='owner', policy='agent' if cut == 'report' else None, cron='0 * * * *')
+    recovery = service._recovery
+    if cut == 'report':
+        await recovery.poll(LATE)
+        report, = service.request_store.list_pending()
+    service._requires_service_lease = True
+    service._running = True
+    checks = []
+
+    async def lease(active):
+        assert active()
+        checks.append(task.id)
+        if cut == 'replaced':
+            recovery.definitions.pop(task.id)
+            return True
+        return False
+
+    monkeypatch.setattr('vibe.runtime.check_service_lease', lease)
+    monkeypatch.setattr(service, '_owns_service_instance', lambda held=None: held is not False)
+    if cut == 'report':
+        assert await recovery.claim_report(report, None) is None
+        assert service.request_store.list_pending()[0].id == report.id
+    else:
+        await recovery.poll(LATE)
+        assert not service.request_store.sqlite_backend.list_runs()
+    assert checks == [task.id]
+
+
+@pytest.mark.asyncio
 async def test_shutdown_refusal_leaves_cron_due_for_recovery(service, monkeypatch):
     task = _add(service, cron='0 * * * *')
     backend = service.request_store.sqlite_backend

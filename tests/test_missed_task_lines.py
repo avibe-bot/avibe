@@ -637,5 +637,6 @@ def test_old_run_without_cron_fire_and_merged_input_keep_one_line_each_in_order(
         harness_source="Task", harness_members=tuple((key, "", hints.get(key, "")) for key in ids),
     ).render("merged body", SimpleNamespace(include_time_info=False))
     header = rendered.splitlines()[0]
-    assert "; ".join(key + (", " + hints[key] if key in hints else "") for key in ids) in header
-    assert all(rendered.count(line) == 1 for line in hints.values())
+    inline = {key: line.removesuffix(".") for key, line in hints.items()}
+    assert "; ".join(key + (", " + inline[key] if key in inline else "") for key in ids) in header
+    assert all(rendered.count(line) == 1 for line in inline.values())

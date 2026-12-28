@@ -50,7 +50,7 @@ def _input(engine, key, trigger, source, at, facts=None):
     return _row(engine, key)
 
 
-def _render(manager, rows, *, steer=False):
+def _render(manager, rows, *, steer=False, with_time=False):
     text = _segment_dispatch_text(rows)
     if steer:
         manager.controller.message_handler = object.__new__(MessageHandler)
@@ -59,7 +59,7 @@ def _render(manager, rows, *, steer=False):
         context = _context()
         manager._prepare_turn_dispatch(context, dict(id="turn", start_attempt_id="try", dispatch_text=text), rows)
         meta = asyncio.run(MessageHandler.prepare_input_metadata(None, context, human=False))
-    return meta.render(text, SimpleNamespace(include_time_info=False))
+    return meta.render(text, SimpleNamespace(include_time_info=with_time))
 
 
 @pytest.mark.parametrize("trigger,source", [("watch", "watch"), ("agent_run", "agent"), ("agent_run", "cli")])
@@ -349,6 +349,10 @@ def test_catch_up_stays_with_its_author_in_the_header_at_start_and_steer(manager
     for rendered in (_render(first, [row]), _render(restarted, [row], steer=True)):
         assert rendered.count(line) == 1 and rendered.splitlines()[0].endswith('not by the user, ' + line + ']')
         assert LATE_HOW not in rendered and rendered.endswith('same event')
+    second = _input(engine, 'second', 'scheduled', 'scheduler', '2026-11-29T12:10:14Z')
+    for rows in ([row], [row, second], [second, row]):
+        timed = _render(first, rows, with_time=True)
+        assert line[:-1] in timed and '., ' not in timed and '.; ' not in timed and LATE_HOW not in timed
 
 
 def test_cron_keeps_the_existing_enqueue_minute(store, clock):
