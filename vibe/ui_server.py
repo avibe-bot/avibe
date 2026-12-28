@@ -3539,6 +3539,7 @@ def enforce_project_role_capabilities():
     from storage import project_access_service
     from storage.agent_session_rows import is_bot_session, is_bot_session_id
 
+    keeping = request.method == 'PUT' and re.fullmatch(r'/api/sessions/[^/]+/messages/[^/]+/keep', request.path)
     if resource and resource[0] in {"session", "show_page"} and is_partner_topic(resource[1]):
         with _projects_engine().connect() as conn:
             if project_access_service.get_effective_session_role(conn, context, resource[1]) is None:
@@ -3547,7 +3548,7 @@ def enforce_project_role_capabilities():
                 return jsonify({"ok": False, "error": "not_found"}), 404
         if not manages(context):
             suffix = request.path.split('/', 4)
-            if (resource[0] == 'session' and request.method in {'GET', 'HEAD'}
+            if keeping or (resource[0] == 'session' and request.method in {'GET', 'HEAD'}
                     and _BOT_CONVERSATION_READS.fullmatch('/' + suffix[4] if len(suffix) == 5 else '')):
                 return None
             return jsonify({'code': 'not_found'}), 404
@@ -3564,7 +3565,7 @@ def enforce_project_role_capabilities():
                     return jsonify({"ok": False, "error": "not_found"}), 404
                 if manages(context):
                     return None
-                if not (request.method in {"GET", "HEAD"} and _BOT_CONVERSATION_READS.fullmatch(suffix)
+                if not (keeping or request.method in {"GET", "HEAD"} and _BOT_CONVERSATION_READS.fullmatch(suffix)
                         or request.method == "POST" and suffix in {"/mark-read", "/mark-unread"}):
                     return jsonify({"ok": False, "error": "instance_access_forbidden", "required_role": "member"}), 403
                 return None
@@ -16386,6 +16387,16 @@ async def sessions_messages_create(session_id: str):
             if reserved_answer is not None:
                 message_answers.bind(conn, session_id, web_push_user_key, reserved_answer, row['id'],
                                      unverified=bool(reply and reply.unverified))
+            if not retry_for and (reserved_answer or quote or certain):
+                from storage import message_todos
+
+                try:
+                    with optional_step(conn):
+                        card = reserved_answer.request_id if reserved_answer and not (reply and reply.unverified) else None
+                        message_todos.remember(conn, session_id, row['id'], card,
+                                               (stored or {}).get(message_quotes.KEY) if quote else None, certain)
+                except StepFailed:
+                    logger.warning('Could not associate an answer with its to-do', exc_info=True)
             if not (answer_action or retry_for or keep_draft) and message_deliveries.owns_draft(authorization):
                 message_deliveries.set_draft(conn, session_id, None)
             draft = message_deliveries.get_draft_state(conn, session_id, authorization)

@@ -6,7 +6,7 @@ import re
 from sqlalchemy import select
 
 from storage import agent_session_rows as sessions, message_quotes as quotes, message_reactions as reactions, rooms
-from storage import project_access_service as access, sender_identity
+from storage import message_deliveries as deliveries, project_access_service as access, sender_identity
 from storage.models import message_todos, message_keeps
 
 
@@ -37,7 +37,11 @@ def _line(conn, source, words, context):
     if words:
         return words['text']
     text = render_plain_mentions_in_conn(conn, quotes.shown(source), authorization_context=context)
-    line = next((s.strip() for s in re.sub('[*_`>#]', '', text).splitlines() if s.strip()), '')
+    text = re.sub(r'!?\[([^\]]*)\]\([^)]*\)', r'\1', text)
+    line = next((s.strip() for s in re.sub('[*_`>#|]', '', text).splitlines() if s.strip() and s.strip() != '---'), '')
+    if not line:
+        files = json.loads(source['content_json'] or '{}').get('attachments') or []
+        return (files[0].get('name') or '') if files else ''
     end = re.search('[。！？!?]', line)
     return line[:end.start()] if end and end.start() > 4 else line
 
@@ -46,12 +50,15 @@ def _key(message_id, n):
     return (message_todos.c.message_id == message_id) & (message_todos.c.n == n)
 
 
-def put(conn, room, message_id, n, *, by, line=None, hurry=None, ends_topic=False, note=None, words=None) -> bool:
+def put(conn, room, message_id, n, *, by, line=None, hurry=None, ends_topic=False, note=None, words=None, anew=False) -> bool:
     old = conn.execute(select(message_todos).where(_key(message_id, n))).mappings().first()
     if old:
         if old['struck_by'] == 'moved':
             return False
         values = dict(struck_at=None, struck_by=None, why=None)
+        if anew and old['struck_at']:
+            values.update(put_at=_now().isoformat(), put_by=by, line=None, hurry=None, answered_delivery_id=None,
+                          earlier_answers_json=None, words_json=json.dumps(words) if words else None)
         if by == reactions.AGENT:
             values.update(line=line, hurry=hurry, ends_topic=ends_topic, note=note)
         if all(old[k] == v for k, v in values.items()):
@@ -98,6 +105,62 @@ def _room(conn, sid, context, *, todo):
                 title=row.title, ended=row.status == 'archived', archived=json.loads(row.metadata_json).get('archived') or {})
 
 
+def _answers(row):
+    return [row.answered_delivery_id, *json.loads(row.earlier_answers_json or '[]')] if row.answered_delivery_id else []
+
+
+def remember(conn, room, delivery_id, card, whole, passages):
+    """Only claims verified at admission. Keep earlier replies too: the last can be taken back."""
+    targets = {(card, 0)} if card else set()
+    for ref in (whole, *(passages or [])):
+        if not ref or ref.get('letter'):
+            continue
+        mid = ref['message_id']
+        span = ref['span']
+        for row in conn.exec_driver_sql('SELECT n,words_json FROM message_todos WHERE message_id=? AND session_id=?', (mid, room)):
+            if not span and not row.words_json:
+                targets.add((mid, row.n))
+            elif span and row.words_json:
+                source = quotes.source(conn, room, mid)
+                then = quotes._as_of(conn, room, source, json.loads(source['content_json']), ref['version']) if source else None
+                if then:
+                    words = json.loads(row.words_json)
+                    place = reactions.place(quotes.places(quotes._display(*then)[0]), words)
+                    if place and [place[0], min(501, place[1]-place[0])] == span:
+                        targets.add((mid, row.n))
+    for mid, n in targets:
+        old = conn.execute(select(message_todos).where(_key(mid, n), message_todos.c.session_id == room)).first()
+        if old and delivery_id not in (previous := _answers(old)):
+            conn.execute(message_todos.update().where(_key(mid, n)).values(
+                answered_delivery_id=delivery_id, earlier_answers_json=json.dumps(previous)))
+
+
+def answered_in(conn, delivery_ids) -> list[str]:
+    ids = set(delivery_ids)
+    chats = {rooms.room_of(row) for did in ids if (row := deliveries.get_delivery(conn, did))}
+    t = message_todos.c
+    return [r.message_id for r in conn.execute(select(message_todos).where(t.session_id.in_(chats), t.n == 0,
+            t.struck_at.is_(None), t.answered_delivery_id.is_not(None))) if ids.intersection(_answers(r))]
+
+
+def _answer(conn, row, body, source):
+    from vibe.authorization import context_from_session_payload
+
+    ids = _answers(row)
+    if not row.n and not ids:
+        ids = list(conn.exec_driver_sql('''SELECT delivery_id FROM message_answer_operations
+            WHERE session_id=? AND request_id=? AND delivery_id IS NOT NULL''', (row.session_id, row.message_id)).scalars())
+    for did in ids:
+        if deliveries.words_of_his(conn, did) not in ('unsent', 'back'):
+            delivery = deliveries.get_delivery(conn, did)
+            snapshot = deliveries.message_for_delivery(conn, delivery) or delivery['snapshot_json']
+            context = context_from_session_payload(deliveries.admitted_authority(snapshot) or {})
+            return delivery['submitted_at'], reactions.person(context)
+    if not row.n and not ids and body.get('quick_reply_chosen') is not None:
+        return body.get('quick_reply_chosen_at') or source['created_at'], reactions.OWNER
+    return None, None
+
+
 def _rows(conn, marks, context=None):
     marks = list(marks)
     targets = {(r.session_id, r.message_id) for r in marks}
@@ -110,12 +173,12 @@ def _rows(conn, marks, context=None):
         if not chat or not source or (body := json.loads(source['content_json'] or '{}')).get('withdrawn'):
             continue
         words = json.loads(r.words_json) if r.words_json else None
-        answered = source['created_at'] if not r.n and body.get('quick_reply_chosen') is not None else None
+        answered, who = _answer(conn, r, body, source)
         state = 'struck' if r.struck_at else 'gone' if chat['ended'] else 'answered' if answered else 'waits'
         yield dict(id=f'{r.message_id}:{r.n}', message_id=r.message_id, n=r.n, room=r.session_id, state=state,
                    session_id=r.session_id, partner=chat['partner'], topic=chat['topic'], kind='ending' if r.ends_topic else 'message',
                    line=r.line or _line(conn, source, words, context), words=words, hurry=r.hurry, by=r.put_by, at=r.put_at,
-                   answered_at=answered, answered_by=reactions.OWNER if answered else None, why=r.why,
+                   answered_at=answered, answered_by=who, why=r.why,
                    struck_at=r.struck_at or chat['archived'].get('at'), struck_by=r.struck_by or ('ended' if chat['ended'] else None))
 
 
@@ -234,7 +297,7 @@ def change(conn, context, room, mid, data, *, todo):
         changed = bool(conn.execute(message_todos.update().where(_key(mid, n), message_todos.c.hurry.is_not(data['hurry']))
                                     .values(hurry=data['hurry'])).rowcount)
     elif data['waits']:
-        changed = put(conn, room, mid, n, by=who, words=words)
+        changed = put(conn, room, mid, n, by=who, words=words, anew='n' not in data)
     else:
         changed = strike(conn, mid, n, by=who)
     return {'todo': _public(conn, of(conn, mid, n, context), context), 'changed': changed}, changed
