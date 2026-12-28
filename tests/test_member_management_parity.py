@@ -360,7 +360,8 @@ def test_complete_registered_api_management_inventory():
     # Three Owner-only custody actions: revoke, verified, drifted.
     # - 2 Retired experimental.topic-list toggle (GET/PUT /api/settings/experimental/topic-list; Step 1a always ON).
     # + 3 his mail by threads: the list, one open thread, and up to where he has seen it.
-    assert len(endpoints) == 539
+    # + 1 his answer to a mail that waits for 「发送」.
+    assert len(endpoints) == 540
     assert ("GET", "/api/settings/experimental/topic-list") not in endpoints
     assert ("PUT", "/api/settings/experimental/topic-list") not in endpoints
     assert ("DELETE", "/api/sessions/{session_id}/empty") in endpoints
