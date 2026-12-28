@@ -20,11 +20,18 @@ import {
   type VaultSandboxSignScheme,
   type VaultSandboxSigningContext,
   type VaultSandboxStatusResult,
+  type VaultSandboxUnlockResult,
   type VaultStateEvent,
   VaultSandboxError,
 } from './vaultSandboxClient';
 import { type BlindBox, type ProtectedRecordEnvelope, type SignatureResult } from './vaultCrypto';
 import { assertVaultEntryAvailable, vaultEntryIssue } from './vaultEntry';
+import { detectVaultPasskeySurface } from './vaultPasskeyDiagnostics';
+import {
+  computeVaultRootSha256,
+  parseWrapMetaCopies,
+  type ParsedWrapMetaCopy,
+} from './vaultPasskeys';
 import { invalidateVaultSandboxPolicy } from './vaultSandboxPolicy';
 import type { ProtectedHdSealResult } from './vaultProtectedHd';
 
@@ -166,6 +173,72 @@ export function vaultUnlocked(): boolean {
 
 export function vaultFreshSetup(): boolean {
   return sessionVault.freshSetup;
+}
+
+/** Ordered passkey copy descriptors for the currently known Protected Vault root. */
+export function getProtectedVaultCopies(): ParsedWrapMetaCopy[] {
+  return parseWrapMetaCopies(sessionVault.wrapMeta);
+}
+
+/**
+ * Best-effort Owner-only telemetry after a real Protected unlock: records verified surface counts,
+ * optional `probe_fp`, and clears any pending 2->1 revoke rollback slot when `rootUnlockProof` is
+ * returned by the sandbox. Never blocks or fails the unlock flow.
+ */
+async function reportProtectedPasskeyVerified(
+  api: Partial<Pick<ApiContextType, 'getVaultSettings' | 'recordVaultPasskeyVerified'>>,
+  activeWrapMeta: string,
+  result: VaultSandboxUnlockResult,
+): Promise<void> {
+  if (typeof api.getVaultSettings !== 'function' || typeof api.recordVaultPasskeyVerified !== 'function') return;
+  try {
+    const settings = await api.getVaultSettings();
+    const passkey = settings?.ok ? settings.passkey : undefined;
+    if (!passkey?.is_owner || !Array.isArray(passkey.keys) || passkey.keys.length === 0) return;
+    const factor =
+      typeof result.copyIndex === 'number' && result.copyIndex >= 0 && result.copyIndex < passkey.keys.length
+        ? passkey.keys[result.copyIndex]
+        : passkey.keys.length === 1
+          ? passkey.keys[0]
+          : null;
+    if (!factor) return;
+    const surface = detectVaultPasskeySurface();
+    const rootSha = result.rootUnlockProof
+      ? (result.rootSha256 || (await computeVaultRootSha256(activeWrapMeta)) || undefined)
+      : undefined;
+    await api.recordVaultPasskeyVerified({
+      factor_id: factor.id,
+      ...surface,
+      ...(result.probeFp ? { probe_fp: result.probeFp } : {}),
+      ...(result.rootUnlockProof
+        ? {
+            rollback_clear_proof: result.rootUnlockProof,
+            ...(rootSha ? { root_sha256: rootSha } : {}),
+          }
+        : {}),
+    });
+  } catch {
+    // Best-effort telemetry must never interfere with a completed unlock.
+  }
+}
+
+/** Best-effort Owner-only drift notice when a matched passkey copy fails with `passkey_prf_mismatch`. */
+export async function reportProtectedPasskeyDrifted(
+  api: Partial<Pick<ApiContextType, 'getVaultSettings' | 'recordVaultPasskeyDrifted'>>,
+  copyIndex: number | undefined,
+): Promise<void> {
+  if (typeof copyIndex !== 'number' || copyIndex < 0) return;
+  if (typeof api.getVaultSettings !== 'function' || typeof api.recordVaultPasskeyDrifted !== 'function') return;
+  try {
+    const settings = await api.getVaultSettings();
+    const passkey = settings?.ok ? settings.passkey : undefined;
+    if (!passkey?.is_owner || !Array.isArray(passkey.keys)) return;
+    const factor = passkey.keys[copyIndex];
+    if (!factor) return;
+    await api.recordVaultPasskeyDrifted({ factor_id: factor.id });
+  } catch {
+    // Best-effort drift reporting must never mask the user's unlock failover path.
+  }
 }
 
 function vaultStatusNow(): ProtectedVaultStatus {
@@ -656,20 +729,25 @@ export function useProtectedVault() {
     setError(null);
   }, [api]);
 
-  const unlockPasskey = useCallback(async () => {
+  const unlockPasskey = useCallback(async (options?: { preferredCredentialId?: string }) => {
     assertDurableSetupReady();
     assertVaultEntryAvailable();
     const wrapMeta = sessionVault.wrapMeta;
     if (!wrapMeta) throw new Error('vault-not-setup');
     const rootAt = rootEpoch;
-    const result = await (await getVaultSandboxClient()).unlock({ wrapMeta });
+    const result = await (await getVaultSandboxClient()).unlock({
+      wrapMeta,
+      ...(options?.preferredCredentialId ? { preferredCredentialId: options.preferredCredentialId } : {}),
+    });
     if (rootEpoch !== rootAt || !sameRoot(sessionVault.wrapMeta, wrapMeta)) {
       throw new VaultSandboxError('sandbox_reset', 'The protected vault changed while unlocking', true);
     }
-    commitUnlocked(result.wrapMeta || wrapMeta, false, result.expiresAt);
+    const activeWrapMeta = result.wrapMeta || wrapMeta;
+    commitUnlocked(activeWrapMeta, false, result.expiresAt);
     setStatus('unlocked');
     setError(null);
-  }, []);
+    void reportProtectedPasskeyVerified(api, activeWrapMeta, result);
+  }, [api]);
 
   const sealValue = useCallback(
     async (

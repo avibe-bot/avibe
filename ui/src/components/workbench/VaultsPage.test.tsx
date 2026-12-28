@@ -1933,3 +1933,93 @@ describe('VaultsPage 2FA chips and Protected TOTP reveal', () => {
     expect(url.searchParams.get('from')).toBe('desktop');
   });
 });
+
+describe('VaultsPage single-key backup banner (Stage-1 gate vs Stage-2 Owner-only)', () => {
+  const apiRecord = api as Record<string, unknown>;
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    delete apiRecord.getVaultSettings;
+    delete apiRecord.saveVaultSettings;
+  });
+
+  const singleKeySettings = {
+    ok: true,
+    settings: { unlock_window_seconds: 600, strict_approvals: false, last_grant_ttl: 'one-time' as const },
+    policy: { windowSeconds: 600, strictApprovals: false, parentValueSealAllowed: true },
+    passkey: {
+      configured: true,
+      protected_count: 4,
+      key_count: 1,
+      max_keys: 2,
+      keys: [
+        {
+          id: 'vaf_1',
+          provider_id: null,
+          independence: 'unverified',
+          created_at: '2026-12-27T06:00:00.000Z',
+          last_verified_at: '2026-12-28T06:00:00.000Z',
+          status: 'active',
+          verified_browser_count: 1,
+          verified_device_count: 1,
+          is_legacy: true,
+        },
+      ],
+      single_key_notice_dismissed: false,
+      can_add: true,
+      can_change: true,
+      can_reset: false,
+      is_owner: true,
+      legacy: true,
+    },
+  };
+
+  it('stays hidden in Stage 1 (default gate false)', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'false');
+    apiRecord.getVaultSettings = vi.fn().mockResolvedValue(singleKeySettings);
+    apiRecord.saveVaultSettings = vi.fn().mockResolvedValue(singleKeySettings);
+    api.listVaultSecrets.mockResolvedValue({ secrets: [] });
+
+    renderPage(remoteOwner);
+    await waitFor(() => expect(apiRecord.getVaultSettings).toHaveBeenCalled());
+    expect(screen.queryByText(en.vaults.settings.passkey.notice.oneText)).toBeNull();
+  });
+
+  it('shows exact approved banner to Owner in Stage 2 and persists permanent dismiss via PATCH /api/vault/settings', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    const getVaultSettings = vi.fn().mockResolvedValue(singleKeySettings);
+    const saveVaultSettings = vi.fn().mockResolvedValue({
+      ...singleKeySettings,
+      passkey: { ...singleKeySettings.passkey, single_key_notice_dismissed: true },
+    });
+    apiRecord.getVaultSettings = getVaultSettings;
+    apiRecord.saveVaultSettings = saveVaultSettings;
+    api.listVaultSecrets.mockResolvedValue({ secrets: [] });
+
+    renderPage(remoteOwner);
+
+    expect(await screen.findByText(en.vaults.settings.passkey.notice.oneText)).toBeTruthy();
+    expect(screen.getByRole('button', { name: en.vaults.settings.passkey.notice.oneAction })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: en.common.close }));
+    await waitFor(() => expect(saveVaultSettings).toHaveBeenCalledWith({ single_key_notice_dismissed: true }));
+    expect(screen.queryByText(en.vaults.settings.passkey.notice.oneText)).toBeNull();
+  });
+
+  it('never renders the single-key backup banner for non-owner Managers', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    const getVaultSettings = vi.fn().mockResolvedValue({
+      ...singleKeySettings,
+      passkey: { configured: true, protected_count: 4, key_count: 1, is_owner: false, can_add: false, can_change: false, can_reset: false },
+    });
+    apiRecord.getVaultSettings = getVaultSettings;
+    api.listVaultSecrets.mockResolvedValue({ secrets: [] });
+
+    renderPage({
+      ...remoteOwner,
+      capabilities: { ...remoteOwner.capabilities, is_instance_owner: false },
+    });
+    await waitFor(() => expect(api.listVaultSecrets).toHaveBeenCalled());
+    expect(getVaultSettings).not.toHaveBeenCalled();
+    expect(screen.queryByText(en.vaults.settings.passkey.notice.oneText)).toBeNull();
+  });
+});

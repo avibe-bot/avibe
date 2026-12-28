@@ -383,4 +383,85 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
     expect(vaultUnlocked()).toBe(false);
     expect(sandbox.resetCount).toBeGreaterThanOrEqual(1);
   });
+
+  it('forwards preferredCredentialId on unlockPasskey and reports /passkey/verified with probe_fp and rollback_clear_proof for Owner', async () => {
+    const { useProtectedVault } = await import('./useProtectedVault');
+    const recordVaultPasskeyVerified = vi.fn().mockResolvedValue({ ok: true });
+    const getVaultSettings = vi.fn().mockResolvedValue({
+      ok: true,
+      passkey: {
+        configured: true,
+        protected_count: 2,
+        key_count: 2,
+        is_owner: true,
+        can_reset: false,
+        keys: [
+          {
+            id: 'vaf_key_0',
+            provider_id: 'apple_passwords',
+            independence: 'verified',
+            created_at: '2026-12-27T06:00:00.000Z',
+            last_verified_at: '2026-12-28T06:00:00.000Z',
+            status: 'active',
+            verified_browser_count: 1,
+            verified_device_count: 1,
+            is_legacy: false,
+          },
+          {
+            id: 'vaf_key_1',
+            provider_id: '1password',
+            independence: 'verified',
+            created_at: '2026-12-28T06:00:00.000Z',
+            last_verified_at: '2026-12-28T06:00:00.000Z',
+            status: 'active',
+            verified_browser_count: 1,
+            verified_device_count: 1,
+            is_legacy: false,
+          },
+        ],
+      },
+    });
+    Object.assign(api, { getVaultSettings, recordVaultPasskeyVerified });
+
+    const { result } = renderHook(() => useProtectedVault());
+    await act(async () => {
+      await result.current.refresh();
+    });
+
+    const proof = 'a'.repeat(64);
+    const rootSha = 'b'.repeat(64);
+    const probeFp = 'c'.repeat(64);
+    sandbox.unlock.mockResolvedValueOnce({
+      state: 'unlocked',
+      wrapMeta: WRAP_META,
+      expiresAt: Date.now() + 60_000,
+      copyIndex: 1,
+      credentialId: 'cred-1',
+      otherCopyCorrupt: false,
+      probeFp,
+      rootUnlockProof: proof,
+      rootSha256: rootSha,
+    });
+
+    await act(async () => {
+      await result.current.unlockPasskey({ preferredCredentialId: 'cred-1' });
+    });
+
+    expect(sandbox.unlock).toHaveBeenCalledWith({ wrapMeta: WRAP_META, preferredCredentialId: 'cred-1' });
+    await vi.waitFor(() => expect(recordVaultPasskeyVerified).toHaveBeenCalledTimes(1));
+    expect(recordVaultPasskeyVerified).toHaveBeenCalledWith(
+      expect.objectContaining({
+        factor_id: 'vaf_key_1',
+        probe_fp: probeFp,
+        rollback_clear_proof: proof,
+        root_sha256: rootSha,
+        device_class: expect.any(String),
+        source_surface: expect.any(String),
+        browser_family: expect.any(String),
+      }),
+    );
+
+    delete (api as Record<string, unknown>).getVaultSettings;
+    delete (api as Record<string, unknown>).recordVaultPasskeyVerified;
+  });
 });

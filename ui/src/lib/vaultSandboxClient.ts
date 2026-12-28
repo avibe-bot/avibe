@@ -110,13 +110,21 @@ import {
   PASSKEY_ROTATE_CANCEL_OP,
   PASSKEY_ROTATE_CREATE_OP,
   PASSKEY_ROTATE_OPS,
+  PASSKEY_ROTATE_RESOLVE_EXPIRED_OP,
+  PASSKEY_ROTATE_REVOKE_OP,
   PASSKEY_ROTATE_VERIFY_OP,
   parsePasskeyRotateAuthorizeResult,
-  parsePasskeyRotateCreateResult,
+  parsePasskeyRotateCreateOrRevokeResult,
+  parsePasskeyRotateRevokeResult,
   parsePasskeyRotateVerifyResult,
   type PasskeyRotateAuthorizeContext,
   type PasskeyRotateAuthorizeResult,
-  type PasskeyRotateCreateResult,
+  type PasskeyRotateCreateOrRevokeResult,
+  type PasskeyRotateExpiredFlow,
+  type PasskeyRotateExpiredOutcome,
+  type PasskeyRotateRecordInput,
+  type PasskeyRotateRevokeResult,
+  type PasskeyRotateRevokeSampleRecord,
   type PasskeyRotateSampleRecord,
   type PasskeyRotateVerifyContext,
   type PasskeyRotateVerifyResult,
@@ -146,7 +154,9 @@ type OptionalSandboxOp =
   | typeof PROTECTED_HD_OP
   | (typeof STANDARD_UPGRADE_OPS)[number]
   | (typeof STANDARD_UPGRADE_KEY_OPS)[number]
-  | (typeof PASSKEY_ROTATE_OPS)[number];
+  | (typeof PASSKEY_ROTATE_OPS)[number]
+  | typeof PASSKEY_ROTATE_REVOKE_OP
+  | typeof PASSKEY_ROTATE_RESOLVE_EXPIRED_OP;
 /** Protected seed-phrase wallets (contract rev0.7): offered only when the pinned build lists it. */
 export const PROTECTED_HD_OP = 'sealHdWallet' as const;
 // The pinned sandbox's own ceremony deadline (35 minutes, so a person can write the words down
@@ -310,6 +320,12 @@ export type VaultSandboxUnlockResult = {
   expiresAt?: number;
   wrapMeta?: string;
   policy?: VaultSessionPolicy;
+  copyIndex?: number;
+  credentialId?: string;
+  otherCopyCorrupt?: boolean;
+  probeFp?: string;
+  rootUnlockProof?: string;
+  rootSha256?: string;
 };
 
 export type VaultSandboxSealResult = {
@@ -1139,7 +1155,7 @@ export class VaultSandboxClient {
     );
   }
 
-  async unlock(payload: { wrapMeta: string }): Promise<VaultSandboxUnlockResult> {
+  async unlock(payload: { wrapMeta: string; preferredCredentialId?: string }): Promise<VaultSandboxUnlockResult> {
     // Pull the freshest daemon policy and pass it (protocol v2 §6.5): a settings change made in
     // another tab only broadcasts a lock, not the new policy, and the handshake fetch is
     // best-effort, so the cached mirror alone can carry stale settings. The sandbox applies the
@@ -1150,7 +1166,11 @@ export class VaultSandboxClient {
     await refreshVaultSandboxPolicy();
     return this.request<VaultSandboxUnlockResult>(
       'unlock',
-      { wrapMeta: payload.wrapMeta, policy: getVaultSandboxPolicy() },
+      {
+        wrapMeta: payload.wrapMeta,
+        policy: getVaultSandboxPolicy(),
+        ...(payload.preferredCredentialId ? { preferredCredentialId: payload.preferredCredentialId } : {}),
+      },
       { timeoutMs: INTERACTIVE_TIMEOUT_MS },
     );
   }
@@ -1510,8 +1530,16 @@ export class VaultSandboxClient {
     return true;
   }
 
+  async supportsPasskeyRevoke(): Promise<boolean> {
+    return (await this.supportsPasskeyRotate()) && (await this.supports(PASSKEY_ROTATE_REVOKE_OP));
+  }
+
   async authorizePasskeyRotate(
-    payload: { context: PasskeyRotateAuthorizeContext; wrapMeta: string },
+    payload: {
+      context: PasskeyRotateAuthorizeContext;
+      wrapMeta: string;
+      existingProviderId?: string | null;
+    },
     authorizationWindow?: string,
   ): Promise<PasskeyRotateAuthorizeResult> {
     if (!(await this.supportsPasskeyRotate())) {
@@ -1519,7 +1547,11 @@ export class VaultSandboxClient {
     }
     const result = await this.request<unknown>(
       PASSKEY_ROTATE_AUTHORIZE_OP,
-      { context: payload.context, wrapMeta: payload.wrapMeta },
+      {
+        context: payload.context,
+        wrapMeta: payload.wrapMeta,
+        ...(payload.existingProviderId !== undefined ? { existingProviderId: payload.existingProviderId } : {}),
+      },
       { timeoutMs: INTERACTIVE_TIMEOUT_MS, interactive: true, authorizationWindow },
     );
     const parsed = parsePasskeyRotateAuthorizeResult(result, payload.context);
@@ -1535,12 +1567,16 @@ export class VaultSandboxClient {
       serverNonce: string;
       vaultUserHandle: string;
       authzRegistrationOptions: Record<string, unknown>;
+      records?: PasskeyRotateRecordInput[];
+      existingProviderId?: string | null;
     },
     authorizationWindow?: string,
-  ): Promise<PasskeyRotateCreateResult> {
+  ): Promise<PasskeyRotateCreateOrRevokeResult> {
     if (!(await this.supportsPasskeyRotate())) {
       throw new VaultSandboxError('passkey_rotate_unavailable', 'This sandbox build cannot change the passkey');
     }
+    // NEVER forward any legacy-Apple override flag from the Avibe page: Step-2 retries,
+    // legacy-Apple confirmation, and halfway revoke happen strictly inside the top-level sandbox window.
     const result = await this.request<unknown>(
       PASSKEY_ROTATE_CREATE_OP,
       {
@@ -1548,10 +1584,12 @@ export class VaultSandboxClient {
         serverNonce: payload.serverNonce,
         vaultUserHandle: payload.vaultUserHandle,
         authzRegistrationOptions: payload.authzRegistrationOptions,
+        ...(payload.records !== undefined ? { records: payload.records } : {}),
+        ...(payload.existingProviderId !== undefined ? { existingProviderId: payload.existingProviderId } : {}),
       },
       { timeoutMs: INTERACTIVE_TIMEOUT_MS, interactive: true, authorizationWindow },
     );
-    const parsed = parsePasskeyRotateCreateResult(result, payload.rotationId);
+    const parsed = parsePasskeyRotateCreateOrRevokeResult(result, payload.rotationId);
     if (!parsed) {
       throw new VaultSandboxError('passkey_rotate_result_invalid', 'Sandbox returned an unexpected replacement passkey');
     }
@@ -1562,7 +1600,7 @@ export class VaultSandboxClient {
     payload: {
       context: PasskeyRotateVerifyContext;
       stagedNewWrapMeta: string;
-      sampleRecord: PasskeyRotateSampleRecord;
+      sampleRecord: PasskeyRotateSampleRecord | null;
     },
     authorizationWindow?: string,
   ): Promise<PasskeyRotateVerifyResult> {
@@ -1583,6 +1621,45 @@ export class VaultSandboxClient {
       throw new VaultSandboxError('passkey_rotate_result_invalid', 'Sandbox returned an unexpected passkey verification proof');
     }
     return parsed;
+  }
+
+  async revokePasskeyRotate(payload: {
+    rotationId: string;
+    records: PasskeyRotateRecordInput[];
+    sampleRecord?: PasskeyRotateRevokeSampleRecord | null;
+    vaultUserHandle?: string;
+  }): Promise<PasskeyRotateRevokeResult> {
+    if (!(await this.supportsPasskeyRevoke())) {
+      throw new VaultSandboxError('passkey_rotate_unavailable', 'This sandbox build cannot revoke a passkey');
+    }
+    const result = await this.request<unknown>(
+      PASSKEY_ROTATE_REVOKE_OP,
+      {
+        rotationId: payload.rotationId,
+        records: payload.records,
+        ...(payload.sampleRecord !== undefined ? { sampleRecord: payload.sampleRecord } : {}),
+        ...(payload.vaultUserHandle !== undefined ? { vaultUserHandle: payload.vaultUserHandle } : {}),
+      },
+      { timeoutMs: INTERACTIVE_TIMEOUT_MS },
+    );
+    const parsed = parsePasskeyRotateRevokeResult(result, payload.rotationId);
+    if (!parsed) {
+      throw new VaultSandboxError('passkey_rotate_result_invalid', 'Sandbox returned an unexpected passkey revocation payload');
+    }
+    return parsed;
+  }
+
+  async resolvePasskeyRotateExpired(payload: {
+    rotationId?: string;
+    outcome: PasskeyRotateExpiredOutcome;
+    flow: PasskeyRotateExpiredFlow;
+  }): Promise<void> {
+    if (!(await this.supports(PASSKEY_ROTATE_RESOLVE_EXPIRED_OP))) return;
+    await this.request<unknown>(PASSKEY_ROTATE_RESOLVE_EXPIRED_OP, {
+      ...(payload.rotationId ? { rotationId: payload.rotationId } : {}),
+      outcome: payload.outcome,
+      flow: payload.flow,
+    });
   }
 
   async cancelPasskeyRotate(): Promise<void> {

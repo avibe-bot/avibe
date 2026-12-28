@@ -34,6 +34,7 @@ import {
   type VaultAuditEvent,
   type VaultCapabilities,
   type VaultGrant,
+  type VaultPasskeyStatus,
   type VaultRequest,
   type VaultRevealContextResult,
   type VaultSecret,
@@ -44,8 +45,9 @@ import { VaultHandoffDone } from '../ui/vault-handoff-done';
 import { VaultPendingRequests } from '../ui/vault-pending-requests';
 import { VaultGeneratedOriginBadge } from '../ui/vault-generated-origin';
 import { VaultEnvImportDialog } from '../ui/vault-env-import-dialog';
+import { VaultKeyNoticeBanner } from '../ui/vault-key-notice';
 import { VaultSecretDialog } from '../ui/vault-secret-dialog';
-import { VaultSettingsDialog } from '../ui/vault-settings-dialog';
+import { VaultSettingsDialog, type VaultSettingsInitialIntent } from '../ui/vault-settings-dialog';
 import { VaultTotpRevealDialog } from '../ui/vault-totp-reveal-dialog';
 import { VaultStandardRevealDialog, VaultStandardRevealSetupDialog } from '../ui/vault-standard-reveal-dialog';
 import { VaultStandardUpgradeDialog } from '../ui/vault-standard-upgrade-dialog';
@@ -788,6 +790,8 @@ export const VaultsPage: React.FC = () => {
   const [importing, setImporting] = useState<{ startProtected?: boolean; desktopHandoff?: boolean } | null>(null);
   const [totpTarget, setTotpTarget] = useState<{ secretName: string; field: string } | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsIntent, setSettingsIntent] = useState<VaultSettingsInitialIntent | null>(null);
+  const [passkeyStatusOverride, setPasskeyStatusOverride] = useState<VaultPasskeyStatus | null | undefined>(undefined);
   const [showAudit, setShowAudit] = useState(false);
   const [audit, setAudit] = useState<VaultAuditEvent[] | null>(null);
   const [auditFailed, setAuditFailed] = useState(false);
@@ -899,10 +903,28 @@ export const VaultsPage: React.FC = () => {
   }, [canUseVaultSecrets, step, clearStep]);
 
   useEffect(() => {
-    if (!canManageVaultSecrets || step?.kind !== 'passkey-change') return;
+    if (!canManageVaultSecrets || (step?.kind !== 'passkey-change' && step?.kind !== 'passkey-add')) return;
+    setSettingsIntent(step.kind === 'passkey-add' ? { kind: 'add' } : null);
     setShowSettings(true);
     clearStep();
   }, [canManageVaultSecrets, step, clearStep]);
+
+  const openSettingsDialog = useCallback((intent: VaultSettingsInitialIntent | null = null) => {
+    setSettingsIntent(intent);
+    setShowSettings(true);
+  }, []);
+
+  const handleSettingsOpenChange = useCallback((open: boolean) => {
+    setShowSettings(open);
+    if (!open) setSettingsIntent(null);
+  }, []);
+
+  const onBannerAddSecond = useCallback(() => openSettingsDialog({ kind: 'add' }), [openSettingsDialog]);
+  const onBannerReplaceKey = useCallback(
+    (factorId: string) => openSettingsDialog({ kind: 'replace', targetFactorId: factorId }),
+    [openSettingsDialog],
+  );
+  const onBannerOpenSettings = useCallback(() => openSettingsDialog(null), [openSettingsDialog]);
 
   const refresh = useCallback(async (): Promise<VaultSecret[] | null> => {
     let liveSecrets: VaultSecret[] | null = null;
@@ -1732,7 +1754,7 @@ export const VaultsPage: React.FC = () => {
               variant={showSettings ? 'secondary' : 'ghost'}
               size="icon"
               className="max-sm:border max-sm:border-border max-sm:bg-surface"
-              onClick={() => setShowSettings(true)}
+              onClick={() => openSettingsDialog(null)}
               aria-label={t('vaults.settings.title')}
             >
               <Settings className="size-4" />
@@ -1766,6 +1788,15 @@ export const VaultsPage: React.FC = () => {
           </>
         }
       />
+      {canManageVaultSecrets && isInstanceOwner ? (
+        <VaultKeyNoticeBanner
+          enabled={canManageVaultSecrets && isInstanceOwner}
+          externalStatus={passkeyStatusOverride}
+          onAddSecond={onBannerAddSecond}
+          onReplaceKey={onBannerReplaceKey}
+          onOpenSettings={onBannerOpenSettings}
+        />
+      ) : null}
       {error && (
         <div className="rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive-ink">{error}</div>
       )}
@@ -1936,7 +1967,14 @@ export const VaultsPage: React.FC = () => {
       {canManageVaultSecrets ? (
         <LazyDialogSlot
           open={showSettings}
-          render={() => <VaultSettingsDialog open={showSettings} onOpenChange={setShowSettings} />}
+          render={() => (
+            <VaultSettingsDialog
+              open={showSettings}
+              onOpenChange={handleSettingsOpenChange}
+              initialIntent={settingsIntent}
+              onPasskeyStatusChange={setPasskeyStatusOverride}
+            />
+          )}
         />
       ) : null}
       {canUseVaultSecrets && totpTarget ? (

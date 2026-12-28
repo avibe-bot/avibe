@@ -1,0 +1,296 @@
+import type { TFunction } from 'i18next';
+
+import type { VaultPasskeyKeySummary, VaultPasskeyProviderId, VaultPasskeyStatus } from '@/context/ApiContext';
+import { isTwoPasskeysManagementEnabled } from './vaultTwoPasskeysGate';
+
+const LATIN_EDGE = { start: /^(?=\w)/, end: /(?<=\w)$/ };
+const RECORD_ONLY_FIELDS = ['scheme', 'record_meta', 'dek_nonce', 'wrapped_dek'] as const;
+
+/** Set an ASCII/Latin/digit token cleanly into Chinese prose with surrounding spaces where needed. */
+function setIntoZh(name: string): string {
+  return name.replace(LATIN_EDGE.start, ' ').replace(LATIN_EDGE.end, ' ');
+}
+
+function isZh(language: string): boolean {
+  return language.toLowerCase().startsWith('zh');
+}
+
+export function isSameLocalDay(aIso: string, bIso: string): boolean {
+  const a = new Date(aIso);
+  const b = new Date(bIso);
+  if (Number.isNaN(a.getTime()) || Number.isNaN(b.getTime())) return false;
+  return a.toDateString() === b.toDateString();
+}
+
+export function isTodayLocal(iso: string, now = Date.now()): boolean {
+  return isSameLocalDay(iso, new Date(now).toISOString());
+}
+
+/** A day in the reader's language, with its year once that is a year or more ago. */
+export function formatVaultDay(iso: string, language: string, now = Date.now()): string {
+  const day = new Date(iso);
+  if (Number.isNaN(day.getTime())) return '';
+  const old = Math.abs(now - day.getTime()) > 365 * 86_400_000;
+  const text = new Intl.DateTimeFormat(language, {
+    month: 'long',
+    day: 'numeric',
+    ...(old ? { year: 'numeric' } : {}),
+  }).format(day);
+  return isZh(language) ? text.replace(/\d+/g, ' $& ').trim() : text;
+}
+
+export function formatVaultClock(iso: string, language: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return new Intl.DateTimeFormat(language, {
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: false,
+  }).format(date);
+}
+
+/** Human-readable place name for a known provider_id, or null when unrecorded/unknown. */
+export function vaultPasskeyPlaceName(
+  providerId: VaultPasskeyProviderId | string | null | undefined,
+  t: TFunction,
+): string | null {
+  switch (providerId) {
+    case 'apple_passwords':
+      return t('vaults.settings.passkey.providers.applePasswords');
+    case '1password':
+      return '1Password';
+    case 'bitwarden':
+      return 'Bitwarden';
+    case 'dashlane':
+      return 'Dashlane';
+    case 'proton_pass':
+      return 'Proton Pass';
+    case 'keepassxc':
+      return 'KeePassXC';
+    case 'google_password_manager':
+      return t('vaults.settings.passkey.providers.googlePasswordManager');
+    case 'chrome_mac':
+      return t('vaults.settings.passkey.providers.chromeLocal');
+    case 'security_key':
+      return t('vaults.settings.passkey.providers.securityKey');
+    default:
+      return null;
+  }
+}
+
+/** Whether a key was created after places were recorded, yet the browser did not identify its store. */
+export function isPasskeyPlaceUnidentified(key: Pick<VaultPasskeyKeySummary, 'provider_id' | 'is_legacy'>): boolean {
+  return key.provider_id === 'unknown' || (!key.is_legacy && key.provider_id === null);
+}
+
+/** Whether any key in the pair lacks verified independent store identity. */
+export function hasUnverifiedPasskeyIndependence(keys: readonly Pick<VaultPasskeyKeySummary, 'independence' | 'provider_id'>[]): boolean {
+  return keys.some((key) => key.independence === 'unverified' || key.provider_id === null || key.provider_id === 'unknown');
+}
+
+function sharesDateOnlyName(
+  key: VaultPasskeyKeySummary,
+  beside: VaultPasskeyKeySummary | null | undefined,
+  t: TFunction,
+): boolean {
+  if (!beside || beside.id === key.id) return false;
+  return !vaultPasskeyPlaceName(key.provider_id, t)
+    && !vaultPasskeyPlaceName(beside.provider_id, t)
+    && isSameLocalDay(key.created_at, beside.created_at);
+}
+
+/**
+ * What a passkey is called everywhere (ui/design: kit/vault-keys.ts):
+ * the store name when known, else dynamically formatted from that key's own `created_at`
+ * in the reader's locale, with `HH:MM` appended when both keys share the same day.
+ */
+export function formatVaultPasskeyName(
+  key: VaultPasskeyKeySummary,
+  t: TFunction,
+  language: string,
+  beside?: VaultPasskeyKeySummary | null,
+  now = Date.now(),
+): string {
+  const place = vaultPasskeyPlaceName(key.provider_id, t);
+  if (place) return place;
+  const day = formatVaultDay(key.created_at, language, now);
+  if (sharesDateOnlyName(key, beside, t)) {
+    const time = formatVaultClock(key.created_at, language);
+    return t('vaults.settings.passkey.nameFromDateTime', { day, time });
+  }
+  return t('vaults.settings.passkey.nameFromDate', { day });
+}
+
+/** Passkey name formatted for inline prose: e.g. ` 1Password ` or `「12 月 27 日建的通行密钥」` in zh. */
+export function formatVaultPasskeyInText(
+  key: VaultPasskeyKeySummary,
+  t: TFunction,
+  language: string,
+  beside?: VaultPasskeyKeySummary | null,
+  now = Date.now(),
+): string {
+  const place = vaultPasskeyPlaceName(key.provider_id, t);
+  const name = formatVaultPasskeyName(key, t, language, beside, now);
+  if (!isZh(language)) return name;
+  return place ? setIntoZh(place) : `「${name}」`;
+}
+
+/** Passkey name wrapped in quotes when naming a failing/referenced key at the start of a sentence. */
+export function formatVaultPasskeyQuoted(
+  key: VaultPasskeyKeySummary,
+  t: TFunction,
+  language: string,
+  beside?: VaultPasskeyKeySummary | null,
+  now = Date.now(),
+): string {
+  const name = formatVaultPasskeyName(key, t, language, beside, now);
+  return isZh(language) ? `「${name}」` : `"${name}"`;
+}
+
+/**
+ * Short label for compact button CTAs (e.g. phone buttons: `用 14:20 那把确认` / `Confirm with 14:20 passkey`).
+ */
+export function formatVaultPasskeyShort(
+  key: VaultPasskeyKeySummary,
+  t: TFunction,
+  language: string,
+  beside?: VaultPasskeyKeySummary | null,
+  now = Date.now(),
+): string {
+  const place = vaultPasskeyPlaceName(key.provider_id, t);
+  if (place) return isZh(language) ? setIntoZh(place) : place;
+  if (sharesDateOnlyName(key, beside, t)) {
+    const time = formatVaultClock(key.created_at, language);
+    return isZh(language)
+      ? ` ${time} 那把`
+      : t('vaults.settings.passkey.shortFromTime', { time });
+  }
+  const day = formatVaultDay(key.created_at, language, now);
+  return isZh(language)
+    ? setIntoZh(`${day}那把`)
+    : t('vaults.settings.passkey.shortFromDate', { day });
+}
+
+/**
+ * The single quiet fact line under a passkey's name in Settings (exact match to approved Show Page,
+ * `kit/vault-keys.ts:keyFact`). No timer reminders, no extra browser/device counts on screen.
+ */
+export function formatVaultPasskeyFact(
+  key: VaultPasskeyKeySummary,
+  t: TFunction,
+  language: string,
+  now = Date.now(),
+): string {
+  const refIso = key.last_verified_at || key.created_at;
+  const today = isTodayLocal(refIso, now);
+  const day = today ? t('vaults.settings.passkey.factToday') : formatVaultDay(refIso, language, now);
+
+  if (key.status === 'dead') {
+    return today
+      ? t('vaults.settings.passkey.factDeadToday')
+      : t('vaults.settings.passkey.factDeadOnDay', { day });
+  }
+  if (key.status === 'drifted') {
+    return today
+      ? t('vaults.settings.passkey.factDriftedToday')
+      : t('vaults.settings.passkey.factDriftedOnDay', { day });
+  }
+  if (key.last_verified_at) {
+    const elapsed = now - new Date(key.last_verified_at).getTime();
+    if (Number.isFinite(elapsed) && elapsed >= 0 && elapsed < 5 * 60_000) {
+      return t('vaults.settings.passkey.factVerifiedJustNow');
+    }
+    return today
+      ? t('vaults.settings.passkey.factUsedToday')
+      : t('vaults.settings.passkey.factUsedOnDay', { day });
+  }
+  return today
+    ? t('vaults.settings.passkey.factCreatedToday')
+    : t('vaults.settings.passkey.factCreatedOnDay', { day });
+}
+
+export type ParsedWrapMetaCopy = {
+  credentialId: string | null;
+  index: number;
+};
+
+/** Extract ordered passkey copy descriptors from a serialized `wrap_meta` JSON string. */
+export function parseWrapMetaCopies(wrapMeta: string | null | undefined): ParsedWrapMetaCopy[] {
+  if (!wrapMeta) return [];
+  try {
+    const parsed = JSON.parse(wrapMeta) as { copies?: unknown };
+    if (!Array.isArray(parsed.copies)) return [];
+    const result: ParsedWrapMetaCopy[] = [];
+    parsed.copies.forEach((copy, index) => {
+      if (!copy || typeof copy !== 'object') return;
+      const entry = copy as { kind?: unknown; credential_id?: unknown };
+      if (entry.kind !== 'passkey') return;
+      const cred = typeof entry.credential_id === 'string' && entry.credential_id.length > 0
+        ? entry.credential_id
+        : null;
+      result.push({ credentialId: cred, index });
+    });
+    return result;
+  } catch {
+    return [];
+  }
+}
+
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+export type VaultKeyNoticeState =
+  | { kind: 'one' }
+  | { kind: 'stopped'; failed: VaultPasskeyKeySummary; other: VaultPasskeyKeySummary }
+  | { kind: 'drifted'; failed: VaultPasskeyKeySummary; other: VaultPasskeyKeySummary };
+
+export function deriveVaultKeyNoticeState(
+  passkey: VaultPasskeyStatus | null | undefined,
+  twoPasskeysEnabled = isTwoPasskeysManagementEnabled(),
+): VaultKeyNoticeState | null {
+  if (!passkey?.configured || !passkey.is_owner) return null;
+  const keys = Array.isArray(passkey.keys) ? passkey.keys : [];
+  if (keys.length >= 2) {
+    const dead = keys.find((key) => key.status === 'dead');
+    if (dead) {
+      const other = keys.find((key) => key.id !== dead.id && key.status !== 'dead') ?? keys.find((key) => key.id !== dead.id);
+      if (other) return { kind: 'stopped', failed: dead, other };
+    }
+    const drifted = keys.find((key) => key.status === 'drifted');
+    if (drifted) {
+      const other = keys.find((key) => key.id !== drifted.id);
+      if (other) return { kind: 'drifted', failed: drifted, other };
+    }
+    return null;
+  }
+  const keyCount = passkey.key_count ?? keys.length;
+  if (twoPasskeysEnabled && keyCount === 1 && passkey.single_key_notice_dismissed === false) {
+    return { kind: 'one' };
+  }
+  return null;
+}
+
+/**
+ * Compute canonical `root_sha256` (64 lowercase hex) matching backend `vault_policy.identity_hash(base)`
+ * for `POST /api/vault/passkey/verified` when clearing a pending revoke-rollback record.
+ */
+export async function computeVaultRootSha256(wrapMeta: string | null | undefined): Promise<string | null> {
+  if (!wrapMeta || typeof crypto === 'undefined' || !crypto.subtle) return null;
+  try {
+    const parsed = JSON.parse(wrapMeta) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const base: Record<string, unknown> = { ...parsed };
+    for (const field of RECORD_ONLY_FIELDS) delete base[field];
+    const encoded = new TextEncoder().encode(canonicalJson(base));
+    const digest = await crypto.subtle.digest('SHA-256', encoded);
+    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  } catch {
+    return null;
+  }
+}

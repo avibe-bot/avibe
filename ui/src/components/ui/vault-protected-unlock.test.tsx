@@ -25,6 +25,15 @@ vi.mock('@/context/apiContextInstance', async (original) => ({
   useOptionalApi: () => optionalApiState.current,
 }));
 
+const mockProtectedCopies = vi.hoisted(() => ({ current: [] as Array<{ credentialId: string | null; index: number }> }));
+const mockReportDrifted = vi.hoisted(() => vi.fn());
+
+vi.mock('@/lib/useProtectedVault', async (original) => ({
+  ...await original<typeof import('@/lib/useProtectedVault')>(),
+  getProtectedVaultCopies: () => mockProtectedCopies.current,
+  reportProtectedPasskeyDrifted: mockReportDrifted,
+}));
+
 import { VaultProtectedUnlock } from './vault-protected-unlock';
 
 type Vault = ComponentProps<typeof VaultProtectedUnlock>['vault'];
@@ -73,7 +82,7 @@ const locales = [
   {
     lng: 'zh',
     title: '当前浏览器环境无法使用受保护的 Vault',
-    setup: '添加 passkey',
+    setup: '添加通行密钥',
     unlock: '用 passkey 解锁',
     guidance: '请使用兼容的浏览器。在运行 Avibe 的电脑上，通过 localhost 或 127.0.0.1 打开保险库；在其他设备上，使用你的 HTTPS avibe.bot 地址。不支持局域网 HTTP 地址（如 192.168.x.x）。',
   },
@@ -282,7 +291,7 @@ describe('lost passkey dialog from VaultProtectedUnlock', () => {
     });
 
     fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.lostLink }));
-    expect(await screen.findByText('2 Protected items can only be opened or changed with this passkey.')).toBeTruthy();
+    expect(await screen.findByText('Protected entries open only with this passkey, and only it can change them.')).toBeTruthy();
     expect(screen.getByText(en.vaults.settings.passkey.lostDialog.protectedFactSynced)).toBeTruthy();
     expect(screen.getByText(en.vaults.settings.passkey.lostDialog.protectedFactStandard)).toBeTruthy();
     expect(screen.queryByRole('button', { name: en.vaults.settings.passkey.lostDialog.resetAction })).toBeNull();
@@ -359,7 +368,7 @@ describe('lost passkey dialog from VaultProtectedUnlock', () => {
     });
 
     fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.lostLink }));
-    expect(await screen.findByText('2 Protected items can only be opened or changed with this passkey.')).toBeTruthy();
+    expect(await screen.findByText('Protected entries open only with this passkey, and only it can change them.')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.lostDialog.gotIt }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 
@@ -367,7 +376,7 @@ describe('lost passkey dialog from VaultProtectedUnlock', () => {
     fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.lostLink }));
 
     expect((await screen.findByRole('alert')).textContent).toBe('settings unavailable');
-    expect(screen.queryByText('2 Protected items can only be opened or changed with this passkey.')).toBeNull();
+    expect(screen.queryByText('Protected entries open only with this passkey, and only it can change them.')).toBeNull();
   });
 });
 
@@ -402,5 +411,144 @@ describe('plain-language passkey unlock failure copy', () => {
 
     fireEvent.click(screen.getByRole('button', { name: translation.vaults.protectedUnlock.unlockWithPasskey }));
     await waitFor(() => expect(setError).toHaveBeenLastCalledWith(expected));
+  });
+});
+
+describe('Two Independent Passkeys unlock failover & none-open screens', () => {
+  afterEach(() => {
+    mockProtectedCopies.current = [];
+    mockReportDrifted.mockReset();
+    optionalApiState.current = undefined;
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  it('offers 改用 <另一把> 继续 with preferredCredentialId on 2-key PRF mismatch, reports /drifted, and shows both-fail screen if second key also fails', async () => {
+    vi.stubGlobal('location', new URL('http://127.0.0.1:5123'));
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('crypto', webcrypto);
+    mockProtectedCopies.current = [
+      { credentialId: 'cred-0', index: 0 },
+      { credentialId: 'cred-1', index: 1 },
+    ];
+    optionalApiState.current = {
+      getVaultSettings: vi.fn().mockResolvedValue({
+        ok: true,
+        passkey: {
+          configured: true,
+          protected_count: 5,
+          key_count: 2,
+          is_owner: true,
+          can_reset: false,
+          keys: [
+            {
+              id: 'vaf_0',
+              provider_id: null,
+              independence: 'unverified',
+              created_at: '2026-12-27T06:00:00.000Z',
+              last_verified_at: '2026-12-28T06:00:00.000Z',
+              status: 'active',
+              verified_browser_count: 1,
+              verified_device_count: 1,
+              is_legacy: true,
+            },
+            {
+              id: 'vaf_1',
+              provider_id: '1password',
+              independence: 'verified',
+              created_at: '2026-12-28T08:00:00.000Z',
+              last_verified_at: '2026-12-28T08:00:00.000Z',
+              status: 'active',
+              verified_browser_count: 1,
+              verified_device_count: 1,
+              is_legacy: false,
+            },
+          ],
+        },
+      }),
+      resetVaultPasskey: vi.fn(),
+    };
+
+    const i18n = createInstance();
+    await i18n.use(initReactI18next).init({ lng: 'zh', resources: { zh: { translation: zh } } });
+    const setError = vi.fn();
+    const unlockPasskey = vi
+      .fn()
+      .mockRejectedValueOnce(
+        Object.assign(new Error('prf mismatch'), {
+          code: 'passkey_prf_mismatch',
+          diagnostics: { factor_match: 'matched', copy_index: 0 },
+        }),
+      )
+      .mockRejectedValueOnce(
+        Object.assign(new Error('prf mismatch 2'), {
+          code: 'passkey_prf_mismatch',
+          diagnostics: { factor_match: 'matched', copy_index: 1 },
+        }),
+      );
+
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultProtectedUnlock vault={{ ...lockedVault('locked'), unlockPasskey, setError }} secretName="STRIPE_LIVE_KEY" />
+      </I18nextProvider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: zh.vaults.protectedUnlock.unlockWithPasskey }));
+
+    // Drift reported for copy 0, and failover CTA names 1Password.
+    await waitFor(() => expect(mockReportDrifted).toHaveBeenCalledWith(optionalApiState.current, 0));
+    const failoverBtn = await screen.findByRole('button', { name: /改用 1Password 继续/ });
+    expect(screen.getByText('12 月 27 日建的通行密钥打不开保护档了')).toBeTruthy();
+
+    // Clicking failover passes preferredCredentialId of the OTHER copy (`cred-1`).
+    fireEvent.click(failoverBtn);
+    await waitFor(() => expect(unlockPasskey).toHaveBeenNthCalledWith(2, { preferredCredentialId: 'cred-1' }));
+
+    // When the second key also fails, shows exact both-fail screen (no delete advice!).
+    expect(await screen.findByText('两把通行密钥都打不开保护档')).toBeTruthy();
+    expect(screen.getByText('先别删任何一把通行密钥。')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '再试一次' })).toBeTruthy();
+  });
+
+  it('offers 改用另一把继续 on 2-key cancel and shows only-fail screen on 1-key PRF mismatch', async () => {
+    vi.stubGlobal('location', new URL('http://127.0.0.1:5123'));
+    vi.stubGlobal('isSecureContext', true);
+    vi.stubGlobal('crypto', webcrypto);
+    const i18n = createInstance();
+    await i18n.use(initReactI18next).init({ lng: 'zh', resources: { zh: { translation: zh } } });
+
+    // 2-key cancel -> offers failover to copy 1
+    mockProtectedCopies.current = [
+      { credentialId: 'cred-0', index: 0 },
+      { credentialId: 'cred-1', index: 1 },
+    ];
+    const unlockCancel = vi
+      .fn()
+      .mockRejectedValueOnce(Object.assign(new Error('cancelled'), { code: 'passkey_cancelled' }))
+      .mockResolvedValueOnce(undefined);
+    const view = render(
+      <I18nextProvider i18n={i18n}>
+        <VaultProtectedUnlock vault={{ ...lockedVault('locked'), unlockPasskey: unlockCancel, setError: vi.fn() }} />
+      </I18nextProvider>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: zh.vaults.protectedUnlock.unlockWithPasskey }));
+    const switchBtn = await screen.findByRole('button', { name: /改用另一把继续/ });
+    fireEvent.click(switchBtn);
+    await waitFor(() => expect(unlockCancel).toHaveBeenNthCalledWith(2, { preferredCredentialId: 'cred-1' }));
+    view.unmount();
+
+    // 1-key PRF mismatch -> exact only-fail screen
+    mockProtectedCopies.current = [{ credentialId: 'cred-only', index: 0 }];
+    const unlockOnlyFail = vi.fn().mockRejectedValueOnce(
+      Object.assign(new Error('prf mismatch'), { code: 'passkey_prf_mismatch' }),
+    );
+    render(
+      <I18nextProvider i18n={i18n}>
+        <VaultProtectedUnlock vault={{ ...lockedVault('locked'), unlockPasskey: unlockOnlyFail, setError: vi.fn() }} />
+      </I18nextProvider>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: zh.vaults.protectedUnlock.unlockWithPasskey }));
+    expect(await screen.findByText('这把通行密钥打不开保护档了')).toBeTruthy();
+    expect(screen.getByText('先别删任何一把通行密钥。')).toBeTruthy();
   });
 });

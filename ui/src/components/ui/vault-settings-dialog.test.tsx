@@ -30,6 +30,10 @@ const applyPasskeyChangedState = vi.hoisted(() => vi.fn());
 const reconcilePasskeyChangeCommit = vi.hoisted(() => vi.fn());
 const runPasskeyChangeStep1 = vi.hoisted(() => vi.fn());
 const runPasskeyChangeStep2 = vi.hoisted(() => vi.fn());
+const runPasskeyChangeAuthorize = vi.hoisted(() => vi.fn());
+const runPasskeyChangeCreateAndStage = vi.hoisted(() => vi.fn());
+const runPasskeyChangeRevoke = vi.hoisted(() => vi.fn());
+const abortAuthorizedPasskeySession = vi.hoisted(() => vi.fn());
 const openVaultsInBrowser = vi.hoisted(() => vi.fn());
 
 vi.mock('@/context/ApiContext', () => ({
@@ -46,6 +50,10 @@ vi.mock('@/lib/vaultPasskeyChange', async (original) => ({
   reconcilePasskeyChangeCommit,
   runPasskeyChangeStep1,
   runPasskeyChangeStep2,
+  runPasskeyChangeAuthorize,
+  runPasskeyChangeCreateAndStage,
+  runPasskeyChangeRevoke,
+  abortAuthorizedPasskeySession,
 }));
 
 vi.mock('@/lib/vaultBrowserHandoff', async (original) => ({
@@ -296,7 +304,7 @@ describe('VaultSettingsDialog passkey section states', () => {
     await renderDialog('zh');
 
     expect(await screen.findByText('已设置 · 保护着 5 个条目')).toBeTruthy();
-    expect(screen.getByText('只有所有者能更换或重置。')).toBeTruthy();
+    expect(screen.getByText('只有所有者能添加或更换。')).toBeTruthy();
     expect(screen.queryByRole('button', { name: zh.vaults.settings.passkey.reset })).toBeNull();
     expect(screen.queryByRole('button', { name: zh.vaults.settings.passkey.change })).toBeNull();
     expect(screen.queryByRole('button', { name: zh.vaults.settings.passkey.lostLink })).toBeNull();
@@ -321,7 +329,7 @@ describe('VaultSettingsDialog passkey section states', () => {
       await renderDialog('zh');
 
       expect(await screen.findByText('上次更换没有完成，旧通行密钥照常能用。')).toBeTruthy();
-      expect(screen.queryByText('那次新建的通行密钥没有用上，可以删掉。')).toBeNull();
+      expect(screen.queryByText('那次新建的那把没有用上，留着不碍事。先别去删，免得删错原来那把。')).toBeNull();
     },
   );
 
@@ -355,17 +363,17 @@ describe('VaultSettingsDialog passkey change flow', () => {
     fireEvent.click(await screen.findByRole('button', { name: '更换' }));
 
     // Step 1: ChangeIntro verbatim copy
-    expect(screen.getByText('5 个保护档条目原样不变。')).toBeTruthy();
+    expect(screen.getByText('保护档会重新加密，现有条目都在。')).toBeTruthy();
     expect(screen.getByText('第 1 步，共 2 步')).toBeTruthy();
-    expect(screen.getByText('先用旧通行密钥确认，再创建新的。')).toBeTruthy();
+    expect(screen.getByText('先用现有通行密钥确认，再创建新的。')).toBeTruthy();
     expect(screen.getByText('新的试开一次成功后，旧的才停用；在那之前旧的照常能用。')).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: '用旧通行密钥确认' }));
+    fireEvent.click(screen.getByRole('button', { name: '用现有通行密钥确认' }));
 
     // Step 2: ChangeVerify verbatim copy
     expect(await screen.findByText('新通行密钥已创建。')).toBeTruthy();
     expect(screen.getByText('第 2 步，共 2 步')).toBeTruthy();
-    expect(screen.getByText('用新通行密钥试开一次保险库。')).toBeTruthy();
+    expect(screen.getByText('试开一次确认新钥匙能打开；通过后保护档会重新加密，旧的立刻停用。')).toBeTruthy();
     expect(screen.getByText('试开成功才换过去；现在旧通行密钥还在用。')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: '用新通行密钥试开' }));
@@ -383,7 +391,7 @@ describe('VaultSettingsDialog passkey change flow', () => {
 
     // Returned to Settings with Changed badge & note
     expect(await screen.findByText('已更换')).toBeTruthy();
-    expect(screen.getByText('新的通行密钥已经在用。先在你的每台设备上打开一次保险库，都没问题再删旧的。')).toBeTruthy();
+    expect(screen.getByText('新的通行密钥已经在用，旧的留着不碍事。请在你的每台设备上都打开一次保险库，确认能用。')).toBeTruthy();
     expect(applyPasskeyChangedState).toHaveBeenCalledExactlyOnceWith(STAGED_PAYLOAD.stagedNewWrapMeta);
   });
 
@@ -398,10 +406,10 @@ describe('VaultSettingsDialog passkey change flow', () => {
 
     await renderDialog('zh');
     fireEvent.click(await screen.findByRole('button', { name: '更换' }));
-    fireEvent.click(screen.getByRole('button', { name: '用旧通行密钥确认' }));
+    fireEvent.click(screen.getByRole('button', { name: '用现有通行密钥确认' }));
 
     expect(await screen.findByText('上次更换没有完成，旧通行密钥照常能用。')).toBeTruthy();
-    expect(screen.queryByText('那次新建的通行密钥没有用上，可以删掉。')).toBeNull();
+    expect(screen.queryByText('那次新建的那把没有用上，留着不碍事。先别去删，免得删错原来那把。')).toBeNull();
   });
 
   it('cancels Step 2 -> shows interrupted-created when /cancel returns ok:true, and falls back to interrupted (no delete advice) when /cancel fails', async () => {
@@ -410,7 +418,7 @@ describe('VaultSettingsDialog passkey change flow', () => {
 
     await renderDialog('zh');
     fireEvent.click(await screen.findByRole('button', { name: '更换' }));
-    fireEvent.click(screen.getByRole('button', { name: '用旧通行密钥确认' }));
+    fireEvent.click(screen.getByRole('button', { name: '用现有通行密钥确认' }));
     expect(await screen.findByText('新通行密钥已创建。')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: '取消' }));
@@ -419,20 +427,20 @@ describe('VaultSettingsDialog passkey change flow', () => {
       rotation_id: STAGED_PAYLOAD.rotationId,
     });
     expect(await screen.findByText('上次更换没有完成，旧通行密钥照常能用。')).toBeTruthy();
-    expect(screen.getByText('那次新建的通行密钥没有用上，可以删掉。')).toBeTruthy();
+    expect(screen.getByText('那次新建的那把没有用上，留着不碍事。先别去删，免得删错原来那把。')).toBeTruthy();
 
     // Now simulate /cancel failing: MUST fall back to neutral `interrupted` without delete advice.
     cleanup();
     api.cancelVaultPasskeyChange.mockReset().mockRejectedValueOnce(new Error('network down'));
     await renderDialog('zh');
     fireEvent.click(await screen.findByRole('button', { name: '更换' }));
-    fireEvent.click(screen.getByRole('button', { name: '用旧通行密钥确认' }));
+    fireEvent.click(screen.getByRole('button', { name: '用现有通行密钥确认' }));
     expect(await screen.findByText('新通行密钥已创建。')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: '取消' }));
 
     expect(await screen.findByText('上次更换没有完成，旧通行密钥照常能用。')).toBeTruthy();
-    expect(screen.queryByText('那次新建的通行密钥没有用上，可以删掉。')).toBeNull();
+    expect(screen.queryByText('那次新建的那把没有用上，留着不碍事。先别去删，免得删错原来那把。')).toBeNull();
   });
 
   it('handles uncertain unchanged commit -> returns to Settings with interrupted-created note', async () => {
@@ -447,13 +455,13 @@ describe('VaultSettingsDialog passkey change flow', () => {
 
     await renderDialog('zh');
     fireEvent.click(await screen.findByRole('button', { name: '更换' }));
-    fireEvent.click(screen.getByRole('button', { name: '用旧通行密钥确认' }));
+    fireEvent.click(screen.getByRole('button', { name: '用现有通行密钥确认' }));
     await screen.findByText('新通行密钥已创建。');
 
     fireEvent.click(screen.getByRole('button', { name: '用新通行密钥试开' }));
 
     expect(await screen.findByText('上次更换没有完成，旧通行密钥照常能用。')).toBeTruthy();
-    expect(screen.getByText('那次新建的通行密钥没有用上，可以删掉。')).toBeTruthy();
+    expect(screen.getByText('那次新建的那把没有用上，留着不碍事。先别去删，免得删错原来那把。')).toBeTruthy();
     expect(applyPasskeyChangedState).not.toHaveBeenCalled();
   });
 
@@ -474,14 +482,14 @@ describe('VaultSettingsDialog passkey change flow', () => {
 
     await renderDialog('zh');
     fireEvent.click(await screen.findByRole('button', { name: '更换' }));
-    fireEvent.click(screen.getByRole('button', { name: '用旧通行密钥确认' }));
+    fireEvent.click(screen.getByRole('button', { name: '用现有通行密钥确认' }));
     await screen.findByText('新通行密钥已创建。');
 
     fireEvent.click(screen.getByRole('button', { name: '用新通行密钥试开' }));
 
     // Must stay in Confirming view with neutral "keep both" warning — NEVER delete advice!
     expect(await screen.findByText('暂时无法确认更换结果。请先保留新旧两个通行密钥，稍后重新确认。')).toBeTruthy();
-    expect(screen.queryByText('那次新建的通行密钥没有用上，可以删掉。')).toBeNull();
+    expect(screen.queryByText('那次新建的那把没有用上，留着不碍事。先别去删，免得删错原来那把。')).toBeNull();
     expect(screen.queryByText('上次更换没有完成，旧通行密钥照常能用。')).toBeNull();
     expect(applyPasskeyChangedState).not.toHaveBeenCalled();
     expect(api.cancelVaultPasskeyChange).not.toHaveBeenCalled();
@@ -490,7 +498,7 @@ describe('VaultSettingsDialog passkey change flow', () => {
     fireEvent.click(screen.getByRole('button', { name: '重新确认' }));
 
     expect(await screen.findByText('已更换')).toBeTruthy();
-    expect(screen.getByText('新的通行密钥已经在用。先在你的每台设备上打开一次保险库，都没问题再删旧的。')).toBeTruthy();
+    expect(screen.getByText('新的通行密钥已经在用，旧的留着不碍事。请在你的每台设备上都打开一次保险库，确认能用。')).toBeTruthy();
     expect(reconcilePasskeyChangeCommit).toHaveBeenCalledExactlyOnceWith({
       api,
       rotationId: STAGED_PAYLOAD.rotationId,
@@ -527,13 +535,13 @@ describe('VaultSettingsDialog passkey change flow', () => {
 
     await renderDialog('zh');
     fireEvent.click(await screen.findByRole('button', { name: '更换' }));
-    fireEvent.click(screen.getByRole('button', { name: '用旧通行密钥确认' }));
+    fireEvent.click(screen.getByRole('button', { name: '用现有通行密钥确认' }));
     await screen.findByText('新通行密钥已创建。');
 
     fireEvent.click(screen.getByRole('button', { name: '用新通行密钥试开' }));
 
     expect(await screen.findByText('上次更换没有完成，旧通行密钥照常能用。')).toBeTruthy();
-    expect(screen.getByText('那次新建的通行密钥没有用上，可以删掉。')).toBeTruthy();
+    expect(screen.getByText('那次新建的那把没有用上，留着不碍事。先别去删，免得删错原来那把。')).toBeTruthy();
     expect(api.cancelVaultPasskeyChange).toHaveBeenCalledExactlyOnceWith({
       rotation_id: STAGED_PAYLOAD.rotationId,
     });
@@ -695,7 +703,7 @@ describe('VaultSettingsDialog lost passkey flow', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: zh.vaults.settings.passkey.lostLink }));
 
-    expect(screen.getByText('5 个保护档条目只能用这个通行密钥打开，也只能用它更换。')).toBeTruthy();
+    expect(screen.getByText('保护档条目只能用这个通行密钥打开，也只能用它更换。')).toBeTruthy();
     expect(screen.getByText(zh.vaults.settings.passkey.lostDialog.protectedFactSynced)).toBeTruthy();
     expect(screen.getByText(zh.vaults.settings.passkey.lostDialog.protectedFactStandard)).toBeTruthy();
     expect(screen.queryByRole('button', { name: zh.vaults.settings.passkey.lostDialog.resetAction })).toBeNull();
@@ -725,3 +733,273 @@ describe('VaultSettingsDialog lost passkey flow', () => {
     expect(screen.getByRole('button', { name: en.vaults.settings.passkey.lostDialog.gotIt })).toBeTruthy();
   });
 });
+
+describe('VaultSettingsDialog Two Independent Passkeys (Stage-1 gate vs Stage-2 management)', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const KEY_LEGACY = {
+    id: 'vaf_legacy',
+    provider_id: null,
+    independence: 'unverified' as const,
+    created_at: '2026-12-27T06:00:00.000Z',
+    last_verified_at: '2026-12-28T06:00:00.000Z',
+    status: 'active' as const,
+    verified_browser_count: 2,
+    verified_device_count: 2,
+    is_legacy: true,
+  };
+
+  const KEY_ONEPW = {
+    id: 'vaf_1pw',
+    provider_id: '1password' as const,
+    independence: 'verified' as const,
+    created_at: '2026-12-28T08:00:00.000Z',
+    last_verified_at: '2026-12-28T08:00:00.000Z',
+    status: 'active' as const,
+    verified_browser_count: 1,
+    verified_device_count: 1,
+    is_legacy: false,
+  };
+
+  const KEY_UNKNOWN = {
+    id: 'vaf_unknown',
+    provider_id: 'unknown' as const,
+    independence: 'unverified' as const,
+    created_at: '2026-12-28T14:20:00.000Z',
+    last_verified_at: '2026-12-28T14:20:00.000Z',
+    status: 'active' as const,
+    verified_browser_count: 1,
+    verified_device_count: 1,
+    is_legacy: false,
+  };
+
+  it('hides [添加第二把] when Stage-1 gate is false and renders Manager coarse status with zero rows/buttons', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'false');
+    api.getVaultSettings.mockResolvedValue(
+      settingsResponse({
+        configured: true,
+        protected_count: 5,
+        key_count: 1,
+        max_keys: 2,
+        keys: [KEY_LEGACY],
+        can_add: true,
+        can_change: true,
+        can_reset: false,
+        is_owner: true,
+        legacy: true,
+      }),
+    );
+
+    await renderDialog('zh');
+    await screen.findByText('已设置 · 保护着 5 个条目');
+    expect(screen.queryByRole('button', { name: '添加第二把' })).toBeNull();
+
+    cleanup();
+    // Non-owner Manager sees coarse count ONLY: zero key rows, zero buttons, zero lost link.
+    api.getVaultSettings.mockResolvedValue(
+      settingsResponse({
+        configured: true,
+        protected_count: 5,
+        key_count: 2,
+        can_add: false,
+        can_change: false,
+        can_reset: false,
+        is_owner: false,
+      }),
+    );
+    await renderDialog('zh');
+    expect(await screen.findByText('已设置 2 把 · 保护着 5 个条目')).toBeTruthy();
+    expect(screen.getByText('只有所有者能添加或更换。')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '更换' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '添加第二把' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '通行密钥丢了？' })).toBeNull();
+  });
+
+  it('Stage-2 Owner sees dynamic key rows, Change-only actions (no Remove), extra authz note, and honest unverified copy', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    api.getVaultSettings.mockResolvedValue(
+      settingsResponse({
+        configured: true,
+        protected_count: 19,
+        key_count: 2,
+        max_keys: 2,
+        keys: [KEY_LEGACY, KEY_UNKNOWN],
+        extra_authz_factor_count: 1,
+        revoke_rollback_pending: true,
+        can_add: false,
+        add_blocked_reason: 'revoke_rollback_pending',
+        can_change: false,
+        change_blocked_reason: 'revoke_rollback_pending',
+        can_reset: false,
+        is_owner: true,
+        legacy: false,
+      }),
+    );
+
+    await renderDialog('zh');
+    expect(await screen.findByText('保护着 19 个条目')).toBeTruthy();
+    expect(screen.getByText('12 月 27 日建的通行密钥')).toBeTruthy();
+    expect(screen.getByText('12 月 28 日建的通行密钥')).toBeTruthy();
+    // Unplaced key carries the exact unplaced explanation; no standalone Remove button exists.
+    expect(screen.getByText(zh.vaults.settings.passkey.noteUnplaced)).toBeTruthy();
+    expect(screen.getByText('另有 1 把仅用于批准操作的通行密钥（不保护保险库数据）。')).toBeTruthy();
+    expect(screen.getByText(zh.vaults.settings.passkey.noteRevokeRollbackPending)).toBeTruthy();
+    expect(screen.getAllByRole('button', { name: '更换' })).toHaveLength(2);
+    expect(screen.queryByRole('button', { name: '移除' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '添加第二把' })).toBeNull();
+
+    // Two-key Lost dialog has zero item counts.
+    fireEvent.click(screen.getByRole('button', { name: '通行密钥丢了？' }));
+    expect(screen.getByText(zh.vaults.settings.passkey.lostDialog.twoKeysFactSafe)).toBeTruthy();
+    expect(screen.queryByText(/19 个/)).toBeNull();
+  });
+
+  it('Stage-2 2-key Replace supports halfway revoke (先让旧的作废) with zero extra tap and returns revoked note', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    const twoKeyStatus: VaultPasskeyStatus = {
+      configured: true,
+      protected_count: 19,
+      key_count: 2,
+      max_keys: 2,
+      keys: [KEY_LEGACY, KEY_ONEPW],
+      can_add: false,
+      can_change: true,
+      can_reset: false,
+      is_owner: true,
+      legacy: false,
+    };
+    const afterRevokeStatus: VaultPasskeyStatus = {
+      ...twoKeyStatus,
+      key_count: 1,
+      keys: [KEY_ONEPW],
+      revoke_rollback_pending: true,
+      can_add: false,
+      can_change: false,
+    };
+    api.getVaultSettings.mockResolvedValue(settingsResponse(twoKeyStatus));
+    runPasskeyChangeAuthorize.mockResolvedValue({
+      ok: true,
+      session: {
+        rotationId: 'rot_revoke_1',
+        mode: 'replace',
+        targetFactorId: KEY_LEGACY.id,
+        authorizingFactorId: KEY_ONEPW.id,
+        oldWrapMeta: '{}',
+        serverNonce: 'n',
+        vaultUserHandle: 'h',
+        authzRegistrationOptions: {},
+        records: [],
+        sandbox: { cancelPasskeyRotate: vi.fn() },
+        authWindow: { id: 'win_1', close: vi.fn() },
+      },
+    });
+    runPasskeyChangeRevoke.mockResolvedValue({
+      ok: true,
+      revoked: true,
+      wrapMeta: '{"v":1,"copies":[{"kind":"passkey","credential_id":"cred_1pw"}]}',
+      passkey: afterRevokeStatus,
+    });
+
+    await renderDialog('zh');
+    const changeButtons = await screen.findAllByRole('button', { name: '更换' });
+    fireEvent.click(changeButtons[0]);
+
+    // Step 1 names the surviving key (1Password) and includes backup truth.
+    expect(screen.getByText(zh.vaults.settings.passkey.changeDialog.introFactBackupTruth)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /用 1Password 确认/ }));
+
+    // Step 2 offers halfway revoke link (no standalone Remove in Settings).
+    const revokeLink = await screen.findByRole('button', { name: '手边没有新的，先让旧的作废' });
+    fireEvent.click(revokeLink);
+
+    // Confirm view states old-backup truth plainly.
+    expect(screen.getByText(zh.vaults.settings.passkey.revokeDialog.factBackupTruth)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '确认作废旧钥匙' }));
+
+    expect(await screen.findByText('已重新加密，旧的那把已作废。')).toBeTruthy();
+    expect(runPasskeyChangeRevoke).toHaveBeenCalledTimes(1);
+    expect(applyPasskeyChangedState).toHaveBeenCalledTimes(1);
+  });
+
+  it('Stage-2 Add uses honest unverified wording when a key has independence === unverified', async () => {
+    vi.stubEnv('VITE_VAULT_TWO_PASSKEYS_MANAGE', 'true');
+    const oneKeyStatus: VaultPasskeyStatus = {
+      configured: true,
+      protected_count: 3,
+      key_count: 1,
+      max_keys: 2,
+      keys: [KEY_LEGACY],
+      can_add: true,
+      can_change: true,
+      can_reset: false,
+      is_owner: true,
+      legacy: true,
+    };
+    api.getVaultSettings.mockResolvedValue(settingsResponse(oneKeyStatus));
+    runPasskeyChangeStep1.mockResolvedValue({
+      ok: true,
+      staged: { ...STAGED_PAYLOAD, mode: 'add', sampleRecord: null },
+    });
+    runPasskeyChangeStep2.mockResolvedValue({
+      ok: true,
+      changed: true,
+      wrapMeta: STAGED_PAYLOAD.stagedNewWrapMeta,
+      passkey: {
+        ...oneKeyStatus,
+        key_count: 2,
+        keys: [KEY_LEGACY, KEY_ONEPW],
+        can_add: false,
+      },
+    });
+
+    await renderDialog('en');
+    fireEvent.click(await screen.findByRole('button', { name: 'Add a second one' }));
+    fireEvent.click(screen.getByRole('button', { name: en.vaults.settings.passkey.addDialog.introAction }));
+    fireEvent.click(await screen.findByRole('button', { name: en.vaults.settings.passkey.addDialog.verifyAction }));
+
+    // Legacy key has independence: 'unverified' -> honest note, NEVER "two independent ways".
+    expect(await screen.findByText(en.vaults.settings.passkey.noteAddedUnverified)).toBeTruthy();
+    expect(screen.queryByText(/independent/i)).toBeNull();
+  });
+});
+
+// Passkeys of every Avibe lie together in a password manager under names nobody can tell apart,
+// and one of them may be the only key to the Protected entries. None of these strings may ever
+// tell someone to delete, remove, or clean up a passkey. Any key mentioning deletion words must
+// be explicitly reviewed and listed below as a warning AGAINST deleting.
+const ALLOWED_DELETE_WARNING_KEYS = new Set([
+  'vaults.settings.passkey.noteInterruptedCreated',
+  'vaults.settings.passkey.noteAddInterruptedCreated',
+  'vaults.protectedUnlock.noneOpenKeepWarning',
+]);
+
+function collectStringLeaves(value: unknown, prefix: string): Array<[string, string]> {
+  if (typeof value === 'string') return [[prefix, value]];
+  if (!value || typeof value !== 'object') return [];
+  return Object.entries(value).flatMap(([key, child]) =>
+    collectStringLeaves(child, `${prefix}.${key}`),
+  );
+}
+
+it.each([
+  ['zh', zh, /删|移除|清理|去掉/, /先别(?:去)?删/],
+  ['en', en, /(?:delet|remov|eras)/i, /don't delete/i],
+] as const)(
+  'never advises deleting or removing a passkey across settings.passkey and protectedUnlock (%s)',
+  (_lang, locale, mentionsDelete, warnsAgainst) => {
+    const entries = [
+      ...collectStringLeaves(locale.vaults.settings.passkey, 'vaults.settings.passkey'),
+      ...collectStringLeaves(locale.vaults.protectedUnlock, 'vaults.protectedUnlock'),
+    ];
+    const offending = entries.filter(([key, text]) => {
+      if (!mentionsDelete.test(text)) return false;
+      return !ALLOWED_DELETE_WARNING_KEYS.has(key) || !warnsAgainst.test(text);
+    });
+    expect(
+      offending,
+      'Only explicitly reviewed warning-against-deleting keys may mention deleting/removing a passkey',
+    ).toEqual([]);
+  },
+);

@@ -1,36 +1,54 @@
-// Client-side orchestrator for 1-for-1 Protected Vault Passkey replacement.
+// Client-side orchestrator for Protected Vault Passkey management:
+// - 1-for-1 Passkey replacement (legacy `{}` wire and explicit `{ mode: "replace", target_factor_id? }`)
+// - Adding a second independent passkey (`{ mode: "add" }`)
+// - Halfway 2 -> 1 revocation (`POST /api/vault/passkey/change/revoke`, VMK-renewing, zero extra tap)
+//
 // Plaintext VMK and PRF outputs NEVER enter the Avibe page:
 //
-// Step 1 (Sandbox Instance #1):
+// Authorize + Create/Stage (Sandbox Instance #1):
 //   1. Preopen top-level sandbox window synchronously from the user's click.
 //   2. POST /api/vault/passkey/change/begin -> signed authorize context + old wrap_meta.
-//   3. Sandbox #1 authorizePasskeyRotate (Tap 1: verify old passkey + unwrap VMK in sandbox).
-//   4. POST /api/vault/passkey/change/authorize -> server_nonce + new user handle + registration options.
-//   5. Sandbox #1 createReplacementPasskey (Tap 2: create replacement passkey, re-wrap VMK, compute tag1).
-//   6. POST /api/vault/passkey/change/stage -> verify_context + staged_new_wrap_meta + sample_record.
-//   7. IMMEDIATELY destroy Sandbox Instance #1 via resetVaultSandboxClient().
+//   3. Sandbox #1 authorizePasskeyRotate (Tap 1: verify authorizing passkey + unwrap VMK in sandbox).
+//   4. POST /api/vault/passkey/change/authorize -> server_nonce + new user handle + registration options (+ records for replace).
+//   5a. Create path: Sandbox #1 createReplacementPasskey (Tap 2: create passkey, wrap VMK / rewrap DEKs, compute tag1).
+//       POST /api/vault/passkey/change/stage -> verify_context + staged_new_wrap_meta + sample_record (nullable when 0 items).
+//       IMMEDIATELY destroy Sandbox Instance #1 via resetVaultSandboxClient().
+//   5b. Halfway revoke path (2 -> 1): Sandbox #1 revokePasskeyRotate (fresh VMK_new, survivor-only copy, rewrap DEKs,
+//       rollback_clear_commitment + optional rollback_root_meta).
+//       POST /api/vault/passkey/change/revoke -> atomic cutover + survivor-only rollback slot.
+//       IMMEDIATELY destroy Sandbox Instance #1.
 //
-// Step 2 (Brand-new Sandbox Instance #2):
+// Verify + Commit (Brand-new Sandbox Instance #2):
 //   1. Preopen fresh top-level sandbox window synchronously from the user's click.
 //   2. Mount fresh Sandbox #2 and call verifyReplacementPasskey (Tap 3: fresh PRF unwrap,
-//      open sample_record DEK without touching plaintext, compute tag2).
+//      open sample_record DEK when present without touching plaintext, compute tag2).
 //   3. POST /api/vault/passkey/change/commit -> atomic cutover of all Protected rows + factor.
 //   4. If the /commit response is lost (network/timeout), enter Confirming and reconcile against
-//      uncached GET /api/vault/vmk + GET /api/vault/settings.
+//      fenced /cancel + uncached GET /api/vault/vmk + GET /api/vault/settings.
 import type { TFunction } from 'i18next';
 
 import type {
   ApiContextType,
+  VaultPasskeyAddBlockedReason,
+  VaultPasskeyChangeBeginPayload,
   VaultPasskeyChangeBlockedReason,
+  VaultPasskeyProviderId,
   VaultPasskeyStatus,
 } from '@/context/ApiContext';
 import { isVaultPasskeyFallback } from './vaultBrowserHandoff';
 import { vaultErrorMessage } from './vaultErrors';
 import {
+  isPasskeyRotateRevokeResult,
   samePasskeyRootWrapMeta,
   type PasskeyRotateAuthorizeContext,
   type PasskeyRotateAuthorizeResult,
-  type PasskeyRotateCreateResult,
+  type PasskeyRotateCreateOrRevokeResult,
+  type PasskeyRotateExpiredFlow,
+  type PasskeyRotateExpiredOutcome,
+  type PasskeyRotateMode,
+  type PasskeyRotateRecordInput,
+  type PasskeyRotateRevokeResult,
+  type PasskeyRotateRevokeSampleRecord,
   type PasskeyRotateSampleRecord,
   type PasskeyRotateVerifyContext,
   type PasskeyRotateVerifyResult,
@@ -45,10 +63,28 @@ import type { VaultPasskeyDiagnosticFlow } from './vaultPasskeyDiagnostics';
 
 export type StagedPasskeyChange = {
   rotationId: string;
+  mode?: PasskeyRotateMode;
+  targetFactorId?: string;
   verifyContext: PasskeyRotateVerifyContext;
   stagedNewWrapMeta: string;
-  sampleRecord: PasskeyRotateSampleRecord;
+  sampleRecord: PasskeyRotateSampleRecord | null;
   oldWrapMeta: string;
+  newProviderId?: string | null;
+};
+
+export type AuthorizedPasskeyChangeSession = {
+  rotationId: string;
+  mode: PasskeyRotateMode;
+  targetFactorId?: string;
+  authorizingFactorId?: string;
+  existingProviderId?: VaultPasskeyProviderId | null;
+  oldWrapMeta: string;
+  serverNonce: string;
+  vaultUserHandle: string;
+  authzRegistrationOptions: Record<string, unknown>;
+  records?: PasskeyRotateRecordInput[];
+  sandbox: PasskeyChangeSandbox;
+  authWindow: VaultAuthorizationWindow;
 };
 
 export type PasskeyChangeFailureReason =
@@ -64,6 +100,12 @@ export type PasskeyChangeFailureReason =
   | 'no_protected_items'
   | 'factor_unavailable'
   | 'legacy_registration_missing'
+  | 'max_keys'
+  | 'revoke_rollback_pending'
+  | 'same_store_apple'
+  | 'same_store'
+  | 'same_store_blocked'
+  | 'legacy_apple_unconfirmed'
   | 'state_changed'
   | 'root_mismatch'
   | 'proof_mismatch'
@@ -90,8 +132,19 @@ export type PasskeyChangeReconcileOutcome =
       outcome: 'uncertain';
     };
 
+export type PasskeyChangeAuthorizeOutcome =
+  | { ok: true; session: AuthorizedPasskeyChangeSession }
+  | {
+      ok: false;
+      stage: 'before-create';
+      reason: PasskeyChangeFailureReason;
+      code?: string;
+      message?: string;
+    };
+
 export type PasskeyChangeStep1Outcome =
   | { ok: true; staged: StagedPasskeyChange }
+  | { ok: true; revoked: true; wrapMeta: string; passkey?: VaultPasskeyStatus }
   | {
       ok: false;
       stage: 'before-create' | 'after-create';
@@ -115,6 +168,21 @@ export type PasskeyChangeStep2Outcome =
       passkey?: VaultPasskeyStatus;
     };
 
+export type PasskeyChangeRevokeOutcome =
+  | {
+      ok: true;
+      revoked: true;
+      wrapMeta: string;
+      passkey?: VaultPasskeyStatus;
+    }
+  | {
+      ok: false;
+      reason: PasskeyChangeFailureReason;
+      code?: string;
+      message?: string;
+      passkey?: VaultPasskeyStatus;
+    };
+
 export type PasskeyChangeApi = Pick<
   ApiContextType,
   | 'beginVaultPasskeyChange'
@@ -124,11 +192,15 @@ export type PasskeyChangeApi = Pick<
   | 'cancelVaultPasskeyChange'
   | 'getVaultVmk'
   | 'getVaultSettings'
->;
+> & Partial<Pick<ApiContextType, 'revokeVaultPasskeyChange'>>;
 
 export type PasskeyChangeSandbox = {
   authorizePasskeyRotate: (
-    payload: { context: PasskeyRotateAuthorizeContext; wrapMeta: string },
+    payload: {
+      context: PasskeyRotateAuthorizeContext;
+      wrapMeta: string;
+      existingProviderId?: string | null;
+    },
     authorizationWindow?: string,
   ) => Promise<PasskeyRotateAuthorizeResult>;
   createReplacementPasskey: (
@@ -137,17 +209,30 @@ export type PasskeyChangeSandbox = {
       serverNonce: string;
       vaultUserHandle: string;
       authzRegistrationOptions: Record<string, unknown>;
+      records?: PasskeyRotateRecordInput[];
+      existingProviderId?: string | null;
     },
     authorizationWindow?: string,
-  ) => Promise<PasskeyRotateCreateResult>;
+  ) => Promise<PasskeyRotateCreateOrRevokeResult>;
   verifyReplacementPasskey: (
     payload: {
       context: PasskeyRotateVerifyContext;
       stagedNewWrapMeta: string;
-      sampleRecord: PasskeyRotateSampleRecord;
+      sampleRecord: PasskeyRotateSampleRecord | null;
     },
     authorizationWindow?: string,
   ) => Promise<PasskeyRotateVerifyResult>;
+  revokePasskeyRotate?: (payload: {
+    rotationId: string;
+    records: PasskeyRotateRecordInput[];
+    sampleRecord?: PasskeyRotateRevokeSampleRecord | null;
+    vaultUserHandle?: string;
+  }) => Promise<PasskeyRotateRevokeResult>;
+  resolvePasskeyRotateExpired?: (payload: {
+    rotationId?: string;
+    outcome: PasskeyRotateExpiredOutcome;
+    flow: PasskeyRotateExpiredFlow;
+  }) => Promise<void>;
   cancelPasskeyRotate: () => Promise<void>;
 };
 
@@ -156,6 +241,11 @@ export type PasskeyChangeDeps = {
   getSandbox?: () => Promise<PasskeyChangeSandbox>;
   resetSandbox?: () => void;
   openAuthWindow?: (flow?: VaultPasskeyDiagnosticFlow) => VaultAuthorizationWindow | null;
+};
+
+export type PasskeyChangeStep1Options = {
+  mode?: PasskeyRotateMode;
+  targetFactorId?: string;
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -182,6 +272,12 @@ const SERVER_REASONS: Record<string, PasskeyChangeFailureReason> = {
   sandbox_unsupported: 'sandbox_unavailable',
   factor_unavailable: 'factor_unavailable',
   legacy_registration_missing: 'legacy_registration_missing',
+  max_keys: 'max_keys',
+  revoke_rollback_pending: 'revoke_rollback_pending',
+  passkey_same_store_apple: 'same_store_apple',
+  passkey_same_store: 'same_store',
+  passkey_same_store_blocked: 'same_store_blocked',
+  passkey_legacy_apple_unconfirmed: 'legacy_apple_unconfirmed',
   state_changed: 'state_changed',
   root_mismatch: 'root_mismatch',
   proof_mismatch: 'proof_mismatch',
@@ -197,6 +293,11 @@ const SANDBOX_REASONS: Record<string, PasskeyChangeFailureReason> = {
   authorization_popup_blocked: 'popup_blocked',
   passkey_prf_unavailable: 'prf_unavailable',
   passkey_rotate_unavailable: 'sandbox_unavailable',
+  passkey_same_store_apple: 'same_store_apple',
+  passkey_same_store: 'same_store',
+  passkey_same_store_blocked: 'same_store_blocked',
+  passkey_legacy_apple_unconfirmed: 'legacy_apple_unconfirmed',
+  passkey_rotate_expired: 'expired',
   context_expired: 'expired',
   authorization_window_timeout: 'expired',
   sandbox_request_timeout: 'expired',
@@ -241,6 +342,8 @@ const REFRESH_CODES = new Set([
   'sandbox_unsupported',
   'factor_unavailable',
   'legacy_registration_missing',
+  'max_keys',
+  'revoke_rollback_pending',
   'state_changed',
   'passkey_change_in_flight',
 ]);
@@ -249,13 +352,414 @@ export function shouldRefreshPasskeyAfterChangeError(code: unknown): boolean {
   return typeof code === 'string' && REFRESH_CODES.has(code);
 }
 
+const EXPIRED_CANCEL_TIMEOUT_MS = 5_000;
+
+function extractMadePasskeyFlag(error: unknown): boolean {
+  if (!isRecord(error)) return false;
+  if (typeof error.madePasskey === 'boolean') return error.madePasskey;
+  if (isRecord(error.diagnostics) && typeof error.diagnostics.made_passkey === 'boolean') {
+    return error.diagnostics.made_passkey;
+  }
+  return false;
+}
+
 /**
- * Step 1 of 1-for-1 Passkey Change:
+ * Host-side reconciliation when the sandbox reports `passkey_rotate_expired`:
+ * sandbox defaults to `time-over-unknown` and NEVER claims unchanged on its own.
+ * Avibe calls `/api/vault/passkey/change/cancel` (with a bounded timeout) and ONLY notifies the
+ * sandbox with `unchanged` / `unchanged-made` when the backend confirms unchanged; on ANY failure,
+ * timeout, or uncertain/committed result, Avibe sends `unknown` (never `unchanged`).
+ */
+export async function resolvePasskeyRotateExpiry(params: {
+  api: Pick<PasskeyChangeApi, 'cancelVaultPasskeyChange' | 'getVaultVmk' | 'getVaultSettings'>;
+  sandbox: Pick<PasskeyChangeSandbox, 'resolvePasskeyRotateExpired'> | null;
+  rotationId: string;
+  flow: PasskeyRotateExpiredFlow;
+  madePasskey: boolean;
+  staged?: Pick<StagedPasskeyChange, 'oldWrapMeta' | 'stagedNewWrapMeta'>;
+  timeoutMs?: number;
+}): Promise<PasskeyRotateExpiredOutcome> {
+  const timeoutMs = params.timeoutMs ?? EXPIRED_CANCEL_TIMEOUT_MS;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const raceWithTimeout = <T>(work: Promise<T>): Promise<T | null> =>
+    Promise.race([
+      work.catch(() => null),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]).finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+    });
+
+  let outcome: PasskeyRotateExpiredOutcome = 'unknown';
+  if (params.staged) {
+    const reconciled = await raceWithTimeout(
+      reconcilePasskeyChangeCommit({
+        api: params.api,
+        rotationId: params.rotationId,
+        oldWrapMeta: params.staged.oldWrapMeta,
+        stagedNewWrapMeta: params.staged.stagedNewWrapMeta,
+      }),
+    );
+    if (reconciled && !reconciled.ok && reconciled.outcome === 'unchanged') {
+      outcome = params.madePasskey ? 'unchanged-made' : 'unchanged';
+    }
+  } else {
+    const cancelled = await raceWithTimeout(
+      Promise.resolve().then(() => params.api.cancelVaultPasskeyChange({ rotation_id: params.rotationId })),
+    );
+    if (cancelled?.ok) {
+      outcome = params.madePasskey ? 'unchanged-made' : 'unchanged';
+    }
+  }
+
+  if (params.sandbox?.resolvePasskeyRotateExpired) {
+    await params.sandbox
+      .resolvePasskeyRotateExpired({
+        rotationId: params.rotationId,
+        outcome,
+        flow: params.flow,
+      })
+      .catch(() => {});
+  }
+  return outcome;
+}
+
+function buildBeginPayload(options?: PasskeyChangeStep1Options): VaultPasskeyChangeBeginPayload | undefined {
+  if (!options?.mode) return undefined;
+  if (options.mode === 'add') return { mode: 'add' };
+  return options.targetFactorId
+    ? { mode: 'replace', target_factor_id: options.targetFactorId }
+    : { mode: 'replace' };
+}
+
+/**
+ * Authorize phase for explicit Two-Passkeys flows (`mode: "add" | "replace"`):
+ * runs Tap 1 (`begin` -> `authorizePasskeyRotate` -> `/authorize`) and keeps Sandbox #1 + the
+ * top-level authorization window alive so Step 2 can either create a new passkey OR invoke
+ * halfway `revokePasskeyRotate` (2 -> 1, zero extra tap).
+ */
+export async function runPasskeyChangeAuthorize(
+  deps: PasskeyChangeDeps,
+  options: { mode: PasskeyRotateMode; targetFactorId?: string },
+): Promise<PasskeyChangeAuthorizeOutcome> {
+  const getSandbox = deps.getSandbox ?? getVaultSandboxClient;
+  const openAuthWindow = deps.openAuthWindow ?? openVaultAuthorizationWindow;
+
+  let authWindow: VaultAuthorizationWindow | null;
+  try {
+    authWindow = openAuthWindow('passkey_change');
+  } catch (error) {
+    return { ok: false, stage: 'before-create', ...classifySandboxError(error) };
+  }
+  if (!authWindow) {
+    return { ok: false, stage: 'before-create', reason: 'popup_blocked', code: 'authorization_popup_blocked' };
+  }
+
+  let sandbox: PasskeyChangeSandbox | null = null;
+  let rotationId: string | undefined;
+  let authorizedOk = false;
+
+  try {
+    const beginPayload = buildBeginPayload(options);
+    const begin = await deps.api.beginVaultPasskeyChange(beginPayload).catch((error) => ({
+      ok: false as const,
+      rotation_id: undefined,
+      mode: undefined,
+      target_factor_id: undefined,
+      authorizing_factor_id: undefined,
+      existing_provider_id: undefined,
+      surviving_provider_id: undefined,
+      context: undefined,
+      wrap_meta: undefined,
+      code: errorCode(error),
+      message: errorText(error),
+    }));
+    if (!begin?.ok || !begin.rotation_id || !begin.context || !begin.wrap_meta) {
+      return { ok: false, stage: 'before-create', ...classifyServerFailure(begin?.code, begin?.message) };
+    }
+    rotationId = begin.rotation_id;
+    const oldWrapMeta = begin.wrap_meta;
+    const existingProviderId =
+      options.mode === 'add'
+        ? (begin.existing_provider_id ?? null)
+        : (begin.surviving_provider_id ?? null);
+
+    let tap1: PasskeyRotateAuthorizeResult;
+    try {
+      sandbox = await getSandbox();
+      tap1 = await sandbox.authorizePasskeyRotate(
+        {
+          context: begin.context,
+          wrapMeta: oldWrapMeta,
+          ...(existingProviderId !== undefined ? { existingProviderId } : {}),
+        },
+        authWindow.id,
+      );
+    } catch (error) {
+      if (errorCode(error) === 'passkey_rotate_expired') {
+        await resolvePasskeyRotateExpiry({
+          api: deps.api,
+          sandbox,
+          rotationId,
+          flow: options.mode,
+          madePasskey: extractMadePasskeyFlag(error),
+        });
+      }
+      return { ok: false, stage: 'before-create', ...classifySandboxError(error) };
+    }
+
+    const authz = await deps.api
+      .authorizeVaultPasskeyChange({
+        rotation_id: rotationId,
+        challenge_id: tap1.challengeId,
+        assertion: tap1.assertion,
+      })
+      .catch((error) => ({
+        ok: false as const,
+        rotation_id: undefined,
+        server_nonce: undefined,
+        vault_user_handle: undefined,
+        authz_registration_options: undefined,
+        records: undefined,
+        code: errorCode(error),
+        message: errorText(error),
+      }));
+    if (
+      !authz?.ok
+      || !authz.server_nonce
+      || !authz.vault_user_handle
+      || !isRecord(authz.authz_registration_options)
+    ) {
+      return { ok: false, stage: 'before-create', ...classifyServerFailure(authz?.code, authz?.message) };
+    }
+
+    authorizedOk = true;
+    return {
+      ok: true,
+      session: {
+        rotationId,
+        mode: options.mode,
+        targetFactorId: begin.target_factor_id ?? options.targetFactorId,
+        authorizingFactorId: begin.authorizing_factor_id,
+        existingProviderId,
+        oldWrapMeta,
+        serverNonce: authz.server_nonce,
+        vaultUserHandle: authz.vault_user_handle,
+        authzRegistrationOptions: authz.authz_registration_options as Record<string, unknown>,
+        records: authz.records,
+        sandbox,
+        authWindow,
+      },
+    };
+  } finally {
+    if (!authorizedOk) {
+      authWindow.close();
+      if (sandbox) {
+        void sandbox.cancelPasskeyRotate().catch(() => {});
+      }
+      if (rotationId) {
+        void deps.api.cancelVaultPasskeyChange({ rotation_id: rotationId }).catch(() => {});
+      }
+    }
+  }
+}
+
+/** Abort an authorized session that the user cancelled before create/revoke. */
+export async function abortAuthorizedPasskeySession(
+  deps: Pick<PasskeyChangeDeps, 'api'>,
+  session: AuthorizedPasskeyChangeSession,
+): Promise<void> {
+  session.authWindow.close();
+  await Promise.allSettled([
+    session.sandbox.cancelPasskeyRotate(),
+    deps.api.cancelVaultPasskeyChange({ rotation_id: session.rotationId }),
+  ]);
+}
+
+/**
+ * Create + Stage on an already-authorized session (Tap 2 -> `/stage` -> destroy Sandbox #1).
+ * Step-2 retries, legacy-Apple confirmation (`confirmLegacyNotApple: true`), and sandbox-initiated
+ * halfway revoke all happen inside the top-level sandbox window; this helper forwards the verified
+ * sandbox result to `/stage` or `/revoke`.
+ */
+export async function runPasskeyChangeCreateAndStage(
+  deps: PasskeyChangeDeps,
+  session: AuthorizedPasskeyChangeSession,
+): Promise<PasskeyChangeStep1Outcome> {
+  const resetSandbox = deps.resetSandbox ?? resetVaultSandboxClient;
+  let completedOk = false;
+
+  try {
+    let tap2: PasskeyRotateCreateOrRevokeResult;
+    try {
+      tap2 = await session.sandbox.createReplacementPasskey({
+        rotationId: session.rotationId,
+        serverNonce: session.serverNonce,
+        vaultUserHandle: session.vaultUserHandle,
+        authzRegistrationOptions: session.authzRegistrationOptions,
+        ...(session.records !== undefined ? { records: session.records } : {}),
+        ...(session.existingProviderId !== undefined ? { existingProviderId: session.existingProviderId } : {}),
+      });
+    } catch (error) {
+      if (errorCode(error) === 'passkey_rotate_expired') {
+        await resolvePasskeyRotateExpiry({
+          api: deps.api,
+          sandbox: session.sandbox,
+          rotationId: session.rotationId,
+          flow: session.mode,
+          madePasskey: extractMadePasskeyFlag(error),
+        });
+      }
+      return { ok: false, stage: 'before-create', ...classifySandboxError(error) };
+    }
+
+    if (isPasskeyRotateRevokeResult(tap2)) {
+      if (!deps.api.revokeVaultPasskeyChange) {
+        return { ok: false, stage: 'before-create', reason: 'sandbox_unavailable', code: 'passkey_rotate_unavailable' };
+      }
+      const { kind: _kind, ...revokePayload } = tap2;
+      const revoked = await deps.api.revokeVaultPasskeyChange(revokePayload).catch((error) => ({
+        ok: false as const,
+        changed: undefined,
+        wrap_meta: undefined,
+        passkey: undefined,
+        code: errorCode(error),
+        message: errorText(error),
+      }));
+      if (!revoked?.ok) {
+        return { ok: false, stage: 'before-create', ...classifyServerFailure(revoked?.code, revoked?.message) };
+      }
+      completedOk = true;
+      resetSandbox();
+      return {
+        ok: true,
+        revoked: true,
+        wrapMeta: revoked.wrap_meta || revokePayload.new_wrap_meta,
+        passkey: revoked.passkey,
+      };
+    }
+
+    const staged = await deps.api
+      .stageVaultPasskeyChange({
+        rotation_id: session.rotationId,
+        new_wrap_meta: tap2.newWrapMeta,
+        registration: tap2.registration,
+        tag1: tap2.tag1,
+        ...(tap2.rewrappedRecords !== undefined ? { rewrapped_records: tap2.rewrappedRecords } : {}),
+        ...(tap2.confirmLegacyNotApple === true ? { confirm_legacy_not_apple: true } : {}),
+      })
+      .catch((error) => ({
+        ok: false as const,
+        rotation_id: undefined,
+        verify_context: undefined,
+        staged_new_wrap_meta: undefined,
+        sample_record: undefined,
+        code: errorCode(error),
+        message: errorText(error),
+      }));
+    if (
+      !staged?.ok
+      || !staged.verify_context
+      || typeof staged.staged_new_wrap_meta !== 'string'
+      || !staged.staged_new_wrap_meta
+      || staged.sample_record === undefined
+    ) {
+      return { ok: false, stage: 'after-create', ...classifyServerFailure(staged?.code, staged?.message) };
+    }
+
+    completedOk = true;
+    resetSandbox();
+
+    return {
+      ok: true,
+      staged: {
+        rotationId: staged.rotation_id || session.rotationId,
+        mode: session.mode,
+        targetFactorId: session.targetFactorId,
+        verifyContext: staged.verify_context,
+        stagedNewWrapMeta: staged.staged_new_wrap_meta,
+        sampleRecord: staged.sample_record,
+        oldWrapMeta: session.oldWrapMeta,
+        newProviderId: tap2.providerId ?? null,
+      },
+    };
+  } finally {
+    session.authWindow.close();
+    if (!completedOk) {
+      void session.sandbox.cancelPasskeyRotate().catch(() => {});
+      void deps.api.cancelVaultPasskeyChange({ rotation_id: session.rotationId }).catch(() => {});
+    }
+  }
+}
+
+/**
+ * Halfway 2 -> 1 revocation (`手边没有新的，先让旧的作废`, zero extra WebAuthn tap):
+ * invokes sandbox `revokePasskeyRotate`, forwards exact snake_case payload (`rewrapped_records`,
+ * `rewrapped_digest`, `rollback_clear_commitment`, optional `rollback_root_meta`) to
+ * `POST /api/vault/passkey/change/revoke`, and immediately destroys Sandbox #1.
+ */
+export async function runPasskeyChangeRevoke(
+  deps: PasskeyChangeDeps,
+  session: AuthorizedPasskeyChangeSession,
+): Promise<PasskeyChangeRevokeOutcome> {
+  const resetSandbox = deps.resetSandbox ?? resetVaultSandboxClient;
+  let revokedOk = false;
+
+  try {
+    if (!session.sandbox.revokePasskeyRotate || !deps.api.revokeVaultPasskeyChange) {
+      return { ok: false, reason: 'sandbox_unavailable', code: 'passkey_rotate_unavailable' };
+    }
+    let payload: PasskeyRotateRevokeResult;
+    try {
+      payload = await session.sandbox.revokePasskeyRotate({
+        rotationId: session.rotationId,
+        records: session.records ?? [],
+        vaultUserHandle: session.vaultUserHandle,
+      });
+    } catch (error) {
+      return { ok: false, ...classifySandboxError(error) };
+    }
+
+    const res = await deps.api.revokeVaultPasskeyChange(payload).catch((error) => ({
+      ok: false as const,
+      changed: undefined,
+      wrap_meta: undefined,
+      passkey: undefined,
+      code: errorCode(error),
+      message: errorText(error),
+    }));
+    if (!res?.ok) {
+      return { ok: false, ...classifyServerFailure(res?.code, res?.message) };
+    }
+
+    revokedOk = true;
+    resetSandbox();
+    return {
+      ok: true,
+      revoked: true,
+      wrapMeta: res.wrap_meta || payload.new_wrap_meta,
+      passkey: res.passkey,
+    };
+  } finally {
+    session.authWindow.close();
+    if (!revokedOk) {
+      void session.sandbox.cancelPasskeyRotate().catch(() => {});
+      void deps.api.cancelVaultPasskeyChange({ rotation_id: session.rotationId }).catch(() => {});
+    }
+  }
+}
+
+/**
+ * Step 1 of Passkey Change (supports both legacy `{}` 1-for-1 wire and explicit `mode: "add" | "replace"`):
  * preopens the top-level sandbox window synchronously before any await, runs Tap 1
  * (`authorizePasskeyRotate`) and Tap 2 (`createReplacementPasskey`) inside Sandbox #1,
  * stages the candidate root on the server, and IMMEDIATELY destroys Sandbox #1.
  */
-export async function runPasskeyChangeStep1(deps: PasskeyChangeDeps): Promise<PasskeyChangeStep1Outcome> {
+export async function runPasskeyChangeStep1(
+  deps: PasskeyChangeDeps,
+  options?: PasskeyChangeStep1Options,
+): Promise<PasskeyChangeStep1Outcome> {
   const getSandbox = deps.getSandbox ?? getVaultSandboxClient;
   const resetSandbox = deps.resetSandbox ?? resetVaultSandboxClient;
   const openAuthWindow = deps.openAuthWindow ?? openVaultAuthorizationWindow;
@@ -275,11 +779,20 @@ export async function runPasskeyChangeStep1(deps: PasskeyChangeDeps): Promise<Pa
   let sandbox1: PasskeyChangeSandbox | null = null;
   let rotationId: string | undefined;
   let stagedOk = false;
+  const explicitMode = options?.mode;
 
   try {
-    const begin = await deps.api.beginVaultPasskeyChange().catch((error) => ({
+    const beginPayload = buildBeginPayload(options);
+    const begin = await (beginPayload
+      ? deps.api.beginVaultPasskeyChange(beginPayload)
+      : deps.api.beginVaultPasskeyChange()
+    ).catch((error) => ({
       ok: false as const,
       rotation_id: undefined,
+      mode: undefined,
+      target_factor_id: undefined,
+      existing_provider_id: undefined,
+      surviving_provider_id: undefined,
       context: undefined,
       wrap_meta: undefined,
       code: errorCode(error),
@@ -290,15 +803,31 @@ export async function runPasskeyChangeStep1(deps: PasskeyChangeDeps): Promise<Pa
     }
     rotationId = begin.rotation_id;
     const oldWrapMeta = begin.wrap_meta;
+    const existingProviderId = explicitMode
+      ? (explicitMode === 'add' ? (begin.existing_provider_id ?? null) : (begin.surviving_provider_id ?? null))
+      : undefined;
 
     let tap1: PasskeyRotateAuthorizeResult;
     try {
       sandbox1 = await getSandbox();
       tap1 = await sandbox1.authorizePasskeyRotate(
-        { context: begin.context, wrapMeta: oldWrapMeta },
+        {
+          context: begin.context,
+          wrapMeta: oldWrapMeta,
+          ...(existingProviderId !== undefined ? { existingProviderId } : {}),
+        },
         authWindow.id,
       );
     } catch (error) {
+      if (errorCode(error) === 'passkey_rotate_expired') {
+        await resolvePasskeyRotateExpiry({
+          api: deps.api,
+          sandbox: sandbox1,
+          rotationId,
+          flow: explicitMode ?? 'replace',
+          madePasskey: extractMadePasskeyFlag(error),
+        });
+      }
       return { ok: false, stage: 'before-create', ...classifySandboxError(error) };
     }
 
@@ -314,6 +843,7 @@ export async function runPasskeyChangeStep1(deps: PasskeyChangeDeps): Promise<Pa
         server_nonce: undefined,
         vault_user_handle: undefined,
         authz_registration_options: undefined,
+        records: undefined,
         code: errorCode(error),
         message: errorText(error),
       }));
@@ -326,17 +856,55 @@ export async function runPasskeyChangeStep1(deps: PasskeyChangeDeps): Promise<Pa
       return { ok: false, stage: 'before-create', ...classifyServerFailure(authz?.code, authz?.message) };
     }
 
-    let tap2: PasskeyRotateCreateResult;
+    let tap2: PasskeyRotateCreateOrRevokeResult;
     try {
-      // Option A: preserve authz_registration_options verbatim and NEVER pass rootMetadata.
+      // Option A: preserve authz_registration_options verbatim and NEVER pass rootMetadata
+      // or any legacy-Apple override flag from the Avibe page.
       tap2 = await sandbox1.createReplacementPasskey({
         rotationId,
         serverNonce: authz.server_nonce,
         vaultUserHandle: authz.vault_user_handle,
         authzRegistrationOptions: authz.authz_registration_options as Record<string, unknown>,
+        ...(authz.records !== undefined ? { records: authz.records } : {}),
+        ...(existingProviderId !== undefined ? { existingProviderId } : {}),
       });
     } catch (error) {
+      if (errorCode(error) === 'passkey_rotate_expired') {
+        await resolvePasskeyRotateExpiry({
+          api: deps.api,
+          sandbox: sandbox1,
+          rotationId,
+          flow: explicitMode ?? 'replace',
+          madePasskey: extractMadePasskeyFlag(error),
+        });
+      }
       return { ok: false, stage: 'before-create', ...classifySandboxError(error) };
+    }
+
+    if (isPasskeyRotateRevokeResult(tap2)) {
+      if (!deps.api.revokeVaultPasskeyChange) {
+        return { ok: false, stage: 'before-create', reason: 'sandbox_unavailable', code: 'passkey_rotate_unavailable' };
+      }
+      const { kind: _kind, ...revokePayload } = tap2;
+      const revoked = await deps.api.revokeVaultPasskeyChange(revokePayload).catch((error) => ({
+        ok: false as const,
+        changed: undefined,
+        wrap_meta: undefined,
+        passkey: undefined,
+        code: errorCode(error),
+        message: errorText(error),
+      }));
+      if (!revoked?.ok) {
+        return { ok: false, stage: 'before-create', ...classifyServerFailure(revoked?.code, revoked?.message) };
+      }
+      stagedOk = true;
+      resetSandbox();
+      return {
+        ok: true,
+        revoked: true,
+        wrapMeta: revoked.wrap_meta || revokePayload.new_wrap_meta,
+        passkey: revoked.passkey,
+      };
     }
 
     const staged = await deps.api
@@ -345,6 +913,8 @@ export async function runPasskeyChangeStep1(deps: PasskeyChangeDeps): Promise<Pa
         new_wrap_meta: tap2.newWrapMeta,
         registration: tap2.registration,
         tag1: tap2.tag1,
+        ...(tap2.rewrappedRecords !== undefined ? { rewrapped_records: tap2.rewrappedRecords } : {}),
+        ...(tap2.confirmLegacyNotApple === true ? { confirm_legacy_not_apple: true } : {}),
       })
       .catch((error) => ({
         ok: false as const,
@@ -355,12 +925,13 @@ export async function runPasskeyChangeStep1(deps: PasskeyChangeDeps): Promise<Pa
         code: errorCode(error),
         message: errorText(error),
       }));
+    const sampleOk = explicitMode ? staged?.sample_record !== undefined : Boolean(staged?.sample_record);
     if (
       !staged?.ok
       || !staged.verify_context
       || typeof staged.staged_new_wrap_meta !== 'string'
       || !staged.staged_new_wrap_meta
-      || !staged.sample_record
+      || !sampleOk
     ) {
       return { ok: false, stage: 'after-create', ...classifyServerFailure(staged?.code, staged?.message) };
     }
@@ -373,10 +944,13 @@ export async function runPasskeyChangeStep1(deps: PasskeyChangeDeps): Promise<Pa
       ok: true,
       staged: {
         rotationId: staged.rotation_id || rotationId,
+        ...(explicitMode ? { mode: explicitMode } : {}),
+        ...(options?.targetFactorId ? { targetFactorId: options.targetFactorId } : {}),
         verifyContext: staged.verify_context,
         stagedNewWrapMeta: staged.staged_new_wrap_meta,
-        sampleRecord: staged.sample_record,
+        sampleRecord: staged.sample_record ?? null,
         oldWrapMeta,
+        ...(tap2.providerId !== undefined ? { newProviderId: tap2.providerId } : {}),
       },
     };
   } finally {
@@ -451,9 +1025,9 @@ export async function reconcilePasskeyChangeCommit(params: {
 }
 
 /**
- * Step 2 of 1-for-1 Passkey Change:
+ * Step 2 of Passkey Change / Add:
  * preopens a fresh top-level sandbox window synchronously before any await, mounts a brand-new
- * Sandbox #2 to verify the replacement passkey against the server-persisted staged root and
+ * Sandbox #2 to verify the new passkey against the server-persisted staged root and
  * sample record (Tap 3), submits /commit, and reconciles uncertain/lost or `state_changed` commit
  * responses via fenced `/cancel` + uncached `GET /api/vault/vmk`.
  */
@@ -477,8 +1051,9 @@ export async function runPasskeyChangeStep2(
   }
 
   let tap3: PasskeyRotateVerifyResult;
+  let sandbox2: PasskeyChangeSandbox | null = null;
   try {
-    const sandbox2 = await getSandbox();
+    sandbox2 = await getSandbox();
     tap3 = await sandbox2.verifyReplacementPasskey(
       {
         context: staged.verifyContext,
@@ -488,6 +1063,19 @@ export async function runPasskeyChangeStep2(
       authWindow.id,
     );
   } catch (error) {
+    if (errorCode(error) === 'passkey_rotate_expired') {
+      const outcome = await resolvePasskeyRotateExpiry({
+        api: deps.api,
+        sandbox: sandbox2,
+        rotationId: staged.rotationId,
+        flow: staged.mode ?? 'replace',
+        madePasskey: true,
+        staged,
+      });
+      if (outcome === 'unknown') {
+        return { ok: false, reason: 'commit_uncertain', code: 'passkey_rotate_expired' };
+      }
+    }
     return { ok: false, ...classifySandboxError(error) };
   } finally {
     authWindow.close();
@@ -557,7 +1145,7 @@ export async function runPasskeyChangeStep2(
 
 export function passkeyChangeBlockedMessage(
   t: TFunction,
-  reason: VaultPasskeyChangeBlockedReason | null | undefined,
+  reason: VaultPasskeyChangeBlockedReason | VaultPasskeyAddBlockedReason | null | undefined,
 ): string {
   switch (reason) {
     case 'conversion_in_flight':
@@ -566,6 +1154,10 @@ export function passkeyChangeBlockedMessage(
       return t('vaults.settings.passkey.changeBlocked.sandboxUnsupported');
     case 'legacy_registration_missing':
       return t('vaults.settings.passkey.changeBlocked.legacyRegistrationMissing');
+    case 'revoke_rollback_pending':
+      return t('vaults.settings.passkey.changeBlocked.revokeRollbackPending');
+    case 'max_keys':
+      return t('vaults.settings.passkey.changeBlocked.maxKeys');
     case 'not_owner':
       return t('vaults.settings.passkey.noteMember');
     case 'no_protected_items':
@@ -590,6 +1182,18 @@ export function passkeyChangeFailureMessage(
       return t('vaults.settings.passkey.changeBlocked.conversionInFlight');
     case 'legacy_registration_missing':
       return t('vaults.settings.passkey.changeBlocked.legacyRegistrationMissing');
+    case 'revoke_rollback_pending':
+      return t('vaults.settings.passkey.changeBlocked.revokeRollbackPending');
+    case 'max_keys':
+      return t('vaults.settings.passkey.changeBlocked.maxKeys');
+    case 'same_store_apple':
+      return t('vaults.settings.passkey.changeDialog.errors.sameStoreApple');
+    case 'same_store':
+      return t('vaults.settings.passkey.changeDialog.errors.sameStore');
+    case 'same_store_blocked':
+      return t('vaults.settings.passkey.changeDialog.errors.sameStoreBlocked');
+    case 'legacy_apple_unconfirmed':
+      return t('vaults.settings.passkey.changeDialog.errors.legacyAppleUnconfirmed');
     case 'owner_only':
       return t('vaults.settings.passkey.noteMember');
     case 'expired':

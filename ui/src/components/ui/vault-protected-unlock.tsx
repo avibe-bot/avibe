@@ -1,17 +1,26 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
-import { ExternalLink, KeyRound, Loader2, Lock, RefreshCw, ScanFace, ShieldCheck, Sparkles } from 'lucide-react';
+import { ExternalLink, Fingerprint, KeyRound, Loader2, Lock, RefreshCw, ScanFace, ShieldCheck, Sparkles } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 
-import type { VaultPasskeyStatus } from '@/context/ApiContext';
+import type { VaultPasskeyKeySummary, VaultPasskeyStatus } from '@/context/ApiContext';
 import { useOptionalApi } from '@/context/apiContextInstance';
 import { useLatestRef } from '@/lib/useLatestRef';
 import { isVaultPasskeyFallback, useVaultPasskeyHandoff, useVaultPasskeyPrfFallback } from '@/lib/vaultBrowserHandoff';
 import { vaultEntryIssue } from '@/lib/vaultEntry';
 import { VaultEntryNotice } from './vault-entry-notice';
 import { vaultErrorMessage } from '@/lib/vaultErrors';
+import {
+  formatVaultPasskeyName,
+  formatVaultPasskeyShort,
+  type ParsedWrapMetaCopy,
+} from '@/lib/vaultPasskeys';
 import { passkeyResetFailureMessage, shouldRefreshPasskeyAfterResetError } from '@/lib/vaultPasskeyReset';
-import type { useProtectedVault } from '@/lib/useProtectedVault';
+import {
+  getProtectedVaultCopies,
+  reportProtectedPasskeyDrifted,
+  type useProtectedVault,
+} from '@/lib/useProtectedVault';
 import { Badge } from './badge';
 import { Button } from './button';
 import { Dialog, DialogContent, DialogTitle } from './dialog';
@@ -24,6 +33,34 @@ import {
 } from './vault-passkey-views';
 
 type Vault = ReturnType<typeof useProtectedVault>;
+
+type UnlockFailoverState =
+  | {
+      kind: 'offer-other';
+      code: string | null;
+      failedIndex: number;
+      otherIndex: number;
+      otherCredentialId: string;
+    }
+  | {
+      kind: 'none-open';
+      only: boolean;
+    };
+
+function extractErrorCode(err: unknown): string | null {
+  if (typeof err === 'object' && err !== null && 'code' in err && typeof err.code === 'string' && err.code) {
+    return err.code;
+  }
+  return null;
+}
+
+function extractMatchedCopyIndex(err: unknown): number | undefined {
+  if (typeof err !== 'object' || err === null || !('diagnostics' in err)) return undefined;
+  const diag = (err as { diagnostics?: unknown }).diagnostics;
+  if (typeof diag !== 'object' || diag === null) return undefined;
+  const idx = (diag as { copy_index?: unknown }).copy_index;
+  return typeof idx === 'number' && Number.isInteger(idx) && idx >= 0 ? idx : undefined;
+}
 
 /** Map thrown codes / WebAuthn DOMExceptions to a friendly localized message. `setup`: the panel is
  *  setting up a first passkey (where a new one can be saved elsewhere), not unlocking with one. */
@@ -65,11 +102,12 @@ export const VaultProtectedUnlock: React.FC<{
   vault: Vault;
   secretName?: string;
   onContinueInBrowser?: () => void;
+  onOpenSettings?: () => void;
   onDismiss?: () => void;
   /** Settings suspends the dialog and clears its unsaved form inputs. */
   warnDraftDiscard?: boolean;
-}> = ({ vault, secretName, onContinueInBrowser, onDismiss, warnDraftDiscard }) => {
-  const { t } = useTranslation();
+}> = ({ vault, secretName, onContinueInBrowser, onOpenSettings, onDismiss, warnDraftDiscard }) => {
+  const { t, i18n } = useTranslation();
   const api = useOptionalApi();
   const [busy, setBusy] = useState(false);
   // Passkey-only setup has no recovery fallback yet, so a lost passkey is
@@ -82,6 +120,9 @@ export const VaultProtectedUnlock: React.FC<{
   const [lostPasskey, setLostPasskey] = useState<VaultPasskeyStatus | null>(null);
   const [resetting, setResetting] = useState(false);
   const [resetError, setResetError] = useState<string | null>(null);
+  const [failover, setFailover] = useState<UnlockFailoverState | null>(null);
+  const [knownKeys, setKnownKeys] = useState<VaultPasskeyKeySummary[] | null>(null);
+  const failedCopyIndicesRef = useRef<Set<number>>(new Set());
   const lostOpenRef = useLatestRef(lostOpen);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -92,6 +133,20 @@ export const VaultProtectedUnlock: React.FC<{
   }, []);
   const handoff = useVaultPasskeyHandoff();
   const prfFallback = useVaultPasskeyPrfFallback();
+
+  const loadKnownKeysBestEffort = useCallback(() => {
+    if (knownKeys !== null || !api || typeof api.getVaultSettings !== 'function') return;
+    void api
+      .getVaultSettings()
+      .then((res) => {
+        if (!mountedRef.current) return;
+        const keys = res?.ok && res.passkey?.is_owner && Array.isArray(res.passkey.keys) ? res.passkey.keys : [];
+        setKnownKeys(keys);
+      })
+      .catch(() => {
+        // Best-effort naming; falls back cleanly to generic label.
+      });
+  }, [api, knownKeys]);
 
   const loadLostPasskey = useCallback(
     async ({ silent }: { silent: boolean }) => {
@@ -164,10 +219,79 @@ export const VaultProtectedUnlock: React.FC<{
     vault.setError(null);
     try {
       await fn();
+      failedCopyIndicesRef.current.clear();
+      setFailover(null);
     } catch (err) {
       // This attempt moved the app to the browser hand-off, whose note now says what happened.
       if (isVaultPasskeyFallback(err)) return;
       vault.setError(friendlyError(t, vaultErrorMessage(t, err, String(err)), vault.status === 'needs-setup'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runUnlock = async (options?: { preferredCredentialId?: string; resetAttempts?: boolean }) => {
+    if (options?.resetAttempts) {
+      failedCopyIndicesRef.current.clear();
+      setFailover(null);
+    }
+    setBusy(true);
+    vault.setError(null);
+    const copies: ParsedWrapMetaCopy[] = getProtectedVaultCopies();
+    try {
+      if (options?.preferredCredentialId) {
+        await vault.unlockPasskey({ preferredCredentialId: options.preferredCredentialId });
+      } else {
+        await vault.unlockPasskey();
+      }
+      failedCopyIndicesRef.current.clear();
+      setFailover(null);
+    } catch (err) {
+      if (isVaultPasskeyFallback(err)) return;
+      const code = extractErrorCode(err);
+      const matchedIndex = extractMatchedCopyIndex(err);
+      if (code === 'passkey_prf_mismatch' && matchedIndex !== undefined && api) {
+        void reportProtectedPasskeyDrifted(api, matchedIndex);
+      }
+
+      if (copies.length >= 2) {
+        loadKnownKeysBestEffort();
+        const triedIndex =
+          matchedIndex !== undefined && matchedIndex < copies.length
+            ? matchedIndex
+            : options?.preferredCredentialId
+              ? copies.findIndex((copy) => copy.credentialId === options.preferredCredentialId)
+              : failedCopyIndicesRef.current.has(0)
+                ? 1
+                : 0;
+        const failedIndex = triedIndex >= 0 ? triedIndex : 0;
+        failedCopyIndicesRef.current.add(failedIndex);
+        const otherCopy = copies.find(
+          (copy) => copy.index !== failedIndex && !failedCopyIndicesRef.current.has(copy.index) && copy.credentialId,
+        );
+        if (otherCopy?.credentialId) {
+          setFailover({
+            kind: 'offer-other',
+            code,
+            failedIndex,
+            otherIndex: otherCopy.index,
+            otherCredentialId: otherCopy.credentialId,
+          });
+          if (code !== 'passkey_prf_mismatch') {
+            vault.setError(friendlyError(t, vaultErrorMessage(t, err, String(err)), false));
+          }
+          return;
+        }
+        setFailover({ kind: 'none-open', only: false });
+        return;
+      }
+
+      if (code === 'passkey_prf_mismatch' && copies.length === 1) {
+        setFailover({ kind: 'none-open', only: true });
+        return;
+      }
+
+      vault.setError(friendlyError(t, vaultErrorMessage(t, err, String(err)), false));
     } finally {
       setBusy(false);
     }
@@ -305,60 +429,170 @@ export const VaultProtectedUnlock: React.FC<{
     );
   }
 
-  // ---- Unlock (locked): ui/design: vault/protected-unlock/unlock, vault/passkey/unlock-lost-link ----
+  // ---- Unlock (locked): ui/design: vault/protected-unlock/unlock, vault/two-passkeys-window/other-key & none-open ----
   const showUnlockPasskey = !inBrowser && vault.hasPasskey() && vault.passkeyUsableHere();
+  const failedKey =
+    failover?.kind === 'offer-other' && knownKeys && knownKeys[failover.failedIndex]
+      ? knownKeys[failover.failedIndex]
+      : null;
+  const otherKey =
+    failover?.kind === 'offer-other' && knownKeys && knownKeys[failover.otherIndex]
+      ? knownKeys[failover.otherIndex]
+      : null;
+  const failedKeyName = failedKey ? formatVaultPasskeyName(failedKey, t, i18n.language, otherKey) : null;
+  const otherKeyShort = otherKey
+    ? formatVaultPasskeyShort(otherKey, t, i18n.language, failedKey)
+    : t('vaults.protectedUnlock.failoverOtherGeneric');
+
+  if (showUnlockPasskey && failover?.kind === 'none-open') {
+    return (
+      <div className="flex flex-col items-center">
+        <div className={`w-full ${PANEL}`}>
+          <div className="flex flex-col gap-2">
+            <span className="text-[17px] font-bold leading-snug text-foreground">
+              {failover.only
+                ? t('vaults.protectedUnlock.noneOpenOnlyTitle')
+                : t('vaults.protectedUnlock.noneOpenBothTitle')}
+            </span>
+            {secretName ? <span className="text-xs text-muted">{secretName}</span> : null}
+          </div>
+          <div className="flex flex-col gap-2 border-t border-border pt-3 text-sm leading-relaxed text-foreground">
+            <p>{t('vaults.protectedUnlock.noneOpenBody')}</p>
+            <p className="font-medium">{t('vaults.protectedUnlock.noneOpenKeepWarning')}</p>
+          </div>
+          <Button
+            type="button"
+            variant="brand"
+            className="w-full"
+            onClick={() => void runUnlock({ resetAttempts: true })}
+            disabled={busy}
+          >
+            {busy ? <Loader2 className="size-5 animate-spin" /> : <Fingerprint className="size-5" />}
+            {t('vaults.protectedUnlock.noneOpenRetry')}
+          </Button>
+          {onDismiss && (
+            <button
+              type="button"
+              onClick={onDismiss}
+              className="text-center text-[12.5px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+            >
+              {t('vaults.protectedUnlock.cancel')}
+            </button>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={() => handleLostOpenChange(true)}
+          className="mt-4 inline-flex w-fit cursor-pointer items-center text-passkey-body font-medium text-cyan-ink hover:underline max-md:min-h-10 max-md:py-1.5"
+        >
+          {t('vaults.settings.passkey.lostLink')}
+        </button>
+      </div>
+    );
+  }
+
   return (
     <div className="flex flex-col items-center">
       <div className={`w-full ${PANEL}`}>
-        <div className="flex flex-col items-center gap-4">
-          <span className="flex size-13 items-center justify-center rounded-2xl bg-gold/15">
-            <ScanFace className="size-7 text-gold-ink" />
-          </span>
-          <div className="flex flex-col items-center gap-1.5">
-            <span className="text-center text-[17px] font-bold text-foreground">{t('vaults.protectedUnlock.unlockTitle')}</span>
-            {secretName && (
-              <span className="max-w-sm text-center text-[13px] leading-snug text-muted-foreground">
-                {t('vaults.protectedUnlock.unlockSubtitle', { name: secretName })}
+        {showUnlockPasskey && failover?.kind === 'offer-other' && failover.code === 'passkey_prf_mismatch' ? (
+          <>
+            <div className="flex flex-col gap-1.5">
+              <span className="text-balance text-[17px] font-bold leading-snug text-foreground">
+                {failedKeyName
+                  ? t('vaults.protectedUnlock.failoverTitle', { failed: failedKeyName })
+                  : t('vaults.protectedUnlock.noneOpenOnlyTitle')}
               </span>
-            )}
-          </div>
-        </div>
-
-        {showUnlockPasskey && (
-          <div className="flex flex-col items-center gap-1.5">
-            <Button type="button" variant="brand" className="w-full" onClick={() => run(vault.unlockPasskey)} disabled={busy}>
-              {busy ? <Loader2 className="size-5 animate-spin" /> : <ScanFace className="size-5" />}
-              {t('vaults.protectedUnlock.unlockWithPasskey')}
-            </Button>
-            <span className="text-center text-[11px] text-muted-foreground">{t('vaults.protectedUnlock.unlockPasskeyCaption')}</span>
-          </div>
-        )}
-
-        {inBrowser
-          ? browserHandoff
-          : !showUnlockPasskey && (
-            <div className="rounded-md border border-gold/40 bg-gold/10 px-2.5 py-1.5 text-xs text-gold-ink">
-              {t('vaults.protectedUnlock.unlockUnavailableHere')}
+              {secretName ? <span className="text-xs text-muted">{secretName}</span> : null}
             </div>
-          )}
+            <p className="border-t border-border pt-3 text-sm leading-relaxed text-foreground">
+              {t('vaults.protectedUnlock.failoverBody')}
+            </p>
+            <Button
+              type="button"
+              variant="brand"
+              className="w-full"
+              onClick={() => void runUnlock({ preferredCredentialId: failover.otherCredentialId })}
+              disabled={busy}
+            >
+              {busy ? <Loader2 className="size-5 animate-spin" /> : <Fingerprint className="size-5" />}
+              {t('vaults.protectedUnlock.failoverAction', { other: otherKeyShort })}
+            </Button>
+            {onDismiss && (
+              <button
+                type="button"
+                onClick={onDismiss}
+                className="text-center text-[12.5px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+              >
+                {t('vaults.protectedUnlock.cancel')}
+              </button>
+            )}
+          </>
+        ) : (
+          <>
+            <div className="flex flex-col items-center gap-4">
+              <span className="flex size-13 items-center justify-center rounded-2xl bg-gold/15">
+                <ScanFace className="size-7 text-gold-ink" />
+              </span>
+              <div className="flex flex-col items-center gap-1.5">
+                <span className="text-center text-[17px] font-bold text-foreground">{t('vaults.protectedUnlock.unlockTitle')}</span>
+                {secretName && (
+                  <span className="max-w-sm text-center text-[13px] leading-snug text-muted-foreground">
+                    {t('vaults.protectedUnlock.unlockSubtitle', { name: secretName })}
+                  </span>
+                )}
+              </div>
+            </div>
 
-        {/* Mint factor-safety note. */}
-        <div className="flex items-start gap-2 rounded-lg bg-mint-soft px-3 py-2.5">
-          <ShieldCheck className="mt-0.5 size-[15px] shrink-0 text-mint-ink" />
-          <span className="text-[11px] leading-snug text-foreground">{t('vaults.protectedUnlock.factorNote')}</span>
-        </div>
+            {showUnlockPasskey && (
+              <div className="flex flex-col items-center gap-1.5">
+                {failover?.kind === 'offer-other' ? (
+                  <Button
+                    type="button"
+                    variant="brand"
+                    className="w-full"
+                    onClick={() => void runUnlock({ preferredCredentialId: failover.otherCredentialId })}
+                    disabled={busy}
+                  >
+                    {busy ? <Loader2 className="size-5 animate-spin" /> : <Fingerprint className="size-5" />}
+                    {t('vaults.protectedUnlock.failoverAction', { other: otherKeyShort })}
+                  </Button>
+                ) : (
+                  <Button type="button" variant="brand" className="w-full" onClick={() => void runUnlock()} disabled={busy}>
+                    {busy ? <Loader2 className="size-5 animate-spin" /> : <ScanFace className="size-5" />}
+                    {t('vaults.protectedUnlock.unlockWithPasskey')}
+                  </Button>
+                )}
+                <span className="text-center text-[11px] text-muted-foreground">{t('vaults.protectedUnlock.unlockPasskeyCaption')}</span>
+              </div>
+            )}
 
-        {onDismiss && (
-          <button
-            type="button"
-            onClick={onDismiss}
-            className="text-center text-[12.5px] font-medium text-muted-foreground transition-colors hover:text-foreground"
-          >
-            {t('vaults.protectedUnlock.cancel')}
-          </button>
+            {inBrowser
+              ? browserHandoff
+              : !showUnlockPasskey && (
+                <div className="rounded-md border border-gold/40 bg-gold/10 px-2.5 py-1.5 text-xs text-gold-ink">
+                  {t('vaults.protectedUnlock.unlockUnavailableHere')}
+                </div>
+              )}
+
+            {/* Mint factor-safety note. */}
+            <div className="flex items-start gap-2 rounded-lg bg-mint-soft px-3 py-2.5">
+              <ShieldCheck className="mt-0.5 size-[15px] shrink-0 text-mint-ink" />
+              <span className="text-[11px] leading-snug text-foreground">{t('vaults.protectedUnlock.factorNote')}</span>
+            </div>
+
+            {onDismiss && (
+              <button
+                type="button"
+                onClick={onDismiss}
+                className="text-center text-[12.5px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+              >
+                {t('vaults.protectedUnlock.cancel')}
+              </button>
+            )}
+
+            {vault.error && <div className="text-center text-xs text-destructive-ink">{friendlyError(t, vault.error, false)}</div>}
+          </>
         )}
-
-        {vault.error && <div className="text-center text-xs text-destructive-ink">{friendlyError(t, vault.error, false)}</div>}
       </div>
 
       <button
@@ -386,6 +620,14 @@ export const VaultProtectedUnlock: React.FC<{
                 setResetError(null);
                 setLostView('reset-confirm');
               }}
+              onOpenSettings={
+                onOpenSettings
+                  ? () => {
+                      setLostOpen(false);
+                      onOpenSettings();
+                    }
+                  : undefined
+              }
             />
           ) : (
             <>
