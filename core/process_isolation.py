@@ -248,6 +248,32 @@ def probe_process_liveness(pid: int) -> ProcessLivenessStatus:
     return "alive"
 
 
+def writer_state(payload: dict, *, require_vacant: bool = False) -> ProcessLivenessStatus:
+    """Read off-loop. Only a stable birth can distinguish a recycled pid from a live writer."""
+    from vibe.runtime import process_start_token
+
+    try:
+        owner = process_identity_from_payload(payload, payload.get("pid"))
+        if not owner or owner.pid <= 1:
+            return "unknown"
+        if require_vacant:  # ACP has no stable birth token: even reuse must refuse.
+            return probe_process_liveness(owner.pid)
+        birth = payload.get("birth")
+        if not isinstance(birth, str) or not birth:
+            return "unknown"
+        proc, identity = _open_process_identity(owner.pid)
+        token = process_start_token(owner.pid)
+        if proc.status() == psutil.STATUS_ZOMBIE or (token and token != birth):
+            return "gone"
+        if token == birth and process_identity_matches(owner, identity) and process_start_token(owner.pid) == birth:
+            return "alive"
+    except (psutil.NoSuchProcess, ProcessLookupError):
+        return "gone"
+    except (psutil.Error, OSError, TypeError, ValueError, AttributeError, OverflowError):
+        pass
+    return "unknown"
+
+
 def isolated_subprocess_kwargs(*, console: bool = True) -> dict[str, Any]:
     """Return subprocess kwargs that put a child outside this process group.
 

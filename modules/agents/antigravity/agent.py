@@ -448,11 +448,11 @@ def _pinned_agent_session_id(request: AgentRequest) -> str | None:
 
 def prior_writer_gone(payload: dict) -> bool:
     """Exclude another copy of the launched ACP writer, not commands it started."""
-    from core.process_isolation import probe_process_liveness, processes_carrying_marker, process_identity_from_payload
+    from core.process_isolation import processes_carrying_marker, process_identity_from_payload, writer_state
 
     owner = process_identity_from_payload(payload, payload.get("pid"))
     writer = Path(payload.get("writer") or "").name.casefold()
-    if not writer or not owner or owner.pid <= 0 or probe_process_liveness(owner.pid) != "gone":
+    if not writer or not owner or writer_state(payload, require_vacant=True) != "gone":
         return False
 
     def possible_writer(child):

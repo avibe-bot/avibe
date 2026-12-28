@@ -1928,6 +1928,35 @@ def _start_receipt(turn: dict[str, Any]) -> dict[str, Any]:
     return receipt if isinstance(receipt, dict) else {}
 
 
+def leftover_since(turn: dict[str, Any]) -> str | None:
+    return _start_receipt(turn).get("leftover_since") if turn.get("backend") == "claude" and turn["state"] == "active" else None
+
+
+def set_leftover(conn: Connection, turn: dict[str, Any], live: bool) -> bool:
+    receipt = _start_receipt(turn)
+    if live:
+        receipt.setdefault("leftover_since", utc_now_iso())
+    else:
+        receipt.pop("leftover_since", None)
+    return bool(cas_turn(conn, turn["id"], expected_version=turn["version"], expected_states=("active",),
+                         values={"start_receipt_json": _canonical_json(receipt)}))
+
+
+def unconfirmed_waiters(conn: Connection, session_id: str) -> list[dict[str, Any]]:
+    """An unverifiable writer cannot hand the conversation to the next automatic input."""
+    with _ordering_rows(conn, session_id) as rows:
+        waiting = [dict(row) for row in rows.mappings() if row["state"] in ("reserved", "queued", "pending_steer")]
+    retired = []
+    for row in waiting:
+        outcome = STEER_UNCONFIRMED if row["state"] == "pending_steer" else START_UNCONFIRMED
+        result = record_definitive_attempt(conn, row["id"], expected_version=row["version"],
+                                           expected_states=(row["state"],), outcome=outcome, next_state="retired")
+        if not result:
+            raise RuntimeError("lost waiting input")
+        retired.append(result)
+    return retired
+
+
 def record_acp_evidence(conn: Connection, turn_id: str, native: str, owner: dict | None) -> None:
     turn = get_turn(conn, turn_id)
     if (not turn or turn["backend"] != "antigravity" or turn["state"] != "active"
@@ -1971,7 +2000,7 @@ def recorded_execution(turn: dict[str, Any]) -> dict[str, Any]:
 
 def _carried_receipt(turn: dict[str, Any]) -> dict[str, Any]:
     receipt = _start_receipt(turn)
-    return {key: receipt[key] for key in (*RESTART_STREAK_KEYS, "vibey_execution", "run_route", "acp_owner") if key in receipt}
+    return {key: receipt[key] for key in (*RESTART_STREAK_KEYS, "vibey_execution", "run_route", "acp_owner", "leftover_since") if key in receipt}
 
 
 def restart_word(conn: Connection, turn: dict[str, Any]) -> dict[str, Any] | None:
@@ -2027,6 +2056,7 @@ def rotate_restart_generation(
         return None
     receipt = _start_receipt(turn)
     receipt.pop("acp_owner", None)
+    receipt.pop("leftover_since", None)
     if turn["backend"] != "vibey" and process:
         _claim_restart_word(conn, turn, process)
     receipt.update({"restart_streak": streak, "restart_response_seq": response_seq, "restart_process": process})
@@ -2791,7 +2821,7 @@ def record_definitive_attempt(
         values["retired_at"] = utc_now_iso()
     history_kind = str(delivery.get("current_attempt_kind") or "")
     if not history_kind:
-        if delivery.get("state") == "claimed":
+        if delivery.get("state") == "claimed" or outcome == START_UNCONFIRMED:
             history_kind = "start"
         elif delivery.get("state") == "pending_steer":
             history_kind = "steer"

@@ -13393,6 +13393,8 @@ def _session_runtime_projection(
         "pending_activity_output_count": pending_output_count,
         "connection": raw_connection,
     }
+    if not shared_bot and foreground == "running" and isinstance(payload.get("leftover_since"), str):
+        projection["leftover_since"] = payload["leftover_since"]
     backend = str(payload.get("backend") or "").strip()
     if backend:
         projection["backend"] = backend

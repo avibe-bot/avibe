@@ -9561,7 +9561,11 @@ class SessionTurnManager:
                         "defer_queue_resume": False,
                     }
                 else:
-                    if evidence_kind == "backend_restore_failed":
+                    if evidence_kind == "writer_unconfirmed":
+                        for waiting in delivery_store.unconfirmed_waiters(conn, session_id):
+                            self._settle_runs_for_retired_delivery(conn, waiting)
+                            requeued_input = True
+                    if evidence_kind in ("backend_restore_failed", "writer_unconfirmed"):
                         # Close unresolved batches atomically with their Turn. Preserve
                         # the input and uncertainty without making either replayable.
                         for row in delivery_store.unresolved_deliveries(conn, session_id):
@@ -12896,13 +12900,14 @@ class SessionTurnManager:
         wake = asyncio.Event()
 
         async def retry() -> None:
+            held = False
             try:
                 for attempt in itertools.count():
                     delays = self.RESTART_RECOVERY_RETRY_DELAYS
                     try:
                         await asyncio.wait_for(
                             wake.wait(),
-                            delays[attempt] if attempt < len(delays) else self.RESTART_RECOVERY_RETRY_PERIOD,
+                            5.0 if held else (delays[attempt] if attempt < len(delays) else self.RESTART_RECOVERY_RETRY_PERIOD),
                         )
                     except asyncio.TimeoutError:
                         pass
@@ -12917,6 +12922,7 @@ class SessionTurnManager:
                         projected = self.in_flight.get(session_id)
                         if projected is not None and not projected.task.done():
                             return  # it reruns: its own runner owns it now
+                        held = bool(delivery_store.leftover_since(turn))
                         await self.recover_durable_delivery_state(session_id, service_restart=True)
                     except Exception:
                         logger.exception("restart recovery retry failed for Session=%s", session_id)
@@ -13338,6 +13344,29 @@ class SessionTurnManager:
             agent_sessions.c.status == "active",
         ))) or "")
 
+    def _claude_leftover(self, turn_id: str, attempt_id: str) -> tuple[str, bool]:
+        from core.process_isolation import writer_state
+        from core.restart_resume import stop_requested
+
+        with self._sqlite_engine().connect() as conn:
+            turn = delivery_store.get_turn(conn, turn_id)
+            if not turn or turn["state"] != "active" or turn["start_attempt_id"] != attempt_id:
+                return "changed", False
+            route = delivery_store.recorded_execution(turn)
+            if "claude_writer" not in route:
+                return "legacy", False
+            thread = self._native_thread(conn, turn["session_id"], "claude")
+            if (not thread or route.get("thread_id") != thread or stop_requested(conn, turn)
+                    or turn_id in self._early_stops or turn["start_receipt_outcome"] != "accepted"):
+                return "unavailable", False
+        state = writer_state(route["claude_writer"])
+        if bool(delivery_store.leftover_since(turn)) == (state == "alive"):
+            return state, False
+        with self._sqlite_engine().begin() as conn:
+            if not delivery_store.set_leftover(conn, turn, state == "alive"):
+                return "changed", False
+        return state, True
+
     async def _recover_native_final(self, session_id: str, turn_id: str, attempt_id: str) -> bool:
         """Use the live terminal dispatcher, including its delivery and Run receipts."""
         from core.agent_output import TurnEnd, emit_output
@@ -13712,11 +13741,20 @@ class SessionTurnManager:
         for target_session, turn_id, attempt_id, backend, is_outage_trial in lost_active_turns:
             if self._start_is_live(target_session, turn_id, attempt_id):
                 continue  # a late restart pass can overlap a new live owner
-            if (backend in ("codex", "claude") and not is_outage_trial
+            state = "legacy"
+            if backend == "claude" and not is_outage_trial:
+                state, changed = await asyncio.to_thread(self._claude_leftover, turn_id, attempt_id)
+                if changed:
+                    self._publish_queue_update(target_session)
+                if state in ("alive", "changed"):
+                    self._retry_restart_recovery(target_session, turn_id)
+                    continue
+            can_recover = not is_outage_trial and state in ("legacy", "gone")
+            if (backend in ("codex", "claude") and can_recover
                     and await self._recover_native_final(target_session, turn_id, attempt_id)):
                 recovered.append(target_session)
                 continue
-            if backend in delivery_store.RESTART_BACKENDS and not is_outage_trial:
+            if backend in delivery_store.RESTART_BACKENDS and can_recover:
                 # A steer the dead run accepted joins the
                 # Turn first; only a Turn that no longer qualifies takes the notice below.
                 recovered.extend(
@@ -13748,7 +13786,7 @@ class SessionTurnManager:
                 turn_id,
                 "failed",
                 settled_by=SETTLED_BY_NO_TERMINAL_RESULT,
-                evidence_kind="restart_runtime_missing",
+                evidence_kind="writer_unconfirmed" if state == "unknown" else "restart_runtime_missing",
                 evidence={
                     "backend": backend,
                     "reason": "accepted_turn_runtime_not_restorable",
@@ -15079,6 +15117,8 @@ class SessionTurnManager:
         }
         if backend:
             result["backend"] = backend
+        if entry is None and durable_turn and (since := delivery_store.leftover_since(durable_turn)):
+            result["leftover_since"] = since
         if native_turn_id:
             result["native_turn_id"] = native_turn_id
         if owner is not None:
