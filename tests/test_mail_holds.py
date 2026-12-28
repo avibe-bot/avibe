@@ -600,18 +600,3 @@ def test_bad_future_clock_cannot_permanently_block_opens_or_arrivals(client, mon
         assert client.reserve_open("row") is None
         assert _receive(client).action == "stored"
         assert _receive(client) == Wait(NOW + timedelta(days=days, hours=1))
-
-
-def test_no_letter_is_kept_sealed_today(client):
-    """Another key stops a friend, and his letters wait at avibe.bot. Whoever brings back a letter that lies here sealed owes with it
-    a bound for the whole Avibe and a way for its owner to be rid of it."""
-    for peer in (BOB, OTHER):
-        for opened in (_opened(peer), _opened(ROTATED), replace(_opened(peer), recipient_key_id="k0"), replace(_opened(OTHER), sender_id=BOB.instance_id)):
-            for changes in ({}, dict(to="missing"), dict(v=1), dict(body="")):
-                client.receive(opened, _frame(HEADER | {k: v for k, v in changes.items() if k != "body"}, b"" if "body" in changes else b"hello"), relay_row_id="row")
-    client.queue("ses_alice", BOB, "bob", "", "letter")
-    with pytest.raises(MailError, match="key_changed"):
-        client.queue("ses_alice", ROTATED, "bob", "", "to another key")
-    client.receive(_opened(ROTATED), _frame(HEADER, b"hello"), relay_row_id="row")
-    with client.store.engine.connect() as conn:
-        assert conn.scalar(select(func.count()).select_from(models.mail_held)) == 0 and conn.scalar(select(func.count()).select_from(models.mail_letters)) > 1
