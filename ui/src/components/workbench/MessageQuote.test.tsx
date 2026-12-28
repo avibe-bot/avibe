@@ -377,7 +377,7 @@ describe('a tap on a bubble', () => {
     const goTo = vi.fn();
     open([quoting('m1', { letter }), quoting('m2', {}), quoting('m3', { state: 'withdrawn' })], { onGoToMessage: goTo });
     const shown = [...document.querySelectorAll<HTMLButtonElement>('[data-message-quote]')];
-    expect(shown.map((each) => [each.textContent, each.disabled])).toEqual([['小王 · 周五的验收', false], ['一封信', true], ['这封信已经不在了', true]]);
+    expect(shown.map((each) => [each.textContent, each.disabled])).toEqual([['小王 · 周五的验收', false], ['一封信', true], ['信已经不在了', true]]);
     fireEvent.click(shown[0]);
     expect(goTo).not.toHaveBeenCalled();
     expect(screen.getByTestId('path').textContent).toBe('/contacts?view=mail&of=f1&by=release&read=L1');

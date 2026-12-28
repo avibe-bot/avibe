@@ -7298,7 +7298,7 @@
     },
     "quote": {
       "letter": "一封信",
-      "letterGone": "这封信已经不在了",
+      "letterGone": "信已经不在了",
       "withdrawn": "已撤回",
       "picture": "图片",
       "file": "文件",

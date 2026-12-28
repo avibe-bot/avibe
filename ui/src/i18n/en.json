@@ -7298,7 +7298,7 @@
     },
     "quote": {
       "letter": "A letter",
-      "letterGone": "This letter is no longer there",
+      "letterGone": "The letter is gone",
       "withdrawn": "Taken back",
       "picture": "Picture",
       "file": "File",
