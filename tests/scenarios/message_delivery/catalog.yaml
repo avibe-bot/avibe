@@ -652,13 +652,6 @@ scenarios:
       - tests/test_seen_sign.py::test_each_chat_of_a_partner_has_its_own_and_it_never_goes_back
       - tests/test_seen_sign.py::test_reading_and_moving_the_pointer_use_keys
       - "ui/src/components/workbench/SeenSign.test.tsx::MESSAGE-DELIVERY-347 comes to a message sent while the partner wrote an answer to an older one, though that answer stands below it"
-  - id: MESSAGE-DELIVERY-348
-    name: After a Runtime restart during model output, a surviving OpenCode generation continues the same Turn by polling its original native work; the prompt is not submitted again and recovery sends no chat notice
-    status: covered
-    kind: recovery
-    layer: integration
-    test:
-      - tests/test_opencode_v2_recovery_f3_f6.py::test_surviving_generation_resumes_same_turn_at_all_cut_points[model-output]
   - id: MESSAGE-DELIVERY-349
     name: After a Runtime restart while an OpenCode tool is running, a surviving generation keeps the exact tool-call owner and continues the same Turn without replaying the prompt or effect
     status: covered
@@ -681,5 +674,12 @@ scenarios:
     test:
       - tests/test_turn_resume_checkpoints.py::test_checkpoint_bounds_a_long_tool_history_before_its_sqlite_write
       - tests/test_turn_resume_checkpoints.py::test_restart_budget_has_one_authoritative_record_after_upgrade
+  - id: MESSAGE-DELIVERY-355
+    name: After a Runtime restart during model output, a surviving OpenCode generation continues the same Turn by polling its original native work; the prompt is not submitted again and recovery sends no chat notice
+    status: covered
+    kind: recovery
+    layer: integration
+    test:
+      - tests/test_opencode_v2_recovery_f3_f6.py::test_surviving_generation_resumes_same_turn_at_all_cut_points[model-output]
 next_priority:
   - MESSAGE-DELIVERY-342
