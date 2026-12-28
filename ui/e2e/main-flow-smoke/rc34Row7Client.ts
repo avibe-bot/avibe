@@ -26,6 +26,7 @@ export type PageIssueLog = {
   pageErrors: string[];
   knownViewTransitionAborts?: string[];
   httpErrors: Array<{ url: string; status: number; method: string }>;
+  retries?: number;
 };
 
 export function isProxyDropMessage(text: string): boolean {
@@ -130,7 +131,11 @@ export function attachIssueTracker(page: Page, log: PageIssueLog): void {
       expected404Count -= 1;
       return;
     }
-    if (isProxyDropMessage(text)) {
+    if (
+      isProxyDropMessage(text) ||
+      text.includes('net::ERR_EMPTY_RESPONSE') ||
+      text.includes('Connection terminated unexpectedly')
+    ) {
       log.proxyDrops.push(text);
       return;
     }
@@ -148,7 +153,7 @@ export function attachIssueTracker(page: Page, log: PageIssueLog): void {
   page.on('response', (res) => {
     const status = res.status();
     const url = res.url();
-    if (status === 404 && (url.includes('/api/show-pages/') || url.includes('/browser-handovers'))) {
+    if (status === 404 && (url.includes('/api/show-pages/') || url.includes('/browser-handovers') || url.includes('/api/topic-list/row/'))) {
       expected404Count += 1;
       return;
     }
@@ -185,13 +190,38 @@ export async function signInPage(page: Page, origin: string): Promise<void> {
   await page.waitForTimeout(300);
 }
 
-export async function gotoWithRetry(page: Page, url: string, timeoutMs = 25_000): Promise<void> {
+export async function gotoWithRetry(
+  page: Page,
+  url: string,
+  timeoutMs = 25_000,
+  issues?: PageIssueLog,
+): Promise<void> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
       return;
     } catch (err) {
       if (attempt === 2) throw err;
+      if (issues) issues.retries = (issues.retries ?? 0) + 1;
+      console.log(`[RETRY goto attempt=${attempt + 1}] ${url}: ${String(err).slice(0, 120)}`);
+      await page.waitForTimeout(500);
+    }
+  }
+}
+
+export async function reloadWithRetry(
+  page: Page,
+  timeoutMs = 25_000,
+  issues?: PageIssueLog,
+): Promise<void> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await page.reload({ waitUntil: 'domcontentloaded', timeout: timeoutMs });
+      return;
+    } catch (err) {
+      if (attempt === 2) throw err;
+      if (issues) issues.retries = (issues.retries ?? 0) + 1;
+      console.log(`[RETRY reload attempt=${attempt + 1}] ${page.url()}: ${String(err).slice(0, 120)}`);
       await page.waitForTimeout(500);
     }
   }

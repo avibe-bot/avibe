@@ -471,14 +471,14 @@ test.describe('Mark Unread (#6687 + #6689) real-service suite', () => {
       // A3: Click X anew in Window 1 via sidebar Inbox hover popover ([data-inbox-peek-id]) -> read in BOTH, 1 mark-read
       const idxReclick = markLog.length;
       const w1InboxLink = win1.locator('a[href="/inbox"]').first();
-      await w1InboxLink.hover();
       const w1PeekRowX = win1.locator(`[data-inbox-peek-id="${seed.chat_x}"]`).first();
+      // Keep pointer smoothly bridged from Inbox icon -> peek popover so it never closes under the pointer (real click, no el.click fallback)
+      const inboxBox = (await w1InboxLink.boundingBox())!;
+      await win1.mouse.move(inboxBox.x + inboxBox.width / 2, inboxBox.y + inboxBox.height / 2);
       await expect(w1PeekRowX).toBeVisible({ timeout: 8_000 });
-      try {
-        await w1PeekRowX.click({ timeout: 5_000 });
-      } catch {
-        await w1PeekRowX.evaluate((el) => (el as HTMLElement).click());
-      }
+      const peekBox = (await w1PeekRowX.boundingBox())!;
+      await win1.mouse.move(peekBox.x + peekBox.width / 2, peekBox.y + peekBox.height / 2, { steps: 6 });
+      await w1PeekRowX.click({ timeout: 8_000 });
       await expect(w2RowX.locator('[data-unread-count]')).toHaveCount(0, { timeout: 10_000 });
       await win1.waitForTimeout(1_000);
       recordStepDelta('A3-reclick-X-in-win1', idxReclick, { markRead: 1, markUnread: 0, sessionId: seed.chat_x });
@@ -590,7 +590,7 @@ test.describe('Mark Unread (#6687 + #6689) real-service suite', () => {
         faults.push(`Req C: partner topic not counted under partners (bot): ${JSON.stringify(inboxPartner)}`);
       }
 
-      await (async () => { for (let a = 0; a < 3; a++) { try { await page.reload({ waitUntil: 'domcontentloaded', timeout: 25_000 }); return; } catch (e) { if (a === 2) throw e; await page.waitForTimeout(500); } } })();
+      await (async () => { for (let a = 0; a < 3; a++) { try { await page.reload({ waitUntil: 'domcontentloaded', timeout: 25_000 }); return; } catch (e) { if (a === 2) throw e; console.log(`[MARK_UNREAD_RETRY] reload attempt=${a + 1}`); (allReports as Record<string, unknown>).reloadRetries = Number((allReports as Record<string, unknown>).reloadRetries ?? 0) + 1; await page.waitForTimeout(500); } } })();
       await page.getByRole('tab', { name: en.workbench.inbox.filterAll }).click();
       await expect(page.locator(`[data-inbox-session-id="${seed.partner_topic}"] [data-unread-count]`)).toHaveText('1', { timeout: 15_000 });
       shots.push(await saveShot(page, outDir, 'req-c/partner-topic-marked.png'));
@@ -789,7 +789,11 @@ test.describe('Mark Unread (#6687 + #6689) real-service suite', () => {
       } else {
         const idxS6Peek = markLog.length;
         const peekRow = deskPage.locator(`[data-inbox-peek-id="${peekTarget}"]`).first();
-        await peekRow.hover();
+        const inbBox = (await inboxLink.boundingBox())!;
+        await deskPage.mouse.move(inbBox.x + inbBox.width / 2, inbBox.y + inbBox.height / 2);
+        await expect(peekRow).toBeVisible({ timeout: 8_000 });
+        const pkBox = (await peekRow.boundingBox())!;
+        await deskPage.mouse.move(pkBox.x + pkBox.width / 2, pkBox.y + pkBox.height / 2, { steps: 6 });
         const peekBtn = peekRow.getByRole('button', { name: en.workbench.inbox.markUnread });
         await expect(peekBtn).toBeVisible({ timeout: 5_000 });
         shots.push(await saveShot(deskPage, outDir, 'req-b/step6-sidebar-peek.png'));

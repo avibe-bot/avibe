@@ -69,22 +69,23 @@ async function openMessageQuoteAction(
       liveness[probeLabel] = await livenessProbe(page, probeLabel);
     }
     const quoteBtn = row.locator('button[aria-label="Quote"]').first();
-    if (await waitVisible(quoteBtn, 4_000)) {
-      logStep(`openQuote(${msgId}): click row Quote btn`);
-      try {
-        await quoteBtn.click({ timeout: 5_000 });
-      } catch {
-        // Re-hover row and click DOM button directly if pointer transit across gap unmounted hover bar
-        await row.hover({ timeout: 5_000 });
-        await waitVisible(quoteBtn, 4_000);
-        await quoteBtn.evaluate((el) => (el as HTMLButtonElement).click());
+    let clicked = false;
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      await page.mouse.move(10, 10);
+      await page.waitForTimeout(80);
+      await row.hover({ timeout: 5_000 });
+      if (await waitVisible(quoteBtn, 2_500)) {
+        try {
+          await quoteBtn.click({ timeout: 2_000 });
+          clicked = true;
+          break;
+        } catch {
+          logStep(`openQuote(${msgId}): real click attempt ${attempt} detached/retried`);
+        }
       }
-    } else {
-      await bubble.hover({ timeout: 10_000 });
-      const fallbackBtn = page.locator('button[aria-label="Quote"]').last();
-      await expect(fallbackBtn).toBeVisible({ timeout: 10_000 });
-      logStep(`openQuote(${msgId}): click fallback Quote btn`);
-      await fallbackBtn.evaluate((el) => (el as HTMLButtonElement).click());
+    }
+    if (!clicked) {
+      throw new Error(`openQuote(${msgId}): real pointer click on Quote button failed after 4 attempts`);
     }
   }
 }
