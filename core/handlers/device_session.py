@@ -47,7 +47,6 @@ class Pending:
     delivery_id: str
     settled_outputs: set[tuple[str, str]] = field(default_factory=set)
     unavailable_outputs: set[tuple[str, str]] = field(default_factory=set)
-    omit_notice: bool = False
 
 
 @dataclass
@@ -336,8 +335,7 @@ class DeviceSessions:
         notice = self._copy("sessionEarlierReady")
         has_notice = False
         remaining = until - time.monotonic()
-        if (not self.pending[conversation.binding][rid].omit_notice
-                and sum(1 for part in parts for _ in sentences(part)) < 2
+        if (sum(1 for part in parts for _ in sentences(part)) < 2
                 and sum(map(len, parts)) + len(notice) <= 120 and remaining > 0):
             try:
                 # Optional old-result lookup cannot consume a fresh reply's
@@ -398,15 +396,12 @@ class DeviceSessions:
         conversation, envelope = await self._envelope(peer, cid, rid, segments)
         if envelope.phase != "prepared" or reason not in {"audio_too_long", "invalid_speech"}:
             raise ValueError("device_playback_mismatch")
-        if envelope.source_request_id:
+        # A combined package can exceed the audio budget while the answer alone
+        # fits. Ordinary recovery preserves that answer and never adds a notice.
+        if envelope.source_request_id and not envelope.has_notice:
             pending = self.pending[conversation.binding].get(envelope.source_request_id)
             if pending:
-                if envelope.has_notice:
-                    # A combined package can exceed the audio budget while the
-                    # answer alone fits. Retry the answer without this decoration.
-                    pending.omit_notice = True
-                else:
-                    pending.unavailable_outputs.update(envelope.outputs)
+                pending.unavailable_outputs.update(envelope.outputs)
         conversation.envelope = None
 
     async def playback(self, peer, cid, rid, segments, *, phase="drained"):

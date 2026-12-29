@@ -237,14 +237,43 @@ async def test_audio_budget_with_optional_notice_keeps_the_answer_for_plain_reco
     h.complete(old, "Old answer.")
     fresh = await h.reserve("Fresh")
     h.complete(fresh, "Fresh answer.")
+    before = h.counts()
+    with h.engine.connect() as conn:
+        web_before = conn.execute(select(messages)).all()
     rid, _ = await h.answer("Fresh", rid=fresh)
     assert h.speech == ["Fresh answer.", "An earlier result is ready."]
     envelope = h.conversation.envelope
     await h.owner.playback_unavailable(h.peer, h.conversation.id, rid, envelope.segments, "audio_too_long")
-    await h.answer("Fresh", rid=fresh)
-    assert h.speech == ["Fresh answer."]
+    assert h.conversation.envelope is None
     assert not h.owner.pending[h.conversation.binding][old].settled_outputs
     assert not h.owner.pending[h.conversation.binding][fresh].settled_outputs
+    assert not h.owner.pending[h.conversation.binding][fresh].unavailable_outputs
+
+    # A real reconnect captures a new request ID. Empty captures recover the
+    # oldest result first, without submitting work or appending a notice.
+    await h.owner.close(h.peer, h.conversation.id)
+    await h.open()
+    old_capture, _ = await h.answer()
+    assert old_capture not in {old, fresh}
+    assert h.speech == ["Old answer."]
+    await h.drain()
+    assert old not in h.owner.pending[h.conversation.binding]
+    fresh_capture, _ = await h.answer()
+    assert fresh_capture not in {old, fresh, old_capture}
+    assert h.speech == ["Fresh answer."]
+    envelope = h.conversation.envelope
+    await h.owner.playback(h.peer, h.conversation.id, fresh_capture, envelope.segments, phase="started")
+    assert not h.owner.pending[h.conversation.binding][fresh].settled_outputs
+    with pytest.raises(ValueError, match="device_playback_mismatch"):
+        await h.owner.playback(h.peer, h.conversation.id, old_capture, envelope.segments)
+    assert not h.owner.pending[h.conversation.binding][fresh].settled_outputs
+    await h.drain()
+    assert fresh not in h.owner.pending[h.conversation.binding]
+    _, result = await h.answer()
+    assert result["outcome"] == "silent" and not h.speech
+    assert h.counts() == before
+    with h.engine.connect() as conn:
+        assert conn.execute(select(messages)).all() == web_before
 
 
 @pytest.mark.parametrize("short", [False, True])

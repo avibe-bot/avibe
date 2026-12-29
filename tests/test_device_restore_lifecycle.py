@@ -344,11 +344,9 @@ async def test_optional_intent_read_does_not_wait_out_sqlite_writer(hardware):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("synchronous", [False, True])
-async def test_close_joins_registration_race_and_retires_only_new_child(hardware, monkeypatch, synchronous):
+async def test_close_joins_registration_race_and_retires_only_new_child(hardware, monkeypatch):
     """Shutdown racing worker completion still owns and retires that real Popen."""
     import threading
-    from vibe.voicebox_settings import VoiceboxError
 
     manager = hardware.manager
     registered, release = threading.Event(), threading.Event()
@@ -361,8 +359,7 @@ async def test_close_joins_registration_race_and_retires_only_new_child(hardware
         return result
 
     monkeypatch.setattr(manager, "_ensure", pause_return)
-    operation = asyncio.to_thread(manager.ensure, hardware.model) if synchronous else manager.ensure_async(hardware.model)
-    task = asyncio.create_task(operation)
+    task = asyncio.create_task(manager.ensure_async(hardware.model))
     closed = None
     try:
         await until(registered.is_set)
@@ -370,7 +367,7 @@ async def test_close_joins_registration_race_and_retires_only_new_child(hardware
         closed = asyncio.create_task(manager.aclose())
         await until(lambda: manager._active.cancelled.is_set())
         release.set()
-        with pytest.raises(VoiceboxError if synchronous else asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
             await task
         await asyncio.wait_for(closed, 2.5)
         assert hardware.children[0].poll() is not None

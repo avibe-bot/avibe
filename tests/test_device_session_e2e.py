@@ -256,7 +256,7 @@ async def test_disconnect_during_tool_keeps_the_bound_session_reply(device_runti
     assert isinstance(listeners, ManagedListeners)
     root = voicebox_settings.state_dir()
     assert root.is_relative_to(runtime.home)
-    launch = await asyncio.to_thread(listeners.ensure, voicebox_settings.DEFAULT_MODEL)
+    launch = await listeners.ensure_async(voicebox_settings.DEFAULT_MODEL)
     assert launch.pid != os.getpid() and launch.root == root
     address = v2_service.status(root)["listener"]
     base = f'https://127.0.0.1:{address["port"]}/device/v2'

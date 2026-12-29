@@ -75,7 +75,7 @@ versions are compatibility cases, not alternate trust mechanisms.
 | Playback eligibility | Controller only | Same live `launch_id`, binding ID, generation and current target. `wakeword_id` is never a target selector. Future target tables must be covered by this epoch. |
 | Session `transcribe` | Plugin / Controller | Adds optional boolean `short_clip` to `audio`, `conversation_id`, `request_id`. Only a verified listener uses it. The host records scoped `not_heard` for punctuation-only input or a short capture with the fixed `voice_upstream_unavailable` error, never an upstream body. Legacy mode retains its original fields. |
 | Session `playback` | Plugin / Controller | `conversation_id`, `request_id`, complete ordered `segment_ids`, optional `phase` (default `drained`). After whole-envelope validation, `started` freezes the prepared envelope before any firmware `tts/start`. It is not a heard receipt. Only `prepared→started→drained` is accepted; duplicate, late and mismatched transitions change nothing. |
-| Session `playback_unavailable` | Plugin / Controller | Same correlation fields plus `reason` in `audio_too_long` / `invalid_speech`. Only a prepared envelope can be retired, through the same playback owner. No caller-supplied output IDs. The host excludes its own selected output revisions without marking them drained or deleting Web. A package with an optional notice instead keeps the answer eligible and omits that notice on retry. |
+| Session `playback_unavailable` | Plugin / Controller | Same correlation fields plus `reason` in `audio_too_long` / `invalid_speech`. Only a prepared envelope can be retired, through the same playback owner. No caller-supplied output IDs. The host excludes its own selected output revisions without marking them drained or deleting Web. A package with an optional notice instead keeps the answer eligible for ordinary recovery under a new capture ID; recovery never appends a notice. |
 
 These names are the implementation contract for this lane. The storage adapter
 is selected below without changing the released firmware or general Delivery
@@ -350,3 +350,40 @@ WSS PONG timeout under writer contention, not a missing API. Provider and
 codec fault tests name their doubles. A fixed error allowlist never includes
 upstream response text, and ordinary provider failure is not permanent
 playback ineligibility.
+
+### Second-review subtraction
+
+Independent review of `a0c0d69973` closed F1–F9 and found one new P3 class:
+production state/API reached only by tests. Decision 1671 removes the unused
+`Pending.omit_notice` flag and synchronous `ManagedListeners.ensure` wrapper,
+including its exclusive release branch. `ensure_async` is the sole managed
+launch entry; its cancellation, child cleanup and `aclose` ownership are
+unchanged.
+
+The listener, lifecycle and real WSS fixtures now use that production entry.
+`test_close_joins_registration_race_and_retires_only_new_child` retains the
+actual Popen registration/close race through `ensure_async`.
+`test_audio_budget_with_optional_notice_keeps_the_answer_for_plain_recovery`
+now rejects the combined package, reconnects and uses new empty capture IDs.
+It drains the older result before recovering the fresh answer alone, checks
+that a stale drain cannot settle it, and verifies unchanged durable request
+and Delivery counts and Web rows. This consumer test passed before the subtraction:
+the change removes unreachable machinery rather than changing playback
+behavior. `Envelope.has_notice` still prevents attributing a combined
+package's audio overflow to the answer alone.
+
+Local validation of this subtraction ran the six changed device test files
+with the existing isolated real-codec fixture: 86 passed and one existing
+deadline test failed before its intended slow-read stage because its real
+SQLite admission exceeded the test's 100 ms allowance. That unchanged test
+passed on its single focused rerun. This is timing sensitivity in the test
+setup, not evidence of a clean first integrated run. Changed-Python Ruff and
+diff whitespace checks passed.
+
+The pre-review upstream inventory was fetched at `origin/master=cb9d30111d`,
+ten commits after the original base. `git merge-tree --write-tree` against
+`a0c0d69973` succeeded without conflicts. Shared paths are the four English/
+Chinese catalogs, `vibe/runtime.py` and `vibe/ui_server.py`; upstream changes
+concern mail/memory copy and routes, and a service PID reservation from another
+home. They do not modify the UI PID-token helper or voicebox consumers.
+This inventory does not claim that a rebased or merged head was tested.

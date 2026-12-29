@@ -144,7 +144,7 @@ async def test_detached_bundled_listener_renegotiates_old_new_old_hosts(device_r
     runtime = device_runtime
     root = voicebox_settings.state_dir()
     manager = runtime.controller.device_listeners
-    managed = await asyncio.to_thread(manager.ensure, voicebox_settings.DEFAULT_MODEL)
+    managed = await manager.ensure_async(voicebox_settings.DEFAULT_MODEL)
     managed_child = manager._launches[managed.model][1]
     await asyncio.to_thread(v2_service.stop, root)
     await asyncio.to_thread(managed_child.wait, timeout=5)
@@ -243,7 +243,7 @@ async def test_released_retarget_round_trip_does_not_restore_prior_launch_playba
     root = voicebox_settings.state_dir()
     manager = runtime.controller.device_listeners
     sessions = runtime.controller.device_sessions
-    first = await asyncio.to_thread(manager.ensure, voicebox_settings.DEFAULT_MODEL)
+    first = await manager.ensure_async(voicebox_settings.DEFAULT_MODEL)
     observed = _host_observer(monkeypatch)
     with BotService() as bots:
         other = bots.create_bot(display_name="Other", handle="other")
@@ -274,7 +274,7 @@ async def test_released_retarget_round_trip_does_not_restore_prior_launch_playba
         store.set_bot("main", running=False)
         assert store.path.read_bytes() == before
 
-        second = await asyncio.to_thread(manager.ensure, voicebox_settings.DEFAULT_MODEL)
+        second = await manager.ensure_async(voicebox_settings.DEFAULT_MODEL)
         assert second.launch_id != first.launch_id and second.pid != first.pid
         offset = len(observed["calls"])
         async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:

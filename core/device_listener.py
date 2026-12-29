@@ -125,14 +125,11 @@ class ManagedListeners:
             self._active = attempt
             return attempt
 
-    def _release(self, attempt: _Attempt, *, unless_cancelled: bool = False) -> bool:
+    def _release(self, attempt: _Attempt) -> None:
         with self._registry_lock:
-            if unless_cancelled and attempt.cancelled.is_set():
-                return False
             if self._active is attempt:
                 self._active = None
             attempt.done.set()
-            return True
 
     def _discard(self, model: str, attempt: _Attempt) -> None:
         if attempt.child is not None:
@@ -146,19 +143,6 @@ class ManagedListeners:
     def _cancel(self, attempt: _Attempt) -> None:
         with self._registry_lock:
             attempt.cancelled.set()
-
-    def ensure(self, model: str, *, startup: bool = False) -> ManagedLaunch:
-        """Synchronous worker API; startup alone may migrate or replace a holder."""
-        attempt = self._reserve()
-        try:
-            result = self._ensure(model, startup=startup, attempt=attempt)
-            # Complete atomically against aclose, including sync worker callers.
-            if not self._release(attempt, unless_cancelled=True):
-                self._discard(model, attempt)
-                raise VoiceboxError("listener_cancelled")
-            return result
-        finally:
-            self._release(attempt)
 
     async def ensure_async(self, model: str, *, startup: bool = False) -> ManagedLaunch:
         """Reserve before scheduling; cancellation joins and cleans our actual child."""

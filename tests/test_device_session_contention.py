@@ -37,7 +37,7 @@ async def test_sqlite_contention_keeps_wss_responsive_and_unpair_prevents_late_a
     root = voicebox_settings.state_dir()
     assert root.is_relative_to(runtime.home)
     await _until(lambda: bool(listeners._launches) and listeners._active is None, "managed startup restore finished")
-    launch = await asyncio.to_thread(listeners.ensure, voicebox_settings.DEFAULT_MODEL)
+    launch = await listeners.ensure_async(voicebox_settings.DEFAULT_MODEL)
     assert launch.pid != os.getpid() and launch.root == root
     address = v2_service.status(root)["listener"]
     base = f'https://127.0.0.1:{address["port"]}/device/v2'
