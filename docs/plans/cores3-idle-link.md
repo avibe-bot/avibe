@@ -1,6 +1,6 @@
 # CoreS3 managed idle link — implementation and acceptance
 
-Contract: CoreS3 idle draft 3.5 and HOST-ACCEPTANCE-en.md. The durable storage
+Contract: CoreS3 idle draft 3.6 and HOST-ACCEPTANCE-en.md. The durable storage
 and managed wake-recovery checkpoint is independently reviewed and pinned at
 `800f808fe13bd53a1b8c57326345d59a0d01621c`. The idle candidate is a separate
 local worktree. No firmware, installation, live service, route-v2, UI, database
@@ -51,17 +51,16 @@ signal leaves the durable result awaiting wake. An active conversation must
 finish and acknowledge its matching `conversation/end` before notification.
 
 The single production projector partitions the ordered current output revisions
-into covered and skipped (empty `spoken_text`) only. A complete one-sentence
-result within the existing speech budget can be spoken after the local chime;
-a complete multi-sentence or over-budget attributable result earns news and a
-localized fixed completion notice with no output receipt keys. Missing or bad
-facts, incomplete pages, ambiguous attribution, invalid content and failed
-results earn neither. A notice drain consumes only its live opportunity; a full
-matching result drain settles only its covered revisions. Wake recovery and
-badge revalidation consume the same bounded durable window. No receipt, badge,
-chime or Web read is a substitute for full drain. A reconnect can reconstruct
-news, never a live opportunity. Web-only news has the same 24-hour expiry and
-scope invalidation as speakable results.
+into covered and skipped (empty `spoken_text`) only. Direct proactive result
+speech requires both a recent same-device request and one complete sentence
+within the existing speech budget. When allowed to notify, a longer result or
+a non-recent eligible result uses the localized fixed notice with no output
+receipt keys. Missing or bad facts, incomplete pages, ambiguous attribution,
+invalid content and failed results earn neither. A notice drain consumes only
+its live opportunity; a full matching result drain settles only its covered
+revisions. Wake recovery and badge revalidation use the same bounded durable
+window. A reconnect can reconstruct news, never a live opportunity. Web-only
+news has the same 24-hour expiry and scope invalidation as speakable results.
 
 `runtime.voice_hardware_timezone`, `runtime.voice_hardware_quiet_start` and
 `runtime.voice_hardware_quiet_end` are optional persisted preferences. With no
@@ -77,20 +76,28 @@ is authorized. A named IANA zone is required, so a fallback ZoneInfo with no
 verifiable host name is quiet.
 A DST/policy/daytime interval change cannot revive a day opportunity.
 
-During quiet hours (including unknown timezone), the same CoreS3 can speak only
-if the attested original durable voice admission event `at` and the actual
-successful Turn `terminal_at` establish a nonnegative elapsed time of at most
-180 seconds, inclusive. Use the immutable admission event, never mutable
-`submitted_at`, retries, carry, callback time or current time. Missing, naive,
-invalid or reversed times do not qualify. A result from another source or older
-admission is badge-only when otherwise eligible. This exception changes only
-quiet policy, not connection ownership, output attribution or playback budget.
+The same-device test compares the attested original durable voice admission
+event `at` and the successful Turn `terminal_at`: the elapsed time must be
+between zero and 180 seconds, inclusive. Use the immutable admission event,
+never mutable `submitted_at`, retries, carry, callback time or current time.
+Missing, naive, invalid or reversed times do not qualify. During quiet hours
+(including an unknown time zone), eligible results that fail this test are
+badge-only. During a qualifying daytime opportunity they can receive the
+fixed notice, even if the result itself is only one short sentence.
 Check immediately before notify/start and again after ready before tts/start.
 A reconnect between admission and completion is allowed for the same verified
 device/binding; the new connection must already be online at the actual commit
 and maintain that epoch through playback. A result committed while offline or
 under a superseded epoch never gets a new proactive opportunity. No retroactive
 notification at 08:00, after a lost tick or after restart.
+
+An empty capture on a negotiated idle link skips every non-recent result
+before constructing a result envelope, so an older queue head cannot hide
+eligible recent work. A voiced `read it`, `读一下`, or the existing full
+English or Chinese read command uses the same local recovery without this
+filter. It does not submit a Delivery and still requires the current scoped,
+complete result within its original 24-hour retention and playback limits.
+An unnegotiated legacy wake retains its existing recovery policy.
 
 Read-only selection runs off-loop under `_bound`; revalidate a single offered
 request at notify/start and after ready. The existing receiver arbitrates wake
@@ -239,7 +246,7 @@ physical device or acoustic evidence.
 
 ## Review follow-up: arm speech, settle the original revision
 
-The follow-up preserves the approved draft 3.5 contract. It fixes four separate
+The review follow-up before the draft 3.6 policy change fixes four separate
 boundaries exposed by the simulated board and two consumers missed by the first
 local gate. The original exact-head evidence remains attached to its own SHA.
 

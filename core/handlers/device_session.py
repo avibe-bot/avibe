@@ -551,7 +551,7 @@ class DeviceSessions:
         if not isinstance(text, str):
             raise ValueError("invalid_device_request")
         words = normalized_utterance(text)
-        explicit_recovery = words in {"read the previous result", "读一下之前的结果"}
+        explicit_recovery = words in {"read the previous result", "read it", "读一下之前的结果", "读一下"}
         if not text.strip() or explicit_recovery:
             remaining = None if deadline is None else max(0, deadline + 4 - time.time() - REPLY_MARGIN_SECONDS)
             async with asyncio.timeout(remaining):
@@ -585,6 +585,8 @@ class DeviceSessions:
     async def recover(self, peer, conversation, rid, emit, *, explicit=False):
         outcome = None
         for result in await self.recovery_results(peer, conversation):
+            if conversation.idle_link and not explicit and not result.recent_same_device:
+                continue
             envelope = Envelope(rid, result.request_id, result.outputs, result.parts, result=result)
             break
         else:
@@ -831,7 +833,7 @@ class DeviceSessions:
         if selected is None:
             return {"count": len(results)}
         rid = str(uuid4())
-        if not selected.over_budget and len(selected.parts) == 1:
+        if selected.recent_same_device and not selected.over_budget and len(selected.parts) == 1:
             envelope = Envelope(rid, selected.request_id, selected.outputs, selected.parts, result=selected, notify=True)
             kind = "result"
         else:

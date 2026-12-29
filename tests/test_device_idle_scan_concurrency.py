@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from datetime import timedelta
 from types import SimpleNamespace
 import os
 import threading
@@ -15,7 +16,7 @@ from sqlalchemy import event
 
 from storage import device_pending
 from storage.db import get_cached_sqlite_engine
-from tests.test_device_idle_link_e2e import idle_hello, playback, wake, expect_badge
+from tests.test_device_idle_link_e2e import clocked, expect_badge, idle_hello, playback, wake
 from tests.test_device_host_compatibility import _capture, _pair, _pending_window
 from tests.test_device_session_e2e import (  # noqa: F401
     _until, device_codec, device_home, device_runtime, published, voice_codec,
@@ -26,7 +27,7 @@ from vibe import voicebox_settings
 pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(os.name == "nt", reason="POSIX managed listener")]
 
 
-async def seed_window(client, runtime, texts=("A stored result.",) * 128):
+async def seed_window(client, runtime, texts=("A stored result.",) * 128, *, admission=None):
     from avibe_device.v2 import Store
 
     root = voicebox_settings.state_dir()
@@ -44,9 +45,14 @@ async def seed_window(client, runtime, texts=("A stored result.",) * 128):
         fixture = SimpleNamespace(engine=runtime.engine, states={})
         store = Store(root)
         outputs = []
-        for text in texts:
+        for index, text in enumerate(texts):
             rid = str(uuid4())
-            with runtime.engine.connect() as conn, store._locked(), conn.begin():
+            with (
+                admission(index) if admission else nullcontext(),
+                runtime.engine.connect() as conn,
+                store._locked(),
+                conn.begin(),
+            ):
                 conn.exec_driver_sql("BEGIN IMMEDIATE")
                 fixture.states[rid], created = device_pending.reserve(conn, store, binding, rid, "Fixture question")
                 assert created
@@ -56,6 +62,34 @@ async def seed_window(client, runtime, texts=("A stored result.",) * 128):
     outputs = await asyncio.to_thread(seed)
     assert len(_pending_window(runtime)["requests"]) == len(texts)
     return board, base, pin, outputs
+
+
+async def test_silent_wake_skips_old_queue_head_and_reads_recent_result(device_runtime, monkeypatch):
+    runtime = device_runtime
+    clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T23:00:00", seconds=0)
+    texts = ("The older result is ready.", "The recent result is ready.")
+
+    @contextmanager
+    def admission(index):
+        clock[0] = completed - timedelta(seconds=(1800, 180)[index])
+        try:
+            yield
+        finally:
+            clock[0] = completed
+
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin, _ = await seed_window(client, runtime, texts, admission=admission)
+        old, recent = _pending_window(runtime)["requests"]
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+            sid = await idle_hello(ws, 2)
+            await wake(ws, sid)
+            await _capture(ws, silent=True)
+            await playback(ws)
+            await expect_badge(ws, sid, 1)
+            entries = _pending_window(runtime)["requests"]
+            assert runtime.speech_texts == [texts[1]]
+            assert not entries[old]["settled"] and len(entries[recent]["settled"]) == 1
+            assert not runtime.tool.calls
 
 
 async def test_full_real_window_scan_keeps_transport_responsive_and_services_wake(device_runtime, monkeypatch):

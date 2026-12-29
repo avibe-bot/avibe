@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 
@@ -15,7 +16,7 @@ from core.agent_core.messages import ToolCallBlock
 from storage import device_pending, message_deliveries as deliveries
 from storage.models import message_deliveries, session_turns
 from tests.agent_core.fakes import assistant
-from tests.test_device_host_compatibility import _capture, _drain, _pair, _pending_window
+from tests.test_device_host_compatibility import _capture, _drain, _pair, _pending_window, _wake
 from tests.test_device_session_e2e import (  # noqa: F401 - managed fixture dependencies
     _until, device_codec, device_home, device_runtime, published, voice_codec,
 )
@@ -25,6 +26,7 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(os.name == "nt", reason="P
 SHORT = "The check is done."
 MULTI = "The check is done. Three files passed."
 LONG = "The check is done. Three files passed. A third sentence remains."
+NOTICE = "Vibey is done."
 
 
 def clocked(runtime, monkeypatch, *, zone, completed_at, seconds):
@@ -136,9 +138,9 @@ async def no_wire(ws, timeout=.25):
 
 
 @pytest.mark.parametrize("body,zone,completed_at,seconds,choice", [
-    (SHORT, "UTC", "2026-12-29T12:00:00", 600, "result"),
-    (MULTI, "UTC", "2026-12-29T12:00:00", 600, "notice"),
-    (LONG, "UTC", "2026-12-29T12:00:00", 600, "notice"),
+    (SHORT, "UTC", "2026-12-29T12:00:00", 180, "result"),
+    (MULTI, "UTC", "2026-12-29T12:00:00", 15, "notice"),
+    (LONG, "UTC", "2026-12-29T12:00:00", 15, "notice"),
     (SHORT, "UTC", "2026-12-29T23:00:00", 15, "result"),
     (SHORT, "UTC", "2026-12-29T23:00:00", 180, "result"),
     (SHORT, "UTC", "2026-12-29T23:00:00", 180.001, "badge"),
@@ -186,7 +188,7 @@ async def test_real_commit_notification_and_badge_use_original_request_age(devic
                 assert len(_pending_window(runtime)["requests"][rid]["settled"]) == 1
             else:
                 await no_wire(ws)
-                assert runtime.speech_texts[-1] == "Vibey is done."
+                assert runtime.speech_texts[-1] == NOTICE
                 assert not _pending_window(runtime)["requests"][rid]["settled"]
                 await wake(ws, sid)
                 await _capture(ws, silent=True)
@@ -206,6 +208,75 @@ async def test_real_commit_notification_and_badge_use_original_request_age(devic
             assert len(runtime.tool.calls) == 1
 
 
+@pytest.mark.parametrize("zone,hour,seconds,command", [
+    ("UTC", 12, 180.000001, "读一下。"),
+    ("UTC", 12, 1800, "Read it."),
+    ("UTC", 23, 1800, "读一下"),
+    ("invalid/zone", 12, 1800, "读一下"),
+    ("UTC", 23, 1800, None),  # Reconnect without idle negotiation.
+])
+async def test_older_result_requires_a_spoken_read_on_idle_link(device_runtime, monkeypatch, zone, hour, seconds, command):
+    from core.handlers import device_voice
+
+    runtime = device_runtime
+    clock, completed = clocked(runtime, monkeypatch, zone=zone, completed_at=f"2026-12-29T{hour}:00:00", seconds=seconds)
+    use_result(runtime, SHORT)
+    base_audio = device_voice.cloud_audio
+    reading = False
+
+    async def audio(config, action, value):
+        response = await base_audio(config, action, value)
+        return {"text": command} if action == "transcribe" and reading else response
+
+    monkeypatch.setattr(device_voice, "cloud_audio", audio)
+    async with aiohttp.ClientSession(trust_env=False) as client:
+        board, base, pin = await _pair(client, voicebox_settings.state_dir())
+        async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
+            sid = await idle_hello(ws)
+            rid, end = await begin_work(ws, sid, runtime)
+            original, turn = await await_commit(runtime, clock, completed)
+            admitted = datetime.fromisoformat(deliveries.initial_delivery_event(original)["at"])
+            assert datetime.fromisoformat(turn["terminal_at"]) - admitted == timedelta(seconds=seconds)
+            await ws.send_json(end)
+            await expect_badge(ws, sid, 1)
+            if zone == "UTC" and hour == 12:
+                offer = await expect_notification(ws, sid)
+                await ready(ws, offer)
+                await playback(ws, notify_id=offer["notify_id"])
+                assert runtime.speech_texts[-1] == NOTICE
+            await no_wire(ws, .4)
+            assert not _pending_window(runtime)["requests"][rid]["settled"]
+            before = list(runtime.speech_texts)
+            await wake(ws, sid)
+            await _capture(ws, silent=True)
+            assert await ws.receive_json(timeout=8) == end
+            await ws.send_json(end)
+            await no_wire(ws, .25)
+            assert runtime.speech_texts == before
+            assert not _pending_window(runtime)["requests"][rid]["settled"]
+            if command:
+                reading = True
+                await wake(ws, sid)
+                await _capture(ws)
+                receipt = await playback(ws, drain=False)
+                assert receipt["session_id"] == sid and runtime.speech_texts == [*before, SHORT]
+                assert not _pending_window(runtime)["requests"][rid]["settled"]
+                await ws.send_json(receipt)
+                await expect_badge(ws, sid, 0)
+        if command is None:
+            async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as legacy:
+                await _wake(legacy)
+                await _capture(legacy, silent=True)
+                await _drain(legacy)
+                assert runtime.speech_texts == [*before, SHORT]
+        settled = _pending_window(runtime)["requests"][rid]["settled"]
+        assert list(settled.values()) == [hashlib.sha256(SHORT.encode()).hexdigest()]
+        assert len(runtime.tool.calls) == 1
+        with runtime.engine.connect() as conn:
+            assert conn.execute(select(message_deliveries.c.id).where(
+                message_deliveries.c.session_id == runtime.session_id)).scalars().all() == [original["id"]]
+
+
 @pytest.mark.parametrize("recent", [False, True])
 async def test_notify_ready_rechecks_quiet_boundary(device_runtime, monkeypatch, recent):
     runtime = device_runtime
@@ -220,6 +291,7 @@ async def test_notify_ready_rechecks_quiet_boundary(device_runtime, monkeypatch,
             await ws.send_json(end)
             await expect_badge(ws, sid, 1)
             offer = await expect_notification(ws, sid)
+            assert runtime.speech_texts[-1] == (SHORT if recent else NOTICE)
             clock[0] = datetime(2026, 12, 29, 22, tzinfo=timezone.utc)
             await ready(ws, offer)
             if recent:
@@ -357,7 +429,8 @@ async def test_unproven_completion_signal_is_badge_only_after_reconnect(device_r
 @pytest.mark.parametrize("fault", ["busy", "premature_drain", "missing_ready", "missing_cancel", "abandoned"])
 async def test_notification_phase_failures_preserve_result_or_require_matching_drain(device_runtime, monkeypatch, fault):
     runtime = device_runtime
-    clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T21:59:00", seconds=1800)
+    clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T21:59:00",
+                              seconds=1800 if fault == "missing_cancel" else 15)
     use_result(runtime, SHORT)
     async with aiohttp.ClientSession(trust_env=False) as client:
         board, base, pin = await _pair(client, voicebox_settings.state_dir())
@@ -368,6 +441,7 @@ async def test_notification_phase_failures_preserve_result_or_require_matching_d
             await ws.send_json(end)
             await expect_badge(ws, sid, 1)
             offer = await expect_notification(ws, sid)
+            assert runtime.speech_texts[-1] == (NOTICE if fault == "missing_cancel" else SHORT)
             if fault == "busy":
                 await wake(ws, sid)
                 await ws.send_json({"type": "notify", "state": "busy", "session_id": sid, "notify_id": offer["notify_id"]})
@@ -423,7 +497,7 @@ async def test_wake_during_notification_tts_preparation_is_not_delayed_by_provid
     from core.handlers import device_voice
 
     runtime = device_runtime
-    clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T12:00:00", seconds=600)
+    clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T12:00:00", seconds=15)
     use_result(runtime, SHORT)
     actual = device_voice.cloud_audio
     entered, cancelled = asyncio.Event(), asyncio.Event()
@@ -892,7 +966,7 @@ async def test_quiet_recent_same_device_uses_epoch_that_spans_commit(device_runt
 @pytest.mark.parametrize("response", ["ready", "busy", "stale_ready"])
 async def test_busy_without_wake_retries_once_with_its_own_ack(device_runtime, monkeypatch, response):
     runtime = device_runtime
-    clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T12:00:00", seconds=600)
+    clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T12:00:00", seconds=15)
     use_result(runtime, SHORT)
     async with aiohttp.ClientSession(trust_env=False) as client:
         board, base, pin = await _pair(client, voicebox_settings.state_dir())
@@ -945,9 +1019,10 @@ async def test_host_zone_change_is_checked_before_notify_and_after_ready(device_
     use_result(runtime, SHORT)
     preparing, release = asyncio.Event(), asyncio.Event()
     actual = device_voice.cloud_audio
+    expected = SHORT if recent else NOTICE
 
     async def held(config, action, value):
-        if action == "speech" and value == SHORT and point == "prepared":
+        if action == "speech" and value == expected and point == "prepared":
             preparing.set()
             await release.wait()
         return await actual(config, action, value)
@@ -969,6 +1044,7 @@ async def test_host_zone_change_is_checked_before_notify_and_after_ready(device_
                     release.set()
             else:
                 offer = await expect_notification(ws, sid)
+                assert runtime.speech_texts[-1] == expected
                 monkeypatch.setenv("TZ", "Asia/Tokyo")
                 await ready(ws, offer)
                 if recent:
@@ -982,6 +1058,7 @@ async def test_host_zone_change_is_checked_before_notify_and_after_ready(device_
             [owner] = runtime.controller.device_sessions.conversations.values()
             await _until(lambda: owner.envelope is None, "old zone's offer retired without playback")
             await no_wire(ws, .4)
+            assert runtime.speech_texts[-1] == NOTICE
             assert not _pending_window(runtime)["requests"][rid]["settled"]
             clock[0] = datetime(2026, 12, 29, 23, tzinfo=timezone.utc)  # 08:00 in Tokyo.
             owner.signal.set()
@@ -1007,8 +1084,9 @@ async def test_valid_quiet_settings_recover_on_same_connection(device_runtime, m
             offer = await expect_notification(ws, sid)
             await ready(ws, offer)
             await playback(ws, notify_id=offer["notify_id"])
-            await expect_badge(ws, sid, 0)
-            assert _pending_window(runtime)["requests"][rid]["settled"]
+            await no_wire(ws, .4)
+            assert runtime.speech_texts[-1] == NOTICE
+            assert not _pending_window(runtime)["requests"][rid]["settled"]
 
 
 async def test_quiet_policy_worker_cannot_send_after_voice_off_commits(device_runtime, monkeypatch):
@@ -1018,7 +1096,7 @@ async def test_quiet_policy_worker_cannot_send_after_voice_off_commits(device_ru
     from storage import voice_hardware_setting
 
     runtime = device_runtime
-    clock, completed = clocked(runtime, monkeypatch, zone=None, completed_at="2026-12-29T14:00:00", seconds=600)
+    clock, completed = clocked(runtime, monkeypatch, zone=None, completed_at="2026-12-29T14:00:00", seconds=15)
     monkeypatch.setattr(tzlocal.unix, "_cache_tz", tzlocal.unix._cache_tz)
     monkeypatch.setattr(tzlocal.unix, "_cache_tz_name", tzlocal.unix._cache_tz_name)
     monkeypatch.setenv("TZ", "UTC")

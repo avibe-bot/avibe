@@ -16,7 +16,7 @@ from core.handlers import device_voice
 from storage.models import mail_friends, messages
 from tests.test_device_host_compatibility import _capture, _drain, _host_observer, _pair, _pending_window, _wake
 from tests.test_device_idle_link_e2e import (
-    LONG, SHORT, await_commit, begin_work, clocked, expect_badge, expect_notification, idle_hello, no_wire, playback,
+    LONG, NOTICE, SHORT, await_commit, begin_work, clocked, expect_badge, expect_notification, idle_hello, no_wire, playback,
     ready, use_result, wake,
 )
 from tests.test_device_idle_scan_concurrency import seed_window
@@ -48,6 +48,7 @@ async def test_chime_abandonment_before_ready_returns_to_normal_idle(device_runt
             offer = await expect_notification(ws, sid)
             terminal = {"type": "notify", "state": "abandoned", "session_id": sid,
                         "notify_id": "other" if response == "wrong_id" else offer["notify_id"]}
+            assert runtime.speech_texts[-1] == NOTICE
             await ws.send_json(terminal)
             if response == "duplicate":
                 await ws.send_json(terminal)
@@ -93,6 +94,7 @@ async def test_ready_wake_waits_for_exact_terminal_then_captures_once(device_run
             await expect_badge(ws, sid, 1)
             offer = await expect_notification(ws, sid)
             terminal = {"type": "notify", "state": "abandoned", "session_id": sid, "notify_id": offer["notify_id"]}
+            assert runtime.speech_texts[-1] == NOTICE
             if order in {"detect_then_abandoned", "abandoned_then_detect"}:
                 owner = runtime.controller.device_sessions
                 validate = owner.idle_validate
@@ -189,13 +191,14 @@ async def test_legacy_reconnect_skips_only_the_proven_oversize_rendering(device_
 @pytest.mark.parametrize("path", ["wake", "notify"])
 async def test_oversize_audio_for_edited_result_keeps_idle_link(device_runtime, monkeypatch, path):
     runtime = device_runtime
-    clock, completed = clocked(runtime, monkeypatch, zone="UTC",
-                              completed_at="2026-12-29T23:00:00" if path == "wake" else "2026-12-29T12:00:00",
-                              seconds=600)
+    clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T12:00:00", seconds=15)
     use_result(runtime, SHORT)
     edited = "The revised check passed."
     original_audio = device_voice.cloud_audio
     observed = _host_observer(monkeypatch)
+    if path == "wake":
+        # A lost post-commit signal leaves the recent result awaiting wake.
+        monkeypatch.setattr(runtime.controller.device_sessions, "after_terminal", lambda *_: None)
 
     def edit(output, text):
         with runtime.engine.begin() as conn:
@@ -329,7 +332,7 @@ async def test_full_drain_uses_played_revision_when_new_display_name_would_excee
 
 async def test_contact_name_is_used_in_live_offer_and_rechecked_after_ready(device_runtime, monkeypatch):
     runtime = device_runtime
-    clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T14:00:00", seconds=600)
+    clock, completed = clocked(runtime, monkeypatch, zone="UTC", completed_at="2026-12-29T14:00:00", seconds=15)
     _patch_mail_env(monkeypatch)
     with runtime.engine.begin() as conn:
         _seed_contacts(conn, "https://avibe.bot", "inst_local")
