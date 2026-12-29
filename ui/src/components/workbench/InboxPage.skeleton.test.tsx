@@ -7,7 +7,7 @@ import { MemoryRouter } from 'react-router-dom';
 import type { InboxSession } from '../../context/ApiContext';
 import type { InboxFeedStatus } from '../../context/WorkbenchInboxContext';
 import { BotsContext, type BotsState } from '../../context/BotsContext';
-import { writeInboxFilter } from '../../lib/inboxFilterMemory';
+import { keepInboxTab } from '../../lib/inboxFilterMemory';
 import { HANDOVER_CLASS } from '../ui/skeleton-handover';
 import { InboxPage } from './InboxPage';
 
@@ -59,7 +59,7 @@ const cardsSkeleton = () => screen.queryAllByRole('status').filter((node) => nod
 const spinning = () => document.querySelectorAll('.animate-spin');
 
 beforeEach(() => {
-  writeInboxFilter('unread');
+  keepInboxTab('default', 'unread');
   feed.inboxSessions = [];
   feed.unreadBySession = {};
   feed.loading = true;

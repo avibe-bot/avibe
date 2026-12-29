@@ -39,6 +39,7 @@ import { vaultErrorMessage } from './vaultErrors';
 import {
   isPasskeyRotateRevokeChosenResult,
   isPasskeyRotateRevokeResult,
+  normalizeExistingAaguid,
   samePasskeyRootWrapMeta,
   type PasskeyRotateAuthorizeContext,
   type PasskeyRotateAuthorizeResult,
@@ -92,6 +93,7 @@ export type PasskeyChangeFailureReason =
   | 'same_store'
   | 'same_store_blocked'
   | 'legacy_apple_unconfirmed'
+  | 'unknown_store_unconfirmed'
   | 'state_changed'
   | 'root_mismatch'
   | 'proof_mismatch'
@@ -187,6 +189,7 @@ export type PasskeyChangeSandbox = {
       context: PasskeyRotateAuthorizeContext;
       wrapMeta: string;
       existingProviderId?: string | null;
+      existingAaguid?: string | null;
       uiContext?: PasskeyRotateUiContext;
     },
     authorizationWindow?: string,
@@ -199,6 +202,7 @@ export type PasskeyChangeSandbox = {
       authzRegistrationOptions: Record<string, unknown>;
       records?: PasskeyRotateRecordInput[];
       existingProviderId?: string | null;
+      existingAaguid?: string | null;
       uiContext?: PasskeyRotateUiContext;
     },
     authorizationWindow?: string,
@@ -267,6 +271,7 @@ const SERVER_REASONS: Record<string, PasskeyChangeFailureReason> = {
   passkey_same_store: 'same_store',
   passkey_same_store_blocked: 'same_store_blocked',
   passkey_legacy_apple_unconfirmed: 'legacy_apple_unconfirmed',
+  passkey_unknown_store_unconfirmed: 'unknown_store_unconfirmed',
   state_changed: 'state_changed',
   root_mismatch: 'root_mismatch',
   proof_mismatch: 'proof_mismatch',
@@ -286,6 +291,7 @@ const SANDBOX_REASONS: Record<string, PasskeyChangeFailureReason> = {
   passkey_same_store: 'same_store',
   passkey_same_store_blocked: 'same_store_blocked',
   passkey_legacy_apple_unconfirmed: 'legacy_apple_unconfirmed',
+  passkey_unknown_store_unconfirmed: 'unknown_store_unconfirmed',
   passkey_rotate_expired: 'expired',
   context_expired: 'expired',
   authorization_window_timeout: 'expired',
@@ -538,6 +544,8 @@ export async function runPasskeyChangeStep1(
       target_factor_id: undefined,
       existing_provider_id: undefined,
       surviving_provider_id: undefined,
+      existing_aaguid: undefined,
+      surviving_aaguid: undefined,
       context: undefined,
       wrap_meta: undefined,
       code: errorCode(error),
@@ -551,6 +559,9 @@ export async function runPasskeyChangeStep1(
     const existingProviderId = explicitMode
       ? (explicitMode === 'add' ? (begin.existing_provider_id ?? null) : (begin.surviving_provider_id ?? null))
       : undefined;
+    const existingAaguid = explicitMode
+      ? normalizeExistingAaguid(explicitMode === 'add' ? begin.existing_aaguid : begin.surviving_aaguid)
+      : undefined;
 
     let tap1: PasskeyRotateAuthorizeResult;
     try {
@@ -560,6 +571,7 @@ export async function runPasskeyChangeStep1(
           context: begin.context,
           wrapMeta: oldWrapMeta,
           ...(existingProviderId !== undefined ? { existingProviderId } : {}),
+          ...(existingAaguid !== undefined ? { existingAaguid } : {}),
         },
         authWindow.id,
       );
@@ -604,7 +616,7 @@ export async function runPasskeyChangeStep1(
     let tap2: PasskeyRotateCreateOrRevokeResult;
     try {
       // Option A: preserve authz_registration_options verbatim and NEVER pass rootMetadata
-      // or any legacy-Apple override flag from the Avibe page.
+      // or any store-override flag from the Avibe page.
       tap2 = await sandbox1.createReplacementPasskey({
         rotationId,
         serverNonce: authz.server_nonce,
@@ -612,6 +624,7 @@ export async function runPasskeyChangeStep1(
         authzRegistrationOptions: authz.authz_registration_options as Record<string, unknown>,
         ...(authz.records !== undefined ? { records: authz.records } : {}),
         ...(existingProviderId !== undefined ? { existingProviderId } : {}),
+        ...(existingAaguid !== undefined ? { existingAaguid } : {}),
       });
     } catch (error) {
       if (errorCode(error) === 'passkey_rotate_expired') {
@@ -684,6 +697,7 @@ export async function runPasskeyChangeStep1(
         tag1: tap2.tag1,
         ...(tap2.rewrappedRecords !== undefined ? { rewrapped_records: tap2.rewrappedRecords } : {}),
         ...(tap2.confirmLegacyNotApple === true ? { confirm_legacy_not_apple: true } : {}),
+        ...(tap2.confirmUnverifiedStore === true ? { confirm_unverified_store: true } : {}),
       })
       .catch((error) => ({
         ok: false as const,
@@ -987,6 +1001,8 @@ export async function runTwoPasskeysSingleWindowFlow(
       target_factor_id: undefined,
       existing_provider_id: undefined,
       surviving_provider_id: undefined,
+      existing_aaguid: undefined,
+      surviving_aaguid: undefined,
       context: undefined,
       wrap_meta: undefined,
       code: errorCode(error),
@@ -999,6 +1015,9 @@ export async function runTwoPasskeysSingleWindowFlow(
     const oldWrapMeta = begin.wrap_meta;
     const existingProviderId =
       options.mode === 'add' ? (begin.existing_provider_id ?? null) : (begin.surviving_provider_id ?? null);
+    const existingAaguid = normalizeExistingAaguid(
+      options.mode === 'add' ? begin.existing_aaguid : begin.surviving_aaguid,
+    );
 
     // Tap 1: authorize inside the top-level sandbox window (window stays open for Step 2).
     let tap1: PasskeyRotateAuthorizeResult;
@@ -1009,6 +1028,7 @@ export async function runTwoPasskeysSingleWindowFlow(
           context: begin.context,
           wrapMeta: oldWrapMeta,
           existingProviderId,
+          ...(existingAaguid !== undefined ? { existingAaguid } : {}),
           ...(options.uiContext ? { uiContext: options.uiContext } : {}),
         },
         authWindow.id,
@@ -1063,6 +1083,7 @@ export async function runTwoPasskeysSingleWindowFlow(
         authzRegistrationOptions: authz.authz_registration_options as Record<string, unknown>,
         ...(authz.records !== undefined ? { records: authz.records } : {}),
         existingProviderId,
+        ...(existingAaguid !== undefined ? { existingAaguid } : {}),
         ...(options.uiContext ? { uiContext: options.uiContext } : {}),
       });
     } catch (error) {
@@ -1137,6 +1158,7 @@ export async function runTwoPasskeysSingleWindowFlow(
         tag1: tap2.tag1,
         ...(tap2.rewrappedRecords !== undefined ? { rewrapped_records: tap2.rewrappedRecords } : {}),
         ...(tap2.confirmLegacyNotApple === true ? { confirm_legacy_not_apple: true } : {}),
+        ...(tap2.confirmUnverifiedStore === true ? { confirm_unverified_store: true } : {}),
       })
       .catch((error) => ({
         ok: false as const,
@@ -1382,6 +1404,8 @@ export function passkeyChangeFailureMessage(
     case 'no_protected_items':
       return t('vaults.settings.passkey.changeBlocked.factorUnavailable');
     case 'invalid_request':
+    case 'legacy_apple_unconfirmed':
+    case 'unknown_store_unconfirmed':
       return t('vaults.settings.passkey.changeDialog.errors.failed');
     case 'cancelled':
     case 'commit_uncertain_unchanged':

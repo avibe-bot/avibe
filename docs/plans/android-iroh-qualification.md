@@ -25,9 +25,9 @@ per-stream fallback; Iroh carries only validated LAN traffic.
   production CONNECT transport, preserves prefetched TLS bytes after the HTTP
   200 response, and proves that closing a stream cancels a blocked native read.
 
-The universal unsigned release APK is 55,193,447 bytes. The debug APK is
-57,779,196 bytes and the probe APK is 57,779,260 bytes. The native payloads
-inside each APK are:
+The original four-ABI qualification measured 55,193,447 bytes for the unsigned
+release APK, 57,779,196 bytes for debug and 57,779,260 bytes for the probe.
+The native payloads measured for each ABI were:
 
 | ABI | `libiroh_ffi.so` | `libjnidispatch.so` |
 | --- | ---: | ---: |
@@ -37,19 +37,21 @@ inside each APK are:
 | `x86_64` | 14,389,448 bytes | 118,688 bytes |
 
 The earlier packaging qualification measured a 51,857,508-byte universal APK
-increase from adding Iroh to the same mobile assets. The release remains a
-single universal APK for the four confirmed ABIs; ABI splits are outside this
-change.
+increase from adding Iroh to the same mobile assets. The direct-download
+release APK now includes only `arm64-v8a` and `armeabi-v7a`. This excludes
+x86 Chromebooks. The release App Bundle and the debug, fixture and probe APKs
+retain all four ABIs.
 
 ## Reproduce
 
 Use the Android build prerequisites in `android/README.md`. From `android/`,
-build and inspect all three APKs under strict dependency verification. The
-release APK stays unsigned.
+build and inspect the four APKs and release bundle under strict dependency
+verification. The release APK stays unsigned.
 
 ```sh
 ./gradlew --dependency-verification strict \
-  :app:assembleDebug :app:assembleRelease :app:assembleIrohProbe
+  :app:assembleDebug :app:assembleFixture :app:assembleIrohProbe \
+  :app:assembleRelease :app:bundleRelease
 python3 tests/iroh_apks.py
 python3 tests/dependency_verification.py
 ```

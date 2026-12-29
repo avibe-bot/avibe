@@ -141,6 +141,7 @@
     "tests/test_bots_api.py": 7.0,
     "tests/test_bound_address_notice.py": 4.0,
     "tests/test_bound_network_position.py": 28.0,
+    "tests/test_browser_continuity_matrix.py": 282.0,
     "tests/test_cache_metrics_report.py": 2.0,
     "tests/test_cache_metrics_storage.py": 5.0,
     "tests/test_cache_window.py": 1.0,

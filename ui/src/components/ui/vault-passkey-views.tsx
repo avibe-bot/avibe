@@ -8,6 +8,7 @@ import { passkeyChangeBlockedMessage } from '@/lib/vaultPasskeyChange';
 import {
   formatVaultPasskeyFact,
   formatVaultPasskeyName,
+  formatVaultPasskeyNameTag,
   isPasskeyPlaceUnidentified,
   isPasskeyStandardDrifted,
   isPasskeyStopped,
@@ -94,9 +95,24 @@ export function VaultPasskeyDialogFoot({ children }: { children: React.ReactNode
   );
 }
 
+function isLaterPasskey(
+  vaultKey: Pick<VaultPasskeyKeySummary, 'id' | 'created_at'>,
+  beside: Pick<VaultPasskeyKeySummary, 'id' | 'created_at'> | undefined,
+  isSecondRow: boolean,
+): boolean {
+  if (!beside || beside.id === vaultKey.id) return false;
+  const selfMs = new Date(vaultKey.created_at).getTime();
+  const besideMs = new Date(beside.created_at).getTime();
+  if (Number.isFinite(selfMs) && Number.isFinite(besideMs) && selfMs !== besideMs) {
+    return selfMs > besideMs;
+  }
+  return isSecondRow;
+}
+
 function PasskeyRowItem({
   vaultKey,
   beside,
+  isLaterKey,
   badge,
   canChange,
   busy,
@@ -105,6 +121,7 @@ function PasskeyRowItem({
 }: {
   vaultKey: VaultPasskeyKeySummary;
   beside?: VaultPasskeyKeySummary;
+  isLaterKey: boolean;
   badge?: string;
   canChange: boolean;
   busy: boolean;
@@ -122,6 +139,8 @@ function PasskeyRowItem({
       ? t('vaults.settings.passkey.faultDriftedBadge')
       : null;
   const factLine = formatVaultPasskeyFact(vaultKey, t, language);
+  const nameTag = formatVaultPasskeyNameTag(vaultKey, t, beside);
+  const showUnplacedNote = isLaterKey && isPasskeyPlaceUnidentified(vaultKey);
 
   return (
     <li className="flex flex-col gap-1.5 py-3">
@@ -129,6 +148,11 @@ function PasskeyRowItem({
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-passkey-body font-medium text-foreground">
             {formatVaultPasskeyName(vaultKey, t, language, beside)}
+            {nameTag ? (
+              <span className="font-mono text-2xs font-normal text-muted">
+                {nameTag}
+              </span>
+            ) : null}
             {badge ? (
               <Badge variant="success" className="px-1.5 py-0 text-2xs">
                 <Check className="size-2.5" />
@@ -157,7 +181,7 @@ function PasskeyRowItem({
           </Button>
         ) : null}
       </div>
-      {isPasskeyPlaceUnidentified(vaultKey) ? (
+      {showUnplacedNote ? (
         <p className="text-xs leading-relaxed text-muted">
           {t('vaults.settings.passkey.noteUnplaced')}
         </p>
@@ -389,7 +413,7 @@ export function VaultPasskeySettingsView({
                 </div>
                 <div className="pl-12">
                   <ul className="mt-3 flex flex-col divide-y divide-border border-t border-border">
-                    {keys.map((key) => {
+                    {keys.map((key, index) => {
                       const beside = keys.find((other) => other.id !== key.id);
                       const badge = keyRowBadgeText && highlightedKeyId === key.id ? keyRowBadgeText : undefined;
                       return (
@@ -397,6 +421,7 @@ export function VaultPasskeySettingsView({
                           key={key.id}
                           vaultKey={key}
                           beside={beside}
+                          isLaterKey={isLaterPasskey(key, beside, index > 0)}
                           badge={badge}
                           canChange={passkey.can_change !== false && !blockedByEntry}
                           busy={actionBusy}

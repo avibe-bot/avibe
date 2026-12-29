@@ -16,8 +16,10 @@ from core.bots import BOT_BACKEND, fallback_handle_base, is_valid_handle, list_b
 from storage.agent_session_rows import SYSTEM_BOT_HANDLES, reserve_write_lock
 from storage.models import mail_letters, mail_names as names, mail_outbox, state_meta
 
-_RESERVED = frozenset({"abuse", "donotreply", "hostmaster", "mailer", "mailerdaemon", "noreply", "postmaster", "root",
-                       "webmaster"})
+# What passes for an office of ours or of the mail itself. avibe.bot sends for no such name either (its lib/mail/name.ts), and for every other:
+# what the page takes has to be able to write. Both sides are held to tests/fixtures/mail_outgoing.json.
+_RESERVED = frozenset({"abuse", "admin", "administrator", "donotreply", "hostmaster", "mailer", "mailerdaemon", "noreply", "postmaster", "root",
+                       "security", "webmaster"})
 _KEEP = timedelta(days=30)
 
 

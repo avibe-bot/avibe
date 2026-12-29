@@ -6449,7 +6449,6 @@
     "add": "添加",
     "addLabel": "添加伙伴",
     "slotLabelUnread": "{{name}}，{{count}} 条未读",
-    "shortcutTooltip": "{{name}} {{shortcut}}",
     "running": "运行中",
     "latest": "最近",
     "statusAt": "{{status}} · {{time}}",
