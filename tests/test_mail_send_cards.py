@@ -202,6 +202,17 @@ def test_the_partner_takes_back_what_waits(out, cards):
     assert [_open(out.homes, cards[0][1], **more)["letters"][0]["state"] for more in (dict(alone="1"), {})] == ["taken_back"] * 2
 
 
+def test_a_card_is_put_into_the_chat_once_and_the_next_one_too(out, monkeypatch):
+    """With the real road into the chat, and a run_sync as narrow as the real one. On test-app each card was tried again every thirty seconds, for nobody noted that it stood."""
+    out.lane.exchange._translate = lambda key, **said: key
+    for n in (1, 2):
+        out.send(f"Letter {n}", to=WU)
+        with out.homes.use("Two").engine.connect() as conn:
+            assert conn.scalar(select(func.count()).select_from(models.messages).where(models.messages.c.native_message_id.like("mail-send:%"))) == n
+            assert not mail_sending.carding(conn, SCOPE, mail._now())  # Noted: due again only when his time is over.
+    assert out.lane.cards_rest_until == 0.0
+
+
 def test_who_reads_only_the_json_hears_the_same(out, cards):
     """A small model writes its mails with --json. It said the whole mail once more, for nothing told it of the card."""
     said = json.loads(out.send("At three.", "--json", to=WU)[1])

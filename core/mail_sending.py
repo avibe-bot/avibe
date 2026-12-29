@@ -163,6 +163,8 @@ def draft(conn, binding: Binding, label: str, session_id: str, address: str, bod
         if mail_names.recipient(conn, name) != bot:
             raise MailError("reply_name_closed", name=name)
         facts = json.loads(parent.outside or "{}")
+    if mail_names.reserved(name):  # From a time when it could still be opened.
+        raise MailError("office_name", name=name)
     if refused := forbidden(conn, scope, bot, name, address):
         raise MailError(refused)
     if parent is not None and _unproven(conn, scope, address, facts):

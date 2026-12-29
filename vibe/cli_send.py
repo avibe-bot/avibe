@@ -562,6 +562,7 @@ def _letter_refusal(payload: dict[str, Any], raw_address: str) -> int | None:
         "no_such_file": f"the file {_quote_subject(str(payload.get('name')))} cannot be read.",
         "not_a_bot": "only a Bot can have a mailbox.",
         "no_own_mailbox": "you have no mailbox. Your user can open one on your card.",
+        "office_name": f"no ordinary mail goes out under the name {_quote_subject(str(payload.get('name')))}. Your user can add another one on your card, for writing.",
         "not_a_friend": f'{avibe} is not a friend of this Avibe. `vibe who add {shown} --say "why"` proposes it to your user.',
         "asked": f"{avibe} has not agreed to be friends yet.",
         "too_large": "the text is longer than 32 KiB.",
