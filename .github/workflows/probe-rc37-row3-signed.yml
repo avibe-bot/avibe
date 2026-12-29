@@ -34,7 +34,7 @@ jobs:
           version: "0.13.7"
           python-version: "3.12"
 
-      - name: Run Row 3 signed macOS App press gate (REAL rc38 <-> rc39 + Watch & Command Task)
+      - name: Run Row 3 T1 BY THE BUTTON (rc38 -> rc39 + Watch & Command Task)
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
@@ -47,8 +47,8 @@ jobs:
           ROW3_V2_DMG: Avibe_3.2.15-rc.39_aarch64-apple-darwin.dmg
           ROW3_V2_SHA256: 8c4790698b93c78e2cdef9da1931902684ca778518e845d8b51d0bca37bea8f0
           ROW3_EXPECT_DB_SUBSTR: "0159"
-          ROW3_REQUIRE_BUTTON: "0"
-          ROW3_T1_ONLY: "0"
+          ROW3_REQUIRE_BUTTON: "1"
+          ROW3_T1_ONLY: "1"
           ROW3_BACK_SH_SHA256: 510faf29972c43a997571e198346cd6fae49da043fe7f87ad55767044fc18300
           ROW3_EVIDENCE_DIR: ${{ runner.temp }}/row3-evidence
         run: |
