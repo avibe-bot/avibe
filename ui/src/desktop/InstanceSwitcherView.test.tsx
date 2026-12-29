@@ -26,8 +26,10 @@ const base = (instances: Instance[], patch: Partial<DesktopClientState> = {}): D
 
 function view(state: DesktopClientState, extra: Partial<InstanceSwitcherViewProps> = {}) {
   const noop = () => {};
-  render(<I18nextProvider i18n={i18n}><InstanceSwitcherView state={state} localInstanceId="local" busy={false} pendingId={null} failure={null}
-    onSelect={noop} onLocal={noop} onCancel={noop} onRefresh={noop} onConsent={noop} onSignOut={noop} onAdd={noop} {...extra} /></I18nextProvider>);
+  const tree = (current: DesktopClientState) => <I18nextProvider i18n={i18n}><InstanceSwitcherView state={current} localInstanceId="local" busy={false} pendingId={null} failure={null}
+    onSelect={noop} onLocal={noop} onCancel={noop} onRefresh={noop} onConsent={noop} onSignOut={noop} onAdd={noop} {...extra} /></I18nextProvider>;
+  const { rerender } = render(tree(state));
+  return (next: DesktopClientState) => rerender(tree(next));
 }
 
 /** The tone each row's dot reads as, or null when the column is empty. */
@@ -190,4 +192,31 @@ it('reports a terminal deadline without leaving the instance list busy', () => {
   expect(screen.getByRole('alert').textContent).toBe('Could not open Studio in time.');
   expect(document.querySelector('[data-instance-list]')?.getAttribute('aria-busy')).toBe('false');
   expect(screen.getByRole('button', { name: en.desktopAccount.backLocal })).toBeTruthy();
+});
+
+it('mounts an alert distinct from progress and announces the upgrade instruction with the failure', () => {
+  const progress = { instance_id: 'studio', name: 'Studio', phase: 'connecting', slow: false, retryable: true, error_code: null } as const;
+  const update = view(base([studio], { instance_switch: progress }), { switchError: en.desktopAccount.errors.upgrade });
+  const status = screen.getByRole('status');
+  update(base([studio], { instance_switch: { ...progress, error_code: 'instance_upgrade_required' } }));
+  const alert = screen.getByRole('alert');
+  expect(alert).not.toBe(status);
+  expect(within(alert).getByText('Could not open Studio.')).toBeTruthy();
+  expect(within(alert).getByText(en.desktopAccount.errors.upgrade)).toBeTruthy();
+});
+
+it('retains the focused Back action when Retry starts a fresh verification', () => {
+  const progress = { instance_id: 'studio', name: 'Studio', phase: 'loading_workbench', slow: true, retryable: true, retrying: false, error_code: null } as const;
+  const retry = vi.fn();
+  const update = view(base([studio], { instance_switch: progress }), { onRetrySwitch: retry, pendingId: 'studio', busy: true });
+  const retryButton = screen.getByRole('button', { name: en.common.retry });
+  const back = screen.getByRole('button', { name: en.desktopAccount.backLocal });
+  retryButton.focus();
+  fireEvent.click(retryButton);
+  expect(retry).toHaveBeenCalledOnce();
+  const verifying = { ...progress, phase: 'verifying', slow: false, retrying: true } as const;
+  update(base([studio], { generation: 2, instance_switch: verifying }));
+  expect(screen.getByRole('status').textContent).toBe('Verifying account access…');
+  expect(screen.getByRole('button', { name: en.desktopAccount.backLocal })).toBe(back);
+  expect(document.activeElement).toBe(back);
 });

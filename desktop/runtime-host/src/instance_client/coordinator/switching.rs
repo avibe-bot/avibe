@@ -36,6 +36,29 @@ impl Inner {
         self.switch_elapsed = Duration::ZERO;
         self.switch_active = false;
     }
+
+    fn begin_selection(&mut self, instance_id: String, name: Option<String>, retrying: bool) {
+        self.state.instance_switch = Some(InstanceSwitch {
+            instance_id,
+            name,
+            phase: SwitchPhase::Verifying,
+            slow: false,
+            retryable: true,
+            retrying,
+            error_code: None,
+        });
+        self.switch_elapsed = Duration::ZERO;
+    }
+
+    fn start_switch_clock(&mut self) -> SwitchClock {
+        self.state.connection.status = ConnectionStatus::Switching;
+        self.switch_active = true;
+        self.state.revision += 1;
+        SwitchClock {
+            started: Instant::now(),
+            elapsed: self.switch_elapsed,
+        }
+    }
 }
 
 impl Coordinator {
@@ -57,15 +80,7 @@ impl Coordinator {
                         .iter()
                         .find(|instance| instance.id == *instance_id)
                         .map(|instance| instance.name.clone());
-                    inner.state.instance_switch = Some(InstanceSwitch {
-                        instance_id: instance_id.clone(),
-                        name,
-                        phase: SwitchPhase::Verifying,
-                        slow: false,
-                        retryable: true,
-                        error_code: None,
-                    });
-                    inner.switch_elapsed = Duration::ZERO;
+                    inner.begin_selection(instance_id.clone(), name, false);
                 }
                 ClientAction::DecideConsent { approve }
                     if inner.state.consent.is_some() && inner.state.instance_switch.is_some() =>
@@ -78,21 +93,15 @@ impl Coordinator {
                 }
                 _ => return None,
             }
-            inner.state.connection.status = ConnectionStatus::Switching;
-            inner.switch_active = true;
-            let clock = SwitchClock {
-                started: Instant::now(),
-                elapsed: inner.switch_elapsed,
-            };
-            inner.state.revision += 1;
+            let clock = inner.start_switch_clock();
             (clock, inner.state.clone())
         };
         self.view.changed(&state);
         Some(clock)
     }
 
-    pub(super) fn retry_switch(&self, expected: u64) -> Result<(Epoch, String), ClientError> {
-        let (epoch, id, state) = {
+    pub(super) fn retry_switch(&self, expected: u64) -> Result<(Epoch, String, SwitchClock), ClientError> {
+        let (epoch, id, clock, state) = {
             let mut inner = self.inner.lock().expect("client state");
             let prior = Epoch::new(self.generation.clone(), expected);
             prior.check()?;
@@ -104,15 +113,17 @@ impl Coordinator {
                 .filter(|_| inner.state.consent.is_none())
                 .ok_or_else(|| ClientError::new("invalid_action"))?;
             let id = selection.instance_id.clone();
+            let name = selection.name.clone();
             let epoch = self.advance_locked(&mut inner, Some(expected), false)?;
             inner.selection = None;
             inner.state.connection.pending = None;
-            inner.state.connection.status = committed_status(&inner.state);
-            (epoch, id, inner.state.clone())
+            inner.begin_selection(id.clone(), name, true);
+            let clock = inner.start_switch_clock();
+            (epoch, id, clock, inner.state.clone())
         };
-        self.view.invalidate(epoch.value);
         self.view.changed(&state);
-        Ok((epoch, id))
+        self.view.invalidate(epoch.value);
+        Ok((epoch, id, clock))
     }
 
     fn switch_changed(&self, epoch: &Epoch, change: impl FnOnce(&mut Inner)) {
@@ -190,12 +201,15 @@ impl Coordinator {
         }
     }
 
-    pub(super) fn switch_failed(&self, epoch: &Epoch, error: &ClientError) {
+    pub(super) fn switch_failed(&self, epoch: &Epoch, error: &ClientError, admit_failed: bool) {
         if error.code != "consent_denied" {
             self.switch_changed(epoch, |inner| {
                 inner.state.consent = None;
                 inner.state.connection.pending = None;
                 inner.state.connection.status = committed_status(&inner.state);
+                if admit_failed {
+                    inner.switch_active = false;
+                }
                 if let Some(progress) = inner.state.instance_switch.as_mut() {
                     progress.error_code = Some(error.code.clone());
                 }
@@ -223,6 +237,7 @@ impl Coordinator {
         &self,
         old: &Epoch,
         error: ClientError,
+        retire_candidate: bool,
     ) -> Result<Option<DirectResult>, ClientError> {
         let (epoch, state) = {
             let mut inner = self.inner.lock().expect("client state");
@@ -245,7 +260,9 @@ impl Coordinator {
         };
         self.view.invalidate(epoch.value);
         self.view.changed(&state);
-        self.recover_commit(old, epoch.value, &error).await;
+        if retire_candidate {
+            self.recover_commit(old, epoch.value, &error).await;
+        }
         Err(error)
     }
 }

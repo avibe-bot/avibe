@@ -95,6 +95,8 @@ pub struct InstanceSwitch {
     pub phase: SwitchPhase,
     pub slow: bool,
     pub retryable: bool,
+    #[serde(default)]
+    pub retrying: bool,
     pub error_code: Option<String>,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

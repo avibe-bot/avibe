@@ -574,6 +574,21 @@ struct Navigation {
     destination: Url,
     completed: tokio::sync::oneshot::Sender<Result<(), ClientError>>,
 }
+impl Navigation {
+    fn invalidate(pending: &Mutex<Option<Self>>, generation: u64) {
+        let retired = {
+            let mut pending = pending.lock().expect("navigation");
+            if pending.as_ref().is_some_and(|nav| nav.epoch.value < generation) {
+                pending.take()
+            } else {
+                None
+            }
+        };
+        if let Some(navigation) = retired {
+            let _ = navigation.completed.send(Err(ClientError::new("stale_generation")));
+        }
+    }
+}
 fn failure(_: impl std::fmt::Display) -> ClientError {
     ClientError::new("window_unavailable")
 }
@@ -3997,16 +4012,14 @@ impl ClientView for NativeView {
             .map_err(|_| failure("retirement incomplete"))?;
         Ok(())
     }
-    fn invalidate(&self, _: u64) {
+    fn invalidate(&self, generation: u64) {
         direct::invalidate_opening(&self.app);
-        if let Some(navigation) = self.navigation.lock().expect("navigation").take() {
-            let _ = navigation.completed.send(Err(ClientError::new("stale_generation")));
-        }
-        crate::app_windows::close_all(&self.app);
+        Navigation::invalidate(&self.navigation, generation);
+        crate::app_windows::close_before(&self.app, generation);
         if self.app.try_state::<crate::notifications::Notifications>().is_some() {
-            crate::notifications::clear_badge(&self.app);
+            crate::notifications::clear_badge_on_invalidation(&self.app, generation);
         }
-        crate::instance_passkeys::cancel(&self.app);
+        crate::instance_passkeys::cancel_before(&self.app, generation);
         crate::instance_downloads::invalidate(&self.app);
     }
     async fn commit(
@@ -5675,6 +5688,26 @@ mod tests {
                 drop(self._handle);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn late_retry_invalidation_does_not_take_backs_navigation() {
+        let current = Arc::new(std::sync::atomic::AtomicU64::new(8));
+        let (completed, mut reply) = tokio::sync::oneshot::channel();
+        let pending = Mutex::new(Some(Navigation {
+            label: "main-runtime-back".into(),
+            epoch: Epoch::new(current, 8),
+            destination: "http://127.0.0.1:8686/".parse().unwrap(),
+            completed,
+        }));
+        Navigation::invalidate(&pending, 7); // Retry accepted before Back, delivered after it.
+        assert!(matches!(
+            reply.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        Navigation::invalidate(&pending, 9); // A subsequent action can still retire Back.
+        assert_eq!(reply.await.unwrap().unwrap_err().code, "stale_generation");
+        assert!(pending.lock().unwrap().is_none());
     }
 
     #[tokio::test]

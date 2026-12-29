@@ -47,6 +47,7 @@ export type InstanceSwitch = {
   phase: 'verifying' | 'connecting' | 'loading_workbench';
   slow: boolean;
   retryable: boolean;
+  retrying?: boolean;
   error_code: string | null;
 };
 export type DesktopClientState = {

@@ -193,6 +193,8 @@ struct View {
     /// already retired: the opening fails past the point of going back.
     open_failure: AtomicBool,
     probe_before_commit: AtomicBool,
+    creating: Mutex<Option<Arc<Notify>>>,
+    retiring_creation: Mutex<Option<(Arc<Notify>, oneshot::Receiver<()>)>>,
     navigation: Mutex<Option<(Arc<Notify>, oneshot::Receiver<()>)>>,
     finalizing: Mutex<Option<(Arc<Notify>, oneshot::Receiver<()>)>>,
     terminal_epoch: Mutex<Option<u64>>,
@@ -250,6 +252,11 @@ impl ClientView for View {
         self.open_failure.load(Ordering::SeqCst) || *self.terminal_epoch.lock().unwrap() == Some(epoch.value)
     }
     async fn abort_commit(&self, _: Epoch) -> Result<(), ClientError> {
+        let creating = self.retiring_creation.lock().unwrap().take();
+        if let Some((entered, released)) = creating {
+            entered.notify_one();
+            released.await.unwrap();
+        }
         if self.abort_uses_settle.load(Ordering::SeqCst) {
             self.settle_retired()
                 .await
@@ -274,6 +281,11 @@ impl ClientView for View {
         }
         if self.open_failure.load(Ordering::SeqCst) {
             return Err(ClientError::new("window_unavailable"));
+        }
+        let creating = self.creating.lock().unwrap().take();
+        if let Some(creating) = creating {
+            creating.notify_one();
+            std::future::pending::<()>().await;
         }
         let loading = self.loading.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade);
         if let Some(client) = &loading {
@@ -2216,6 +2228,195 @@ async fn retry_is_withdrawn_at_view_finalization_but_return_still_cancels() {
     assert_eq!(opening.await.unwrap().error.unwrap().code, "stale_generation");
     assert!(reveal.send(()).is_err());
     assert!(f.view.committed.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_counts_from_acceptance_while_an_old_native_creation_retires() {
+    use std::time::Duration;
+    let f = fixture(vec![]);
+    let catalog = catalog("account-a", &["one"]);
+    sign_in(&f, catalog.clone()).await;
+    f.http
+        .replies
+        .lock()
+        .unwrap()
+        .extend(selection(&catalog, "one", Reply::Ready(ready("account-a", "one"))));
+    let creating = Arc::new(Notify::new());
+    let retiring = Arc::new(Notify::new());
+    let (registered, registration) = oneshot::channel();
+    *f.view.creating.lock().unwrap() = Some(creating.clone());
+    *f.view.retiring_creation.lock().unwrap() = Some((retiring.clone(), registration));
+    let client = f.client.clone();
+    let old = tokio::spawn(async move {
+        action(
+            &client,
+            ClientAction::SelectInstance {
+                instance_id: "one".into(),
+            },
+        )
+        .await
+    });
+    creating.notified().await;
+    tokio::time::advance(Duration::from_secs(9)).await;
+    tokio::task::yield_now().await;
+    let client = f.client.clone();
+    let retry = tokio::spawn(async move { action(&client, ClientAction::RetryInstanceSwitch).await });
+    retiring.notified().await;
+    assert!(f
+        .client
+        .state()
+        .instance_switch
+        .is_some_and(|p| p.phase == SwitchPhase::Verifying && p.retrying && !p.slow));
+    tokio::time::advance(Duration::from_secs(9)).await;
+    tokio::task::yield_now().await;
+    assert!(f
+        .client
+        .state()
+        .instance_switch
+        .is_some_and(|p| p.phase == SwitchPhase::Verifying && p.slow));
+    tokio::time::advance(Duration::from_secs(36)).await;
+    let reply = tokio::time::timeout(Duration::from_secs(1), retry)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.error.unwrap().code, "instance_switch_timeout");
+    assert!(reply.state.connection.committed.is_local());
+    assert!(!old.is_finished());
+    registered.send(()).unwrap();
+    assert_eq!(old.await.unwrap().error.unwrap().code, "stale_generation");
+    assert!(f.view.committed.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn switch_timeout_and_back_restore_local_before_a_held_credential_write_finishes() {
+    use std::time::Duration;
+    for back in [false, true] {
+        let f = fixture(vec![]);
+        let catalog = catalog("account-a", &["one"]);
+        sign_in(&f, catalog.clone()).await;
+        let before = f.private.0.lock().unwrap().clone();
+        f.http
+            .replies
+            .lock()
+            .unwrap()
+            .extend(selection(&catalog, "one", Reply::Ready(ready("account-a", "one"))));
+        let (finished, finalization) = oneshot::channel();
+        let finalizing = Arc::new(Notify::new());
+        *f.view.loading.lock().unwrap() = Some(Arc::downgrade(&f.client));
+        *f.view.finalizing.lock().unwrap() = Some((finalizing.clone(), finalization));
+        let (entered, mut writing) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        *f.private.1.lock().unwrap() = Some((entered, held));
+        let client = f.client.clone();
+        let opening = tokio::spawn(async move {
+            action(
+                &client,
+                ClientAction::SelectInstance {
+                    instance_id: "one".into(),
+                },
+            )
+            .await
+        });
+        finalizing.notified().await;
+        finished.send(()).unwrap();
+        while writing.try_recv() == Err(oneshot::error::TryRecvError::Empty) {
+            tokio::task::yield_now().await;
+        }
+        let returning = if back {
+            let client = f.client.clone();
+            Some(tokio::spawn(
+                async move { action(&client, ClientAction::ReturnLocal).await },
+            ))
+        } else {
+            tokio::time::advance(Duration::from_secs(45)).await;
+            None
+        };
+        let mut restored_while_held = false;
+        for _ in 0..64 {
+            if f.view.restored.lock().unwrap().iter().any(ClientTarget::is_local) {
+                restored_while_held = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        release.send(()).unwrap();
+        if let Some(returning) = returning {
+            assert!(returning.await.unwrap().ok);
+        }
+        let reply = opening.await.unwrap();
+        assert!(
+            restored_while_held,
+            "local view still waited for credential I/O (Back={back})"
+        );
+        assert_eq!(
+            reply.error.unwrap().code,
+            if back {
+                "stale_generation"
+            } else {
+                "instance_switch_timeout"
+            }
+        );
+        assert_eq!(*f.private.0.lock().unwrap(), before);
+        assert!(f.store.load("unused").unwrap().last_committed.is_local());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_consent_save_does_not_refill_the_switch_budget() {
+    use std::time::Duration;
+    let f = fixture(vec![]);
+    let catalog = catalog("account-a", &["one"]);
+    sign_in(&f, catalog.clone()).await;
+    let (grant_consent, held_consent) = oneshot::channel();
+    let asked = Arc::new(Notify::new());
+    let (send_ready, held_ready) = oneshot::channel();
+    let waiting = Arc::new(Notify::new());
+    let mut replies = selection(&catalog, "one", Reply::Held(held_ready, waiting.clone()));
+    replies.insert(
+        2,
+        (
+            "/api/desktop/instance-authorization",
+            Reply::Held(held_consent, asked.clone()),
+        ),
+    );
+    f.http.replies.lock().unwrap().extend(replies);
+    let client = f.client.clone();
+    let opening = tokio::spawn(async move {
+        action(
+            &client,
+            ClientAction::SelectInstance {
+                instance_id: "one".into(),
+            },
+        )
+        .await
+    });
+    asked.notified().await;
+    tokio::time::advance(Duration::from_secs(32)).await;
+    f.private.4.store(true, Ordering::SeqCst);
+    assert!(grant_consent
+        .send(response(
+            200,
+            json!({
+                "status":"consent_required","scope":"openid",
+                "account":{"id":"account-a"},"instance":{"id":"one","host":"one.avibe.bot"}
+            }),
+            None
+        ))
+        .is_ok());
+    let result = opening.await.unwrap();
+    assert!(!result.ok);
+    assert!(result.state.consent.is_some());
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let client = f.client.clone();
+    let approved = tokio::spawn(async move { action(&client, ClientAction::DecideConsent { approve: true }).await });
+    waiting.notified().await;
+    tokio::time::advance(Duration::from_secs(13)).await;
+    let answer = tokio::time::timeout(Duration::from_millis(10), approved)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(answer.error.unwrap().code, "instance_switch_timeout");
+    assert!(send_ready.send(ready("account-a", "one")).is_err());
 }
 
 #[tokio::test(start_paused = true)]

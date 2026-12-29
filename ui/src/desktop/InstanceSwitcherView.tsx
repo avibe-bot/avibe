@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useRef, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, ChevronRight, Globe, Laptop, Plus, RefreshCw, UsersRound } from 'lucide-react';
 import { Button } from '../components/ui/button';
@@ -35,6 +35,7 @@ export interface InstanceSwitcherViewProps {
 export function InstanceSwitcherView({ state, localInstanceId, busy, pendingId, failure,
   onSelect, onLocal, onRetrySwitch, returningLocal, switchError, onCancel, onRefresh, onConsent, onSignOut, onAdd, consentError, thisComputer }: InstanceSwitcherViewProps) {
   const { t } = useTranslation();
+  const backButton = useRef<HTMLButtonElement>(null);
   const current = state.connection.committed;
   const currentRemote = current.kind === 'remote';
   // Native validates account, ID and origin; a raw catalog match cannot replace that proof.
@@ -45,7 +46,8 @@ export function InstanceSwitcherView({ state, localInstanceId, busy, pendingId, 
   const name = progress?.name ?? t('desktopAccount.switchInstanceFallback');
   const phaseText = progress ? t(`desktopAccount.switchPhase.${progress.phase}`, { name }) : null;
   const switchFailed = !!progress?.error_code;
-  const recovery = !!progress && (progress.slow || switchFailed);
+  const retry = !!progress && (progress.slow || switchFailed) && progress.retryable;
+  const recovery = !!progress && (progress.slow || switchFailed || progress.retrying);
   const switchMessage = switchFailed
     ? progress.error_code === 'instance_switch_timeout' || progress.error_code === 'instance_navigation_timeout'
       ? t('desktopAccount.switchTimedOut', { name })
@@ -85,12 +87,18 @@ export function InstanceSwitcherView({ state, localInstanceId, busy, pendingId, 
       <Button variant="ghost" size="icon" aria-label={t('desktopAccount.refreshInstances')} disabled={blocked} onClick={onRefresh}><RefreshCw className={cn('size-4', state.catalog.status === 'loading' && 'animate-spin')} /></Button>
     </div>
     {progress && <div className="mb-5 text-sm" data-instance-switch-progress>
-      <p role={switchFailed ? 'alert' : 'status'} className={cn('break-words font-medium [overflow-wrap:anywhere]', switchFailed ? 'text-destructive-ink' : 'text-foreground')}>{switchMessage}</p>
-      {switchFailed && switchError && <p className="mt-2 break-words text-muted [overflow-wrap:anywhere]">{switchError}</p>}
+      {switchFailed ? <div role="alert">
+        <p className="break-words font-medium text-destructive-ink [overflow-wrap:anywhere]">{switchMessage}</p>
+        {switchError && <p className="mt-2 break-words text-muted [overflow-wrap:anywhere]">{switchError}</p>}
+      </div> : <p role="status" className="break-words font-medium text-foreground [overflow-wrap:anywhere]">{switchMessage}</p>}
       {progress.slow && !switchFailed && <p className="mt-2 break-words text-muted [overflow-wrap:anywhere]">{phaseText}</p>}
       {recovery && <div className="mt-3 flex flex-wrap gap-2">
-        {progress.retryable && <Button variant="outline" disabled={returningLocal} onClick={onRetrySwitch ?? (() => onSelect(progress.instance_id))}>{t('common.retry')}</Button>}
-        <Button variant="outline" disabled={returningLocal} onClick={onLocal}>{t('desktopAccount.backLocal')}</Button>
+        {retry && <Button variant="outline" disabled={returningLocal} onClick={(event) => {
+          if (event.currentTarget === document.activeElement) backButton.current?.focus();
+          if (onRetrySwitch) onRetrySwitch();
+          else onSelect(progress.instance_id);
+        }}>{t('common.retry')}</Button>}
+        <Button ref={backButton} variant="outline" disabled={returningLocal} onClick={onLocal}>{t('desktopAccount.backLocal')}</Button>
       </div>}
     </div>}
     {unreachable && !recovery && <div role="alert" className="mb-5 text-sm text-destructive-ink"><p className="break-words font-medium [overflow-wrap:anywhere]">{t('desktopAccount.unreachable', { name: current.name })}</p><p className="mt-2 text-muted">{t('desktopAccount.offlineInstructions')}</p><Button variant="outline" className="mt-3" disabled={pendingId === 'local'} onClick={onLocal}>{t('desktopAccount.backLocal')}</Button></div>}
