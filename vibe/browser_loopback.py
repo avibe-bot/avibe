@@ -135,9 +135,9 @@ async def _serve(state: _EndpointState, generation, *, local: bool):
             owned[id(listener)] = listener
         return listener
 
-    def update():
+    def update(hosts=()):
         state.replace(loopback.address if loopback is not None else None,
-                      tuple((listener.address, listener.network) for listener in lans.values()))
+                      tuple((lans[host].address, lans[host].network) for host in hosts if host in lans))
 
     async def close_listeners(listeners):
         for listener in listeners:
@@ -211,7 +211,7 @@ async def _serve(state: _EndpointState, generation, *, local: bool):
                     # concurrent stop owns the snapshot, not socket cleanup.
                     removed.append(lans.pop(listener.address[0]))
             if removed:
-                update()
+                update(eligible)
                 await close_listeners(removed)
             for host, network in eligible.items():
                 if not state.read().accepting:
@@ -220,7 +220,7 @@ async def _serve(state: _EndpointState, generation, *, local: bool):
                     listener = await bind(host, network, config)
                     if listener is not None:
                         lans[host] = listener
-            update()
+            update(eligible)
             try:
                 await asyncio.wait_for(state.stopped.wait(), timeout=_SCAN_SECONDS)
             except asyncio.TimeoutError:

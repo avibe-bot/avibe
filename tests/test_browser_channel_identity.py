@@ -41,7 +41,7 @@ from sqlalchemy.engine import Engine
 
 from config.paths import get_state_dir
 from config.v2_config import V2Config
-from core import device_channel_release
+from core import browser_channel_ipc, device_channel_release
 from core.browser_channel_contract import MAX_PROTECTED_FRAME_BYTES
 from core.browser_channel_ipc import _events, register_browser_channel_ipc
 from core.caller_context import CallerContext
@@ -1450,6 +1450,42 @@ async def test_listener_closes_every_bound_socket_when_withdrawal_fails(paired_c
         for listener in bound:
             if all(listener is not completed for completed in closed):
                 await close(listener)
+
+
+async def test_listener_readvertises_scan_priority_without_rebinding(paired_config, monkeypatch):
+    first, second = IPv4Interface("192.168.1.2/24"), IPv4Interface("10.0.0.2/24")
+    interfaces = [first, second]
+    advertised = Queue()
+    bound, closed = [], []
+
+    async def bind(host, network, config):
+        bound.append(host)
+
+        async def close():
+            closed.append(host)
+
+        return SimpleNamespace(address=(host, 5000 + len(bound)), network=network, close=close)
+
+    def publish(*, lan_candidates=(), **kwargs):
+        if len(lan_candidates) == 2:
+            advertised.put(tuple((candidate["host"], candidate["port"]) for candidate in lan_candidates))
+
+    monkeypatch.setattr(browser_loopback, "_SCAN_SECONDS", 0.02)
+    monkeypatch.setattr(browser_loopback, "_bind", bind)
+    monkeypatch.setattr(browser_loopback, "_configured_interfaces", lambda: interfaces.copy())
+    monkeypatch.setattr(browser_loopback, "register_browser_identity", publish)
+    state = browser_loopback._EndpointState(asyncio.get_running_loop())
+    task = asyncio.create_task(browser_loopback._serve(state, True, local=True))
+    try:
+        initial = await asyncio.to_thread(advertised.get, True, 2)
+        assert [host for host, _ in initial] == [str(first.ip), str(second.ip)]
+        interfaces = [second, first]
+        assert await asyncio.to_thread(advertised.get, True, 2) == initial[::-1]
+        assert bound == ["127.0.0.1", str(first.ip), str(second.ip)]
+        assert closed == []
+    finally:
+        state.stop()
+        await asyncio.wait_for(task, 5)
 
 
 def test_listener_does_not_retry_an_endpoint_snapshot_withdrawn_during_get(paired_config, monkeypatch):
@@ -4087,6 +4123,430 @@ def _advance_account_clock(monkeypatch, offset):
     monkeypatch.setattr(browser_channel, "time", SimpleNamespace(time=time.time, monotonic=lambda: now))
 
 
+@pytest.mark.parametrize("action", ["park", "resume", "resume-writer-timeout"])
+def test_committed_hold_is_projected_after_fresh_account_check(account_socket, monkeypatch, action):
+    state = account_socket
+    state.refresh_gate = threading.Event()
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, client)
+        connection, = state.service._by_device.values()
+        if action != "park":
+            state.client.portal.call(state.service.wait_for_user, caller, hold_id)
+            assert client.receive() == {"type": "hold.waiting_for_user", "hold_id": hold_id}
+            next_turn = replace(caller, turn_id="projection-receiving-turn")
+            state.client.portal.call(_start_snapshot_turn, state, next_turn)
+            accepted = _accept_reply(caller, next_turn.turn_id)
+
+        refresh = state.client.portal.start_task_soon(
+            state.service._refresh_account, connection, connection.admission.account,
+        )
+        try:
+            assert state.refresh_started.wait(2)
+            with monkeypatch.context() as expired:
+                expired_at = connection.admission.account.checked_at + browser_channel.ACCOUNT_ACTIVE_MAX_AGE
+                expired.setattr(browser_account_channel, "account_checked_at", lambda: expired_at)
+                if action == "park":
+                    state.client.portal.call(state.service.wait_for_user, caller, hold_id)
+                else:
+                    if action == "resume-writer-timeout":
+                        # Delivery acceptance has already moved custody.
+                        def writer_unavailable(*args, **kwargs):
+                            raise registry.ChannelRegistryUnavailable
+
+                        expired.setattr(browser_channel, "_resume_grants", writer_unavailable)
+                    state.client.portal.call(partial(
+                        state.service.resume_reply, caller.session_id, next_turn.turn_id,
+                        role="steer", delivery_ids=(accepted,),
+                    ))
+                row = browser_channel._read_grant(hold_id=hold_id)
+                assert (row["wait_started_at"] is not None) == (action == "park")
+                if action != "park":
+                    assert row["owner_turn_id"] == next_turn.turn_id
+                with pytest.raises(asyncio.TimeoutError):
+                    client.receive(timeout=0.05)
+        finally:
+            state.refresh_gate.set()
+        refresh.result(timeout=3)
+        assert client.receive(timeout=1) == {
+            "type": "hold.waiting_for_user" if action == "park" else "hold.resumed",
+            "hold_id": hold_id,
+        }
+
+
+@pytest.mark.parametrize("kind", ["park", "proof-reply"])
+def test_hold_projection_replays_after_controller_stream_temporarily_refuses_it(account_socket, monkeypatch, kind):
+    state = account_socket
+    queued = threading.Event()
+    refused = threading.Event()
+    available = device_channel_release.browser_account_channel_available
+    send = state.service._send
+
+    def observe(connection, frame):
+        send(connection, frame)
+        frame_type = "hold.waiting_for_user" if kind == "park" else "hold.recovery"
+        if frame["type"] == frame_type:
+            queued.set()
+
+    def temporary_unavailability(*args, **kwargs):
+        if queued.is_set() and not refused.is_set():
+            refused.set()
+            return False
+        return available(*args, **kwargs)
+
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, client)
+        connection, = state.service._by_device.values()
+        monkeypatch.setattr(state.service, "_send", observe)
+        stream_gates = SimpleNamespace(**vars(device_channel_release))
+        stream_gates.browser_account_channel_available = temporary_unavailability
+        monkeypatch.setattr(browser_channel_ipc, "device_channel_release", stream_gates)
+        if kind == "park":
+            state.client.portal.call(state.service.wait_for_user, caller, hold_id)
+            assert browser_channel._read_grant(hold_id=hold_id)["wait_started_at"] is not None
+            expected = {"type": "hold.waiting_for_user", "hold_id": hold_id}
+        else:
+            client.send({"type": "hold.recover", "state": "present", "hold_id": hold_id, "consent_nonce": _RECOVERY_NONCE})
+            expected = {"type": "hold.recovery", "code": "attached", "hold_id": hold_id, "waiting_for_user": False}
+        assert refused.wait(2)
+        with pytest.raises(asyncio.TimeoutError):
+            client.receive(timeout=0.05)
+        state.client.portal.call(state.service._refresh_account, connection, connection.admission.account)
+        assert client.receive(timeout=1) == expected
+
+
+def test_park_retry_does_not_repeat_a_revision_replayed_to_the_stream(account_socket, monkeypatch):
+    state = account_socket
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, client)
+        connection, = state.service._by_device.values()
+        with monkeypatch.context() as expired:
+            expired_at = connection.admission.account.checked_at + browser_channel.ACCOUNT_ACTIVE_MAX_AGE
+            expired.setattr(browser_account_channel, "account_checked_at", lambda: expired_at)
+            state.client.portal.call(state.service.wait_for_user, caller, hold_id)
+            with pytest.raises(asyncio.TimeoutError):
+                client.receive(timeout=0.05)
+        state.client.portal.call(state.service._refresh_account, connection, connection.admission.account)
+        assert client.receive() == {"type": "hold.waiting_for_user", "hold_id": hold_id}
+        parked = browser_channel._read_grant(hold_id=hold_id)
+        state.client.portal.call(state.service.wait_for_user, caller, hold_id)
+        assert browser_channel._read_grant(hold_id=hold_id) == parked
+        with pytest.raises(asyncio.TimeoutError):
+            client.receive(timeout=0.1)
+
+
+@pytest.mark.parametrize("case", [
+    "deferred-attachment", "deferred-proof", "same-stream-withdrawal", "unavailable", "ends-while-parked",
+], ids=["A-attachment", "B-proof", "C-withdrawal", "D-deadline", "E-turn-ended"])
+def test_snapshot_read_follows_released_attachment(account_socket, monkeypatch, case):
+    state = account_socket
+    credential = _encoded(bytes(range(32)))
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, peer)
+        _accept_reply(caller, caller.turn_id)
+        owner = (caller.session_id, caller.turn_id)
+        if case == "same-stream-withdrawal":
+            # A fresh proof on this same stream withdraws its previous attachment.
+            # There is no injected failure in this case.
+            state.client.portal.call(state.live_turns.discard, owner)
+            _assert_pending_recovery(peer, hold_id)
+            state.client.portal.call(state.live_turns.add, owner)
+            call = state.client.portal.start_task_soon(_snapshot_call, state, caller, hold_id)
+            _assert_attached_then_snapshot(peer, hold_id, call)
+            return
+
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        peer.send({"type": "authenticate", "credential": credential})
+        assert peer.receive() == {"type": "ready"}
+        refused = threading.Event()
+        read_checked = threading.Event()
+        read_custody = browser_channel._read_custody_projection
+        snapshot_frame = state.service.snapshot_frame
+
+        def custody_reader(*args, **kwargs):
+            if not refused.is_set() or case == "unavailable":
+                refused.set()
+                raise registry.ChannelRegistryUnavailable
+            return read_custody(*args, **kwargs)
+
+        async def track_read(*args, **kwargs):
+            result = await snapshot_frame(*args, **kwargs)
+            read_checked.set()
+            return result
+
+        if case == "deferred-proof":
+            monkeypatch.setattr(browser_channel, "_read_custody_projection", custody_reader)
+            peer.send({"type": "hold.recover", "state": "present", "hold_id": hold_id, "consent_nonce": _RECOVERY_NONCE})
+            assert refused.wait(3)
+        else:
+            state.client.portal.call(state.live_turns.discard, owner)
+            _assert_pending_recovery(peer, hold_id)
+            state.client.portal.call(state.live_turns.add, owner)
+            monkeypatch.setattr(browser_channel, "_read_custody_projection", custody_reader)
+        if case == "unavailable":
+            monkeypatch.setattr(browser_channel, "SNAPSHOT_TIMEOUT", 3)
+        if case == "ends-while-parked":
+            monkeypatch.setattr(state.service, "snapshot_frame", track_read)
+        call = state.client.portal.start_task_soon(_snapshot_call, state, caller, hold_id)
+        if case == "unavailable":
+            assert refused.wait(3)
+            with pytest.raises(asyncio.TimeoutError):
+                peer.receive(timeout=3.5)
+            with pytest.raises(MobileError, match="operation_timeout"):
+                call.result(timeout=2)
+        elif case == "ends-while-parked":
+            assert refused.wait(3)
+            assert read_checked.wait(3)
+            state.client.portal.call(state.live_turns.discard, owner)
+            assert peer.receive(timeout=5) == {"type": "hold.recovery", "code": "pending", "hold_id": hold_id}
+            with pytest.raises(MobileError, match="connection_interrupted"):
+                call.result(timeout=2)
+            with pytest.raises(asyncio.TimeoutError):
+                peer.receive(timeout=0.1)
+        else:
+            _assert_attached_then_snapshot(peer, hold_id, call)
+            assert refused.is_set()
+            if case == "deferred-proof":
+                with pytest.raises(asyncio.TimeoutError):
+                    peer.receive(timeout=browser_channel.ACCOUNT_RETRY_DELAY + 0.5)
+
+
+def _assert_pending_recovery(peer, hold_id):
+    assert _recover(peer, hold_id=hold_id) == {"type": "hold.recovery", "code": "pending", "hold_id": hold_id}
+
+
+def _assert_attached_then_snapshot(peer, hold_id, call):
+    assert peer.receive(timeout=5) == {
+        "type": "hold.recovery", "code": "attached", "hold_id": hold_id, "waiting_for_user": False,
+    }
+    read = peer.receive(timeout=3)
+    assert read["type"] == "browser.read" and read["hold_id"] == hold_id
+    peer.send(_snapshot_reply(read, "ok", snapshot="Fixture snapshot after attachment"))
+    assert call.result(timeout=5)["snapshot"] == "Fixture snapshot after attachment"
+
+
+def test_snapshot_read_follows_released_resume(account_socket, monkeypatch):
+    """Probe F: the previous attachment is still waiting on this protected stream."""
+    state = account_socket
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, peer)
+        state.client.portal.call(state.service.wait_for_user, caller, hold_id)
+        assert peer.receive() == {"type": "hold.waiting_for_user", "hold_id": hold_id}
+        successor = replace(caller, turn_id="snapshot-successor")
+        state.client.portal.call(_start_snapshot_turn, state, successor)
+        accepted = _accept_reply(caller, successor.turn_id)
+        read_custody = browser_channel._read_custody_projection
+        refused = threading.Event()
+
+        def refuse_resume_once(*args, **kwargs):
+            if not refused.is_set():
+                refused.set()
+                raise registry.ChannelRegistryUnavailable
+            return read_custody(*args, **kwargs)
+
+        monkeypatch.setattr(browser_channel, "_read_custody_projection", refuse_resume_once)
+        state.client.portal.call(partial(
+            state.service.resume_reply, caller.session_id, successor.turn_id, role="steer", delivery_ids=(accepted,),
+        ))
+        assert refused.wait(3)
+        row = browser_channel._read_grant(hold_id=hold_id)
+        assert row["owner_turn_id"] == successor.turn_id and row["wait_started_at"] is None
+        call = state.client.portal.start_task_soon(_snapshot_call, state, successor, hold_id)
+        with pytest.raises(asyncio.TimeoutError):
+            peer.receive(timeout=0.1)
+        assert peer.receive(timeout=5) == {"type": "hold.resumed", "hold_id": hold_id}
+        read = peer.receive(timeout=3)
+        assert read["type"] == "browser.read" and read["hold_id"] == hold_id
+        peer.send(_snapshot_reply(read, "ok", snapshot="Fixture snapshot after resume"))
+        assert call.result(timeout=5)["snapshot"] == "Fixture snapshot after resume"
+        with pytest.raises(asyncio.TimeoutError):
+            peer.receive(timeout=browser_channel.ACCOUNT_RETRY_DELAY + 0.5)
+
+
+def test_watch_registration_preserves_readable_attachment(account_socket):
+    """Probe G: a continuation changes the grant revision, not the browser's state."""
+    from storage.models import run_definitions
+
+    state = account_socket
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, peer)
+        _accept_reply(caller, caller.turn_id)
+        portal = state.client.portal
+        call = portal.start_task_soon(_snapshot_call, state, caller, hold_id)
+        read = peer.receive(timeout=3)
+        assert read["type"] == "browser.read"
+        before = browser_channel._read_grant(hold_id=hold_id)
+        armed = "2026-12-17T00:00:00+00:00"
+        with settings_writer() as db:
+            db.execute(run_definitions.insert().values(
+                id="read-watch", definition_type="watch", enabled=True, session_policy="existing",
+                session_id=caller.session_id, created_at=armed, updated_at=armed, last_started_at=armed,
+                metadata_json=json.dumps({"resource_user_context": caller.resource_user_context}),
+            ))
+        portal.call(state.service.register_continuation, caller, hold_id, "read-watch")
+        assert browser_channel._read_grant(hold_id=hold_id)["revision"] > before["revision"]
+        peer.send(_snapshot_reply(read, "ok", snapshot="Before watch"))
+        assert call.result(timeout=5)["snapshot"] == "Before watch"
+        call = portal.start_task_soon(_snapshot_call, state, caller, hold_id)
+        second = peer.receive(timeout=5)
+        assert second["type"] == "browser.read" and second["operation_id"] != read["operation_id"]
+        peer.send(_snapshot_reply(second, "ok", snapshot="After watch"))
+        assert call.result(timeout=5)["snapshot"] == "After watch"
+
+
+def test_queued_withdrawal_spares_later_snapshot(account_socket, monkeypatch):
+    """Probe H: delay the stream until a new proof and read follow the old pending."""
+    state = account_socket
+    _no_background_tick(monkeypatch)
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, peer)
+        _accept_reply(caller, caller.turn_id)
+        portal = state.client.portal
+        owner = (caller.session_id, caller.turn_id)
+        connection, = state.service._by_device.values()
+        blocked = threading.Event()
+        withdrawn = threading.Event()
+        restored = threading.Event()
+        admitted = threading.Event()
+        release = portal.call(asyncio.Event)
+        send = state.service._send
+        get = connection.frames.get
+
+        async def delayed_get():
+            blocked.set()
+            await release.wait()
+            return await get()
+
+        def track_send(conn, frame):
+            send(conn, frame)
+            if frame.get("code") == "pending":
+                withdrawn.set()
+            if frame.get("code") == "attached":
+                restored.set()
+            if frame["type"] == "browser.read":
+                admitted.set()
+
+        monkeypatch.setattr(connection.frames, "get", delayed_get)
+        # Drain the already outstanding get before holding the next dequeue.
+        portal.call(state.live_turns.discard, owner)
+        _assert_pending_recovery(peer, hold_id)
+        assert blocked.wait(3)
+        monkeypatch.setattr(state.service, "_send", track_send)
+        try:
+            peer.send({"type": "hold.recover", "state": "present", "hold_id": hold_id, "consent_nonce": _RECOVERY_NONCE})
+            assert withdrawn.wait(3)
+            portal.call(state.live_turns.add, owner)
+            peer.send({"type": "hold.recover", "state": "present", "hold_id": hold_id, "consent_nonce": _RECOVERY_NONCE})
+            assert restored.wait(3)
+            call = portal.start_task_soon(_snapshot_call, state, caller, hold_id)
+            assert admitted.wait(3)
+        finally:
+            portal.call(release.set)
+        assert peer.receive(timeout=3) == {"type": "hold.recovery", "code": "pending", "hold_id": hold_id}
+        _assert_attached_then_snapshot(peer, hold_id, call)
+
+
+def test_queued_withdrawal_reprojects_without_another_proof(account_socket, monkeypatch):
+    """Probe H2: the new read outlives withdrawal without a second proof."""
+    state = account_socket
+    with _connect_http(state) as stream:
+        peer = _NoiseClient(stream, state.key)
+        caller, hold_id = _activate_snapshot_hold(state, peer)
+        _accept_reply(caller, caller.turn_id)
+        portal = state.client.portal
+        owner = (caller.session_id, caller.turn_id)
+        connection, = state.service._by_device.values()
+        blocked = threading.Event()
+        withdrawn = threading.Event()
+        admitted = threading.Event()
+        operations = []
+        release = portal.call(asyncio.Event)
+        send = state.service._send
+        get = connection.frames.get
+
+        async def delayed_get():
+            blocked.set()
+            await release.wait()
+            return await get()
+
+        def track_send(conn, frame):
+            send(conn, frame)
+            if frame.get("code") == "pending":
+                withdrawn.set()
+            if frame["type"] == "browser.read":
+                operations.append(frame["operation_id"])
+                admitted.set()
+
+        monkeypatch.setattr(connection.frames, "get", delayed_get)
+        # Drain the already outstanding get before holding the next dequeue.
+        warmup = portal.start_task_soon(_snapshot_call, state, caller, hold_id)
+        first = peer.receive(timeout=3)
+        assert first["type"] == "browser.read"
+        peer.send(_snapshot_reply(first, "ok", snapshot="Before withdrawal"))
+        assert warmup.result(timeout=5)["snapshot"] == "Before withdrawal"
+        assert blocked.wait(3)
+        monkeypatch.setattr(state.service, "_send", track_send)
+        portal.call(state.live_turns.discard, owner)
+        try:
+            peer.send({"type": "hold.recover", "state": "present", "hold_id": hold_id, "consent_nonce": _RECOVERY_NONCE})
+            assert withdrawn.wait(3)
+            portal.call(state.live_turns.add, owner)
+            call = portal.start_task_soon(_snapshot_call, state, caller, hold_id)
+            assert admitted.wait(3)
+        finally:
+            portal.call(release.set)
+        assert peer.receive(timeout=3) == {"type": "hold.recovery", "code": "pending", "hold_id": hold_id}
+        _assert_attached_then_snapshot(peer, hold_id, call)
+        assert len(operations) == 2 and operations[0] == operations[1]
+        with pytest.raises(asyncio.TimeoutError):
+            peer.receive(timeout=0.2)
+
+
+def test_offer_survives_sqlite_writer_timeout_before_stream_delivery(account_socket, monkeypatch):
+    state = account_socket
+    start_delivery = threading.Event()
+    writer_timed_out = threading.Event()
+    entered_delivery = threading.Event()
+    offer_frame = browser_channel._offer_frame
+
+    def deliver(*args, **kwargs):
+        if not entered_delivery.is_set():
+            entered_delivery.set()
+            assert start_delivery.wait(3)
+        try:
+            return offer_frame(*args, **kwargs)
+        except registry.ChannelRegistryUnavailable:
+            writer_timed_out.set()
+            raise
+
+    with _connect_http(state) as stream:
+        client = _NoiseClient(stream, state.key)
+        caller, _ = _activate_snapshot_hold(state, client)
+        monkeypatch.setattr(browser_channel, "_offer_frame", deliver)
+        offer = _request_handover(state, caller)
+        assert entered_delivery.wait(2)
+        try:
+            with settings_writer():
+                start_delivery.set()
+                assert writer_timed_out.wait(7)
+            assert browser_channel._read_request(offer["request_id"])["state"] == "pending"
+        finally:
+            start_delivery.set()
+        # The original stream already consumed its only queue marker.
+        frame = client.receive(timeout=4)
+        assert frame["type"] == "handover.offer" and frame["request_id"] == offer["request_id"]
+        assert frame["target"]
+        with pytest.raises(asyncio.TimeoutError):
+            client.receive(timeout=0.05)
+
+
 @pytest.mark.parametrize(("outcome", "public_code", "reason"), [
     (None, None, None),
     ((403, "access_denied"), "invalid_link", "device_removed"),
@@ -4395,11 +4855,13 @@ def test_real_refresh_timeout_pauses_hold_and_keeps_link(account_socket, monkeyp
                 assert browser_channel._read_grant(hold_id=hold_id)["ended_reason"] is None
                 client.send({"type": "ping", "seq": 1})
                 assert client.receive() == {"type": "pong", "seq": 1}
-                finish_response.set()
+                # Keep the response socket open until the transport's own
+                # deadline. The supervisor can publish its pause first.
                 assert refresh_finished.wait(3)
                 transport_result, elapsed = outcomes[0]
                 assert transport_result is TimeoutError
                 assert 4.5 < elapsed < 6
+                finish_response.set()
             with settings_writer() as db:
                 assert db.execute(select(registry.links.c.revoked_at)).scalar_one() is None
             monkeypatch.setattr(browser_channel, "time", time)

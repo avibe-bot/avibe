@@ -378,6 +378,11 @@ async def hold(world: World, connection) -> str:
     proof = HoldProof(hold_id, None, _consent_digest())
     await world.service.recover_hold(connection.id, proof)
     require(connection.recovered_hold_id == hold_id, f"hold not recovered: {world.sent}")
+    marker = next(frame for frame in reversed(world.sent) if isinstance(frame, browser_channel.CustodyProjection)
+                  and frame.get("hold_id") == hold_id)
+    # Attachment exists only once the stream releases it.
+    released = await world.service.custody_frame(connection, marker, stream_available=True)
+    require(released is not None and released.get("code") == "attached", f"attachment not released: {released}")
     world.hold_id = hold_id
     return hold_id
 
