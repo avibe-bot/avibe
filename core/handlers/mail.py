@@ -28,7 +28,7 @@ _REMOTE_SEND_MARGIN_SECONDS = 10.0
 
 # Known refusals before storage. Never forward a new code as a lost receipt.
 _UNQUEUED = frozenset({
-    "not_offered", "not_a_bot", "no_own_mailbox", "invalid_address", "outside_address", "not_a_friend", "asked", "no_text",
+    "not_offered", "not_a_bot", "no_own_mailbox", "invalid_address", "outside_address", "not_a_friend", "no_text",
     "too_large", "reply_name_closed", "unproven_answer", "unread_answer", "hop_limit", "rate_limited", "blocked", "key_changed",
     "no_mailbox", "mailbox_full", "no_exchange", "not_paired", "pair_again", "later", "instance_access_forbidden", "too_many_waiting", "contact_blocked",
 })

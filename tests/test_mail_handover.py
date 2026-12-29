@@ -174,7 +174,7 @@ def test_nothing_else_of_the_owner_before_speaks_in_the_new_ones_name(two):
     with two.use("Two").engine.connect() as conn:
         there = {row.instance_id: (row.state, row.added_by) for row in conn.execute(select(F).where(F.c.state != "ended"))}
         kinds = set(conn.scalars(select(W.c.kind)))
-    assert there == {"One": ("friend", None), "Hand": ("friend", None)} and two.relay.calls["send"] == sent
+    assert there == {"One": ("friend", None), "Asked": ("friend", None), "Agreed": ("friend", None), "Hand": ("friend", None)} and two.relay.calls["send"] == sent
     assert _notices(two) == ["mail.notice.newPair"] and not kinds & {"request", "yes"} and not {kind for kind in kinds if kind.startswith("own_")}
 
 

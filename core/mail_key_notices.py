@@ -9,11 +9,10 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import asdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
-import re
 from typing import NamedTuple
 
 from sqlalchemy import func, select
@@ -23,19 +22,20 @@ from core.mail import transaction
 from core.mail_pins import Binding
 from storage.agent_session_rows import reserve_write_lock
 from storage.db import retry_sqlite_write
-from storage.models import mail_friend_work as work
+from storage.models import mail_friend_work as work, mail_letters as letters
 
 KIND = "key_notice"
 QUESTION = "question_notice"  # A kind of its own: an older version, which has no words for them, passes them over.
-#: What waits for his answer, beside the questions about his other Avibes: somebody asks to be a friend, a partner proposes one.
+#: What rings beside the questions about his other Avibes: an Avibe has written for the first time, a partner proposes somebody for his Contacts.
 #: Each has a line for one and a line that counts several.
-ASKS = {"ask:": "mail.notice.friendAsks", "propose:": "mail.notice.friendProposed"}
-RUNG = "rung"  # That one has rung, and until when it does not again; and of either group since when it is quiet for an hour.
+ASKS = {"first:": "mail.notice.firstLetter", "propose:": "mail.notice.friendProposed"}
+FIRST = "first:"
+RUNG = "rung"  # That one has rung, and until when it does not again; and of either group when it did.
 QUIET = timedelta(hours=1)
-#: What nobody sees, what turns the line round, and every quotation mark, as on the page (`friendsModel.ts`).
-_UNSEEN = re.compile("[\u061c\u115f\u1160\u180e\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\u2800\u3164\ufeff\uffa0\"“”„「」『』｢｣]")
+TIMES = 3  # A day, while he takes none of the strangers in: numbers are cheap for somebody who wants to annoy him.
 #: In the message, for its push and for the button under it.
 EVENT = "contact_request"
+LETTER = "first_letter"
 
 
 class Owed(NamedTuple):
@@ -64,11 +64,26 @@ def tell(conn, scope, slot, text, address, now, **more) -> None:
     _put(conn, scope, KIND, slot, dict(address=address, text=text, **more), now, due=now)
 
 
-def ask(conn, scope, group: str, who: str, uid: str, address: str, now, *, note: str = "", again: timedelta, **more) -> None:
+def first(conn, scope, instance: str, uid: str, address: str, now) -> None:
+    """The first letter of an Avibe that nobody here knows. By its number and once for good, under whatever name it writes. ``uid``: that letter. Taken
+    into Contacts, blocked or gone before its turn, there is nothing to ring for. Where somebody of it stands there, or a letter of it lies here from
+    before, it is not the first."""
+    from core.mail_friends import _ACTIVE, _entry, _friend, _put
+
+    friend, c = _friend(conn, scope, instance), letters.c
+    if friend and friend.state in _ACTIVE:
+        return
+    # One that went to a name nobody has here, or to Junk, he has not been told of either.
+    if not _entry(conn, scope, RUNG, FIRST + instance) and conn.scalar(select(c.id).filter_by(peer_instance_id=instance, route="incoming", quiet=None).where(c.id != uid).limit(1)):
+        _put(conn, scope, RUNG, FIRST + instance, {}, now, due=now + timedelta(days=36500))
+        return
+    ask(conn, scope, FIRST, instance, uid, address, now, again=timedelta(days=36500))
+
+
+def ask(conn, scope, group: str, who: str, uid: str, address: str, now, *, again: timedelta, **more) -> None:
     """Somebody waits for his answer. The same one rings once, however often it asks until ``again``. ``uid`` is the question itself: once it is
     answered, expired or blocked there is nothing to ring for, and nobody has to remember that."""
     from core.mail_friends import _entry, _put
-    from core.mail_send_cards import _inert
 
     before = _entry(conn, scope, RUNG, group + who)
     if before and before.due_at > now.isoformat():
@@ -76,19 +91,50 @@ def ask(conn, scope, group: str, who: str, uid: str, address: str, now, *, note:
             return  # He has been told. Else it still waits for its turn, and is told of the question that stands by then.
     else:
         _put(conn, scope, RUNG, group + who, {}, now, due=now + again)
-    # A stranger's words in a line of ours. They must not close our quotes and go on as if we were speaking, name a file that this computer would
-    # look for, or somebody here.
-    note = _inert(_UNSEEN.sub("", note)).strip()
-    said = dict(address=address, text=ASKS[group] + ("Note" if note else ""), uid=uid, **(dict(note=note) if note else {}), **more)
+    said = dict(address=address, text=ASKS[group], uid=uid, **more)
     _put(conn, scope, QUESTION, group + who, said, now, due=now)
+
+
+def _rang(conn, scope, group: str, now) -> list[str] | None:
+    """When it rang today. None: it did, and an older version has written until when it is quiet."""
+    from core.mail_friends import _entry
+
+    row = _entry(conn, scope, RUNG, group)
+    return json.loads(row.payload_json).get("rang") if row and row.due_at > now.isoformat() else []
+
+
+def _quiet(conn, scope, group: str, now) -> bool:
+    """The first one rings at once. Whoever comes within the hour after it is told of together, in one line: twenty strangers are not twenty rings."""
+    rang = _rang(conn, scope, group, now)
+    return rang is None or bool(rang) and (rang[-1] > (now - QUIET).isoformat() or group == FIRST and len(rang) >= TIMES)
+
+
+def _ring(conn, scope, group: str, rang: list[str], now) -> None:
+    from core.mail_friends import _put
+
+    tomorrow = (now.astimezone() + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    _put(conn, scope, RUNG, group, dict(rang=rang), now, due=max(tomorrow, now + QUIET))
+
+
+def welcomed(conn, scope, now) -> None:
+    """He has taken somebody in, so he does want to hear of them. The hour goes on."""
+    if len(rang := _rang(conn, scope, FIRST, now) or []) > 1:
+        _ring(conn, scope, FIRST, rang[-1:], now)
 
 
 def expire(conn, scope, now) -> None:
     conn.execute(work.delete().filter_by(**scope, kind=RUNG).where(work.c.due_at <= now.isoformat()))
-    question = work.alias("question").c
+    uid = func.json_extract(work.c.payload_json, "$.uid")
     for group in ASKS:
-        conn.execute(work.delete().filter_by(**scope, kind=QUESTION).where(
-            work.c.slot.startswith(group), ~select(question.id).where(question.id == func.json_extract(work.c.payload_json, "$.uid")).exists()))
+        conn.execute(work.delete().filter_by(**scope, kind=QUESTION).where(work.c.slot.startswith(group), ~_stands(group, uid).exists()))
+
+
+def _stands(group: str, uid):
+    """What it rings for, as long as it does: the question that waits, or the letter while its writer is a stranger."""
+    question = work.alias("question").c
+    if group == FIRST:
+        return select(letters.c.id).where(letters.c.id == uid, letters.c.stranger.is_not(None), letters.c.quiet.is_(None))
+    return select(question.id).where(question.id == uid, question.due_at > mail._now().isoformat())
 
 
 def settle(conn, scope, instance) -> None:
@@ -100,7 +146,8 @@ def owed(engine, binding):
     from core import mail_own
 
     with engine.connect() as conn:
-        scope, now, asking = asdict(binding), mail._now().isoformat(), {}
+        at = mail._now()
+        scope, asking = asdict(binding), {}
         notices = select(work.c.id, work.c.slot, work.c.payload_json).filter_by(**scope).order_by(work.c.due_at)
         for row in conn.execute(notices.where(work.c.kind == KIND)).all():
             said = json.loads(row.payload_json)
@@ -109,12 +156,10 @@ def owed(engine, binding):
                 return Owed(row.id, dict(said, text=text), (row.id,), None, asks, binding)
         for row in conn.execute(notices.where(work.c.kind == QUESTION)).all():
             said, group = json.loads(row.payload_json), next((each for each in ASKS if row.slot.startswith(each)), None)
-            if group and conn.scalar(select(work.c.id).filter_by(**scope, id=said["uid"]).where(work.c.due_at > now)):
+            if group and conn.scalar(_stands(group, said["uid"])):
                 asking.setdefault(group, []).append((row.id, said))
-        # The first one rings at once. Whoever comes within the hour after it is told of together, in one line: twenty strangers are not twenty rings.
         for group, found in asking.items():
-            quiet = conn.scalar(select(work.c.due_at).filter_by(**scope, kind=RUNG, slot=group))
-            if quiet and quiet > now:
+            if _quiet(conn, scope, group, at):
                 continue
             (uid, said), ids = found[0], tuple(uid for uid, _ in found)
             if len(found) == 1:
@@ -123,14 +168,12 @@ def owed(engine, binding):
 
 
 def _paid(engine, row: Owed) -> None:
-    from core.mail_friends import _put
-
     def write():
         with transaction(engine) as conn:
             reserve_write_lock(conn)
             if conn.execute(work.delete().where(work.c.kind.in_((KIND, QUESTION)), work.c.id.in_(row.ids))).rowcount and row.group:
-                now = mail._now()
-                _put(conn, asdict(row.binding), RUNG, row.group, {}, now, due=now + QUIET)
+                now, scope = mail._now(), asdict(row.binding)
+                _ring(conn, scope, row.group, [*(_rang(conn, scope, row.group, now) or []), now.isoformat()], now)
 
     retry_sqlite_write(write)
 
@@ -156,7 +199,7 @@ async def deliver(engine, row, translate) -> None:
         context = MessageContext(user_id="avibe", channel_id=session, platform="avibe",
                                  platform_specific={"agent_session_id": session})
         failures: list = []
-        more = {} if row.asks is None else dict(metadata=dict(event=EVENT, contact_request=row.asks))
+        more = {} if row.asks is None else dict(metadata=dict(event=LETTER, letter=row.asks, **({"address": row.said["address"]} if row.asks else {})) if row.group == FIRST else dict(event=EVENT, contact_request=row.asks))
         name = row.id if len(row.ids) < 2 else hashlib.sha256(" ".join(sorted(row.ids)).encode()).hexdigest()[:32]
         await persist_agent_message_async(context, "notify", text, native_message_id=f"mail-key-changed:{name}", error_sink=failures, **more)
         if not failures:
