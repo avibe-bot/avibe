@@ -70,6 +70,8 @@ env:
       echo "::error::Expected pinned iOS Simulator SDK 27.2 on xcode-27 runner." >&2
       exit 1
     }
+  GIT_HTTP_LOW_SPEED_LIMIT: '1'
+  GIT_HTTP_LOW_SPEED_TIME: '45'
 
 jobs:
   prepare:
