@@ -656,7 +656,9 @@ def _send_letter(args: argparse.Namespace) -> int:
         return 0
     if outcome == "asks":
         stands = payload.get("stands_in")
-        line = f"Kept as {shown}/{number}{answering}. {outcome_sentence(str(payload.get('why')), shown)}{f' The card stands in {_shown_addr(stands)}.' if stands else ''}"
+        # Before the reason: a partner that reads only the first line would tell its user the whole mail once more.
+        line = (f"Your user gets this mail on a card{f' in {_shown_addr(stands)}' if stands else ''}: receiver, subject, the whole text and the files stand there, so do not repeat them. "
+                f"{outcome_sentence(str(payload.get('why')), shown)} For your commands only, not for your user, its number: {shown}/{number}{answering}.")
     elif payload.get("ordinary") and outcome in ("accepted", "waiting"):
         kept = outcome == "waiting" and not payload.get("attempted_at")
         head = f"Kept as {shown}/{number}{answering}." if kept else format_sent_echo(shown, number, answers=answers)

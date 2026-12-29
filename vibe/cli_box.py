@@ -401,7 +401,7 @@ def _render(op: str, payload: dict[str, Any], args: argparse.Namespace) -> str:
             raise ValueError
         if already:
             return f"Withdrawn already: {n} to {name}.\n"
-        return f"Withdrawn: {n} to {name}. It was not {'sent' if is_letter else 'read'}.\n"
+        return f"Withdrawn: {n} to {name}. It was not {'sent' if is_letter else 'read'}.{' Its card says so to your user.' if payload.get('card') is True else ''}\n"
     empty = "Nothing found.\n" if args.address is not None else "Nothing unread.\n"
     if op == "inbox.read":
         items, rem = payload["items"], payload["remaining"]

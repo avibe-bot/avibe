@@ -39,9 +39,15 @@ def _count(facts, path):
     return func.coalesce(func.json_array_length(facts, path), 0)
 
 
-def _heads(conn, sources, keys) -> dict[str, list]:
+def _replaced(c):
+    """An ordinary mail that its partner took back before it went. Its card in the chat says so; 「邮件」 has no row for what never was a mail."""
+    return select(outbox.c.row_id).join(sending, sending.c.row_id == outbox.c.row_id).where(outbox.c.row_id == c.id, outbox.c.reason == "taken_back").exists()
+
+
+def _heads(conn, sources, keys, *, asked=None) -> dict[str, list]:
     """The letters of these threads that may be read, oldest first, and no word of what they say. From the letters of these
-    threads alone to the conditions, never the other way: those begin at everything that ever went out or lies with the strangers."""
+    threads alone to the conditions, never the other way: those begin at everything that ever went out or lies with the strangers.
+    `asked`: the letter whose own place, its card, asks for it. That one is here, whatever became of it."""
     at, ours = letters.alias("at"), sending.alias("ours")
     c, facts = at.c, case((func.json_valid(at.c.outside), at.c.outside))
     sent = select(func.json_array_length(ours.c.files_json)).where(ours.c.row_id == c.id).scalar_subquery()
@@ -52,7 +58,7 @@ def _heads(conn, sources, keys) -> dict[str, list]:
         case((c.route == "outgoing", stands), else_=False).label("ours"),
         case((c.route == "outgoing", asks), else_=False).label("asks"),
         (_count(facts, "$.files") + _count(facts, "$.later.files") + _count(facts, "$.missing") + func.coalesce(sent, 0)).label("files"),
-    ).where(_among(c.thread_id, {json.loads(key)[0] for key in keys}), _among(_key(c), keys),
+    ).where(_among(c.thread_id, {json.loads(key)[0] for key in keys}), _among(_key(c), keys), or_(c.id == asked, ~_replaced(c)),
             or_(*(query.where(letters.c.id == c.id).exists() for _, query in sources)))).all()
     threads = {}
     for row in sorted(rows, key=lambda row: (row.date, row.id)):
@@ -175,7 +181,7 @@ def page(conn, book, names, *, box="all", card=None, bot=None, pages=1, like=Non
     while len(threads) <= wanted:
         # Each letter is looked at once: on from the last one, past the threads that are here, in ever greater steps.
         found = mail_list._found(conn, scope, sources, who, bot, at, lambda c: [
-            ~_among(_key(c), passed), *(mail_list._saying(c, word, shown) for word in words)], size=size)
+            ~_among(_key(c), passed), ~_replaced(c), *(mail_list._saying(c, word, shown) for word in words)], size=size)
         keys = dict(conn.execute(select(letters.c.id, _key(letters.c)).where(_among(letters.c.id, {uid for _, uid in found}))).all())
         new = dict.fromkeys(keys[uid] for _, uid in found if uid in keys)  # One may have been deleted a moment ago.
         there = _heads(conn, whole, new) if new else {}
@@ -236,7 +242,7 @@ def _find(conn, scope, uid, strangers) -> tuple[str, list]:
     key = conn.execute(select(_key(c), c.quiet).where(c.id == uid)).first()
     if key:
         sources = list(mail_list._sources(scope, "junk" if key.quiet else "all", None, None, strangers))
-        rows = _heads(conn, sources, [key[0]]).get(key[0], [])
+        rows = _heads(conn, sources, [key[0]], asked=uid).get(key[0], [])
         if any(row.id == uid for row in rows):
             return key[0], rows
     raise MailError("changed")

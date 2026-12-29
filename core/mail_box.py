@@ -8,7 +8,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from core import mail, mail_failures, mail_fetch, mail_files, mail_names, mail_own
 from storage.agent_session_rows import try_reserve_write_lock
 from storage.models import (
-    mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, mail_peer_refs as refs,
+    mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_names as names, mail_numbers as numbers, mail_outbox as outbox, mail_peer_refs as refs, mail_sending as sending,
     runtime_records,
 )
 from config.v2_config import V2Config
@@ -448,7 +448,8 @@ def withdraw(conn, bot, number, *, address=None):
         if changed.rowcount != 1:
             raise RuntimeError("mailbox_changed")
         conn.execute(letters.update().where(letters.c.id == row.id).values(body="", subject="", size_bytes=0))
-        return dict(ok=True, already=False, **fields)
+        carded = conn.scalar(select(sending.c.row_id).where(sending.c.row_id == row.id, sending.c.state == "asks"))
+        return dict(ok=True, already=False, **fields, **(dict(card=True) if carded else {}))
     code = {"taken": "already_read", "accepted": "left"}.get(row.state, "not_delivered")
     if row.reason in mail.UNCERTAIN or row.state == "waiting":
         code = "may_have_left"
