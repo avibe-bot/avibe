@@ -371,6 +371,19 @@ def _seed_sqlite_sessions(
                 ),
             )
 
+        # Look up each project's exact scope_id from `scopes` (never hardcode prefix).
+        resolved_projects: list[dict[str, str]] = []
+        for p in projects:
+            row = conn.execute(
+                "SELECT id FROM scopes WHERE platform='avibe' AND scope_type='project' AND native_id=?",
+                (p["id"],),
+            ).fetchone()
+            sid_scope = str(row[0]) if row and row[0] else ""
+            if not sid_scope:
+                raise TraceError(f"missing_project_scope_in_db:{p}")
+            resolved_projects.append({**p, "scope_id": sid_scope})
+        projects = resolved_projects
+
         # Look up each bot's authoritative agent_id from agent_sessions.
         resolved_bots: list[dict[str, str]] = []
         for b in bots:
@@ -1745,7 +1758,7 @@ def main() -> int:
             projects.append(
                 {
                     "id": pid,
-                    "scope_id": f"avibe:project:{pid}",
+                    "scope_id": f"avibe::project::{pid}",
                     "display_name": pname,
                     "workdir": str(pdir),
                 }
