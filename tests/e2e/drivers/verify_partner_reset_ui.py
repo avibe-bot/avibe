@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""Standalone headless Playwright check for rc39 row 10: unreadable partner history reset UI.
+
+Checks against the installed wheel UI served on loopback by the synthetic fixture service:
+1. The failed Turn's unreadable-history notice is told once (DOM + API messages readback).
+2. The in-transcript "Reset conversation" action is offered on that failure row.
+3. A person can accept it via the confirmation dialog (POST /api/sessions/<id>/reset -> 200),
+   the quiet "Conversation reset" divider appears, the failure row's Reset button disappears,
+   and a page reload preserves the divider with the failure still told once.
+
+Safety boundaries:
+- Headless Chromium only; loopback-only network fence; no window focus; no Keychain.
+- Both native (navigator.clipboard) and fallback (document.execCommand) clipboard paths stubbed.
+- No screenshots, traces, HARs, downloads, or saved pages (pre-save masking N/A).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from urllib.parse import quote, urlparse
+
+from playwright.sync_api import Page, sync_playwright
+
+COPY = {
+    "en": {
+        "unreadable_partner": (
+            "This chat's history can't be loaded. Reset it, and it can go on chatting with you: "
+            "it lets go of what you are talking about now; long-term memory, topics and messages stay."
+        ),
+        "reset_button": "Reset conversation",
+        "confirm_button": "Reset",
+        "divider": "Conversation reset",
+        "send_label": "Send",
+    },
+    "zh": {
+        "unreadable_partner": (
+            "这个对话的历史记录加载不出来。重置一下，它就能接着陪你聊："
+            "手上正聊的它会放下，长期记忆、话题和聊天记录都还在。"
+        ),
+        "reset_button": "重置对话",
+        "confirm_button": "重置",
+        "divider": "已重置对话",
+        "send_label": "发送",
+    },
+}
+
+CLIPBOARD_STUB_SCRIPT = """
+(() => {
+  const noop = async () => undefined;
+  const noopText = async () => '';
+  const noopRead = async () => [];
+  const fakeClipboard = Object.freeze({
+    writeText: noop,
+    readText: noopText,
+    write: noop,
+    read: noopRead,
+  });
+  try {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: fakeClipboard,
+      configurable: true,
+      writable: false,
+    });
+  } catch (_) {}
+  const origExecCommand = document.execCommand ? document.execCommand.bind(document) : null;
+  document.execCommand = function (commandId, showUI, value) {
+    const cmd = String(commandId || '').toLowerCase();
+    if (cmd === 'copy' || cmd === 'cut' || cmd === 'paste') {
+      return false;
+    }
+    return origExecCommand ? origExecCommand(commandId, showUI, value) : false;
+  };
+})();
+"""
+
+
+def _assert(cond: bool, msg: str) -> None:
+    if not cond:
+        raise AssertionError(msg)
+
+
+def _is_loopback(url: str) -> bool:
+    parsed = urlparse(url)
+    return parsed.scheme in {"http", "https"} and parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+
+
+def _fetch_session_messages(page: Page, session_id: str) -> list[dict]:
+    path = f"/api/sessions/{quote(session_id, safe='')}/messages"
+    payload = page.evaluate(
+        """async (apiPath) => {
+          const res = await fetch(apiPath, { credentials: 'same-origin' });
+          if (!res.ok) throw new Error(`GET ${apiPath} failed: ${res.status}`);
+          return await res.json();
+        }""",
+        path,
+    )
+    return list(payload.get("messages") or [])
+
+
+def run_check(
+    *,
+    base_url: str,
+    session_id: str,
+    lang: str,
+    send_message: str | None,
+    timeout_ms: int,
+) -> dict[str, object]:
+    base = base_url.rstrip("/")
+    _assert(_is_loopback(base), f"refusing non-loopback base_url: {base_url!r}")
+    _assert(lang in COPY, f"unsupported lang: {lang!r}")
+    strings = COPY[lang]
+
+    chat_url = f"{base}/chat/{quote(session_id, safe='')}"
+    reset_path = f"/api/sessions/{quote(session_id, safe='')}/reset"
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        context = browser.new_context(
+            viewport={"width": 1280, "height": 800},
+            accept_downloads=False,
+            locale="zh-CN" if lang == "zh" else "en-US",
+        )
+        # Stub both native and fallback clipboard paths and lock UI language before any page script runs.
+        context.add_init_script(CLIPBOARD_STUB_SCRIPT)
+        context.add_init_script(
+            f"try {{ window.localStorage.setItem('i18nextLng', {json.dumps(lang)}); }} catch (_) {{}}"
+        )
+
+        # Loopback-only fence: never allow requests to leave the runner.
+        def _route_fence(route) -> None:
+            req_url = route.request.url
+            if req_url.startswith(("data:", "blob:", "about:")) or _is_loopback(req_url):
+                route.continue_()
+            else:
+                route.abort("blockedbyclient")
+
+        context.route("**/*", _route_fence)
+
+        page = context.new_page()
+        page.set_default_timeout(timeout_ms)
+        page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        stage = "init"
+        try:
+            stage = "goto_chat"
+            page.goto(chat_url, wait_until="domcontentloaded")
+            page.wait_for_load_state("networkidle")
+            _assert(
+                f"/chat/{quote(session_id, safe='')}" in page.url,
+                "redirected_away_from_partner_chat",
+            )
+
+            stage = "wait_transcript"
+            transcript = page.get_by_test_id("chat-transcript")
+            transcript.wait_for(state="visible")
+
+            if send_message is not None:
+                stage = "send_message"
+                composer = page.locator("main textarea").first
+                composer.wait_for(state="visible")
+                composer.fill(send_message)
+                send_btn = page.locator(f'main button[aria-label="{strings["send_label"]}"]').first
+                send_btn.wait_for(state="visible")
+                send_btn.click()
+
+            # 1. Verify the unreadable-history notice is told once inside the transcript.
+            stage = "wait_notice"
+            notice_locator = transcript.get_by_text(strings["unreadable_partner"], exact=False)
+            notice_locator.first.wait_for(state="visible")
+            dom_told_before = notice_locator.count()
+            _assert(dom_told_before == 1, f"dom_notice_count_before={dom_told_before}")
+
+            stage = "check_api_before"
+            api_msgs_before = _fetch_session_messages(page, session_id)
+            unreadable_rows_before = [
+                row
+                for row in api_msgs_before
+                if row.get("type") == "notify"
+                and (row.get("metadata") or {}).get("event") == "backend_failure"
+                and (row.get("metadata") or {}).get("error_kind") == "TranscriptError"
+            ]
+            _assert(
+                len(unreadable_rows_before) == 1,
+                f"api_transcript_error_rows_before={len(unreadable_rows_before)}",
+            )
+            _assert(
+                strings["unreadable_partner"] in str(unreadable_rows_before[0].get("text") or ""),
+                "api_transcript_error_copy_mismatch",
+            )
+
+            # 2. Verify in-transcript Reset conversation button is offered on the failure row.
+            stage = "wait_reset_button"
+            reset_btn = transcript.get_by_role("button", name=strings["reset_button"], exact=True)
+            reset_btn.first.wait_for(state="visible")
+            _assert(reset_btn.count() == 1, f"reset_button_count_before={reset_btn.count()}")
+            _assert(reset_btn.first.is_enabled(), "reset_button_disabled")
+
+            # 3. Person accepts reset through the confirmation dialog.
+            stage = "open_reset_dialog"
+            reset_btn.first.click()
+            dialog = page.get_by_role("dialog")
+            dialog.wait_for(state="visible")
+            confirm_btn = dialog.get_by_role("button", name=strings["confirm_button"], exact=True)
+            confirm_btn.wait_for(state="visible")
+            _assert(confirm_btn.is_enabled(), "confirm_button_disabled")
+
+            stage = "confirm_reset_post"
+            with page.expect_response(
+                lambda resp: urlparse(resp.url).path == reset_path and resp.request.method == "POST"
+            ) as resp_info:
+                confirm_btn.click()
+
+            reset_resp = resp_info.value
+            reset_status = reset_resp.status
+            csrf_sent = bool(reset_resp.request.headers.get("x-vibe-csrf-token"))
+            reset_body = reset_resp.json()
+            _assert(reset_status == 200, f"reset_post_status={reset_status}")
+            _assert(reset_body.get("ok") is True, "reset_response_not_ok")
+            _assert(reset_body.get("session_id") == session_id, "reset_session_id_mismatch")
+            _assert(isinstance(reset_body.get("message_id"), str) and reset_body["message_id"], "reset_missing_message_id")
+            _assert(isinstance(reset_body.get("reset_at"), str) and reset_body["reset_at"], "reset_missing_reset_at")
+
+            # Dialog closes, quiet divider renders, and failure row's Reset button disappears.
+            stage = "wait_dialog_hidden"
+            dialog.wait_for(state="hidden")
+            stage = "wait_divider"
+            divider = transcript.get_by_role("separator").filter(has_text=strings["divider"])
+            divider.first.wait_for(state="visible")
+            _assert(divider.count() == 1, f"divider_count_before_reload={divider.count()}")
+            stage = "wait_reset_button_detached"
+            reset_btn.first.wait_for(state="detached")
+            _assert(reset_btn.count() == 0, f"reset_button_count_after_reset={reset_btn.count()}")
+
+            # 4. Reload once to confirm divider persists and failed Turn is still told once.
+            stage = "reload_chat"
+            page.reload(wait_until="domcontentloaded")
+            page.wait_for_load_state("networkidle")
+            transcript.wait_for(state="visible")
+            stage = "check_after_reload"
+            divider.first.wait_for(state="visible")
+            _assert(divider.count() == 1, f"divider_count_after_reload={divider.count()}")
+            dom_told_after = notice_locator.count()
+            _assert(dom_told_after == 1, f"dom_notice_count_after_reload={dom_told_after}")
+            _assert(reset_btn.count() == 0, f"reset_button_count_after_reload={reset_btn.count()}")
+
+            stage = "check_api_after_reload"
+            api_msgs_after = _fetch_session_messages(page, session_id)
+            unreadable_rows_after = [
+                row
+                for row in api_msgs_after
+                if row.get("type") == "notify"
+                and (row.get("metadata") or {}).get("event") == "backend_failure"
+                and (row.get("metadata") or {}).get("error_kind") == "TranscriptError"
+            ]
+            reset_rows_after = [
+                row
+                for row in api_msgs_after
+                if row.get("type") == "notify"
+                and (row.get("metadata") or {}).get("event") == "conversation_reset"
+            ]
+            _assert(
+                len(unreadable_rows_after) == 1,
+                f"api_transcript_error_rows_after={len(unreadable_rows_after)}",
+            )
+            _assert(
+                len(reset_rows_after) == 1,
+                f"api_reset_divider_rows_after={len(reset_rows_after)}",
+            )
+            stage = "check_browser_errors"
+            _assert(not console_errors, f"console_error_count={len(console_errors)}")
+            _assert(not page_errors, f"page_error_count={len(page_errors)}")
+
+            return {
+                "ok": True,
+                "session_id": session_id,
+                "lang": lang,
+                "dom_told_before": dom_told_before,
+                "dom_told_after_reload": dom_told_after,
+                "api_transcript_error_rows": len(unreadable_rows_after),
+                "api_reset_divider_rows": len(reset_rows_after),
+                "reset_post_status": reset_status,
+                "csrf_header_sent": csrf_sent,
+                "reset_message_id": reset_body["message_id"],
+                "reset_at": reset_body["reset_at"],
+                "divider_visible_after_reload": True,
+                "reset_button_gone_after_reset": True,
+                "console_error_count": len(console_errors),
+                "page_error_count": len(page_errors),
+                "clipboard_isolated": True,
+                "clipboard_stubbed_paths": ["navigator.clipboard", "document.execCommand"],
+                "screenshots_saved": 0,
+                "pages_saved": 0,
+                "pre_save_masking": "N/A (no screenshots or pages saved)",
+            }
+        except BaseException as exc:
+            state = str(exc) if isinstance(exc, AssertionError) else type(exc).__name__
+            print(f"rc39-reset-ui: stage={stage} state={state}", file=sys.stderr)
+            raise
+        finally:
+            context.close()
+            browser.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify unreadable partner reset UI on hosted Linux.")
+    parser.add_argument("--base-url", required=True, help="Loopback UI URL, e.g. http://127.0.0.1:8765")
+    parser.add_argument("--session-id", required=True, help="Partner permanent session ID, e.g. ses_main")
+    parser.add_argument("--lang", choices=sorted(COPY), default="en", help="UI/notice language (default: en)")
+    parser.add_argument(
+        "--send-message",
+        default=None,
+        help="Optional synthetic message to send via the composer to trigger the failed Turn on demand.",
+    )
+    parser.add_argument("--timeout-ms", type=int, default=15_000, help="Per-step Playwright timeout in ms.")
+    args = parser.parse_args(argv)
+    receipt = run_check(
+        base_url=args.base_url,
+        session_id=args.session_id,
+        lang=args.lang,
+        send_message=args.send_message,
+        timeout_ms=args.timeout_ms,
+    )
+    print(json.dumps(receipt, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
