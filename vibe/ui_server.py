@@ -16361,7 +16361,12 @@ async def sessions_messages_create(session_id: str):
                     web_push_authorization_context
                 ]
             stored = content if isinstance(content, dict) else None
-            if quote is not None:
+            # Only a choice that counts: what an old page sends for a button that is gone is said to other words by now.
+            button = (message_quotes.pressed(conn, session_id, reserved_answer.request_id, reply.held_of(reserved_answer.request_id) if reply else None)
+                      if reserved_answer and reserved_answer.quick and not (reply and reply.unverified) else None)
+            if button:
+                stored = {**(stored or {}), message_quotes.KEY: button}
+            elif quote is not None:
                 stored = {**(stored or {}), message_quotes.KEY: message_quotes.capture(conn, session_id, quote, letter=letter)}
             if certain:
                 stored = {**(stored or {}), message_quotes.PASSAGES: certain}

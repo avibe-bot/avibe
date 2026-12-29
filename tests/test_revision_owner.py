@@ -458,6 +458,7 @@ async def test_unverified_tap_admits_only_words_and_is_not_a_winner(question, qu
     with engine.connect() as conn:
         payload = deliveries.delivery_payload(deliveries.get_delivery(conn, did))
         assert payload['message_kind'] == 'original' and 'quick_reply_for' not in payload['metadata']
+        assert '_chat_quote' not in (payload.get('content') or {})  # The message may say something else than he saw.
         assert not json.loads(conn.exec_driver_sql('SELECT content_json FROM messages WHERE id=?', (mid,)).scalar_one()).get('quick_reply_chosen')
     assert _head(engine)['freeze_delivery_id'] == did
     assert (await asyncio.to_thread(_post, mid, key='other-device', tap=True)).status_code == 202
