@@ -11,11 +11,13 @@ import { isDesktopShell } from '@/lib/desktopShell';
 import { useLatestRef } from '@/lib/useLatestRef';
 import { applyPasskeyChangedState, useProtectedVault } from '@/lib/useProtectedVault';
 import {
+  isVaultPasskeyFallback,
   openVaultsInBrowser,
   useVaultPasskeyHandoff,
   vaultPasskeyNeedsBrowser,
 } from '@/lib/vaultBrowserHandoff';
 import { vaultEntryIssue } from '@/lib/vaultEntry';
+import { vaultErrorMessage } from '@/lib/vaultErrors';
 import {
   passkeyChangeFailureMessage,
   reconcilePasskeyChangeCommit,
@@ -29,7 +31,10 @@ import {
   type VaultSettingsInitialFlowOutcome,
 } from '@/lib/vaultPasskeyChange';
 import type { PasskeyRotateUiContext, PasskeyRotateUiKeyInfo } from '@/lib/vaultPasskeyChangeWire';
-import { setCachedProtectedPasskeyKeys } from '@/lib/vaultPasskeys';
+import {
+  setCachedProtectedPasskeyKeys,
+  subscribeVaultPasskeyStatusChanged,
+} from '@/lib/vaultPasskeys';
 import { passkeyResetFailureMessage, shouldRefreshPasskeyAfterResetError } from '@/lib/vaultPasskeyReset';
 import { isValidVaultSessionPolicyShape, setVaultSandboxPolicy } from '@/lib/vaultSandboxPolicy';
 import { isTwoPasskeysManagementEnabled } from '@/lib/vaultTwoPasskeysGate';
@@ -100,6 +105,22 @@ function toUiKeyInfo(key: VaultPasskeyKeySummary): PasskeyRotateUiKeyInfo {
   };
 }
 
+function isUnlockCancelledError(err: unknown): boolean {
+  const code = typeof err === 'object' && err !== null && 'code' in err
+    ? (err as { code?: unknown }).code
+    : null;
+  const rawMessage = err instanceof Error ? err.message : String(err ?? '');
+  return (
+    code === 'passkey_cancelled'
+    || code === 'authorization_cancelled'
+    || code === 'authorization_window_closed'
+    || rawMessage.includes('passkey-cancelled')
+    || rawMessage.includes('operation-cancelled')
+    || rawMessage.includes('NotAllowed')
+    || rawMessage.includes('AbortError')
+  );
+}
+
 /**
  * Vault session settings (protocol v2 §8; ui/design: vault/passkey/*, vault/two-passkeys/settings-*):
  *
@@ -121,7 +142,7 @@ export const VaultSettingsDialog: React.FC<{
   initialFlowOutcome,
   onPasskeyStatusChange,
 }) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const api = useApi();
   const vault = useProtectedVault();
   useVaultPasskeyHandoff();
@@ -131,6 +152,7 @@ export const VaultSettingsDialog: React.FC<{
   const [saving, setSaving] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [changing, setChanging] = useState(false);
+  const [unlocking, setUnlocking] = useState(false);
   const [reconciling, setReconciling] = useState(false);
   const [confirmUncertain, setConfirmUncertain] = useState(false);
   const [confirmMode, setConfirmMode] = useState<'add' | 'replace'>('replace');
@@ -239,11 +261,13 @@ export const VaultSettingsDialog: React.FC<{
         beforeKeyIds: readonly string[];
         skipOpenCheck?: boolean;
         skipRefresh?: boolean;
+        skipApplyPasskeyChanged?: boolean;
       },
     ) => {
       if (outcome.ok) {
-        // Always adopt & broadcast the committed root across all tabs even if Settings closed while in flight.
-        applyPasskeyChangedState(outcome.wrapMeta);
+        // Always adopt & broadcast the committed root across all tabs even if Settings closed while in flight,
+        // unless the caller (e.g. VaultsPage banner handoff) already applied it.
+        if (!opts.skipApplyPasskeyChanged) applyPasskeyChangedState(outcome.wrapMeta);
         if (!opts.skipOpenCheck && !openRef.current) return;
         setPendingReconcile(null);
         setConfirmUncertain(false);
@@ -342,7 +366,8 @@ export const VaultSettingsDialog: React.FC<{
     setPendingReconcile(null);
 
     // Apply any handoff outcome from the VaultsPage top notice AFTER the open resets above so they
-    // never wipe the badge, post-create guidance, or uncertain-confirm view.
+    // never wipe the badge, post-create guidance, or uncertain-confirm view. VaultsPage already
+    // called `applyPasskeyChangedState` before opening Settings, so skip the redundant call here.
     const handoff = initialFlowOutcomeRef.current;
     if (handoff && lastConsumedOutcomeIdRef.current !== handoff.id) {
       lastConsumedOutcomeIdRef.current = handoff.id;
@@ -351,6 +376,7 @@ export const VaultSettingsDialog: React.FC<{
         beforeKeyIds: handoff.beforeKeyIds,
         skipOpenCheck: true,
         skipRefresh: true,
+        skipApplyPasskeyChanged: true,
       });
     }
 
@@ -370,6 +396,13 @@ export const VaultSettingsDialog: React.FC<{
       alive = false;
     };
   }, [open, api, applyLoadedSettings, cancelStagedRotation]);
+
+  useEffect(() => {
+    if (!open) return;
+    return subscribeVaultPasskeyStatusChanged(() => {
+      void refreshSettingsSilently();
+    });
+  }, [open, refreshSettingsSilently]);
 
   // Auto-save on change — a settings dialog with immediate controls reads best without a Save button.
   // The control is updated optimistically for instant feedback, so `revert` restores the prior value
@@ -434,7 +467,7 @@ export const VaultSettingsDialog: React.FC<{
   };
 
   const onConfirmPasskeyReset = async () => {
-    if (resetting) return;
+    if (resetting || unlocking) return;
     setResetting(true);
     setResetError(null);
     try {
@@ -473,7 +506,7 @@ export const VaultSettingsDialog: React.FC<{
    * Avibe dialogs, carrying Steps 1 -> 2 -> reload -> 3 and halfway revoke in 4 clicks total.
    */
   const runDirectTwoPasskeysFlow = async (mode: 'add' | 'replace', targetFactorId?: string) => {
-    if (changing) return;
+    if (changing || unlocking) return;
     if (needsBrowserForChange) {
       openVaultsInBrowser({ kind: mode === 'add' ? 'passkey-add' : 'passkey-change' });
       return;
@@ -545,6 +578,23 @@ export const VaultSettingsDialog: React.FC<{
 
   const onClickStartAdd = () => {
     void runDirectTwoPasskeysFlow('add');
+  };
+
+  const onUnlockNow = async () => {
+    if (unlocking || changing || resetting || reconciling) return;
+    setUnlocking(true);
+    setError(null);
+    try {
+      if (!vault.hasPasskey()) await vault.refresh();
+      await vault.unlockPasskey();
+      if (openRef.current) await refreshSettingsSilently();
+    } catch (err: unknown) {
+      if (!openRef.current) return;
+      if (isVaultPasskeyFallback(err) || isUnlockCancelledError(err)) return;
+      setError(vaultErrorMessage(t, err, t('vaults.settings.loadFailed'), i18n?.language));
+    } finally {
+      if (mountedRef.current) setUnlocking(false);
+    }
   };
 
   // ---- Stage 1 legacy 1-for-1 passkey change handlers ----
@@ -841,12 +891,13 @@ export const VaultSettingsDialog: React.FC<{
             twoPasskeysEnabled={twoPasskeysEnabled}
             needsBrowserForAdd={needsBrowserForChange}
             entryIssue={nonDesktopEntryIssue}
-            actionBusy={changing}
+            actionBusy={changing || unlocking}
             onUnlockWindowChange={onUnlockWindowChange}
             onStrictChange={onStrictChange}
             onStartChange={onClickStartChange}
             onStartChangeKey={onClickStartChangeKey}
             onStartAdd={onClickStartAdd}
+            onUnlockNow={() => void onUnlockNow()}
             onStartReset={() => {
               setResetError(null);
               setView('reset-confirm');

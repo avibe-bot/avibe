@@ -835,4 +835,409 @@ describe('useProtectedVault passkey changed state & cross-tab broadcast', () => 
     expect(revealed).not.toHaveProperty('rootSha256');
     expect(revealed).not.toHaveProperty('copyIndex');
   });
+
+  it('sends and settles rollback_clear_proof on reveal, approveRelease, sign, and unlock even from a fresh page without prior refresh', async () => {
+    const { useProtectedVault } = await import('./useProtectedVault');
+    const proof = 'd'.repeat(64);
+    const rootSha = 'e'.repeat(64);
+    const singleKeySettings = {
+      ok: true,
+      passkey: {
+        configured: true,
+        protected_count: 1,
+        key_count: 1,
+        is_owner: true,
+        can_reset: false,
+        revoke_rollback_pending: true,
+        keys: [
+          {
+            id: 'vaf_remaining',
+            provider_id: 'apple_passwords',
+            independence: 'verified',
+            created_at: '2026-12-27T06:00:00.000Z',
+            last_verified_at: '2026-12-28T06:00:00.000Z',
+            status: 'active',
+            verified_browser_count: 1,
+            verified_device_count: 1,
+            is_legacy: false,
+          },
+        ],
+      },
+    };
+    const recordWrapMeta = JSON.stringify({
+      v: 2,
+      scheme: 'passkey-prf-v1',
+      dek_nonce: 'nonce-1',
+      wrapped_dek: 'dek-1',
+      record_meta: { kind: 'static' },
+      copies: [{ kind: 'passkey', cred_id: 'cred-1' }],
+    });
+
+    const runFreshPath = async (kind: 'reveal' | 'approve' | 'sign' | 'unlock') => {
+      vi.resetModules();
+      const { useProtectedVault: freshHook } = await import('./useProtectedVault');
+      let verifiedSettled = false;
+      const getVaultSettings = vi.fn().mockResolvedValue(singleKeySettings);
+      const recordVaultPasskeyVerified = vi.fn().mockImplementation(async () => {
+        await new Promise((r) => setTimeout(r, 15));
+        verifiedSettled = true;
+        return { ok: true };
+      });
+      Object.assign(api, { getVaultSettings, recordVaultPasskeyVerified });
+      api.getVaultVmk.mockResolvedValue({ ok: true, exists: true, wrap_meta: WRAP_META });
+      sandbox.status.mockResolvedValue({ ok: true, state: 'unlocked', expiresAt: Date.now() + 60_000 });
+
+      const { result } = renderHook(() => freshHook());
+      if (kind === 'reveal') {
+        sandbox.reveal.mockResolvedValueOnce({
+          completed: true,
+          copyIndex: 0,
+          rootUnlockProof: proof,
+          rootSha256: rootSha,
+        });
+        await act(async () => {
+          await result.current.revealProtectedSecret(
+            [
+              {
+                material: { name: 'STRIPE_LIVE_KEY', envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: recordWrapMeta } },
+                context: {} as never,
+              },
+            ],
+            'Secret',
+          );
+        });
+      } else if (kind === 'approve') {
+        sandbox.approveRelease.mockResolvedValueOnce({
+          blindBoxes: [{ ciphertext: 'bb', nonce: 'n', ephemeralPublicKey: 'pk' } as never],
+          copyIndex: 0,
+          rootUnlockProof: proof,
+          rootSha256: rootSha,
+        });
+        await act(async () => {
+          await result.current.approveProtectedRelease([
+            {
+              material: { name: 'STRIPE_LIVE_KEY', envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: recordWrapMeta } },
+              context: {} as never,
+            },
+          ]);
+        });
+      } else if (kind === 'sign') {
+        sandbox.sign.mockResolvedValueOnce({
+          signature: '0xsig',
+          recovery_id: 1,
+          copyIndex: 0,
+          rootUnlockProof: proof,
+          rootSha256: rootSha,
+        });
+        await act(async () => {
+          await result.current.signProtectedRequest(
+            { name: 'SIGN_KEY', envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: recordWrapMeta } },
+            {},
+            'secp256k1',
+            {} as never,
+          );
+        });
+      } else {
+        // unlockPasskey requires a known root first (as done by Settings `openNow` -> `refresh()`).
+        await act(async () => {
+          await result.current.refresh();
+        });
+        sandbox.unlock.mockResolvedValueOnce({
+          state: 'unlocked',
+          wrapMeta: WRAP_META,
+          expiresAt: Date.now() + 60_000,
+          copyIndex: 0,
+          rootUnlockProof: proof,
+          rootSha256: rootSha,
+        });
+        await act(async () => {
+          await result.current.unlockPasskey();
+        });
+      }
+
+      // Must ALREADY have settled BEFORE the op promise resolved (no background race).
+      expect(verifiedSettled).toBe(true);
+      expect(recordVaultPasskeyVerified).toHaveBeenCalledTimes(1);
+      expect(recordVaultPasskeyVerified).toHaveBeenCalledWith(
+        expect.objectContaining({
+          factor_id: 'vaf_remaining',
+          rollback_clear_proof: proof,
+          root_sha256: rootSha,
+        }),
+      );
+      delete (api as Record<string, unknown>).getVaultSettings;
+      delete (api as Record<string, unknown>).recordVaultPasskeyVerified;
+    };
+
+    expect(useProtectedVault).toBeTypeOf('function');
+    await runFreshPath('reveal');
+    await runFreshPath('approve');
+    await runFreshPath('sign');
+    await runFreshPath('unlock');
+  });
+
+  it('keeps rootEpoch and activeProtectedRootEpoch synced across duplicate applyPasskeyChangedState calls', async () => {
+    const { applyPasskeyChangedState, useProtectedVault } = await import('./useProtectedVault');
+    const proof = 'f'.repeat(64);
+    const rootSha = '1'.repeat(64);
+    const getVaultSettings = vi.fn().mockResolvedValue({
+      ok: true,
+      passkey: {
+        configured: true,
+        protected_count: 1,
+        key_count: 1,
+        is_owner: true,
+        can_reset: false,
+        revoke_rollback_pending: true,
+        keys: [
+          {
+            id: 'vaf_after_revoke',
+            provider_id: '1password',
+            independence: 'verified',
+            created_at: '2026-12-28T06:00:00.000Z',
+            last_verified_at: null,
+            status: 'active',
+            verified_browser_count: 1,
+            verified_device_count: 1,
+            is_legacy: false,
+          },
+        ],
+      },
+    });
+    const recordVaultPasskeyVerified = vi.fn().mockResolvedValue({ ok: true });
+    Object.assign(api, { getVaultSettings, recordVaultPasskeyVerified });
+    api.getVaultVmk.mockResolvedValue({ ok: true, exists: true, wrap_meta: NEW_WRAP_META });
+
+    const { result } = renderHook(() => useProtectedVault());
+    // Applying the same committed root twice (e.g. VaultsPage banner + Settings handoff) must NOT desync epochs.
+    act(() => {
+      applyPasskeyChangedState(NEW_WRAP_META);
+      applyPasskeyChangedState(NEW_WRAP_META);
+    });
+
+    sandbox.reveal.mockResolvedValueOnce({
+      completed: true,
+      copyIndex: 0,
+      rootUnlockProof: proof,
+      rootSha256: rootSha,
+    });
+    await act(async () => {
+      await result.current.revealProtectedSecret(
+        [
+          {
+            material: { name: 'STRIPE_LIVE_KEY', envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: NEW_WRAP_META } },
+            context: {} as never,
+          },
+        ],
+        'Secret',
+      );
+    });
+
+    expect(recordVaultPasskeyVerified).toHaveBeenCalledTimes(1);
+    expect(recordVaultPasskeyVerified).toHaveBeenCalledWith(
+      expect.objectContaining({
+        factor_id: 'vaf_after_revoke',
+        rollback_clear_proof: proof,
+        root_sha256: rootSha,
+      }),
+    );
+
+    delete (api as Record<string, unknown>).getVaultSettings;
+    delete (api as Record<string, unknown>).recordVaultPasskeyVerified;
+  });
+
+  it('still discards stale rollback_clear_proof when a concurrent root rotation happens during reveal, approve, or sign', async () => {
+    const proof = '2'.repeat(64);
+    const rootSha = '3'.repeat(64);
+    const runConcurrentRotation = async (kind: 'reveal' | 'approve' | 'sign') => {
+      vi.resetModules();
+      const { applyPasskeyChangedState, getProtectedVaultWrapMeta, useProtectedVault } = await import('./useProtectedVault');
+      const getVaultSettings = vi.fn().mockResolvedValue({
+        ok: true,
+        passkey: {
+          configured: true,
+          protected_count: 1,
+          key_count: 1,
+          is_owner: true,
+          can_reset: false,
+          keys: [
+            {
+              id: 'vaf_rotated',
+              provider_id: '1password',
+              independence: 'verified',
+              created_at: '2026-12-28T06:00:00.000Z',
+              last_verified_at: null,
+              status: 'active',
+              verified_browser_count: 1,
+              verified_device_count: 1,
+              is_legacy: false,
+            },
+          ],
+        },
+      });
+      const recordVaultPasskeyVerified = vi.fn().mockResolvedValue({ ok: true });
+      Object.assign(api, { getVaultSettings, recordVaultPasskeyVerified });
+      api.getVaultVmk.mockResolvedValue({ ok: true, exists: true, wrap_meta: WRAP_META });
+
+      let resolveOp!: (value: unknown) => void;
+      const opPromise = new Promise((resolve) => {
+        resolveOp = resolve;
+      });
+      const { result } = renderHook(() => useProtectedVault());
+
+      let pending!: Promise<unknown>;
+      if (kind === 'reveal') {
+        sandbox.reveal.mockReturnValueOnce(opPromise);
+        pending = result.current.revealProtectedSecret(
+          [
+            {
+              material: { name: 'STRIPE_LIVE_KEY', envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: WRAP_META } },
+              context: {} as never,
+            },
+          ],
+          'Secret',
+        );
+      } else if (kind === 'approve') {
+        sandbox.approveRelease.mockReturnValueOnce(opPromise);
+        pending = result.current.approveProtectedRelease([
+          {
+            material: { name: 'STRIPE_LIVE_KEY', envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: WRAP_META } },
+            context: {} as never,
+          },
+        ]);
+      } else {
+        sandbox.sign.mockReturnValueOnce(opPromise);
+        pending = result.current.signProtectedRequest(
+          { name: 'SIGN_KEY', envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: WRAP_META } },
+          {},
+          'secp256k1',
+          {} as never,
+        );
+      }
+
+      // Concurrent root rotation while the op is still in flight.
+      act(() => applyPasskeyChangedState(NEW_WRAP_META));
+
+      resolveOp(
+        kind === 'reveal'
+          ? { completed: true, copyIndex: 0, rootUnlockProof: proof, rootSha256: rootSha }
+          : kind === 'approve'
+            ? {
+                blindBoxes: [{ ciphertext: 'bb', nonce: 'n', ephemeralPublicKey: 'pk' }],
+                copyIndex: 0,
+                rootUnlockProof: proof,
+                rootSha256: rootSha,
+              }
+            : { signature: '0xsig', recovery_id: 1, copyIndex: 0, rootUnlockProof: proof, rootSha256: rootSha },
+      );
+
+      await act(async () => {
+        await pending;
+      });
+      await new Promise((r) => setTimeout(r, 15));
+
+      expect(recordVaultPasskeyVerified).not.toHaveBeenCalled();
+      // The concurrent rotated root must NOT be clobbered back to WRAP_META by finally -> syncProtectedOperationStatus.
+      expect(getProtectedVaultWrapMeta()).toBe(NEW_WRAP_META);
+
+      delete (api as Record<string, unknown>).getVaultSettings;
+      delete (api as Record<string, unknown>).recordVaultPasskeyVerified;
+    };
+
+    await runConcurrentRotation('reveal');
+    await runConcurrentRotation('approve');
+    await runConcurrentRotation('sign');
+  });
+
+  it('never rejects reveal, unlock, approveRelease, or sign when recordVaultPasskeyVerified fails', async () => {
+    const { useProtectedVault } = await import('./useProtectedVault');
+    const proof = '4'.repeat(64);
+    const rootSha = '5'.repeat(64);
+    const getVaultSettings = vi.fn().mockResolvedValue({
+      ok: true,
+      passkey: {
+        configured: true,
+        protected_count: 1,
+        key_count: 1,
+        is_owner: true,
+        can_reset: false,
+        keys: [
+          {
+            id: 'vaf_only',
+            provider_id: 'apple_passwords',
+            independence: 'verified',
+            created_at: '2026-12-27T06:00:00.000Z',
+            last_verified_at: null,
+            status: 'active',
+            verified_browser_count: 1,
+            verified_device_count: 1,
+            is_legacy: false,
+          },
+        ],
+      },
+    });
+    const recordVaultPasskeyVerified = vi.fn().mockRejectedValue(new Error('network_down'));
+    Object.assign(api, { getVaultSettings, recordVaultPasskeyVerified });
+    api.getVaultVmk.mockResolvedValue({ ok: true, exists: true, wrap_meta: WRAP_META });
+
+    const { result } = renderHook(() => useProtectedVault());
+
+    sandbox.reveal.mockResolvedValueOnce({ completed: true, copyIndex: 0, rootUnlockProof: proof, rootSha256: rootSha });
+    await expect(
+      result.current.revealProtectedSecret(
+        [
+          {
+            material: { name: 'STRIPE_LIVE_KEY', envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: WRAP_META } },
+            context: {} as never,
+          },
+        ],
+        'Secret',
+      ),
+    ).resolves.toEqual({ completed: true });
+
+    sandbox.approveRelease.mockResolvedValueOnce({
+      blindBoxes: [{ ciphertext: 'bb', nonce: 'n', ephemeralPublicKey: 'pk' } as never],
+      copyIndex: 0,
+      rootUnlockProof: proof,
+      rootSha256: rootSha,
+    });
+    await expect(
+      result.current.approveProtectedRelease([
+        {
+          material: { name: 'STRIPE_LIVE_KEY', envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: WRAP_META } },
+          context: {} as never,
+        },
+      ]),
+    ).resolves.toHaveLength(1);
+
+    sandbox.sign.mockResolvedValueOnce({
+      signature: '0xsig',
+      recovery_id: 1,
+      copyIndex: 0,
+      rootUnlockProof: proof,
+      rootSha256: rootSha,
+    });
+    await expect(
+      result.current.signProtectedRequest(
+        { name: 'SIGN_KEY', envelope: { ciphertext: 'ct', nonce: 'n', wrap_meta: WRAP_META } },
+        {},
+        'secp256k1',
+        {} as never,
+      ),
+    ).resolves.toEqual({ signature: '0xsig', recovery_id: 1 });
+
+    sandbox.unlock.mockResolvedValueOnce({
+      state: 'unlocked',
+      wrapMeta: WRAP_META,
+      expiresAt: Date.now() + 60_000,
+      copyIndex: 0,
+      rootUnlockProof: proof,
+      rootSha256: rootSha,
+    });
+    await expect(result.current.unlockPasskey()).resolves.toBeUndefined();
+    expect(recordVaultPasskeyVerified).toHaveBeenCalledTimes(4);
+
+    delete (api as Record<string, unknown>).getVaultSettings;
+    delete (api as Record<string, unknown>).recordVaultPasskeyVerified;
+  });
 });
