@@ -52,7 +52,7 @@ class NotKept(ValueError):
 
 
 class Heard(NotKept):
-    """It waits for what this Session has been told of. No loss, and mostly a habit: worth no step of its own."""
+    """It waits for what this Session has been told of, mostly by habit, or for what wakes it anyhow. No loss: worth no step of its own."""
 
 
 @dataclass(frozen=True)
@@ -311,6 +311,16 @@ def _target(conn: Connection, session_id: str, after: Any) -> dict[str, Any]:
             "SELECT 1 FROM agent_messages WHERE number = :n AND sender_session_id = :sid AND held_state = 'room'"),
             {"n": int(rest[:18]), "sid": session_id}).first():
         return {**target, "address": f"{plain(address)}/{int(rest[:18])}", "on_number": int(rest[:18])}
+    if rest.isdecimal() and (letter := conn.execute(sql(  # A letter of its own. The names its receiver has in hand would only mislead here.
+            "SELECT reply_wanted, EXISTS (SELECT 1 FROM agent_messages b WHERE b.answers = a.number AND b.sender_session_id <> :sid) AS answered "
+            "FROM agent_messages a WHERE a.number = :n AND a.sender_session_id = :sid AND a.receiver_session_id <> :sid"),
+            {"n": int(rest[:18]), "sid": session_id}).first()):
+        number = int(rest[:18])
+        if letter.answered:
+            raise NotKept(f"your {number} has been answered already; write again if something is still open")
+        if not letter.reply_wanted:
+            raise NotKept(f"your {number} asked for no answer, so none may come; write again and ask for one")
+        raise Heard(f"an answer to your {number} wakes you by itself; it needs no wait")
     quoted, address = f'"{plain(after)[:120]}"', plain(address)
     if other == session_id:
         raise NotKept(f"{quoted} is your own; it wakes nobody")
