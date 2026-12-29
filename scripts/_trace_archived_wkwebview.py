@@ -2007,15 +2007,16 @@ def main() -> int:
         sample_tags = {
             "archived_light_baseline",
             "archived_light_fixed_backdrop",
-            "archived_light_no_giant_card_clip_shadow",
             "archived_dark_baseline",
             "archived_dark_fixed_backdrop",
             "inbox_light_baseline",
             "inbox_light_fixed_backdrop",
+            "inbox_dark_baseline",
+            "inbox_dark_fixed_backdrop",
             "cand_archived_light_baseline",
-            "cand_archived_light_fixed_backdrop",
             "cand_archived_dark_baseline",
-            "cand_archived_dark_fixed_backdrop",
+            "cand_inbox_light_baseline",
+            "cand_inbox_dark_baseline",
         }
         pre_webkit = _list_webkit_pids()
         relaunch_pid_holder: dict[str, int | None] = {"app": None}
@@ -2392,6 +2393,60 @@ def main() -> int:
                     )
                 cand_matrix[theme] = theme_res
             ctrl.run_cmd("apply_ablation", mode="baseline")
+
+            # Also trace candidate /inbox 「全部」 (200 rows, Light & Dark) for symmetric A/B proof!
+            ctrl.run_cmd("set_theme", theme="light")
+            cand_inbox_open = ctrl.run_cmd("open_inbox_all", target=INBOX_COUNT, timeout=180.0)
+            _log(
+                f"[candidate] /inbox all loaded: rows={cand_inbox_open['page']['inbox_rows']} "
+                f"dom={cand_inbox_open['page']['dom_nodes']} svg={cand_inbox_open['page']['svg_nodes']} "
+                f"scrollH={cand_inbox_open['page']['doc_scroll_height']}px"
+            )
+            cand_inbox_matrix: dict[str, Any] = {}
+            for theme in ("light", "dark"):
+                ctrl.run_cmd("set_theme", theme=theme)
+                theme_res = {}
+                for arm in ("baseline", "no_giant_card_clip_shadow"):
+                    tag = f"cand_inbox_{theme}_{arm}"
+                    abl_meta = ctrl.run_cmd("apply_ablation", mode=arm)
+                    raf_res = ctrl.run_cmd("scroll_raf", duration_ms=3500, step_px=48, tag=tag)
+                    fast_res = ctrl.run_cmd(
+                        "scroll_raf", duration_ms=3500, step_px=160, tag=f"{tag}_fast"
+                    )
+                    theme_res[arm] = {
+                        "page": abl_meta["page"],
+                        "raf": raf_res,
+                        "raf_fast": fast_res,
+                    }
+                    wc_cpu = (
+                        raf_res.get("host_metrics", {})
+                        .get("cpu_rss", {})
+                        .get("webcontent", {})
+                        .get("cpu_pct")
+                    )
+                    gpu_cpu = (
+                        raf_res.get("host_metrics", {})
+                        .get("cpu_rss", {})
+                        .get("gpu", {})
+                        .get("cpu_pct")
+                    )
+                    fwc_cpu = (
+                        fast_res.get("host_metrics", {})
+                        .get("cpu_rss", {})
+                        .get("webcontent", {})
+                        .get("cpu_pct")
+                    )
+                    _log(
+                        f"[candidate inbox {theme} {arm}] smooth(48px): fps={raf_res.get('fps')} "
+                        f"p50={raf_res.get('dt_p50_ms')}ms p95={raf_res.get('dt_p95_ms')}ms "
+                        f"max={raf_res.get('dt_max_ms')}ms (>20={raf_res.get('gt_20ms')},>33={raf_res.get('gt_33ms')}) "
+                        f"WC={wc_cpu}% GPU={gpu_cpu}% | "
+                        f"fast(160px): fps={fast_res.get('fps')} p95={fast_res.get('dt_p95_ms')}ms "
+                        f"max={fast_res.get('dt_max_ms')}ms (>33={fast_res.get('gt_33ms')}) WC={fwc_cpu}%"
+                    )
+                cand_inbox_matrix[theme] = theme_res
+            ctrl.run_cmd("apply_ablation", mode="baseline")
+
             report["candidate"] = {
                 "ui_ref": CANDIDATE_UI_REF,
                 "ui_swap": cand_swap,
@@ -2400,6 +2455,8 @@ def main() -> int:
                 "archived_open": cand_open,
                 "archived_load_400": cand_load_400,
                 "archived_400_matrix": cand_matrix,
+                "inbox_open_all": cand_inbox_open,
+                "inbox_200_matrix": cand_inbox_matrix,
             }
             try:
                 ctrl.run_cmd("done", timeout=10.0)
