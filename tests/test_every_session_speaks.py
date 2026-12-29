@@ -677,7 +677,7 @@ def test_its_prompt_says_how_to_speak_and_names_no_session():
     # With the slip its status line comes from there, so nothing asks it to keep one by command.
     agents = dict(enabled_agents=_ROSTER, context=_context(), speaks_by_send=True)
     assert 'vibe who set' in text(**agents) and 'vibe who set' not in text(**agents, slip=True)
-    assert '"after": "sesabc1234567/50434"' in text(**agents, slip=True) and '{' + 'handle' not in text(**agents, slip=True)
+    assert '"after": "sesk8m4q2p7x/rc36"' in text(**agents, slip=True) and '{' + 'handle' not in text(**agents, slip=True)
 
 
 @pytest.mark.parametrize('asked,reached', [
