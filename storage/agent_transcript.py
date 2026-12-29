@@ -697,11 +697,11 @@ class SQLiteTranscriptStore:
     ) -> ContextEntry:
         if not isinstance(message, AssistantMessage):
             raise TypeError("append_response takes an AssistantMessage")
+        row_metadata = dict(metadata or {})
         if turn_id is not None and any(
             isinstance(block, TextBlock) and block.text for block in message.content
         ):
-            message = await asyncio.to_thread(self._clean_resumed_controls, session_id, turn_id, message)
-        row_metadata = dict(metadata or {})
+            message = await asyncio.to_thread(self._clean_resumed_controls, session_id, turn_id, message, row_metadata)
         if message.error_kind == "overflow":
             row_metadata["overflow_partial"] = True
         if message.refusal_omitted is not None:
@@ -807,10 +807,10 @@ class SQLiteTranscriptStore:
         return await self._write(session_id, work, images=(stored_message, prepared))
 
     def _clean_resumed_controls(
-        self, session_id: str, turn_id: str, message: AssistantMessage,
+        self, session_id: str, turn_id: str, message: AssistantMessage, metadata: dict[str, Any],
     ) -> AssistantMessage:
         """Remove resumed private controls before the response enters the transcript."""
-        from core.reply_enhancer import resumed_envelope_length, resumed_silent_length, split_cut_envelope
+        from core.reply_enhancer import resumed_envelope_length, resumed_silent_cut, split_cut_envelope
 
         inline = []
         for block in message.content:
@@ -835,7 +835,10 @@ class SQLiteTranscriptStore:
                 return message
             source_id = response.id.removeprefix("half:")
             turn = literal_column(f"({MESSAGE_TURN_ID_SQL})")
-            original = conn.execute(select(messages.c.content_json, messages.c.context_seq).where(
+            original = conn.execute(select(
+                messages.c.content_json, messages.c.context_seq,
+                func.json_extract(messages.c.metadata_json, "$.interrupted_control").label("control"),
+            ).where(
                 messages.c.id == source_id, messages.c.session_id == session_id, turn == turn_id,
             )).first()
             if original is None:
@@ -858,8 +861,12 @@ class SQLiteTranscriptStore:
                 # the explicit continuation whose earlier text is already kept.
                 return message
             previous = continued_display(previous, prefix)
-        prior = render_text(previous)
-        length = resumed_silent_length(prior, body)
+        # A control-only response has no new half. Its raw private words were
+        # discarded before commit; only its Markdown-checked parser state remains.
+        prior = original.control or render_text(previous)
+        length, control = resumed_silent_cut(prior, body)
+        if control and message.stop_reason == "error":
+            metadata["interrupted_control"] = control
         if not length and (cut := split_cut_envelope(prior)):
             length = resumed_envelope_length(cut[1], body)
         if not length:

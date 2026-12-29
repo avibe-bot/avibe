@@ -840,32 +840,38 @@ def _cut_reply_control(markdown_mask: str) -> re.Match[str] | None:
     return cut
 
 
-def resumed_silent_length(previous: str, resumed: str) -> int:
-    """Only a proven private opener outside Markdown can hide a resumed tail."""
+def resumed_silent_cut(previous: str, resumed: str) -> tuple[int, str]:
+    """Return the private span length and the control still open at its end.
+
+    Only the control name or an open-block marker survives another cut. Neither
+    its attributes nor its private prose belong in the continuation context.
+    """
     if "<si" not in previous.lower():
-        return 0
+        return 0, ""
     ranges, mask = _reply_markdown_source(previous)
-    # Reuse the interruption filter's Markdown decision. A fresh answer must
-    # prove the rest of the name, the opener and its closer before we hide it.
     cut = _cut_reply_control(mask)
     if cut and cut.group().lower().startswith("<si") and cut.end() == len(previous):
         name = cut.group()
         joined = name + resumed
+        if "<silent".startswith(joined.lower()):
+            return len(resumed), joined
         if _SILENT_OPEN_PREFIX_RE.match(joined) and (angle := joined.find(">")) >= 0:
-            if close := _SILENT_CLOSE_RE.search(joined, angle + 1):
-                return close.end() - len(name)
+            close = _SILENT_CLOSE_RE.search(joined, angle + 1)
+            if close:
+                return close.end() - len(name), ""
+            return len(resumed), "<silent>"
     if not ranges or ranges[-1][1] != len(previous):
-        return 0
+        return 0, ""
     start = ranges[-1][0]
     opener_end = previous.find(">", start) + 1
     if not opener_end or _SILENT_CLOSE_RE.search(previous, opener_end):
-        return 0
+        return 0, ""
     end = _SILENT_CLOSE_RE.search(resumed)
     # The request contains only visible prose. A fresh answer need not finish the
     # hidden block. A new opener owns its own closer, never the previous cut's.
     if not end or _SILENT_OPEN_PREFIX_RE.search(resumed, 0, end.start()):
-        return 0
-    return end.end()
+        return 0, ""
+    return end.end(), ""
 
 
 def split_cut_envelope(text: str) -> tuple[str, str] | None:

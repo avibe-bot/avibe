@@ -6983,7 +6983,7 @@ async def test_responses_transport_cut_delivers_the_complete_im_reply_once(
 
 
 @pytest.mark.parametrize("surface", ["avibe", "telegram"])
-@pytest.mark.parametrize("end", ["stop", "exhausted", "suppressed"])
+@pytest.mark.parametrize("end", ["stop", "exhausted", "suppressed", "private-exhausted"])
 async def test_an_incomplete_reply_keeps_only_the_available_answer_text(
     engine, session, tmp_path, published, continuation_policy, end, surface,
 ):
@@ -6996,6 +6996,9 @@ async def test_an_incomplete_reply_keeps_only_the_available_answer_text(
     prefixes = ["读取 build", " 42：", "检查  ", "已完"]
     tail = "成，ready"
     raw_tail = f"{tail}\n<silent>private draft"
+    if end == "private-exhausted":
+        prefixes = ["Hello <si"]
+        raw_tail = "lent>private"
     started = asyncio.Event()
 
     def cut(body, *, retry_after=None):
@@ -7029,6 +7032,8 @@ async def test_an_incomplete_reply_keeps_only_the_available_answer_text(
 
     assert len(harness.provider.requests) == len(prefixes) + 1
     body = "读取 build 42：检查  已完" if end == "stop" else "读取 build 42：检查  已完成，ready"
+    if end == "private-exhausted":
+        body = "Hello"
     if surface == "avibe":
         with engine.connect() as conn:
             page = messages_service.list_session_messages(conn, session_id=session, types=["interim", "result"])
@@ -7058,11 +7063,31 @@ async def test_an_incomplete_reply_keeps_only_the_available_answer_text(
         block.text for message in wire if isinstance(message, AssistantMessage)
         for block in message.content if isinstance(block, TextBlock)
     ]
-    assert assistant_texts == ([*prefixes, tail] if end == "exhausted" else prefixes)
+    if end == "private-exhausted":
+        assert assistant_texts == ["Hello"]
+    else:
+        assert assistant_texts == ([*prefixes, tail] if end == "exhausted" else prefixes)
 
 
 @pytest.mark.parametrize("platform", ["avibe", "telegram"])
 @pytest.mark.parametrize("prefix,suffix,kept,continued,shown", [
+    pytest.param(
+        ("Use `<si", "le"), "nt>literal</silent>` here.", ("Use `<si", "le"), "nt>literal</silent>` here.",
+        "Use `<silent>literal</silent>` here.", id="silent-name-twice-inline",
+    ),
+    pytest.param(
+        ("Hello <si", "lent>private"), "</silent> world", "Hello", " world", "Hello world", id="silent-cut-close",
+    ),
+    pytest.param(
+        ("Hello <si", "lent>private"), " world", "Hello", " world", "Hello world", id="silent-cut-fresh",
+    ),
+    pytest.param(
+        ("Hello <si", "le"), "nt>private</silent> world", "Hello", " world", "Hello world", id="silent-name-twice",
+    ),
+    pytest.param(
+        ("```xml\n<si", "lent>literal"), "</silent>\n```", ("```xml\n<si", "lent>literal"), "</silent>\n```",
+        "```xml\n<silent>literal</silent>\n```", id="silent-cut-code",
+    ),
     pytest.param(
         "Hello <si", "lent>private</silent> world", "Hello", " world", "Hello world", id="split-silent-name",
     ),
