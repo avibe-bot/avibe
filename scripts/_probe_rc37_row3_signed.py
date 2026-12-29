@@ -479,10 +479,48 @@ class MultiTurnMockUpstream:
                     self._reply_json({"error": "unexpected"}, status=400)
                     return
 
-                plan = upstream._resolve_plan(body.get("messages") or [])
+                msgs = body.get("messages") or []
+                is_closing_nudge = bool(msgs) and "[Nobody reads the final message." in json.dumps(
+                    msgs[-1], ensure_ascii=False
+                )
+                plan = upstream._resolve_plan(msgs)
                 if plan is None:
                     upstream.record_failure("unknown_token")
                     self._reply_json({"error": "unknown_token"}, status=400)
+                    return
+
+                if is_closing_nudge:
+                    # #6881: scripted partner answered in final text; return an empty quiet end once
+                    # (matching scripts/restore_point_guest.py::ends_quietly_when_asked_again).
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    for ev in (
+                        {
+                            "type": "message_start",
+                            "message": {
+                                "type": "message",
+                                "role": "assistant",
+                                "id": f"msg_{uuid.uuid4().hex}",
+                                "model": MID,
+                                "content": [],
+                                "usage": {"input_tokens": 128, "output_tokens": 1},
+                                "stop_reason": None,
+                                "stop_sequence": None,
+                            },
+                        },
+                        {
+                            "type": "message_delta",
+                            "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                            "usage": {"output_tokens": 1},
+                        },
+                        {"type": "message_stop"},
+                    ):
+                        self.wfile.write(
+                            f"event: {ev['type']}\ndata: {json.dumps(ev)}\n\n".encode("utf-8")
+                        )
+                        self.wfile.flush()
                     return
 
                 with upstream.lock:
