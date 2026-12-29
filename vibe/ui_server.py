@@ -20553,6 +20553,9 @@ async def _show_page_runtime_response(
         # A handler supplies data, not an app entry document, regardless of MIME type.
         response_headers["Content-Security-Policy"] = "sandbox"
     content = proxied.content
+    inject_document = _should_inject_show_runtime_config(
+        proxied.status_code, response_headers, content, inject_show_config=inject_show_config,
+    )
     if proxied.status_code == 200 and external_prefix:
         # Public `/p/<share>/` surface only: rewrite the runtime's internal
         # `/show/<id>/` paths to the public base and neutralize Vite's HMR client /
@@ -20566,18 +20569,17 @@ async def _show_page_runtime_response(
             external_prefix=external_prefix,
         )
         content = _rewrite_public_show_runtime_client(content, response_headers, external_prefix=external_prefix)
-    if _should_inject_show_runtime_config(
-        proxied.status_code,
-        response_headers,
-        inject_show_config=inject_show_config,
-    ):
+    write_cookie_path = None
+    if inject_document:
         base_path = f"{external_prefix.rstrip('/')}/" if external_prefix else f"/show/{quote(session_id, safe='')}/"
+        if external_prefix is None and show_authenticated:
+            write_cookie_path = base_path
         content = _inject_show_runtime_config(
             content,
             show_config_session_id or session_id,
             base_path=base_path,
             authenticated=show_authenticated,
-            include_write_token=external_prefix is None and show_authenticated,
+            include_write_token=write_cookie_path is not None,
             include_annotation_bootstrap=include_annotation_bootstrap,
         )
         content = _inject_show_system_entry(
@@ -20598,12 +20600,25 @@ async def _show_page_runtime_response(
         # the runtime's own cache headers (Vite marks optimized deps immutable).
         _mark_show_runtime_document_no_store(response_headers)
     content = _compress_response_content(content, response_headers, starlette_request)
-    return FastAPIResponse(content=content, status_code=proxied.status_code, headers=response_headers)
+    response = FastAPIResponse(content=content, status_code=proxied.status_code, headers=response_headers)
+    if write_cookie_path is not None:
+        # Older scaffolds read this fallback when the document loads. Subsequent
+        # asset responses must neither renew it nor clear it.
+        response.set_cookie(
+            SHOW_EVENT_WRITE_TOKEN_COOKIE,
+            show_event_write_token(session_id),
+            httponly=False,
+            secure=request.is_secure,
+            samesite="Strict",
+            path=write_cookie_path,
+        )
+    return response
 
 
 def _should_inject_show_runtime_config(
     status_code: int,
     headers: dict[str, str],
+    content: bytes,
     *,
     inject_show_config: bool,
 ) -> bool:
@@ -20611,7 +20626,60 @@ def _should_inject_show_runtime_config(
         return False
     if _show_response_is_attachment(_response_header(headers, "content-disposition")):
         return False
-    return _show_response_is_html(_response_header(headers, "content-type"))
+    mime = (_response_header(headers, "content-type") or "").partition(";")[0]
+    if mime.strip().lower() != "text/html":
+        return False
+    # Vite can serve a public file before the SPA fallback, even at index.html.
+    # Check the runtime's static validator before any public URL rewrites strip it.
+    if (_response_header(headers, "etag") or "").startswith('W/"show:'):
+        return False
+    if b"importmap" not in content:
+        return False
+    try:
+        _ShowImportMapParser().feed(content.decode("utf-8"))
+    except UnicodeDecodeError:
+        return False
+    except _ShowImportMapParser.Found as found:
+        try:
+            mapping = json.loads(found.args[0])
+        except (ValueError, RecursionError):
+            return False
+        imports = mapping.get("imports") if isinstance(mapping, dict) else None
+        # Bare imports left external by the annotation bootstrap build.
+        return isinstance(imports, dict) and all(
+            isinstance(imports.get(name), str) and imports[name].startswith(f"{_SHOW_RUNTIME_VENDOR_PREFIX}/")
+            for name in ("react", "react-dom", "react-dom/client", "react/jsx-runtime")
+        )
+    return False
+
+
+class _ShowImportMapParser(HTMLParser):
+    """Stop at the runtime's head-prepended map, not markup quoted in comments or JS."""
+
+    class Found(Exception):
+        pass
+
+    inert_depth = 0
+    in_map = False
+    data = ""
+    _INERT = {"template", "noscript", "textarea", "title", "iframe", "xmp", "noembed", "noframes"}
+
+    def handle_starttag(self, tag: str, attrs: list) -> None:
+        if tag in self._INERT:
+            self.inert_depth += 1
+        if tag == "script" and not self.inert_depth:
+            attributes = dict(attrs)
+            self.in_map = attributes.get("type") == "importmap" and "src" not in attributes
+
+    def handle_data(self, data: str) -> None:
+        if self.in_map:
+            self.data = data
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._INERT and self.inert_depth:
+            self.inert_depth -= 1
+        if tag == "script" and self.in_map:
+            raise self.Found(self.data)
 
 
 def _mark_show_runtime_document_no_store(headers: dict[str, str]) -> None:
@@ -21318,22 +21386,13 @@ def _add_show_frame_ancestors(response: Response, ancestors: str) -> None:
     response.headers["Content-Security-Policy"] = f"{policy}; {directive}" if policy else directive
 
 
-def _with_show_event_write_cookie(response: Response, session_id: str, *, enabled: bool) -> Response:
+def _with_show_page_headers(response: Response, session_id: str, *, clear_write_cookie: bool) -> Response:
     # 'self' (not 'none') so the workbench can frame a Show Page in the chat
     # view — same origin as the page — while cross-origin clickjacking stays
     # blocked. Direct navigation is unaffected (frame-ancestors only governs
     # framing).
     _add_show_frame_ancestors(response, "'self'")
-    if enabled:
-        response.set_cookie(
-            SHOW_EVENT_WRITE_TOKEN_COOKIE,
-            show_event_write_token(session_id),
-            httponly=False,
-            secure=request.is_secure,
-            samesite="Strict",
-            path=f"/show/{quote(session_id, safe='')}/",
-        )
-    else:
+    if clear_write_cookie:
         response.delete_cookie(SHOW_EVENT_WRITE_TOKEN_COOKIE, path=f"/show/{quote(session_id, safe='')}/")
     return response
 
@@ -21527,7 +21586,7 @@ async def serve_private_show_page(session_id, asset_path):
     if request.method in {"GET", "HEAD"}:
         if _is_show_runtime_immutable_asset_path(asset_path):
             return response
-        return _with_show_event_write_cookie(response, page.session_id, enabled=can_annotate)
+        return _with_show_page_headers(response, page.session_id, clear_write_cookie=not can_annotate)
     return response
 
 
@@ -22217,7 +22276,7 @@ async def serve_public_show_page(share_id, asset_path):
     if request.method in {"GET", "HEAD"}:
         if _is_show_runtime_immutable_asset_path(asset_path):
             return response
-        return _with_show_event_write_cookie(response, page.session_id, enabled=False)
+        return _with_show_page_headers(response, page.session_id, clear_write_cookie=True)
     return response
 
 

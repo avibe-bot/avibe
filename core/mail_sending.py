@@ -35,7 +35,7 @@ from core.mail_threads import ANSWER
 from core.ulid import ulid
 from storage.agent_messages import reserve_number
 from storage.agent_session_rows import reserve_write_lock
-from storage.models import mail_known as known, mail_letters as letters, mail_numbers, mail_outbox as outbox, mail_peer_refs as came, mail_sending as sending, state_meta
+from storage.models import media_objects, mail_known as known, mail_letters as letters, mail_numbers, mail_outbox as outbox, mail_peer_refs as came, mail_sending as sending, state_meta
 from vibe.account_session_revoke import pairing_epoch
 
 logger = logging.getLogger(__name__)
@@ -209,13 +209,21 @@ def _plain(path, limit: int) -> bytes:
         os.close(opened)
 
 
-def read_files(paths) -> list[File]:
+def _called(conn, paths) -> dict[str, str]:
+    """What his files were called when he put them into the chat. There they lie under names of our own, which nobody outside should read."""
+    c = media_objects.c
+    there = [at for at in map(os.path.abspath, paths[:FILES]) if at.encode(errors="replace").decode() == at]  # A name that is no UTF-8 is none of his.
+    return {at: name for at, name in conn.execute(select(c.local_path, c.file_name).where(
+        c.local_path.in_(there), c.source == "user_upload", c.revoked_at.is_(None), c.file_name.is_not(None)).order_by(c.created_at)) if name.strip()} if there else {}
+
+
+def read_files(paths, called=None) -> list[File]:
     """Copied now: whatever becomes of the file later, this is what goes out."""
     if len(paths) > FILES:
         raise MailError("too_many_files", limit=FILES)
     found, room = [], FILES_BYTES
     for path in map(Path, paths):
-        name = mail_files.outgoing_name(path.name)
+        name = mail_files.outgoing_name((called or {}).get(os.path.abspath(path)) or path.name)
         if name.rpartition(".")[2].lower() in KINDS and "." in name:
             raise MailError("kind_refused", name=name)
         try:
@@ -249,7 +257,8 @@ def write(store: mail.MailStore, config, session_id: str, address: str, body: st
     args = binding, label, session_id, address, body, subject, answers
     with store._connection(history=True) as conn:
         draft(conn, *args)  # Whatever is refused anyway is refused before a file is read.
-    found, now = read_files(files), mail._now()
+        called = _called(conn, files)
+    found, now = read_files(files, called), mail._now()
     uid, letter_id = ulid(now), str(uuid4())
     try:
         kept, _ = mail_files.save(uid, found, "")

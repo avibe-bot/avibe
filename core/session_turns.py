@@ -6616,6 +6616,32 @@ class SessionTurnManager:
             raise RuntimeError("replacement control supersession lost")
         return superseded
 
+    @staticmethod
+    def _control_in_progress(turn: dict[str, Any]) -> bool:
+        return turn.get("control_state") in {"pending", "interrupting", "waiting_terminal", "reconciling"}
+
+    @staticmethod
+    def _claim_p0_control(
+        conn: Connection, current: dict[str, Any], *, should_interrupt: bool, person_stop: bool,
+        delivery_id: str | None = None, successor_id: str | None = None,
+    ) -> dict[str, Any]:
+        claimed = delivery_store.cas_turn(
+            conn, current["id"], expected_version=int(current["version"]), expected_states=(str(current["state"]),),
+            values={
+                "control_state": "interrupting" if should_interrupt else "pending",
+                "control_mode": "replace" if delivery_id else "stop_only",
+                "control_attempt_id": delivery_store.new_attempt_id(),
+                "control_expected_native_turn_id": current.get("native_turn_id"),
+                "control_receipt_outcome": None,
+                "control_receipt_json": '{"origin":"person_stop"}' if person_stop and delivery_id is None else "{}",
+                "control_successor_delivery_id": delivery_id,
+                "control_successor_turn_id": successor_id,
+            },
+        )
+        if claimed is None:
+            raise RuntimeError("P0 control-slot claim lost")
+        return claimed
+
     async def _admit_p0(
         self,
         request: DeliveryRequest,
@@ -6784,12 +6810,7 @@ class SessionTurnManager:
                             cancellation,
                         )
                 early = self._early_stops.get(current_id)
-                control_in_progress = (early is not None and not request.person_stop) or current.get("control_state") in {
-                    "pending",
-                    "interrupting",
-                    "waiting_terminal",
-                    "reconciling",
-                }
+                control_in_progress = (early is not None and not request.person_stop) or self._control_in_progress(current)
                 if request.content is not None:
                     delivery = self._insert_delivery(
                         conn,
@@ -6880,29 +6901,11 @@ class SessionTurnManager:
                         if claimed_delivery is None:
                             raise RuntimeError("P0 successor reservation claim lost")
                     should_interrupt = bool(current["state"] == "active" or early or early_stop_unknown)
-                    attempt_id = delivery_store.new_attempt_id()
-                    claimed_control = delivery_store.cas_turn(
-                        conn,
-                        current_id,
-                        expected_version=int(current["version"]),
-                        expected_states=(str(current["state"]),),
-                        values={
-                            "control_state": (
-                                "interrupting" if should_interrupt else "pending"
-                            ),
-                            "control_mode": "replace" if delivery_id else "stop_only",
-                            "control_attempt_id": attempt_id,
-                            "control_expected_native_turn_id": current.get("native_turn_id"),
-                            "control_receipt_outcome": None,
-                            "control_receipt_json": (
-                                '{"origin":"person_stop"}' if request.person_stop and delivery_id is None else "{}"
-                            ),
-                            "control_successor_delivery_id": delivery_id,
-                            "control_successor_turn_id": successor_id,
-                        },
+                    claimed_control = self._claim_p0_control(
+                        conn, current, should_interrupt=should_interrupt, person_stop=request.person_stop,
+                        delivery_id=delivery_id, successor_id=successor_id,
                     )
-                    if claimed_control is None:
-                        raise RuntimeError("P0 control-slot claim lost")
+                    attempt_id = claimed_control["control_attempt_id"]
                     projected = self.in_flight.get(request.session_id)
                     should_cancel_prewrite = bool(
                         current["state"] == "starting"
@@ -13609,12 +13612,24 @@ class SessionTurnManager:
             await asyncio.sleep(5)
 
     async def _stop_opencode_owner(
-        self, turn: dict, *, disabled: bool = False, adapter: Any = None,
+        self, turn: dict, *, person_stop: bool = False, disabled: bool = False, adapter: Any = None,
         run_id: str | None = None, suppress_callback: bool = False, stopped_by: str | None = None,
     ) -> dict:
         tid = turn["id"]
         async with self._stop_locks.setdefault(tid, asyncio.Lock()):
-            current = await asyncio.to_thread(self._read_owner_turn, tid)
+            if person_stop:
+                # Claim before the native interrupt. A joining Stop keeps the original control's origin.
+                def claim_stop():
+                    with self._sqlite_engine().begin() as conn:
+                        reserve_write_lock(conn)
+                        current = delivery_store.get_turn(conn, tid)
+                        if opencode_owner.waiting(current) and not self._control_in_progress(current):
+                            return self._claim_p0_control(conn, current, should_interrupt=True, person_stop=True)
+                        return current
+
+                current = await asyncio.to_thread(claim_stop)
+            else:
+                current = await asyncio.to_thread(self._read_owner_turn, tid)
             if not opencode_owner.waiting(current):
                 return {"ok": True, "session_id": turn["session_id"], "status": "stale_released"}
             if run_id:
@@ -16335,7 +16350,7 @@ class SessionTurnManager:
         person_stop = person_stop and reset_turn_id is None and normalized_agent_run_id is None
         if opencode_owner.waiting(owner):
             if person_stop or reset_turn_id == owner["id"]:
-                return await self._stop_opencode_owner(owner)
+                return await self._stop_opencode_owner(owner, person_stop=person_stop)
             if normalized_agent_run_id:
                 def reached_owner():
                     with self._sqlite_engine().connect() as conn:

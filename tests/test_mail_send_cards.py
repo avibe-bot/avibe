@@ -27,6 +27,9 @@ def cards(out, monkeypatch):
 
     async def post(engine, row, translate):
         shown.append((row.from_bot, row.row_id, row.to_addr, row.subject))
+        with engine.begin() as conn:  # Under the name that the real one gives it, see below.
+            conn.execute(models.messages.insert().values(
+                id=f"card{row.row_id}", platform="avibe", author="agent", native_message_id=f"mail-send:{row.row_id}", content_json="{}", metadata_json="{}", created_at="now", updated_at="now"))
         return True
 
     monkeypatch.setattr(mail_send_cards, "post", post)
@@ -44,7 +47,9 @@ def _ask(out, uid, answer="send", status=200, **more):
 
 def test_who_is_in_nobodys_contacts_gets_it_when_he_says_so(out, cards):
     code, said = out.send("Dear Wu,\n\nmay we use your photo?", to="Wu@Other.Example")
-    assert code == 0 and said.startswith(f"Kept as {WU}/1.") and "press Send" in said and not out.relay.amazon
+    assert code == 0 and "press Send" in said and not out.relay.amazon
+    # He has it all before him. The number is for the partner's commands, and comes last.
+    assert said.startswith("Your user gets this mail on a card") and "do not repeat" in said and said.index("not for your user") < said.index(f"{WU}/1")
     (bot, uid, to, subject), = cards
     assert (bot, to, subject) == ("bob", WU, "The meeting") and out.run() == 0  # One card, however often it is looked at.
     row, = _threads(out.homes)
@@ -189,9 +194,55 @@ def test_a_partner_cannot_fill_his_chat(out, cards):
 
 def test_the_partner_takes_back_what_waits(out, cards):
     out.send(to=WU)
-    assert out.shell("Two", "send", "--withdraw", f"{WU}/1")[0] == 0
+    code, said, *_ = out.shell("Two", "send", "--withdraw", f"{WU}/1")
+    assert code == 0 and "Its card says so" in said
     _api(out.homes, "Two", "decide", 409, id=cards[0][1], answer="send", digest="x")
-    assert _threads(out.homes)[0]["newest"]["state"] == "taken_back" and _threads(out.homes)[0]["asks"] is None and out.run() == 0
+    # It never was a mail: its card says what became of it, and 「邮件」 has no row for it.
+    assert not _threads(out.homes) and not _threads(out.homes, q="meeting") and out.run() == 0
+    assert [_open(out.homes, cards[0][1], **more)["letters"][0]["state"] for more in (dict(alone="1"), {})] == ["taken_back"] * 2
+
+
+def test_who_reads_only_the_json_hears_the_same(out, cards):
+    """A small model writes its mails with --json. It said the whole mail once more, for nothing told it of the card."""
+    said = json.loads(out.send("At three.", "--json", to=WU)[1])
+    assert said.keys() == {"address", "number", "run_id", "outcome", "note"} and said["outcome"] == "waiting_for_your_user"
+    assert said["note"].startswith("Your user gets this mail on a card") and "do not repeat" in said["note"]
+    back = json.loads(out.shell("Two", "send", "--json", "--withdraw", f"{WU}/1")[1])
+    assert back["note"] == "Its card says so to your user."
+    out.send("At four.", to=WU)  # And one that he has let go, but that has not left yet: its card stands there too.
+    _api(out.homes, "Two", "decide", id=cards[1][1], answer="send", digest=_open(out.homes, cards[1][1])["letters"][0]["digest"])
+    assert "Its card says so" in out.shell("Two", "send", "--withdraw", f"{WU}/2")[1]
+    out.send("At five.", to=WU, go=False)  # Taken back before the card came: there is none, nor will one come, so its partner has to say it.
+    assert "card" not in out.shell("Two", "send", "--withdraw", f"{WU}/3")[1] and out.run() == 0 and len(cards) == 2
+    out.send(go=False)  # To somebody in his Contacts there is no card, and no word of one.
+    assert "note" not in json.loads(out.shell("Two", "send", "--json", "--withdraw", f"{LI}/1")[1])
+
+
+def test_a_mail_written_anew_is_one_row(out, cards):
+    """Changed twice at his word, as Product did on 12-29: one matter, one row, with the words that wait for him."""
+    for n, words in enumerate(("At three.", "At four.", "At five."), 1):
+        out.send(words, to=WU)
+        if n < 3:
+            assert out.shell("Two", "send", "--withdraw", f"{WU}/{n}")[0] == 0
+    row, = _threads(out.homes)
+    assert row["asks"] == cards[2][1] == row["id"] and row["count"] == 1 and row["newest"]["text"] == "At five."
+
+
+def test_what_was_taken_back_leaves_no_gap_in_a_matter(out, come):
+    come(1)
+    theirs = _last(out.homes).id
+    number = _number(out.homes, theirs)
+    come(2, subject="Another matter")
+    other = _last(out.homes).id
+    out.shell("Two", "inbox", "read")
+    out.send("At three.", to=f"{LI}/{number}", subject=None, go=False)
+    assert [row["id"] for row in _threads(out.homes)] == [theirs, other]
+    ours = _open(out.homes, theirs)["newest"]["id"]
+    assert _open(out.homes, theirs)["count"] == 2 and ours != theirs
+    assert out.shell("Two", "send", "--withdraw", f"{LI}/{number + 2}")[0] == 0
+    assert [letter["id"] for letter in _open(out.homes, theirs)["letters"]] == [theirs]
+    assert [(row["id"], row["count"]) for row in _threads(out.homes)] == [(other, 1), (theirs, 1)]  # Back in its place by what really came.
+    assert [letter["id"] for letter in _open(out.homes, ours, alone="1")["letters"]] == [theirs, ours]  # Asked for by itself, with what it answered.
 
 
 def test_an_answer_to_a_machine_asks_though_he_stands_in_contacts(out, cards):
@@ -468,11 +519,11 @@ def test_the_topic_of_the_card_is_kept_with_the_mail_and_told(out, cards, monkey
     monkeypatch.setattr(rooms, "card_topic_unnamed", lambda conn, reader, person, begun=None: asked.append((person, begun)) or topic)
     monkeypatch.setattr(rooms, "card_stands_in", lambda conn, reader, person, at: at)
     said = out.send(to=WU, go=False)[1]
-    assert said.endswith(f" The card stands in {topic}.\n") and asked == [("ses_bob", None)]
+    assert f"on a card in Avibe, in {topic}: " in said and asked == [("ses_bob", None)]
     with out.homes.use("Two").engine.connect() as conn:
         row, = mail_sending.carding(conn, SCOPE, mail._now())
     assert row.topic == topic
-    assert "The card stands" not in out.send()[1]  # To somebody in his Contacts it goes, and there is no card.
+    assert "card" not in out.send()[1]  # To somebody in his Contacts it goes, and there is no card.
 
 
 def test_the_service_knows_with_which_message_the_turn_began(monkeypatch):
