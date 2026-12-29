@@ -948,7 +948,7 @@ def _change(args: argparse.Namespace) -> int:
 
     refused = "Not withdrawn" if args.withdraw else "Not changed"
     ref = args.address.strip()
-    house = ref.rfind("@") if "@" in ref else 0  # A slash may stand before it: that one is part of the address.
+    house = max(ref.rfind("@", 0, ref.rfind("/") + 1), 0)  # In front of it a slash is part of the address, as in a/b@acme.example/7.
     name, _, number = ref[house:].partition("/")
     name = ref[:house] + name
     if args.edit and number and "::" not in name and not _is_own_room(name):  # First: with a subject or a file it is no more possible.
