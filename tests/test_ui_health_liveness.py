@@ -2,8 +2,10 @@
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import socket
 import threading
+import time
 from types import SimpleNamespace
 
 import anyio
@@ -78,6 +80,53 @@ async def test_busy_default_pool(bound, monkeypatch, road):
         await busy
         if road == 'listener' and (holder := ipc._unary_clients.get(id(loop))):
             await holder.retire()
+
+
+def test_start_ui_keeps_live_page_after_loop_stall(bound, monkeypatch):
+    # Adoption stops a recorded UI on a negative probe. Bridge only the HTTP
+    # transport: no process, real listener or Controller is involved.
+    pid_path = paths.get_runtime_ui_pid_path()
+    pid_path.parent.mkdir(parents=True, exist_ok=True)
+    pid_path.write_text('12345')
+    monkeypatch.setattr(runtime, 'pid_alive', lambda pid: pid == 12345)
+    monkeypatch.setattr(runtime, '_claim_recorded_ui', lambda pid: pid == 12345)
+    monkeypatch.setattr(runtime, '_stop_runtime_pid', lambda *a: pytest.fail('stopped a slow live UI'))
+    monkeypatch.setattr(runtime, 'spawn_background', lambda *a, **kw: pytest.fail('replaced a slow live UI'))
+    admit = ui_server._SetupNetworkMiddleware.__call__
+
+    async def stalled(self, scope, receive, send):
+        time.sleep(2.4)  # Stall the page loop inside its health budget.
+        await admit(self, scope, receive, send)
+
+    monkeypatch.setattr(ui_server._SetupNetworkMiddleware, '__call__', stalled)
+
+    async def health():
+        async with client() as http:
+            return await http.get('/health')
+
+    def probe(url, timeout):
+        if url.endswith('/ready'):
+            return nullcontext(SimpleNamespace(status=200, read=lambda: b'{"schema_version":1,"product":"avibe","ready":true}'))
+        assert url.endswith('/health')
+        reply = asyncio.run(asyncio.wait_for(health(), timeout))
+        return nullcontext(SimpleNamespace(status=reply.status_code))
+
+    monkeypatch.setattr(runtime.urllib.request, 'urlopen', probe)
+    assert runtime.start_ui('127.0.0.1', 15131) == 12345
+
+
+async def test_health_finishes_a_reply_already_started(monkeypatch):
+    # Slow delivery after the headers must not turn a 200 into a truncated body.
+    monkeypatch.setattr(ui_server.ui_liveness, 'BUDGET_SECONDS', .02)
+
+    async def respond(scope, receive, send):
+        await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+        await asyncio.sleep(.05)
+        await send({'type': 'http.response.body', 'body': b'{"status":"ok"}'})
+
+    transport = httpx.ASGITransport(app=ui_server.ui_liveness.HealthBudget(respond))
+    async with httpx.AsyncClient(transport=transport, base_url=HOST) as http:
+        assert (await http.get('/health')).json() == {'status': 'ok'}
 
 
 async def test_pipelined_status_keeps_nonrecovering_admission(bound, monkeypatch):
@@ -166,6 +215,7 @@ async def test_stalled_admission_is_shared_but_never_reused(bound, monkeypatch):
     original = ui_server.position_snapshot
     release = threading.Event()
     reads = []
+    monkeypatch.setattr(ui_server.ui_liveness, 'BUDGET_SECONDS', 1)
 
     def snapshot(**kwargs):
         reads.append(1)

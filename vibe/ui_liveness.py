@@ -13,6 +13,7 @@ from core.daemon_pool import DaemonPool
 _observers = DaemonPool(2, thread_name_prefix='health-observe')
 _checks = DaemonPool(4, thread_name_prefix='health-check')
 _local_hooks = DaemonPool(1, thread_name_prefix='health-loopback')
+BUDGET_SECONDS = 2.5
 _active = ContextVar('_health_request', default=False)
 loopback = ContextVar('_health_loopback', default=False)
 
@@ -141,6 +142,9 @@ class HealthBudget:
             _active.reset(token)
 
     async def _bounded(self, scope, receive, send):
+        # A stalled read is cut here. A page process that is only slow must still answer 200: `ui_server_compatible` waits
+        # three seconds, and stops a live one that says anything else. So the budget ends just below that, and an answer that
+        # has begun is let finish.
         started = False
 
         async def forward(message):
@@ -148,9 +152,13 @@ class HealthBudget:
             started = True
             await send(message)
 
+        answer = asyncio.ensure_future(self.app(scope, receive, forward))
         try:
-            await asyncio.wait_for(self.app(scope, receive, forward), 1)
-        except asyncio.TimeoutError:
-            if started:
-                raise
+            await asyncio.wait({answer}, timeout=BUDGET_SECONDS)
+            if started or answer.done():
+                return await answer
+        finally:
+            answer.cancel()  # Nothing, once it is done.
+        await asyncio.wait({answer})
+        if not started:
             await Response(status_code=503, headers={'Cache-Control': 'no-store'})(scope, receive, send)
