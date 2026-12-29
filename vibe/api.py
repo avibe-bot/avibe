@@ -15882,10 +15882,10 @@ def _compare_versions(current: str | None, latest: str | None) -> bool:
 
 
 def _opencode_process_status() -> str:
-    from modules.agents.opencode.server import recorded_servers
+    from modules.agents.opencode.server import recorded_server_status
 
     try:
-        return "running" if recorded_servers() else "stopped"
+        return recorded_server_status()
     except Exception:  # noqa: BLE001
         return "unknown"
 
