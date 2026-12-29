@@ -422,4 +422,112 @@ describe('MailProposalInChat', () => {
     await waitFor(() => expect(document.querySelector('[data-mail-proposal-settled="in"]')).not.toBeNull());
     expect(getCount).toBe(2);
   });
+
+  it('never says "not in your Contacts" from a stale shared list when a new proposal card arrives, shares one refresh, and keeps the plain line if refresh fails', async () => {
+    let getCount = 0;
+    let resolveSecond: ((resp: Response) => void) | null = null;
+
+    apiFetchMock.mockImplementation(async (path) => {
+      if (path === '/api/mail/friends') {
+        getCount += 1;
+        if (getCount === 1) {
+          // Initial list loaded BEFORE the proposal existed.
+          return jsonResp({ cannot_check: false, friends: [], proposals: [], blocked: [], own: [], own_asks: [] });
+        }
+        return await new Promise<Response>((resolve) => {
+          resolveSecond = resolve;
+        });
+      }
+      return jsonResp({ ok: true });
+    });
+
+    function LiveChatHost({ cards }: { cards: { id: string; address: string; line: string }[] }) {
+      const shared = useFriends();
+      return (
+        <ChatMailFriendsContext.Provider value={shared}>
+          <span data-testid="loaded">{shared.loaded ? 'yes' : 'no'}</span>
+          {cards.map((c) => (
+            <MailProposalInChat key={c.id} proposalId={c.id} address={c.address} line={c.line} />
+          ))}
+        </ChatMailFriendsContext.Provider>
+      );
+    }
+
+    const api = { connectWorkbenchEvents: vi.fn(() => () => undefined) } as unknown as ApiContextType;
+    const bots = {
+      bots: [PM_BOT],
+      loaded: true,
+      listed: true,
+      rosterReadOrder: 1,
+      limit: { count: 1, max: 10 },
+      mainBotUnavailable: null,
+      botForHandle: (h?: string | null) => (h === 'pm' ? PM_BOT : undefined),
+      botForSession: () => undefined,
+      displayName: (b: Bot) => b.display_name,
+      holdOrder: () => () => {},
+      refresh: vi.fn(async () => undefined),
+    } as unknown as BotsState;
+
+    const wrap = (cards: { id: string; address: string; line: string }[]) => (
+      <ToastProvider>
+        <MemoryRouter initialEntries={['/chat/ses_pm']}>
+          <RouteSurfaceActiveContext.Provider value>
+            <ApiContext.Provider value={api}>
+              <InstanceAuthorizationContext.Provider value={{ capabilities: OWNER_INSTANCE_CAPABILITIES, letters: true } as never}>
+                <BotsContext.Provider value={bots}>
+                  <LiveChatHost cards={cards} />
+                </BotsContext.Provider>
+              </InstanceAuthorizationContext.Provider>
+            </ApiContext.Provider>
+          </RouteSurfaceActiveContext.Provider>
+        </MemoryRouter>
+      </ToastProvider>
+    );
+
+    // 1. Mount chat with no proposal cards yet -> initial GET finishes cleanly (snapshotVersion = 1).
+    const view = render(wrap([]));
+    await waitFor(() => expect(screen.getByTestId('loaded').textContent).toBe('yes'));
+    expect(getCount).toBe(1);
+
+    // 2. Two brand-new proposal cards arrive while the shared snapshot is still at version 1.
+    view.rerender(
+      wrap([
+        { id: 'prop_1', address: 'vibey@rk', line: LINE },
+        { id: 'prop_gone', address: 'gone@example', line: '产品伙伴想把 gone@example 加进通讯录。' },
+      ]),
+    );
+
+    // Neither card may say "不在通讯录里" before the fresh read answers; ONE shared read serves both.
+    await waitFor(() => expect(getCount).toBe(2));
+    expect(document.querySelector('[data-mail-proposal-settled="out"]')).toBeNull();
+    expect(screen.getByText(LINE)).toBeTruthy();
+    expect(screen.getByText('产品伙伴想把 gone@example 加进通讯录。')).toBeTruthy();
+
+    // 3. Fresh read arrives with prop_1 (and without prop_gone): prop_1 renders its card, prop_gone settles cleanly.
+    await act(async () => {
+      resolveSecond?.(
+        jsonResp({ cannot_check: false, friends: [], proposals: [PROPOSAL], blocked: [], own: [], own_asks: [] }),
+      );
+    });
+    expect(await screen.findByRole('button', { name: '加进来' })).toBeTruthy();
+    expect(document.querySelectorAll('[data-mail-proposal-settled="out"]')).toHaveLength(1);
+    expect(document.querySelector('[data-mail-proposal-settled="out"]')?.textContent).toContain('gone@example 不在通讯录里。');
+    expect(getCount).toBe(2);
+
+    // 4. Another card arrives and its fresh read FAILS: the message's plain line stays (never false "不在通讯录里").
+    resolveSecond = null;
+    view.rerender(
+      wrap([
+        { id: 'prop_1', address: 'vibey@rk', line: LINE },
+        { id: 'prop_fail', address: 'fail@example', line: '产品伙伴想把 fail@example 加进通讯录。' },
+      ]),
+    );
+    await waitFor(() => expect(getCount).toBe(3));
+    await act(async () => {
+      resolveSecond?.(jsonResp({ error: 'later' }, 503));
+    });
+    // Still shows the message's own plain line, never "fail@example 不在通讯录里。".
+    expect(screen.getByText('产品伙伴想把 fail@example 加进通讯录。')).toBeTruthy();
+    expect(document.body.textContent).not.toContain('fail@example 不在通讯录里。');
+  });
 });

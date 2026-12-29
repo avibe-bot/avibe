@@ -1,6 +1,6 @@
 import { useCallback, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { ArrowLeft, ArrowRight, CheckCheck, Inbox, RefreshCw } from 'lucide-react';
 import clsx from 'clsx';
 
@@ -77,7 +77,9 @@ export const InboxHoverPopover: React.FC<{
   onClose,
 }) => {
   const { t } = useTranslation();
+  const { pathname } = useLocation();
   const navigate = useNavigate();
+  const fromInboxPage = pathname === '/inbox';
   const minute = useMinute();
   const { enabled: hasBots, botForSession, displayName: botName } = useBots();
   const { preferences } = useNotificationPreferences();
@@ -92,8 +94,8 @@ export const InboxHoverPopover: React.FC<{
 
   const handleOpenLetter = useCallback((letter: InboxFirstLetter) => {
     onClose?.();
-    navigate(firstLetterHref(letter.letter));
-  }, [navigate, onClose]);
+    navigate(firstLetterHref(letter.letter), fromInboxPage ? { state: { fromInboxRow: true } } : undefined);
+  }, [fromInboxPage, navigate, onClose]);
 
   const handleMarkSingle = useCallback((sessionId: string) => {
     onMarkRead?.(sessionId);
@@ -110,6 +112,7 @@ export const InboxHoverPopover: React.FC<{
           key={firstLetterFlipId(item.letter)}
           letter={item.letter}
           surface="peek"
+          fromInboxRow={fromInboxPage}
           minute={minute}
           t={t}
           onOpen={handleOpenLetter}

@@ -658,10 +658,11 @@ export function ContactsPage({
     && !hasInAppBackEntry(window.history.state),
   );
   const mailFromInbox = Boolean(activeMail?.open && (activeMail.from === 'inbox' || coldPushStrangerLetter));
+  const fromInboxRow = (location.state as { fromInboxRow?: boolean } | null)?.fromInboxRow === true;
   const goBackToInbox = useCallback(() => {
-    if (hasInAppBackEntry(window.history.state)) navigate(-1);
+    if (fromInboxRow && hasInAppBackEntry(window.history.state)) navigate(-1);
     else navigate('/inbox');
-  }, [navigate]);
+  }, [fromInboxRow, navigate]);
   const goInMail = useCallback(
     (mail: MailSelection, { replace = false, from }: { replace?: boolean; from?: string } = {}) => {
       if (from) letterTriggerSelectorRef.current = from;

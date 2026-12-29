@@ -314,6 +314,8 @@ export function useFriends(options?: { enabled?: boolean }) {
     isPending,
     isRestoringBlocked,
     refresh: resource.refresh,
+    snapshotVersion: resource.snapshotVersion,
+    requestFreshAfter: resource.requestFreshAfter,
     findFriend,
     addFriend,
     /** Ordinary mail comes in here, so an ordinary address can stand in Contacts. */

@@ -600,7 +600,7 @@ export const InboxPage: React.FC<{ onOpenSearch: () => void }> = ({ onOpenSearch
     const authorization = unsavedChanges ? unsavedChanges.authorizeRouteAction() : { runNavigation: (go: () => void) => go() };
     if (!authorization) return;
     capturePosition();
-    authorization.runNavigation(() => navigate(firstLetterHref(letter.letter)));
+    authorization.runNavigation(() => navigate(firstLetterHref(letter.letter), { state: { fromInboxRow: true } }));
   }, [capturePosition, navigate, unsavedChanges]);
 
   const onMarkAllRead = useCallback(() => {

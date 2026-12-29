@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 // 「邮件」: which list the page asks for, what a tap opens, and where Back leads. The views have tests of their own.
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate, type InitialEntry } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApiContext } from '@/context/apiContextInstance';
@@ -109,7 +109,7 @@ const element = (selector: string) =>
   });
 const threadRow = (id: string) => element(`[data-thread="${id}"]`);
 
-function open(entry: string | string[]) {
+function open(entry: InitialEntry | InitialEntry[]) {
   const entries = Array.isArray(entry) ? entry : [entry];
   const api = {
     getHarnessWaitsCounts: vi.fn().mockResolvedValue({ ok: true, counts: { waiting: 0, problem: 0 } }),
@@ -594,26 +594,36 @@ describe('「邮件」 in 通讯录', () => {
     const prevState = window.history.state;
 
     try {
-      // 1. Opened from Inbox on phone -> top-left says 收件箱, Back pops to /inbox.
+      // 1. Opened from Inbox row on phone -> top-left says 收件箱, Back pops one step to /inbox.
       window.history.replaceState({ idx: 1 }, '');
-      open(['/inbox', '/contacts?view=mail&tab=strangers&open=s1&from=inbox']);
+      open(['/inbox', { pathname: '/contacts', search: '?view=mail&tab=strangers&open=s1&from=inbox', state: { fromInboxRow: true } }]);
       const phoneBack = await element('[data-thread-back]');
       expect(phoneBack.textContent).toContain('收件箱');
       fireEvent.click(phoneBack);
       await waitFor(() => expect(where()).toBe('/inbox'));
       cleanup();
 
-      // 2. Opened from Inbox on desktop -> top-left page back button says 收件箱, Back pops to /inbox.
+      // 2. Opened from Inbox row on desktop -> top-left page back button says 收件箱, Back pops to /inbox.
       desktop.is = true;
       window.history.replaceState({ idx: 1 }, '');
-      open(['/inbox', '/contacts?view=mail&tab=strangers&open=s1&from=inbox']);
+      open(['/inbox', { pathname: '/contacts', search: '?view=mail&tab=strangers&open=s1&from=inbox', state: { fromInboxRow: true } }]);
       await element('[data-thread-open="s1"]');
       const desktopBack = screen.getByRole('button', { name: '收件箱' });
       fireEvent.click(desktopBack);
       await waitFor(() => expect(where()).toBe('/inbox'));
       cleanup();
 
-      // 3. Opened by the push URL with no earlier in-app history -> top-left says 收件箱, Back goes to /inbox.
+      // 3. Opened by a push tapped in a running app (previous entry is a chat, no fromInboxRow state) -> goes to /inbox, not /chat/x.
+      desktop.is = false;
+      window.history.replaceState({ idx: 1 }, '');
+      open(['/chat/x', '/contacts?view=mail&tab=strangers&open=s1&from=inbox']);
+      const warmPushBack = await element('[data-thread-back]');
+      expect(warmPushBack.textContent).toContain('收件箱');
+      fireEvent.click(warmPushBack);
+      await waitFor(() => expect(where()).toBe('/inbox'));
+      cleanup();
+
+      // 4. Opened by the push URL with no earlier in-app history -> top-left says 收件箱, Back goes to /inbox.
       desktop.is = false;
       window.history.replaceState({ idx: 0 }, '');
       open('/contacts?view=mail&tab=strangers&open=s1');
@@ -623,7 +633,7 @@ describe('「邮件」 in 通讯录', () => {
       await waitFor(() => expect(where()).toBe('/inbox'));
       cleanup();
 
-      // 4. Opened from 「邮件」 -> top-left says 邮件, Back returns to 「邮件」 (not /inbox).
+      // 5. Opened from 「邮件」 -> top-left says 邮件, Back returns to 「邮件」 (not /inbox).
       window.history.replaceState({ idx: 1 }, '');
       open('/contacts?view=mail&tab=strangers');
       fireEvent.click(await threadRow('s1'));

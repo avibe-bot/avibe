@@ -2,7 +2,7 @@
 // Reuses `ProposedContact` (no duplicate proposal logic) inside the `SendLetterCard` frame,
 // reads live state from `useFriends` (synced via `mail.friends.updated`), and turns into one
 // quiet line once answered.
-import { useContext } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { ChevronRight } from 'lucide-react';
@@ -110,16 +110,29 @@ function MailProposalLive({
   const sharedFriends = useContext(ChatMailFriendsContext);
   const localFriends = useFriends({ enabled: sharedFriends === null });
   const friends = sharedFriends ?? localFriends;
+  const [mountedAtVersion] = useState(() => friends.snapshotVersion);
+  const requestedRef = useRef(false);
 
   const listReady = friends.enabled && friends.loaded && friends.available && !friends.loadError;
+  const proposal = listReady ? friends.proposals.find((item) => item.id === proposalId) : undefined;
+  const cardHref = listReady && !proposal ? findContactCardHref(address, friends.friends, friends.own) : null;
+  const answeredAfterMount = friends.snapshotVersion > mountedAtVersion;
+  const needsFreshRead = listReady && !proposal && !cardHref && !answeredAfterMount;
 
-  // Contacts list not yet loaded or unreadable: keep the message's plain line,
-  // no buttons, and never claim "not in your Contacts" before the list has answered.
-  if (!listReady) {
+  useEffect(() => {
+    if (needsFreshRead && !requestedRef.current) {
+      requestedRef.current = true;
+      friends.requestFreshAfter(mountedAtVersion);
+    }
+  }, [friends, mountedAtVersion, needsFreshRead]);
+
+  // Contacts list not yet loaded/readable, or only an older shared snapshot exists
+  // that predates this card: keep the message's plain line, no buttons, and never
+  // claim "not in your Contacts" until an answer arrives after the card appeared.
+  if (!listReady || needsFreshRead) {
     return <p className="px-1 text-sm leading-relaxed text-foreground">{line}</p>;
   }
 
-  const proposal = friends.proposals.find((item) => item.id === proposalId);
   if (proposal) {
     const bot = proposal.bot ? botForHandle(proposal.bot) : undefined;
     const partnerName = resolvePartnerDisplayName(
@@ -138,7 +151,6 @@ function MailProposalLive({
     );
   }
 
-  const cardHref = findContactCardHref(address, friends.friends, friends.own);
   return <MailProposalSettledLine address={address} cardHref={cardHref} />;
 }
 
@@ -157,5 +169,5 @@ export default function MailProposalInChat({
   if (readOnly || !letters || !capabilities.is_instance_owner) {
     return <p className="px-1 text-sm leading-relaxed text-foreground">{line}</p>;
   }
-  return <MailProposalLive proposalId={proposalId} address={address} line={line} />;
+  return <MailProposalLive key={proposalId} proposalId={proposalId} address={address} line={line} />;
 }

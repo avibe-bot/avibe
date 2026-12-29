@@ -20,6 +20,8 @@ import { useCardOpen } from './useCardOpen';
 export type FirstLetterRowProps = {
   letter: InboxFirstLetter;
   surface?: 'page' | 'peek';
+  /** True only when navigating from the Inbox itself so Back can pop one step to it. */
+  fromInboxRow?: boolean;
   /** The minute it is now: relative timestamps advance when this ticks. */
   minute: number;
   t: TFunction;
@@ -29,6 +31,7 @@ export type FirstLetterRowProps = {
 export const FirstLetterRow = memo(function FirstLetterRow({
   letter,
   surface = 'page',
+  fromInboxRow = surface === 'page',
   minute: _minute,
   t,
   onOpen,
@@ -71,6 +74,7 @@ export const FirstLetterRow = memo(function FirstLetterRow({
           title={(
             <Link
               to={href}
+              state={fromInboxRow ? { fromInboxRow: true } : undefined}
               {...opens.link}
               draggable={false}
               className="min-w-0 flex-1 truncate text-scope-row font-medium leading-5 text-foreground focus-visible:outline-none"
