@@ -9,7 +9,9 @@ preserved on `feat/runtime-restart-retirement-full` at `2ee7423309`.
   under the delivery writer lock. A matching restore takes no write
   lock. The old same-session decimal task id provides no generation evidence.
   Record the wait notice after delivery. A restart retries an undelivered notice
-  and resumes observation, with no abort, attempt budget or reminder.
+  and resumes observation, with no abort, attempt budget or reminder. Resolve
+  the original Delivery room again on every send, including held retries. If
+  the room cannot be proved, persist locally without sending to the main chat.
 - [x] Observe an existing generation only. Require readable inactive status and
   an empty V2 inbox, including after process loss. Missing evidence keeps the
   queue closed. No observer launches a server, consumes inbox work or sends input.
@@ -26,6 +28,8 @@ preserved on `feat/runtime-restart-retirement-full` at `2ee7423309`.
   The [V2.0.32 inbox migration](https://github.com/anomalyco/opencode/blob/843a6c514e606b436a7fe713422ace0a93ad3d61/packages/core/src/database/migration/20260812181746_session_inbox.ts)
   defines `session_inbox.session_id`. The [inbox implementation](https://github.com/anomalyco/opencode/blob/843a6c514e606b436a7fe713422ace0a93ad3d61/packages/core/src/session/inbox.ts)
   removes delivered and cancelled rows, so any row for this session means pending work.
+  Clear a confirmed original generation's marker before the Turn transaction
+  removes its matching poll and starts the successor. Never clear a replacement.
   A proven end releases the queue with the existing no-terminal-result failure.
   Leave any answer in native history. Replaying answers is a separate change:
   it needs the full final-message route, including the send-only re-ask.

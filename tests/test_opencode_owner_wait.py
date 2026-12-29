@@ -56,7 +56,20 @@ def chat(managers, tmp_path, monkeypatch, request):
                 workdir=str(tmp_path),
             )
         )
-        _claim_start(conn, turns, SID, TID, "initial", "old request", workdir=str(tmp_path))
+        with monkeypatch.context() as patch:
+            if getattr(request, "param", None) == "scheduled":
+                from tests import test_opencode_v2_recovery_f3_f6 as recovery
+
+                def scheduled(*args, **kwargs):
+                    return deliveries.message_snapshot(
+                        scope_id=None, session_id=SID, platform="avibe", author="user", source="harness",
+                        text="old request", metadata={"scheduled_provenance": {"platform_specific": {
+                            "delivery_override": {"platform": "avibe", "channel_id": "task-output"},
+                        }}},
+                    )
+
+                patch.setattr(recovery, "_human_message", scheduled)
+            _claim_start(conn, turns, SID, TID, "initial", "old request", workdir=str(tmp_path))
         turn = deliveries.get_turn(conn, TID)
         if "unaccepted" not in request.fixturenames and getattr(request, "param", None) != "claimed":
             deliveries.bind_native_start(
@@ -839,3 +852,99 @@ def test_isolation_notice_explains_lost_native_context():
     for lang, phrase in [("en", "no longer remembers"), ("zh", "不记得前面聊过什么")]:
         catalog = json.loads((Path(__file__).parents[1] / "vibe" / "i18n" / f"{lang}.json").read_text())
         assert phrase in catalog["turn"]["interrupted"]["ownerAbandoned"]
+
+
+@pytest.mark.parametrize("chat", ["direct", "held", "unknown", "scheduled"], indirect=True)
+async def test_owner_notices_follow_original_room_on_send_and_retry(chat, monkeypatch):
+    """MESSAGE-DELIVERY-353/354. Exercise real notice dispatch and the Web transcript."""
+    from sqlalchemy import select
+    from storage import rooms
+    from storage.models import message_deliveries, messages
+    from tests.test_message_dispatcher_turn_end import _Controller
+
+    route = chat.control
+    topic = "topabcdefghjk"
+    if route != "scheduled":
+        _seed_session(chat.engine, topic)
+        with chat.engine.begin() as conn:
+            conn.execute(update(message_deliveries).where(message_deliveries.c.id == "initial").values(room_id=topic))
+    monkeypatch.setattr(rooms, "person_of", lambda conn, room: SID if route != "unknown" else None)
+    monkeypatch.setattr("storage.db.get_cached_sqlite_engine", lambda: chat.engine)
+    monkeypatch.setattr("core.message_mirror.get_cached_sqlite_engine", lambda: chat.engine)
+    dispatcher = _Controller("avibe")
+    dispatcher.session_turns = chat.turns
+    controller = chat.turns.controller
+    monkeypatch.setattr(controller, "emit_agent_message", dispatcher.emit_agent_message, raising=False)
+    monkeypatch.setattr(controller, "is_im_transport_ready", lambda _: route != "held", raising=False)
+    monkeypatch.setattr(chat.turns, "_report_interrupted_turn", type(chat.turns)._report_interrupted_turn.__get__(chat.turns))
+    server = SimpleNamespace(
+        generation_id="observed", protocol="v2", active_run_sessions=set(),
+        get_session_status=AsyncMock(return_value={"type": "busy"}),
+        list_pending_inbox_items=AsyncMock(return_value=[]), abort_session=AsyncMock(),
+    )
+    await chat.attach(server).restore_active_polls()
+    await asyncio.gather(*chat.turns._owner_notices)
+    assert (await chat.turns.cancel(SID, person_stop=True))["ok"]
+    await asyncio.gather(*chat.turns._owner_notices)
+    if route == "held":
+        assert not dispatcher.im_client.sent
+        monkeypatch.setattr(controller, "is_im_transport_ready", lambda _: True)
+        assert await chat.turns.notify_transport_ready("avibe") == 2
+    with chat.engine.connect() as conn:
+        rooms_written = conn.execute(select(messages.c.session_id).where(messages.c.type == "notify")).scalars().all()
+    if route == "unknown":
+        assert not dispatcher.im_client.sent
+        assert rooms_written == [SID, SID]
+    else:
+        target = SID if route == "scheduled" else topic
+        assert [item[0] for item in dispatcher.im_client.sent] == [target, target]
+        assert rooms_written == [target, target]
+
+
+@pytest.mark.parametrize("successor", [False, True])
+async def test_confirmed_owner_drains_before_successor_can_reuse_session(chat, monkeypatch, successor):
+    """MESSAGE-DELIVERY-353. A confirmed owner leaves no busy marker behind."""
+    from storage.models import message_deliveries
+
+    if not successor:
+        with chat.engine.begin() as conn:
+            conn.execute(message_deliveries.delete().where(message_deliveries.c.id == "next"))
+    server = SimpleNamespace(
+        generation_id="observed", protocol="v2", active_run_sessions={OLD},
+        get_session_status=AsyncMock(return_value={"type": "idle"}),
+        list_pending_inbox_items=AsyncMock(return_value=[]),
+    )
+    agent = chat.attach(server)
+    before_start = []
+    start = chat.turns._start_persisted_turn
+
+    async def reuse(*args, **kwargs):
+        before_start.append(set(server.active_run_sessions))
+        await server.mark_run_active(OLD)
+        return await start(*args, **kwargs)
+
+    monkeypatch.setattr(chat.turns, "_start_persisted_turn", reuse)
+    await agent.restore_active_polls()
+    await asyncio.wait_for(chat.turns._owner_observers[TID], 2)
+    assert before_start == ([set()] if successor else [])
+    assert server.active_run_sessions == ({OLD} if successor else set())
+    assert not chat.sessions.get_active_poll(OLD)
+
+
+@pytest.mark.parametrize("changed", ["poll", "generation"])
+async def test_confirmed_owner_does_not_clear_a_different_run_marker(chat, changed):
+    """MESSAGE-DELIVERY-353. A new poll or different generation is not this owner."""
+    from storage.opencode_owner import poll_owner
+
+    owner = poll_owner(chat.poll.to_dict())
+    server = SimpleNamespace(
+        generation_id="observed" if changed == "poll" else "replacement", protocol="v2", active_run_sessions={OLD},
+        list_pending_inbox_items=AsyncMock(return_value=[]), get_session_status=AsyncMock(return_value={"type": "idle"}),
+    )
+    agent = chat.attach(server)
+    if changed == "poll":
+        chat.poll.processing_indicator["delivery_start_attempt_id"] = deliveries.new_attempt_id()
+        chat.sessions.update_active_poll_state(OLD, processing_indicator=chat.poll.processing_indicator)
+    assert await agent.retire_confirmed_owner(owner) is (changed == "generation")
+    assert server.active_run_sessions == {OLD}
+    assert chat.sessions.get_active_poll(OLD)

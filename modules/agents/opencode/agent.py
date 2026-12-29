@@ -2548,8 +2548,18 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                         exc_info=True,
                     )
 
+    async def retire_confirmed_owner(self, owner: dict) -> bool:
+        """Clear only the original adopted marker; the Turn transaction owns the poll CAS."""
+        server = self._runtime.generation(owner["generation"]) if self._runtime.adopted else None
+        if server is None or owner["native"] not in server.active_run_sessions:
+            return True
+        poll = await asyncio.to_thread(self.sessions.get_active_poll, owner["native"])
+        if not poll or poll_owner(poll.to_dict()) != owner:
+            return False
+        return await self._retire_active_poll(server, owner["native"], marker_only=True)
+
     async def _retire_active_poll(
-        self, server: Any, session_id: str, *, stopped_poll: Any = None,
+        self, server: Any, session_id: str, *, stopped_poll: Any = None, marker_only: bool = False,
     ) -> bool:
         try:
             await server.mark_run_inactive(session_id)
@@ -2559,10 +2569,12 @@ class OpenCodeAgent(OpenCodeMessageProcessorMixin, BaseAgent):
                 session_id,
             )
             return False
-        if stopped_poll is None:
-            await self._remove_active_poll_off_loop(session_id)
-        else:
-            await self._remove_settled_poll(stopped_poll, stopped=True)
+        # For a refused restore the Turn transaction deletes the exact poll.
+        if not marker_only:
+            if stopped_poll is None:
+                await self._remove_active_poll_off_loop(session_id)
+            else:
+                await self._remove_settled_poll(stopped_poll, stopped=True)
         # A retiring generation may have just drained.
         self._schedule_reap()
         return True
