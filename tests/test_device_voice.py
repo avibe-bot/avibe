@@ -210,7 +210,8 @@ async def test_real_two_turn_socket_codec_host_cloud(plugin, controller, monkeyp
                                               ("self.audio_speaker.set_volume", {"volume": 55})]),
                     ("屏幕暗一点", "亮度调到35%了。", [("self.get_device_status", {}),
                                               ("self.screen.set_brightness", {"brightness": 35})]),
-                    ("深色模式", "已切到深色。", [("self.screen.set_theme", {"theme": "dark"})])]
+                    ("深色模式", "这台设备不支持切换深浅色模式。", []),
+                    ("静音", "音量最低只能调到10。", []), ("亮度调到9", "亮度最低只能调到10%。", [])]
     transcripts = iter([item[0] for item in controls] + ["苹果是什么颜色？", "那它可以吃吗？", "先不聊了"])
     provider_calls = []
     full_answers = [
@@ -1038,7 +1039,7 @@ async def test_control_correlation_limits_and_failures(plugin):
 
     frames = []
     responses = iter([{"audio_speaker": {"volume": 99}}, True, {"screen": {"brightness": 5}}, True,
-                      False, "error", "drop", True])
+                      "unsupported", "error", "drop", True])
 
     async def send(request):
         frames.append(request["payload"]["params"])
@@ -1048,6 +1049,8 @@ async def test_control_correlation_limits_and_failures(plugin):
             {"type": "text", "text": json.dumps(value)}]}}
         device.receive({**request, "session_id": "another", "payload": {**payload, "error": {}}})
         device.receive({**request, "payload": {**payload, "id": identity - 1, "error": {}}})
+        if value == "unsupported":
+            payload = {"jsonrpc": "2.0", "id": identity, "error": {"message": "tool_not_available"}}
         if value == "error":
             payload = {"jsonrpc": "2.0", "id": identity, "error": {"message": "private"}}
         if value != "drop":
@@ -1062,19 +1065,25 @@ async def test_control_correlation_limits_and_failures(plugin):
     device.negotiate({"mcp": True, "avibe_voice_mcp": 1})
     assert await device.run("声音大一点") == "音量调到100了。"
     assert frames[-1]["arguments"] == {"volume": 100}
-    assert await device.run("屏幕暗一点") == "亮度调到0%了。"
-    assert frames[-1]["arguments"] == {"brightness": 0}
+    assert await device.run("屏幕暗一点") == "亮度调到10%了。"
+    assert frames[-1]["arguments"] == {"brightness": 10}
     assert "不支持" in await device.run("浅色模式")
+    assert "不支持" in await device.run("亮度调到40")
     assert await device.run("亮度调到50") == UNKNOWN
     assert "超时" in await device.run("设备状态")
     assert await device.run("亮度调到60") == "亮度调到60%了。"
     with pytest.raises(ValueError, match="unsupported_tool"):
         await device._call("self.reboot")
+    with pytest.raises(ValueError, match="unsupported_tool"):
+        await device._call("self.screen.set_theme", theme="dark")
+    for invalid in (0, 9, 101, 30.9, True):
+        with pytest.raises(ValueError):
+            await device._call("self.audio_speaker.set_volume", volume=invalid)
     assert len(frames) == 8
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("command, expected", [("音量调到六十", 60), ("静音", 0)])
+@pytest.mark.parametrize("command, expected", [("音量调到六十", 60), ("音量调到十", 10)])
 async def test_absolute_volume_reads_once_and_requires_positive_ack(plugin, command, expected):
     from avibe_device.controls import DeviceControls, UNKNOWN
 
@@ -1089,6 +1098,9 @@ async def test_absolute_volume_reads_once_and_requires_positive_ack(plugin, comm
 
     device = DeviceControls("session", send)
     device.negotiate({"mcp": True, "avibe_voice_mcp": 1})
+    for phrase in ("静音", "音量调到0", "亮度调到九"):
+        assert "最低" in await device.run(phrase)
+    assert not calls
     assert await device.run(command) == "设备未能调整音量。"
     assert calls == [{"name": "self.get_device_status", "arguments": {}},
                      {"name": "self.audio_speaker.set_volume", "arguments": {"volume": expected}}]

@@ -43,11 +43,13 @@ overlap work: `answer_ms` ends when the first sentence is available,
 ## Spoken responses
 
 On paired boards with both `features.mcp: true` and integer `features.avibe_voice_mcp: 1`,
-Avibe transcribes first. Say “声音大一点”, “音量调到 60”, “屏幕暗一点”, “深色模式”,
-“还有多少电” or “设备状态”. Relative changes use 15 points, bounded to 0–100.
+Avibe transcribes first. Say “声音大一点”, “音量调到 60”, “屏幕暗一点”, “还有多少电”
+or “设备状态”. Relative changes use 15 points, bounded to 10–100. The board needs
+audible confirmations and a visible face. Mute, settings below 10 and theme
+changes get a local explanation without a device write.
 Commands run on the current device before playback, with a shared 1.2-second limit.
 The device voice history stores the command and spoken response separately from Bot
-context. Muting also silences the confirmation. Other requests use the text chat
+context. Other requests use the text chat
 and speech path. An older board advertising only `mcp` keeps its existing routing.
 
 By default a completed recording first goes to a host-owned Cloud WebSocket. The Cloud fixes

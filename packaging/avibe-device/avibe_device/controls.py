@@ -6,7 +6,6 @@ import re
 STATUS = "self.get_device_status"
 VOLUME = "self.audio_speaker.set_volume"
 BRIGHTNESS = "self.screen.set_brightness"
-THEME = "self.screen.set_theme"
 UNKNOWN = "没有收到设备的有效确认，请检查设备状态。"
 DIGITS = "零一二三四五六七八九"
 NUMBERS = {str(n): n for n in range(101)}
@@ -67,8 +66,13 @@ class DeviceControls:
             self.pending.set_result(payload)
 
     async def _call(self, name, **arguments):
-        if not self.enabled or name not in {STATUS, VOLUME, BRIGHTNESS, THEME}:
+        allowed = {STATUS: set(), VOLUME: {"volume"}, BRIGHTNESS: {"brightness"}}
+        if not self.enabled or name not in allowed or arguments.keys() != allowed[name]:
             raise ValueError("unsupported_tool")
+        if name != STATUS:
+            value, = arguments.values()
+            if percentage(value) < 10:
+                raise ValueError("invalid_argument")
         self.sequence += 1
         self.pending = asyncio.get_running_loop().create_future()
         try:
@@ -99,7 +103,7 @@ class DeviceControls:
         try:
             return await asyncio.wait_for(self._execute(*command), 1.2)
         except UnsupportedTool as error:
-            label = {STATUS: "查询状态", BRIGHTNESS: "调亮度", VOLUME: "调音量", THEME: "切换主题"}[str(error)]
+            label = {STATUS: "查询状态", BRIGHTNESS: "调亮度", VOLUME: "调音量"}[str(error)]
             return f"这台设备不支持{label}。"
         except asyncio.TimeoutError:
             return "设备响应超时，暂时无法确认结果。"
@@ -108,9 +112,9 @@ class DeviceControls:
 
     async def _execute(self, field, target):
         if field == "theme":
-            if await self._call(THEME, theme=target) is not True:
-                return "这台设备不支持切换主题。"
-            return "已切到深色。" if target == "dark" else "已切到浅色。"
+            return "这台设备不支持切换深浅色模式。"
+        if type(target) is int and target < 10:
+            return "音量最低只能调到10。" if field == "volume" else "亮度最低只能调到10%。"
         # The speaker tool requires a fresh status even for an absolute volume.
         if field != "brightness" or target in ("+", "-"):
             status = await self._call(STATUS)
@@ -124,13 +128,13 @@ class DeviceControls:
                         f"亮度{percentage(status['screen']['brightness'])}%。")
             current = percentage(status["audio_speaker" if field == "volume" else "screen"][field])
             if target in ("+", "-"):
-                target = min(100, max(0, current + (15 if target == "+" else -15)))
+                target = min(100, max(10, current + (15 if target == "+" else -15)))
         if field == "volume":
             if await self._call(VOLUME, volume=target) is not True:
                 return "设备未能调整音量。"
-            return f"音量调到{target}了。" if target else "已静音。"
+            return f"音量调到{target}了。"
         if await self._call(BRIGHTNESS, brightness=target) is not True:
-            return "这台设备不支持调亮度。"
+            return "设备未能调整亮度。"
         return f"亮度调到{target}%了。"
 
 
