@@ -655,7 +655,8 @@ def _send_letter(args: argparse.Namespace) -> int:
     if outcome == "asks":
         stands = payload.get("stands_in")
         # Before the reason: a partner that reads only the first line would tell its user the whole mail once more.
-        line = (f"Your user gets this mail on a card in Avibe{f', in {_shown_addr(stands)}' if stands else ''}: receiver, subject, the whole text and the files stand there, so do not repeat them. "
+        kind, parts = ("mail", "receiver, subject, the whole text and the files") if payload.get("ordinary") else ("letter", "receiver and the whole text")
+        line = (f"Your user gets this {kind} on a card in Avibe{f', in {_shown_addr(stands)}' if stands else ''}: {parts} stand there, so do not repeat them. "
                 "Only if they asked in a chat app, say that it waits in Avibe. "
                 f"{outcome_sentence(str(payload.get('why')), shown)} For your commands only, not for your user, its number: {shown}/{number}{answering}.")
         _success(shown, number, run_id=None, human=line, outcome="waiting_for_your_user", note=line)

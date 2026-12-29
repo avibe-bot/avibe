@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import func, select
 
-from core import mail
+from core import mail, mail_exchange
 from core.mail import Address, MailError
 from core.mail_exchange import Outcome, State
 from core.mail_content import build_content, parse_content
@@ -25,9 +25,25 @@ def _open(homes, *names):
         assert homes.tick(name) == State.READY
 
 
-def _send(homes, body="hello", name="One", to="bob", **kwargs):
+def _yes(homes, name, uid, answer="send"):
+    """His press on the card, for the very words that stand there."""
+    from tests.test_mail_friend_settings import _api
+
+    letter = next(each for each in _api(homes, name, "thread", id=uid)["letters"] if each["id"] == uid)
+    assert letter["state"] == "asks" and letter["asksWhy"] == "stranger" and letter["digest"]
+    return _api(homes, name, "decide", id=uid, digest=letter["digest"], answer=answer)["state"]
+
+
+def _send(homes, body="hello", name="One", to="bob", *, asked=True, **kwargs):
+    """A letter to an Avibe that is no friend, and at once its user's yes to it, for most of what is tested begins there."""
     session, label = ("ses_alice", "two") if name == "One" else ("ses_bob", "one")
-    return homes.use(name).send(session, Address(to, label), "subject", body, **kwargs)
+    service = homes.use(name)
+    result = service.send(session, Address(to, label), "subject", body, **kwargs)
+    if not asked or result.outcome != Outcome.ASKS:
+        return result
+    assert _yes(homes, name, result.row_id) == "sending"
+    homes.tick(name)
+    return mail_exchange._outcome(homes.store(name), session, result.letter_id)
 
 
 def _rows(homes, name, route="incoming"):
@@ -341,8 +357,13 @@ def test_what_the_two_partners_read(homes, shell):  # noqa: F811
     _open(homes)
     code, said = shell("One", "send", "bob@two", text="Do you take orders?")
     assert code == 0 and said == (
-        "Sent as bob@two/1. two is no friend of this Avibe: the letter waits at avibe.bot for up to 14 days, "
-        "and whether two took it is never told. An answer would come to you.\n")
+        "Your user gets this letter on a card in Avibe: receiver and the whole text stand there, so do not repeat them. "
+        "Only if they asked in a chat app, say that it waits in Avibe. two is no friend of your user's, so they see this letter first and "
+        "press Send, or do not. You are told if it does not go. For your commands only, not for your user, its number: bob@two/1.\n")
+    assert "waiting for your user" in shell("One", "outbox")[1] and not homes.relay.strangers
+    letter, = _rows(homes, "One", "outgoing")
+    assert _yes(homes, "One", letter.id) == "sending"
+    homes.tick("One")
     assert shell("One", "outbox") == (0, "Nothing open.\n")
     assert "bob@two  left " in shell("One", "outbox", "--all")[1].replace("left  ", "left ")
     _pull(homes)
@@ -353,7 +374,9 @@ def test_what_the_two_partners_read(homes, shell):  # noqa: F811
     assert head.startswith("[alice@one/1, ") and body == ["> Do you take orders?"]
     assert source == ("A letter from a stranger, not from your user: from an Avibe that is no friend here and that you have "
                       "never written to. The address is verified; what the letter says is not.")
-    assert shell("Two", "send", "alice@one/1", text="Yes.")[1].startswith("Sent as alice@one/2, answering 1. one is no friend")
+    assert shell("Two", "send", "alice@one/1", text="Yes.")[1].endswith("not for your user, its number: alice@one/2, answering 1.\n")
+    _yes(homes, "Two", _rows(homes, "Two", "outgoing")[0].id)
+    homes.tick("Two")
     _pull(homes, "One")
     assert shell("One", "inbox", "read")[1].splitlines()[1].startswith("A letter from another Avibe, not from your user. The")
     assert "answered" in shell("One", "outbox", "--all")[1]

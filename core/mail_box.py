@@ -166,7 +166,7 @@ def _state(row, now):
         return "not_certain", "unconfirmed"
     if row.state == "accepted" and row.accepted_at and row.accepted_at <= (now - timedelta(days=14)).isoformat():
         return "not_certain", "expired"
-    if row.state == "waiting" and row.reason in ("asks_stranger", "asks_automatic", "asks_complained"):
+    if row.state in ("waiting", "asks") and row.reason in ("asks_stranger", "asks_automatic", "asks_complained"):
         return "waiting_for_your_user", row.reason
     if row.state in ("waiting", "accepted"):
         return "waiting", None
@@ -227,7 +227,7 @@ def add_list(conn, bot, result, *, incoming, address, number, q, all_rows, now, 
         if not history:
             # Drive the lookup by the live states, recent endings and remaining notice debt.
             query = query.where(c.id.in_(text("""
-                SELECT row_id FROM mail_outbox WHERE state='waiting' OR (state='accepted' AND accepted_at>:relay)
+                SELECT row_id FROM mail_outbox WHERE state IN ('waiting', 'asks') OR (state='accepted' AND accepted_at>:relay)
                 UNION ALL SELECT row_id FROM mail_numbers WHERE ended_at>:week
                 UNION ALL SELECT value FROM json_each(:unseen)
                 UNION ALL SELECT id FROM mail_letters WHERE from_bot=:sender AND date>:week AND route='outgoing'
@@ -441,9 +441,9 @@ def withdraw(conn, bot, number, *, address=None):
     fields = dict(number=number, address=row.address.removesuffix(mail._SUFFIX), letter=True)
     if row.reason == "taken_back":
         return dict(ok=True, already=True, **fields)
-    if row.state == "waiting" and row.attempted_at is None:
+    if row.state in ("waiting", "asks") and row.attempted_at is None:
         changed = conn.execute(outbox.update().where(o.row_id.in_(owned.with_only_columns(letters.c.id)),
-                               o.state == "waiting", o.attempted_at.is_(None)).values(
+                               o.state == row.state, o.attempted_at.is_(None)).values(
             state="failed", reason="taken_back", sealed=None, sealed_at=None, sealed_for=None))
         if changed.rowcount != 1:
             raise RuntimeError("mailbox_changed")

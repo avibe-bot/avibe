@@ -23,7 +23,7 @@ from uuid import uuid4
 from sqlalchemy import false, func, select
 from sqlalchemy.dialects.sqlite import insert
 
-from core import mail, mail_box, mail_files, mail_friends, mail_names, mail_threads
+from core import mail, mail_asks, mail_box, mail_files, mail_friends, mail_names, mail_threads
 from core.folder_health import read_folder_sync
 from core.mail import Address, Envelope, MailError
 from core.mail_content import _CONTROL
@@ -110,6 +110,12 @@ def forbidden(conn, scope: dict, bot: str, name: str, to: str) -> str | None:
     return None
 
 
+def asking(conn, scope: dict, bot: str) -> int:
+    """How many mails of this partner wait for its user."""
+    return conn.scalar(select(func.count()).select_from(_open(scope, "asks").add_columns(letters.c.id).join(
+        letters, letters.c.id == sending.c.row_id).where(letters.c.from_bot == bot).subquery()))
+
+
 def asks(conn, scope: dict, to: str, automatic: bool) -> str | None:
     """Why his user is to see this very mail before it goes, or None: he stands in Contacts, and that is his yes to all of them."""
     if not contact(conn, scope, to):
@@ -170,9 +176,8 @@ def draft(conn, binding: Binding, label: str, session_id: str, address: str, bod
     if parent is not None and _unproven(conn, scope, address, facts):
         raise MailError("unproven_answer")
     why = asks(conn, scope, address, bool(facts.get("auto")))
-    if why and conn.scalar(select(func.count()).select_from(_open(scope, "asks").add_columns(letters.c.id).join(
-            letters, letters.c.id == sending.c.row_id).where(letters.c.from_bot == bot).subquery())) >= ASKING:
-        raise MailError("too_many_waiting", limit=ASKING)
+    if why:
+        mail_asks.crowded(conn, scope, bot)
     if not body.strip() or "\0" in body:
         raise MailError("no_text")
     # As its user sees it, or the receiver would get a mail from nobody but an address. A name of which nothing may go out is none.

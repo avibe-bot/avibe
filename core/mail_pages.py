@@ -13,11 +13,11 @@ from datetime import timedelta
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
-from core import mail, mail_files, mail_list, mail_names, mail_people, mail_quiet, mail_threads
+from core import mail, mail_asks, mail_files, mail_list, mail_names, mail_people, mail_quiet, mail_threads
 from core.mail import MailError
 from core.mail_list import _among
 from core.mail_outside import NOBODY
-from storage.models import mail_friend_work as work, mail_letters as letters, mail_outbox as outbox, mail_sending as sending, state_meta
+from storage.models import mail_friend_work as work, mail_friends as friends, mail_letters as letters, mail_outbox as outbox, mail_sending as sending, state_meta
 
 PAGE = 30
 SHOWN = 60  # Letters of an open thread at once.
@@ -52,7 +52,8 @@ def _heads(conn, sources, keys, *, asked=None) -> dict[str, list]:
     c, facts = at.c, case((func.json_valid(at.c.outside), at.c.outside))
     sent = select(func.json_array_length(ours.c.files_json)).where(ours.c.row_id == c.id).scalar_subquery()
     stands = select(outbox.c.row_id).where(outbox.c.row_id == c.id, mail_threads.stands(outbox.c)).exists()
-    asks = select(outbox.c.row_id).join(ours, ours.c.row_id == outbox.c.row_id).where(outbox.c.row_id == c.id, outbox.c.state == "waiting", ours.c.state == "asks").exists()
+    asks = or_(select(outbox.c.row_id).where(outbox.c.row_id == c.id, outbox.c.state == "asks").exists(),
+               select(outbox.c.row_id).join(ours, ours.c.row_id == outbox.c.row_id).where(outbox.c.row_id == c.id, outbox.c.state == "waiting", ours.c.state == "asks").exists())
     rows = conn.execute(select(
         _key(c).label("key"), c.id, c.date, c.route, c.from_addr, c.to_addr, c.stranger, c.quiet, c.peer_instance_id,
         case((c.route == "outgoing", stands), else_=False).label("ours"),
@@ -121,6 +122,18 @@ def _alike(mine: str, there: str) -> int:
     return 1 if same_name and (borrowed or min(len(one), len(other)) > 3 and _slip(one, other)) else 0
 
 
+def _like_a_friend(conn, scope, address: str) -> dict | None:
+    """The same among Avibes: a friend's address that this one could be taken for. A name alone is nobody's, only the Avibe behind it is."""
+    mine, best = address.lower(), (0, None)
+    for entry in conn.execute(select(friends.c.name, friends.c.label, friends.c.nickname, friends.c.display_name).filter_by(**scope).where(
+            friends.c.state.in_(("friend", "stopped"))).order_by(friends.c.label)).all():
+        # As if each Avibe were a domain, which is how somebody reads it.
+        theirs = f"{entry.name or mine.partition('@')[0]}@{entry.label}"
+        if theirs != mine and (alike := _alike(mine + ".avibe", theirs + ".avibe")) > best[0]:
+            best = alike, dict(name=entry.nickname or entry.display_name or theirs, address=theirs)
+    return best[1]
+
+
 def _lookalike(conn, scope, address: str) -> dict | None:
     """Somebody in his Contacts whose address this could be taken for, and is not."""
     mine, best = address.lower(), (0, None)
@@ -137,6 +150,8 @@ def _question(conn, scope, row) -> dict:
     """What he has to know before he says yes to a mail of ours that waits. Asked anew each time: he may have added him since."""
     c, address = letters.c, row.to_addr
     before = conn.scalar(select(c.id).where(c.peer_instance_id == row.peer_instance_id, c.id != row.id).limit(1))
+    if row.digest is None:  # To an Avibe that is no friend. It has no subject, no files and no other reason.
+        return dict(asksWhy="stranger", first=not before, lookalike=_like_a_friend(conn, scope, address.removesuffix(mail._SUFFIX)), digest=mail_asks.digest(conn, scope, row.id))
     return dict(asksWhy=row.why, first=row.why == "stranger" and not before, lookalike=_lookalike(conn, scope, address) if row.why == "stranger" else None, digest=row.digest)
 
 
@@ -233,7 +248,9 @@ def _sent(row) -> dict:
     if not row["mine"]:
         return {}
     told = {key: row[key] for key in ("state", "reason", "uncertain")}
-    return dict(state=told["state"]) if row["ordinary"] else dict(delivery=told)
+    if row["ordinary"] or told["state"] == "asks":
+        return dict(state=told["state"])
+    return dict(state=told["reason"]) if told["reason"] in ("declined", "undecided", "label_changed") else dict(delivery=told)  # He was asked, and it ended there.
 
 
 def _find(conn, scope, uid, strangers) -> tuple[str, list]:
