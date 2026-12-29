@@ -1350,105 +1350,7 @@ class Red:
     symptom: str
 
 
-def _cells(section, columns, rows):
-    return [(section, row, column) for column in columns for row in rows]
-
-
-_LIFECYCLE = ("config_credentials_replaced", "config_damaged", "channel_closed", "controller_stopped",
-              "controller_handover", "pairing_retired", "reset_marker")
-_STALE_ADMISSION = ("receipt_rollover", *_LIFECYCLE, "link_revoked", "owner_changed",
-                    "rollover_with_channel_closed", "rollover_with_config_damaged")
-_NOTIFIED = "a stale connection was notified"
-_RED_FAMILIES: dict[str, tuple[str, list[tuple[str, str, str]]]] = {
-    "attach installs the connection after its preflight; its predecessor writer re-checks no receipt, link or "
-    "authority age": ("a stale admission was attached", _cells(
-        "account", ["attach"], ["receipt_rollover", "link_revoked", "owner_changed", "authority_aged"])),
-    "attach tears down the previous connection before any writer re-checks the new admission": (
-        "a stale attach tore down the previous connection", _cells(
-            "account", ["attach"], [*_LIFECYCLE, "rollover_with_channel_closed", "rollover_with_config_damaged"])),
-    "post-authenticate ticket creation re-checks only the registration, not lifecycle, link or authority age": (
-        "a ticket was issued for a stale admission", _cells(
-            "account", ["ticket"], ["config_damaged", "channel_closed", "controller_stopped", "controller_handover",
-                                    "link_revoked", "owner_changed", "authority_aged"])),
-    "a rollover during refresh is classified as unavailable (pause) instead of registration_changed": (
-        "a receipt rollover did not release the connection",
-        _cells("account", ["refresh_200", "refresh_recovery"], ["receipt_rollover"])),
-    "a late access_denied is classified before the receipt; the revoke guard compares no receipt and revokes "
-    "the replacement link": ("a stale result changed durable links",
-                             _cells("account", ["refresh_403"], ["receipt_rollover"])),
-    "generic unavailability preempts a proven rollover, so the connection pauses instead of reconnecting": (
-        "a receipt rollover did not release the connection",
-        _cells("account", ["refresh_200", "refresh_403", "refresh_recovery"],
-               ["rollover_with_channel_closed", "rollover_with_config_damaged"])),
-    "refresh applies its authority without bounding the request's age at apply time": (
-        "stale authority was installed", _cells("account", ["refresh_200"], ["authority_aged"])),
-    "a paused hold re-attaches on a refresh result whose age is not bounded at apply time": (
-        "a stale refresh re-attached the hold", _cells("account", ["refresh_recovery"], ["authority_aged"])),
-    "a late denial revokes without bounding the request's age at the revoke writer": (
-        "a stale result changed durable links", _cells("account", ["refresh_403"], ["authority_aged"])),
-    "authenticate maps a late denial to invalid_link and revokes after the request aged or its owner "
-    "observation expired": ("stale definitive refusal: invalid_link", _cells(
-        "account", ["authenticate_403"], ["authority_aged", "observation_expired"])),
-    "authenticate returns its authority without bounding the request's age": (
-        "stale authority was returned to the caller", _cells("account", ["authenticate_200"], ["authority_aged"])),
-    "active revoke compares no receipt and revokes after a rollover": (
-        "a stale result changed durable links",
-        _cells("account", ["revoke"], ["receipt_rollover"]) + _cells("config", ["revoke"], ["receipt_rollover"])),
-    "the take-back writer compares no receipt": (
-        "a stale take-back ended the grant",
-        _cells("account", ["take_back"], ["receipt_rollover"]) + _cells("config", ["take_back"], ["receipt_rollover"])),
-    "snapshot queues browser.read for an already recovered hold without re-checking the admission": (
-        "a stale connection was asked to read the page", _cells("account", ["snapshot_request"], _STALE_ADMISSION)),
-    "the park and resume notifications are sent from the cached connection without re-checking its admission": (
-        _NOTIFIED,
-        _cells("account", ["wait_for_user", "resume_reply"], ["receipt_rollover", "authority_aged"])
-        + _cells("config", ["wait_for_user", "resume_reply"], ["receipt_rollover"])
-        + _cells("account", ["resume_reply_send"], [
-            "receipt_rollover", "config_credentials_replaced", "config_damaged", "controller_stopped",
-            "controller_handover", "reset_marker", "authority_aged", "rollover_with_config_damaged"])),
-    "a resumed hold whose receipt rolled over keeps its connection instead of releasing it for reconnect": (
-        "a proven receipt rollover did not release the connection for reconnect",
-        _cells("account", ["resume_reply_send"], ["rollover_with_channel_closed"])),
-    "compare-and-clear ignores the reset marker and clears the receipt during a reset": (
-        "a stale result changed durable key", _cells("publication", ["publication_refusal"], ["reset_marker"])),
-    "the journal commit and the final receipt write never compare the endpoint snapshot; endpoints_current is "
-    "checked only before a send, and an identity-only result has no snapshot at all": (
-        "a publication that consumed a withdrawn endpoint snapshot was reported as current",
-        _cells("endpoint_publication", ["ack_reply", "ack_writer", "readback_landed"],
-               ["lan_removed", "listener_stopped"])
-        + _cells("endpoint_publication", ["claim_reply"], ["https_only_stopped"])),
-    "the verifier commits a high-water bump decided from an observation read for a withdrawn snapshot; the "
-    "journal commit re-checks scope, not the endpoint snapshot": (
-        "advanced the journal's high-water generation",
-        _cells("endpoint_publication", ["frozen_high"], ["lan_removed"])),
-    "the verifier commits a conflict decided from an observation read for a withdrawn or stopped snapshot": (
-        "ended as browser_publication_pairing_required",
-        _cells("endpoint_publication", ["frozen_conflict"], ["lan_removed", "listener_stopped",
-                                                             "https_only_stopped"])),
-    "after a LAN withdrawal the stale snapshot still sends its identity-only first PUT or claim POST "
-    "(endpoints_current guards only endpoint-bearing PUTs) and records the reply as its acknowledgement": (
-        "recorded an acknowledgement the frozen evidence and the peer reply do not prove",
-        _cells("endpoint_publication", ["first_put", "claim_presend"], ["lan_removed"])),
-    "a stopped listener's publisher still sends identity-only PUTs and claim POSTs; endpoints_current guards "
-    "only endpoint-bearing PUTs": (
-        "a PUT or POST was sent after the listener stopped accepting",
-        _cells("endpoint_publication", ["first_put", "claim_presend", "frozen_high"],
-               ["listener_stopped", "https_only_stopped"])),
-    "a definitive 409 clears the receipt even after its endpoint snapshot was withdrawn": (
-        "the stale publication result rewrote or cleared the local receipt",
-        _cells("endpoint_publication", ["refusal_409"], ["lan_removed", "listener_stopped"])),
-    "an exceptional _serve exit leaves accepting() true: the publisher keeps advertising the closed port": (
-        "started after the listener stopped accepting", _cells("listener", ["endpoint_presend"], ["listener_crashed"])),
-    "an exceptional _serve exit never lets the listener thread return": (
-        "the listener thread did not finish",
-        _cells("listener", ["endpoint_liveness", "listener_close"], ["listener_crashed"])),
-    "a raising close aborts the final gather, so sibling closes never complete": (
-        "close never completed", _cells("listener", ["listener_close"], ["close_fault"])),
-    "a late 200 folds _require_connection's owner refusal into authorization_unavailable, so a current owner "
-    "change pauses the connection while a late 403 ends it as invalid_link": (
-        "a proven current revocation did not end the connection as invalid_link",
-        _cells("account", ["refresh_200", "refresh_recovery"], ["owner_changed"])),
-}
+_RED_FAMILIES: dict[str, tuple[str, list[tuple[str, str, str]]]] = {}
 RED: dict[tuple[str, str, str], Red] = {}
 
 
@@ -1567,7 +1469,7 @@ def test_endpoint_cell(request, monkeypatch, tmp_path, section, row, column):
 _LETTER = {APPLIED: "A", RECONNECT: "R", UNKNOWN: "U", DROPPED: "D", PENDING: "P", FRESH: "F", CURRENT: "C",
            "holds": "H"}
 STATUS_PATH = "docs/plans/browser-continuity-matrix/MATRIX-STATUS.md"
-TARGET = "origin/master 4f555291fa"
+TARGET = "browser continuity commit boundary"
 EXCLUDED_CONSUMERS = {
     "stream require_live, _watch_retirement and the handshake _respond": "local transport gates that abort a "
     "transport and install no authority or durable result (vibe/ui_browser_account_channel.py)",

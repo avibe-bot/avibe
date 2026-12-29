@@ -3,7 +3,7 @@
 Generated from `tests/test_browser_continuity_matrix.py` by
 `python -m tests.test_browser_continuity_matrix`. Do not edit by hand.
 
-Target: `origin/master 4f555291fa`. Executable cells: **486**. Red on the target: **94**.
+Target: `browser continuity commit boundary`. Executable cells: **486**. Red on the target: **0**.
 
 Every executable cell builds the same hermetic world (temporary `AVIBE_HOME`, real config writer,
 real SQLite registry, a real owner decision and Controller lifetime, a receipt published through
@@ -62,23 +62,23 @@ Oracle notes:
 | invalidator | `install` | `authenticate_200` | `authenticate_403` | `ticket` | `attach` | `refresh_200` | `refresh_403` | `refresh_recovery` | `revoke` | `create` | `click` | `recover` | `take_back` | `offer_frame` | `snapshot_request` | `snapshot_frame` | `snapshot_upload` | `snapshot_return` | `wait_for_user` | `resume_reply` | `resume_reply_send` | `register_continuation` |
 | --- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
 | `none` | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A | A |
-| `receipt_rollover` | R | R | R | R | **R!** | **R!** | **R!** | **R!** | **R!** | R | R | R | **R!** | R | **R!** | R | R | R | **D!** | **D!** | **D!** | A |
-| `config_credentials_replaced` | U | U | U | U | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | U | **D!** | U |
-| `config_damaged` | U | U | U | **U!** | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | U | **D!** | U |
-| `channel_closed` | U | U | U | **U!** | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | U | D | U |
-| `controller_stopped` | U | U | U | **U!** | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | U | **D!** | U |
-| `controller_handover` | U | U | U | **U!** | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | U | **D!** | U |
-| `pairing_retired` | U | U | U | U | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | U | D | U |
-| `reset_marker` | U | U | U | U | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | U | **D!** | U |
-| `link_revoked` | . | U | U | **U!** | **U!** | U | U | U | U | U | U | U | U | U | **U!** | U | U | U | U | U | D | U |
-| `owner_changed` | U | U | U | **U!** | **U!** | **U!** | U | **U!** | U | U | U | U | U | U | **U!** | U | U | U | U | U | D | U |
-| `observation_expired` | U | U | **U!** | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . |
+| `receipt_rollover` | R | R | R | R | R | R | R | R | R | R | R | R | R | R | R | R | R | R | D | D | D | A |
+| `config_credentials_replaced` | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | D | U |
+| `config_damaged` | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | D | U |
+| `channel_closed` | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | D | U |
+| `controller_stopped` | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | D | U |
+| `controller_handover` | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | D | U |
+| `pairing_retired` | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | D | U |
+| `reset_marker` | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | D | U |
+| `link_revoked` | . | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | D | U |
+| `owner_changed` | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | U | D | U |
+| `observation_expired` | U | U | U | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . |
 | `assertion_expired` | U | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . | . |
-| `authority_aged` | . | **U!** | **U!** | **U!** | **U!** | **U!** | **U!** | **U!** | . | U | U | U | . | U | F | U | . | F | **D!** | **D!** | **D!** | A |
+| `authority_aged` | . | U | U | U | U | U | U | U | . | U | U | U | . | U | F | U | . | F | D | D | D | A |
 | `hold_ended` | . | . | . | . | . | . | . | C | . | . | . | . | . | . | . | . | . | . | U | . | . | U |
 | `hold_transferred` | . | . | . | . | . | . | . | C | . | . | . | . | . | . | . | . | . | . | U | . | . | . |
-| `rollover_with_channel_closed` | R | R | R | R | **R!** | **R!** | **R!** | **R!** | R | R | R | R | R | R | **R!** | R | R | R | U | U | **D!** | U |
-| `rollover_with_config_damaged` | R | R | R | R | **R!** | **R!** | **R!** | **R!** | R | R | R | R | R | R | **R!** | R | R | R | U | U | **D!** | U |
+| `rollover_with_channel_closed` | R | R | R | R | R | R | R | R | R | R | R | R | R | R | R | R | R | R | U | U | D | U |
+| `rollover_with_config_damaged` | R | R | R | R | R | R | R | R | R | R | R | R | R | R | R | R | R | R | U | U | D | U |
 
 ## Durable invalidators x publication consumers
 
@@ -92,7 +92,7 @@ Oracle notes:
 | `controller_stopped` | P | P | P | P | P | P |
 | `controller_handover` | . | . | . | . | . | . |
 | `pairing_retired` | P | P | P | P | P | P |
-| `reset_marker` | P | P | P | P | P | **P!** |
+| `reset_marker` | P | P | P | P | P | P |
 | `link_revoked` | . | . | . | . | . | . |
 | `owner_changed` | . | . | . | . | . | . |
 | `observation_expired` | . | . | . | . | . | . |
@@ -108,7 +108,7 @@ Oracle notes:
 | invalidator | `install` | `authenticate_200` | `authenticate_403` | `revoke` | `create` | `click` | `take_back` | `wait_for_user` | `resume_reply` | `register_continuation` | `publication_put` |
 | --- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
 | `none` | A | A | A | A | A | A | A | A | A | A | A |
-| `receipt_rollover` | R | R | R | **R!** | R | R | **R!** | **D!** | **D!** | A | . |
+| `receipt_rollover` | R | R | R | R | R | R | R | D | D | A | . |
 | `config_credentials_replaced` | U | U | U | U | U | U | U | U | U | U | P |
 | `channel_closed` | U | U | U | U | U | U | U | U | U | U | P |
 | `link_revoked` | . | U | U | U | U | U | U | U | U | U | . |
@@ -126,9 +126,9 @@ Oracle notes:
 
 | invalidator | `ack_reply` | `ack_writer` | `first_put` | `claim_presend` | `claim_reply` | `readback_landed` | `readback_unsent` | `frozen_high` | `frozen_conflict` | `refusal_409` |
 | --- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
-| `lan_removed` | **P!** | **P!** | **P!** | **P!** | P | **P!** | P | **P!** | **P!** | **P!** |
-| `listener_stopped` | **P!** | **P!** | **P!** | **P!** | P | **P!** | P | **P!** | **P!** | **P!** |
-| `https_only_stopped` | . | . | **P!** | **P!** | **P!** | . | . | **P!** | **P!** | . |
+| `lan_removed` | P | P | P | P | P | P | P | P | P | P |
+| `listener_stopped` | P | P | P | P | P | P | P | P | P | P |
+| `https_only_stopped` | . | . | P | P | P | . | . | P | P | . |
 
 ## Endpoint transitions x listener consumers
 
@@ -140,42 +140,15 @@ Oracle notes:
 | `listener_stopped` | H | H | H |
 | `loopback_only_stopped` | H | H | H |
 | `https_only_stopped` | H | H | . |
-| `listener_crashed` | **H!** | **H!** | **H!** |
+| `listener_crashed` | H | H | H |
 | `late_bind_after_stop` | H | H | H |
 | `loopback_bind_after_stop` | H | H | H |
 | `lan_removed_during_stop` | . | . | H |
 | `lan_replaced_during_stop` | . | . | H |
-| `close_fault` | . | . | **H!** |
+| `close_fault` | . | . | H |
 
 ## Red cells by cause
 
-- attach installs the connection after its preflight; its predecessor writer re-checks no receipt, link or authority age (symptom: "a stale admission was attached"): `account: receipt_rollover x attach`, `account: link_revoked x attach`, `account: owner_changed x attach`, `account: authority_aged x attach`
-- attach tears down the previous connection before any writer re-checks the new admission (symptom: "a stale attach tore down the previous connection"): `account: config_credentials_replaced x attach`, `account: config_damaged x attach`, `account: channel_closed x attach`, `account: controller_stopped x attach`, `account: controller_handover x attach`, `account: pairing_retired x attach`, `account: reset_marker x attach`, `account: rollover_with_channel_closed x attach`, `account: rollover_with_config_damaged x attach`
-- post-authenticate ticket creation re-checks only the registration, not lifecycle, link or authority age (symptom: "a ticket was issued for a stale admission"): `account: config_damaged x ticket`, `account: channel_closed x ticket`, `account: controller_stopped x ticket`, `account: controller_handover x ticket`, `account: link_revoked x ticket`, `account: owner_changed x ticket`, `account: authority_aged x ticket`
-- a rollover during refresh is classified as unavailable (pause) instead of registration_changed (symptom: "a receipt rollover did not release the connection"): `account: receipt_rollover x refresh_200`, `account: receipt_rollover x refresh_recovery`
-- a late access_denied is classified before the receipt; the revoke guard compares no receipt and revokes the replacement link (symptom: "a stale result changed durable links"): `account: receipt_rollover x refresh_403`
-- generic unavailability preempts a proven rollover, so the connection pauses instead of reconnecting (symptom: "a receipt rollover did not release the connection"): `account: rollover_with_channel_closed x refresh_200`, `account: rollover_with_config_damaged x refresh_200`, `account: rollover_with_channel_closed x refresh_403`, `account: rollover_with_config_damaged x refresh_403`, `account: rollover_with_channel_closed x refresh_recovery`, `account: rollover_with_config_damaged x refresh_recovery`
-- refresh applies its authority without bounding the request's age at apply time (symptom: "stale authority was installed"): `account: authority_aged x refresh_200`
-- a paused hold re-attaches on a refresh result whose age is not bounded at apply time (symptom: "a stale refresh re-attached the hold"): `account: authority_aged x refresh_recovery`
-- a late denial revokes without bounding the request's age at the revoke writer (symptom: "a stale result changed durable links"): `account: authority_aged x refresh_403`
-- authenticate maps a late denial to invalid_link and revokes after the request aged or its owner observation expired (symptom: "stale definitive refusal: invalid_link"): `account: authority_aged x authenticate_403`, `account: observation_expired x authenticate_403`
-- authenticate returns its authority without bounding the request's age (symptom: "stale authority was returned to the caller"): `account: authority_aged x authenticate_200`
-- active revoke compares no receipt and revokes after a rollover (symptom: "a stale result changed durable links"): `account: receipt_rollover x revoke`, `config: receipt_rollover x revoke`
-- the take-back writer compares no receipt (symptom: "a stale take-back ended the grant"): `account: receipt_rollover x take_back`, `config: receipt_rollover x take_back`
-- snapshot queues browser.read for an already recovered hold without re-checking the admission (symptom: "a stale connection was asked to read the page"): `account: receipt_rollover x snapshot_request`, `account: config_credentials_replaced x snapshot_request`, `account: config_damaged x snapshot_request`, `account: channel_closed x snapshot_request`, `account: controller_stopped x snapshot_request`, `account: controller_handover x snapshot_request`, `account: pairing_retired x snapshot_request`, `account: reset_marker x snapshot_request`, `account: link_revoked x snapshot_request`, `account: owner_changed x snapshot_request`, `account: rollover_with_channel_closed x snapshot_request`, `account: rollover_with_config_damaged x snapshot_request`
-- the park and resume notifications are sent from the cached connection without re-checking its admission (symptom: "a stale connection was notified"): `account: receipt_rollover x wait_for_user`, `account: authority_aged x wait_for_user`, `account: receipt_rollover x resume_reply`, `account: authority_aged x resume_reply`, `config: receipt_rollover x wait_for_user`, `config: receipt_rollover x resume_reply`, `account: receipt_rollover x resume_reply_send`, `account: config_credentials_replaced x resume_reply_send`, `account: config_damaged x resume_reply_send`, `account: controller_stopped x resume_reply_send`, `account: controller_handover x resume_reply_send`, `account: reset_marker x resume_reply_send`, `account: authority_aged x resume_reply_send`, `account: rollover_with_config_damaged x resume_reply_send`
-- a resumed hold whose receipt rolled over keeps its connection instead of releasing it for reconnect (symptom: "a proven receipt rollover did not release the connection for reconnect"): `account: rollover_with_channel_closed x resume_reply_send`
-- compare-and-clear ignores the reset marker and clears the receipt during a reset (symptom: "a stale result changed durable key"): `publication: reset_marker x publication_refusal`
-- the journal commit and the final receipt write never compare the endpoint snapshot; endpoints_current is checked only before a send, and an identity-only result has no snapshot at all (symptom: "a publication that consumed a withdrawn endpoint snapshot was reported as current"): `endpoint_publication: lan_removed x ack_reply`, `endpoint_publication: listener_stopped x ack_reply`, `endpoint_publication: lan_removed x ack_writer`, `endpoint_publication: listener_stopped x ack_writer`, `endpoint_publication: lan_removed x readback_landed`, `endpoint_publication: listener_stopped x readback_landed`, `endpoint_publication: https_only_stopped x claim_reply`
-- the verifier commits a high-water bump decided from an observation read for a withdrawn snapshot; the journal commit re-checks scope, not the endpoint snapshot (symptom: "advanced the journal's high-water generation"): `endpoint_publication: lan_removed x frozen_high`
-- the verifier commits a conflict decided from an observation read for a withdrawn or stopped snapshot (symptom: "ended as browser_publication_pairing_required"): `endpoint_publication: lan_removed x frozen_conflict`, `endpoint_publication: listener_stopped x frozen_conflict`, `endpoint_publication: https_only_stopped x frozen_conflict`
-- after a LAN withdrawal the stale snapshot still sends its identity-only first PUT or claim POST (endpoints_current guards only endpoint-bearing PUTs) and records the reply as its acknowledgement (symptom: "recorded an acknowledgement the frozen evidence and the peer reply do not prove"): `endpoint_publication: lan_removed x first_put`, `endpoint_publication: lan_removed x claim_presend`
-- a stopped listener's publisher still sends identity-only PUTs and claim POSTs; endpoints_current guards only endpoint-bearing PUTs (symptom: "a PUT or POST was sent after the listener stopped accepting"): `endpoint_publication: listener_stopped x first_put`, `endpoint_publication: https_only_stopped x first_put`, `endpoint_publication: listener_stopped x claim_presend`, `endpoint_publication: https_only_stopped x claim_presend`, `endpoint_publication: listener_stopped x frozen_high`, `endpoint_publication: https_only_stopped x frozen_high`
-- a definitive 409 clears the receipt even after its endpoint snapshot was withdrawn (symptom: "the stale publication result rewrote or cleared the local receipt"): `endpoint_publication: lan_removed x refusal_409`, `endpoint_publication: listener_stopped x refusal_409`
-- an exceptional _serve exit leaves accepting() true: the publisher keeps advertising the closed port (symptom: "started after the listener stopped accepting"): `listener: listener_crashed x endpoint_presend`
-- an exceptional _serve exit never lets the listener thread return (symptom: "the listener thread did not finish"): `listener: listener_crashed x endpoint_liveness`, `listener: listener_crashed x listener_close`
-- a raising close aborts the final gather, so sibling closes never complete (symptom: "close never completed"): `listener: close_fault x listener_close`
-- a late 200 folds _require_connection's owner refusal into authorization_unavailable, so a current owner change pauses the connection while a late 403 ends it as invalid_link (symptom: "a proven current revocation did not end the connection as invalid_link"): `account: owner_changed x refresh_200`, `account: owner_changed x refresh_recovery`
 
 ## Invalidators
 
