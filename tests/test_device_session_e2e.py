@@ -5,6 +5,7 @@ import asyncio
 import base64
 from contextlib import suppress
 from dataclasses import replace
+import io
 import math
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import struct
 import tempfile
 from types import SimpleNamespace
 from uuid import uuid4
+import wave
 
 import aiohttp
 import httpx
@@ -188,7 +190,7 @@ async def device_runtime(device_codec, device_home, tmp_path, monkeypatch, publi
             sink["done_event"].set()
     controller.mark_turn_complete = mark_complete
 
-    calls = []
+    calls, speech_texts = [], []
 
     async def audio_provider(config, action, value):
         from core.handlers.device_voice import _wav
@@ -197,7 +199,13 @@ async def device_runtime(device_codec, device_home, tmp_path, monkeypatch, publi
         if action == "transcribe":
             _wav(base64.b64decode(value, validate=True), input_audio=True)
             return {"text": QUESTION}
-        raise AssertionError("speech must not begin while the tool is blocked")
+        assert action == "speech"
+        speech_texts.append(value)
+        with io.BytesIO() as output:
+            with wave.open(output, "wb") as wav:
+                wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+                wav.writeframes(bytes(1920 * 3))
+            return {"audio": base64.b64encode(output.getvalue()).decode("ascii")}
     monkeypatch.setattr("core.handlers.device_voice.cloud_audio", audio_provider)
     monkeypatch.setattr(voicebox_settings, "lan_address", lambda: "127.0.0.1")
     monkeypatch.setattr(voicebox_settings, "LISTENER_PORT", _port())
@@ -215,7 +223,7 @@ async def device_runtime(device_codec, device_home, tmp_path, monkeypatch, publi
         # This fixture's tests need the managed child, so await that distinct task.
         await asyncio.wait_for(asyncio.shield(controller._device_listener_restore_task), 12)
         yield SimpleNamespace(controller=controller, harness=harness, engine=engine, entered=entered,
-                              release=release, finished=finished, effect=effect, tool=tool, calls=calls,
+                              release=release, finished=finished, effect=effect, tool=tool, calls=calls, speech_texts=speech_texts,
                               published=published, home=device_home, session_id=bot.session_id, speech_receipts=speech_receipts)
     finally:
         release.set()
@@ -290,14 +298,18 @@ async def test_disconnect_during_tool_keeps_the_bound_session_reply(device_runti
                 assert stop == {**start, "state": "stop"}
                 await ws.send_json(stop)
                 await asyncio.wait_for(runtime.entered.wait(), 8)
-                assert not runtime.effect.exists()
-                assert runtime.calls == ["transcribe"]
+                speech = await ws.receive_json(timeout=8)
+                assert speech["type"] == "tts" and speech["state"] == "start"
+                assert speech["request_id"] == start["request_id"]
+                assert not runtime.effect.exists() and not runtime.release.is_set()
+                assert runtime.calls == ["transcribe", "speech"]
+                assert runtime.speech_texts == ["I'll ask Vibey to handle it and let you know when it's done."]
                 assert runtime.session_id in runtime.controller.session_turns.in_flight
                 [conversation] = runtime.controller.device_sessions.conversations.values()
                 assert conversation.binding.launch == launch
                 await ws.close()
-            # Closing the device is an actual cancellation of its outstanding UDS
-            # streaming wait. Work remains owned by the shared Session turn.
+            # The device disconnects before acknowledging the handoff envelope.
+            # Work remains owned by the shared Session turn.
             await _until(lambda: not runtime.controller.device_sessions.conversations, "device wait closed")
             assert runtime.session_id in runtime.controller.session_turns.in_flight
             assert not runtime.finished.is_set()

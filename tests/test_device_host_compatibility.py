@@ -91,10 +91,11 @@ async def _wake(ws):
     })
 
 
-async def _capture(ws, *, silent=False, voiced_frames=4):
+async def _capture(ws, *, silent=False, voiced_frames=4, start=None):
     from avibe_device.codec import Codec, NO_SPEECH_FRAMES
 
-    start = await ws.receive_json(timeout=8)
+    if start is None:
+        start = await ws.receive_json(timeout=8)
     assert start["type"] == "listen" and start["state"] == "start"
     await ws.send_json(start)
     codec = Codec()
@@ -127,6 +128,7 @@ async def _drain(ws):
     # Receipt acceptance precedes the next capture, not merely the socket write.
     following = await ws.receive_json(timeout=8)
     assert following["type"] == "listen" and following["state"] == "start"
+    return following
 
 
 def _durable_rows(runtime):
@@ -256,6 +258,7 @@ async def test_released_retarget_round_trip_does_not_restore_prior_launch_playba
         async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
             await _wake(ws)
             original = await _capture(ws)
+            await _drain(ws)
             await asyncio.wait_for(runtime.entered.wait(), 8)
             [old_conversation] = sessions.conversations.values()
             assert old_conversation.binding.launch == first
@@ -295,7 +298,7 @@ async def test_released_retarget_round_trip_does_not_restore_prior_launch_playba
         assert sessions.pending and all(binding.launch == second and not pending
                                         for binding, pending in sessions.pending.items())
         assert _durable_rows(runtime) == (rows, deliveries)
-        assert len(runtime.tool.calls) == 1 and runtime.calls == ["transcribe"]
+        assert len(runtime.tool.calls) == 1 and runtime.calls == ["transcribe", "speech"]
 
 
 async def test_managed_reply_plays_and_matching_wire_drain_settles_it(device_runtime, monkeypatch):
@@ -308,6 +311,8 @@ async def test_managed_reply_plays_and_matching_wire_drain_settles_it(device_run
 
     async def audio_provider(config, action, value):
         if action == "transcribe":
+            if spoken:
+                return {"text": "Read the previous result."}
             return await original_audio(config, action, value)
         assert action == "speech"
         spoken.append(value)
@@ -322,16 +327,23 @@ async def test_managed_reply_plays_and_matching_wire_drain_settles_it(device_run
         async with client.ws_connect(base + "/ws", headers=board.ws_headers(), ssl=pin) as ws:
             await _wake(ws)
             rid = await _capture(ws)
-            await _drain(ws)
+            following = await _drain(ws)
             sessions = runtime.controller.device_sessions
             [conversation] = sessions.conversations.values()
             assert conversation.envelope is None
+            assert rid in sessions.pending[conversation.binding]
+            assert spoken == ["I'll ask Vibey to handle it and let you know when it's done."]
+            await _until(lambda: runtime.finished.is_set() and runtime.session_id not in runtime.controller.session_turns.in_flight,
+                         "Session result committed")
+            recovery = await _capture(ws, start=following)
+            await _drain(ws)
             assert rid not in sessions.pending[conversation.binding]
-            assert spoken == [ANSWER]
+            assert spoken[1:] == [ANSWER]
+            assert len(_durable_rows(runtime)[1]) == 1
             receipts = [(args, result) for _, args, _, result in observed["calls"] if args["action"] == "playback"]
-            assert len(receipts) == 2
-            assert [args.get("phase", "drained") for args, _ in receipts] == ["started", "drained"]
-            assert all(args["request_id"] == rid and args["segment_ids"] == ["s1"] and result["ok"]
+            assert [args["request_id"] for args, _ in receipts] == [rid, rid, recovery, recovery]
+            assert [args.get("phase", "drained") for args, _ in receipts] == ["started", "drained"] * 2
+            assert all(args["segment_ids"] == ["s1"] and result["ok"]
                        for args, result in receipts)
             await ws.close()
     await _until(lambda: not runtime.controller.device_sessions.conversations, "managed playback closed")

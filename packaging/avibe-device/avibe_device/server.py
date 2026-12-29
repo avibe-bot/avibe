@@ -514,9 +514,6 @@ class Conversation:
             if event["event"] == "sentence":
                 chunks.append(event)
                 self._timing("first_sentence", event["at_ns"])
-        # STT and submission share the 24-second admission budget. The host
-        # limits its short wait to four seconds; this absolute +28 fence leaves
-        # twelve seconds for TTS and encoding before processing expires.
         async with asyncio.timeout(max(0.0, deadline - 16 - time.monotonic())):
             reply = await self.controls.run(text) if text else None
             if reply is not None:
@@ -525,6 +522,7 @@ class Conversation:
                 await emit({"event": "sentence", "text": reply, "at_ns": time.monotonic_ns(),
                             "segment_id": response["segment_id"]})
         if reply is None:
+            # Keep twelve seconds for TTS and encoding after the reply fence.
             response = await asyncio.wait_for(self.host.call("chat_stream", _emit=emit,
                 _admission_deadline=time.time() + max(0, deadline - 16 - time.monotonic()),
                 conversation_id=self.conversation_id, request_id=self.request_id, text=text),

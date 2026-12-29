@@ -1,6 +1,6 @@
 # Talk to your partner through CoreS3
 
-A paired CoreS3 sends your final transcript to its bound partner's main
+A paired CoreS3 can send your final transcript to its bound partner's main
 conversation. The partner uses the same memory, Skills, tools and native
 approval rules as that conversation in Avibe. The input is identified as
 **Voice hardware**. Its reply appears in Web even if the audio connection
@@ -35,15 +35,14 @@ responses or Wi-Fi names. The released host's legacy history is unchanged.
 
 ## Replies and longer work
 
-Wake the device and speak. A short reply can be spoken immediately. Longer
-work receives a short transition using the partner's current display name;
-work continues in the conversation. A new utterance while work is running
-can steer it and receives a short acknowledgment.
+Wake the device and speak. Simple requests for the current time or date, a
+short greeting, or thanks can be answered on the spot without entering the
+conversation. Time and date are local to the machine running Avibe.
 
-If the work has already ended, the reply reflects that outcome. Failed or
-cancelled work is described as such, even if it left some text in Web. A
-successful reply addressed to the latest utterance can be spoken; a successful
-request without an attributable reply reports that there is no spoken result.
+For work or other questions, Avibe hands your words to the bound partner.
+Once accepted, the device says who will handle it and does not wait for an
+answer. The partner continues in the conversation even after the device
+disconnects, and a later utterance can steer that work as usual.
 
 Each capture gets one audio envelope, with at most two complete sentences
 and 120 characters total. Avibe does not cut off an answer's final number,
@@ -56,9 +55,8 @@ newer pending answers. Editing that answer makes the new version eligible
 again. Temporary provider failures or lost receipts keep the answer eligible
 for a later attempt.
 
-A fresh question takes precedence over an earlier answer. If there is room,
-the new reply includes a short notice that an earlier result is ready; that
-notice does not count as playing the result.
+A fresh question takes precedence over an earlier answer. Neither a local
+reply nor a handoff acknowledgment consumes an earlier result.
 
 After the device listens again, silence can select an eligible earlier
 result. You can also say exactly **“read the previous result”** or
@@ -77,10 +75,10 @@ cue per conversation, followed by another listen only after that cue drains.
 
 ## Timing and connection loss
 
-Recognition and durable submission share 24 seconds from the acknowledged
-capture stop. Avibe then waits at most four seconds for a short reply, never
-past second 28. The remaining processing budget is reserved for synthesis
-and encoding before second 40. If audio cannot start in time, the connection
+Recognition and durable submission share 24 seconds from acknowledged
+capture stop. Avibe prepares a local reply or a handoff acknowledgment
+without waiting for the partner. The existing processing budget leaves time
+for synthesis and encoding before second 40. If audio cannot start in time, the connection
 closes. Work already accepted into the partner's conversation continues.
 
 A normal device WebSocket reconnect within the same managed listener can
